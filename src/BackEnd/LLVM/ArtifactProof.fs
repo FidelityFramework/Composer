@@ -10,13 +10,11 @@ open System.Security.Cryptography
 open System.Text
 open System.Text.Json
 open System.Threading.Tasks
-open Clef.Compiler.NativeTypedTree.NativeTypes
-open Clef.Compiler.PSGSaturation.SemanticGraph.Types
+open BAREWire.PSG
 open Alex.Dialects.Core.Types
 open Core.Types.Pipeline
 open Core.Types.WitnessArtifacts
 
-module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
 module Catalog = Core.WitnessArtifacts
 module Names = Alex.Traversal.Values
 
@@ -57,8 +55,8 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         Catalog.validateProof catalog.Scope proof |> need
         let source = proof.Source |> Option.defaultWith (fun () -> invalidOp "Artifact proof has no current PSG receipt")
         let mlir = proof.Mlir |> Option.defaultWith (fun () -> invalidOp "Artifact proof has no current MLIR discharge receipt")
-        let graph = Catalog.graph catalog.Scope
-        let publication = Publication.tryRead graph |> need
+        let graph = Alex.Correspondence.graph catalog.Scope
+        let publication = graph.Emission
         let boundary, callable, memory, storage = publication.Boundary, publication.Callable, publication.Memory, publication.Storage
         require (catalog.Units |> List.forall (fun unit -> not unit.HasOpaqueTargetContent)) "Unsupported artifact family: opaque source target content"
         require input.WritableStorage.IsEmpty "Unsupported artifact family: writable program storage"
@@ -103,7 +101,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             match row.Operation with
             | MLIROp.FuncOp(FuncDef(_,_,_,body,_)) -> Some(row.Occurrence.Focus.Id,body |> List.collect (Catalog.flatten >> Seq.toList))
             | _ -> None)
-        let scalarName owner id = Names.resultOf Core.Types.Dialects.TargetPlatform.CPU graph [owner] id
+        let scalarName owner id = Names.resultOf Alex.Target.TargetPlatform.CPU graph [owner] id
         let bufferName owner id =
             let target = callable.AliasTargets.TryFind id |> Option.defaultWith (fun () -> invalidOp "Artifact operand has no published alias endpoint")
             match callable.Arguments.TryFind owner |> Option.bind (Map.tryFind target) with
@@ -208,8 +206,8 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             | _ -> ()
         let entryFor info =
             let node = obligationNodes |> List.choose (fun (id,current) -> if current=info then Some id else None) |> only "Artifact claim lacks unique source citizen"
-            let origins = graph.Edges |> List.filter (fun edge -> edge.Target=node && edge.Role=EdgeRole.Constrains)
-                          |> List.collect _.Sources |> List.choose originEntries.TryFind |> List.distinct
+            let origins = graph.ObligationSources |> Map.tryFind node |> Option.defaultValue [] |> List.concat
+                          |> List.choose originEntries.TryFind |> List.distinct
             origins |> only ("Artifact claim has no unique pool origin: " + info.Id)
         let claims,solverClaims = proof.Obligations |> List.fold (fun (claims,solver) info ->
             let add claim = (info,claim)::claims,solver
@@ -555,7 +553,7 @@ let verifyWith executable directory (runtimeText:string) artifact (plan:Plan) : 
              ArtifactSha256=image.Sha256;PortableMlirSha256=textHash plan.Input.Text;RuntimeMlirSha256=textHash runtimeText
              SourceQuerySha256=plan.Source.Evidence.QuerySha256;MlirInputSha256=plan.Mlir.Evidence.InputSha256;MlirQuerySha256=plan.Mlir.Evidence.QuerySha256
              SourceEvidence=plan.Source.Evidence;MlirEvidence=plan.Mlir.Evidence
-             ComposerSha256=fileHash typeof<BackEndInput>.Assembly.Location;CcsSha256=fileHash typeof<SemanticGraph>.Assembly.Location;Rocq=checkedProof
+             ComposerSha256=fileHash typeof<BackEndInput>.Assembly.Location;CcsSha256=fileHash typeof<Clef.Compiler.PSGSaturation.SemanticGraph.Types.SemanticGraph>.Assembly.Location;Rocq=checkedProof
              Claims=plan.Claims |> List.mapi (fun ordinal (info,_) -> {Anchor=info.Id;Source=info.Source;Theorem=sprintf "claim_%d" ordinal}) |> List.toArray
              Origins=plan.Writes |> List.map (fun write -> {Site=NodeId.value write.Site;Origin=NodeId.value write.Origin;Entry=write.Entry;Count=number write.Count;Extent=number write.Extent;Anchor=write.Anchor}) |> List.toArray
              SolverOnlyAnchors=plan.SolverClaims |> List.map _.Id |> List.toArray;ForeignExtents=List.toArray foreign;Theorems=List.toArray theorems

@@ -1,19 +1,15 @@
-/// Snapshot-scoped correspondence. Semantic scope comes from the checked PSG;
-/// a backend partition is never authority to choose a source invalidation region.
+/// Snapshot-scoped correspondence. Semantic scope comes from the published PSG
+/// revision; a backend partition is never authority to choose a source invalidation region.
 module Core.Types.WitnessArtifacts
 
 open System
-open Clef.Compiler.NativeTypedTree.NativeTypes
-open Clef.Compiler.PSGSaturation.SemanticGraph.Types
+open BAREWire.PSG
 open Alex.Dialects.Core.Types
 
-/// The current full-check/full-witness pipeline supplies the checked graph.
-/// witnessRun distinguishes emission bookkeeping, not an accepted source
-/// revision or temporal freshness. Smaller scopes require a CCS/Baker contract;
-/// a publication coordinator must separately check the accepted source revision.
-[<NoEquality; NoComparison>]
-type SemanticScope =
-    | WholeCheckedGraph of witnessRun: Guid * graph: SemanticGraph
+/// The scope, occurrence and emitted-definition records are Alex's: it produces them.
+type SemanticScope = Alex.Correspondence.SemanticScope
+type Occurrence = Alex.Correspondence.Occurrence
+type EmittedDefinition = Alex.Correspondence.EmittedDefinition
 
 /// Actual external-tool evidence for one stage of this compile invocation.
 /// These records describe solver-dependent checks, not Rocq certificates.
@@ -42,10 +38,10 @@ type ProofStageEvidence = {
 }
 
 /// Created only by the current-invocation source solver dispatch. Keeping the
-/// actual graph object prevents a receipt authorizing a different PSG snapshot.
+/// actual revision object prevents a receipt authorizing a different revision.
 type SourceProofReceipt internal
-    (graph: SemanticGraph, obligations: ObligationInfo list, query: string, evidence: ProofStageEvidence) =
-    member _.Graph = graph
+    (revision: Revision, obligations: ObligationInfo list, query: string, evidence: ProofStageEvidence) =
+    member _.Revision = revision
     member _.Obligations = obligations
     member _.Query = query
     member _.Evidence = evidence
@@ -73,23 +69,6 @@ type ProofEnvelope = {
     Mlir: MlirProofReceipt option
 }
 
-[<NoEquality; NoComparison>]
-type Occurrence = {
-    Scope: SemanticScope
-    Focus: SemanticNode
-    /// The actual traversal root captured with the path. Keeping it separate
-    /// makes a truncated/re-rooted breadcrumb list observably different.
-    Anchor: SemanticNode
-    /// Actual Huet breadcrumbs, nearest parent first. Node.Parent is not used.
-    Path: (SemanticNode * NodeId list * NodeId list) list
-}
-
-[<NoEquality; NoComparison>]
-type EmittedDefinition = {
-    Operation: MLIROp
-    Occurrence: Occurrence
-}
-
 /// Exact typed declaration, including ABI attributes, not a signature inferred
 /// from a call or recovered from serialized text.
 type FunctionImport = {
@@ -98,7 +77,7 @@ type FunctionImport = {
     Results: MLIRType list
     Visibility: FuncVisibility
     Byval: ByvalParam list
-    /// Retained verbatim from Baker; physical signless types cannot encode this ABI.
+    /// Retained verbatim from the revision; physical signless types cannot encode this ABI.
     Boundary: BoundaryImport option
     IntrinsicWrite: IntrinsicWriteImport option
 }
@@ -129,6 +108,6 @@ type Catalog = {
     /// Initially exactly one unit: no cache, partial-check or reuse promise.
     Units: Unit list
     /// Isolated physical correspondence fixtures may omit this. Production
-    /// requires it whenever the current graph carries proof obligations.
+    /// requires it whenever the current revision carries proof obligations.
     Proof: ProofEnvelope option
 }

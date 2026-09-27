@@ -3,8 +3,7 @@
 module BackEnd.CIRCT.HardwareRealization
 
 open System.Globalization
-open Clef.Compiler.NativeTypedTree.NativeTypes
-open Clef.Compiler.PSGSaturation.SemanticGraph.Types
+open BAREWire.PSG
 open Alex.Dialects.Core.Types
 open Alex.Dialects.Core.Serialize
 open Core.Types.Pipeline
@@ -107,8 +106,8 @@ let private moduleFor (pointer: Result<int,string>) (stepSymbol: string) (plan: 
 
 let private declarations (input: BackEndInput) =
     let catalog = input.Catalog |> Option.defaultWith (fun () -> invalidOp "CIRCT realization requires the current source catalog.")
-    let graph = Core.WitnessArtifacts.graph catalog.Scope
-    let published = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.trySpatial graph |> Result.defaultWith invalidOp
+    let graph = Alex.Correspondence.graph catalog.Scope
+    let published = graph.Emission.Spatial
     let plans = input.Operations |> List.choose (function MLIROp.SpatialModule(SpatialModuleWitness.Hardware plan) -> Some plan | _ -> None)
     if (plans |> List.map _.Site |> List.sort) <> (published.Hardware.Keys |> Seq.toList) then
         invalidOp "CIRCT input lost or duplicated a published hardware declaration."

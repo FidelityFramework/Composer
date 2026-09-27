@@ -80,5 +80,8 @@ targets/
 target/
 deps/
 **/build**
+# The architecture gate is source. It is imported by src/Composer.fsproj.
+!/build/
+!/build/WitnessArchitecture.targets
 **/helpers
 docs/QC_Demo/scripts/deliberate_sample.py

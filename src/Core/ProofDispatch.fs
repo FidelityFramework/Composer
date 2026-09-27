@@ -11,7 +11,7 @@ open System.Text
 open System.Text.Json
 open System.Text.RegularExpressions
 open System.Threading.Tasks
-open Clef.Compiler.PSGSaturation.SemanticGraph.Types
+open BAREWire.PSG
 open Core.Types.WitnessArtifacts
 
 let private hash (text: string) = SHA256.HashData(Encoding.UTF8.GetBytes text) |> Convert.ToHexString
@@ -147,18 +147,18 @@ let private solve invocation stage inputHash tools obligations query artifacts p
             writeEvidence artifacts (prefix + ".json") evidence
             evidence))
 
-/// Called by core orchestration after source admission and before Alex. This
-/// dispatches the source-owned SMT-LIB projection; it performs no settlement.
-let dischargeSource (graph: SemanticGraph) artifacts : Result<SourceProofReceipt, string> =
+/// Called by core orchestration after publication and before Alex. This dispatches
+/// the design-time query the revision carries; it performs no settlement.
+let dischargeSource (revision: Revision) artifacts : Result<SourceProofReceipt, string> =
     try
-        let obligations = Clef.Compiler.Nanopass.ObligationDischarge.ofGraph graph
-        let query = Clef.Compiler.Nanopass.ObligationDischarge.smtLib obligations
+        let obligations = revision.Obligations
+        let query = revision.ObligationQuery
         let invocation = Guid.NewGuid()
         write artifacts "06b_obligations.smt2" query
         if (obligations |> List.map _.Id |> Set.ofList).Count <> obligations.Length then Error "PSG proof stage has duplicate obligation anchors"
         else
             solve invocation "psg" (hash query) [] obligations query artifacts "06c_psg_discharge"
-            |> Result.map (fun evidence -> SourceProofReceipt(graph, obligations, query, evidence))
+            |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence))
     with error -> Error ("PSG proof dispatch failed: " + error.Message)
 
 /// Called by common backend admission before any target realization. Every

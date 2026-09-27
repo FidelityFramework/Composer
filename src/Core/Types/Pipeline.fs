@@ -15,7 +15,7 @@ type BackEndInput = {
     Text: string
     /// Exact source writable objects and the witnessed symbol that realizes
     /// each one. A backend still owes placement/capacity correspondence.
-    WritableStorage: (string * Clef.Compiler.PSGSaturation.SemanticGraph.Types.ProgramStorageEntry) list
+    WritableStorage: (string * BAREWire.PSG.ProgramStorageEntry) list
     /// Source compilations carry their current witness correspondence. Isolated
     /// backend components may be unscoped, but cannot enter a backend pipeline.
     Catalog: Core.Types.WitnessArtifacts.Catalog option
@@ -150,20 +150,13 @@ module WitnessedInput =
         match input.Catalog with
         | None -> Error "Backend compilation requires a current source witness artifact catalog"
         | Some catalog ->
-            // Physical correspondence fixtures can exist without publication;
-            // production target realization always requires the source input.
-            // This passive check precedes serialization and all catalog readers.
-            match Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.tryRead (Core.WitnessArtifacts.graph catalog.Scope) with
-            | Error reason -> Error ("Source emission admission: " + reason)
-            | Ok _ ->
-                let serialized =
-                    match input.ModuleName with
-                    | Some name -> Alex.Dialects.Core.Serialize.moduleToString input.PointerBits name input.Operations
-                    | None -> sprintf "module {\n%s\n}" (Alex.Dialects.Core.Serialize.opsToString input.PointerBits input.Operations "  ")
-                if serialized <> input.Text then Error "Backend portable text differs from its actual witnessed operations"
-                else
-                    Core.WitnessArtifacts.validate catalog.Scope input.Operations input.Text input.WritableStorage catalog
-                    |> Result.bind (fun () -> Core.WitnessArtifacts.validateRequiredProof catalog)
+            // The scope holds a published revision: admission happened at
+            // publication, in CCS, and cannot be repeated or repaired here.
+            let serialized = Alex.Generation.serialize input.PointerBits input.ModuleName input.Operations
+            if serialized <> input.Text then Error "Backend portable text differs from its actual witnessed operations"
+            else
+                Core.WitnessArtifacts.validate catalog.Scope input.Operations input.Text input.WritableStorage catalog
+                |> Result.bind (fun () -> Core.WitnessArtifacts.validateRequiredProof catalog)
 
     let compileWithBoundary admission implementation input context =
         validate input
@@ -192,9 +185,9 @@ module WitnessedInput =
                     Some $"Selected backend has no boundary ABI realization for '{declaration.Symbol}'"
                 | Alex.Dialects.Core.Types.MLIROp.FuncOp(Alex.Dialects.Core.Types.IntrinsicWriteDecl declaration) ->
                     Some $"Selected backend has no boundary ABI realization for '{declaration.Symbol}'"
-                | Alex.Dialects.Core.Types.MLIROp.SpatialModule(Clef.Compiler.PSGSaturation.SemanticGraph.Types.SpatialModuleWitness.Hardware declaration) ->
+                | Alex.Dialects.Core.Types.MLIROp.SpatialModule(BAREWire.PSG.SpatialModuleWitness.Hardware declaration) ->
                     Some $"Selected backend has no hardware realization for '{declaration.Name}'"
-                | Alex.Dialects.Core.Types.MLIROp.SpatialModule(Clef.Compiler.PSGSaturation.SemanticGraph.Types.SpatialModuleWitness.Kernel declaration) ->
+                | Alex.Dialects.Core.Types.MLIROp.SpatialModule(BAREWire.PSG.SpatialModuleWitness.Kernel declaration) ->
                     Some $"Selected backend has no kernel realization for '{declaration.Name}'"
                 | _ -> None)
             |> function

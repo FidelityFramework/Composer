@@ -26,15 +26,11 @@
       <!-- Compiler Configuration -->
       <Compile Include="Core/CompilerConfig.fs" />
       <Compile Include="Core/Timing.fs" />
+      <Compile Include="Core/IntermediateSinks.fs" />
 
       <!-- Core Types -->
       <Compile Include="Core/Types/Dialects.fs" />
 
-      <!-- Alex MLIR Type System (used by TypeMapping and Elements) -->
-      <Compile Include="MiddleEnd/Alex/Dialects/Core/Types.fs" />
-      <Compile Include="MiddleEnd/Alex/Dialects/Core/Serialize.fs" />
-      <Compile Include="MiddleEnd/Alex/Traversal/Values.fs" />
-      <Compile Include="MiddleEnd/Alex/Traversal/SMTTransfer.fs" />
       <Compile Include="Core/Types/WitnessArtifacts.fs" />
       <Compile Include="Core/WitnessArtifacts.fs" />
       <Compile Include="Core/ProofDispatch.fs" />
@@ -48,120 +44,8 @@
       <Compile Include="FrontEnd/Templates/TemplateTypes.fs" />
       <Compile Include="FrontEnd/Templates/TemplateLoader.fs" />
 
-      <!-- Alex CodeGeneration - TypeMapping first (no deps) -->
-      <Compile Include="MiddleEnd/Alex/CodeGeneration/TypeMapping.fs" />
-      <Compile Include="MiddleEnd/Alex/CodeGeneration/CallableSymbols.fs" />
-
-
-      <!-- Alex Traversal - PSGZipper: Pure Huet zipper for navigation -->
-      <Compile Include="MiddleEnd/Alex/Traversal/PSGZipper.fs" />
-
-      <!-- Alex Traversal - ScopeContext: Principled scope management for operation accumulation -->
-      <Compile Include="MiddleEnd/Alex/Traversal/ScopeContext.fs" />
-
-      <!-- Alex Traversal - TransferTypes: Types witnesses receive (ctx: WitnessContext) -->
-      <Compile Include="MiddleEnd/Alex/Traversal/TransferTypes.fs" />
-
-
-      <!-- Alex Traversal - Single-Phase Nanopasses (Post-order traversal with nested accumulators) -->
-      <Compile Include="MiddleEnd/Alex/Traversal/CoverageValidation.fs" />
-      <Compile Include="MiddleEnd/Alex/Traversal/NanopassArchitecture.fs" />
-
-      <!-- Alex CodeGeneration -->
-
-      <!-- Alex XParsec - Composable PSG pattern matchers -->
-      <Compile Include="MiddleEnd/Alex/XParsec/PSGCombinators.fs" />
-      <Compile Include="MiddleEnd/Alex/Traversal/SequenceOperands.fs" />
-      <Compile Include="MiddleEnd/Alex/Traversal/LazyOperands.fs" />
-      <Compile Include="MiddleEnd/Alex/Traversal/CallableOperands.fs" />
-      <Compile Include="MiddleEnd/Alex/XParsec/Extensions.fs" />
-
-      <!-- Alex Elements - Atomic MLIR ops (internal, XParsec-based) -->
-      <Compile Include="MiddleEnd/Alex/Elements/MLIRAtomics.fs" />
-      <Compile Include="MiddleEnd/Alex/Elements/MemRefElements.fs" />
-      <Compile Include="MiddleEnd/Alex/Elements/ArithElements.fs" />
-      <Compile Include="MiddleEnd/Alex/Elements/SCFElements.fs" />
-      <Compile Include="MiddleEnd/Alex/Elements/CFElements.fs" />
-      <Compile Include="MiddleEnd/Alex/Elements/FuncElements.fs" />
-      <Compile Include="MiddleEnd/Alex/Elements/SpatialElements.fs" />
-      <Compile Include="MiddleEnd/Alex/Elements/IndexElements.fs" />
-      <Compile Include="MiddleEnd/Alex/Elements/CombElements.fs" />
-      <Compile Include="MiddleEnd/Alex/Elements/HWElements.fs" />
-      <Compile Include="MiddleEnd/Alex/Elements/SeqElements.fs" />
-
-      <!-- Alex Elision Patterns - Composable MLIR templates (public, XParsec-based) -->
-      <Compile Include="MiddleEnd/Alex/Patterns/MemoryPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/DUPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/RecordPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/MemRefPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/CollectionPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/ClosurePatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/ControlFlowPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/LiteralPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/RequirementPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/ContinuationPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/EnvironmentPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/LazyPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/ApplicationPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/FunctionPointerPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/CallablePatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/SequencePatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/EagerPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/MutableCallablePatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/PlatformPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/SpatialPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/MmioPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/BorrowedViewPatterns.fs" />
-      <Compile Include="MiddleEnd/Alex/Patterns/MappedViewPatterns.fs" />
-
-      <!-- Alex Witnesses - Category-based MLIR generation -->
-      <Compile Include="MiddleEnd/Alex/Witnesses/LiteralWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/RequirementWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/EagerWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/TypeAnnotationWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/IntrinsicWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/FunctionPointerWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/LazyWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/SeqWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/EnvironmentWitness.fs" />
-      <!-- PRD-13a: Core Collections Witnesses -->
-      <Compile Include="MiddleEnd/Alex/Witnesses/ListWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/MapWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/SetWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/OptionWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/ControlFlowWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/MatchWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/RecordWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/DUWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/MemoryWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/PlatformWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/MmioWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/BorrowedViewWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/MappedViewWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/StructuralWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/HardwareModuleWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/KernelModuleWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/BindingWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/VarRefWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/MutableAssignmentWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/MemoryIntrinsicWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/StringIntrinsicWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/ArithIntrinsicWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/ApplicationWitness.fs" />
-      <Compile Include="MiddleEnd/Alex/Witnesses/LambdaWitness.fs" />
-
-      <!-- Alex Traversal - Witness Registry (global registry of all nanopasses) -->
-      <Compile Include="MiddleEnd/Alex/Traversal/WitnessRegistry.fs" />
-
-      <!-- Alex Traversal - MLIR Transfer via Zipper + XParsec (pull model) -->
-      <Compile Include="MiddleEnd/Alex/Traversal/StaticStorageValidation.fs" />
-      <Compile Include="MiddleEnd/Alex/Traversal/MLIRTransfer.fs" />
-      <Compile Include="MiddleEnd/Alex/Traversal/XDCTransfer.fs" />
-
-      <!-- Alex Pipeline Types -->
-
-      <!-- MiddleEnd - MLIR Generation (Public API: PSG → MLIR) -->
-      <Compile Include="MiddleEnd/MLIRGeneration.fs" />
+      <!-- Witnessing: CCS publishes one PSG revision; Alex witnesses it -->
+      <Compile Include="Core/Witnessing.fs" />
 
       <!-- BackEnd - LLVM -->
       <Compile Include="BackEnd/LLVM/TargetProfiles.fs" />
@@ -211,7 +95,6 @@
       <Compile Include="Core/DeviceAccessEvidence.fs" />
       <Compile Include="Core/CompilationOrchestrator.fs" />
 
-
       <!-- CLI Infrastructure -->
       <Compile Include="CLI/Diagnostics/Types.fs" />
       <Compile Include="CLI/Diagnostics/EnvironmentInfo.fs" />
@@ -227,6 +110,8 @@
     <PackageReference Include="FSharp.Core" Version="10.1.401" />
     <!-- CCS: F# Native Compiler Services (native type universe) -->
     <ProjectReference Include="$(ClefCompilerServiceProject)" />
+    <!-- Alex: the passive witness, built from its own repository -->
+    <ProjectReference Include="$(AlexProject)" />
     <!-- TUI foundation (Color/Style types now, full TUI later) -->
     <ProjectReference Include="../../Thuja/src/Thuja/Thuja.fsproj" />
     <PackageReference Include="XParsec" Version="0.3.0" />

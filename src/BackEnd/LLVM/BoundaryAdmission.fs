@@ -2,7 +2,7 @@
 /// Baker already owns declarations, signedness, ranges and adaptation proofs.
 module BackEnd.LLVM.BoundaryAdmission
 
-open Clef.Compiler.PSGSaturation.SemanticGraph.Types
+open BAREWire.PSG
 open Alex.Dialects.Core.Types
 open Core.Types.Pipeline
 

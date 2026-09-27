@@ -6,46 +6,10 @@ open System.Security.Cryptography
 open System.Text
 open System.IO
 open System.Text.Json
-open Clef.Compiler.NativeTypedTree.NativeTypes
-open Clef.Compiler.PSGSaturation.SemanticGraph.Types
+open BAREWire.PSG
+open Alex.Correspondence
 open Alex.Dialects.Core.Types
 open Core.Types.WitnessArtifacts
-
-let witnessRun (WholeCheckedGraph(id, _)) = id
-let graph (WholeCheckedGraph(_, graph)) = graph
-let beginWholeGraphWitness graph = WholeCheckedGraph(Guid.NewGuid(), graph)
-
-let sameScope left right =
-    witnessRun left = witnessRun right && Object.ReferenceEquals(graph left, graph right)
-
-let validateOccurrence scope (occurrence: Occurrence) =
-    let nodes = (graph scope).Nodes
-    let current (node: SemanticNode) =
-        nodes.TryFind node.Id |> Option.exists (fun actual -> Object.ReferenceEquals(actual, node))
-    let rec path (child: NodeId) (steps: (SemanticNode * NodeId list * NodeId list) list) =
-        match steps with
-        | [] -> child = occurrence.Anchor.Id
-        | (parent, left, right) :: rest ->
-            current parent && parent.Children = left @ [child] @ right && path parent.Id rest
-    if not (sameScope scope occurrence.Scope) then Error "Witness occurrence belongs to a different checked graph snapshot or witness run"
-    elif not (current occurrence.Anchor) || not (current occurrence.Focus) || not (path occurrence.Focus.Id occurrence.Path) then
-        Error "Witness occurrence does not retain the actual current PSG focus and Huet path"
-    else Ok ()
-
-let definitionSymbol = function
-    | MLIROp.SpatialModule(SpatialModuleWitness.Hardware plan) -> Some plan.Name
-    | MLIROp.SpatialModule(SpatialModuleWitness.Kernel plan) -> Some plan.Name
-    | MLIROp.FuncOp(FuncDef(name, _, _, _, _))
-    | MLIROp.NoUnwindFunction(FuncDef(name, _, _, _, _))
-    | MLIROp.GlobalString(name, _, _, _)
-    | MLIROp.GlobalBytePool(name, _, _, _)
-    | MLIROp.GlobalMemref(name, _, _)
-    | MLIROp.GlobalArray(name, _, _)
-    | MLIROp.HWOp(HWModule(name, _, _, _)) -> Some name
-    | _ -> None
-
-let isDefinition op = definitionSymbol op |> Option.isSome
-let isOwnedOperation = function MLIROp.RawMLIR _ -> true | op -> isDefinition op
 
 /// Structural operation walking is only physical inventory validation; it does
 /// not traverse or reconstruct any source computation.
@@ -75,12 +39,12 @@ let private expectedOutcomes obligations =
 /// evidence identity; it does not decide an obligation or invoke a solver.
 let validateProof scope (proof: ProofEnvelope) =
     let fail message = Error ("Witness proof envelope: " + message)
-    let current = Clef.Compiler.Nanopass.ObligationDischarge.ofGraph (graph scope)
-    let sourceQuery = Clef.Compiler.Nanopass.ObligationDischarge.smtLib current
+    let current = (graph scope).Obligations
+    let sourceQuery = (graph scope).ObligationQuery
     let sourceFailure =
         proof.Source |> Option.bind (fun receipt ->
-            if not (Object.ReferenceEquals(receipt.Graph, graph scope)) || receipt.Obligations <> current then
-                Some "PSG discharge belongs to a different graph snapshot or obligation inventory"
+            if not (Object.ReferenceEquals(receipt.Revision, graph scope)) || receipt.Obligations <> current then
+                Some "PSG discharge belongs to a different revision or obligation inventory"
             elif receipt.Query <> sourceQuery || receipt.Evidence.InputSha256 <> hash sourceQuery
                  || receipt.Evidence.QuerySha256 <> hash sourceQuery
                  || receipt.Evidence.Stage <> "psg" || receipt.Evidence.Invocation = Guid.Empty
@@ -112,7 +76,7 @@ let validateProof scope (proof: ProofEnvelope) =
 /// Backend production admission requires a current source-stage receipt before
 /// native realization. Fixture catalog construction alone does not grant it.
 let validateRequiredProof (catalog: Catalog) =
-    let required = Clef.Compiler.Nanopass.ObligationDischarge.ofGraph (graph catalog.Scope)
+    let required = (graph catalog.Scope).Obligations
     match catalog.Proof with
     | None when not required.IsEmpty -> Error "Required proof envelope is missing for the current source obligations"
     | None -> Ok ()
@@ -143,7 +107,7 @@ let private startup scope activation =
     match activation with
     | TargetModuleActivation -> None
     | CheckedProgramStartup ->
-        Clef.Compiler.PSGSaturation.SemanticGraph.ProgramInitialization.read (graph scope)
+        (graph scope).Emission.Storage.Startup
         |> Option.map (fun plan -> plan.EntryLambda, plan.Symbol)
 
 let validate scope operations text writable (catalog: Catalog) =
@@ -199,15 +163,12 @@ let validate scope operations text writable (catalog: Catalog) =
             let boundaryFailure =
                 let retained = unit.Imports |> List.choose _.Boundary
                 let writes = unit.Imports |> List.choose _.IntrinsicWrite
-                match Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.tryBoundary (graph scope) with
-                | Error reason when not retained.IsEmpty || not writes.IsEmpty -> Some reason
-                | Error _ -> None // Unpublished isolated physical correspondence fixtures.
-                | Ok publication ->
-                    let retainedMap = retained |> List.map (fun declaration -> declaration.Identity, declaration) |> Map.ofList
-                    let writeMap = writes |> List.map (fun declaration -> declaration.Identity, declaration) |> Map.ofList
-                    if retainedMap = publication.Imports && retained.Length = retainedMap.Count
-                       && writeMap = publication.IntrinsicWriteImports && writes.Length = writeMap.Count then None
-                    else Some "boundary declaration differs from its source-published ABI"
+                let publication = (graph scope).Emission.Boundary
+                let retainedMap = retained |> List.map (fun declaration -> declaration.Identity, declaration) |> Map.ofList
+                let writeMap = writes |> List.map (fun declaration -> declaration.Identity, declaration) |> Map.ofList
+                if retainedMap = publication.Imports && retained.Length = retainedMap.Count
+                   && writeMap = publication.IntrinsicWriteImports && writes.Length = writeMap.Count then None
+                else Some "boundary declaration differs from its source-published ABI"
             let startupOwners =
                 match expectedStartup with
                 | None -> 0
@@ -215,21 +176,18 @@ let validate scope operations text writable (catalog: Catalog) =
                     unit.Definitions |> List.filter (fun row -> row.Occurrence.Focus.Id = node && definitionSymbol row.Operation = Some symbol) |> List.length
             let memoryFailure =
                 let arrays = definitions |> List.choose (function MLIROp.GlobalArray(_, ty, authority) -> Some(ty, authority) | _ -> None)
-                match Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.tryMemory (graph scope) with
-                | Error reason when not arrays.IsEmpty -> Some reason
-                | Error _ -> None // Isolated physical fixtures have no source memory declarations.
-                | Ok memory ->
-                    let expected = memory.Operations |> Map.toList |> List.choose (function
-                        | site, MemoryWitnessOperation.ArrayLiteral ({ Residence = MemoryResidence.ImmutableProgram _ } as authority) -> Some(site, authority)
-                        | _ -> None) |> Map.ofList
-                    let retained = arrays |> List.map (fun (_, authority) -> authority.Site, authority) |> Map.ofList
-                    if retained <> expected || retained.Count <> arrays.Length then
-                        Some "immutable array inventory differs from its source-published storage identities"
-                    elif arrays |> List.exists (fun (ty, authority) ->
-                        let expectedType = SettledScalar.tryType authority.Element |> Option.map (fun element -> TMemRefStatic(authority.Length, element))
-                        expectedType <> Some ty || authority.Initializers.IsNone) then
-                        Some "immutable array differs from its source-published initializer, representation or residence"
-                    else None
+                let memory = (graph scope).Emission.Memory
+                let expected = memory.Operations |> Map.toList |> List.choose (function
+                    | site, MemoryWitnessOperation.ArrayLiteral ({ Residence = MemoryResidence.ImmutableProgram _ } as authority) -> Some(site, authority)
+                    | _ -> None) |> Map.ofList
+                let retained = arrays |> List.map (fun (_, authority) -> authority.Site, authority) |> Map.ofList
+                if retained <> expected || retained.Count <> arrays.Length then
+                    Some "immutable array inventory differs from its source-published storage identities"
+                elif arrays |> List.exists (fun (ty, authority) ->
+                    let expectedType = SettledScalar.tryType authority.Element |> Option.map (fun element -> TMemRefStatic(authority.Length, element))
+                    expectedType <> Some ty || authority.Initializers.IsNone) then
+                    Some "immutable array differs from its source-published initializer, representation or residence"
+                else None
             let spatialFailure =
                 let retained = spatialModules operations
                 let hardware = retained |> List.choose (function SpatialModuleWitness.Hardware plan -> Some(plan.Site,plan) | _ -> None)
@@ -239,15 +197,12 @@ let validate scope operations text writable (catalog: Catalog) =
                     | MLIROp.SpatialModule(SpatialModuleWitness.Hardware plan) -> row.Occurrence.Focus.Id=plan.Site
                     | MLIROp.SpatialModule(SpatialModuleWitness.Kernel plan) -> row.Occurrence.Focus.Id=plan.Site
                     | _ -> true)
-                match Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.trySpatial (graph scope) with
-                | Error reason when not retained.IsEmpty -> Some reason
-                | Error _ -> None
-                | Ok publication ->
-                    if unit.SpatialModules<>retained || not occurrenceAgrees ||
-                       Map.ofList hardware<>publication.Hardware || Map.ofList kernels<>publication.Kernels ||
-                       hardware.Length<>publication.Hardware.Count || kernels.Length<>publication.Kernels.Count then
-                        Some "spatial module differs from its complete source-published plan or declaration occurrence"
-                    else None
+                let publication = (graph scope).Emission.Spatial
+                if unit.SpatialModules<>retained || not occurrenceAgrees ||
+                   Map.ofList hardware<>publication.Hardware || Map.ofList kernels<>publication.Kernels ||
+                   hardware.Length<>publication.Hardware.Count || kernels.Length<>publication.Kernels.Count then
+                    Some "spatial module differs from its complete source-published plan or declaration occurrence"
+                else None
             let proofFailure =
                 catalog.Proof |> Option.bind (fun proof ->
                     match validateProof scope proof with Error reason -> Some reason | Ok () -> None)

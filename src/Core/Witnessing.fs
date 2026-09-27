@@ -1,0 +1,91 @@
+/// Witnessing: the hand-off from the compiler service to Alex.
+///
+///   checked graph  ->  CCS publishes one PSG revision  ->  Alex witnesses the revision
+///
+/// This is the only place Composer asks CCS for a revision, and the only place it
+/// calls Alex. Alex receives the revision and nothing else.
+module Core.Witnessing
+
+open Core.Types.Pipeline
+open Core.Types.WitnessArtifacts
+
+let private targetOf (platform: Core.Types.Dialects.TargetPlatform) : Alex.Target.TargetPlatform =
+    match platform with
+    | Core.Types.Dialects.TargetPlatform.CPU -> Alex.Target.TargetPlatform.CPU
+    | Core.Types.Dialects.TargetPlatform.FPGA -> Alex.Target.TargetPlatform.FPGA
+    | Core.Types.Dialects.TargetPlatform.GPU -> Alex.Target.TargetPlatform.GPU
+    | Core.Types.Dialects.TargetPlatform.MCU -> Alex.Target.TargetPlatform.MCU
+    | Core.Types.Dialects.TargetPlatform.NPU -> Alex.Target.TargetPlatform.NPU
+    | Core.Types.Dialects.TargetPlatform.Library -> Alex.Target.TargetPlatform.Library
+
+/// Ask CCS to publish the checked graph as one revision.
+let publish
+    (platform: Clef.Compiler.NativeTypedTree.NativeTypes.PlatformContext)
+    (graph: Clef.Compiler.PSGSaturation.SemanticGraph.Types.SemanticGraph)
+    : Result<BAREWire.PSG.Revision, string> =
+    Clef.Compiler.PSGSaturation.Publication.RevisionPublication.publish platform graph
+    |> Result.mapError (fun failures ->
+        failures
+        |> List.map (fun failure ->
+            match failure.Occurrence with
+            | Some (Clef.Compiler.NativeTypedTree.NativeTypes.NodeId node) -> sprintf "node %d: %s" node failure.Reason
+            | None -> failure.Reason)
+        |> String.concat "\n"
+        |> sprintf "PSG publication refused:\n%s")
+
+/// What one witnessing hands to the backend, with the intermediate layers it started.
+[<NoEquality; NoComparison>]
+type Outcome = {
+    Input: BackEndInput
+    Links: Set<string>
+    Constraints: Alex.Generation.Artifact option
+    Layers: Core.IntermediateSinks.Sink list
+}
+
+/// A refusal, with the layers started before it.
+type Refusal = {
+    Reason: string
+    Layers: Core.IntermediateSinks.Sink list
+}
+
+/// Witness one published revision for the selected target.
+let witness
+    (revision: BAREWire.PSG.Revision)
+    (targetPlatform: Core.Types.Dialects.TargetPlatform)
+    (intermediatesDir: string option)
+    (linkedLibraries: Set<string>)
+    (sourceProof: SourceProofReceipt option)
+    : Result<Outcome, Refusal> =
+    let layer name render =
+        intermediatesDir |> Option.map (fun directory -> Core.IntermediateSinks.start directory name render) |> Option.toList
+    let request : Alex.Generation.Request =
+        { Revision = revision; Target = targetOf targetPlatform; LinkedLibraries = linkedLibraries }
+    match Alex.Generation.generate request with
+    | Error refusal ->
+        let layers =
+            if List.isEmpty refusal.Witnessed then []
+            else layer "07_output.mlir" (fun () -> Alex.Generation.serialize refusal.PointerBits refusal.ModuleName refusal.Witnessed)
+        Error { Reason = refusal.Reason; Layers = layers }
+    | Ok witnessed ->
+        // Each layer has one writer. The obligation module and the backend's MLIR
+        // input are written by the stage that feeds them to a tool, not here.
+        let layers =
+            layer "07_output.mlir" (fun () -> witnessed.Text)
+            @ layer "10_output.mlir" (fun () -> witnessed.Text)
+            @ (witnessed.Constraints |> Option.map (fun artifact -> layer artifact.Name (fun () -> artifact.Text)) |> Option.defaultValue [])
+        let activation =
+            match targetPlatform with
+            | Core.Types.Dialects.TargetPlatform.FPGA | Core.Types.Dialects.TargetPlatform.NPU -> TargetModuleActivation
+            | _ -> CheckedProgramStartup
+        let proof : ProofEnvelope =
+            { Scope = witnessed.Scope; Source = sourceProof; Obligations = witnessed.Proof.Obligations
+              Operations = witnessed.Proof.Operations; Text = witnessed.Proof.Text; Mlir = None }
+        Core.WitnessArtifacts.createWithProof proof witnessed.Scope activation witnessed.Definitions witnessed.Operations witnessed.Text witnessed.WritableStorage
+        |> Result.map (fun catalog ->
+            { Input =
+                { Operations = witnessed.Operations; PointerBits = witnessed.PointerBits; Text = witnessed.Text
+                  WritableStorage = witnessed.WritableStorage; Catalog = Some catalog; ModuleName = witnessed.ModuleName }
+              Links = witnessed.Links
+              Constraints = witnessed.Constraints
+              Layers = layers })
+        |> Result.mapError (fun reason -> { Reason = reason; Layers = layers })

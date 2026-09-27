@@ -4,7 +4,7 @@
 module BackEnd.LLVM.IntrinsicWriteRealization
 
 open System
-open Clef.Compiler.PSGSaturation.SemanticGraph.Types
+open BAREWire.PSG
 open Alex.Dialects.Core.Types
 open Alex.Dialects.Core.Serialize
 open Core.Types.Pipeline

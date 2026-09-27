@@ -116,21 +116,23 @@ let private requireCompatibleTarget (options: CompilationOptions) (project: Proj
             | _ -> Ok project
     | _ -> Ok project)
 
-let private runMiddleEnd timing (project: ProjectCheckResult) (ctx: CompilationContext) sourceProof : Result<BackEndInput * Set<string>, string> =
-    timePhase timing "MiddleEnd" "MLIR Generation" (fun () ->
-        // Get platform context from CCS
+/// Ask CCS to publish the checked graph as one revision. Everything after this
+/// point that concerns the program reads the revision.
+let private publishRevision timing (project: ProjectCheckResult) : Result<BAREWire.PSG.Revision, string> =
+    timePhase timing "FrontEnd.Publication" "PSG publication" (fun () ->
         match Core.CCS.Integration.platformContext project.CheckResult with
         | None -> Error "No platform context available from CCS"
-        | Some platformCtx ->
-            // Witness the settled program and its retained proof obligations.
-            MiddleEnd.MLIRGeneration.generateWithLinkedLibrariesAndProof
-                project.CheckResult.Graph
-                platformCtx
-                ctx.DeploymentMode
-                ctx.TargetPlatform
-                ctx.IntermediatesDir
-                (Set.ofList project.Options.LinkedLibraries)
-                (Some sourceProof))
+        | Some platformCtx -> Core.Witnessing.publish platformCtx project.CheckResult.Graph)
+
+let private runMiddleEnd timing (project: ProjectCheckResult) (ctx: CompilationContext) revision sourceProof =
+    timePhase timing "MiddleEnd" "MLIR Generation" (fun () ->
+        // Alex witnesses the published revision and its retained proof obligations.
+        Core.Witnessing.witness
+            revision
+            ctx.TargetPlatform
+            ctx.IntermediatesDir
+            (Set.ofList project.Options.LinkedLibraries)
+            (Some sourceProof))
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Context Setup
@@ -217,17 +219,23 @@ let compileProject (options: CompilationOptions) : int =
         if options.PruneIntermediates then enablePrunedGraphArtifacts()
 
     // Run pipeline: FrontEnd → MiddleEnd → BackEnd
-    let result =
+    // Run pipeline: FrontEnd → publication → Alex → BackEnd.
+    // Each stage that keeps an intermediate layer starts that layer's sink and
+    // moves on; the sinks are waited on once, after the pipeline has its result.
+    let layers, result =
         // Phase 1: FrontEnd - Compile Clef to PSG
-        runFrontEnd timing options.ProjectPath
-        |> Result.bind (requireCleanDiagnostics options.TreatWarningsAsErrors)
-        |> Result.bind (requireCompatibleTarget options)
-        |> Result.bind (fun project ->
+        let checkedProject =
+            runFrontEnd timing options.ProjectPath
+            |> Result.bind (requireCleanDiagnostics options.TreatWarningsAsErrors)
+            |> Result.bind (requireCompatibleTarget options)
+        match checkedProject with
+        | Error message -> [], Error message
+        | Ok project ->
             let ctx = setupContext options project
             ctx.IntermediatesDir |> Option.iter (fun directory ->
                 Core.DeviceAccessEvidence.write (Path.Combine(directory, "device-access.json")) project.CheckResult.Graph)
             if options.Deploy && ctx.TargetPlatform <> Core.Types.Dialects.TargetPlatform.MCU then
-                Error (sprintf "backend (%A) has no Composer-managed deployment: --deploy is implemented for MCU images only" ctx.TargetPlatform)
+                [], Error (sprintf "backend (%A) has no Composer-managed deployment: --deploy is implemented for MCU images only" ctx.TargetPlatform)
             else
 
             // Resolve backend from target platform (assembly time — once, not dispatch)
@@ -239,21 +247,36 @@ let compileProject (options: CompilationOptions) : int =
             printfn "Output:   %s" ctx.OutputPath
             printfn ""
 
-            // Source obligations discharge against this exact PSG before Alex
-            // witnesses them. The MLIR and linked-artifact stages discharge
+            // Source obligations discharge against the published revision before
+            // Alex witnesses it. The MLIR and linked-artifact stages discharge
             // independently and retain their own evidence.
-            timePhase timing "FrontEnd.ProofDischarge" "PSG proof discharge" (fun () ->
-                Core.ProofDispatch.dischargeSource project.CheckResult.Graph ctx.IntermediatesDir)
-            |> Result.bind (runMiddleEnd timing project ctx)
-            |> Result.bind (fun (witnessed, externLibraries) ->
-                // Write MLIR to intermediates (if enabled)
-                if ctx.IntermediatesDir.IsSome then
-                    let mlirPath = Path.Combine(ctx.IntermediatesDir.Value, artifactFilename ArtifactId.Mlir)
-                    File.WriteAllText(mlirPath, witnessed.Text)
-
+            let discharged =
+                publishRevision timing project
+                |> Result.bind (fun revision ->
+                    timePhase timing "FrontEnd.ProofDischarge" "PSG proof discharge" (fun () ->
+                        Core.ProofDispatch.dischargeSource revision ctx.IntermediatesDir)
+                    |> Result.map (fun sourceProof -> revision, sourceProof))
+            match discharged with
+            | Error message -> [], Error message
+            | Ok (revision, sourceProof) ->
+            match runMiddleEnd timing project ctx revision sourceProof with
+            | Error refusal -> refusal.Layers, Error refusal.Reason
+            | Ok outcome ->
+                let witnessed = outcome.Input
+                let externLibraries = outcome.Links
                 if options.EmitMLIROnly then
+                    // No backend follows, so these layers have no other writer.
+                    let stopped =
+                        ctx.IntermediatesDir
+                        |> Option.map (fun directory ->
+                            [ Core.IntermediateSinks.start directory (artifactFilename ArtifactId.Mlir) (fun () -> witnessed.Text) ]
+                            @ (match witnessed.Catalog |> Option.bind _.Proof with
+                               | Some proof when not proof.Obligations.IsEmpty ->
+                                   [ Core.IntermediateSinks.start directory "09_obligations.mlir" (fun () -> proof.Text) ]
+                               | _ -> []))
+                        |> Option.defaultValue []
                     printfn "Stopped after MLIR generation (--emit-mlir)"
-                    Ok ()
+                    outcome.Layers @ stopped, Ok ()
                 else
                     // Phase 3+: BackEnd — the backend function runs its own pipeline
                     let declaredCore =
@@ -300,8 +323,9 @@ let compileProject (options: CompilationOptions) : int =
                             else None
                         Deploy = options.Deploy
                     }
-                    backEnd.Compile witnessed backEndCtx
-                    |> Result.bind (fun artifact ->
+                    outcome.Layers,
+                    (backEnd.Compile witnessed backEndCtx
+                     |> Result.bind (fun artifact ->
                         printfn ""
                         match artifact with
                         | NativeBinary path ->
@@ -309,21 +333,19 @@ let compileProject (options: CompilationOptions) : int =
                             Ok ()
                         | Verilog path ->
                             printfn "Verilog generated: %s" path
-                            // Constraints are the graph's settled pin facts (Codata.Pins), written
-                            // alongside the .sv and verified against it. They never depend on
-                            // whether diagnostic intermediates were kept. A design that declares
-                            // no pins has no constraints.
-                            match project.CheckResult.Graph.Codata.Value.Pins with
+                            // Constraints are the revision's settled pin facts, as Alex
+                            // transcribed them. They are a product written alongside the
+                            // .sv and verified against it, whether or not intermediates
+                            // were kept. A design that declares no pins has none.
+                            match outcome.Constraints with
                             | None -> Ok ()
-                            | Some mapping ->
-                                Alex.Traversal.XDCTransfer.transfer mapping
-                                |> Result.bind (fun xdcText ->
-                                    let xdcDst = Path.ChangeExtension(path, ".xdc")
-                                    File.WriteAllText(xdcDst, xdcText)
-                                    printfn "XDC constraints: %s" xdcDst
-                                    // Closed-loop: verify HDL ports match constraint ports
-                                    BackEnd.ArtifactVerification.verifyArtifacts path xdcDst
-                                    |> Result.map (fun summary -> printfn "%s" summary))
+                            | Some constraints ->
+                                let xdcDst = Path.ChangeExtension(path, ".xdc")
+                                File.WriteAllText(xdcDst, constraints.Text)
+                                printfn "XDC constraints: %s" xdcDst
+                                // Closed-loop: verify HDL ports match constraint ports
+                                BackEnd.ArtifactVerification.verifyArtifacts path xdcDst
+                                |> Result.map (fun summary -> printfn "%s" summary)
                         | Xclbin (xclbinPath, instsPath) ->
                             printfn "Xclbin generated: %s" xclbinPath
                             printfn "NPU instructions: %s" instsPath
@@ -333,7 +355,12 @@ let compileProject (options: CompilationOptions) : int =
                             Ok ()
                         | IntermediateOnly fmt ->
                             printfn "Produced %s intermediate" fmt
-                            Ok ())))
+                            Ok ()))
+
+    // Every layer handed to a sink is accounted for before the result is reported.
+    let unwritten = Core.IntermediateSinks.awaitAll layers
+    for failure in unwritten do
+        printfn "Error: intermediate layer '%s' was not written: %s" failure.Layer failure.Reason
 
     printSummary timing
     if options.ShowTiming && (options.ArtifactsDirectory.IsSome || needsIntermediates) then
@@ -342,7 +369,7 @@ let compileProject (options: CompilationOptions) : int =
         Core.Timing.writeReport timingPath timing
         printfn "Timing observations: %s" timingPath
     match result with
-    | Ok () -> 0
+    | Ok () -> if List.isEmpty unwritten then 0 else 1
     | Error msg ->
         printfn "Error: %s" msg
         1

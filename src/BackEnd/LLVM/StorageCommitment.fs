@@ -8,8 +8,7 @@ open System.IO
 open System.Runtime.InteropServices
 open System.Text
 open BAREWire.Platform
-open Clef.Compiler.NativeTypedTree.NativeTypes
-open Clef.Compiler.PSGSaturation.SemanticGraph.Types
+open BAREWire.PSG
 
 type RegionPlan = {
     Section: string

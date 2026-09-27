@@ -3,5 +3,7 @@
   <Import Project="$(MSBuildThisFileDirectory)Directory.Build.local.props" Condition="Exists('$(MSBuildThisFileDirectory)Directory.Build.local.props')" />
   <PropertyGroup>
     <ClefCompilerServiceProject Condition="'$(ClefCompilerServiceProject)' == ''">$(MSBuildThisFileDirectory)../clef/src/Compiler/Clef.Compiler.Service.fsproj</ClefCompilerServiceProject>
+    <!-- Alex is its own project. It reads a published PSG revision and references no compiler. -->
+    <AlexProject Condition="'$(AlexProject)' == ''">$(MSBuildThisFileDirectory)../Alex/src/Alex/Alex.fsproj</AlexProject>
   </PropertyGroup>
 </Project>
