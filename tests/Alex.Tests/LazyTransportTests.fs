@@ -60,6 +60,11 @@ let main _ =
         match graph.Nodes[choice].Kind with SemanticKind.IfThenElse(condition, left, Some right) -> condition, left, right | _ -> failwith "Expected source choice"
     graph, saved.Id, reference, annotation, block, condition, left, right, choice
 
+/// The fixture as Alex receives it: one revision and its published identities.
+let private publishedFixture () =
+    let source, saved, reference, annotation, block, condition, left, right, choice = fixture ()
+    publish source, psg saved, psg reference, psg annotation, psg block, psg condition, psg left, psg right, psg choice
+
 let private context graph position accumulator =
     let scope = ref (Alex.Traversal.ScopeContext.ScopeContext.root ())
     let visited = ref Set.empty
@@ -77,7 +82,7 @@ let private seed ctx occurrence codeIndex environmentIndex =
 
 [<Fact>]
 let ``passive lazy witnesses preserve the actual pair at each nested Huet occurrence`` () =
-    let graph, saved, reference, annotation, block, _, _, _, _ = fixture ()
+    let graph, saved, reference, annotation, block, _, _, _, _ = publishedFixture ()
     let accumulator = MLIRAccumulator.empty ()
     let root = Zipper.create graph block |> require "Missing source block"
     let original = seed (context graph root accumulator) (Assert.Single graph.Nodes[saved].Children) 0 1
@@ -103,7 +108,7 @@ let ``passive lazy witnesses preserve the actual pair at each nested Huet occurr
 
 [<Fact>]
 let ``lazy forwarding rejects a scalar substitute and a foreign Huet occurrence`` () =
-    let graph, saved, reference, annotation, block, _, _, _, _ = fixture ()
+    let graph, saved, reference, annotation, block, _, _, _, _ = publishedFixture ()
     let accumulator = MLIRAccumulator.empty ()
     let root = Zipper.create graph block |> require "Missing source block"
     let position = atChild saved root
@@ -125,7 +130,7 @@ let private pair value = Operands.values value |> List.map (fun value -> value.S
 
 [<Fact>]
 let ``lazy conditional selects both actual components from the same runtime instance`` () =
-    let graph, _, _, _, _, _, left, right, choice = fixture ()
+    let graph, _, _, _, _, _, left, right, choice = publishedFixture ()
     let accumulator = MLIRAccumulator.empty ()
     let position = Zipper.create graph choice |> require "Missing conditional"
     let ctx = context graph position accumulator
@@ -148,7 +153,7 @@ let ``lazy conditional selects both actual components from the same runtime inst
 
 [<Fact>]
 let ``lazy dispatch preserves each arm pair and refuses an unwitnessed alternative`` () =
-    let graph, _, _, _, _, selector, left, right, choice = fixture ()
+    let graph, _, _, _, _, selector, left, right, choice = publishedFixture ()
     let accumulator = MLIRAccumulator.empty ()
     let position = Zipper.create graph choice |> require "Missing choice"
     let ctx = context graph position accumulator
@@ -171,19 +176,19 @@ let ``lazy dispatch preserves each arm pair and refuses an unwitnessed alternati
 
 [<Fact>]
 let ``lazy witness forwarding retracts when the destination layout proof is removed`` () =
-    let graph, saved, _, _, block, _, _, _, _ = fixture ()
+    let original, saved, _, _, block, _, _, _, _ = fixture ()
+    let graph = publish original
     let accumulator = MLIRAccumulator.empty ()
-    let root = Zipper.create graph block |> require "Missing block"
-    let source = Assert.Single graph.Nodes[saved].Children
+    let root = Zipper.create graph (psg block) |> require "Missing block"
+    let source = Assert.Single graph.Nodes[psg saved].Children
     seed (context graph root accumulator) source 0 1 |> ignore
-    let changed = { graph with Edges = graph.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.LazyLayout) } |> refusePublication "Lazy"
-    let position = Zipper.create changed block |> require "Missing changed block" |> atChild saved
-    let ctx = context changed position accumulator
-    let output = Alex.Witnesses.BindingWitness.nanopass.Witness ctx changed.Nodes[saved]
-    match output.Result with
-    | TRError _ -> ()
-    | other -> failwithf "A stale source layout was reconstructed by passive forwarding: %A" other
-    Assert.Empty output.InlineOps
+    let changed = { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.LazyLayout) } |> refusePublication "Lazy"
+    // Alex receives a revision: the changed graph is refused where one would be
+    // published, so no forwarding witness runs and no operation is produced.
+    match tryPublish changed with
+    | Result.Error _ -> ()
+    | Result.Ok other -> failwithf "A stale source layout was reconstructed by passive forwarding: %A" other.Header
+    Assert.Empty accumulator.AllOps
 
 [<Theory>]
 [<InlineData(false)>]
@@ -191,27 +196,34 @@ let ``lazy witness forwarding retracts when the destination layout proof is remo
 let ``validated lazy code is globally observed once while formations remain local`` invalidated =
     let original, _, _, _, _, _, _, _, _ = fixture ()
     let layout = original.Codata.Value.LazyLayouts.Values |> Assert.Single
-    let graph =
-        if invalidated then
-            { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.LazyLayout) }
-            |> refusePublication "Lazy"
-        else settleDemand original
+    let owner, thunk = psg layout.Owner, psg layout.Thunk
     let accumulator = MLIRAccumulator.empty ()
     let globalVisited = ref Set.empty
-    let position = Zipper.create graph layout.Owner |> require "Missing formation"
-    let observations = ResizeArray<NodeId>()
+    let observations = ResizeArray<Fidelity.PSG.NodeId>()
     // This is a traversal-ownership check. The real source contract supplies
     // the code/value distinction; the observer does not pretend to emit MLIR.
-    let observer (_: WitnessContext) (node: SemanticNode) =
+    let observer (_: WitnessContext) (node: Fidelity.PSG.SemanticNode) =
         observations.Add node.Id
         WitnessOutput.empty
-    for _ in [1; 2] do
-        let ctx = { context graph position accumulator with GlobalVisited = globalVisited }
-        Alex.Traversal.NanopassArchitecture.visitAllNodes observer ctx position.Focus ctx.TraversalVisited
     if invalidated then
+        let refused =
+            { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.LazyLayout) }
+            |> refusePublication "Lazy"
+        // Alex receives a revision. Each of the two traversals would need one, and
+        // each is refused where it would be published: no traversal runs.
+        let refusals =
+            [1; 2] |> List.choose (fun _ ->
+                match tryPublish refused with
+                | Result.Error reason -> Some reason
+                | Result.Ok _ -> None)
         Assert.Empty observations
         Assert.Empty globalVisited.Value
-        Assert.Equal(2, accumulator.Errors.Length)
+        Assert.Equal(2, refusals.Length)
     else
-        Assert.Equal(2, observations |> Seq.filter ((=) layout.Owner) |> Seq.length)
-        Assert.Equal(1, observations |> Seq.filter ((=) layout.Thunk) |> Seq.length)
+        let graph = settleDemand original |> publish
+        let position = Zipper.create graph owner |> require "Missing formation"
+        for _ in [1; 2] do
+            let ctx = { context graph position accumulator with GlobalVisited = globalVisited }
+            Alex.Traversal.NanopassArchitecture.visitAllNodes observer ctx position.Focus ctx.TraversalVisited
+        Assert.Equal(2, observations |> Seq.filter ((=) owner) |> Seq.length)
+        Assert.Equal(1, observations |> Seq.filter ((=) thunk) |> Seq.length)

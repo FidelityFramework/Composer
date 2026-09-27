@@ -26,9 +26,10 @@ let private context output =
      EmbeddedTarget=None;XtensaTarget=None;Deploy=false}
 
 let private witness graph =
-    let source=Core.ProofDispatch.dischargeSource graph None |> good
-    let input,_=MiddleEnd.MLIRGeneration.generateWithLinkedLibrariesAndProof graph graph.Platform.Value
-                    Core.Types.Dialects.Console Core.Types.Dialects.CPU None Set.empty (Some source) |> good
+    // Published once: the source proof and the witnessing receive this revision.
+    let revision=Fixtures.publishWith graph.Platform.Value graph
+    let source=Core.ProofDispatch.dischargeSource revision None |> good
+    let input,_=Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some source) |> good
     let catalog=input.Catalog.Value
     let proof=catalog.Proof.Value
     let mlir=Core.ProofDispatch.dischargeMlir proof None |> good
@@ -159,7 +160,8 @@ let ``equal source query from a different graph object cannot authorize the arti
     let graph,input=sample.Value
     let catalog=input.Catalog.Value
     let proof=catalog.Proof.Value
-    let other=Core.ProofDispatch.dischargeSource {graph with Nodes=graph.Nodes} None |> good
+    // A different graph object is a different revision, published from its own copy.
+    let other=Core.ProofDispatch.dischargeSource (Fixtures.publishWith graph.Platform.Value {graph with Nodes=graph.Nodes}) None |> good
     Assert.Equal(proof.Source.Value.Query,other.Query)
     let changed={input with Catalog=Some {catalog with Proof=Some {proof with Source=Some other}}}
     match prepare changed with

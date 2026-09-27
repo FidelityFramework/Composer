@@ -37,8 +37,9 @@ let private fixture delegated owned =
                Class = EdgeClass.Suspension; Role = EdgeRole.Delimiter; Ordinal = 0 }]
         else []
     let graph = { raw with Edges = edges }
-    let position = Zipper.create graph binding.Id |> require "Missing sequence binding" |> atChild owner.Id
-    position, generator.Id, site.Id, payload.Id
+    // The source as built, then the position in the revision published from it.
+    let position = Zipper.create (graph |> prepareSource |> publish) (psg binding.Id) |> require "Missing sequence binding" |> atChild (psg owner.Id)
+    graph, position, psg generator.Id, psg site.Id, psg payload.Id
 
 let private observe (position: Zipper.PSGZipper) =
     let operands = MLIRAccumulator.empty ()
@@ -59,7 +60,7 @@ let private observe (position: Zipper.PSGZipper) =
     Assert.Empty(output.TopLevelOps)
     Assert.Same(position.Graph, ctx.Graph)
     Assert.Same(position.Graph.Nodes, ctx.Graph.Nodes)
-    Assert.Same(position.Graph.Edges, ctx.Graph.Edges)
+    Assert.Same(position.Graph.ObligationSources, ctx.Graph.ObligationSources)
     Assert.Same(position, ctx.Zipper)
     Assert.Same(position.Path, ctx.Zipper.Path)
     Assert.Same(nodes, operands.NodeAssoc)
@@ -80,8 +81,9 @@ let private focusWithin (graph: SemanticGraph) owner site =
         else
             let parent = graph.Nodes[id].Parent |> require "Sequence site lost its structural parent"
             pathToOwner parent (id :: path)
-    let root = Zipper.create graph owner |> require "Missing checked sequence owner"
-    pathToOwner site [] |> List.fold (fun position child -> atChild child position) root
+    // The checked source reaches the witness as the one revision published from it.
+    let root = Zipper.create (graph |> prepareSource |> publish) (psg owner) |> require "Missing checked sequence owner"
+    pathToOwner site [] |> List.fold (fun position child -> atChild (psg child) position) root
 
 [<Theory>]
 [<InlineData("SeqExpr", false)>]
@@ -91,11 +93,12 @@ let private focusWithin (graph: SemanticGraph) owner site =
 [<InlineData("YieldBang", false)>]
 [<InlineData("YieldBang", true)>]
 let ``suspension boundaries require more than owner identity`` kind owned =
-    let owner, generator, site, _ = fixture (kind = "YieldBang") owned
+    let source, owner, generator, site, _ = fixture (kind = "YieldBang") owned
     if owned then
-        let edge = Assert.Single owner.Graph.Edges
-        Assert.Equal<NodeId list>([owner.Focus.Id; generator], edge.Sources)
-        Assert.Equal(site, edge.Target)
+        // The delimiter relation is a source fact and is read from the source graph.
+        let edge = Assert.Single source.Edges
+        Assert.Equal<Fidelity.PSG.NodeId list>([owner.Focus.Id; generator], List.map psg edge.Sources)
+        Assert.Equal(site, psg edge.Target)
     let position = if kind = "SeqExpr" then owner else owner |> atChild generator |> atChild site
     Assert.NotEmpty(position.Path)
     match observe position with
@@ -105,7 +108,7 @@ let ``suspension boundaries require more than owner identity`` kind owned =
 
 [<Fact>]
 let ``unrelated node remains available to other witnesses`` () =
-    let owner, generator, site, payload = fixture false true
+    let _, owner, generator, site, payload = fixture false true
     let position = owner |> atChild generator |> atChild site |> atChild payload
     match observe position with
     | TRSkip -> ()

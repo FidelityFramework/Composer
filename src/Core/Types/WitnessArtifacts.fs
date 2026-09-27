@@ -3,7 +3,7 @@
 module Core.Types.WitnessArtifacts
 
 open System
-open BAREWire.PSG
+open Fidelity.PSG
 open Alex.Dialects.Core.Types
 
 /// The scope, occurrence and emitted-definition records are Alex's: it produces them.

@@ -22,7 +22,7 @@ let private context =
 
 // Isolated target realization fixture. IntrinsicWriteWitnessTests exercises
 // the actual source publication, occurrence and artifact admission boundary.
-let private declaration : IntrinsicWriteImport =
+let private sourceDeclaration : IntrinsicWriteImport =
     { Identity = NodeId 1; Scope = NodeId 2; Symbol = "published_write"
       Fd = BoundaryScalar.Integer(64, true); Count = BoundaryScalar.Integer(64, false)
       Result = BoundaryScalar.Integer(64, true)
@@ -30,6 +30,10 @@ let private declaration : IntrinsicWriteImport =
                              MinMagnitude="0"; MaxMagnitude="255"; Boundary="wrap" }
       Core = NodeId 3; ReturnContract = NodeId 4; Endpoint = NodeId 5; Surface = NodeId 6
       SyscallNumber = 1I; Participants = Set.ofList [NodeId 1; NodeId 2; NodeId 3; NodeId 4; NodeId 5; NodeId 6] }
+
+/// The declaration as a backend receives it.
+let private declaration : Fidelity.PSG.IntrinsicWriteImport =
+    Clef.Compiler.PSGSaturation.Publication.RevisionMappers.mapIntrinsicWriteImport sourceDeclaration
 
 let private input operations =
     { Operations = operations; PointerBits = Ok 64; ModuleName = Some "intrinsic_write"
@@ -81,9 +85,9 @@ let ``target realization refuses incompatible published syscall facts`` defect =
     let changed =
         match defect with
         | "endpoint" -> { declaration with SyscallNumber = 64I }
-        | "fd" -> { declaration with Fd = BoundaryScalar.Integer(32, true) }
-        | "count" -> { declaration with Count = BoundaryScalar.Integer(64, true) }
-        | "result" -> { declaration with Result = BoundaryScalar.Integer(64, false) }
+        | "fd" -> { declaration with Fd = Fidelity.PSG.BoundaryScalar.Integer(32, true) }
+        | "count" -> { declaration with Count = Fidelity.PSG.BoundaryScalar.Integer(64, true) }
+        | "result" -> { declaration with Result = Fidelity.PSG.BoundaryScalar.Integer(64, false) }
         | "octet" -> { declaration with ByteRepresentation = { declaration.ByteRepresentation with Bits = 16 } }
         | _ -> { declaration with ByteRepresentation = { declaration.ByteRepresentation with Family = "int" } }
     Assert.True(Result.isError (validate (declared changed) context))
@@ -98,7 +102,7 @@ let ``Sys write cannot replace the witnessed pointer dimension`` () =
 [<Fact>]
 let ``typed target realization preserves the exact portable call and descriptor offset`` () =
     let parameters = IntrinsicWriteAbi.parameters declaration |> List.mapi (fun ordinal ty -> Arg ordinal, ty)
-    let result = { SSA = Alex.Traversal.Values.value (NodeId 10) 0; Type = BoundaryAbi.scalarType declaration.Result }
+    let result = { SSA = Alex.Traversal.Values.value (Fixtures.psg (NodeId 10)) 0; Type = BoundaryAbi.scalarType declaration.Result }
     let call = MLIROp.FuncOp(FuncCall([result], declaration.Symbol, parameters |> List.map (fun (ssa, ty) -> { SSA = ssa; Type = ty })))
     let wrapper = MLIROp.FuncOp(FuncDef("invoke", parameters, [result.Type], [call; MLIROp.FuncOp(Return [result])], FuncVisibility.Public))
     let original = input [MLIROp.FuncOp(IntrinsicWriteDecl declaration); wrapper]

@@ -35,8 +35,8 @@ let private context graph root frontier site condition conditionType =
 
 [<Fact>]
 let ``ordered source requirement retains its diagnostic through backend realization and stock lowering`` () =
-    let graph, root, frontier, site, condition = fixture ()
-    let ctx = context graph root frontier site condition (TInt(IntWidth 1))
+    let source, root, frontier, site, condition = fixture ()
+    let ctx = context (publish source) (psg root) (psg frontier) (psg site) (psg condition) (TInt(IntWidth 1))
     let output = Alex.Witnesses.RequirementWitness.nanopass.Witness ctx ctx.Zipper.Focus
     match output.Result with TRValue _ -> () | other -> failwithf "Requirement lost its unit result: %A" other
     let check = output.InlineOps |> List.choose (function MLIROp.Assert(condition, diagnostic) -> Some(condition, diagnostic) | _ -> None) |> Assert.Single
@@ -89,21 +89,25 @@ let ``requirement rejects stale evidence operands and occurrences before emittin
                     if edge.Role = EdgeRole.MatchRequirement then { edge with Sources = [site; site; List.last edge.Sources] } else edge)
             { graph with Edges = edges }
         | _ -> graph
-    let changed =
-        if List.contains defect ["missing-evidence"; "wrong-order"; "wrong-condition"] then
-            changed |> refusePublication "Requirement"
-        else changed
-    let carrier = if defect = "non-boolean" then TInt(IntWidth 32) else TInt(IntWidth 1)
-    let ctx = context changed root frontier site condition carrier
-    let ctx =
-        match defect with
-        | "foreign-position" -> { ctx with Zipper = Zipper.create changed site |> require "Missing detached requirement" }
-        | "foreign-snapshot" -> { ctx with Graph = { changed with DeclarationRoots = [] } }
-        | _ -> ctx
-    let output = Alex.Witnesses.RequirementWitness.nanopass.Witness ctx ctx.Zipper.Focus
-    match output.Result with TRError _ -> () | other -> failwithf "Expected requirement rejection: %A" other
-    Assert.Empty output.InlineOps
-    Assert.Empty output.TopLevelOps
+    if List.contains defect ["missing-evidence"; "wrong-order"; "wrong-condition"] then
+        let changed = changed |> refusePublication "Requirement"
+        // Alex receives a revision: stale evidence is refused where a revision
+        // would be published, so no requirement witness runs or emits.
+        match tryPublish changed with Result.Error _ -> () | Result.Ok other -> failwithf "Expected requirement rejection: %A" other.Header
+    else
+        let published = publish changed
+        let carrier = if defect = "non-boolean" then TInt(IntWidth 32) else TInt(IntWidth 1)
+        let ctx = context published (psg root) (psg frontier) (psg site) (psg condition) carrier
+        let ctx =
+            match defect with
+            | "foreign-position" -> { ctx with Zipper = Zipper.create published (psg site) |> require "Missing detached requirement" }
+            // Another snapshot is another revision, published from its own source.
+            | "foreign-snapshot" -> { ctx with Graph = { changed with DeclarationRoots = [] } |> publish }
+            | _ -> ctx
+        let output = Alex.Witnesses.RequirementWitness.nanopass.Witness ctx ctx.Zipper.Focus
+        match output.Result with TRError _ -> () | other -> failwithf "Expected requirement rejection: %A" other
+        Assert.Empty output.InlineOps
+        Assert.Empty output.TopLevelOps
 
 [<Theory>]
 [<InlineData(false)>]
@@ -120,15 +124,15 @@ let ``a selected singleton returns its existing body carrier without an invented
         else Pattern.Const(NativeLiteral.Bool true)
     let arm = { Pattern = selectedPattern; Guard = None; Body = body.Id; Bindings = [] }
     let selected = builder.Create(SemanticKind.CaseElimination(input.Id, [arm]), Types.boolType, dummyRange)
-    let graph = builder.Build [] |> prepareSource
-    let position = Zipper.create graph selected.Id |> require "Missing selected match"
+    let graph = builder.Build [] |> prepareSource |> publish
+    let position = Zipper.create graph (psg selected.Id) |> require "Missing selected match"
     let operands = MLIRAccumulator.empty ()
-    MLIRAccumulator.bindNode body.Id (Arg 1) (TInt(IntWidth 1)) operands
+    MLIRAccumulator.bindNode (psg body.Id) (Arg 1) (TInt(IntWidth 1)) operands
     let inputCarrier = if unionPattern then TMemRef(TInt(IntWidth 8)) else TInt(IntWidth 1)
-    let inventedJoin = Alex.Traversal.Values.value selected.Id 0
+    let inventedJoin = Alex.Traversal.Values.value (psg selected.Id) 0
     let parser =
-        Alex.Patterns.ControlFlowPatterns.pBuildMatchElimination (Arg 0) inputCarrier input.Id
-            [([], body.Id, arm)] (Some(inventedJoin, TInt(IntWidth 1))) selected.Id
+        Alex.Patterns.ControlFlowPatterns.pBuildMatchElimination (Arg 0) inputCarrier (psg input.Id)
+            [([], psg body.Id, Clef.Compiler.PSGSaturation.Publication.RevisionMappers.mapCaseArm arm)] (Some(inventedJoin, TInt(IntWidth 1))) (psg selected.Id)
     match matchAt parser position 64 operands with
     | Result.Ok ((operations, TRValue value), _) ->
         Assert.Empty operations

@@ -118,7 +118,7 @@ let private requireCompatibleTarget (options: CompilationOptions) (project: Proj
 
 /// Ask CCS to publish the checked graph as one revision. Everything after this
 /// point that concerns the program reads the revision.
-let private publishRevision timing (project: ProjectCheckResult) : Result<BAREWire.PSG.Revision, string> =
+let private publishRevision timing (project: ProjectCheckResult) : Result<Fidelity.PSG.Revision, string> =
     timePhase timing "FrontEnd.Publication" "PSG publication" (fun () ->
         match Core.CCS.Integration.platformContext project.CheckResult with
         | None -> Error "No platform context available from CCS"

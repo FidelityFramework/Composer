@@ -115,34 +115,43 @@ source-contract corrections. No background work remains running.
 
 ## Decisions and transforms removed from Alex
 
-The following inventory names the architectural change, its source authority,
-and the passive composition that replaces the vestige. It includes the boundary
-ownership foundation already in the base revisions and this notch's
-numeric, memory, string, callable and spatial reimplementation.
+Corrected on 2026-09-27 against the independent assessment
+(`C_F_Independent_Assessment_2026-09-26.md`, section 4), which gives the file
+and line evidence for every row. The first version of this table stated
+sixteen removals as accomplished. At the notch six held, eight were partial and
+two failed. Each claim is kept as it was written. Its status at the notch and
+what remains are stated beside it.
 
-| Removed decision or transform | Authority established in the PSG | Alex's remaining role |
+| Removed decision or transform, as claimed | Status at the notch | What remains |
 |---|---|---|
-| Shared type/width selection from ranges and native type cells | Baker Numeric settlement publishes immutable scalar and composite representations with exact source premises | TypeMapping spells the held representation; PSGCombinators checks correspondence |
-| The proposed local MemoryWitness width correction | One source-settled result carrier, shared with other occurrences and operations | MemoryWitness reads the published operation; no independent width path |
-| Numeric operation signedness, intermediate carrier and adaptation choices | NumericOperationRecipes retains ordered operands, operation/result carriers, selected declaration, Meets and proof obligations | Shared numeric composition follows the exact operation and adaptations |
-| Memory field-name/type interpretation and collection-specific width guessing | Memory settlement retains element slot, actual descriptor, access guard, residence and extent | Shared memory Pattern composes typed accesses |
-| Taking an address by copying a scalar into new storage | Source actual-place identity: mutable cell, array element, record field or existing reference | Witness the real descriptor base, offset, stride, index and element-byte extent |
-| Duplicate Array intrinsic loops and SubViewCopy construction | Baker creates allocation, initialization and copy source graphs, with exact construction/copy receipts | Dynamic allocation and access are small published memory operations |
-| String equality/substring helper paths, including the old memcmp route | Source equality uses descriptor lengths and guarded readonly byte traversal; a proved empty operand has its own source length construction | Witness the ordinary source operations |
-| String search loop, concatenation allocation/copy and byte-based character indexing | These require proper source constructions; Unicode codepoint semantics remain required | The old algorithms are deleted; missing positive capabilities remain explicit |
-| fromBytes/toBytes identity shortcuts based on equal carriers | Source snapshot/copy lineage, byte/text evidence, exact source/result carriers and independent storage | StringIntrinsicWitness uses the shared memory projection and admitted view transport |
-| Scalar/lazy/sequence dispatch choosing index-cast signedness from ranges | Numeric index transport retains sign, selected Pointer dimension and an actual range-coverage proof | All three use one passive dispatch-selector Pattern |
-| Structural/annotation/environment shape discovery | Published value shape, callable symbol and actual child correspondence | Forward the published value or symbol; no recursive last-value or Lambda discovery |
-| VarRef classification by looking for child Lambdas/captures | Published DefinitionOnlyBindings/DefinitionOnlyLambdas and complete alias/formal identity paths | Read the current occurrence's declared role |
-| Raw constant-match reconstruction in the middle end | Baker normalizes it into typed comparisons, ordinary control flow and requirements | Existing control-flow composition witnesses the source construction |
-| Hardware declaration traversal, reset/pin/clock interpretation and module construction in its Pattern | Hardware source recipe publishes the Mealy contract and source proof citizens | Thin Hardware Witness, shared spatial Pattern and Element; CIRCT backend realization |
-| Kernel opcode discovery and target text construction | Source publication retains the full ordered scalar computation, declared ingress and partition | Thin Kernel Witness and the same spatial composition; AIE backend realization |
-| Platform signature discovery, marshalling construction, system-call selection and inline declaration construction | Source boundary facts retain declaration identity/scope, ordered actual/formal correspondence and ABI adaptations | Published import/call Patterns; declarations appear directly at their settled scope |
+| Shared type/width selection from ranges and native type cells | Partial | Baker materializes the carriers as rows. It evaluates the selection by calling the saturation readers `RangeAnalysis.heldWidth` and `selectedRepresentation`, so the selection rule is not a Baker ingredient. Alex offers a platform-word width that no carrier selects (`PSGCombinators.platformWordType`). |
+| The proposed local MemoryWitness width correction | Holds | None. |
+| Numeric operation signedness, intermediate carrier and adaptation choices | Partial | Rows exist for `Operators` intrinsics only. `Convert.toFloat` and real operations are refused. `NumericOperations.integerSlot` is a second selection rule. Alex chooses conversion signedness and float comparison ordering in `ApplicationPatterns`. |
+| Memory field-name/type interpretation and collection-specific width guessing | Partial | Holds for the migrated memory families. Records still resolve fields by name in Alex (`RecordPatterns`, `RecordWitness`). Collections still decide layout and case numbering in Alex (`CollectionPatterns`). |
+| Taking an address by copying a scalar into new storage | Partial | The source places hold. `ApplicationPatterns` still chooses `fptosi` and `sitofp` signedness and index casts, and extracts a base pointer for a conversion. |
+| Duplicate Array intrinsic loops and SubViewCopy construction | Holds | None. |
+| String equality/substring helper paths, including the old memcmp route | Holds | None. |
+| String search loop, concatenation allocation/copy and byte-based character indexing | Holds | The old algorithms are deleted. The capabilities remain missing. |
+| fromBytes/toBytes identity shortcuts based on equal carriers | Partial | Baker validates the Meet at the value site and publishes the raw operand. Alex passes the raw operand to `pPublishedAdapt`, and `lastValueNode` finds the site again by structure. The toBytes failure recorded below is this defect. |
+| Scalar/lazy/sequence dispatch choosing index-cast signedness from ranges | Holds | The Boolean conditionals are a separate finding (assessment section 5.3). |
+| Structural/annotation/environment shape discovery | Fails | The authority is computed at publication (`CallableEmission`, `CallableCarriers.valueShape`). Baker does not write it. Alex still discovers shape in `StructuralWitness` and `TypeAnnotationWitness`. |
+| VarRef classification by looking for child Lambdas/captures | Fails | The classification moved into the publication reader `CallableEmission`, which tests for Lambda children, closure membership and captures. Alex still selects the read path by structure in `VarRefWitness`. |
+| Raw constant-match reconstruction in the middle end | Holds | None. |
+| Hardware declaration traversal, reset/pin/clock interpretation and module construction in its Pattern | Partial | Baker settles the Mealy contract and publishes it as one opaque record on one edge. The output component is computed and not published, so the CIRCT backend derives it again and chooses the reset semantics. An output with no pin is dropped without a diagnostic. |
+| Kernel opcode discovery and target text construction | Partial | Baker builds the steps with a mutable accumulator and publishes one opaque record on one edge. `Nanopass/KernelDeclarations` discards the ingress diagnostic. |
+| Platform signature discovery, marshalling construction, system-call selection and inline declaration construction | Partial | The import and call boundary holds. Composer reads platform core and target facts again from declarations (`CompilationOrchestrator`, `BackEnd/MCU/Target`). |
 
-This is the architecture to preserve. Calling a CCS function from Alex would
-still violate it if that function performs selection or semantic repair.
-Likewise, renaming a transform or moving it into a publication reader would
-not make it passive.
+This is the architecture to preserve. Alex operates on the published PSG and on
+nothing else. It opens no namespace of the compiler service and calls no
+function of it, including a function that only reads. When Alex needs a fact it
+cannot read, the graph is incomplete and Baker owes the fact, or Alex is
+repeating Baker's work and the code in Alex is deleted. Renaming a transform,
+or moving it into a publication reader, does not make it passive.
+
+At the notch this rule was not met. 79 of the 88 middle-end source files
+referenced the compiler service, and witnesses called 23 of its functions. The
+first version of this section stated a weaker rule, under which a call was a
+violation only when the called function performed selection or repair.
 
 The reusable lower tiers are part of this correction. Memory and String
 witnesses share published memory composition; Hardware and Kernel share spatial
@@ -151,6 +160,21 @@ selector. The individual Witness does not need its own variant of a decision
 already established by Baker. Further rewrites should simplify the Witness
 around these contracts and add shared composition only where the resolved
 facts really are common.
+
+### What changed after the notch
+
+On 2026-09-27 Alex was removed from this repository and became its own project.
+The published contract became its own project, `Fidelity.PSG`. The compiler
+service publishes one revision of the graph
+(`clef/src/Compiler/PSGSaturation/Publication/RevisionPublication.fs`).
+Composer obtains the revision and hands it to Alex (`src/Core/Witnessing.fs`).
+`Alex.dll` references `Fidelity.PSG`, `FSharp.Core` and `XParsec`.
+
+Alex now calls no function of the compiler service, because its build cannot
+reference one. No status in the table changes for that reason. Each computation
+that a witness used to request runs once, at publication. A computation at
+publication is owned by the compiler service, where it can be repaired. It is
+still not a Baker recipe.
 
 ### Implementation map for the next implementer
 
@@ -482,10 +506,53 @@ full manifest or complete suite run establishes restored parity. Eighteen
 older lazy/sequence witness fixtures need current source declaration,
 representation and residence prerequisites; they have not been waived.
 
+### Verification after the separation
+
+Run on 2026-09-27 on the working trees, after Alex and the contract became
+their own projects. The scoped oracles above were run with the same commands.
+
+| Scope | Recorded at the notch | After the separation |
+|---|---|---|
+| KernelModule, HardwareModule | 18/18 | 18/18, and 21/21 with three tests added that day |
+| StringBoundary, StringComparisonWitness, ArtifactProof, MlirComponent | 48/54 | 48/54, the same six failures with the same messages |
+| clef `ArrayConstructionCases` | 11/12 | 11/12, the same failure |
+| Sample `01_HelloWorldDirect` | Executes | Compiles and executes |
+
+The complete Alex suite has 482 cases after the port of its tests. 361 pass and
+121 fail. No failure was traced to a change of behaviour in Alex or in
+Composer. 32 failures were caused by the port itself, because those tests gave
+Alex a graph that had not been prepared, and Alex no longer accepts a graph.
+The causes, the affected tests and the decisions required are in
+`Alex_Tests_Port_2026-09-27.md`.
+
+The notch was not built and run for this comparison. The complete suite has no
+recorded result at the notch, so the count of 121 has nothing to be compared
+with. The manifest of 51 samples was run once with the new compiler: one
+compiles, and 50 are refused by the compiler service before witnessing. That
+run has no counterpart at the notch either.
+
 ## Remaining boundaries and next work
 
 The accomplished cleanup should be preserved and extended. It is not a claim
 that every Alex path is already passive or every language capability recovered.
+
+The first version of this list omitted the structural item. It is stated here
+as item 0, because every other item depends on it.
+
+0. Alex compiles against the published contract and against nothing of the
+   compiler service. In place since 2026-09-27: Alex and `Fidelity.PSG` are
+   their own projects, and each build refuses a reference to the compiler
+   (`Alex/build/Boundary.targets`, `Fidelity.PSG/build/Contract.targets`).
+   What this item still owes:
+   - Every projection that publication computes becomes a Baker recipe. The
+     publication step then copies rows and computes nothing.
+   - The nine silent failures are repaired at their owners. They are listed in
+     the assessment, section 5.6.
+   - Node identity is derived from source and is stable across revisions. It
+     is the compiler's counter value today.
+   - The revision has a binary form that a second process can read.
+   - The backend receives MLIR and correspondence records. It reads Alex's
+     operation values today.
 
 1. Correct the exact Array/snapshot/alias failures recorded at this notch at their
    owning source contract. Preserve content-sensitive mutation/independence,
@@ -516,7 +583,10 @@ Do not change widths or restrict the source math to hide that requirement.
 No xclbin, device, FPGA bitstream or sample restoration is claimed from verifier
 success.
 
-The independent assessment remains separate and unchanged. No owner decision
-is pending on the ownership direction. Continue the reimplementation by relying
-on Baker's established PSG decisions, publishing missing correspondence and
-simplifying the shared Elements/Patterns/Witnesses around that authority.
+The independent assessment was rewritten on 2026-09-27. It is the evidence for
+the corrected removal table above. The ownership direction is settled. Two
+owner decisions are pending, and both are stated in the Alex repository under
+`docs`: the scheme for node identity, and the binary form of the revision.
+Continue the reimplementation by relying on Baker's established PSG decisions,
+publishing missing correspondence and simplifying the shared
+Elements/Patterns/Witnesses around that authority.

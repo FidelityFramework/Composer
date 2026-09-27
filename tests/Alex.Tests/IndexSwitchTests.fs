@@ -18,7 +18,7 @@ let private position () =
     let binding = builder.Create(SemanticKind.Binding("switch", false, false, None),
                                  Types.intType, dummyRange, children = [selector.Id])
     builder.SetParent(selector.Id, binding.Id)
-    Zipper.create (builder.Build []) binding.Id |> require "Missing switch binding" |> atChild selector.Id
+    Zipper.create (builder.Build [] |> prepareSource |> publish) (psg binding.Id) |> require "Missing switch binding" |> atChild (psg selector.Id)
 
 let private integer = TInt(IntWidth 32)
 let private cell = TMemRefStatic(1, integer)

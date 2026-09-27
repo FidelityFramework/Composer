@@ -48,6 +48,11 @@ let main _ =
         node.IsReachable && match node.Kind with SemanticKind.Binding(actual, false, _, _) -> actual = name | _ -> false)
     graph, (binding "first").Id, (binding "second").Id, (binding "alias").Id
 
+/// The fixture as Alex receives it: one revision and its published identities.
+let private publishedFixture () =
+    let source, first, second, alias = fixture ()
+    publish source, psg first, psg second, psg alias
+
 let private context graph occurrence accumulator =
     let scope = ref (Alex.Traversal.ScopeContext.ScopeContext.root ())
     let visited = ref Set.empty
@@ -66,7 +71,7 @@ let private seed ctx occurrence environmentIndex =
 
 [<Fact>]
 let ``same lazy schema preserves distinct actual environments and alias operands`` () =
-    let graph, first, second, alias = fixture ()
+    let graph, first, second, alias = publishedFixture ()
     let accumulator = MLIRAccumulator.empty ()
     let ctx = context graph alias accumulator
     let left, right = seed ctx first 1, seed ctx second 2
@@ -81,7 +86,7 @@ let ``same lazy schema preserves distinct actual environments and alias operands
 
 [<Fact>]
 let ``operation scope restores the original lazy instance pair rather than schema lookup`` () =
-    let graph, first, _, alias = fixture ()
+    let graph, first, _, alias = publishedFixture ()
     let accumulator = MLIRAccumulator.empty ()
     let ctx = context graph alias accumulator
     let original = seed ctx first 1
@@ -97,13 +102,15 @@ let ``operation scope restores the original lazy instance pair rather than schem
 [<InlineData("force-proof")>]
 [<InlineData("layout-proof")>]
 let ``changed lazy source proof retracts cached physical projection`` defect =
-    let graph, first, _, alias = fixture ()
+    let source, first, _, alias = fixture ()
+    let graph = publish source
     let accumulator = MLIRAccumulator.empty ()
-    let ctx = context graph alias accumulator
-    seed ctx first 1 |> ignore
+    let ctx = context graph (psg alias) accumulator
+    seed ctx (psg first) 1 |> ignore
     let removed = if defect = "force-proof" then EdgeRole.LazyMemoization else EdgeRole.LazyLayout
-    let changed = { graph with Edges = graph.Edges |> List.filter (fun edge -> edge.Role <> removed) } |> refusePublication "Lazy"
-    let reading = Operands.project (context changed alias accumulator) alias
+    let changed = { source with Edges = source.Edges |> List.filter (fun edge -> edge.Role <> removed) } |> refusePublication "Lazy"
+    // Alex receives a revision: the changed graph is refused where one would be published.
+    let reading = tryPublish changed
     Assert.True(Result.isError reading)
     Assert.Empty accumulator.AllOps
 
@@ -115,23 +122,25 @@ let ``physical thunk formal uses the exact environment extent of its lazy value`
     let carriers, _ = Clef.Compiler.PSGSaturation.SemanticGraph.CallableCarriers.settle inputs graph
     let previous = graph.Codata.Value
     let graph = { graph with Codata = lazy { previous with CallableCarriers = carriers } } |> settleDemand
-    let ctx = context graph first (MLIRAccumulator.empty ())
-    let shape = Operands.project ctx first |> ok
+    let revision = publish graph
+    let ctx = context revision (psg first) (MLIRAccumulator.empty ())
+    let shape = Operands.project ctx (psg first) |> ok
     let layout = Operands.contract shape
-    let contract = Clef.Compiler.PSGSaturation.SemanticGraph.LazyValues.instance graph layout.Owner |> Option.get
-    let actual = mapTypeAt contract.Formal ctx
+    let contract = Clef.Compiler.PSGSaturation.SemanticGraph.LazyValues.instance graph (sourceId layout.Owner) |> Option.get
+    let actual = mapTypeAt (psg contract.Formal) ctx
     Assert.Equal(Operands.environmentType shape, actual)
     match Operands.functionType shape with
     | TFunc([formal], _) -> Assert.Equal(actual, formal)
     | other -> failwithf "Expected one actual environment formal: %A" other
-    let _, parameters, body = Alex.Traversal.CallableOperands.tryThunkDeclaration ctx contract.Thunk |> Option.get
-    Assert.Equal(contract.ThunkBody, body)
+    let _, parameters, body = Alex.Traversal.CallableOperands.tryThunkDeclaration ctx (psg contract.Thunk) |> Option.get
+    Assert.Equal(psg contract.ThunkBody, body)
     let _, _, formal = Assert.Single parameters
-    Assert.Equal(contract.Formal, formal)
+    Assert.Equal(psg contract.Formal, formal)
     for removed in [EdgeRole.LazyInstance; EdgeRole.LazyLayout; EdgeRole.LazyMemoization] do
         let changed = { graph with Edges = graph.Edges |> List.filter (fun edge -> edge.Role <> removed) } |> refusePublication "Lazy"
-        let changedContext = context changed first (MLIRAccumulator.empty ())
-        Assert.True((Alex.Traversal.CallableOperands.tryThunkDeclaration changedContext contract.Thunk).IsNone)
+        // Alex receives a revision: the changed graph is refused where one would
+        // be published, so no thunk declaration can be read from it.
+        Assert.True(Result.isError (tryPublish changed))
 
 [<Theory>]
 [<InlineData(false)>]
@@ -147,21 +156,23 @@ let ``only witnessed formation accounts for uninitialized cache declarations`` i
     Assert.Empty reading.Diagnostics
     let _, layout = reading.Layouts |> Map.toList |> Assert.Single
     let contract = Clef.Compiler.PSGSaturation.SemanticGraph.LazyValues.instance graph layout.Owner |> Option.get
-    let graph =
-        if invalidated then
+    let accumulator = MLIRAccumulator.empty ()
+    MLIRAccumulator.bindNode (psg contract.InitialComputed) (Arg 0) (TInt(IntWidth 1)) accumulator
+    if invalidated then
+        let refused =
             { graph with Edges = graph.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.LazyLayout) }
             |> refusePublication "Lazy"
-        else settleDemand graph
-    let accumulator = MLIRAccumulator.empty ()
-    MLIRAccumulator.bindNode contract.InitialComputed (Arg 0) (TInt(IntWidth 1)) accumulator
-    let ctx = context graph contract.Environment accumulator
-    let output = Alex.Witnesses.LazyWitness.nanopass.Witness ctx graph.Nodes[contract.Environment]
-    if invalidated then
-        match output.Result with TRError _ -> () | other -> failwithf "Stale layout was accepted: %A" other
-        Assert.Empty ctx.GlobalVisited.Value
+        // Alex receives a revision: the stale graph is refused where one would be
+        // published, so no formation witness runs and nothing is visited.
+        match tryPublish refused with Result.Error _ -> () | Result.Ok other -> failwithf "Stale layout was accepted: %A" other.Header
+        Assert.Empty accumulator.AllOps
     else
+        let graph = settleDemand graph |> publish
+        let layout = Clef.Compiler.PSGSaturation.Publication.RevisionMappers.mapLazyLayout layout
+        let ctx = context graph (psg contract.Environment) accumulator
+        let output = Alex.Witnesses.LazyWitness.nanopass.Witness ctx graph.Nodes[psg contract.Environment]
         match output.Result with TRValue _ -> () | other -> failwithf "Formation was not witnessed: %A" other
-        Assert.Equal<Set<NodeId>>(Set.ofList [layout.Computed; layout.Cached], ctx.GlobalVisited.Value)
+        Assert.Equal<Set<Fidelity.PSG.NodeId>>(Set.ofList [layout.Computed; layout.Cached], ctx.GlobalVisited.Value)
         let stores =
             output.InlineOps |> List.choose (function
                 | MLIROp.MemRefOp(MemRefOp.Store(value, view, _, _, _))

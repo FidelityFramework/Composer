@@ -12,6 +12,7 @@ open Alex.Traversal.ScopeContext
 open Alex.Tests.Fixtures
 module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
 module Zipper = Alex.Traversal.PSGZipper
+module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
 
 // Numeric facts come from the real source owners and declared offered carriers.
 // Negative seven fits four bits; its offered int8 carrier discriminates
@@ -37,12 +38,14 @@ let main _ =
             match node.Kind with
             | SemanticKind.RecordExpr(fields, _) -> List.map fst fields = ["Value"; "Ready"]
             | _ -> false)
-    Assert.Equal(TInt(IntWidth 8), scalarCarrierType facts.Values[literal.Id])
+    Assert.Equal(TInt(IntWidth 8), scalarCarrierType (Published.mapScalarCarrier facts.Values[literal.Id]))
     Assert.Contains(literal.Id, facts.ResultSites)
-    graph, facts, literal, record)
+    // Published once: every reader in this file receives this revision.
+    let revision = publish graph
+    graph, revision, facts, literal, record)
 
 let private platform graph fabric =
-    { coeffects graph 64 with TargetPlatform = if fabric then Core.Types.Dialects.FPGA else Core.Types.Dialects.CPU }
+    { coeffects graph 64 with TargetPlatform = if fabric then Alex.Target.FPGA else Alex.Target.CPU }
 
 let private context graph nodeId fabric : WitnessContext =
     let position = Zipper.create graph nodeId |> require "Missing numeric occurrence"
@@ -62,12 +65,13 @@ let private refuses (part: string) (action: unit -> 'a) =
 [<InlineData(false)>]
 [<InlineData(true)>]
 let ``all target readers retain the source offered carrier instead of range width`` fabric =
-    let graph, facts, literal, _ = sample.Value
-    Assert.Equal(Some(IntWidth 8), nodeWidth graph literal.Id)
-    Assert.Equal(IntWidth 8, requireNodeWidth graph literal.Id)
-    let selected = scalarCarrierType facts.Values[literal.Id]
-    Assert.Equal(selected, mapTypeAt literal.Id (context graph literal.Id fabric))
-    Assert.Equal(selected, requireValueType graph literal.Id selected)
+    let _, graph, facts, literal, _ = sample.Value
+    let literalId = psg literal.Id
+    Assert.Equal(Some(IntWidth 8), nodeWidth graph literalId)
+    Assert.Equal(IntWidth 8, requireNodeWidth graph literalId)
+    let selected = scalarCarrierType (Published.mapScalarCarrier facts.Values[literal.Id])
+    Assert.Equal(selected, mapTypeAt literalId (context graph literalId fabric))
+    Assert.Equal(selected, requireValueType graph literalId selected)
 
 [<Theory>]
 [<InlineData(0)>]
@@ -75,30 +79,34 @@ let ``all target readers retain the source offered carrier instead of range widt
 [<InlineData(16)>]
 [<InlineData(32)>]
 let ``a missing or different carrier cannot bypass exact source selection`` bits =
-    let graph, _, literal, _ = sample.Value
+    let _, graph, _, literal, _ = sample.Value
     refuses "instead of its source-published carrier" (fun () ->
-        requireValueType graph literal.Id (TInt(IntWidth bits)))
+        requireValueType graph (psg literal.Id) (TInt(IntWidth bits)))
 
 [<Theory>]
 [<InlineData(false)>]
 [<InlineData(true)>]
 let ``missing or stale numeric publication cannot rerun width selection`` stale =
-    let graph, _, literal, _ = sample.Value
+    let graph, _, _, literal, _ = sample.Value
     let changed =
         if stale then
             { graph with Nodes = graph.Nodes.Add(literal.Id, { literal with ValueRange = Some(ValueRange.Bounded(0I, 65535I)) }) }
         else Publication.invalidate graph
-    refuses "source Numeric publication is unavailable" (fun () -> nodeWidth changed literal.Id)
-    refuses "source Numeric publication is unavailable" (fun () -> requireValueType changed literal.Id (TInt(IntWidth 8)))
+    // Alex receives a revision; a missing or stale source projection is refused
+    // where the revision would be published, before any width reader exists.
+    let refusal = publicationRefusal changed
+    Assert.Contains("source Numeric publication is unavailable", refusal)
+    Assert.Contains("source Numeric publication is unavailable", refusal)
 
 [<Theory>]
 [<InlineData(false)>]
 [<InlineData(true)>]
 let ``aggregate readers on every target use the same published field slots`` fabric =
-    let graph, facts, _, record = sample.Value
-    let mapped = valueTypeAt graph record.Id
-    let actual = mapTypeAt record.Id (context graph record.Id fabric)
-    Assert.Equal(mapped, requireValueType graph record.Id actual)
+    let _, graph, facts, _, record = sample.Value
+    let recordId = psg record.Id
+    let mapped = valueTypeAt graph recordId
+    let actual = mapTypeAt recordId (context graph recordId fabric)
+    Assert.Equal(mapped, requireValueType graph recordId actual)
     match facts.Layouts[facts.SourceTypes[record.Id]], actual with
     | SettledLayout.Record(slots, _, _), TStruct(fields, _) ->
         Assert.Equal<string list>(slots |> List.map _.Name, fields |> List.map fst)
@@ -111,8 +119,8 @@ let ``aggregate readers on every target use the same published field slots`` fab
 [<InlineData("order")>]
 [<InlineData("missing")>]
 let ``aggregate correspondence refuses wrong fields and concrete widths`` corruption =
-    let graph, _, _, record = sample.Value
-    let mapped = valueTypeAt graph record.Id
+    let _, graph, _, _, record = sample.Value
+    let mapped = valueTypeAt graph (psg record.Id)
     let changed =
         match mapped with
         | TStruct(fields, bytes) ->
@@ -123,15 +131,15 @@ let ``aggregate correspondence refuses wrong fields and concrete widths`` corrup
                 | _ -> List.tail fields
             TStruct(fields, bytes)
         | other -> failwithf "Expected a record carrier, got %A" other
-    refuses "source-published" (fun () -> requireValueType graph record.Id changed)
+    refuses "source-published" (fun () -> requireValueType graph (psg record.Id) changed)
 
 [<Theory>]
 [<InlineData("wrong-width")>]
 [<InlineData("unresolved-width")>]
 [<InlineData("void")>]
 let ``driver rejects arbitrary witness result bypass before committing operations or value`` corruption =
-    let graph, _, literal, _ = sample.Value
-    let position = Zipper.create graph literal.Id |> require "Missing numeric occurrence"
+    let _, graph, _, literal, _ = sample.Value
+    let position = Zipper.create graph (psg literal.Id) |> require "Missing numeric occurrence"
     let accumulator = MLIRAccumulator.empty ()
     let scope = ref (ScopeContext.root ())
     let visited = ref Set.empty
@@ -140,7 +148,7 @@ let ``driver rejects arbitrary witness result bypass before committing operation
           Accumulator = accumulator; RootAccumulator = accumulator
           ScopeContext = scope; RootScopeContext = scope
           GlobalVisited = visited; TraversalVisited = visited }
-    let supplied = Alex.Traversal.Values.value literal.Id 0
+    let supplied = Alex.Traversal.Values.value (psg literal.Id) 0
     let result =
         match corruption with
         | "void" -> TRVoid
@@ -154,13 +162,13 @@ let ``driver rejects arbitrary witness result bypass before committing operation
     Assert.Equal(Some "published numeric result", error.Phase)
     Assert.Contains("source", error.Message)
     Assert.Empty (ScopeContext.getOps scope.Value)
-    Assert.Equal(None, MLIRAccumulator.recallNode literal.Id accumulator)
+    Assert.Equal(None, MLIRAccumulator.recallNode (psg literal.Id) accumulator)
     Assert.Empty accumulator.SSATypes
 
 [<Fact>]
 let ``driver commits an arbitrary witness only at its exact published scalar carrier`` () =
-    let graph, facts, literal, _ = sample.Value
-    let position = Zipper.create graph literal.Id |> require "Missing numeric occurrence"
+    let _, graph, facts, literal, _ = sample.Value
+    let position = Zipper.create graph (psg literal.Id) |> require "Missing numeric occurrence"
     let accumulator = MLIRAccumulator.empty ()
     let scope = ref (ScopeContext.root ())
     let visited = ref Set.empty
@@ -169,13 +177,13 @@ let ``driver commits an arbitrary witness only at its exact published scalar car
           Accumulator = accumulator; RootAccumulator = accumulator
           ScopeContext = scope; RootScopeContext = scope
           GlobalVisited = visited; TraversalVisited = visited }
-    let supplied = Alex.Traversal.Values.value literal.Id 0
-    let ty = scalarCarrierType facts.Values[literal.Id]
-    Assert.Equal(ty, mapTypeAt literal.Id ctx)
+    let supplied = Alex.Traversal.Values.value (psg literal.Id) 0
+    let ty = scalarCarrierType (Published.mapScalarCarrier facts.Values[literal.Id])
+    Assert.Equal(ty, mapTypeAt (psg literal.Id) ctx)
     let exact _ _ =
         { InlineOps = [MLIROp.ArithOp(ArithOp.ConstI(supplied, -7L, ty))]
           TopLevelOps = []; Result = TRValue { SSA = supplied; Type = ty } }
     visitAllNodes exact ctx position.Focus visited
     Assert.Empty accumulator.Errors
     Assert.Single (ScopeContext.getOps scope.Value) |> ignore
-    Assert.Equal(Some(supplied, ty), MLIRAccumulator.recallNode literal.Id accumulator)
+    Assert.Equal(Some(supplied, ty), MLIRAccumulator.recallNode (psg literal.Id) accumulator)

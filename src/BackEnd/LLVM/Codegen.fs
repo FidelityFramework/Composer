@@ -138,8 +138,8 @@ let compileToNativeWithArtifacts
     (externLibraries: Set<string>)
     (linkOptions: NativeLinkOptions)
     (cpu: string option)
-    (storage: (string * BAREWire.PSG.ProgramStorageEntry) list)
-    (pool: BAREWire.PSG.StaticStringPool option) : Result<unit, string> =
+    (storage: (string * Fidelity.PSG.ProgramStorageEntry) list)
+    (pool: Fidelity.PSG.StaticStringPool option) : Result<unit, string> =
     try
         if not (elfTarget targetTriple) then
             Error (sprintf "The direct LLVM backend currently emits ELF. Target %s requires a separate LLD PE/COFF, Mach-O or Wasm link profile." targetTriple)

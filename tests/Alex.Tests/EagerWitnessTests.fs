@@ -30,7 +30,8 @@ let private fixture () =
 
 [<Fact>]
 let ``explicit demand forwards its already witnessed operand without replaying effects`` () =
-    let graph, root, marker, operand = fixture ()
+    let source, root, marker, operand = fixture ()
+    let graph, root, marker, operand = publish source, psg root, psg marker, psg operand
     let accumulator = MLIRAccumulator.empty ()
     MLIRAccumulator.bindNode operand (Arg 0) (TInt(IntWidth 1)) accumulator
     let position = Zipper.create graph root |> require "Missing root" |> atChild marker
@@ -68,11 +69,15 @@ let ``explicit demand refuses stale authority or absent scoped values`` defect =
         | "wrong frontier" -> replace { row with Role = EdgeRole.EagerDemand EagerFrontier.Binding }
         | "malformed marker" -> { graph with Nodes = graph.Nodes.Add(marker, { graph.Nodes[marker] with Children = [] }) }
         | _ -> graph
+    // The edited source is prepared and published as the one revision the
+    // witness receives; a foreign graph is another revision of the same source.
+    let source = prepareSource graph
+    let graph, root, marker, operand = publish source, psg root, psg marker, psg operand
     let accumulator = MLIRAccumulator.empty ()
     if defect <> "missing value" then MLIRAccumulator.bindNode operand (Arg 0) (TInt(IntWidth 1)) accumulator
     let position = Zipper.create graph root |> require "Missing root" |> atChild marker
     let ctx = context graph position accumulator
-    let ctx = if defect = "foreign graph" then { ctx with Graph = { graph with DeclarationRoots = [] } } else ctx
+    let ctx = if defect = "foreign graph" then { ctx with Graph = { source with DeclarationRoots = [] } |> publish } else ctx
     let output = Alex.Witnesses.EagerWitness.nanopass.Witness ctx position.Focus
     match output.Result with TRError _ -> () | other -> failwithf "Malformed demand was witnessed: %A" other
     Assert.Empty output.InlineOps
@@ -88,37 +93,37 @@ let ``an eager effect remains inside its conditional arm for either guard value`
     let marker = builder.Create(SemanticKind.EagerExpr effect.Id, Types.boolType, dummyRange)
     let fallback = builder.Create(SemanticKind.Literal(NativeLiteral.Bool false), Types.boolType, dummyRange)
     let choice = builder.Create(SemanticKind.IfThenElse(guard.Id, marker.Id, Some fallback.Id), Types.boolType, dummyRange)
-    let graph = builder.Build [] |> Demand.normalize |> prepareSource
+    let graph = builder.Build [] |> Demand.normalize |> prepareSource |> publish
     let accumulator = MLIRAccumulator.empty ()
-    let position = Zipper.create graph choice.Id |> require "Missing conditional"
+    let position = Zipper.create graph (psg choice.Id) |> require "Missing conditional"
     let ctx = context graph position accumulator
-    let effectValue = { SSA = Alex.Traversal.Values.value effect.Id 0; Type = TInt(IntWidth 1) }
-    let visits = ResizeArray<NodeId>()
-    let rec witness ctx node =
+    let effectValue = { SSA = Alex.Traversal.Values.value (psg effect.Id) 0; Type = TInt(IntWidth 1) }
+    let visits = ResizeArray<Fidelity.PSG.NodeId>()
+    let rec witness ctx (node: Fidelity.PSG.SemanticNode) =
         Assert.Equal(node.Id, ctx.Zipper.Focus.Id)
-        if node.Id = effect.Id then
+        if node.Id = psg effect.Id then
             visits.Add node.Id
             let parent = Zipper.up ctx.Zipper |> require "Effect lost its marker"
             let conditional = Zipper.up parent |> require "Marker lost its conditional"
-            Assert.Equal(marker.Id, parent.Focus.Id)
-            Assert.Equal(choice.Id, conditional.Focus.Id)
+            Assert.Equal(psg marker.Id, parent.Focus.Id)
+            Assert.Equal(psg choice.Id, conditional.Focus.Id)
             { InlineOps = [MLIROp.FuncOp(FuncOp.FuncCall([effectValue], "observe_effect", []))]
               TopLevelOps = []; Result = TRValue effectValue }
         else
             match node.Kind with
-            | SemanticKind.IfThenElse _ -> (Alex.Witnesses.ControlFlowWitness.createNanopass (fun () -> witness)).Witness ctx node
-            | SemanticKind.EagerExpr _ -> Alex.Witnesses.EagerWitness.nanopass.Witness ctx node
-            | SemanticKind.Literal _ -> Alex.Witnesses.LiteralWitness.nanopass.Witness ctx node
+            | Fidelity.PSG.SemanticKind.IfThenElse _ -> (Alex.Witnesses.ControlFlowWitness.createNanopass (fun () -> witness)).Witness ctx node
+            | Fidelity.PSG.SemanticKind.EagerExpr _ -> Alex.Witnesses.EagerWitness.nanopass.Witness ctx node
+            | Fidelity.PSG.SemanticKind.Literal _ -> Alex.Witnesses.LiteralWitness.nanopass.Witness ctx node
             | _ -> Alex.Witnesses.StructuralWitness.nanopass.Witness ctx node
     visitAllNodes witness ctx position.Focus ctx.TraversalVisited
     Assert.Empty accumulator.Errors
-    Assert.Equal(effect.Id, Assert.Single visits)
+    Assert.Equal(psg effect.Id, Assert.Single visits)
     let operations = ScopeContext.getOps ctx.ScopeContext.Value
     Assert.DoesNotContain(operations, function MLIROp.FuncOp(FuncOp.FuncCall(_, "observe_effect", _)) -> true | _ -> false)
     let yes, no = operations |> List.choose (function MLIROp.SCFOp(SCFOp.If(_, yes, Some no, _)) -> Some(yes, no) | _ -> None) |> Assert.Single
     Assert.Single(yes |> List.filter (function MLIROp.FuncOp(FuncOp.FuncCall(_, "observe_effect", _)) -> true | _ -> false)) |> ignore
     Assert.DoesNotContain(no, function MLIROp.FuncOp(FuncOp.FuncCall(_, "observe_effect", _)) -> true | _ -> false)
-    let result, resultType = MLIRAccumulator.recallNode choice.Id accumulator |> require "Conditional lost its value"
+    let result, resultType = MLIRAccumulator.recallNode (psg choice.Id) accumulator |> require "Conditional lost its value"
     let declaration = MLIROp.FuncOp(FuncOp.FuncDef("conditional_demand", [], [resultType],
         operations @ [MLIROp.FuncOp(FuncOp.Return [{ SSA = result; Type = resultType }])], FuncVisibility.Private))
     let effectDeclaration = MLIROp.FuncOp(FuncOp.FuncDecl("observe_effect", [], [TInt(IntWidth 1)], FuncVisibility.Private, []))
@@ -143,19 +148,20 @@ let ``eager lazy value preserves its actual code and environment without forcing
     Assert.Empty reading.Diagnostics
     let graph = Demand.normalize settled |> settleDemand
     let marker = graph.Nodes.Values |> Seq.filter (fun node -> node.IsReachable && match node.Kind with SemanticKind.EagerExpr _ -> true | _ -> false) |> Assert.Single
-    let operand = Clef.Compiler.PSGSaturation.SemanticGraph.ExplicitDemand.operand graph marker.Id |> require "Missing source operand"
+    let operand = Clef.Compiler.PSGSaturation.SemanticGraph.ExplicitDemand.operand graph marker.Id |> require "Missing source operand" |> psg
+    let graph = publish graph
     let accumulator = MLIRAccumulator.empty ()
-    let position = Zipper.create graph marker.Id |> require "Missing lazy marker"
+    let position = Zipper.create graph (psg marker.Id) |> require "Missing lazy marker"
     let ctx = context graph position accumulator
     let shape = Alex.Traversal.LazyOperands.project ctx operand |> Result.defaultWith failwith
     let code = { SSA = Arg 0; Type = Alex.Traversal.LazyOperands.functionType shape }
     let environment = { SSA = Arg 1; Type = Alex.Traversal.LazyOperands.environmentType shape }
     let value = Alex.Traversal.LazyOperands.create shape code environment |> Result.defaultWith failwith
     MLIRAccumulator.bindLazy operand value accumulator |> Result.defaultWith failwith
-    let output = Alex.Witnesses.EagerWitness.nanopass.Witness ctx marker
+    let output = Alex.Witnesses.EagerWitness.nanopass.Witness ctx position.Focus
     match output.Result with
     | TRLazy result ->
-        Assert.Equal(marker.Id, Alex.Traversal.LazyOperands.occurrence result)
+        Assert.Equal(psg marker.Id, Alex.Traversal.LazyOperands.occurrence result)
         Assert.Equal<Val list>([code; environment], Alex.Traversal.LazyOperands.values result)
     | other -> failwithf "Explicit demand changed the lazy pair: %A" other
     Assert.Empty output.InlineOps
@@ -178,7 +184,8 @@ let private unitFixture () =
 [<InlineData("different path")>]
 [<InlineData("different graph")>]
 let ``unit demand requires successful completion at the actual child occurrence`` defect =
-    let graph, root, marker, effect = unitFixture ()
+    let source, root, marker, effect = unitFixture ()
+    let graph, root, marker, effect = publish source, psg root, psg marker, psg effect
     let operands = MLIRAccumulator.empty ()
     let position = Zipper.create graph root |> require "Missing unit root" |> atChild marker
     let ctx = context graph position operands
@@ -187,7 +194,8 @@ let ``unit demand requires successful completion at the actual child occurrence`
     | "different scope" -> MLIRAccumulator.completeVoid (atChild effect position) (ref (ScopeContext.root ())) operands
     | "different path" -> MLIRAccumulator.completeVoid (Zipper.create graph effect |> require "Missing detached effect") ctx.ScopeContext operands
     | "different graph" ->
-        let other = { graph with DeclarationRoots = [] }
+        // Another graph is another revision, published from its own source snapshot.
+        let other = { source with DeclarationRoots = [] } |> publish
         let child = Zipper.create other root |> require "Missing other root" |> atChild marker |> atChild effect
         MLIRAccumulator.completeVoid child ctx.ScopeContext operands
     | _ -> ()
@@ -205,24 +213,24 @@ let ``actual unit store completes once before the eager marker returns canonical
     let value = builder.Create(SemanticKind.Literal(NativeLiteral.Bool true), Types.boolType, dummyRange)
     let store = builder.Create(SemanticKind.Set(target.Id, value.Id), Types.unitType, dummyRange)
     let marker = builder.Create(SemanticKind.EagerExpr store.Id, Types.unitType, dummyRange)
-    let graph = builder.Build [] |> Demand.normalize |> prepareSource
+    let graph = builder.Build [] |> Demand.normalize |> prepareSource |> publish
     let accumulator = MLIRAccumulator.empty ()
     let cellType = TMemRefStatic(1, TInt(IntWidth 1))
-    MLIRAccumulator.bindNode cell.Id (Arg 0) cellType accumulator
-    let position = Zipper.create graph marker.Id |> require "Missing store marker"
+    MLIRAccumulator.bindNode (psg cell.Id) (Arg 0) cellType accumulator
+    let position = Zipper.create graph (psg marker.Id) |> require "Missing store marker"
     let ctx = context graph position accumulator
-    ctx.TraversalVisited.Value <- Set.singleton cell.Id
-    let witness ctx node =
+    ctx.TraversalVisited.Value <- Set.singleton (psg cell.Id)
+    let witness ctx (node: Fidelity.PSG.SemanticNode) =
         match node.Kind with
-        | SemanticKind.Set _ -> Alex.Witnesses.MutableAssignmentWitness.nanopass.Witness ctx node
-        | SemanticKind.VarRef _ -> Alex.Witnesses.VarRefWitness.nanopass.Witness ctx node
-        | SemanticKind.Literal _ -> Alex.Witnesses.LiteralWitness.nanopass.Witness ctx node
-        | SemanticKind.EagerExpr _ -> Alex.Witnesses.EagerWitness.nanopass.Witness ctx node
+        | Fidelity.PSG.SemanticKind.Set _ -> Alex.Witnesses.MutableAssignmentWitness.nanopass.Witness ctx node
+        | Fidelity.PSG.SemanticKind.VarRef _ -> Alex.Witnesses.VarRefWitness.nanopass.Witness ctx node
+        | Fidelity.PSG.SemanticKind.Literal _ -> Alex.Witnesses.LiteralWitness.nanopass.Witness ctx node
+        | Fidelity.PSG.SemanticKind.EagerExpr _ -> Alex.Witnesses.EagerWitness.nanopass.Witness ctx node
         | _ -> Alex.Witnesses.StructuralWitness.nanopass.Witness ctx node
     visitAllNodes witness ctx position.Focus ctx.TraversalVisited
     Assert.Empty accumulator.Errors
-    Assert.True(MLIRAccumulator.completedVoid (atChild store.Id position) ctx.ScopeContext accumulator)
-    let result, resultType = MLIRAccumulator.recallNode marker.Id accumulator |> require "Missing unit value after actual store"
+    Assert.True(MLIRAccumulator.completedVoid (atChild (psg store.Id) position) ctx.ScopeContext accumulator)
+    let result, resultType = MLIRAccumulator.recallNode (psg marker.Id) accumulator |> require "Missing unit value after actual store"
     Assert.Equal(TInt(IntWidth 32), resultType)
     let operations = ScopeContext.getOps ctx.ScopeContext.Value
     Assert.Single(operations |> List.filter (function MLIROp.MemRefOp(MemRefOp.Store _) -> true | _ -> false)) |> ignore
@@ -243,19 +251,19 @@ let ``void Console call output remains in its eager conditional arm before unit 
     let marker = builder.Create(SemanticKind.EagerExpr effect.Id, Types.unitType, dummyRange)
     let fallback = builder.Create(SemanticKind.Literal NativeLiteral.Unit, Types.unitType, dummyRange)
     let choice = builder.Create(SemanticKind.IfThenElse(guard.Id, marker.Id, Some fallback.Id), Types.unitType, dummyRange)
-    let graph = builder.Build [] |> Demand.normalize |> prepareSource
+    let graph = builder.Build [] |> Demand.normalize |> prepareSource |> publish
     let accumulator = MLIRAccumulator.empty ()
-    let position = Zipper.create graph choice.Id |> require "Missing unit conditional"
+    let position = Zipper.create graph (psg choice.Id) |> require "Missing unit conditional"
     let ctx = context graph position accumulator
-    let rec witness ctx node =
-        if node.Id = effect.Id then
+    let rec witness ctx (node: Fidelity.PSG.SemanticNode) =
+        if node.Id = psg effect.Id then
             { InlineOps = [MLIROp.FuncOp(FuncOp.FuncCall([], "Console.writeln", []))]
               TopLevelOps = []; Result = TRVoid }
         else
             match node.Kind with
-            | SemanticKind.IfThenElse _ -> (Alex.Witnesses.ControlFlowWitness.createNanopass (fun () -> witness)).Witness ctx node
-            | SemanticKind.EagerExpr _ -> Alex.Witnesses.EagerWitness.nanopass.Witness ctx node
-            | SemanticKind.Literal _ -> Alex.Witnesses.LiteralWitness.nanopass.Witness ctx node
+            | Fidelity.PSG.SemanticKind.IfThenElse _ -> (Alex.Witnesses.ControlFlowWitness.createNanopass (fun () -> witness)).Witness ctx node
+            | Fidelity.PSG.SemanticKind.EagerExpr _ -> Alex.Witnesses.EagerWitness.nanopass.Witness ctx node
+            | Fidelity.PSG.SemanticKind.Literal _ -> Alex.Witnesses.LiteralWitness.nanopass.Witness ctx node
             | _ -> Alex.Witnesses.StructuralWitness.nanopass.Witness ctx node
     visitAllNodes witness ctx position.Focus ctx.TraversalVisited
     Assert.Empty accumulator.Errors
@@ -266,7 +274,7 @@ let ``void Console call output remains in its eager conditional arm before unit 
     Assert.Single(List.filter isCall yes) |> ignore
     Assert.DoesNotContain(no, isCall)
     Assert.True(yes |> List.exists (function MLIROp.ArithOp(ArithOp.ConstI(_, 0L, TInt(IntWidth 32))) -> true | _ -> false))
-    let result, resultType = MLIRAccumulator.recallNode choice.Id accumulator |> require "Missing conditional unit"
+    let result, resultType = MLIRAccumulator.recallNode (psg choice.Id) accumulator |> require "Missing conditional unit"
     let declaration = MLIROp.FuncOp(FuncOp.FuncDef("eager_console", [], [resultType],
         operations @ [MLIROp.FuncOp(FuncOp.Return [{ SSA = result; Type = resultType }])], FuncVisibility.Private))
     let effectDeclaration = MLIROp.FuncOp(FuncOp.FuncDecl("Console.writeln", [], [], FuncVisibility.Private, []))
@@ -285,10 +293,13 @@ let ``failed void operand or subtree cannot acquire successful completion`` subt
             let container = { graph.Nodes[effect] with Kind = SemanticKind.Sequential [failure]; Children = [failure] }
             { graph with Nodes = graph.Nodes.Add(failure, child).Add(effect, container) }
         else graph
+    // The edited source is prepared and published as the one revision witnessed.
+    let graph = (if subtree then prepareSource graph else graph) |> publish
+    let root, marker, effect, failure = psg root, psg marker, psg effect, psg failure
     let accumulator = MLIRAccumulator.empty ()
     let position = Zipper.create graph root |> require "Missing unit root" |> atChild marker
     let ctx = context graph position accumulator
-    let witness ctx node =
+    let witness ctx (node: Fidelity.PSG.SemanticNode) =
         if node.Id = (if subtree then failure else effect) then WitnessOutput.error "actual effect failed"
         elif node.Id = effect then Alex.Witnesses.StructuralWitness.nanopass.Witness ctx node
         else Alex.Witnesses.EagerWitness.nanopass.Witness ctx node
@@ -300,7 +311,8 @@ let ``failed void operand or subtree cannot acquire successful completion`` subt
 
 [<Fact>]
 let ``void completion follows complete operand scope snapshot restoration`` () =
-    let graph, root, marker, effect = unitFixture ()
+    let source, root, marker, effect = unitFixture ()
+    let graph, root, marker, effect = publish source, psg root, psg marker, psg effect
     let accumulator = MLIRAccumulator.empty ()
     let position = Zipper.create graph root |> require "Missing unit root" |> atChild marker
     let ctx = context graph position accumulator

@@ -60,9 +60,9 @@ let ``actual registry witnesses source string comparison lengths guards and byte
     if category="selected" then Assert.Contains(boundary.ByteViews.Values,fun view -> view.StaticOrigins.IsEmpty)
     let reads = memory.Operations.Values |> Seq.choose (function MemoryWitnessOperation.ArrayAccess read -> Some read | _ -> None) |> Seq.toList
     Assert.Equal((if lengthOnly then 0 else 2),reads.Length)
-    let proof = Core.ProofDispatch.dischargeSource graph None |> Result.defaultWith failwith
-    let witnessed,_ = MiddleEnd.MLIRGeneration.generateWithLinkedLibrariesAndProof graph graph.Platform.Value
-                          Core.Types.Dialects.Console Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
+    let revision = Fixtures.publishWith graph.Platform.Value graph
+    let proof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
+    let witnessed,_ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
     MlirComponentTests.mlirOpt ["--verify-each"] witnessed.Text |> ignore
     let operations = witnessed.Operations |> List.collect (Catalog.flatten >> Seq.toList)
@@ -72,7 +72,7 @@ let ``actual registry witnesses source string comparison lengths guards and byte
     Assert.DoesNotContain("memcmp",witnessed.Text)
     for read in reads do
         Assert.Contains(operations,fun operation -> match operation with MLIROp.Assert(_,diagnostic) -> diagnostic=read.Bounds.Requirement.Diagnostic | _ -> false)
-        let value = Alex.Traversal.Values.value read.Site
+        let value = Alex.Traversal.Values.value (Fixtures.psg read.Site)
         Assert.Contains(operations,fun operation -> match operation with MLIROp.MemRefOp(MemRefOp.Load(result,_,_,_,_)) -> result=value 1 | _ -> false)
 
 [<Theory>]
@@ -100,9 +100,9 @@ let ``actual registry witnesses source string extents through callable forms`` f
     let extents = memory.Operations.Values |> Seq.choose (function MemoryWitnessOperation.BufferExtent extent -> Some extent | _ -> None) |> Seq.toList
     Assert.NotEmpty extents
     Assert.Contains(extents,fun extent -> extent.Extent.StaticOrigins.IsEmpty)
-    let proof = Core.ProofDispatch.dischargeSource graph None |> Result.defaultWith failwith
-    let witnessed,_ = MiddleEnd.MLIRGeneration.generateWithLinkedLibrariesAndProof graph graph.Platform.Value
-                          Core.Types.Dialects.Console Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
+    let revision = Fixtures.publishWith graph.Platform.Value graph
+    let proof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
+    let witnessed,_ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
     MlirComponentTests.mlirOpt ["--verify-each"] witnessed.Text |> ignore
     Assert.Contains("memref.dim", witnessed.Text)

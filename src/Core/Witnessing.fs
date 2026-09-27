@@ -22,7 +22,7 @@ let private targetOf (platform: Core.Types.Dialects.TargetPlatform) : Alex.Targe
 let publish
     (platform: Clef.Compiler.NativeTypedTree.NativeTypes.PlatformContext)
     (graph: Clef.Compiler.PSGSaturation.SemanticGraph.Types.SemanticGraph)
-    : Result<BAREWire.PSG.Revision, string> =
+    : Result<Fidelity.PSG.Revision, string> =
     Clef.Compiler.PSGSaturation.Publication.RevisionPublication.publish platform graph
     |> Result.mapError (fun failures ->
         failures
@@ -50,7 +50,7 @@ type Refusal = {
 
 /// Witness one published revision for the selected target.
 let witness
-    (revision: BAREWire.PSG.Revision)
+    (revision: Fidelity.PSG.Revision)
     (targetPlatform: Core.Types.Dialects.TargetPlatform)
     (intermediatesDir: string option)
     (linkedLibraries: Set<string>)

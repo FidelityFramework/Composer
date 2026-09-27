@@ -10,7 +10,7 @@ open System.Security.Cryptography
 open System.Text
 open System.Text.Json
 open System.Threading.Tasks
-open BAREWire.PSG
+open Fidelity.PSG
 open Alex.Dialects.Core.Types
 open Core.Types.Pipeline
 open Core.Types.WitnessArtifacts

@@ -10,6 +10,7 @@ open Alex.Traversal.ScopeContext
 module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
 module Zipper = Alex.Traversal.PSGZipper
 module Catalog = Core.WitnessArtifacts
+module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
 
 // The source owner checks real declarations and publishes the memory contract.
 // Physical component inputs below do not manufacture semantic authority.
@@ -21,12 +22,13 @@ let private source = lazy (
             Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
     Assert.Empty errors
     let graph = project.CheckResult.Graph
-    let memory = Publication.tryMemory graph |> Result.defaultWith failwith
+    let memory = Publication.tryMemory graph |> Result.defaultWith failwith |> Published.mapMemoryWitnessProjection
     let extents = memory.Operations.Values |> Seq.choose (function
-        | MemoryWitnessOperation.BufferExtent extent -> Some extent
+        | Fidelity.PSG.MemoryWitnessOperation.BufferExtent extent -> Some extent
         | _ -> None) |> Seq.toList
     Assert.NotEmpty extents
-    graph, extents)
+    // Published once: every witness in this file receives this revision.
+    graph, Fixtures.publishWith graph.Platform.Value graph, extents)
 
 let private context graph site operands =
     let position = Zipper.create graph site |> Fixtures.require "Missing memory occurrence"
@@ -37,7 +39,7 @@ let private context graph site operands =
 
 [<Fact>]
 let ``extent witness retains the published scalar carrier and exact buffer operand`` () =
-    let graph, extents = source.Value
+    let _, graph, extents = source.Value
     for extent in extents do
         let operands = MLIRAccumulator.empty ()
         let bufferType = TMemRef(TInt(IntWidth extent.Element.Bits))
@@ -46,7 +48,7 @@ let ``extent witness retains the published scalar carrier and exact buffer opera
         let associations, types = operands.NodeAssoc, operands.SSATypes
         let output = Alex.Witnesses.MemoryWitness.nanopass.Witness ctx ctx.Zipper.Focus
         let result = match output.Result with TRValue value -> value | other -> failwithf "Extent witness failed: %A" other
-        let bits = match extent.Result.Slot with SettledSlot.Integer(bits, _) -> bits | other -> failwithf "Noninteger extent: %A" other
+        let bits = match extent.Result.Slot with Fidelity.PSG.SettledSlot.Integer(bits, _) -> bits | other -> failwithf "Noninteger extent: %A" other
         Assert.True(bits > 0)
         Assert.Equal(TInt(IntWidth bits), result.Type)
         let dimensions = output.InlineOps |> List.choose (function
@@ -68,7 +70,7 @@ let ``extent witness retains the published scalar carrier and exact buffer opera
 
 [<Fact>]
 let ``extent witness refuses a recalled buffer with a different element carrier`` () =
-    let graph, extents = source.Value
+    let _, graph, extents = source.Value
     for extent in extents do
         let operands = MLIRAccumulator.empty ()
         MLIRAccumulator.bindNode extent.Source (Arg 0) (TMemRef(TInt(IntWidth(extent.Element.Bits + 1)))) operands
@@ -82,30 +84,29 @@ let ``extent witness refuses a recalled buffer with a different element carrier`
 
 [<Fact>]
 let ``memory witness rejects changed source premises before recalling operands`` () =
-    let graph, extents = source.Value
+    let graph, _, extents = source.Value
     let extent = List.head extents
-    let node = graph.Nodes[extent.Site]
+    let node = graph.Nodes[Fixtures.sourceId extent.Site]
     let changed = { graph with Nodes = graph.Nodes.Add(node.Id, { node with ValueRange = Some(ValueRange.point 0I) }) }
-    let ctx = context changed extent.Site (MLIRAccumulator.empty ())
-    let output = Alex.Witnesses.MemoryWitness.nanopass.Witness ctx ctx.Zipper.Focus
-    match output.Result with
-    | TRError diagnostic -> Assert.Contains("source republication", diagnostic.Message)
-    | other -> failwithf "Changed source premises retained memory authority: %A" other
-    Assert.Empty output.InlineOps
+    // Alex receives a revision. The changed graph is refused where a revision
+    // would be published: no witness runs and no operation can be produced.
+    match Fixtures.tryPublish changed with
+    | Result.Error reason -> Assert.Contains("source republication", reason)
+    | Result.Ok other -> failwithf "Changed source premises retained memory authority: %A" other.Header
 
 [<Fact>]
 let ``memory witness requires source publication even when operands were witnessed`` () =
-    let original, extents = source.Value
+    let original, _, extents = source.Value
     let extent = List.head extents
     let graph = Fixtures.unpublished original
     let operands = MLIRAccumulator.empty ()
     MLIRAccumulator.bindNode extent.Source (Arg 0) (TMemRef(TInt(IntWidth extent.Element.Bits))) operands
-    let ctx = context graph extent.Site operands
-    let output = Alex.Witnesses.MemoryWitness.nanopass.Witness ctx ctx.Zipper.Focus
-    match output.Result with
-    | TRError diagnostic -> Assert.Contains("no complete source witness projection", diagnostic.Message)
-    | other -> failwithf "Operands substituted for source memory authority: %A" other
-    Assert.Empty output.InlineOps
+    // Alex receives a revision. The unpublished graph is refused where a revision
+    // would be published, whatever operands were witnessed before.
+    match Fixtures.tryPublish graph with
+    | Result.Error reason -> Assert.Contains("no complete source witness projection", reason)
+    | Result.Ok other -> failwithf "Operands substituted for source memory authority: %A" other.Header
+    Assert.Empty operands.AllOps
 
 // These are the same complete, checked source programs used by the source
 // memory owner. The test never inserts publication facts into a graph.
@@ -170,15 +171,16 @@ let private checkedPrograms =
                 Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
         Assert.Empty errors
         let graph = checkedSource.Graph
-        let memory = Publication.tryMemory graph |> Result.defaultWith failwith
-        graph,memory)) |> Map.ofList
+        let memory = Publication.tryMemory graph |> Result.defaultWith failwith |> Published.mapMemoryWitnessProjection
+        // Published once per program: the proof, the witnessing and every
+        // component witness receive this revision.
+        Fixtures.publishWith graph.Platform.Value graph,memory)) |> Map.ofList
 
 let private witnessedPrograms =
     checkedPrograms |> Map.map (fun _ checkedSource -> lazy (
         let graph,_ = checkedSource.Value
         let proof = Core.ProofDispatch.dischargeSource graph None |> Result.defaultWith failwith
-        let witnessed,_ = MiddleEnd.MLIRGeneration.generateWithLinkedLibrariesAndProof graph graph.Platform.Value
-                              Core.Types.Dialects.Console Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
+        let witnessed,_ = Fixtures.witness graph Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
         witnessed))
 
 let private allOperations (input: Core.Types.Pipeline.BackEndInput) = input.Operations |> List.collect (Catalog.flatten >> Seq.toList)
@@ -198,8 +200,8 @@ let ``actual registry witnesses admitted array storage guards and actual mutable
     let operations = allOperations witnessed
     let expectedGuards =
         memory.Operations.Values |> Seq.choose (function
-            | MemoryWitnessOperation.ArrayAccess access -> Some access.Bounds.Requirement
-            | MemoryWitnessOperation.Address { Place=MemoryPlace.ArrayElement(_,_,bounds) } -> Some bounds.Requirement
+            | Fidelity.PSG.MemoryWitnessOperation.ArrayAccess access -> Some access.Bounds.Requirement
+            | Fidelity.PSG.MemoryWitnessOperation.Address { Place=Fidelity.PSG.MemoryPlace.ArrayElement(_,_,bounds) } -> Some bounds.Requirement
             | _ -> None) |> Seq.toList
     for guard in expectedGuards do
         let guardPosition = operations |> List.findIndex (function MLIROp.Assert(_,diagnostic) -> diagnostic = guard.Diagnostic | _ -> false)
@@ -213,8 +215,8 @@ let ``actual registry witnesses admitted array storage guards and actual mutable
     let arrays = operations |> List.choose (function MLIROp.GlobalArray(_,_,authority) -> Some authority | _ -> None)
     let expected =
         memory.Operations.Values |> Seq.choose (function
-            | MemoryWitnessOperation.ArrayLiteral({ Residence=MemoryResidence.ImmutableProgram _ } as literal) -> Some literal | _ -> None) |> Seq.toList
-    Assert.Equal<MemoryArrayLiteralWitness list>(expected,arrays)
+            | Fidelity.PSG.MemoryWitnessOperation.ArrayLiteral({ Residence=Fidelity.PSG.MemoryResidence.ImmutableProgram _ } as literal) -> Some literal | _ -> None) |> Seq.toList
+    Assert.Equal<Fidelity.PSG.MemoryArrayLiteralWitness list>(expected,arrays)
     if name = "mutable" || name = "element" then
         Assert.Contains(operations, fun operation -> match operation with MLIROp.MemRefOp(MemRefOp.Alloca(_,TMemRefStatic(2,_),_)) -> true | _ -> false)
     if name = "cell" || name = "element" || name = "field" then
@@ -223,8 +225,8 @@ let ``actual registry witnesses admitted array storage guards and actual mutable
 [<Fact>]
 let ``element address preserves actual descriptor offset stride index and source element bytes`` () =
     let graph,memory = checkedPrograms["element"].Value
-    let address = memory.Operations.Values |> Seq.choose (function MemoryWitnessOperation.Address fact -> Some fact | _ -> None) |> Assert.Single
-    let buffer,index,bounds = match address.Place with MemoryPlace.ArrayElement(buffer,index,bounds) -> buffer,index,bounds | _ -> failwith "Expected actual indexed place"
+    let address = memory.Operations.Values |> Seq.choose (function Fidelity.PSG.MemoryWitnessOperation.Address fact -> Some fact | _ -> None) |> Assert.Single
+    let buffer,index,bounds = match address.Place with Fidelity.PSG.MemoryPlace.ArrayElement(buffer,index,bounds) -> buffer,index,bounds | _ -> failwith "Expected actual indexed place"
     let element = SettledScalar.tryType address.Element.Value |> Fixtures.require "Missing published element"
     let operands = MLIRAccumulator.empty ()
     MLIRAccumulator.bindNode buffer (Arg 13) (TMemRef element) operands
@@ -274,8 +276,8 @@ let ``element address preserves actual descriptor offset stride index and source
 [<Fact>]
 let ``record field address refuses physical storage inconsistent with the published receiver`` () =
     let graph,memory = checkedPrograms["field"].Value
-    let address = memory.Operations.Values |> Seq.choose (function MemoryWitnessOperation.Address fact -> Some fact | _ -> None) |> Assert.Single
-    let receiver,bytes = match address.Place with MemoryPlace.RecordField(receiver,bytes,_) -> receiver,bytes | _ -> failwith "Expected actual record field"
+    let address = memory.Operations.Values |> Seq.choose (function Fidelity.PSG.MemoryWitnessOperation.Address fact -> Some fact | _ -> None) |> Assert.Single
+    let receiver,bytes = match address.Place with Fidelity.PSG.MemoryPlace.RecordField(receiver,bytes,_) -> receiver,bytes | _ -> failwith "Expected actual record field"
     let operands = MLIRAccumulator.empty ()
     MLIRAccumulator.bindNode receiver (Arg 31) (TMemRefStatic(bytes + 1,TInt(IntWidth 8))) operands
     let ctx = context graph address.Site operands
@@ -298,11 +300,11 @@ let ``immutable array catalog refuses erased or altered source storage inventory
                   | MLIROp.GlobalArray(symbol,ty,authority) when mutation="initializer" ->
                       let initializers =
                           match authority.Initializers.Value with
-                          | NativeLiteral.Int(_,kind) :: rest -> NativeLiteral.Int(13L,kind) :: rest
+                          | Fidelity.PSG.NativeLiteral.Int(_,kind) :: rest -> Fidelity.PSG.NativeLiteral.Int(13L,kind) :: rest
                           | _ -> failwith "Expected the checked integer literal fixture"
                       Some(MLIROp.GlobalArray(symbol,ty,{ authority with Initializers=Some initializers }))
                   | MLIROp.GlobalArray(symbol,ty,authority) when mutation="residence" ->
-                      Some(MLIROp.GlobalArray(symbol,ty,{ authority with Residence=MemoryResidence.Stack(authority.Site,authority.Site) }))
+                      Some(MLIROp.GlobalArray(symbol,ty,{ authority with Residence=Fidelity.PSG.MemoryResidence.Stack(authority.Site,authority.Site) }))
                   | _ -> None
     let replace operation = if operation=original then changed else Some operation
     let operations = witnessed.Operations |> List.choose replace

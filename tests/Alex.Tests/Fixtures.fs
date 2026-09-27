@@ -40,6 +40,67 @@ let prepareSource (graph: SemanticGraph) =
         failures |> List.map (fun failure -> sprintf "%A: %s" failure.Occurrence failure.Reason)
         |> String.concat "\n" |> failwith
 
+/// The published identity of a source node.
+let psg (id: NodeId) : Fidelity.PSG.NodeId =
+    Clef.Compiler.PSGSaturation.Publication.RevisionMappers.nodeId id
+
+/// The number of a published identity, for diagnostics and expected text.
+let psgValue (Fidelity.PSG.NodeId value) = value
+
+/// The source identity a published identity was published from.
+let sourceId (Fidelity.PSG.NodeId value) : NodeId = NodeId value
+
+/// A source that selects no platform declares no width. Publication records
+/// the absence with the source's own diagnostic and never supplies a width.
+let undeclaredPlatform : PlatformContext =
+    { PlatformId="undeclared-fixture"; Dimensions=Map.empty; Representations=Map.empty; EndpointReturns=Map.empty
+      PlatformLibraryPath=None; PlatformDescription=None; PlatformArchitecture=None; PlatformOS=None
+      PlatformSourcePaths=Set.empty; Predicates=Map.empty; FreestandingStartup=None; SubstrateKind=None
+      RuntimeModel=None; AvailableMemorySpaces=[]; DefaultMemorySpace=None
+      ClockFrequencyMhz=None; NsPerWeightUnit=None }
+
+/// Publish a prepared source graph, under the given platform, as the one
+/// revision Alex and the backend receive. A test publishes once and hands the
+/// same revision to every consumer.
+let publishWith (platform: PlatformContext) (graph: SemanticGraph) : Fidelity.PSG.Revision =
+    match Core.Witnessing.publish platform graph with
+    | Result.Ok revision -> revision
+    | Result.Error reason -> failwith reason
+
+/// Publish under the platform the source itself selected.
+let publish (graph: SemanticGraph) : Fidelity.PSG.Revision =
+    publishWith (graph.Platform |> Option.defaultValue undeclaredPlatform) graph
+
+/// Publication under the platform the source itself selected, as its result.
+let tryPublish (graph: SemanticGraph) : Result<Fidelity.PSG.Revision, string> =
+    Core.Witnessing.publish (graph.Platform |> Option.defaultValue undeclaredPlatform) graph
+
+/// Admission happens at publication. A graph that is unpublished, or changed
+/// after its source projection, is refused there; this returns the refusal text.
+/// A graph that publication admits fails the test.
+let publicationRefusalWith (platform: PlatformContext) (graph: SemanticGraph) : string =
+    match Core.Witnessing.publish platform graph with
+    | Result.Ok _ -> failwith "Publication admitted a graph the test requires it to refuse"
+    | Result.Error reason -> reason
+
+/// The publication refusal under the platform the source itself selected.
+let publicationRefusal (graph: SemanticGraph) : string =
+    publicationRefusalWith (graph.Platform |> Option.defaultValue undeclaredPlatform) graph
+
+/// Witness one published revision through Composer's hand-off to Alex.
+/// Intermediate layers are written by independent sinks: every layer started
+/// by this witnessing is awaited here, and a layer that failed fails the test,
+/// before the caller reads any intermediate file or the refusal.
+let witness (revision: Fidelity.PSG.Revision) targetPlatform intermediatesDir linkedLibraries sourceProof
+    : Result<Core.Types.Pipeline.BackEndInput * Set<string>, string> =
+    match Core.Witnessing.witness revision targetPlatform intermediatesDir linkedLibraries sourceProof with
+    | Result.Ok outcome ->
+        Xunit.Assert.Empty(Core.IntermediateSinks.awaitAll outcome.Layers)
+        Result.Ok (outcome.Input, outcome.Links)
+    | Result.Error refusal ->
+        Xunit.Assert.Empty(Core.IntermediateSinks.awaitAll refusal.Layers)
+        Result.Error refusal.Reason
+
 /// Check a complete program with explicit source-declared scalar platform
 /// authority, then ask CCS to publish every witness domain. No host defaults
 /// or fixture-created empty projection stand in for source settlement.
@@ -101,11 +162,11 @@ let refusePublication (reasonFragment: string) (graph: SemanticGraph) =
             failwithf "Expected source refusal containing '%s', got %A" reasonFragment failures
         graph
 
-let coeffects (graph: SemanticGraph) pointerBits : TransferCoeffects =
+let coeffects (_revision: Fidelity.PSG.Revision) pointerBits : TransferCoeffects =
     { Platform =
         { TargetArch = { Register = Ok pointerBits; Pointer = Ok pointerBits }
           LinkedLibraries = Set.empty }
-      TargetPlatform = Core.Types.Dialects.CPU }
+      TargetPlatform = Alex.Target.CPU }
 
 let atChild childId (position: Zipper.PSGZipper) =
     let index = position.Focus.Children |> List.findIndex ((=) childId)
@@ -115,13 +176,16 @@ let atChild childId (position: Zipper.PSGZipper) =
 /// The index already has its analysed range and an i8 operand representation.
 /// Neither this fixture nor the tested pattern establishes array bounds.
 type ArrayRead =
-    { Graph: SemanticGraph
-      Binding: NodeId
-      Lambda: NodeId
-      Array: NodeId
-      Index: NodeId
-      Call: NodeId
-      Proof: NodeId
+    { /// The prepared source graph the revision was published from.
+      Source: SemanticGraph
+      /// The published revision. Every identity below is a published identity.
+      Graph: Fidelity.PSG.Revision
+      Binding: Fidelity.PSG.NodeId
+      Lambda: Fidelity.PSG.NodeId
+      Array: Fidelity.PSG.NodeId
+      Index: Fidelity.PSG.NodeId
+      Call: Fidelity.PSG.NodeId
+      Proof: Fidelity.PSG.NodeId
       Position: Zipper.PSGZipper }
 
 let arrayRead unsigned =
@@ -153,18 +217,20 @@ let arrayRead unsigned =
               Body = ObligationBody.IntegerRepresentationCoverage(lower, upper, minimum, maximum) },
         Types.unitType, dummyRange)
     let raw = builder.Build []
-    let graph =
+    let source =
         { raw with
             Nodes = raw.Nodes.Add(index.Id, { raw.Nodes[index.Id] with ValueRange = Some (ValueRange.Bounded(lower, upper)) })
             Edges =
                 [{ Sources = [index.Id]; Target = proof.Id; Class = EdgeClass.Obligation
                    Role = EdgeRole.Constrains; Ordinal = 0 }] }
         |> prepareSource
+    let revision = publish source
     let position =
-        Zipper.create graph binding.Id |> require "Missing fixture binding"
-        |> atChild lambda.Id |> atChild call.Id
-    { Graph = graph; Binding = binding.Id; Lambda = lambda.Id; Array = array.Id
-      Index = index.Id; Call = call.Id; Proof = proof.Id; Position = position }
+        Zipper.create revision (psg binding.Id) |> require "Missing fixture binding"
+        |> atChild (psg lambda.Id) |> atChild (psg call.Id)
+    { Source = source; Graph = revision
+      Binding = psg binding.Id; Lambda = psg lambda.Id; Array = psg array.Id
+      Index = psg index.Id; Call = psg call.Id; Proof = psg proof.Id; Position = position }
 
 /// The current public parser API requires a table of already witnessed operands.
 /// Seed those two inputs only; tests do not run or reproduce the mutable traversal.

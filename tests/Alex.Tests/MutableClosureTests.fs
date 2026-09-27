@@ -24,18 +24,21 @@ let private ok = function Result.Ok value -> value | Result.Error reason -> fail
 /// These component events have already been demanded. The fixture establishes
 /// neither eager source evaluation policy nor a source allocation lifetime proof.
 type private Fixture = {
-    Graph: SemanticGraph
+    /// The prepared source the revision was published from.
+    Source: SemanticGraph
+    /// The published revision. Every identity below is a published identity.
+    Graph: Fidelity.PSG.Revision
     Root: Zipper.PSGZipper
-    Initial: NodeId
-    Replacement: NodeId
-    Cell: NodeId
-    FirstRead: NodeId
-    Snapshot: NodeId
-    Assignment: NodeId
-    Target: NodeId
-    LatestRead: NodeId
-    SnapshotRead: NodeId
-    ImmutableFunction: NodeId
+    Initial: Fidelity.PSG.NodeId
+    Replacement: Fidelity.PSG.NodeId
+    Cell: Fidelity.PSG.NodeId
+    FirstRead: Fidelity.PSG.NodeId
+    Snapshot: Fidelity.PSG.NodeId
+    Assignment: Fidelity.PSG.NodeId
+    Target: Fidelity.PSG.NodeId
+    LatestRead: Fidelity.PSG.NodeId
+    SnapshotRead: Fidelity.PSG.NodeId
+    ImmutableFunction: Fidelity.PSG.NodeId
 }
 
 let private fixture () =
@@ -77,11 +80,12 @@ let private fixture () =
             CallableJoins = storage.Joins
             MutableCallableStorage = storage.Storage
             Escapes = Map.ofList [cell.Id, EscapeKind.StackScoped] }
-    let graph = { raw with Codata = lazy codata } |> prepareSource
-    { Graph = graph; Root = Zipper.create graph root.Id |> require "Missing component root"
-      Initial = initial.Id; Replacement = replacement.Id; Cell = cell.Id; FirstRead = firstRead.Id
-      Snapshot = snapshot.Id; Assignment = assignment.Id; Target = target.Id; LatestRead = latestRead.Id
-      SnapshotRead = snapshotRead.Id; ImmutableFunction = immutableFunction.Id }
+    let source = { raw with Codata = lazy codata } |> prepareSource
+    let graph = publish source
+    { Source = source; Graph = graph; Root = Zipper.create graph (psg root.Id) |> require "Missing component root"
+      Initial = psg initial.Id; Replacement = psg replacement.Id; Cell = psg cell.Id; FirstRead = psg firstRead.Id
+      Snapshot = psg snapshot.Id; Assignment = psg assignment.Id; Target = psg target.Id; LatestRead = psg latestRead.Id
+      SnapshotRead = psg snapshotRead.Id; ImmutableFunction = psg immutableFunction.Id }
 
 let private context (position: Zipper.PSGZipper) pointerBits operands =
     let rootScope = ref (ScopeContext.root ())
@@ -104,12 +108,12 @@ let private inputs fixture =
 /// cell selection, or source demand rule is reproduced by the harness.
 let private observe (nanopass: Nanopass) position pointerBits operands =
     let ctx = context position pointerBits operands
-    let nodes, edges, codata = position.Graph.Nodes, position.Graph.Edges, position.Graph.Codata
+    let nodes, edges, codata = position.Graph.Nodes, position.Graph.ObligationSources, position.Graph.Codata
     let scalars, callables, cells = operands.NodeAssoc, operands.CallableAssoc, operands.CallableCellAssoc
     let output = nanopass.Witness ctx position.Focus
     Assert.Same(position.Graph, ctx.Graph)
     Assert.Same(nodes, ctx.Graph.Nodes)
-    Assert.Same(edges, ctx.Graph.Edges)
+    Assert.Same(edges, ctx.Graph.ObligationSources)
     Assert.Same(codata, ctx.Graph.Codata)
     Assert.Same(scalars, operands.NodeAssoc)
     Assert.Same(callables, operands.CallableAssoc)
@@ -210,18 +214,16 @@ let ``mutable function read rejects a missing binding value`` () =
 [<Fact>]
 let ``mutable read retracts after a write changes even when prior cell operands remain`` () =
     let f, operands, _, _, _, _ = stages 64
-    let assignment = f.Graph.Nodes[f.Assignment]
-    let changed = { assignment with Kind = SemanticKind.Set(f.Target, f.Initial) }
+    let assignment = f.Source.Nodes[sourceId f.Assignment]
+    let changed = { assignment with Kind = SemanticKind.Set(sourceId f.Target, sourceId f.Initial) }
     let graph =
-        { f.Graph with Nodes = f.Graph.Nodes.Add(assignment.Id, changed) }
+        { f.Source with Nodes = f.Source.Nodes.Add(assignment.Id, changed) }
         |> refusePublication "Mutable callable storage"
-    let position = Zipper.create graph f.LatestRead |> require "Missing changed read"
-    let ctx = context position 64 operands
     let snapshots = MLIRAccumulator.snapshotOperands operands
-    // Classification requires publication too. Exercise the actual read Pattern
-    // directly after the source owner has refused this changed write census.
-    let read = Alex.Patterns.MutableCallablePatterns.pReadMutableCallable ctx f.Cell f.LatestRead
-    match matchAt read position 64 operands with
+    // Classification requires publication too. Alex receives a revision: after
+    // the source owner has refused this changed write census, the graph is
+    // refused where a revision would be published and no read Pattern runs.
+    match tryPublish graph with
     | Result.Error reason -> Assert.Contains("source witness projection", reason)
     | Result.Ok _ -> failwith "Stale source evidence admitted a mutable read"
     Assert.Same(snapshots.Callables, operands.CallableAssoc)
@@ -268,15 +270,15 @@ let ``witnessed closure cell and snapshot verify and lower through standard MLIR
     let f, _, _, snapshot, current, outputs = stages pointerBits
     let implementations =
         [f.Initial, false; f.Replacement, true] |> List.map (fun (source, value) ->
-            let carrier = f.Graph.Codata.Value.CallableCarriers[source]
+            let carrier = f.Graph.Codata.CallableCarriers[source]
             let symbol = Alex.CodeGeneration.CallableSymbols.lambda f.Graph f.Graph.Nodes[carrier.Implementation] false
-            let result = { SSA = V(NodeId.value carrier.Implementation, 0); Type = boolean }
+            let result = { SSA = V(psgValue carrier.Implementation, 0); Type = boolean }
             MLIROp.FuncOp(FuncOp.FuncDef(symbol, [Arg 0, unitType], [boolean],
                 [MLIROp.ArithOp(ArithOp.ConstI(result.SSA, (if value then 1L else 0L), boolean))
                  MLIROp.FuncOp(FuncOp.Return [result])], FuncVisibility.Private)))
     let inputOps =
         [f.Initial; f.Replacement] |> List.map (fun source ->
-            let carrier = f.Graph.Codata.Value.CallableCarriers[source]
+            let carrier = f.Graph.Codata.CallableCarriers[source]
             let symbol = Alex.CodeGeneration.CallableSymbols.lambda f.Graph f.Graph.Nodes[carrier.Implementation] false
             MLIROp.FuncOp(FuncOp.FuncConstant((inputValue source).SSA, symbol, codeType)))
     // Invoke both actual function operands after the write. This artifact is

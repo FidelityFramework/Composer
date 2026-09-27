@@ -6,7 +6,7 @@ open System.Security.Cryptography
 open System.Text
 open System.IO
 open System.Text.Json
-open BAREWire.PSG
+open Fidelity.PSG
 open Alex.Correspondence
 open Alex.Dialects.Core.Types
 open Core.Types.WitnessArtifacts
@@ -44,7 +44,7 @@ let validateProof scope (proof: ProofEnvelope) =
     let sourceFailure =
         proof.Source |> Option.bind (fun receipt ->
             if not (Object.ReferenceEquals(receipt.Revision, graph scope)) || receipt.Obligations <> current then
-                Some "PSG discharge belongs to a different revision or obligation inventory"
+                Some "PSG discharge belongs to a different graph snapshot or obligation inventory"
             elif receipt.Query <> sourceQuery || receipt.Evidence.InputSha256 <> hash sourceQuery
                  || receipt.Evidence.QuerySha256 <> hash sourceQuery
                  || receipt.Evidence.Stage <> "psg" || receipt.Evidence.Invocation = Guid.Empty

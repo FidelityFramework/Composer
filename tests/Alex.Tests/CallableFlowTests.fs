@@ -69,7 +69,9 @@ let private context graph id bits =
 [<InlineData(32)>]
 [<InlineData(64)>]
 let ``ordinary multi-target formal forwards its actual code operand through a verified indirect call`` bits =
-    let graph, formal, alias, first, _, _ = fixture ()
+    let source, formal, alias, first, _, _ = fixture ()
+    let graph = publish source
+    let formal, alias, first = psg formal, psg alias, psg first
     let ctx = context graph formal bits
     let shape = Operands.project ctx formal |> ok
     Assert.Equal(None, Operands.environmentType shape)
@@ -98,11 +100,12 @@ let ``ordinary multi-target formal forwards its actual code operand through a ve
 [<Fact>]
 let ``an added opaque actual retracts a previously projected formal on a new graph snapshot`` () =
     let graph, formal, _, _, call, opaque = fixture ()
-    Operands.project (context graph formal 64) formal |> ok |> ignore
+    Operands.project (context (publish graph) (psg formal) 64) (psg formal) |> ok |> ignore
     let node = graph.Nodes[call]
     let callee = match node.Kind with SemanticKind.Application(callee, _) -> callee | _ -> failwith "Missing fixture call"
     let changed = { node with Kind = SemanticKind.Application(callee, [opaque]); Children = [callee; opaque] }
     let revised = { graph with Nodes = graph.Nodes.Add(call, changed) } |> refusePublication "Callable"
-    match Operands.project (context revised formal 64) formal with
+    // Alex receives a revision: the revised graph is refused where one would be published.
+    match tryPublish revised with
     | Result.Error _ -> ()
     | Result.Ok _ -> failwith "Stale complete callable flow survived the changed actual"

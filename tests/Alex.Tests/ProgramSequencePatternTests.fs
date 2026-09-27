@@ -81,6 +81,8 @@ let private context graph occurrence accumulator =
 [<Fact>]
 let ``program references read exact template code and allocation without replaying formation`` () =
     let graph = SequenceProgramFixture.direct ()
+    // Published once: every reference is witnessed in this revision.
+    let revision = publish graph
     for name in ["first"; "second"; "alias"] do
         let binding = SequenceProgramFixture.binding name graph
         let instance = SequenceProgramFixture.instance graph name
@@ -89,13 +91,13 @@ let ``program references read exact template code and allocation without replayi
         Assert.NotEmpty references
         for reference in references do
             let accumulator = MLIRAccumulator.empty ()
-            let ctx = context graph reference.Id accumulator
-            let output = Alex.Witnesses.VarRefWitness.nanopass.Witness ctx reference
+            let ctx = context revision (psg reference.Id) accumulator
+            let output = Alex.Witnesses.VarRefWitness.nanopass.Witness ctx ctx.Zipper.Focus
             let sequence = match output.Result with TRSequence sequence -> sequence | other -> failwithf "Missing sequence pair: %A %A" other output.InlineOps
-            MLIRAccumulator.bindSequence reference.Id sequence accumulator |> Result.defaultWith failwith
+            MLIRAccumulator.bindSequence (psg reference.Id) sequence accumulator |> Result.defaultWith failwith
             match output.InlineOps with
             | [MLIROp.MemRefOp(MemRefOp.GetGlobal(_, name, _)); MLIROp.FuncOp _] ->
-                Assert.Equal(Alex.Patterns.MemoryPatterns.staticValueName instance.Allocation, name)
+                Assert.Equal(Alex.Patterns.MemoryPatterns.staticValueName (psg instance.Allocation), name)
             | operations -> failwithf "Expected only descriptor access and code value: %A" operations
             Assert.Empty output.TopLevelOps
             Assert.Empty(MLIRAccumulator.drainPendingStaticGlobals accumulator)
@@ -105,7 +107,8 @@ let ``program references read exact template code and allocation without replayi
 let ``program binding forwards the actual witnessed pair without allocation or replay`` () =
     let graph = SequenceProgramFixture.direct ()
     let binding = SequenceProgramFixture.binding "first" graph
-    let source = binding.Children |> List.exactlyOne
+    let source = binding.Children |> List.exactlyOne |> psg
+    let graph = publish graph
     let accumulator = MLIRAccumulator.empty ()
     let sourceCtx = context graph source accumulator
     let shape = SequenceValues.project sourceCtx source |> Result.defaultWith failwith
@@ -113,13 +116,13 @@ let ``program binding forwards the actual witnessed pair without allocation or r
     let environment = { SSA = Arg 1; Type = SequenceValues.environmentType shape }
     let value = SequenceValues.create shape code environment |> Result.defaultWith failwith
     MLIRAccumulator.bindSequence source value accumulator |> Result.defaultWith failwith
-    let ctx = context graph binding.Id accumulator
-    let output = Alex.Witnesses.BindingWitness.nanopass.Witness ctx binding
+    let ctx = context graph (psg binding.Id) accumulator
+    let output = Alex.Witnesses.BindingWitness.nanopass.Witness ctx ctx.Zipper.Focus
     match output.Result with
     | TRSequence actual ->
         Assert.Equal(code, SequenceValues.code actual)
         Assert.Equal(environment, SequenceValues.environment actual)
-        MLIRAccumulator.bindSequence binding.Id actual accumulator |> Result.defaultWith failwith
+        MLIRAccumulator.bindSequence (psg binding.Id) actual accumulator |> Result.defaultWith failwith
     | other -> failwithf "Missing actual initialized pair: %A %A" other output.InlineOps
     Assert.Empty output.InlineOps
     Assert.Empty output.TopLevelOps
@@ -140,11 +143,14 @@ let ``program sequence references refuse changed authority or occurrence without
         | "storage" -> { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.SequenceProgramStorage) }
         | "startup" -> { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.ProgramValue) }
         | _ -> original
+    // An edited source is prepared again; each graph reaches the Pattern as the
+    // revision published from it, and a foreign graph is another revision.
+    let revision = (if obj.ReferenceEquals(graph, original) then graph else prepareSource graph) |> publish
     let accumulator = MLIRAccumulator.empty ()
-    let originalCtx = context graph reference.Id accumulator
-    let ctx = if defect = "foreign-graph" then { originalCtx with Graph = { graph with Edges = List.rev graph.Edges } } else originalCtx
-    let position = if defect = "foreign-focus" then Zipper.create graph binding.Id |> Option.get else ctx.Zipper
-    match matchAt (Alex.Patterns.SequencePatterns.pProgramSequenceReference ctx binding.Id) position 64 accumulator with
+    let originalCtx = context revision (psg reference.Id) accumulator
+    let ctx = if defect = "foreign-graph" then { originalCtx with Graph = { graph with Edges = List.rev graph.Edges } |> prepareSource |> publish } else originalCtx
+    let position = if defect = "foreign-focus" then Zipper.create revision (psg binding.Id) |> Option.get else ctx.Zipper
+    match matchAt (Alex.Patterns.SequencePatterns.pProgramSequenceReference ctx (psg binding.Id)) position 64 accumulator with
     | Result.Error _ -> ()
     | result -> failwithf "Expected source authority refusal: %A" result
     Assert.Empty accumulator.AllOps

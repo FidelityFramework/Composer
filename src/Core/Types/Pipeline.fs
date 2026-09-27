@@ -15,7 +15,7 @@ type BackEndInput = {
     Text: string
     /// Exact source writable objects and the witnessed symbol that realizes
     /// each one. A backend still owes placement/capacity correspondence.
-    WritableStorage: (string * BAREWire.PSG.ProgramStorageEntry) list
+    WritableStorage: (string * Fidelity.PSG.ProgramStorageEntry) list
     /// Source compilations carry their current witness correspondence. Isolated
     /// backend components may be unscoped, but cannot enter a backend pipeline.
     Catalog: Core.Types.WitnessArtifacts.Catalog option
@@ -185,9 +185,9 @@ module WitnessedInput =
                     Some $"Selected backend has no boundary ABI realization for '{declaration.Symbol}'"
                 | Alex.Dialects.Core.Types.MLIROp.FuncOp(Alex.Dialects.Core.Types.IntrinsicWriteDecl declaration) ->
                     Some $"Selected backend has no boundary ABI realization for '{declaration.Symbol}'"
-                | Alex.Dialects.Core.Types.MLIROp.SpatialModule(BAREWire.PSG.SpatialModuleWitness.Hardware declaration) ->
+                | Alex.Dialects.Core.Types.MLIROp.SpatialModule(Fidelity.PSG.SpatialModuleWitness.Hardware declaration) ->
                     Some $"Selected backend has no hardware realization for '{declaration.Name}'"
-                | Alex.Dialects.Core.Types.MLIROp.SpatialModule(BAREWire.PSG.SpatialModuleWitness.Kernel declaration) ->
+                | Alex.Dialects.Core.Types.MLIROp.SpatialModule(Fidelity.PSG.SpatialModuleWitness.Kernel declaration) ->
                     Some $"Selected backend has no kernel realization for '{declaration.Name}'"
                 | _ -> None)
             |> function

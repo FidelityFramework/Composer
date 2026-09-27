@@ -12,6 +12,9 @@ open Alex.Traversal.NanopassArchitecture
 module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
 module Zipper = Alex.Traversal.PSGZipper
 module Catalog = Core.WitnessArtifacts
+module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
+
+let private psg = Fixtures.psg
 
 let private boundaryFixtureWith tail =
     let source = """module PublishedForeign
@@ -33,12 +36,13 @@ let combineDescriptor: Expr<FunctionDescriptor> = <@ {
     let boundary = Publication.tryBoundary graph |> Result.defaultWith failwith
     let declaration = Assert.Single boundary.Imports.Values
     let call = Assert.Single boundary.Calls.Values
-    graph, declaration, call
+    // Published once: every consumer in a test receives this revision.
+    graph, Fixtures.publish graph, declaration, call
 
 let private boundaryFixture () =
     boundaryFixtureWith "[<EntryPoint>]\nlet main _ = combine (-11) 7\n"
 
-let private position graph id = Zipper.create graph id |> Option.defaultWith (fun () -> failwith "Missing source occurrence")
+let private position graph id = Zipper.create graph (psg id) |> Option.defaultWith (fun () -> failwith "Missing source occurrence")
 
 let private recalledBoundary (call: BoundaryCall) wrongType =
     let accumulator = MLIRAccumulator.empty ()
@@ -49,7 +53,7 @@ let private recalledBoundary (call: BoundaryCall) wrongType =
             | None, BoundaryScalar.Integer(bits, _) -> bits
             | None, BoundaryScalar.Boolean -> 1
         let ty = TInt(IntWidth(if wrongType && ordinal = 0 then bits + 1 else bits))
-        MLIRAccumulator.bindNode operand.Actual (Arg ordinal) ty accumulator
+        MLIRAccumulator.bindNode (psg operand.Actual) (Arg ordinal) ty accumulator
         Arg ordinal, ty)
     accumulator, parameters
 
@@ -67,21 +71,21 @@ let ``foreign declarations retain their published symbols without repair attribu
 
 [<Fact>]
 let ``catalog retains published boundary signedness when portable types are identical`` () =
-    let graph, declaration, _ = boundaryFixture ()
-    let operation = MLIROp.FuncOp(FuncOp.BoundaryFuncDecl declaration)
+    let _, graph, declaration, _ = boundaryFixture ()
+    let operation = MLIROp.FuncOp(FuncOp.BoundaryFuncDecl (Published.mapBoundaryImport declaration))
     let text = serialize [operation]
-    let scope = Catalog.beginWholeGraphWitness graph
+    let scope = Alex.Correspondence.beginWholeGraphWitness graph
     let catalog =
         Catalog.create scope Core.Types.WitnessArtifacts.TargetModuleActivation [] [operation] text []
         |> Result.defaultWith failwith
-    Assert.Equal(Some declaration, (Assert.Single catalog.Units.Head.Imports).Boundary)
+    Assert.Equal(Some (Published.mapBoundaryImport declaration), (Assert.Single catalog.Units.Head.Imports).Boundary)
     let changed =
         { declaration with
             Parameters = declaration.Parameters |> List.map (fun (formal, scalar) ->
                 formal, match scalar with BoundaryScalar.Integer(bits, sign) -> BoundaryScalar.Integer(bits, not sign) | other -> other) }
-    let changedOperation = MLIROp.FuncOp(FuncOp.BoundaryFuncDecl changed)
-    let erased = MLIROp.FuncOp(FuncDecl(declaration.Symbol, BoundaryAbi.parameters declaration,
-                                       BoundaryAbi.results declaration, FuncVisibility.Private, []))
+    let changedOperation = MLIROp.FuncOp(FuncOp.BoundaryFuncDecl (Published.mapBoundaryImport changed))
+    let erased = MLIROp.FuncOp(FuncDecl(declaration.Symbol, BoundaryAbi.parameters (Published.mapBoundaryImport declaration),
+                                       BoundaryAbi.results (Published.mapBoundaryImport declaration), FuncVisibility.Private, []))
     for changedOperation in [changedOperation; erased] do
         Assert.Equal(text, serialize [changedOperation])
         match Catalog.create scope Core.Types.WitnessArtifacts.TargetModuleActivation [] [changedOperation] text [] with
@@ -90,10 +94,10 @@ let ``catalog retains published boundary signedness when portable types are iden
 
 [<Fact>]
 let ``backend without a boundary realization refuses before its implementation runs`` () =
-    let graph, declaration, _ = boundaryFixture ()
-    let operations = [MLIROp.FuncOp(BoundaryFuncDecl declaration)]
+    let _, graph, declaration, _ = boundaryFixture ()
+    let operations = [MLIROp.FuncOp(BoundaryFuncDecl (Published.mapBoundaryImport declaration))]
     let text = serialize operations
-    let catalog = Catalog.create (Catalog.beginWholeGraphWitness graph)
+    let catalog = Catalog.create (Alex.Correspondence.beginWholeGraphWitness graph)
                       Core.Types.WitnessArtifacts.TargetModuleActivation [] operations text [] |> Result.defaultWith failwith
     let input: Core.Types.Pipeline.BackEndInput =
         { Operations = operations; Text = text; PointerBits = Ok 64; ModuleName = Some "foreign_declarations"
@@ -118,17 +122,17 @@ let ``unrealized aggregate byval metadata cannot serialize as a foreign declarat
 
 [<Fact>]
 let ``published import and ordered scalar call witness separately and verify as portable MLIR`` () =
-    let graph, declaration, call = boundaryFixture ()
+    let _, graph, declaration, call = boundaryFixture ()
     let imports =
         match Fixtures.matchAt Alex.Patterns.PlatformPatterns.pBoundaryImports (position graph declaration.Scope) 64 (MLIRAccumulator.empty ()) with
         | Result.Ok (operations, _) -> operations
         | Result.Error reason -> failwith reason
     match Assert.Single imports with
     | MLIROp.FuncOp(FuncOp.BoundaryFuncDecl published) ->
-        Assert.Equal<BoundaryImport>(declaration, published)
+        Assert.Equal<Fidelity.PSG.BoundaryImport>(Published.mapBoundaryImport declaration, published)
         Assert.Equal("combine", published.Symbol)
-        Assert.Equal<BoundaryScalar list>([BoundaryScalar.Integer(32, true); BoundaryScalar.Integer(32, true)], published.Parameters |> List.map snd)
-        Assert.Equal(Some (BoundaryScalar.Integer(32, true)), published.Result)
+        Assert.Equal<Fidelity.PSG.BoundaryScalar list>([BoundaryScalar.Integer(32, true); BoundaryScalar.Integer(32, true)] |> List.map Published.mapBoundaryScalar, published.Parameters |> List.map snd)
+        Assert.Equal(Some (Published.mapBoundaryScalar (BoundaryScalar.Integer(32, true))), published.Result)
     | other -> failwithf "Expected published module import, got %A" other
     let operands, parameters = recalledBoundary call false
     let operations, result =
@@ -142,8 +146,8 @@ let ``published import and ordered scalar call witness separately and verify as 
     let expectedActuals = call.Arguments |> List.mapi (fun ordinal operand ->
         { SSA = match operand.Adaptation with
                 | Some published ->
-                    let settled, value = meetFor graph call.Site operand.Actual |> Option.defaultWith (fun () -> failwith "Missing canonical boundary meet")
-                    Assert.Equal<Meet>(published, settled)
+                    let settled, value = meetFor graph (psg call.Site) (psg operand.Actual) |> Option.defaultWith (fun () -> failwith "Missing canonical boundary meet")
+                    Assert.Equal<Fidelity.PSG.Meet>(Published.mapMeet published, settled)
                     value
                 | None -> Arg ordinal
           Type = TInt(IntWidth 32) })
@@ -159,7 +163,7 @@ let ``published import and ordered scalar call witness separately and verify as 
 
 [<Fact>]
 let ``boundary witness refuses mismatched physical operands instead of adapting by inspection`` () =
-    let graph, _, call = boundaryFixture ()
+    let _, graph, _, call = boundaryFixture ()
     let operands, _ = recalledBoundary call true
     match Fixtures.matchAt Alex.Patterns.PlatformPatterns.pBoundaryCall (position graph call.Site) 64 operands with
     | Result.Error reason -> Assert.Contains("disagrees", reason)
@@ -167,28 +171,31 @@ let ``boundary witness refuses mismatched physical operands instead of adapting 
 
 [<Fact>]
 let ``boundary witnessing never republishes an invalidated source graph`` () =
-    let graph, declaration, _ = boundaryFixture ()
+    let graph, _, _, _ = boundaryFixture ()
     let draft = Fixtures.unpublished graph
-    match Fixtures.matchAt Alex.Patterns.PlatformPatterns.pBoundaryImports (position draft declaration.Scope) 64 (MLIRAccumulator.empty ()) with
+    // Alex receives a revision. The invalidated graph is refused where a
+    // revision would be published, so no witness ever holds it.
+    match Fixtures.tryPublish draft with
     | Result.Error reason -> Assert.Contains("source witness projection", reason)
     | Result.Ok _ -> failwith "Witness repaired missing source publication"
 
 [<Fact>]
 let ``declaration scope is witnessed once independently of runtime reachability`` () =
-    let original, declaration, _ = boundaryFixture ()
+    let original, _, declaration, _ = boundaryFixture ()
     let owner = original.Nodes[declaration.Scope]
     let draft = { Fixtures.unpublished original with Nodes = original.Nodes.Add(owner.Id, { owner with IsReachable = false }) }
     let graph =
         match Publication.prepare draft with
-        | Result.Ok graph -> graph
+        | Result.Ok graph -> Fixtures.publish graph
         | Result.Error reasons -> failwithf "Source did not admit declaration scope: %A" reasons
+    let declarationScope = psg declaration.Scope
     let witnessed = ResizeArray<Zipper.PSGZipper>()
     // Isolate scheduling and scope routing; unrelated source occurrences do not
     // claim that their expressions have been physically composed by this test.
     let scopeWitness: Nanopass =
         { Name = "BoundaryScopeComponent"
           Witness = fun context node ->
-              if node.Id = declaration.Scope then
+              if node.Id = declarationScope then
                   witnessed.Add context.Zipper
                   Alex.Witnesses.StructuralWitness.nanopass.Witness context node
               else { InlineOps = []; TopLevelOps = []; Result = TRVoid } }
@@ -199,28 +206,28 @@ let ``declaration scope is witnessed once independently of runtime reachability`
     Assert.Empty accumulator.Errors
     let scopeCoverage =
         Alex.Traversal.CoverageValidation.validateCoverage graph visited.Value
-        |> List.filter (fun diagnostic -> diagnostic.NodeId = Some declaration.Scope)
+        |> List.filter (fun diagnostic -> diagnostic.NodeId = Some declarationScope)
     Assert.Empty scopeCoverage
-    let missingImportScope = Alex.Traversal.CoverageValidation.validateCoverage graph (visited.Value.Remove declaration.Scope)
-    Assert.Contains(missingImportScope, fun diagnostic -> diagnostic.NodeId = Some declaration.Scope)
+    let missingImportScope = Alex.Traversal.CoverageValidation.validateCoverage graph (visited.Value.Remove declarationScope)
+    Assert.Contains(missingImportScope, fun diagnostic -> diagnostic.NodeId = Some declarationScope)
     let occurrence = Assert.Single witnessed
-    Assert.Same(graph.Nodes[declaration.Scope], occurrence.Focus)
+    Assert.Same(graph.Nodes[declarationScope], occurrence.Focus)
     Assert.Same(graph, occurrence.Graph)
     match Assert.Single (ScopeContext.getOps root.Value) with
-    | MLIROp.FuncOp(FuncOp.BoundaryFuncDecl published) -> Assert.Equal<BoundaryImport>(declaration, published)
+    | MLIROp.FuncOp(FuncOp.BoundaryFuncDecl published) -> Assert.Equal<Fidelity.PSG.BoundaryImport>(Published.mapBoundaryImport declaration, published)
     | other -> failwithf "Expected one module import at its declared occurrence, got %A" other
 
 [<Fact>]
 let ``source scalar boundary traverses the complete witness registry`` () =
-    let graph, declaration, call = boundaryFixture ()
+    let _, graph, declaration, call = boundaryFixture ()
     let coeffects = Fixtures.coeffects graph 64
     let registry = Alex.Traversal.WitnessRegistry.createRegistry coeffects.TargetPlatform
-    let accumulator = executeNanopasses registry graph coeffects None
+    let accumulator = executeNanopasses registry graph coeffects
     Assert.Empty accumulator.Errors
     let placeholderDefinitions = accumulator.EmittedDefinitions |> List.choose (fun definition ->
         match definition.Operation with
         | MLIROp.FuncOp(FuncOp.FuncDef(symbol, _, _, _, _))
-            when List.contains definition.Occurrence.Focus.Id declaration.DeclarationPath ->
+            when List.contains definition.Occurrence.Focus.Id (List.map psg declaration.DeclarationPath) ->
             Some (definition.Occurrence.Focus.Id, symbol)
         | _ -> None)
     Assert.Empty placeholderDefinitions
@@ -244,8 +251,8 @@ let ``source scalar boundary traverses the complete witness registry`` () =
     Assert.Equal(negative, source)
     Assert.Equal(TInt(IntWidth 8), fromType)
     Assert.Equal(TInt(IntWidth 32), toType)
-    let publishedMeet, canonicalExtension = meetFor graph call.Site call.Arguments.Head.Actual |> Option.defaultWith (fun () -> failwith "Missing source boundary meet")
-    Assert.Equal(call.Arguments.Head.Adaptation, Some publishedMeet)
+    let publishedMeet, canonicalExtension = meetFor graph (psg call.Site) (psg call.Arguments.Head.Actual) |> Option.defaultWith (fun () -> failwith "Missing source boundary meet")
+    Assert.Equal(call.Arguments.Head.Adaptation |> Option.map Published.mapMeet, Some publishedMeet)
     Assert.Equal(canonicalExtension, extension)
     Assert.Equal<Val>({ SSA = extension; Type = TInt(IntWidth 32) }, actualValues[0])
     let positive, positiveType = constant 7L
@@ -259,25 +266,24 @@ let ``source scalar boundary traverses the complete witness registry`` () =
         result
     Assert.Equal<Val>({ SSA = positiveAtCall; Type = TInt(IntWidth 32) }, actualValues[1])
     let callResult = Assert.Single resultValues
-    let canonicalResult = Alex.Traversal.Values.resultOf coeffects.TargetPlatform graph (Zipper.enclosingLambdaIds (position graph call.Site)) call.Site
+    let canonicalResult = Alex.Traversal.Values.resultOf coeffects.TargetPlatform graph (Zipper.enclosingLambdaIds (position graph call.Site)) (psg call.Site)
     Assert.Equal(canonicalResult, callResult.SSA)
     let text = serialize operations
     MlirComponentTests.mlirOpt ["--verify-each"] text |> ignore
 
 [<Fact>]
 let ``external declaration supplied as a callback crosses the production witness boundary`` () =
-    let graph, declaration, _ = boundaryFixtureWith """
+    let _, graph, declaration, _ = boundaryFixtureWith """
 let invoke callback = callback (-11) 7
 [<EntryPoint>]
 let main _ = invoke combine
 """
     let witnessed, libraries =
-        MiddleEnd.MLIRGeneration.generate graph graph.Platform.Value Core.Types.Dialects.Console
-            Core.Types.Dialects.CPU None |> Result.defaultWith failwith
+        Fixtures.witness graph Core.Types.Dialects.CPU None Set.empty None |> Result.defaultWith failwith
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
     Assert.Contains(declaration.Library, libraries)
     let imports = witnessed.Operations |> List.choose (function MLIROp.FuncOp(BoundaryFuncDecl imported) -> Some imported | _ -> None)
-    Assert.Equal<BoundaryImport>(declaration, Assert.Single imports)
+    Assert.Equal<Fidelity.PSG.BoundaryImport>(Published.mapBoundaryImport declaration, Assert.Single imports)
     let calls = witnessed.Operations |> List.collect (Catalog.flatten >> Seq.toList) |> List.choose (function
         | MLIROp.FuncOp(FuncCall(_, symbol, arguments)) when symbol = declaration.Symbol -> Some arguments
         | _ -> None)

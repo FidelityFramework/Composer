@@ -88,9 +88,9 @@ let ``actual string conversions retain independent snapshot storage before subse
         | MemoryWitnessOperation.ArrayAccess { Value=Some value } as operation -> Some(value,operation)
         | _ -> None) |> Seq.toList
     Assert.NotEmpty writes
-    let proof = Core.ProofDispatch.dischargeSource graph None |> Result.defaultWith failwith
-    let witnessed,_ = MiddleEnd.MLIRGeneration.generateWithLinkedLibrariesAndProof graph graph.Platform.Value
-                          Core.Types.Dialects.DeploymentMode.Console Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
+    let revision = Fixtures.publishWith graph.Platform.Value graph
+    let proof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
+    let witnessed,_ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
     MlirComponentTests.mlirOpt ["--verify-each"] witnessed.Text |> ignore
     Assert.DoesNotContain("@memcpy",witnessed.Text)

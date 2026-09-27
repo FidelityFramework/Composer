@@ -9,6 +9,13 @@ These are owner requirements for all work in this repository.
   Elements/Patterns/Witnesses. Do not add semantic analysis, recursive emission,
   post-witness repair, declaration hoisting, or MLIR-to-MLIR transforms to the
   middle end. Emit declarations at their settled scope directly.
+- The only thing transferred to Alex is the PSG. Alex is its own project
+  (`../Alex`) and Composer holds no middle-end source. CCS publishes one
+  revision as a value of `Fidelity.PSG`. Composer, as orchestrator, obtains it
+  and hands it to Alex (`src/Core/Witnessing.fs`). Alex opens no CCS namespace
+  and calls no CCS function. If Alex needs a fact it cannot read, either the
+  PSG is not fully elaborated and saturated, or Alex is duplicating Baker's
+  work. There are no exceptions.
 - Remove all custom MLIR plugins, their loaders, pass injection, environment
   discovery and compatibility dependencies. Do not restore deleted plugin
   repositories or retain a plugin until its callers are migrated.
@@ -21,7 +28,10 @@ These are owner requirements for all work in this repository.
 - Report actual compiler revisions, scope, failures and unrun gates. A compiler
   build or focused pass is not completion of a feature area.
 
-`build/WitnessArchitecture.targets` rejects plugin-loading references and the
-retired middle-end rewrite entry points during every Composer compilation.
-These mechanical checks supplement architectural review; changing names does
-not make a prohibited design acceptable.
+`build/WitnessArchitecture.targets` rejects plugin-loading references and any
+source under `src/MiddleEnd` during every Composer compilation. The retired
+middle-end rewrite entry points are rejected where Alex now resides, by
+`../Alex/build/Boundary.targets`, which also rejects any reference from Alex to
+the compiler service. `../Fidelity.PSG/build/Contract.targets` rejects the same
+from the contract. These mechanical checks supplement architectural review;
+changing names does not make a prohibited design acceptable.

@@ -205,19 +205,13 @@ src/
 ├── FrontEnd/               Calls CCS project checking
 ├── CCS.Editor/             Versioned compiler projection and proof dispatch
 ├── Lattice.Server/         Editor transport and scheduling
-├── MiddleEnd/
-│   ├── MLIRGeneration.fs   Alex ingress, validation and serialization
-│   └── Alex/
-│       ├── Dialects/       Physical operations/types and serialization
-│       ├── CodeGeneration/ Type and callable-symbol mapping
-│       ├── Traversal/      Huet context, derived values, traversal and coverage
-│       ├── XParsec/        Graph observation combinators
-│       ├── Elements/       Atomic physical operations
-│       ├── Patterns/       Composed admitted forms
-│       ├── Witnesses/      Context-pulled graph observation
-│       └── Pipeline/       Post-witness declaration collection
 └── BackEnd/                Selected target realization and artifacts
 ```
+
+Alex, the witness stage, is its own project in the companion Alex repository.
+Composer references it and holds no middle-end source. The compiler service
+publishes one revision of the graph as a value of `Fidelity.PSG`, and
+`Core/Witnessing.fs` hands that revision to Alex.
 
 Baker, graph construction and owning semantic analyses are in the companion
 [Clef repository](https://github.com/FidelityFramework/clef), not an additional

@@ -8,7 +8,7 @@ open System.IO
 open System.Runtime.InteropServices
 open System.Text
 open BAREWire.Platform
-open BAREWire.PSG
+open Fidelity.PSG
 
 type RegionPlan = {
     Section: string

@@ -9,6 +9,7 @@ open Clef.Compiler.PSGSaturation.SemanticGraph.Types
 open Alex.Dialects.Core.Types
 open Alex.Dialects.Core.Serialize
 open Core.Types.Pipeline
+module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
 
 let private context =
     { Timing = Core.Timing.silent(); OutputPath = "unused"; IntermediatesDir = None
@@ -30,7 +31,7 @@ let private input operations =
     { Operations = operations; PointerBits = Ok 64; ModuleName = Some "boundary_abi"
       Text = moduleToString (Ok 64) "boundary_abi" operations; WritableStorage = []; Catalog = None }
 
-let private checkedInput declaration = input [MLIROp.FuncOp(BoundaryFuncDecl declaration)]
+let private checkedInput declaration = input [MLIROp.FuncOp(BoundaryFuncDecl (Published.mapBoundaryImport declaration))]
 let private good = Result.defaultWith failwith
 
 [<Theory>]
@@ -95,7 +96,8 @@ let ``admitted signed and unsigned 32 and 64 bit carriers interoperate with C in
     let operations = contracts |> List.collect (fun (suffix, bits, signed) ->
         let scalar = BoundaryScalar.Integer(bits, signed)
         let declaration = { declaration scalar with Symbol = "external_" + suffix; Parameters = [NodeId 4, scalar; NodeId 5, scalar] }
-        let ty = BoundaryAbi.scalarType scalar
+        let ty = BoundaryAbi.scalarType (Published.mapBoundaryScalar scalar)
+        let declaration = Published.mapBoundaryImport declaration
         let result = { SSA = V(20, 0); Type = ty }
         [ MLIROp.FuncOp(BoundaryFuncDecl declaration)
           MLIROp.FuncOp(FuncDef("invoke_" + suffix, [Arg 0, ty; Arg 1, ty], [ty],

@@ -2,7 +2,7 @@
 /// Baker already owns declarations, signedness, ranges and adaptation proofs.
 module BackEnd.LLVM.BoundaryAdmission
 
-open BAREWire.PSG
+open Fidelity.PSG
 open Alex.Dialects.Core.Types
 open Core.Types.Pipeline
 

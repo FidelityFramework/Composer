@@ -7,6 +7,7 @@ open Clef.Compiler.NativeTypedTree.NativeTypes
 open Clef.Compiler.PSGSaturation.SemanticGraph.Types
 open Alex.Dialects.Core.Types
 module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
+module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
 
 let private authority = """module HardwareAuthority
 type PlatformDescription = { Id: string }
@@ -40,12 +41,14 @@ let private platform : PlatformContext =
       Predicates=Map.empty; FreestandingStartup=None; SubstrateKind=Some SubstrateKind.FPGA; RuntimeModel=None
       AvailableMemorySpaces=[]; DefaultMemorySpace=None; ClockFrequencyMhz=Some 100; NsPerWeightUnit=Some 1.6 }
 
-let private check declaration =
+let private checkProgram declaration source =
     let parse text path =
         match parseStringWithDefaults text path with
         | ParseSuccess value -> value
         | ParseError errors -> failwithf "Hardware fixture parse failed: %A" errors
-    checkParsedInputsWithPlatform [parse declaration "hardware-authority.clef"; parse program "hardware-program.clef"] (Some platform)
+    checkParsedInputsWithPlatform [parse declaration "hardware-authority.clef"; parse source "hardware-program.clef"] (Some platform)
+
+let private check declaration = checkProgram declaration program
 
 let private admitted = lazy (
     let checkedSource = check authority
@@ -81,12 +84,12 @@ let ``source hardware contract retains reset pins and exact Step declaration`` (
     Assert.Contains(plan.ClockDeclaration,plan.Participants)
     Assert.Contains(plan.ResetDeclaration,plan.Participants)
     Assert.DoesNotContain(plan.StepBinding,plan.MetadataOnly)
-    let proof = Core.ProofDispatch.dischargeSource graph None |> Result.defaultWith failwith
-    let witnessed,_ = MiddleEnd.MLIRGeneration.generateWithLinkedLibrariesAndProof graph graph.Platform.Value
-                          Core.Types.Dialects.DeploymentMode.Library Core.Types.Dialects.FPGA None Set.empty (Some proof) |> Result.defaultWith failwith
+    let revision = Alex.Tests.Fixtures.publishWith graph.Platform.Value graph
+    let proof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
+    let witnessed,_ = Alex.Tests.Fixtures.witness revision Core.Types.Dialects.FPGA None Set.empty (Some proof) |> Result.defaultWith failwith
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
-    let plans = witnessed.Operations |> List.choose (function MLIROp.SpatialModule(SpatialModuleWitness.Hardware value) -> Some value | _ -> None)
-    Assert.Equal<HardwareModuleWitness list>([plan],plans)
+    let plans = witnessed.Operations |> List.choose (function MLIROp.SpatialModule(Fidelity.PSG.SpatialModuleWitness.Hardware value) -> Some value | _ -> None)
+    Assert.Equal<Fidelity.PSG.HardwareModuleWitness list>([Published.mapHardwareModuleWitness plan],plans)
     Assert.DoesNotContain("seq.compreg",witnessed.Text)
     let realized = BackEnd.CIRCT.HardwareRealization.realize witnessed |> Result.defaultWith failwith
     let checkedText = circtOpt realized.Text
@@ -137,3 +140,25 @@ let ``absent reset cannot acquire power on behavior in a witness`` () =
     match Clef.Compiler.PSGSaturation.SemanticGraph.SpatialPublication.project result.Graph with
     | Error failures -> Assert.Contains(failures,fun failure -> failure.Reason.Contains("reset",System.StringComparison.OrdinalIgnoreCase))
     | Ok _ -> failwith "Missing reset declaration acquired invented hardware semantics."
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``an output component without a pin cannot leave the hardware plan`` nested =
+    let declared, returned =
+        if nested then
+            "type Inner = { Busy: bool }\ntype Outputs = { [<Pin(\"led\")>] Led: bool; Status: Inner }",
+            "{ Led = state.On; Status = { Busy = state.On } })"
+        else
+            "type Outputs = { [<Pin(\"led\")>] Led: bool; Busy: bool }",
+            "{ Led = state.On; Busy = state.On })"
+    let unpinned =
+        program.Replace("type Outputs = { [<Pin(\"led\")>] Led: bool }", declared)
+               .Replace("{ Led = state.On })", returned)
+    Assert.Contains(declared, unpinned)
+    Assert.Contains(returned, unpinned)
+    let result = checkProgram authority unpinned
+    match Clef.Compiler.PSGSaturation.SemanticGraph.SpatialPublication.project result.Graph with
+    | Error failures ->
+        Assert.Contains(failures, fun failure -> failure.Reason.Contains "Output field 'Busy' has no declared physical pin.")
+    | Ok _ -> failwith "An unpinned output component was dropped from the published plan."

@@ -51,7 +51,8 @@ let private fixture () =
 
 [<Fact>]
 let ``program slot initialization consumes the declared writable authority`` () =
-    let graph, binding = fixture ()
+    let source, binding = fixture ()
+    let graph, binding = publish source, psg binding
     let accumulator = MLIRAccumulator.empty ()
     let focus = Zipper.create graph binding |> require "Missing slot fixture"
     let ty = TInt(IntWidth 1)
@@ -81,6 +82,8 @@ let ``missing or mismatched authority preserves slot intent and emits no storage
         else None)
     let graph = { graph with Edges = edges }
     Assert.True(Startup.isSlotBinding graph binding)
+    // The edited source is prepared and published as the one revision the Pattern receives.
+    let graph, binding = graph |> prepareSource |> publish, psg binding
     let accumulator = MLIRAccumulator.empty ()
     let focus = Zipper.create graph binding |> require "Missing slot fixture"
     match matchAt (pGlobalSlotInit binding "program_slot" (Arg 0) (TInt(IntWidth 1))) focus 64 accumulator with
@@ -151,20 +154,22 @@ let ``program callable references retain distinct measured instances through pas
     Assert.Equal((snd instances[0]).Carrier.Implementation, (snd instances[1]).Carrier.Implementation)
     Assert.NotEqual((snd instances[0]).Allocation, (snd instances[1]).Allocation)
     Assert.Equal((snd instances[0]).Allocation, (snd instances[2]).Allocation)
+    // Published once: every reference is witnessed in this revision.
+    let revision = publish graph
     for binding, instance in instances do
         let references = graph.Nodes.Values |> Seq.filter (fun node ->
             node.IsReachable && match node.Kind with SemanticKind.VarRef(_, Some id) -> id = binding.Id | _ -> false) |> Seq.toList
         Assert.NotEmpty references
         for reference in references do
             let accumulator = MLIRAccumulator.empty ()
-            let ctx = callableContext graph reference.Id accumulator
-            let output = Alex.Witnesses.VarRefWitness.nanopass.Witness ctx reference
+            let ctx = callableContext revision (psg reference.Id) accumulator
+            let output = Alex.Witnesses.VarRefWitness.nanopass.Witness ctx ctx.Zipper.Focus
             let callable =
                 match output.Result with TRCallable value -> value | other -> failwithf "Expected program callable: %A; %A" other output.InlineOps
-            Assert.Equal(reference.Id, (Alex.Traversal.CallableOperands.carrier callable).Occurrence)
+            Assert.Equal(psg reference.Id, (Alex.Traversal.CallableOperands.carrier callable).Occurrence)
             match output.InlineOps with
             | [MLIROp.MemRefOp(MemRefOp.GetGlobal(_, name, _)); MLIROp.FuncOp _] ->
-                Assert.Equal(Alex.Patterns.MemoryPatterns.staticValueName instance.Allocation.Value, name)
+                Assert.Equal(Alex.Patterns.MemoryPatterns.staticValueName (psg instance.Allocation.Value), name)
             | operations -> failwithf "Expected descriptor access and function value: %A" operations
             Assert.Empty output.TopLevelOps
             Assert.Empty(MLIRAccumulator.drainPendingStaticGlobals accumulator)
@@ -186,11 +191,14 @@ let ``program callable witness retracts with its exact source authority`` defect
         | "startup" -> { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.ProgramValue) }
         | "destination" -> { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.EnvironmentResultCall) }
         | _ -> original
+    // An edited source is prepared again; each graph reaches the Pattern as the
+    // revision published from it, and a foreign graph is another revision.
+    let revision = (if obj.ReferenceEquals(graph, original) then graph else prepareSource graph) |> publish
     let accumulator = MLIRAccumulator.empty ()
-    let current = callableContext graph reference.Id accumulator
-    let ctx = if defect = "foreign-graph" then { current with Graph = { graph with Edges = graph.Edges |> List.rev } } else current
-    let position = if defect = "foreign-occurrence" then Zipper.create graph binding.Id |> Option.get else ctx.Zipper
-    match matchAt (Alex.Patterns.CallablePatterns.pProgramCallableReference ctx binding.Id) position 64 accumulator with
+    let current = callableContext revision (psg reference.Id) accumulator
+    let ctx = if defect = "foreign-graph" then { current with Graph = { graph with Edges = graph.Edges |> List.rev } |> prepareSource |> publish } else current
+    let position = if defect = "foreign-occurrence" then Zipper.create revision (psg binding.Id) |> Option.get else ctx.Zipper
+    match matchAt (Alex.Patterns.CallablePatterns.pProgramCallableReference ctx (psg binding.Id)) position 64 accumulator with
     | Result.Error _ -> ()
     | result -> failwithf "Expected stale or foreign source authority rejection: %A" result
     Assert.Empty accumulator.AllOps
@@ -198,7 +206,8 @@ let ``program callable witness retracts with its exact source authority`` defect
 
 [<Fact>]
 let ``writable declaration correspondence retains exact source identity and type`` () =
-    let graph, binding = fixture ()
+    let source, binding = fixture ()
+    let graph, binding = publish source, psg binding
     let accumulator = MLIRAccumulator.empty ()
     let focus = Zipper.create graph binding |> require "Missing slot fixture"
     let ty = TInt(IntWidth 1)
@@ -213,7 +222,7 @@ let ``writable declaration correspondence retains exact source identity and type
         match declaration with
         | MLIROp.GlobalMemref(_, _, Some entry) -> entry
         | other -> failwithf "Expected exact storage authority: %A" other
-    Assert.Equal(ProgramStorageIdentity.BindingSlot binding, entry.Identity)
+    Assert.Equal(Fidelity.PSG.ProgramStorageIdentity.BindingSlot binding, entry.Identity)
     match validate (declaration :: ops) with
     | Ok [name, held] -> Assert.Equal("owned_slot", name); Assert.Equal(entry, held)
     | other -> failwithf "Expected complete inventory correspondence: %A" other
@@ -229,16 +238,18 @@ let ``writable declaration correspondence retains exact source identity and type
         match validate changed with
         | Result.Error _ -> ()
         | Ok _ -> failwith "A missing, duplicate, stale or differently typed writable declaration was admitted"
-    let staleEdges = graph.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.ProgramValue)
-    let stale = { graph with Edges = staleEdges }
+    let staleEdges = source.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.ProgramValue)
+    // The edited source is prepared and published as the revision validated.
+    let stale = { source with Edges = staleEdges } |> prepareSource |> publish
     match Alex.Traversal.StaticStorageValidation.validateWritable arch stale (declaration :: ops) with
     | Result.Error _ -> ()
     | Ok _ -> failwith "Removed startup/storage authority retained native permission"
 
 [<Fact>]
 let ``writable declaration deduplication rejects conflicting identity and type`` () =
-    let graph, binding = fixture ()
-    let entry = graph.Codata.Value.ProgramStorage.Entries[ProgramStorageIdentity.BindingSlot binding]
+    let source, binding = fixture ()
+    let graph = publish source
+    let entry = graph.Codata.ProgramStorage.Entries[Fidelity.PSG.ProgramStorageIdentity.BindingSlot (psg binding)]
     let accumulator = MLIRAccumulator.empty ()
     let ty = TMemRefStatic(1, TInt(IntWidth 1))
     MLIRAccumulator.tryEmitGlobalMemref "one" ty (Some entry) accumulator

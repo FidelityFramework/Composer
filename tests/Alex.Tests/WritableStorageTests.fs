@@ -19,11 +19,15 @@ let private space: MemorySpace =
       Alignment = 4096; Granularity = 4096; Growth = Growth.Fixed
       Access = Access.ReadWrite; Base = None; Notes = ""; MapKind = ""; Since = ""; Until = "" }
 
-let private entry id: ProgramStorageEntry =
+let private sourceEntry id: ProgramStorageEntry =
     { Identity = ProgramStorageIdentity.BindingSlot(NodeId id)
       SourceType = Types.boolType; Shape = ProgramStorageShape.Scalar SettledSlot.Bool
       Bytes = 1; Alignment = 1; SpaceNode = NodeId 1; Space = space
       Participants = Set.ofList [NodeId 1; NodeId id] }
+
+/// The entry as a backend receives it.
+let private entry id: Fidelity.PSG.ProgramStorageEntry =
+    Clef.Compiler.PSGSaturation.Publication.RevisionMappers.mapProgramStorageEntry (sourceEntry id)
 
 let private globals = ["owned_first", entry 101; "owned_second", entry 102]
 
@@ -104,7 +108,7 @@ let ``backend correspondence rejects foreign targets and ambiguous section owner
     Assert.True((plan "x86_64-unknown-freebsd" globals).IsError)
     let sram = globals |> List.map (fun (name, held) -> name, { held with Space = { space with Kind = MemoryKind.Sram } })
     Assert.True((plan target sram).IsError)
-    let split = globals |> List.mapi (fun index (name, held) -> name, { held with SpaceNode = NodeId(index + 1) })
+    let split = globals |> List.mapi (fun index (name, held) -> name, { held with SpaceNode = Fixtures.psg (NodeId(index + 1)) })
     Assert.True((plan target split).IsError)
 
 [<Fact>]

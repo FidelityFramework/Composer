@@ -52,7 +52,7 @@ let private fixture saturated =
     Assert.Empty residuals
     prepareSource { raw with Codata = lazy { codata with CallableCarriers = carriers } }, [first; second]
 
-let private context (graph: SemanticGraph) site operands =
+let private context (graph: Fidelity.PSG.Revision) site operands =
     let rootScope = ref (ScopeContext.root ())
     let scope = ref (ScopeContext.createChild rootScope.Value FunctionLevel)
     let visited = ref Set.empty
@@ -66,20 +66,22 @@ let private context (graph: SemanticGraph) site operands =
 [<InlineData(false)>]
 [<InlineData(true)>]
 let ``ordinary and saturated calls preserve resolved identity across equal local names`` saturated =
-    let graph, functions = fixture saturated
+    let source, functions = fixture saturated
+    // Published once: both scopes are witnessed in this revision.
+    let graph = publish source
     let symbols =
         functions |> List.map (fun fn ->
-            let definitionSymbol = lambda graph graph.Nodes[fn.Lambda] false
+            let definitionSymbol = lambda graph graph.Nodes[psg fn.Lambda] false
             let operands = MLIRAccumulator.empty ()
-            MLIRAccumulator.bindNode fn.Argument (Arg 0) (TInt(IntWidth 1)) operands
-            let ctx = context graph fn.Call operands
-            let output = Alex.Witnesses.ApplicationWitness.nanopass.Witness ctx graph.Nodes[fn.Call]
+            MLIRAccumulator.bindNode (psg fn.Argument) (Arg 0) (TInt(IntWidth 1)) operands
+            let ctx = context graph (psg fn.Call) operands
+            let output = Alex.Witnesses.ApplicationWitness.nanopass.Witness ctx graph.Nodes[psg fn.Call]
             match output.Result with
             | TRValue _ -> ()
             | other -> failwithf "Call was not witnessed: %A" other
             let targets = output.InlineOps |> List.choose (function MLIROp.FuncOp(FuncOp.FuncCall(_, target, _)) -> Some target | _ -> None)
             Assert.Equal(definitionSymbol, Assert.Single targets)
-            Assert.Equal(Some definitionSymbol, tryBinding graph fn.Binding)
+            Assert.Equal(Some definitionSymbol, tryBinding graph (psg fn.Binding))
             Assert.Same(graph, ctx.Graph)
             Assert.Empty(ctx.TraversalVisited.Value)
             Assert.Empty(operands.Errors)
@@ -94,24 +96,27 @@ let ``module and external spellings and anonymous closure identities are preserv
     let moduleNode = builder.Create(SemanticKind.ModuleDef("Library", [fn.Binding]), Types.unitType, dummyRange)
     let binding = graph.Nodes[fn.Binding]
     let moduleGraph = { graph with Nodes = graph.Nodes.Add(moduleNode.Id, moduleNode).Add(fn.Binding, { binding with Parent = Some moduleNode.Id }) } |> prepareSource
-    Assert.Equal(Some "Library.read", tryBinding moduleGraph fn.Binding)
-    Assert.Equal("Library.read", lambda moduleGraph moduleGraph.Nodes[fn.Lambda] false)
-    Assert.Equal(Some "Library.read", tryBinding moduleGraph fn.Binding)
-    let externalGraph = { graph with Nodes = graph.Nodes.Add(fn.Binding, { binding with Parent = None }) } |> prepareSource
-    Assert.Equal(Some "read", tryBinding externalGraph fn.Binding)
-    Assert.Equal("read", lambda externalGraph externalGraph.Nodes[fn.Lambda] false)
+    // Each source snapshot below reaches the symbol readers as the revision published from it.
+    let moduleSource = moduleGraph
+    let moduleGraph = publish moduleSource
+    Assert.Equal(Some "Library.read", tryBinding moduleGraph (psg fn.Binding))
+    Assert.Equal("Library.read", lambda moduleGraph moduleGraph.Nodes[psg fn.Lambda] false)
+    Assert.Equal(Some "Library.read", tryBinding moduleGraph (psg fn.Binding))
+    let externalGraph = { graph with Nodes = graph.Nodes.Add(fn.Binding, { binding with Parent = None }) } |> prepareSource |> publish
+    Assert.Equal(Some "read", tryBinding externalGraph (psg fn.Binding))
+    Assert.Equal("read", lambda externalGraph externalGraph.Nodes[psg fn.Lambda] false)
     let original = graph.Nodes[fn.Lambda]
     for key in [ClosureMetadata.LambdaExpression; ClosureMetadata.RequiresClosurePair] do
         let anonymous = { original with Metadata = original.Metadata.Add(key, MetadataValue.Bool true) }
-        let anonymousGraph = { graph with Nodes = graph.Nodes.Add(fn.Lambda, anonymous) } |> prepareSource
-        Assert.Equal(sprintf "lambda_%d" (NodeId.value fn.Lambda), lambda anonymousGraph anonymous true)
+        let anonymousGraph = { graph with Nodes = graph.Nodes.Add(fn.Lambda, anonymous) } |> prepareSource |> publish
+        Assert.Equal(sprintf "lambda_%d" (NodeId.value fn.Lambda), lambda anonymousGraph anonymousGraph.Nodes[psg fn.Lambda] true)
 
     // Native address plans are already settled by CCS. The witness retains that
     // symbol; this local-name projection does not re-resolve native entry plans.
     let addresses = Map.ofList [fn.Call, FunctionPointerPlan.Address("Library.read", fn.Lambda)]
-    let addressGraph = { moduleGraph with Codata = lazy { moduleGraph.Codata.Value with FunctionPointers = addresses } } |> prepareSource
-    let ctx = context addressGraph fn.Call (MLIRAccumulator.empty ())
-    let output = Alex.Witnesses.FunctionPointerWitness.nanopass.Witness ctx addressGraph.Nodes[fn.Call]
+    let addressGraph = { moduleSource with Codata = lazy { moduleSource.Codata.Value with FunctionPointers = addresses } } |> prepareSource |> publish
+    let ctx = context addressGraph (psg fn.Call) (MLIRAccumulator.empty ())
+    let output = Alex.Witnesses.FunctionPointerWitness.nanopass.Witness ctx addressGraph.Nodes[psg fn.Call]
     match output.Result with
     | TRError reason -> Assert.Contains("native function address", reason.Message)
     | other -> failwithf "Native address was emitted without a target ABI contract: %A" other

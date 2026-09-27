@@ -3,7 +3,7 @@
 module BackEnd.CIRCT.HardwareRealization
 
 open System.Globalization
-open BAREWire.PSG
+open Fidelity.PSG
 open Alex.Dialects.Core.Types
 open Alex.Dialects.Core.Serialize
 open Core.Types.Pipeline

@@ -87,6 +87,11 @@ let private fixture () =
         |> prepareSource
     graph, first, second, alias.Id, reference.Id, annotation.Id, block.Id, condition.Id, left.Id, right.Id, choice.Id
 
+/// The fixture as Alex receives it: one revision and its published identities.
+let private publishedFixture () =
+    let source, first, second, alias, reference, annotation, block, condition, left, right, choice = fixture ()
+    publish source, psg first, psg second, psg alias, psg reference, psg annotation, psg block, psg condition, psg left, psg right, psg choice
+
 let private context graph position accumulator =
     let scope = ref (Alex.Traversal.ScopeContext.ScopeContext.root ())
     let visited = ref Set.empty
@@ -103,7 +108,7 @@ let private seed ctx occurrence codeIndex environmentIndex =
 
 [<Fact>]
 let ``passive sequence binding read annotation and block retain the actual pair`` () =
-    let graph, first, _, alias, reference, annotation, block, _, _, _, _ = fixture ()
+    let graph, first, _, alias, reference, annotation, block, _, _, _, _ = publishedFixture ()
     let operands = MLIRAccumulator.empty ()
     let root = Zipper.create graph block |> require "Missing block"
     let original = seed (context graph root operands) first 0 1
@@ -128,7 +133,9 @@ let ``passive sequence binding read annotation and block retain the actual pair`
 
 [<Fact>]
 let ``sequence forward rejects scalar fallback missing flow and wrong occurrence`` () =
-    let graph, first, _, alias, reference, annotation, block, _, _, _, _ = fixture ()
+    let source, first, _, sourceAlias, reference, annotation, block, _, _, _, _ = fixture ()
+    let graph = publish source
+    let first, alias, reference, annotation, block = psg first, psg sourceAlias, psg reference, psg annotation, psg block
     let operands = MLIRAccumulator.empty ()
     let root = Zipper.create graph block |> require "Missing block"
     let position = atChild alias root
@@ -143,17 +150,16 @@ let ``sequence forward rejects scalar fallback missing flow and wrong occurrence
     | Result.Error _ -> ()
     | Result.Ok _ -> failwith "A foreign Huet occurrence was accepted"
     let changed =
-        { graph with Codata = lazy { graph.Codata.Value with SequenceFlows = graph.Codata.Value.SequenceFlows.Remove alias } }
+        { source with Codata = lazy { source.Codata.Value with SequenceFlows = source.Codata.Value.SequenceFlows.Remove sourceAlias } }
         |> refusePublication "Sequence source occurrence has no published complete protocol"
-    let position = Zipper.create changed block |> require "Missing block" |> atChild alias
-    let ctx = context changed position operands
-    match matchAt (pSequenceForward ctx first) position 64 operands with
+    // Alex receives a revision: the changed graph is refused where one would be published.
+    match tryPublish changed with
     | Result.Error _ -> ()
     | Result.Ok _ -> failwith "Missing destination flow was reconstructed"
 
 [<Fact>]
 let ``conditional returns both components of the same selected alternative`` () =
-    let graph, _, _, _, _, _, _, _, left, right, choice = fixture ()
+    let graph, _, _, _, _, _, _, _, left, right, choice = publishedFixture ()
     let operands = MLIRAccumulator.empty ()
     let position = Zipper.create graph choice |> require "Missing conditional"
     let ctx = context graph position operands
@@ -184,6 +190,8 @@ let ``join cannot discard a possible source owner`` () =
                                       SequenceFlows = graph.Codata.Value.SequenceFlows.Add(choice, { narrowed with Occurrence = choice }) } }
         |> unpublished
         |> prepareSource
+        |> publish
+    let left, right, choice = psg left, psg right, psg choice
     let operands = MLIRAccumulator.empty ()
     let position = Zipper.create changed choice |> require "Missing conditional"
     let ctx = context changed position operands
@@ -206,6 +214,8 @@ let ``a generator raw frame formal cannot acquire a sequence pair from a flow ro
                                       SequenceFamilies = codata.SequenceFamilies.Add(first, { family with Participants = family.Participants.Add formal }) } }
         |> unpublished
         |> prepareSource
+        |> publish
+    let formal = psg formal
     let position = Zipper.create changed formal |> require "Missing generator formal"
     match Operands.project (context changed position (MLIRAccumulator.empty ())) formal with
     | Result.Error _ -> ()
@@ -234,11 +244,10 @@ let ``sequence projection rejects changed actual frame under an unchanged family
             { graph with Edges = graph.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.SequenceFamilyLayout || edge.Target <> second) }
         else changed
     let changed = changed |> refusePublication "Sequence family disagrees"
-    let position = Zipper.create changed choice |> require "Missing conditional"
-    let ctx = context changed position (MLIRAccumulator.empty ())
     // The first alternative itself is unchanged; the entire advertised family
     // must still agree with every actual member before any pair is admitted.
-    match Operands.project ctx first with
+    // Alex receives a revision: the changed graph is refused where one would be published.
+    match tryPublish changed with
     | Result.Error _ -> ()
     | Result.Ok _ -> failwith "A stale family concealed a changed alternative's frame layout"
 
@@ -258,15 +267,14 @@ let ``sequence projection rejects changed actual generator formal and signature`
     let changed =
         { graph with Nodes = graph.Nodes.Add(formal.Id, { formal with Type = wrongFormalType }).Add(generator.Id, changedGenerator) }
         |> refusePublication "Sequence family disagrees"
-    let position = Zipper.create changed choice |> require "Missing conditional"
-    let ctx = context changed position (MLIRAccumulator.empty ())
-    match Operands.project ctx first with
+    // Alex receives a revision: the changed graph is refused where one would be published.
+    match tryPublish changed with
     | Result.Error _ -> ()
     | Result.Ok _ -> failwith "A stale family concealed a changed alternative's generator signature"
 
 [<Fact>]
 let ``operation scope restore keeps sequence pairs and their physical types together`` () =
-    let graph, first, _, alias, _, _, block, _, _, _, _ = fixture ()
+    let graph, first, _, alias, _, _, block, _, _, _, _ = publishedFixture ()
     let position = Zipper.create graph block |> require "Missing block"
     let operands = MLIRAccumulator.empty ()
     let ctx = context graph position operands

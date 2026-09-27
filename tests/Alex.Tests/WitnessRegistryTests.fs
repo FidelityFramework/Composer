@@ -2,7 +2,7 @@ module Alex.Tests.WitnessRegistryTests
 
 open System.Threading.Tasks
 open Xunit
-open Core.Types.Dialects
+open Alex.Target
 open Alex.Traversal.NanopassArchitecture
 open Alex.Traversal.WitnessRegistry
 

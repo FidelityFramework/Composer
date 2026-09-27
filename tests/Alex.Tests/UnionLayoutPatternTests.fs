@@ -38,11 +38,13 @@ let ``union allocation and selected descriptor stores consume the source aligned
     // residence exercises witnessing; it does not establish a program lifetime.
     let context = platform bits
     let placed = Clef.Compiler.PSGSaturation.SemanticGraph.Placement.settle (Some context) { raw with Platform = Some context }
-    let graph = { placed with Codata = lazy { placed.Codata.Value with Escapes = Map.ofList [storage.Id, EscapeKind.StackScoped] } }
+    let graph =
+        { placed with Codata = lazy { placed.Codata.Value with Escapes = Map.ofList [storage.Id, EscapeKind.StackScoped] } }
+        |> prepareSource |> publishWith context
     let operands = MLIRAccumulator.empty ()
-    let focus id = Zipper.create graph id |> require "Missing union occurrence"
+    let focus (id: NodeId) = Zipper.create graph (psg id) |> require "Missing union occurrence"
     let allocations, destination =
-        match matchAt (pBuildAggregateStorage storage.Id) (focus storage.Id) bits operands with
+        match matchAt (pBuildAggregateStorage (psg storage.Id)) (focus storage.Id) bits operands with
         | Result.Ok ((operations, TRValue value), _) -> operations, value
         | other -> failwithf "Union allocation lost source layout: %A" other
     let word, bytes = bits / 8, 6 * (bits / 8)
@@ -54,7 +56,7 @@ let ``union allocation and selected descriptor stores consume the source aligned
     let descriptor = { SSA = Arg 0; Type = TMemRef(TInt(IntWidth 8)) }
     let fields = if present then [descriptor] else []
     let writes =
-        match matchAt (pDUCaseAt selected.Id destination (Alex.CodeGeneration.TypeMapping.sourceTypeAt graph storage.Id) (if present then 1L else 0L) fields) (focus selected.Id) bits operands with
+        match matchAt (pDUCaseAt (psg selected.Id) destination (Alex.CodeGeneration.TypeMapping.sourceTypeAt graph (psg storage.Id)) (if present then 1L else 0L) fields) (focus selected.Id) bits operands with
         | Result.Ok ((operations, TRVoid), _) -> operations
         | other -> failwithf "Selected union initialization failed: %A" other
     let views = writes |> List.choose (function

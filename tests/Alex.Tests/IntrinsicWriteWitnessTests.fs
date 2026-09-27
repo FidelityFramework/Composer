@@ -9,6 +9,7 @@ open Alex.Traversal.TransferTypes
 
 module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
 module Catalog = Core.WitnessArtifacts
+module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
 
 // Exercise the actual platform declarations, Console implementation and sample.
 // The fixture cannot manufacture borrowing or intrinsic ABI authority.
@@ -20,11 +21,12 @@ let private sample = lazy (
             Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
     Assert.Empty errors
     let graph = checkedProject.CheckResult.Graph
-    let boundary = Publication.tryBoundary graph |> Result.defaultWith failwith
-    let sourceProof = Core.ProofDispatch.dischargeSource graph None |> Result.defaultWith failwith
-    let witnessed, _ = MiddleEnd.MLIRGeneration.generateWithLinkedLibrariesAndProof graph graph.Platform.Value
-                           Core.Types.Dialects.Console Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> Result.defaultWith failwith
-    graph, boundary, witnessed)
+    let boundary = Publication.tryBoundary graph |> Result.defaultWith failwith |> Published.mapBoundaryEmissionProjection
+    // Published once: the proof, the witnessing and every Pattern receive this revision.
+    let revision = Fixtures.publishWith graph.Platform.Value graph
+    let sourceProof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
+    let witnessed, _ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> Result.defaultWith failwith
+    revision, boundary, witnessed)
 
 [<Fact>]
 let ``Hello World witnesses source byte views and explicit ordered intrinsic operands`` () =
@@ -33,7 +35,7 @@ let ``Hello World witnesses source byte views and explicit ordered intrinsic ope
     Assert.NotEmpty boundary.IntrinsicWrites
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
     let imports = witnessed.Operations |> List.choose (function MLIROp.FuncOp(IntrinsicWriteDecl declaration) -> Some declaration | _ -> None)
-    Assert.Equal<IntrinsicWriteImport list>(boundary.IntrinsicWriteImports.Values |> Seq.toList, imports |> List.sortBy _.Identity)
+    Assert.Equal<Fidelity.PSG.IntrinsicWriteImport list>(boundary.IntrinsicWriteImports.Values |> Seq.toList, imports |> List.sortBy _.Identity)
     let calls = witnessed.Operations |> List.collect (Catalog.flatten >> Seq.toList) |> List.choose (function
         | MLIROp.FuncOp(FuncCall(results, symbol, args)) when imports |> List.exists (fun declaration -> declaration.Symbol = symbol) -> Some(results, symbol, args)
         | _ -> None)

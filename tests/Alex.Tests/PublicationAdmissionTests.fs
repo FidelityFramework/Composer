@@ -18,18 +18,21 @@ let main _ = choose 11 7
     """
     checkScalarProgram source "publication-inputs.clef"
 
-let private entry (graph: SemanticGraph) = graph.DeclarationRoots |> List.head |> fst
+let private entry (revision: Fidelity.PSG.Revision) = revision.DeclarationRoots |> List.head |> fst
 
+/// Publication admits the graph, and the revision it publishes is witnessed.
 let private accepted graph =
-    match Transfer.transferWithCorrespondence graph (entry graph) (coeffects graph 64) None with
+    let revision = publish graph
+    match Transfer.transferWithCorrespondence revision (entry revision) (coeffects revision 64) with
     | Result.Ok (operations, _, _) -> operations
-    | Result.Error reason -> failwith reason
+    | Result.Error refusal -> failwith refusal.Reason
 
 let private refused original changed =
-    // Supply the original coeffects: rejection must inspect the changed graph's
-    // provenance before witnesses or output, not rely on fixture invalidation.
+    // Alex receives a revision, so admission is publication's: it must inspect
+    // the changed graph's provenance before any witness or output exists, and
+    // not rely on fixture invalidation. The original platform is supplied.
     let output = Path.Combine(Path.GetTempPath(), "clef-publication-admission-" + Guid.NewGuid().ToString("N"))
-    match Transfer.transferWithCorrespondence changed (entry original) (coeffects original 64) (Some output) with
+    match Core.Witnessing.publish (original.Platform |> Option.defaultValue undeclaredPlatform) changed with
     | Result.Error reason -> Assert.Contains("Source emission admission", reason)
     | Result.Ok _ -> failwith "A changed raw graph retained production witness authority"
     Assert.False(Directory.Exists output)
@@ -132,9 +135,7 @@ let ``public generation refuses stale input before platform readers codata or ou
     let output = Path.Combine(Path.GetTempPath(), "clef-publication-generation-" + Guid.NewGuid().ToString("N"))
     // The invalid platform argument is a sentinel: admission must precede the
     // platform reader as well as the deliberately deferred codata computation.
-    match MiddleEnd.MLIRGeneration.generateWithLinkedLibraries changed Unchecked.defaultof<PlatformContext>
-              Core.Types.Dialects.DeploymentMode.Console Core.Types.Dialects.TargetPlatform.CPU
-              (Some output) Set.empty with
+    match Core.Witnessing.publish Unchecked.defaultof<PlatformContext> changed with
     | Result.Error reason -> Assert.Contains("Source emission admission", reason)
     | Result.Ok _ -> failwith "Public generation accepted stale publication"
     Assert.False forced

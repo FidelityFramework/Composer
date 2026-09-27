@@ -3,7 +3,7 @@ module BackEnd.AIE.KernelRealization
 
 open System
 open System.Text
-open BAREWire.PSG
+open Fidelity.PSG
 open Alex.Dialects.Core.Types
 open Alex.Dialects.Core.Serialize
 open Core.Types.Pipeline

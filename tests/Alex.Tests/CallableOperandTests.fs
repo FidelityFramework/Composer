@@ -10,6 +10,7 @@ open Alex.Tests.Fixtures
 module Carriers = Clef.Compiler.PSGSaturation.SemanticGraph.CallableCarriers
 module Operands = Alex.Traversal.CallableOperands
 module Zipper = Alex.Traversal.PSGZipper
+module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
 
 let private ok = function Result.Ok value -> value | Result.Error reason -> failwith reason
 let private failure = function Result.Error reason -> reason | Result.Ok _ -> failwith "Expected a rejected callable contract"
@@ -76,8 +77,25 @@ let private fixture captured =
         { raw with Codata = lazy { raw.Codata.Value with
                                       CallableCarriers = carriers; KnownCallables = inputs.Known
                                       EnvironmentLayouts = inputs.Layouts; EnvironmentOrigins = inputs.Origins } }
-    { Graph = prepareSource graph; Inputs = inputs; Owner = owner.Id; Alias = alias.Id; Other = other.Id
-      Implementation = implementation.Id; Formal = formal.Id }
+    ({ Graph = prepareSource graph; Inputs = inputs; Owner = owner.Id; Alias = alias.Id; Other = other.Id
+       Implementation = implementation.Id; Formal = formal.Id } : Fixture)
+
+/// The fixture as Alex receives it: one revision and its published identities.
+type private Witnessed = {
+    Graph: Fidelity.PSG.Revision
+    Owner: Fidelity.PSG.NodeId
+    Alias: Fidelity.PSG.NodeId
+    Other: Fidelity.PSG.NodeId
+    Implementation: Fidelity.PSG.NodeId
+    Formal: Fidelity.PSG.NodeId
+}
+
+let private publishedAs (revision: Fidelity.PSG.Revision) (source: Fixture) : Witnessed =
+    { Graph = revision; Owner = psg source.Owner; Alias = psg source.Alias; Other = psg source.Other
+      Implementation = psg source.Implementation; Formal = psg source.Formal }
+
+/// Publish the fixture's prepared source once.
+let private published (source: Fixture) : Witnessed = publishedAs (publish source.Graph) source
 
 let private context graph occurrence =
     let accumulator = MLIRAccumulator.empty ()
@@ -95,7 +113,7 @@ let private heldEnvironment value = Operands.environment value |> require "Captu
 
 [<Fact>]
 let ``returned closure preserves its own witnessed code and actual environment`` () =
-    let fixture = fixture true
+    let fixture = fixture true |> published
     let ctx = context fixture.Graph fixture.Owner
     let shape = Operands.project ctx fixture.Owner |> ok
     let codeValue = code shape (Arg 7)
@@ -159,7 +177,8 @@ let ``same code with different environments survives recall and alias copy witho
     let edges = fixture.Graph.Edges |> List.map (fun edge ->
         if edge.Target = fixture.Alias && edge.Role = EdgeRole.Definition then { edge with Sources = [fixture.Other] }
         else edge)
-    let graph = { fixture.Graph with Nodes = fixture.Graph.Nodes.Add(fixture.Alias, alias); Edges = edges } |> prepareSource
+    let graph = { fixture.Graph with Nodes = fixture.Graph.Nodes.Add(fixture.Alias, alias); Edges = edges } |> prepareSource |> publish
+    let fixture = publishedAs graph fixture
     let ctx = context graph fixture.Owner
     let shape = Operands.project ctx fixture.Owner |> ok
     let fn = code shape (Arg 0)
@@ -175,7 +194,7 @@ let ``same code with different environments survives recall and alias copy witho
 
 [<Fact>]
 let ``equal code and environment schema cannot authorize copying an unrelated source occurrence`` () =
-    let fixture = fixture true
+    let fixture = fixture true |> published
     let ctx = context fixture.Graph fixture.Owner
     let shape = Operands.project ctx fixture.Other |> ok
     Operands.bind ctx fixture.Other (code shape (Arg 0)) (Some(environment shape (Arg 2))) |> ok
@@ -185,7 +204,7 @@ let ``equal code and environment schema cannot authorize copying an unrelated so
 
 [<Fact>]
 let ``operation scope restore keeps callable pairs and physical SSA types together`` () =
-    let fixture = fixture true
+    let fixture = fixture true |> published
     let ctx = context fixture.Graph fixture.Owner
     let shape = Operands.project ctx fixture.Owner |> ok
     Operands.bind ctx fixture.Owner (code shape (Arg 0)) (Some(environment shape (Arg 1))) |> ok
@@ -202,7 +221,7 @@ let ``operation scope restore keeps callable pairs and physical SSA types togeth
 
 [<Fact>]
 let ``code-only callable rejects an invented environment and captured callable rejects scalar packing`` () =
-    let plain = fixture false
+    let plain = fixture false |> published
     let ctx = context plain.Graph plain.Owner
     let shape = Operands.project ctx plain.Owner |> ok
     let fn = code shape (Arg 0)
@@ -210,7 +229,7 @@ let ``code-only callable rejects an invented environment and captured callable r
     Assert.Single(Operands.values (MLIRAccumulator.recallCallable plain.Owner ctx.Accumulator).Value) |> ignore
     Operands.bind ctx plain.Owner fn (Some { SSA = Arg 1; Type = TMemRefStatic(0, TInt(IntWidth 8)) })
     |> failure |> ignore
-    let captured = fixture true
+    let captured = fixture true |> published
     let ctx = context captured.Graph captured.Owner
     let shape = Operands.project ctx captured.Owner |> ok
     Operands.bind ctx captured.Owner { SSA = Arg 0; Type = TMemRefStatic(2, TIndex) } (Some(environment shape (Arg 1)))
@@ -220,7 +239,7 @@ let ``code-only callable rejects an invented environment and captured callable r
 
 [<Fact>]
 let ``callable component yields code and matching environment together through standard structured control`` () =
-    let fixture = fixture true
+    let fixture = fixture true |> published
     let ctx = context fixture.Graph fixture.Owner
     let shape = Operands.project ctx fixture.Owner |> ok
     let left = Operands.create shape (code shape (Arg 1)) (Some(environment shape (Arg 2))) |> ok
@@ -306,21 +325,23 @@ let private higherOrder captured returnsCallable =
 [<InlineData(false, true)>]
 [<InlineData(true, true)>]
 let ``higher order and returned values expand only their settled callable components`` captured returnsCallable =
-    let graph, binding, callable, original = higherOrder captured returnsCallable
-    let ctx = context graph binding
-    let shape = Operands.project ctx binding |> ok
-    let held = Operands.project ctx original |> ok
+    let source, binding, callable, original = higherOrder captured returnsCallable
+    let graph = publish source
+    let ctx = context graph (psg binding)
+    let shape = Operands.project ctx (psg binding) |> ok
+    let held = Operands.project ctx (psg original) |> ok
     let components = Operands.functionType held :: (Operands.environmentType held |> Option.toList)
     if returnsCallable then
         Assert.Equal<MLIRType list>(components, Operands.resultTypes shape)
         Assert.Equal<MLIRType list list>([[boolean]], Operands.parameterTypes shape)
-        Assert.Equal(CallableValueShape.Callable callable, graph.Codata.Value.CallableCarriers[binding].ResultShape)
+        Assert.Equal(Published.mapCallableValueShape (CallableValueShape.Callable callable), graph.Codata.CallableCarriers[psg binding].ResultShape)
     else
         Assert.Equal<MLIRType list list>([components], Operands.parameterTypes shape)
         Assert.Equal<MLIRType list>([boolean], Operands.resultTypes shape)
-        Assert.Equal<CallableValueShape list>([CallableValueShape.Callable callable], graph.Codata.Value.CallableCarriers[binding].ParameterShapes)
-    let missing = { graph with Codata = lazy { graph.Codata.Value with CallableCarriers = graph.Codata.Value.CallableCarriers.Remove callable } } |> refusePublication "Callable carrier"
-    let reason = Operands.project (context missing binding) binding |> failure
+        Assert.Equal<Fidelity.PSG.CallableValueShape list>([Published.mapCallableValueShape (CallableValueShape.Callable callable)], graph.Codata.CallableCarriers[psg binding].ParameterShapes)
+    let missing = { source with Codata = lazy { source.Codata.Value with CallableCarriers = source.Codata.Value.CallableCarriers.Remove callable } } |> refusePublication "Callable carrier"
+    // Alex receives a revision: the refused graph is refused where one would be published.
+    let reason = tryPublish missing |> failure
     Assert.Contains("source witness projection", reason)
 
 [<Fact>]
@@ -336,21 +357,25 @@ let ``equal physical shapes cannot change the settled callable identity during c
             Nodes = fixture.Graph.Nodes.Add(replacement.Id, raw.Nodes[replacement.Id])
             Codata = lazy { fixture.Graph.Codata.Value with CallableCarriers = fixture.Graph.Codata.Value.CallableCarriers.Add(fixture.Other, alien) } }
         |> refusePublication "Callable carrier"
+    let fixture = published fixture
     let originalContext = context fixture.Graph fixture.Owner
     let shape = Operands.project originalContext fixture.Owner |> ok
     Operands.bind originalContext fixture.Owner (code shape (Arg 0)) None |> ok
-    let ctx = { context graph fixture.Owner with Accumulator = originalContext.Accumulator; RootAccumulator = originalContext.Accumulator }
-    Operands.copy ctx fixture.Owner fixture.Other |> failure |> ignore
-    Assert.True((MLIRAccumulator.recallCallable fixture.Other ctx.Accumulator).IsNone)
+    // Alex receives a revision: the changed graph is refused where one would be
+    // published, so no copy can run against it and the operands stay as bound.
+    tryPublish graph |> failure |> ignore
+    Assert.True((MLIRAccumulator.recallCallable fixture.Other originalContext.Accumulator).IsNone)
 
 [<Fact>]
 let ``cyclic callable signature references fail without recursive emission or a scalar substitute`` () =
     let graph, binding, input, _ = higherOrder false false
     let source = graph.Codata.Value.CallableCarriers[binding]
     let cyclic = { source with Occurrence = input; SourceType = graph.Nodes[input].Type }
+    let ctx = context (publish graph) (psg binding)
     let graph = { graph with Codata = lazy { graph.Codata.Value with CallableCarriers = graph.Codata.Value.CallableCarriers.Add(input, cyclic) } } |> refusePublication "Callable carrier"
-    let ctx = context graph binding
-    let reason = Operands.project ctx binding |> failure
+    // Alex receives a revision: the cyclic graph is refused where one would be
+    // published, and the witness context of the admitted revision stays empty.
+    let reason = tryPublish graph |> failure
     Assert.Contains("source witness projection", reason)
     Assert.Empty ctx.Accumulator.AllOps
     Assert.Empty ctx.Accumulator.NodeAssoc
@@ -410,7 +435,9 @@ let private measuredFixture () =
 
 [<Fact>]
 let ``quantified measure aliases forward the exact recalled code and environment without erasing units`` () =
-    let graph, declaration, metre, second, _ = measuredFixture ()
+    let source, declaration, metre, second, _ = measuredFixture ()
+    let graph = publish source
+    let declaration, metre, second = psg declaration, psg metre, psg second
     let ctx = context graph declaration
     let sourceShape = Operands.project ctx declaration |> ok
     Operands.bind ctx declaration (code sourceShape (Arg 0)) (Some(environment sourceShape (Arg 1))) |> ok
@@ -428,9 +455,11 @@ let ``unquantified dimensions cannot borrow the shared signature permission`` ()
     let graph, declaration, _, _, implementation = measuredFixture ()
     let changedCode = { graph.Nodes[implementation] with Metadata = graph.Nodes[implementation].Metadata.Remove SchemeMetadata.Declaration }
     let changed = { graph with Nodes = graph.Nodes.Add(implementation, changedCode) } |> refusePublication "Callable"
-    Operands.project (context changed declaration) declaration |> failure |> ignore
-    let carrier = graph.Codata.Value.CallableCarriers[declaration]
-    Operands.components (context graph declaration) (List.last carrier.ParameterShapes) |> failure |> ignore
+    // Alex receives a revision: the changed graph is refused where one would be published.
+    tryPublish changed |> failure |> ignore
+    let revision = publish graph
+    let carrier = revision.Codata.CallableCarriers[psg declaration]
+    Operands.components (context revision (psg declaration)) (List.last carrier.ParameterShapes) |> failure |> ignore
 
 let private measuredCallFixture () =
     let graph, _, occurrence, _, implementation = measuredFixture ()
@@ -451,12 +480,15 @@ let private measuredCallFixture () =
 
 [<Fact>]
 let ``direct physical parameters require the current instantiated call and retain symbolic shared code`` () =
-    let graph, site, implementation, parameters, _ = measuredCallFixture ()
-    let projected = Operands.parametersAtCall (context graph site) site implementation parameters |> ok
+    let source, site, implementation, parameters, _ = measuredCallFixture ()
+    let graph = publish source
+    let site, implementation = psg site, psg implementation
+    let published = parameters |> List.map (fun (name, ty, id) -> name, Published.freeze ty, psg id)
+    let projected = Operands.parametersAtCall (context graph site) site implementation published |> ok
     Assert.Equal(2, projected.Length)
     Assert.Equal<MLIRType list>([TFloat F64], List.last projected)
     Assert.NotEmpty(Clef.Compiler.NativeTypedTree.UnionFind.freeMeasureVars (List.last parameters |> fun (_, ty, _) -> ty))
-    Operands.parametersAtCall (context graph implementation) site implementation parameters |> failure |> ignore
+    Operands.parametersAtCall (context graph implementation) site implementation published |> failure |> ignore
 
 [<Theory>]
 [<InlineData("missing source call")>]
@@ -473,4 +505,6 @@ let ``direct parameter projection refuses broken instance correspondence`` chang
             { graph with Nodes = graph.Nodes.Add(argument.Id, { argument with Type = Types.floatType }) }
         | _ -> failwith "Unknown mutation"
     let graph = refusePublication "Callable" graph
-    Operands.parametersAtCall (context graph site) site implementation parameters |> failure |> ignore
+    // Alex receives a revision: the broken graph is refused where one would be
+    // published, so no parameter projection can run against it.
+    tryPublish graph |> failure |> ignore

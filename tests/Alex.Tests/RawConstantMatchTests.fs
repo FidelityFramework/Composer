@@ -9,6 +9,7 @@ open Alex.Traversal.TransferTypes
 open Alex.Tests.Fixtures
 module Zipper = Alex.Traversal.PSGZipper
 module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
+module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
 
 // This fixture declares its complete numeric offer locally. Full-width literal
 // acceptance is independent of a host default or the shared narrow fixture.
@@ -67,20 +68,21 @@ let private runOn target inputType inputCarrier patterns =
     let arms = List.map2 (fun pattern body -> { Pattern = pattern; Guard = None; Body = body.Id; Bindings = [] }) patterns bodies
     let choice = builder.Create(SemanticKind.CaseElimination(input.Id, arms), Types.boolType, dummyRange)
     // A negative component boundary: raw source syntax has no executable
-    // publication. The Pattern must refuse before reading numeric premises.
-    let graph = builder.Build []
-    let position = Zipper.create graph choice.Id |> require "Missing raw decision"
+    // normalization. The Pattern must refuse before reading numeric premises.
+    // The raw decision reaches the Pattern in the one revision published from it.
+    let graph = builder.Build [] |> prepareSource |> publish
+    let position = Zipper.create graph (psg choice.Id) |> require "Missing raw decision"
     let operands = MLIRAccumulator.empty ()
     for index, body in List.indexed bodies do
-        MLIRAccumulator.bindNode body.Id (Arg(index + 1)) (TInt(IntWidth 1)) operands
+        MLIRAccumulator.bindNode (psg body.Id) (Arg(index + 1)) (TInt(IntWidth 1)) operands
     let parser =
-        Alex.Patterns.ControlFlowPatterns.pBuildMatchElimination (Arg 0) inputCarrier input.Id
-            (arms |> List.map (fun arm -> [], arm.Body, arm))
-            (Some(Alex.Traversal.Values.value choice.Id 0, TInt(IntWidth 1))) choice.Id
+        Alex.Patterns.ControlFlowPatterns.pBuildMatchElimination (Arg 0) inputCarrier (psg input.Id)
+            (arms |> List.map (fun arm -> [], psg arm.Body, Published.mapCaseArm arm))
+            (Some(Alex.Traversal.Values.value (psg choice.Id) 0, TInt(IntWidth 1))) (psg choice.Id)
     Alex.XParsec.PSGCombinators.tryMatchWithDiagnostics parser graph position.Focus position
         { coeffects graph 64 with TargetPlatform = target } operands
 
-let private run inputType inputCarrier patterns = runOn Core.Types.Dialects.CPU inputType inputCarrier patterns
+let private run inputType inputCarrier patterns = runOn Alex.Target.CPU inputType inputCarrier patterns
 
 [<Theory>]
 [<InlineData("bool")>]
@@ -94,7 +96,7 @@ let ``raw constants require source normalization even when their scalar values f
             let value = (1L <<< 40) + 3L
             Types.intType, TInt(IntWidth 64), NativeLiteral.Int(value, NTUKind.NTUint(NTUWidth.Fixed 64))
         | _ -> Types.intType, TInt(IntWidth 64), NativeLiteral.UInt(System.UInt64.MaxValue, NTUKind.NTUuint(NTUWidth.Fixed 64))
-    match runOn Core.Types.Dialects.FPGA inputType carrier [Pattern.Const literal; Pattern.Wildcard] with
+    match runOn Alex.Target.FPGA inputType carrier [Pattern.Const literal; Pattern.Wildcard] with
     | Result.Error reason -> Assert.Contains("typed equality and conditional normalization", reason)
     | other -> failwithf "Raw scalar match was interpreted by a witness: %A" other
 
@@ -130,9 +132,9 @@ let ``source normalized constant decisions retain exact full width values throug
         | _ -> SettledSlot.Integer(64,Some "uint64"), NumericOperationForm.Integer false
     Assert.Equal(Some expectedSlot, comparison.OperationCarrier)
     Assert.Equal(expectedForm, comparison.Form)
-    let sourceProof = Core.ProofDispatch.dischargeSource graph None |> Result.defaultWith failwith
-    let witnessed, _ = MiddleEnd.MLIRGeneration.generateWithLinkedLibrariesAndProof graph graph.Platform.Value
-                           Core.Types.Dialects.Console Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> Result.defaultWith failwith
+    let revision = publishWith graph.Platform.Value graph
+    let sourceProof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
+    let witnessed, _ = witness revision Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> Result.defaultWith failwith
     let verified = MlirComponentTests.mlirOpt ["--verify-each"] witnessed.Text
     Assert.Contains(expected, verified)
 

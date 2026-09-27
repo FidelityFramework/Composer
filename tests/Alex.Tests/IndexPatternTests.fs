@@ -32,7 +32,7 @@ let ``Array get pulls its index range from the graph and composes a typed load``
     | other -> failwithf "The cast and typed load are disconnected: %A" other
     Assert.Same(fixture.Graph, position.Graph)
     Assert.Same(fixture.Graph.Nodes, position.Graph.Nodes)
-    Assert.Same(fixture.Graph.Edges, position.Graph.Edges)
+    Assert.Same(fixture.Graph.ObligationSources, position.Graph.ObligationSources)
     Assert.Same(originalNodes, operands.NodeAssoc)
     Assert.Same(originalTypes, operands.SSATypes)
     Assert.Empty(operands.AllOps)
@@ -45,7 +45,7 @@ let ``missing recalled index is a diagnostic rather than a fabricated operand`` 
     operands.NodeAssoc <- operands.NodeAssoc.Remove fixture.Index
     match matchAt Alex.Patterns.MemoryPatterns.pIndexGetArray fixture.Position 64 operands with
     | Result.Error message ->
-        Assert.Contains($"Node {NodeId.value fixture.Index} not yet witnessed", message)
+        Assert.Contains($"Node {psgValue fixture.Index} not yet witnessed", message)
     | Result.Ok _ -> failwith "Pattern accepted an index that has not been witnessed"
     Assert.Empty(operands.AllOps)
 

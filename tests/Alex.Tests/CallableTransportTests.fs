@@ -69,6 +69,11 @@ let private fixture captured =
                                     KnownCallables = inputs.Known } }
     prepareSource graph, owner.Id, alias.Id, reference.Id, annotation.Id, sequence.Id, named.Id
 
+/// The fixture as Alex receives it: one revision and its published identities.
+let private publishedFixture captured =
+    let source, owner, alias, reference, annotation, sequence, named = fixture captured
+    publish source, psg owner, psg alias, psg reference, psg annotation, psg sequence, psg named
+
 let private context graph position accumulator =
     let scope = ref (Alex.Traversal.ScopeContext.ScopeContext.root ())
     let visited = ref Set.empty
@@ -83,7 +88,7 @@ let private bindResult id (output: WitnessOutput) accumulator =
 
 [<Fact>]
 let ``immutable binding reference annotation and sequence preserve the actual callable operands`` () =
-    let graph, owner, alias, reference, annotation, sequence, _ = fixture true
+    let graph, owner, alias, reference, annotation, sequence, _ = publishedFixture true
     let operands = MLIRAccumulator.empty ()
     let root = Zipper.create graph sequence |> require "Missing sequence"
     let ownerContext = context graph root operands
@@ -112,7 +117,7 @@ let ``immutable binding reference annotation and sequence preserve the actual ca
 
 [<Fact>]
 let ``named code value emits one typed function constant without an environment or thunk`` () =
-    let graph, _, _, _, _, sequence, named = fixture false
+    let graph, _, _, _, _, sequence, named = publishedFixture false
     let root = Zipper.create graph sequence |> require "Missing sequence"
     let operands = MLIRAccumulator.empty ()
     let ctx = context graph (atChild named root) operands
@@ -161,23 +166,25 @@ let ``named callee annotations retain the actual code operand at each wrapper oc
     let raw = builder.Build []
     let carriers, residuals = Carriers.settle { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty } raw
     Assert.Empty residuals
-    let graph = { raw with Codata = lazy { raw.Codata.Value with CallableCarriers = carriers } } |> prepareSource
+    let graph = { raw with Codata = lazy { raw.Codata.Value with CallableCarriers = carriers } } |> prepareSource |> publish
+    let annotations = List.map psg annotations
+    let referenceId = psg reference.Id
     let operands = MLIRAccumulator.empty ()
-    let applicationPosition = Zipper.create graph root.Id |> require "Missing root" |> atChild application.Id
+    let applicationPosition = Zipper.create graph (psg root.Id) |> require "Missing root" |> atChild (psg application.Id)
     let mutable referencePosition = applicationPosition
     let mutable positions = Map.empty
     for annotation in List.rev annotations do
         referencePosition <- atChild annotation referencePosition
         positions <- positions.Add(annotation, referencePosition)
-    referencePosition <- atChild reference.Id referencePosition
+    referencePosition <- atChild referenceId referencePosition
     let ctx = context graph referencePosition operands
-    let output = Alex.Witnesses.VarRefWitness.nanopass.Witness ctx graph.Nodes[reference.Id]
+    let output = Alex.Witnesses.VarRefWitness.nanopass.Witness ctx graph.Nodes[referenceId]
     if depth = 0 then
         match output.Result with TRVoid -> () | other -> failwithf "Direct callee unexpectedly requires a value: %A" other
         Assert.Empty output.InlineOps
         Assert.Empty operands.CallableAssoc
     else
-        let original = bindResult reference.Id output operands
+        let original = bindResult referenceId output operands
         Assert.Single(output.InlineOps) |> ignore
         Assert.Equal(None, Operands.environment original)
         for annotation in annotations do
@@ -193,7 +200,7 @@ let ``named callee annotations retain the actual code operand at each wrapper oc
 
 [<Fact>]
 let ``passive callable copy cannot recover an environment from a scalar packed value`` () =
-    let graph, owner, alias, _, _, sequence, _ = fixture true
+    let graph, owner, alias, _, _, sequence, _ = publishedFixture true
     let root = Zipper.create graph sequence |> require "Missing sequence"
     let operands = MLIRAccumulator.empty ()
     MLIRAccumulator.bindNode owner (Arg 0) (TMemRefStatic(2, TIndex)) operands
@@ -205,7 +212,9 @@ let ``passive callable copy cannot recover an environment from a scalar packed v
 
 [<Fact>]
 let ``transparent callable transport requires the destination occurrence carrier and actual Huet focus`` () =
-    let graph, owner, alias, reference, annotation, sequence, _ = fixture true
+    let source, owner, sourceAlias, reference, annotation, sequence, _ = fixture true
+    let graph = publish source
+    let owner, alias, reference, annotation, sequence = psg owner, psg sourceAlias, psg reference, psg annotation, psg sequence
     let operands = MLIRAccumulator.empty ()
     let root = Zipper.create graph sequence |> require "Missing sequence"
     let ctx = context graph (atChild alias root) operands
@@ -216,11 +225,10 @@ let ``transparent callable transport requires the destination occurrence carrier
     match matchAt (Alex.Patterns.CallablePatterns.pCallableForward ctx owner) otherPosition 64 operands with
     | Result.Error _ -> ()
     | Result.Ok _ -> failwith "A reused node identity must not replace its actual occurrence"
-    let changed = { graph with Codata = lazy { graph.Codata.Value with CallableCarriers = graph.Codata.Value.CallableCarriers.Remove alias } } |> refusePublication "Callable carrier"
-    let position = Zipper.create changed sequence |> require "Missing sequence" |> atChild alias
-    let ctx = context changed position operands
-    let output = Alex.Witnesses.BindingWitness.nanopass.Witness ctx changed.Nodes[alias]
-    match output.Result with TRError _ -> () | other -> failwithf "Missing destination carrier accepted: %A" other
+    let changed = { source with Codata = lazy { source.Codata.Value with CallableCarriers = source.Codata.Value.CallableCarriers.Remove sourceAlias } } |> refusePublication "Callable carrier"
+    // Alex receives a revision: the changed graph is refused where one would be
+    // published, so no binding witness can run against it.
+    match tryPublish changed with Result.Error _ -> () | Result.Ok other -> failwithf "Missing destination carrier accepted: %A" other.Header
     Assert.True((MLIRAccumulator.recallCallable alias operands).IsNone)
 
 [<Theory>]
@@ -248,11 +256,11 @@ let ``intrinsic annotations are compile-time callees only at an actual applicati
             builder.Create(SemanticKind.Application(outer, [argument.Id]), resultType, dummyRange, children = [outer; argument.Id])
         else builder.Create(SemanticKind.Binding("value", false, false, None), functionType, dummyRange, children = [outer])
     builder.SetParent(outer, root.Id)
-    let graph = builder.Build [] |> prepareSource
+    let graph = builder.Build [] |> prepareSource |> publish
     let operands = MLIRAccumulator.empty ()
-    let position = Zipper.create graph root.Id |> require "Missing annotation fixture"
+    let position = Zipper.create graph (psg root.Id) |> require "Missing annotation fixture"
     let mutable focus = position
-    for annotation in List.rev annotations do
+    for annotation in List.rev (List.map psg annotations) do
         focus <- atChild annotation focus
         let ctx = context graph focus operands
         let output = Alex.Witnesses.TypeAnnotationWitness.nanopass.Witness ctx graph.Nodes[annotation]
@@ -313,18 +321,18 @@ let ``continuation callable read preserves its loaded environment and requires t
                                                          SequenceOrigins = Map.ofList [frameValue.Id, frameOwner.Id; frameFormal.Id, frameOwner.Id]
                                                          ContinuationFrames = Map.ofList [frameOwner.Id, frame] } }
     let operands = MLIRAccumulator.empty ()
-    MLIRAccumulator.bindNode frameValue.Id (Arg 0) (TMemRefStatic(40, TInt(IntWidth 8))) operands
-    let graph = prepareSource graph
-    let ctx = context graph (Zipper.create graph read.Id |> require "Missing frame read") operands
-    let output = Alex.Witnesses.SeqWitness.nanopass.Witness ctx read
+    MLIRAccumulator.bindNode (psg frameValue.Id) (Arg 0) (TMemRefStatic(40, TInt(IntWidth 8))) operands
+    let graph = prepareSource graph |> publish
+    let ctx = context graph (Zipper.create graph (psg read.Id) |> require "Missing frame read") operands
+    let output = Alex.Witnesses.SeqWitness.nanopass.Witness ctx ctx.Zipper.Focus
     if foreignOwner then
         match output.Result with TRError _ -> () | other -> failwithf "Foreign slot owner was accepted: %A" other
         Assert.Empty output.InlineOps
     else
-        let callable = bindResult read.Id output operands
+        let callable = bindResult (psg read.Id) output operands
         let environment = Operands.environment callable |> require "Loaded environment was lost"
         Assert.Equal(V(NodeId.value read.Id, 0), environment.SSA)
         Assert.NotEqual(environment.SSA, (Operands.code callable).SSA)
         Assert.Equal(TMemRefStatic(1, TInt(IntWidth 8)), environment.Type)
         Assert.Single(output.InlineOps |> List.filter (function MLIROp.FuncOp(FuncOp.FuncConstant _) -> true | _ -> false)) |> ignore
-        Assert.True((MLIRAccumulator.recallNode read.Id operands).IsNone)
+        Assert.True((MLIRAccumulator.recallNode (psg read.Id) operands).IsNone)

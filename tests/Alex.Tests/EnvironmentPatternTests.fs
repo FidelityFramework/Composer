@@ -10,6 +10,7 @@ open Alex.Patterns.EnvironmentPatterns
 open Alex.Patterns.ContinuationPatterns
 open Alex.Tests.Fixtures
 module Zipper = Alex.Traversal.PSGZipper
+module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
 
 let private fixture () =
     let builder = NodeBuilder()
@@ -39,15 +40,16 @@ let private fixture () =
             EnvironmentLayouts = Map.ofList [owner, layout]
             EnvironmentOrigins = Map.ofList [first.Id, owner; second.Id, owner; formal.Id, owner]
             Escapes = Map.ofList [first.Id, EscapeKind.StackScoped; second.Id, EscapeKind.StackScoped] }
-    let graph = { raw with Codata = lazy codata }
+    let graph = { raw with Codata = lazy codata } |> prepareSource
     let operands = MLIRAccumulator.empty ()
-    MLIRAccumulator.bindNode capture.Id (Arg 0) (TMemRefStatic(1, TInt(IntWidth 1))) operands
-    let position = Zipper.create graph first.Id |> require "Missing environment fixture"
-    position, first.Id, second.Id, capture.Id, body.Id, layout, operands
+    MLIRAccumulator.bindNode (psg capture.Id) (Arg 0) (TMemRefStatic(1, TInt(IntWidth 1))) operands
+    let position = Zipper.create (publish graph) (psg first.Id) |> require "Missing environment fixture"
+    // The prepared source, then the position, identities and layout of the revision published from it.
+    graph, position, psg first.Id, psg second.Id, psg capture.Id, psg body.Id, Published.mapEnvironmentLayout layout, operands
 
 [<Fact>]
 let ``ordinary environment construction preserves the complete mutable cell descriptor through standard lowering`` () =
-    let position, first, _, capture, read, layout, operands = fixture ()
+    let _, position, first, _, capture, read, layout, operands = fixture ()
     let allocation, environment =
         match matchAt (pCreateEnvironment first layout [capture, capture]) position 64 operands with
         | Result.Ok ((operations, TRValue value), next) ->
@@ -73,7 +75,7 @@ let ``ordinary environment construction preserves the complete mutable cell desc
 
 [<Fact>]
 let ``two occurrences of the same environment layout recall their own actual values`` () =
-    let position, first, second, _, _, layout, operands = fixture ()
+    let _, position, first, second, _, _, layout, operands = fixture ()
     let ty = TMemRefStatic(layout.Bytes, TInt(IntWidth 8))
     MLIRAccumulator.bindNode first (Arg 1) ty operands
     MLIRAccumulator.bindNode second (Arg 2) ty operands
@@ -86,12 +88,13 @@ let ``two occurrences of the same environment layout recall their own actual val
 
 [<Fact>]
 let ``returned environment initializes its admitted caller destination without allocating in the factory`` () =
-    let position, first, _, capture, _, layout, operands = fixture ()
+    let source, _, first, _, capture, _, layout, operands = fixture ()
     let ty = TMemRefStatic(layout.Bytes, TInt(IntWidth 8))
     let graph =
-        { position.Graph with Codata = lazy { position.Graph.Codata.Value with
-                                                EnvironmentDestinations = Map.ofList [first, layout.Formal]
-                                                Escapes = Map.empty } }
+        { source with Codata = lazy { source.Codata.Value with
+                                        EnvironmentDestinations = Map.ofList [sourceId first, sourceId layout.Formal]
+                                        Escapes = Map.empty } }
+        |> prepareSource |> publish
     let position = Zipper.create graph first |> require "Missing returned environment fixture"
     MLIRAccumulator.bindNode layout.Formal (Arg 1) ty operands
     match matchAt (pCreateEnvironment first layout [capture, capture]) position 64 operands with
@@ -108,12 +111,13 @@ let ``returned environment initializes its admitted caller destination without a
 
 [<Fact>]
 let ``returned environment cannot substitute a destination of another layout`` () =
-    let position, first, _, capture, _, layout, operands = fixture ()
+    let source, _, first, _, capture, _, layout, operands = fixture ()
     let graph =
-        { position.Graph with Codata = lazy { position.Graph.Codata.Value with
-                                                EnvironmentDestinations = Map.ofList [first, layout.Formal]
-                                                EnvironmentOrigins = Map.ofList [layout.Formal, capture]
-                                                Escapes = Map.empty } }
+        { source with Codata = lazy { source.Codata.Value with
+                                        EnvironmentDestinations = Map.ofList [sourceId first, sourceId layout.Formal]
+                                        EnvironmentOrigins = Map.ofList [sourceId layout.Formal, sourceId capture]
+                                        Escapes = Map.empty } }
+        |> prepareSource |> publish
     let position = Zipper.create graph first |> require "Missing invalid destination fixture"
     MLIRAccumulator.bindNode layout.Formal (Arg 1) (TMemRefStatic(layout.Bytes, TInt(IntWidth 8))) operands
     match matchAt (pCreateEnvironment first layout [capture, capture]) position 64 operands with
@@ -126,10 +130,10 @@ let ``returned environment cannot substitute a destination of another layout`` (
 [<InlineData("missing", "exact unique initializer set")>]
 [<InlineData("proof", "resident layout obligations")>]
 let ``environment construction rejects incomplete residence initialization and evidence`` defect reason =
-    let position, first, _, capture, _, layout, operands = fixture ()
+    let source, position, first, _, capture, _, layout, operands = fixture ()
     let graph =
         if defect = "residence" then
-            { position.Graph with Codata = lazy { position.Graph.Codata.Value with Escapes = Map.empty } }
+            { source with Codata = lazy { source.Codata.Value with Escapes = Map.empty } } |> prepareSource |> publish
         else position.Graph
     let position = Zipper.create graph first |> require "Missing environment fixture"
     let layout = if defect = "proof" then { layout with Obligations = [] } else layout

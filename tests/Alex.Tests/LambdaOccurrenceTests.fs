@@ -25,8 +25,11 @@ let ``ordinary omission and callable components give exact occurrence owned argu
     let declaration = graph.Codata.Value.CallableEmission.Declarations.Values |> Seq.filter (fun value ->
         value.Lookup = value.Implementation &&
         (value.Parameters |> List.map (fun (name, _, _) -> name)) = ["unused"; "callback"; "used"]) |> Assert.Single
-    let formal name = declaration.Parameters |> List.find (fun (actual, _, _) -> actual = name) |> fun (_, _, id) -> id
-    let position = Zipper.create graph declaration.Implementation |> require "Missing admitted lambda"
+    let formal name = declaration.Parameters |> List.find (fun (actual, _, _) -> actual = name) |> fun (_, _, id) -> psg id
+    let otherOwner = graph.Codata.Value.CallableEmission.Arguments.Keys |> Seq.find ((<>) declaration.Implementation) |> psg
+    let implementation = psg declaration.Implementation
+    let graph = publish graph
+    let position = Zipper.create graph implementation |> require "Missing admitted lambda"
     let owners = Zipper.enclosingLambdaIds position
     let platform = (coeffects graph 64).TargetPlatform
     let values id = Alex.Traversal.Values.valuesOf platform graph owners id
@@ -39,9 +42,8 @@ let ``ordinary omission and callable components give exact occurrence owned argu
         Alex.Traversal.Values.resultOf platform graph owners (formal "callback") |> ignore) |> ignore
     Assert.Throws<System.InvalidOperationException>(fun () ->
         Alex.Traversal.Values.valuesOf platform graph [] (formal "used") |> ignore) |> ignore
-    let otherOwner = graph.Codata.Value.CallableEmission.Arguments.Keys |> Seq.find ((<>) declaration.Implementation)
     Assert.Throws<System.InvalidOperationException>(fun () ->
-        Alex.Traversal.Values.valuesOf platform graph [otherOwner; declaration.Implementation] (formal "used") |> ignore) |> ignore
+        Alex.Traversal.Values.valuesOf platform graph [otherOwner; implementation] (formal "used") |> ignore) |> ignore
 
 /// A settled component graph shares one environment read and formal across two
 /// function occurrences. The second occurrence places that formal at argument 1;
@@ -89,32 +91,32 @@ let ``shared body reads each lambda occurrence's block argument and restores out
                                     EnvironmentOrigins = Map.ofList [formal.Id, first.Id; environmentRead.Id, first.Id] } }
     let operands = MLIRAccumulator.empty ()
     let carrier = TMemRefStatic(1, TInt(IntWidth 8))
-    MLIRAccumulator.bindNode formal.Id (V(-20, 0)) carrier operands
-    MLIRAccumulator.bindNode externalBinding.Id (V(-21, 0)) (TInt(IntWidth 1)) operands
+    MLIRAccumulator.bindNode (psg formal.Id) (V(-20, 0)) carrier operands
+    MLIRAccumulator.bindNode (psg externalBinding.Id) (V(-21, 0)) (TInt(IntWidth 1)) operands
     let parentAssociations, parentTypes = operands.NodeAssoc, operands.SSATypes
     let rootScope = ref (ScopeContext.root ())
-    let visited = ref (Set.ofList [externalBinding.Id; externalValue.Id])
-    let graph = prepareSource graph
-    let position = Zipper.create graph root.Id |> require "Missing shared-body root"
+    let visited = ref (Set.ofList [psg externalBinding.Id; psg externalValue.Id])
+    let graph = prepareSource graph |> publish
+    let position = Zipper.create graph (psg root.Id) |> require "Missing shared-body root"
     let context =
         { Coeffects = coeffects graph 64; Accumulator = operands; RootAccumulator = operands
           ScopeContext = rootScope; RootScopeContext = rootScope; Graph = graph; Zipper = position
           GlobalVisited = visited; TraversalVisited = visited }
-    let readOccurrences = ResizeArray<NodeId>()
-    let rec witness ctx node =
-        if node.Id = read.Id then
+    let readOccurrences = ResizeArray<Fidelity.PSG.NodeId>()
+    let rec witness ctx (node: Fidelity.PSG.SemanticNode) =
+        if node.Id = psg read.Id then
             readOccurrences.Add((Zipper.findEnclosingLambda ctx.Zipper |> require "Read lost its actual lambda occurrence").Id)
-        Assert.NotEqual(externalBinding.Id, node.Id)
-        Assert.NotEqual(externalValue.Id, node.Id)
+        Assert.NotEqual(psg externalBinding.Id, node.Id)
+        Assert.NotEqual(psg externalValue.Id, node.Id)
         match node.Kind with
-        | SemanticKind.Lambda _ ->
+        | Fidelity.PSG.SemanticKind.Lambda _ ->
             (Alex.Witnesses.LambdaWitness.createNanopass (fun () -> witness)).Witness ctx node
-        | SemanticKind.VarRef _ -> Alex.Witnesses.VarRefWitness.nanopass.Witness ctx node
-        | SemanticKind.EnvironmentRead _ -> Alex.Witnesses.EnvironmentWitness.nanopass.Witness ctx node
+        | Fidelity.PSG.SemanticKind.VarRef _ -> Alex.Witnesses.VarRefWitness.nanopass.Witness ctx node
+        | Fidelity.PSG.SemanticKind.EnvironmentRead _ -> Alex.Witnesses.EnvironmentWitness.nanopass.Witness ctx node
         | _ -> Alex.Witnesses.StructuralWitness.nanopass.Witness ctx node
     visitAllNodes witness context position.Focus visited
     Assert.Empty operands.Errors
-    Assert.Equal<NodeId list>([first.Id; second.Id], List.ofSeq readOccurrences)
+    Assert.Equal<Fidelity.PSG.NodeId list>([psg first.Id; psg second.Id], List.ofSeq readOccurrences)
     Assert.Same(parentAssociations, operands.NodeAssoc)
     Assert.Same(parentTypes, operands.SSATypes)
     let operations = ScopeContext.getOps rootScope.Value
@@ -124,7 +126,7 @@ let ``shared body reads each lambda occurrence's block argument and restores out
             | _ -> None)
     Assert.Equal(2, definitions.Length)
     for fn, argument in [first, Arg 0; second, Arg 1] do
-        let name = Alex.CodeGeneration.CallableSymbols.lambda graph graph.Nodes[fn.Id] false
+        let name = Alex.CodeGeneration.CallableSymbols.lambda graph graph.Nodes[psg fn.Id] false
         let _, parameters, returnTypes, emitted = definitions |> List.find (fun (actual, _, _, _) -> actual = name)
         let returnType = Assert.Single returnTypes
         Assert.Contains((argument, carrier), parameters)
@@ -190,24 +192,24 @@ let ``definition discovered inside a dependency is reused by later reference and
     let inputs: Clef.Compiler.PSGSaturation.SemanticGraph.CallableCarriers.Inputs = { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty }
     let carriers, residuals = Clef.Compiler.PSGSaturation.SemanticGraph.CallableCarriers.settle inputs graph
     Assert.Empty residuals
-    let graph = { graph with Codata = lazy { graph.Codata.Value with CallableCarriers = carriers } } |> prepareSource
-    let position = Zipper.create graph caller.Id |> require "Missing dependency caller"
+    let graph = { graph with Codata = lazy { graph.Codata.Value with CallableCarriers = carriers } } |> prepareSource |> publish
+    let position = Zipper.create graph (psg caller.Id) |> require "Missing dependency caller"
     let context =
         { Coeffects = coeffects graph 64; Accumulator = operands; RootAccumulator = operands
           ScopeContext = rootScope; RootScopeContext = rootScope; Graph = graph; Zipper = position
           GlobalVisited = visited; TraversalVisited = visited }
-    let dependencyVisits = ResizeArray<NodeId>()
-    let rec witness ctx node =
-        if node.Id = dependencyLambda.Id then dependencyVisits.Add node.Id
+    let dependencyVisits = ResizeArray<Fidelity.PSG.NodeId>()
+    let rec witness ctx (node: Fidelity.PSG.SemanticNode) =
+        if node.Id = psg dependencyLambda.Id then dependencyVisits.Add node.Id
         match node.Kind with
-        | SemanticKind.Lambda _ -> (Alex.Witnesses.LambdaWitness.createNanopass (fun () -> witness)).Witness ctx node
-        | SemanticKind.VarRef _ -> Alex.Witnesses.VarRefWitness.nanopass.Witness ctx node
-        | SemanticKind.Binding _ -> Alex.Witnesses.BindingWitness.nanopass.Witness ctx node
-        | SemanticKind.Application _ -> Alex.Witnesses.ApplicationWitness.nanopass.Witness ctx node
+        | Fidelity.PSG.SemanticKind.Lambda _ -> (Alex.Witnesses.LambdaWitness.createNanopass (fun () -> witness)).Witness ctx node
+        | Fidelity.PSG.SemanticKind.VarRef _ -> Alex.Witnesses.VarRefWitness.nanopass.Witness ctx node
+        | Fidelity.PSG.SemanticKind.Binding _ -> Alex.Witnesses.BindingWitness.nanopass.Witness ctx node
+        | Fidelity.PSG.SemanticKind.Application _ -> Alex.Witnesses.ApplicationWitness.nanopass.Witness ctx node
         | _ -> Alex.Witnesses.StructuralWitness.nanopass.Witness ctx node
     visitAllNodes witness context position.Focus visited
     Assert.Empty operands.Errors
-    Assert.Equal(dependencyLambda.Id, Assert.Single dependencyVisits)
+    Assert.Equal(psg dependencyLambda.Id, Assert.Single dependencyVisits)
     let operations = ScopeContext.getOps rootScope.Value
     let definitions = operations |> List.choose (function
         | MLIROp.FuncOp(FuncOp.FuncDef(name, _, _, _, _)) -> Some name
@@ -226,12 +228,12 @@ let ``occurrence-bound formal read emits its settled refinement before consumpti
     // The component receives the already settled read meet. It must retain the
     // actual occurrence's argument SSA while emitting that physical conversion.
     let meet = { Consumer = read.Id; Operand = read.Id; From = 64; To = 8; Adapt = MeetKind.Truncate }
-    let graph = { raw with Codata = lazy { raw.Codata.Value with Meets = Map.ofList [read.Id, [meet]] } } |> prepareSource
+    let graph = { raw with Codata = lazy { raw.Codata.Value with Meets = Map.ofList [read.Id, [meet]] } } |> prepareSource |> publish
     let operands = MLIRAccumulator.empty ()
-    MLIRAccumulator.bindNode formal.Id (Arg 1) (TInt(IntWidth 64)) operands
-    let position = Zipper.create graph read.Id |> require "Missing refined formal read"
+    MLIRAccumulator.bindNode (psg formal.Id) (Arg 1) (TInt(IntWidth 64)) operands
+    let position = Zipper.create graph (psg read.Id) |> require "Missing refined formal read"
     let scope = ref (ScopeContext.root ())
-    let visited = ref (Set.singleton formal.Id)
+    let visited = ref (Set.singleton (psg formal.Id))
     let context =
         { Coeffects = coeffects graph 64; Accumulator = operands; RootAccumulator = operands
           ScopeContext = scope; RootScopeContext = scope; Graph = graph; Zipper = position

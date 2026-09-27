@@ -11,6 +11,7 @@ open Alex.Patterns.DUPatterns
 open Alex.Patterns.LiteralPatterns
 open Alex.Tests.Fixtures
 module Zipper = Alex.Traversal.PSGZipper
+module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
 
 // Component inputs are already settled. These tests verify physical witnessing
 // and its missing-prerequisite boundary; Baker owns semantic copy admission.
@@ -32,17 +33,21 @@ let private fixture () =
     let slot = { Source = current.Id; ValueType = option; IsCapture = false; Holds = CaptureSlotKind.InlineValue option
                  Field = { Name = "current"; Slot = SettledSlot.InlineBytes(2, 1); Offset = Some 1; Size = Some 2; Align = Some 1 } }
     let operands = MLIRAccumulator.empty ()
-    MLIRAccumulator.bindNode frame.Id (Arg 0) (TMemRefStatic(4, TInt(IntWidth 8))) operands
-    MLIRAccumulator.bindNode payload.Id (Arg 1) (TInt(IntWidth 1)) operands
-    graph, frame, view, payload, some, none, storage, slot, operands
+    MLIRAccumulator.bindNode (psg frame.Id) (Arg 0) (TMemRefStatic(4, TInt(IntWidth 8))) operands
+    MLIRAccumulator.bindNode (psg payload.Id) (Arg 1) (TInt(IntWidth 1)) operands
+    // The prepared source, then the revision published from it with its own
+    // nodes and the settled slot in its published form.
+    let revision = publish graph
+    let at (node: SemanticNode) = revision.Nodes[psg node.Id]
+    graph, revision, at frame, at view, at payload, at some, at none, at storage, Published.mapContinuationSlot slot, operands
 
-let private focus graph (node: SemanticNode) = Zipper.create graph node.Id |> require "Missing aggregate fixture focus"
+let private focus graph (node: Fidelity.PSG.SemanticNode) = Zipper.create graph node.Id |> require "Missing aggregate fixture focus"
 
 [<Theory>]
 [<InlineData(false)>]
 [<InlineData(true)>]
 let ``selected Option initialization writes owned bytes without a descriptor copy`` hasPayload =
-    let graph, frame, view, payload, some, none, _, slot, operands = fixture ()
+    let _, graph, frame, view, payload, some, none, _, slot, operands = fixture ()
     let views, value =
         match matchAt (pReadContinuationSlot view.Id frame.Id 4 slot) (focus graph view) 64 operands with
         | Result.Ok ((ops, TRValue value), _) -> ops, value
@@ -70,11 +75,11 @@ let ``selected Option initialization writes owned bytes without a descriptor cop
 
 [<Fact>]
 let ``aggregate allocation requires an explicit caller residence`` () =
-    let graph, _, _, _, _, _, storage, _, operands = fixture ()
+    let source, graph, _, _, _, _, _, storage, _, operands = fixture ()
     match matchAt (pBuildAggregateStorage storage.Id) (focus graph storage) 64 operands with
     | Result.Ok (([MLIROp.MemRefOp(MemRefOp.Alloca(_, TMemRefStatic(2, TInt(IntWidth 8)), Some 1))], TRValue _), _) -> ()
     | other -> failwithf "Settled storage allocation failed: %A" other
-    let missing = { graph with Codata = lazy { graph.Codata.Value with Escapes = Map.empty } }
+    let missing = { source with Codata = lazy { source.Codata.Value with Escapes = Map.empty } } |> prepareSource |> publish
     match matchAt (pBuildAggregateStorage storage.Id) (focus missing storage) 64 operands with
     | Result.Error diagnostic -> Assert.Contains("admitted caller activation", diagnostic)
     | other -> failwithf "Missing residence was accepted: %A" other
@@ -84,7 +89,7 @@ let ``aggregate allocation requires an explicit caller residence`` () =
 [<InlineData("size")>]
 [<InlineData("extent")>]
 let ``inline continuation views reject inconsistent placement`` corruption =
-    let graph, frame, view, _, _, _, _, slot, operands = fixture ()
+    let _, graph, frame, view, _, _, _, _, slot, operands = fixture ()
     let corrupt =
         match corruption with
         | "capture" -> { slot with IsCapture = true }
@@ -97,7 +102,7 @@ let ``inline continuation views reject inconsistent placement`` corruption =
 
 [<Fact>]
 let ``an aggregate frame write requires Baker case decomposition`` () =
-    let graph, frame, view, _, _, _, _, slot, operands = fixture ()
+    let _, graph, frame, view, _, _, _, _, slot, operands = fixture ()
     MLIRAccumulator.bindNode view.Id (Arg 2) (TMemRefStatic(2, TInt(IntWidth 8))) operands
     match matchAt (pWriteContinuationSlot view.Id frame.Id view.Id 4 slot) (focus graph view) 64 operands with
     | Result.Error diagnostic -> Assert.Contains("explicit selected-case copy", diagnostic)
@@ -108,7 +113,7 @@ let ``an aggregate frame write requires Baker case decomposition`` () =
 [<InlineData("missing", "selected case payload")>]
 [<InlineData("carrier", "settled scalar carrier")>]
 let ``DU initialization rejects mismatched case and payload premises`` corruption message =
-    let graph, _, view, payload, some, _, _, _, operands = fixture ()
+    let _, graph, _, view, payload, some, _, _, _, operands = fixture ()
     MLIRAccumulator.bindNode view.Id (Arg 0) (TMemRefStatic(2, TInt(IntWidth 8))) operands
     if corruption = "carrier" then MLIRAccumulator.bindNode payload.Id (Arg 1) (TInt(IntWidth 8)) operands
     let caseName = if corruption = "case" then "None" else "Some"

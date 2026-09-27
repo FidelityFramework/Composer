@@ -6,6 +6,7 @@ open Clef.Compiler.PSGSaturation.SemanticGraph.Types
 open Alex.Dialects.Core.Types
 open Alex.Tests.Fixtures
 module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
+module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
 
 let private aieOpt (text:string) =
     let selected = System.Environment.GetEnvironmentVariable "AIE_OPT_PATH"
@@ -89,7 +90,7 @@ let ``complete source kernel expression survives portable token and backend scal
     Assert.Equal<int list>([16;16],plan.Ingress.Inputs |> List.map _.Representation.Bits)
     Assert.Equal(32,plan.Ingress.Output.Representation.Bits)
     Assert.Equal<int list>([0;16;32;48],plan.Tiles |> List.map _.Offset)
-    let scalar=BackEnd.AIE.KernelRealization.scalarFunction plan |> Result.defaultWith failwith
+    let scalar=BackEnd.AIE.KernelRealization.scalarFunction (Published.mapKernelModuleWitness plan) |> Result.defaultWith failwith
     let verified=MlirComponentTests.mlirOpt ["--verify-each"] ("module {\n"+scalar+"\n}")
     Assert.Contains("arith."+opcode,verified)
     if expression="right - left" then
@@ -97,11 +98,11 @@ let ``complete source kernel expression survives portable token and backend scal
         let actualNames=operation.Operands |> List.map (fun operand ->
             match graph.Nodes[operand.Actual].Kind with SemanticKind.VarRef(name,_) -> name | _ -> failwith "Expected exact source formal reference.")
         Assert.Equal<string list>(["right";"left"],actualNames)
-    let proof=Core.ProofDispatch.dischargeSource graph None |> Result.defaultWith failwith
-    let witnessed,_=MiddleEnd.MLIRGeneration.generateWithLinkedLibrariesAndProof graph graph.Platform.Value
-                        Core.Types.Dialects.DeploymentMode.Library Core.Types.Dialects.NPU None Set.empty (Some proof) |> Result.defaultWith failwith
-    let tokens=witnessed.Operations |> List.choose (function MLIROp.SpatialModule(SpatialModuleWitness.Kernel declaration) -> Some declaration | _ -> None)
-    Assert.Equal<KernelModuleWitness list>([plan],tokens)
+    let revision=publishWith graph.Platform.Value graph
+    let proof=Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
+    let witnessed,_=witness revision Core.Types.Dialects.NPU None Set.empty (Some proof) |> Result.defaultWith failwith
+    let tokens=witnessed.Operations |> List.choose (function MLIROp.SpatialModule(Fidelity.PSG.SpatialModuleWitness.Kernel declaration) -> Some declaration | _ -> None)
+    Assert.Equal<Fidelity.PSG.KernelModuleWitness list>([Published.mapKernelModuleWitness plan],tokens)
     Assert.DoesNotContain("aie.device",witnessed.Text)
     Assert.DoesNotContain(witnessed.Operations,fun operation -> match operation with MLIROp.RawMLIR _ -> true | _ -> false)
     MlirComponentTests.mlirOpt ["--verify-each"] witnessed.Text |> ignore
@@ -187,3 +188,20 @@ let ``new runtime compute use retracts external-only ingress without replacing a
     match Clef.Compiler.Baker.Recipes.KernelDeclarations.read changed plan.Site with
     | Result.Error _ -> ()
     | Result.Ok _ -> failwith "A new ordinary invocation retained a declaration-only external input contract."
+
+[<Fact>]
+let ``a kernel declaration whose ingress does not settle is reported at its site`` () =
+    let checkedProgram = check "left * right" (fun authority -> authority.Replace("Inputs=[|\"int16\";\"int16\"|]", "Inputs=[|\"int16\"|]"))
+    let reported =
+        checkedProgram.Diagnostics |> List.filter (fun diagnostic ->
+            diagnostic.Code = "CCS8403" && diagnostic.Message.StartsWith "Kernel ingress requires further settlement: ")
+    let diagnostic = Assert.Single reported
+    Assert.Contains("Kernel transport input order must correspond exactly to the Compute formals.", diagnostic.Message)
+    Assert.Equal(
+        Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error,
+        Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity diagnostic)
+    let site = Assert.Single diagnostic.RelatedNodes
+    match checkedProgram.Graph.Nodes[site].Kind with
+    | SemanticKind.Binding(_, _, _, Some DeclRoot.KernelModule) -> ()
+    | other -> failwithf "The ingress diagnostic names %A, not the kernel declaration." other
+    Assert.DoesNotContain(checkedProgram.Graph.Edges, fun edge -> match edge.Role with EdgeRole.KernelIngress _ -> true | _ -> false)

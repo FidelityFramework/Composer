@@ -4,7 +4,7 @@
 module BackEnd.LLVM.IntrinsicWriteRealization
 
 open System
-open BAREWire.PSG
+open Fidelity.PSG
 open Alex.Dialects.Core.Types
 open Alex.Dialects.Core.Serialize
 open Core.Types.Pipeline

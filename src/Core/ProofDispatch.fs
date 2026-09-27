@@ -11,7 +11,7 @@ open System.Text
 open System.Text.Json
 open System.Text.RegularExpressions
 open System.Threading.Tasks
-open BAREWire.PSG
+open Fidelity.PSG
 open Core.Types.WitnessArtifacts
 
 let private hash (text: string) = SHA256.HashData(Encoding.UTF8.GetBytes text) |> Convert.ToHexString

@@ -159,9 +159,13 @@ fact/proof transport and reconciliation of existing target paths remain planned.
 | `../clef/src/Compiler/Project/ProjectChecker.fs` | Project/dependency/platform checking and volatile inputs. |
 | `../clef/src/Compiler/NativeTypedTree/NativeService.fs` | Native checking and graph pipeline. |
 | `../clef/src/Compiler/Baker/` and `../clef/src/Compiler/Nanopass/` | Construction, recipes and saturation/admission passes. |
-| `src/MiddleEnd/MLIRGeneration.fs` | Alex ingress and serialization. |
-| `src/MiddleEnd/Alex/Traversal/` | Huet navigation, witness context, derived values, traversal and coverage checks. |
-| `src/MiddleEnd/Alex/Patterns/` and `Witnesses/` | Physical forms and passive graph observation. |
+| `src/Core/Witnessing.fs` | The hand-off: asks CCS to publish one PSG revision and hands it to Alex. |
+| `src/Core/IntermediateSinks.fs` | Independent sinks, one per intermediate layer, off the pipeline. |
+| `../Fidelity.PSG/src/Fidelity.PSG/` | The published contract. The only description of a program Alex receives. |
+| `../clef/src/Compiler/PSGSaturation/Publication/` | Where CCS assembles a revision. |
+| `../Alex/src/Alex/Generation.fs` | Alex entry. Alex is its own project and references no compiler. |
+| `../Alex/src/Alex/Traversal/` | Huet navigation, witness context, derived values, traversal and coverage checks. |
+| `../Alex/src/Alex/Patterns/` and `Witnesses/` | Physical forms and passive graph observation. |
 | `src/BackEnd/LLVM/` | LLVM realization, target bitcode and direct LLD linking. |
 
 F# upstream sources and specifications can explain bootstrap/parser history;
