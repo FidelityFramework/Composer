@@ -38,15 +38,7 @@ let main _ =
     ignore (Lazy.force chosen)
     0
 """
-    let raw =
-        match parseAndCheck source "lazy-transport.clef" with
-        | Success result -> result.Graph
-        | other -> failwithf "Expected checked lazy transport fixture: %A" other
-    let normalized = Clef.Compiler.Nanopass.LazyElaboration.normalize raw
-    let prepared, _ = Clef.Compiler.Nanopass.LazyFactoryResults.prepare normalized normalized.Codata.Value.Curry
-    let graph, reading = Clef.Compiler.Nanopass.LazyRuntime.settle { prepared with Platform = Some platform }
-    Assert.Empty reading.Diagnostics
-    let graph = settleDemand graph
+    let graph = checkProgram 64 source "lazy-transport.clef"
     let binding name = graph.Nodes.Values |> Seq.find (fun node ->
         node.IsReachable && match node.Kind with SemanticKind.Binding(actual, false, _, _) -> actual = name | _ -> false)
     let saved = binding "saved"
@@ -153,15 +145,33 @@ let ``lazy conditional selects both actual components from the same runtime inst
 
 [<Fact>]
 let ``lazy dispatch preserves each arm pair and refuses an unwitnessed alternative`` () =
-    let graph, _, _, _, _, selector, left, right, choice = publishedFixture ()
+    let published, _, _, _, _, selector, left, right, choice = publishedFixture ()
+    // The source has a conditional at this occurrence. The test states a dispatch
+    // there, so it states the selector transport a dispatch carries. The Pattern reads
+    // the site, the operand, the carrier, the pointer width and the sign. The carrier
+    // is the published carrier of the selector. No declaration or obligation exists
+    // for a stated dispatch, and the row names the occurrence in their place.
+    let numeric = published.Emission.Numeric
+    let carrier = numeric.Values[selector]
+    let transport : Fidelity.PSG.NumericIndexTransport =
+        { Site = choice; Operand = selector; Carrier = carrier
+          PointerDeclaration = choice; PointerBits = 64; Unsigned = true
+          Capacity = Fidelity.PSG.ValueRange.Bounded(0I, 1I); Obligation = choice
+          Participants = Set.ofList [choice; selector] }
+    let graph =
+        { published with
+            Emission = { published.Emission with Numeric = { numeric with IndexTransports = numeric.IndexTransports.Add(choice, transport) } } }
+    let selectorType = Alex.CodeGeneration.TypeMapping.scalarCarrierType carrier
     let accumulator = MLIRAccumulator.empty ()
     let position = Zipper.create graph choice |> require "Missing choice"
     let ctx = context graph position accumulator
     let first, second = seed ctx left 0 1, seed ctx right 2 3
-    MLIRAccumulator.bindNode selector (Arg 4) TIndex accumulator
+    MLIRAccumulator.bindNode selector (Arg 4) selectorType accumulator
     match matchAt (pLazyDispatch ctx selector [7, left, []] (right, [])) position 64 accumulator with
-    | Result.Ok (([MLIROp.SCFOp(SCFOp.IndexSwitch(actual, cases, fallback, results))], TRLazy value), _) ->
-        Assert.Equal(Arg 4, actual)
+    | Result.Ok (([cast; MLIROp.SCFOp(SCFOp.IndexSwitch(actual, cases, fallback, results))], TRLazy value), _) ->
+        let index = Alex.Traversal.Values.value choice 2
+        Assert.Equal(MLIROp.IndexOp(IndexOp.IndexCastU(index, Arg 4, selectorType, TIndex)), cast)
+        Assert.Equal(index, actual)
         let label, branch = Assert.Single cases
         Assert.Equal(7L, label)
         Assert.Equal<(SSA * MLIRType) list>(pair first, yields branch)
@@ -171,8 +181,20 @@ let ``lazy dispatch preserves each arm pair and refuses an unwitnessed alternati
     let missing = MLIRAccumulator.empty ()
     let missingCtx = context graph position missing
     seed missingCtx left 0 1 |> ignore
-    MLIRAccumulator.bindNode selector (Arg 4) TIndex missing
-    Assert.True(Result.isError (matchAt (pLazyDispatch missingCtx selector [7, left, []] (right, [])) position 64 missing))
+    MLIRAccumulator.bindNode selector (Arg 4) selectorType missing
+    match matchAt (pLazyDispatch missingCtx selector [7, left, []] (right, [])) position 64 missing with
+    | Result.Error reason -> Assert.Contains("Lazy source has not been witnessed at this operation scope.", reason)
+    | Result.Ok _ -> failwith "A dispatch was witnessed with an arm that no witness produced"
+    // The published revision states no dispatch at the occurrence, and the Pattern refuses it.
+    let unstated = MLIRAccumulator.empty ()
+    let unstatedPosition = Zipper.create published choice |> require "Missing choice"
+    let unstatedCtx = context published unstatedPosition unstated
+    seed unstatedCtx left 0 1 |> ignore
+    seed unstatedCtx right 2 3 |> ignore
+    MLIRAccumulator.bindNode selector (Arg 4) selectorType unstated
+    match matchAt (pLazyDispatch unstatedCtx selector [7, left, []] (right, [])) unstatedPosition 64 unstated with
+    | Result.Error reason -> Assert.Contains("Dispatch selector lacks its exact source-published index transport.", reason)
+    | Result.Ok _ -> failwith "A dispatch was witnessed with no published selector transport"
 
 [<Fact>]
 let ``lazy witness forwarding retracts when the destination layout proof is removed`` () =
@@ -182,13 +204,18 @@ let ``lazy witness forwarding retracts when the destination layout proof is remo
     let root = Zipper.create graph (psg block) |> require "Missing block"
     let source = Assert.Single graph.Nodes[psg saved].Children
     seed (context graph root accumulator) source 0 1 |> ignore
-    let changed = { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.LazyLayout) } |> refusePublication "Lazy"
-    // Alex receives a revision: the changed graph is refused where one would be
-    // published, so no forwarding witness runs and no operation is produced.
-    match tryPublish changed with
-    | Result.Error _ -> ()
-    | Result.Ok other -> failwithf "A stale source layout was reconstructed by passive forwarding: %A" other.Header
-    Assert.Empty accumulator.AllOps
+    // The compiler service publishes no revision once the layout proof is removed.
+    { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.LazyLayout) }
+    |> refusePublication "Lazy" |> ignore
+    // Alex is given the revision with the layout contract withdrawn.
+    let changed = withoutLazyContracts graph
+    let position = Zipper.create changed (psg block) |> require "Missing changed block" |> atChild (psg saved)
+    let ctx = context changed position accumulator
+    let output = Alex.Witnesses.BindingWitness.nanopass.Witness ctx changed.Nodes[psg saved]
+    match output.Result with
+    | TRError _ -> ()
+    | other -> failwithf "A stale source layout was reconstructed by passive forwarding: %A" other
+    Assert.Empty output.InlineOps
 
 [<Theory>]
 [<InlineData(false)>]
@@ -206,19 +233,17 @@ let ``validated lazy code is globally observed once while formations remain loca
         observations.Add node.Id
         WitnessOutput.empty
     if invalidated then
-        let refused =
-            { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.LazyLayout) }
-            |> refusePublication "Lazy"
-        // Alex receives a revision. Each of the two traversals would need one, and
-        // each is refused where it would be published: no traversal runs.
-        let refusals =
-            [1; 2] |> List.choose (fun _ ->
-                match tryPublish refused with
-                | Result.Error reason -> Some reason
-                | Result.Ok _ -> None)
-        Assert.Empty observations
-        Assert.Empty globalVisited.Value
-        Assert.Equal(2, refusals.Length)
+        // The compiler service publishes no revision once the layout proof is removed.
+        { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.LazyLayout) }
+        |> refusePublication "Lazy" |> ignore
+        // Alex is given the revision with the layout contract withdrawn. It refuses at
+        // its entry on each attempt, names the table, and witnesses no operation.
+        let changed = settleDemand original |> publish |> withoutLazyContracts
+        for _ in [1; 2] do
+            let refusal = entryRefusal changed
+            Assert.Contains("The revision is not well formed.", refusal.Reason)
+            Assert.Contains("Emission.Storage.LazyOccurrences", refusal.Reason)
+            Assert.Empty refusal.Witnessed
     else
         let graph = settleDemand original |> publish
         let position = Zipper.create graph owner |> require "Missing formation"

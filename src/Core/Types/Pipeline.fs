@@ -150,8 +150,13 @@ module WitnessedInput =
         match input.Catalog with
         | None -> Error "Backend compilation requires a current source witness artifact catalog"
         | Some catalog ->
-            // The scope holds a published revision: admission happened at
-            // publication, in CCS, and cannot be repeated or repaired here.
+            // The scope holds a published revision. Admission of the source happened
+            // at publication, in CCS, and is not repeated here. A backend may receive
+            // the revision from another process, so the structural rules of the
+            // contract are applied before anything is serialized or read.
+            match Fidelity.PSG.Integrity.check (Alex.Correspondence.graph catalog.Scope) with
+            | _ :: _ as violations -> Error (Fidelity.PSG.Integrity.describe violations)
+            | [] ->
             let serialized = Alex.Generation.serialize input.PointerBits input.ModuleName input.Operations
             if serialized <> input.Text then Error "Backend portable text differs from its actual witnessed operations"
             else

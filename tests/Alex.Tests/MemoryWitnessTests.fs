@@ -66,7 +66,7 @@ let ``extent witness retains the published scalar carrier and exact buffer opera
         let definition = MLIROp.FuncOp(FuncDef("extent", [Arg 0, bufferType], [result.Type],
                             output.InlineOps @ [MLIROp.FuncOp(Return [result])], FuncVisibility.Public))
         Alex.Dialects.Core.Serialize.moduleToString (Ok 64) "memory_component" [definition]
-        |> MlirComponentTests.mlirOpt ["--verify-each"] |> ignore
+        |> Alex.Tests.Fixtures.mlirOpt ["--verify-each"] |> ignore
 
 [<Fact>]
 let ``extent witness refuses a recalled buffer with a different element carrier`` () =
@@ -84,28 +84,51 @@ let ``extent witness refuses a recalled buffer with a different element carrier`
 
 [<Fact>]
 let ``memory witness rejects changed source premises before recalling operands`` () =
-    let graph, _, extents = source.Value
+    let graph, revision, extents = source.Value
     let extent = List.head extents
     let node = graph.Nodes[Fixtures.sourceId extent.Site]
     let changed = { graph with Nodes = graph.Nodes.Add(node.Id, { node with ValueRange = Some(ValueRange.point 0I) }) }
-    // Alex receives a revision. The changed graph is refused where a revision
-    // would be published: no witness runs and no operation can be produced.
+    // The compiler service publishes no revision from the changed graph.
     match Fixtures.tryPublish changed with
     | Result.Error reason -> Assert.Contains("source republication", reason)
     | Result.Ok other -> failwithf "Changed source premises retained memory authority: %A" other.Header
+    // Alex is given a revision with the same change. A range is no premise of the
+    // witness, so it produces what it produces for the published revision.
+    let witnessed (given: Fidelity.PSG.Revision) =
+        let operands = MLIRAccumulator.empty ()
+        MLIRAccumulator.bindNode extent.Source (Arg 0) (TMemRef(TInt(IntWidth extent.Element.Bits))) operands
+        let ctx = context given extent.Site operands
+        let output = Alex.Witnesses.MemoryWitness.nanopass.Witness ctx ctx.Zipper.Focus
+        match output.Result with
+        | TRValue value -> output.InlineOps, value
+        | other -> failwithf "Extent witness failed: %A" other
+    let held = revision.Nodes[extent.Site]
+    let narrowed =
+        { revision with Nodes = revision.Nodes.Add(extent.Site, { held with ValueRange = Some(Fidelity.PSG.ValueRange.Bounded(0I, 0I)) }) }
+    Assert.NotEqual<Fidelity.PSG.ValueRange option>(held.ValueRange, narrowed.Nodes[extent.Site].ValueRange)
+    Assert.Equal(witnessed revision, witnessed narrowed)
 
 [<Fact>]
 let ``memory witness requires source publication even when operands were witnessed`` () =
-    let original, _, extents = source.Value
+    let original, revision, extents = source.Value
     let extent = List.head extents
-    let graph = Fixtures.unpublished original
-    let operands = MLIRAccumulator.empty ()
-    MLIRAccumulator.bindNode extent.Source (Arg 0) (TMemRef(TInt(IntWidth extent.Element.Bits))) operands
-    // Alex receives a revision. The unpublished graph is refused where a revision
-    // would be published, whatever operands were witnessed before.
-    match Fixtures.tryPublish graph with
+    // The compiler service publishes no revision from a graph with no publication.
+    match Fixtures.tryPublish (Fixtures.unpublished original) with
     | Result.Error reason -> Assert.Contains("no complete source witness projection", reason)
     | Result.Ok other -> failwithf "Operands substituted for source memory authority: %A" other.Header
+    // Alex is given the revision with the operation withdrawn and the operand witnessed.
+    let memory = revision.Emission.Memory
+    Assert.Contains(extent.Site, memory.Required)
+    let lacking =
+        { revision with Emission = { revision.Emission with Memory = { memory with Operations = memory.Operations.Remove extent.Site } } }
+    let operands = MLIRAccumulator.empty ()
+    MLIRAccumulator.bindNode extent.Source (Arg 0) (TMemRef(TInt(IntWidth extent.Element.Bits))) operands
+    let ctx = context lacking extent.Site operands
+    let output = Alex.Witnesses.MemoryWitness.nanopass.Witness ctx ctx.Zipper.Focus
+    match output.Result with
+    | TRError diagnostic -> Assert.Contains("lacks its source-published access and representation contract", diagnostic.Message)
+    | other -> failwithf "Operands substituted for source memory authority: %A" other
+    Assert.Empty output.InlineOps
     Assert.Empty operands.AllOps
 
 // These are the same complete, checked source programs used by the source
@@ -196,7 +219,7 @@ let ``actual registry witnesses admitted array storage guards and actual mutable
     Assert.NotEmpty memory.Operations
     let witnessed = witnessedPrograms[name].Value
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
-    MlirComponentTests.mlirOpt ["--verify-each"] witnessed.Text |> ignore
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] witnessed.Text |> ignore
     let operations = allOperations witnessed
     let expectedGuards =
         memory.Operations.Values |> Seq.choose (function
@@ -271,7 +294,7 @@ let ``element address preserves actual descriptor offset stride index and source
                         [Arg 13,TMemRef element;Arg 19,Alex.CodeGeneration.TypeMapping.scalarCarrierType bounds.IndexCarrier], [TIndex],
                         output.InlineOps @ [MLIROp.FuncOp(Return [result])], FuncVisibility.Public))
     Alex.Dialects.Core.Serialize.moduleToString (Ok address.PointerBits) "address_component" [definition]
-    |> MlirComponentTests.mlirOpt ["--verify-each"] |> ignore
+    |> Alex.Tests.Fixtures.mlirOpt ["--verify-each"] |> ignore
 
 [<Fact>]
 let ``record field address refuses physical storage inconsistent with the published receiver`` () =

@@ -91,7 +91,7 @@ let ``complete source kernel expression survives portable token and backend scal
     Assert.Equal(32,plan.Ingress.Output.Representation.Bits)
     Assert.Equal<int list>([0;16;32;48],plan.Tiles |> List.map _.Offset)
     let scalar=BackEnd.AIE.KernelRealization.scalarFunction (Published.mapKernelModuleWitness plan) |> Result.defaultWith failwith
-    let verified=MlirComponentTests.mlirOpt ["--verify-each"] ("module {\n"+scalar+"\n}")
+    let verified=Alex.Tests.Fixtures.mlirOpt ["--verify-each"] ("module {\n"+scalar+"\n}")
     Assert.Contains("arith."+opcode,verified)
     if expression="right - left" then
         let operation=Assert.Single operations
@@ -105,7 +105,7 @@ let ``complete source kernel expression survives portable token and backend scal
     Assert.Equal<Fidelity.PSG.KernelModuleWitness list>([Published.mapKernelModuleWitness plan],tokens)
     Assert.DoesNotContain("aie.device",witnessed.Text)
     Assert.DoesNotContain(witnessed.Operations,fun operation -> match operation with MLIROp.RawMLIR _ -> true | _ -> false)
-    MlirComponentTests.mlirOpt ["--verify-each"] witnessed.Text |> ignore
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] witnessed.Text |> ignore
     let realized,_=BackEnd.AIE.KernelRealization.realize unrealizedBackendContext witnessed |> Result.defaultWith failwith
     Assert.Contains("aie.device(npu2)",realized.Text)
     Assert.Contains("arith."+opcode,realized.Text)

@@ -32,11 +32,12 @@ let private unprepared () =
     let root = builder.Create(SemanticKind.Sequential [first.Id; sibling.Id], Types.boolType, dummyRange)
     builder.Build [], root.Id
 
-/// The prepared source, and a witness context over the revision published from it.
-let private fixtureParts () =
+/// The prepared source, and a witness context over the revision published from it
+/// with the change given applied.
+let private fixtureOver (change: Fidelity.PSG.Revision -> Fidelity.PSG.Revision) =
     let raw, root = unprepared ()
     let source = prepareSource raw
-    let graph = publish source
+    let graph = publish source |> change
     let position = Zipper.create graph (psg root) |> require "Missing fixture root" |> Zipper.down 0 |> require "Missing child"
     let accumulator = MLIRAccumulator.empty ()
     let rootScope = ref (ScopeContext.root ())
@@ -46,6 +47,8 @@ let private fixtureParts () =
           Coeffects = coeffects graph 64; ScopeContext = rootScope; RootScopeContext = rootScope
           GlobalVisited = visited; TraversalVisited = visited }
     source, context
+
+let private fixtureParts () = fixtureOver id
 
 let private fixture () = fixtureParts () |> snd
 
@@ -188,16 +191,10 @@ let ``a nested import is rejected rather than hoisted`` () =
 
 [<Fact>]
 let ``planned startup cannot disappear from the emitted unit`` () =
-    let builder = NodeBuilder()
-    let parameter = builder.Create(SemanticKind.PatternBinding "argument", Types.unitType, dummyRange)
-    let body = builder.Create(SemanticKind.Literal(NativeLiteral.Int(0L, NTUKind.NTUint(NTUWidth.Fixed 64))), Types.intType, dummyRange)
-    let lambda = builder.Create(SemanticKind.Lambda(["argument", Types.unitType, parameter.Id], body.Id, [], None, LambdaContext.RegularClosure),
-                                NativeType.TFun(Types.unitType, Types.intType), dummyRange)
-    let entry = builder.Create(SemanticKind.Binding("main", false, false, Some DeclRoot.EntryPoint), lambda.Type, dummyRange, children = [lambda.Id])
-    let graph, errors = Clef.Compiler.Nanopass.ProgramInitialization.normalize [entry.Id] (builder.Build [entry.Id, DeclRoot.EntryPoint])
-    Assert.Empty errors
-    let plan = Clef.Compiler.PSGSaturation.SemanticGraph.ProgramInitialization.read graph |> require "Missing fixture startup"
-    let graph = graph |> prepareSource |> publish
+    // The startup plan is the one the compiler service settles for a complete program.
+    let checkedProgram = checkProgram 64 "module PlannedStartup\n[<EntryPoint>]\nlet main _ = 0\n" "planned-startup.clef"
+    let plan = Clef.Compiler.PSGSaturation.SemanticGraph.ProgramInitialization.read checkedProgram |> require "Missing fixture startup"
+    let graph = publish checkedProgram
     let scope = beginWholeGraphWitness graph
     let operation = definition plan.Symbol []
     let occurrence = { Scope = scope; Focus = graph.Nodes[psg plan.EntryLambda]; Anchor = graph.Nodes[psg plan.EntryLambda]; Path = [] }
@@ -219,15 +216,35 @@ let ``backend entry rejects missing catalog changed text and changed content`` (
     let changed = [definition "replacement" []]
     WitnessedInput.validate { input with Operations = changed; Text = text changed } |> refused "definition correspondence"
 
-[<Fact>]
-let ``unpublished physical catalog cannot enter production or trigger serialization`` () =
+[<Theory>]
+[<InlineData("another-contract-version")>]
+[<InlineData("absent-node")>]
+let ``unpublished physical catalog cannot enter production or trigger serialization`` defect =
+    // The compiler service publishes no revision from a graph with no publication.
     let raw, _ = unprepared ()
-    // A catalog's scope holds a revision, and a backend receives a catalog. The
-    // unpublished graph is refused where its revision would be published, so no
-    // scope, catalog or backend input can be formed from it and nothing is serialized.
+    tryPublish raw |> refused "Source emission admission"
+    // A backend is given a catalog over a revision that no publication produced.
+    let _, ctx =
+        fixtureOver (fun revision ->
+            if defect = "absent-node" then
+                let absent = revision.Nodes |> Map.toList |> List.map fst |> List.max
+                { revision with Nodes = revision.Nodes.Remove absent }
+            else { revision with Header = { revision.Header with Schema = revision.Header.Schema + 1 } })
+    let operations = [definition "body" []]
+    let _, _, catalog = recorded ctx operations
+    // Serializing this unimplemented aggregate ABI would throw. The backend entry
+    // must refuse the revision before serialization starts.
+    let unsupported = MLIROp.FuncOp(FuncDecl("foreign", [], [], FuncVisibility.Private,
+                                           [{ ParamIndex = 0; SizeBytes = 8; AlignBytes = 8 }]))
+    let input: BackEndInput =
+        { Operations = [unsupported]; PointerBits = Ok 64; ModuleName = Some "catalog"
+          Text = text operations; WritableStorage = []; Catalog = Some catalog }
     let mutable called = false
     let implementation (_: BackEndInput) (_: BackEndContext) : Result<BackEndArtifact, string> = called <- true; Ok (IntermediateOnly "sentinel")
-    tryPublish raw |> Result.map (fun _ -> implementation) |> refused "Source emission admission"
+    let expected = if defect = "absent-node" then "is named and is not held by the revision" else "The revision conforms to contract version"
+    let outcome = WitnessedInput.compile implementation input unrealizedBackendContext
+    outcome |> refused "The revision is not well formed."
+    outcome |> refused expected
     Assert.False called
 
 [<Theory>]
@@ -255,7 +272,10 @@ let main _ = observe (-11)
     let publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.tryBoundary original |> good
     let declaration = Assert.Single publication.Imports.Values |> Published.mapBoundaryImport
     let operation = MLIROp.FuncOp(BoundaryFuncDecl declaration)
-    let originalCatalog = Catalog.create (beginWholeGraphWitness (publish original))
+    let revision = publish original
+    let scope = beginWholeGraphWitness revision
+    // The source declares obligations, so a catalog enters a backend with their proof.
+    let originalCatalog = Catalog.createWithProof (proofEnvelope scope) scope
                               TargetModuleActivation [] [operation] (text [operation]) [] |> good
     let input: BackEndInput =
         { Operations = [operation]; PointerBits = Ok 64; ModuleName = Some "catalog"
@@ -267,28 +287,17 @@ let main _ = observe (-11)
     let erased = MLIROp.FuncOp(FuncDecl(declaration.Symbol, BoundaryAbi.parameters declaration,
                                        BoundaryAbi.results declaration, FuncVisibility.Private, []))
     Assert.Equal(input.Text, text [erased])
-    // A catalog's scope holds a revision. After source authority is lost the
-    // changed graph is refused where its revision would be published, so no
-    // catalog over it exists to enter a production backend.
+    // The compiler service publishes no revision once source authority is lost.
+    tryPublish changed |> refused "Source emission admission"
+    // A backend is given the erased declaration under the catalog of the published
+    // revision. The text is the same, and the declaration the revision publishes is
+    // no longer the one the catalog holds.
     let mutable called = false
     let implementation (_: BackEndInput) (_: BackEndContext) : Result<BackEndArtifact, string> = called <- true; Ok (IntermediateOnly "sentinel")
-    tryPublish changed |> Result.map (fun _ -> implementation)
-    |> refused "Source emission admission"
+    WitnessedInput.compile implementation { input with Operations = [erased] } unrealizedBackendContext
+    |> refused "missing, changed or duplicate typed import inventory"
     Assert.False called
+    // No catalog can be formed over the published revision with the erased declaration.
+    Catalog.createWithProof (proofEnvelope scope) scope TargetModuleActivation [] [erased] input.Text []
+    |> refused "boundary declaration differs from its source-published ABI"
     WitnessedInput.validate input |> good
-
-[<Fact>]
-let ``queued globals retain the draining witness occurrence`` () =
-    let ctx = fixture ()
-    let visited = ctx.GlobalVisited
-    let globalOp = MLIROp.GlobalMemref("queued", TMemRefStatic(1, TInt(IntWidth 8)), None)
-    let witness (current: WitnessContext) (_: Fidelity.PSG.SemanticNode) =
-        MLIRAccumulator.tryEmitGlobalMemref "queued" (TMemRefStatic(1, TInt(IntWidth 8))) None current.Accumulator
-        WitnessOutput.empty
-    Alex.Traversal.NanopassArchitecture.visitAllNodes witness ctx ctx.Zipper.Focus visited
-    Assert.Empty ctx.Accumulator.Errors
-    let row = Assert.Single ctx.Accumulator.EmittedDefinitions
-    Assert.Equal(globalOp, row.Operation)
-    Assert.Same(ctx.Zipper.Focus, row.Occurrence.Focus)
-    Assert.Equal(1, row.Occurrence.Path.Length)
-    Assert.Empty ctx.Accumulator.PendingStaticGlobals

@@ -3,43 +3,12 @@ module Alex.Tests.SequenceBoundaryTests
 open Xunit
 open Clef.Compiler.NativeTypedTree.NativeTypes
 open Clef.Compiler.PSGSaturation.SemanticGraph.Types
-open Clef.Compiler.PSGSaturation.SemanticGraph.NodeBuilder
 open Alex.Dialects.Core.Types
 open Alex.Traversal.TransferTypes
 open Alex.Traversal.NanopassArchitecture
 open Alex.Traversal.ScopeContext
 open Alex.Tests.Fixtures
 module Zipper = Alex.Traversal.PSGZipper
-module SourceChecker = Clef.Compiler.NativeService
-
-/// An owner with its typed generator formal, but no suspension segments,
-/// frame or resumption construction. A delimiter adds ownership only.
-let private fixture delegated owned =
-    let builder = NodeBuilder()
-    let sequenceType = Types.mkSeqType Types.boolType
-    let payload = builder.Create(SemanticKind.PatternBinding "input",
-                                 (if delegated then sequenceType else Types.boolType), dummyRange)
-    let site = builder.Create((if delegated then SemanticKind.YieldBang payload.Id else SemanticKind.Yield payload.Id),
-                              Types.unitType, dummyRange, children = [payload.Id])
-    let formalType = NativeType.TNativePtr sequenceType
-    let formal = builder.Create(SemanticKind.PatternBinding "_seq_ptr", formalType, dummyRange)
-    let generator = builder.Create(
-        SemanticKind.Lambda(["_seq_ptr", formalType, formal.Id], site.Id, [], None, LambdaContext.SeqGenerator),
-        NativeType.TFun(formalType, Types.boolType), dummyRange, children = [formal.Id; site.Id])
-    let owner = builder.Create(SemanticKind.SeqExpr(generator.Id, []), sequenceType, dummyRange, children = [generator.Id])
-    let binding = builder.Create(SemanticKind.Binding("values", false, false, None), sequenceType, dummyRange, children = [owner.Id])
-    for child, parent in [payload.Id, site.Id; site.Id, generator.Id; formal.Id, generator.Id; generator.Id, owner.Id; owner.Id, binding.Id] do
-        builder.SetParent(child, parent)
-    let raw = builder.Build []
-    let edges =
-        if owned then
-            [{ Sources = [owner.Id; generator.Id]; Target = site.Id
-               Class = EdgeClass.Suspension; Role = EdgeRole.Delimiter; Ordinal = 0 }]
-        else []
-    let graph = { raw with Edges = edges }
-    // The source as built, then the position in the revision published from it.
-    let position = Zipper.create (graph |> prepareSource |> publish) (psg binding.Id) |> require "Missing sequence binding" |> atChild (psg owner.Id)
-    graph, position, psg generator.Id, psg site.Id, psg payload.Id
 
 let private observe (position: Zipper.PSGZipper) =
     let operands = MLIRAccumulator.empty ()
@@ -82,37 +51,8 @@ let private focusWithin (graph: SemanticGraph) owner site =
             let parent = graph.Nodes[id].Parent |> require "Sequence site lost its structural parent"
             pathToOwner parent (id :: path)
     // The checked source reaches the witness as the one revision published from it.
-    let root = Zipper.create (graph |> prepareSource |> publish) (psg owner) |> require "Missing checked sequence owner"
+    let root = Zipper.create (publish graph) (psg owner) |> require "Missing checked sequence owner"
     pathToOwner site [] |> List.fold (fun position child -> atChild (psg child) position) root
-
-[<Theory>]
-[<InlineData("SeqExpr", false)>]
-[<InlineData("SeqExpr", true)>]
-[<InlineData("Yield", false)>]
-[<InlineData("Yield", true)>]
-[<InlineData("YieldBang", false)>]
-[<InlineData("YieldBang", true)>]
-let ``suspension boundaries require more than owner identity`` kind owned =
-    let source, owner, generator, site, _ = fixture (kind = "YieldBang") owned
-    if owned then
-        // The delimiter relation is a source fact and is read from the source graph.
-        let edge = Assert.Single source.Edges
-        Assert.Equal<Fidelity.PSG.NodeId list>([owner.Focus.Id; generator], List.map psg edge.Sources)
-        Assert.Equal(site, psg edge.Target)
-    let position = if kind = "SeqExpr" then owner else owner |> atChild generator |> atChild site
-    Assert.NotEmpty(position.Path)
-    match observe position with
-    | TRError diagnostic ->
-        Assert.Equal(kind + " requires Baker-settled suspension segments, frame and resumption; delimiter ownership alone is insufficient", diagnostic.Message)
-    | result -> failwithf "Unelaborated suspension was accepted: %A" result
-
-[<Fact>]
-let ``unrelated node remains available to other witnesses`` () =
-    let _, owner, generator, site, payload = fixture false true
-    let position = owner |> atChild generator |> atChild site |> atChild payload
-    match observe position with
-    | TRSkip -> ()
-    | result -> failwithf "Sequence witness consumed an unrelated node: %A" result
 
 [<Fact>]
 let ``checked delegation retains origin and ownership without authorizing frame-less witnessing`` () =
@@ -122,11 +62,9 @@ let outer = seq { yield! input }
 [<EntryPoint>]
 let main _ = ignore outer; 0
 """
-    let graph =
-        match SourceChecker.parseAndCheck source "sequence-boundary.clef" with
-        | SourceChecker.Success result -> result.Graph
-        | SourceChecker.CheckFailure result -> failwithf "Delegation source was rejected: %A" result.Diagnostics
-        | SourceChecker.ParseFailure errors -> failwithf "Delegation source did not parse: %A" errors
+    // The program initializes two values at module level, so the description declares
+    // the program spaces.
+    let graph = checkProgramWithSpaces 64 source "sequence-boundary.clef"
     Assert.DoesNotContain(graph.Nodes.Values, fun node ->
         match node.Kind with SemanticKind.Error _ -> true | _ -> false)
     let origin = graph.Edges |> List.filter (fun edge ->
@@ -171,11 +109,7 @@ let outer (gate: bool) = seq {
 [<EntryPoint>]
 let main _ = ignore (outer true); 0
 """
-    let graph =
-        match SourceChecker.parseAndCheck source "sequence-evaluation-boundary.clef" with
-        | SourceChecker.Success result -> result.Graph
-        | SourceChecker.CheckFailure result -> failwithf "Guarded sequence was rejected: %A" result.Diagnostics
-        | SourceChecker.ParseFailure errors -> failwithf "Guarded sequence did not parse: %A" errors
+    let graph = checkProgram 64 source "sequence-evaluation-boundary.clef"
     Assert.DoesNotContain(graph.Nodes.Values, fun node ->
         match node.Kind with SemanticKind.Error _ -> true | _ -> false)
     let site = graph.Nodes.Values |> Seq.filter (fun node ->

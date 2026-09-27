@@ -97,14 +97,16 @@ let ``backend without a boundary realization refuses before its implementation r
     let _, graph, declaration, _ = boundaryFixture ()
     let operations = [MLIROp.FuncOp(BoundaryFuncDecl (Published.mapBoundaryImport declaration))]
     let text = serialize operations
-    let catalog = Catalog.create (Alex.Correspondence.beginWholeGraphWitness graph)
+    // The source declares obligations, so the catalog enters the backend with their proof.
+    let scope = Alex.Correspondence.beginWholeGraphWitness graph
+    let catalog = Catalog.createWithProof (Fixtures.proofEnvelope scope) scope
                       Core.Types.WitnessArtifacts.TargetModuleActivation [] operations text [] |> Result.defaultWith failwith
     let input: Core.Types.Pipeline.BackEndInput =
         { Operations = operations; Text = text; PointerBits = Ok 64; ModuleName = Some "foreign_declarations"
           WritableStorage = []; Catalog = Some catalog }
     let mutable called = false
     let implementation _ _ = called <- true; Ok (Core.Types.Pipeline.IntermediateOnly "sentinel")
-    match Core.Types.Pipeline.WitnessedInput.compile implementation input Unchecked.defaultof<_> with
+    match Core.Types.Pipeline.WitnessedInput.compile implementation input Fixtures.unrealizedBackendContext with
     | Result.Error message -> Assert.Contains("no boundary ABI realization", message)
     | Result.Ok _ -> failwith "A backend accepted a source boundary without a realization"
     Assert.False called
@@ -158,7 +160,7 @@ let ``published import and ordered scalar call witness separately and verify as 
         let body = operations @ [MLIROp.FuncOp(FuncOp.Return [value])]
         let functionOp = MLIROp.FuncOp(FuncOp.FuncDef("boundary_roundtrip", parameters, [value.Type], body, FuncVisibility.Public))
         let text = serialize (imports @ [functionOp])
-        MlirComponentTests.mlirOpt ["--verify-each"] text |> ignore
+        Alex.Tests.Fixtures.mlirOpt ["--verify-each"] text |> ignore
     | other -> failwithf "Expected scalar boundary result, got %A" other
 
 [<Fact>]
@@ -269,7 +271,7 @@ let ``source scalar boundary traverses the complete witness registry`` () =
     let canonicalResult = Alex.Traversal.Values.resultOf coeffects.TargetPlatform graph (Zipper.enclosingLambdaIds (position graph call.Site)) (psg call.Site)
     Assert.Equal(canonicalResult, callResult.SSA)
     let text = serialize operations
-    MlirComponentTests.mlirOpt ["--verify-each"] text |> ignore
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] text |> ignore
 
 [<Fact>]
 let ``external declaration supplied as a callback crosses the production witness boundary`` () =
@@ -278,8 +280,10 @@ let invoke callback = callback (-11) 7
 [<EntryPoint>]
 let main _ = invoke combine
 """
+    // The source declares obligations, so production witnessing carries their discharge.
+    let proof = Core.ProofDispatch.dischargeSource graph None |> Result.defaultWith failwith
     let witnessed, libraries =
-        Fixtures.witness graph Core.Types.Dialects.CPU None Set.empty None |> Result.defaultWith failwith
+        Fixtures.witness graph Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
     Assert.Contains(declaration.Library, libraries)
     let imports = witnessed.Operations |> List.choose (function MLIROp.FuncOp(BoundaryFuncDecl imported) -> Some imported | _ -> None)
@@ -288,4 +292,4 @@ let main _ = invoke combine
         | MLIROp.FuncOp(FuncCall(_, symbol, arguments)) when symbol = declaration.Symbol -> Some arguments
         | _ -> None)
     Assert.Equal(2, (Assert.Single calls).Length)
-    MlirComponentTests.mlirOpt ["--verify-each"] witnessed.Text |> ignore
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] witnessed.Text |> ignore

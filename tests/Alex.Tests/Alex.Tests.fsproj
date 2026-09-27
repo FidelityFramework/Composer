@@ -8,32 +8,20 @@
   <ItemGroup>
     <Compile Include="AssemblyInfo.fs" />
     <Compile Include="Fixtures.fs" />
-    <Compile Include="ZipperTests.fs" />
-    <Compile Include="WitnessRegistryTests.fs" />
-    <Compile Include="IndexPatternTests.fs" />
     <Compile Include="NumericPublicationTests.fs" />
-    <Compile Include="MlirComponentTests.fs" />
     <Compile Include="NumericOperationTests.fs" />
     <Compile Include="KernelModuleTests.fs" />
     <Compile Include="HardwareModuleTests.fs" />
-    <Compile Include="FunctionResultTests.fs" />
     <Compile Include="ForeignDeclarationTests.fs" />
     <Compile Include="IntrinsicWriteWitnessTests.fs" />
     <Compile Include="MemoryWitnessTests.fs" />
     <Compile Include="StringComparisonWitnessTests.fs" />
     <Compile Include="StringBoundaryTests.fs" />
     <Compile Include="UnitResultTests.fs" />
-    <Compile Include="IndexSwitchTests.fs" />
-    <Compile Include="ContinuationPatternTests.fs" />
-    <Compile Include="EnvironmentPatternTests.fs" />
     <Compile Include="CallableOperandTests.fs" />
-    <Compile Include="CallableFlowTests.fs" />
-    <Compile Include="CallableTransportTests.fs" />
-    <Compile Include="SequenceTransportTests.fs" />
     <Compile Include="LazyOperandTests.fs" />
     <Compile Include="LazyTransportTests.fs" />
     <Compile Include="LambdaOccurrenceTests.fs" />
-    <Compile Include="ControlFlowOccurrenceTests.fs" />
     <Compile Include="TraversalOccurrenceTests.fs" />
     <Compile Include="PublicationAdmissionTests.fs" />
     <Compile Include="WitnessArtifactTests.fs" />
@@ -45,13 +33,10 @@
     <Compile Include="BoundaryAbiTests.fs" />
     <Compile Include="LLVMIntrinsicWriteTests.fs" />
     <Compile Include="WritableStorageTests.fs" />
-    <Compile Include="AggregatePatternTests.fs" />
-    <Compile Include="UnionLayoutPatternTests.fs" />
     <Compile Include="ProgramValuePatternTests.fs" />
     <Compile Include="ProgramSequencePatternTests.fs" />
-    <Compile Include="MutableClosureTests.fs" />
-    <Compile Include="CallableSymbolTests.fs" />
     <Compile Include="SequenceBoundaryTests.fs" />
+    <Compile Include="PublicationRefusalTests.fs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="FSharp.Core" Version="10.1.401" />

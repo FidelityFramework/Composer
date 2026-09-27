@@ -3,13 +3,23 @@
 // Exercises actual source and native solver dispatch, including deliberately false claims.
 #I "../src/bin/Debug/net10.0"
 #r "Fidelity.Data.dll"
+#r "BAREWire.dll"
+#r "Fidelity.PSG.dll"
 #r "Clef.Compiler.Service.dll"
+#r "Alex.dll"
 #r "Composer.dll"
 open System
 open System.IO
 open System.Diagnostics
 open Clef.Compiler.NativeTypedTree.DimensionAlgebra
 open Clef.Compiler.PSGSaturation.SemanticGraph.Types
+
+/// Alex transcribes the obligations of a published revision. The obligation is
+/// published as the compiler service publishes it, and the published value is
+/// what Alex is given.
+let transcribe (obligation: ObligationInfo) : string =
+    Alex.Traversal.SMTTransfer.transfer
+        [ Clef.Compiler.PSGSaturation.Publication.RevisionMappers.mapObligationInfo obligation ]
 // This file tests source/build dispatch parity, including exact frame layouts;
 // the separate continuation placement tests check the graph facts' provenance.
 let m = Dimension.ofBase { Name = "m"; Module = ["Units"] }
@@ -53,7 +63,7 @@ let run (tool: string) (args: string) input =
 for rule, left, right, result, expected in cases do
     let ob = { Id = "dimension_check"; Kind = "dimension-regression"; Logic = "QF_LIA"; Statement = "transfer regression"
                Source = "test"; Refs = []; Body = ObligationBody.DimensionalRelation(rule,left,right,result) }
-    let mlir = Alex.Traversal.SMTTransfer.transfer [ob]
+    let mlir = transcribe ob
     let smt = run "mlir-translate" "--export-smtlib" mlir
     let actual = run "cvc5" "--lang=smt2" smt
     if actual <> expected then failwithf "%A: expected %s got %s" ob.Body expected actual
@@ -75,7 +85,7 @@ for body, expected in realCases do
     let ob = { Id = "real_check"; Kind = "real-regression"; Logic = "QF_LRA"; Statement = "transfer regression"
                Source = "test"; Refs = []; Body = body }
     let source = run "cvc5" "--lang=smt2" (Clef.Compiler.Nanopass.ObligationDischarge.smtLib [ob])
-    let smt = run "mlir-translate" "--export-smtlib" (Alex.Traversal.SMTTransfer.transfer [ob])
+    let smt = run "mlir-translate" "--export-smtlib" (transcribe ob)
     let native = run "cvc5" "--lang=smt2" smt
     if source <> expected || native <> expected then failwithf "Expected %s, source=%s native=%s" expected source native
 printfn "PASS %d real-bound source/native parity cases" realCases.Length
@@ -108,7 +118,7 @@ for index, (body, expected) in List.indexed integerCases do
     let ob = { Id = sprintf "integer_check_%d" index; Kind = "integer-regression"; Logic = "QF_LIA"
                Statement = "integer transfer regression"; Source = "test"; Refs = []; Body = body }
     let source = run "cvc5" "--lang=smt2" (Clef.Compiler.Nanopass.ObligationDischarge.smtLib [ob])
-    let smt = run "mlir-translate" "--export-smtlib" (Alex.Traversal.SMTTransfer.transfer [ob])
+    let smt = run "mlir-translate" "--export-smtlib" (transcribe ob)
     if not (smt.Contains(ob.Id)) then failwithf "Integer anchor %s did not survive transfer" ob.Id
     let native = run "cvc5" "--lang=smt2" smt
     if source <> expected || native <> expected then
@@ -135,7 +145,7 @@ for (elements,grain,columns,slices,depth,iterations),expected in spatialCases do
                Statement="exact source tile partition"; Source="test"; Refs=[]
                Body=ObligationBody.SpatialKernelPartition(elements,grain,columns,slices,depth,iterations) }
     let source = run "cvc5" "--lang=smt2" (Clef.Compiler.Nanopass.ObligationDischarge.smtLib [ob])
-    let exported = run "mlir-translate" "--export-smtlib" (Alex.Traversal.SMTTransfer.transfer [ob])
+    let exported = run "mlir-translate" "--export-smtlib" (transcribe ob)
     let native = run "cvc5" "--lang=smt2" exported
     if source<>expected || native<>expected then failwithf "Spatial partition expected %s, source=%s native=%s" expected source native
 printfn "PASS %d spatial partition source/native parity cases" spatialCases.Length
@@ -165,7 +175,7 @@ for name, origins, expected in stringBorrowCases do
     let sourceSmt = Clef.Compiler.Nanopass.ObligationDischarge.smtLib [ob]
     if not (sourceSmt.Contains ob.Id) then failwithf "Source string-borrow anchor %s is absent" ob.Id
     let source = run "cvc5" "--lang=smt2" sourceSmt
-    let transferred = Alex.Traversal.SMTTransfer.transfer [ob]
+    let transferred = transcribe ob
     if not (transferred.Contains ob.Id) then failwithf "MLIR string-borrow anchor %s is absent" ob.Id
     let nativeSmt = run "mlir-translate" "--export-smtlib" transferred
     if not (nativeSmt.Contains ob.Id) then failwithf "String-borrow anchor %s did not survive native export" ob.Id
@@ -204,7 +214,7 @@ for index, (body, expected) in List.indexed loopCases do
     let ob = { Id = sprintf "loop_check_%d" index; Kind = "loop-range-regression"; Logic = "QF_LIA"
                Statement = "finite additive enclosure"; Source = "test"; Refs = []; Body = body }
     let source = run "cvc5" "--lang=smt2" (Clef.Compiler.Nanopass.ObligationDischarge.smtLib [ob])
-    let smt = run "mlir-translate" "--export-smtlib" (Alex.Traversal.SMTTransfer.transfer [ob])
+    let smt = run "mlir-translate" "--export-smtlib" (transcribe ob)
     if not (smt.Contains(ob.Id)) then failwithf "Loop anchor %s did not survive transfer" ob.Id
     let native = run "cvc5" "--lang=smt2" smt
     if source <> expected || native <> expected then
@@ -281,7 +291,7 @@ for name, model, expected in linearCases do
           Statement="nonnegative recurrence prefixes"; Source="test"; Refs=[]
           Body=ObligationBody.FiniteLinearRecurrence model }
     let source = run "cvc5" "--lang=smt2" (Clef.Compiler.Nanopass.ObligationDischarge.smtLib [ob])
-    let smt = run "mlir-translate" "--export-smtlib" (Alex.Traversal.SMTTransfer.transfer [ob])
+    let smt = run "mlir-translate" "--export-smtlib" (transcribe ob)
     if not (smt.Contains ob.Id) then failwithf "Recurrence anchor %s did not survive transfer" ob.Id
     let native = run "cvc5" "--lang=smt2" smt
     if source <> expected || native <> expected then
@@ -308,7 +318,7 @@ for index, (name, initial, contributions, lower, upper, expected) in List.indexe
                Statement = name; Source = "test"; Refs = []
                Body = ObligationBody.FiniteAdditiveEffects(initial, contributions, lower, upper) }
     let source = run "cvc5" "--lang=smt2" (Clef.Compiler.Nanopass.ObligationDischarge.smtLib [ob])
-    let smt = run "mlir-translate" "--export-smtlib" (Alex.Traversal.SMTTransfer.transfer [ob])
+    let smt = run "mlir-translate" "--export-smtlib" (transcribe ob)
     if not (smt.Contains(ob.Id)) then failwithf "Effect anchor %s did not survive transfer" ob.Id
     let native = run "cvc5" "--lang=smt2" smt
     if source <> expected || native <> expected then
@@ -331,7 +341,7 @@ for index, (comparisons, expected) in List.indexed applicationCases do
                Statement = "application transfer regression"; Source = "test"; Refs = []
                Body = ObligationBody.ApplicationDimensions comparisons }
     let source = run "cvc5" "--lang=smt2" (Clef.Compiler.Nanopass.ObligationDischarge.smtLib [ob])
-    let smt = run "mlir-translate" "--export-smtlib" (Alex.Traversal.SMTTransfer.transfer [ob])
+    let smt = run "mlir-translate" "--export-smtlib" (transcribe ob)
     if not (smt.Contains(ob.Id)) then failwithf "Application anchor %s did not survive transfer" ob.Id
     let native = run "cvc5" "--lang=smt2" smt
     if source <> expected || native <> expected then
@@ -355,7 +365,7 @@ for index, (body, expected) in List.indexed staticLayoutCases do
     let ob = { Id = sprintf "static_layout_%d" index; Kind = "static-layout-regression"; Logic = "QF_LIA"
                Statement = "settled layout"; Source = "test"; Refs = []; Body = body }
     let source = run "cvc5" "--lang=smt2" (Clef.Compiler.Nanopass.ObligationDischarge.smtLib [ob])
-    let smt = run "mlir-translate" "--export-smtlib" (Alex.Traversal.SMTTransfer.transfer [ob])
+    let smt = run "mlir-translate" "--export-smtlib" (transcribe ob)
     let native = run "cvc5" "--lang=smt2" smt
     if source <> expected || native <> expected then failwithf "Layout expected %s, source=%s native=%s for %A" expected source native body
 printfn "PASS %d concrete-layout source/native parity cases" staticLayoutCases.Length
@@ -381,7 +391,7 @@ for index, (slots, extent, alignment, expected) in List.indexed continuationLayo
                Statement = "exact continuation placement"; Source = "test"; Refs = []
                Body = ObligationBody.ContinuationLayout(slots, extent, alignment) }
     let source = run "cvc5" "--lang=smt2" (Clef.Compiler.Nanopass.ObligationDischarge.smtLib [ob])
-    let smt = run "mlir-translate" "--export-smtlib" (Alex.Traversal.SMTTransfer.transfer [ob])
+    let smt = run "mlir-translate" "--export-smtlib" (transcribe ob)
     if not (smt.Contains(ob.Id)) then failwithf "Continuation anchor %s did not survive transfer" ob.Id
     let native = run "cvc5" "--lang=smt2" smt
     if source <> expected || native <> expected then

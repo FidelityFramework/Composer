@@ -84,9 +84,9 @@ let ``target realization preserves portable assertions and original ordered cond
         Assert.NotEqual<string>("__clef_requirement_1", first)
         Assert.NotEqual<string>(first, second)
     | other -> failwithf "Target realization changed assertion order/conditions: %A" other
-    let verified = MlirComponentTests.mlirOpt ["--verify-each"] actual.Text
+    let verified = Alex.Tests.Fixtures.mlirOpt ["--verify-each"] actual.Text
     Assert.Contains("has_side_effects", verified)
-    let lowered = MlirComponentTests.mlirOpt
+    let lowered = Alex.Tests.Fixtures.mlirOpt
                       ["--verify-each"; "--pass-pipeline=builtin.module(convert-scf-to-cf,convert-cf-to-llvm,convert-arith-to-llvm,convert-func-to-llvm,reconcile-unrealized-casts)"] verified
     Assert.Contains("llvm.unreachable", lowered)
     Assert.DoesNotContain("@abort", lowered)

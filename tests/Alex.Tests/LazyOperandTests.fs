@@ -35,15 +35,7 @@ let main _ =
     ignore (Lazy.force second)
     0
 """
-    let raw =
-        match parseAndCheck source "lazy-operands.clef" with
-        | Success result -> result.Graph
-        | other -> failwithf "Expected checked lazy fixture: %A" other
-    let normalized = Clef.Compiler.Nanopass.LazyElaboration.normalize raw
-    let prepared, _ = Clef.Compiler.Nanopass.LazyFactoryResults.prepare normalized normalized.Codata.Value.Curry
-    let graph, reading = Clef.Compiler.Nanopass.LazyRuntime.settle { prepared with Platform = Some platform }
-    Assert.Empty reading.Diagnostics
-    let graph = settleDemand graph
+    let graph = checkProgram 64 source "lazy-operands.clef"
     let binding name = graph.Nodes.Values |> Seq.find (fun node ->
         node.IsReachable && match node.Kind with SemanticKind.Binding(actual, false, _, _) -> actual = name | _ -> false)
     graph, (binding "first").Id, (binding "second").Id, (binding "alias").Id
@@ -108,10 +100,13 @@ let ``changed lazy source proof retracts cached physical projection`` defect =
     let ctx = context graph (psg alias) accumulator
     seed ctx (psg first) 1 |> ignore
     let removed = if defect = "force-proof" then EdgeRole.LazyMemoization else EdgeRole.LazyLayout
-    let changed = { source with Edges = source.Edges |> List.filter (fun edge -> edge.Role <> removed) } |> refusePublication "Lazy"
-    // Alex receives a revision: the changed graph is refused where one would be published.
-    let reading = tryPublish changed
-    Assert.True(Result.isError reading)
+    // The compiler service publishes no revision once the proof is removed.
+    { source with Edges = source.Edges |> List.filter (fun edge -> edge.Role <> removed) } |> refusePublication "Lazy" |> ignore
+    // Alex is given the revision with the layout contract withdrawn.
+    let changed = withoutLazyContracts graph
+    match Operands.project (context changed (psg alias) accumulator) (psg alias) with
+    | Result.Error reason -> Assert.Contains("Lazy occurrence has no source-published thunk boundary.", reason)
+    | Result.Ok _ -> failwith "A lazy occurrence was projected with no layout contract"
     Assert.Empty accumulator.AllOps
 
 [<Fact>]
@@ -136,36 +131,39 @@ let ``physical thunk formal uses the exact environment extent of its lazy value`
     Assert.Equal(psg contract.ThunkBody, body)
     let _, _, formal = Assert.Single parameters
     Assert.Equal(psg contract.Formal, formal)
+    // The compiler service publishes no revision once any of the three proofs is removed.
     for removed in [EdgeRole.LazyInstance; EdgeRole.LazyLayout; EdgeRole.LazyMemoization] do
-        let changed = { graph with Edges = graph.Edges |> List.filter (fun edge -> edge.Role <> removed) } |> refusePublication "Lazy"
-        // Alex receives a revision: the changed graph is refused where one would
-        // be published, so no thunk declaration can be read from it.
-        Assert.True(Result.isError (tryPublish changed))
+        { graph with Edges = graph.Edges |> List.filter (fun edge -> edge.Role <> removed) } |> refusePublication "Lazy" |> ignore
+    // Alex is given the revision with the layout contract withdrawn. The thunk still
+    // owns its declaration, so the revision is refused at the entry, where the
+    // declaration is named, and no operation is witnessed.
+    let refusal = entryRefusal (withoutLazyContracts revision)
+    Assert.Contains("The revision is not well formed.", refusal.Reason)
+    Assert.Contains("Emission.Callable.Declarations (LazyThunk)", refusal.Reason)
+    Assert.Contains(sprintf "Node %d is named" (psgValue (psg contract.Thunk)), refusal.Reason)
+    Assert.Empty refusal.Witnessed
 
 [<Theory>]
 [<InlineData(false)>]
 [<InlineData(true)>]
 let ``only witnessed formation accounts for uninitialized cache declarations`` invalidated =
     let source = "module LazyCoverage\n[<EntryPoint>]\nlet main _ =\n    let value = lazy true\n    if Lazy.force value then 0 else 1\n"
-    let raw =
-        match parseAndCheck source "lazy-coverage.clef" with
-        | Success result -> result.Graph
-        | other -> failwithf "Expected checked lazy formation: %A" other
-    let normalized = Clef.Compiler.Nanopass.LazyElaboration.normalize raw
-    let graph, reading = Clef.Compiler.Nanopass.LazyRuntime.settle { normalized with Platform = Some platform }
-    Assert.Empty reading.Diagnostics
-    let _, layout = reading.Layouts |> Map.toList |> Assert.Single
+    let graph = checkProgram 64 source "lazy-coverage.clef"
+    let _, layout = graph.Codata.Value.LazyLayouts |> Map.toList |> Assert.Single
     let contract = Clef.Compiler.PSGSaturation.SemanticGraph.LazyValues.instance graph layout.Owner |> Option.get
     let accumulator = MLIRAccumulator.empty ()
     MLIRAccumulator.bindNode (psg contract.InitialComputed) (Arg 0) (TInt(IntWidth 1)) accumulator
     if invalidated then
-        let refused =
-            { graph with Edges = graph.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.LazyLayout) }
-            |> refusePublication "Lazy"
-        // Alex receives a revision: the stale graph is refused where one would be
-        // published, so no formation witness runs and nothing is visited.
-        match tryPublish refused with Result.Error _ -> () | Result.Ok other -> failwithf "Stale layout was accepted: %A" other.Header
-        Assert.Empty accumulator.AllOps
+        // The compiler service publishes no revision once the layout proof is removed.
+        { graph with Edges = graph.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.LazyLayout) }
+        |> refusePublication "Lazy" |> ignore
+        // Alex is given the revision with the layout contract withdrawn.
+        let changed = settleDemand graph |> publish |> withoutLazyContracts
+        let ctx = context changed (psg contract.Environment) accumulator
+        let output = Alex.Witnesses.LazyWitness.nanopass.Witness ctx changed.Nodes[psg contract.Environment]
+        match output.Result with TRError _ -> () | other -> failwithf "Stale layout was accepted: %A" other
+        Assert.Empty output.InlineOps
+        Assert.Empty ctx.GlobalVisited.Value
     else
         let graph = settleDemand graph |> publish
         let layout = Clef.Compiler.PSGSaturation.Publication.RevisionMappers.mapLazyLayout layout

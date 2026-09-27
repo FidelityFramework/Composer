@@ -39,13 +39,15 @@ let check (label: string) (relative: string) (source: string) (expected: string 
     printfn "PASS %s" label
 
 try
-    check "direct-witness-accepted" "MiddleEnd/Alex/Direct.fs" "let declaration = FuncDecl(name, args, results)" None
+    // Composer hands a revision to Alex and holds no source of Alex.
+    check "host-source-accepted" "Core/Witnessing.fs" "let witness request = Alex.Generation.generate request" None
+    check "middle-end-source-rejected" "MiddleEnd/Alex/Direct.fs" "let declaration = FuncDecl(name, args, results)" (Some "ARCH002")
     check "stock-backend-accepted" "BackEnd/Lowering.fs" "let args = [\"--pass-pipeline=builtin.module(convert-func-to-llvm)\"]" None
     check "plugin-load-rejected" "BackEnd/Lowering.fs" "let args = [\"--load-pass-plugin=retired.so\"]" (Some "ARCH001")
     check "plugin-discovery-rejected" "BackEnd/Lowering.fs" "let path = Environment.GetEnvironmentVariable(\"FIDELITY_MLIR_PLUGINS\")" (Some "ARCH001")
     check "middle-end-pass-rejected" "MiddleEnd/Generate.fs" "MLIRNanopass.applyPasses operations" (Some "ARCH002")
     check "middle-end-tool-rejected" "MiddleEnd/Generate.fs" "ProcessStartInfo(\"mlir-opt\")" (Some "ARCH002")
     check "retired-pipeline-path-rejected" "MiddleEnd/Alex/Pipeline/Repair.fs" "let repair operations = operations" (Some "ARCH002")
-    printfn "All seven witness architecture build checks passed."
+    printfn "All eight witness architecture build checks passed."
 finally
     Directory.Delete(work, true)

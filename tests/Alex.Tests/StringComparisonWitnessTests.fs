@@ -64,7 +64,7 @@ let ``actual registry witnesses source string comparison lengths guards and byte
     let proof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
     let witnessed,_ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
-    MlirComponentTests.mlirOpt ["--verify-each"] witnessed.Text |> ignore
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] witnessed.Text |> ignore
     let operations = witnessed.Operations |> List.collect (Catalog.flatten >> Seq.toList)
     if lengthOnly then
         Assert.DoesNotContain(operations,fun operation -> match operation with MLIROp.SCFOp(SCFOp.While _) -> true | _ -> false)
@@ -104,5 +104,5 @@ let ``actual registry witnesses source string extents through callable forms`` f
     let proof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
     let witnessed,_ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
-    MlirComponentTests.mlirOpt ["--verify-each"] witnessed.Text |> ignore
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] witnessed.Text |> ignore
     Assert.Contains("memref.dim", witnessed.Text)

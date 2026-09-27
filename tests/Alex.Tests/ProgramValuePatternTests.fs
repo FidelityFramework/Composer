@@ -49,6 +49,29 @@ let private fixture () =
     Assert.True((Startup.tryValueAuthority result.Graph binding).IsSome)
     result.Graph, binding
 
+/// The text with which the compiler service refuses a graph whose program values
+/// lost the relation that settles their storage.
+let private inventoryRefusal = "Writable program inventory does not retain its current source authority."
+
+/// The text with which publication refuses a graph that was changed after its settlement.
+let private changedAdmission =
+    "Source emission admission: The current graph differs from its source witness projection input"
+
+/// The revision after the given change to the startup relation of its program values.
+/// The compiler service settles the slot authorities and the writable inventory from
+/// that relation, so the revision holds neither.
+let private withoutValueAuthority
+        (change: Fidelity.PSG.Hyperedge -> Fidelity.PSG.Hyperedge option)
+        (revision: Fidelity.PSG.Revision) : Fidelity.PSG.Revision =
+    let storage = revision.Emission.Storage
+    { revision with
+        Edges =
+            revision.Edges |> List.choose (fun edge ->
+                if edge.Role = Fidelity.PSG.EdgeRole.ProgramValue then change edge else Some edge)
+        Emission =
+            { revision.Emission with
+                Storage = { storage with SlotAuthorities = Set.empty; ProgramStorage = Fidelity.PSG.Empty.programStorage } } }
+
 [<Fact>]
 let ``program slot initialization consumes the declared writable authority`` () =
     let source, binding = fixture ()
@@ -67,7 +90,7 @@ let ``program slot initialization consumes the declared writable authority`` () 
     let body = ops @ [MLIROp.ArithOp(ArithOp.ConstI(zero, 0L, resultType)); MLIROp.FuncOp(FuncOp.Return([{ SSA = zero; Type = resultType }]))]
     let functionOp = MLIROp.FuncOp(FuncOp.FuncDef("initialize_program_slot", [Arg 0, ty], [resultType], body, FuncVisibility.Public))
     let source = Alex.Dialects.Core.Serialize.moduleToString (Ok 64) "program_slot_component" (globals @ [functionOp])
-    let verified = MlirComponentTests.mlirOpt ["--verify-each"] source
+    let verified = Alex.Tests.Fixtures.mlirOpt ["--verify-each"] source
     Assert.Contains("memref.global", verified)
     Assert.Contains("memref.store", verified)
 
@@ -75,21 +98,30 @@ let ``program slot initialization consumes the declared writable authority`` () 
 [<InlineData(false)>]
 [<InlineData(true)>]
 let ``missing or mismatched authority preserves slot intent and emits no storage`` malformed =
-    let graph, binding = fixture ()
-    let edges = graph.Edges |> List.choose (fun edge ->
+    let source, binding = fixture ()
+    let edges = source.Edges |> List.choose (fun edge ->
         if edge.Role <> EdgeRole.ProgramValue then Some edge
         elif malformed then Some { edge with Sources = edge.Sources |> List.rev }
         else None)
-    let graph = { graph with Edges = edges }
+    let graph = { source with Edges = edges }
     Assert.True(Startup.isSlotBinding graph binding)
-    // The edited source is prepared and published as the one revision the Pattern receives.
-    let graph, binding = graph |> prepareSource |> publish, psg binding
+    // The compiler service publishes no revision from the changed graph.
+    Assert.Contains(changedAdmission, publicationRefusal graph)
+    graph |> refusePublication inventoryRefusal |> ignore
+    // Alex is given the published revision with the same change to the relation.
+    let binding = psg binding
+    let graph =
+        publish source
+        |> withoutValueAuthority (fun edge -> if malformed then Some { edge with Sources = List.rev edge.Sources } else None)
     let accumulator = MLIRAccumulator.empty ()
     let focus = Zipper.create graph binding |> require "Missing slot fixture"
     match matchAt (pGlobalSlotInit binding "program_slot" (Arg 0) (TInt(IntWidth 1))) focus 64 accumulator with
-    | Result.Error message -> Assert.Contains("writable-space authority", message)
+    | Result.Error message ->
+        Assert.Contains(sprintf "Program value %d lacks its settled startup and writable-space authority" (psgValue binding), message)
     | result -> failwithf "Expected a missing authority boundary: %A" result
     Assert.Empty(MLIRAccumulator.drainPendingStaticGlobals accumulator)
+    Assert.Empty accumulator.AllOps
+    Assert.Empty accumulator.NodeAssoc
 
 let private programCallables () =
     let file = System.IO.Path.GetFullPath "program-callable-pattern.clef"
@@ -191,18 +223,42 @@ let ``program callable witness retracts with its exact source authority`` defect
         | "startup" -> { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.ProgramValue) }
         | "destination" -> { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.EnvironmentResultCall) }
         | _ -> original
-    // An edited source is prepared again; each graph reaches the Pattern as the
-    // revision published from it, and a foreign graph is another revision.
-    let revision = (if obj.ReferenceEquals(graph, original) then graph else prepareSource graph) |> publish
+    let retracted = not (obj.ReferenceEquals(graph, original))
+    let published = publish original
+    let revision =
+        if retracted then
+            // The compiler service publishes no revision from the changed graph.
+            Assert.Contains(changedAdmission, publicationRefusal graph)
+            graph |> refusePublication inventoryRefusal |> ignore
+            // Alex is given the published revision with the same relation withdrawn. The
+            // compiler service settles the program instances and the writable inventory
+            // from that relation, and the slot authorities from the startup relation.
+            let withdrawn = if defect = "startup" then Fidelity.PSG.EdgeRole.ProgramValue else Fidelity.PSG.EdgeRole.EnvironmentResultCall
+            let callable, storage = published.Emission.Callable, published.Emission.Storage
+            { published with
+                Edges = published.Edges |> List.filter (fun edge -> edge.Role <> withdrawn)
+                Emission =
+                    { published.Emission with
+                        Callable = { callable with ProgramInstances = Map.empty }
+                        Storage =
+                            { storage with
+                                SlotAuthorities = (if defect = "startup" then Set.empty else storage.SlotAuthorities)
+                                ProgramStorage = Fidelity.PSG.Empty.programStorage } } }
+        // A foreign occurrence and a foreign graph are read against the published revision.
+        else published
     let accumulator = MLIRAccumulator.empty ()
     let current = callableContext revision (psg reference.Id) accumulator
     let ctx = if defect = "foreign-graph" then { current with Graph = { graph with Edges = graph.Edges |> List.rev } |> prepareSource |> publish } else current
     let position = if defect = "foreign-occurrence" then Zipper.create revision (psg binding.Id) |> Option.get else ctx.Zipper
     match matchAt (Alex.Patterns.CallablePatterns.pProgramCallableReference ctx (psg binding.Id)) position 64 accumulator with
-    | Result.Error _ -> ()
+    | Result.Error reason ->
+        if retracted then
+            Assert.Contains("Program callable lacks its source-published initialized instance and static storage authority.", reason)
     | result -> failwithf "Expected stale or foreign source authority rejection: %A" result
     Assert.Empty accumulator.AllOps
     Assert.Empty(MLIRAccumulator.drainPendingStaticGlobals accumulator)
+    Assert.Empty accumulator.NodeAssoc
+    Assert.Empty accumulator.CallableAssoc
 
 [<Fact>]
 let ``writable declaration correspondence retains exact source identity and type`` () =
@@ -239,10 +295,15 @@ let ``writable declaration correspondence retains exact source identity and type
         | Result.Error _ -> ()
         | Ok _ -> failwith "A missing, duplicate, stale or differently typed writable declaration was admitted"
     let staleEdges = source.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.ProgramValue)
-    // The edited source is prepared and published as the revision validated.
-    let stale = { source with Edges = staleEdges } |> prepareSource |> publish
+    // The compiler service publishes no revision once the startup relation is removed.
+    let changed = { source with Edges = staleEdges }
+    Assert.Contains(changedAdmission, publicationRefusal changed)
+    changed |> refusePublication inventoryRefusal |> ignore
+    // Alex is given the published revision with the same relation withdrawn.
+    let stale = graph |> withoutValueAuthority (fun _ -> None)
     match Alex.Traversal.StaticStorageValidation.validateWritable arch stale (declaration :: ops) with
-    | Result.Error _ -> ()
+    | Result.Error reason ->
+        Assert.Contains("writable declaration carries a stale or foreign inventory entry: owned_slot", reason)
     | Ok _ -> failwith "Removed startup/storage authority retained native permission"
 
 [<Fact>]
@@ -255,5 +316,17 @@ let ``writable declaration deduplication rejects conflicting identity and type``
     MLIRAccumulator.tryEmitGlobalMemref "one" ty (Some entry) accumulator
     MLIRAccumulator.tryEmitGlobalMemref "one" ty (Some entry) accumulator
     Assert.Single(MLIRAccumulator.drainPendingStaticGlobals accumulator) |> ignore
-    Assert.ThrowsAny<System.Exception>(fun () -> MLIRAccumulator.tryEmitGlobalMemref "one" (TMemRefStatic(2, TInt(IntWidth 1))) (Some entry) accumulator) |> ignore
-    Assert.ThrowsAny<System.Exception>(fun () -> MLIRAccumulator.tryEmitGlobalMemref "one" ty None accumulator) |> ignore
+    Assert.Empty accumulator.Errors
+    // Alex records a conflicting declaration as a diagnostic. It keeps the first
+    // declaration under the name and queues no other.
+    let conflict =
+        "Baker program storage did not settle one identity for writable global 'one': " +
+        "it is declared with conflicting type or source storage identity"
+    MLIRAccumulator.tryEmitGlobalMemref "one" (TMemRefStatic(2, TInt(IntWidth 1))) (Some entry) accumulator
+    Assert.Equal(conflict, (Assert.Single accumulator.Errors).Message)
+    MLIRAccumulator.tryEmitGlobalMemref "one" ty None accumulator
+    Assert.Equal<string list>([conflict; conflict], accumulator.Errors |> List.map _.Message)
+    Assert.Empty(MLIRAccumulator.drainPendingStaticGlobals accumulator)
+    let name, kept = Assert.Single(Map.toList accumulator.EmittedStaticGlobals)
+    Assert.Equal("one", name)
+    Assert.Equal((ty, Some entry), kept)

@@ -87,16 +87,37 @@ let ``a missing or different carrier cannot bypass exact source selection`` bits
 [<InlineData(false)>]
 [<InlineData(true)>]
 let ``missing or stale numeric publication cannot rerun width selection`` stale =
-    let graph, _, _, literal, _ = sample.Value
+    let graph, revision, _, literal, _ = sample.Value
+    let id = psg literal.Id
     let changed =
         if stale then
             { graph with Nodes = graph.Nodes.Add(literal.Id, { literal with ValueRange = Some(ValueRange.Bounded(0I, 65535I)) }) }
         else Publication.invalidate graph
-    // Alex receives a revision; a missing or stale source projection is refused
-    // where the revision would be published, before any width reader exists.
-    let refusal = publicationRefusal changed
-    Assert.Contains("source Numeric publication is unavailable", refusal)
-    Assert.Contains("source Numeric publication is unavailable", refusal)
+    // The compiler service publishes no revision from the changed graph.
+    let admission =
+        if stale then "Source emission admission: The current graph differs from its source witness projection input"
+        else "Source emission admission: The current graph has no complete source witness projection."
+    Assert.Contains(admission, publicationRefusal changed)
+    // Alex is given a revision with the same defect and reads the carrier only.
+    let numeric = revision.Emission.Numeric
+    if stale then
+        let widened =
+            { revision with
+                Nodes = revision.Nodes.Add(id, { revision.Nodes[id] with ValueRange = Some(Fidelity.PSG.ValueRange.Bounded(0I, 65535I)) }) }
+        Assert.Equal(Some(IntWidth 8), nodeWidth widened id)
+        Assert.Equal(TInt(IntWidth 8), requireValueType widened id (TInt(IntWidth 8)))
+        refuses "instead of its source-published carrier" (fun () -> requireValueType widened id (TInt(IntWidth 16)))
+    else
+        let lacking =
+            { revision with
+                Emission =
+                    { revision.Emission with
+                        Numeric =
+                            { numeric with
+                                Values = numeric.Values.Remove id
+                                OccurrenceRepresentations = numeric.OccurrenceRepresentations.Remove id } } }
+        refuses "source Numeric publication omitted the required carrier" (fun () -> nodeWidth lacking id)
+        refuses "source publication omitted value occurrence" (fun () -> requireValueType lacking id (TInt(IntWidth 8)))
 
 [<Theory>]
 [<InlineData(false)>]

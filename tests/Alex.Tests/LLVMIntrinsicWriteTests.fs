@@ -115,7 +115,7 @@ let ``typed target realization preserves the exact portable call and descriptor 
     Assert.Contains("~{memory}", actual.Text)
     Assert.DoesNotContain("@write(", actual.Text)
     Assert.Single(actual.Operations |> List.choose (function MLIROp.RawMLIR helper when helper.Contains("llvm.inline_asm") -> Some helper | _ -> None)) |> ignore
-    MlirComponentTests.mlirOpt ["--verify-each"] actual.Text |> ignore
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] actual.Text |> ignore
 
 let private execute (program: string) =
     let start = ProcessStartInfo(program, UseShellExecute = false,

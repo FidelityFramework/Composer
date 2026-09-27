@@ -1,90 +1,53 @@
-# Alex component tests
+# Tests of the path from source to witness, and of the backends
 
-Tests run serially inside this process because source-backed fixtures and node
-builders share CCS's process-local identity and variable supplies. Parallelize
-independent check jobs in isolated processes, as described in the
-[regression policy](../../docs/Regression_Check_Policy.md#concurrency-evidence-and-honest-outcomes).
+This project holds the tests whose input is Clef source text, and the tests that enter a Composer backend or a Core module. The tests of Alex whose input is stated by hand moved to the Alex repository on 2026-09-27 (`Alex/tests/Alex.Tests`, described in `Alex/docs/05_Tests.md`). The project keeps its name, `Alex.Tests`, for the present.
 
-Run from Composer after coordinating any shared compiler builds:
+The sample programs under `samples` and their harness under `tests/regression` are separate. They are the integration tests of the compiler as a command, and nothing in this project replaces them.
+
+## How to run
 
 ```sh
 dotnet test tests/Alex.Tests/Alex.Tests.fsproj
 ```
 
-The project references the current Composer project and its selected CCS project.
-`mlir-opt` must be on `PATH`; unavailable or failing tooling fails the component
-tests. Tooling was inspected with LLVM/MLIR 22.1.8 when this suite was introduced.
+The tests run serially inside one process, because the compiler service draws node identities from a supply that is global to the process. Independent check jobs run in separate processes, as the [regression policy](../../docs/Regression_Check_Policy.md#concurrency-evidence-and-honest-outcomes) describes.
 
-These tests cover the existing public observation boundary:
+The project references Composer, which references the compiler service, the published contract and Alex. `mlir-opt` must be on the path. A missing or failing tool fails the test. Tests that discharge obligations need `cvc5`.
 
-- Huet navigation preserves graph identity, range facts and obligation edges;
-  the same shared node has the enclosing scope of its actual position.
-- The binding-name parser observes the zipper parent and restores its focus.
-- `pArrayGetIntrinsic` reads the index range from the graph, composes the internal
-  load element, and preserves the supplied facts and previously recalled values.
-- Missing recalled operands and missing memory carrier types produce the existing
-  diagnostics. The current index pattern falls back to signed extension when a
-  range is absent; this suite does **not** claim it rejects missing range evidence.
-  The operand diagnostic names the missing graph node; the memory-type diagnostic
-  names the missing SSA carrier. They are checked for these specific reasons.
-- Alex's serializer produces complete functions from those pattern results. The
-  real MLIR verifier and standard lowering preserve signed/unsigned extension at
-  32- and 64-bit index widths.
-- Mutable function bindings use a separate cell containing the existing closure
-  carrier. Binding, reference and assignment witnesses preserve a loaded immutable
-  snapshot across reassignment. Missing initializer/cell values require their
-  specific diagnostics. The composed output verifies and lowers with real MLIR at
-  32- and 64-bit index widths.
-- The unit-result pattern preserves ordered conditional effects and appends the
-  canonical i32 zero value. It preserves the body's missing-operand diagnostic
-  and rejects an already returned value. Its composed conditional output verifies
-  and lowers through standard MLIR without changing graph facts or operand recall.
-- The index-switch pattern preserves supplied case labels, arm effects and ordered
-  result values, with an explicit default region. It rejects incompatible selector
-  and arm types, duplicate labels and already terminated arms. Zero, one and multiple
-  results verify and lower through stock MLIR; declarations inside its arms still
-  reach the existing module collection pass. These are dialect component checks,
-  not continuation segmentation or sequence execution tests.
-- Continuation patterns read supplied slot placement, descriptor identity and
-  selector ranges. Scalar and captured-cell access verifies and lowers through
-  stock MLIR; missing placement and mismatched carriers fail explicitly. Fresh
-  enumerators allocate distinct state, copy only capture fields, and require
-  explicit residence and resident layout obligations. These component fixtures
-  do not establish the upstream liveness, lifetime or proof-discharge premises.
-  Caller-owned factory storage is allocated without initialization, then its
-  exact descriptor is initialized by the constructor. Empty activation storage
-  verifies at extent zero and rejects every attempted slot access.
-  Owned child regions use the supplied parent formal and distinct settled offsets
-  without allocating child storage; their typed views verify and lower through
-  stock MLIR. Inconsistent extents, alignment and containment fail explicitly.
+## What the project holds
 
-Continuation descriptor fields retain physical address, offset, extent and stride
-data. They contain no runtime type object, type tag or boxed scalar payload.
-The current rank-one carrier's five-word cost is a target representation choice
-settled upstream; it is not a Clef type-size rule. These tests claim no elimination
-of statically known descriptor fields. Literal frame offsets and extents come from
-the supplied graph, in accord with the closure and continuation representation
-contracts; MLIR verification establishes neither target layout admission nor
-captured-storage lifetime.
+| Kind | Files | What is examined |
+| --- | --- | --- |
+| Source carried to the witness | `NumericOperationTests`, `NumericPublicationTests`, `MemoryWitnessTests`, `StringBoundaryTests`, `StringComparisonWitnessTests`, `LazyOperandTests`, `LazyTransportTests`, `ProgramValuePatternTests`, `ProgramSequencePatternTests`, `IntrinsicWriteWitnessTests`, `ForeignDeclarationTests`, `KernelModuleTests`, `HardwareModuleTests`, and the source-backed tests of `EagerWitnessTests`, `LambdaOccurrenceTests`, `RawConstantMatchTests`, `RequirementTests`, `SequenceBoundaryTests`, `TraversalOccurrenceTests`, `UnitResultTests` | A program is checked by the compiler service, published as one revision, and witnessed by Alex. The test examines what Alex produced from the published facts. |
+| Catalog, proof and backend | `WitnessArtifactTests`, `ArtifactProofTests`, `BoundaryAbiTests`, `WritableStorageTests`, `LLVMIntrinsicWriteTests`, `LLVMRequirementTests` | The catalog of a witnessing, its proof envelope, the backend entry, and target realization. |
+| Publication | `PublicationAdmissionTests`, `PublicationRefusalTests`, two tests of `CallableOperandTests` | What the compiler service settles and what it refuses to publish. These examine the compiler service alone. |
 
-Fixtures supply already settled graph facts and previously witnessed operands.
-The current parser API requires `MLIRAccumulator` for operand recall; this suite
-uses it as the existing input table. The index pattern leaves that table unchanged;
-the mutable binding pattern registers its allocation's physical type through the
-existing Element API. Every observed witness preserves the graph, codata and edges.
-The harness neither introduces nor reproduces a traversal driver, semantic
-accumulator or recursive subtree emitter. Elements remain internal; tests reach
-them through public patterns.
+## The form of a fixture
 
-These are component contracts, not source-language, array-bounds, proof-discharge,
-native-execution or complete dialect-support claims. In particular, the signed
-index fixture is verified and lowered, never executed as an array access. CCS
-tests establish the source and Baker contracts; FidelityHello and NativeCallbacks
-provide the separate source-to-native behavioral oracles. Additional dialects
-require their own admitted settled graph forms and associated tests.
+A fixture checks a complete program through the pipeline a compilation uses, and publishes it once.
 
-The fixture's obligation edge is checked for preservation, not discharge or
-admission. The current array pattern does not itself check proof state, and these
-tests introduce no such semantic responsibility in Alex. Upstream missing-range
-and obligation-rejection coverage must exercise the owning CCS/Baker pass and the
-full pipeline; an MLIR verifier accepting this component cannot establish either.
+| Helper in `Fixtures.fs` | Use |
+| --- | --- |
+| `checkProgram registerBits source path` | Checks a program under a platform description that offers every native integer representation. Returns the graph as the compiler service settled it. |
+| `checkProgramWithSpaces registerBits source path` | The same, under a description that also declares an immutable and a writable program space. A program that initializes a value at module level needs it. |
+| `checkScalarProgram source path` | Checks a program under a description with three representations. The numeric tests depend on its carriers. |
+| `publish graph` | Publishes the revision. Every consumer in one test receives the same revision. |
+| `publicationRefusal graph`, `refusePublication fragment graph` | The refusal of a graph that the compiler service does not publish. |
+| `entryRefusal revision` | What Alex answers at its entry to a revision it must refuse. |
+| `proofEnvelope scope` | The proof a catalog carries into a backend. |
+| `mlirOpt arguments text` | Runs the MLIR tool over text serialized from operations. |
+
+A fixture does not replay a slice of the pipeline by hand. The compiler service compares the rows a graph holds with a fresh settlement, and it refuses a graph that was settled in part.
+
+## The form of a retraction test
+
+A test that a fact is required has two halves.
+
+| Half | What it requires |
+| --- | --- |
+| Publication | The source graph is changed, and the compiler service refuses to publish it. The test requires the reason. |
+| Alex | The revision published from the unchanged source is copied with the same fact withdrawn, and given to the same Pattern, witness or entry. The test requires the refusal text Alex issues, no emitted operation and no bound operand. |
+
+## What these tests do not establish
+
+They do not establish acceptance of the language, native execution or the discharge of every proof stage. The sample programs and HelloProof are the oracles for those. A test here that passes shows that one source construct reaches the witness with its facts intact.

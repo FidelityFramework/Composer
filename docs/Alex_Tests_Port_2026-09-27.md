@@ -1,111 +1,83 @@
-# Port of Alex.Tests to the published revision
+# Division of the tests of Alex
 
-Date: 2026-09-27. Scope: `tests/Alex.Tests`, 42 of 46 files changed. No test was deleted, renamed or skipped. The count of test declarations is 244 before and 247 after, the difference being three tests added with the two compiler service fixes of the same day.
+Date: 2026-09-27. Scope: `tests/Alex.Tests` in this repository, and `tests/Alex.Tests` in the Alex repository. This document replaces the account of the first port of the same day. The sample programs under `samples`, their harness under `tests/regression` and the documents under `docs/PRDs` were not changed.
 
-## Why the tests changed
+## What was done, in order
 
-Alex was removed from this repository and receives one published revision, a value of `Fidelity.PSG.Revision`. A test can no longer give Alex a graph of the compiler service. Each test now builds its source through the compiler service as before, publishes once with `Fixtures.publish`, and gives the same revision to every consumer.
-
-## Results
-
-The three scopes recorded in the checkpoint at the notch reproduce exactly.
-
-| Scope | Recorded at the notch | After the port |
+| Step | What happened | Result |
 | --- | --- | --- |
-| KernelModule, HardwareModule | 18 of 18 | 18 of 18 |
-| StringBoundary, StringComparisonWitness, ArtifactProof, MlirComponent | 48 of 54 | 48 of 54, the same six failures with the same messages |
+| 1. Port | Alex left this repository and receives a published revision. Every test was changed to publish its graph through the compiler service. | 482 cases, 361 passed. 32 cases failed because the port added source preparation to graphs built by hand, and eleven assertions lost strength. |
+| 2. Division | By the owner's decision, a test that scopes with Alex moved to the Alex repository, where it states its input as values of the contract. A test whose input is source text, or which enters a backend or a Core module, stayed here. | 117 tests with 215 cases left this project. |
+| 3. Repair of what stayed | Fixtures that replayed a slice of the compiler pipeline by hand now check a complete program. Each retraction test has two halves. A catalog that enters a backend carries its proof. | The cases that failed in their fixture now reach their assertions. |
+| 4. Publication tests | The assertions about the compiler service that a moved test could not keep were kept here, in `PublicationRefusalTests.fs`. | 19 tests with 32 cases. |
+
+## Result in this repository
+
+| Measure | Value |
+| --- | --- |
+| Cases | 300 |
+| Passed | 290 |
+| Failed | 10 |
+| Revisions refused for their form, outside tests that require it | 0 |
+
+| Failing test | Cases | Cause |
+| --- | --- | --- |
+| `ProgramSequencePatternTests` | 6 | The compiler service refuses the fixture program at numeric settlement (`CCS8403`): an integer carrier of a module-level sequence has no finite observable range. Recorded before the division. |
+| `SequenceBoundaryTests`, the two source-backed tests | 2 | The compiler service does not settle a program that holds a sequence. With the complete pipeline the tests stop at the same refusal. Before the repair they failed in their fixture. |
+| `StringBoundaryTests`, independent `toBytes` snapshots | 1 | `Published adaptation disagrees with its exact source numeric meet`. Recorded at the notch. |
+| `StringComparisonWitnessTests`, callable extent `alias` | 1 | The witnessed carrier is 64 bits and the published carrier is 8 bits. Recorded at the notch. |
+
+All ten are findings about the compiler service. None is a finding about Alex or about this repository.
+
+## Result in the Alex repository
+
+[[ALEX-COUNT]] The differences between each moved test and its text at `896ef98` are listed with their reasons in `Alex/docs/05_Tests.md`.
+
+## The scoped oracles of the checkpoint
+
+| Scope | Recorded at the notch | Now |
+| --- | --- | --- |
+| `StringBoundaryTests`, `StringComparisonWitnessTests`, `ArtifactProofTests` | 44 of 46 within the 54-case scope | 44 of 46, the same two failures |
+| `MlirComponentTests` | 4 of 8 within the 54-case scope | 8 of 8, in the Alex repository. The four array-read cases failed source preparation at the notch. They now state their facts as contract values. |
+| `KernelModuleTests`, `HardwareModuleTests` | 18 of 18 | 21 of 21, with three tests added on 2026-09-27 |
 | clef `ArrayConstructionCases` | 11 of 12 | 11 of 12, the same failure |
 
-The complete suite was not recorded at the notch. After the port it has 482 cases. 361 pass and 121 fail.
+## Files removed from this project
 
-| Cause of failure | Cases | Basis |
+Sixteen files held only tests that moved: `AggregatePatternTests`, `CallableFlowTests`, `CallableSymbolTests`, `CallableTransportTests`, `ContinuationPatternTests`, `ControlFlowOccurrenceTests`, `EnvironmentPatternTests`, `FunctionResultTests`, `IndexPatternTests`, `IndexSwitchTests`, `MlirComponentTests`, `MutableClosureTests`, `SequenceTransportTests`, `UnionLayoutPatternTests`, `WitnessRegistryTests`, `ZipperTests`.
+
+Nine files kept their source-backed tests and gave up the rest: `CallableOperandTests`, `EagerWitnessTests`, `LambdaOccurrenceTests`, `RawConstantMatchTests`, `RequirementTests`, `SequenceBoundaryTests`, `TraversalOccurrenceTests`, `UnitResultTests`, `WitnessArtifactTests`.
+
+Every file is in the history of this repository at `6ce5532`.
+
+## Assertions that neither repository holds
+
+Ten assertions about the compiler service could not be kept. Each required the compiler service to settle or to refuse a graph built by hand. The compiler service refuses the unchanged fixture today, so the assertion cannot be separated from that refusal. Each moved test keeps its assertions about Alex.
+
+| Test | Assertion | Refusal of the unchanged fixture |
 | --- | --- | --- |
-| Recorded at the notch | 6 | The checkpoint |
-| Refused by source preparation, at a call unchanged since the notch | 60 | The compiler service and the fixture code are unchanged, so the refusal is the same |
-| Test is stale against a commit made before the notch | 18 | Read from source at `896ef98`, with an independent check of each |
-| The refusal is now issued by publication, with a different text | 5 | The same |
-| Refused by source preparation that the port added | 32 | The port |
-| Regression in Alex or in Composer | 0 | None found |
+| `CallableSymbolTests`, anonymous closure identities | Preparation of the two anonymous closure graphs | A callable carrier is missing or does not match its source participants |
+| `CallableOperandTests`, higher order, the row with a capture and no returned callable | No residual after settlement, and refusal of a removed carrier | The same |
+| `CallableTransportTests`, intrinsic annotations, two rows | Preparation of the fixture | An integer carrier has no finite observable range |
+| `CallableTransportTests`, continuation callable read, two rows | No residual, and preparation of the fixture | The same |
+| `SequenceTransportTests`, forward | Refusal of a graph whose flow row was removed | The same, at the two state bindings |
+| `SequenceTransportTests`, join | Acceptance of a graph whose join flow was narrowed | The same |
+| `SequenceTransportTests`, raw frame formal | Acceptance of a graph with a forged flow row | The same |
+| `SequenceTransportTests`, changed frame, four rows | Refusal with `Sequence family disagrees` | The same |
+| `SequenceTransportTests`, changed generator formal and signature | Refusal with `Sequence family disagrees` | The same |
+| `LambdaOccurrenceTests`, shared body | Preparation of the fixture | A callable carrier is missing or does not match its source participants |
 
-The notch itself was not built and run for this comparison. The second and third rows rest on reading and on the identity of code and inputs, and a run of the notch would confirm them.
+These assertions return when the compiler service settles the constructs they concern. Their home is then the test project of the compiler service.
 
-## Decisions required
+## Tests that examine the compiler service alone
 
-### 1. Tests that gave Alex an unprepared graph
+`PublicationRefusalTests.fs`, `PublicationAdmissionTests.fs` and two tests of `CallableOperandTests.fs` examine what the compiler service settles and what it refuses to publish. They call no code of Alex. They stayed here so that no coverage was lost. The checkpoint lists their move to `clef/tests/Clef.Compiler.Service.Tests` as a decision for the owner.
 
-At the notch, 32 cases built a graph by hand and gave it to a Pattern without source preparation. Alex accepted it. A revision exists only through publication, and publication requires a prepared graph, so the port added preparation. The compiler service refuses these fixtures as incomplete sources.
+## Repairs made to the compiler service on the same day
 
-| Test class | Cases |
-| --- | --- |
-| IndexSwitchTests | 10 |
-| EnvironmentPatternTests | 8 |
-| RawConstantMatchTests | 5 |
-| ProgramValuePatternTests | 5 |
-| SequenceBoundaryTests | 2 |
-| EagerWitnessTests | 1 |
-| WitnessArtifactTests | 1 |
-
-Two treatments are available, and they suit different tests.
-
-| Treatment | Suits | Where the test resides |
-| --- | --- | --- |
-| Build the revision from contract values | A test of how a Pattern spells a fact it is given | The Alex repository. No compiler service is involved. |
-| Complete the fixture as a valid source | A test that a source construct reaches the witness intact | This repository, through real publication |
-
-### 2. Assertions about Alex after it refused an unpublished graph
-
-The port changed what eleven assertions examine. In each case the old test gave Alex a graph that publication had refused, and asserted that Alex emitted nothing. Alex cannot be given such a graph now, so the property holds by construction and the assertion has no subject.
-
-| Location | Change | Kind |
-| --- | --- | --- |
-| `TraversalOccurrenceTests.fs:111` | removed | Five assertions deleted, one placeholder added |
-| `WitnessArtifactTests.fs:230` | weakened | The backend entry is no longer exercised. The remaining assertion cannot fail. |
-| `WitnessArtifactTests.fs:275` | weakened | The same |
-| `LazyTransportTests.fs:221` | weakened | The count of two is now one graph published twice |
-| `LazyOperandTests.fs:167` | weakened | The assertion examines an accumulator no witness touched |
-| `MemoryWitnessTests.fs:93` | removed | One assertion deleted |
-| `CallableOperandTests.fs:366` | weakened | The remaining assertion holds by construction |
-| `RequirementTests.fs:96` | removed | Two assertions no longer run for three of six defects |
-| `ZipperTests.fs:33` | weakened | The assertion reads the source graph, because a revision holds no edge set |
-| `SequenceBoundaryTests.fs:99` | weakened | The same |
-| `RawConstantMatchTests.fs:73` | weakened | The raw graph is now prepared, and the comment was reworded |
-
-These were not accepted and not rewritten. The treatment proposed is to state each as a test of publication, remove the assertion that cannot fail, and name the test for what it now examines.
-
-The two entries that read the source graph point at a gap in the contract: a revision does not carry the edge set of the graph. The contract carries three projections of it (obligation sources, demand relations, and the emission projections). Whether the revision carries the whole edge set is part of the decision on its binary form.
-
-### 3. Refusal texts that moved
-
-Five cases assert the text `source Numeric publication is unavailable`. Alex issued it when the numeric projection could not be read. That condition cannot occur in a revision. Publication refuses the graph first, with the text `Source emission admission:` followed by the reason.
-
-| Test | Cases |
-| --- | --- |
-| `NumericOperationTests`, refusal of missing or contradictory premises | 3 |
-| `NumericPublicationTests`, missing or stale numeric publication | 2 |
-
-The expected text was left as it was. Changing it is a change to an oracle and is the owner's to approve.
-
-## Tests that are stale for reasons unrelated to the separation
-
-These 18 cases fail at the notch for a reason that precedes it. Each entry names the commit that made the test stale.
-
-| Test | Cases | Cause |
-| --- | --- | --- |
-| `ProgramSequencePatternTests` | 6 | The fixture source is refused by numeric settlement (`CCS8403`) before any witness runs |
-| `WitnessArtifactTests`, erased boundary tags | 2 | A catalog without a proof envelope is refused since `b655e38` |
-| `WitnessArtifactTests`, queued globals | 1 | The witness under test returns no value at a node that numeric settlement lists as a result site |
-| `ForeignDeclarationTests` | 2 | The required-proof admission of `b655e38` runs before the refusal the test expects |
-| `LambdaOccurrenceTests` | 2 | The traversal has not followed references since `a3159ef` |
-| `SequenceBoundaryTests`, suspension boundaries | 2 | `SeqWitness` checks the constructor origin first since `a3159ef` |
-| `ProgramValuePatternTests`, deduplication | 1 | A conflicting declaration is recorded as a diagnostic since `a3159ef`, and the test expects an exception |
-| `RequirementTests`, selected singleton | 1 | A constant pattern is refused without condition since `b655e38` |
-| `TraversalOccurrenceTests`, match scrutinee | 1 | The same refusal |
-
-## Two fixes made on the same day, with their tests
-
-| Fix | File | Test |
+| Repair | File | Test |
 | --- | --- | --- |
 | A kernel declaration whose ingress does not settle is reported as `CCS8403` at its site. It was dropped. | clef `Nanopass/KernelDeclarations.fs`, `NativeTypedTree/NativeService.fs` | `KernelModuleTests`, a kernel declaration whose ingress does not settle is reported at its site |
 | An output component with no pin is refused, as an input already was. It was dropped from the plan. | clef `Baker/Recipes/HardwareModuleRecipes.fs` | `HardwareModuleTests`, an output component without a pin cannot leave the hardware plan, two cases |
 
-Each test was run against the old behaviour and failed, then against the fix and passed.
+Each test was run against the old behaviour and failed, then against the repair and passed.

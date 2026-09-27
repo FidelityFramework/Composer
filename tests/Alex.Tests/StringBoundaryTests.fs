@@ -51,7 +51,7 @@ let private executeSnapshot (witnessed:Core.Types.Pipeline.BackEndInput) =
     let atWidth pass=sprintf "%s{index-bitwidth=%d}" pass width
     let passes=["expand-strided-metadata";atWidth "finalize-memref-to-llvm";"convert-scf-to-cf";"convert-cf-to-llvm"
                 atWidth "convert-index-to-llvm";atWidth "convert-func-to-llvm";atWidth "convert-arith-to-llvm";"reconcile-unrealized-casts"]
-    let lowered=MlirComponentTests.mlirOpt ["--verify-each";"--pass-pipeline=builtin.module("+String.concat "," passes+")"] text
+    let lowered=Alex.Tests.Fixtures.mlirOpt ["--verify-each";"--pass-pipeline=builtin.module("+String.concat "," passes+")"] text
     let start=ProcessStartInfo("mlir-runner",UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true)
     for argument in ["-e";"__snapshot_test_entry";"--entry-point-result=i64";"-"] do start.ArgumentList.Add argument
     use child=new Process(StartInfo=start)
@@ -92,7 +92,7 @@ let ``actual string conversions retain independent snapshot storage before subse
     let proof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
     let witnessed,_ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
-    MlirComponentTests.mlirOpt ["--verify-each"] witnessed.Text |> ignore
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] witnessed.Text |> ignore
     Assert.DoesNotContain("@memcpy",witnessed.Text)
     let operations = witnessed.Operations |> List.collect (Core.WitnessArtifacts.flatten >> Seq.toList)
     Assert.Contains(operations,fun operation -> match operation with MLIROp.MemRefOp(MemRefOp.Store _) -> true | _ -> false)

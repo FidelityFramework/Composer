@@ -4,7 +4,10 @@
 // driver allocation provenance, multiplication lowering, or carrier lifetime.
 #I "../src/bin/Debug/net10.0"
 #r "Fidelity.Data.dll"
+#r "BAREWire.dll"
+#r "Fidelity.PSG.dll"
 #r "Clef.Compiler.Service.dll"
+#r "Alex.dll"
 #r "Composer.dll"
 open System.Diagnostics
 open Clef.Compiler.PSGSaturation.SemanticGraph.Types
@@ -32,7 +35,10 @@ for bits, bytes, alignment in [32,1,1; 32,4,4; 64,4,4; 64,4,32; 64,8,8] do
                  ElementAlignment=int(System.Numerics.BigInteger.GreatestCommonDivisor(bigint bytes,bigint alignment))}
     let ob = {Id="mapped_span_check";Kind="mapped-element-span";Logic="QF_LIA";Statement="Conditional mapped index span";Source="regression";Refs=[];Body=ObligationBody.MappedElementSpan model}
     let source = Clef.Compiler.Nanopass.ObligationDischarge.smtLib [ob]
-    let mlir = Alex.Traversal.SMTTransfer.transfer [ob]
+    // Alex is given the obligation as the compiler service publishes it.
+    let mlir =
+        Alex.Traversal.SMTTransfer.transfer
+            [ Clef.Compiler.PSGSaturation.Publication.RevisionMappers.mapObligationInfo ob ]
     let native = run "mlir-translate" "--export-smtlib" mlir
     if not (native.Contains ob.Id) then failwith "Mapped proof anchor lost in native dispatch."
     check "unsat" source

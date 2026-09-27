@@ -44,7 +44,7 @@ let ``Hello World witnesses source byte views and explicit ordered intrinsic ope
         let declaration = imports |> List.find (fun declaration -> declaration.Symbol = symbol)
         Assert.Equal<MLIRType list>(IntrinsicWriteAbi.parameters declaration, args |> List.map _.Type)
         Assert.Equal<MLIRType list>(IntrinsicWriteAbi.results declaration, results |> List.map _.Type)
-    MlirComponentTests.mlirOpt ["--verify-each"] witnessed.Text |> ignore
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] witnessed.Text |> ignore
 
 [<Fact>]
 let ``intrinsic Pattern preserves distinct actuals and their canonical source meets in operand order`` () =

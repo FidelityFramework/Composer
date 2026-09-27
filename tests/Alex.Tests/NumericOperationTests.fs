@@ -86,7 +86,7 @@ let ``published numeric operation composes canonical adaptations and ordered act
         Assert.Contains(MLIROp.ArithOp(ArithOp.ExtSI(ssa,Arg 0,TInt(IntWidth 8),TInt(IntWidth 32))), operations)
     let definition = MLIROp.FuncOp(FuncOp.FuncDef("numeric_operation",parameters,[value.Type],operations @ [MLIROp.FuncOp(FuncOp.Return[value])],FuncVisibility.Private))
     let text = Alex.Dialects.Core.Serialize.moduleToString (Result.Ok 64) "numeric_operation" [definition]
-    MlirComponentTests.mlirOpt ["--verify-each"] text |> ignore
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] text |> ignore
 
 [<Theory>]
 [<InlineData("wrong-carrier")>]
@@ -108,13 +108,39 @@ let ``numeric operations refuse missing or contradictory premises without resele
             let previous = graph.Codata.Value
             {graph with Codata=lazy {previous with Meets=previous.Meets.Remove site}}
         | _ -> graph
-    // The unchanged graph is witnessed from its revision. A changed graph never
-    // reaches Alex: its refusal is the refusal of publication.
-    let outcome =
-        if obj.ReferenceEquals(changed, graph) then run revision operation accumulator
-        else Result.Error (publicationRefusal changed)
-    match outcome with
-    | Result.Error reason ->
-        Assert.Contains((if defect="wrong-carrier" then "operand differs from its source-published carrier" else "source Numeric publication is unavailable"), reason)
+    // The compiler service publishes no revision from a changed graph.
+    if not (obj.ReferenceEquals(changed, graph)) then
+        let admission =
+            if defect = "unpublished" then "Source emission admission: The current graph has no complete source witness projection."
+            else "Source emission admission: The current graph differs from its source witness projection input"
+        Assert.Contains(admission, publicationRefusal changed)
+    // Alex is given a revision with the same defect.
+    let numeric = revision.Emission.Numeric
+    let defective =
+        match defect with
+        | "unpublished" ->
+            { revision with Emission = { revision.Emission with Numeric = { numeric with Operations = numeric.Operations.Remove operation.Site } } }
+        | "stale-range" ->
+            let id = operation.Operands.Head.Actual
+            { revision with
+                Nodes = revision.Nodes.Add(id, { revision.Nodes[id] with ValueRange = Some(Fidelity.PSG.ValueRange.Bounded(-65536I, 65536I)) }) }
+        | "missing-meet" ->
+            { revision with Codata = { revision.Codata with Meets = revision.Codata.Meets.Remove operation.Site } }
+        | _ -> revision
+    match defect, run defective operation accumulator with
+    | "stale-range", Result.Ok witnessed ->
+        // A range is no premise of a width. The carriers are as published, so the
+        // operations are those of the unchanged revision.
+        let unchanged, _ = operands revision operation false false
+        Assert.Equal(run revision operation unchanged, Result.Ok witnessed)
         Assert.Equal<Map<SSA, MLIRType>>(priorTypes, accumulator.SSATypes)
-    | Result.Ok _ -> failwithf "Numeric operation accepted %s" defect
+    | "stale-range", Result.Error reason -> failwithf "A changed range altered the witness: %s" reason
+    | _, Result.Error reason ->
+        let expected =
+            match defect with
+            | "wrong-carrier" -> "operand differs from its source-published carrier"
+            | "unpublished" -> "has no source-published operation contract"
+            | _ -> "Published adaptation disagrees with its exact source numeric meet"
+        Assert.Contains(expected, reason)
+        Assert.Equal<Map<SSA, MLIRType>>(priorTypes, accumulator.SSATypes)
+    | _, Result.Ok _ -> failwithf "Numeric operation accepted %s" defect

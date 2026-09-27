@@ -1,592 +1,543 @@
-# Clef / Composer architecture checkpoint
-
-Updated 2026-09-27 for the owner and the implementer continuing this
-rearchitecture. This replaces the accumulated checkpoint history with the
-architecture, implementation, evidence and remaining work of the current tree.
-
-**This is a recorded implementation notch. The shared representation-selection
-path and substantial source-semantic construction have been removed from Alex.
-Baker establishes the decisions in the PSG; Alex witnesses those resolved facts.
-F01 has completed the three native proof stages and executed successfully.
-Complete compiler acceptance and sample parity remain unfinished.**
-
-The final bounded checks are **Array source 11/12, linked Composer controls
-48/54, spatial controls 18/18, and the previously completed SMT transfer
-controls 163/163**. The six Composer failures and one source failure remain
-visible below. This is a documented implementation notch, not a green
-acceptance checkpoint.
-
-## The north star: Baker constructs; Alex witnesses; the backend realizes
-
-The architectural correction is the central accomplishment of this work. The
-early form of Alex combined witnessing with decisions and transformations that
-belong to the source compiler. Removing that vestigial responsibility is
-substantive rearchitecture: the implementation now has explicit, inspectable
-source contracts where witness-time selection or repair previously occurred.
-
-CCS/Baker owns source semantics through elaboration and saturation: numeric
-selection, operation construction, declaration and ABI settlement, demand,
-storage residence, callable correspondence and proof premises. The PSG retains
-the actual source occurrences, scope, joint constraints, hyperedges, proof
-citizens and intermediate rewrite records that establish those decisions.
-Publication makes the settled facts available; it must not become a second
-semantic solver.
-
-Alex is a passive witness of those facts through the Huet zipper:
-
-- **Elements** provide typed atomic operations and physical spelling for settled
-  facts. They do not select a source width, storage policy or semantic meaning.
-- **Patterns** compose Elements using the published operands, adaptations,
-  relationships and guards. A Pattern can serve multiple Witnesses. Shared
-  composition is the intended reuse mechanism.
-- **Witnesses** observe the current occurrence and select its applicable
-  published composition. They do not reconstruct an algorithm, inspect mutable
-  checker cells, infer a type, rediscover declarations or repair absent facts.
-
-The backend owns target-specific realization. A selected platform can inform
-portable witnessing; that does not authorize LLVM, CIRCT or AIE target
-commitments in the common middle end. Target realization preserves the source
-contract and its proof correspondence.
-
-A missing fact is information about the owning source contract. A green build
-does not establish acceptance, and a failed gate never authorizes a fallback.
-Clef's native dimensional type universe and lazy-default semantics remain
-authoritative. .NET is the compiler/tooling host, not the language model.
-
-The three governing documentation sources agree:
-
-- Composer [C/F ownership](PRDs/C-Series-Acceptance.md),
-  [M-01 admission](PRDs/M-01-DialectAdmission.md) and
-  [core collections](PRDs/C-04-CoreCollections.md).
-- clef-lang-spec [backend boundary](../../clef-lang-spec/spec/backend-lowering-architecture.md),
-  [numeric selection](../../clef-lang-spec/spec/numeric-selection.md),
-  [native type universe](../../clef-lang-spec/spec/native-type-universe.md) and
-  [native mappings](../../clef-lang-spec/spec/native-type-mappings.md).
-- clef-lang-site [Baker Saturation Engine](../../clef-lang-site/hugo/content/docs/internals/pipeline/baker-saturation-engine.md),
-  [Nanopass Navigation](../../clef-lang-site/hugo/content/docs/internals/concepts/nanopass-navigation.md),
-  [Learning to Walk](../../clef-lang-site/hugo/content/docs/internals/pipeline/learning-to-walk.md)
-  and the [Weaving the Braid blog](../../clef-lang-site/hugo/content/blog/weaving-the-braid.md).
-
-These are design oracles, not retrospective explanations of whatever the
-current code happens to do. Baker Saturation Engine places executable
-algorithms and their joint relations in source recipes and preserves identity
-through fold-in. Nanopass Navigation establishes the sequence from settled PSG
-publication through passive Elements/Patterns/Witnesses to the target backend.
-Learning to Walk requires ordering, captures, lifetime and SSA decisions before
-zipper traversal. Weaving the Braid requires every joint premise to refer to
-the same instantiated facts and distinguishes an obligation from its discharge
-and from preservation of that evidence downstream.
-
-Those principles determine both the implementation and the tests: publication
-must retract when the actual source premise changes; witnessing must preserve
-that same identity; each proof stage must have its own checked evidence.
-Read those contracts before targeted implementation work. The old code is not
-architectural authority.
-
-## Repository revisions and owner boundaries
-
-| Repository | Base revision before this notch |
-|---|---|
-| clef | `38d184a7b85c501b4d7e1bd1b7481ea3292c3b48` |
-| Composer | `3a5b7af4f80a614a564bdb47d6865520593e0e4a` |
-| Fidelity.Platform | `e69948daec67ccc3bcabf3fa9c6616e9b54c875d` |
-
-The corresponding notch revisions are:
-
-| Repository | Notch revision |
-|---|---|
-| clef | `b77f8885d62db447f3473f92338f112fe7aa5cce` |
-| Fidelity.Platform | `d7cc3b77f20f80720cea6e79c2bed1e6ee756be1` |
-| Composer | The commit containing this rewritten checkpoint and the witness/backend implementation |
-
-Work was performed in the existing trees. The commits include the required new
-source and test files, not only previously tracked modifications.
-Fidelity.Platform changes are in `Contracts/PlatformContracts.clef` and
-`Environments/Linux/x86_64/Console.clef`. The boundary/backend ownership
-correction in the base revisions is the foundation for this source and witness
-rewrite.
-
-No Python, side worktrees, deleted implementation recovery or custom MLIR
-plugins were used for this slice. No evidence directory was created. The owner
-explicitly authorized committing and pushing these changes with the checkpoint
-on 2026-09-27. Production scope is frozen at this notch. The bounded final
-verification is complete; remaining failures are retained for the next
-source-contract corrections. No background work remains running.
-
-## Decisions and transforms removed from Alex
-
-Corrected on 2026-09-27 against the independent assessment
-(`C_F_Independent_Assessment_2026-09-26.md`, section 4), which gives the file
-and line evidence for every row. The first version of this table stated
-sixteen removals as accomplished. At the notch six held, eight were partial and
-two failed. Each claim is kept as it was written. Its status at the notch and
-what remains are stated beside it.
-
-| Removed decision or transform, as claimed | Status at the notch | What remains |
-|---|---|---|
-| Shared type/width selection from ranges and native type cells | Partial | Baker materializes the carriers as rows. It evaluates the selection by calling the saturation readers `RangeAnalysis.heldWidth` and `selectedRepresentation`, so the selection rule is not a Baker ingredient. Alex offers a platform-word width that no carrier selects (`PSGCombinators.platformWordType`). |
-| The proposed local MemoryWitness width correction | Holds | None. |
-| Numeric operation signedness, intermediate carrier and adaptation choices | Partial | Rows exist for `Operators` intrinsics only. `Convert.toFloat` and real operations are refused. `NumericOperations.integerSlot` is a second selection rule. Alex chooses conversion signedness and float comparison ordering in `ApplicationPatterns`. |
-| Memory field-name/type interpretation and collection-specific width guessing | Partial | Holds for the migrated memory families. Records still resolve fields by name in Alex (`RecordPatterns`, `RecordWitness`). Collections still decide layout and case numbering in Alex (`CollectionPatterns`). |
-| Taking an address by copying a scalar into new storage | Partial | The source places hold. `ApplicationPatterns` still chooses `fptosi` and `sitofp` signedness and index casts, and extracts a base pointer for a conversion. |
-| Duplicate Array intrinsic loops and SubViewCopy construction | Holds | None. |
-| String equality/substring helper paths, including the old memcmp route | Holds | None. |
-| String search loop, concatenation allocation/copy and byte-based character indexing | Holds | The old algorithms are deleted. The capabilities remain missing. |
-| fromBytes/toBytes identity shortcuts based on equal carriers | Partial | Baker validates the Meet at the value site and publishes the raw operand. Alex passes the raw operand to `pPublishedAdapt`, and `lastValueNode` finds the site again by structure. The toBytes failure recorded below is this defect. |
-| Scalar/lazy/sequence dispatch choosing index-cast signedness from ranges | Holds | The Boolean conditionals are a separate finding (assessment section 5.3). |
-| Structural/annotation/environment shape discovery | Fails | The authority is computed at publication (`CallableEmission`, `CallableCarriers.valueShape`). Baker does not write it. Alex still discovers shape in `StructuralWitness` and `TypeAnnotationWitness`. |
-| VarRef classification by looking for child Lambdas/captures | Fails | The classification moved into the publication reader `CallableEmission`, which tests for Lambda children, closure membership and captures. Alex still selects the read path by structure in `VarRefWitness`. |
-| Raw constant-match reconstruction in the middle end | Holds | None. |
-| Hardware declaration traversal, reset/pin/clock interpretation and module construction in its Pattern | Partial | Baker settles the Mealy contract and publishes it as one opaque record on one edge. The output component is computed and not published, so the CIRCT backend derives it again and chooses the reset semantics. An output with no pin is dropped without a diagnostic. |
-| Kernel opcode discovery and target text construction | Partial | Baker builds the steps with a mutable accumulator and publishes one opaque record on one edge. `Nanopass/KernelDeclarations` discards the ingress diagnostic. |
-| Platform signature discovery, marshalling construction, system-call selection and inline declaration construction | Partial | The import and call boundary holds. Composer reads platform core and target facts again from declarations (`CompilationOrchestrator`, `BackEnd/MCU/Target`). |
-
-This is the architecture to preserve. Alex operates on the published PSG and on
-nothing else. It opens no namespace of the compiler service and calls no
-function of it, including a function that only reads. When Alex needs a fact it
-cannot read, the graph is incomplete and Baker owes the fact, or Alex is
-repeating Baker's work and the code in Alex is deleted. Renaming a transform,
-or moving it into a publication reader, does not make it passive.
-
-At the notch this rule was not met. 79 of the 88 middle-end source files
-referenced the compiler service, and witnesses called 23 of its functions. The
-first version of this section stated a weaker rule, under which a call was a
-violation only when the called function performed selection or repair.
-
-The reusable lower tiers are part of this correction. Memory and String
-witnesses share published memory composition; Hardware and Kernel share spatial
-composition; scalar, lazy and sequence dispatch share the published index
-selector. The individual Witness does not need its own variant of a decision
-already established by Baker. Further rewrites should simplify the Witness
-around these contracts and add shared composition only where the resolved
-facts really are common.
-
-### What changed after the notch
-
-On 2026-09-27 Alex was removed from this repository and became its own project.
-The published contract became its own project, `Fidelity.PSG`. The compiler
-service publishes one revision of the graph
-(`clef/src/Compiler/PSGSaturation/Publication/RevisionPublication.fs`).
-Composer obtains the revision and hands it to Alex (`src/Core/Witnessing.fs`).
-`Alex.dll` references `Fidelity.PSG`, `FSharp.Core` and `XParsec`.
-
-Alex now calls no function of the compiler service, because its build cannot
-reference one. No status in the table changes for that reason. Each computation
-that a witness used to request runs once, at publication. A computation at
-publication is owned by the compiler service, where it can be repaired. It is
-still not a Baker recipe.
-
-### Implementation map for the next implementer
-
-These are entry points into the retained architecture, not alternative places
-to solve the same semantics.
-
-| Contract | Source construction and settlement | Passive publication/composition |
-|---|---|---|
-| Value representations and operations | clef `Baker/Ingredients/ValueRepresentations.fs`, `NumericValues.fs`, `NumericOperations.fs`; `Baker/Recipes/NumericCarrierRecipes.fs`, `NumericOperationRecipes.fs`; `Nanopass/NumericSettlement.fs` | clef `PSGSaturation/SemanticGraph/NumericPublication.fs`; Composer `Alex/CodeGeneration/TypeMapping.fs`, `Alex/XParsec/PSGCombinators.fs` |
-| Actual storage, extents and access | clef `Baker/Ingredients/MemoryValues.fs`, `ArrayShapes.fs`; `Baker/Recipes/MemoryExtentRecipes.fs`, `MemoryAccessRecipes.fs`; `Nanopass/MemoryAccessElaboration.fs`, `MemorySettlement.fs` | clef `PSGSaturation/SemanticGraph/MemoryPublication.fs`; Composer `Alex/Patterns/MemoryPatterns.fs`, `Alex/Elements/MemRefElements.fs`, `Alex/Witnesses/MemoryWitness.fs` |
-| Array algorithms and retained copy authority | clef `Baker/Recipes/ArrayConstructionRecipes.fs`, `ArrayMemoryRecipes.fs`; `Nanopass/ArrayConstruction.fs` | Same Memory publication and composition; `Alex/Dialects/Core/Types.fs` and `Serialize.fs` carry the typed dynamic stack operation |
-| String semantics and byte/text lineage | clef `Baker/Ingredients/StringBytes.fs`; `Baker/Recipes/StringComparisonRecipes.fs`, `StringViewRecipes.fs`, `StringBorrowRecipes.fs`; existing callable reification and Array construction | clef Memory/Boundary publication; Composer `Alex/Witnesses/StringIntrinsicWitness.fs` and shared Memory composition; old `Alex/Patterns/StringPatterns.fs` deleted |
-| Closed callable inputs and dispatch transport | clef `PSGSaturation/SemanticGraph/CallableIngress.fs`, `CallableEmission.fs`, `Curry.fs`; source callable recipes and NumericIndexTransport | Composer `Alex/Patterns/ControlFlowPatterns.fs` shared by ControlFlow, Lazy and Sequence; exact adaptation checks in PSGCombinators |
-| Hardware and kernel declarations | clef `Baker/Ingredients/SpatialValues.fs`; `Baker/Recipes/HardwareModuleRecipes.fs`, `KernelDeclarations.fs`, `KernelModuleRecipes.fs`; `Nanopass/SpatialSettlement.fs` | clef `PSGSaturation/SemanticGraph/SpatialPublication.fs`; Composer `Alex/Patterns/SpatialPatterns.fs`, `Alex/Elements/SpatialElements.fs`, thin Hardware/Kernel Witnesses |
-
-All clef paths in this table are relative to `src/Compiler`; Composer `Alex/`
-paths are relative to `src/MiddleEnd`. The source recipes construct executable
-meaning and its retained relationships. Settlement publishes a coherent domain.
-Publication checks that the retained facts still belong to the current graph.
-The final column witnesses that authority. None is permission to create a
-parallel range solver or alias analyzer in a downstream reader.
-
-### Shared representation authority
-
-The removed shared selector affected Application, Lambda, FunctionPointer,
-Binding, VarRef, MutableAssignment, Match, ControlFlow, Record, DU, Option and
-HardwareModule in addition to Memory. Fixing one memory operation's width
-would have left the architectural defect in all of these paths. The correction
-therefore lives at their shared source/publication/composition boundary.
-
-Source entry points include `NumericCarrierRecipes.fs`,
-`NumericOperationRecipes.fs`, `NumericSettlement.fs` and
-`NumericPublication.fs`. Alex's `CodeGeneration/TypeMapping.fs` and
-`XParsec/PSGCombinators.fs` read and check immutable facts. They no longer
-invoke range selection, follow mutable native type cells or complete
-placeholder representations.
-
-The source premises include exact integer/real literal bits, record field
-names/types/order, constructor placement, native type identities, ranges and
-actual-place identity. Changing one retracts the affected publication. Width,
-signedness, dimension and layout are not interchangeable pieces of metadata.
-
-### Memory and actual places
-
-`MemoryWitness.fs` now dispatches through
-`MemoryPatterns.pPublishedMemoryOperation`. The source contract identifies
-the actual operand and its complete access/storage authority. A descriptor's
-nonzero offset and stride survive address witnessing; a convenient scalar
-copy cannot stand in for the original location.
-
-For the migrated memory families, readonly global inventory, mutable local
-residence, source guards and exact element-byte extents are held facts. The
-Pattern checks that recalled values agree with them. It does not choose a
-replacement storage class when a contract is missing. BorrowedView still has
-separate access/guard/width vestiges and is explicitly queued below.
-
-### Array construction belongs to Baker
-
-`ArrayConstructionRecipes.fs` creates explicit count/offset requirements,
-fresh storage, default initialization and ordinary guarded loops.
-`ArrayShapes.fs` preserves actual descriptor extents from literal cardinality
-or the original allocation Count, including their complete dependencies.
-Ranges enclose that count; they never replace the runtime descriptor extent.
-
-`ArrayMemoryRecipes.fs` validates the retained construction and publishes
-allocation/copy receipts. Allocation has layout, capacity, index and address
-coverage proof citizens. Copies retain actual reads, stores, advance/loop
-structure, Requirements, participants and their intermediate access rewrites.
-The per-read/per-store numeric adaptations remain the existing source authority.
-
-This distinction matters for byte conversions: a byte source and a native
-integer destination can have the same logical element meaning and different
-physical storage widths. The source read/store Meets govern that conversion.
-Requiring equal physical widths would be an incorrect extra restriction;
-letting Alex invent a cast would be a second architectural error.
-
-Overlapping `Array.blit` completes a fresh source snapshot before writeback.
-Empty copies retain their zero-count authority without phantom read/write
-loops. Unforced unused construction must remain deferred and must not demand
-writable storage. The executable/deferred inventory is shared with the existing
-source demand owner.
-
-The positive unused-let control currently fails: an unforced
-`let unused: int array = Array.zeroCreate 3` followed by `0` is still treated
-as requiring writable stack storage. This is an open source demand defect,
-not an accepted exception to lazy-default semantics. The empty eager
-zeroCreate/sub cases and the retained guard/copy retractions pass.
-
-Alex's dynamic allocation Pattern recalls the held Count, uses the published
-index conversion, element and alignment, and composes the declared stack
-allocation. Initialization and copying remain ordinary source operations.
-Escaping/actor allocation and unsupported native default values are capability
-gaps, not excuses for heap or CLR/null defaults.
-
-### Strings and independent snapshots
-
-The entire old `Patterns/StringPatterns.fs` was deleted. That removed both
-dead alternative implementations and active middle-end algorithms. Search,
-concatenation and character access have not been falsely counted as complete:
-their proper source constructions are still required. Character indexing must
-respect Unicode codepoints, not reinterpret a UTF-8 byte index as a character.
-
-Source equality uses exact descriptor lengths and readonly byte traversal.
-A proved empty operand selects the source length-only construction. One
-validation failure exposed a literal occurrence shared across disjoint
-branches; the source recipe now creates distinct occurrences, preserving
-valid SSA scope rather than repairing the resulting operations afterward.
-
-Ordinary, qualified, local-alias, curried and first-class length forms are
-required to use source extent authority. First-class extent reification uses
-the existing source closure recipe and field operation. The final registry
-check found a remaining local-alias carrier mismatch, recorded below; the
-other tested callable forms passed.
-
-`StringViewRecipes.fs` requires the admitted snapshot allocation/copy and its
-complete byte/text evidence. Local comparison retains that lineage, including
-constructed local immutable strings. Static origins are not fabricated for
-them. The stricter system-write static-storage contract remains separate.
-
-`String.toBytes` reuses source `Array.sub` rather than acquiring another copy
-algorithm. Tests mutate an original byte array after fromBytes and compare
-the resulting text's contents. Tests also create two toBytes results, write
-512 into one and require the other to remain 65 at that position. These are
-independence and native-element-domain oracles, not merely length checks.
-The final fromBytes content/mutation control passes. The final toBytes control
-currently stops at exact numeric-Meet correspondence before execution. Its
-strong content oracle remains in place; independent toBytes execution is not
-claimed from source construction alone.
-
-### Callable, demand and dispatch correspondence
-
-Readonly aliases and formal references retain their complete source identity
-paths. Mutable/program-slot reads retain occurrence identity across writes.
-Curried calls preserve saved/current argument correspondence; already-complete
-factory calls retain their distinct source boundary.
-
-Array extents and static string origins now share
-`CallableIngress.closedFormalInputs`. ParameterInputs is an observed census,
-not proof that every possible caller has been accounted for. The existing
-closed implementation proof and exact formal/actual positions must agree.
-The retained FormalInputs correspondence includes the formal, every actual
-and call, and all participants of the unchanged closure proof.
-
-The focused tests caught omission of the formal identity in that new retained
-correspondence. That was corrected at the source helper, not waived in its
-users.
-
-Scalar, lazy and sequence dispatch share a NumericIndexTransport. It contains
-an actual source coverage obligation for the selected index domain, not only
-a width. A 33-bit value is refused for a 32-bit index. The three Patterns use
-the same passive selector composition.
-
-The retained index contract names the dispatch site and operand, scalar carrier,
-selected Pointer declaration and bits, signedness, capacity, obligation and
-complete participants. Its proof is an `IntegerRepresentationCoverage` citizen
-in the PSG. Publication checks the actual formula, selected dimension,
-source occurrence and rewrite correspondence. The common Pattern
-`pPublishedDispatchSelector` follows that contract. Editing sign or width in
-matching rows, changing the operand, removing the proof, or altering the source
-dispatch cannot preserve admission merely because the resulting MLIR would
-still parse.
-
-### Spatial declarations and backend commitments
-
-Hardware and Kernel witnesses now share `SpatialPatterns.fs` and
-`SpatialElements.fs`. Baker publishes exact declaration scope and identity,
-state/reset/clock/pins, computation and partition. Hardware reset/register
-ranges and kernel partitions have proof citizens; partition formulas agree
-between source discharge and MLIR SMT.
-
-`BackEnd/CIRCT/HardwareRealization.fs` realizes the published Mealy contract,
-including explicit reset behavior and exact Step signature. The old
-HardwareModule Pattern's declaration-analysis/module-construction code is gone.
-
-`BackEnd/AIE/KernelRealization.fs` preserves the full ordered scalar computation,
-not the first recognizable arithmetic operation. Declared input and result
-transports remain distinct. External kernel formals use their explicitly
-declared ingress domain; result capacity never supplies a fabricated result
-range. Ingress paths, uses, selected declaration files and field ranges are
-retained for retraction. The npu2 target now selects aie2p in its backend.
-
-## Proof discharge and native artifact publication
-
-The required order is:
-
-1. Discharge source obligations in the PSG before Alex.
-2. Discharge the corresponding MLIR SMT obligations before target realization.
-3. Discharge Rocq against the generated artifact .v before publishing the
-   executable.
-
-The LLVM backend links to a fresh provisional file, checks its actual ELF and
-fresh .v/.vo, and publishes atomically only after success. Failure preserves
-the previous executable. Source and MLIR receipts retain executable identity,
-hash/version/arguments and ordered source/anchor/solver outcomes, not hashes
-alone. Artifact validation checks the current source/catalog/operation/receipt
-identities.
-
-Exact source pool symbols remain local via LLVM internal linkage and llvm.used.
-ELF checks cover symbol identity, bytes, sentinels, alignment and readonly
-placement. A typed memory census refuses unsupported residual operations.
-
-F01 completed all three stages and executed with stdout `Hello, World!\n`,
-empty stderr and exit 0. The recorded executable is
-`/tmp/composer-artifact-fresh-5af8155dfd6c43b2b422e68102140023/hello`.
-Its proof directory is
-`hello.proof-e0bb34d83db74eee9cff62778b623a8e` beside it.
-
-Its full 8192-byte .rodata is accounted for as a 4096-byte trusted foreign
-prefix and the exact 4096-byte source pool. Twelve source-linked Rocq claims
-produce 25 closed theorems; 25 numeric/dimensional anchors remain solver-only.
-This does not prove machine-instruction or syscall equivalence. ELF extraction,
-LLVM/LLD and runtime remain explicit trusted components.
-
-Arrays, actual-address/writable storage, lazy/sequence frames and spatial
-artifacts still need their artifact contracts. The snapshot tests use stock
-MLIR execution as a witness-behavior oracle; that does not establish native
-artifact/Rocq admission. HelloProof/ship-of-theseus is the reference for the
-three-stage design; its retired Alex implementation is not authority.
-
-## Verification at the notch
-
-These are focused scopes, not complete suite or manifest acceptance.
-Temporary logs are in /tmp; source test names and asserted contracts are the
-reproducible evidence. No new evidence directory is required.
-
-| Scope | Result | Temporary log |
-|---|---|---|
-| Source controls before Array integration | 101/101 passed | `/tmp/clef-string-callable-focused-9.log` |
-| First integrated source Array/index/ingress run | 138/139 passed; formal-participant omission corrected | `/tmp/clef-array-source-focused-3.log` |
-| First final source run after demand-inventory reuse | 124/142 passed; 18 failures exposed stale/throwing demand reads, owning sequencing correction made | `/tmp/clef-array-source-final-1.log` |
-| Focused source rerun after demand lifecycle correction | 70/74 passed; two empty cases subsequently corrected, guard oracle corrected, unused-let defect remains | `/tmp/clef-array-source-final-2.log` |
-| Final Array source controls on the frozen production DLL | 11/12 passed; unused-let demand failure retained | `/tmp/clef-array-source-final-4.log` |
-| Composer ArrayAllocation/StringView/index integration | Production build passed, zero errors | `/tmp/composer-array-snapshot-build-final-2.log` |
-| Linked snapshot/string/artifact/MLIR component controls | 48/54 passed; exact six failures below | `/tmp/composer-array-snapshot-focused-final-2.log` |
-| Native artifact controls within that 54-case run | 17/17 passed, including fresh Hello World stdout/stderr/exit | Same log |
-| Snapshot and StringView controls within that run | 8/9 passed; toBytes exact-Meet correspondence fails | Same log |
-| String comparison and callable extent controls within that run | 19/20 passed; local-alias carrier mismatch | Same log |
-| MLIR component controls within that run | 4/8 passed; both dynamic allocations and both opaque copies pass; four older array-read fixtures fail preparation | Same log |
-| Final kernel/hardware controls | 18/18 passed: Kernel 12, Hardware 6 | `/tmp/composer-spatial-final-1.log` |
-| Prior actual kernel source/registry/stock MLIR/native AIE verifier controls | 10/10 passed | `/tmp/composer-kernel-ingress-focused-2.log` |
-| Prior hardware source/registry/CIRCT and retraction controls | 6/6 passed | `/tmp/composer-kernel-ingress-hardware-1.log` |
-| Prior string comparison/extent and native artifact controls | 20/20 and 17/17 passed | `/tmp/composer-kernel-ingress-focused-1.log` |
-| Actual source/MLIR SMT transfer, including false claims and spatial partitions | 163/163 passed | `/tmp/composer-smt-transfer-spatial.log` |
-| Actual memory registry and nonzero descriptor offset/stride address controls | 5/5 and 1/1 passed | `/tmp/composer-memory-registry-verification.log`, `/tmp/composer-memory-address-component-2.log` |
-
-The demand-lifecycle failure was useful: re-reading settled demand after each
-Array rewrite asks a stale domain to justify the changed graph. The correction
-takes the complete eligible candidate census before the batch rewrite, then
-refreshes the owning source phases. Passive publication reads a validated
-demand Result and refuses damaged authority; it must not throw, repair it or
-invent a new runtime classification.
-
-The guard-retraction oracle now checks the actual earlier owning refusal:
-`PSG settlement (OrdinaryDemand)` reports that the retained unused-formal/actual
-rows no longer match the complete use proof, with an occurrence and nonempty
-participants. It still requires refusal of the corrupted predicate. The other
-five construction/receipt/proof/access retractions retain their existing
-specific refusal checks. No damaged graph was admitted to make a test pass.
-
-### Exact failures to resume from
-
-| Failing positive control | Observed failure | Required architectural correction |
-|---|---|---|
-| `ArrayConstructionCases`: unforced unused construction | `CCS8403`: dynamic array requires exactly one declared writable stack space, despite unused lazy binding | Repair the ordinary-demand/executable inventory at its source owner; do not add storage authority to this test or eagerly execute an unused binding |
-| `StringBoundaryTests`: independent toBytes snapshots | `Published adaptation disagrees with its exact source numeric meet`, twice, before the runner | Reconcile the retained source copy read/store adaptations with the exact Meet used by shared composition; do not equate logical element identity with equal physical width |
-| `StringComparisonWitnessTests`: callable extent `alias` | `AX4001` at node 106: witnessed `TInt (IntWidth 64)` versus published `TInt (IntWidth 8)` | Trace the alias/extent occurrence and held result correspondence; Alex must not select a replacement width |
-| `MlirComponentTests`: four signed/unsigned array-read cases at Pointer 32/64 | Source preparation lacks complete callable carriers, a finite required range, MemorySettlement and SpatialSettlement | Restore valid source-owned fixture preparation and retain the signed/unsigned stock-lowering assertions; do not seed replacement publication facts in Alex |
-
-The last row is four failures, so the table accounts for all six Composer
-failures. These failures have not been excluded, weakened or reclassified as
-passing. The new dynamic-allocation controls preserve the Count, element and
-alignment through stock lowering at Pointer 32/i8/alignment 1 and Pointer
-64/i32/alignment 4. They do not establish the older array-read cases.
-
-A bounded read-only diagnosis narrowed the two registry failures further
-(`/tmp/composer-snapshot-notch-diagnosis.log`):
-
-- For toBytes, store 325 retains `Operand=314`, `From=8`, `To=32`,
-  `ExtendUnsigned`. The Pattern instead passes value 230, whose source form is
-  `Sequential [Require 313; read 314]`. Store 347 has the same disagreement
-  between retained operand 336 and the enclosing sequence 277.
-  `MemoryAccessRecipes.valueSite`/adaptation establishes the continuation as
-  the numeric operand; `MemoryPatterns` passes the surrounding access frontier
-  into `pPublishedAdapt`. The source memory fact must preserve both the actual
-  value occurrence and exact numeric operand/result transport, and the Pattern
-  must use those identities. Adding recursive alias/last-value discovery to
-  the Pattern would restore the removed defect.
-- For aliased length, node 106 is `Sequential [102;105]` and publishes i8;
-  terminal call 105 publishes and witnesses i64. The generated length field
-  operation 139 also publishes i64. This is a source composition/result
-  correspondence gap. Settle the equality or adaptation relation at the
-  sequence frontier and retain it. Choosing a width in StructuralWitness would
-  hide the disagreement and violate the architecture.
-
-These diagnoses made no production edits. They identify concrete source
-correspondence work for the next slice and explain why the passive checks are
-correct to stop.
-
-The final 142-case source scope was not rerun after the last two empty-case
-corrections. The final 11/12 Array result is a subset, not an inferred 141/142
-result. Production builds passed; the initial final Composer test attempt also
-encountered a test-only F# offside syntax error before execution. That syntax
-was corrected without changing the negative oracle, and the recorded 54-case
-run executed afterward.
-
-### Reproduce the final bounded checks
-
-Build the current source/compiler projects in dependency order before using
-`--no-build`. The recorded final Array command rebuilt only the test project
-against the frozen source DLL; the Composer and spatial commands used the
-corresponding coherent compiled assemblies. In the repository named on each
-line, these are the exact test scopes:
+# Clef and Composer architecture checkpoint
+
+Rewritten on 2026-09-27 for the owner and for an auditor. It records what was built and refactored since the notch of that morning, where the tests went, the state of every suite, and the work that was in process when this document was written. The checkpoint of the notch is in the history of this file at Composer `6ce5532`.
+
+## Purpose of the present effort
+
+Work on the language surface is paused so that Alex can be cleaned as the architecture requires. Alex is the witness. It contains no transform, no analysis, no selection and no repair. The present effort places that rule in the build, in the published contract and in the tests.
+
+The sample programs are the command-line integration tests of the compiler. They are reported here as a map of the language surface that compiles under the intended architecture. They are not a parity target. No count in this document was raised by weakening a check or a test.
+
+## State
+
+| Subject | State on 2026-09-27 |
+| --- | --- |
+| Components | Four repositories: `clef` (compiler service and Baker), `Fidelity.PSG` (published contract), `Alex` (witness), `Composer` (host and backends). Each build fails on a reference the architecture forbids. |
+| Input of Alex | One value of type `Fidelity.PSG.Revision`. Alex references no compiler. |
+| Output of the compiler service | One revision for each compilation, produced in one place. It contains every node, the entire edge set and every settled fact. |
+| Validation of a revision | `Fidelity.PSG.Integrity.check`. Alex calls it at its entry. Composer calls it where a backend receives a catalog. The compiler service tests its own output with it. |
+| Tests of Alex | 217 cases in the Alex repository, built from contract values. 217 pass. |
+| Tests in Composer, `tests/Alex.Tests` | 300 cases. 290 pass. The 10 failures are compiler service errors. |
+| Tests of the contract | 53 cases in `Fidelity.PSG`. 53 pass. |
+| Samples | 1 of 51 compiles and runs. 50 fail to compile with compiler service errors, before Alex is called. |
+| HelloProof | Design-time stage: 51 obligations, 51 `unsat`. The compile then fails with three `CCS8403` errors. |
+
+## Components
+
+| Component | Repository | Role | References | Build check |
+| --- | --- | --- | --- | --- |
+| Clef Compiler Service with Baker | `clef` | Parses and checks source. Elaborates and saturates the Program Semantic Graph (PSG). Produces one revision. | `Fidelity.PSG`, BAREWire | Rules in `clef/AGENTS.md` |
+| Published contract | `Fidelity.PSG` | Declares the types of a revision and its structural rules. | BAREWire | `build/Contract.targets`: PSG001, PSG002, PSG003 |
+| Alex | `Alex` | Reads a revision and emits MLIR operations. | `Fidelity.PSG`, `XParsec`, `FSharp.Core` | `build/Boundary.targets`: ALEX001, ALEX002, ALEX003 |
+| Composer | `Composer` | Host. Gets the revision from the compiler service and passes it to Alex. Runs the solvers. Contains the backends and the sinks for intermediate files. | All of the above | `build/WitnessArchitecture.targets`: ARCH001, ARCH002 |
+
+### Sequence of one compilation
+
+| Step | Action | Location |
+| --- | --- | --- |
+| 1 | Composer reads the project and calls the compiler service. | `Composer/src/Core/CompilationOrchestrator.fs` |
+| 2 | The compiler service checks the source. Baker elaborates and saturates the graph. Source settlement reports located errors (`CCS8403` and others) or succeeds. | `clef/src/Compiler` |
+| 3 | The source obligations are sent to the solver. | `Composer/src/Core/ProofDispatch.fs`, `dischargeSource` |
+| 4 | The compiler service produces one revision. | `clef/src/Compiler/PSGSaturation/Publication/RevisionPublication.fs`, `publish` |
+| 5 | Composer passes the revision to Alex. | `Composer/src/Core/Witnessing.fs`, `witness` |
+| 6 | Alex validates the revision, then emits operations, their text, correspondence records, the writable storage inventory and the obligation transcription. Alex performs no file access. | `Alex/src/Alex/Generation.fs`, `generate` |
+| 7 | Composer builds the catalog with its proof envelope and sends the MLIR obligations to the solver. | `Composer/src/Core/WitnessArtifacts.fs`, `ProofDispatch.fs` |
+| 8 | The backend entry validates the revision and the catalog. The backend produces the target artifact. | `Composer/src/Core/Types/Pipeline.fs`, `WitnessedInput.validate` |
+| 9 | One sink writes each intermediate file. A file that was not written is reported, and the exit code is non-zero. | `Composer/src/Core/IntermediateSinks.fs` |
+
+## Rule
+
+Baker constructs. Publication copies. Alex emits from published facts. The backend produces the target form.
+
+| Tier in Alex | Function | Excluded |
+| --- | --- | --- |
+| Element | Emits one typed operation. | Selection of a width, a storage policy or a meaning |
+| Pattern | Composes Elements from published operands, adaptations, relations and guards. | Computation of a fact. Completion of a missing fact |
+| Witness | Reads one node at its position in the Huet zipper and returns the output of its Pattern. | Reconstruction of an algorithm, type inference, search for a declaration, repair |
+
+A fact that Alex needs and cannot read is missing from the revision. Baker writes the fact and publication copies it. A computation performed at publication is work owed to a Baker recipe (`clef/AGENTS.md`).
+
+The design documents are the authority: `PRDs/C-Series-Acceptance.md`, `PRDs/M-01-DialectAdmission.md`, the clef-lang-spec chapters on backend lowering and numeric selection, and the clef-lang-site pages on the Baker Saturation Engine and Nanopass Navigation.
+
+## Changes made
+
+### 1. Decisions removed from Alex, up to the notch
+
+The notch is clef `b77f888`, Composer `b655e38` with the assessment added at `896ef98`, and Fidelity.Platform `d7cc3b7`.
+
+Before the notch, Alex selected representations, chose signedness, searched the graph for structure and built algorithms. The correction moved those decisions to Baker and added source settlement checks to the compiler service. A program with facts that Baker does not yet settle now fails to compile with a located error.
+
+The independent assessment (`C_F_Independent_Assessment_2026-09-26.md`, section 4) measured the sixteen removals claimed by the first checkpoint: six complete, eight partial, two incomplete. The table with each row is in the history of this file at `6ce5532`. Two rows changed since then, in change 7.
+
+### 2. Strict rule
+
+The assessment measured the notch against the owner's rule: Alex reads the published PSG and nothing else. At the notch 79 of 88 middle-end source files referenced the compiler service, and witnesses called 23 of its functions.
+
+### 3. Contract as its own project
+
+See [Fidelity.PSG](#fidelitypsg).
+
+### 4. One revision from the compiler service
+
+| Item | Location |
+| --- | --- |
+| Assembly of a revision | `clef/src/Compiler/PSGSaturation/Publication/RevisionPublication.fs`, `publish` |
+| 184 field-by-field copy functions, generated | `clef/src/Compiler/PSGSaturation/Publication/RevisionMappers.fs` |
+| Generator | `clef/tools/PSGContract/GenerateMappers.fsx`. It stops and names the difference when a contract type and its compiler service counterpart differ in a case or a field. |
+
+`publish` returns `Error` for a graph with no current source projection. The error text begins with `Source emission admission:`.
+
+`publish` calls projection readers that compute. Each computation is owed to a Baker recipe. The list is in `Alex/docs/04_Debt.md`.
+
+### 5. Alex as its own project
+
+The 90 source files of Alex were copied from Composer `896ef98`. Each `open` of a compiler service namespace became `open Fidelity.PSG`.
+
+| Change | Measure |
+| --- | --- |
+| References to the compiler service | 0. The build has no reference to it. |
+| Reads of the emission projection wrapped in a `Result` | 69 sites in 32 files now read the field directly. The error branch at each site was deleted. |
+| Calls to analysis functions | Replaced by reads of `revision.Foreign` and `revision.Demand`. |
+| File access | 0. Text is returned as a value. |
+| Entry | `Alex/src/Alex/Generation.fs`, `generate : Request -> Result<Witnessed, Refusal>` |
+
+### 6. Composer passes the revision
+
+| Item | Location |
+| --- | --- |
+| Getting the revision and passing it to Alex | `Composer/src/Core/Witnessing.fs` |
+| Sinks | `Composer/src/Core/IntermediateSinks.fs`. One `MailboxProcessor` for each file. No coordinator. |
+| Backends converted to contract types | `src/BackEnd/LLVM` (seven files), `src/BackEnd/CIRCT/HardwareRealization.fs`, `src/BackEnd/AIE/KernelRealization.fs` |
+| Build check | `build/WitnessArchitecture.targets`. ARCH002 fails the build on any source under `src/MiddleEnd`. |
+
+### 7. Two silent failures corrected in the compiler service
+
+| Defect | Correction | Test |
+| --- | --- | --- |
+| A kernel declaration with an ingress error was dropped. | The error is reported as `CCS8403` at the declaration. `clef/src/Compiler/Nanopass/KernelDeclarations.fs`, `NativeTypedTree/NativeService.fs` | `KernelModuleTests` |
+| An output component with no pin was dropped from the hardware plan. | It is an error, as it was for an input. `clef/src/Compiler/Baker/Recipes/HardwareModuleRecipes.fs` | `HardwareModuleTests`, two cases |
+
+Each test failed on the old code and passes on the corrected code.
+
+### 8. Entire edge set in the revision
+
+`revision.Edges` contains the relations implied by node kinds and every relation Baker recorded, each with class and role (`RevisionPublication.fs`, `publishEdges`). For `01_HelloWorldDirect`: 5,797 nodes, 6,860 edges, 54 reachable nodes.
+
+### 9. Structural rules and validation at each boundary
+
+See [Fidelity.PSG](#fidelitypsg). Alex calls `Integrity.check` in `generate`. Composer calls it in `WitnessedInput.validate`. The compiler service tests call it in `PublicationContractCases.fs`.
+
+### 10. Tests divided by the origin of their input
+
+See [Tests](#tests).
+
+### 11. Fixtures use the complete pipeline
+
+A fixture that called single nanopasses by hand failed in the compiler service, which compares the rows of a graph with a fresh settlement. Composer fixtures now check a complete program (`Composer/tests/Alex.Tests/Fixtures.fs`, `checkProgram`). The two lazy test classes went from 1 of 14 passing to 14 of 14.
+
+### 12. Defects found by the moved tests
+
+| Defect | Location | State |
+| --- | --- | --- |
+| A declaration queued by a node that returned an error was emitted by the next node. | `Alex/src/Alex/Traversal/NanopassArchitecture.fs` | Corrected. Two test cases. |
+| An operand with no registered type produced the error text for a type mismatch. | `Alex/src/Alex/Patterns/MemoryPatterns.fs`, `pMemoryBuffer` | Corrected. |
+| Alex read a callable carrier from one of two tables that contain it, with no equality check. | Contract | `Integrity.check` now reports a difference between the two tables. |
+| A conditional records an error for a branch that is not a declared child, then emits the conditional. | `Alex/src/Alex/Witnesses/ControlFlowWitness.fs`, `MatchWitness.fs` | Open. The transfer returns `Error` because the error is recorded. |
+
+### 13. Test scripts converted
+
+| Script in `Composer/tests` | State |
+| --- | --- |
+| `SMTTransferRegression.fsx` | Converted. 163 cases pass. |
+| `MappedSpanRegression.fsx` | Converted. Passes. |
+| `Infrastructure/WitnessArchitectureTests.fsx` | Updated to the present build check. 8 checks pass. |
+| `MemoryIndexRegression.fsx`, `StaticStorageRegression.fsx` | Do not compile. Both test Alex functions with compiler service types. They belong in the Alex repository. Open. |
+
+## Fidelity.PSG
+
+Repository `~/repos/Fidelity.PSG`, namespace `Fidelity.PSG`. It references BAREWire and nothing else.
+
+### Source files, in compile order
+
+| File | Content |
+| --- | --- |
+| `Identity.fs` | `Position`, `SourceRange`, `ModulePath`, `NodeId`, `TypeParamId` |
+| `Numeric.fs` | Widths, value ranges, NTU kinds, numeric representations, runtime model, type layout |
+| `Dimension.fs` | Dimension algebra values |
+| `TypeIdentity.fs` | Frozen type identities. No mutable type cell of the checker is published. |
+| `Nodes.fs` | `SemanticKind` and the node payload types |
+| `Settled.fs` | Settled slots, layouts, scalar carriers, index transports, numeric operations |
+| `Edges.fs` | `EdgeClass`, `EdgeRole`, `Hyperedge` and the proof records the roles contain |
+| `Codata.fs` | Codata tables and the seven emission projections |
+| `Node.fs` | `SemanticNode` |
+| `Empty.fs` | Empty value of each projection |
+| `Revision.fs` | `Revision`, `RevisionHeader`, platform widths, foreign storage and demand projections |
+| `IntegrityNamed.fs` | Every position in a revision that contains a node identity. Generated. |
+| `Integrity.fs` | The structural rules |
+
+### Structural rules
+
+`Integrity.check` returns a list of violations. An empty list means the revision is well formed.
+
+| Rule | Statement |
+| --- | --- |
+| Header | The schema version of the revision equals the version of the reader. |
+| Filing | Each node is stored under its own identity. |
+| Closure | Every identity in the revision is the identity of a node in the revision. |
+| Coverage | Every node has a row in `Emission.Callable.ValueShapes`, `AliasTargets` and `Supports`. Every reachable node has a row in `Emission.Numeric.SourceTypes` and `OccurrenceRepresentations`. |
+| Requirement | Every member of a `Required` set has its row. |
+| Reference | A lazy value has an occurrence row, an occurrence has a layout row, and a lazy thunk declaration is the thunk of a layout. |
+| Agreement | `CallableCarriers`, `CallableJoins`, `CallableFlows` and `MutableCallableStorage` are equal in `Codata` and in `Emission.Callable`. |
+
+The closure rule covers 432 positions. `tools/GenerateIntegrity.fsx` generates the list from the compiled contract. A test compares the generated file with the generator output. The earlier hand-written list covered about 70 positions.
+
+Each rule was measured on published revisions before it was added. Four revisions, the largest with 269,661 identities, produced 0 violations. The Composer suite publishes a revision in each source-backed test, and none failed validation.
+
+### Build checks on the contract source
+
+| Code | Fails the build when |
+| --- | --- |
+| PSG001 | A source names `Clef.Compiler` or `FSharp.Compiler`. |
+| PSG002 | The project references a project other than BAREWire. |
+| PSG003 | A source uses file access, process start, environment access, `ConditionalWeakTable` or `mutable`. |
+
+### Notes
+
+| Note | Detail |
+| --- | --- |
+| Type shape | The contract types have the same names and fields as the compiler service publication types. This limited the conversion of Alex to `open` lines and field reads. |
+| Node identity | `NodeId` is an integer from a process-wide counter in the compiler service. One fixture produced node 429 in one run and 185 in another. Design: `Alex/docs/03_Node_Identity.md`. |
+| Duplicate facts | Four tables are stored twice. A sequence is described by a frame in `Codata` and by a protocol in `Emission`. Alex reads one form. The contract checks equality for the four tables only. |
+| Binary form | The revision is an in-memory F# value. No binary layout exists yet. |
+| Placement | The contract was first placed in BAREWire. The owner directed it to its own project. |
+
+## Tests
+
+### Location by kind
+
+| Kind | Repository | Input |
+| --- | --- | --- |
+| Pattern, witness or traversal with given facts | Alex, `tests/Alex.Tests` | Revision built from contract values |
+| Source through publication to Alex, or a backend | Composer, `tests/Alex.Tests` | Clef source text |
+| Structural rule or build check of the contract | Fidelity.PSG, `tests/Fidelity.PSG.Tests` | Revision built from contract values |
+| Output of publication | clef, `tests/Clef.Compiler.Service.Tests` | Clef source text |
+| Command-line integration | Composer, `samples` and `tests/regression` | Sample projects. Unchanged. |
+
+### Movement
+
+| Step | Result |
+| --- | --- |
+| Conversion of the Composer tests to a published revision | 482 cases, 361 passed. 32 cases failed because the conversion added source preparation to hand-built graphs. Eleven assertions lost strength. |
+| Move of tests in the scope of Alex | 117 tests with 215 cases moved to the Alex repository. 16 files were deleted from Composer and 9 files kept their source-backed tests. |
+| Assertions about the compiler service | 19 tests with 32 cases kept in Composer, `PublicationRefusalTests.fs`. |
+| Assertions in neither repository | 10. Each requires the compiler service to accept or reject a hand-built graph. The compiler service reports errors for the unmodified fixture, so the assertion cannot be isolated. List: `Alex_Tests_Port_2026-09-27.md`. |
+| Differences between a moved test and its text at `896ef98` | 12, each with its reason in `Alex/docs/05_Tests.md`. |
+| Restored assertions | The eleven assertions were restored. A test of a missing fact has two parts: the publication error for the modified source graph, and the error Alex returns for a revision without the fact. |
+
+Files deleted from `Composer/tests/Alex.Tests`: `AggregatePatternTests`, `CallableFlowTests`, `CallableSymbolTests`, `CallableTransportTests`, `ContinuationPatternTests`, `ControlFlowOccurrenceTests`, `EnvironmentPatternTests`, `FunctionResultTests`, `IndexPatternTests`, `IndexSwitchTests`, `MlirComponentTests`, `MutableClosureTests`, `SequenceTransportTests`, `UnionLayoutPatternTests`, `WitnessRegistryTests`, `ZipperTests`. Each is at `6ce5532`.
+
+`Composer/samples`, `Composer/tests/regression` and `Composer/docs/PRDs` have 0 changes.
+
+### Limit found by the reviews
+
+A revision with a modified fact in the form Alex does not read, and the published row unmodified, produces no error in Alex. The compiler service reports an error for the corresponding graph, so a published revision does not have this defect. Affected tests: five cases of `SequenceTransportTests` and one of `MutableClosureTests`.
+
+## Verification
+
+### Suites
+
+| Suite | Cases | Pass | Fail |
+| --- | --- | --- | --- |
+| Fidelity.PSG, `tests/Fidelity.PSG.Tests` | 53 | 53 | 0 |
+| Alex, `tests/Alex.Tests` | 217 | 217 | 0 |
+| Composer, `tests/Alex.Tests` | 300 | 290 | 10 |
+| clef, `tests/Clef.Compiler.Service.Tests`, complete | 1,753 | 1,419 | 334 |
+
+Composer failures: `ProgramSequencePatternTests` (6) and the two source-backed tests of `SequenceBoundaryTests` fail on `CCS8403` for a program with a sequence. `StringBoundaryTests` `toBytes` (1) and `StringComparisonWitnessTests` `alias` (1) are the failures recorded at the notch.
+
+clef failures: the 334 are not classified. No failing test name concerns kernel declarations, hardware modules or publication, which are the areas changed since the notch. The notch was not built and run, so the count has no recorded baseline. The owner's baseline after the cleanup of 2026-09-26 was 300 failures of 1,605.
+
+### Scoped commands of the notch
+
+| Scope | At the notch | Now |
+| --- | --- | --- |
+| Composer `StringBoundaryTests`, `StringComparisonWitnessTests`, `ArtifactProofTests` | 44 of 46 | 44 of 46, same two failures |
+| `MlirComponentTests` | 4 of 8 | 8 of 8, in the Alex repository |
+| Composer `KernelModuleTests`, `HardwareModuleTests` | 18 of 18 | 21 of 21, three tests added |
+| clef `ArrayConstructionCases` | 11 of 12 | 11 of 12, same failure |
+| clef `PublicationContractCases` | New | 8 of 8 |
+| `SMTTransferRegression.fsx` | 163 of 163 | 163 of 163 |
+
+### Other test programs in Composer
+
+All 14 other test projects build. They are executables. Six were run before work stopped.
+
+| Program | Exit | First error |
+| --- | --- | --- |
+| `CCS.Editor.Tests` | 1 | `CCS8011` in its fixture |
+| `NativeCallbacks.Tests` | 134 | `Unsupported required artifact typed memory operation: View` |
+| `Mmio.Tests` | 134 | `Valid MMIO program failed` |
+| `MCU.Tests`, `IOMap.Tests` | 134 | `IndexOutOfRangeException` at the start of `main`. Run with no arguments. |
+| `DeviceAccess.Tests` | Stopped | 22 `PASS` lines before the stop |
+
+Seven programs were not run. The state of these programs at the notch was not recorded, so no cause is assigned here.
+
+### Samples
 
 ```sh
-# clef
-dotnet test tests/Clef.Compiler.Service.Tests/Clef.Compiler.Service.Tests.fsproj --no-restore -p:BuildProjectReferences=false --filter 'FullyQualifiedName~ArrayConstructionCases'
-
-# Composer
-dotnet test tests/Alex.Tests/Alex.Tests.fsproj --no-build --no-restore --filter 'FullyQualifiedName~StringBoundaryTests|FullyQualifiedName~StringComparisonWitnessTests|FullyQualifiedName~ArtifactProofTests|FullyQualifiedName~MlirComponentTests'
-dotnet test tests/Alex.Tests/Alex.Tests.fsproj --no-build --no-restore --filter 'FullyQualifiedName~KernelModuleTests|FullyQualifiedName~HardwareModuleTests'
+cd Composer/tests/regression
+dotnet fsi Runner.fsx -- --jobs 8 --timeout 360 --results <directory>
 ```
 
-These commands document the scoped oracles. They are not an instruction to run
-the manifest or full gate chain before correcting the named source contracts.
+| Outcome | Samples |
+| --- | --- |
+| Compiles and runs with the expected output | 1: `01_HelloWorldDirect` |
+| Fails to compile with compiler service errors | 50 |
 
-The owner's post-cleanup baseline was 0/51 samples compiling, 300/1605 CCS
-failures and 51/307 Alex failures. Those are historical observations. No current
-full manifest or complete suite run establishes restored parity. Eighteen
-older lazy/sequence witness fixtures need current source declaration,
-representation and residence prerequisites; they have not been waived.
+Alex is not called for the 50. Since the notch, seven files changed under `clef/src/Compiler`: the project file, the two publication files and the four files of change 7. The settlement and range code is unchanged.
 
-### Verification after the separation
+| State | Compiled | Ran correctly | Source |
+| --- | --- | --- | --- |
+| Composer `d30145e`, 2026-09-26 13:44 | 21 of 48 | 21 | `docs/evidence/2026-09-26-manifest-audit.json` at that commit |
+| clef `fd4ee1b`, Composer `b4f6396`, 2026-09-26 17:15 | 27 of 51 | 26 | `C_F_Completion_Ledger.md` |
+| After the cleanup, evening of 2026-09-26 | 0 of 51 | 0 | Owner's baseline |
+| Notch | 1 recorded | 1 | Checkpoint of the notch |
+| After the separation, 2026-09-27 13:51 | 1 of 51 | 1 | Harness |
+| After the division of the tests, 2026-09-27 18:49 | 1 of 51 | 1 | Harness |
 
-Run on 2026-09-27 on the working trees, after Alex and the contract became
-their own projects. The scoped oracles above were run with the same commands.
+The samples that compiled on 2026-09-26 compiled with decisions made in Alex. The error texts that now stop them were added to the compiler service at `fd4ee1b`, `38d184a` and `b77f888`. `CCS8011` dates from 2026-09-05.
 
-| Scope | Recorded at the notch | After the separation |
-|---|---|---|
-| KernelModule, HardwareModule | 18/18 | 18/18, and 21/21 with three tests added that day |
-| StringBoundary, StringComparisonWitness, ArtifactProof, MlirComponent | 48/54 | 48/54, the same six failures with the same messages |
-| clef `ArrayConstructionCases` | 11/12 | 11/12, the same failure |
-| Sample `01_HelloWorldDirect` | Executes | Compiles and executes |
+| Error kind | Samples | Code | Owner |
+| --- | --- | --- | --- |
+| Range of a value is unobservable | 39 | `CCS8011`, `CCS8012` | Range analysis, and the source that bounds the value |
+| Settlement domain missing | 37 | `CCS8403`, no source location | Consequence of the other errors |
+| Numeric carrier unsettled | 36 | `CCS8403` NumericPublication | Baker numeric recipes |
+| Borrow of string bytes unproved | 20 | `CCS8403` BoundaryEmission | `Baker/Recipes/BoundaryRecipes.fs`. It accepts program-resident immutable strings only. |
+| Real operation without contract | 15 | `CCS8403` NumericPublication | Baker numeric operation recipes |
+| Dispatch selector without carrier | 14 | `CCS8403` NumericPublication | Baker index transport |
+| Callable convention unsettled | 11 | `CCS8403` | Baker callable recipes |
+| Record field unsettled | 8 | `CCS8403` UnsettledField | Baker |
+| Width-named type or suffixed literal in the source | 7 | `CCS8706`, `CCS8018`, `CCS8009` | The sample source |
+| `Sys.readline` boundary unsettled | 4 | `CCS8403` BoundaryEmission | Baker |
 
-The complete Alex suite has 482 cases after the port of its tests. 361 pass and
-121 fail. No failure was traced to a change of behaviour in Alex or in
-Composer. 32 failures were caused by the port itself, because those tests gave
-Alex a graph that had not been prepared, and Alex no longer accepts a graph.
-The causes, the affected tests and the decisions required are in
-`Alex_Tests_Port_2026-09-27.md`.
+| Location of the errors | Samples |
+| --- | --- |
+| Platform library only (`Console.clef`) | 6: `02_HelloWorldSaturated`, `03_HelloWorldHalfCurried`, `04_HelloWorldFullCurried`, `04a_ProgramClosures`, `04c_DefaultDemand`, `07_BitsTest` |
+| Platform library and the sample source | 20 |
+| Sample source only | 23 |
+| Placement error with no code | 1: `08e_OptionFolds` |
 
-The notch was not built and run for this comparison. The complete suite has no
-recorded result at the notch, so the count of 121 has nothing to be compared
-with. The manifest of 51 samples was run once with the new compiler: one
-compiles, and 50 are refused by the compiler service before witnessing. That
-run has no counterpart at the notch either.
+`Linux/x86_64/Console.clef` has errors in 20 samples: write of a constructed string, read of a line, range of `s.Length`. `Linux/x86_64/Format.clef` has errors in 19 samples: ranges in the integer and float formatters.
 
-## Remaining boundaries and next work
+`16_SeqOperations` takes 299 seconds to fail with 1,633 errors. The time is spent in the compiler service front end. The program generates 3,485 obligations.
 
-The accomplished cleanup should be preserved and extended. It is not a claim
-that every Alex path is already passive or every language capability recovered.
+Per-sample results are in [Appendix A](#appendix-a-samples).
 
-The first version of this list omitted the structural item. It is stated here
-as item 0, because every other item depends on it.
+### HelloProof
 
-0. Alex compiles against the published contract and against nothing of the
-   compiler service. In place since 2026-09-27: Alex and `Fidelity.PSG` are
-   their own projects, and each build refuses a reference to the compiler
-   (`Alex/build/Boundary.targets`, `Fidelity.PSG/build/Contract.targets`).
-   What this item still owes:
-   - Every projection that publication computes becomes a Baker recipe. The
-     publication step then copies rows and computes nothing.
-   - The nine silent failures are repaired at their owners. They are listed in
-     the assessment, section 5.6.
-   - Node identity is derived from source and is stable across revisions. It
-     is the compiler's counter value today.
-   - The revision has a binary form that a second process can read.
-   - The backend receives MLIR and correspondence records. It reads Alex's
-     operation values today.
+The script `ship-of-theseus/HelloProof/run.sh` uses a compiler pinned on 2026-08-31. The stages were run by hand with the present compiler. The artifacts were written to a separate directory. The tracked files of the harness are unchanged.
 
-1. Correct the exact Array/snapshot/alias failures recorded at this notch at their
-   owning source contract. Preserve content-sensitive mutation/independence,
-   empty/deferred behavior, complete ingress and guard/proof retraction oracles.
-2. Rewrite BorrowedView using the already settled header/element/access facts.
-   Its Pattern still constructs access guards, check widths, narrowing and a
-   fixed unit carrier. Its mapped-span theorem assumes checked native
-   extent/index; it supplies no executable acquisition/guard/callback/release
-   correspondence. Establish the source scope/requirement contract and reuse
-   it before claiming positive get/set capability. Seeded headers cannot prove
-   lifetime. This work is queued, not implemented at this notch.
-3. Reconcile remaining FPGA function, record and conditional Patterns with
-   the portable/backend boundary. The new spatial declaration witnesses are
-   passive; those common Patterns still contain target-specific forms.
-   Preserve actual hardware/kernel positive controls through this correction.
-4. Complete source constructions for missing String operations and positive
-   lazy/sequence fixtures. A refusal alone does not implement a capability.
-5. Extend artifact contracts and restore sample parity under all three required
-   discharge stages. Do not substitute stock-MLIR execution for native artifact
-   acceptance, or run a full gate chain merely because the compiler builds.
+```sh
+cd ship-of-theseus/HelloProof/sample
+Composer compile HelloWorld.fidproj -k --artifacts-dir <directory> --output <directory>/helloworld
+cvc5 --incremental <directory>/intermediates/06b_obligations.smt2
+```
 
-HelloNappy/device execution is not restored. Actual StrixHalo still has
-Core=None; HelloNappy's host buffers and descriptorless XRT boundary need proper
-declarations and encoding. A Peano probe for full int32-by-int32 multiplication
-with int64 result produced an elf32-aie/aie2p relocatable object with undefined
-__muldi3. The current pathway lacks executable core linking/runtime composition.
-Do not change widths or restrict the source math to hide that requirement.
-No xclbin, device, FPGA bitstream or sample restoration is claimed from verifier
-success.
+| Stage | Result |
+| --- | --- |
+| Obligations generated | 51. The harness record has 23. |
+| Recorded obligation identities present | 23 of 23 |
+| Design-time solver run | 51 of 51 `unsat` |
+| Compile | Fails with three `CCS8403` errors in `Console.clef` |
+| MLIR export, ELF cross-check, Rocq | Not run. No MLIR and no executable is produced. |
 
-The independent assessment was rewritten on 2026-09-27. It is the evidence for
-the corrected removal table above. The ownership direction is settled. Two
-owner decisions are pending, and both are stated in the Alex repository under
-`docs`: the scheme for node identity, and the binary form of the revision.
-Continue the reimplementation by relying on Baker's established PSG decisions,
-publishing missing correspondence and simplifying the shared
-Elements/Patterns/Witnesses around that authority.
+The 28 added obligations: numeric carrier coverage 15, integer literal range 4, integer representation coverage 4, intrinsic write proof 4, continuation layout 1. The three errors are the errors of `02_HelloWorldSaturated`. The work that makes the six library-only samples compile also makes HelloProof compile.
+
+Obligation identities such as `intrinsic_write_4376` contain a node number from the process counter.
+
+## Decisions that remain in Alex
+
+Source: `Alex/docs/04_Debt.md`, assessment section 5 and Appendix A, and the reviews of 2026-09-27. A file-by-file measurement on the present source was started and stopped for this document.
+
+| Decision or defect | Location | Measure |
+| --- | --- | --- |
+| Branch on the type of a node | `EagerPatterns`, `EnvironmentPatterns`, `ContinuationPatterns`, `MmioPatterns` | 5 sites |
+| Index-cast signedness selected from a range | `Patterns/MemoryPatterns.fs`, `indexCastForRange`, called by `BorrowedViewPatterns.fs` | 1 function |
+| Conversion signedness and float comparison order | `Patterns/ApplicationPatterns.fs` | Assessment section 5.3 |
+| Record fields found by name. Collection layout and case numbers | `RecordPatterns`, `RecordWitness`, `CollectionPatterns` | Assessment section 5.3 |
+| Shape found by structure | `StructuralWitness`, `TypeAnnotationWitness`, `VarRefWitness` | Assessment section 5.5 |
+| Tag extraction and comparison chain built in the Pattern | `Patterns/ControlFlowPatterns.fs`, `pBuildMultipleMatchElimination` | 1 function, with mutable state |
+| Traversal start nodes and their order | `Traversal/NanopassArchitecture.fs`, `runAllNanopasses` | 1 function |
+| Silent failures | Assessment section 5.6 | 6 |
+| Operations emitted after a recorded error | `ControlFlowWitness`, `MatchWitness` | 2 files |
+| Exceptions in place of returned errors | `failwith`, `invalidOp` | 73 uses |
+| Mutable state | `mutable`, reference cells, `ResizeArray`, assignment | 128 lines |
+| Environment reads, console output, random identifier | | 3, 10, 1 |
+| Target-specific forms in shared Patterns | Record, function and conditional Patterns | Assessment section 5.3 |
+
+## Decisions that remain outside Baker
+
+| Item | Location |
+| --- | --- |
+| Computation at publication | `RevisionPublication.fs` calls `WitnessEmission.tryRead`, `BorrowedViews.operation`, `MappedSpans.forLayout`, `MappedBindings.tryFindCall`, `Mmio.operation`, `ExplicitDemand.operand`, `ObligationDischarge.ofGraph` |
+| Projection readers that compute | `CallableEmission`, `CallableIngress`, `OrdinaryDemand`, `StorageWitness`, `Meets`, `StringByteStorage`, `MemoryPublication`, `SpatialPublication` |
+| Process-wide caches | `ConditionalWeakTable` in 14 or more readers |
+| Backend reads operation values | `Composer/src/BackEnd`, `Core/WitnessArtifacts.fs` |
+| Platform facts read again from declarations | `CompilationOrchestrator.fs`, `BackEnd/MCU/Target.fs`, `XtensaTarget.fs` |
+| JSON through .NET libraries | Nine files in Composer, two in clef |
+
+## Plan for the incremental build
+
+Direction from the owner: the compiler service presents a new revision, Alex compares it with the previous one, emits again only the changed parts as MLIR segments, and the backend rebuilds the matching objects and links the ELF again. The revision is a binary buffer declared with BAREWire and passed with no copy. Reference: `Nanopass_Incremental_Contract_Direction.md`, sections 2.2, 2.5 and 2.6.
+
+| Step | Deliverable | Owner | Acceptance |
+| --- | --- | --- | --- |
+| 1 | Node identity derived from source: the declaration by qualified name, and the position of the node inside the declaration. Region table with an identity hash and a content hash for each declaration. | Compiler service | Two compilations of one source in different process states produce equal identities. An edit to one function body changes one content hash. |
+| 2 | Binary layout of the revision declared with BAREWire: fixed-width records, table of offsets, no machine addresses. The file on disk is the buffer. | `Fidelity.PSG`, BAREWire | Round trip equality with the in-memory revision. `Integrity.check` runs on the reader. A second process maps the buffer and reads it. |
+| 3 | One generated read-only reader library for Alex, the sinks, Lattice and Bozzetto. | `Fidelity.PSG` | Alex reads the buffer with no deserialization step. |
+| 4 | Witness units in the revision: start node, member nodes and the relations that cross the unit boundary. One zipper and one accumulator for each unit in Alex. | Decision 1 below | Alex verifies that every crossing edge in the edge set is listed by a unit. Output order is deterministic. |
+| 5 | Comparison of two revisions by region identity and content hash. Alex emits again for changed units only. | Baker selects the changed regions. Alex compares hashes. | One body is edited in a program with independent functions. The unaffected function has 0 recipe and witness executions. |
+| 6 | One MLIR segment and one object for each unit. Link with LLD. The manifest and the ELF are published together. | Composer backend | A cancelled or superseded job publishes nothing. |
+| 7 | Sinks in separate processes map the buffer and write JSON through `Fidelity.Data`. | Composer | The compile time is independent of the sinks. |
+
+Steps 1 and 2 come first. The present `NodeId` and the in-memory revision block every later step.
+
+Measurement for step 4 (`Alex/tools/PlanMeasure.fsx`): with every crossing edge counted as a connection, the five start nodes of `01_HelloWorldDirect` form one group. The crossing relations are demand, boundary proof, numeric proof and initialization rows.
+
+## Work in process at this point
+
+| Item | State | Resume |
+| --- | --- | --- |
+| Alex test expansion: shared helpers defined once in `Build.fs`, every fixture a revision that passes `Integrity.check`, tests for `Generation.generate`, `Correspondence.validateOccurrence` and a positive `RequirementWitness` case | Started and stopped. The test tree was returned to the verified state, 217 of 217. No partial change is in the repository. | First item after the audit. Fixtures currently omit rows the rules require, and four rows contain `NodeId -1`. |
+| Move of `MemoryIndexRegression.fsx` and `StaticStorageRegression.fsx` to Alex tests | Not started. Both scripts fail to compile in Composer. | With the item above |
+| Build check tests for `Alex/build/Boundary.targets` | Not started. The contract has them in `GateTests.fs`. | With the item above |
+| File-by-file measurement of decisions in Alex, Composer and publication | Started and stopped. No output. | After the audit, or replaced by the audit |
+| Remaining seven Composer test programs | Not run | Run each, and record the first error |
+| Classification of the 334 clef failures | Not started | Group by error text, as done for the samples |
+| Vocabulary | Identifiers and documents written on 2026-09-27 use "refuse" and "refusal": type `Alex.Generation.Refusal`, `Fixtures.entryRefusal`, `PublicationRefusalTests.fs`, `Alex/docs/05_Tests.md`, `Alex_Tests_Port_2026-09-27.md`, `Composer/tests/Alex.Tests/README.md`, `Fidelity.PSG/README.md`. | Rename to error terms |
+| Correction of `witnessBranchScope` to return an error and emit nothing | Not started | After the test expansion |
+
+Nothing is committed. Every change since the heads below is in the working trees.
+
+## Revisions and working trees
+
+| Repository | Notch | Head | Uncommitted |
+| --- | --- | --- | --- |
+| clef | `b77f888` | `3b50410` | `RevisionPublication.fs`, `RevisionMappers.fs`, `GenerateMappers.fsx`, test project file, new `PublicationContractCases.fs` |
+| Fidelity.PSG | None | `de9b6a9` | `Numeric.fs`, `Revision.fs`, project file, `README.md`. New: `Edges.fs`, `Empty.fs`, `Integrity.fs`, `IntegrityNamed.fs`, `tests/`, `tools/` |
+| Alex | Copied from Composer `896ef98` | `85f071e` | `Generation.fs`, `MemoryPatterns.fs`, `NanopassArchitecture.fs`, `Boundary.targets`, `AGENTS.md`, `README.md`, `docs/04_Debt.md`. New: `docs/05_Tests.md`, `tests/`, `tools/PlanMeasure.fsx` |
+| Composer | `b655e38`, `896ef98` | `6ce5532` | `src/Core/Types/Pipeline.fs`, 39 test files under `tests/Alex.Tests` changed or deleted, `Fixtures.fs`, test `README.md`, three test scripts, this document, `Alex_Tests_Port_2026-09-27.md` |
+| Fidelity.Platform | `d7cc3b7` | `d7cc3b7` | None |
+| BAREWire | None | `61b0bf7` | None |
+| ship-of-theseus | None | `354a0f9` | 21 files modified before this work. None modified by this work. |
+
+## Remaining work, in order of dependence
+
+| Order | Work | Owner |
+| --- | --- | --- |
+| 1 | Remove each decision in Alex. Baker publishes the fact, or the code is deleted. Silent failures first. | Baker, Alex |
+| 2 | Convert each computation at publication to a Baker recipe. | Baker |
+| 3 | Make the platform library compile: constructed string write, borrow lifetime, `Sys.readline`, range of `s.Length` in `Console.clef`, and ranges in `Format.clef`. | Baker `BoundaryRecipes.fs`, range analysis |
+| 4 | Correct the three failures of the notch: unused array binding, `toBytes` Meet, aliased extent. | Baker |
+| 5 | Steps 1 to 7 of the incremental build plan. | As listed |
+| 6 | Backend input as MLIR text and correspondence records. | Composer, Alex |
+| 7 | JSON through `Fidelity.Data`. Compiler service intermediates through sinks. | Composer, clef |
+| 8 | BorrowedView on settled facts. Target-specific forms out of shared Patterns. | Baker, Alex, Composer |
+| 9 | Source constructions for the missing String operations, lazy values and sequences. | Baker |
+| 10 | Artifact contracts for arrays, writable storage, frames and spatial artifacts under the three proof stages. | Composer backends |
+
+Device execution is unchanged from the notch. HelloNappy is not restored.
+
+## Decisions for the owner
+
+### 1. Computation of the witness units
+
+| | |
+| --- | --- |
+| Owner, 2026-09-27 | A revision contains the entire edge set. Alex analyzes it and determines where the zipper starts and the number of threads or processes. |
+| Documents | Baker establishes independent work and Alex receives scopes with settled imports and exports (`Nanopass_Incremental_Contract_Direction.md`, 2.5 and 2.6). The emission traversal does not query the hyperedge set (`clef-lang-spec/spec/program-hypergraph.md`, section 5 item 2, and 5.1). |
+| Option A | Baker publishes the units. Alex reads the entire edge set to verify them, starts one zipper for each unit and sets the worker count within the limit of the host. |
+| Option B | Alex computes the units from the edge set. The contract declares which edge roles connect two declarations. |
+| Recommendation | Option A |
+
+### 2. Node identity
+
+Design in `Alex/docs/03_Node_Identity.md`. Recommendation: build it as written. The hash function and width are chosen with BAREWire at step 2 of the plan.
+
+### 3. Binary form
+
+Four proposals in `Alex/docs/02_Revision_Contract.md`: offset-indexed layout, JSON rendered by a sink, offsets in place of addresses, one generated reader. Recommendation: accept the four.
+
+### 4. One storage location for each fact
+
+Recommendation: remove the duplicate tables and forms when the binary layout is declared.
+
+### 5. Tests of the compiler service in Composer
+
+`PublicationRefusalTests.fs`, `PublicationAdmissionTests.fs` and two tests of `CallableOperandTests.fs` call no code of Alex. Recommendation: move them to `clef/tests/Clef.Compiler.Service.Tests`.
+
+## Open failures from the notch
+
+| Test | Error | Correction |
+| --- | --- | --- |
+| clef `ArrayConstructionCases`, unused construction | `CCS8403`: a dynamic array requires one declared writable stack space | Correct the demand inventory in its source owner |
+| Composer `StringBoundaryTests`, `toBytes` | `Published adaptation disagrees with its exact source numeric meet` | Publish the value node and the numeric operand of the store. The Pattern reads both. |
+| Composer `StringComparisonWitnessTests`, `alias` | `AX4001`: emitted 64 bits, published 8 bits | Settle the adaptation at the sequence boundary in Baker |
+
+## Appendix A. Samples
+
+Result of each sample at Composer `d30145e` on 2026-09-26, result on 2026-09-27, and the error kinds reported.
+
+| Sample | 2026-09-26 | Now | Error kinds |
+| --- | --- | --- | --- |
+| `01_HelloWorldDirect` | Compiled and ran | Compiles and executes | None |
+| `02_HelloWorldSaturated` | Compiled and ran | Fails to compile | boundary: readline, boundary: string bytes |
+| `03_HelloWorldHalfCurried` | Compiled and ran | Fails to compile | boundary: readline, boundary: string bytes |
+| `04a_ProgramClosures` | Not selected | Fails to compile | boundary: string bytes |
+| `04b_DimensionalClosures` | Not selected | Fails to compile | numeric: real operation, settlement domain absent |
+| `04c_DefaultDemand` | Not selected | Fails to compile | boundary: string bytes |
+| `04_HelloWorldFullCurried` | Fails to compile | Refused | boundary: readline, boundary: string bytes |
+| `05_AddNumbers` | Compiled and ran | Fails to compile | boundary: string bytes, numeric: carrier, numeric: real operation, range not observable, settlement domain absent |
+| `06_AddNumbersInteractive` | Fails to compile | Refused | boundary: readline, boundary: string bytes, numeric: carrier, numeric: real operation, range not observable, settlement domain absent |
+| `07_BitsTest` | Compiled and ran | Fails to compile | boundary: string bytes, numeric: carrier, range not observable, settlement domain absent |
+| `08a_OptionDefaults` | Fails to compile | Refused | callable, numeric: carrier, range not observable, record field, settlement domain absent |
+| `08b_OptionDefaultWith` | Fails to compile | Refused | callable, numeric: carrier, numeric: real operation, range not observable, record field, settlement domain absent |
+| `08c_OptionAlternatives` | Fails to compile | Refused | callable, numeric: carrier, numeric: real operation, range not observable, record field, settlement domain absent |
+| `08d_OptionIteration` | Fails to compile | Refused | callable, numeric: carrier, numeric: real operation, range not observable, record field, settlement domain absent |
+| `08e_OptionFolds` | Fails to compile | Refused | other |
+| `08_Option` | Compiled and ran | Fails to compile | boundary: string bytes, numeric: carrier, range not observable, settlement domain absent |
+| `09a_ResultCallbacks` | Fails to compile | Refused | numeric: carrier, numeric: real operation, range not observable, record field, settlement domain absent |
+| `09b_ResultElimination` | Fails to compile | Refused | callable, numeric: carrier, numeric: real operation, range not observable, record field, settlement domain absent |
+| `09c_ResultCases` | Fails to compile | Refused | numeric: carrier, range not observable, record field, settlement domain absent |
+| `09_Result` | Compiled and ran | Fails to compile | boundary: string bytes, numeric: carrier, range not observable, settlement domain absent |
+| `10a_ImperativeControl` | Compiled and ran | Fails to compile | boundary: string bytes, numeric: carrier, range not observable, settlement domain absent |
+| `10_Records` | Compiled and ran | Fails to compile | boundary: string bytes, numeric: carrier, range not observable, settlement domain absent |
+| `11a_DirectCaptures` | Fails to compile | Refused | numeric: carrier, numeric: real operation, range not observable, settlement domain absent |
+| `11b_LoopCaptures` | Fails to compile | Refused | callable, numeric: carrier, range not observable, settlement domain absent |
+| `11_Closures` | Fails to compile | Refused | boundary: string bytes, callable, numeric: carrier, range not observable, settlement domain absent |
+| `12_HigherOrderFunctions` | Compiled and ran | Fails to compile | boundary: string bytes, numeric: carrier, range not observable, settlement domain absent |
+| `13_Recursion` | Fails to compile | Refused | boundary: string bytes, numeric: carrier, range not observable, settlement domain absent |
+| `14a_LazyScalarResults` | Compiled and ran | Fails to compile | boundary: string bytes, numeric: carrier, numeric: real operation, range not observable, settlement domain absent |
+| `14b_LazyStringViews` | Compiled and ran | Fails to compile | boundary: string bytes, numeric: carrier, range not observable, settlement domain absent |
+| `14_Lazy` | Compiled and ran | Fails to compile | boundary: string bytes, numeric: carrier, range not observable, settlement domain absent |
+| `15a_SequenceSemantics` | Compiled and ran | Fails to compile | callable, numeric: carrier, numeric: dispatch selector, range not observable, settlement domain absent |
+| `15b_SequenceElements` | Compiled and ran | Fails to compile | numeric: carrier, numeric: dispatch selector, numeric: real operation, range not observable, settlement domain absent |
+| `15c_SequenceTemplateBorrows` | Compiled and ran | Fails to compile | numeric: carrier, numeric: dispatch selector, range not observable, settlement domain absent |
+| `15d_SequenceAdditive` | Compiled and ran | Fails to compile | numeric: carrier, numeric: dispatch selector, settlement domain absent |
+| `15_SimpleSeq` | Fails to compile | Refused | boundary: string bytes, numeric: carrier, numeric: dispatch selector, range not observable, settlement domain absent |
+| `16a_SequenceOperations` | Compiled and ran | Fails to compile | numeric: carrier, numeric: dispatch selector, numeric: real operation, range not observable, settlement domain absent |
+| `16b_SequenceCallbacks` | Fails to compile | Refused | numeric: carrier, numeric: dispatch selector, settlement domain absent |
+| `16c_SequenceComposition` | Fails to compile | Refused | numeric: carrier, numeric: dispatch selector, range not observable, settlement domain absent |
+| `16d_SequenceCollect` | Compiled and ran | Fails to compile | callable, numeric: carrier, numeric: dispatch selector, settlement domain absent |
+| `16e_SequenceSearch` | Fails to compile | Refused | numeric: carrier, numeric: dispatch selector, numeric: real operation, range not observable, sequence, settlement domain absent |
+| `16f_SequenceOptions` | Compiled and ran | Fails to compile | numeric: carrier, numeric: dispatch selector, numeric: real operation, range not observable, sequence, settlement domain absent |
+| `16g_SequenceStartup` | Fails to compile | Refused | numeric: carrier, numeric: dispatch selector, range not observable, settlement domain absent |
+| `16h_SequenceApplications` | Compiled and ran | Fails to compile | callable, numeric: carrier, numeric: dispatch selector, numeric: real operation, range not observable, settlement domain absent |
+| `16_SeqOperations` | Fails to compile | Refused | boundary: string bytes, callable, numeric: carrier, numeric: dispatch selector, other, range not observable, record field, sequence, settlement domain absent |
+| `17_ExternCall` | Fails to compile | Refused | source type or literal |
+| `18_Generalization` | Fails to compile | Refused | range not observable, source type or literal |
+| `19_ModuleValues` | Fails to compile | Refused | range not observable, source type or literal |
+| `20_ArraySurface` | Fails to compile | Refused | other, range not observable, source type or literal |
+| `21_RecordsAndTags` | Fails to compile | Refused | range not observable, source type or literal |
+| `22_UnionPayloads` | Fails to compile | Refused | range not observable, source type or literal |
+| `23_RecordSurface` | Fails to compile | Refused | range not observable, source type or literal |
