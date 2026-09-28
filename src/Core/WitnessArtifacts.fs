@@ -24,7 +24,7 @@ let rec flatten operation = seq {
         yield! Seq.collect flatten yes
         yield! Seq.collect flatten (Option.defaultValue [] no)
     | MLIROp.SCFOp(SCFOp.While(condition, body)) -> yield! Seq.collect flatten (condition @ body)
-    | MLIROp.SCFOp(SCFOp.For(_, _, _, body)) -> yield! Seq.collect flatten body
+    | MLIROp.SCFOp(SCFOp.For(_, _, _, _, body)) -> yield! Seq.collect flatten body
     | MLIROp.SCFOp(SCFOp.IndexSwitch(_, cases, fallback, _)) ->
         yield! Seq.collect flatten ((List.collect snd cases) @ fallback)
     | _ -> ()

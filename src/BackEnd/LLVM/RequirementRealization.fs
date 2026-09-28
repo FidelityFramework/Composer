@@ -106,7 +106,7 @@ let realize (runtime: LinuxX64Process option) (input: BackEndInput) : Result<Bac
                 List.iter inspect body
             | MLIROp.SCFOp(If(_, yes, no, _)) -> List.iter inspect yes; no |> Option.iter (List.iter inspect)
             | MLIROp.SCFOp(While(condition, body)) -> List.iter inspect condition; List.iter inspect body
-            | MLIROp.SCFOp(For(_, _, _, body))
+            | MLIROp.SCFOp(For(_, _, _, _, body))
             | MLIROp.Block(_, body)
             | MLIROp.Region body
             | MLIROp.SMTOp(SMTSolver body) -> List.iter inspect body
@@ -155,7 +155,7 @@ let realize (runtime: LinuxX64Process option) (input: BackEndInput) : Result<Bac
             | MLIROp.SCFOp(If(condition, yes, no, result)) ->
                 MLIROp.SCFOp(If(condition, map yes, Option.map map no, result))
             | MLIROp.SCFOp(While(condition, body)) -> MLIROp.SCFOp(While(map condition, map body))
-            | MLIROp.SCFOp(For(lower, upper, step, body)) -> MLIROp.SCFOp(For(lower, upper, step, map body))
+            | MLIROp.SCFOp(For(induction, lower, upper, step, body)) -> MLIROp.SCFOp(For(induction, lower, upper, step, map body))
             | MLIROp.SCFOp(IndexSwitch(selector, cases, fallback, results)) ->
                 MLIROp.SCFOp(IndexSwitch(selector, cases |> List.map (fun (tag, body) -> tag, map body), map fallback, results))
             | MLIROp.Block(label, body) -> MLIROp.Block(label, map body)
