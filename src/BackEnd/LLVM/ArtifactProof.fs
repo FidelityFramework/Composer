@@ -40,6 +40,9 @@ type Plan = private {
     Pool: StaticStringPool option
     Claims: (ObligationInfo * Claim) list
     SolverClaims: ObligationInfo list
+    /// Every literal whose storage row states no materialization: the omission
+    /// relations the row states and the literal proofs that name the literal.
+    Unmaterialized: (NodeId * OrdinaryOmission list * ObligationInfo list) list
     Writes: WriteOrigin list
 }
 
@@ -204,25 +207,60 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             | MLIROp.GlobalMemref _ | MLIROp.GlobalArray _ | MLIROp.RawMLIR _ ->
                 invalidOp (sprintf "Unsupported required artifact memory or opaque target form: %A" operation)
             | _ -> ()
-        let entryFor info =
-            let node = obligationNodes |> List.choose (fun (id,current) -> if current=info then Some id else None) |> only "Artifact claim lacks unique source citizen"
-            let origins = graph.ObligationSources |> Map.tryFind node |> Option.defaultValue [] |> List.concat
-                          |> List.choose originEntries.TryFind |> List.distinct
-            origins |> only ("Artifact claim has no unique pool origin: " + info.Id)
-        let claims,solverClaims = proof.Obligations |> List.fold (fun (claims,solver) info ->
-            let add claim = (info,claim)::claims,solver
+        // A literal proof reads the storage rows of the literals it names. The
+        // compiler service writes each row where it lays out the pool: the entry
+        // of the literal's bytes, or the omission relations under which no
+        // demanded position reads it. No entry is looked for and no absence is a fact.
+        let literalCitizens =
+            obligationNodes
+            |> List.filter (fun (_,info) ->
+                match info.Body with
+                | ObligationBody.StorageReservation _ | ObligationBody.ViewContainment _ | ObligationBody.NulSentinel _ -> true
+                | _ -> false)
+            |> List.groupBy (fun (_,info) -> info.Id) |> Map.ofList
+        // The storage of a literal proof: the entry its materialized rows name, or
+        // none when every literal it names states no materialization. Either way,
+        // the literals it names.
+        let storageOf (info: ObligationInfo) : int option * NodeId list =
+            let at = sprintf "Literal proof '%s' (%s)" info.Id info.Source
+            let citizen = literalCitizens.TryFind info.Id |> Option.defaultValue [] |> only (at + " has no unique obligation citizen") |> fst
+            let literals =
+                match graph.ObligationSources.TryFind citizen |> Option.map List.concat with
+                | Some (_ :: _ as literals) -> List.distinct literals
+                | _ -> invalidOp (at + " names no literal")
+            let rows =
+                literals |> List.map (fun literal ->
+                    match graph.LiteralStorage.TryFind literal with
+                    | Some (LiteralStorage.Materialized entry) when entry<0 || entry>=entries.Length || not (List.contains literal entries[entry].NodeIds) ->
+                        invalidOp (sprintf "%s: the storage row of literal node %d names pool entry %d, which the pool does not have for that literal" at (NodeId.value literal) entry)
+                    | Some (LiteralStorage.NotMaterialized []) ->
+                        invalidOp (sprintf "%s: the storage row of literal node %d states neither a pool entry nor an omission" at (NodeId.value literal))
+                    | Some row -> literal,row
+                    | None -> invalidOp (sprintf "%s: literal node %d has no storage row" at (NodeId.value literal)))
+            match rows |> List.choose (function _,LiteralStorage.Materialized entry -> Some entry | _ -> None) |> List.distinct with
+            | [entry] -> Some entry,literals
+            | [] -> None,literals
+            | named -> invalidOp (sprintf "%s: its storage rows name pool entries %A" at named)
+        let claims,solverClaims,named = proof.Obligations |> List.fold (fun (claims,solver,named) info ->
+            let add claim = (info,claim)::claims,solver,named
+            let literal claim =
+                let entry,literals = storageOf info
+                let named = (literals |> List.map (fun literal -> literal,info)) @ named
+                match entry with
+                | Some entry -> (info,claim entry)::claims,solver,named
+                | None -> claims,solver,named
             match info.Body with
             | ObligationBody.StorageReservation(length,size) ->
-                let entry=entryFor info
-                require (entries[entry].Length=length && entries[entry].StorageLength=size) "Storage claim differs from pool"
-                add(Storage entry)
+                literal (fun entry ->
+                    require (entries[entry].Length=length && entries[entry].StorageLength=size) "Storage claim differs from pool"
+                    Storage entry)
             | ObligationBody.ViewContainment(view,length,size) ->
-                let entry=entryFor info
-                require (view=length && entries[entry].Length=length && entries[entry].StorageLength=size) "View claim differs from pool"
-                add(View entry)
+                literal (fun entry ->
+                    require (view=length && entries[entry].Length=length && entries[entry].StorageLength=size) "View claim differs from pool"
+                    View entry)
             | ObligationBody.NulSentinel last ->
                 require (last=0) "Unsupported sentinel claim"
-                add(Sentinel(entryFor info))
+                literal Sentinel
             | ObligationBody.StaticStorageLayout(slots,used,size,alignment,capacity,spaceAlignment,granularity) ->
                 let pool=pool |> Option.defaultWith (fun () -> invalidOp "Required layout has no string pool")
                 require (slots=(pool.Entries |> List.map (fun entry -> entry.Offset,entry.StorageLength,1)) &&
@@ -239,7 +277,25 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             | ObligationBody.FiniteLoopTrip _ | ObligationBody.AdditiveLoopInvariant _ | ObligationBody.FiniteLinearRecurrence _
             | ObligationBody.FiniteAdditiveEffects _ | ObligationBody.IntegerLiteralRange _ | ObligationBody.IntegerRepresentationCoverage _
             | ObligationBody.IntegerDivisorNonzero _ | ObligationBody.IntegerShiftCount _ | ObligationBody.ApplicationDimensions _
-            | ObligationBody.RealLiteralRange _ | ObligationBody.RealRepresentationCoverage _ | ObligationBody.DimensionalRelation _ -> claims,info::solver) ([],[])
+            | ObligationBody.RealLiteralRange _ | ObligationBody.RealRepresentationCoverage _ | ObligationBody.DimensionalRelation _ -> claims,info::solver,named) ([],[],[])
+        // Every literal whose row states no materialization is accounted with its
+        // premise and the literal proofs that name it, whether or not another
+        // occurrence of the same text is materialized.
+        let unmaterialized =
+            graph.LiteralStorage |> Map.toList |> List.choose (fun (literal,row) ->
+                match row with
+                | LiteralStorage.NotMaterialized omissions ->
+                    Some(literal,omissions,named |> List.filter (fst >> (=) literal) |> List.map snd |> List.rev)
+                | LiteralStorage.Materialized _ -> None)
+        // Every literal whose row states materialization has the storage, view
+        // and sentinel claims of the entry its row names.
+        for KeyValue(literal,row) in graph.LiteralStorage do
+            match row with
+            | LiteralStorage.Materialized entry ->
+                for expected in [Storage entry;View entry;Sentinel entry] do
+                    require (claims |> List.exists (fun (_,claim) -> claim=expected))
+                        (sprintf "Literal node %d is materialized in pool entry %d without its storage, view and sentinel claims" (NodeId.value literal) entry)
+            | LiteralStorage.NotMaterialized _ -> ()
         match pool with
         | Some _ ->
             require (claims |> List.filter (fun (_,claim) -> claim=Layout) |> List.length = 1) "Static pool lacks exactly one required layout claim"
@@ -247,7 +303,8 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 for expected in [Storage index;View index;Sentinel index] do
                     require (claims |> List.exists (fun (_,claim) -> claim=expected)) "Static pool entry lacks storage/view/sentinel claim coverage"
         | None -> require (claims.IsEmpty && writes.IsEmpty) "Required artifact claim has no admitted pool"
-        Ok {Input=input;Source=source;Mlir=mlir;Pool=pool;Claims=List.rev claims;SolverClaims=List.rev solverClaims;Writes=writes}
+        Ok {Input=input;Source=source;Mlir=mlir;Pool=pool;Claims=List.rev claims;SolverClaims=List.rev solverClaims
+            Unmaterialized=unmaterialized;Writes=writes}
     with error -> Error("Artifact claim admission: " + error.Message)
 
 /// Addresses are ELF virtual addresses. A PIE loader's load bias and execution
@@ -499,6 +556,14 @@ let checkWith executable (directory:string) (proof:string) : Result<CheckedRocq,
 
 type ArtifactClaimEvidence = { Anchor:string; Source:string; Theorem:string }
 type ArtifactOriginEvidence = { Site:int; Origin:int; Entry:int; Count:string; Extent:string; Anchor:string }
+/// One omission relation of ordinary demand: the call, the ordinal of the actual
+/// it does not enter, and that actual.
+type OmissionEvidence = { Site:int; Ordinal:int; Actual:int }
+/// A literal whose storage row states that its storage was not materialized, the
+/// premise the row states (the omission relations under which no demanded position
+/// reads it) and the anchors of the literal proofs that name it. A proof has an
+/// artifact claim only through a materialized literal of the same text.
+type UnmaterializedLiteralEvidence = { Literal:int; Anchors:string array; Omissions:OmissionEvidence array }
 type ForeignExtentEvidence = { Section:string; Role:string; Address:string; Size:int; BytesSha256:string }
 type ArtifactReceipt = {
     Invocation:Guid
@@ -518,6 +583,7 @@ type ArtifactReceipt = {
     Claims:ArtifactClaimEvidence array
     Origins:ArtifactOriginEvidence array
     SolverOnlyAnchors:string array
+    UnmaterializedLiterals:UnmaterializedLiteralEvidence array
     ForeignExtents:ForeignExtentEvidence array
     Theorems:string array
     Assumptions:string array
@@ -556,7 +622,13 @@ let verifyWith executable directory (runtimeText:string) artifact (plan:Plan) : 
              ComposerSha256=fileHash typeof<BackEndInput>.Assembly.Location;CcsSha256=fileHash typeof<Clef.Compiler.PSGSaturation.SemanticGraph.Types.SemanticGraph>.Assembly.Location;Rocq=checkedProof
              Claims=plan.Claims |> List.mapi (fun ordinal (info,_) -> {Anchor=info.Id;Source=info.Source;Theorem=sprintf "claim_%d" ordinal}) |> List.toArray
              Origins=plan.Writes |> List.map (fun write -> {Site=NodeId.value write.Site;Origin=NodeId.value write.Origin;Entry=write.Entry;Count=number write.Count;Extent=number write.Extent;Anchor=write.Anchor}) |> List.toArray
-             SolverOnlyAnchors=plan.SolverClaims |> List.map _.Id |> List.toArray;ForeignExtents=List.toArray foreign;Theorems=List.toArray theorems
+             SolverOnlyAnchors=plan.SolverClaims |> List.map _.Id |> List.toArray
+             UnmaterializedLiterals=
+                plan.Unmaterialized |> List.map (fun (literal,omissions,proofs) ->
+                    {Literal=NodeId.value literal;Anchors=proofs |> List.map _.Id |> List.toArray
+                     Omissions=omissions |> List.map (fun omission ->
+                        {Site=NodeId.value omission.Site;Ordinal=omission.Ordinal;Actual=NodeId.value omission.Actual}) |> List.toArray}) |> List.toArray
+             ForeignExtents=List.toArray foreign;Theorems=List.toArray theorems
              Assumptions=[|"CCS source semantics and obligation encoding; source and MLIR cvc5 verdicts are solver-dependent"
                            "Clerical ELF/typed-operand extraction and compiler/backend lowering; no instruction-level semantic equivalence theorem"
                            "ELF loader mapping, load bias and permissions; declared Linux AMD64 syscall and external runtime behavior"
