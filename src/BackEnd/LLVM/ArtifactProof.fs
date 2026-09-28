@@ -233,8 +233,10 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                     match graph.LiteralStorage.TryFind literal with
                     | Some (LiteralStorage.Materialized entry) when entry<0 || entry>=entries.Length || not (List.contains literal entries[entry].NodeIds) ->
                         invalidOp (sprintf "%s: the storage row of literal node %d names pool entry %d, which the pool does not have for that literal" at (NodeId.value literal) entry)
-                    | Some (LiteralStorage.NotMaterialized []) ->
+                    | Some (LiteralStorage.NotMaterialized (StoragePremise.Established [])) ->
                         invalidOp (sprintf "%s: the storage row of literal node %d states neither a pool entry nor an omission" at (NodeId.value literal))
+                    | Some (LiteralStorage.NotMaterialized (StoragePremise.Pending _)) ->
+                        invalidOp (sprintf "%s: the storage row of literal node %d states its omission premise as pending" at (NodeId.value literal))
                     | Some row -> literal,row
                     | None -> invalidOp (sprintf "%s: literal node %d has no storage row" at (NodeId.value literal)))
             match rows |> List.choose (function _,LiteralStorage.Materialized entry -> Some entry | _ -> None) |> List.distinct with
@@ -284,8 +286,10 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let unmaterialized =
             graph.LiteralStorage |> Map.toList |> List.choose (fun (literal,row) ->
                 match row with
-                | LiteralStorage.NotMaterialized omissions ->
+                | LiteralStorage.NotMaterialized (StoragePremise.Established omissions) ->
                     Some(literal,omissions,named |> List.filter (fst >> (=) literal) |> List.map snd |> List.rev)
+                | LiteralStorage.NotMaterialized (StoragePremise.Pending _) ->
+                    invalidOp (sprintf "The storage row of literal node %d states its omission premise as pending" (NodeId.value literal))
                 | LiteralStorage.Materialized _ -> None)
         // Every literal whose row states materialization has the storage, view
         // and sentinel claims of the entry its row names.
