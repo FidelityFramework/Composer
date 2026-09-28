@@ -9,7 +9,8 @@ not substitutes for an application completing its pipeline.
 The fresh complete census compiled and ran **1 of 51** manifest applications,
 unchanged from the preceding census. All 51 produced final PSG dumps. The remaining
 50 fail compilation; only HelloWorldDirect reaches execution and matches its oracle.
-The run completed in 462.3 seconds. Source gains below do not increase native coverage.
+The latest run completed in 491.0 seconds; every sample's source diagnostics match
+the preceding census. The latest inventory correction does not increase native coverage.
 
 | Oracle | Latest measured frontier | Observable progress |
 | --- | --- | --- |
@@ -29,6 +30,28 @@ Sample 06's diagnostics are unchanged. All four complete revision-6 narrow gate
 outputs are byte-identical to the preceding cohort, including Hello World execution.
 Evidence: [checkpoint](C_F_Checkpoint_2026-09-26.md)
 and `/home/hhh/.codex/work/clef-2026-09-28-coverage-recovery/PROGRESS.md`.
+
+## Current 04a prerequisite: retain failed storage authority
+
+The writable inventory now retains an already-stated reachable static allocation
+when its startup plan or writable authority disappears. It remains unresolved;
+an empty copied inventory no longer validates by silently dropping that allocation.
+Source storage validation also locates current allocations missing from the copy.
+Ten closure/Lazy regressions pass. Full clef is 1,618/1,838 with the same 220
+failures; PSG is 91/91, Alex 219/219, and Composer retains 294/304 with the same
+ten failures. All four full narrow gate outputs are unchanged. Evidence is retained in
+`/home/hhh/.codex/work/clef-2026-09-28-factory-proposals/after/`.
+
+This is failure retention for existing residence claims. It does not enumerate
+factory proposals rejected before a static claim exists, create their required
+obligations, settle lifetime coverage, or admit writable native storage. Those
+remain the next owning recipe and backend contracts on the 04a path.
+
+Temporal breadcrumb: a failed or missing premise must not erase the allocation
+whose validity depends on it. Keep current unresolved identities visible alongside
+earlier accepted evidence; earlier acceptance cannot justify the current revision.
+The current reading and comparison are cached once per graph. No general temporal
+history or asymptotic bound is established.
 
 ## Historical recovery cohorts
 

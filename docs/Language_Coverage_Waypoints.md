@@ -11,6 +11,23 @@ The [C/F completion ledger](C_F_Completion_Ledger.md) turns the current PRD
 criteria into an ordered implementation and acceptance inventory. It records
 remaining work and executable gates; it does not add a passing result.
 
+## Retaining failed static-storage authority — 2026-09-28
+
+Continuing over clef `5ac325b` and Composer `20ea9cd`, Baker's writable inventory
+now retains reachable static allocations when their startup or mutable-space
+authority disappears. They remain unresolved and receive no accepted entry or
+reservation. Storage validation locates current allocation identities even when
+the recorded inventory omitted them. The current inventory and its agreement check
+share one cached reading per graph.
+
+Ten focused closure/Lazy regressions pass, including eight failures demonstrated
+before the fix and two exclusion controls. The direct-sequence fixture encountered
+existing numeric-publication errors and supplies no acceptance evidence here.
+This closes a later inventory omission on the 04a path. Earlier factory proposal
+formation independent of acceptance, complete obligations, lifetime evidence and
+writable artifact admission remain owed. See the [coverage sentinel](FidelityHello_Progress_Sentinel.md)
+and `/home/hhh/.codex/work/clef-2026-09-28-factory-proposals/PROGRESS.md` for integration results.
+
 ## Recovery toward previous executable coverage — 2026-09-28
 
 The [FidelityHello sentinel](FidelityHello_Progress_Sentinel.md) tracks the current

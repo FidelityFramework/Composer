@@ -1,10 +1,10 @@
 # Clef and Composer architecture checkpoint
 
-Updated on 2026-09-28 after the owner reviewed and pushed the scalar renewal correction and authorized coverage recovery. Current heads are clef `a5ffcee` and Composer `03c5a5e`. The union payload range continuation is uncommitted. Complete F/C acceptance remains unestablished. Earlier sections retain their dated evidence and revision identities. Design authority remains in the [named documents](#design-authority-for-this-work).
+Updated on 2026-09-28 after the owner pushed union payload recovery at clef `5ac325b` and Composer `20ea9cd`. The static-storage inventory continuation is uncommitted: missing authority now retains unresolved allocation identities and located source failures. Ten focused closure/Lazy cases pass. Integration evidence is `/home/hhh/.codex/work/clef-2026-09-28-factory-proposals/after/`; scope and remaining factory obligations are in the [coverage sentinel](FidelityHello_Progress_Sentinel.md). Complete F/C acceptance remains unestablished. Earlier sections retain their dated evidence. Design authority remains in the [named documents](#design-authority-for-this-work).
 
 `work/` below is `/home/hhh/.claude/projects/-home-hhh-repos-clef/work/`, the permanent directory of earlier briefs, gates and evidence. `audit/` is `/home/hhh/.codex/audits/clef-2026-09-28/`. `current/` is `/home/hhh/.codex/work/clef-2026-09-28-part2/`, the current baseline, focused tests, full gates and manifest evidence. `handoff/` is `/home/hhh/.codex/handoffs/clef-2026-09-28/`. These directories are outside every repository.
 
-## Coverage recovery continuation, September 28
+## Coverage recovery continuation, September 28 (preceding cohort)
 
 Baker now carries numeric ranges through union payload projections, including nested
 tuple/union projections, all known callers and mutable writes; opaque and recursive
@@ -43,7 +43,7 @@ Temporal direction is captured in [research breadcrumbs](../../arxiv-papers/rese
 
 The [FidelityHello progress sentinel](FidelityHello_Progress_Sentinel.md) separates internal integrity gains from demonstrated application support and anchors the next observable milestone to `04a_ProgramClosures` through expected native execution.
 
-Work on the language surface is paused while Alex is cleaned with every check in force. The criterion is in `clef/AGENTS.md` and in the memory notes `alex-psg-rearchitecture-goals-and-limits.md` and `stop-the-world-alex-cleanup-purpose.md`. The samples are the command-line integration tests of the compiler and a map of the language surface. They are not a parity target. No count in this document was raised by weakening a check or a test.
+Current work recovers source-owned behavior while preserving every architectural check. The criterion is in `clef/AGENTS.md` and the memory notes `alex-psg-rearchitecture-goals-and-limits.md` and `stop-the-world-alex-cleanup-purpose.md`. Samples are command-line integration tests and dated recovery oracles; differing historical cohorts do not establish an exact parity denominator. No count in this document was raised by weakening a check or a test.
 
 The samples are brought up one at a time through the entire pipeline (memory note `vertical-slices-with-reuse-dividend.md`). To establish the proof-pipeline baseline, the narrow command-line samples must have every required check at every lowering edge (memory note `baseline-needs-full-pipeline-per-design.md`). The unchecked MLIR-to-executable edge still prevents that complete claim.
 
