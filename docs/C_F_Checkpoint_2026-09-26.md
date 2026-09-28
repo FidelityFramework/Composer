@@ -1,8 +1,32 @@
 # Clef and Composer architecture checkpoint
 
-Updated on 2026-09-28 after implementing and testing moved-call borrow and literal-storage premise establishment in the working tree. The complete sample run exposed a separate byte-range derivation that the new renewal path does not support. Work stopped at that scope conflict, so the correction is not recorded as complete. The received checkpoint is committed at Composer `1b33473`. The earlier text of 02:00 is at `6908759`. Design authority remains in the [named documents](#design-authority-for-this-work).
+Updated on 2026-09-28 after the owner reviewed and pushed part 2 and authorized continuation. The separate scalar byte-range producer now renews its current allocation/write premises in Baker; its bounded regression and integration checks are recorded below. The correction is uncommitted. Complete F/C acceptance remains unestablished. The preceding checkpoint is committed at Composer `928dadd`; the earlier text of 02:00 is at `6908759`. Design authority remains in the [named documents](#design-authority-for-this-work).
 
 `work/` below is `/home/hhh/.claude/projects/-home-hhh-repos-clef/work/`, the permanent directory of earlier briefs, gates and evidence. `audit/` is `/home/hhh/.codex/audits/clef-2026-09-28/`. `current/` is `/home/hhh/.codex/work/clef-2026-09-28-part2/`, the current baseline, focused tests, full gates and manifest evidence. `handoff/` is `/home/hhh/.codex/handoffs/clef-2026-09-28/`. These directories are outside every repository.
+
+## Scalar renewal continuation, September 28
+
+`renewal/` is `/home/hhh/.codex/work/clef-2026-09-28-scalar-renewal/`. Its `after/README.md` and `PROGRESS.md` are the current evidence and restart record. Subsequent sections retain the preceding part-2 history where they name its heads, working tree or scope stop.
+
+Heads: clef `ae1e7898a43495e1e7a3374ac20c5c5204924491`, Composer `928dadd92424b6549e48d5dbe788306fe440cea9`, Fidelity.PSG `c481cfcc8990f0ce7e1453e0a49457bcf7422ba9` (schema 3), Alex `0ec3564d2294aa12cf4963326a7ec6f4ca82d503`. The latter two remain unchanged. No commit, branch or worktree was created.
+
+The scalar `StringByteRead`/`StringByteRange` pair is renewed separately from storage/borrow ranges, including when producers share a target. A shared `ArrayInitialization` ingredient validates the current zeroCreate allocation, typed default, requirement, complete loop and actual guarded write; late array settlement reuses it. Complete current array writes are recollected. Independent source-range rules are recomputed with old `StringByteRange` conclusions excluded, retaining valid branch clamps without stale enclosing-range self-justification. Invalid bounds are removed and diagnosed at their read; integer temporary arrays acquire no byte-storage representation. Publication and Alex acquire no analysis.
+
+| Fresh verification | Result |
+| --- | --- |
+| Composer build | 0 errors, 4 warnings; immutable compiler snapshot before test builds |
+| New scalar regressions | 13/13; initial eight tests failed by behavioral assertions before production changes |
+| clef full suite | 1483/1817 passed; same 334 failing-name multiset |
+| Fidelity.PSG / Alex | 91/91 and 219/219 |
+| Composer full suite | 294/304 passed; same 10 failing-name multiset |
+| Original-path samples 05 / 06 | 257 / 366 source errors, down from 259 / 368 solely by removing the incorrect borrow diagnoses at Format lines 48 and 78; all other diagnostics identical |
+| Complete revision-6 narrow gate outputs | 01, 04a, 04c and HelloProof byte-identical to baseline; 01 runs, 04a retains writable-storage refusal, 04c retains View refusal, HelloProof retains three source errors |
+
+The drift gate retains the same five failing vocabulary findings; its nonfailing scheduled count is 3,978. Working diffs pass `git diff --check`. Exact drift output is `renewal/after/drift.log`.
+
+An intermediate 240/349 error count was rejected: losing a valid clamp caused an earlier fromBytes refusal and fewer downstream nodes. `after/targeted-build5/` preserves it. Final counts above come from the corrected compiler. All setup/build failures and test refinements remain in the evidence; no test compilation failure is counted as a behavioral result. No new full 51-sample census was run.
+
+Temporal direction is captured in [research breadcrumbs](../../arxiv-papers/research/PHG/temporal-psg-breadcrumbs-2026-09-28.md), linked from PHG and grade-axis research indexes. Segmented correspondence, shared membership premises and linear stored scaffolding are research requirements; no general temporal schema/database, scaling theorem, incremental compiler or REPL was implemented. Small cvc5 relational probes succeeded at the solver level, but tested symbolic relation proofs contain trust steps and fail complete-proof checking; no independent checker was run. Copy-initialized scalar families remain explicitly unsupported by the new initialization ingredient. Returned factory environments, multi-target participant limitations, the existing failures and unchecked MLIR-to-executable edge remain work.
 
 ## Purpose of the present effort
 
@@ -21,9 +45,9 @@ The overarching work is segmented and incremental compilation through FidelityHe
 | Recorded | A test or gate result recorded by the agent named, at the time named, in the file named. Not run again by this rewrite. |
 | Document | Taken from the named design document, specification chapter, paper or memory note. |
 
-This documentation update runs no build, test suite or compiler. The current implementation and verification agents recorded the results below. A focused pass is not complete F/C acceptance.
+The continuation above records fresh executions; the remaining sections identify their earlier evidence. A focused pass is not complete F/C acceptance.
 
-## State
+## Historical part-2 state
 
 | Subject | State on 2026-09-28 at the establishment scope conflict |
 | --- | --- |
