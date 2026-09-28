@@ -11,6 +11,30 @@ The [C/F completion ledger](C_F_Completion_Ledger.md) turns the current PRD
 criteria into an ordered implementation and acceptance inventory. It records
 remaining work and executable gates; it does not add a passing result.
 
+## Recovery toward previous executable coverage — 2026-09-28
+
+The [FidelityHello sentinel](FidelityHello_Progress_Sentinel.md) tracks the current
+frontier and dated recovery cohorts. The last full census runs **1/51** applications.
+September 4's **17/24** result is an earlier cohort, not the latest previous
+coverage: the September 26 entries below also record working Lazy, sequence and
+selected-match applications. Different manifests and source revisions prevent
+claiming an exact parity delta from those denominators.
+
+Recovery requires CCS/Baker to establish the semantics formerly supplied by the
+old lowering pipeline, as well as passive Alex witnessing and backend realization.
+For each recovered behavior, record its historical cohort, current source/proof/
+artifact frontier, owning contract, and actual native result. Source diagnostic
+reductions and internal tests do not by themselves recover an executable.
+
+The current bounded recovery repairs sample 05's integer DU payload range:
+its `IntVal 42` constructor now retains `[42,42]` through extraction. Eleven new
+tests pass; 114 existing source-suite failures recover without new failures. The
+owning contract is Baker range transfer through constructors, aliases, caller
+supplies and case projections. Dynamic string and memory contracts remain separate
+blockers to that sample running. Factory storage for 04a remains the next native
+sentinel. No segmented backend or general temporal database is a prerequisite for
+these recoveries; the whole-program backend remains a reference oracle.
+
 ## Whole-graph witness correspondence — 2026-09-26
 
 The current working catalog retains actual Alex source occurrences through

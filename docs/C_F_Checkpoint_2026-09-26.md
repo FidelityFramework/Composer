@@ -1,10 +1,21 @@
 # Clef and Composer architecture checkpoint
 
-Updated on 2026-09-28 after the owner reviewed and pushed part 2 and authorized continuation. The separate scalar byte-range producer now renews its current allocation/write premises in Baker; its bounded regression and integration checks are recorded below. The correction is uncommitted. Complete F/C acceptance remains unestablished. The preceding checkpoint is committed at Composer `928dadd`; the earlier text of 02:00 is at `6908759`. Design authority remains in the [named documents](#design-authority-for-this-work).
+Updated on 2026-09-28 after the owner reviewed and pushed the scalar renewal correction and authorized coverage recovery. Current heads are clef `a5ffcee` and Composer `03c5a5e`. The union payload range continuation is uncommitted. Complete F/C acceptance remains unestablished. Earlier sections retain their dated evidence and revision identities. Design authority remains in the [named documents](#design-authority-for-this-work).
 
 `work/` below is `/home/hhh/.claude/projects/-home-hhh-repos-clef/work/`, the permanent directory of earlier briefs, gates and evidence. `audit/` is `/home/hhh/.codex/audits/clef-2026-09-28/`. `current/` is `/home/hhh/.codex/work/clef-2026-09-28-part2/`, the current baseline, focused tests, full gates and manifest evidence. `handoff/` is `/home/hhh/.codex/handoffs/clef-2026-09-28/`. These directories are outside every repository.
 
-## Scalar renewal continuation, September 28
+## Coverage recovery continuation, September 28
+
+Baker now carries numeric ranges through union payload projections, including nested
+tuple/union projections, all known callers and mutable writes; opaque and recursive
+origins remain unbounded. Eleven focused cases pass. The full source suite recovers
+114 existing failures with no new failures: 1,608/1,828 pass, 220 fail. Sample 05's
+payload is now `[42,42]`; its errors fall from 257 to 234, while 06 retains 366.
+The [coverage sentinel](FidelityHello_Progress_Sentinel.md) records the application
+frontiers and historical recovery cohorts. Exact commands, diagnostic deltas and
+broader verification are in `/home/hhh/.codex/work/clef-2026-09-28-coverage-recovery/`.
+
+## Scalar renewal continuation, September 28 (preceding cohort)
 
 `renewal/` is `/home/hhh/.codex/work/clef-2026-09-28-scalar-renewal/`. Its `after/README.md` and `PROGRESS.md` are the current evidence and restart record. Subsequent sections retain the preceding part-2 history where they name its heads, working tree or scope stop.
 
@@ -29,6 +40,8 @@ An intermediate 240/349 error count was rejected: losing a valid clamp caused an
 Temporal direction is captured in [research breadcrumbs](../../arxiv-papers/research/PHG/temporal-psg-breadcrumbs-2026-09-28.md), linked from PHG and grade-axis research indexes. Segmented correspondence, shared membership premises and linear stored scaffolding are research requirements; no general temporal schema/database, scaling theorem, incremental compiler or REPL was implemented. Small cvc5 relational probes succeeded at the solver level, but tested symbolic relation proofs contain trust steps and fail complete-proof checking; no independent checker was run. Copy-initialized scalar families remain explicitly unsupported by the new initialization ingredient. Returned factory environments, multi-target participant limitations, the existing failures and unchecked MLIR-to-executable edge remain work.
 
 ## Purpose of the present effort
+
+The [FidelityHello progress sentinel](FidelityHello_Progress_Sentinel.md) separates internal integrity gains from demonstrated application support and anchors the next observable milestone to `04a_ProgramClosures` through expected native execution.
 
 Work on the language surface is paused while Alex is cleaned with every check in force. The criterion is in `clef/AGENTS.md` and in the memory notes `alex-psg-rearchitecture-goals-and-limits.md` and `stop-the-world-alex-cleanup-purpose.md`. The samples are the command-line integration tests of the compiler and a map of the language surface. They are not a parity target. No count in this document was raised by weakening a check or a test.
 
