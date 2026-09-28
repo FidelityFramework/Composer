@@ -155,3 +155,81 @@ let ``backend without intrinsic realization refuses before invoking its implemen
     | Result.Error reason -> Assert.Contains("no boundary ABI realization", reason)
     | Ok _ -> failwith "Backend admitted an intrinsic without a realization"
     Assert.False called
+
+module private MovedFactoryFixture =
+    let declaration = """module FactoryAuthority
+ type WidthDeclaration = { Name: string; Bits: int }
+ type Representation = { Name: string; Capability: string; Family: string; Bits: int; MinMagnitude: string; MaxMagnitude: string; Boundary: string }
+ type TargetCore = { Arch: string; Os: string; Runtime: string; Triple: string; Widths: WidthDeclaration array; Representations: Representation array }
+ type MemorySpace = { Name: string; Kind: string; Capacity: int; Alignment: int; Granularity: int; Growth: string; Access: string; Base: int option }
+ type ProgramLifetimeSpaces = { Immutable: string; Mutable: string option }
+ type Contract = { Floor: int; AtMost: string }
+ type Endpoint = { Name: string; Location: string; Address: string; Contracts: Contract array }
+ type BoundarySurface = { Endpoints: Endpoint array }
+ type PlatformDescription = { Id: string; Core: TargetCore option; Spaces: MemorySpace array; ProgramLifetime: ProgramLifetimeSpaces option; Surfaces: BoundarySurface array }
+ let image = { Name = "image"; Kind = "rodata"; Capacity = 4096; Alignment = 16; Granularity = 16; Growth = "fixed"; Access = "r"; Base = None }
+ let state = { Name = "state"; Kind = "data"; Capacity = 4096; Alignment = 16; Granularity = 16; Growth = "fixed"; Access = "rw"; Base = None }
+ let write = { Name = "write"; Location = "syscall-number"; Address = "1"; Contracts = [| { Floor = -4095; AtMost = "count" } |] }
+ let description = { Id = "factory-test"
+                     Core = Some { Arch = "x86_64"; Os = "linux"; Runtime = "freestanding"; Triple = "x86_64-unknown-linux-gnu"; Widths = [| { Name = "Pointer"; Bits = 64 }; { Name = "Register"; Bits = 64 } |]; Representations = [| REPRESENTATIONS |] }
+                     Spaces = [| image; state |]; ProgramLifetime = Some { Immutable = "image"; Mutable = Some "state" }; Surfaces = [| { Endpoints = [| write |] } |] }
+"""
+    let representations : NumericRepresentation list =
+        [ "uint8", "uint", 8, "0", "255"
+          "int32", "int", 32, "-2147483648", "2147483647"
+          "uint32", "uint", 32, "0", "4294967295"
+          "int64", "int", 64, "-9223372036854775808", "9223372036854775807"
+          "uint64", "uint", 64, "0", "18446744073709551615" ]
+        |> List.map (fun (name, family, bits, low, high) ->
+            { Name = name; Capability = "native"; Family = family; Bits = bits; MinMagnitude = low; MaxMagnitude = high; Boundary = "wrap" })
+    let platform : PlatformContext =
+        { PlatformId = "factory-test"; Dimensions = Map.ofList ["Pointer",64; "Register",64]
+          Representations = representations |> List.map (fun representation -> representation.Name, representation) |> Map.ofList
+          EndpointReturns = Map.empty; PlatformLibraryPath = None; PlatformDescription = Some "FactoryAuthority.description"
+          PlatformArchitecture = None; PlatformOS = None; PlatformSourcePaths = Set.singleton (Path.GetFullPath "factory-authority.clef")
+          Predicates = Map.empty; FreestandingStartup = None; SubstrateKind = None; RuntimeModel = None
+          AvailableMemorySpaces = []; DefaultMemorySpace = None; ClockFrequencyMhz = None; NsPerWeightUnit = None }
+    let source = """module MovedFactory
+let write (s: string) =
+    let _ = Sys.write 1 s.Bytes s.Length
+    ()
+let make (offset: int) (unused: int) =
+    fun (value: int) -> value + offset
+let msg = "hello"
+let first = make 3 (write msg; 0)
+[<EntryPoint>]
+let main _ =
+    write msg
+    if first 1 = 4 then 0 else 1
+"""
+    // The shared program fixture has no endpoint declaration. This fixture supplies
+    // the source authority to the same complete compiler-service entry point.
+    let check () =
+        let parse text path =
+            match Clef.Compiler.NativeService.parseStringWithDefaults text path with
+            | Clef.Compiler.NativeService.ParseSuccess input -> input
+            | Clef.Compiler.NativeService.ParseError errors -> failwithf "%A" errors
+        let offered = representations |> List.map (fun representation ->
+            sprintf "{ Name = %A; Capability = %A; Family = %A; Bits = %d; MinMagnitude = %A; MaxMagnitude = %A; Boundary = %A }"
+                representation.Name representation.Capability representation.Family representation.Bits representation.MinMagnitude representation.MaxMagnitude representation.Boundary) |> String.concat "; "
+        Clef.Compiler.NativeService.checkParsedInputsWithPlatform
+            [parse (declaration.Replace("\n ", "\n").Replace("REPRESENTATIONS", offered)) "factory-authority.clef"; parse source "moved-factory.clef"] (Some platform)
+
+[<Fact>]
+let ``Published factory borrow premises name the moved invocation`` () =
+    let result = MovedFactoryFixture.check ()
+    let errors = result.Diagnostics |> List.filter (fun diagnostic ->
+        Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity diagnostic =
+            Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
+    Assert.Empty errors
+    let revision = Fixtures.publishWith MovedFactoryFixture.platform result.Graph
+    Assert.Empty(Fidelity.PSG.Integrity.check revision)
+    let views = revision.Edges |> List.choose (fun edge -> match edge.Role with Fidelity.PSG.EdgeRole.StringByteView view -> Some view | _ -> None)
+    Assert.NotEmpty views
+    for view in views do
+        let participants = match view.Participants with Fidelity.PSG.ParticipantEvidence.Established participants -> participants | _ -> failwith "Published a pending borrow"
+        let omissions = participants |> List.filter (fun participant -> participant.Role = Fidelity.PSG.ParticipantRole.OmissionSite)
+        Assert.NotEmpty omissions
+        for omission in omissions do
+            Assert.True(match revision.Nodes[omission.Node].Kind with Fidelity.PSG.SemanticKind.Application _ -> true | _ -> false)
+            Assert.Contains(revision.Edges, fun edge -> edge.Role = Fidelity.PSG.EdgeRole.OrdinaryUnusedActual && edge.Target = omission.Node && edge.Ordinal = omission.Ordinal)
