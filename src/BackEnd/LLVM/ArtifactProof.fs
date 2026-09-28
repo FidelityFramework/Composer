@@ -272,6 +272,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 let origins=writes |> List.filter (fun origin -> origin.Anchor=info.Id)
                 require (not origins.IsEmpty) "Required borrow claim has no physical bounded write"
                 add(Borrow origins)
+            | ObligationBody.EnvironmentStorageReservation _
             | ObligationBody.ConsecutiveLayout _ | ObligationBody.ContinuationLayout _ | ObligationBody.ConcatCopyBound _
             | ObligationBody.CapacityPositive _ | ObligationBody.CapacityFits _ | ObligationBody.InputBufferBound _
             | ObligationBody.InputCopyBound _ | ObligationBody.MappedElementSpan _ | ObligationBody.SpatialKernelPartition _ ->

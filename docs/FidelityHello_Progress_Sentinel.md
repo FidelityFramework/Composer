@@ -9,8 +9,9 @@ not substitutes for an application completing its pipeline.
 The fresh complete census compiled and ran **1 of 51** manifest applications,
 unchanged from the preceding census. All 51 produced final PSG dumps. The remaining
 50 fail compilation; only HelloWorldDirect reaches execution and matches its oracle.
-The latest run completed in 491.0 seconds; every sample's source diagnostics match
-the preceding census. The latest inventory correction does not increase native coverage.
+The final run completed in 508.3 seconds without timeouts; every sample's source
+diagnostics match the preceding census. The reservation
+correction does not increase native coverage.
 
 | Oracle | Latest measured frontier | Observable progress |
 | --- | --- | --- |
@@ -26,32 +27,48 @@ PSG 91/91 and Alex 219/219 pass; Composer retains its same ten failures (294/304
 Sample 05's exact 257→234 diagnostic delta removes 24
 errors and adds one CCS8011 at an already-unbounded formatter subtraction; the
 once-per-binding diagnostic moves after an earlier subtraction becomes bounded.
-Sample 06's diagnostics are unchanged. All four complete revision-6 narrow gate
-outputs are byte-identical to the preceding cohort, including Hello World execution.
+Sample 06's diagnostics are unchanged. For that recovery, all four complete revision-6 narrow gate
+outputs were byte-identical to the preceding cohort, including Hello World execution.
 Evidence: [checkpoint](C_F_Checkpoint_2026-09-26.md)
 and `/home/hhh/.codex/work/clef-2026-09-28-coverage-recovery/PROGRESS.md`.
 
-## Current 04a prerequisite: retain failed storage authority
+## Current 04a prerequisite: proposals before reservation acceptance
 
-The writable inventory now retains an already-stated reachable static allocation
-when its startup plan or writable authority disappears. It remains unresolved;
-an empty copied inventory no longer validates by silently dropping that allocation.
-Source storage validation also locates current allocations missing from the copy.
-Ten closure/Lazy regressions pass. Full clef is 1,618/1,838 with the same 220
-failures; PSG is 91/91, Alex 219/219, and Composer retains 294/304 with the same
-ten failures. All four full narrow gate outputs are unchanged. Evidence is retained in
-`/home/hhh/.codex/work/clef-2026-09-28-factory-proposals/after/`.
+Baker now discovers reachable initializer environment proposals before accepted
+startup, singleton execution, residence or writable-space coverage can filter them.
+A missing layout/authority or failed capacity check retains an explicit reservation
+obligation and located failure. The new PSG schema 4 carries role/ordinal/group
+occurrences, including actual factory-call correspondence. Publication copies them;
+Alex transcribes the already-stated arithmetic into SMT dialect.
 
-This is failure retention for existing residence claims. It does not enumerate
-factory proposals rejected before a static claim exists, create their required
-obligations, settle lifetime coverage, or admit writable native storage. Those
-remain the next owning recipe and backend contracts on the 04a path.
+Thirteen new source cases pass, including missing premises, repeated execution,
+changed occurrence roles and a shared diamond that must not expand every path.
+One new Composer test checks twelve valid/invalid reservations through both actual
+cvc5 dispatch forms. Full clef is 1,631/1,851 with the same 220 failing names;
+PSG is 91/91, Alex 219/219, and Composer is 295/305 with the same ten failing names.
+04a now carries three individual environment reservations: its required inventory
+rises from 131 to 134, all unsat in both source and MLIR dispatches. Its program
+MLIR and writable-storage artifact refusal remain unchanged. HelloProof retains
+three source errors and gains one reservation (51 to 52 obligations).
 
-Temporal breadcrumb: a failed or missing premise must not erase the allocation
-whose validity depends on it. Keep current unresolved identities visible alongside
-earlier accepted evidence; earlier acceptance cannot justify the current revision.
-The current reading and comparison are cached once per graph. No general temporal
-history or asymptotic bound is established.
+This follows the pushed late-inventory correction, which retained existing static
+allocations when authority disappeared. Discovery here is bounded to retained
+initializer relations; it does not reconstruct missing formation/startup relations
+or settle transient storage for repeated initializer environments. Individual
+capacity/alignment arithmetic is not lifetime, aggregate packing, initialization
+order or MLIR-to-ELF preservation. Lifetime proof-tier classification remains open.
+The current scope and next boundary are recorded in
+`/home/hhh/.codex/work/clef-2026-09-28-environment-obligations/NEXT.md`;
+final verification is in its sibling `final/` directory.
+
+Temporal breadcrumb: proposal identity, current premises and prior acceptance are
+separate. Equal node sets do not preserve changed roles, ordinals or groups. The
+proposal walk stores direct initializer/allocation incidence and visits each node
+once per initializer, with deferred bodies excluded. This avoids expanding shared
+paths in this discovery step; it establishes neither general O(n) compilation nor
+a temporal history engine. Existing admission paths and shared premises remain
+scaling work. New anchors use recipe source occurrences, while their receipts
+retain actual destination allocation identities.
 
 ## Historical recovery cohorts
 
@@ -85,8 +102,8 @@ allocation proposals and their required obligations before accepting residence;
 the published facts and Composer backend must then establish the writable-storage
 claims and affected lowering checks. The current artifact refusal is the first
 visible stop, not evidence that the source proof inventory is already complete.
-The current factory review is
-`/home/hhh/.codex/work/clef-2026-09-28-part2/factory-environments/NEXT.md`.
+The current factory boundary is
+`/home/hhh/.codex/work/clef-2026-09-28-environment-obligations/NEXT.md`.
 
 Track that same application through source settlement, published PSG integrity,
 required proof checks, artifact admission, and expected execution. At each work

@@ -11,6 +11,29 @@ The [C/F completion ledger](C_F_Completion_Ledger.md) turns the current PRD
 criteria into an ordered implementation and acceptance inventory. It records
 remaining work and executable gates; it does not add a passing result.
 
+## Environment reservation birth before acceptance — 2026-09-28
+
+Over pushed clef `a1e967d` and Composer `95b9890`, Baker discovers initializer
+allocation proposals independently of accepted residence and retains their required
+individual reservation obligations when layout, authority or capacity fails.
+PSG schema 4 publishes their role-bearing occurrence incidence by direct copy.
+The source query and passive Alex SMT transcription agree on twelve actual cvc5
+counterexample cases; thirteen new source cases cover proposal retention and
+occurrence identity. Existing failing-name multisets remain 220 Clef and ten
+Composer; PSG 91/91 and Alex 219/219 pass.
+
+04a adds three reservation claims, all discharged in both forms, but still stops at
+writable native storage. This is progress on its source prerequisite, with no new
+executable coverage. Lifetime classification, complete factory correspondence and
+source/target preservation remain owed. Discovery is a structural may-set bounded
+to retained initializer relations, not a complete arbitrary factory/value-flow
+inventory. See the [coverage sentinel](FidelityHello_Progress_Sentinel.md) and
+`/home/hhh/.codex/work/clef-2026-09-28-environment-obligations/` for exact evidence.
+
+The temporal waypoint distinguishes proposals, their current role-bearing premises
+and prior acceptance. It stores direct discovery incidence rather than expanded
+paths; repeated/shared histories and overall complexity remain research questions.
+
 ## Retaining failed static-storage authority — 2026-09-28
 
 Continuing over clef `5ac325b` and Composer `20ea9cd`, Baker's writable inventory

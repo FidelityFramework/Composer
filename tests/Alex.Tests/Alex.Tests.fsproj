@@ -30,6 +30,7 @@
     <Compile Include="RawConstantMatchTests.fs" />
     <Compile Include="LLVMRequirementTests.fs" />
     <Compile Include="ArtifactProofTests.fs" />
+    <Compile Include="EnvironmentReservationProofTests.fs" />
     <Compile Include="LiteralStorageArtifactTests.fs" />
     <Compile Include="BoundaryAbiTests.fs" />
     <Compile Include="LLVMIntrinsicWriteTests.fs" />
