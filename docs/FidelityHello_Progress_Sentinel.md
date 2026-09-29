@@ -7,11 +7,20 @@ not substitutes for an application completing its pipeline.
 ## Measured position
 
 The fresh complete census compiled and ran **1 of 51** manifest applications,
-unchanged from the preceding census. All 51 produced final PSG dumps. The remaining
-50 fail compilation; only HelloWorldDirect reaches execution and matches its oracle.
-The final run completed in 508.3 seconds without timeouts; every sample's source
-diagnostics match the preceding census. The reservation
-correction does not increase native coverage.
+unchanged from the preceding census. All 51 produced final PSG dumps. Only
+HelloWorldDirect reaches execution and matches its oracle. The run completed in
+536.0 seconds: 49 compilation failures and one 360-second timeout on
+16_SeqOperations. The other 50 samples' source diagnostics match the preceding
+census. The timed-out sample's final PSG differs only in its timestamp; its
+obligation ledger and SMT query are byte-identical. This is an incomplete
+diagnostic measurement, not source recovery. The ownership correction increases
+no measured native coverage.
+
+An isolated rerun with byte-identical compiler binaries and the same limit
+completed in 328.23 seconds with exactly the previous 1,633 source errors.
+Together the completed measurements reproduce all 51 diagnostic multisets;
+the full-census timeout remains recorded. This establishes termination on the
+isolated run, not a diagnosis of the compilation cost.
 
 | Oracle | Latest measured frontier | Observable progress |
 | --- | --- | --- |
@@ -31,6 +40,25 @@ Sample 06's diagnostics are unchanged. For that recovery, all four complete revi
 outputs were byte-identical to the preceding cohort, including Hello World execution.
 Evidence: [checkpoint](C_F_Checkpoint_2026-09-26.md)
 and `/home/hhh/.codex/work/clef-2026-09-28-coverage-recovery/PROGRESS.md`.
+
+## Bounded construction on the 04a prerequisite path
+
+The ownership walk now checks shared ancestry once per site/initializer query,
+retaining universal parent checks and the first occurrence of each dependency.
+A twelve-level branch diamond falls from 20,479 intermediate entries to its
+40 distinct dependencies; 128 levels produce 388. Thirteen new cases pass, and
+the complete suites retain the same failure sets: Clef 1,644/1,864, PSG 91/91,
+Alex 219/219, Composer 295/305. All four complete narrow gate outputs are
+byte-identical to the preceding reservation cohort, including native Hello World.
+04a retains 134 discharged obligations in both forms and the writable-storage
+artifact refusal. There is no new lifetime or native execution claim.
+
+This closes hidden path expansion before downstream deduplication. It is a
+temporal-history construction breadcrumb; repeated queries and shared premise
+sets still preclude an overall linearity claim. Exact evidence and the remaining
+source contract are in
+`/home/hhh/.codex/work/clef-2026-09-28-bounded-ownership/after/README.md`
+and its parent `NEXT.md`.
 
 ## Current 04a prerequisite: proposals before reservation acceptance
 

@@ -11,6 +11,32 @@ The [C/F completion ledger](C_F_Completion_Ledger.md) turns the current PRD
 criteria into an ordered implementation and acceptance inventory. It records
 remaining work and executable gates; it does not add a passing result.
 
+## Bounded ownership evidence construction — 2026-09-28
+
+Over pushed clef `ac4139f` and Composer `0e96ac2`, Baker's initializer ownership
+walk checks shared ancestry once per query and records each dependency once.
+A twelve-level exclusive-branch diamond previously built 20,479 entries for
+40 distinct dependencies; it now returns 40. A 128-level case returns 388.
+Every parent route must still reach the initializer without a cycle, orphan,
+function/loop barrier or delayed body; dependency first-occurrence order remains.
+
+Thirteen new source cases pass. Full Clef is 1,644/1,864 with the same 220 failing
+names; PSG is 91/91, Alex 219/219, and Composer 295/305 with the same ten failures.
+All four complete narrow gate outputs match the preceding reservation cohort.
+04a still stops at writable artifact admission; this step increases no measured
+native coverage. Exact evidence is
+`/home/hhh/.codex/work/clef-2026-09-28-bounded-ownership/after/README.md`.
+The fresh census remains 1/51 native in 536.0 seconds, with one sequence timeout.
+Its isolated rerun finishes in 328.23 seconds with the same 1,633 source errors;
+the other 50 census diagnostic multisets also match. The timeout remains evidence.
+
+The temporal breadcrumb concerns construction cost before final deduplication.
+Per-query traversal state avoids materializing every ancestry route; repeated
+queries and shared premise sets remain scaling work. Neither global O(n)
+compilation nor lifetime coverage follows. The closure specification requires
+separate captured-storage lifetime/sharing evidence and preservation through
+lowering; its inspected sections assign no closure-lifetime proof tier.
+
 ## Environment reservation birth before acceptance — 2026-09-28
 
 Over pushed clef `a1e967d` and Composer `95b9890`, Baker discovers initializer
