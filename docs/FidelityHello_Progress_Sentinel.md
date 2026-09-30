@@ -21,25 +21,64 @@ The common region rebuilds on each fresh project check; every generation runs
 the complete current proof envelope. See [project sessions](Incremental_Project_Sessions.md)
 and [exact edit evidence](/home/hhh/.codex/work/clef-2026-09-30-parity/incremental/driver04d-after/accepted.tsv).
 
-The proof-scope continuation's corrected full suites report Clef **1,739/1,959**,
-same 220 failing names; PSG **91/91**; Alex **225/225**; Composer **328/338**,
-same ten failing names. Compiler/test source hashes stayed fixed across validation;
-documentation was authored separately. The complete corrected census retains
-**3/52 native passes** (01, 04a, 04d), 49 compile failures, no skips/timeouts,
-in 497.3s. All native oracles are unchanged. This remains **2/51 legacy** passes;
-04d was added in the preceding phase.
+New `04e_RealComparisons` executes its six IEEE comparison oracles with measured
+operands. A separate session experiment on a copy of that actual project compiles
+7/1/2 objects and retains 0/6/5 across cold, unchanged and one-function-edit
+generations. Every retained object keeps its actual path and SHA-256; the changed
+object's bytes and the expected output line change. This extends bounded scalar
+reuse to source-settled, same-format real comparisons. Real arithmetic and broader
+capture/storage support remain separate work; every generation still receives
+full source and MLIR proof dispatch.
 
-Against that preceding census, 50 source-error multisets match exactly.
-14a improves **8→6**, and 14b **2→0**, with no added source errors. 14b now reaches
-the native artifact refusal: only one closed scalar environment schema is admitted.
-It does not yet execute. `16_SeqOperations` completes in 321.72s with its unchanged
-1,633 source errors. The timing is a validation-run observation, not a controlled
-speed comparison.
+The comparison continuation's full suites report Clef **1,765/1,985**, same 220
+failing names; Alex **227/227**; Composer **329/339**, same ten failing names.
+Compiler/test source hashes stayed fixed across validation; documentation was
+authored separately. PSG is unchanged at schema 7; its preceding **91/91** suite
+was not rerun for this slice. Lattice's final scheduling check also passes against
+that compiler snapshot, including cancellation while awaiting a shared check.
+
+The preceding complete census retained **3/52 native passes**
+(01, 04a, 04d), 49 compile failures and no skips/timeouts. Its 14a result still
+reported six source errors; 14b reached the single closed scalar environment
+artifact limit.
+
+The comparison continuation's completed full census, before the current lazy-source
+repair, records **4/53 native passes**: 01, 04a, 04d and
+new 04e, each matching its stdout oracle with exit 0. The other 49 refuse
+compilation; none is skipped or timed out. All 52 prior manifest/input/oracle
+records and compile/run outcomes remain unchanged; 04e is the only addition.
+The run took 1,076.2 seconds with two jobs. Source and compiler snapshot checks
+passed; this timing is a run observation, not a speed comparison.
+[Census evidence](/home/hhh/.codex/work/clef-2026-09-30-coverage/census/SUMMARY.txt).
+
+At that checkpoint, 04b reached a `dimension_application` source-proof refusal
+(`sat`); 04c lacked an admitted typed memory `View` operation; 14b exceeded the
+one-environment artifact contract. 14a aborted source preparation because a
+retained generic lazy thunk had a `NodeId -1` unit formal. Its empty printed
+source-error inventory was not evidence of source acceptance: the diagnostic
+report never completed.
+
+The lazy-source repair now creates resident unit formals before saturation and
+preserves actual capture identities, including shadowed `_unit` bindings. The
+subsequent frozen full suites report Clef **1,775/1,995**, same 220 failing names,
+and Composer **333/343**, same ten. All ten new source cases and four lease-release
+cases pass. Unchanged Alex/PSG source bytes justify retaining their preceding
+results without rerunning those suites.
+
+The current **six-sample** native check retains the same four passes, with no
+skips/timeouts. 14a now completes its source diagnostic report and discharges all
+287 source obligations; Alex's PSG integrity gate then refuses a lazy-thunk
+declaration without its required `Emission.Storage.Lazies` row. 14b retains the
+one-environment artifact refusal. Source and private compiler closure checks pass.
+This moves 14a beyond the aborted check, but establishes neither native lazy
+recovery nor a new full-53 census.
+[Selected validation](/home/hhh/.codex/work/clef-2026-09-30-lazy/verify/final/native-comparison/summary.json).
 
 The [compact incremental snapshot](incremental-compilation/2026-09-30-snapshot.md)
 and [measurement walkthrough](incremental-compilation/method.md) explain current
 reuse, proof-dispatch ratios and integrity checks. Full development receipts remain
-outside the repository under `/home/hhh/.codex/work/clef-2026-09-30-proof-scope/`.
+outside the repository under `/home/hhh/.codex/work/clef-2026-09-30-coverage/`
+and the preceding `clef-2026-09-30-proof-scope/` archive.
 Complete F/C parity remains unestablished.
 
 ## Historical measured position — September 29
