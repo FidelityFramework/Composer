@@ -154,10 +154,13 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
 
     do inputChanged <- startCheck
 
-    let current (file: string) (expectedVersion: int option) = task {
+    let current (file: string) (expectedVersion: int option) (cancellation: CancellationToken) = task {
+        cancellation.ThrowIfCancellationRequested()
         let stamp, work = lock gate (fun () -> generation, pending)
-        let! snapshot = work
+        // A caller may abandon its wait without cancelling the shared check.
+        let! snapshot = work.WaitAsync(cancellation)
         return lock gate (fun () ->
+            cancellation.ThrowIfCancellationRequested()
             if stopping || stamp <> generation then raise (Wire.changed())
             match expectedVersion with
             | Some expected when Map.tryFind file versions <> Some expected -> raise (Wire.changed())
@@ -244,7 +247,7 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
     member _.Hover(parameters: JsonElement) = task {
         let file = Wire.field "textDocument" parameters |> Wire.text "uri" |> Wire.path
         let position = Wire.field "position" parameters
-        let! stamp, snapshot = current file None
+        let! stamp, snapshot = current file None CancellationToken.None
         return lock gate (fun () ->
             if stamp <> generation then raise (Wire.changed())
             match session |> Option.bind (fun s -> s.TryHover(snapshot.Revision, file, Wire.number "line" position, Wire.number "character" position)) with
@@ -259,7 +262,7 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
     member _.Definition(parameters: JsonElement) = task {
         let file = Wire.field "textDocument" parameters |> Wire.text "uri" |> Wire.path
         let position = Wire.field "position" parameters
-        let! stamp, snapshot = current file None
+        let! stamp, snapshot = current file None CancellationToken.None
         return lock gate (fun () ->
             if stamp <> generation then raise (Wire.changed())
             session |> Option.bind (fun s -> s.TryHover(snapshot.Revision, file, Wire.number "line" position, Wire.number "character" position))
@@ -274,7 +277,7 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
         let uri = Wire.text "uri" document
         let file = Wire.path uri
         let version = Wire.number "version" document
-        let! stamp, snapshot = current file (Some version)
+        let! stamp, snapshot = current file (Some version) CancellationToken.None
         return lock gate (fun () ->
             if generation <> stamp || Map.tryFind file versions <> Some version then raise (Wire.changed())
             let plan = snapshot.ProgramInitialization |> Option.map (fun value ->
@@ -296,7 +299,7 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
         let uri = Wire.text "uri" document
         let file = Wire.path uri
         let version = Wire.number "version" document
-        let! stamp, snapshot = current file (Some version)
+        let! stamp, snapshot = current file (Some version) cancellation
         let token = lock gate (fun () ->
             if stamp <> generation then raise (Wire.changed())
             proofCancellation.Token)
@@ -334,8 +337,11 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
                           status = {| phase = "source"; state = result.State; detail = result.Detail; solver = result.Solver |} |}
         }
         try
+            linked.Token.ThrowIfCancellationRequested()
             let! obligations = selected |> List.map check |> Task.WhenAll
             return lock gate (fun () ->
+                // An empty inventory has no per-obligation wait to observe this.
+                linked.Token.ThrowIfCancellationRequested()
                 if generation <> stamp || Map.tryFind file versions <> Some version then raise (Wire.changed())
                 box {| textDocument = {| uri = uri; version = version |}
                        checkGeneration = string stamp
