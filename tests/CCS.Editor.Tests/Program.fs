@@ -59,7 +59,7 @@ let inputFileChecks () =
 let proofChecks (obligation: ObligationView) =
     let run candidate = ProofDispatch.checkAsync "cvc5" candidate CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
     let query text =
-        { obligation with SmtLib = text; QueryHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes text)) }
+        { obligation with SmtLib = Some text; QueryHash = Some (Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes text))) }
     let proved = run obligation
     equal "proved" proved.State
     equal obligation.QueryHash proved.QueryHash
@@ -68,6 +68,11 @@ let proofChecks (obligation: ObligationView) =
     equal "error" (run (query "(this-is-not-smt)")).State
     let missing = ProofDispatch.checkAsync (Path.Combine(root, "missing-solver")) obligation CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
     equal "error" missing.State
+    let pending = { obligation with SmtLib = None; QueryHash = None; MissingPremises = ["read scope is unavailable"] }
+    let unavailable = ProofDispatch.checkAsync (Path.Combine(root, "missing-solver")) pending CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
+    equal "unavailable" unavailable.State
+    equal None unavailable.QueryHash
+    check (unavailable.Detail.Contains("read scope is unavailable")) "Pending proof lost the missing source premise."
     use cancelled = new CancellationTokenSource()
     cancelled.Cancel()
     let mutable observed = false
@@ -75,6 +80,16 @@ let proofChecks (obligation: ObligationView) =
     with :? OperationCanceledException -> observed <- true
     check observed "Caller cancellation must not be reported as a solver verdict."
     printfn "PASS actual cvc5 proved/counterexample/unknown/error and cancellation boundaries"
+
+let proofDispatchChecks () =
+    // Dispatch mechanics use an explicit ready query; source correspondence is
+    // established separately by the compiler-backed editor checks below.
+    let text = "(set-logic QF_LIA)\n(assert false)\n(check-sat)"
+    proofChecks
+        { Id = "editor_dispatch"; NodeId = 1; Kind = "dispatch-test"; Logic = "QF_LIA"
+          Statement = "dispatch test"; Source = "test"; Refs = []; Range = None; Premises = []
+          SmtLib = Some text; QueryHash = Some (Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes text)))
+          MissingPremises = [] }
 
 let dimensionalSolverChecks (template: ObligationView) =
     let basis owner name =
@@ -104,7 +119,7 @@ let dimensionalSolverChecks (template: ObligationView) =
               Statement = name; Source = "dimensional solver regression"; Refs = []
               Body = ObligationBody.DimensionalRelation(rule, left, right, result) }
         let query = Clef.Compiler.Nanopass.ObligationDischarge.smtLib [obligation]
-        let candidate = { template with SmtLib = query; QueryHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes query)) }
+        let candidate = { template with SmtLib = Some query; QueryHash = Some (Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes query))) }
         let actual = ProofDispatch.checkAsync "cvc5" candidate CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
         check (actual.State = expected) $"{name}: expected {expected}, got {actual.State}"
     printfn "PASS dimensional cvc5 laws, corrupt results, formal variables and module identity"
@@ -127,7 +142,7 @@ let realSolverChecks (template: ObligationView) =
             { Id = "real_regression"; Kind = "real-regression"; Logic = "QF_LRA"
               Statement = name; Source = "real solver regression"; Refs = []; Body = body }
         let query = Clef.Compiler.Nanopass.ObligationDischarge.smtLib [obligation]
-        let candidate = { template with SmtLib = query; QueryHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes query)) }
+        let candidate = { template with SmtLib = Some query; QueryHash = Some (Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes query))) }
         let actual = ProofDispatch.checkAsync "cvc5" candidate CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
         check (actual.State = expected) $"{name}: expected {expected}, got {actual.State}"
     printfn "PASS exact source-real QF_LRA ranges and representation coverage, including false claims"
@@ -770,9 +785,10 @@ let main _ = if message = "proof fixture" then 0 else 1
 
     check (not first.Obligations.IsEmpty) "Expected compiler-generated string obligations."
     for obligation in first.Obligations do
-        check (obligation.SmtLib.Contains("(check-sat)")) "Compiler obligation query is missing."
-        check (obligation.SmtLib.Contains(obligation.Id)) "Query lost its compiler anchor."
-        equal 64 obligation.QueryHash.Length
+        let query = obligation.SmtLib |> get
+        check (query.Contains("(check-sat)")) "Compiler obligation query is missing."
+        check (query.Contains(obligation.Id)) "Query lost its compiler anchor."
+        equal 64 (obligation.QueryHash |> get).Length
         check (not obligation.Premises.IsEmpty) "Obligation lost its graph dependencies."
     printfn "PASS compiler-authored obligations and premise projections"
     proofChecks first.Obligations.Head
@@ -860,6 +876,7 @@ let main args =
         try
             match args with
             | [| "--sample"; project |] -> inspectSample project
+            | [| "--proof-dispatch" |] -> proofDispatchChecks ()
             | [| "--direct-captures" |] -> directCaptureChecks ()
             | [| "--closure-environments" |] -> closureEnvironmentChecks ()
             | [| "--lazy-captures" |] -> lazyCaptureChecks ()
@@ -869,7 +886,7 @@ let main args =
             | [| "--program-lifetime" |] -> programLifetimeChecks ()
             | [| "--string-encoding" |] -> StringEncodingChecks.run root
             | [||] -> checks ()
-            | _ -> failwith "Usage: CCS.Editor.Tests [--sample path.fidproj | --direct-captures | --closure-environments | --lazy-captures | --sequence-applications | --loop-obligations | --call-effects | --program-lifetime | --string-encoding]"
+            | _ -> failwith "Usage: CCS.Editor.Tests [--sample path.fidproj | --proof-dispatch | --direct-captures | --closure-environments | --lazy-captures | --sequence-applications | --loop-obligations | --call-effects | --program-lifetime | --string-encoding]"
             0
         with error -> eprintfn "%O" error; 1
     finally if Directory.Exists root then Directory.Delete(root, true)

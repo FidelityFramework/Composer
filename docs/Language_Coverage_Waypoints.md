@@ -11,6 +11,48 @@ The [C/F completion ledger](C_F_Completion_Ledger.md) turns the current PRD
 criteria into an ordered implementation and acceptance inventory. It records
 remaining work and executable gates; it does not add a passing result.
 
+## Bounded native closure and selective project reuse — 2026-09-30
+
+04a's original native oracle now passes for program environments with one copied
+integer or Boolean field.
+04d adds actual unchanged/edited project execution and retained scalar witnesses
+and object hashes; each fresh check rebuilds common and reruns all proofs.
+Baker's schema-6 segmentation supplies passive Alex's authority. This is neither
+general lifetime coverage nor complete parity. See [current gate status](FidelityHello_Progress_Sentinel.md),
+[project sessions](Incremental_Project_Sessions.md), and
+[exact reuse comparison](/home/hhh/.codex/work/clef-2026-09-30-parity/incremental/driver04d-after/reuse-comparison.json).
+Earlier waypoints below remain dated history.
+
+## Required callable-slot read ordering — 2026-09-29
+
+Over clef `e514627` and Composer `bd6d234`, Baker now retains a required
+initialization-order obligation for each runtime callable program value. A
+forward-alias mutation failed before the fix despite an unchanged valid startup
+plan. The current source census retains exact occurrences and either supplies
+finite ordering arithmetic or explicit missing premises. Separate failing tests
+exposed capture metadata, unresolved capture identity and direct structural
+operands that bypass ordinary reference edges. These now remain pending.
+
+The owner-approved division assigns complete source premises to Baker, supported
+finite conditions to cvc5 and reusable resource laws to separate Rocq work.
+This step proves only supported startup/ordinary-entry read ordering. Schema 5
+publishes ready bodies for passive Alex transcription; native pending bodies
+cannot publish, acquire a query hash or dispatch. Editor and client expose the
+missing premises. Birth history is not a general temporal acceptance cache.
+
+Full Clef is 1,659/1,879 with the same 220 failed names; PSG is 91/91, Alex 219/219,
+Composer 307/317 with the same ten failures, and the client passes 43/43 tests.
+04a and its reduced case add four obligations each (138 and 131), all discharged
+in both forms, with zero source errors and unchanged writable artifact refusal.
+Hello World still executes. No captured-storage lifetime, lowering-preservation
+or native coverage gain follows. The complete 51-sample census remains 1/51 native
+in 476.1 seconds with no timeouts. Forty-four diagnostic multisets match exactly;
+seven differ only by verified generated-identity renaming. The sequence sample
+completes with the same 1,633 source errors as its prior isolated reference. The
+[coverage sentinel](FidelityHello_Progress_Sentinel.md) and
+`/home/hhh/.codex/work/clef-2026-09-29-closure-lifetime/after/README.md`
+retain exact gate differences and remaining work.
+
 ## Bounded ownership evidence construction — 2026-09-28
 
 Over pushed clef `ac4139f` and Composer `0e96ac2`, Baker's initializer ownership

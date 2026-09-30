@@ -49,24 +49,25 @@ type Refusal = {
 }
 
 /// Witness one published revision for the selected target.
-let witness
+let private witnessWith
+    (generate: Alex.Generation.Request -> Result<Alex.Generation.Witnessed * Alex.Traversal.SelectiveTraversal.RegionOutput list * 'state, Alex.Generation.Refusal>)
     (revision: Fidelity.PSG.Revision)
     (targetPlatform: Core.Types.Dialects.TargetPlatform)
     (intermediatesDir: string option)
     (linkedLibraries: Set<string>)
     (sourceProof: SourceProofReceipt option)
-    : Result<Outcome, Refusal> =
+    : Result<Outcome * 'state, Refusal> =
     let layer name render =
         intermediatesDir |> Option.map (fun directory -> Core.IntermediateSinks.start directory name render) |> Option.toList
     let request : Alex.Generation.Request =
         { Revision = revision; Target = targetOf targetPlatform; LinkedLibraries = linkedLibraries }
-    match Alex.Generation.generate request with
+    match generate request with
     | Error refusal ->
         let layers =
             if List.isEmpty refusal.Witnessed then []
             else layer "07_output.mlir" (fun () -> Alex.Generation.serialize refusal.PointerBits refusal.ModuleName refusal.Witnessed)
         Error { Reason = refusal.Reason; Layers = layers }
-    | Ok witnessed ->
+    | Ok (witnessed: Alex.Generation.Witnessed, regions, state) ->
         // Each layer has one writer. The obligation module and the backend's MLIR
         // input are written by the stage that feeds them to a tool, not here.
         let layers =
@@ -81,11 +82,39 @@ let witness
             { Scope = witnessed.Scope; Source = sourceProof; Obligations = witnessed.Proof.Obligations
               Operations = witnessed.Proof.Operations; Text = witnessed.Proof.Text; Mlir = None }
         Core.WitnessArtifacts.createWithProof proof witnessed.Scope activation witnessed.Definitions witnessed.Operations witnessed.Text witnessed.WritableStorage
+        |> Result.bind (fun catalog ->
+            if List.isEmpty regions then Ok catalog
+            else Core.WitnessArtifacts.withRegions regions witnessed.Operations witnessed.Text witnessed.WritableStorage catalog)
         |> Result.map (fun catalog ->
-            { Input =
-                { Operations = witnessed.Operations; PointerBits = witnessed.PointerBits; Text = witnessed.Text
-                  WritableStorage = witnessed.WritableStorage; Catalog = Some catalog; ModuleName = witnessed.ModuleName }
-              Links = witnessed.Links
-              Constraints = witnessed.Constraints
-              Layers = layers })
+            let outcome =
+                { Input =
+                    { Operations = witnessed.Operations; PointerBits = witnessed.PointerBits; Text = witnessed.Text
+                      WritableStorage = witnessed.WritableStorage; Catalog = Some catalog; ModuleName = witnessed.ModuleName }
+                  Links = witnessed.Links
+                  Constraints = witnessed.Constraints
+                  Layers = layers }
+            outcome, state)
         |> Result.mapError (fun reason -> { Reason = reason; Layers = layers })
+
+let witness revision target intermediates linkedLibraries sourceProof =
+    witnessWith (fun request ->
+        Alex.Generation.generate request |> Result.map (fun witnessed -> witnessed, [], ()))
+        revision target intermediates linkedLibraries sourceProof
+    |> Result.map fst
+
+[<NoEquality; NoComparison>]
+type SelectiveOutcome = {
+    Outcome: Outcome
+    State: Alex.Traversal.SelectiveTraversal.State
+    Statistics: Alex.Traversal.SelectiveTraversal.Statistics
+}
+
+/// A fresh current-source proof envelope accompanies retained operations. An
+/// earlier graph's source or MLIR receipt is never part of selective state.
+let witnessSelective revision target intermediates linkedLibraries sourceProof prior =
+    witnessWith (fun request ->
+        Alex.Generation.generateSelective request prior
+        |> Result.map (fun output -> output.Witnessed, output.Regions, (output.State, output.Statistics)))
+        revision target intermediates linkedLibraries sourceProof
+    |> Result.map (fun (outcome, (state, statistics)) ->
+        { Outcome = outcome; State = state; Statistics = statistics })

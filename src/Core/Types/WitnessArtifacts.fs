@@ -101,12 +101,27 @@ type Unit = {
     ContentHash: string
 }
 
+/// Exact Baker domain paired with Alex's current occurrence-bound output.
+/// The complete catalog still owns shared proof, imports, storage and startup.
+[<NoEquality; NoComparison>]
+type RegionUnit = {
+    Region: WitnessRegion
+    Scope: SemanticScope
+    Operations: MLIROp list
+    Definitions: EmittedDefinition list
+    ContentHash: string
+    Reused: bool
+}
+
 [<NoEquality; NoComparison>]
 type Catalog = {
     Scope: SemanticScope
     Activation: ActivationOwnership
-    /// Initially exactly one unit: no cache, partial-check or reuse promise.
+    /// Complete aggregate inventory, including shared proof obligations.
     Units: Unit list
+    /// Empty for the whole traversal API. Selective witnessing carries an exact
+    /// partition in the order its portable operations were assembled.
+    Regions: RegionUnit list
     /// Isolated physical correspondence fixtures may omit this. Production
     /// requires it whenever the current revision carries proof obligations.
     Proof: ProofEnvelope option

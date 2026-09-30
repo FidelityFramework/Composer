@@ -61,6 +61,30 @@ let private recorded ctx operations =
     scope, rows, catalog
 
 [<Fact>]
+let ``selective region catalog requires exact current contract operations and occurrence`` () =
+    let _, ctx = fixtureOver (fun graph ->
+        let common : Fidelity.PSG.WitnessRegion =
+            { Identity = "common"; Flavor = Fidelity.PSG.WitnessRegionKind.Common
+              Root = None; Anchor = None; Path = []; Members = graph.Nodes.Keys |> Set.ofSeq
+              Supports = Set.empty; Fingerprint = "fixture-region"; Dependencies = Set.empty }
+        { graph with Codata = { graph.Codata with WitnessSegmentation = Some { Version = 1; Regions = [common] } } })
+    let operations = [definition "body" []]
+    let scope, rows, catalog = recorded ctx operations
+    let region : Alex.Traversal.SelectiveTraversal.RegionOutput =
+        { Region = ctx.Graph.Codata.WitnessSegmentation.Value.Regions.Head
+          Operations = operations; Definitions = rows; Reused = false }
+    let current = Catalog.withRegions [region] operations (text operations) [] catalog |> good
+    Assert.Single current.Regions |> ignore
+    let changedContract = { region with Region = { region.Region with Fingerprint = "stale" } }
+    Catalog.withRegions [changedContract] operations (text operations) [] catalog |> refused "current Baker segmentation"
+    let changedContent = { current with Regions = [{ current.Regions.Head with ContentHash = "stale" }] }
+    Catalog.validate scope operations (text operations) [] changedContent |> refused "region operation content changed"
+    let staleScope = beginWholeGraphWitness ctx.Graph
+    let staleRows = rows |> List.map (fun row -> { row with Occurrence = { row.Occurrence with Scope = staleScope } })
+    Catalog.withRegions [{ region with Definitions = staleRows }] operations (text operations) [] catalog
+    |> refused "region definition lacks a current occurrence"
+
+[<Fact>]
 let ``actual witness occurrence accompanies explicit module import inventory`` () =
     let ctx = fixture ()
     let external = MLIROp.FuncOp(FuncDecl("foreign", [], [], FuncVisibility.Private, []))

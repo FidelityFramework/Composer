@@ -307,18 +307,20 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
         let check (obligation: ObligationView) = task {
             let work = lock gate (fun () ->
                 if generation <> stamp then raise (Wire.changed())
-                match Map.tryFind obligation.QueryHash proofCache with
+                match obligation.QueryHash |> Option.bind (fun key -> Map.tryFind key proofCache) with
                 | Some work -> work
                 | None ->
                     let work = task {
-                        if not snapshot.ParseFailures.IsEmpty || snapshot.Diagnostics |> List.exists (fun d -> d.EffectiveSeverity = "Error") then
+                        if obligation.SmtLib.IsNone then
+                            return! ProofDispatch.checkAsync solver obligation token
+                        elif not snapshot.ParseFailures.IsEmpty || snapshot.Diagnostics |> List.exists (fun d -> d.EffectiveSeverity = "Error") then
                             return { State = "not-dispatched"; Detail = "Resolve compiler errors before dispatching this snapshot."; Solver = solver; QueryHash = obligation.QueryHash }
                         else
                             do! dispatchSlots.WaitAsync(token)
                             try return! ProofDispatch.checkAsync solver obligation token
                             finally dispatchSlots.Release() |> ignore
                     }
-                    proofCache <- Map.add obligation.QueryHash work proofCache
+                    obligation.QueryHash |> Option.iter (fun key -> proofCache <- Map.add key work proofCache)
                     work)
             // A caller may stop waiting without cancelling another document's
             // identical query. An edit still cancels all work for this generation.
@@ -327,7 +329,8 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
                           statement = obligation.Statement; source = obligation.Source; refs = obligation.Refs
                           premises = obligation.Premises |> List.map (fun p -> sprintf "%s: %s (%s, node %d)" (p.Name |> Option.defaultValue p.Kind) p.Type p.Kind p.NodeId)
                           location = obligation.Range |> Option.map Wire.location |> Option.defaultValue null
-                          smtLib = obligation.SmtLib; queryHash = obligation.QueryHash
+                          smtLib = obligation.SmtLib |> Option.toObj; queryHash = obligation.QueryHash |> Option.toObj
+                          missingPremises = obligation.MissingPremises
                           status = {| phase = "source"; state = result.State; detail = result.Detail; solver = result.Solver |} |}
         }
         try

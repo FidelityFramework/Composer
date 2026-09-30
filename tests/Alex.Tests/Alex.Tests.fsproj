@@ -25,12 +25,16 @@
     <Compile Include="TraversalOccurrenceTests.fs" />
     <Compile Include="PublicationAdmissionTests.fs" />
     <Compile Include="WitnessArtifactTests.fs" />
+    <Compile Include="IncrementalBuildTests.fs" />
+    <Compile Include="ProjectSessionTests.fs" />
     <Compile Include="RequirementTests.fs" />
     <Compile Include="EagerWitnessTests.fs" />
     <Compile Include="RawConstantMatchTests.fs" />
     <Compile Include="LLVMRequirementTests.fs" />
     <Compile Include="ArtifactProofTests.fs" />
+    <Compile Include="EnvironmentArtifactTests.fs" />
     <Compile Include="EnvironmentReservationProofTests.fs" />
+    <Compile Include="ProgramInitializationOrderProofTests.fs" />
     <Compile Include="LiteralStorageArtifactTests.fs" />
     <Compile Include="BoundaryAbiTests.fs" />
     <Compile Include="LLVMIntrinsicWriteTests.fs" />

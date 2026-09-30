@@ -54,7 +54,7 @@ let private elfTarget (triple: string) =
 
 /// Resolve only the selected target's runtime. Native Linux has a convenience
 /// profile for its installed libc; a cross runtime needs a sysroot or explicit inputs.
-let private linkArguments target mode libraries (options: NativeLinkOptions) bitcode output =
+let private linkArguments target mode libraries (options: NativeLinkOptions) inputs output =
     let root = options.Sysroot |> Option.map Path.GetFullPath
     let onTarget (path: string) =
         match root with
@@ -126,11 +126,12 @@ let private linkArguments target mode libraries (options: NativeLinkOptions) bit
     @ modeArguments
     @ (options.LinkerScript |> Option.map (fun path -> "--script=" + Path.GetFullPath path) |> Option.toList)
     @ (directories |> List.map (fun path -> "-L" + path))
-    @ startFiles @ [bitcode]
+    @ startFiles @ inputs
     @ (libraries |> Set.toList |> List.map (fun name -> "-l" + name))
     @ endFiles
 
-let compileToNativeWithArtifacts
+let compileToNativeWithArtifactObserver
+    (observeBitcode: string -> Result<unit, string>)
     (llvmPath: string)
     (outputPath: string)
     (targetTriple: string)
@@ -163,18 +164,24 @@ let compileToNativeWithArtifacts
                 if linkOptions.LinkerScript.IsSome then linkOptions else
                 { linkOptions with LinkerScript = StorageCommitment.linkerScript (Path.ChangeExtension(llvmPath, ".storage.ld")) plans }
             let bitcodePath = Path.ChangeExtension(llvmPath, ".bc")
-            let arguments = linkArguments targetTriple deploymentMode externLibraries linkOptions bitcodePath outputPath @ (cpu |> Option.map (fun c -> ["--plugin-opt=mcpu=" + c]) |> Option.defaultValue [])
+            let arguments = linkArguments targetTriple deploymentMode externLibraries linkOptions [bitcodePath] outputPath @ (cpu |> Option.map (fun c -> ["--plugin-opt=mcpu=" + c]) |> Option.defaultValue [])
             // TargetMachine supplies missing DataLayout from the selected triple.
             // This verifies and serializes IR without running an optimization pipeline.
             // Keep the bitcode beside retained LLVM IR for inspecting the exact LLD input.
             run "opt" ["-mtriple=" + targetTriple; "-passes=no-op-module"; llvmPath; "-o"; bitcodePath]
             |> Result.bind (fun () -> StorageCommitment.realizeBitcodeWithPool bitcodePath plans pool)
+            |> Result.bind (fun () -> observeBitcode bitcodePath)
             |> Result.bind (fun () -> run "ld.lld" arguments)
             |> Result.bind (fun () -> StorageCommitment.verifyNative outputPath plans)
             |> Result.map (fun commitments ->
                 if not commitments.IsEmpty then
                     File.WriteAllText(Path.ChangeExtension(llvmPath, ".storage.json"), System.Text.Json.JsonSerializer.Serialize commitments))
     with ex -> Error (sprintf "Native compilation failed: %s" ex.Message)
+
+/// Existing isolated backend callers retain their interface. Production artifact
+/// publication supplies its observer for the exact target-filled linker input.
+let compileToNativeWithArtifacts llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage pool =
+    compileToNativeWithArtifactObserver (fun _ -> Ok ()) llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage pool
 
 let compileToNativeWithStorage llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage =
     compileToNativeWithArtifacts llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage None
@@ -183,3 +190,41 @@ let compileToNativeWithStorage llvmPath outputPath targetTriple deploymentMode e
 /// entry point. Real compilation always supplies its checked inventory.
 let compileToNative llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu =
     compileToNativeWithStorage llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu []
+
+/// A region's target object and the exact realized bitcode that produced it.
+/// Keeping both permits a fresh combined-module proof without repeating llc.
+type ObjectFiles = { ObjectPath: string; BitcodePath: string }
+
+let compileToObject (llvmPath: string) (objectPath: string) targetTriple cpu storage pool =
+    try
+        if not (elfTarget targetTriple) then Error "Region object generation currently requires an ELF target"
+        else
+            let plans = StorageCommitment.plan targetTriple storage |> Result.defaultWith failwith
+            let bitcode = Path.ChangeExtension(llvmPath, ".bc")
+            run "opt" ["-mtriple=" + targetTriple; "-passes=no-op-module"; llvmPath; "-o"; bitcode]
+            |> Result.bind (fun () -> StorageCommitment.realizeBitcodeWithPool bitcode plans pool)
+            |> Result.bind (fun () ->
+                run "llc" (["-filetype=obj"; "-O=0"; "-relocation-model=pic"; "-mtriple=" + targetTriple]
+                           @ (cpu |> Option.map (fun value -> ["-mcpu=" + value]) |> Option.defaultValue [])
+                           @ [bitcode; "-o"; objectPath]))
+            |> Result.map (fun () -> { ObjectPath = objectPath; BitcodePath = bitcode })
+    with error -> Error ("Region object generation failed: " + error.Message)
+
+let combineBitcode bitcodePaths outputPath =
+    if List.isEmpty bitcodePaths then Error "No current region bitcode inputs"
+    else run "llvm-link" (bitcodePaths @ ["-o"; outputPath])
+
+/// Link native objects. No bitcode input is handed to LLD, so a retained object
+/// bypasses native code generation as well as Alex and MLIR lowering.
+let linkObjects objectPaths outputPath targetTriple deploymentMode externLibraries (linkOptions: NativeLinkOptions) storage =
+    try
+        if not (elfTarget targetTriple) || List.isEmpty objectPaths then Error "Region linking requires ELF and current object inputs"
+        else
+            let plans = StorageCommitment.plan targetTriple storage |> Result.defaultWith failwith
+            let options =
+                if linkOptions.LinkerScript.IsSome then linkOptions else
+                { linkOptions with LinkerScript = StorageCommitment.linkerScript (Path.ChangeExtension(outputPath, ".storage.ld")) plans }
+            run "ld.lld" (linkArguments targetTriple deploymentMode externLibraries options objectPaths outputPath)
+            |> Result.bind (fun () -> StorageCommitment.verifyNative outputPath plans)
+            |> Result.map ignore
+    with error -> Error ("Region object linking failed: " + error.Message)

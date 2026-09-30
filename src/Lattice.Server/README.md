@@ -27,10 +27,13 @@ CCS parser failures currently have file-associated messages but no structured di
 
 After the capability is negotiated, `clef/proofs` accepts `{ "textDocument": { "uri": "file:///…", "version": 1 } }`. The document must be open at that version. The response contains that same document identity, a session-local `checkGeneration`, the compiler assembly SHA-256 `compilerIdentity`, and `obligations` associated with the document through their source or premise ranges.
 
-Each obligation carries its compiler `id`, `kind`, `logic`, `statement`, `source`, `refs`, rendered graph `premises`, optional `location`, exact compiler-generated `smtLib`, and SHA-256 `queryHash`. Its `status` contains `phase: "source"`, `state`, `detail`, and the configured solver executable. The server executes cvc5 with a two-second query limit and five-second wall limit, with at most two dispatches in parallel.
+Each obligation carries its compiler `id`, `kind`, `logic`, `statement`, `source`, `refs`, rendered graph `premises`, optional `location`, and `missingPremises`. A ready obligation has exact compiler-generated `smtLib` and its SHA-256 `queryHash`. When source premises are unavailable, both fields are JSON `null`, `missingPremises` retains the compiler's reasons, and no solver process starts. Clients must accept the nullable fields and preserve the obligation in the proof view.
+
+Its `status` contains `phase: "source"`, `state`, `detail`, and the configured solver executable. Ready queries execute in cvc5 with a two-second query limit and five-second wall limit, with at most two dispatches in parallel. Unavailable queries have no cache entry.
 
 | State | Meaning |
 | --- | --- |
+| `unavailable` | Required source premises are missing; there is no solver query or verdict |
 | `proved` | cvc5 returned `unsat` for the negated obligation under its encoded premises |
 | `counterexample` | cvc5 returned `sat`; the encoded premises admit a violation |
 | `unknown` | cvc5 could not decide the query or exceeded its execution limit |

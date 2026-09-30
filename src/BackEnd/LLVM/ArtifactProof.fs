@@ -32,6 +32,7 @@ type WriteOrigin = { Site: NodeId; Origin: NodeId; Entry: int; Count: bigint; Ex
 type private Claim =
     | Storage of int | View of int | Sentinel of int | Layout
     | Borrow of WriteOrigin list
+    | Environment of ObligationInfo
 
 type Plan = private {
     Input: BackEndInput
@@ -44,6 +45,7 @@ type Plan = private {
     /// relations the row states and the literal proofs that name the literal.
     Unmaterialized: (NodeId * OrdinaryOmission list * ObligationInfo list) list
     Writes: WriteOrigin list
+    Environment: EnvironmentArtifacts.Plan option
 }
 
 let private sameKeys (left: Map<_,_>) (right: Map<_,_>) = Set.ofSeq left.Keys = Set.ofSeq right.Keys
@@ -62,8 +64,9 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let publication = graph.Emission
         let boundary, callable, memory, storage = publication.Boundary, publication.Callable, publication.Memory, publication.Storage
         require (catalog.Units |> List.forall (fun unit -> not unit.HasOpaqueTargetContent)) "Unsupported artifact family: opaque source target content"
-        require input.WritableStorage.IsEmpty "Unsupported artifact family: writable program storage"
-        require (storage.Lazies.IsEmpty && storage.Sequences.IsEmpty && storage.ProgramStorage.Entries.IsEmpty)
+        let environment = EnvironmentArtifacts.prepare input
+        require (input.WritableStorage.IsEmpty || environment.IsSome) "Unsupported artifact family: writable program storage"
+        require (storage.Lazies.IsEmpty && storage.Sequences.IsEmpty && (storage.ProgramStorage.Entries.IsEmpty || environment.IsSome))
             "Unsupported artifact family: lazy, sequence or program allocation"
         for KeyValue(site, operation) in memory.Operations do
             let unsupported=
@@ -194,6 +197,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         // memory operations. Account for every typed memory instruction, even
         // when the graph has no pool, before permitting artifact extraction.
         for dimension in expectedDimensions.Values do expectedMemory.Add dimension
+        environment |> Option.iter (EnvironmentArtifacts.memory >> List.iter expectedMemory.Add)
         let actualMemory=all |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
         let remaining=ResizeArray<MemRefOp>(expectedMemory)
         for operation in actualMemory do
@@ -204,8 +208,10 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         for operation in all do
             match operation with
             | MLIROp.MmioLoad _ | MLIROp.MmioStore _ | MLIROp.GlobalString _
-            | MLIROp.GlobalMemref _ | MLIROp.GlobalArray _ | MLIROp.RawMLIR _ ->
+            | MLIROp.GlobalArray _ | MLIROp.RawMLIR _ ->
                 invalidOp (sprintf "Unsupported required artifact memory or opaque target form: %A" operation)
+            | MLIROp.GlobalMemref(symbol, _, Some authority) when environment.IsSome && List.contains (symbol, authority) input.WritableStorage -> ()
+            | MLIROp.GlobalMemref _ -> invalidOp "Unsupported required artifact writable declaration"
             | _ -> ()
         // A literal proof reads the storage rows of the literals it names. The
         // compiler service writes each row where it lays out the pool: the entry
@@ -272,8 +278,13 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 let origins=writes |> List.filter (fun origin -> origin.Anchor=info.Id)
                 require (not origins.IsEmpty) "Required borrow claim has no physical bounded write"
                 add(Borrow origins)
+            | ObligationBody.ProgramInitializationOrder _
             | ObligationBody.EnvironmentStorageReservation _
-            | ObligationBody.ConsecutiveLayout _ | ObligationBody.ContinuationLayout _ | ObligationBody.ConcatCopyBound _
+            | ObligationBody.ContinuationLayout _ ->
+                require (environment |> Option.exists (fun plan -> (EnvironmentArtifacts.claims plan).TryFind info.Id = Some info))
+                    (sprintf "Unsupported required artifact environment obligation '%s' (%s): %A" info.Id info.Source info.Body)
+                add(Environment info)
+            | ObligationBody.ConsecutiveLayout _ | ObligationBody.ConcatCopyBound _
             | ObligationBody.CapacityPositive _ | ObligationBody.CapacityFits _ | ObligationBody.InputBufferBound _
             | ObligationBody.InputCopyBound _ | ObligationBody.MappedElementSpan _ | ObligationBody.SpatialKernelPartition _ ->
                 invalidOp (sprintf "Unsupported required artifact obligation '%s' (%s): %A" info.Id info.Source info.Body)
@@ -307,9 +318,9 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             for index in 0..entries.Length-1 do
                 for expected in [Storage index;View index;Sentinel index] do
                     require (claims |> List.exists (fun (_,claim) -> claim=expected)) "Static pool entry lacks storage/view/sentinel claim coverage"
-        | None -> require (claims.IsEmpty && writes.IsEmpty) "Required artifact claim has no admitted pool"
+        | None -> require ((claims |> List.forall (function _, Environment _ -> true | _ -> false)) && writes.IsEmpty) "Required artifact claim has no admitted pool"
         Ok {Input=input;Source=source;Mlir=mlir;Pool=pool;Claims=List.rev claims;SolverClaims=List.rev solverClaims
-            Unmaterialized=unmaterialized;Writes=writes}
+            Unmaterialized=unmaterialized;Writes=writes;Environment=environment}
     with error -> Error("Artifact claim admission: " + error.Message)
 
 /// Addresses are ELF virtual addresses. A PIE loader's load bias and execution
@@ -322,7 +333,7 @@ type private SectionHeader = { Name:int; Kind:uint64; Flags:uint64; Address:bigi
 
 /// Direct bounded extraction; no old binary, textual disassembly or plugin is
 /// involved. Exact object-symbol identity connects the pool to its linked bytes.
-let observe (path:string) (poolSymbol:string option) : Result<ObservedImage,string> =
+let private observeSections (extraSections: Set<string>) (path:string) (poolSymbol:string option) : Result<ObservedImage,string> =
     try
         let bytes=File.ReadAllBytes path
         let bounds at count = require (at>=0 && count>=0 && at<=bytes.Length-count) "Truncated ELF artifact"
@@ -383,9 +394,10 @@ let observe (path:string) (poolSymbol:string option) : Result<ObservedImage,stri
         require (not loads.IsEmpty) "ELF has no LOAD evidence"
         let selected=
             sections |> Array.indexed |> Array.toList |> List.filter (fun (ordinal,header) ->
-                match pool with
-                | Some(section,_,_,_,_) -> ordinal=section
-                | None -> header.Kind=1UL && header.Flags &&& 2UL<>0UL && header.Size>0)
+                (header.Kind=1UL && header.Flags &&& 2UL<>0UL && header.Size>0 && extraSections.Contains(name sections[names] header.Name)) ||
+                (match pool with
+                 | Some(section,_,_,_,_) -> ordinal=section
+                 | None -> header.Kind=1UL && header.Flags &&& 2UL<>0UL && header.Size>0))
         require (not selected.IsEmpty) "ELF has no nonempty allocated byte section to account for"
         let observed=selected |> List.map (fun (_,header) ->
             require (header.Size<=1048576) "Artifact section exceeds the admitted one-MiB Rocq byte-accounting budget"
@@ -400,9 +412,29 @@ let observe (path:string) (poolSymbol:string option) : Result<ObservedImage,stri
         Ok {Sha256=sha bytes;Sections=observed;Loads=loads;Pool=pool}
     with error -> Error("Artifact ELF extraction: "+error.Message)
 
+let observe path poolSymbol = observeSections Set.empty path poolSymbol
+
 let private safeComment (text:string) = text.Replace("(*","( *").Replace("*)","* )").Replace("\r"," ").Replace("\n"," ")
 
-let private render (plan:Plan) (image:ObservedImage) =
+let private extents (image: ObservedImage) (commitments: BAREWire.Platform.WritableCommitment list) ordinal =
+    let section = image.Sections[ordinal]
+    let owned =
+        [ match image.Pool with
+          | Some pool when pool.Section = ordinal -> yield "source_pool", int(pool.Address - section.Address), pool.Size
+          | _ -> ()
+          for commitment in commitments do
+              if commitment.Section = section.Name then
+                  for object in commitment.Objects do
+                      yield "source_writable_" + object.Name, int(bigint object.Address - section.Address), int object.Length ]
+        |> List.sortBy (fun (_, offset, _) -> offset)
+    let ranges, ending = owned |> List.fold (fun (ranges, ending) (role, offset, size) ->
+        require (offset >= ending && size > 0 && offset <= section.Bytes.Length - size) "Source ELF extents overlap or exceed selected section"
+        let next = [ if offset > ending then yield "trusted_foreign", ending, offset - ending
+                     yield role, offset, size ]
+        ranges @ next, offset + size) ([], 0)
+    ranges @ [if ending < section.Bytes.Length then yield "trusted_foreign", ending, section.Bytes.Length - ending]
+
+let private render (plan:Plan) (image:ObservedImage) (commitments: BAREWire.Platform.WritableCommitment list) (lowered: EnvironmentArtifacts.LoweredEvidence option) =
     let text=StringBuilder()
     let line (value:string)=text.AppendLine(value) |> ignore
     let bytes values=values |> List.map string |> String.concat "; "
@@ -420,18 +452,11 @@ let private render (plan:Plan) (image:ObservedImage) =
     let prove name proposition proof=lemma name proposition proof;theoremNames<-name::theoremNames
     for ordinal,section in List.indexed image.Sections do
         let prefix=sprintf "section_%d" ordinal
-        line(sprintf "(* ELF section %s; non-pool bytes below are trusted foreign extents. *)" (safeComment section.Name))
+        line(sprintf "(* ELF section %s; source-owned extents and explicitly marked foreign complements follow. *)" (safeComment section.Name))
         line(sprintf "Definition %s_address : Z := %s." prefix (decimal section.Address))
         line(sprintf "Definition %s_size : Z := %d." prefix section.Bytes.Length)
         line(sprintf "Definition %s_bytes : list Z := [%s]." prefix (bytes section.Bytes))
-        let ranges=
-            match image.Pool with
-            | Some pool when pool.Section=ordinal ->
-                let offset=int(pool.Address-section.Address)
-                [if offset>0 then yield "trusted_foreign_prefix",0,offset
-                 yield "source_pool",offset,pool.Size
-                 if offset+pool.Size<section.Bytes.Length then yield "trusted_foreign_suffix",offset+pool.Size,section.Bytes.Length-offset-pool.Size]
-            | _ -> ["trusted_foreign_entire_section",0,section.Bytes.Length]
+        let ranges = extents image commitments ordinal
         let names=ranges |> List.mapi (fun index (role,offset,size) ->
             let name=sprintf "%s_extent_%d" prefix index
             line(sprintf "(* %s *)" role)
@@ -501,8 +526,61 @@ let private render (plan:Plan) (image:ObservedImage) =
                     sprintf "(0 <= %s /\\ %s = %s /\\ %s = %d /\\ %s < %d /\\ pool_address <= pool_address + %d /\\ pool_address + %d + %s <= pool_address + pool_size)"
                         (decimal origin.Count) (decimal origin.Count) (decimal origin.Extent) (decimal origin.Extent) entry.Length (decimal origin.Count) entry.StorageLength entry.Offset entry.Offset (decimal origin.Count))
                 numeric name (String.concat " /\\ " clauses)
+            | Environment _ -> ()
     | None,None -> line "(* Complete admitted inventory contains no required source memory artifact claim. All accounted bytes are foreign to that empty inventory. *)"
     | _ -> invalidOp "Source and observed pool inventories differ"
+    match plan.Environment, lowered with
+    | Some environment, Some observed ->
+        require observed.NoRelease "Lowered environment has no closed no-release evidence"
+        let objects = EnvironmentArtifacts.objects environment
+        let actual symbol = commitments |> List.collect (fun commitment -> commitment.Objects |> Array.toList |> List.filter (fun object -> object.Name = symbol) |> List.map (fun object -> commitment, object)) |> only "Environment has no unique actual ELF object"
+        for ordinal, object in List.indexed objects do
+            let region, placed = actual object.Symbol
+            let entry = object.Entry
+            let name = sprintf "environment_%d" ordinal
+            prove (name + "_extent") (sprintf "%d = %d /\\ %d <= %d /\\ %d + %d <= %d + %d" placed.Length entry.Bytes region.Address placed.Address placed.Address placed.Length region.Address region.UsedSize) "lia."
+            prove (name + "_alignment") (sprintf "Z.modulo %d %d = 0" placed.Address entry.Alignment) "vm_compute; reflexivity."
+            prove (name + "_program_region") (sprintf "0 <= %d /\\ %d <= %d /\\ %d <= %d" region.UsedSize region.UsedSize region.AllocationSize region.AllocationSize entry.Space.Capacity) "lia."
+            prove (name + "_granularity") (sprintf "Z.modulo %d %d = 0 /\\ Z.modulo %d %d = 0" region.AllocationSize entry.Space.Granularity region.Address entry.Space.Alignment) "vm_compute; split; reflexivity."
+            let section = image.Sections |> List.filter (fun section -> section.Name = region.Section) |> only "Source writable region has no selected section bytes"
+            prove (name + "_writable_section") (sprintf "Z.land %d 7 = 3" section.Flags) "vm_compute; reflexivity."
+            let overlaps = image.Loads |> List.filter (fun load -> load.Address < bigint placed.Address + bigint placed.Length && bigint placed.Address < load.Address + load.MemorySize)
+            require (not overlaps.IsEmpty) "Writable environment has no actual load mapping"
+            for index, load in List.indexed overlaps do
+                prove (sprintf "%s_load_%d" name index) (sprintf "Z.land %d 7 = 6" load.Flags) "vm_compute; reflexivity."
+        for i in 0 .. objects.Length - 1 do
+            for j in i + 1 .. objects.Length - 1 do
+                let _, left = actual objects[i].Symbol
+                let _, right = actual objects[j].Symbol
+                prove (sprintf "environment_%d_%d_distinct" i j) (sprintf "%d + %d <= %d \\/ %d + %d <= %d" left.Address left.Length right.Address right.Address right.Length left.Address) "lia."
+        for ordinal, (_, claim) in List.indexed plan.Claims do
+            match claim with
+            | Environment info ->
+                let name = sprintf "claim_%d" ordinal
+                let clauses =
+                    match info.Body with
+                    | ObligationBody.ContinuationLayout(slots, extent, _) ->
+                        [ for offset, bytes, _ in slots do yield sprintf "0 <= %d /\\ %d + %d <= %d" offset offset bytes extent
+                          for object in objects do let _, placed = actual object.Symbol in yield sprintf "%d = %d" extent placed.Length ]
+                    | ObligationBody.EnvironmentStorageReservation _ ->
+                        let object = objects |> List.filter (fun object -> object.Reservation = info) |> only "Reservation lost its actual object"
+                        let region, placed = actual object.Symbol
+                        [sprintf "%d = %d /\\ %d <= %d" placed.Length object.Entry.Bytes region.AllocationSize object.Entry.Space.Capacity]
+                    | ObligationBody.ProgramInitializationOrder(initializer, count, uses) ->
+                        [yield sprintf "0 <= %d /\\ %d < %d" initializer initializer count
+                         for phase in uses do yield sprintf "%d < %d /\\ %d <= %d" initializer phase phase count
+                         for call in observed.Calls do
+                             if call.Function = (EnvironmentArtifacts.calls environment |> List.find (fun source -> NodeId.value source.Site = call.Site)).Function &&
+                                (objects |> List.exists (fun object -> NodeId.value object.Call = call.Site)) then
+                                 yield sprintf "%d < %d" call.Instruction observed.StartupEntry
+                         yield sprintf "%d < %d" observed.FactoryStore observed.FactoryReturn]
+                    | _ -> invalidOp "Unexpected admitted environment artifact claim"
+                prove name (String.concat " /\\ " clauses) "lia."
+            | _ -> ()
+        line "(* Program residence/no release: source StaticLifetime and exact owned ELF globals; copied scalar fields retain no storage references. *)"
+        line "(* Actual linker-input LLVM pointer uses are closed to checked constructors, descriptor returns and reads; factory result descriptors have no consumers. Loader/process lifetime and backend instruction semantics remain assumptions. *)"
+    | None, None -> ()
+    | _ -> invalidOp "Required environment has no exact current linker-input evidence"
     for name in List.rev theoremNames do line("Print Assumptions "+name+".")
     text.ToString(),List.rev theoremNames
 
@@ -570,6 +648,10 @@ type OmissionEvidence = { Site:int; Ordinal:int; Actual:int }
 /// artifact claim only through a materialized literal of the same text.
 type UnmaterializedLiteralEvidence = { Literal:int; Anchors:string array; Omissions:OmissionEvidence array }
 type ForeignExtentEvidence = { Section:string; Role:string; Address:string; Size:int; BytesSha256:string }
+type WritableEnvironmentEvidence = {
+    Allocation: int; Binding: int; Symbol: string; Section: string; Address: int64
+    Bytes: int; Alignment: int; Space: string; ReservationAnchor: string
+}
 type ArtifactReceipt = {
     Invocation:Guid
     Stage:string
@@ -592,35 +674,45 @@ type ArtifactReceipt = {
     ForeignExtents:ForeignExtentEvidence array
     Theorems:string array
     Assumptions:string array
+    WritableEnvironments: WritableEnvironmentEvidence array
+    WritableRegions: BAREWire.Platform.WritableCommitment array
+    LoweredEnvironments: EnvironmentArtifacts.LoweredEvidence array
 }
 
-let verifyWith executable directory (runtimeText:string) artifact (plan:Plan) : Result<ArtifactReceipt,string> =
+let private verifyWithLowered executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
     try
         prepare plan.Input |> need |> ignore
-        let image=observe artifact (plan.Pool |> Option.map _.Symbol) |> need
-        let proof,theorems=render plan image
+        let checkLowered () =
+            match plan.Environment, lowered with
+            | Some environment, Some(path, previous) ->
+                let actual = EnvironmentArtifacts.verifyBitcode path environment |> need
+                require (actual = previous) "Environment linker input changed after its checked observation"
+            | None, None -> ()
+            | _ -> invalidOp "Required environment claims lack current linker-input observation"
+        checkLowered ()
+        let plans = StorageCommitment.plan "x86_64-unknown-linux-gnu" plan.Input.WritableStorage |> need
+        let commitments = StorageCommitment.verifyNative artifact plans |> need
+        let sections = commitments |> List.map _.Section |> Set.ofList
+        let image=observeSections sections artifact (plan.Pool |> Option.map _.Symbol) |> need
+        let proof,theorems=render plan image commitments (lowered |> Option.map snd)
         Directory.CreateDirectory directory |> ignore
         File.WriteAllText(Path.Combine(directory,"portable.mlir"),plan.Input.Text)
         File.WriteAllText(Path.Combine(directory,"runtime.mlir"),runtimeText)
         File.WriteAllText(Path.Combine(directory,"source.smt2"),plan.Source.Query)
         File.WriteAllText(Path.Combine(directory,"obligations.mlir"),plan.Mlir.Text)
         File.WriteAllText(Path.Combine(directory,"lowered.smt2"),plan.Mlir.Query)
+        lowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
         let checkedProof=checkWith executable directory proof |> need
         require (fileHash artifact=image.Sha256) "Linked artifact changed while Rocq checked its model"
         prepare plan.Input |> need |> ignore
+        checkLowered ()
         let foreign=image.Sections |> List.mapi (fun ordinal section ->
-            let ranges=
-                match image.Pool with
-                | Some pool when pool.Section=ordinal ->
-                    let offset=int(pool.Address-section.Address)
-                    [if offset>0 then yield "prefix",0,offset
-                     if offset+pool.Size<section.Bytes.Length then yield "suffix",offset+pool.Size,section.Bytes.Length-offset-pool.Size]
-                | _ -> ["entire-section",0,section.Bytes.Length]
+            let ranges = extents image commitments ordinal |> List.filter (fun (role, _, _) -> role = "trusted_foreign")
             ranges |> List.map (fun (role,offset,size) ->
                 {Section=section.Name;Role="trusted-foreign-"+role;Address=number(section.Address+bigint offset);Size=size
                  BytesSha256=section.Bytes |> List.skip offset |> List.take size |> List.toArray |> sha})) |> List.concat
         let receipt=
-            {Invocation=plan.Source.Evidence.Invocation;Stage="elf-rocq";Scope="Linux AMD64 ELF static string pool and complete bounded-write origin correspondence; whole selected-section bytes accounted"
+            {Invocation=plan.Source.Evidence.Invocation;Stage="elf-rocq";Scope=(if plan.Environment.IsSome then "Linux AMD64 ELF static strings and closed scalar-copy program environments; current source/portable/LLVM/ELF correspondence and complete selected-section accounting" else "Linux AMD64 ELF static string pool and complete bounded-write origin correspondence; whole selected-section bytes accounted")
              ArtifactSha256=image.Sha256;PortableMlirSha256=textHash plan.Input.Text;RuntimeMlirSha256=textHash runtimeText
              SourceQuerySha256=plan.Source.Evidence.QuerySha256;MlirInputSha256=plan.Mlir.Evidence.InputSha256;MlirQuerySha256=plan.Mlir.Evidence.QuerySha256
              SourceEvidence=plan.Source.Evidence;MlirEvidence=plan.Mlir.Evidence
@@ -634,8 +726,17 @@ let verifyWith executable directory (runtimeText:string) artifact (plan:Plan) : 
                      Omissions=omissions |> List.map (fun omission ->
                         {Site=NodeId.value omission.Site;Ordinal=omission.Ordinal;Actual=NodeId.value omission.Actual}) |> List.toArray}) |> List.toArray
              ForeignExtents=List.toArray foreign;Theorems=List.toArray theorems
+             WritableEnvironments=
+                plan.Environment |> Option.map (fun environment -> EnvironmentArtifacts.objects environment |> List.map (fun object ->
+                    let region, actual = commitments |> List.collect (fun region -> region.Objects |> Array.toList |> List.filter (fun value -> value.Name = object.Symbol) |> List.map (fun value -> region, value)) |> only "Missing actual environment object"
+                    { Allocation=NodeId.value object.Allocation; Binding=NodeId.value object.Binding; Symbol=object.Symbol
+                      Section=region.Section; Address=actual.Address; Bytes=object.Entry.Bytes; Alignment=object.Entry.Alignment
+                      Space=object.Entry.Space.Name; ReservationAnchor=object.Reservation.Id }) |> List.toArray) |> Option.defaultValue [||]
+             WritableRegions=List.toArray commitments
+             LoweredEnvironments=lowered |> Option.map (snd >> fun value -> [|value|]) |> Option.defaultValue [||]
              Assumptions=[|"CCS source semantics and obligation encoding; source and MLIR cvc5 verdicts are solver-dependent"
                            "Clerical ELF/typed-operand extraction and compiler/backend lowering; no instruction-level semantic equivalence theorem"
+                           "Environment no-release evidence covers the closed observed pointer inventory of owned static globals and copied scalar fields; foreign code and backend semantic correctness remain trusted"
                            "ELF loader mapping, load bias and permissions; declared Linux AMD64 syscall and external runtime behavior"
                            "Rocq kernel, selected executable and installed Stdlib; foreign extents are byte-accounted, not source-proved"
                            "Current graph-object publication identity; no accepted-source-revision or deeply frozen checker-cell claim"|]}
@@ -643,9 +744,11 @@ let verifyWith executable directory (runtimeText:string) artifact (plan:Plan) : 
         Ok receipt
     with error -> Error("Required artifact stage: "+error.Message)
 
+let verifyWith executable directory runtimeText artifact plan = verifyWithLowered executable directory runtimeText artifact None plan
+
 /// Link to a same-directory provisional file. The existing output remains
 /// untouched until the exact fresh ELF and generated Rocq object are checked.
-let publishWith executable (input:BackEndInput) runtimeText (context:BackEndContext) (produce:string -> Result<unit,string>) =
+let private publishObservedWith executable (input:BackEndInput) runtimeText (context:BackEndContext) (produce:(string -> Result<unit,string>) -> string -> Result<unit,string>) =
     try
         let target=context.TargetTripleOverride |> Option.bind (TargetProfiles.linuxAmd64Syscalls context)
         require target.IsSome "Required artifact proof has no admitted profile for the selected target (supported: Linux AMD64 ELF)"
@@ -656,9 +759,16 @@ let publishWith executable (input:BackEndInput) runtimeText (context:BackEndCont
         let invocation=Guid.NewGuid().ToString("N")
         let provisional=Path.Combine(directory,"."+Path.GetFileName(output)+"."+invocation+".provisional")
         let evidence=Path.Combine(directory,Path.GetFileName(output)+".proof-"+invocation)
+        let mutable lowered = None
+        let observeBitcode path =
+            match plan.Environment with
+            | None -> Ok ()
+            | Some environment when lowered.IsNone ->
+                EnvironmentArtifacts.verifyBitcode path environment |> Result.map (fun evidence -> lowered <- Some(path, evidence))
+            | Some _ -> Error "Environment artifact observation was invoked more than once"
         try
-            produce provisional |> need
-            let receipt=verifyWith executable evidence runtimeText provisional plan |> need
+            produce observeBitcode provisional |> need
+            let receipt=verifyWithLowered executable evidence runtimeText provisional lowered plan |> need
             require (fileHash provisional=receipt.ArtifactSha256) "Verified artifact changed before publication"
             File.Move(provisional,output,true)
             Ok(NativeBinary output)
@@ -666,4 +776,6 @@ let publishWith executable (input:BackEndInput) runtimeText (context:BackEndCont
             if File.Exists provisional then File.Delete provisional
     with error -> Error("Native artifact publication refused: "+error.Message)
 
+let publishWith executable input runtimeText context produce = publishObservedWith executable input runtimeText context (fun _ -> produce)
 let publish input runtimeText context produce = publishWith "rocq" input runtimeText context produce
+let publishObserved input runtimeText context produce = publishObservedWith "rocq" input runtimeText context produce

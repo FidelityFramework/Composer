@@ -52,9 +52,11 @@ type CompilationContext = {
 // Phase 1: FrontEnd - Compile Clef → PSG
 // ═══════════════════════════════════════════════════════════════════════════
 
+let private checkerGate = obj()
+
 let private runFrontEnd timing (projectPath: string) : Result<ProjectCheckResult, string> =
     timePhase timing "FrontEnd" "Clef → PSG (Type Checking & Semantic Graph)" (fun () ->
-        FrontEnd.ProjectLoader.load projectPath)
+        lock checkerGate (fun () -> FrontEnd.ProjectLoader.load projectPath))
 
 /// Diagnostic gate — emits all diagnostics with colored formatting, short-circuits on errors.
 /// Tiered model: unreachable diagnostics are demoted to info by effective severity.
@@ -185,7 +187,53 @@ let private setupContext (options: CompilationOptions) (project: ProjectCheckRes
 // Main Pipeline
 // ═══════════════════════════════════════════════════════════════════════════
 
-let compileProject (options: CompilationOptions) : int =
+let private backendContext timing (options: CompilationOptions) (project: ProjectCheckResult) (ctx: CompilationContext) externLibraries : BackEndContext =
+    let declaredCore =
+        Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.resolve project.CheckResult.Graph
+        |> Option.bind (fun p -> p.Core)
+    // Backends need disk inputs even without retained diagnostic
+    // dumps. An explicit artifact root owns that working storage
+    // too; this path does not enable CCS/Alex evidence emission.
+    let backendWorkDirectory =
+        ctx.IntermediatesDir |> Option.orElseWith (fun () ->
+            options.ArtifactsDirectory |> Option.map (fun _ ->
+                let directory = Path.Combine(ctx.BuildDir, "work")
+                Directory.CreateDirectory directory |> ignore
+                directory))
+    {
+        Timing = timing
+        OutputPath = ctx.OutputPath
+        IntermediatesDir = backendWorkDirectory
+        TargetTripleOverride = options.TargetTriple |> Option.orElseWith (fun () -> declaredCore |> Option.map (fun c -> c.Triple) |> Option.filter (fun t -> t <> ""))
+        TargetPointerBits = declaredCore |> Option.bind (fun c -> c.Widths |> List.tryFind (fun w -> w.Name = "Pointer") |> Option.map (fun w -> w.Bits))
+        TargetCpu = declaredCore |> Option.map (fun c -> c.CpuModel) |> Option.filter (fun t -> t <> "")
+        PlatformOS = declaredCore |> Option.map _.Os |> Option.filter (System.String.IsNullOrWhiteSpace >> not)
+        RuntimeModel = declaredCore |> Option.bind Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.runtimeModel
+        DeploymentMode = ctx.DeploymentMode
+        EmitIntermediateOnly = options.EmitLLVMOnly
+        ExternLibraries = externLibraries
+        NativeLink = options.NativeLink
+        // Exactly one embedded target is resolved, chosen by the
+        // declared architecture. The two MCU image paths are
+        // siblings: Cortex-M executes from selected flash with an
+        // address-table vector, Xtensa is ROM-loaded into SRAM
+        // with a vector block of code.
+        EmbeddedTarget =
+            if ctx.TargetPlatform = Core.Types.Dialects.TargetPlatform.MCU
+               && not options.EmitLLVMOnly
+               && not (BackEnd.MCU.XtensaTarget.isXtensa declaredCore) then
+                Some (BackEnd.MCU.Target.resolve project.Options.ProjectPath project.CheckResult.Graph)
+            else None
+        XtensaTarget =
+            if ctx.TargetPlatform = Core.Types.Dialects.TargetPlatform.MCU
+               && not options.EmitLLVMOnly
+               && BackEnd.MCU.XtensaTarget.isXtensa declaredCore then
+                Some (BackEnd.MCU.XtensaTarget.resolve project.Options.ProjectPath project.CheckResult.Graph)
+            else None
+        Deploy = options.Deploy
+    }
+
+let private compileProjectCore (options: CompilationOptions) : int =
     if options.Deploy && (options.EmitMLIROnly || options.EmitLLVMOnly) then
         printfn "Error: Deployment requires a complete build; remove intermediate-only flags"
         1
@@ -279,50 +327,7 @@ let compileProject (options: CompilationOptions) : int =
                     outcome.Layers @ stopped, Ok ()
                 else
                     // Phase 3+: BackEnd — the backend function runs its own pipeline
-                    let declaredCore =
-                        Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.resolve project.CheckResult.Graph
-                        |> Option.bind (fun p -> p.Core)
-                    // Backends need disk inputs even without retained diagnostic
-                    // dumps. An explicit artifact root owns that working storage
-                    // too; this path does not enable CCS/Alex evidence emission.
-                    let backendWorkDirectory =
-                        ctx.IntermediatesDir |> Option.orElseWith (fun () ->
-                            options.ArtifactsDirectory |> Option.map (fun _ ->
-                                let directory = Path.Combine(ctx.BuildDir, "work")
-                                Directory.CreateDirectory directory |> ignore
-                                directory))
-                    let backEndCtx = {
-                        Timing = timing
-                        OutputPath = ctx.OutputPath
-                        IntermediatesDir = backendWorkDirectory
-                        TargetTripleOverride = options.TargetTriple |> Option.orElseWith (fun () -> declaredCore |> Option.map (fun c -> c.Triple) |> Option.filter (fun t -> t <> ""))
-                        TargetPointerBits = declaredCore |> Option.bind (fun c -> c.Widths |> List.tryFind (fun w -> w.Name = "Pointer") |> Option.map (fun w -> w.Bits))
-                        TargetCpu = declaredCore |> Option.map (fun c -> c.CpuModel) |> Option.filter (fun t -> t <> "")
-                        PlatformOS = declaredCore |> Option.map _.Os |> Option.filter (System.String.IsNullOrWhiteSpace >> not)
-                        RuntimeModel = declaredCore |> Option.bind Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.runtimeModel
-                        DeploymentMode = ctx.DeploymentMode
-                        EmitIntermediateOnly = options.EmitLLVMOnly
-                        ExternLibraries = externLibraries
-                        NativeLink = options.NativeLink
-                        // Exactly one embedded target is resolved, chosen by the
-                        // declared architecture. The two MCU image paths are
-                        // siblings: Cortex-M executes from selected flash with an
-                        // address-table vector, Xtensa is ROM-loaded into SRAM
-                        // with a vector block of code.
-                        EmbeddedTarget =
-                            if ctx.TargetPlatform = Core.Types.Dialects.TargetPlatform.MCU
-                               && not options.EmitLLVMOnly
-                               && not (BackEnd.MCU.XtensaTarget.isXtensa declaredCore) then
-                                Some (BackEnd.MCU.Target.resolve project.Options.ProjectPath project.CheckResult.Graph)
-                            else None
-                        XtensaTarget =
-                            if ctx.TargetPlatform = Core.Types.Dialects.TargetPlatform.MCU
-                               && not options.EmitLLVMOnly
-                               && BackEnd.MCU.XtensaTarget.isXtensa declaredCore then
-                                Some (BackEnd.MCU.XtensaTarget.resolve project.Options.ProjectPath project.CheckResult.Graph)
-                            else None
-                        Deploy = options.Deploy
-                    }
+                    let backEndCtx = backendContext timing options project ctx externLibraries
                     outcome.Layers,
                     (backEnd.Compile witnessed backEndCtx
                      |> Result.bind (fun artifact ->
@@ -373,6 +378,92 @@ let compileProject (options: CompilationOptions) : int =
     | Error msg ->
         printfn "Error: %s" msg
         1
+
+/// CLI and project sessions serialize CCS process-global checking state.
+let compileProject options = lock checkerGate (fun () -> compileProjectCore options)
+
+/// A process-local project host. Every edit still receives fresh Baker checking,
+/// publication, and complete source/MLIR/native proof; only published eligible
+/// Alex regions and their exact native objects can survive between generations.
+type ProjectSession(options: CompilationOptions, directory: string) =
+    let directory = Path.GetFullPath directory
+    let session = new Core.IncrementalBuild.Session(directory)
+    let snapshots = System.Collections.Concurrent.ConcurrentDictionary<string, Core.ProjectInputs.Snapshot>()
+    let projectPath = Path.GetFullPath options.ProjectPath
+
+    member _.Current = session.Current
+    member _.ManifestPath = session.ManifestPath
+
+    /// Reserve before applying an editor change. This immediately withdraws the
+    /// old executable. The label is replaced by the checked input content hash.
+    member _.Reserve(editLabel: string) = session.Reserve editLabel
+
+    member _.BuildAsync(ticket: Core.IncrementalBuild.Ticket, cancellation: System.Threading.CancellationToken) = task {
+        try
+            if options.EmitMLIROnly || options.EmitLLVMOnly || options.Deploy then
+                return session.Reject(ticket, "Project sessions require a complete CPU native build without deployment")
+            else
+                let timing = Core.Timing.create options.ShowTiming
+                let proofDirectory = Path.Combine(directory, "checks", System.Guid.NewGuid().ToString("N"))
+                Directory.CreateDirectory proofDirectory |> ignore
+                let! prepared = System.Threading.Tasks.Task.Run((fun () ->
+                    lock checkerGate (fun () ->
+                        cancellation.ThrowIfCancellationRequested()
+                        disableEmission()
+                        Core.ProjectInputs.capture projectPath
+                        |> Result.bind (fun snapshot ->
+                            runFrontEnd timing projectPath
+                            |> Result.bind (requireCleanDiagnostics options.TreatWarningsAsErrors)
+                            |> Result.bind (requireCompatibleTarget options)
+                            |> Result.bind (fun project ->
+                                Core.ProjectInputs.validateChecked snapshot project
+                                |> Result.bind (fun () ->
+                                    let context = setupContext { options with ArtifactsDirectory = Some proofDirectory; KeepIntermediates = false; PruneIntermediates = false } project
+                                    if context.TargetPlatform <> Core.Types.Dialects.TargetPlatform.CPU then
+                                        Error "Project sessions currently admit the CPU backend only"
+                                    else
+                                        publishRevision timing project
+                                        |> Result.map (fun revision -> snapshot, project, context, revision)))))), cancellation)
+                match prepared with
+                | Error reason -> return session.Reject(ticket, reason)
+                | Ok(snapshot, project, context, revision) ->
+                    let sourceVersion = Core.ProjectInputs.identity snapshot
+                    let inputsDirectory = Path.Combine(directory, "inputs")
+                    Directory.CreateDirectory inputsDirectory |> ignore
+                    Core.ProjectInputs.write (Path.Combine(proofDirectory, "source-inputs.json")) snapshot
+                    Core.ProjectInputs.write (Path.Combine(inputsDirectory, sourceVersion + ".json")) snapshot
+                    match session.BindSourceVersion(ticket, sourceVersion) with
+                    | Error reason -> return Error reason
+                    | Ok bound ->
+                        snapshots[sourceVersion] <- snapshot
+                        let! discharged = System.Threading.Tasks.Task.Run((fun () ->
+                            Core.ProofDispatch.dischargeSource revision (Some proofDirectory)), cancellation)
+                        match discharged with
+                        | Error reason -> return session.Reject(bound, reason)
+                        | Ok sourceProof ->
+                            let libraries = Set.ofList project.Options.LinkedLibraries
+                            let request: Core.IncrementalBuild.Request =
+                                { Revision = revision; SourceProof = sourceProof; Target = context.TargetPlatform; Libraries = libraries
+                                  Context = backendContext timing options project context libraries }
+                            return! session.BuildValidatedAsync(bound, request, (fun () -> Core.ProjectInputs.validateCurrent snapshot), cancellation)
+        with
+        | :? System.OperationCanceledException -> return session.Reject(ticket, "Project generation was canceled")
+        | error -> return session.Reject(ticket, "Project generation refused: " + error.Message)
+    }
+
+    /// Reserve immediately before reading files when the caller did not already
+    /// reserve before an edit. Hosts with an editor should use the ticket overload.
+    member this.BuildAsync(cancellation: System.Threading.CancellationToken) =
+        this.BuildAsync(this.Reserve("checking-disk-inputs"), cancellation)
+
+    member _.RunCurrentAsync(arguments: string list, cancellation: System.Threading.CancellationToken) =
+        session.RunValidatedAsync(arguments, (fun accepted ->
+            match snapshots.TryGetValue accepted.SourceVersion with
+            | true, snapshot -> Core.ProjectInputs.validateCurrent snapshot
+            | _ -> Error "Current artifact has no checked project input receipt"), cancellation)
+
+    interface System.IDisposable with
+        member _.Dispose() = (session :> System.IDisposable).Dispose()
 
 /// Read the same checked project/platform declarations for device operations.
 /// Deployment itself always goes through compileProject --deploy and a fresh build.

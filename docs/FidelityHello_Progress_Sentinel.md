@@ -1,26 +1,56 @@
 # FidelityHello progress sentinel
 
-September 28, 2026. Track language support by observable application behavior and
+September 30, 2026. Track language support by observable application behavior and
 the contracts required to justify it. Internal test counts are supporting evidence,
 not substitutes for an application completing its pipeline.
 
-## Measured position
+## Current measured position — September 30
 
-The fresh complete census compiled and ran **1 of 51** manifest applications,
-unchanged from the preceding census. All 51 produced final PSG dumps. Only
-HelloWorldDirect reaches execution and matches its oracle. The run completed in
-536.0 seconds: 49 compilation failures and one 360-second timeout on
-16_SeqOperations. The other 50 samples' source diagnostics match the preceding
-census. The timed-out sample's final PSG differs only in its timestamp; its
-obligation ledger and SMT query are byte-identical. This is an incomplete
-diagnostic measurement, not source recovery. The ownership correction increases
-no measured native coverage.
+Original `04a_ProgramClosures` now executes with its unchanged oracle: three
+`formed` lines, then `start`, `first`, `second`, `alias`, `shared`; exit 0.
+Admission covers program environments with one copied integer or Boolean field, exact source
+reservation/order/layout premises, LLVM accesses and writable ELF objects.
+Retained references, general capture lifetimes and instruction-equivalence
+proofs remain outside this result. [Native evidence](/home/hhh/.codex/work/clef-2026-09-30-parity/artifact/IMPLEMENTATION-REVIEW.txt).
 
-An isolated rerun with byte-identical compiler binaries and the same limit
-completed in 328.23 seconds with exactly the previous 1,633 source errors.
-Together the completed measurements reproduce all 51 diagnostic multisets;
-the full-census timeout remains recorded. This establishes termination on the
-isolated run, not a diagnosis of the compilation cost.
+`04d_IncrementalScalarRegions` also executes through a live project session.
+Cold and unchanged checks print `stable\nbefore\n`; changing only `changeable`
+prints `stable\nafter\n`, all exit 0. Unchanged checks retain both scalar
+witnesses/objects; the edit retains `stable` and rebuilds `changeable`.
+The common region rebuilds on each fresh project check; every generation runs
+the complete current proof envelope. See [project sessions](Incremental_Project_Sessions.md)
+and [exact edit evidence](/home/hhh/.codex/work/clef-2026-09-30-parity/incremental/driver04d-after/accepted.tsv).
+
+Final Clef: **1,688/1,908**, same 220 failures; PSG **91/91**; Alex **225/225**.
+Composer full suite: **328/338**, same ten failing names (8m57s).
+All source hashes matched throughout validation; [source revisions and working changes](/home/hhh/.codex/work/clef-2026-09-30-parity/final/source-state/)
+identify the measured compiler. Final [census](/home/hhh/.codex/work/clef-2026-09-30-parity/census-comparison/summary.json):
+**3/52 native passes** (01, 04a, 04d), 49 compile failures, no skips/timeouts,
+476.8s: **2/51 legacy**, previously 1/51; 04d is new.
+Source diagnostics: 48 legacy samples unchanged; 14a **24→8**, 14b **11→2**,
+14_Lazy **106→81** (26 removed, one added formatter CCS8011 at `Format.clef:96`).
+That subtraction retains its baseline unbounded range; a now-finite input
+exposes the later diagnostic. The [final record](/home/hhh/.codex/work/clef-2026-09-30-parity/RESULTS.txt)
+includes the exact comparison and subsequent documentation-only changes.
+Complete F/C parity remains unestablished.
+
+## Historical measured position — September 29
+
+The September 29 complete census compiled and ran **1 of 51** manifest
+applications, unchanged: HelloWorldDirect matches its oracle. All 51 completed
+within the existing limits in a 476.1-second run: one native pass, 50 compilation
+failures and no timeouts. Forty-four source diagnostic multisets match the
+reference exactly; seven differ only by verified one-to-one generated-identity
+renaming after earlier obligation birth. Error codes, locations, counts and other
+message text are unchanged. The exact 33 changed lines remain recorded.
+
+16_SeqOperations completes in 312.875 seconds with exactly the prior 1,633 source
+errors, byte-identical to the pinned completed isolated reference. The preceding
+September 28 full census took 536.0 seconds and timed this sample out at 360
+seconds; its same-limit isolated rerun completed in 328.23 seconds. Those failures
+remain historical evidence. Completion here is not a diagnosis of compilation
+cost or a performance claim. Final binaries, source hashes and exact comparisons
+are in `/home/hhh/.codex/work/clef-2026-09-29-closure-lifetime/after/`.
 
 | Oracle | Latest measured frontier | Observable progress |
 | --- | --- | --- |
@@ -41,6 +71,48 @@ outputs were byte-identical to the preceding cohort, including Hello World execu
 Evidence: [checkpoint](C_F_Checkpoint_2026-09-26.md)
 and `/home/hhh/.codex/work/clef-2026-09-28-coverage-recovery/PROGRESS.md`.
 
+## Callable-slot initialization order, September 29
+
+The owner approved the bounded proof-tier division: Baker retains complete
+allocation/capture/use-scope premises, cvc5 checks supported finite containment
+and order conditions, and reusable resource laws remain separate Rocq work.
+Unsupported lifetime claims remain unresolved. This slice implements only the
+callable-slot initialization-before-read condition.
+
+A failing source mutation demonstrated that an earlier alias initializer could
+read a later uninitialized closure slot while the startup plan remained valid.
+Baker now births a required pending obligation from each callable value intent,
+retains current role/ordinal/group read occurrences, and states complete finite
+ordering arithmetic when the scopes are known. Renewal preserves the obligation
+identity and birth record; a known early read yields a real solver counterexample.
+Missing startup, invocation scope, references, direct operands and residual or
+unidentified captures remain pending. Independent tests first reproduced the
+capture and direct-operand census omissions before their fixes.
+
+Native pending obligations have no solver term or query hash and cannot publish.
+PSG schema 5 carries only ready order bodies; Alex transcribes their arithmetic.
+The editor and VS Code client display unavailable premises without dispatching a
+solver. All fifteen added source tests pass. Full Clef is 1,659/1,879 with the
+same 220 failing names; PSG is 91/91, Alex 219/219 and Composer 307/317 with the
+same ten failing names. Twelve added Composer cases check both actual cvc5
+dispatch forms; the editor dispatch checks and 43 client tests pass.
+
+Original 04a rises from 134 to 138 obligations, and its reduced case from 127 to
+131: four order claims each, all unsat in both forms. The three distinct
+environment reservations and shared alias remain. Both retain zero source errors
+and writable-storage artifact refusal. Hello World's and 04c's complete narrow
+gates are unchanged; HelloProof retains three source errors and gains one order
+claim (52 to 53). Early obligation birth renumbers later static allocation symbols
+in 04a's program text. Its original gate hash difference remains recorded; an
+additional bijective SSA/static-symbol renaming comparison finds identical
+operations, constants and types. This is not a lowering-equivalence proof.
+
+Captured-storage lifetime, strictness/termination and initialization preservation
+through lowering remain open. The new order family also remains unsupported at
+artifact admission. Exact evidence and the next owning contract are in
+`/home/hhh/.codex/work/clef-2026-09-29-closure-lifetime/after/README.md`
+and its parent `NEXT.md`. No native coverage gain is established by these checks.
+
 ## Bounded construction on the 04a prerequisite path
 
 The ownership walk now checks shared ancestry once per site/initializer query,
@@ -60,7 +132,7 @@ source contract are in
 `/home/hhh/.codex/work/clef-2026-09-28-bounded-ownership/after/README.md`
 and its parent `NEXT.md`.
 
-## Current 04a prerequisite: proposals before reservation acceptance
+## Preceding 04a prerequisite: proposals before reservation acceptance
 
 Baker now discovers reachable initializer environment proposals before accepted
 startup, singleton execution, residence or writable-space coverage can filter them.
@@ -84,7 +156,8 @@ allocations when authority disappeared. Discovery here is bounded to retained
 initializer relations; it does not reconstruct missing formation/startup relations
 or settle transient storage for repeated initializer environments. Individual
 capacity/alignment arithmetic is not lifetime, aggregate packing, initialization
-order or MLIR-to-ELF preservation. Lifetime proof-tier classification remains open.
+order or MLIR-to-ELF preservation. Lifetime proof-tier classification remained open
+at that checkpoint; the September 29 owner division is recorded above.
 The current scope and next boundary are recorded in
 `/home/hhh/.codex/work/clef-2026-09-28-environment-obligations/NEXT.md`;
 final verification is in its sibling `final/` directory.
@@ -112,12 +185,19 @@ where the previous lowering pipeline inferred missing source facts.
 
 Exact cohort revisions and evidence references remain in
 [Language coverage waypoints](Language_Coverage_Waypoints.md). Those historical
-runs have not been reproduced by the current compiler. The current 51-entry
+runs have not been reproduced by the current compiler. The September 29 51-entry
 manifest and historical 24-entry cohort are not an exact sample-for-sample parity
 measurement. A recovery entry must identify source, proof, artifact and execution
 frontiers separately and retain remaining blockers even when diagnostics fall.
 
-## Next end-to-end sentinel: 04a_ProgramClosures
+## Next boundary: local-cell and View artifacts
+
+Preserve native 04a while closing source-owned local-cell residence and exact
+stack-access correspondence. The last measured 04c boundary is View admission.
+The [stack audit](/home/hhh/.codex/work/clef-2026-09-30-parity/default-demand/stack-audit/STACK-AUDIT.txt)
+records missing premises; no general cell/view admission follows from 04a.
+
+## Previous end-to-end sentinel plan — September 29
 
 The existing work sequence already targets this application. Its next observable
 milestone is native execution matching the manifest: three `formed` lines, then
@@ -125,13 +205,13 @@ milestone is native execution matching the manifest: three `formed` lines, then
 This exercises startup effects, distinct dimensional closure instances, shared
 aliases, repeated calls and deferral of an unused argument's effect.
 
-The critical path has two connected parts: Baker must form complete factory
-allocation proposals and their required obligations before accepting residence;
-the published facts and Composer backend must then establish the writable-storage
-claims and affected lowering checks. The current artifact refusal is the first
+The critical path has two connected parts: Baker must finish complete allocation,
+capture and use-scope lifetime premises and their supported containment claims;
+the published facts and Composer backend must then establish writable-storage
+accesses, initialization and affected lowering checks. The current artifact refusal is the first
 visible stop, not evidence that the source proof inventory is already complete.
 The current factory boundary is
-`/home/hhh/.codex/work/clef-2026-09-28-environment-obligations/NEXT.md`.
+`/home/hhh/.codex/work/clef-2026-09-29-closure-lifetime/NEXT.md`.
 
 Track that same application through source settlement, published PSG integrity,
 required proof checks, artifact admission, and expected execution. At each work

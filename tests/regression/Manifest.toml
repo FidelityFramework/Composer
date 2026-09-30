@@ -120,6 +120,18 @@ later demand shares value
 """
 
 # =============================================================================
+# Incremental compilation: independent scalar function regions
+# =============================================================================
+[[samples]]
+name = "04d_IncrementalScalarRegions"
+project = "IncrementalScalarRegions.fidproj"
+binary = "targets/incremental_scalar_regions"
+expected_output = """
+stable
+before
+"""
+
+# =============================================================================
 # Sample 05: AddNumbers
 # Discriminated unions, pattern matching
 # =============================================================================

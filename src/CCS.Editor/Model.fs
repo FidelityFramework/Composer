@@ -48,8 +48,9 @@ type HoverView = {
     ObligationIds: string list
 }
 
-/// A compiler-authored obligation and its exact design-time query. This record
-/// contains no solver verdict; presence of an obligation is not a proof result.
+/// A compiler-authored obligation and its exact design-time query when ready.
+/// Pending obligations retain missing premises and have no query or query hash.
+/// This record contains no solver verdict; presence is not a proof result.
 type ObligationView = {
     Id: string
     NodeId: int
@@ -60,8 +61,9 @@ type ObligationView = {
     Refs: string list
     Range: SourceSpan option
     Premises: NodeView list
-    SmtLib: string
-    QueryHash: string
+    SmtLib: string option
+    QueryHash: string option
+    MissingPremises: string list
 }
 
 /// Only immutable display values leave a check. No compiler union-find cells,

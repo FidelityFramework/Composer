@@ -129,7 +129,10 @@ module private Projection =
         let obligations =
             SemanticGraph.obligations graph
             |> List.map (fun (value, obligation) ->
-                let query = Discharge.smtLib [obligation]
+                let query, missing =
+                    match Discharge.trySmtLib [obligation] with
+                    | Ok query -> Some query, []
+                    | Error unavailable -> None, unavailable |> List.collect _.MissingPremises
                 let premises =
                     SemanticGraph.edgesInto value.Id graph
                     |> List.filter (fun edge -> edge.Class = EdgeClass.Obligation)
@@ -141,7 +144,8 @@ module private Projection =
                     Kind = obligation.Kind; Logic = obligation.Logic
                     Statement = obligation.Statement; Source = obligation.Source; Refs = obligation.Refs
                     Range = span value.Range; Premises = premises
-                    SmtLib = query; QueryHash = query |> Encoding.UTF8.GetBytes |> hash
+                    SmtLib = query; QueryHash = query |> Option.map (Encoding.UTF8.GetBytes >> hash)
+                    MissingPremises = missing
                 })
         let sourceDefinition = sourceDefinition graph
         let capturedReference = capturedReference graph

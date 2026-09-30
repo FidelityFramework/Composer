@@ -54,9 +54,13 @@
       <Compile Include="BackEnd/LLVM/BoundaryAdmission.fs" />
       <Compile Include="BackEnd/LLVM/Lowering.fs" />
       <Compile Include="BackEnd/LLVM/StorageCommitment.fs" />
+      <Compile Include="BackEnd/LLVM/EnvironmentLLVM.fs" />
       <Compile Include="BackEnd/LLVM/Codegen.fs" />
+      <Compile Include="BackEnd/LLVM/EnvironmentArtifacts.fs" />
       <Compile Include="BackEnd/LLVM/ArtifactProof.fs" />
+      <Compile Include="BackEnd/LLVM/IncrementalRegions.fs" />
       <Compile Include="BackEnd/LLVM/Pipeline.fs" />
+      <Compile Include="Core/IncrementalBuild.fs" />
       <!-- MCU: in-process BAREWire layout, owned assembly, vendor tools and probe SDK -->
       <Compile Include="BackEnd/MCU/EspImage.fs" />
       <Compile Include="BackEnd/MCU/Target.fs" />
@@ -93,6 +97,7 @@
       <Compile Include="CLI/Output.fs" />
       <!-- Core - Top-level Compilation Orchestration (AFTER all components) -->
       <Compile Include="Core/DeviceAccessEvidence.fs" />
+      <Compile Include="Core/ProjectInputs.fs" />
       <Compile Include="Core/CompilationOrchestrator.fs" />
 
       <!-- CLI Infrastructure -->

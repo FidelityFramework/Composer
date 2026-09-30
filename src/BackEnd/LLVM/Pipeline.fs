@@ -52,10 +52,10 @@ let private implementation : BackEnd = {
                 Ok (IntermediateOnly "LLVM IR")
             else
                 // Phase 2: LLVM IR → native binary (target bitcode + LLD)
-                ArtifactProof.publish witnessed runtimeText ctx (fun provisional ->
+                ArtifactProof.publishObserved witnessed runtimeText ctx (fun observeBitcode provisional ->
                     let pool=(Alex.Correspondence.graph witnessed.Catalog.Value.Scope).StaticStringPool
                     timePhase ctx.Timing "BackEnd.Link" "Linking provisional native binary" (fun () ->
-                        Codegen.compileToNativeWithArtifacts llPath provisional targetTriple ctx.DeploymentMode ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool)))
+                        Codegen.compileToNativeWithArtifactObserver observeBitcode llPath provisional targetTriple ctx.DeploymentMode ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool)))
 }
 
 /// Current source/witness ownership is validated before target realization.

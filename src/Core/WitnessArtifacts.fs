@@ -110,6 +110,37 @@ let private startup scope activation =
         (graph scope).Emission.Storage.Startup
         |> Option.map (fun plan -> plan.EntryLambda, plan.Symbol)
 
+let private regionHash scope operations =
+    Alex.Generation.serialize (graph scope).Platform.Pointer (Some "main") operations |> hash
+
+let private validateRegions scope operations definitions (regions: RegionUnit list) =
+    if regions.IsEmpty then Ok ()
+    else
+        let revision = graph scope
+        let expected = revision.Codata.WitnessSegmentation |> Option.map _.Regions |> Option.defaultValue []
+        let current = regions |> List.map _.Region
+        let expectedById = expected |> List.map (fun region -> region.Identity, region) |> Map.ofList
+        let currentById = current |> List.map (fun region -> region.Identity, region) |> Map.ofList
+        if expected.IsEmpty || expectedById <> currentById || currentById.Count <> current.Length then
+            Error "region inventory differs from the complete current Baker segmentation"
+        elif regions |> List.exists (fun region -> not (sameScope scope region.Scope)) then
+            Error "region output belongs to a different current graph or witness run"
+        elif (regions |> List.collect _.Operations) <> operations then
+            Error "region operations do not exactly cover the assembled portable module"
+        elif (regions |> List.collect _.Definitions |> List.map _.Operation) <> (definitions |> List.map _.Operation) then
+            Error "region definitions do not exactly cover current definition correspondence"
+        elif regions |> List.exists (fun region -> region.ContentHash <> regionHash scope region.Operations) then
+            Error "region operation content changed after catalog construction"
+        elif regions |> List.exists (fun region ->
+            region.Definitions |> List.exists (fun definition ->
+                validateOccurrence scope definition.Occurrence |> Result.isError ||
+                not (region.Region.Members.Contains definition.Occurrence.Focus.Id))) then
+            Error "region definition lacks a current occurrence in its published members"
+        elif regions |> List.exists (fun region ->
+            (region.Operations |> List.filter isOwnedOperation) <> (region.Definitions |> List.map _.Operation)) then
+            Error "region has missing or changed definition ownership"
+        else Ok ()
+
 let validate scope operations text writable (catalog: Catalog) =
     let fail message = Error ("Witness artifact catalog: " + message)
     if not (sameScope scope catalog.Scope) then fail "different graph snapshot or witness run"
@@ -206,7 +237,12 @@ let validate scope operations text writable (catalog: Catalog) =
             let proofFailure =
                 catalog.Proof |> Option.bind (fun proof ->
                     match validateProof scope proof with Error reason -> Some reason | Ok () -> None)
+            let regionFailure =
+                match validateRegions scope operations unit.Definitions catalog.Regions with
+                | Error reason -> Some reason
+                | Ok () -> None
             if occurrenceFailure.IsSome then fail occurrenceFailure.Value
+            elif regionFailure.IsSome then fail regionFailure.Value
             elif proofFailure.IsSome then fail proofFailure.Value
             elif boundaryFailure.IsSome then fail boundaryFailure.Value
             elif memoryFailure.IsSome then fail memoryFailure.Value
@@ -236,7 +272,7 @@ let private createCore proof scope activation definitions operations text writab
           Startup = startup scope activation
           HasOpaqueTargetContent = operations |> List.exists (function MLIROp.RawMLIR _ -> true | _ -> false)
           ContentHash = hash text }
-    let catalog = { Scope = scope; Activation = activation; Units = [unit]; Proof = proof }
+    let catalog = { Scope = scope; Activation = activation; Units = [unit]; Regions = []; Proof = proof }
     validate scope operations text writable catalog |> Result.map (fun () -> catalog)
 
 let create scope activation definitions operations text writable =
@@ -244,6 +280,17 @@ let create scope activation definitions operations text writable =
 
 let createWithProof proof scope activation definitions operations text writable =
     createCore (Some proof) scope activation definitions operations text writable
+
+/// Attach the exact source-authored partition after the complete aggregate has
+/// passed its existing ABI, storage, symbol, occurrence and proof checks.
+let withRegions (regions: Alex.Traversal.SelectiveTraversal.RegionOutput list) operations text writable (catalog: Catalog) =
+    let current =
+        { catalog with
+            Regions = regions |> List.map (fun region ->
+                { Region = region.Region; Scope = catalog.Scope; Operations = region.Operations
+                  Definitions = region.Definitions; Reused = region.Reused
+                  ContentHash = regionHash catalog.Scope region.Operations }) }
+    validate catalog.Scope operations text writable current |> Result.map (fun () -> current)
 
 /// A diagnostic manifest of validated current correspondence. It is not a
 /// persistent cache key or permission to reuse another generation's objects.
@@ -280,5 +327,11 @@ let write path (catalog: Catalog) =
                mlirSha256 = hash envelope.Text
                source = envelope.Source |> Option.map _.Evidence
                mlir = envelope.Mlir |> Option.map _.Evidence |})
-    let manifest = {| schema = 2; witnessRun = witnessRun catalog.Scope; semanticScope = "whole-checked-graph"; activation = string catalog.Activation; units = units; proof = proof |}
+    let regions = catalog.Regions |> List.map (fun region ->
+        {| identity = region.Region.Identity; flavor = string region.Region.Flavor
+           fingerprint = region.Region.Fingerprint; dependencies = Set.toList region.Region.Dependencies
+           members = region.Region.Members |> Set.toList |> List.map NodeId.value
+           contentSha256 = region.ContentHash; reusedWitness = region.Reused
+           definitions = region.Definitions |> List.choose (fun definition -> definitionSymbol definition.Operation) |})
+    let manifest = {| schema = 3; witnessRun = witnessRun catalog.Scope; semanticScope = "whole-checked-graph"; activation = string catalog.Activation; units = units; regions = regions; proof = proof |}
     File.WriteAllText(path, JsonSerializer.Serialize(manifest, JsonSerializerOptions(WriteIndented = true)))

@@ -1,8 +1,34 @@
 # Clef and Composer architecture checkpoint
 
-Updated on 2026-09-28 after the owner pushed reservation work at clef `ac4139f` and Composer `0e96ac2`. The uncommitted continuation bounds initializer ownership evidence construction: a shared branch fixture now records 40 distinct dependencies instead of building 20,479 entries. Thirteen new source regressions pass; full Clef is 1,644/1,864 with the same 220 failures, and the other suites retain their preceding results. Four complete narrow gate outputs are unchanged. The fresh census remains 1/51 native with one sequence timeout; an isolated same-limit rerun completes in 328.23 seconds with unchanged source errors. 04a still stops at writable artifact admission; no lifetime, global O(n) or native coverage claim is added. Exact evidence is `/home/hhh/.codex/work/clef-2026-09-28-bounded-ownership/after/`; remaining source/preservation work is in the [coverage sentinel](FidelityHello_Progress_Sentinel.md). Complete F/C acceptance remains unestablished. Earlier sections retain their dated evidence. Design authority remains in the [named documents](#design-authority-for-this-work).
+## Bounded native and incremental continuation — September 30
+
+Original 04a now matches its native stdout/exit oracle for program environments
+with one copied integer or Boolean field. The 04d project edit retains the unchanged
+scalar witness and actual object while rebuilding the changed scalar and common
+region. Fresh project checks retain no promise of common-object reuse.
+
+Baker owns region identity, complete premises and authorized source occurrences
+in PSG schema 6; publication copies them and Alex composes passively.
+Each accepted generation checks the complete source, MLIR and artifact proofs.
+LLVM code generation remains an explicit trusted boundary. This establishes
+bounded selective reuse, not selective Baker execution or complete F/C parity.
+
+See [current measurements](FidelityHello_Progress_Sentinel.md#current-measured-position--september-30),
+[project-session contract](Incremental_Project_Sessions.md) and
+[parity evidence](/home/hhh/.codex/work/clef-2026-09-30-parity/incremental/AUDIT.txt).
+The following dated results retain their historical scope.
+
+## Callable-slot continuation — September 29
+
+Updated on 2026-09-29 over clef `e514627` and Composer `bd6d234`. The uncommitted continuation retains required callable-slot initialization-order premises in Baker, with explicit pending state when the complete read scope is unavailable. Failing tests preceded the forward-alias and omitted-use fixes. The owner approved Baker source premises, supported finite cvc5 conditions and separate reusable Rocq resource laws for this bounded slice. Full Clef is 1,659/1,879 with the same 220 failures; PSG is 91/91, Alex 219/219 and Composer 307/317 with the same ten failures. 04a adds four order claims, all discharged in both forms (138 total), and still stops at writable artifact admission. Captured lifetime and lowering preservation remain unestablished; no native coverage gain follows. Exact evidence is `/home/hhh/.codex/work/clef-2026-09-29-closure-lifetime/after/`; the [coverage sentinel](FidelityHello_Progress_Sentinel.md) records the narrow gate differences and next contract. Complete F/C acceptance remains unestablished. Earlier sections retain their dated evidence. Design authority remains in the [named documents](#design-authority-for-this-work).
 
 `work/` below is `/home/hhh/.claude/projects/-home-hhh-repos-clef/work/`, the permanent directory of earlier briefs, gates and evidence. `audit/` is `/home/hhh/.codex/audits/clef-2026-09-28/`. `current/` is `/home/hhh/.codex/work/clef-2026-09-28-part2/`, the current baseline, focused tests, full gates and manifest evidence. `handoff/` is `/home/hhh/.codex/handoffs/clef-2026-09-28/`. These directories are outside every repository.
+
+The September 29 manifest run completes all 51 entries in 476.1 seconds with
+1/51 native passes and no timeouts. Forty-four diagnostic multisets match the
+reference exactly; seven differ only by verified generated-identity renaming.
+The sequence sample finishes with the same 1,633 source errors as the preceding
+isolated run. These measurements add no native coverage or complete F/C claim.
 
 ## Coverage recovery continuation, September 28 (preceding cohort)
 

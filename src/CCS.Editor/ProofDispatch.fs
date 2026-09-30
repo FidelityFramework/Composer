@@ -10,12 +10,12 @@ type ProofResult = {
     State: string
     Detail: string
     Solver: string
-    QueryHash: string
+    QueryHash: string option
 }
 
 module ProofDispatch =
     /// Refutation-style source obligations only. This does not attest to lowering.
-    let checkAsync (solver: string) (obligation: ObligationView) (cancellation: CancellationToken) = task {
+    let private checkReadyAsync (solver: string) (obligation: ObligationView) (query: string) (cancellation: CancellationToken) = task {
         use solverProcess = new Process()
         solverProcess.StartInfo <- ProcessStartInfo(solver)
         solverProcess.StartInfo.UseShellExecute <- false
@@ -33,7 +33,7 @@ module ProofDispatch =
             else
                 let output = solverProcess.StandardOutput.ReadToEndAsync(limit.Token)
                 let errors = solverProcess.StandardError.ReadToEndAsync(limit.Token)
-                do! solverProcess.StandardInput.WriteLineAsync(obligation.SmtLib.AsMemory(), limit.Token)
+                do! solverProcess.StandardInput.WriteLineAsync(query.AsMemory(), limit.Token)
                 solverProcess.StandardInput.Close()
                 do! solverProcess.WaitForExitAsync(limit.Token)
                 let! stdout = output
@@ -55,4 +55,14 @@ module ProofDispatch =
         | ex ->
             try if not solverProcess.HasExited then solverProcess.Kill(true) with _ -> ()
             return result "error" ex.Message
+    }
+
+    let checkAsync (solver: string) (obligation: ObligationView) (cancellation: CancellationToken) = task {
+        cancellation.ThrowIfCancellationRequested()
+        match obligation.SmtLib with
+        | Some query -> return! checkReadyAsync solver obligation query cancellation
+        | None ->
+            return { State = "unavailable"
+                     Detail = "Required source premises are unavailable: " + String.concat "; " obligation.MissingPremises
+                     Solver = solver; QueryHash = None }
     }
