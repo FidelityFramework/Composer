@@ -92,6 +92,56 @@ outside the repository under `/home/hhh/.codex/work/clef-2026-09-30-coverage/`
 and the preceding `clef-2026-09-30-proof-scope/` archive.
 Complete F/C parity remains unestablished.
 
+## Named Composer acceptance blockers — September 30 investigation
+
+The observer checkpoint's complete run passed **342/352** and failed the ten
+cases below. An unchanged failing-name set establishes no added regressions in
+that run; it does not make the failures acceptable. All four groups concern the
+compiler's current remit. Several stop in fixture setup, before the integrity
+assertions named by the tests can execute.
+
+| Baseline group | Actual failure and consequence | Owning repair |
+| --- | --- | --- |
+| Six `ProgramSequencePatternTests` cases | Complete source checking fails before Alex. The untruncated probe finds 12 generated continuation-PC bindings/references without value ranges, two dependent dispatch-carrier errors, and missing memory/spatial domains. Platform resolution has no findings. Template allocation identity, forwarding without replay and four authority-refusal assertions are unexercised. | Baker must retain the exact finite control range at construction and validate initialization, writes and reads before numeric settlement. |
+| Two `SequenceBoundaryTests` cases | Guarded-loop and delegation fixtures fail complete source checking before provenance and frame-less-refusal assertions. Both expose the numeric problem; delegation also has three independent residence/copy refusals. | Sequence numeric construction first; diagnose allocation/activation and fresh-copy authority separately. Later placement cannot excuse missing lifetime premises. |
+| `StringBoundaryTests`, `toBytes` | Source checks and proof dispatch succeed, but Alex rejects two adaptations. Baker's store operands name guarded blocks 230/277 while their exact numeric meets name resulting reads 314/336. Mutation-isolation execution and MLIR verification are not reached. | Baker's memory/copy settlement must consistently name the actual value and retain the original guarded evaluation and its participants. |
+| `StringComparisonWitnessTests`, `alias` | Source checks and proof dispatch succeed. Call 105 holds `i64`; transparent block 106 forwards it, but its numeric publication independently requires `i8`. Alex's result-carrier gate refuses. | Baker's transparent-block carrier selection must preserve the actual result carrier; Alex must retain its strict comparison. |
+
+The exact failing names under `Alex.Tests` are:
+
+- `ProgramSequencePatternTests.program references read exact template code and allocation without replaying formation`
+- `ProgramSequencePatternTests.program binding forwards the actual witnessed pair without allocation or replay`
+- `ProgramSequencePatternTests.program sequence references refuse changed authority or occurrence without emitting operations`, with `defect: "storage"`, `"startup"`, `"foreign-focus"`, and `"foreign-graph"` (four cases).
+- `SequenceBoundaryTests.checked delegation retains origin and ownership without authorizing frame-less witnessing`
+- `SequenceBoundaryTests.checked guarded loop retains evaluation facts without authorizing frame-less witnessing`
+- `StringBoundaryTests.actual string conversions retain independent snapshot storage before subsequent mutation`, with `direction: "toBytes"`.
+- `StringComparisonWitnessTests.actual registry witnesses source string extents through callable forms`, with `form: "alias"`.
+
+The nodes above are occurrences already present in the PSG. This failure is not
+Alex inventing graph identities. The separate current SSA naming arrangement
+and the owner's requirement for stable settled regions with legal internal
+renumbering are recorded in the
+[incremental assignment contract](Nanopass_Incremental_Contract_Direction.md#27-source-owned-value-assignment-and-legal-local-renumbering).
+
+[Baseline results](/home/hhh/.codex/work/clef-2026-09-30-lazy/llvm-observer/final/composer.trx)
+and complete diagnostic probes under
+`/home/hhh/.codex/work/clef-2026-09-30-lazy/llvm-observer/failure-triage/`
+retain the exact failures. Twelve new counter/memory source cases were run and
+failed before their repairs; the original failing Composer alias test and its
+frozen graph probe establish the transparent-carrier defect.
+
+At the requested commit checkpoint, all ten original Composer cases have passed
+their focused checks; the latest sequence-only run is **8/8**. The stronger Clef
+residence/ingress run is **66/67**, with one new positive regression still failing:
+`Program delegation retains exact ordered global read and current slot residence`.
+Complete checking accepts that source, but re-reading the final graph refuses
+the persistent-frame write at node 236 (`StoredAt`), leaving the expected program
+sequence instance rows absent. Its negative variants are not accepted as
+discriminating evidence until the unchanged baseline re-read succeeds. This is
+unfinished Baker residence work, not an accepted fixture exception. The four full
+suites and new native distribution validation remain unrun for this checkpoint;
+Bozzetto continues to use the preceding pinned compiler.
+
 ## Historical measured position — September 29
 
 The September 29 complete census compiled and ran **1 of 51** manifest

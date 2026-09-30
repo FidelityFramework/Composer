@@ -391,6 +391,15 @@ Support must include complete lookup/bucket membership and negative observations
   unsupported uses. Existing participant edges do not establish that these
   censuses were complete for a later revision.
 
+The September 30 delegation repair makes that last distinction concrete.
+`SequenceProgramBorrow` retains ordered startup and exact program-read support;
+`SequenceSlotBorrow` retains validated current continuation accesses. Their
+admission still checks every relevant writer, reader and storage capture in the
+current graph. Positive participant lists alone do not record the absence of an
+extra consumer or unknown capture. These rows therefore support full source
+revalidation; selective proof reuse must additionally retain and invalidate the
+complete-use and absence dependencies described above.
+
 The first bounded implementation should accept a **validated edit transaction
 against a retained CCS checked revision**, initially a scalar literal replacement
 inside a closed monomorphic pure body whose logical type and dimensions, lexical
@@ -543,6 +552,68 @@ baseline, with no inferred percentage from core count or reused-node count. A
 failure or missing comparison remains visible in the evaluation and cannot supply
 a performance claim. The fresh full run is the independent correctness oracle;
 its work must not produce the incremental candidate under measurement.
+
+### 2.7 Source-owned value assignment and legal local renumbering
+
+Owner clarification, September 30: **stability belongs to settled regions and
+their interfaces. An invalidated region may legally relabel or renumber its
+internal SSA values.** That work must not renumber or re-witness an unrelated
+settled region. Changed interfaces propagate invalidation through their actual
+dependencies. This does not require immortal global SSA numbers or an append-only
+assignment table.
+
+Baker's `SSAAssignment` responsibility must be an idempotent nanopass over the
+current settled graph and explicit prior-to-current correspondence. Repeating
+the same inputs produces the same assignments without new graph citizens or
+duplicate rewrite records. Publication copies completed facts; Alex consumes
+them. Keep four concerns distinct:
+
+- **Identity:** region, owned occurrence and semantic value role identify what a
+  value belongs to. Revision-local `NodeId` is its current address. Retention
+  needs source/rewrite correspondence, not matching spelling, line numbers or
+  equal subtrees. Clones and specialization instances retain distinct scope and
+  instance paths, ordered incidence and multiplicity.
+- **Representation:** dimensional type, carrier, ABI components and exact meets
+  describe the current transport. An unchanged identity cannot preserve a stale
+  width, adaptation or proof. A forwarded value and its enclosing evaluation
+  remain connected without dropping guards or replaying effects.
+- **Placement:** owner, activation, demand and ordered def/use premises establish
+  where the definition is valid. Moving a value across control, capture or effect
+  boundaries requires renewed placement and dominance evidence.
+- **Names:** a rebuilt region may enumerate internal labels afresh. Baker-owned
+  correspondence binds its current imports/exports to the validated typed
+  boundary. That local renumbering must not disturb retained regions.
+
+Deletion, lost support, changed aliases or failed settlement retract assignments
+and dependent evidence. Historical nodes are retained history, not current
+executable authority. Unsupported correspondence remains unresolved; full source
+checking stays the reference until incremental dependency coverage is complete.
+
+Current implementation is narrower. PSG `NodeId` is revision-local. Baker settles
+`CallableEmission` alias endpoints and argument components, and
+`WitnessSegmentation` supplies bounded scalar region membership, dependencies
+and fingerprints independent of raw node numbering. Alex's `SelectiveTraversal`
+rebinds retained scalar operations to current occurrences. However,
+[`Values.fs`](../../Alex/src/Alex/Traversal/Values.fs) still derives names from
+node/role ordinals; there is no published general Baker assignment/correspondence
+ledger. Current scalar reuse does not establish incremental source saturation or
+the complete assignment contract described here.
+
+Acceptance must distinguish these cases:
+
+1. Repeat assignment, then insert unrelated syntax: unchanged region interfaces,
+   witnesses and objects persist without duplicated assignments or effects.
+2. Renumber an edited region internally while retaining its typed boundary:
+   current mappings and native behavior validate; an independent region remains
+   unwitnessed and its object bytes unchanged.
+3. Keep occurrence identity but change a carrier, ABI component or meet:
+   dependent assignments and proof claims invalidate; old receipts refuse.
+4. Clone a body into distinct scopes or move a read across a branch/write:
+   multiplicity and current placement prevent cross-scope reuse and early reads.
+5. Delete an export or break a premise, then repair it: obsolete assignments and
+   current execution are withdrawn; recovery publishes only newly justified facts.
+
+These are required checks, not a claim that the general mechanism exists today.
 
 ## 3. Direction for nanopass input and output
 

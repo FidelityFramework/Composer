@@ -135,6 +135,7 @@ let ``program binding forwards the actual witnessed pair without allocation or r
 [<InlineData("foreign-graph")>]
 let ``program sequence references refuse changed authority or occurrence without emitting operations`` defect =
     let original = SequenceProgramFixture.direct ()
+    let originalRevision = publish original
     let binding = SequenceProgramFixture.binding "first" original
     let reference = original.Nodes.Values |> Seq.find (fun node ->
         node.IsReachable && match node.Kind with SemanticKind.VarRef(_, Some source) -> source = binding.Id | _ -> false)
@@ -143,15 +144,43 @@ let ``program sequence references refuse changed authority or occurrence without
         | "storage" -> { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.SequenceProgramStorage) }
         | "startup" -> { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.ProgramValue) }
         | _ -> original
-    // An edited source is prepared again; each graph reaches the Pattern as the
-    // revision published from it, and a foreign graph is another revision.
-    let revision = (if obj.ReferenceEquals(graph, original) then graph else prepareSource graph) |> publish
+    let revision =
+        match defect with
+        | "storage" | "startup" ->
+            // Withdrawing source authority must not produce a new revision.
+            // Both stale publication and a real source re-preparation refuse.
+            match tryPublish graph with
+            | Result.Error reason -> Assert.Contains("source republication", reason)
+            | Result.Ok _ -> failwith "Changed program authority retained a published revision."
+            let refusal = Assert.Throws<System.Exception>(fun () -> prepareSource graph |> publish |> ignore)
+            Assert.Contains("Writable program inventory does not retain its current source authority.", refusal.Message)
+            // Independently exercise the passive reader with its published
+            // authority row withdrawn. Alex must not reconstruct that row from
+            // startup, source edges or an already known sequence shape.
+            let storage = originalRevision.Emission.Storage
+            Assert.True(storage.SequencePrograms.ContainsKey(psg binding.Id))
+            Assert.True(storage.Startup.IsSome)
+            let withdrawn =
+                { storage with
+                    SequencePrograms = storage.SequencePrograms.Remove(psg binding.Id)
+                    Startup = if defect = "startup" then None else storage.Startup }
+            { originalRevision with Emission = { originalRevision.Emission with Storage = withdrawn } }
+        | _ -> originalRevision
     let accumulator = MLIRAccumulator.empty ()
     let originalCtx = context revision (psg reference.Id) accumulator
     let ctx = if defect = "foreign-graph" then { originalCtx with Graph = { graph with Edges = List.rev graph.Edges } |> prepareSource |> publish } else originalCtx
     let position = if defect = "foreign-focus" then Zipper.create revision (psg binding.Id) |> Option.get else ctx.Zipper
     match matchAt (Alex.Patterns.SequencePatterns.pProgramSequenceReference ctx (psg binding.Id)) position 64 accumulator with
-    | Result.Error _ -> ()
+    | Result.Error reason ->
+        if defect = "storage" || defect = "startup" then
+            Assert.Contains("Program sequence lacks its source-published instance and storage authority.", reason)
     | result -> failwithf "Expected source authority refusal: %A" result
     Assert.Empty accumulator.AllOps
+    Assert.Empty accumulator.NodeAssoc
+    Assert.Empty accumulator.SequenceAssoc
+    Assert.Empty accumulator.SSATypes
+    Assert.Empty accumulator.EmittedDefinitions
+    Assert.Empty accumulator.EmittedStaticGlobals
     Assert.Empty(MLIRAccumulator.drainPendingStaticGlobals accumulator)
+    Assert.Empty ctx.TraversalVisited.Value
+    Assert.Empty ctx.GlobalVisited.Value

@@ -44,15 +44,39 @@ let private observe (position: Zipper.PSGZipper) =
     Assert.Empty(operands.PendingStaticGlobals)
     output.Result
 
-let private focusWithin (graph: SemanticGraph) owner site =
-    let rec pathToOwner id path =
-        if id = owner then path
-        else
-            let parent = graph.Nodes[id].Parent |> require "Sequence site lost its structural parent"
-            pathToOwner parent (id :: path)
-    // The checked source reaches the witness as the one revision published from it.
-    let root = Zipper.create (publish graph) (psg owner) |> require "Missing checked sequence owner"
-    pathToOwner site [] |> List.fold (fun position child -> atChild (psg child) position) root
+let private retainedYield (graph: SemanticGraph) owner site =
+    let generator = match graph.Nodes[owner].Kind with
+                    | SemanticKind.SeqExpr(generator, _) -> generator
+                    | _ -> failwith "Retained yield lost its sequence owner."
+    let payload = match graph.Nodes[site].Kind with
+                  | SemanticKind.Yield payload -> payload
+                  | _ -> failwith "Expected the retained source yield."
+    let state = graph.Edges |> List.choose (fun edge ->
+        match edge.Role with
+        | EdgeRole.SuspensionCut state when edge.Target = site ->
+            Assert.Equal<NodeId list>([owner; generator; payload], edge.Sources)
+            Some state
+        | _ -> None) |> Assert.Single
+    let resume = graph.Edges |> List.filter (fun edge ->
+        edge.Role = EdgeRole.SuspensionResume state && edge.Sources = [owner; generator; site]) |> Assert.Single
+    let rec descendants seen id =
+        if Set.contains id seen then seen
+        else graph.Nodes[id].Children |> List.fold descendants (Set.add id seen)
+    let current = descendants Set.empty generator
+    Assert.Contains(resume.Target, current)
+    Assert.DoesNotContain(site, current)
+    let revision = publish graph
+    Assert.True(revision.Emission.Storage.Sequences.ContainsKey(psg owner))
+    let frame = revision.Codata.ContinuationFrames[psg owner]
+    Assert.Equal(psg owner, frame.Owner)
+    Assert.Equal(psg generator, frame.Generator)
+    Assert.Contains(state, frame.ResumeStates)
+    Assert.False(revision.Nodes[psg site].IsReachable)
+    // The raw Yield is retained source history tied to the current machine
+    // above. Its old Parent chain is not an executable zipper path. Observe
+    // that actual resident node directly: provenance and even a recalled SSA
+    // cannot authorize replaying it or reconstructing its continuation.
+    Zipper.create revision (psg site) |> require "Missing retained source yield"
 
 [<Fact>]
 let ``checked delegation retains origin and ownership without authorizing frame-less witnessing`` () =
@@ -90,8 +114,8 @@ let main _ = ignore outer; 0
             | kind -> failwithf "Delegated yield has no sequence owner: %A" kind
             owner
         | sources -> failwithf "Delegated yield lost its owner/generator: %A" sources
-    let position = focusWithin graph owner origin.Target
-    Assert.NotEmpty(position.Path)
+    let position = retainedYield graph owner origin.Target
+    Assert.Empty(position.Path)
     match observe position with
     | TRError diagnostic ->
         Assert.Equal("Yield requires Baker-settled suspension segments, frame and resumption; delimiter ownership alone is insufficient", diagnostic.Message)
@@ -130,8 +154,16 @@ let main _ = ignore (outer true); 0
     Assert.Equal<NodeId list>([owner; payload], ready.Sources)
     let resume = flow site.Id EvaluationPort.Ready EvaluationPort.Exit EvaluationTransfer.Resume
     Assert.Equal<NodeId list>([owner], resume.Sources)
+    // Complete settlement retains the source loop and constructs a runtime
+    // dispatch loop. These assertions concern this owner's source evaluation.
     let loop = graph.Nodes.Values |> Seq.filter (fun node ->
-        match node.Kind with SemanticKind.WhileLoop _ -> true | _ -> false) |> Assert.Single
+        match node.Kind with
+        | SemanticKind.WhileLoop _ ->
+            facts |> List.exists (fun edge ->
+                edge.Target = node.Id &&
+                edge.Role = EdgeRole.EvaluationFlow(EvaluationPort.OperandExit 1, EvaluationPort.OperandEntry 0, EvaluationTransfer.Continue) &&
+                (edge.Sources |> List.tryHead) = Some owner)
+        | _ -> false) |> Assert.Single
     match loop.Kind with
     | SemanticKind.WhileLoop(guard, body) ->
         let back = flow loop.Id (EvaluationPort.OperandExit 1) (EvaluationPort.OperandEntry 0) EvaluationTransfer.Continue
@@ -139,8 +171,8 @@ let main _ = ignore (outer true); 0
         flow loop.Id (EvaluationPort.OperandExit 0) (EvaluationPort.OperandEntry 1) EvaluationTransfer.WhenTrue |> ignore
         flow loop.Id (EvaluationPort.OperandExit 0) EvaluationPort.Ready EvaluationTransfer.WhenFalse |> ignore
     | _ -> failwith "Missing loop"
-    let position = focusWithin graph owner site.Id
-    Assert.NotEmpty(position.Path)
+    let position = retainedYield graph owner site.Id
+    Assert.Empty(position.Path)
     match observe position with
     | TRError diagnostic ->
         Assert.Equal("Yield requires Baker-settled suspension segments, frame and resumption; delimiter ownership alone is insufficient", diagnostic.Message)
