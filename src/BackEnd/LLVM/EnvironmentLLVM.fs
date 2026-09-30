@@ -19,8 +19,23 @@ type Operand =
     | Unknown
     | Computed of int
 
-type Instruction = { Index: int; Opcode: int; Bits: int; Alignment: int; Operands: Operand list; Callee: string option; CallTarget: Operand option }
-type Function = { Symbol: string; ParameterCount: int; Blocks: int; Instructions: Instruction list }
+/// Native type observations, not inferred storage layouts. Spelling retains
+/// types outside the scalar subset without assigning them a convenient width.
+type MemoryType = { Kind: int; IntegerBits: int option; Spelling: string }
+type PhiIncoming = { Value: Operand; Predecessor: int }
+type Instruction = {
+    Index: int; Block: int; Opcode: int; Bits: int; Alignment: int
+    Operands: Operand list; Callee: string option; CallTarget: Operand option
+    BranchCondition: Operand option; PhiIncoming: PhiIncoming list
+    MemoryType: MemoryType option; AddressSpace: uint32 option; InBounds: bool option
+}
+// This inventory does not certify execution. BranchCondition is specific to
+// br; InBounds is not a complete GEP flag inventory. AddressSpace describes
+// scalar alloca/GEP results only, and None never means address space zero.
+/// IDs are function-local ordinals. Successor order comes from LLVM's
+/// terminator API; conditional branches retain true then false destinations.
+type Block = { Index: int; Instructions: int list; Terminator: int; Successors: int list }
+type Function = { Symbol: string; ParameterCount: int; Blocks: int; Instructions: Instruction list; ControlFlow: Block list }
 type Image = { Sha256: string; DataLayout: string; Functions: Function list; GlobalReferences: string list }
 
 module private C =
@@ -67,6 +82,22 @@ module private C =
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMGetNextBasicBlock(nativeint block)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetBasicBlockTerminator(nativeint block)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern uint32 LLVMGetNumSuccessors(nativeint terminator)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetSuccessor(nativeint terminator, uint32 index)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern int LLVMIsConditional(nativeint branch)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetCondition(nativeint branch)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern uint32 LLVMCountIncoming(nativeint phi)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetIncomingValue(nativeint phi, uint32 index)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetIncomingBlock(nativeint phi, uint32 index)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMGetFirstInstruction(nativeint block)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMGetNextInstruction(nativeint instruction)
@@ -88,6 +119,16 @@ module private C =
     extern int LLVMGetTypeKind(nativeint ty)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern uint32 LLVMGetIntTypeWidth(nativeint ty)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMPrintTypeToString(nativeint ty)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern uint32 LLVMGetPointerAddressSpace(nativeint ty)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetAllocatedType(nativeint instruction)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetGEPSourceElementType(nativeint instruction)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern int LLVMIsInBounds(nativeint instruction)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMIsAGlobalValue(nativeint value)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
@@ -130,6 +171,16 @@ let observe path : Result<Image, string> =
             let bits value =
                 let ty = C.LLVMTypeOf value
                 if C.LLVMGetTypeKind ty = 8 then int(C.LLVMGetIntTypeWidth ty) else 0
+            let memoryType ty =
+                let kind = C.LLVMGetTypeKind ty
+                let printed = C.LLVMPrintTypeToString ty
+                if printed = 0n then invalidOp "Cannot observe LLVM memory element type."
+                try
+                    let spelling = Marshal.PtrToStringUTF8 printed
+                    if spelling.Length > 65536 then invalidOp "LLVM memory element type exceeds bounded observation."
+                    { Kind = kind; IntegerBits = if kind = 8 then Some(int(C.LLVMGetIntTypeWidth ty)) else None
+                      Spelling = spelling }
+                finally C.LLVMDisposeMessage printed
             if C.LLVMGetFirstGlobalAlias llvmModule <> 0n || C.LLVMGetFirstGlobalIFunc llvmModule <> 0n then
                 invalidOp "Global aliases and indirect-function exports require separate environment correspondence."
             let rec globalReferences depth value =
@@ -141,9 +192,19 @@ let observe path : Result<Image, string> =
             let functions = chain (C.LLVMGetFirstFunction llvmModule) C.LLVMGetNextFunction |> List.choose (fun fn ->
                 let blocks = chain (C.LLVMGetFirstBasicBlock fn) C.LLVMGetNextBasicBlock
                 if blocks.IsEmpty then None else
-                let instructions = blocks |> List.collect (fun block -> chain (C.LLVMGetFirstInstruction block) C.LLVMGetNextInstruction)
+                let blockIds = blocks |> List.mapi (fun index block -> block, index) |> Map.ofList
+                let blockId block = blockIds.TryFind block |> Option.defaultWith (fun () -> invalidOp "LLVM control edge leaves its observed function.")
+                let blockInstructions = blocks |> List.map (fun block -> chain (C.LLVMGetFirstInstruction block) C.LLVMGetNextInstruction)
+                let instructions = List.concat blockInstructions
                 if instructions.Length > 100000 then invalidOp "Function exceeds bounded instruction observation."
                 let instructionIds = instructions |> List.mapi (fun index value -> value, index) |> Map.ofList
+                let instructionBlocks = blockInstructions |> List.mapi (fun block values -> values |> List.map (fun value -> value, block)) |> List.concat |> Map.ofList
+                let controlFlow = blocks |> List.mapi (fun index block ->
+                    let terminator = C.LLVMGetBasicBlockTerminator block
+                    if terminator = 0n then invalidOp "Observed LLVM block has no terminator."
+                    { Index = index; Instructions = blockInstructions[index] |> List.map (fun value -> instructionIds[value])
+                      Terminator = instructionIds[terminator]
+                      Successors = [for ordinal in 0 .. int(C.LLVMGetNumSuccessors terminator) - 1 -> blockId (C.LLVMGetSuccessor(terminator, uint32 ordinal))] })
                 let parameters = [0 .. int(C.LLVMCountParams fn) - 1] |> List.map (fun index -> C.LLVMGetParam(fn, uint32 index), index) |> Map.ofList
                 let rec operand depth value =
                     if depth > 32 then invalidOp "LLVM aggregate exceeds bounded operand observation."
@@ -168,11 +229,23 @@ let observe path : Result<Image, string> =
                     let opcode = C.LLVMGetInstructionOpcode instruction
                     let count = if opcode = 45 then int(C.LLVMGetNumArgOperands instruction) else C.LLVMGetNumOperands instruction
                     let operands = [for i in 0 .. count - 1 -> operand 0 (C.LLVMGetOperand(instruction, uint32 i))]
-                    { Index = index; Opcode = opcode; Bits = (if opcode = 28 then bits (C.LLVMGetOperand(instruction, 0u)) else bits instruction)
-                      Alignment = (if opcode = 27 || opcode = 28 then int(C.LLVMGetAlignment instruction) else 0)
+                    { Index = index; Block = instructionBlocks[instruction]; Opcode = opcode; Bits = (if opcode = 28 then bits (C.LLVMGetOperand(instruction, 0u)) else bits instruction)
+                      Alignment = (if opcode = 26 || opcode = 27 || opcode = 28 then int(C.LLVMGetAlignment instruction) else 0)
                       Operands = operands; Callee = if opcode = 45 then Some(name (C.LLVMGetCalledValue instruction)) else None
-                      CallTarget = if opcode = 45 then Some(operand 0 (C.LLVMGetCalledValue instruction)) else None })
-                Some { Symbol = name fn; ParameterCount = parameters.Count; Blocks = blocks.Length; Instructions = rows })
+                      CallTarget = if opcode = 45 then Some(operand 0 (C.LLVMGetCalledValue instruction)) else None
+                      BranchCondition = if opcode = 2 && C.LLVMIsConditional instruction <> 0 then Some(operand 0 (C.LLVMGetCondition instruction)) else None
+                      PhiIncoming = if opcode = 44 then
+                                        [for ordinal in 0 .. int(C.LLVMCountIncoming instruction) - 1 ->
+                                            { Value = operand 0 (C.LLVMGetIncomingValue(instruction, uint32 ordinal))
+                                              Predecessor = blockId (C.LLVMGetIncomingBlock(instruction, uint32 ordinal)) }]
+                                    else []
+                      MemoryType = if opcode = 26 then Some(memoryType (C.LLVMGetAllocatedType instruction))
+                                   elif opcode = 29 then Some(memoryType (C.LLVMGetGEPSourceElementType instruction)) else None
+                      AddressSpace = if (opcode = 26 || opcode = 29) && C.LLVMGetTypeKind(C.LLVMTypeOf instruction) = 12 then
+                                         Some(C.LLVMGetPointerAddressSpace(C.LLVMTypeOf instruction))
+                                     else None
+                      InBounds = if opcode = 29 then Some(C.LLVMIsInBounds instruction <> 0) else None })
+                Some { Symbol = name fn; ParameterCount = parameters.Count; Blocks = blocks.Length; Instructions = rows; ControlFlow = controlFlow })
             if hash path <> before then invalidOp "Bitcode changed during observation."
             Ok { Sha256 = before; DataLayout = layout; Functions = functions; GlobalReferences = references }
         finally
