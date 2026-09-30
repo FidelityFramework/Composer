@@ -56,6 +56,8 @@ own execution integration; [F-11](PRDs/F-11-NumericSelection.md) and
 
 ### Current repository responsibilities
 
+The [September 30 incremental proof model](Proof_Composition_Architecture.md#incremental-proof-scope--september-30-model) owns dependency grouping, cross-tier invalidation and the required full-dispatch comparison before proof reuse. Under that proposed model, Lattice must present Baker-owned coverage and current/provisional/pending evidence, without inferring an unaffected scope from unchanged query text. REPL/HMR activation additionally requires current execution admission and the owning state-transition/code-lifetime contracts. The existing generation-local editor query cache and the project host's witness/object reuse do not establish cross-revision proof reuse.
+
 The [multi-core CPU plan](./multi-core-cpu.md) uses HelloWayland to exercise
 compiler-derived dispatch-region evidence as Ariel develops. Its proposed bounds,
 ownership and retirement results belong to the same compiler-owned projection;

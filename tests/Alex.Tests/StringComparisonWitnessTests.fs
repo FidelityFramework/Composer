@@ -1,6 +1,7 @@
 module Alex.Tests.StringComparisonWitnessTests
 
 open Xunit
+open Clef.Compiler.NativeTypedTree.NativeTypes
 open Clef.Compiler.PSGSaturation.SemanticGraph.Types
 open Alex.Dialects.Core.Types
 module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
@@ -57,7 +58,25 @@ let ``actual registry witnesses source string comparison lengths guards and byte
     Assert.Equal((if lengthOnly then 0 else 2),boundary.ByteViews.Count)
     Assert.Empty boundary.Imports
     Assert.Empty boundary.IntrinsicWrites
-    if category="selected" then Assert.Contains(boundary.ByteViews.Values,fun view -> view.StaticOrigins.IsEmpty)
+    if category="selected" then
+        let yes, no =
+            graph.Nodes.Values |> Seq.choose (fun node ->
+                match node.Kind with
+                | SemanticKind.IfThenElse(_, yes, Some no) when Types.isStringType node.Type -> Some(yes, no)
+                | _ -> None) |> Assert.Single
+        Assert.Equal(SemanticKind.Literal(Clef.Compiler.NativeTypedTree.NativeTypes.NativeLiteral.String "a\000b"), graph.Nodes[yes].Kind)
+        Assert.Equal(SemanticKind.Literal(Clef.Compiler.NativeTypedTree.NativeTypes.NativeLiteral.String "a\000c"), graph.Nodes[no].Kind)
+        let construction = Clef.Compiler.Baker.Recipes.StringComparisonRecipes.constructions graph |> Assert.Single
+        Assert.True(Clef.Compiler.Baker.Recipes.StringComparisonRecipes.validStructure graph construction)
+        let view, extent = boundary.ByteViews[construction.LeftView], boundary.StringExtents[construction.LeftLength]
+        let origins = Map.ofList [yes, 3I; no, 3I]
+        Assert.Equal<Map<NodeId, bigint>>(origins, view.StaticOrigins)
+        Assert.Equal<Map<NodeId, bigint>>(origins, extent.StaticOrigins)
+        Assert.Equal(construction.LeftSource, view.Source)
+        Assert.Equal(construction.LeftSource, view.ExtentSource)
+        Assert.Equal(view.Source, extent.Source)
+        Assert.Equal(view.ExtentSource, extent.ExtentSource)
+        Assert.DoesNotContain(view.ExtentSource, origins.Keys)
     let reads = memory.Operations.Values |> Seq.choose (function MemoryWitnessOperation.ArrayAccess read -> Some read | _ -> None) |> Seq.toList
     Assert.Equal((if lengthOnly then 0 else 2),reads.Length)
     let revision = Fixtures.publishWith graph.Platform.Value graph

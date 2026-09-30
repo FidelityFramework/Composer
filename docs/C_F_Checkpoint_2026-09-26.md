@@ -8,7 +8,8 @@ scalar witness and actual object while rebuilding the changed scalar and common
 region. Fresh project checks retain no promise of common-object reuse.
 
 Baker owns region identity, complete premises and authorized source occurrences
-in PSG schema 6; publication copies them and Alex composes passively.
+in PSG schema 7; publication copies them and Alex composes passively. Schema 7
+adds the source lazy-string origin's exact relation and declaration-root premises.
 Each accepted generation checks the complete source, MLIR and artifact proofs.
 LLVM code generation remains an explicit trusted boundary. This establishes
 bounded selective reuse, not selective Baker execution or complete F/C parity.
@@ -16,6 +17,10 @@ bounded selective reuse, not selective Baker execution or complete F/C parity.
 See [current measurements](FidelityHello_Progress_Sentinel.md#current-measured-position--september-30),
 [project-session contract](Incremental_Project_Sessions.md) and
 [parity evidence](/home/hhh/.codex/work/clef-2026-09-30-parity/incremental/AUDIT.txt).
+The later [proof-scope snapshot](incremental-compilation/2026-09-30-snapshot.md)
+records the unchanged broad failure sets, complete native census, source-owned
+dispatch inventory and conditional/lazy string-origin continuation. 14b clears
+its source-origin refusals but still fails artifact admission.
 The following dated results retain their historical scope.
 
 ## Callable-slot continuation — September 29

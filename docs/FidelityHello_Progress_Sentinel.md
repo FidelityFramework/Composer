@@ -21,17 +21,25 @@ The common region rebuilds on each fresh project check; every generation runs
 the complete current proof envelope. See [project sessions](Incremental_Project_Sessions.md)
 and [exact edit evidence](/home/hhh/.codex/work/clef-2026-09-30-parity/incremental/driver04d-after/accepted.tsv).
 
-Final Clef: **1,688/1,908**, same 220 failures; PSG **91/91**; Alex **225/225**.
-Composer full suite: **328/338**, same ten failing names (8m57s).
-All source hashes matched throughout validation; [source revisions and working changes](/home/hhh/.codex/work/clef-2026-09-30-parity/final/source-state/)
-identify the measured compiler. Final [census](/home/hhh/.codex/work/clef-2026-09-30-parity/census-comparison/summary.json):
+The proof-scope continuation's corrected full suites report Clef **1,739/1,959**,
+same 220 failing names; PSG **91/91**; Alex **225/225**; Composer **328/338**,
+same ten failing names. Compiler/test source hashes stayed fixed across validation;
+documentation was authored separately. The complete corrected census retains
 **3/52 native passes** (01, 04a, 04d), 49 compile failures, no skips/timeouts,
-476.8s: **2/51 legacy**, previously 1/51; 04d is new.
-Source diagnostics: 48 legacy samples unchanged; 14a **24→8**, 14b **11→2**,
-14_Lazy **106→81** (26 removed, one added formatter CCS8011 at `Format.clef:96`).
-That subtraction retains its baseline unbounded range; a now-finite input
-exposes the later diagnostic. The [final record](/home/hhh/.codex/work/clef-2026-09-30-parity/RESULTS.txt)
-includes the exact comparison and subsequent documentation-only changes.
+in 497.3s. All native oracles are unchanged. This remains **2/51 legacy** passes;
+04d was added in the preceding phase.
+
+Against that preceding census, 50 source-error multisets match exactly.
+14a improves **8→6**, and 14b **2→0**, with no added source errors. 14b now reaches
+the native artifact refusal: only one closed scalar environment schema is admitted.
+It does not yet execute. `16_SeqOperations` completes in 321.72s with its unchanged
+1,633 source errors. The timing is a validation-run observation, not a controlled
+speed comparison.
+
+The [compact incremental snapshot](incremental-compilation/2026-09-30-snapshot.md)
+and [measurement walkthrough](incremental-compilation/method.md) explain current
+reuse, proof-dispatch ratios and integrity checks. Full development receipts remain
+outside the repository under `/home/hhh/.codex/work/clef-2026-09-30-proof-scope/`.
 Complete F/C parity remains unestablished.
 
 ## Historical measured position — September 29

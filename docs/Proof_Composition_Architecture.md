@@ -1,6 +1,6 @@
 # Proof composition and the Rocq toolchain
 
-**Status:** engineering design and tooling research, 2026-09-11. The existing compiler/editor proof slices are described in [Lattice integration](Lattice_Integration.md). The library integrations and composition gates below are proposed; upstream proofs do not establish their integration into Fidelity.
+**Status:** engineering design and tooling research, with the incremental proof model pinned on 2026-09-30. The existing compiler/editor proof slices are described in [Lattice integration](Lattice_Integration.md). The library integrations, selective proof reuse and composition gates below are proposed; upstream proofs do not establish their integration into Fidelity.
 
 ## Purpose and documentation ownership
 
@@ -149,6 +149,51 @@ performance measurements.
 The Clef Proofs view reports claim, participants, checked source version, premises, selected law, evidence kind and remaining host assumptions. Opening retained evidence must not rebuild the application. It should distinguish inference results, solver verdicts, emitted certificates and checked derivations. Hiding the display changes no checking obligation.
 
 External process orchestration is consistent with Composer's backend model. It does not require Python or shell scripts as a permanent integration layer, nor a Rocq runtime in the deployed application. Package licenses, notices and redistribution terms should be recorded for the revisions actually selected; invoking a tool out of process is not itself a licensing conclusion.
+
+## Incremental proof scope — September 30 model
+
+The [incremental compilation section](incremental-compilation/README.md) provides the reader introduction, measurement methodology and a dated snapshot with selected evidence behind this model. This section remains the authoritative design description.
+
+Proof invalidation follows complete semantic dependencies around Baker's computation regions. Baker authors the obligation, its joint premises and its coverage record in the PSG; publication copies them. Alex observes settled facts. Composer schedules their checks and admits current evidence. Neither a consumer's traversal of generic edges nor an unchanged query establishes dependency completeness.
+
+The admitted PSG revision is the authority for bounded compute and reuse decisions. Its maintained relationships, provenance and complete premises justify the scope of retained work. MLIR and LLVM provide realization facilities downstream of that authority; their availability does not itself establish semantic integrity. The supported witness and artifact correspondences remain part of current-generation acceptance.
+
+Keep three identities distinct: the obligation citizen/anchor names a claim in one revision; a canonical support identity describes its complete inputs across admitted renumbering; revision authority establishes their correspondence to the current source state. Retain the versioned canonical observations as well as their digest. Source locations and process-local node numbers are not universal stable keys, and a previous revision's receipt cannot simply be attached to a new revision.
+
+Each required obligation has exactly one coverage row. It records the formula, subject regions, complete ordered typed support observations, checking context, and grouping decision:
+
+| Group | Meaning for invalidation |
+|---|---|
+| Local(region) | The supported claim belongs to this source computation region, with its shared supports listed separately. |
+| Shared(region set) | A joint claim crosses these regions; an affected premise in any of them invalidates it. |
+| Global | A complete supported census or whole-program condition has global scope. |
+| Unclassified(reason) | The owner cannot yet establish a complete partition; require fresh full checking. |
+
+Support completeness and solver readiness remain separate. An unclassified partition can still have a valid formula requiring full discharge. `Pending` means semantic premises are unavailable. Neither supplies an empty dependency footprint. Obligation nodes outside the computation spine do not acquire a proof scope merely by residing in the common witness region. Mutually dependent claims must retain their admitted joint scope; they cannot authorize each other through circular cache hits.
+
+Invalidation includes values, types, roles, ordinal/group and source order, declaration contents, added or deleted participants, relevant absences and membership censuses, platform premises, laws and actual parameters, proof policy, encoding and implementation/tool identities. Include the implementation epoch if compiler methods may change in memory. Baker supplies these dependencies; an incomplete family stays conservatively unclassified.
+
+The four tier roles above remain unchanged. Tier does not select a checker or trust base. A theorem instance retains its law and premise dependencies; changes propagate to dependent instances across tiers. Track source proof, MLIR transcription/correspondence and lowered/linked artifact evidence separately from tier. Valid source evidence alone cannot authorize a changed realization.
+
+The intended dispatch unit is a batch of invalidated dependency groups, with independent solver scopes and their shared claims included. Semantic grouping does not require a process per claim. Reusable evidence must be validated against current observations and assembled with fresh results into a current, complete inventory. Unknown, timed-out, canceled and stale outcomes cannot supply success or prevent a later attempt with a suitable budget. Every required claim and artifact gate must pass before execution admission.
+
+The long-term execution goals include committed, resident process threads and compiler self-hosting. Preserve the ratio between changed semantic scope and repeated work across those host transitions. The present .NET/CLR implementation has host-runtime scheduling and lifecycle constraints; the dispatch experiment does not isolate their contribution or establish a performance ceiling. Resident execution and self-hosting need matched-workload measurements, with the same complete support and current-generation admission requirements.
+
+Lattice can publish versioned current results progressively while affected claims remain pending, and can prioritize interactive work. A REPL/HMR host may activate only the current accepted generation under the required proof profile and runtime transition contract. Reserve before edits and withdraw current authority; late or canceled work cannot republish it. An older running generation must be identified explicitly. Live value migration, retained callbacks and code retirement require their own contracts; the present [project host](Incremental_Project_Sessions.md) accepts executables and does not establish those HMR transitions.
+
+### Current baseline and next gate
+
+Both complete cvc5 dispatches and linked-artifact gates remain required today. Baker's `ProofDispatch` plan now materializes the inventory, exact `Constrains` rows and query before publication; that plan is not a complete-support certificate or permission to reuse proofs. The first implementation step is data-only coverage for one numeric representation-coverage family, explicit unclassified rows for other families, and an exact required-inventory bijection. Compare the proposed affected sets and results against unchanged full dispatch before introducing a cache.
+
+The bounded timing experiment supports this direction. With roughly 10% of claims rechecked, combined source/MLIR solver time fell from 139.8 to 17.3 ms for 04a and from 42.9 to 7.8 ms for 04d: approximately 88% and 82% savings. These are medians of three runs after warmup, using deterministic subsets with exact bytes and verdict counts checked. The actual 04d `false` to `true` edit retained all 43 source and 43 MLIR query blocks unchanged; its full rerun cost 47.3 ms. Eliminating that solver work is conditional on certified unchanged premises, with invalidation, evidence checking and assembly costs still to be measured. The ratios motivate dependency reuse for larger programs and higher tiers; they do not predict the costs of harder proofs or end-to-end editor latency. [Subset evidence](incremental-compilation/2026-09-30-snapshot.md#solver-wall-time), [actual edit evidence](incremental-compilation/2026-09-30-snapshot.md#the-real-edit-and-its-proof-work).
+
+Discriminating acceptance cases for that next gate:
+
+1. Preserve query bytes while changing a supporting declaration, role/ordinal or previously absent use: support changes or coverage retracts.
+2. Admitted renumbering preserves canonical support identity; an old revision's receipt still cannot authorize the current revision.
+3. Remove or duplicate a coverage row, retire a region, or split/merge its membership: reject stale coverage. Changing either region's participating premise invalidates their shared claim.
+4. Change a lower-tier premise, law, tool/policy/platform input or compiler patch epoch: invalidate dependent instances transitively. Reject an altered artifact even with unchanged source proofs.
+5. Reserve an edit, cancel or supersede its build, then deliver old successes: they remain stale; execution/HMR activation waits for all current required checks and transition gates.
 
 ## Engineering gates and permitted claims
 

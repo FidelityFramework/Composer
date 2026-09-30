@@ -245,6 +245,7 @@ status records; the February snapshot above is preserved as history.
 | [Lattice integration](docs/Lattice_Integration.md) | Repository map, editor transport and proof-view gates. |
 | [Workbench](docs/Interactive_Compiler_Workbench.md) | Planned resident compiler and native REPL bridge. |
 | [LLVM backend](docs/LLVM_Backend.md) | Direct LLVM/LLD realization and native runtime inputs. |
+| [Incremental compilation](docs/incremental-compilation/README.md) | Introduction, measurement methodology and a dated progress snapshot with selected evidence. |
 | [PRD index](docs/PRDs/README.md) | Feature statuses with scoped evidence. |
 | [C/F checkpoint](docs/C_F_Checkpoint_2026-09-26.md) | Verified September 26 scope, remaining work by C/F owner, and estimate provenance. |
 
