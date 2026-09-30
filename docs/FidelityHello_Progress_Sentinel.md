@@ -60,19 +60,30 @@ report never completed.
 
 The lazy-source repair now creates resident unit formals before saturation and
 preserves actual capture identities, including shadowed `_unit` bindings. The
-subsequent frozen full suites report Clef **1,775/1,995**, same 220 failing names,
+subsequent frozen full suites reported Clef **1,775/1,995**, same 220 failing names,
 and Composer **333/343**, same ten. All ten new source cases and four lease-release
 cases pass. Unchanged Alex/PSG source bytes justify retaining their preceding
 results without rerunning those suites.
 
-The current **six-sample** native check retains the same four passes, with no
-skips/timeouts. 14a now completes its source diagnostic report and discharges all
-287 source obligations; Alex's PSG integrity gate then refuses a lazy-thunk
-declaration without its required `Emission.Storage.Lazies` row. 14b retains the
-one-environment artifact refusal. Source and private compiler closure checks pass.
-This moves 14a beyond the aborted check, but establishes neither native lazy
+That **six-sample** native check retained the same four passes, with no
+skips/timeouts. 14a completed its source diagnostic report and discharged all
+287 source obligations; Alex's PSG integrity gate then refused a lazy-thunk
+declaration without its required `Emission.Storage.Lazies` row. 14b retained the
+one-environment artifact refusal. Source and private compiler closure checks passed.
+This moved 14a beyond the aborted check, but established neither native lazy
 recovery nor a new full-53 census.
 [Selected validation](/home/hhh/.codex/work/clef-2026-09-30-lazy/verify/final/native-comparison/summary.json).
+
+The callable-publication follow-up keeps unreachable generic lazy templates as
+source history without emitting runtime declarations for them; live thunks still
+require validated layouts. All three new regressions pass. Current full suites
+report Clef **1,778/1,998** and Composer **333/343**, with the same 220 and ten
+failing names. The latest six-sample run again retains four native passes and two
+refusals, without skips/timeouts. 14a now passes PSG integrity and both source and
+MLIR discharge (**287 `unsat` each**), then reaches the same single closed scalar
+environment artifact limit as 14b. Source, oracle and compiler closure checks pass;
+the earlier full-53 census was not rerun.
+[Latest validation](/home/hhh/.codex/work/clef-2026-09-30-lazy/callable-publication/final/native-comparison/summary.json).
 
 The [compact incremental snapshot](incremental-compilation/2026-09-30-snapshot.md)
 and [measurement walkthrough](incremental-compilation/method.md) explain current
