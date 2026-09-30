@@ -10,6 +10,8 @@ We inspected the actual linked-object manifests and rehashed their files. Both s
 
 Each generation still performed full source checking and proof dispatch. Reserving the edit withdrew current execution authority before the source changed. Separate controls exercised invalid input, superseded completion and corrupted cached objects: those must not become the current executable. These observations concern executable sessions, not live state migration or hot replacement of running code.
 
+The maintained [project-session tests](../../tests/Alex.Tests/ProjectSessionTests.fs) now apply this sequence to both Boolean bodies and real comparisons. From the Composer repository, run `dotnet test tests/Alex.Tests/Alex.Tests.fsproj --filter 'FullyQualifiedName~ProjectSessionTests'`. The tests read the linked-object manifest and hash the actual files before asserting retention, then execute the current program. The separate [04e sample](../../samples/console/FidelityHelloWorld/04e_RealComparisons/RealComparisons.clef) and [regression manifest](../../tests/regression/Manifest.toml) provide the six-operator stdout oracle. These are correctness/reuse checks; their test-run duration is not an incremental-compilation benchmark.
+
 ## Freeze the solver inputs
 
 For the dispatch comparison, we used saved successful queries from 04a and 04d. Each sample had a source-proof stage and an MLIR-proof stage, with 138 or 43 claims respectively in each stage. The archive identifies the compiler binaries, source state, exact query bytes, ordered claim anchors, original receipts and cvc5 executable.

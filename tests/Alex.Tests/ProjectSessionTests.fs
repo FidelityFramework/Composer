@@ -9,7 +9,18 @@ open Core.CompilationOrchestrator
 
 let private good result = Result.defaultWith failwith result
 let private await (work: System.Threading.Tasks.Task<_>) = work.GetAwaiter().GetResult()
-let private fixture () =
+let private objects (accepted: Core.IncrementalBuild.Accepted) =
+    use document = JsonDocument.Parse(File.ReadAllText accepted.ObjectManifest)
+    document.RootElement.GetProperty("linkedObjects").EnumerateArray()
+    |> Seq.map (fun row ->
+        let identity = row.GetProperty("Identity").GetString()
+        let path = row.GetProperty("ObjectPath").GetString()
+        let expected = row.GetProperty("ObjectSha256").GetString()
+        let actual = File.ReadAllBytes path |> System.Security.Cryptography.SHA256.HashData |> Convert.ToHexString
+        Assert.True(String.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
+        identity, (path, expected))
+    |> Map.ofSeq
+let private fixtureFor realComparisons =
     let root = Environment.GetEnvironmentVariable("COMPOSER_INCREMENTAL_EVIDENCE") |> Option.ofObj |> Option.defaultValue (Path.GetTempPath())
     let directory = Path.Combine(root, "project-session-" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory directory |> ignore
@@ -17,7 +28,12 @@ let private fixture () =
     let projectPath = Path.Combine(directory, "IncrementalFixture.fidproj")
     File.WriteAllText(projectPath, File.ReadAllText(template).Replace("ProgramClosures", "IncrementalFixture"))
     let sourcePath = Path.Combine(directory, "IncrementalFixture.clef")
-    let text value = "module IncrementalFixture\nlet first () = true\nlet second () = " + value + "\n[<EntryPoint>]\nlet main _ = if first () then (if second () then 0 else 1) else 2\n"
+    let text value =
+        if realComparisons then
+            let comparison = match value with "true" -> "left < right" | "false" -> "left > right" | other -> other
+            "module IncrementalFixture\nlet first (left: float) (right: float) = left < right\nlet second (left: float) (right: float) = " + comparison +
+            "\n[<EntryPoint>]\nlet main _ = if first 1.25 2.5 then (if second 1.25 2.5 then 0 else 1) else 2\n"
+        else "module IncrementalFixture\nlet first () = true\nlet second () = " + value + "\n[<EntryPoint>]\nlet main _ = if first () then (if second () then 0 else 1) else 2\n"
     File.WriteAllText(sourcePath, text "false")
     let options =
         { ProjectPath = projectPath; OutputPath = None; ArtifactsDirectory = None
@@ -25,6 +41,8 @@ let private fixture () =
           KeepIntermediates = false; PruneIntermediates = false; EmitMLIROnly = false; EmitLLVMOnly = false
           Verbose = false; ShowTiming = false; TreatWarningsAsErrors = false; Deploy = false }
     directory, sourcePath, text, options
+
+let private fixture () = fixtureFor false
 
 [<Fact>]
 let ``project receipts reject changed manifests and checker text even after disk restoration`` () =
@@ -50,11 +68,14 @@ let ``project receipts reject changed manifests and checker text even after disk
     Assert.Contains(sourcePath, files)
     Assert.Contains(files, fun path -> path.EndsWith("Fidelity.Platform.fidproj", StringComparison.Ordinal))
 
-[<Fact>]
-let ``project host checks fresh disk edits and never runs invalid or unannounced generations`` () =
-    let directory, sourcePath, text, options = fixture ()
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``project host checks fresh disk edits and never runs invalid or unannounced generations`` realComparisons =
+    let directory, sourcePath, text, options = fixtureFor realComparisons
     use session = new ProjectSession(options, Path.Combine(directory, "session"))
     let cold = session.BuildAsync(CancellationToken.None) |> await |> good
+    let coldObjects = objects cold
     Assert.Equal(64, cold.SourceVersion.Length)
     Assert.Equal(1, (session.RunCurrentAsync([], CancellationToken.None) |> await |> good).ExitCode)
     let unchanged = session.BuildAsync(CancellationToken.None) |> await |> good
@@ -62,13 +83,19 @@ let ``project host checks fresh disk edits and never runs invalid or unannounced
     Assert.Contains("callable:IncrementalFixture:first", unchanged.ReusedObjects)
     Assert.Contains("callable:IncrementalFixture:second", unchanged.ReusedObjects)
     Assert.Equal(0, unchanged.Witnesses.WitnessedNodes["callable:IncrementalFixture:first"])
-    let edit = session.Reserve "bool-body-edit"
+    let unchangedObjects = objects unchanged
+    for identity in ["callable:IncrementalFixture:first"; "callable:IncrementalFixture:second"] do
+        Assert.Equal(coldObjects[identity], unchangedObjects[identity])
+    let edit = session.Reserve "scalar-body-edit"
     Assert.True session.Current.IsNone
     File.WriteAllText(sourcePath, text "true")
     let edited = session.BuildAsync(edit, CancellationToken.None) |> await |> good
     Assert.NotEqual<string>(cold.SourceVersion, edited.SourceVersion)
     Assert.Contains("callable:IncrementalFixture:first", edited.ReusedObjects)
     Assert.Contains("callable:IncrementalFixture:second", edited.CompiledObjects)
+    let editedObjects = objects edited
+    Assert.Equal(coldObjects["callable:IncrementalFixture:first"], editedObjects["callable:IncrementalFixture:first"])
+    Assert.NotEqual(coldObjects["callable:IncrementalFixture:second"], editedObjects["callable:IncrementalFixture:second"])
     Assert.Equal(0, (session.RunCurrentAsync([], CancellationToken.None) |> await |> good).ExitCode)
     File.WriteAllText(sourcePath, text "false")
     match session.RunCurrentAsync([], CancellationToken.None) |> await with

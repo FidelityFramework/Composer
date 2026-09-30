@@ -22,7 +22,7 @@ flowchart LR
     G --> E[Accepted executable]
 ```
 
-The reusable cohort currently consists of named, independent, capture-free scalar leaf functions. Shared or unsupported structure belongs to a common region. Source fingerprints and current portable content help identify reusable work; native cache keys also include target/backend settings, tool identities and compiler assemblies. Reused objects and bitcode are checked by content hash. An unchanged source fragment alone is insufficient.
+The reusable cohort currently consists of named, independent, capture-free scalar leaf functions, including settled comparisons of two matching IEEE real operands. Baker requires their exact offered source format; the region key retains the complete declared numeric core and platform interface. Real arithmetic, ordinary calls, storage and captured environments need further admission work. Shared or unsupported structure belongs to a common region. Source fingerprints and current portable content help identify reusable work; native cache keys also include target/backend settings, tool identities and compiler assemblies. Reused objects and bitcode are checked by content hash. An unchanged source fragment alone is insufficient.
 
 ## A small edit with observable reuse
 

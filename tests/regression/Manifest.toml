@@ -132,6 +132,22 @@ before
 """
 
 # =============================================================================
+# Same-format IEEE comparisons with measured operands
+# =============================================================================
+[[samples]]
+name = "04e_RealComparisons"
+project = "RealComparisons.fidproj"
+binary = "targets/real_comparisons"
+expected_output = """
+equal
+different
+less
+at most
+greater
+at least
+"""
+
+# =============================================================================
 # Sample 05: AddNumbers
 # Discriminated unions, pattern matching
 # =============================================================================

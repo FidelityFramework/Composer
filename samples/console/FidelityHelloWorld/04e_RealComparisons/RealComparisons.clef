@@ -1,0 +1,21 @@
+/// Same-format IEEE comparisons preserve dimensions and produce Boolean results.
+module RealComparisons
+
+[<Measure>] type m
+
+let equal (left: float<m>) (right: float<m>) = left = right
+let different (left: float<m>) (right: float<m>) = left <> right
+let less (left: float<m>) (right: float<m>) = left < right
+let atMost (left: float<m>) (right: float<m>) = left <= right
+let greater (left: float<m>) (right: float<m>) = left > right
+let atLeast (left: float<m>) (right: float<m>) = left >= right
+
+[<EntryPoint>]
+let main _ =
+    if equal 1.25<m> 1.25<m> then Console.writeln "equal" else Console.writeln "FAIL equal"
+    if different 1.25<m> 2.5<m> then Console.writeln "different" else Console.writeln "FAIL different"
+    if less 1.25<m> 2.5<m> then Console.writeln "less" else Console.writeln "FAIL less"
+    if atMost 2.5<m> 2.5<m> then Console.writeln "at most" else Console.writeln "FAIL at most"
+    if greater 2.5<m> 1.25<m> then Console.writeln "greater" else Console.writeln "FAIL greater"
+    if atLeast 1.25<m> 1.25<m> then Console.writeln "at least" else Console.writeln "FAIL at least"
+    0
