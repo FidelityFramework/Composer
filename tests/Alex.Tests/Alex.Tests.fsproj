@@ -36,6 +36,7 @@
     <Compile Include="EnvironmentLLVMTests.fs" />
     <Compile Include="EnvironmentReservationProofTests.fs" />
     <Compile Include="ProgramInitializationOrderProofTests.fs" />
+    <Compile Include="SequencePullProofTests.fs" />
     <Compile Include="LiteralStorageArtifactTests.fs" />
     <Compile Include="BoundaryAbiTests.fs" />
     <Compile Include="LLVMIntrinsicWriteTests.fs" />

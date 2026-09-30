@@ -288,7 +288,8 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             | ObligationBody.CapacityPositive _ | ObligationBody.CapacityFits _ | ObligationBody.InputBufferBound _
             | ObligationBody.InputCopyBound _ | ObligationBody.MappedElementSpan _ | ObligationBody.SpatialKernelPartition _ ->
                 invalidOp (sprintf "Unsupported required artifact obligation '%s' (%s): %A" info.Id info.Source info.Body)
-            | ObligationBody.FiniteLoopTrip _ | ObligationBody.AdditiveLoopInvariant _ | ObligationBody.FiniteLinearRecurrence _
+            | ObligationBody.FiniteLoopTrip _ | ObligationBody.FiniteSequencePull _
+            | ObligationBody.AdditiveLoopInvariant _ | ObligationBody.FiniteLinearRecurrence _
             | ObligationBody.FiniteAdditiveEffects _ | ObligationBody.IntegerLiteralRange _ | ObligationBody.IntegerRepresentationCoverage _
             | ObligationBody.IntegerDivisorNonzero _ | ObligationBody.IntegerShiftCount _ | ObligationBody.ApplicationDimensions _
             | ObligationBody.RealLiteralRange _ | ObligationBody.RealRepresentationCoverage _ | ObligationBody.DimensionalRelation _ -> claims,info::solver,named) ([],[],[])

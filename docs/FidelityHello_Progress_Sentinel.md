@@ -130,17 +130,177 @@ retain the exact failures. Twelve new counter/memory source cases were run and
 failed before their repairs; the original failing Composer alias test and its
 frozen graph probe establish the transparent-carrier defect.
 
-At the requested commit checkpoint, all ten original Composer cases have passed
-their focused checks; the latest sequence-only run is **8/8**. The stronger Clef
-residence/ingress run is **66/67**, with one new positive regression still failing:
+At the synchronized commit checkpoint, all ten original Composer cases had passed
+their focused checks; the sequence-only run was **8/8**. The stronger Clef
+residence/ingress run was **66/67**, with one new positive regression still failing:
 `Program delegation retains exact ordered global read and current slot residence`.
-Complete checking accepts that source, but re-reading the final graph refuses
+Complete checking accepted that source, but re-reading the final graph refused
 the persistent-frame write at node 236 (`StoredAt`), leaving the expected program
-sequence instance rows absent. Its negative variants are not accepted as
-discriminating evidence until the unchanged baseline re-read succeeds. This is
-unfinished Baker residence work, not an accepted fixture exception. The four full
-suites and new native distribution validation remain unrun for this checkpoint;
-Bozzetto continues to use the preceding pinned compiler.
+sequence instance rows absent. Its negative variants were not counted as
+discriminating evidence while that unchanged baseline failed.
+
+The continuation repairs that source contract. Baker checks the persistent
+iterator's complete current access census against its retained acquisition,
+suspension cut and owned child region. A second defect was independent: the
+program-storage validator assumed exactly two layout proofs. The outer frame
+actually preserves its original 56-byte persistent layout and its scratch proof,
+then adds an owned-region proof for a 16-byte child, yielding 72 bytes. Admission
+now validates that exact chain, including the child frame and original alignment,
+and retains the complete per-allocation residence derivation through the final
+storage inventory and witness contract. Multi-member family envelopes remain
+outside this admission path.
+
+The focused run is **94/94**. Each mutation starts from full source checking and
+both valid final program instances. Six layout mutations leave the stored instance
+row intact while changing its supporting proof or region; the current reader must
+refuse it. A separate withdrawal keeps residence valid but removes a stored borrow
+row, which must also revoke the instance. Tests check retained edge tuples and
+participant propagation, rather than treating a successful recomputation alone
+as evidence that the graph carries its premises.
+
+The following unfiltered suites completed against the frozen source vector:
+
+| Suite | Passing / total | Change from the retained baseline |
+|---|---:|---|
+| Fidelity.PSG | 91 / 91 | Unchanged |
+| Clef | 1,852 / 2,049 | 51 added tests pass; 23 former failures now pass; 197 failures remain |
+| Alex | 227 / 227 | Unchanged |
+| Composer | 352 / 352 | All ten failures listed above now pass |
+
+Every baseline test identity remains present; there are no added failures. The
+23 recovered Clef cases comprise ten continuation-call cases, nine program-sequence
+cases, two demand-projection cases and two storage-witness cases. Remaining
+failures include numeric range and memory/borrow contracts, nine stale ordinary
+demand rows and six continuation-meet lookup failures. The four program-cell cases
+still stop in fixture checking before their authority assertions; they do not
+establish authority-validator coverage. Exact identities, diagnostics, source
+diffs and tested assembly hashes are retained externally under
+`failure-triage/repairs/final` and `failure-triage/clef-current-families`.
+
+This establishes the bounded source repair and the complete Composer test result,
+not general sequence-native acceptance or selective lifetime-proof reuse. The
+stored/current borrow inventory is still revalidated as a whole; incremental
+reuse of its completeness claims needs the
+[complete-use and absence dependency contract](Nanopass_Incremental_Contract_Direction.md).
+The subsequent six-sample native run preserved all four controls:
+`01_HelloWorldDirect`, `04a_ProgramClosures`, `04d_IncrementalScalarRegions` and
+`04e_RealComparisons` compiled and passed their unchanged execution oracles.
+`14a_LazyScalarResults` and `14b_LazyStringViews` both still refuse native artifact
+publication with `Only one closed scalar environment schema is currently admitted`.
+There were no skipped or timed-out samples. The candidate is a hashed copy of
+Runner's compiler snapshot, with its four principal assemblies matched against
+the full Composer test closure; source vectors match across both runs.
+Receipts are in `failure-triage/repairs/native-final`. This is a six-sample check,
+not a new full census. Bozzetto continues to use its preceding pinned compiler;
+the new candidate has not been deployed.
+
+The same candidate was then checked against the unchanged `16g` sequence-startup
+sample using the public RunnerCore harness. Its source diagnostic multiset fell
+from **65 to 41**: 24 removed, 41 retained and none added, with no normalization.
+The removed diagnostics are 23 missing finite-carrier reports and one dispatch
+selector report. Accumulator/addition/call ranges and memory/spatial settlement
+still block compilation. The process exited 1 after 24.4 seconds without a timeout;
+no native execution occurred. Compiler, host, source, sample and oracle hashes
+were checked. Two earlier wrapper-compilation failures did not launch the compiler
+and are excluded. The exact comparison is retained in
+`failure-triage/next-samples/16g-evidence-review`; this establishes a source-diagnostic
+reduction, not a new native pass or a compilation-speed comparison.
+
+The finite-sequence follow-through adds a bounded source contract for sums over
+fresh, unescaped iterators with admitted acyclic producer control. Baker retains
+the source control, consumer, writer and effect premises; PSG schema 9 carries
+the finite-pull certificate and separate additive enclosure. Alex transcribes
+the supplied arithmetic. A successful-pull bound is not a termination proof.
+The direct `SequencePullBound` and `SequenceAccumulation` support rows are not
+complete proof-cache keys: source reanalysis and the runtime handoff still
+revalidate the current census and paired proof inventory. See the
+[source revalidation contract](Nanopass_Incremental_Contract_Direction.md).
+
+At that checkpoint, the focused source run passes **29/29**; **14/14** certificate
+tests exercise both actual cvc5 paths, including source SMT and MLIR-exported
+queries. Full suites report PSG **91/91**, Alex **227/227**, Clef **1,875/2,063**
+and Composer **366/366**. All fourteen new source cases pass. The nine recovered
+LoopRange cases now check their exact expected source refusals before exercising
+the original residual assertions. The other **188 failures remain unresolved**;
+no baseline test identity disappeared and no new failing identity was added.
+
+The frozen **seven-sample** native check retains four passes—01, 04a, 04d and
+04e—with unchanged output oracles. 14a and 14b retain their single closed scalar
+environment artifact refusal. `16g_SequenceStartup` completes source checking
+with **17 errors, down from 41**: exactly 24 removed and none added. The named
+summation function and its caller diagnostics clear; main's two direct sums and
+memory/spatial settlement still block compilation, so 16g does not run. No sample
+is skipped or timed out. Source, sample, oracle and private compiler closure
+checks pass. The fresh candidate remains undeployed; this selected check is not
+a new full-53 census or a performance comparison. Receipts are retained under
+`failure-triage/next-samples/16g-verification-prepared` and
+`failure-triage/next-samples/16g-current-native-comparison` in the external work
+directory used above.
+
+The first repair cohort for those 188 failures has a separate full Clef result:
+**1,901 passed / 2,067 total, 166 failed**. All 22 targeted failures now pass,
+all prior identities remain, and four added negative controls pass. Nine tests
+renew their ordinary-demand prerequisite after deliberate graph edits; three
+lazy mutation tests now get past the same prerequisite to check stale-bound
+retraction; six synthetic continuation tests declare their platform offerings;
+and four residence tests use a bounded shared counter, with the original
+unbounded recurrence retained as an explicit refusal test. Original contract
+assertions remain. These are test-fixture and expectation repairs, not 22 new
+language or native capabilities. The focused run is **102/110**, retaining eight
+unrelated failures. The initial fixture edit failed to compile and is retained
+as a failed attempt; the reported counts come from completed later runs.
+Exact diagnostic contracts, unchanged test identities, source snapshots and the
+tested binary closure are retained externally under
+`/home/hhh/.codex/work/clef-2026-09-30-lazy/green-188/full-clef-run1`.
+
+The next source-and-fixture cohort reports **1,977 passed / 2,109 total,
+132 failed**. All 2,067 preceding test identities remain, all 42 new controls
+pass, and no failing identity was added. This recovers 34 further failures,
+or **56 of the original 188**. The remaining 132 are unresolved work, not an
+acceptance allowance. Four unchanged `StaticStringLayoutTests` also recover,
+including the test that keeps concrete layout counterexamples satisfiable.
+
+Baker now retains the logical 0..255 range of string-comparison bytes, the byte
+count of private inline valid UTF-8 `String.fromBytes` inputs, and lengths from
+validated lazy-string origins. These facts grant no physical storage or target
+carrier offering. Mutation controls first establish positive admission, then
+damage current structure, uses or lazy protocol. In one control the node IDs
+stay fixed while a valid byte becomes invalid UTF-8: fresh range analysis must
+withdraw the resident length-one bound and issue CCS8011 at the length expression.
+Kind and children supply native source incidence; optional recorded copies must
+agree and be unique. Direct participant sets are not complete proof-reuse keys.
+
+Other recoveries repair fixtures and oracles: explicit writable stack premises,
+exact complete negative diagnostics, ordinary-demand renewal after deliberate
+edits, primitive string-comparison execution, and allocation lineage back to the
+original conversion span. These do not count as new native language features.
+Two `StringEncodingCases` still assume pre-lowering read/copy nodes; the record
+payload range gap and `NativeDefault.zeroed` declaration distinction have separate
+unapplied proposals. The complete Clef receipt, source fingerprints and tested
+binary closure are under `green-188/full-clef-run2` in the external archive above.
+Composer passes **366/366** against that same source closure. Independent receipt
+review found identical test identities and compiler/PSG binary hashes across the
+Clef and Composer runs. Seven of the 34 further recoveries use unchanged fixture
+paths; 27 also include fixture or oracle updates. That attribution does not isolate
+which changes caused each recovery, and it must not be presented as 34 compiler
+defects fixed. This is not a fresh native sample census or a compilation-performance
+measurement.
+
+The checkpoint audit also checks whether repaired test oracles still discriminate.
+Finite/loop/lazy refusal cases retain their original absence-of-proof assertions
+and now require complete located diagnostics. Some of those programs are bounded
+but lack a currently supported certificate: their expected refusal records a
+compiler capability limit, not a language prohibition to preserve indefinitely.
+The string-match oracle executes
+the generated primitive traversal against independently stated result and guard
+order; structural recipe validation is supporting evidence, not that result's
+oracle. Two supplementary invocations of the unchanged compiled theory pass for
+late ASCII (`same`/`samy`) and UTF-8 (`é`/`ê`) byte mismatches, with result 30 and
+guard trace `[2; 3]`. These are additional observations, not new suite identities
+or native execution. The external `green-188/fixture-integrity-audit` retains the
+audit, script and output. Lattice's separate client suite passes **43/43**; the
+Bozzetto and Atelier checkpoint changes are documentation only. The source push
+does not promote a new compiler distribution to the running provider.
 
 ## Historical measured position — September 29
 

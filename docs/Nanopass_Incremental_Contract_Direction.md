@@ -393,12 +393,42 @@ Support must include complete lookup/bucket membership and negative observations
 
 The September 30 delegation repair makes that last distinction concrete.
 `SequenceProgramBorrow` retains ordered startup and exact program-read support;
-`SequenceSlotBorrow` retains validated current continuation accesses. Their
-admission still checks every relevant writer, reader and storage capture in the
+`SequenceSlotBorrow` retains validated current continuation accesses. Baker now
+keeps each admitted allocation's complete recursive residence derivation,
+including its borrowed templates and current slot uses. After sequence-machine
+construction, program-storage preparation refreshes the stored borrow rows and
+retains their participants through the storage inventory and witness contract.
+Owned child frames retain both their original layout proof and the proof of the
+extended frame; neither proof substitutes for the other. The focused regression
+requires a valid unchanged final source graph before withdrawing or changing
+these premises and checking that its stored program instance is refused.
+
+Admission still compares the complete stored/current borrow inventories and
+checks every relevant writer, reader and storage capture in the
 current graph. Positive participant lists alone do not record the absence of an
 extra consumer or unknown capture. These rows therefore support full source
 revalidation; selective proof reuse must additionally retain and invalidate the
 complete-use and absence dependencies described above.
+
+The finite-sequence accumulation continuation follows the same boundary.
+Baker reads the current producer control, successful-current guard, fresh iterator
+acquisition, accumulator writers, captures and effects. For the admitted acyclic
+producer, a nonnegative potential decreases at each successful suspension and
+bounds the number of additive updates. The PSG carries that finite certificate
+and the separate accumulator enclosure; Alex transcribes the supplied arithmetic
+for MLIR proof dispatch. A successful-pull bound is not a termination proof.
+
+`SequencePullBound` and `SequenceAccumulation` retain direct source support and
+navigation identities. Their node lists are not complete cache keys: the absence
+of another writer, escape or iterator consumer still depends on a fresh census.
+Range reanalysis retracts the owned proof nodes, anchors and relations before
+recognition. Before constructing a continuation machine, Baker rereads the
+current source premises and validates the paired proof inventory. The runtime
+rewrite must also preserve the numeric facts and source correspondence of
+generated references. This is full source revalidation within the existing
+pipeline, not selective reuse of these proofs across edits. A later incremental
+implementation must retain the complete relation and absence dependencies before
+skipping any of that work.
 
 The first bounded implementation should accept a **validated edit transaction
 against a retained CCS checked revision**, initially a scalar literal replacement

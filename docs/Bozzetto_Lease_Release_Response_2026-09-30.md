@@ -100,3 +100,22 @@ fault test. It must attempt cleanup for every owned session even when one throws
 repeated disposal intentionally continues to report the first failure. Composer's
 private lease repair does not replace Bozzetto's provider-wide retirement,
 cancellation, response identity, or supervision checks.
+
+## Later compiler candidate — September 30
+
+The sequence/carrier repair continuation has produced a newer validated candidate:
+`/home/hhh/.codex/work/clef-2026-09-30-lazy/llvm-observer/failure-triage/repairs/newcomposer-distribution`.
+It has **352/352 Composer tests passing** and preserves the same four native
+controls; both Lazy samples still refuse artifact admission. Clef retains 197
+failures. The [progress record](FidelityHello_Progress_Sentinel.md) describes the
+scope and complete-suite comparison.
+
+The candidate and its frozen source diffs are recorded under
+`failure-triage/repairs/native-final/candidate.json`; the complete closure manifest
+there is `compiler.sha256`, whose SHA-256 is
+`c9e2b36d5f8dc134ef87d27acacab0c92dd947b6c930456448b0512a6ae737f1`.
+The new `Composer.dll` SHA-256 is
+`c95ee27caf0df11a7fd0a426232bbfddac15c1387808cc088f6b20baea843091`.
+This candidate has **not been deployed**. The existing Bozzetto pin and the
+earlier distribution above remain intact; any promotion still needs the provider
+integration checks against this selected closure.
