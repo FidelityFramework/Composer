@@ -61,6 +61,45 @@ let ``changed input at final acceptance withholds an otherwise completed native 
     Assert.Equal("failed", manifest.RootElement.GetProperty("status").GetString())
     Assert.Empty(Directory.GetFiles(directory, "accepted.json", SearchOption.AllDirectories))
 
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``retirement releases lease but a held native build cannot publish into its replacement`` failPersistence =
+    let directory = Path.Combine(Path.GetTempPath(), "composer-retired-build-" + Guid.NewGuid().ToString("N"))
+    let session = new Session(directory)
+    let dispose () = (session :> IDisposable).Dispose()
+    use entered = new ManualResetEventSlim(false)
+    use released = new ManualResetEventSlim(false)
+    let input = request (source "" true "false")
+    let validate () =
+        entered.Set()
+        if released.Wait(TimeSpan.FromSeconds 60.) then Ok () else Error "Test did not release held validation"
+    let pending = session.BuildValidatedAsync(session.Reserve "held-build", input, validate, CancellationToken.None)
+    try
+        Assert.True(entered.Wait(TimeSpan.FromSeconds 60.), "Build did not reach the validation barrier")
+        if failPersistence then
+            File.Delete session.ManifestPath
+            Directory.CreateDirectory session.ManifestPath |> ignore
+            Assert.ThrowsAny<IOException>(Action dispose) |> ignore
+            Directory.Delete session.ManifestPath
+        else dispose ()
+        Assert.True session.Current.IsNone
+        use replacement = new Session(directory)
+        replacement.Reserve "replacement-owner" |> ignore
+        let replacementStatus = File.ReadAllText replacement.ManifestPath
+        released.Set()
+        match pending.WaitAsync(TimeSpan.FromSeconds 90.) |> await with
+        | Error reason -> Assert.Contains("superseded", reason)
+        | Ok _ -> failwith "Retired build became current"
+        Assert.True session.Current.IsNone
+        Assert.NotEmpty(Directory.GetFiles(directory, "program", SearchOption.AllDirectories))
+        Assert.Empty(Directory.GetFiles(directory, "accepted.json", SearchOption.AllDirectories))
+        Assert.Equal(replacementStatus, File.ReadAllText replacement.ManifestPath)
+    finally
+        released.Set()
+        try pending.WaitAsync(TimeSpan.FromSeconds 90.) |> await |> ignore with _ -> ()
+        try dispose () with _ -> ()
+
 [<Fact>]
 let ``execution withdraws corrupted missing and changed-input current artifacts`` () =
     let directory = Path.Combine(Path.GetTempPath(), "composer-refused-run-" + Guid.NewGuid().ToString("N"))

@@ -115,3 +115,51 @@ let ``project host checks fresh disk edits and never runs invalid or unannounced
     Assert.Equal(edited.SourceVersion, accepted.SourceVersion)
     Assert.Equal(0, (session.RunCurrentAsync([], CancellationToken.None) |> await |> good).ExitCode)
     Assert.True(File.Exists(Path.Combine(directory, "session", "inputs", accepted.SourceVersion + ".json")))
+
+[<Fact>]
+let ``project disposal persistence failure releases its directory and retires accepted authority`` () =
+    let directory, _, _, options = fixture ()
+    let sessionDirectory = Path.Combine(directory, "session")
+    let session = new ProjectSession(options, sessionDirectory)
+    let dispose () = (session :> IDisposable).Dispose()
+    try
+        let ticket = session.Reserve "accepted-before-disposal"
+        session.BuildAsync(ticket, CancellationToken.None) |> await |> good |> ignore
+        Assert.True session.Current.IsSome
+        File.Delete session.ManifestPath
+        Directory.CreateDirectory session.ManifestPath |> ignore
+        Assert.ThrowsAny<IOException>(Action dispose) |> ignore
+        Assert.True session.Current.IsNone
+        Assert.Throws<ObjectDisposedException>(fun () -> session.Reserve "retired" |> ignore) |> ignore
+        Assert.True(session.RunCurrentAsync([], CancellationToken.None) |> await |> Result.isError)
+        Directory.Delete session.ManifestPath
+        Assert.True(session.BuildAsync(ticket, CancellationToken.None) |> await |> Result.isError)
+        // A real replacement must acquire the original directory, not a renamed copy.
+        use replacement = new ProjectSession(options, sessionDirectory)
+        replacement.Reserve "replacement-owner" |> ignore
+        use manifest = JsonDocument.Parse(File.ReadAllText replacement.ManifestPath)
+        Assert.Equal("replacement-owner", manifest.RootElement.GetProperty("sourceVersion").GetString())
+        Assert.True session.Current.IsNone
+    finally
+        try dispose () with _ -> ()
+
+[<Fact>]
+let ``project repeated failed disposal reports original error without writing replacement status`` () =
+    let directory, _, _, options = fixture ()
+    let sessionDirectory = Path.Combine(directory, "session")
+    let session = new ProjectSession(options, sessionDirectory)
+    let dispose () = (session :> IDisposable).Dispose()
+    try
+        File.Delete session.ManifestPath
+        Directory.CreateDirectory session.ManifestPath |> ignore
+        let original = Assert.ThrowsAny<IOException>(Action dispose)
+        Directory.Delete session.ManifestPath
+        Assert.Same(original, Record.Exception(Action dispose))
+        use replacement = new ProjectSession(options, sessionDirectory)
+        replacement.Reserve "replacement-owner" |> ignore
+        let replacementStatus = File.ReadAllText replacement.ManifestPath
+        Assert.Same(original, Record.Exception(Action dispose))
+        Assert.Equal(replacementStatus, File.ReadAllText replacement.ManifestPath)
+        Assert.ThrowsAny<IOException>(fun () -> new ProjectSession(options, sessionDirectory) |> ignore) |> ignore
+    finally
+        try dispose () with _ -> ()

@@ -6,6 +6,7 @@ module Core.IncrementalBuild
 open System
 open System.IO
 open System.Diagnostics
+open System.Runtime.ExceptionServices
 open System.Security.Cryptography
 open System.Text
 open System.Text.Json
@@ -55,6 +56,7 @@ type Session(directory: string) =
     let worker = new SemaphoreSlim(1, 1)
     let mutable generation = 0L
     let mutable disposed = false
+    let mutable disposalFailure: ExceptionDispatchInfo option = None
     let mutable consumed = false
     let mutable current: Accepted option = None
     let mutable witnesses: Alex.Traversal.SelectiveTraversal.State option = None
@@ -262,12 +264,22 @@ type Session(directory: string) =
 
     interface IDisposable with
         member _.Dispose() =
-            let release = lock gate (fun () ->
-                if disposed then false else
-                disposed <- true
-                generation <- generation + 1L
-                current <- None
-                writeStatus { Session = identity; Generation = generation; SourceVersion = "" } "closed" None ""
-                true)
-            // A running build holds no publication authority after disposal.
-            if release then lease.Dispose()
+            lock gate (fun () ->
+                if not disposed then
+                    // Retirement is irreversible even when its status cannot be persisted.
+                    disposed <- true
+                    generation <- generation + 1L
+                    current <- None
+                    try
+                        try
+                            writeStatus { Session = identity; Generation = generation; SourceVersion = "" } "closed" None ""
+                        with error ->
+                            disposalFailure <- Some(ExceptionDispatchInfo.Capture error)
+                    finally
+                        try lease.Dispose()
+                        with error ->
+                            if disposalFailure.IsNone then
+                                disposalFailure <- Some(ExceptionDispatchInfo.Capture error)
+                // A replacement may now own the directory. Never retry persistence;
+                // repeated disposal reports the first failure with its original stack.
+                disposalFailure |> Option.iter (fun failure -> failure.Throw()))
