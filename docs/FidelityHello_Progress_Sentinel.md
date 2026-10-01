@@ -6,8 +6,8 @@ not substitutes for an application completing its pipeline.
 
 ## Current measured position — September 30
 
-Latest source continuation: [immutable captured-string origins](#immutable-captured-string-origins--september-30)
-reports **2,018/2,141 passed, 123 failed**, with all 15 new controls passing and
+Latest source continuation: [program storage declaration admission](#program-storage-declaration-admission--september-30)
+reports **2,041/2,148 passed, 107 failed**, with all seven new controls passing and
 no added failing identities. The chronological counts below describe earlier
 checkpoints. This continuation has no new native census or provider promotion.
 
@@ -420,10 +420,56 @@ Receipts and independent audits remain external under
 `full-clef2`, `full-psg-alex` and `full-composer`. This checkpoint makes no new
 native-census, provider-promotion, performance or selective-proof-reuse claim.
 
-LAN-assisted triage recommends completing the explicit test-platform authority
-in `ProgramLifetimeCases` next, preserving every designation, code-lifetime,
-span and missing-pool assertion. That repair remains unexecuted. The borrowed-view
-`NativeDefault.zeroed` range/declaration distinction is separate work.
+LAN-assisted triage identified explicit test-platform authority in
+`ProgramLifetimeCases` as the next repair; the following continuation measures it.
+The borrowed-view `NativeDefault.zeroed` range/declaration distinction remains
+separate work.
+
+## Program storage declaration admission — September 30
+
+All **16 original program-lifetime cases now pass**, with their test bodies and
+assertions unchanged. The fixture now declares CPU widths and representations
+alongside its existing memory spaces. Its preceding FPGA context supplied neither
+the carriers needed by its string comparison nor a clock/calibration contract.
+Host dimensions and representations remain empty: source declarations supply the
+authority. This correction does not establish FPGA or native-image support.
+
+The fixture-only run recovered seven cases. The other nine exposed preparation
+running before declaration validity was checked: invalid source authority caused
+downstream witness failures alongside the original declaration error. Baker's
+existing source-admission boundary now checks current selected-platform findings
+and effective static-storage errors before admitting factory preparation and
+witness publication. The final declaration check and diagnostic lists remain
+unchanged, including checks on later generated carrier sites. No error is filtered
+and no semantic repair moves into publication or Alex.
+
+The focused run passes **25/25**: the original 16, seven new controls and two
+existing target-free checks. Controls cover valid witness/revision publication,
+exact declaration and capacity refusals, missing byte representation, missing FPGA
+timing inputs at the temporal owner, and an unselected catalogue. The byte-removal
+control follows NumericPublication's actual refusal; its first oracle incorrectly
+expected a later memory-extent failure. The temporal controls invoke DepthAnalysis
+directly and make no complete FPGA-admission claim. Intermediate syntax failures
+and incorrect first-pass new oracles remain separate external receipts.
+
+The full run reports **2,041/2,148 passed, 107 failed**, preserving every preceding
+identity and adding no failing identity. All seven new controls pass and the
+preceding six captured-string recoveries remain green. This brings recoveries to
+**81 of the original 188 failing tests**, including fixture corrections; it is
+not a count of 81 independent compiler defects. Downstream suites pass
+**PSG 91/91, Alex 227/227 and Composer 366/366**. The initial binary-reuse audit
+refused a changed PSG DLL despite unchanged source. Fresh PSG/Alex runs establish
+matching tested dependencies; Clef/Composer compiler and PSG bytes, and
+Composer/Alex bytes, agree exactly. Eight repository source captures remain fixed
+through validation.
+
+The source anchor is Clef `a5aade4463a38fb0c272e436afdf567a56d66ce3`, with PSG
+`ec87be20c0e09405ce7718197fed62aa7f3904c9` and Alex
+`9d53b9e22ec13433097cc2631ff1f62169290adc` unchanged. Receipts remain external under
+`green-188/next-123/program-lifetime`, including the refused first binary audit
+and successful `full-audit-current`. There is no new native census, provider
+promotion or timing claim. Next work separates a missing nominal-layout fixture
+contract from callable-origin and finite-activation defects in Result cases.
 
 ## Historical measured position — September 29
 
