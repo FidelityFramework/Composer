@@ -83,12 +83,21 @@ renewal contracts; they do not claim selective Baker scheduling is implemented.
 [Fidelity.FSharp.Incremental](https://forge.spkez.dev/FidelityFramework/Fidelity.FSharp.Incremental)
 supplies an MIT-licensed, independently implemented command/effect core and a
 separate bounded .NET execution host, without FDA or IcedTasks runtime dependencies.
-The current source integration pins `0.1.0-preview.5` at implementation commit
-`87c77d91ab24c8e4d065e4e726f8c06abc3180c4`. The
+The current source integration pins `0.1.0-preview.6` at implementation commit
+`3b86e2dac96ad55cb965341bfc04395061d09c46`. The
 [October 1 workspace adoption checkpoint](incremental-compilation/2026-10-01-workspace-adoption.md)
 records exact package hashes, CCS-owned whole-check sharing, lifetime repairs and
-the observed pre-fix regression. Consumer validation and live worker promotion
-are separate gates; the full source/solver checks above remain current.
+the observed pre-fix regressions. The first full Composer cohort retained all
+369 prior test identities and passed all nine additions: **377/378 passed**, with
+the same Result-callable native build failure. Auditor C1 then exposed a
+concurrent reservation pairing defect; native and CCS admission are now ordered
+together, without holding the boundary across acknowledgement waits. C4 extended
+physical joins to proof-tool I/O and Lattice's retained solver ownership. The
+repaired run passed **380/381**, including C1, before the preview.6 update. The
+new library passed **108/108** with an exact owned Task bridge needed by retired
+solver jobs. Final consumer validation against its aligned package hashes and
+live worker promotion are separate, pending gates; full source/solver checks
+above remain current.
 
 The intended use is dependency bookkeeping, shared demand, invalidation and
 owned work lifetime. Baker retains complete premises and semantic authority;

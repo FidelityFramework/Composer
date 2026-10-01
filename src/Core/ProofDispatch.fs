@@ -10,6 +10,7 @@ open System.Security.Cryptography
 open System.Text
 open System.Text.Json
 open System.Text.RegularExpressions
+open System.Threading
 open System.Threading.Tasks
 open Fidelity.PSG
 open Core.Types.WitnessArtifacts
@@ -36,7 +37,8 @@ let private resolveTool name =
            Ok (if isNull target then file.FullName else target.FullName)
 
 /// stdin, stdout and stderr flow concurrently. One process has at most thirty
-/// seconds, including query input; a timeout kills its entire process tree.
+/// seconds before cancellation, including query input; cleanup then kills and
+/// joins actual exit and all I/O rather than treating the deadline as a join.
 let private run executable arguments input =
     try
         let start = ProcessStartInfo(executable)
@@ -48,24 +50,22 @@ let private run executable arguments input =
         use child = new Process(StartInfo = start)
         if not (child.Start()) then Error (sprintf "Could not start proof tool %s" executable)
         else
+            use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
             let output = child.StandardOutput.ReadToEndAsync()
             let errors = child.StandardError.ReadToEndAsync()
             let writer = task {
                 do! child.StandardInput.WriteAsync(input: string)
                 child.StandardInput.Close()
             }
-            if not (child.WaitForExit 30000) then
-                child.Kill true
-                child.WaitForExit 5000 |> ignore
-                Error (sprintf "Proof tool %s timed out after 30 seconds" executable)
-            elif not (Task.WhenAll([| output :> Task; errors :> Task; writer :> Task |]).Wait 5000) then
-                Error (sprintf "Proof tool %s did not complete redirected I/O" executable)
-            else
-                let stdout, stderr = output.Result, errors.Result
-                if child.ExitCode <> 0 then
-                    Error (sprintf "Proof tool %s exited %d: %s%s" executable child.ExitCode stderr stdout)
-                else Ok (stdout, stderr)
-    with error -> Error (sprintf "Proof tool %s failed: %s" executable error.Message)
+            let stdout, stderr =
+                Composer.Hosting.ProcessLifetime.collectAsync child output errors (Some(writer :> Task)) deadline.Token
+                |> fun pending -> pending.GetAwaiter().GetResult()
+            if child.ExitCode <> 0 then
+                Error (sprintf "Proof tool %s exited %d: %s%s" executable child.ExitCode stderr stdout)
+            else Ok (stdout, stderr)
+    with
+    | :? OperationCanceledException -> Error (sprintf "Proof tool %s timed out after 30 seconds; process and I/O joined" executable)
+    | error -> Error (sprintf "Proof tool %s failed: %s" executable error.Message)
 
 let private identify name arguments =
     resolveTool name

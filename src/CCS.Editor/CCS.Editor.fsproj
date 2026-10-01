@@ -4,11 +4,13 @@
     <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Shared/ProcessLifetime.fs" Link="ProcessLifetime.fs" />
     <Compile Include="Model.fs" />
     <Compile Include="Session.fs" />
     <Compile Include="ProofDispatch.fs" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="CCS.Editor.Tests" />
     <PackageReference Include="FSharp.Core" Version="10.1.401" />
     <ProjectReference Include="$(ClefCompilerServiceProject)" />
   </ItemGroup>

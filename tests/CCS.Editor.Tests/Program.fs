@@ -90,6 +90,7 @@ let proofDispatchChecks () =
           Statement = "dispatch test"; Source = "test"; Refs = []; Range = None; Premises = []
           SmtLib = Some text; QueryHash = Some (Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes text)))
           MissingPremises = [] }
+    LifetimeChecks.run ()
 
 let dimensionalSolverChecks (template: ObligationView) =
     let basis owner name =
@@ -680,16 +681,17 @@ let callChangesState () =
     let mutable state: int = 1
     let change = fun () -> state <- 300
     if state < 10 then
+        let observedBeforeCall = eager state
         change ()
-        let observedAfterCall = state
-        observedAfterCall
+        let observedAfterCall = eager state
+        if observedBeforeCall < 10 then observedAfterCall else 0
     else state
 let storedPredicate () =
     let mutable state: int = 1
-    let wasSmall = state < 10
+    let wasSmall = eager (state < 10)
     state <- 300
     if wasSmall then
-        let observedAfterPredicate = state
+        let observedAfterPredicate = eager state
         observedAfterPredicate
     else state
 [<EntryPoint>]
@@ -717,6 +719,7 @@ let main _ =
     let markers = ["let observedAfterCall"; "let observedAfterPredicate"]
     let first = session.CheckAsync(Map.empty).Result |> get
     validate first
+    equal (Some "[1, 9]") (read first source "let observedBeforeCall").ValueRange
     let reads = markers |> List.map (read first source)
     for hover in reads do equal (Some "[1, 300]") hover.ValueRange
     let retained = System.Text.Json.JsonSerializer.Serialize {| snapshot = first; reads = reads |}
@@ -728,6 +731,7 @@ let main _ =
     let changed = changedTask.Result |> get
     validate changed
     check (changed.Revision > first.Revision) "Effect edit did not advance the snapshot revision."
+    equal (Some "[1, 9]") (read changed changedSource "let observedBeforeCall").ValueRange
     for marker in markers do
         equal (Some "[1, 700]") (read changed changedSource marker).ValueRange
     equal retained (System.Text.Json.JsonSerializer.Serialize {| snapshot = first; reads = reads |})
@@ -792,6 +796,7 @@ let main _ = if message = "proof fixture" then 0 else 1
         check (not obligation.Premises.IsEmpty) "Obligation lost its graph dependencies."
     printfn "PASS compiler-authored obligations and premise projections"
     proofChecks first.Obligations.Head
+    LifetimeChecks.run ()
 
     let retained = sprintf "%A" first
     let bad = source.Replace("let speed = distance / duration", "let speed = distance + duration")

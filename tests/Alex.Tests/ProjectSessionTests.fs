@@ -45,6 +45,34 @@ let private fixtureFor realComparisons =
 let private fixture () = fixtureFor false
 
 [<Fact>]
+let ``concurrent reservations keep the final native and checker pair buildable`` () =
+    let directory, _, _, options = fixture ()
+    use firstEntered = new ManualResetEventSlim(false)
+    use releaseFirst = new ManualResetEventSlim(false)
+    let admission label =
+        if label = "first" then
+            firstEntered.Set()
+            Assert.True(releaseFirst.Wait(TimeSpan.FromSeconds 30.), "Test did not release the first reservation notification")
+    use session = new ProjectSession(options, Path.Combine(directory, "session"), admission)
+    let first = System.Threading.Tasks.Task.Run<Core.IncrementalBuild.Ticket>(System.Func<System.Threading.Tasks.Task<_>>(fun () -> session.ReserveAsync "first"))
+    try
+        Assert.True(firstEntered.Wait(TimeSpan.FromSeconds 5.), "First native reservation did not reach its notification")
+        // Complete the second admission while the first caller is suspended
+        // before observing acknowledgement. This forces the old split-order
+        // counterexample without relying on scheduler timing.
+        let finalTicket = session.ReserveAsync("second").WaitAsync(TimeSpan.FromSeconds 10.) |> await
+        releaseFirst.Set()
+        let firstTicket = first.WaitAsync(TimeSpan.FromSeconds 10.) |> await
+        let built = session.BuildAsync(finalTicket, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds 90.) |> await |> good
+        Assert.Equal(built.Generation, session.Current.Value.Generation)
+        Assert.Equal(1, (session.RunCurrentAsync([], CancellationToken.None).WaitAsync(TimeSpan.FromSeconds 10.) |> await |> good).ExitCode)
+        Assert.True(session.BuildAsync(firstTicket, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds 10.) |> await |> Result.isError)
+        Assert.Equal(built.Generation, session.Current.Value.Generation)
+    finally
+        releaseFirst.Set()
+        try first.WaitAsync(TimeSpan.FromSeconds 10.) |> await |> ignore with _ -> ()
+
+[<Fact>]
 let ``project receipts reject changed manifests and checker text even after disk restoration`` () =
     let directory, sourcePath, text, options = fixture ()
     let snapshot = Core.ProjectInputs.capture options.ProjectPath |> good

@@ -5,8 +5,68 @@ open System.IO
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
+open System.Collections.Generic
 open Clef.Compiler.Editor
 open StreamJsonRpc
+
+[<assembly: System.Runtime.CompilerServices.InternalsVisibleTo("CCS.Editor.Tests")>]
+do ()
+
+/// Physical CLR work ownership only. Query identity, caching and invalidation
+/// remain in Server; clearing a cache never forgets these completion joins.
+type internal ProofTaskOwnership() =
+    let gate = obj()
+    let pending = HashSet<Task>()
+    let failures = ResizeArray<exn>()
+    let mutable sealedAdmission = false
+
+    member _.Own(start: unit -> Task<'T>) : Task<'T> =
+        let result = TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
+        let joined = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+        lock gate (fun () ->
+            if sealedAdmission then invalidOp "Proof work admission is closed."
+            pending.Add joined.Task |> ignore)
+        // Record ownership before dispatching the possibly synchronous process
+        // prefix. No solver or cancellation callback runs under the server gate.
+        let finish (outcome: Choice<'T, exn>) =
+            lock gate (fun () ->
+                match outcome with
+                | Choice1Of2 value -> result.TrySetResult value |> ignore
+                | Choice2Of2 (:? OperationCanceledException as error) ->
+                    result.TrySetCanceled(error.CancellationToken) |> ignore
+                | Choice2Of2 error ->
+                    failures.Add error
+                    result.TrySetException error |> ignore
+                joined.TrySetResult () |> ignore
+                pending.Remove joined.Task |> ignore)
+        Async.Start(async {
+            // The shared CLR bridge preserves exact Task faults and treats its
+            // cancellation as an owned error, without skipping cleanup.
+            Async.StartWithContinuations(
+                Fidelity.FSharp.Incremental.Hosting.ClrInterop.fromUncancelledTask start,
+                (Choice1Of2 >> finish), (Choice2Of2 >> finish),
+                (fun error -> finish (Choice2Of2 error)), CancellationToken.None)
+        }, CancellationToken.None)
+        result.Task
+
+    member this.Retire(source: CancellationTokenSource) =
+        let jobs = lock gate (fun () -> pending |> Seq.toArray)
+        // CancelAsync marks the token now and runs registered callbacks outside
+        // this call. Their completion and the original jobs precede CTS disposal.
+        let callbacks = source.CancelAsync()
+        this.Own(fun () -> task {
+            try do! Task.WhenAll(Array.append [| callbacks |] jobs)
+            finally source.Dispose()
+        })
+
+    member _.Seal() = lock gate (fun () -> sealedAdmission <- true)
+
+    member _.JoinAsync() = task {
+        let jobs = lock gate (fun () -> pending |> Seq.toArray)
+        do! Task.WhenAll jobs
+        let errors = lock gate (fun () -> failures |> Seq.toArray)
+        if errors.Length > 0 then return raise (AggregateException("Owned proof work failed after cleanup.", errors))
+    }
 
 module private Wire =
     let field (name: string) (value: JsonElement) = value.GetProperty(name)
@@ -41,6 +101,7 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
     let mutable proofCancellation = new CancellationTokenSource()
     // In-flight and completed work share one entry within the current generation.
     let mutable proofCache: Map<string, Task<ProofResult>> = Map.empty
+    let proofOwnership = ProofTaskOwnership()
     let mutable stopping = false
     let mutable published: Set<string> = Set.empty
     let mutable inputFiles: Set<string> = Set.empty
@@ -75,10 +136,10 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
     let log message = notify "window/logMessage" {| ``type`` = 1; message = message |}
     let invalidateProofs () =
         generation <- generation + 1L
-        proofCancellation.Cancel()
-        proofCancellation.Dispose()
+        let previous = proofCancellation
         proofCancellation <- new CancellationTokenSource()
         proofCache <- Map.empty
+        proofOwnership.Retire previous |> ignore
 
     let invalidate () =
         invalidateProofs()
@@ -103,6 +164,14 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
                 with _ -> Console.Error.WriteLine message
             failure |> Option.iter (fun error -> error.Throw())
 
+    let closeOwners editor =
+        let failures = ResizeArray<exn>()
+        try closeEditor editor with error -> failures.Add error
+        // Always join solver/process work, even when compiler close failed.
+        try proofOwnership.JoinAsync().GetAwaiter().GetResult()
+        with error -> failures.Add error
+        if failures.Count > 0 then raise (AggregateException("Editor ownership failed after cleanup.", failures))
+
     let stop () =
         lock lifecycleGate (fun () ->
             let editor = lock gate (fun () ->
@@ -110,12 +179,13 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
                     stopping <- true
                     // Retirement does not need another bounded edit admission.
                     invalidateProofs()
+                    proofOwnership.Seal()
                 let previous = session
                 session <- None
                 previous)
             // The compiler owns physical checking. Never wait for it while
             // holding the gate needed by check completion and publication.
-            closeEditor editor)
+            closeOwners editor)
 
     let publish (stamp: int64) (snapshot: EditorSnapshot) = task {
         let sends = lock gate (fun () ->
@@ -236,7 +306,7 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
                 session <- None
                 pending <- Task.FromResult None
                 previous)
-            closeEditor previous
+            closeOwners previous
             lock gate (fun () -> session <- Some (EditorSession project)))
         box {| capabilities =
                    {| positionEncoding = "utf-16"
@@ -356,11 +426,11 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
             || o.Premises |> List.exists (fun p -> p.Range |> Option.exists (fun r -> r.FilePath = file)))
         let check (obligation: ObligationView) = task {
             let work = lock gate (fun () ->
-                if generation <> stamp then raise (Wire.changed())
+                if stopping || generation <> stamp then raise (Wire.changed())
                 match obligation.QueryHash |> Option.bind (fun key -> Map.tryFind key proofCache) with
                 | Some work -> work
                 | None ->
-                    let work = task {
+                    let work = proofOwnership.Own(fun () -> task {
                         if obligation.SmtLib.IsNone then
                             return! ProofDispatch.checkAsync solver obligation token
                         elif not snapshot.ParseFailures.IsEmpty || snapshot.Diagnostics |> List.exists (fun d -> d.EffectiveSeverity = "Error") then
@@ -369,7 +439,7 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
                             do! dispatchSlots.WaitAsync(token)
                             try return! ProofDispatch.checkAsync solver obligation token
                             finally dispatchSlots.Release() |> ignore
-                    }
+                    })
                     obligation.QueryHash |> Option.iter (fun key -> proofCache <- Map.add key work proofCache)
                     work)
             // A caller may stop waiting without cancelling another document's
@@ -412,3 +482,4 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
             finally
                 for watcher in watchers do watcher.Dispose()
                 proofCancellation.Dispose()
+                dispatchSlots.Dispose()

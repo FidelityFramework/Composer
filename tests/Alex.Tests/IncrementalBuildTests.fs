@@ -291,6 +291,72 @@ let ``close joins a caller cancellation callback after the operation body has co
         registration.Dispose()
 
 [<Fact>]
+let ``cvc5 deadline joins actual exit and an independently held input owner`` () =
+    let start = ProcessStartInfo("cvc5", UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true)
+    start.ArgumentList.Add "--lang=smt2"
+    use child = new Process(StartInfo = start)
+    Assert.True(child.Start())
+    let output = child.StandardOutput.ReadToEndAsync()
+    let errors = child.StandardError.ReadToEndAsync()
+    let releaseInput = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let writer = task {
+        do! releaseInput.Task
+        child.StandardInput.Close()
+    }
+    use deadline = new CancellationTokenSource(TimeSpan.FromMilliseconds 50.)
+    let pending = Composer.Hosting.ProcessLifetime.collectAsync child output errors (Some(writer :> Task)) deadline.Token
+    try
+        Assert.True(child.WaitForExit 5000, "Deadline did not terminate the actual solver")
+        Task.WhenAll([| output; errors |]).WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ignore
+        Assert.True deadline.IsCancellationRequested
+        Assert.False(pending.IsCompleted, "Exited cvc5 does not release the held input owner")
+        releaseInput.SetResult()
+        Assert.ThrowsAnyAsync<OperationCanceledException>(fun () -> pending :> Task).WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ignore
+        Assert.True writer.IsCompletedSuccessfully
+    finally
+        releaseInput.TrySetResult() |> ignore
+        if not child.HasExited then child.Kill(true)
+        child.WaitForExit 5000 |> ignore
+        try pending.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ignore with _ -> ()
+
+[<Fact>]
+let ``output failure preserves its identity after every other input and output owner joins`` () =
+    let start = ProcessStartInfo("/bin/sh", UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
+    start.ArgumentList.Add "-c"
+    start.ArgumentList.Add "printf out; printf err >&2"
+    use child = new Process(StartInfo = start)
+    Assert.True(child.Start())
+    let expected = IOException "output cleanup failed"
+    let releaseError = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let releaseInput = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let output: Task<string> = task {
+        let! _ = child.StandardOutput.ReadToEndAsync()
+        return raise expected
+    }
+    let errors = task {
+        let! text = child.StandardError.ReadToEndAsync()
+        do! releaseError.Task
+        return text
+    }
+    let pending = Composer.Hosting.ProcessLifetime.collectAsync child output errors (Some(releaseInput.Task :> Task)) CancellationToken.None
+    try
+        Assert.True(child.WaitForExit 5000)
+        Assert.ThrowsAsync<IOException>(fun () -> output :> Task).WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ignore
+        Assert.False(pending.IsCompleted)
+        releaseError.SetResult()
+        Assert.Equal("err", errors.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult())
+        Assert.False(pending.IsCompleted, "Input cleanup remains held after both readers settle")
+        releaseInput.SetResult()
+        let actual = Assert.ThrowsAsync<IOException>(fun () -> pending :> Task).WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+        Assert.Same(expected, actual)
+    finally
+        releaseError.TrySetResult() |> ignore
+        releaseInput.TrySetResult() |> ignore
+        if not child.HasExited then child.Kill(true)
+        child.WaitForExit 5000 |> ignore
+        try pending.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ignore with _ -> ()
+
+[<Fact>]
 let ``reservation before deferred run invocation refuses the old artifact before launch validation`` () =
     let directory = Path.Combine(Path.GetTempPath(), "composer-reserve-launch-" + Guid.NewGuid().ToString("N"))
     use session = new Session(directory)

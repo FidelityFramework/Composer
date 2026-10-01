@@ -9,6 +9,7 @@ open System.IO
 open System.Security.Cryptography
 open System.Text
 open System.Text.Json
+open System.Threading
 open System.Threading.Tasks
 open Fidelity.PSG
 open Alex.Dialects.Core.Types
@@ -590,14 +591,13 @@ let private run executable arguments =
     for argument in arguments do start.ArgumentList.Add argument
     use child=new Process(StartInfo=start)
     require (child.Start()) ("Cannot start required proof tool "+executable)
+    use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
     let output,errors=child.StandardOutput.ReadToEndAsync(),child.StandardError.ReadToEndAsync()
-    if not(child.WaitForExit 30000) then
-        child.Kill true
-        child.WaitForExit 5000 |> ignore
-        invalidOp ("Required proof tool timed out: "+executable)
-    require (Task.WhenAll([|output :> Task;errors :> Task|]).Wait 5000) "Required proof tool did not close redirected I/O"
-    require (child.ExitCode=0) (sprintf "%s exited %d: %s%s" executable child.ExitCode output.Result errors.Result)
-    output.Result,errors.Result
+    let stdout, stderr =
+        Composer.Hosting.ProcessLifetime.collectAsync child output errors None deadline.Token
+        |> fun pending -> pending.GetAwaiter().GetResult()
+    require (child.ExitCode=0) (sprintf "%s exited %d: %s%s" executable child.ExitCode stdout stderr)
+    stdout,stderr
 
 let private identify (executable:string) arguments =
     let path=

@@ -19,6 +19,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+      <!-- Shared physical process ownership; also linked by CCS.Editor. -->
+      <Compile Include="Shared/ProcessLifetime.fs" />
       <!-- Core Utilities -->
       <Compile Include="Core/Utilities/IntermediateWriter.fs" />
       <Compile Include="Core/Utilities/RemoveIntermediates.fs" />

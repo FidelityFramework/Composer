@@ -22,32 +22,8 @@ do ()
 /// supplies the exact readers started for this process and retains it until this
 /// operation has joined exit and both readers, including after cancellation.
 module internal ProcessLifetime =
-    let collectAsync (childProcess: Process) (stdout: Task<string>) (stderr: Task<string>) (cancellation: CancellationToken) = task {
-        let failures = ResizeArray<exn>()
-        try
-            cancellation.ThrowIfCancellationRequested()
-            do! childProcess.WaitForExitAsync cancellation
-        with error -> failures.Add error
-        try
-            if not childProcess.HasExited then childProcess.Kill(true)
-        with error -> failures.Add error
-        // Neither caller cancellation nor a failed kill can manufacture exit.
-        try do! childProcess.WaitForExitAsync CancellationToken.None
-        with error -> failures.Add error
-        let readers = Task.WhenAll [| stdout; stderr |]
-        try
-            let! _ = readers
-            ()
-        with error ->
-            if isNull readers.Exception then failures.Add error
-            else failures.AddRange(readers.Exception.Flatten().InnerExceptions)
-        match failures.Count with
-        | 0 -> return stdout.Result, stderr.Result
-        | 1 ->
-            ExceptionDispatchInfo.Capture(failures[0]).Throw()
-            return Unchecked.defaultof<string * string>
-        | _ -> return raise (AggregateException("Process exit or output cleanup failed.", failures))
-    }
+    let collectAsync childProcess stdout stderr cancellation =
+        Composer.Hosting.ProcessLifetime.collectAsync childProcess stdout stderr None cancellation
 
 type Ticket = private { Session: Guid; Generation: int64; SourceVersion: string }
 

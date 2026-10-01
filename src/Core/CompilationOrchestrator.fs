@@ -403,7 +403,7 @@ module internal ProjectLifetime =
 /// A process-local project host. Every edit still receives fresh Baker checking,
 /// publication, and complete source/MLIR/native proof; only published eligible
 /// Alex regions and their exact native objects can survive between generations.
-type ProjectSession(options: CompilationOptions, directory: string) =
+type ProjectSession internal (options: CompilationOptions, directory: string, reservationAdmitted: string -> unit) =
     let directory = Path.GetFullPath directory
     let session = new Core.IncrementalBuild.Session(directory)
     let snapshots = System.Collections.Concurrent.ConcurrentDictionary<string, Core.ProjectInputs.Snapshot>()
@@ -423,6 +423,8 @@ type ProjectSession(options: CompilationOptions, directory: string) =
     let observed work = Async.StartAsTask(work, cancellationToken = System.Threading.CancellationToken.None)
     let workspaceError error = sprintf "Project checking refused: %A" error
 
+    new(options, directory) = new ProjectSession(options, directory, ignore)
+
     member _.Current = session.Current
     member _.ManifestPath = session.ManifestPath
     member _.DrainDiagnostics() : Fidelity.FSharp.Incremental.Hosting.HostDiagnostic list = workspace.DrainDiagnostics()
@@ -430,8 +432,13 @@ type ProjectSession(options: CompilationOptions, directory: string) =
     /// Reserve before applying an editor change. This immediately withdraws the
     /// old executable. The label is replaced by the checked input content hash.
     member _.ReserveAsync(editLabel: string) = task {
-        let ticket = session.Reserve editLabel
-        match workspace.BeginReserve() with
+        // One admission orders both authorities against every other reservation
+        // and close. Acknowledgement and caller notification do not hold it.
+        let ticket, sourceAdmission = lock closeGate (fun () ->
+            let ticket = session.Reserve editLabel
+            ticket, workspace.BeginReserve())
+        reservationAdmitted editLabel
+        match sourceAdmission with
         | Error error ->
             session.Reject(ticket, workspaceError error) |> ignore
             return failwith (workspaceError error)
