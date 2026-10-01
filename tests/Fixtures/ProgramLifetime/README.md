@@ -1,9 +1,12 @@
 # Selected program-lifetime declaration projection
 
 This shared fixture exercises the real `.fidproj` platform selection and source
-dependency path through CCS.Editor and Lattice. Like the compiler's
-`ProgramLifetimeCases`, it uses a fabric selection to isolate declaration
-checking from CPU representation offerings; it makes no native image claim.
+dependency path through CCS.Editor and Lattice. The fabric platform explicitly
+declares its bare runtime, widths, byte and signed integer representations, and
+timing facts. The string comparison requires the byte representation even on a
+fabric target. The 100 MHz clock and 1 ns weight unit are synthetic fixture
+inputs, not a physical target measurement; this fixture makes no native image
+claim.
 
 Immutable and mutable roles name `constant-vault` and `state-vault`, then both
 are renamed through unsaved edits to `Names.clef`. Definition queries retain the

@@ -46,6 +46,50 @@ let private objects accepted =
     |> Map.ofSeq
 
 [<Fact>]
+let ``failed session construction releases its directory lease before collection`` () =
+    let directory = Path.Combine(Path.GetTempPath(), "composer-failed-construction-" + Guid.NewGuid().ToString("N"))
+    // Warm constructor/close before excluding incidental finalization from the
+    // actual failure/retry interval. Collection is not a recovery operation.
+    do
+        use warm = new Session(directory + "-warm")
+        warm.Reserve "warm" |> ignore
+    let manifest = Path.Combine(directory, "current.json")
+    Directory.CreateDirectory manifest |> ignore
+    Assert.True(GC.TryStartNoGCRegion(64L * 1024L * 1024L, true), "Could not establish the no-GC construction control")
+    try
+        let failure = Record.Exception(fun () ->
+            use unexpected = new Session(directory)
+            unexpected.Reserve "unexpected" |> ignore)
+        Assert.NotNull failure
+        Assert.True(failure :? IOException || failure :? UnauthorizedAccessException, failure.ToString())
+        Directory.Delete manifest
+        use replacement = new Session(directory)
+        replacement.Reserve "immediate-retry" |> ignore
+        Assert.ThrowsAny<IOException>(fun () ->
+            use duplicate = new Session(directory)
+            duplicate.Reserve "must-be-excluded" |> ignore) |> ignore
+    finally GC.EndNoGCRegion()
+
+[<Fact>]
+let ``directory ownership excludes replacement until admitted work and close join`` () =
+    let directory = Path.Combine(Path.GetTempPath(), "composer-construction-close-" + Guid.NewGuid().ToString("N"))
+    use session = new Session(directory)
+    let held = TaskCompletionSource<Result<unit, string>>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let work = session.OwnAsync(CancellationToken.None, fun _ -> held.Task)
+    let closing = session.CloseAsync()
+    try
+        Assert.False(closing.IsCompleted, "Close cannot release a directory while its admitted operation is held")
+        Assert.ThrowsAny<IOException>(fun () ->
+            use premature = new Session(directory)
+            premature.Reserve "too-early" |> ignore) |> ignore
+    finally held.TrySetResult(Ok ()) |> ignore
+    work.WaitAsync(TimeSpan.FromSeconds 10.) |> await |> good
+    closing.WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult()
+    Assert.Same(closing, session.CloseAsync())
+    use replacement = new Session(directory)
+    replacement.Reserve "joined-replacement" |> ignore
+
+[<Fact>]
 let ``changed input at final acceptance withholds an otherwise completed native artifact`` () =
     let directory = Path.Combine(Path.GetTempPath(), "composer-refused-inputs-" + Guid.NewGuid().ToString("N"))
     use session = new Session(directory)

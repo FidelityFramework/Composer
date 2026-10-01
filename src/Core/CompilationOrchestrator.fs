@@ -384,6 +384,14 @@ let compileProject options =
 /// Join both owners even if either close fails. Check diagnostics remain a
 /// separate channel; only failures of physical close are combined here.
 module internal ProjectLifetime =
+    let initializeWorkspace (native: Core.IncrementalBuild.Session) (create: unit -> ProjectWorkspace<'View>) =
+        try create ()
+        with failure ->
+            try native.CloseAsync().GetAwaiter().GetResult()
+            with cleanup ->
+                raise (System.AggregateException("Project initialization and native cleanup failed.", failure, cleanup))
+            reraise ()
+
     let joinAsync (sourceClose: System.Threading.Tasks.Task<Result<unit, string>>) (nativeClose: System.Threading.Tasks.Task) = task {
         let failures = System.Collections.Generic.List<exn>()
         try
@@ -405,11 +413,11 @@ module internal ProjectLifetime =
 /// Alex regions and their exact native objects can survive between generations.
 type ProjectSession internal (options: CompilationOptions, directory: string, reservationAdmitted: string -> unit) =
     let directory = Path.GetFullPath directory
+    let projectPath = Path.GetFullPath options.ProjectPath
     let session = new Core.IncrementalBuild.Session(directory)
     let snapshots = System.Collections.Concurrent.ConcurrentDictionary<string, Core.ProjectInputs.Snapshot>()
-    let projectPath = Path.GetFullPath options.ProjectPath
     let reservations = System.Collections.Concurrent.ConcurrentDictionary<Core.IncrementalBuild.Ticket, ProjectReservation>()
-    let workspace = new ProjectWorkspace<_>(projectPath, fun project ->
+    let workspace = ProjectLifetime.initializeWorkspace session (fun () -> new ProjectWorkspace<_>(projectPath, fun project ->
         requireCleanDiagnostics options.TreatWarningsAsErrors project
         |> Result.bind (requireCompatibleTarget options)
         |> Result.bind (fun project ->
@@ -417,7 +425,7 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                 let declaredCore =
                     Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.resolve project.CheckResult.Graph
                     |> Option.bind (fun platform -> platform.Core)
-                project, revision, declaredCore)))
+                project, revision, declaredCore))))
     let closeGate = obj()
     let mutable closeTask: System.Threading.Tasks.Task option = None
     let observed work = Async.StartAsTask(work, cancellationToken = System.Threading.CancellationToken.None)

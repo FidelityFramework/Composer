@@ -25,7 +25,7 @@ let run fixtureDirectory evidenceDirectory =
         require snapshot.ParseFailures.IsEmpty $"Project source did not parse: {snapshot.ParseFailures}"
         snapshot.Diagnostics |> List.filter (fun diagnostic -> diagnostic.EffectiveSeverity = "Error")
     let admitted snapshot = require (errors snapshot |> List.isEmpty) $"Unexpected declaration errors: {snapshot.Diagnostics}"
-    let position (text: string) marker =
+    let position (text: string) (marker: string) =
         let index = text.LastIndexOf(marker, StringComparison.Ordinal)
         require (index >= 0) $"Missing source marker: {marker}"
         let prefix = text.Substring(0, index)

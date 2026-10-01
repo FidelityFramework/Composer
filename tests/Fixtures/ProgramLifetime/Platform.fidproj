@@ -5,6 +5,8 @@ target = "fpga"
 [platform]
 description = "StorageAuthority.description"
 runtime_model = "bare"
+clock_mhz = 100
+ns_per_weight_unit = 1.0
 [build]
 sources = ["Names.clef", "Platform.clef"]
 output_kind = "library"

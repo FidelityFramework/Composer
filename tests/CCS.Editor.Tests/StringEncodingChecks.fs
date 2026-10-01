@@ -22,6 +22,7 @@ type MemorySpace = { Name: string; Kind: string; Capacity: int; Alignment: int; 
 type ProgramLifetimeSpaces = { Immutable: string; Mutable: string option }
 type PlatformDescription = { Id: string; Core: TargetCore option; Spaces: MemorySpace array; ProgramLifetime: ProgramLifetimeSpaces option }
 let image = { Name="encoding-image"; Kind="rodata"; Capacity=4096; Alignment=16; Granularity=16; Growth="fixed"; Access="r"; Base=None }
+let stack = { Name="encoding-stack"; Kind="stack"; Capacity=4096; Alignment=16; Granularity=16; Growth="down"; Access="rw"; Base=None }
 let core: TargetCore = {
     Runtime = "libc"
     Widths = [| { Name="Pointer"; Bits=64 }; { Name="Register"; Bits=64 } |]
@@ -29,7 +30,7 @@ let core: TargetCore = {
         { Name="uint8"; Capability="native"; Family="uint"; Bits=8; MinMagnitude="0"; MaxMagnitude="255"; Boundary="wrap" }
         { Name="int64"; Capability="native"; Family="int"; Bits=64; MinMagnitude="-9223372036854775808"; MaxMagnitude="9223372036854775807"; Boundary="wrap" }
         { Name="uint64"; Capability="native"; Family="uint"; Bits=64; MinMagnitude="0"; MaxMagnitude="18446744073709551615"; Boundary="wrap" } |] }
-let description = { Id="encoding-editor"; Core=Some core; Spaces=[|image|]; ProgramLifetime=Some { Immutable="encoding-image"; Mutable=None } }
+let description = { Id="encoding-editor"; Core=Some core; Spaces=[|image;stack|]; ProgramLifetime=Some { Immutable="encoding-image"; Mutable=None } }
 """
     write "Platform.clef" platform |> ignore
     write "Platform.fidproj" "[package]\nname=\"EncodingPlatform\"\n[compilation]\ntarget=\"cpu\"\n[platform]\ndescription=\"EncodingPlatform.description\"\nruntime_model=\"libc\"\n[build]\nsources=[\"Platform.clef\"]\noutput_kind=\"library\"\n" |> ignore

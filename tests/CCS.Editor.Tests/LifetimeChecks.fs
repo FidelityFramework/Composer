@@ -102,6 +102,69 @@ let private retiredFaultRemainsVisible () =
     checkFault (owner.JoinAsync())
     printfn "PASS retired proof failure remains visible through repeated close joins"
 
+let faultClassificationChecks () =
+    let contains original (error: exn) =
+        match error with
+        | :? AggregateException as errors ->
+            errors.Flatten().InnerExceptions |> Seq.exists (fun item -> obj.ReferenceEquals(item, original))
+        | _ -> obj.ReferenceEquals(error, original)
+    let outcome (work: Task) =
+        try join work; None
+        with error -> Some error
+    let failures = ResizeArray<string>()
+    let run name factory original expectedCancellation =
+        let owner = ProofTaskOwnership()
+        let work: Task<int> = owner.Own factory
+        owner.Seal()
+        let observed = outcome work
+        let closed = outcome (owner.JoinAsync())
+        let repeated = outcome (owner.JoinAsync())
+        let correct =
+            if expectedCancellation then
+                work.IsCanceled && not work.IsFaulted && closed.IsNone && repeated.IsNone
+            else
+                work.IsFaulted && not work.IsCanceled &&
+                [observed; closed; repeated] |> List.forall (Option.exists (contains original))
+        if correct then printfn "PASS proof terminal classification: %s" name
+        else
+            let message = $"{name}: faulted={work.IsFaulted}; canceled={work.IsCanceled}; observed={observed}; close={closed}"
+            failures.Add message
+            printfn "FAIL proof terminal classification: %s" message
+    for requested in [false; true] do
+        use source = new CancellationTokenSource()
+        if requested then source.Cancel()
+        let original = OperationCanceledException("faulted task remains a fault", source.Token)
+        run $"faulted OCE, token requested={requested}" (fun () -> Task.FromException<int>(original)) original false
+    let factoryError = OperationCanceledException("synchronous factory failure")
+    run "synchronous factory OCE" (fun () -> raise factoryError) factoryError false
+    let ordinaryError = InvalidOperationException("ordinary factory failure")
+    run "synchronous ordinary factory fault" (fun () -> raise ordinaryError) ordinaryError false
+    use cancelled = new CancellationTokenSource()
+    cancelled.Cancel()
+    run "genuinely canceled task" (fun () -> Task.FromCanceled<int>(cancelled.Token))
+        (OperationCanceledException(cancelled.Token)) true
+
+    let owner = ProofTaskOwnership()
+    let held = signal<int> ()
+    let original = OperationCanceledException("retired faulted task remains owned")
+    let work = owner.Own(fun () -> held.Task)
+    let retired = owner.Retire(new CancellationTokenSource())
+    owner.Seal()
+    let closing = owner.JoinAsync()
+    check (not closing.IsCompleted) "Retirement must keep the unobserved physical task owned."
+    held.TrySetException original |> ignore
+    wait retired
+    // Deliberately do not await the returned observation before closing: clearing
+    // a cache or losing the observer cannot remove this fault from its owner.
+    let closed = outcome closing
+    let repeated = outcome (owner.JoinAsync())
+    let retiredCorrect = work.IsFaulted && not work.IsCanceled &&
+                         [closed; repeated] |> List.forall (Option.exists (contains original))
+    work.Exception |> ignore
+    if retiredCorrect then printfn "PASS proof terminal classification: retired unobserved faulted OCE"
+    else failures.Add $"retired faulted OCE: faulted={work.IsFaulted}; canceled={work.IsCanceled}; close={closed}"
+    check (failures.Count = 0) (String.concat "\n" failures)
+
 let private actualSolverJoinsInput () =
     use cancellation = new CancellationTokenSource()
     let entered, release = signal<Process> (), signal<unit> ()
@@ -137,4 +200,5 @@ let run () =
     cacheInvalidationJoins ()
     replacementAndCancellation ()
     retiredFaultRemainsVisible ()
+    faultClassificationChecks ()
     actualSolverJoinsInput ()

@@ -2,8 +2,12 @@ module StorageAuthority
 open StorageNames
 type MemorySpace = { Name: string; Kind: string; Capacity: int; Alignment: int; Granularity: int; Growth: string; Access: string; Base: int option }
 type ProgramLifetimeSpaces = { Immutable: string; Mutable: string option }
-type PlatformDescription = { Id: string; Spaces: MemorySpace array; ProgramLifetime: ProgramLifetimeSpaces option }
+type WidthDeclaration = { Name: string; Bits: int }
+type Representation = { Name: string; Capability: string; Family: string; Bits: int; MinMagnitude: string; MaxMagnitude: string; Boundary: string }
+type TargetCore = { Runtime: string; Widths: WidthDeclaration array; Representations: Representation array }
+type PlatformDescription = { Id: string; Core: TargetCore option; Spaces: MemorySpace array; ProgramLifetime: ProgramLifetimeSpaces option }
 let image = { Name = immutableName; Kind = "rodata"; Capacity = 1024; Alignment = 16; Granularity = 16; Growth = "fixed"; Access = "r"; Base = None }
 let state = { Name = mutableName; Kind = "data"; Capacity = 1024; Alignment = 16; Granularity = 16; Growth = "fixed"; Access = "rw"; Base = None }
 let makeRoles () = Some { Immutable = immutableName; Mutable = Some mutableName }
-let description = { Id = "storage-projection"; Spaces = [| image; state |]; ProgramLifetime = Some { Immutable = immutableName; Mutable = Some mutableName } }
+let core = { Runtime = "bare"; Widths = [| { Name = "Pointer"; Bits = 64 }; { Name = "Register"; Bits = 64 } |]; Representations = [| { Name = "uint8"; Capability = "native"; Family = "uint"; Bits = 8; MinMagnitude = "0"; MaxMagnitude = "255"; Boundary = "wrap" }; { Name = "signed64"; Capability = "native"; Family = "int"; Bits = 64; MinMagnitude = "-9223372036854775808"; MaxMagnitude = "9223372036854775807"; Boundary = "wrap" } |] }
+let description = { Id = "storage-projection"; Core = Some core; Spaces = [| image; state |]; ProgramLifetime = Some { Immutable = immutableName; Mutable = Some mutableName } }

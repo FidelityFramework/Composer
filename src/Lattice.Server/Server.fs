@@ -12,6 +12,11 @@ open StreamJsonRpc
 [<assembly: System.Runtime.CompilerServices.InternalsVisibleTo("CCS.Editor.Tests")>]
 do ()
 
+type private ProofCompletion<'T> =
+    | Succeeded of 'T
+    | Faulted of exn
+    | Canceled of CancellationToken
+
 /// Physical CLR work ownership only. Query identity, caching and invalidation
 /// remain in Server; clearing a cache never forgets these completion joins.
 type internal ProofTaskOwnership() =
@@ -28,24 +33,38 @@ type internal ProofTaskOwnership() =
             pending.Add joined.Task |> ignore)
         // Record ownership before dispatching the possibly synchronous process
         // prefix. No solver or cancellation callback runs under the server gate.
-        let finish (outcome: Choice<'T, exn>) =
+        let finish (outcome: ProofCompletion<'T>) =
             lock gate (fun () ->
                 match outcome with
-                | Choice1Of2 value -> result.TrySetResult value |> ignore
-                | Choice2Of2 (:? OperationCanceledException as error) ->
-                    result.TrySetCanceled(error.CancellationToken) |> ignore
-                | Choice2Of2 error ->
+                | Succeeded value -> result.TrySetResult value |> ignore
+                | Canceled token -> result.TrySetCanceled(token) |> ignore
+                | Faulted error ->
                     failures.Add error
                     result.TrySetException error |> ignore
                 joined.TrySetResult () |> ignore
                 pending.Remove joined.Task |> ignore)
         Async.Start(async {
-            // The shared CLR bridge preserves exact Task faults and treats its
-            // cancellation as an owned error, without skipping cleanup.
+            // The bridge joins the exact Task and preserves its error. Keep that
+            // Task's terminal kind too: a faulted OCE or a throwing factory is
+            // a fault, regardless of the exception's token or request state.
+            let mutable physical: Task<'T> option = None
+            let invoke () =
+                let work = start ()
+                if not (isNull work) then physical <- Some work
+                work
+            let failed (error: exn) =
+                match physical with
+                | Some work when work.IsCanceled ->
+                    let token =
+                        match error with
+                        | :? OperationCanceledException as cancellation -> cancellation.CancellationToken
+                        | _ -> CancellationToken.None
+                    finish (Canceled token)
+                | _ -> finish (Faulted error)
             Async.StartWithContinuations(
-                Fidelity.FSharp.Incremental.Hosting.ClrInterop.fromUncancelledTask start,
-                (Choice1Of2 >> finish), (Choice2Of2 >> finish),
-                (fun error -> finish (Choice2Of2 error)), CancellationToken.None)
+                Fidelity.FSharp.Incremental.Hosting.ClrInterop.fromUncancelledTask invoke,
+                (Succeeded >> finish), failed,
+                (fun error -> failed error), CancellationToken.None)
         }, CancellationToken.None)
         result.Task
 

@@ -4,6 +4,7 @@ open System
 open System.IO
 open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
 open Xunit
 open Core.CompilationOrchestrator
 
@@ -43,6 +44,65 @@ let private fixtureFor realComparisons =
     directory, sourcePath, text, options
 
 let private fixture () = fixtureFor false
+
+[<Fact>]
+let ``failed project construction does not retain its native directory owner`` () =
+    let directory, _, _, options = fixture ()
+    let sessionDirectory = Path.Combine(directory, "failed-project-construction")
+    do
+        use warm = new ProjectSession(options, Path.Combine(directory, "warm"))
+        warm.Reserve "warm" |> ignore
+    Assert.True(GC.TryStartNoGCRegion(64L * 1024L * 1024L, true), "Could not establish the no-GC project construction control")
+    try
+        let invalid = { options with ProjectPath = "" }
+        Assert.ThrowsAny<ArgumentException>(fun () ->
+            use unexpected = new ProjectSession(invalid, sessionDirectory)
+            unexpected.Reserve "unexpected" |> ignore) |> ignore
+        use replacement = new ProjectSession(options, sessionDirectory)
+        replacement.Reserve "immediate-project-retry" |> ignore
+        Assert.ThrowsAny<IOException>(fun () ->
+            use duplicate = new ProjectSession(options, sessionDirectory)
+            duplicate.Reserve "must-be-excluded" |> ignore) |> ignore
+    finally GC.EndNoGCRegion()
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``workspace construction failure joins native ownership and preserves cleanup faults`` failPersistence =
+    let directory = Path.Combine(Path.GetTempPath(), "composer-workspace-construction-" + Guid.NewGuid().ToString("N"))
+    let native = new Core.IncrementalBuild.Session(directory)
+    let held = TaskCompletionSource<Result<unit, string>>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let work = native.OwnAsync(CancellationToken.None, fun _ -> held.Task)
+    use entered = new ManualResetEventSlim(false)
+    let original = InvalidOperationException("workspace construction failed")
+    if failPersistence then
+        File.Delete native.ManifestPath
+        Directory.CreateDirectory native.ManifestPath |> ignore
+    let constructing = Task.Run(Func<Clef.Compiler.Project.ProjectWorkspace<unit>>(fun () ->
+        ProjectLifetime.initializeWorkspace native (fun () ->
+            entered.Set()
+            raise original)))
+    try
+        Assert.True(entered.Wait(TimeSpan.FromSeconds 10.), "Workspace factory did not enter")
+        Assert.False(constructing.IsCompleted, "Construction failure returned before the native owner joined")
+        Assert.ThrowsAny<IOException>(fun () ->
+            use premature = new FileStream(Path.Combine(directory, ".session.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
+            premature.Flush()) |> ignore
+        held.TrySetResult(Ok ()) |> ignore
+        work.WaitAsync(TimeSpan.FromSeconds 10.) |> await |> good
+        let failure = Record.Exception(fun () -> constructing.WaitAsync(TimeSpan.FromSeconds 10.) |> await |> ignore)
+        if failPersistence then
+            let aggregate = Assert.IsType<AggregateException>(failure)
+            Assert.Contains(aggregate.InnerExceptions, fun error -> obj.ReferenceEquals(error, original))
+            Assert.Contains(aggregate.InnerExceptions, fun error -> error :? IOException)
+            Directory.Delete native.ManifestPath
+        else Assert.Same(original, failure)
+        use replacement = new Core.IncrementalBuild.Session(directory)
+        replacement.Reserve "after-construction-cleanup" |> ignore
+    finally
+        held.TrySetResult(Ok ()) |> ignore
+        try constructing.WaitAsync(TimeSpan.FromSeconds 10.) |> await |> ignore with _ -> ()
+        try (native :> IDisposable).Dispose() with _ -> ()
 
 [<Fact>]
 let ``concurrent reservations keep the final native and checker pair buildable`` () =

@@ -57,6 +57,14 @@ type Run = {
 
 let private fileHash path = File.ReadAllBytes path |> SHA256.HashData |> Convert.ToHexString
 
+let private disposeFailedConstruction failure (resources: IDisposable list) =
+    let errors = ResizeArray<exn>()
+    for resource in resources do
+        try resource.Dispose()
+        with error -> errors.Add error
+    if errors.Count > 0 then
+        raise (AggregateException("Session initialization and cleanup failed.", Seq.append [failure] errors))
+
 /// One serialized build worker and an independently reservable edit generation.
 /// Cancellation can supersede a running external tool; its result stays private
 /// and cannot become Current. Tool termination itself is not promised here.
@@ -64,19 +72,29 @@ type Session internal (directory: string, launch: Process -> bool) =
     let directory = Path.GetFullPath directory
     let identity = Guid.NewGuid()
     let gate = obj()
-    let worker = new SemaphoreSlim(1, 1)
     let mutable generation = 0L
     let mutable disposed = false
     let mutable disposalFailure: ExceptionDispatchInfo option = None
-    let shutdown = new CancellationTokenSource()
     let owned = System.Collections.Generic.HashSet<TaskCompletionSource<unit>>()
     let mutable closeTask: Task option = None
     let mutable consumed = false
     let mutable current: Accepted option = None
     let mutable witnesses: Alex.Traversal.SelectiveTraversal.State option = None
     let mutable objects: BackEnd.LLVM.IncrementalRegions.State option = None
-    do Directory.CreateDirectory directory |> ignore
-    let lease = new FileStream(Path.Combine(directory, ".session.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
+    let worker, shutdown, lease =
+        let worker = new SemaphoreSlim(1, 1)
+        try
+            let shutdown = new CancellationTokenSource()
+            try
+                Directory.CreateDirectory directory |> ignore
+                let lease = new FileStream(Path.Combine(directory, ".session.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
+                worker, shutdown, lease
+            with error ->
+                disposeFailedConstruction error [shutdown]
+                reraise ()
+        with error ->
+            disposeFailedConstruction error [worker]
+            reraise ()
 
     let manifestPath = Path.Combine(directory, "current.json")
 
@@ -161,7 +179,11 @@ type Session internal (directory: string, launch: Process -> bool) =
             else validateCurrent accepted
         with error -> Error ("Accepted artifact validation refused: " + error.Message)
 
-    do writeStatus { Session = identity; Generation = 0L; SourceVersion = "" } "idle" None ""
+    do
+        try writeStatus { Session = identity; Generation = 0L; SourceVersion = "" } "idle" None ""
+        with error ->
+            disposeFailedConstruction error [lease; shutdown; worker]
+            reraise ()
 
     new(directory: string) = new Session(directory, fun childProcess -> childProcess.Start())
 
@@ -348,6 +370,7 @@ type Session internal (directory: string, launch: Process -> bool) =
                     with error ->
                         if disposalFailure.IsNone then disposalFailure <- Some(ExceptionDispatchInfo.Capture error)
                     shutdown.Dispose()
+                    worker.Dispose()
                     disposalFailure |> Option.iter (fun failure -> failure.Throw())
                 }))
                 closeTask <- Some closing
