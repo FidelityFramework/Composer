@@ -69,7 +69,13 @@ let validateChecked snapshot (project: ProjectCheckResult) =
     let observed = project.SourceFiles |> List.map (fun (path, text) -> normalize path, textHash text)
     let byPath = snapshot.Files |> List.map (fun file -> file.Path, file.TextSha256) |> Map.ofList
     let expected = snapshot.Sources |> List.map (fun path -> path, byPath[path])
-    if project.Options <> snapshot.Options || observed <> expected then
+    // Metadata can change and be restored while its parsed options happen to
+    // compare equal. Validate the actual loader reads, not only today's disk.
+    // A map alone would silently discard duplicate, contradictory receipts.
+    let readInputs = project.InputFiles |> List.map (fun (path, text) -> normalize path, textHash text)
+    let inputMap = Map.ofList readInputs
+    if project.Options <> snapshot.Options || observed <> expected ||
+       inputMap.Count <> readInputs.Length || inputMap <> byPath then
         Error "Fresh checker inputs disagree with the reserved source snapshot"
     else validateCurrent snapshot
 

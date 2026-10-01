@@ -2,8 +2,10 @@ module Alex.Tests.IncrementalBuildTests
 
 open System
 open System.IO
+open System.Diagnostics
 open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
 open Xunit
 open Core.Types.Pipeline
 open Core.IncrementalBuild
@@ -80,20 +82,29 @@ let ``retirement releases lease but a held native build cannot publish into its 
         if failPersistence then
             File.Delete session.ManifestPath
             Directory.CreateDirectory session.ManifestPath |> ignore
-            Assert.ThrowsAny<IOException>(Action dispose) |> ignore
-            Directory.Delete session.ManifestPath
-        else dispose ()
+        let closing = session.CloseAsync()
+        Assert.Same(closing, session.CloseAsync())
         Assert.True session.Current.IsNone
+        Assert.False(closing.IsCompleted, "Close must join the held native callback before reporting even a persistence failure")
+        Assert.ThrowsAny<IOException>(fun () ->
+            use replacement = new Session(directory)
+            replacement.Reserve "too-early" |> ignore) |> ignore
+        released.Set()
+        match pending.WaitAsync(TimeSpan.FromSeconds 90.) |> await with
+        | Error reason -> Assert.True(reason.Contains "superseded" || reason.Contains "canceled", reason)
+        | Ok _ -> failwith "Retired build became current"
+        if failPersistence then
+            let failure = Assert.ThrowsAny<IOException>(fun () -> closing.WaitAsync(TimeSpan.FromSeconds 90.).GetAwaiter().GetResult())
+            Directory.Delete session.ManifestPath
+            Assert.Same(failure, Record.Exception(Action dispose))
+        else closing.WaitAsync(TimeSpan.FromSeconds 90.).GetAwaiter().GetResult()
         use replacement = new Session(directory)
         replacement.Reserve "replacement-owner" |> ignore
         let replacementStatus = File.ReadAllText replacement.ManifestPath
-        released.Set()
-        match pending.WaitAsync(TimeSpan.FromSeconds 90.) |> await with
-        | Error reason -> Assert.Contains("superseded", reason)
-        | Ok _ -> failwith "Retired build became current"
         Assert.True session.Current.IsNone
         Assert.NotEmpty(Directory.GetFiles(directory, "program", SearchOption.AllDirectories))
         Assert.Empty(Directory.GetFiles(directory, "accepted.json", SearchOption.AllDirectories))
+        Assert.Same(closing, session.CloseAsync())
         Assert.Equal(replacementStatus, File.ReadAllText replacement.ManifestPath)
     finally
         released.Set()
@@ -129,6 +140,253 @@ let ``execution withdraws corrupted missing and changed-input current artifacts`
     File.Delete deleted.ArtifactPath
     Assert.True(session.RunCurrentAsync([], CancellationToken.None) |> await |> Result.isError)
     assertWithdrawn()
+
+[<Fact>]
+let ``retirement keeps directory ownership until a held native build has completed`` () =
+    let directory = Path.Combine(Path.GetTempPath(), "composer-close-join-" + Guid.NewGuid().ToString("N"))
+    let session = new Session(directory)
+    let dispose () = (session :> IDisposable).Dispose()
+    use entered = new ManualResetEventSlim(false)
+    use released = new ManualResetEventSlim(false)
+    let validate () =
+        entered.Set()
+        if released.Wait(TimeSpan.FromSeconds 60.) then Ok () else Error "Test did not release owned build"
+    let input = request (source "" true "true")
+    let pending = session.BuildValidatedAsync(session.Reserve "held-build", input, validate, CancellationToken.None)
+    let mutable closing: System.Threading.Tasks.Task option = None
+    try
+        Assert.True(entered.Wait(TimeSpan.FromSeconds 60.), "Build did not reach its actual validation callback")
+        let join = System.Threading.Tasks.Task.Run(Action dispose)
+        closing <- Some join
+        // Reserve's refusal observes retirement through the same gate. It does
+        // not infer physical completion from elapsed time or task scheduling.
+        let retired () =
+            try session.Reserve "retirement-probe" |> ignore; false
+            with :? ObjectDisposedException -> true
+        Assert.True(SpinWait.SpinUntil(Func<bool> retired, TimeSpan.FromSeconds 5.), "Session did not retire")
+        Assert.True session.Current.IsNone
+        Assert.ThrowsAny<IOException>(fun () ->
+            use replacement = new Session(directory)
+            replacement.Reserve "must-not-acquire-before-join" |> ignore) |> ignore
+        Assert.False(join.IsCompleted, "Dispose released ownership while its native build callback remained held")
+        released.Set()
+        Assert.True(pending.WaitAsync(TimeSpan.FromSeconds 90.) |> await |> Result.isError)
+        join.WaitAsync(TimeSpan.FromSeconds 90.).GetAwaiter().GetResult()
+        use replacement = new Session(directory)
+        replacement.Reserve "after-physical-join" |> ignore
+        Assert.Empty(Directory.GetFiles(directory, "accepted.json", SearchOption.AllDirectories))
+    finally
+        released.Set()
+        try pending.WaitAsync(TimeSpan.FromSeconds 90.) |> await |> ignore with _ -> ()
+        closing |> Option.iter (fun task -> try task.WaitAsync(TimeSpan.FromSeconds 90.).GetAwaiter().GetResult() with _ -> ())
+        try dispose () with _ -> ()
+
+[<Fact>]
+let ``canceling a process joins its actual exit and both output streams`` () =
+    let start = ProcessStartInfo("/bin/sh", UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
+    start.ArgumentList.Add "-c"
+    start.ArgumentList.Add "printf 'ready\n'; printf 'error-ready\n' >&2; exec sleep 60"
+    use child = new Process(StartInfo = start)
+    Assert.True(child.Start())
+    use cancellation = new CancellationTokenSource()
+    try
+        Assert.Equal("ready", child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult())
+        let stdout = child.StandardOutput.ReadToEndAsync()
+        let stderr = child.StandardError.ReadToEndAsync()
+        cancellation.Cancel()
+        let pending = ProcessLifetime.collectAsync child stdout stderr cancellation.Token
+        Assert.ThrowsAnyAsync<OperationCanceledException>(fun () -> pending :> Task).WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ignore
+        Assert.True child.HasExited
+        Assert.True stdout.IsCompletedSuccessfully
+        Assert.True stderr.IsCompletedSuccessfully
+        Assert.Equal("", stdout.Result)
+        Assert.Equal("error-ready\n", stderr.Result)
+    finally
+        if not child.HasExited then child.Kill(true)
+        Assert.True(child.WaitForExit 5000, "Test child remained alive after cleanup")
+
+[<Fact>]
+let ``canceled process collection retains each independently held output cleanup`` () =
+    let start = ProcessStartInfo("/bin/sh", UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
+    start.ArgumentList.Add "-c"
+    start.ArgumentList.Add "printf out; printf err >&2"
+    use child = new Process(StartInfo = start)
+    Assert.True(child.Start())
+    let releaseOut = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let releaseError = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let stdout = task {
+        let! text = child.StandardOutput.ReadToEndAsync()
+        do! releaseOut.Task
+        return text
+    }
+    let stderr = task {
+        let! text = child.StandardError.ReadToEndAsync()
+        do! releaseError.Task
+        return text
+    }
+    use cancellation = new CancellationTokenSource()
+    try
+        Assert.True(child.WaitForExit 5000)
+        cancellation.Cancel()
+        let pending = ProcessLifetime.collectAsync child stdout stderr cancellation.Token
+        Assert.False(pending.IsCompleted, "Canceled exit cannot release either output owner")
+        releaseOut.TrySetResult() |> ignore
+        Assert.Equal("out", stdout.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult())
+        Assert.False(pending.IsCompleted, "The independent stderr cleanup is still held")
+        releaseError.TrySetResult() |> ignore
+        Assert.ThrowsAnyAsync<OperationCanceledException>(fun () -> pending :> Task).WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ignore
+        Assert.Equal("err", stderr.Result)
+    finally
+        releaseOut.TrySetResult() |> ignore
+        releaseError.TrySetResult() |> ignore
+        if not child.HasExited then child.Kill(true)
+        child.WaitForExit 5000 |> ignore
+        Task.WhenAll([| stdout; stderr |]).WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ignore
+
+[<Fact>]
+let ``close joins a caller cancellation callback after the operation body has completed`` () =
+    let directory = Path.Combine(Path.GetTempPath(), "composer-callback-join-" + Guid.NewGuid().ToString("N"))
+    use session = new Session(directory)
+    use caller = new CancellationTokenSource()
+    use entered = new ManualResetEventSlim(false)
+    use callbackEntered = new ManualResetEventSlim(false)
+    use releaseCallback = new ManualResetEventSlim(false)
+    let releaseOperation = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let bodyReturned = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let mutable registration = Unchecked.defaultof<CancellationTokenRegistration>
+    let pending = session.OwnAsync(caller.Token, fun cancellation -> task {
+        registration <- cancellation.Register(fun () ->
+            callbackEntered.Set()
+            Assert.True(releaseCallback.Wait(TimeSpan.FromSeconds 10.), "Test did not release the cancellation callback"))
+        entered.Set()
+        do! releaseOperation.Task
+        bodyReturned.TrySetResult() |> ignore
+        return Ok ()
+    })
+    let mutable canceling: Task option = None
+    try
+        Assert.True(entered.Wait(TimeSpan.FromSeconds 5.))
+        let cancel = Task.Run(Action caller.Cancel)
+        canceling <- Some cancel
+        Assert.True(callbackEntered.Wait(TimeSpan.FromSeconds 5.))
+        releaseOperation.TrySetResult() |> ignore
+        bodyReturned.Task.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+        let closing = session.CloseAsync()
+        Assert.False(closing.IsCompleted, "Operation return is not callback completion")
+        Assert.False(pending.IsCompleted, "Caller-triggered cancellation callback must remain owned")
+        Assert.ThrowsAny<IOException>(fun () ->
+            use replacement = new Session(directory)
+            replacement.Reserve "callback-still-owned" |> ignore) |> ignore
+        releaseCallback.Set()
+        cancel.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+        pending.WaitAsync(TimeSpan.FromSeconds 5.) |> await |> good
+        closing.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+        use replacement = new Session(directory)
+        replacement.Reserve "callback-drained" |> ignore
+    finally
+        releaseOperation.TrySetResult() |> ignore
+        releaseCallback.Set()
+        try pending.WaitAsync(TimeSpan.FromSeconds 10.) |> await |> ignore with _ -> ()
+        canceling |> Option.iter (fun task -> try task.WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult() with _ -> ())
+        registration.Dispose()
+
+[<Fact>]
+let ``reservation before deferred run invocation refuses the old artifact before launch validation`` () =
+    let directory = Path.Combine(Path.GetTempPath(), "composer-reserve-launch-" + Guid.NewGuid().ToString("N"))
+    use session = new Session(directory)
+    session.BuildAsync(session.Reserve "accepted", request (source "" true "true"), CancellationToken.None) |> await |> good |> ignore
+    use entered = new ManualResetEventSlim(false)
+    use released = new ManualResetEventSlim(false)
+    let mutable validations = 0
+    let validate _ = Interlocked.Increment(&validations) |> ignore; Ok ()
+    let pending = Task.Run<Result<Run, string>>(Func<Task<Result<Run, string>>>(fun () -> task {
+        entered.Set()
+        Assert.True(released.Wait(TimeSpan.FromSeconds 10.))
+        return! session.RunValidatedAsync([], validate, CancellationToken.None)
+    }))
+    try
+        Assert.True(entered.Wait(TimeSpan.FromSeconds 5.))
+        session.Reserve "before-source-write" |> ignore
+        Assert.True session.Current.IsNone
+        released.Set()
+        match pending.WaitAsync(TimeSpan.FromSeconds 10.) |> await with
+        | Error reason -> Assert.Contains("No accepted artifact", reason)
+        | Ok _ -> failwith "Deferred old artifact acquired launch authority"
+        Assert.Equal(0, validations)
+    finally
+        released.Set()
+        try pending.WaitAsync(TimeSpan.FromSeconds 10.) |> await |> ignore with _ -> ()
+
+[<Fact>]
+let ``project close joins both owners and preserves both independent failures`` () =
+    let source = TaskCompletionSource<Result<unit, string>>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let native = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let nativeFailure = IOException "native lease close failed"
+    let pending = Core.CompilationOrchestrator.ProjectLifetime.joinAsync source.Task native.Task
+    try
+        // A failed native owner cannot release the still-held source owner.
+        native.SetException nativeFailure
+        Assert.False(pending.IsCompleted)
+        source.SetResult(Error "source physical close failed")
+        let failure = Assert.ThrowsAsync<AggregateException>(fun () -> pending :> Task).WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+        Assert.Equal(2, failure.InnerExceptions.Count)
+        Assert.Contains(failure.InnerExceptions, fun error -> error.Message = "source physical close failed")
+        Assert.Contains(failure.InnerExceptions, fun error -> obj.ReferenceEquals(error, nativeFailure))
+    finally
+        source.TrySetResult(Ok ()) |> ignore
+        native.TrySetResult() |> ignore
+        try pending.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() with _ -> ()
+
+[<Fact>]
+let ``source close failure still waits for native cleanup`` () =
+    let source = Task.FromResult(Error "source physical close failed")
+    let native = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let pending = Core.CompilationOrchestrator.ProjectLifetime.joinAsync source native.Task
+    try
+        Assert.False(pending.IsCompleted)
+        native.SetResult()
+        let failure = Assert.ThrowsAsync<InvalidOperationException>(fun () -> pending :> Task).WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+        Assert.Equal("source physical close failed", failure.Message)
+    finally
+        native.TrySetResult() |> ignore
+        try pending.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() with _ -> ()
+
+[<Fact>]
+let ``a real launch that wins reservation remains owned and its old generation is withdrawn`` () =
+    let directory = Path.Combine(Path.GetTempPath(), "composer-launch-wins-" + Guid.NewGuid().ToString("N"))
+    use started = new ManualResetEventSlim(false)
+    use released = new ManualResetEventSlim(false)
+    let mutable launches = 0
+    let launch (childProcess: Process) =
+        let actual = childProcess.Start()
+        Assert.True actual
+        Interlocked.Increment(&launches) |> ignore
+        started.Set()
+        Assert.True(released.Wait(TimeSpan.FromSeconds 10.), "Test did not release the real launcher")
+        actual
+    use session = new Session(directory, launch)
+    let accepted = session.BuildAsync(session.Reserve "initial", request (source "" true "true"), CancellationToken.None) |> await |> good
+    let pending = Task.Run<Result<Run, string>>(Func<Task<Result<Run, string>>>(fun () -> session.RunCurrentAsync([], CancellationToken.None)))
+    try
+        Assert.True(started.Wait(TimeSpan.FromSeconds 5.), "The actual Process.Start did not run")
+        Assert.Equal(1, launches)
+        // The actual launch has already won. Reservation may now withdraw its
+        // result but cannot rewrite history into a never-started execution.
+        released.Set()
+        session.Reserve "after-actual-launch" |> ignore
+        Assert.True session.Current.IsNone
+        match pending.WaitAsync(TimeSpan.FromSeconds 10.) |> await with
+        | Ok completed ->
+            // A fast program may also complete its final acceptance before the
+            // reservation. That receipt remains explicitly its old generation.
+            Assert.Equal(accepted.Generation, completed.Generation)
+            Assert.Equal(0, completed.ExitCode)
+        | Error reason -> Assert.Contains("superseded", reason)
+        Assert.Equal(1, launches)
+        session.CloseAsync().WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult()
+    finally
+        released.Set()
+        try pending.WaitAsync(TimeSpan.FromSeconds 10.) |> await |> ignore with _ -> ()
 
 [<Fact>]
 let ``real source edits retain unaffected witnesses and native objects with fresh proof and current execution`` () =

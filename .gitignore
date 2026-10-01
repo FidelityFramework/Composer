@@ -34,6 +34,7 @@ ScaffoldingReadMe.txt
 
 # NuGet Packages
 *.nupkg
+!/vendor/Fidelity.FSharp.Incremental/*.nupkg
 # NuGet Symbol Packages
 *.snupkg
 

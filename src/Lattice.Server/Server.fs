@@ -31,6 +31,7 @@ module private Wire =
 /// or obligation construction is performed by this adapter.
 type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
     let gate = obj()
+    let lifecycleGate = obj()
     let dispatchSlots = new SemaphoreSlim(2)
     let mutable session: EditorSession option = None
     let mutable sources: Map<string, string> = Map.empty
@@ -72,13 +73,49 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
 
     let notify methodName value = rpc.NotifyWithParameterObjectAsync(methodName, box value)
     let log message = notify "window/logMessage" {| ``type`` = 1; message = message |}
-    let invalidate () =
+    let invalidateProofs () =
         generation <- generation + 1L
         proofCancellation.Cancel()
         proofCancellation.Dispose()
         proofCancellation <- new CancellationTokenSource()
         proofCache <- Map.empty
+
+    let invalidate () =
+        invalidateProofs()
         session |> Option.iter (fun s -> s.Invalidate() |> ignore)
+
+    let closeEditor (editor: EditorSession option) =
+        match editor with
+        | None -> ()
+        | Some value ->
+            let mutable failure: System.Runtime.ExceptionServices.ExceptionDispatchInfo option = None
+            try
+                match value.CloseAsync().GetAwaiter().GetResult() with
+                | Ok () -> ()
+                | Error error -> invalidOp (sprintf "Editor close failed: %A" error)
+            with error -> failure <- Some(System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture error)
+            // Close has joined the checker, so withdrawn consumers cannot add
+            // another diagnostic after this final drain. A closed transport
+            // falls back to stderr without hiding the original close failure.
+            for diagnostic in value.DrainDiagnostics() do
+                let message = sprintf "CCS attempt %A: %s: %s" diagnostic.Attempt diagnostic.Failure.Code diagnostic.Failure.Message
+                try log message |> fun work -> work.GetAwaiter().GetResult()
+                with _ -> Console.Error.WriteLine message
+            failure |> Option.iter (fun error -> error.Throw())
+
+    let stop () =
+        lock lifecycleGate (fun () ->
+            let editor = lock gate (fun () ->
+                if not stopping then
+                    stopping <- true
+                    // Retirement does not need another bounded edit admission.
+                    invalidateProofs()
+                let previous = session
+                session <- None
+                previous)
+            // The compiler owns physical checking. Never wait for it while
+            // holding the gate needed by check completion and publication.
+            closeEditor editor)
 
     let publish (stamp: int64) (snapshot: EditorSnapshot) = task {
         let sends = lock gate (fun () ->
@@ -190,7 +227,17 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
                 | [| project |] -> project
                 | [||] -> raise (Wire.error -32602 "Open a folder containing one .fidproj, or configure --project with an explicit path.")
                 | _ -> raise (Wire.error -32602 "Multiple .fidproj files: select one with --project.")
-        lock gate (fun () -> session <- Some (EditorSession project))
+        lock lifecycleGate (fun () ->
+            let previous = lock gate (fun () ->
+                if stopping then raise (Wire.error -32002 "The server is shutting down.")
+                // Replace by closing the old owner, not by reserving an edit.
+                invalidateProofs()
+                let previous = session
+                session <- None
+                pending <- Task.FromResult None
+                previous)
+            closeEditor previous
+            lock gate (fun () -> session <- Some (EditorSession project)))
         box {| capabilities =
                    {| positionEncoding = "utf-16"
                       textDocumentSync = {| openClose = true; change = 1 |}
@@ -353,7 +400,7 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
 
     [<JsonRpcMethod("shutdown")>]
     member _.Shutdown() =
-        lock gate (fun () -> stopping <- true; invalidate())
+        stop()
         null : obj
 
     [<JsonRpcMethod("exit")>]
@@ -361,6 +408,7 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
 
     interface IDisposable with
         member _.Dispose() =
-            lock gate (fun () -> stopping <- true; proofCancellation.Cancel())
-            for watcher in watchers do watcher.Dispose()
-            proofCancellation.Dispose()
+            try stop()
+            finally
+                for watcher in watchers do watcher.Dispose()
+                proofCancellation.Dispose()

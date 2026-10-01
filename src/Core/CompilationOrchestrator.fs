@@ -52,11 +52,9 @@ type CompilationContext = {
 // Phase 1: FrontEnd - Compile Clef → PSG
 // ═══════════════════════════════════════════════════════════════════════════
 
-let private checkerGate = obj()
-
 let private runFrontEnd timing (projectPath: string) : Result<ProjectCheckResult, string> =
     timePhase timing "FrontEnd" "Clef → PSG (Type Checking & Semantic Graph)" (fun () ->
-        lock checkerGate (fun () -> FrontEnd.ProjectLoader.load projectPath))
+        Clef.Compiler.CheckExecution.synchronized (fun () -> FrontEnd.ProjectLoader.load projectPath))
 
 /// Diagnostic gate — emits all diagnostics with colored formatting, short-circuits on errors.
 /// Tiered model: unreachable diagnostics are demoted to info by effective severity.
@@ -94,12 +92,10 @@ let private requireCompatibleTarget (options: CompilationOptions) (project: Proj
     let selected = graph.Platform |> Option.bind (fun p -> p.PlatformDescription)
     let requiresCore = project.Options.TargetPlatform = TargetPlatform.CPU || project.Options.TargetPlatform = TargetPlatform.MCU
     let compatibleBackend =
-        match selected, project.Options.PlatformPath with
-        | Some _, Some path ->
-            FidprojLoader.load path
-            |> Result.bind (fun platform ->
-                if platform.TargetPlatform = TargetPlatform.Library || platform.TargetPlatform = project.Options.TargetPlatform then Ok ()
-                else Error (sprintf "Workload backend %A disagrees with selected platform backend %A" project.Options.TargetPlatform platform.TargetPlatform))
+        match selected, project.PlatformTarget with
+        | Some _, Some target ->
+            if target = TargetPlatform.Library || target = project.Options.TargetPlatform then Ok ()
+            else Error (sprintf "Workload backend %A disagrees with selected platform backend %A" project.Options.TargetPlatform target)
         | _ -> Ok ()
     compatibleBackend |> Result.bind (fun () ->
     match selected, requiresCore with
@@ -122,9 +118,7 @@ let private requireCompatibleTarget (options: CompilationOptions) (project: Proj
 /// point that concerns the program reads the revision.
 let private publishRevision timing (project: ProjectCheckResult) : Result<Fidelity.PSG.Revision, string> =
     timePhase timing "FrontEnd.Publication" "PSG publication" (fun () ->
-        match Core.CCS.Integration.platformContext project.CheckResult with
-        | None -> Error "No platform context available from CCS"
-        | Some platformCtx -> Core.Witnessing.publish platformCtx project.CheckResult.Graph)
+        ProjectChecker.publish project)
 
 let private runMiddleEnd timing (project: ProjectCheckResult) (ctx: CompilationContext) revision sourceProof =
     timePhase timing "MiddleEnd" "MLIR Generation" (fun () ->
@@ -187,10 +181,8 @@ let private setupContext (options: CompilationOptions) (project: ProjectCheckRes
 // Main Pipeline
 // ═══════════════════════════════════════════════════════════════════════════
 
-let private backendContext timing (options: CompilationOptions) (project: ProjectCheckResult) (ctx: CompilationContext) externLibraries : BackEndContext =
-    let declaredCore =
-        Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.resolve project.CheckResult.Graph
-        |> Option.bind (fun p -> p.Core)
+let private backendContextWithCore timing (options: CompilationOptions) (project: ProjectCheckResult) (ctx: CompilationContext) externLibraries
+        (declaredCore: Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.DeclaredCore option) : BackEndContext =
     // Backends need disk inputs even without retained diagnostic
     // dumps. An explicit artifact root owns that working storage
     // too; this path does not enable CCS/Alex evidence emission.
@@ -232,6 +224,12 @@ let private backendContext timing (options: CompilationOptions) (project: Projec
             else None
         Deploy = options.Deploy
     }
+
+let private backendContext timing options (project: ProjectCheckResult) ctx externLibraries =
+    let declaredCore =
+        Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.resolve project.CheckResult.Graph
+        |> Option.bind (fun platform -> platform.Core)
+    backendContextWithCore timing options project ctx externLibraries declaredCore
 
 let private compileProjectCore (options: CompilationOptions) : int =
     if options.Deploy && (options.EmitMLIROnly || options.EmitLLVMOnly) then
@@ -380,7 +378,27 @@ let private compileProjectCore (options: CompilationOptions) : int =
         1
 
 /// CLI and project sessions serialize CCS process-global checking state.
-let compileProject options = lock checkerGate (fun () -> compileProjectCore options)
+let compileProject options =
+    Clef.Compiler.CheckExecution.run defaultConfig (fun () -> compileProjectCore options)
+
+/// Join both owners even if either close fails. Check diagnostics remain a
+/// separate channel; only failures of physical close are combined here.
+module internal ProjectLifetime =
+    let joinAsync (sourceClose: System.Threading.Tasks.Task<Result<unit, string>>) (nativeClose: System.Threading.Tasks.Task) = task {
+        let failures = System.Collections.Generic.List<exn>()
+        try
+            let! result = sourceClose
+            match result with
+            | Ok () -> ()
+            | Error reason -> failures.Add(System.InvalidOperationException reason)
+        with error -> failures.Add error
+        try do! nativeClose
+        with error -> failures.Add error
+        match failures.Count with
+        | 0 -> ()
+        | 1 -> System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw()
+        | _ -> raise (System.AggregateException("Project source and native close failed.", failures))
+    }
 
 /// A process-local project host. Every edit still receives fresh Baker checking,
 /// publication, and complete source/MLIR/native proof; only published eligible
@@ -390,15 +408,48 @@ type ProjectSession(options: CompilationOptions, directory: string) =
     let session = new Core.IncrementalBuild.Session(directory)
     let snapshots = System.Collections.Concurrent.ConcurrentDictionary<string, Core.ProjectInputs.Snapshot>()
     let projectPath = Path.GetFullPath options.ProjectPath
+    let reservations = System.Collections.Concurrent.ConcurrentDictionary<Core.IncrementalBuild.Ticket, ProjectReservation>()
+    let workspace = new ProjectWorkspace<_>(projectPath, fun project ->
+        requireCleanDiagnostics options.TreatWarningsAsErrors project
+        |> Result.bind (requireCompatibleTarget options)
+        |> Result.bind (fun project ->
+            ProjectChecker.publish project |> Result.map (fun revision ->
+                let declaredCore =
+                    Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.resolve project.CheckResult.Graph
+                    |> Option.bind (fun platform -> platform.Core)
+                project, revision, declaredCore)))
+    let closeGate = obj()
+    let mutable closeTask: System.Threading.Tasks.Task option = None
+    let observed work = Async.StartAsTask(work, cancellationToken = System.Threading.CancellationToken.None)
+    let workspaceError error = sprintf "Project checking refused: %A" error
 
     member _.Current = session.Current
     member _.ManifestPath = session.ManifestPath
+    member _.DrainDiagnostics() : Fidelity.FSharp.Incremental.Hosting.HostDiagnostic list = workspace.DrainDiagnostics()
 
     /// Reserve before applying an editor change. This immediately withdraws the
     /// old executable. The label is replaced by the checked input content hash.
-    member _.Reserve(editLabel: string) = session.Reserve editLabel
+    member _.ReserveAsync(editLabel: string) = task {
+        let ticket = session.Reserve editLabel
+        match workspace.BeginReserve() with
+        | Error error ->
+            session.Reject(ticket, workspaceError error) |> ignore
+            return failwith (workspaceError error)
+        | Ok reservation ->
+            let! result = reservation.ObserveAsync() |> observed
+            match result with
+            | Error error ->
+                session.Reject(ticket, workspaceError error) |> ignore
+                return failwith (workspaceError error)
+            | Ok _ ->
+                reservations[ticket] <- reservation
+                return ticket
+    }
 
-    member _.BuildAsync(ticket: Core.IncrementalBuild.Ticket, cancellation: System.Threading.CancellationToken) = task {
+    member this.Reserve(editLabel: string) = this.ReserveAsync(editLabel).GetAwaiter().GetResult()
+
+    member _.BuildAsync(ticket: Core.IncrementalBuild.Ticket, cancellation: System.Threading.CancellationToken) =
+      session.OwnAsync(cancellation, fun cancellation -> task {
         try
             if options.EmitMLIROnly || options.EmitLLVMOnly || options.Deploy then
                 return session.Reject(ticket, "Project sessions require a complete CPU native build without deployment")
@@ -406,27 +457,43 @@ type ProjectSession(options: CompilationOptions, directory: string) =
                 let timing = Core.Timing.create options.ShowTiming
                 let proofDirectory = Path.Combine(directory, "checks", System.Guid.NewGuid().ToString("N"))
                 Directory.CreateDirectory proofDirectory |> ignore
-                let! prepared = System.Threading.Tasks.Task.Run((fun () ->
-                    lock checkerGate (fun () ->
-                        cancellation.ThrowIfCancellationRequested()
-                        disableEmission()
-                        Core.ProjectInputs.capture projectPath
-                        |> Result.bind (fun snapshot ->
-                            runFrontEnd timing projectPath
-                            |> Result.bind (requireCleanDiagnostics options.TreatWarningsAsErrors)
-                            |> Result.bind (requireCompatibleTarget options)
-                            |> Result.bind (fun project ->
-                                Core.ProjectInputs.validateChecked snapshot project
-                                |> Result.bind (fun () ->
-                                    let context = setupContext { options with ArtifactsDirectory = Some proofDirectory; KeepIntermediates = false; PruneIntermediates = false } project
-                                    if context.TargetPlatform <> Core.Types.Dialects.TargetPlatform.CPU then
-                                        Error "Project sessions currently admit the CPU backend only"
-                                    else
-                                        publishRevision timing project
-                                        |> Result.map (fun revision -> snapshot, project, context, revision)))))), cancellation)
+                let! prepared = System.Threading.Tasks.Task.Run<Result<_, string>>(System.Func<System.Threading.Tasks.Task<_>>(fun () -> task {
+                    cancellation.ThrowIfCancellationRequested()
+                    match reservations.TryRemove ticket with
+                    | false, _ -> return Error "Project reservation is foreign, superseded, or already consumed"
+                    | true, reservation ->
+                        match Core.ProjectInputs.capture projectPath with
+                        | Error reason -> return Error reason
+                        | Ok snapshot ->
+                            match workspace.BeginDemand(reservation.Revision, Map.empty) with
+                            | Error error -> return Error(workspaceError error)
+                            | Ok demand ->
+                                // The retained demand owns the check. Caller
+                                // cancellation detaches this wait, then releases
+                                // only this consumer; workspace close joins CCS.
+                                let mutable result = None
+                                let mutable failure: System.Runtime.ExceptionServices.ExceptionDispatchInfo option = None
+                                try
+                                    let! value = (demand.ObserveAsync() |> observed).WaitAsync(cancellation)
+                                    result <- Some value
+                                with error -> failure <- Some(System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture error)
+                                let! released = demand.ReleaseAsync() |> observed
+                                failure |> Option.iter (fun error -> error.Throw())
+                                return
+                                    released |> Result.mapError workspaceError
+                                    |> Result.bind (fun () -> result.Value |> Result.mapError workspaceError)
+                                    |> Result.bind id
+                                    |> Result.bind (fun (project, revision, declaredCore) ->
+                                        Core.ProjectInputs.validateChecked snapshot project
+                                        |> Result.bind (fun () ->
+                                            let context = setupContext { options with ArtifactsDirectory = Some proofDirectory; KeepIntermediates = false; PruneIntermediates = false } project
+                                            if context.TargetPlatform <> Core.Types.Dialects.TargetPlatform.CPU then
+                                                Error "Project sessions currently admit the CPU backend only"
+                                            else Ok(snapshot, project, context, revision, declaredCore)))
+                }), cancellation)
                 match prepared with
                 | Error reason -> return session.Reject(ticket, reason)
-                | Ok(snapshot, project, context, revision) ->
+                | Ok(snapshot, (project: ProjectCheckResult), context, revision, declaredCore) ->
                     let sourceVersion = Core.ProjectInputs.identity snapshot
                     let inputsDirectory = Path.Combine(directory, "inputs")
                     Directory.CreateDirectory inputsDirectory |> ignore
@@ -444,12 +511,12 @@ type ProjectSession(options: CompilationOptions, directory: string) =
                             let libraries = Set.ofList project.Options.LinkedLibraries
                             let request: Core.IncrementalBuild.Request =
                                 { Revision = revision; SourceProof = sourceProof; Target = context.TargetPlatform; Libraries = libraries
-                                  Context = backendContext timing options project context libraries }
+                                  Context = backendContextWithCore timing options project context libraries declaredCore }
                             return! session.BuildValidatedAsync(bound, request, (fun () -> Core.ProjectInputs.validateCurrent snapshot), cancellation)
         with
         | :? System.OperationCanceledException -> return session.Reject(ticket, "Project generation was canceled")
         | error -> return session.Reject(ticket, "Project generation refused: " + error.Message)
-    }
+      })
 
     /// Reserve immediately before reading files when the caller did not already
     /// reserve before an edit. Hosts with an editor should use the ticket overload.
@@ -462,8 +529,26 @@ type ProjectSession(options: CompilationOptions, directory: string) =
             | true, snapshot -> Core.ProjectInputs.validateCurrent snapshot
             | _ -> Error "Current artifact has no checked project input receipt"), cancellation)
 
+    member _.CloseAsync() =
+        lock closeGate (fun () ->
+            match closeTask with
+            | Some closing -> closing
+            | None ->
+                // Register the source owner's physical close before retiring
+                // native ownership: its checker must finish before lease release.
+                let sourceClose = session.OwnAsync(System.Threading.CancellationToken.None, fun _ -> task {
+                    let! result = workspace.CloseAsync() |> observed
+                    return result |> Result.mapError workspaceError
+                })
+                let nativeClose = session.CloseAsync()
+                let closing: System.Threading.Tasks.Task = ProjectLifetime.joinAsync sourceClose nativeClose
+                closeTask <- Some closing
+                closing)
+
+    member this.BeginClose() = this.CloseAsync() |> ignore
+
     interface System.IDisposable with
-        member _.Dispose() = (session :> System.IDisposable).Dispose()
+        member this.Dispose() = this.CloseAsync().GetAwaiter().GetResult()
 
 /// Read the same checked project/platform declarations for device operations.
 /// Deployment itself always goes through compileProject --deploy and a fresh build.

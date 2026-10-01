@@ -11,8 +11,43 @@ open System.Security.Cryptography
 open System.Text
 open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
 open Core.Types.Pipeline
 open Core.Types.WitnessArtifacts
+
+[<assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Alex.Tests")>]
+do ()
+
+/// Physical process ownership, independent of artifact acceptance. The caller
+/// supplies the exact readers started for this process and retains it until this
+/// operation has joined exit and both readers, including after cancellation.
+module internal ProcessLifetime =
+    let collectAsync (childProcess: Process) (stdout: Task<string>) (stderr: Task<string>) (cancellation: CancellationToken) = task {
+        let failures = ResizeArray<exn>()
+        try
+            cancellation.ThrowIfCancellationRequested()
+            do! childProcess.WaitForExitAsync cancellation
+        with error -> failures.Add error
+        try
+            if not childProcess.HasExited then childProcess.Kill(true)
+        with error -> failures.Add error
+        // Neither caller cancellation nor a failed kill can manufacture exit.
+        try do! childProcess.WaitForExitAsync CancellationToken.None
+        with error -> failures.Add error
+        let readers = Task.WhenAll [| stdout; stderr |]
+        try
+            let! _ = readers
+            ()
+        with error ->
+            if isNull readers.Exception then failures.Add error
+            else failures.AddRange(readers.Exception.Flatten().InnerExceptions)
+        match failures.Count with
+        | 0 -> return stdout.Result, stderr.Result
+        | 1 ->
+            ExceptionDispatchInfo.Capture(failures[0]).Throw()
+            return Unchecked.defaultof<string * string>
+        | _ -> return raise (AggregateException("Process exit or output cleanup failed.", failures))
+    }
 
 type Ticket = private { Session: Guid; Generation: int64; SourceVersion: string }
 
@@ -49,7 +84,7 @@ let private fileHash path = File.ReadAllBytes path |> SHA256.HashData |> Convert
 /// One serialized build worker and an independently reservable edit generation.
 /// Cancellation can supersede a running external tool; its result stays private
 /// and cannot become Current. Tool termination itself is not promised here.
-type Session(directory: string) =
+type Session internal (directory: string, launch: Process -> bool) =
     let directory = Path.GetFullPath directory
     let identity = Guid.NewGuid()
     let gate = obj()
@@ -57,6 +92,9 @@ type Session(directory: string) =
     let mutable generation = 0L
     let mutable disposed = false
     let mutable disposalFailure: ExceptionDispatchInfo option = None
+    let shutdown = new CancellationTokenSource()
+    let owned = System.Collections.Generic.HashSet<TaskCompletionSource<unit>>()
+    let mutable closeTask: Task option = None
     let mutable consumed = false
     let mutable current: Accepted option = None
     let mutable witnesses: Alex.Traversal.SelectiveTraversal.State option = None
@@ -65,6 +103,49 @@ type Session(directory: string) =
     let lease = new FileStream(Path.Combine(directory, ".session.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None)
 
     let manifestPath = Path.Combine(directory, "current.json")
+
+    // Register ownership before dispatch, so close cannot miss an admitted
+    // operation whose async prefix has not run yet. The lease covers callbacks,
+    // native tools, processes and output readers until the operation returns.
+    let own (cancellation: CancellationToken) refused (operation: CancellationToken -> Task<Result<'value, string>>) =
+        let admitted = lock gate (fun () ->
+            if disposed then None
+            else
+                let source = new CancellationTokenSource()
+                let callbackFailures = System.Collections.Concurrent.ConcurrentQueue<exn>()
+                let request () =
+                    try source.Cancel()
+                    with error -> callbackFailures.Enqueue error
+                // Unlike linked-CTS disposal, disposing these registrations
+                // asynchronously joins an already executing forwarding callback,
+                // including all callbacks synchronously invoked by source.Cancel.
+                let callerRegistration = cancellation.Register(Action request)
+                let shutdownRegistration = shutdown.Token.Register(Action request)
+                let completion = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+                owned.Add completion |> ignore
+                Some(source, callerRegistration, shutdownRegistration, callbackFailures, completion))
+        match admitted with
+        | None -> Task.FromResult refused
+        | Some(source, callerRegistration, shutdownRegistration, callbackFailures, completion) -> task {
+            try
+                let! result = task {
+                    try return! operation source.Token
+                    with error -> return Error ("Owned operation failed: " + error.Message)
+                }
+                try
+                    do! Task.WhenAll [| callerRegistration.DisposeAsync().AsTask(); shutdownRegistration.DisposeAsync().AsTask() |]
+                with error -> callbackFailures.Enqueue error
+                if callbackFailures.IsEmpty then return result
+                else
+                    let error = AggregateException("Owned cancellation callbacks failed.", callbackFailures)
+                    return Error (error.ToString())
+            finally
+                try source.Dispose()
+                finally
+                    lock gate (fun () ->
+                        owned.Remove completion |> ignore
+                        completion.TrySetResult() |> ignore)
+        }
     let writeStatus (ticket: Ticket) status (accepted: Accepted option) reason =
         let text = JsonSerializer.Serialize(
             {| schema = 1; session = identity; generation = ticket.Generation; sourceVersion = ticket.SourceVersion; status = status
@@ -106,6 +187,13 @@ type Session(directory: string) =
 
     do writeStatus { Session = identity; Generation = 0L; SourceVersion = "" } "idle" None ""
 
+    new(directory: string) = new Session(directory, fun childProcess -> childProcess.Start())
+
+    /// Source preparation shares the native session's physical ownership. This
+    /// does not grant checking, proof or artifact authority to arbitrary work.
+    member internal _.OwnAsync(cancellation, operation) =
+        own cancellation (Error "Build session is closing or closed") operation
+
     member _.Current = lock gate (fun () -> current)
     member _.ManifestPath = manifestPath
 
@@ -138,7 +226,8 @@ type Session(directory: string) =
 
     /// The project host supplies a fresh input check before backend work and
     /// again within the atomic acceptance gate. It must perform read-only work.
-    member _.BuildValidatedAsync(ticket: Ticket, request: Request, validateCurrent: unit -> Result<unit, string>, cancellation: CancellationToken) = task {
+    member _.BuildValidatedAsync(ticket: Ticket, request: Request, validateCurrent: unit -> Result<unit, string>, cancellation: CancellationToken) =
+      own cancellation (Error "Build session is closing or closed") (fun cancellation -> task {
         try
             do! worker.WaitAsync cancellation
             try
@@ -212,14 +301,15 @@ type Session(directory: string) =
         with
         | :? OperationCanceledException -> return fail ticket "Build generation was canceled"
         | error -> return fail ticket ("Incremental build refused: " + error.Message)
-    }
+      })
 
     member this.BuildAsync(ticket: Ticket, request: Request, cancellation: CancellationToken) =
         this.BuildValidatedAsync(ticket, request, (fun () -> Ok ()), cancellation)
 
     /// Launch only the accepted current artifact and bind captured output to its
     /// generation. An edit during execution makes the result superseded.
-    member _.RunValidatedAsync(arguments: string list, validateCurrent: Accepted -> Result<unit, string>, cancellation: CancellationToken) = task {
+    member _.RunValidatedAsync(arguments: string list, validateCurrent: Accepted -> Result<unit, string>, cancellation: CancellationToken) =
+      own cancellation (Error "No accepted artifact for the current source generation") (fun cancellation -> task {
         try
             let started = lock gate (fun () ->
                 match current with
@@ -232,7 +322,7 @@ type Session(directory: string) =
                         let start = ProcessStartInfo(accepted.ArtifactPath, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
                         for argument in arguments do start.ArgumentList.Add argument
                         let programProcess = new Process(StartInfo = start)
-                        if programProcess.Start() then Ok(accepted, programProcess)
+                        if launch programProcess then Ok(accepted, programProcess)
                         else programProcess.Dispose(); Error "Could not start the accepted native artifact"))
             match started with
             | Error reason -> return Error reason
@@ -240,46 +330,54 @@ type Session(directory: string) =
                 use programProcess = programProcess
                 let stdout = programProcess.StandardOutput.ReadToEndAsync()
                 let stderr = programProcess.StandardError.ReadToEndAsync()
-                try
-                    do! programProcess.WaitForExitAsync cancellation
-                    let! output = stdout
-                    let! errors = stderr
-                    return lock gate (fun () ->
-                        if current |> Option.exists (fun latest -> latest.Generation = accepted.Generation && latest.ArtifactSha256 = accepted.ArtifactSha256) then
-                            validateArtifact validateCurrent accepted
-                            |> Result.mapError (withdraw accepted)
-                            |> Result.map (fun () ->
-                                { Generation = accepted.Generation; SourceVersion = accepted.SourceVersion; ExitCode = programProcess.ExitCode
-                                  StandardOutput = output; StandardError = errors })
-                        else Error "Execution result belongs to a superseded source generation")
-                finally
-                    if not programProcess.HasExited then programProcess.Kill(true)
+                let! output, errors = ProcessLifetime.collectAsync programProcess stdout stderr cancellation
+                return lock gate (fun () ->
+                    if current |> Option.exists (fun latest -> latest.Generation = accepted.Generation && latest.ArtifactSha256 = accepted.ArtifactSha256) then
+                        validateArtifact validateCurrent accepted
+                        |> Result.mapError (withdraw accepted)
+                        |> Result.map (fun () ->
+                            { Generation = accepted.Generation; SourceVersion = accepted.SourceVersion; ExitCode = programProcess.ExitCode
+                              StandardOutput = output; StandardError = errors })
+                    else Error "Execution result belongs to a superseded source generation")
         with
         | :? OperationCanceledException -> return Error "Current generation execution was canceled"
         | error -> return Error ("Current generation execution refused: " + error.Message)
-    }
+      })
 
     member this.RunCurrentAsync(arguments: string list, cancellation: CancellationToken) =
         this.RunValidatedAsync(arguments, (fun _ -> Ok ()), cancellation)
 
+    /// Retire synchronously, then join every admitted operation and cancellation
+    /// callback outside the publication gate before releasing directory ownership.
+    /// One stable task retains the original persistence failure across retries.
+    member _.CloseAsync() =
+        lock gate (fun () ->
+            match closeTask with
+            | Some closing -> closing
+            | None ->
+                disposed <- true
+                generation <- generation + 1L
+                current <- None
+                try writeStatus { Session = identity; Generation = generation; SourceVersion = "" } "closed" None ""
+                with error -> disposalFailure <- Some(ExceptionDispatchInfo.Capture error)
+                let pending = owned |> Seq.map (fun completion -> completion.Task) |> Seq.toArray
+                let closing = Task.Run(Func<Task>(fun () -> task {
+                    // Cancel invokes registrations synchronously, hence it too
+                    // belongs to this physical join and never runs under gate.
+                    try shutdown.Cancel()
+                    with error ->
+                        if disposalFailure.IsNone then disposalFailure <- Some(ExceptionDispatchInfo.Capture error)
+                    let! _ = Task.WhenAll pending
+                    try lease.Dispose()
+                    with error ->
+                        if disposalFailure.IsNone then disposalFailure <- Some(ExceptionDispatchInfo.Capture error)
+                    shutdown.Dispose()
+                    disposalFailure |> Option.iter (fun failure -> failure.Throw())
+                }))
+                closeTask <- Some closing
+                closing)
+
+    member this.BeginClose() = this.CloseAsync() |> ignore
+
     interface IDisposable with
-        member _.Dispose() =
-            lock gate (fun () ->
-                if not disposed then
-                    // Retirement is irreversible even when its status cannot be persisted.
-                    disposed <- true
-                    generation <- generation + 1L
-                    current <- None
-                    try
-                        try
-                            writeStatus { Session = identity; Generation = generation; SourceVersion = "" } "closed" None ""
-                        with error ->
-                            disposalFailure <- Some(ExceptionDispatchInfo.Capture error)
-                    finally
-                        try lease.Dispose()
-                        with error ->
-                            if disposalFailure.IsNone then
-                                disposalFailure <- Some(ExceptionDispatchInfo.Capture error)
-                // A replacement may now own the directory. Never retry persistence;
-                // repeated disposal reports the first failure with its original stack.
-                disposalFailure |> Option.iter (fun failure -> failure.Throw()))
+        member this.Dispose() = this.CloseAsync().GetAwaiter().GetResult()

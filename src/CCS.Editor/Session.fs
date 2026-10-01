@@ -13,13 +13,9 @@ open Clef.Compiler.PSGSaturation.SemanticGraph.Core
 open Clef.Compiler.Project
 module CompilerDiagnostics = Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics
 module Discharge = Clef.Compiler.Nanopass.ObligationDischarge
-module PhaseConfig = Clef.Compiler.NativeTypedTree.Infrastructure.PhaseConfig
 module ProgramInitialization = Clef.Compiler.PSGSaturation.SemanticGraph.ProgramInitialization
 
 module private Projection =
-    // Main CCS has process-global node counters, measure cells and phase config.
-    // All editor sessions in this process must share the same check lock.
-    let checkGate = new SemaphoreSlim(1, 1)
     let path (value: string) = Path.GetFullPath(value).Replace('\\', '/')
     let hash (bytes: byte array) = Convert.ToHexStringLower(SHA256.HashData bytes)
     let compilerIdentity =
@@ -179,7 +175,7 @@ module private Projection =
             Revision = revision; ProjectPath = projectPath
             CompilerIdentity = compilerIdentity.Value
             Sources = result.SourceFiles |> List.map (fun (file, content) -> { FilePath = path file; Content = content })
-            InputFiles = inputFiles projectPath @ (result.SourceFiles |> List.map (fst >> path)) |> List.distinct |> List.sort
+            InputFiles = result.InputFiles |> List.map (fst >> path) |> List.distinct |> List.sort
             Diagnostics = result.CheckResult.Diagnostics |> List.map diagnostic
             ParseFailures = result.ParseErrors |> Map.toList |> List.map (fun (file, messages) -> { FilePath = path file; Messages = messages })
             Obligations = obligations; ProgramInitialization = startup
@@ -194,51 +190,81 @@ type EditorSession(projectPath: string) =
     let projectPath = Projection.path projectPath
     let stateGate = obj()
     let mutable revision = 0L
+    let mutable closed = false
     let mutable current: (EditorSnapshot * Map<string, HoverView list>) option = None
+    let workspace = new ProjectWorkspace<_>(projectPath, fun result ->
+        // Freeze all graph/union-find-dependent presentation while CCS owns its
+        // process gate. The editor revision is attached after this immutable view.
+        let snapshot, hovers = Projection.freeze 0L projectPath result
+        snapshot, (hovers |> List.groupBy (fun view -> view.Range.FilePath) |> Map.ofList))
+    let observed work = Async.StartAsTask(work, cancellationToken = CancellationToken.None)
 
     let reserve () =
         lock stateGate (fun () ->
-            revision <- revision + 1L
+            if closed then invalidOp "The editor session is closed."
             current <- None
-            revision)
+            match workspace.BeginReserve() with
+            | Error error -> invalidOp (sprintf "Editor reservation refused: %A" error)
+            | Ok reservation ->
+                revision <- reservation.Revision
+                reservation)
 
     member _.Revision = lock stateGate (fun () -> revision)
     member _.Current = lock stateGate (fun () -> current |> Option.map fst)
-    member _.Invalidate() = reserve ()
+    member _.DrainDiagnostics() : Fidelity.FSharp.Incremental.Hosting.HostDiagnostic list = workspace.DrainDiagnostics()
+    member _.Invalidate() = (reserve ()).Revision
 
     /// Reserving the revision and hiding prior reads happens synchronously at
     /// invocation. Concurrent requests queue behind the process-wide CCS lock;
     /// a superseded result is never published or returned as current.
     member _.CheckAsync(volatileContent: Map<string, string>) : Task<EditorSnapshot option> =
-        let requested = reserve ()
+        let reservation = reserve ()
+        let requested = reservation.Revision
         let inputs = volatileContent |> Map.toList |> List.map (fun (file, text) -> Projection.path file, text) |> Map.ofList
-        Task.Run<EditorSnapshot option>(fun () ->
-            Projection.checkGate.Wait()
-            try
-                if lock stateGate (fun () -> requested <> revision) then None
-                else
-                    let config = PhaseConfig.getConfig()
-                    let snapshot, hovers =
+        Task.Run<EditorSnapshot option>(Func<Task<EditorSnapshot option>>(fun () -> task {
+            let! acknowledged = reservation.ObserveAsync() |> observed
+            let! checkedView = task {
+                match acknowledged with
+                | Error error -> return Error error
+                | Ok _ ->
+                    match workspace.BeginDemand(requested, inputs) with
+                    | Error error -> return Error error
+                    | Ok demand ->
+                        let mutable view = None
+                        let mutable failure: System.Runtime.ExceptionServices.ExceptionDispatchInfo option = None
                         try
-                            // Stdio belongs to LSP; this service requests no intermediate output.
-                            PhaseConfig.setConfig PhaseConfig.defaultConfig
-                            match ProjectChecker.checkProjectWithVolatile projectPath inputs with
-                            | Ok result -> Projection.freeze requested projectPath result
-                            | Error failure ->
-                                { Revision = requested; ProjectPath = projectPath
-                                  CompilerIdentity = Projection.compilerIdentity.Value
-                                  Sources = []; InputFiles = Projection.inputFiles projectPath
-                                  Diagnostics = []; ParseFailures = []; Obligations = []
-                                  ProgramInitialization = None; ProgramInitializationPending = []
-                                  Failure = Some failure }, []
-                        finally PhaseConfig.setConfig config
-                    let index = hovers |> List.groupBy (fun view -> view.Range.FilePath) |> Map.ofList
-                    lock stateGate (fun () ->
-                        if requested <> revision then None
-                        else
-                            current <- Some (snapshot, index)
-                            Some snapshot)
-            finally Projection.checkGate.Release() |> ignore)
+                            let! result = demand.ObserveAsync() |> observed
+                            view <- Some result
+                        with error -> failure <- Some(System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture error)
+                        let! released = demand.ReleaseAsync() |> observed
+                        failure |> Option.iter (fun error -> error.Throw())
+                        return released |> Result.bind (fun () -> view.Value)
+            }
+            let snapshot, index =
+                match checkedView with
+                | Ok(snapshot, index) -> { snapshot with Revision = requested }, index
+                | Error failure ->
+                    { Revision = requested; ProjectPath = projectPath
+                      CompilerIdentity = Projection.compilerIdentity.Value
+                      Sources = []; InputFiles = Projection.inputFiles projectPath
+                      Diagnostics = []; ParseFailures = []; Obligations = []
+                      ProgramInitialization = None; ProgramInitializationPending = []
+                      Failure = Some(sprintf "%A" failure) }, Map.empty
+            return lock stateGate (fun () ->
+                if closed || requested <> revision then None
+                else
+                    current <- Some(snapshot, index)
+                    Some snapshot)
+        }))
+
+    member _.CloseAsync() =
+        lock stateGate (fun () ->
+            if not closed then
+                closed <- true
+                current <- None
+                revision <- revision + 1L
+            workspace.BeginClose() |> ignore)
+        workspace.CloseAsync() |> observed
 
     member _.TryHover(expectedRevision: int64, filePath: string, line: int, character: int) : HoverView option =
         let file = Projection.path filePath

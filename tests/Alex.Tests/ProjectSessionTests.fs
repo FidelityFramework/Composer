@@ -68,6 +68,24 @@ let ``project receipts reject changed manifests and checker text even after disk
     Assert.Contains(sourcePath, files)
     Assert.Contains(files, fun path -> path.EndsWith("Fidelity.Platform.fidproj", StringComparison.Ordinal))
 
+[<Fact>]
+let ``project receipts require the complete actual metadata reads even with equal options`` () =
+    let _, _, _, options = fixture ()
+    let snapshot = Core.ProjectInputs.capture options.ProjectPath |> good
+    let checkedProject = Clef.Compiler.Project.ProjectChecker.checkProject options.ProjectPath |> good
+    Core.ProjectInputs.validateChecked snapshot checkedProject |> good
+    let manifest = checkedProject.InputFiles |> List.find (fun (path, _) -> path = options.ProjectPath)
+    let changedReads = checkedProject.InputFiles |> List.map (fun (path, contents) ->
+        if path = fst manifest then path, contents + "\n# different bytes read during checking\n" else path, contents)
+    // Source, parsed options and on-disk bytes are all unchanged in these three
+    // counterexamples. Only the retained evidence of the actual read differs.
+    for incomplete in
+        [ changedReads
+          checkedProject.InputFiles |> List.filter (fun (path, _) -> path <> fst manifest)
+          manifest :: checkedProject.InputFiles ] do
+        Assert.True(Core.ProjectInputs.validateChecked snapshot { checkedProject with InputFiles = incomplete } |> Result.isError)
+    Core.ProjectInputs.validateCurrent snapshot |> good
+
 [<Theory>]
 [<InlineData(false)>]
 [<InlineData(true)>]

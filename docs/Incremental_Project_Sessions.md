@@ -13,7 +13,7 @@ Type `build`, then `run`. Before editing a source or dependency file, type `rese
 
 In the sample, change only `let changeable () = false` to `true`. Its stdout changes from `stable\nbefore\n` to `stable\nafter\n`; `stable` remains an unchanged witness and object. Use a copy of the sample when keeping repository fixtures unchanged is desirable.
 
-For an editor or another .NET host, construct `ProjectSession(options, directory)`, call `Reserve(editLabel)` **before** applying an edit, then pass the returned ticket to `BuildAsync(ticket, cancellationToken)`. Only an `Ok Accepted` result grants a current executable. `RunCurrentAsync(arguments, cancellationToken)` verifies current input and executable identities and rejects superseded execution results. Dispose the session when finished. CLI and project-session checks share a process gate for CCS checking state; an unrelated direct CCS caller or CCS.Editor host must also serialize its own calls before cohosting them in the same process.
+For an editor or another .NET host, construct `ProjectSession(options, directory)`, await `ReserveAsync(editLabel)` (or call its synchronous `Reserve` form) **before** applying an edit, then pass the returned ticket to `BuildAsync(ticket, cancellationToken)`. Only an `Ok Accepted` result grants a current executable. `RunCurrentAsync(arguments, cancellationToken)` verifies current input and executable identities and rejects superseded execution results. Await `CloseAsync` when finished; `IDisposable` joins the same close synchronously. CCS now owns the process-wide checking gate used by the CLI, project workspaces and editor projection. See the [October 1 adoption checkpoint](incremental-compilation/2026-10-01-workspace-adoption.md) for ownership and pending validation.
 
 `current.json` is an atomically replaced status pointer. Pending, invalid, canceled, superseded, corrupted, or failed generations never identify a runnable current executable. Accepted `sourceVersion` is a SHA-256 identity over every resolved source and recursively resolved project/dependency/platform manifest, including source order. `inputs/<sourceVersion>.json` lists exact file hashes. The host compares the checker's actual read texts and options with the pre-check snapshot and rereads inputs after checking, before backend work, within acceptance, and before execution. Editors must reserve before edits: disk checks detect observed changes but are not a filesystem transaction or watcher.
 
@@ -80,14 +80,15 @@ renewal contracts; they do not claim selective Baker scheduling is implemented.
 
 ## Standalone incremental foundation
 
-[Fidelity.FSharp.Incremental](https://forge.spkez.dev/FidelityFramework/Fidelity.FSharp.Incremental/src/commit/affb92d206242a21fc2032d51016cd0f29e7e54f)
-now supplies an MIT-licensed, independently implemented command/effect core and a
-separate bounded .NET execution host. The initial input is commit
-`affb92d206242a21fc2032d51016cd0f29e7e54f`, package version `0.1.0-preview.1`.
-It has no FDA or IcedTasks runtime dependency. Its [validation record](https://forge.spkez.dev/FidelityFramework/Fidelity.FSharp.Incremental/src/commit/affb92d206242a21fc2032d51016cd0f29e7e54f/docs/Validation.md)
-reports 46 passing Release tests, a 200-edit comparison against fresh graph
-evaluation, and a selective-reuse sample. These are library gates; Composer has
-not adopted it and the full source/solver checks described above remain current.
+[Fidelity.FSharp.Incremental](https://forge.spkez.dev/FidelityFramework/Fidelity.FSharp.Incremental)
+supplies an MIT-licensed, independently implemented command/effect core and a
+separate bounded .NET execution host, without FDA or IcedTasks runtime dependencies.
+The current source integration pins `0.1.0-preview.5` at implementation commit
+`87c77d91ab24c8e4d065e4e726f8c06abc3180c4`. The
+[October 1 workspace adoption checkpoint](incremental-compilation/2026-10-01-workspace-adoption.md)
+records exact package hashes, CCS-owned whole-check sharing, lifetime repairs and
+the observed pre-fix regression. Consumer validation and live worker promotion
+are separate gates; the full source/solver checks above remain current.
 
 The intended use is dependency bookkeeping, shared demand, invalidation and
 owned work lifetime. Baker retains complete premises and semantic authority;
@@ -96,9 +97,9 @@ An eligible library value is not an accepted proof receipt or executable.
 Compiler/checker serialization, process-tree cleanup and retained-payload
 lifetime remain explicit integration responsibilities.
 
-The first shared-workspace integration must pin both library and compiler
-versions and test reservation before writing, shared consumers, late completion,
-selective reuse and actual cleanup. Deferring `RunCurrentAsync` also moves its
+The shared-workspace integration must validate reservation before writing,
+shared consumers, late completion, selective reuse and actual cleanup against
+its pinned library/compiler closure. Deferring `RunCurrentAsync` also moves its
 invocation: current-artifact validation and actual launch must remain ordered
 against reservation. A scheduling-time check or an unprotected eligibility read
 before process start cannot preserve that boundary. Hold a scheduled operation,
