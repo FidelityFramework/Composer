@@ -26,3 +26,54 @@ The common region is witnessed afresh. A fresh project check can also change its
 This API retains state within a live process. It does not reconstruct caches after restart, run a file watcher, selectively execute Baker recipes, or certify complete language coverage. The normal one-shot compiler remains available. Session output lives in its private directory; `CompilationOptions.OutputPath` is not an external deployment destination for this API.
 
 The [September 30 proof-scope model](Proof_Composition_Architecture.md#incremental-proof-scope--september-30-model) fixes the next reuse boundary: Baker-authored complete dependencies grouped by computation region, shared/global scope and explicit unclassified coverage; batched checks of invalidated groups; and current evidence assembled across the required proof tiers and realization stages. Both full solver dispatches remain the implemented baseline. The measured subset savings are solver-cost evidence, not implemented proof caching or live-state HMR.
+
+## Stale evidence and re-analysis
+
+Staleness is a dependency transition. The affected code must lose its authority
+to reuse witnesses or publish an accepted artifact, and its owning source
+analysis must establish premises for the current expression before that authority
+can return. The affected scope includes dependent claims and dependencies on the
+absence of extra uses. Stable node identities or an unchanged solver query alone
+cannot establish freshness. Where a complete smaller scope is unavailable, the
+required scope remains the whole current graph.
+
+There are two distinct publication boundaries. Baker first establishes current
+facts and obligations; passive publication copies those rows into a PSG revision.
+That revision can exist before external solver discharge. Source discharge then
+precedes Alex witnessing, followed by MLIR and artifact checks before acceptance
+of a runnable native artifact. Publishing a PSG value does not assert that all
+its external proof obligations have already been discharged.
+
+The required lifecycle is:
+
+1. Reserve an edit and revoke the affected generation's authority before writing.
+2. Identify the complete invalidated dependency scope and schedule its Baker owners.
+3. Re-analyze the current expression, withdrawing obsolete claims and replacing
+   them with current facts, obligations and scope evidence.
+4. Publish the current revision and discharge the required source and realization
+   proof stages. Unsupported premises, cancellation and failed discharge keep
+   the affected output unavailable.
+5. Permit reuse and final acceptance only for the current generation, current
+   inputs, compatible scope and complete required evidence.
+
+Today `ProjectSession.BuildAsync` conservatively performs a fresh whole-project
+check before publication, complete source proof dispatch and selective region
+reuse. A stale-contract error from an individual reader does **not** itself
+enqueue an owning-pass repair or retry. General scheduling of only the affected
+Baker recipes remains work to implement; refusal alone is not that scheduler.
+The future driver must route invalidation to the owning recipes and handle
+supersession without turning an unsupported claim into successful admission.
+
+The local-cell continuation supplies a concrete boundary test. Reducing declared
+storage capacity invalidates each retained allocation reservation before an
+aggregate reservation is possible. The claims remain unresolved; they do not
+disappear from the inventory. Fresh source analysis of two 40-byte allocations
+then rejects a 79-byte space and admits an 80-byte payload reservation. This is
+source reservation, not proof that a linked region including padding fits.
+
+The numeric domain similarly retains a pending finite-cell review requirement
+across repeated unsuccessful renewals, even if all current recurrence proof rows
+have been deleted. Rebuilding the numeric domain cannot erase that dependency.
+The owning recurrence recipe can restore current evidence, after which numeric
+settlement may admit the graph again. These checks establish the rejection and
+renewal contracts; they do not claim selective Baker scheduling is implemented.

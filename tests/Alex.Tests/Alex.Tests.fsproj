@@ -15,6 +15,7 @@
     <Compile Include="ForeignDeclarationTests.fs" />
     <Compile Include="IntrinsicWriteWitnessTests.fs" />
     <Compile Include="MemoryWitnessTests.fs" />
+    <Compile Include="LocalFiniteCellProofTests.fs" />
     <Compile Include="StringComparisonWitnessTests.fs" />
     <Compile Include="StringBoundaryTests.fs" />
     <Compile Include="UnitResultTests.fs" />

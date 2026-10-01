@@ -6,14 +6,16 @@ not substitutes for an application completing its pipeline.
 
 ## Current measured position — October 1
 
-Latest continuation: [closed Lazy thunk ingress](#closed-lazy-thunk-ingress-and-authority-retraction--october-1)
-reports **2,087/2,191 Clef tests passed, 104 failed**, with all 22 new Clef controls
-passing and no added failing identities. Two preceding failures recovered: stale
-program-instance authority now retracts without throwing, and the opaque-marker
-fixture declares its required field measurements while preserving its nominal oracle.
+Latest continuation: [finite local cells and current proof authority](#finite-local-cells-and-current-proof-authority--october-1)
+reports **2,110/2,209 Clef tests passed, 99 failed**, with all 18 new controls
+passing and no added failing identities. Four unchanged environment-factory
+tests recover through bounded local-cell ranges. A fifth recovery corrects the
+storage test's distinction between stale allocation proofs and fresh aggregate
+overflow. Repeated numeric renewal cannot erase a withdrawn proof requirement.
 The preceding PSG and Alex gates remain **103/103** and **227/227**; neither
 contract nor middle-end source changed in this tranche. Composer now passes
-**367/368**, including the new Lazy source/proof integration case; missing
+**368/369**, including the new paired local-cell proof and foreign-revision
+receipt check; missing
 callable-Result transport remains the sole failure.
 The chronological counts below describe earlier checkpoints.
 The [October 1 provider promotion](#provider-promotion-and-lazy-artifact-boundary--october-1)
@@ -822,6 +824,96 @@ the pinned specification linked above (§§7.3, 9, 11–12). Hybrid retrieval an
 the current repository index informed the work; worker suggestions were checked
 against source and discriminating tests. The installed Bozzetto compiler remains
 the previously validated immutable distribution.
+
+## Finite local cells and current proof authority — October 1
+
+Source anchor: Clef `bba4025`; PSG `b187ae5` (schema 11) and Alex `9d53b9e`
+remain unchanged. Composer's accompanying commit records the paired-proof test
+and the current versus required invalidation lifecycle.
+
+This continuation extends Baker's finite-cell recurrence contract to ordinary
+local integer cells. The declaration must have one structural placement, execute
+a finite positive number of times, and precede every use in its enclosing
+sequence. The proof counts actual writer activations, including repeated calls
+and repeated occurrences of the same store. Captures, exposed addresses,
+unproved initialization and uses before initialization remain refused. The
+enclosure chooses no default width and establishes neither general loop
+termination nor arbitrary captured-cell lifetime.
+
+Numeric settlement now retains the exact finite recurrence obligations and
+typed, ordered source relations, including duplicate rows and dependencies on
+the absence of extra uses. Publication compares the retained facts with the
+current graph. Before Baker renews a numeric domain, it rechecks current logical
+ranges and the complete recurrence/constraint inventory. Copying held ranges
+and taking a new snapshot cannot authorize an altered certificate. This extra
+snapshot covers the whole current source graph when finite-cell evidence is
+present; it does not implement selective proof caching.
+
+An additional adversarial check deleted every finite-cell certificate and range
+row while retaining the held ranges. Direct publication refused, but the first
+numeric renewal initially forgot why those ranges needed review. The owner now
+retains a typed pending-review requirement before retiring its old domain.
+Both the first and second renewal must refuse until the owning recurrence
+recipe restores current evidence; the test also checks successful admission
+after that restoration. This closes a renewal defect, not just a diagnostic
+path. The [invalidation lifecycle](Incremental_Project_Sessions.md#stale-evidence-and-re-analysis)
+distinguishes these guards from the general owner-directed scheduler still to
+be implemented.
+
+Lazy ingress also checks every use of the extracted environment and its five
+force-protocol operands. A valid descriptor inventory and force spine cannot
+hide an additional consumer of the environment projection or a new reference
+to its binding. Both escape controls first exposed improper admission before
+the guard was added. This adds no `obj` transport or fallback representation.
+
+One existing storage test had conflated stale evidence with a fresh capacity
+calculation. Its original two 40-byte allocations really did exceed its 56-byte
+mutant capacity; insufficient capacity was not the mistaken assumption.
+Instead, the edit invalidated each retained allocation proof before aggregation,
+leaving zero accepted entries and the same two unresolved allocation identities.
+The corrected test retains that refusal and separately compiles fresh source:
+two current 40-byte allocations each fit within 79 bytes but their aggregate
+does not; an 80-byte payload reservation succeeds. It asserts both located
+`CCS8403` capacity findings and their allocation identities. Exact source payload
+fit does not assert that a linked section including padding fits. This recovery
+is an oracle correction; the storage reservation implementation is unchanged.
+
+The final full Clef gate passes **2,110/2,209**, with **99 failures**, compared
+with **2,087/2,191 and 104 failures** at `ed6346a`. All preceding test identities
+remain and all **18 additions** pass; no failing identity is added. Four
+unchanged environment-factory tests recover through the local-cell repair:
+distinct captured callback storage, ordinary argument demand frontiers, opaque
+extra-use retraction and mixed known/opaque destination refusal. The fifth
+recovery is the storage oracle described above. The focused final gate passes
+**58/58**. Earlier host-test compilation errors are preserved separately and
+are not semantic red-test evidence.
+
+A new Composer integration check passes actual local-cell source through PSG
+publication, complete source cvc5 dispatch, Alex witnessing and complete MLIR
+cvc5 dispatch. It requires the original two-step recurrence and every ordered
+proof outcome, all `unsat`, with matching invocation identity. A genuine
+equal-query receipt from another revision must be rejected, while the original
+receipt still validates. No native local-cell artifact or execution is claimed.
+The full Composer gate passes **368/369**, retaining all 368 preceding identities
+and adding this one passing integration case. The sole failure remains
+`Result branch authority rebuilds its whole scope and rejects another revisions proof receipt`:
+callable Result occurrence 218 lacks its source-published code/environment
+transport. Source inventories and executable inputs stayed fixed throughout
+this gate. The failure still requires Baker-owned payload and storage authority.
+
+Raw evidence remains outside the repositories under
+`~/.codex/work/clef-2026-10-01-source-106/local-cells/`. The final Clef gate's eight
+repository source inventories and executable inputs stayed fixed. A test writes
+`unused/05_psg2.json` beneath its output directory; that generated diagnostic
+artifact is recorded separately from executable inputs. The earlier broad
+directory comparison and its exact one-file difference are retained.
+PSG schema 11 and Alex source are unchanged; their preceding **103/103** and
+**227/227** results were not rerun. The installed compiler remains pinned.
+
+`NativeDefault.zeroed` is a custom intrinsic whose established declaration
+placeholder uses require owning elaboration. Its ordinary-value semantics remain
+deferred: no general zero construction, F#/.NET default-value semantics or `obj`
+widening is introduced by this continuation.
 
 ## Historical recovery cohorts
 
