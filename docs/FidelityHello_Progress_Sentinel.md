@@ -10,6 +10,9 @@ Latest source continuation: [program storage declaration admission](#program-sto
 reports **2,041/2,148 passed, 107 failed**, with all seven new controls passing and
 no added failing identities. The chronological counts below describe earlier
 checkpoints. This continuation has no new native census or provider promotion.
+The subsequent [nominal-layout fixture check](#nominal-layout-fixture--september-30)
+recovers one more original case in a 12/12 focused run; the full count above
+remains the last complete measurement.
 
 Original `04a_ProgramClosures` now executes with its unchanged oracle: three
 `formed` lines, then `start`, `first`, `second`, `alias`, `shared`; exit 0.
@@ -470,6 +473,22 @@ The source anchor is Clef `a5aade4463a38fb0c272e436afdf567a56d66ce3`, with PSG
 and successful `full-audit-current`. There is no new native census, provider
 promotion or timing claim. Next work separates a missing nominal-layout fixture
 contract from callable-origin and finite-activation defects in Result cases.
+
+## Nominal-layout fixture — September 30
+
+Clef `c8443d1f1e4b8bdf17ee00fc0944d9f7297e6290` supplies the explicit
+`Offset=0; Count=1` omitted from an existing one-byte `u8` field descriptor.
+BAREWire's descriptor contract requires these physical facts independently of
+the representation's numeric range. All original nominal-isolation assertions
+remain. New same-ID field-removal checks require the exact located malformed
+descriptor finding and withdraw physical fields while retaining nominal identity;
+the untouched graph still yields its original physical row.
+
+The focused nominal group passes **12/12**, preserving all test identities and
+recovering precisely one old failure. This changes only a test fixture and its
+controls; no compiler, BAREWire, PSG or Alex rule changed. Receipts and independent
+audit remain under `green-188/next-123/nominal-layout`. The full/native suites were
+not rerun for this fixture-only correction.
 
 ## Historical measured position — September 29
 
