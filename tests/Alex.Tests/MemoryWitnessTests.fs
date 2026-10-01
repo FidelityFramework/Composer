@@ -150,9 +150,9 @@ let private memoryPlatform : PlatformContext =
       Predicates=Map.empty; FreestandingStartup=None; SubstrateKind=None; RuntimeModel=None
       AvailableMemorySpaces=[]; DefaultMemorySpace=None; ClockFrequencyMhz=None; NsPerWeightUnit=None }
 
-let private memoryAuthority =
+let private memoryAuthority (platform: PlatformContext) =
     let representations =
-        memoryPlatform.Representations.Values |> Seq.map (fun rep ->
+        platform.Representations.Values |> Seq.map (fun rep ->
             sprintf "{ Name=%A; Capability=%A; Family=%A; Bits=%d; MinMagnitude=%A; MaxMagnitude=%A; Boundary=%A }"
                 rep.Name rep.Capability rep.Family rep.Bits rep.MinMagnitude rep.MaxMagnitude rep.Boundary) |> String.concat "; "
     let template = """module MemoryAuthority
@@ -178,13 +178,22 @@ let private programs =
       "element", program "    let values = [| 7; 11 |]\n    let _ = eager (&values.[1])\n    values.[0]\n"
       "field", "module MemoryFixture\ntype Cell = { Other: int; mutable Value: int }\n[<EntryPoint>]\nlet main _ =\n    let cell = { Other = 11; Value = 7 }\n    let _ = eager (&cell.Value)\n    cell.Value\n" ]
 
-let checkMemoryProgram source path =
+/// Additional offers are rendered into the source declaration as well as the
+/// selected context. A host-only representation never authorizes the fixture.
+let checkMemoryProgramWithRepresentations (additional: NumericRepresentation list) source path =
+    let offers =
+        additional
+        |> List.fold (fun offers representation -> Map.add representation.Name representation offers)
+                     memoryPlatform.Representations
+    let platform = { memoryPlatform with Representations = offers }
     let parse source path =
         match Clef.Compiler.NativeService.parseStringWithDefaults source path with
         | Clef.Compiler.NativeService.ParseSuccess input -> input
         | Clef.Compiler.NativeService.ParseError errors -> failwithf "Memory source did not parse: %A" errors
     Clef.Compiler.NativeService.checkParsedInputsWithPlatform
-        [parse memoryAuthority "memory-authority.clef"; parse source path] (Some memoryPlatform)
+        [parse (memoryAuthority platform) "memory-authority.clef"; parse source path] (Some platform)
+
+let checkMemoryProgram source path = checkMemoryProgramWithRepresentations [] source path
 
 let private checkedPrograms =
     programs |> List.map (fun (name, source) -> name, lazy (

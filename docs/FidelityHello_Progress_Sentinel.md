@@ -6,13 +6,14 @@ not substitutes for an application completing its pipeline.
 
 ## Current measured position — September 30
 
-Latest source continuation: [program storage declaration admission](#program-storage-declaration-admission--september-30)
-reports **2,041/2,148 passed, 107 failed**, with all seven new controls passing and
-no added failing identities. The chronological counts below describe earlier
-checkpoints. This continuation has no new native census or provider promotion.
-The subsequent [nominal-layout fixture check](#nominal-layout-fixture--september-30)
-recovers one more original case in a 12/12 focused run; the full count above
-remains the last complete measurement.
+Latest continuation: [final callable branch authority](#final-callable-branch-authority--september-30)
+reports **2,063/2,169 Clef tests passed, 106 failed**, with all 21 new Clef controls
+passing and no added failing identities. The sole recovery since the preceding
+full run is the [nominal-layout fixture](#nominal-layout-fixture--september-30).
+PSG passes **103/103**, Alex **227/227**, and Composer **366/367**: all 366 preceding
+Composer cases pass; one new native callable-Result case exposes missing source
+transport authority. The chronological counts below describe earlier checkpoints.
+There is no new native census or provider promotion.
 
 Original `04a_ProgramClosures` now executes with its unchanged oracle: three
 `formed` lines, then `start`, `first`, `second`, `alias`, `shared`; exit 0.
@@ -489,6 +490,53 @@ recovering precisely one old failure. This changes only a test fixture and its
 controls; no compiler, BAREWire, PSG or Alex rule changed. Receipts and independent
 audit remain under `green-188/next-123/nominal-layout`. The full/native suites were
 not rerun for this fixture-only correction.
+
+## Final callable branch authority — September 30
+
+Baker now records the callable selected by an exact typed Result guard and its
+complete current constructor origins. Refinement runs after the earlier semantic
+owners; default origin analysis stays conservative. Earlier range, string or
+lifetime passes must not narrow a branch then retire its guard without retaining
+those premises. Publication copies the final authority; Alex does not infer it.
+
+PSG schema **11** carries ordered participant occurrences with explicit node,
+role, ordinal and group. An existing generated-contract guard caught the initial
+untyped participant set. The repair preserves selected-arm multiplicity and
+constructor/payload association; the guard's allowlist remains unchanged.
+Canonical mapper and integrity generation reproduce the corrected source.
+
+The scope is explicitly `WholeRevision`. Direct participants are navigation,
+not a complete key for transitive inputs, absent alternatives or selective proof
+reuse. A new opaque origin outside those participants invalidates the authority.
+Observed branches therefore retain one Common region. Required proofs still
+receive complete fresh dispatch; cvc5 does not certify the DU-origin census or
+supply missing callable semantics.
+
+The corrected focused cohort passes **56/56**. Full Clef reports
+**2,063/2,169 passed, 106 failed**: all 21 new Clef controls pass, every old identity
+remains and no failing identity is added. The sole recovery from the latest
+2,148-test baseline is the documented nominal-layout fixture. All eight original
+ResultElimination failures remain. Fresh downstream results are **PSG 103/103,
+Alex 227/227, Composer 366/367**. Eight repository source snapshots remain fixed
+during validation; shared compiler, PSG and Alex assembly bytes match across
+their tested closures. The new Composer failure remains in the suite's totals
+and failing exit status; every preceding Composer case passes.
+
+The new native case passes source checking, publication, fresh source-proof
+dispatches and WholeRevision/Common checks for both variants. Its initial build
+refuses `DUEliminate` occurrence 218 at TypeMapping: callable classification and a
+selected implementation do not supply the missing code/environment carrier and
+payload/conditional transport. Execution, edited output, object reuse, run
+revocation and foreign-receipt assertions remain unreached. This is a concrete
+source-owned transport boundary, not native recovery.
+
+Source anchors are Clef `8aa114506144ef2230174c4eec28d4fbdc7e96dd`, PSG
+`b187ae5ad3a2d636f5860ecdbe20b833f368ff9d`, and unchanged Alex
+`9d53b9e22ec13433097cc2631ff1f62169290adc`. Exact receipts remain outside the
+repository under `green-188/next-123/callable-tag-origin`: `full-clef-r2`,
+`full-psg-alex-r2`, and `full-composer`, alongside the rejected pre-repair cohort.
+No new native census, provider promotion, selective proof reuse or complete F/C
+acceptance is claimed.
 
 ## Historical measured position — September 29
 
