@@ -33,6 +33,7 @@
     <Compile Include="LLVMRequirementTests.fs" />
     <Compile Include="ArtifactProofTests.fs" />
     <Compile Include="EnvironmentArtifactTests.fs" />
+    <Compile Include="LazySourceProofTests.fs" />
     <Compile Include="EnvironmentLLVMTests.fs" />
     <Compile Include="EnvironmentReservationProofTests.fs" />
     <Compile Include="ProgramInitializationOrderProofTests.fs" />

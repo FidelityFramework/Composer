@@ -6,13 +6,16 @@ not substitutes for an application completing its pipeline.
 
 ## Current measured position — October 1
 
-Latest continuation: [final callable branch authority](#final-callable-branch-authority--september-30)
-reports **2,063/2,169 Clef tests passed, 106 failed**, with all 21 new Clef controls
-passing and no added failing identities. The sole recovery since the preceding
-full run is the [nominal-layout fixture](#nominal-layout-fixture--september-30).
-PSG passes **103/103**, Alex **227/227**, and Composer **366/367**: all 366 preceding
-Composer cases pass; one new native callable-Result case exposes missing source
-transport authority. The chronological counts below describe earlier checkpoints.
+Latest continuation: [closed Lazy thunk ingress](#closed-lazy-thunk-ingress-and-authority-retraction--october-1)
+reports **2,087/2,191 Clef tests passed, 104 failed**, with all 22 new Clef controls
+passing and no added failing identities. Two preceding failures recovered: stale
+program-instance authority now retracts without throwing, and the opaque-marker
+fixture declares its required field measurements while preserving its nominal oracle.
+The preceding PSG and Alex gates remain **103/103** and **227/227**; neither
+contract nor middle-end source changed in this tranche. Composer now passes
+**367/368**, including the new Lazy source/proof integration case; missing
+callable-Result transport remains the sole failure.
+The chronological counts below describe earlier checkpoints.
 The [October 1 provider promotion](#provider-promotion-and-lazy-artifact-boundary--october-1)
 repeats six selected native samples and the live incremental workflow against a
 fresh immutable distribution. It is not a new full native census.
@@ -737,6 +740,88 @@ paths in this discovery step; it establishes neither general O(n) compilation no
 a temporal history engine. Existing admission paths and shared premises remain
 scaling work. New anchors use recipe source occurrences, while their receipts
 retain actual destination allocation identities.
+
+## Closed Lazy thunk ingress and authority retraction — October 1
+
+Source anchor: Clef `ed6346a`; PSG `b187ae5` (schema 11) and Alex `9d53b9e`
+are unchanged. Composer's accompanying commit adds the integration case and this
+record; it does not promote the installed compiler distribution.
+
+The next Lazy artifact fixture keeps observable effects inside two distinct
+Boolean thunks. It forces an alias and repeats both instances; the required
+output remains `left-cold`, `left-first`, `right-cold`, `right-first`,
+`left-cached`, `right-cached`, each on its own line. Before the repair, Baker
+refused the Console writes because their string formals had no closed caller
+ingress. `CallableIngress` recognized ordinary closure formation but lacked the
+source association between a Lazy value and its thunk. This is a caller-authority
+repair; the byte encoding and original output oracle are unchanged.
+
+Baker now validates the existing formation and force relations before consuming
+that association. The bounded path follows local immutable descriptor aliases
+to their exact force operands and rejects extra thunk invocations, unknown
+descriptor consumers and unsupported transport. The force inventory preserves
+the real guard, instance operand, cached read, invocation, result store and
+computed-bit publication. Source ingress does not force downstream codata.
+Captured/factory descriptor transport, complete storage lifetime and native
+memoization correspondence remain separate work.
+
+The declared proof scope is **WholeCurrentGraph**. Complete consumer and relation
+inventories include negative dependencies; named participant IDs alone do not
+authorize selective reuse. Consumed force identities reach string-origin
+participants, activating the existing exact source-node, ordered relation and
+declaration-root snapshots. A relation-only edit must retract the old boundary
+authority before another witness. `LazyResultCall` is included in that snapshot.
+Array extents explicitly refuse this newly closed ingress path until their own
+proof domain retains equivalent relation freshness. Ordinary array-call extents
+remain admitted; no default extent or numeric width is substituted.
+
+The full Clef gate passes **2,087/2,191**, with **104 failures**, compared with
+**2,063/2,169 and 106 failures** at `8aa1145`. Exact test-ID/name inventories
+match the preceding suite plus 22 additions; no failed identity was added.
+All eight repository source vectors and the test binaries remained unchanged
+during this run. The focused gate passes **36/36**, including **22 new controls**: ten ingress
+cases, eight write-origin/freshness cases and four stale-demand cases. Each
+mutation first establishes the undamaged contract. The extra-call and descriptor
+escape cases preserve startup and otherwise valid memoization, while the write
+cases preserve the exact node map and change only a relation. The descriptor
+escape control first failed against the initial candidate and then passed after
+the complete descriptor-use census was added. Early host-test compilation
+errors are retained separately and are not counted as semantic red tests.
+
+Two existing failures recovered in the focused comparison. An optional program
+instance query now returns unavailable when its ordinary-demand prerequisite is
+stale, preserving the owning diagnostic and refusing before codata evaluation.
+The opaque foreign-marker fixture now declares the required physical field
+`Offset` and `Count`; its original non-record oracle is retained and independently
+removing either declaration still produces the exact located malformed-field
+finding. This second recovery is fixture completion, not new layout inference.
+
+The unchanged Console fixture now passes real-platform source checking, PSG
+publication, Alex witnessing and **59 source + 59 MLIR solver checks**, all
+`unsat`, with matching invocation identity and empty solver stderr. The candidate
+emits LLVM IR, then refuses native publication with
+`Unsupported artifact family: lazy, sequence or program allocation`. No
+executable is produced and no output oracle is claimed as executed. A new
+Composer integration test retains the source/proof stages, two distinct stack
+instances with equal physical schemas, alias identity and four exact force
+protocols. Native Lazy artifact correspondence is the next boundary.
+
+The full Composer gate passes **367/368**, compared with **366/367** at
+`0be797c`. Its exact test-ID/name inventory is the preceding suite plus this
+one integration case, with the same sole failed identity:
+`Result branch authority rebuilds its whole scope and rejects another revisions proof receipt`.
+That test refuses value occurrence 218 because the callable Result payload lacks
+its source-published code and environment components. It needs source-owned
+payload transport, not a fallback pointer representation in Alex. Repository
+source vectors and test binaries were unchanged throughout the full gate.
+
+Raw source inventories, red/green receipts, worker proposals and reviews remain
+outside the repositories under `~/.codex/work/clef-2026-10-01-lazy-artifacts/`
+and `~/.codex/work/clef-2026-10-01-source-106/`. The governing Lazy clauses are
+the pinned specification linked above (§§7.3, 9, 11–12). Hybrid retrieval and
+the current repository index informed the work; worker suggestions were checked
+against source and discriminating tests. The installed Bozzetto compiler remains
+the previously validated immutable distribution.
 
 ## Historical recovery cohorts
 
