@@ -6,6 +6,11 @@ not substitutes for an application completing its pipeline.
 
 ## Current measured position — September 30
 
+Latest source continuation: [immutable captured-string origins](#immutable-captured-string-origins--september-30)
+reports **2,018/2,141 passed, 123 failed**, with all 15 new controls passing and
+no added failing identities. The chronological counts below describe earlier
+checkpoints. This continuation has no new native census or provider promotion.
+
 Original `04a_ProgramClosures` now executes with its unchanged oracle: three
 `formed` lines, then `start`, `first`, `second`, `alias`, `shared`; exit 0.
 Admission covers program environments with one copied integer or Boolean field, exact source
@@ -301,6 +306,124 @@ or native execution. The external `green-188/fixture-integrity-audit` retains th
 audit, script and output. Lattice's separate client suite passes **43/43**; the
 Bozzetto and Atelier checkpoint changes are documentation only. The source push
 does not promote a new compiler distribution to the running provider.
+
+## Immutable record payloads and guarded encoding fixtures — September 30
+
+The next complete Clef run reports **1,997 passed / 2,126 total, 129 failed**.
+All 2,109 preceding identities remain, all 17 new controls pass, and no failing
+identity was added. Three further recoveries bring the total to **59 of the
+original 188**. The remaining 129 still require repair.
+
+One recovery is a compiler change: Baker's aggregate range reader now follows
+immutable record fields into tuple/union payload paths, using the exact nominal
+declaration, instantiated field type, construction and actual supplied values.
+The original record-match test is byte-identical to the preceding baseline and
+now reaches its unchanged result and guard-order oracle. Alex, publication and
+the target backend acquire no new inference responsibilities.
+
+The 17 controls cover direct, aliased, copied and returned records, actual-call
+alternatives, changed values at stable node IDs, wrong union tags, damaged
+incidence and missing immutability authority. Mutable stores, opaque inputs and
+field addresses cannot inherit an initializer's finite bound. The semantic red
+run was **32/47**; the same identities pass **47/47** after the repair. The reader
+conservatively scans current reachable writes/addresses; this is not a complete
+dependency certificate for selective proof reuse or a scaling claim.
+
+The other two recoveries correct encoding fixtures. They trace the original
+source span through the exact current memory guard to the actual read/write,
+and distinguish zero-initialized allocation from copy construction. Original
+byte-range, encoding, source-identity and independent-snapshot assertions remain.
+Later-write support names the actual guarded writer; its retained guard relation
+connects it back to the original source occurrence. These are two repaired test
+observations, not two additional compiler features. The combined focused cohort
+passes **84/84**.
+
+Independent review verifies the full test identities, unchanged record-match
+oracle, eight repositories' source captures and retained tested binary closure.
+The initial invalid test-harness build and interrupted full run supply no semantic
+acceptance evidence. Receipts remain external under `green-188/record-match-range`,
+`green-188/string-encoding-guarded-sites` and `green-188/full-clef-run4`, alongside
+`full-clef-run4-audit`. Composer passes **366/366** against this exact source
+closure, with byte-identical tested compiler/PSG assemblies; its independently
+reviewed receipts are `green-188/full-composer-run2` and `full-composer-run2-audit`.
+There is no new native census or provider promotion.
+
+The continuation below addresses captured-string origin and byte extent through
+environment materialization, separately from physical borrow authority. Missing
+target capabilities in declaration fixtures remain a different failure. Ordinary
+integer `NativeDefault.zeroed` range support also remains deferred until Baker
+retains declaration intent even when native descriptors are invalid; absence of
+a successful ABI mapping cannot establish that a placeholder is executable code.
+
+## Immutable captured-string origins — September 30
+
+Baker's shared `CapturedStrings` ingredient now carries immutable string origins
+through an `EnvironmentRead`. It checks the actual environment formal, containing
+implementation, capture mode, initializer and complete supplied inputs. It keeps
+the read occurrence as the runtime descriptor identity: shared closure code does
+not identify an invocation's environment. Original source reads require exact
+provenance; generated forwarding reads require exact constructor or sequence
+formation incidence. PSG schema **10** carries the additional origin/snapshot
+vocabulary for passive consumers.
+
+All **15 new controls pass**. They check `é` as two bytes, unequal factory-input
+lengths, empty strings, distinct caller destinations, unknown alternatives and
+mutations with old derived rows retained. Relation-only changes invalidate
+publication even when the node map is unchanged. The empty-string case verifies
+length-only comparison and withdraws that shortcut after a same-ID change to
+nonempty text. Logical byte extents, backing storage and residence remain separate
+contracts; existing pool-byte and backing-declaration refusal tests stay intact.
+
+Two source rewrites require explicit proof transfer. The comparison recipe
+rederives zero-extent support after materialization; the factory-result owner
+rederives it after inserting caller storage. Both require complete current
+evidence; factory transfer also requires a previously valid proof and unchanged
+construction. Removing prior evidence while leaving the current string empty
+must still prevent transfer. No semantic repair moves into publication or Alex.
+
+The first full run measured **2,017/2,141**, with 124 failures: six recoveries and
+one added failure in an older test expecting an unresolved captured-string
+lifetime. Its unchanged source declares immutable program backing and now has
+validated caller storage. The corrected oracle keeps its identity and source,
+checks actual pooled bytes and residence, then removes the pool, corrupts its
+bytes or deletes its declaration. Each mutation retains the logical origin but
+retracts physical residence and refuses boundary/witness preparation. No compiler
+admission rule changed. The focused numeric/capture cohort passes **52/52**.
+
+This distinction matters for design-time feedback: a value fact can remain true
+while a changed premise invalidates permission to retain or read its storage.
+Current validation conservatively rechecks the complete source observations,
+including absent alternatives and conflicting relations. Direct participants
+alone are not a sufficient key for selective proof reuse.
+
+The final frozen Clef run reports **2,018/2,141 passed, 123 failed**. All 2,126
+preceding identities remain, all 15 new controls pass, and no failing identity
+was added. Six unchanged environment tests recover, bringing total recoveries to
+**65 of the original 188**. The focused environment group still has four
+`formations`/update range failures in setup, one stale ordinary-demand mutation,
+and one storage test expecting two pending entries but observing zero. Their
+later assertions remain unreached. Intermediate compilation failures supply no
+semantic acceptance evidence; the first full failure and corrected rerun remain
+separate receipts.
+
+Downstream full suites pass **PSG 91/91, Alex 227/227 and Composer 366/366**,
+preserving every preceding identity. Eight repositories' source captures stay
+fixed across validation; the tested compiler/PSG assemblies match between Clef
+and Composer, and the PSG assembly matches the separate PSG/Alex runs. Composer's
+Alex assembly also matches the independently tested Alex closure. Canonical
+mapper and integrity generation reproduce the checked-in source exactly.
+The source anchor is Clef `fcdb5e9aed7a64e725c30a537d2ba11bcf8c3329`,
+PSG `ec87be20c0e09405ce7718197fed62aa7f3904c9`, and unchanged Alex
+`9d53b9e22ec13433097cc2631ff1f62169290adc`.
+Receipts and independent audits remain external under
+`green-188/captured-string-next-boundary/tranche`, with final runs in
+`full-clef2`, `full-psg-alex` and `full-composer`. This checkpoint makes no new
+native-census, provider-promotion, performance or selective-proof-reuse claim.
+
+LAN-assisted triage recommends completing the explicit test-platform authority
+in `ProgramLifetimeCases` next, preserving every designation, code-lifetime,
+span and missing-pool assertion. That repair remains unexecuted. The borrowed-view
+`NativeDefault.zeroed` range/declaration distinction is separate work.
 
 ## Historical measured position — September 29
 
