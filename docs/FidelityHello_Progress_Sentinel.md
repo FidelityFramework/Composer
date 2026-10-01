@@ -1,10 +1,10 @@
 # FidelityHello progress sentinel
 
-September 30, 2026. Track language support by observable application behavior and
+October 1, 2026. Track language support by observable application behavior and
 the contracts required to justify it. Internal test counts are supporting evidence,
 not substitutes for an application completing its pipeline.
 
-## Current measured position — September 30
+## Current measured position — October 1
 
 Latest continuation: [final callable branch authority](#final-callable-branch-authority--september-30)
 reports **2,063/2,169 Clef tests passed, 106 failed**, with all 21 new Clef controls
@@ -13,7 +13,9 @@ full run is the [nominal-layout fixture](#nominal-layout-fixture--september-30).
 PSG passes **103/103**, Alex **227/227**, and Composer **366/367**: all 366 preceding
 Composer cases pass; one new native callable-Result case exposes missing source
 transport authority. The chronological counts below describe earlier checkpoints.
-There is no new native census or provider promotion.
+The [October 1 provider promotion](#provider-promotion-and-lazy-artifact-boundary--october-1)
+repeats six selected native samples and the live incremental workflow against a
+fresh immutable distribution. It is not a new full native census.
 
 Original `04a_ProgramClosures` now executes with its unchanged oracle: three
 `formed` lines, then `start`, `first`, `second`, `alias`, `shared`; exit 0.
@@ -537,6 +539,67 @@ repository under `green-188/next-123/callable-tag-origin`: `full-clef-r2`,
 `full-psg-alex-r2`, and `full-composer`, alongside the rejected pre-repair cohort.
 No new native census, provider promotion, selective proof reuse or complete F/C
 acceptance is claimed.
+
+## Provider promotion and Lazy artifact boundary — October 1
+
+Composer `7b6454d6cb75a9bec9f33e2c0623228161fcf951` was rebuilt with the
+Clef/PSG/Alex source anchors above. The complete eight-repository source vector
+remained unchanged through validation. The new Composer SHA-256 is
+`995047939b5f228436e7b9a96409510eb661e8743c5225a369e951899b23f491`.
+Its complete compiler manifest SHA-256 is
+`f3e93076c4a8b5bd3fb1df546cc1453b3bdb89bd43784d19f1dbb64e41dcf34b`.
+The checkpoint suites above tested these source bytes before their commits;
+the new compiler, CCS and PSG binaries differ after rebuilding from those
+commits. The following gates exercised the new closure itself.
+
+The unchanged six-sample runner compiled and executed **01, 04a, 04d and 04e**
+with their exact output oracles. **14a and 14b refused artifact admission**;
+neither executed. No sample was skipped or timed out. Bozzetto's rebuilt worker
+then passed its entire Composer provider tier: **29 registered, 29 run, 29
+passed, zero failed/errored/ignored; Trusted**. This is the provider tier, not
+another execution of Bozzetto's default suite.
+
+The immutable worker was promoted after successful old-worker retirement and a
+coordinated daemon restart. A fresh owned MCP session repeated cold, unchanged
+and edited builds: compiled/reused objects were **3/0 → 1/2 → 2/1**. Human HTTP
+reservation caused MCP execution to return `not_accepted` while source hashes
+were still unchanged, before the single edit. The stable callable retained its
+object and bitcode paths and hashes with zero witness visits; output changed
+from `stable/before` to `stable/after`, exit 0. All three generations received
+fresh **43 source + 43 MLIR** solver checks with distinct compilation invocation
+identities, plus current artifact/Rocq evidence. This is object reuse, not proof
+receipt reuse or a timing benchmark. Owned cleanup completed successfully.
+
+The Lazy refusal is precise but its initial message is not a layout census:
+`EnvironmentArtifacts.prepare` requires exactly one ordinary scalar environment
+layout, so zero layouts also trigger it. Fresh typed source/publication readback
+confirmed **zero ordinary environment layouts in both samples**, alongside
+**8/2 Lazy layouts and contracts**, **17/5 memoization relations** and **9/3
+residence relations** for 14a/14b. Each also has one program `BindingSlot`;
+these are not ordinary environment allocations. This inventory does not add
+solver or native acceptance. `ArtifactProof.prepare` additionally
+excludes nonempty Lazy storage. Extending a scalar observer to more layouts would
+not establish the demand/cache protocol, captured-cell or view lifetimes, or
+native correspondence for Lazy storage. The current 14a receipts contain **287**
+successful source and MLIR checks per stage; 14b contains **100** per stage.
+These cover the current emitted obligations and do not establish native Lazy
+acceptance. Lazy-specific artifact evidence remains a separate next boundary
+from the callable-Result transport failure; neither is repaired by this promotion.
+The governing [Lazy representation specification](https://forge.spkez.dev/FidelityFramework/clef-lang-spec/src/commit/746ef16232164a5ad2620a535b9fb521705f4226/spec/lazy-representation.md)
+requires exact formation/instance identity, computed/value/capture field order,
+covering storage lifetime, and the single-forcer memoization protocol (§§7, 9,
+11–12). The next artifact observer must check those published facts against
+actual native accesses and control flow. Shared thunk code cannot identify a
+unique cache; an alias must retain its instance, while independent formations
+remain distinct. Captured-cell and cached-view lifetimes need their own evidence.
+
+Raw manifests, requests, responses, proof queries, retained objects and source
+inventories remain outside the repositories under
+`~/.local/state/bozzetto/checkpoints/2026-10-01-compiler-promotion/`.
+The main receipts are `deployment.json`, `native/`, `provider-trust.jsonl`,
+`activation/` and `live-replay/summary.json`; replay, verification and lease-release
+exits are zero. See also the
+[Bozzetto auditor assessment](https://forge.spkez.dev/FidelityFramework/Bozzetto/src/branch/main/docs/Bozzetto_Incremental_Workflow_Auditor_Assessment_2026-09-30.md).
 
 ## Historical measured position — September 29
 
