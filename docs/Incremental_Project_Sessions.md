@@ -77,3 +77,31 @@ have been deleted. Rebuilding the numeric domain cannot erase that dependency.
 The owning recurrence recipe can restore current evidence, after which numeric
 settlement may admit the graph again. These checks establish the rejection and
 renewal contracts; they do not claim selective Baker scheduling is implemented.
+
+## Standalone incremental foundation
+
+[Fidelity.FSharp.Incremental](https://forge.spkez.dev/FidelityFramework/Fidelity.FSharp.Incremental/src/commit/affb92d206242a21fc2032d51016cd0f29e7e54f)
+now supplies an MIT-licensed, independently implemented command/effect core and a
+separate bounded .NET execution host. The initial input is commit
+`affb92d206242a21fc2032d51016cd0f29e7e54f`, package version `0.1.0-preview.1`.
+It has no FDA or IcedTasks runtime dependency. Its [validation record](https://forge.spkez.dev/FidelityFramework/Fidelity.FSharp.Incremental/src/commit/affb92d206242a21fc2032d51016cd0f29e7e54f/docs/Validation.md)
+reports 46 passing Release tests, a 200-edit comparison against fresh graph
+evaluation, and a selective-reuse sample. These are library gates; Composer has
+not adopted it and the full source/solver checks described above remain current.
+
+The intended use is dependency bookkeeping, shared demand, invalidation and
+owned work lifetime. Baker retains complete premises and semantic authority;
+Composer retains proof discharge, artifact acceptance and execution admission.
+An eligible library value is not an accepted proof receipt or executable.
+Compiler/checker serialization, process-tree cleanup and retained-payload
+lifetime remain explicit integration responsibilities.
+
+The first shared-workspace integration must pin both library and compiler
+versions and test reservation before writing, shared consumers, late completion,
+selective reuse and actual cleanup. Deferring `RunCurrentAsync` also moves its
+invocation: current-artifact validation and actual launch must remain ordered
+against reservation. A scheduling-time check or an unprotected eligibility read
+before process start cannot preserve that boundary. Hold a scheduled operation,
+reserve an edit, then release it and verify that the obsolete artifact never
+launches; test the inverse ordering as well. Bozzetto's H1 adoption contract
+assigns these consumer gates separately from the library's portable protocol.
