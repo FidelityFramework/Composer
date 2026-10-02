@@ -561,17 +561,19 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                 })
                 let nativeClose = session.CloseAsync()
                 let closing: System.Threading.Tasks.Task = task {
-                    let toolClose =
+                    let failures = System.Collections.Generic.List<exn>()
+                    try do! ProjectLifetime.joinAsync sourceClose nativeClose
+                    with error -> failures.Add error
+                    let! closed =
                         if ownsTools then
                             tools.Seal()
                             tools.RetireAsync() |> observed
                         else System.Threading.Tasks.Task.FromResult(Ok ())
-                    let failures = System.Collections.Generic.List<exn>()
-                    try do! ProjectLifetime.joinAsync sourceClose nativeClose
-                    with error -> failures.Add error
-                    let! closed = toolClose
                     match closed with Error error -> failures.Add(System.InvalidOperationException error) | Ok () -> ()
-                    if failures.Count > 0 then raise (System.AggregateException("Project close failed.", failures))
+                    match failures.Count with
+                    | 0 -> ()
+                    | 1 -> System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw()
+                    | _ -> raise (System.AggregateException("Project close failed.", failures))
                 }
                 closeTask <- Some closing
                 closing)

@@ -75,6 +75,36 @@ let ``a launch failure acquires no ownership and does not poison retirement`` ()
     owner.RetireAsync() |> observe |> join |> good
     owner.RetireAsync() |> observe |> join |> good
 
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``a launcher failure after actual start joins the acquired process before returning`` throwsAfterStart =
+    let mutable actual: Process option = None
+    let owner = ManagedTools.createWithLauncher (fun child ->
+        Assert.True(child.Start(), "The real runtime process must start")
+        actual <- Some (Process.GetProcessById child.Id)
+        if throwsAfterStart then invalidOp "failure after actual native launch"
+        false)
+    try
+        let outcome = owner.Start (ToolRequest.create host ["--info"])
+        match outcome with
+        | Ok _ -> failwith "A failing launcher was reported as successful"
+        | Error reason ->
+            if throwsAfterStart then Assert.Contains("failure after actual native launch", reason)
+            else Assert.Contains("Could not start native tool", reason)
+        let child = actual |> Option.defaultWith (fun () -> failwith "No actual native process was acquired")
+        Assert.True(child.HasExited, "Start returned its launch error before the acquired process exited")
+        owner.RetireAsync() |> observe |> join |> good
+        owner.RetireAsync() |> observe |> join |> good
+    finally
+        actual |> Option.iter (fun child ->
+            try
+                if not child.HasExited then child.Kill(true)
+                Assert.True(child.WaitForExit 5000, "Fixture cleanup did not join its exact native process")
+            finally child.Dispose())
+        owner.Seal()
+        owner.RetireAsync() |> observe |> join |> good
+
 [<Fact>]
 let ``a completed result is retained for repeated cold observations after retirement`` () =
     let owner = ManagedTools.create()

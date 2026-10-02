@@ -69,10 +69,12 @@ let private disposeFailedConstruction failure (resources: IDisposable list) =
 /// Cancellation can supersede a running external tool; its result stays private
 /// and cannot become Current. The explicit host owner retains native tools
 /// through physical termination and all redirected I/O.
-type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, ownsTools: bool) =
+type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, ownsTools: bool,
+                       artifactLauncher: (Composer.Hosting.ToolRequest -> Result<Composer.Hosting.OwnedTool, string>) option) =
     let directory = Path.GetFullPath directory
     let identity = Guid.NewGuid()
     let gate = obj()
+    let startArtifact = defaultArg artifactLauncher tools.Start
     let mutable generation = 0L
     let mutable disposed = false
     let mutable disposalFailure: ExceptionDispatchInfo option = None
@@ -186,9 +188,11 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
             disposeFailedConstruction error [lease; shutdown; worker]
             reraise ()
 
-    new(directory: string) = new Session(directory, Composer.Hosting.ManagedTools.create(), true)
-    new(directory: string, tools: Composer.Hosting.ToolOwner) = new Session(directory, tools, false)
-    internal new(directory: string, launch: Process -> bool) = new Session(directory, Composer.Hosting.ManagedTools.createWithLauncher launch, true)
+    new(directory: string) = new Session(directory, Composer.Hosting.ManagedTools.create(), true, None)
+    new(directory: string, tools: Composer.Hosting.ToolOwner) = new Session(directory, tools, false, None)
+    internal new(directory: string, launch: Process -> bool) =
+        let tools, startArtifact = Composer.Hosting.ManagedTools.createWithArtifactLauncher launch
+        new Session(directory, tools, true, Some startArtifact)
 
     /// Source preparation shares the native session's physical ownership. This
     /// does not grant checking, proof or artifact authority to arbitrary work.
@@ -321,7 +325,7 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
                     |> Result.mapError (withdraw accepted)
                     |> Result.bind (fun () ->
                         cancellation.ThrowIfCancellationRequested()
-                        tools.Start (Composer.Hosting.ToolRequest.create accepted.ArtifactPath arguments)
+                        startArtifact (Composer.Hosting.ToolRequest.create accepted.ArtifactPath arguments)
                         |> Result.map (fun child -> accepted, child)))
             match started with
             | Error reason -> return Error reason
@@ -363,18 +367,21 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
                 with error -> disposalFailure <- Some(ExceptionDispatchInfo.Capture error)
                 let pending = owned |> Seq.map (fun completion -> completion.Task) |> Seq.toArray
                 let closing = Task.Run(Func<Task>(fun () -> task {
-                    let toolClose =
-                        if ownsTools then
-                            tools.Seal()
-                            Async.StartAsTask(tools.RetireAsync(), cancellationToken = CancellationToken.None)
-                        else Task.FromResult(Ok ())
                     // Cancel invokes registrations synchronously, hence it too
                     // belongs to this physical join and never runs under gate.
                     try shutdown.Cancel()
                     with error ->
                         if disposalFailure.IsNone then disposalFailure <- Some(ExceptionDispatchInfo.Capture error)
                     let! _ = Task.WhenAll pending
-                    let! toolsClosed = toolClose
+                    // Session retirement withdraws publication immediately but
+                    // preserves admitted work until its physical join. Only the
+                    // worker supervisor seals the shared owner ahead of that
+                    // join when retiring the whole compiler worker.
+                    let! toolsClosed =
+                        if ownsTools then
+                            tools.Seal()
+                            Async.StartAsTask(tools.RetireAsync(), cancellationToken = CancellationToken.None)
+                        else Task.FromResult(Ok ())
                     match toolsClosed with
                     | Error reason when disposalFailure.IsNone -> disposalFailure <- Some(ExceptionDispatchInfo.Capture(InvalidOperationException reason))
                     | _ -> ()

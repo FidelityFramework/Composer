@@ -72,122 +72,160 @@ module ManagedTools =
                 with error -> failure error), CancellationToken.None,
                 TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default) |> ignore)
 
-    let internal createWithOperations (launch: Process -> bool) (terminate: Process -> unit) : ToolOwner =
+    let private createBoundary (terminate: Process -> unit) =
         let gate = obj()
         let children = System.Collections.Generic.Dictionary<int64, unit -> Task<Result<unit, string>>>()
         let mutable sealedOwner = false
         let mutable nextId = 0L
 
-        let start (request: ToolRequest) = lock gate (fun () ->
-            if request.TimeoutMilliseconds |> Option.exists (fun timeout -> timeout < 0) then
-                Error "Native tool timeout must be nonnegative; use None for an unbounded observation."
-            elif sealedOwner then Error "Native tool owner is retiring; new launches are refused."
-            else
-                let start = ProcessStartInfo(request.Executable, UseShellExecute = false, CreateNoWindow = true,
-                                             RedirectStandardOutput = true, RedirectStandardError = true,
-                                             RedirectStandardInput = request.StandardInput.IsSome)
-                match request.Arguments with
-                | Arguments arguments -> for argument in arguments do start.ArgumentList.Add argument
-                | CommandLine arguments -> start.Arguments <- arguments
-                request.WorkingDirectory |> Option.iter (fun directory -> start.WorkingDirectory <- directory)
-                for KeyValue(key, value) in request.Environment do start.Environment[key] <- value
-                let child = new Process(StartInfo = start)
-                try
-                    if not (launch child) then
-                        child.Dispose()
-                        Error ("Could not start native tool " + request.Executable)
-                    else
-                        nextId <- nextId + 1L
-                        let id = nextId
-                        let completed = TaskCompletionSource<Result<ToolOutput, string>>(TaskCreationOptions.RunContinuationsAsynchronously)
-                        let completion = completed.Task
-                        let stop () = task {
-                            let mutable killFailure = None
-                            try
+        let start (launch: Process -> bool) (request: ToolRequest) =
+            let acquired = lock gate (fun () ->
+                if request.TimeoutMilliseconds |> Option.exists (fun timeout -> timeout < 0) then
+                    Error "Native tool timeout must be nonnegative; use None for an unbounded observation."
+                elif sealedOwner then Error "Native tool owner is retiring; new launches are refused."
+                else
+                    let start = ProcessStartInfo(request.Executable, UseShellExecute = false, CreateNoWindow = true,
+                                                 RedirectStandardOutput = true, RedirectStandardError = true,
+                                                 RedirectStandardInput = request.StandardInput.IsSome)
+                    match request.Arguments with
+                    | Arguments arguments -> for argument in arguments do start.ArgumentList.Add argument
+                    | CommandLine arguments -> start.Arguments <- arguments
+                    request.WorkingDirectory |> Option.iter (fun directory -> start.WorkingDirectory <- directory)
+                    for KeyValue(key, value) in request.Environment do start.Environment[key] <- value
+                    let child = new Process(StartInfo = start)
+                    let mutable registered = false
+                    try
+                        let launchResult = try Ok (launch child) with error -> Error error
+                        let launched, launchFailure =
+                            match launchResult with
+                            | Ok true -> true, None
+                            | result ->
+                                // A test/adapter may start the real process and then
+                                // throw. Its return value cannot erase that child.
+                                let associated =
+                                    try child.Id |> ignore; true
+                                    with :? InvalidOperationException -> false
+                                let reason =
+                                    match result with
+                                    | Error error -> "Native tool launch failed: " + error.Message
+                                    | _ -> "Could not start native tool " + request.Executable
+                                associated, Some reason
+                        if not launched then
+                            child.Dispose()
+                            Error (Option.defaultValue ("Could not start native tool " + request.Executable) launchFailure)
+                        else
+                            nextId <- nextId + 1L
+                            let id = nextId
+                            let completed = TaskCompletionSource<Result<ToolOutput, string>>(TaskCreationOptions.RunContinuationsAsynchronously)
+                            let completion = completed.Task
+                            let stop () = task {
+                                let mutable killFailure = None
+                                try
+                                    lock gate (fun () ->
+                                        if not completion.IsCompleted && not child.HasExited then terminate child)
+                                with error -> killFailure <- Some ("Native tool termination failed: " + error.Message)
+                                // Failure to request termination is not completion.
+                                // Retain ownership until actual exit and I/O join.
+                                let! result = completion
+                                return match killFailure, result with
+                                       | None, result -> Result.map ignore result
+                                       | Some error, Ok _ -> Error error
+                                       | Some error, Error cleanup -> Error (error + "\n" + cleanup)
+                            }
+                            // Register before starting any I/O that could fail.
+                            children.Add(id, stop)
+                            registered <- true
+                            let read (getStream: unit -> System.IO.StreamReader) =
+                                try getStream().ReadToEndAsync()
+                                with error -> Task.FromException<string> error
+                            // Streams begin with the explicit launch, so a noisy
+                            // child cannot fill its pipe before the first observer.
+                            let output = read (fun () -> child.StandardOutput)
+                            let errors = read (fun () -> child.StandardError)
+                            let input = task {
+                                match request.StandardInput with
+                                | None -> ()
+                                | Some text ->
+                                    try do! child.StandardInput.WriteAsync text
+                                    finally child.StandardInput.Close()
+                            }
+                            let drain = task {
+                                let failures = ResizeArray<string>()
+                                try do! child.WaitForExitAsync CancellationToken.None
+                                with error ->
+                                    failures.Add error.Message
+                                    // Keep the exact Process alive for an actual
+                                    // join even if the event-based wait failed.
+                                    do! Task.Run(fun () -> child.WaitForExit())
+                                try do! Task.WhenAll [| output :> Task; errors :> Task; input :> Task |]
+                                with error -> failures.Add error.Message
+                                let result =
+                                    if failures.Count = 0 then
+                                        Ok { ExitCode = child.ExitCode; StandardOutput = output.Result; StandardError = errors.Result }
+                                    else Error ("Native tool completion failed: " + String.concat "; " failures)
                                 lock gate (fun () ->
-                                    if not completion.IsCompleted && not child.HasExited then terminate child)
-                            with error -> killFailure <- Some ("Native tool termination failed: " + error.Message)
-                            // Failure to request termination is not completion.
-                            // Retain ownership until actual exit and I/O join.
-                            let! result = completion
-                            return match killFailure, result with
-                                   | None, result -> Result.map ignore result
-                                   | Some error, Ok _ -> Error error
-                                   | Some error, Error cleanup -> Error (error + "\n" + cleanup)
-                        }
-                        // Register before starting any I/O that could fail.
-                        children.Add(id, stop)
-                        let read (getStream: unit -> System.IO.StreamReader) =
-                            try getStream().ReadToEndAsync()
-                            with error -> Task.FromException<string> error
-                        // Streams begin with the explicit launch, so a noisy
-                        // child cannot fill its pipe before the first observer.
-                        let output = read (fun () -> child.StandardOutput)
-                        let errors = read (fun () -> child.StandardError)
-                        let input = task {
-                            match request.StandardInput with
-                            | None -> ()
-                            | Some text ->
-                                try do! child.StandardInput.WriteAsync text
-                                finally child.StandardInput.Close()
-                        }
-                        let drain = task {
-                            let failures = ResizeArray<string>()
-                            try do! child.WaitForExitAsync CancellationToken.None
-                            with error ->
-                                failures.Add error.Message
-                                // Keep the exact Process alive for an actual
-                                // join even if the event-based wait failed.
-                                do! Task.Run(fun () -> child.WaitForExit())
-                            try do! Task.WhenAll [| output :> Task; errors :> Task; input :> Task |]
-                            with error -> failures.Add error.Message
-                            let result =
-                                if failures.Count = 0 then
-                                    Ok { ExitCode = child.ExitCode; StandardOutput = output.Result; StandardError = errors.Result }
-                                else Error ("Native tool completion failed: " + String.concat "; " failures)
-                            lock gate (fun () ->
-                                children.Remove id |> ignore
-                                child.Dispose()
-                                completed.TrySetResult result |> ignore)
-                        }
-                        // This work belongs to completion above. If an OS wait
-                        // fails without observing exit, retain the owner rather
-                        // than interpreting the fault as a completed drain.
-                        drain.ContinueWith((fun (finished: Task<unit>) ->
-                            if finished.IsFaulted then finished.Exception |> ignore), TaskScheduler.Default) |> ignore
-                        let observe () = async {
-                            let! cancellation = Async.CancellationToken
-                            return! join (task {
-                                use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
-                                request.TimeoutMilliseconds |> Option.iter deadline.CancelAfter
-                                let interrupted = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-                                use registration = deadline.Token.Register(fun () -> interrupted.TrySetResult() |> ignore)
-                                let! finished = Task.WhenAny(completion :> Task, interrupted.Task :> Task)
-                                if obj.ReferenceEquals(finished, completion) then return! completion
-                                else
-                                    let! stopped = stop()
-                                    return match stopped with
-                                           | Error error -> Error error
-                                           | Ok () -> Error (if cancellation.IsCancellationRequested then "Native tool execution canceled; process and I/O joined." else "Native tool execution exceeded its deadline; process and I/O joined.")
-                            })
-                        }
-                        Ok (OwnedTool.create observe (fun () -> async { return! join (stop()) }))
-                with error ->
-                    // Process.Start failure has acquired no child. All later
-                    // work above is owned before returning the capability.
-                    child.Dispose()
-                    Error ("Native tool launch failed: " + error.Message))
+                                    children.Remove id |> ignore
+                                    child.Dispose()
+                                    completed.TrySetResult result |> ignore)
+                            }
+                            // This work belongs to completion above. If an OS wait
+                            // fails without observing exit, retain the owner rather
+                            // than interpreting the fault as a completed drain.
+                            drain.ContinueWith((fun (finished: Task<unit>) ->
+                                if finished.IsFaulted then finished.Exception |> ignore), TaskScheduler.Default) |> ignore
+                            let observe () = async {
+                                let! cancellation = Async.CancellationToken
+                                return! join (task {
+                                    use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
+                                    request.TimeoutMilliseconds |> Option.iter deadline.CancelAfter
+                                    let interrupted = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+                                    use registration = deadline.Token.Register(fun () -> interrupted.TrySetResult() |> ignore)
+                                    let! finished = Task.WhenAny(completion :> Task, interrupted.Task :> Task)
+                                    if obj.ReferenceEquals(finished, completion) then return! completion
+                                    else
+                                        let! stopped = stop()
+                                        return match stopped with
+                                               | Error error -> Error error
+                                               | Ok () -> Error (if cancellation.IsCancellationRequested then "Native tool execution canceled; process and I/O joined." else "Native tool execution exceeded its deadline; process and I/O joined.")
+                                })
+                            }
+                            Ok (OwnedTool.create observe (fun () -> async { return! join (stop()) }), launchFailure)
+                    with error ->
+                        // Registered ownership must survive any later setup fault.
+                        if not registered then child.Dispose()
+                        Error ("Native tool launch failed: " + error.Message))
+            match acquired with
+            | Error error -> Error error
+            | Ok(child, None) -> Ok child
+            | Ok(child, Some launchFailure) ->
+                // The real launch is registered. Leave the gate before cleanup
+                // so the physical completion can settle through that same owner.
+                match Async.RunSynchronously(child.Stop(), cancellationToken = CancellationToken.None) with
+                | Ok () -> Error launchFailure
+                | Error cleanup -> Error (launchFailure + "\n" + cleanup)
 
-        { Start = start
-          Seal = fun () -> lock gate (fun () -> sealedOwner <- true)
-          RetireAsync = fun () -> async {
-              let stops = lock gate (fun () ->
-                  sealedOwner <- true
-                  children.Values |> Seq.toArray)
-              let! results = join (Task.WhenAll(stops |> Array.map (fun stop -> stop())))
-              let errors = results |> Array.choose (function Error error -> Some error | Ok () -> None)
-              return if Array.isEmpty errors then Ok () else Error (String.concat "\n" errors)
-          } }
+        let owner =
+            { Start = start (fun child -> child.Start())
+              Seal = fun () -> lock gate (fun () -> sealedOwner <- true)
+              RetireAsync = fun () -> async {
+                  let stops = lock gate (fun () ->
+                      sealedOwner <- true
+                      children.Values |> Seq.toArray)
+                  let! results = join (Task.WhenAll(stops |> Array.map (fun stop -> stop())))
+                  let errors = results |> Array.choose (function Error error -> Some error | Ok () -> None)
+                  return if Array.isEmpty errors then Ok () else Error (String.concat "\n" errors)
+              } }
+        owner, start
+
+    let internal createWithOperations launch terminate =
+        let owner, start = createBoundary terminate
+        { owner with Start = start launch }
+
+    /// The artifact-launch regression can intercept Run without intercepting
+    /// compiler tools. Both launch functions register in this same boundary.
+    let internal createWithArtifactLauncher launch =
+        let owner, start = createBoundary (fun child -> child.Kill(true))
+        owner, start launch
 
     let internal createWithLauncher launch = createWithOperations launch (fun child -> child.Kill(true))
 
@@ -200,4 +238,5 @@ module ManagedTools =
         try action owner
         finally
             owner.Seal()
-            owner.RetireAsync() |> Async.RunSynchronously |> Result.defaultWith invalidOp
+            Async.RunSynchronously(owner.RetireAsync(), cancellationToken = CancellationToken.None)
+            |> Result.defaultWith invalidOp
