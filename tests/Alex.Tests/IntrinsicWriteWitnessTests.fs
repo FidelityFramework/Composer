@@ -222,14 +222,106 @@ let ``Published factory borrow premises name the moved invocation`` () =
         Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity diagnostic =
             Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
     Assert.Empty errors
-    let revision = Fixtures.publish result.Graph
+    let native = result.Graph
+    let sourceBoundary = Publication.tryBoundary native |> Result.defaultWith failwith
+    let dispatch : ProofDispatchPlan =
+        native.Codata.Value.ProofDispatch
+        |> Option.defaultWith (fun () -> failwith "The checked source lacks its prepared proof dispatch")
+    let revision = Fixtures.publish native
     Assert.Empty(Fidelity.PSG.Integrity.check revision)
-    let views = revision.Edges |> List.choose (fun edge -> match edge.Role with Fidelity.PSG.EdgeRole.StringByteView view -> Some view | _ -> None)
+    let boundary = revision.Emission.Boundary
+    let views = boundary.ByteViews.Values |> Seq.toList
     Assert.NotEmpty views
+    let sourceViews =
+        native.Edges |> List.choose (fun edge ->
+            match edge.Role with EdgeRole.StringByteView view -> Some(view.Site, view) | _ -> None)
+        |> Map.ofList
+    let expectedViews =
+        sourceViews |> Map.toSeq |> Seq.map (fun (id, view) -> Fixtures.psg id, Published.mapBoundaryByteView view) |> Map.ofSeq
+    Assert.Equal<Map<Fidelity.PSG.NodeId, Fidelity.PSG.BoundaryByteView>>(expectedViews, boundary.ByteViews)
+    let expectedClaims =
+        dispatch.Required |> List.map (fun (id, info) -> Fixtures.psg id, Published.mapObligationInfo info) |> Map.ofList
+    let expectedGroups =
+        dispatch.SourceGroups |> Map.toSeq
+        |> Seq.map (fun (id, groups) -> Fixtures.psg id, groups |> List.map (List.map Fixtures.psg)) |> Map.ofSeq
+    Assert.Equal<Map<Fidelity.PSG.NodeId, Fidelity.PSG.ObligationInfo>>(expectedClaims, revision.CurrentClaims)
+    Assert.Equal<Map<Fidelity.PSG.NodeId, Fidelity.PSG.NodeId list list>>(expectedGroups, revision.ObligationSources)
     for view in views do
         let participants = match view.Participants with Fidelity.PSG.ParticipantEvidence.Established participants -> participants | _ -> failwith "Published a pending borrow"
+        let sourceView = sourceViews[Fixtures.sourceId view.Site]
+        let sourceParticipants =
+            match sourceView.Participants with
+            | ParticipantEvidence.Established participants -> participants
+            | _ -> failwith "The native borrow has no established current premises"
+        Assert.Equal<Fidelity.PSG.Participant list>(sourceParticipants |> List.map Published.mapParticipant, participants)
+        let history =
+            native.Edges |> List.choose (fun edge ->
+                match edge.Role with EdgeRole.StringBorrowHistory history when history.Site = sourceView.Site -> Some history | _ -> None)
+            |> Assert.Single
         let omissions = participants |> List.filter (fun participant -> participant.Role = Fidelity.PSG.ParticipantRole.OmissionSite)
         Assert.NotEmpty omissions
         for omission in omissions do
             Assert.True(match revision.Nodes[omission.Node].Kind with Fidelity.PSG.SemanticKind.Application _ -> true | _ -> false)
-            Assert.Contains(revision.Edges, fun edge -> edge.Role = Fidelity.PSG.EdgeRole.OrdinaryUnusedActual && edge.Target = omission.Node && edge.Ordinal = omission.Ordinal)
+            let sourceSite = Fixtures.sourceId omission.Node
+            Assert.Contains(native.Edges, fun edge -> edge.Role = EdgeRole.OrdinaryUnusedActual && edge.Target = sourceSite && edge.Ordinal = omission.Ordinal)
+            let retired =
+                history.Early.Derived |> List.filter (fun participant ->
+                    participant.Role = ParticipantRole.OmissionSite && participant.Group = Fixtures.sourceId omission.Group)
+                |> Assert.Single
+            Assert.NotEqual(retired.Node, sourceSite)
+            Assert.True(match native.Nodes[retired.Node].Kind with SemanticKind.Sequential values -> List.contains sourceSite values | _ -> false)
+            let originalActual =
+                history.Early.Derived |> List.filter (fun participant ->
+                    participant.Role = ParticipantRole.OmittedActual && participant.Group = retired.Node && participant.Ordinal = retired.Ordinal)
+                |> Assert.Single
+            let currentActual =
+                sourceParticipants |> List.filter (fun participant ->
+                    participant.Role = ParticipantRole.OmittedActual && participant.Group = sourceSite && participant.Ordinal = omission.Ordinal)
+                |> Assert.Single
+            Assert.Equal(originalActual.Node, currentActual.Node)
+            let resultCall =
+                native.Edges |> List.filter (fun edge -> edge.Class = EdgeClass.Provenance && edge.Role = EdgeRole.EnvironmentResultCall && edge.Target = sourceSite)
+                |> Assert.Single
+            let factory, destinationFormal, destination =
+                match resultCall.Sources with
+                | [factory; _constructor; formal; _allocation; destination] -> factory, formal, destination
+                | sources -> failwithf "Factory rewrite lost its exact result-call correspondence: %A" sources
+            let parameters =
+                match native.Nodes[factory].Kind with
+                | SemanticKind.Lambda(parameters, _, _, _, _) -> parameters
+                | kind -> failwithf "Factory result correspondence lost its implementation: %A" kind
+            let insertedOrdinal =
+                parameters |> List.mapi (fun ordinal (_, _, formal) -> ordinal, formal)
+                |> List.choose (fun (ordinal, formal) -> if formal = destinationFormal then Some ordinal else None)
+                |> Assert.Single
+            let invocation = native.Nodes[sourceSite]
+            let arguments =
+                match invocation.Kind with SemanticKind.Application(_, arguments) -> arguments | kind -> failwithf "Missing moved application: %A" kind
+            // The retained source recipe inserts its destination at this exact
+            // formal position. Old/current omission ordinals name the same
+            // actual on either side of that insertion, not equal positions.
+            Assert.Equal(destination, arguments[insertedOrdinal])
+            Assert.Equal(currentActual.Node, arguments[omission.Ordinal])
+            let originalArguments =
+                arguments |> List.mapi (fun ordinal actual -> ordinal, actual)
+                |> List.choose (fun (ordinal, actual) -> if ordinal = insertedOrdinal then None else Some actual)
+            Assert.Equal(originalActual.Node, originalArguments[retired.Ordinal])
+            let remappedOrdinal = if retired.Ordinal >= insertedOrdinal then retired.Ordinal + 1 else retired.Ordinal
+            Assert.Equal(remappedOrdinal, omission.Ordinal)
+            Assert.Equal(Some(MetadataValue.String "Closure.factoryResult"), invocation.Metadata.TryFind ElaborationMetadata.For)
+            Assert.Equal(Some(MetadataValue.Int(NodeId.value retired.Node)), invocation.Metadata.TryFind ElaborationMetadata.Id)
+            Assert.DoesNotContain(participants, fun participant ->
+                participant.Role = Fidelity.PSG.ParticipantRole.OmissionSite && participant.Node = Fixtures.psg retired.Node)
+        let sourceCall =
+            sourceBoundary.IntrinsicWrites.Values |> Seq.filter (fun call -> call.Buffer = sourceView.Site) |> Assert.Single
+        let currentProofs = boundary.IntrinsicWriteProofs[Fixtures.psg sourceCall.Site]
+        Assert.Equal<Fidelity.PSG.IntrinsicWriteProof list>(sourceBoundary.IntrinsicWriteProofs[sourceCall.Site] |> List.map Published.mapIntrinsicWriteProof, currentProofs)
+        Assert.NotEmpty currentProofs
+        for proof in currentProofs do
+            let claim = revision.CurrentClaims[proof.Obligation]
+            Assert.Equal<Fidelity.PSG.ObligationBody>(proof.Body, claim.Body)
+            Assert.Contains(claim, revision.Obligations)
+            Assert.False(revision.Nodes.ContainsKey proof.Obligation)
+            Assert.Equal<Fidelity.PSG.NodeId list list>([proof.Site :: Set.toList proof.Participants], revision.ObligationSources[proof.Obligation])
+            for omission in omissions do
+                Assert.Contains(omission.Node, proof.Participants)

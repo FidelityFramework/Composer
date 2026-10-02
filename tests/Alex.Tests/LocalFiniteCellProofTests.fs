@@ -5,7 +5,10 @@ open System.IO
 open Xunit
 open Fidelity.PSG
 module Native = Clef.Compiler.PSGSaturation.SemanticGraph.Types
+module NativeTypes = Clef.Compiler.NativeTypedTree.NativeTypes
 module Diagnostics = Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics
+module FiniteCells = Clef.Compiler.PSGSaturation.SemanticGraph.FiniteCellRanges
+module Published = Clef.Compiler.Baker.Ingredients.PublishedFactRows
 
 let private good = function Result.Ok value -> value | Result.Error reason -> failwith reason
 
@@ -38,23 +41,50 @@ let ``Ordinary local cell recurrence keeps paired solver evidence and rejects a 
         Clef.Compiler.PSGSaturation.SemanticGraph.ProgramInitialization.read native
         |> Option.defaultWith (fun () -> failwith "The checked source lacks its startup plan")
     Assert.DoesNotContain(cell.Id, startup.ValueBindings)
-    let sourceObligation =
+    let sourceClaimId, sourceObligation =
         native.Nodes.Values
         |> Seq.choose (fun node ->
             match node.Kind with
-            | Native.SemanticKind.Obligation info when info.Kind = "finite-cell-effects" -> Some info
+            | Native.SemanticKind.Obligation info when info.Kind = "finite-cell-effects" -> Some(node.Id, info)
             | _ -> None)
         |> Assert.Single
+    // The recurrence's cell/writer association is a source-owner oracle;
+    // private analytical incidence is not transported to the passive reader.
+    let bound = FiniteCells.recognize native |> Assert.Single
+    Assert.Equal(cell.Id, bound.Cell)
+    Assert.Equal(2, bound.Writes.Length)
+    Assert.Equal<bigint list>([1I; 1I], bound.Writes |> List.map _.MaximumActivations)
+    Assert.Equal<Native.ObligationBody>(Native.ObligationBody.FiniteLinearRecurrence bound.Certificate, sourceObligation.Body)
+    Assert.True(FiniteCells.evidenceCurrent native)
+    let cellRange =
+        native.Edges
+        |> List.filter (fun edge -> edge.Role = Native.EdgeRole.FiniteCellRange && edge.Target = cell.Id)
+        |> Assert.Single
+    Assert.Equal(Native.EdgeClass.Range, cellRange.Class)
+    Assert.Equal(0, cellRange.Ordinal)
+    Assert.Equal<NativeTypes.NodeId list>(Set.toList bound.Participants, cellRange.Sources)
+    let dispatch : Native.ProofDispatchPlan =
+        native.Codata.Value.ProofDispatch
+        |> Option.defaultWith (fun () -> failwith "The checked source lacks its prepared proof dispatch")
     let revision = Fixtures.publish native
     let finite =
         revision.Obligations |> List.filter (fun info -> info.Kind = "finite-cell-effects") |> Assert.Single
-    Assert.Equal<ObligationInfo>(Clef.Compiler.Baker.Ingredients.PublishedFactRows.mapObligationInfo sourceObligation, finite)
+    Assert.Equal<ObligationInfo>(Published.mapObligationInfo sourceObligation, finite)
+    Assert.Equal<ObligationInfo>(finite, revision.CurrentClaims[Fixtures.psg sourceClaimId])
+    Assert.False(revision.Nodes.ContainsKey(Fixtures.psg sourceClaimId))
+    let expectedClaims =
+        dispatch.Required |> List.map (fun (id, info) -> Fixtures.psg id, Published.mapObligationInfo info) |> Map.ofList
+    let expectedGroups =
+        dispatch.SourceGroups |> Map.toSeq
+        |> Seq.map (fun (id, groups) -> Fixtures.psg id, groups |> List.map (List.map Fixtures.psg)) |> Map.ofSeq
+    Assert.Equal<Map<NodeId, ObligationInfo>>(expectedClaims, revision.CurrentClaims)
+    Assert.Equal<Map<NodeId, NodeId list list>>(expectedGroups, revision.ObligationSources)
+    Assert.Equal<NativeTypes.NodeId list list>([Set.toList bound.Participants], dispatch.SourceGroups[sourceClaimId])
     match finite.Body with
     | ObligationBody.FiniteLinearRecurrence model ->
         Assert.Equal(2I, model.MaximumIterations)
         Assert.Equal<bigint list>([4I; 1I], model.Upper)
     | body -> failwithf "The local cell lacks its source recurrence certificate: %A" body
-    Assert.Contains(revision.Edges, fun edge -> edge.Role = EdgeRole.FiniteCellRange && edge.Target = Fixtures.psg cell.Id)
     let directory = Path.Combine(Path.GetTempPath(), "composer-local-finite-proof-" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory directory |> ignore
     try

@@ -44,6 +44,23 @@ let private boundaryFixture () =
 
 let private position graph id = Zipper.create graph (psg id) |> Option.defaultWith (fun () -> failwith "Missing source occurrence")
 
+// A declaration entry keeps its source occurrence account without requiring an
+// executable focus body. Runtime calls still use their actual Huet occurrence.
+let private boundaryEntry (graph: Fidelity.PSG.Revision) scope =
+    let focus = psg scope
+    let entry =
+        graph.SourceReadings.Entries
+        |> List.filter (fun entry -> entry.Focus = focus && entry.Reason = Fidelity.PSG.SourceEntryReason.BoundaryScope)
+        |> Assert.Single
+    match graph.SourceReadings.ContextHeaders.TryFind focus with
+    | Some header -> Assert.Equal(focus, header.Identity)
+    | None -> failwith "Missing source declaration context header"
+    Fidelity.PSG.RevisionNavigation.checkContext graph focus entry.Context
+    |> Result.defaultWith failwith
+    |> ignore
+    Assert.False(graph.Nodes.ContainsKey focus)
+    entry
+
 let private recalledBoundary (call: BoundaryCall) wrongType =
     let accumulator = MLIRAccumulator.empty ()
     let parameters = call.Arguments |> List.mapi (fun ordinal operand ->
@@ -125,9 +142,11 @@ let ``unrealized aggregate byval metadata cannot serialize as a foreign declarat
 [<Fact>]
 let ``published import and ordered scalar call witness separately and verify as portable MLIR`` () =
     let _, graph, declaration, call = boundaryFixture ()
+    let entry = boundaryEntry graph declaration.Scope
+    Assert.True(graph.Emission.Boundary.ByScope.ContainsKey entry.Focus)
     let imports =
-        match Fixtures.matchAt Alex.Patterns.PlatformPatterns.pBoundaryImports (position graph declaration.Scope) 64 (MLIRAccumulator.empty ()) with
-        | Result.Ok (operations, _) -> operations
+        match Alex.Patterns.PlatformPatterns.boundaryImportsAt entry.Focus graph.Emission.Boundary with
+        | Result.Ok operations -> operations
         | Result.Error reason -> failwith reason
     match Assert.Single imports with
     | MLIROp.FuncOp(FuncOp.BoundaryFuncDecl published) ->
@@ -191,30 +210,29 @@ let ``declaration scope is witnessed once independently of runtime reachability`
         | Result.Ok graph -> Fixtures.publish graph
         | Result.Error reasons -> failwithf "Source did not admit declaration scope: %A" reasons
     let declarationScope = psg declaration.Scope
-    let witnessed = ResizeArray<Zipper.PSGZipper>()
+    let entry = boundaryEntry graph declaration.Scope
+    Assert.Equal(declarationScope, entry.Focus)
     // Isolate scheduling and scope routing; unrelated source occurrences do not
     // claim that their expressions have been physically composed by this test.
     let scopeWitness: Nanopass =
         { Name = "BoundaryScopeComponent"
-          Witness = fun context node ->
-              if node.Id = declarationScope then
-                  witnessed.Add context.Zipper
-                  Alex.Witnesses.StructuralWitness.nanopass.Witness context node
-              else { InlineOps = []; TopLevelOps = []; Result = TRVoid } }
+          Witness = fun _ node ->
+              Assert.NotEqual(declarationScope, node.Id)
+              { InlineOps = []; TopLevelOps = []; Result = TRVoid } }
     let accumulator = MLIRAccumulator.empty ()
     let root = ref (ScopeContext.root ())
     let visited = ref Set.empty
     runAllNanopasses [scopeWitness] graph (Fixtures.coeffects graph 64) accumulator root visited
     Assert.Empty accumulator.Errors
+    Assert.DoesNotContain(declarationScope, visited.Value)
+    Assert.Contains(declarationScope, accumulator.BoundaryScopes)
     let scopeCoverage =
-        Alex.Traversal.CoverageValidation.validateCoverage graph visited.Value
+        Alex.Traversal.CoverageValidation.validateBoundaryCoverage graph accumulator.BoundaryScopes
         |> List.filter (fun diagnostic -> diagnostic.NodeId = Some declarationScope)
     Assert.Empty scopeCoverage
-    let missingImportScope = Alex.Traversal.CoverageValidation.validateCoverage graph (visited.Value.Remove declarationScope)
+    let missingImportScope =
+        Alex.Traversal.CoverageValidation.validateBoundaryCoverage graph (accumulator.BoundaryScopes.Remove declarationScope)
     Assert.Contains(missingImportScope, fun diagnostic -> diagnostic.NodeId = Some declarationScope)
-    let occurrence = Assert.Single witnessed
-    Assert.Same(graph.Nodes[declarationScope], occurrence.Focus)
-    Assert.Same(graph, occurrence.Graph)
     match Assert.Single (ScopeContext.getOps root.Value) with
     | MLIROp.FuncOp(FuncOp.BoundaryFuncDecl published) -> Assert.Equal<Fidelity.PSG.BoundaryImport>(Published.mapBoundaryImport declaration, published)
     | other -> failwithf "Expected one module import at its declared occurrence, got %A" other
