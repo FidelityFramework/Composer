@@ -62,7 +62,7 @@ let prepareSource (graph: SemanticGraph) =
 
 /// The published identity of a source node.
 let psg (id: NodeId) : Fidelity.PSG.NodeId =
-    Clef.Compiler.PSGSaturation.Publication.RevisionMappers.nodeId id
+    Clef.Compiler.Baker.Ingredients.PublishedFactRows.nodeId id
 
 /// The number of a published identity, for diagnostics and expected text.
 let psgValue (Fidelity.PSG.NodeId value) = value

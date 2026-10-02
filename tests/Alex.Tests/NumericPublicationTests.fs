@@ -12,7 +12,7 @@ open Alex.Traversal.ScopeContext
 open Alex.Tests.Fixtures
 module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
 module Zipper = Alex.Traversal.PSGZipper
-module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
+module Published = Clef.Compiler.Baker.Ingredients.PublishedFactRows
 
 // Numeric facts come from the real source owners and declared offered carriers.
 // Negative seven fits four bits; its offered int8 carrier discriminates

@@ -166,7 +166,7 @@ let ``only witnessed formation accounts for uninitialized cache declarations`` i
         Assert.Empty ctx.GlobalVisited.Value
     else
         let graph = settleDemand graph |> publish
-        let layout = Clef.Compiler.PSGSaturation.Publication.RevisionMappers.mapLazyLayout layout
+        let layout = Clef.Compiler.Baker.Ingredients.PublishedFactRows.mapLazyLayout layout
         let ctx = context graph (psg contract.Environment) accumulator
         let output = Alex.Witnesses.LazyWitness.nanopass.Witness ctx graph.Nodes[psg contract.Environment]
         match output.Result with TRValue _ -> () | other -> failwithf "Formation was not witnessed: %A" other

@@ -79,6 +79,20 @@ it is not evidence that compiler-region reuse is implemented.
 
 ### 2.1 Reachability is a supported conclusion
 
+Service delivery must respect the source frontend's reachability result and
+incremental dependency account. An `open` changes name-resolution visibility;
+it does not demand every member of that module or authorize mapping all library
+bodies. Reconsider affected lookups, membership and absence judgments. Activate
+only the newly demanded semantic region and its necessary settled boundaries.
+An unused `open` must not expand delivered bodies; an `open` that changes an
+actual binding must invalidate its dependent judgments.
+
+Full retained graph transmission and soft-deleted bodies are prohibited for
+attachment, update and reconnection. Settled unrelated regions remain resident
+and require current source support authorization for reuse. Delivery carries
+affected changes against an exact base. Debouncing a whole-graph push does not
+meet this requirement.
+
 The current whole-graph check supplies a reference execution of the analyses.
 Incremental reuse must establish why a reachability conclusion still holds after
 an edit. Record its roots, relevant execution/declaration relationships and

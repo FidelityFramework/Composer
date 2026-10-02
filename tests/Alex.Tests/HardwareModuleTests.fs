@@ -7,7 +7,7 @@ open Clef.Compiler.NativeTypedTree.NativeTypes
 open Clef.Compiler.PSGSaturation.SemanticGraph.Types
 open Alex.Dialects.Core.Types
 module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
-module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
+module Published = Clef.Compiler.Baker.Ingredients.PublishedFactRows
 
 let private authority = """module HardwareAuthority
 type PlatformDescription = { Id: string }

@@ -9,7 +9,7 @@ open Alex.Traversal.TransferTypes
 open Alex.Tests.Fixtures
 module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
 module Zipper = Alex.Traversal.PSGZipper
-module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
+module Published = Clef.Compiler.Baker.Ingredients.PublishedFactRows
 
 let private fixture category =
     let expression, actuals =

@@ -80,7 +80,7 @@ let ``Source and MLIR dispatches validate finite pull certificate arithmetic and
           Statement = "finite pull certificate arithmetic and closed label shape only"
           Source = "test"; Refs = []; Body = ObligationBody.FiniteSequencePull(certificate scenario) }
     let query = Clef.Compiler.Nanopass.ObligationDischarge.smtLib [source]
-    let published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers.mapObligationInfo source
+    let published = Clef.Compiler.Baker.Ingredients.PublishedFactRows.mapObligationInfo source
     let mlir = Alex.Traversal.SMTTransfer.transfer [published]
     let exported = run "mlir-translate" ["--export-smtlib"] mlir
     Assert.Equal(expected, run "cvc5" ["--lang=smt2"; "--tlimit=5000"] query)

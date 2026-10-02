@@ -12,7 +12,7 @@ open Alex.Traversal.NanopassArchitecture
 module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
 module Zipper = Alex.Traversal.PSGZipper
 module Catalog = Core.WitnessArtifacts
-module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
+module Published = Clef.Compiler.Baker.Ingredients.PublishedFactRows
 
 let private psg = Fixtures.psg
 

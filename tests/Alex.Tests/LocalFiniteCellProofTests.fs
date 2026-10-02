@@ -48,7 +48,7 @@ let ``Ordinary local cell recurrence keeps paired solver evidence and rejects a 
     let revision = Fixtures.publishWith native.Platform.Value native
     let finite =
         revision.Obligations |> List.filter (fun info -> info.Kind = "finite-cell-effects") |> Assert.Single
-    Assert.Equal<ObligationInfo>(Clef.Compiler.PSGSaturation.Publication.RevisionMappers.mapObligationInfo sourceObligation, finite)
+    Assert.Equal<ObligationInfo>(Clef.Compiler.Baker.Ingredients.PublishedFactRows.mapObligationInfo sourceObligation, finite)
     match finite.Body with
     | ObligationBody.FiniteLinearRecurrence model ->
         Assert.Equal(2I, model.MaximumIterations)

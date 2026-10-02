@@ -8,7 +8,7 @@ open Alex.Traversal.TransferTypes
 open Alex.Tests.Fixtures
 module Zipper = Alex.Traversal.PSGZipper
 module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
-module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
+module Published = Clef.Compiler.Baker.Ingredients.PublishedFactRows
 
 // This fixture declares its complete numeric offer locally. Full-width literal
 // acceptance is independent of a host default or the shared narrow fixture.

@@ -6,7 +6,7 @@ open Clef.Compiler.PSGSaturation.SemanticGraph.Types
 open Alex.Dialects.Core.Types
 open Alex.Tests.Fixtures
 module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
-module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
+module Published = Clef.Compiler.Baker.Ingredients.PublishedFactRows
 
 let private aieOpt (text:string) =
     let selected = System.Environment.GetEnvironmentVariable "AIE_OPT_PATH"

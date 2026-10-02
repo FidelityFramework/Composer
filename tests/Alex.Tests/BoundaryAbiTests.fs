@@ -9,7 +9,7 @@ open Clef.Compiler.PSGSaturation.SemanticGraph.Types
 open Alex.Dialects.Core.Types
 open Alex.Dialects.Core.Serialize
 open Core.Types.Pipeline
-module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
+module Published = Clef.Compiler.Baker.Ingredients.PublishedFactRows
 
 let private context =
     { Timing = Core.Timing.silent(); OutputPath = "unused"; IntermediatesDir = None

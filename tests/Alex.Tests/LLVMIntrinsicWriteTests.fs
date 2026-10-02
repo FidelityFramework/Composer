@@ -33,7 +33,7 @@ let private sourceDeclaration : IntrinsicWriteImport =
 
 /// The declaration as a backend receives it.
 let private declaration : Fidelity.PSG.IntrinsicWriteImport =
-    Clef.Compiler.PSGSaturation.Publication.RevisionMappers.mapIntrinsicWriteImport sourceDeclaration
+    Clef.Compiler.Baker.Ingredients.PublishedFactRows.mapIntrinsicWriteImport sourceDeclaration
 
 let private input operations =
     { Operations = operations; PointerBits = Ok 64; ModuleName = Some "intrinsic_write"

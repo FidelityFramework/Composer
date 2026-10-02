@@ -27,7 +27,7 @@ let private sourceEntry id: ProgramStorageEntry =
 
 /// The entry as a backend receives it.
 let private entry id: Fidelity.PSG.ProgramStorageEntry =
-    Clef.Compiler.PSGSaturation.Publication.RevisionMappers.mapProgramStorageEntry (sourceEntry id)
+    Clef.Compiler.Baker.Ingredients.PublishedFactRows.mapProgramStorageEntry (sourceEntry id)
 
 let private globals = ["owned_first", entry 101; "owned_second", entry 102]
 

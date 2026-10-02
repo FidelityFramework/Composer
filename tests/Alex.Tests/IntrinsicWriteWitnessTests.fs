@@ -9,7 +9,7 @@ open Alex.Traversal.TransferTypes
 
 module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
 module Catalog = Core.WitnessArtifacts
-module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
+module Published = Clef.Compiler.Baker.Ingredients.PublishedFactRows
 
 // Exercise the actual platform declarations, Console implementation and sample.
 // The fixture cannot manufacture borrowing or intrinsic ABI authority.

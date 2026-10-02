@@ -10,7 +10,7 @@ open Alex.Traversal.ScopeContext
 module Publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
 module Zipper = Alex.Traversal.PSGZipper
 module Catalog = Core.WitnessArtifacts
-module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
+module Published = Clef.Compiler.Baker.Ingredients.PublishedFactRows
 
 // The source owner checks real declarations and publishes the memory contract.
 // Physical component inputs below do not manufacture semantic authority.

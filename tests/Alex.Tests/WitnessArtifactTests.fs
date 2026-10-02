@@ -14,7 +14,7 @@ open Alex.Tests.Fixtures
 open Alex.Correspondence
 module Catalog = Core.WitnessArtifacts
 module Zipper = Alex.Traversal.PSGZipper
-module Published = Clef.Compiler.PSGSaturation.Publication.RevisionMappers
+module Published = Clef.Compiler.Baker.Ingredients.PublishedFactRows
 
 let private definition name body = MLIROp.FuncOp(FuncDef(name, [], [], body @ [MLIROp.FuncOp(Return [])], FuncVisibility.Private))
 let private text ops = Alex.Dialects.Core.Serialize.moduleToString (Ok 64) "catalog" ops
