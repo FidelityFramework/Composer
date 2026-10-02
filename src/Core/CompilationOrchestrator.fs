@@ -48,6 +48,17 @@ type CompilationContext = {
     DeploymentMode: Core.Types.Dialects.DeploymentMode
 }
 
+/// Diagnostic occurrence structure authored by CCS for one explicit project
+/// demand. It contains neither the retained semantic graph nor proof/artifact
+/// authority. The receiver owns encoding and persistence after handoff.
+type BuildCapture = {
+    Demand: string
+    SourceVersion: string
+    Delivery: Fidelity.PSG.OccurrenceDelivery
+    ContextHeaders: Fidelity.PSG.SourceContextHeader list
+    ContextRoots: Fidelity.PSG.NodeId list
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Phase 1: FrontEnd - Compile Clef → PSG
 // ═══════════════════════════════════════════════════════════════════════════
@@ -413,7 +424,9 @@ module internal ProjectLifetime =
 /// A process-local project host. Every edit still receives fresh Baker checking,
 /// publication, and complete source/MLIR/native proof; only published eligible
 /// Alex regions and their exact native objects can survive between generations.
-type ProjectSession internal (options: CompilationOptions, directory: string, reservationAdmitted: string -> unit, tools: Composer.Hosting.ToolOwner, ownsTools: bool) =
+type ProjectSession internal (options: CompilationOptions, directory: string, reservationAdmitted: string -> unit,
+                              tools: Composer.Hosting.ToolOwner, ownsTools: bool,
+                              capture: (Result<BuildCapture, string> -> Async<unit>) option) =
     let directory = Path.GetFullPath directory
     let projectPath = Path.GetFullPath options.ProjectPath
     let session = new Core.IncrementalBuild.Session(directory, tools)
@@ -427,17 +440,22 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                 let declaredCore =
                     Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.resolve project.CheckResult.Graph
                     |> Option.bind (fun platform -> platform.Core)
-                project, revision, declaredCore))))
+                // Freeze the optional reading while this workspace projector
+                // owns the compiler gate. No source graph is revisited later.
+                let occurrenceRows = capture |> Option.map (fun _ -> ProjectChecker.prepareOccurrences project)
+                project, revision, declaredCore, occurrenceRows))))
     let closeGate = obj()
     let mutable closeTask: System.Threading.Tasks.Task option = None
     let observed work = Async.StartAsTask(work, cancellationToken = System.Threading.CancellationToken.None)
     let workspaceError error = sprintf "Project checking refused: %A" error
 
-    new(options, directory) = new ProjectSession(options, directory, ignore, Composer.Hosting.ManagedTools.create(), true)
-    new(options, directory, parentTools: Composer.Hosting.ToolOwner) =
+    new(options, directory, ?capture) =
+        new ProjectSession(options, directory, ignore, Composer.Hosting.ManagedTools.create(), true, capture)
+    new(options, directory, parentTools: Composer.Hosting.ToolOwner, ?capture) =
         let tools = parentTools.OpenScope() |> Result.defaultWith invalidOp
-        new ProjectSession(options, directory, ignore, tools, true)
-    internal new(options, directory, reservationAdmitted) = new ProjectSession(options, directory, reservationAdmitted, Composer.Hosting.ManagedTools.create(), true)
+        new ProjectSession(options, directory, ignore, tools, true, capture)
+    internal new(options, directory, reservationAdmitted) =
+        new ProjectSession(options, directory, reservationAdmitted, Composer.Hosting.ManagedTools.create(), true, None)
 
     member _.Current = session.Current
     member _.ManifestPath = session.ManifestPath
@@ -504,17 +522,17 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                                     released |> Result.mapError workspaceError
                                     |> Result.bind (fun () -> result.Value |> Result.mapError workspaceError)
                                     |> Result.bind id
-                                    |> Result.bind (fun (project, revision, declaredCore) ->
+                                    |> Result.bind (fun (project, revision, declaredCore, occurrenceRows) ->
                                         Core.ProjectInputs.validateChecked snapshot project
                                         |> Result.bind (fun () ->
                                             let context = setupContext { options with ArtifactsDirectory = Some proofDirectory; KeepIntermediates = false; PruneIntermediates = false } project
                                             if context.TargetPlatform <> Core.Types.Dialects.TargetPlatform.CPU then
                                                 Error "Project sessions currently admit the CPU backend only"
-                                            else Ok(snapshot, project, context, revision, declaredCore)))
+                                            else Ok(snapshot, project, context, revision, declaredCore, demand.Identity, reservation.Revision, occurrenceRows)))
                 }), cancellation)
                 match prepared with
                 | Error reason -> return session.Reject(ticket, reason)
-                | Ok(snapshot, (project: ProjectCheckResult), context, revision, declaredCore) ->
+                | Ok(snapshot, (project: ProjectCheckResult), context, revision, declaredCore, demand, sourceRevision, occurrenceRows) ->
                     let sourceVersion = Core.ProjectInputs.identity snapshot
                     let inputsDirectory = Path.Combine(directory, "inputs")
                     Directory.CreateDirectory inputsDirectory |> ignore
@@ -524,6 +542,29 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                     | Error reason -> return Error reason
                     | Ok bound ->
                         snapshots[sourceVersion] <- snapshot
+                        match capture with
+                        | None -> ()
+                        | Some receive ->
+                            // The source creates this optional reading only on
+                            // demand. Once accepted, the sink's lifetime is not
+                            // the compiler cancellation stream. Project close
+                            // seals native tools independently while joining
+                            // this bounded host handoff as owned work.
+                            let handoff = async {
+                                try
+                                    let checkedRevision: Fidelity.PSG.CheckedRevisionId =
+                                        { Session = workspace.Identity; Ordinal = uint64 sourceRevision }
+                                    let value =
+                                        occurrenceRows |> Option.defaultValue (Error "The requested occurrence reading is absent.")
+                                        |> Result.bind (ProjectChecker.publishOccurrences checkedRevision demand)
+                                        |> Result.map (fun (delivery, headers, roots) ->
+                                            { Demand = demand; SourceVersion = sourceVersion; Delivery = delivery
+                                              ContextHeaders = headers; ContextRoots = roots })
+                                    do! receive value
+                                with error -> eprintfn "Diagnostic occurrence capture failed: %s" error.Message
+                            }
+                            do! handoff |> observed
+                        cancellation.ThrowIfCancellationRequested()
                         let! discharged = System.Threading.Tasks.Task.Run((fun () ->
                             Core.ProofDispatch.dischargeSourceWithOwner tools revision (Some proofDirectory)), cancellation)
                         match discharged with

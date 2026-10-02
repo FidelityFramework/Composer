@@ -46,6 +46,89 @@ let private fixtureFor realComparisons =
 let private fixture () = fixtureFor false
 
 [<Fact>]
+let ``diagnostic capture is demanded after reservation and precedes every native proof tool`` () =
+    let directory, source, _, options = fixture ()
+    File.WriteAllText(source, "module IncrementalFixture\nlet unused (value: int) = value + 1\n[<EntryPoint>]\nlet main _ = 0\n")
+    let root = Composer.Hosting.ManagedTools.create()
+    let captures = ResizeArray<BuildCapture>()
+    let mutable launches = 0
+    let rec instrument (owner: Composer.Hosting.ToolOwner) =
+        { owner with
+            Start = fun _ ->
+                launches <- launches + 1
+                Assert.Single captures |> ignore
+                Error "deliberate proof tool refusal after diagnostic handoff"
+            OpenScope = fun () -> owner.OpenScope() |> Result.map instrument }
+    let capture value = async {
+        let! cancellation = Async.CancellationToken
+        Assert.False(cancellation.CanBeCanceled)
+        Assert.Equal(0, launches)
+        captures.Add(good value)
+    }
+    use session = new ProjectSession(options, Path.Combine(directory, "capture"), instrument root, capture = capture)
+    Assert.Empty captures
+    let ticket = session.Reserve "diagnostic-demand"
+    Assert.Empty captures
+    let result = session.BuildAsync(ticket, CancellationToken.None) |> await
+    Assert.True(Result.isError result)
+    Assert.True(launches > 0)
+    let captured = Assert.Single captures
+    let checkedInputs = Core.ProjectInputs.capture options.ProjectPath |> good
+    Assert.Equal(Core.ProjectInputs.identity checkedInputs, captured.SourceVersion)
+    Assert.Equal(captured.Demand, captured.Delivery.Transaction.TargetCursor.Subscription)
+    Assert.Equal(1UL, captured.Delivery.Transaction.TargetRevision.Ordinal)
+    Assert.StartsWith(captured.Delivery.Transaction.TargetRevision.Session + ":", captured.Demand)
+    Assert.Empty(Fidelity.PSG.OccurrenceDelivery.check captured.Delivery)
+    Assert.Single(captured.Delivery.Sections) |> ignore
+    for body in captured.Delivery.Sections.Head.Occurrences.Values do
+        Assert.True body.Body.IsReachable
+        match body.Body.Kind with
+        | Fidelity.PSG.SemanticKind.Binding("unused", _, _, _) -> failwith "Inactive body entered diagnostic scope."
+        | _ -> ()
+    Assert.True(root.RetireAsync() |> Async.RunSynchronously |> Result.isOk)
+
+[<Fact>]
+let ``project close cancels native ownership while accepted diagnostic handoff drains independently`` () =
+    let directory, source, _, options = fixture ()
+    File.WriteAllText(source, "module IncrementalFixture\n[<EntryPoint>]\nlet main _ = 0\n")
+    let root = Composer.Hosting.ManagedTools.create()
+    let entered = TaskCompletionSource<BuildCapture>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let release = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let mutable seals = 0
+    let mutable launches = 0
+    let rec instrument (owner: Composer.Hosting.ToolOwner) =
+        { owner with
+            Start = fun _ -> Interlocked.Increment(&launches) |> ignore; Error "native launch after cancellation"
+            Seal = fun () -> Interlocked.Increment(&seals) |> ignore; owner.Seal()
+            OpenScope = fun () -> owner.OpenScope() |> Result.map instrument }
+    let capture value = async {
+        let captured = good value
+        let! cancellation = Async.CancellationToken
+        Assert.False(cancellation.CanBeCanceled)
+        entered.TrySetResult captured |> ignore
+        do! release.Task |> Async.AwaitTask
+        Assert.False(cancellation.IsCancellationRequested)
+    }
+    let session = new ProjectSession(options, Path.Combine(directory, "capture-drain"), instrument root, capture = capture)
+    let build = session.BuildAsync(session.Reserve "capture-before-close", CancellationToken.None)
+    try
+        let captured = entered.Task.WaitAsync(TimeSpan.FromSeconds 30.) |> await
+        let close = session.CloseAsync()
+        Assert.True(Volatile.Read(&seals) > 0, "Project native ownership was not sealed immediately")
+        Assert.False(close.IsCompleted, "Close discarded an accepted diagnostic handoff")
+        Assert.Equal(0, Volatile.Read(&launches))
+        release.TrySetResult() |> ignore
+        close.WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult()
+        Assert.True(build.WaitAsync(TimeSpan.FromSeconds 10.) |> await |> Result.isError)
+        Assert.Equal(0, Volatile.Read(&launches))
+        Assert.NotEmpty captured.Delivery.Sections.Head.Occurrences
+        Assert.True(session.Current.IsNone)
+    finally
+        release.TrySetResult() |> ignore
+        session.CloseAsync().GetAwaiter().GetResult()
+        root.RetireAsync() |> Async.RunSynchronously |> good
+
+[<Fact>]
 let ``failed project construction does not retain its native directory owner`` () =
     let directory, _, _, options = fixture ()
     let sessionDirectory = Path.Combine(directory, "failed-project-construction")
