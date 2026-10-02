@@ -5,7 +5,7 @@ open System
 open System.Security.Cryptography
 open System.Text
 open System.IO
-open System.Text.Json
+module J = Core.JsonEncoding
 open Fidelity.PSG
 open Alex.Correspondence
 open Alex.Dialects.Core.Types
@@ -297,42 +297,46 @@ let withRegions (regions: Alex.Traversal.SelectiveTraversal.RegionOutput list) o
 let write path (catalog: Catalog) =
     let units =
         catalog.Units |> List.map (fun unit ->
-            {| id = unit.Id; contentSha256 = unit.ContentHash
-               opaqueTargetContent = unit.HasOpaqueTargetContent
-               definitions = unit.Definitions |> List.map (fun row ->
-                   {| symbol = definitionSymbol row.Operation |> Option.defaultValue "<opaque-target-unit>"
-                      sourceNode = NodeId.value row.Occurrence.Focus.Id
-                      traversalRoot = NodeId.value row.Occurrence.Anchor
-                      path = row.Occurrence.Path |> List.map (fun frame ->
-                          {| parent = NodeId.value frame.Parent; port = string frame.Port
-                             ordinal = frame.Ordinal; extent = frame.Extent; stamp = frame.Stamp |}) |})
-               imports = unit.Imports |> List.map (fun row ->
-                   {| symbol = row.Symbol; arguments = List.map string row.Arguments; results = List.map string row.Results
-                      sourceBoundary = row.Boundary |> Option.map (fun declaration ->
-                          {| declaration = NodeId.value declaration.Identity; library = declaration.Library
-                             convention = string declaration.CallingConvention
-                             parameters = declaration.Parameters |> List.map (snd >> string)
-                             result = declaration.Result |> Option.map string |})
-                      intrinsicWrite = row.IntrinsicWrite |> Option.map (fun declaration ->
-                          {| declaration = NodeId.value declaration.Identity; core = NodeId.value declaration.Core
-                             endpoint = NodeId.value declaration.Endpoint; surface = NodeId.value declaration.Surface
-                             syscallNumber = string declaration.SyscallNumber
-                             returnContract = NodeId.value declaration.ReturnContract
-                             fd = string declaration.Fd; count = string declaration.Count
-                             result = string declaration.Result; byteRepresentation = declaration.ByteRepresentation.Name |}) |})
-               writableSymbols = List.map fst unit.WritableStorage
-               startup = unit.Startup |> Option.map (fun (node, symbol) -> {| node = NodeId.value node; symbol = symbol |}) |})
+            J.object [ "id", J.text unit.Id; "contentSha256", J.text unit.ContentHash
+                       "opaqueTargetContent", J.boolean unit.HasOpaqueTargetContent
+                       "definitions", unit.Definitions |> J.list (fun row ->
+                           J.object [ "symbol", J.text (definitionSymbol row.Operation |> Option.defaultValue "<opaque-target-unit>")
+                                      "sourceNode", J.integer (NodeId.value row.Occurrence.Focus.Id)
+                                      "traversalRoot", J.integer (NodeId.value row.Occurrence.Anchor)
+                                      "path", row.Occurrence.Path |> J.list (fun frame ->
+                                          J.object [ "parent", J.integer (NodeId.value frame.Parent); "port", J.text (string frame.Port)
+                                                     "ordinal", J.integer frame.Ordinal; "extent", J.integer frame.Extent; "stamp", J.text frame.Stamp ]) ])
+                       "imports", unit.Imports |> J.list (fun row ->
+                           J.object [ "symbol", J.text row.Symbol; "arguments", J.list (string >> J.text) row.Arguments
+                                      "results", J.list (string >> J.text) row.Results
+                                      "sourceBoundary", row.Boundary |> J.optional (fun declaration ->
+                                          J.object [ "declaration", J.integer (NodeId.value declaration.Identity); "library", J.text declaration.Library
+                                                     "convention", J.text (string declaration.CallingConvention)
+                                                     "parameters", J.list (snd >> string >> J.text) declaration.Parameters
+                                                     "result", J.optional (string >> J.text) declaration.Result ])
+                                      "intrinsicWrite", row.IntrinsicWrite |> J.optional (fun declaration ->
+                                          J.object [ "declaration", J.integer (NodeId.value declaration.Identity); "core", J.integer (NodeId.value declaration.Core)
+                                                     "endpoint", J.integer (NodeId.value declaration.Endpoint); "surface", J.integer (NodeId.value declaration.Surface)
+                                                     "syscallNumber", J.text (string declaration.SyscallNumber)
+                                                     "returnContract", J.integer (NodeId.value declaration.ReturnContract)
+                                                     "fd", J.text (string declaration.Fd); "count", J.text (string declaration.Count)
+                                                     "result", J.text (string declaration.Result); "byteRepresentation", J.text declaration.ByteRepresentation.Name ]) ])
+                       "writableSymbols", J.list (fst >> J.text) unit.WritableStorage
+                       "startup", unit.Startup |> J.optional (fun (node, symbol) ->
+                           J.object [ "node", J.integer (NodeId.value node); "symbol", J.text symbol ]) ])
     let proof =
-        catalog.Proof |> Option.map (fun envelope ->
-            {| obligations = envelope.Obligations |> List.map (fun ob -> {| anchor = ob.Id; source = ob.Source; kind = ob.Kind |})
-               mlirSha256 = hash envelope.Text
-               source = envelope.Source |> Option.map _.Evidence
-               mlir = envelope.Mlir |> Option.map _.Evidence |})
+        catalog.Proof |> J.optional (fun envelope ->
+            J.object [ "obligations", envelope.Obligations |> J.list (fun ob ->
+                           J.object [ "anchor", J.text ob.Id; "source", J.text ob.Source; "kind", J.text ob.Kind ])
+                       "mlirSha256", J.text (hash envelope.Text)
+                       "source", envelope.Source |> J.optional (fun value -> Core.ProofEvidenceJson.stage value.Evidence)
+                       "mlir", envelope.Mlir |> J.optional (fun value -> Core.ProofEvidenceJson.stage value.Evidence) ])
     let regions = catalog.Regions |> List.map (fun region ->
-        {| identity = region.Region.Identity; flavor = string region.Region.Flavor
-           fingerprint = region.Region.Fingerprint; dependencies = Set.toList region.Region.Dependencies
-           members = region.Region.Members |> Set.toList |> List.map NodeId.value
-           contentSha256 = region.ContentHash; reusedWitness = region.Reused
-           definitions = region.Definitions |> List.choose (fun definition -> definitionSymbol definition.Operation) |})
-    let manifest = {| schema = 3; witnessRun = witnessRun catalog.Scope; semanticScope = "whole-checked-graph"; activation = string catalog.Activation; units = units; regions = regions; proof = proof |}
-    File.WriteAllText(path, JsonSerializer.Serialize(manifest, JsonSerializerOptions(WriteIndented = true)))
+        J.object [ "identity", J.text region.Region.Identity; "flavor", J.text (string region.Region.Flavor)
+                   "fingerprint", J.text region.Region.Fingerprint; "dependencies", region.Region.Dependencies |> Set.toList |> J.list J.text
+                   "members", region.Region.Members |> Set.toList |> J.list (NodeId.value >> J.integer)
+                   "contentSha256", J.text region.ContentHash; "reusedWitness", J.boolean region.Reused
+                   "definitions", region.Definitions |> List.choose (fun definition -> definitionSymbol definition.Operation) |> J.list J.text ])
+    J.object [ "schema", J.integer 3; "witnessRun", J.guid (witnessRun catalog.Scope); "semanticScope", J.text "whole-checked-graph"
+               "activation", J.text (string catalog.Activation); "units", J.list id units; "regions", J.list id regions; "proof", proof ]
+    |> J.pretty |> fun text -> File.WriteAllText(path, text)

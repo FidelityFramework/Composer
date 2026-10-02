@@ -3,7 +3,8 @@ module Alex.Tests.EnvironmentArtifactTests
 open System
 open System.IO
 open System.Diagnostics
-open System.Text.Json
+open Fidelity.Data.JSON
+module J = Core.JsonEncoding
 open Xunit
 open Fidelity.PSG
 open Alex.Dialects.Core.Types
@@ -119,18 +120,18 @@ let private linked = lazy (
 let ``fresh scalar environments execute with current LLVM ELF and Rocq evidence`` () =
     let graph, input, program, evidence = linked.Value
     Assert.Equal("formed\nformed\nformed\nstart\nfirst\nsecond\nalias\nshared\n", run program [])
-    use document = JsonDocument.Parse(File.ReadAllText(Path.Combine(evidence, "artifact-receipt.json")))
-    let receipt = document.RootElement
-    let objects = receipt.GetProperty("WritableEnvironments").EnumerateArray() |> Seq.toList
+    let document = J.parse(File.ReadAllText(Path.Combine(evidence, "artifact-receipt.json")))
+    let receipt = document
+    let objects = (receipt |> J.field "WritableEnvironments" |> J.asArray) |> Seq.toList
     Assert.Equal(input.WritableStorage.Length, objects.Length)
-    Assert.Equal(objects.Length, objects |> List.map (fun object -> object.GetProperty("Address").GetInt64()) |> List.distinct |> List.length)
-    let lowered = receipt.GetProperty("LoweredEnvironments").EnumerateArray() |> Seq.toList |> Assert.Single
-    Assert.True(lowered.GetProperty("NoRelease").GetBoolean())
-    Assert.Equal(7, lowered.GetProperty("Calls").GetArrayLength())
+    Assert.Equal(objects.Length, objects |> List.map (fun object -> (object |> J.field "Address" |> J.asInt64)) |> List.distinct |> List.length)
+    let lowered = (receipt |> J.field "LoweredEnvironments" |> J.asArray) |> Seq.toList |> Assert.Single
+    Assert.True((lowered |> J.field "NoRelease" |> J.asBoolean))
+    Assert.Equal(7, (lowered |> J.field "Calls" |> J.asArray |> List.length))
     Assert.True(File.Exists(Path.Combine(evidence, "link-input.bc")))
     Assert.True(File.Exists(Path.Combine(evidence, "MemoryMap.vo")))
-    let checkedAnchors = receipt.GetProperty("Claims").EnumerateArray() |> Seq.map (fun item -> item.GetProperty("Anchor").GetString()) |> Set.ofSeq
-    let solverOnly = receipt.GetProperty("SolverOnlyAnchors").EnumerateArray() |> Seq.map _.GetString() |> Set.ofSeq
+    let checkedAnchors = (receipt |> J.field "Claims" |> J.asArray) |> Seq.map (fun item -> (item |> J.field "Anchor" |> J.asText)) |> Set.ofSeq
+    let solverOnly = (receipt |> J.field "SolverOnlyAnchors" |> J.asArray) |> Seq.map J.asText |> Set.ofSeq
     for info in graph.Obligations do
         match info.Body with
         | ObligationBody.ProgramInitializationOrder _ | ObligationBody.EnvironmentStorageReservation _ | ObligationBody.ContinuationLayout _ ->
@@ -241,8 +242,8 @@ let main _ =
             | Ok _ -> failwith "The previous captured scalar retained authority after the source seed changed"
         let program, evidence = compile input directory
         Assert.Equal("formed\nformed\nformed\nstart\nfirst\nsecond\nalias\nshared\n", run program [])
-        use receipt = JsonDocument.Parse(File.ReadAllText(Path.Combine(evidence, "artifact-receipt.json")))
-        let objects = receipt.RootElement.GetProperty("WritableEnvironments").EnumerateArray() |> Seq.toList
+        let receipt = J.parse(File.ReadAllText(Path.Combine(evidence, "artifact-receipt.json")))
+        let objects = (receipt |> J.field "WritableEnvironments" |> J.asArray) |> Seq.toList
         Assert.Equal(3, objects.Length)
-        Assert.Equal(3, objects |> List.map (fun object -> object.GetProperty("Address").GetInt64()) |> List.distinct |> List.length)
+        Assert.Equal(3, objects |> List.map (fun object -> (object |> J.field "Address" |> J.asInt64)) |> List.distinct |> List.length)
     finally Directory.Delete(directory, true)

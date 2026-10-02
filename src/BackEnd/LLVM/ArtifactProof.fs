@@ -8,7 +8,6 @@ open System.Globalization
 open System.IO
 open System.Security.Cryptography
 open System.Text
-open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Fidelity.PSG
@@ -18,6 +17,7 @@ open Core.Types.WitnessArtifacts
 
 module Catalog = Core.WitnessArtifacts
 module Names = Alex.Traversal.Values
+module J = Core.JsonEncoding
 
 let private require condition message = if not condition then invalidOp message
 let private need = function Ok value -> value | Error reason -> invalidOp reason
@@ -672,6 +672,50 @@ type ArtifactReceipt = {
     LoweredEnvironments: EnvironmentArtifacts.LoweredEvidence array
 }
 
+let encodeReceipt (value: ArtifactReceipt) =
+    let rocq (value: CheckedRocq) =
+        J.object [ "Tool", Core.ProofEvidenceJson.tool value.Tool; "SourcePath", J.text value.SourcePath
+                   "ObjectPath", J.text value.ObjectPath; "SourceSha256", J.text value.SourceSha256
+                   "ObjectSha256", J.text value.ObjectSha256; "StandardOutput", J.text value.StandardOutput
+                   "StandardError", J.text value.StandardError ]
+    let claim (value: ArtifactClaimEvidence) =
+        J.object [ "Anchor", J.text value.Anchor; "Source", J.text value.Source; "Theorem", J.text value.Theorem ]
+    let origin (value: ArtifactOriginEvidence) =
+        J.object [ "Site", J.integer value.Site; "Origin", J.integer value.Origin; "Entry", J.integer value.Entry
+                   "Count", J.text value.Count; "Extent", J.text value.Extent; "Anchor", J.text value.Anchor ]
+    let omission (value: OmissionEvidence) =
+        J.object [ "Site", J.integer value.Site; "Ordinal", J.integer value.Ordinal; "Actual", J.integer value.Actual ]
+    let literal (value: UnmaterializedLiteralEvidence) =
+        J.object [ "Literal", J.integer value.Literal; "Anchors", J.array J.text value.Anchors
+                   "Omissions", J.array omission value.Omissions ]
+    let foreign (value: ForeignExtentEvidence) =
+        J.object [ "Section", J.text value.Section; "Role", J.text value.Role; "Address", J.text value.Address
+                   "Size", J.integer value.Size; "BytesSha256", J.text value.BytesSha256 ]
+    let environment (value: WritableEnvironmentEvidence) =
+        J.object [ "Allocation", J.integer value.Allocation; "Binding", J.integer value.Binding; "Symbol", J.text value.Symbol
+                   "Section", J.text value.Section; "Address", J.int64 value.Address; "Bytes", J.integer value.Bytes
+                   "Alignment", J.integer value.Alignment; "Space", J.text value.Space; "ReservationAnchor", J.text value.ReservationAnchor ]
+    let call (value: EnvironmentArtifacts.LoweredCall) =
+        J.object [ "Site", J.integer value.Site; "Function", J.text value.Function; "Instruction", J.integer value.Instruction
+                   "Callee", J.text value.Callee; "Allocation", J.text value.Allocation; "Scalar", J.int64 value.Scalar ]
+    let lowered (value: EnvironmentArtifacts.LoweredEvidence) =
+        J.object [ "BitcodeSha256", J.text value.BitcodeSha256; "DataLayout", J.text value.DataLayout
+                   "Calls", J.array call value.Calls; "FactoryStore", J.integer value.FactoryStore
+                   "FactoryReturn", J.integer value.FactoryReturn; "ImplementationReads", J.array J.integer value.ImplementationReads
+                   "StartupEntry", J.integer value.StartupEntry; "NoRelease", J.boolean value.NoRelease ]
+    J.object [ "Invocation", J.guid value.Invocation; "Stage", J.text value.Stage; "Scope", J.text value.Scope
+               "ArtifactSha256", J.text value.ArtifactSha256; "PortableMlirSha256", J.text value.PortableMlirSha256
+               "RuntimeMlirSha256", J.text value.RuntimeMlirSha256; "SourceQuerySha256", J.text value.SourceQuerySha256
+               "MlirInputSha256", J.text value.MlirInputSha256; "MlirQuerySha256", J.text value.MlirQuerySha256
+               "SourceEvidence", Core.ProofEvidenceJson.stage value.SourceEvidence; "MlirEvidence", Core.ProofEvidenceJson.stage value.MlirEvidence
+               "ComposerSha256", J.text value.ComposerSha256; "CcsSha256", J.text value.CcsSha256; "Rocq", rocq value.Rocq
+               "Claims", J.array claim value.Claims; "Origins", J.array origin value.Origins
+               "SolverOnlyAnchors", J.array J.text value.SolverOnlyAnchors; "UnmaterializedLiterals", J.array literal value.UnmaterializedLiterals
+               "ForeignExtents", J.array foreign value.ForeignExtents; "Theorems", J.array J.text value.Theorems
+               "Assumptions", J.array J.text value.Assumptions; "WritableEnvironments", J.array environment value.WritableEnvironments
+               "WritableRegions", J.array StorageCommitment.encodeCommitment value.WritableRegions
+               "LoweredEnvironments", J.array lowered value.LoweredEnvironments ]
+
 let private verifyWithLowered owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
     try
         prepare plan.Input |> need |> ignore
@@ -733,7 +777,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                            "ELF loader mapping, load bias and permissions; declared Linux AMD64 syscall and external runtime behavior"
                            "Rocq kernel, selected executable and installed Stdlib; foreign extents are byte-accounted, not source-proved"
                            "Current graph-object publication identity; no accepted-source-revision or deeply frozen checker-cell claim"|]}
-        File.WriteAllText(Path.Combine(directory,"artifact-receipt.json"),JsonSerializer.Serialize(receipt,JsonSerializerOptions(WriteIndented=true)))
+        File.WriteAllText(Path.Combine(directory,"artifact-receipt.json"), receipt |> encodeReceipt |> J.pretty)
         Ok receipt
     with error -> Error("Required artifact stage: "+error.Message)
 

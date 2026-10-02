@@ -2,7 +2,8 @@ module Alex.Tests.ProjectSessionTests
 
 open System
 open System.IO
-open System.Text.Json
+open Fidelity.Data.JSON
+module J = Core.JsonEncoding
 open System.Threading
 open System.Threading.Tasks
 open Xunit
@@ -11,12 +12,12 @@ open Core.CompilationOrchestrator
 let private good result = Result.defaultWith failwith result
 let private await (work: System.Threading.Tasks.Task<_>) = work.GetAwaiter().GetResult()
 let private objects (accepted: Core.IncrementalBuild.Accepted) =
-    use document = JsonDocument.Parse(File.ReadAllText accepted.ObjectManifest)
-    document.RootElement.GetProperty("linkedObjects").EnumerateArray()
+    let document = J.parse(File.ReadAllText accepted.ObjectManifest)
+    (document |> J.field "linkedObjects" |> J.asArray)
     |> Seq.map (fun row ->
-        let identity = row.GetProperty("Identity").GetString()
-        let path = row.GetProperty("ObjectPath").GetString()
-        let expected = row.GetProperty("ObjectSha256").GetString()
+        let identity = (row |> J.field "Identity" |> J.asText)
+        let path = (row |> J.field "ObjectPath" |> J.asText)
+        let expected = (row |> J.field "ObjectSha256" |> J.asText)
         let actual = File.ReadAllBytes path |> System.Security.Cryptography.SHA256.HashData |> Convert.ToHexString
         Assert.True(String.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
         identity, (path, expected))
@@ -233,8 +234,8 @@ let ``project receipts reject changed manifests and checker text even after disk
     Assert.NotEqual<string>(Core.ProjectInputs.identity snapshot, Core.ProjectInputs.identity changed)
     let receipt = Path.Combine(directory, "input-receipt.json")
     Core.ProjectInputs.write receipt snapshot
-    use document = JsonDocument.Parse(File.ReadAllText receipt)
-    let files = document.RootElement.GetProperty("files").EnumerateArray() |> Seq.map (fun row -> row.GetProperty("Path").GetString()) |> Seq.toList
+    let document = J.parse(File.ReadAllText receipt)
+    let files = (document |> J.field "files" |> J.asArray) |> Seq.map (fun row -> (row |> J.field "Path" |> J.asText)) |> Seq.toList
     Assert.Contains(options.ProjectPath, files)
     Assert.Contains(sourcePath, files)
     Assert.Contains(files, fun path -> path.EndsWith("Fidelity.Platform.fidproj", StringComparison.Ordinal))
@@ -326,8 +327,8 @@ let ``project disposal persistence failure releases its directory and retires ac
         // A real replacement must acquire the original directory, not a renamed copy.
         use replacement = new ProjectSession(options, sessionDirectory)
         replacement.Reserve "replacement-owner" |> ignore
-        use manifest = JsonDocument.Parse(File.ReadAllText replacement.ManifestPath)
-        Assert.Equal("replacement-owner", manifest.RootElement.GetProperty("sourceVersion").GetString())
+        let manifest = J.parse(File.ReadAllText replacement.ManifestPath)
+        Assert.Equal("replacement-owner", (manifest |> J.field "sourceVersion" |> J.asText))
         Assert.True session.Current.IsNone
     finally
         try dispose () with _ -> ()

@@ -6,9 +6,9 @@ open System
 open System.IO
 open System.Runtime.InteropServices
 open System.Text
-open System.Text.Json
 open System.Threading
 open Core.Types.Pipeline
+module J = Core.JsonEncoding
 
 [<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
 type private Call0 = delegate of unit -> int
@@ -73,11 +73,12 @@ type private Connection(target: EmbeddedTarget, programming: bool) =
     member _.Read(address, count, width) = read address count width
     member _.Options() = read (uint32 target.Image.PreservedOptionAddress) target.Image.PreservedOptionBytes 4
     member _.Snapshot() =
-        {| utc = DateTimeOffset.UtcNow; part = target.Image.PartNumber; probe = uint32 (call0 "JLINKARM_GetSN")
-           halted = call0 "JLINKARM_IsHalted" <> 0
-           cpuid = BitConverter.ToUInt32(read 0xe000ed00u 4 4)
-           vtor = BitConverter.ToUInt32(read 0xe000ed08u 4 4)
-           preservedOptions = Convert.ToHexStringLower(read (uint32 target.Image.PreservedOptionAddress) target.Image.PreservedOptionBytes 4) |}
+        J.object [ "utc", J.timestamp DateTimeOffset.UtcNow; "part", J.text target.Image.PartNumber
+                   "probe", J.uint64 (uint64 (uint32 (call0 "JLINKARM_GetSN")))
+                   "halted", J.boolean (call0 "JLINKARM_IsHalted" <> 0)
+                   "cpuid", J.uint64 (uint64 (BitConverter.ToUInt32(read 0xe000ed00u 4 4)))
+                   "vtor", J.uint64 (uint64 (BitConverter.ToUInt32(read 0xe000ed08u 4 4)))
+                   "preservedOptions", J.text (Convert.ToHexStringLower(read (uint32 target.Image.PreservedOptionAddress) target.Image.PreservedOptionBytes 4)) ]
     member _.Reset() =
         if call0 "JLINKARM_Reset" < 0 then failwith "J-Link reset failed"
         call0 "JLINKARM_Go" |> ignore
@@ -92,25 +93,23 @@ let private readImage (probe: Connection) address size =
            yield! probe.Read(address + uint32 offset, min 65536 (size - offset), 1) |]
 
 let private validateRecovery (target: EmbeddedTarget) =
-    use doc = JsonDocument.Parse(File.ReadAllText(Path.Combine(target.RecoveryDirectory, "manifest.json")))
-    let root = doc.RootElement
-    if root.GetProperty("part").GetString() <> target.Image.PartNumber then failwith "Recovery image belongs to another part"
-    let regions = root.GetProperty("regions").EnumerateArray() |> Seq.toArray
+    let root = File.ReadAllText(Path.Combine(target.RecoveryDirectory, "manifest.json")) |> J.parse
+    if (root |> J.field "part" |> J.asText) <> target.Image.PartNumber then failwith "Recovery image belongs to another part"
+    let regions = root |> J.field "regions" |> J.asArray
     for region in regions do
-        let name = region.GetProperty("file").GetString()
+        let name = region |> J.field "file" |> J.asText
         if Path.GetFileName name <> name then failwith "Invalid recovery filename"
         let bytes = File.ReadAllBytes(Path.Combine(target.RecoveryDirectory, name))
-        if bytes.Length <> region.GetProperty("bytes").GetInt32() || Tools.sha256 bytes <> region.GetProperty("sha256").GetString() then
+        if bytes.Length <> (region |> J.field "bytes" |> J.asInt32) || Tools.sha256 bytes <> (region |> J.field "sha256" |> J.asText) then
             failwith ("Invalid recovery hash/extent: " + name)
-    if not (regions |> Array.exists (fun r -> r.GetProperty("file").GetString() = "code-flash.bin" && r.GetProperty("base").GetInt64() = Layout.origin target.Flash && r.GetProperty("bytes").GetInt64() = target.Flash.Capacity)) then
+    if not (regions |> List.exists (fun r -> (r |> J.field "file" |> J.asText) = "code-flash.bin" && (r |> J.field "base" |> J.asInt64) = Layout.origin target.Flash && (r |> J.field "bytes" |> J.asInt64) = target.Flash.Capacity)) then
         failwith "Recovery manifest must contain the complete original code flash"
 
 let private currentImage (target: EmbeddedTarget) elfPath =
-    use doc = JsonDocument.Parse(File.ReadAllText(Path.ChangeExtension(elfPath, "build-evidence.json")))
-    let e = doc.RootElement
-    if e.GetProperty("orchestrator").GetString() <> "Composer" || e.GetProperty("platform").GetString() <> target.PlatformId then failwith "Build with Composer before using this artifact"
+    let e = File.ReadAllText(Path.ChangeExtension(elfPath, "build-evidence.json")) |> J.parse
+    if (e |> J.field "orchestrator" |> J.asText) <> "Composer" || (e |> J.field "platform" |> J.asText) <> target.PlatformId then failwith "Build with Composer before using this artifact"
     let elf, binary = File.ReadAllBytes elfPath, File.ReadAllBytes(Path.ChangeExtension(elfPath, "bin"))
-    if Tools.sha256 elf <> e.GetProperty("sha256").GetString() || Tools.sha256 binary <> e.GetProperty("binarySha256").GetString() || binary.Length <> e.GetProperty("binaryBytes").GetInt32() then
+    if Tools.sha256 elf <> (e |> J.field "sha256" |> J.asText) || Tools.sha256 binary <> (e |> J.field "binarySha256" |> J.asText) || binary.Length <> (e |> J.field "binaryBytes" |> J.asInt32) then
         failwith "Image changed since Composer verified it; rebuild before deployment"
     let table = File.ReadAllText(Path.ChangeExtension(elfPath, "symbols.txt")) |> Image.symbols
     Image.verify target elf binary table
@@ -127,7 +126,8 @@ let deploy (target: EmbeddedTarget) elfPath =
     if probe.Options() <> before then failwith "Preserved options changed; target left halted"
     probe.Reset()
     Tools.writeJson (Path.ChangeExtension(elfPath, "deployment.json"))
-        {| binarySha256 = Tools.sha256 binary; readbackVerified = true; optionsUnchanged = true; board = probe.Snapshot() |}
+        (J.object [ "binarySha256", J.text (Tools.sha256 binary); "readbackVerified", J.boolean true
+                    "optionsUnchanged", J.boolean true; "board", probe.Snapshot() ])
     printfn "Composer deployed and readback-verified %d code bytes; reset and running" binary.Length
 
 let device action seconds (target: EmbeddedTarget) elfPath =
@@ -146,11 +146,12 @@ let device action seconds (target: EmbeddedTarget) elfPath =
             if readImage probe (uint32 address) size <> bytes then failwith ("Unstable recovery read: " + name)
             let path = Path.Combine(target.RecoveryDirectory, name + ".bin")
             if File.Exists path && File.ReadAllBytes path <> bytes then failwith "Refusing to overwrite an earlier recovery image; select a different embedded.recovery directory"
-            path, bytes, {| file = name + ".bin"; ``base`` = address; bytes = size; sha256 = Tools.sha256 bytes |})
+            path, bytes, J.object [ "file", J.text (name + ".bin"); "base", J.int64 address; "bytes", J.integer size; "sha256", J.text (Tools.sha256 bytes) ])
         for path, bytes, _ in captured do File.WriteAllBytes(path, bytes)
         Tools.writeJson (Path.Combine(target.RecoveryDirectory,"manifest.json"))
-            {| part = target.Image.PartNumber; capturedUtc = DateTimeOffset.UtcNow; regions = captured |> Array.map (fun (_,_,row) -> row)
-               dataFlash = "Not modified or backed up; erased reads are undefined (RA6M5 HW 50.16.2)." |}
+            (J.object [ "part", J.text target.Image.PartNumber; "capturedUtc", J.timestamp DateTimeOffset.UtcNow
+                        "regions", captured |> J.array (fun (_,_,row) -> row)
+                        "dataFlash", J.text "Not modified or backed up; erased reads are undefined (RA6M5 HW 50.16.2)." ])
         printfn "Original code flash and option snapshot captured and double-read-verified"
     | "restore" ->
         let path = Path.Combine(target.RecoveryDirectory,"code-flash.bin")
@@ -168,8 +169,8 @@ let device action seconds (target: EmbeddedTarget) elfPath =
                 let address = Map.tryFind name table |> Option.defaultWith (fun () -> failwith ("Missing watch symbol: " + name))
                 if int64 address < Layout.origin target.Ram || int64 address + int64 (4 * count) > Layout.origin target.Ram + target.Ram.Capacity then failwith "Watch must stay within declared SRAM"
                 let bytes = probe.Read(address, count * 4, 4)
-                name, [| for i in 0 .. count - 1 -> BitConverter.ToUInt32(bytes, 4*i) |]) |> dict
-            printfn "%s" (JsonSerializer.Serialize {| board = probe.Snapshot(); watches = watches |})
+                name, ([| for i in 0 .. count - 1 -> BitConverter.ToUInt32(bytes, 4*i) |] |> J.array (uint64 >> J.uint64))) |> Array.toList |> J.object
+            printfn "%s" (J.object [ "board", probe.Snapshot(); "watches", watches ] |> J.serialize)
             Thread.Sleep 1000
     | _ -> ()
-    if action <> "watch" then printfn "%s" (JsonSerializer.Serialize(probe.Snapshot()))
+    if action <> "watch" then printfn "%s" (probe.Snapshot() |> J.serialize)

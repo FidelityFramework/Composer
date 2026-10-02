@@ -3,7 +3,8 @@ module Alex.Tests.IncrementalBuildTests
 open System
 open System.IO
 open System.Diagnostics
-open System.Text.Json
+open Fidelity.Data.JSON
+module J = Core.JsonEncoding
 open System.Threading
 open System.Threading.Tasks
 open Xunit
@@ -39,11 +40,16 @@ let private request source =
     { Revision = revision; SourceProof = proof; Target = Core.Types.Dialects.CPU; Libraries = Set.empty; Context = context }
 
 let private objects accepted =
-    use document = JsonDocument.Parse(File.ReadAllText accepted.ObjectManifest)
-    document.RootElement.GetProperty("linkedObjects").EnumerateArray()
-    |> Seq.map (fun row -> row.GetProperty("Identity").GetString(),
-                           (row.GetProperty("ObjectPath").GetString(), row.GetProperty("ObjectSha256").GetString()))
+    let document = J.parse(File.ReadAllText accepted.ObjectManifest)
+    (document |> J.field "linkedObjects" |> J.asArray)
+    |> Seq.map (fun row -> (row |> J.field "Identity" |> J.asText),
+                           ((row |> J.field "ObjectPath" |> J.asText), (row |> J.field "ObjectSha256" |> J.asText)))
     |> Map.ofSeq
+
+let private runJson (value: Core.IncrementalBuild.Run) =
+    J.object [ "Generation", J.int64 value.Generation; "SourceVersion", J.text value.SourceVersion
+               "ExitCode", J.integer value.ExitCode; "StandardOutput", J.text value.StandardOutput
+               "StandardError", J.text value.StandardError ] |> J.serialize
 
 [<Fact>]
 let ``failed session construction releases its directory lease before collection`` () =
@@ -103,8 +109,8 @@ let ``changed input at final acceptance withholds an otherwise completed native 
     | Ok _ -> failwith "Changed input obtained publication authority"
     Assert.Equal(2, validations)
     Assert.True session.Current.IsNone
-    use manifest = JsonDocument.Parse(File.ReadAllText session.ManifestPath)
-    Assert.Equal("failed", manifest.RootElement.GetProperty("status").GetString())
+    let manifest = J.parse(File.ReadAllText session.ManifestPath)
+    Assert.Equal("failed", (manifest |> J.field "status" |> J.asText))
     Assert.Empty(Directory.GetFiles(directory, "accepted.json", SearchOption.AllDirectories))
 
 [<Theory>]
@@ -163,9 +169,9 @@ let ``execution withdraws corrupted missing and changed-input current artifacts`
     let build label = session.BuildAsync(session.Reserve label, input, CancellationToken.None) |> await |> good
     let assertWithdrawn () =
         Assert.True session.Current.IsNone
-        use manifest = JsonDocument.Parse(File.ReadAllText session.ManifestPath)
-        Assert.Equal("failed", manifest.RootElement.GetProperty("status").GetString())
-        Assert.Equal("", manifest.RootElement.GetProperty("artifact").GetString())
+        let manifest = J.parse(File.ReadAllText session.ManifestPath)
+        Assert.Equal("failed", (manifest |> J.field "status" |> J.asText))
+        Assert.Equal("", (manifest |> J.field "artifact" |> J.asText))
     build "changed-input-during-run" |> ignore
     let mutable checks = 0
     let validate _ =
@@ -516,7 +522,7 @@ let ``real source edits retain unaffected witnesses and native objects with fres
         Assert.Equal("", executed.StandardOutput)
         Assert.Equal("", executed.StandardError)
         Assert.Equal(result.Generation, executed.Generation)
-        File.WriteAllText(Path.Combine(Path.GetDirectoryName result.ArtifactPath, "run.json"), JsonSerializer.Serialize executed)
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName result.ArtifactPath, "run.json"), runJson executed)
         result
     let initialSource = source "" true "false"
     let cold = build "cold" initialSource 1
@@ -568,9 +574,9 @@ let ``real source edits retain unaffected witnesses and native objects with fres
     | Error reason -> Assert.Contains("superseded", reason)
     | Ok _ -> failwith "Superseded build became current"
     Assert.True session.Current.IsNone
-    use manifest = JsonDocument.Parse(File.ReadAllText session.ManifestPath)
-    Assert.Equal("latest-edit", manifest.RootElement.GetProperty("sourceVersion").GetString())
-    Assert.Equal("pending", manifest.RootElement.GetProperty("status").GetString())
+    let manifest = J.parse(File.ReadAllText session.ManifestPath)
+    Assert.Equal("latest-edit", (manifest |> J.field "sourceVersion" |> J.asText))
+    Assert.Equal("pending", (manifest |> J.field "status" |> J.asText))
     let final = session.BuildAsync(latestTicket, request (source "" false "true"), CancellationToken.None) |> await |> good
     Assert.Contains(secondIdentity, final.ReusedObjects)
     Assert.Equal((objects deleted)[secondIdentity], (objects final)[secondIdentity])
@@ -607,13 +613,13 @@ let ``unchanged original program closures retain objects with combined bitcode a
         Assert.Equal(0, run.ExitCode)
         Assert.Equal("formed\nformed\nformed\nstart\nfirst\nsecond\nalias\nshared\n", run.StandardOutput)
         Assert.Equal("", run.StandardError)
-        File.WriteAllText(Path.Combine(Path.GetDirectoryName accepted.ArtifactPath, "run.json"), JsonSerializer.Serialize run)
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName accepted.ArtifactPath, "run.json"), runJson run)
         let proofDirectory = Directory.GetDirectories(Path.GetDirectoryName accepted.ArtifactPath, "program.proof-*") |> Assert.Single
-        use document = JsonDocument.Parse(File.ReadAllText(Path.Combine(proofDirectory, "artifact-receipt.json")))
-        let receipt = document.RootElement
-        Assert.Equal(3, receipt.GetProperty("WritableEnvironments").GetArrayLength())
-        let lowered = receipt.GetProperty("LoweredEnvironments").EnumerateArray() |> Seq.toList |> Assert.Single
-        Assert.Equal(7, lowered.GetProperty("Calls").GetArrayLength())
+        let document = J.parse(File.ReadAllText(Path.Combine(proofDirectory, "artifact-receipt.json")))
+        let receipt = document
+        Assert.Equal(3, (receipt |> J.field "WritableEnvironments" |> J.asArray |> List.length))
+        let lowered = (receipt |> J.field "LoweredEnvironments" |> J.asArray) |> Seq.toList |> Assert.Single
+        Assert.Equal(7, (lowered |> J.field "Calls" |> J.asArray |> List.length))
         Assert.True(File.Exists(Path.Combine(proofDirectory, "MemoryMap.vo")))
         accepted
     let cold = build "closures-cold"

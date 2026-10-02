@@ -165,7 +165,8 @@ let compileToNativeWithOwnedArtifactObserver owner
             |> Result.bind (fun () -> StorageCommitment.verifyNative outputPath plans)
             |> Result.map (fun commitments ->
                 if not commitments.IsEmpty then
-                    File.WriteAllText(Path.ChangeExtension(llvmPath, ".storage.json"), System.Text.Json.JsonSerializer.Serialize commitments))
+                    commitments |> Core.JsonEncoding.list StorageCommitment.encodeCommitment |> Core.JsonEncoding.serialize
+                    |> fun json -> File.WriteAllText(Path.ChangeExtension(llvmPath, ".storage.json"), json))
     with ex -> Error (sprintf "Native compilation failed: %s" ex.Message)
 
 /// Existing isolated backend callers retain their interface. Production artifact

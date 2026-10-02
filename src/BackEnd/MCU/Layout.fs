@@ -42,6 +42,9 @@ ASSERT(LOADADDR(.data) + SIZEOF(.data) <= ORIGIN(FLASH) + LENGTH(FLASH), "Flash 
     File.WriteAllText(Path.Combine(destination, "memory.ld"), script)
     File.WriteAllText(Path.Combine(destination, "layout.inc"), sprintf ".equ VECTOR_COUNT, %d\n.equ VECTOR_ALIGNMENT, %d\n.equ RAM_ORIGIN, 0x%X\n" (target.Vectors.Layout.Size / 4) target.Image.VectorAlignment (origin ram))
     Tools.writeJson (Path.Combine(destination, "layout.json"))
-        {| platform = target.PlatformId; flashOrigin = origin flash; flashBytes = flash.Capacity
-           ramOrigin = origin ram; ramBytes = ram.Capacity; stackBottom = stackBottom; stackTop = stackTop
-           vectorBytes = target.Vectors.Layout.Size; vectorAlignment = target.Image.VectorAlignment |}
+        (Core.JsonEncoding.object [
+            "platform", Core.JsonEncoding.text target.PlatformId
+            "flashOrigin", Core.JsonEncoding.int64 (origin flash); "flashBytes", Core.JsonEncoding.int64 flash.Capacity
+            "ramOrigin", Core.JsonEncoding.int64 (origin ram); "ramBytes", Core.JsonEncoding.int64 ram.Capacity
+            "stackBottom", Core.JsonEncoding.int64 stackBottom; "stackTop", Core.JsonEncoding.int64 stackTop
+            "vectorBytes", Core.JsonEncoding.integer target.Vectors.Layout.Size; "vectorAlignment", Core.JsonEncoding.integer target.Image.VectorAlignment ])

@@ -6,8 +6,8 @@ open System
 open System.IO
 open System.Text
 open System.Security.Cryptography
-open System.Text.Json
 open Clef.Compiler.Project
+module J = Core.JsonEncoding
 
 type FileReceipt = { Path: string; Sha256: string; TextSha256: string }
 type Snapshot = private {
@@ -80,7 +80,8 @@ let validateChecked snapshot (project: ProjectCheckResult) =
     else validateCurrent snapshot
 
 let write path snapshot =
-    File.WriteAllText(path, JsonSerializer.Serialize(
-        {| schema = 1; sourceVersion = snapshot.Identity; project = snapshot.ProjectPath
-           sourcesInCheckOrder = List.toArray snapshot.Sources; files = List.toArray snapshot.Files |},
-        JsonSerializerOptions(WriteIndented = true)))
+    let receipt (file: FileReceipt) =
+        J.object [ "Path", J.text file.Path; "Sha256", J.text file.Sha256; "TextSha256", J.text file.TextSha256 ]
+    J.object [ "schema", J.integer 1; "sourceVersion", J.text snapshot.Identity; "project", J.text snapshot.ProjectPath
+               "sourcesInCheckOrder", J.list J.text snapshot.Sources; "files", J.list receipt snapshot.Files ]
+    |> J.pretty |> fun text -> File.WriteAllText(path, text)

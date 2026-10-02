@@ -176,13 +176,14 @@ ASSERT(__iram_end <= __shared_bank_data_split,
         sprintf ".set VECTOR_BYTES, %d\n.set VECTOR_ALIGNMENT, %d\n.set STACK_BYTES, %d\n"
             target.Vectors.Layout.Size image.VectorAlignment image.StackBytes)
     Tools.writeJson (Path.Combine(destination, "layout.json"))
-        {| platform = target.PlatformId
-           iramOrigin = w.IramOrigin; iramBytes = w.IramBytes
-           dramOrigin = w.DramOrigin; dramBytes = w.DramBytes
-           sharedBankInstructionBytes = image.Sram1InstructionBytes
-           sharedBankCapacity = target.Sram1.Capacity
-           stackBottom = stackBottom; stackTop = stackTop
-           vectorBytes = target.Vectors.Layout.Size
-           vectorAlignment = image.VectorAlignment
-           dataCopiedByRomLoader = true |}
+        (Core.JsonEncoding.object [
+            "platform", Core.JsonEncoding.text target.PlatformId
+            "iramOrigin", Core.JsonEncoding.int64 w.IramOrigin; "iramBytes", Core.JsonEncoding.int64 w.IramBytes
+            "dramOrigin", Core.JsonEncoding.int64 w.DramOrigin; "dramBytes", Core.JsonEncoding.int64 w.DramBytes
+            "sharedBankInstructionBytes", Core.JsonEncoding.integer image.Sram1InstructionBytes
+            "sharedBankCapacity", Core.JsonEncoding.int64 target.Sram1.Capacity
+            "stackBottom", Core.JsonEncoding.int64 stackBottom; "stackTop", Core.JsonEncoding.int64 stackTop
+            "vectorBytes", Core.JsonEncoding.integer target.Vectors.Layout.Size
+            "vectorAlignment", Core.JsonEncoding.integer image.VectorAlignment
+            "dataCopiedByRomLoader", Core.JsonEncoding.boolean true ])
     w

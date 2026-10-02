@@ -5,6 +5,7 @@ module Core.Timing
 open System
 open System.Diagnostics
 open System.Threading
+module J = Core.JsonEncoding
 
 type PhaseTiming = {
     Id: int64
@@ -79,17 +80,17 @@ let timePhase (session: TimingSession) name description f =
 let writeReport path (session: TimingSession) =
     session.Complete()
     let phases = session.Phases
+    let phase (value: PhaseTiming) =
+        J.object [ "Id", J.int64 value.Id; "Name", J.text value.Name; "Description", J.text value.Description
+                   "StartTime", J.timestamp value.StartTime; "StartOffsetTicks", J.int64 value.StartOffsetTicks
+                   "ElapsedTicks", J.int64 value.ElapsedTicks; "ElapsedMilliseconds", J.number value.ElapsedMs ]
     let report =
-        {| SchemaVersion = 1
-           Enabled = session.Enabled
-           StopwatchFrequency = Stopwatch.Frequency
-           WallElapsedMilliseconds = session.WallElapsedMs
-           SumOfSpanMilliseconds = phases |> List.sumBy _.ElapsedMs
-           Phases = phases |> List.map (fun phase ->
-               {| Id = phase.Id; Name = phase.Name; Description = phase.Description; StartTime = phase.StartTime
-                  StartOffsetTicks = phase.StartOffsetTicks; ElapsedTicks = phase.ElapsedTicks; ElapsedMilliseconds = phase.ElapsedMs |}) |> List.toArray |}
-    let options = System.Text.Json.JsonSerializerOptions(WriteIndented = true)
-    System.IO.File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(report, options))
+        J.object [ "SchemaVersion", J.integer 1; "Enabled", J.boolean session.Enabled
+                   "StopwatchFrequency", J.int64 Stopwatch.Frequency
+                   "WallElapsedMilliseconds", J.number session.WallElapsedMs
+                   "SumOfSpanMilliseconds", J.number (phases |> List.sumBy _.ElapsedMs)
+                   "Phases", J.list phase phases ]
+    System.IO.File.WriteAllText(path, J.pretty report)
 
 /// Wall time is measured, never obtained by adding overlapping phase durations.
 /// Phase sums describe instrumented span time, not CPU time or elapsed latency.

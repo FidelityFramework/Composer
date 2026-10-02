@@ -4,10 +4,9 @@ open System
 open System.IO
 open System.Diagnostics
 open System.Security.Cryptography
-open System.Text.Json
 
 let sha256 bytes = SHA256.HashData(bytes: byte array) |> Convert.ToHexStringLower
-let writeJson path value = File.WriteAllText(path, JsonSerializer.Serialize(value, JsonSerializerOptions(WriteIndented = true)) + "\n")
+let writeJson path value = File.WriteAllText(path, Core.JsonEncoding.pretty value + "\n")
 
 /// ArgumentList goes directly to the executable. No shell, script interpreter,
 /// command substitutions, or per-application build hooks.

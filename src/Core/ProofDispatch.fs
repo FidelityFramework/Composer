@@ -8,7 +8,6 @@ open System.Diagnostics
 open System.IO
 open System.Security.Cryptography
 open System.Text
-open System.Text.Json
 open System.Text.RegularExpressions
 open System.Threading
 open System.Threading.Tasks
@@ -79,7 +78,7 @@ let private write artifacts name (text: string) =
         File.WriteAllText(Path.Combine(directory, name), text)
 
 let private writeEvidence artifacts name (evidence: ProofStageEvidence) =
-    write artifacts name (JsonSerializer.Serialize(evidence, JsonSerializerOptions(WriteIndented = true)))
+    write artifacts name (evidence |> Core.ProofEvidenceJson.stage |> Core.JsonEncoding.pretty)
 
 /// Reject missing/duplicate/reordered query anchors and check commands before
 /// dispatch. This validates physical correspondence, not the predicate itself.

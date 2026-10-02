@@ -24,6 +24,7 @@
       <Compile Include="Core/Utilities/RemoveIntermediates.fs" />
 
       <!-- Compiler Configuration -->
+      <Compile Include="Core/JsonEncoding.fs" />
       <Compile Include="Core/CompilerConfig.fs" />
       <Compile Include="Core/Timing.fs" />
       <Compile Include="Core/IntermediateSinks.fs" />
@@ -32,6 +33,7 @@
       <Compile Include="Core/Types/Dialects.fs" />
 
       <Compile Include="Core/Types/WitnessArtifacts.fs" />
+      <Compile Include="Core/ProofEvidenceJson.fs" />
       <Compile Include="Core/WitnessArtifacts.fs" />
       <Compile Include="Core/ProofDispatch.fs" />
       <Compile Include="Core/Types/Pipeline.fs" />
@@ -115,6 +117,7 @@
     <PackageReference Include="FSharp.Core" Version="10.1.401" />
     <!-- CCS: F# Native Compiler Services (native type universe) -->
     <ProjectReference Include="Composer.Hosting/Composer.Hosting.fsproj" />
+    <ProjectReference Include="../../Fidelity.Data/src/Fidelity.Data/Fidelity.Data.fsproj" />
     <ProjectReference Include="$(ClefCompilerServiceProject)" />
     <!-- Alex: the passive witness, built from its own repository -->
     <ProjectReference Include="$(AlexProject)" />
@@ -122,7 +125,6 @@
     <ProjectReference Include="../../Thuja/src/Thuja/Thuja.fsproj" />
     <PackageReference Include="XParsec" Version="0.3.0" />
     <PackageReference Include="Argu" Version="6.1.1" />
-    <PackageReference Include="FSharp.SystemTextJson" Version="1.2.42" />
   </ItemGroup>
 
 </Project>

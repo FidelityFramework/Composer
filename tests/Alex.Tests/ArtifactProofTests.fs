@@ -4,7 +4,8 @@ open System
 open System.IO
 open System.Text
 open System.Security.Cryptography
-open System.Text.Json
+open Fidelity.Data.JSON
+module J = Core.JsonEncoding
 open Xunit
 open Clef.Compiler.NativeTypedTree.NativeTypes
 open Clef.Compiler.PSGSaturation.SemanticGraph.Types
@@ -98,40 +99,40 @@ let ``native publication requires fresh source MLIR and actual ELF Rocq evidence
     Assert.Equal("Hello, World!\n",output.Result)
     Assert.Equal("",errors.Result)
     Assert.True(File.Exists(Path.Combine(directory,"MemoryMap.vo")))
-    use evidence=JsonDocument.Parse(File.ReadAllText(Path.Combine(directory,"artifact-receipt.json")))
-    let root=evidence.RootElement
-    Assert.Equal("elf-rocq",root.GetProperty("Stage").GetString())
-    Assert.Equal(input.Catalog.Value.Proof.Value.Source.Value.Evidence.Invocation,root.GetProperty("Invocation").GetGuid())
-    let checkEvidence (expected:Core.Types.WitnessArtifacts.ProofStageEvidence) (actual:JsonElement) =
-        Assert.Equal(expected.Invocation,actual.GetProperty("Invocation").GetGuid())
-        Assert.Equal(expected.Stage,actual.GetProperty("Stage").GetString())
-        Assert.Equal(expected.InputSha256,actual.GetProperty("InputSha256").GetString())
-        Assert.Equal(expected.QuerySha256,actual.GetProperty("QuerySha256").GetString())
-        Assert.Equal(expected.StandardOutput,actual.GetProperty("StandardOutput").GetString())
-        Assert.Equal(expected.StandardError,actual.GetProperty("StandardError").GetString())
-        let tools=actual.GetProperty("Tools").EnumerateArray() |> Seq.toList
+    let evidence = J.parse(File.ReadAllText(Path.Combine(directory,"artifact-receipt.json")))
+    let root=evidence
+    Assert.Equal("elf-rocq",(root |> J.field "Stage" |> J.asText))
+    Assert.Equal(input.Catalog.Value.Proof.Value.Source.Value.Evidence.Invocation,(root |> J.field "Invocation" |> J.asGuid))
+    let checkEvidence (expected:Core.Types.WitnessArtifacts.ProofStageEvidence) (actual:JsonValue) =
+        Assert.Equal(expected.Invocation,(actual |> J.field "Invocation" |> J.asGuid))
+        Assert.Equal(expected.Stage,(actual |> J.field "Stage" |> J.asText))
+        Assert.Equal(expected.InputSha256,(actual |> J.field "InputSha256" |> J.asText))
+        Assert.Equal(expected.QuerySha256,(actual |> J.field "QuerySha256" |> J.asText))
+        Assert.Equal(expected.StandardOutput,(actual |> J.field "StandardOutput" |> J.asText))
+        Assert.Equal(expected.StandardError,(actual |> J.field "StandardError" |> J.asText))
+        let tools=(actual |> J.field "Tools" |> J.asArray) |> Seq.toList
         Assert.NotEmpty tools
         Assert.Equal(expected.Tools.Length,tools.Length)
         for tool,row in List.zip expected.Tools tools do
-            Assert.Equal(tool.Executable,row.GetProperty("Executable").GetString())
-            Assert.Equal(tool.Sha256,row.GetProperty("Sha256").GetString())
-            Assert.Equal(tool.Version,row.GetProperty("Version").GetString())
-            Assert.True(tool.Arguments=(row.GetProperty("Arguments").EnumerateArray() |> Seq.map _.GetString() |> Seq.toList))
-        let outcomes=actual.GetProperty("Outcomes").EnumerateArray() |> Seq.toList
+            Assert.Equal(tool.Executable,(row |> J.field "Executable" |> J.asText))
+            Assert.Equal(tool.Sha256,(row |> J.field "Sha256" |> J.asText))
+            Assert.Equal(tool.Version,(row |> J.field "Version" |> J.asText))
+            Assert.True(tool.Arguments=((row |> J.field "Arguments" |> J.asArray) |> Seq.map J.asText |> Seq.toList))
+        let outcomes=(actual |> J.field "Outcomes" |> J.asArray) |> Seq.toList
         Assert.NotEmpty outcomes
         Assert.Equal(expected.Outcomes.Length,outcomes.Length)
         for outcome,row in List.zip expected.Outcomes outcomes do
-            Assert.Equal(outcome.Anchor,row.GetProperty("Anchor").GetString())
-            Assert.Equal(outcome.Source,row.GetProperty("Source").GetString())
-            Assert.Equal("unsat",row.GetProperty("Verdict").GetString())
-    checkEvidence input.Catalog.Value.Proof.Value.Source.Value.Evidence (root.GetProperty("SourceEvidence"))
-    checkEvidence input.Catalog.Value.Proof.Value.Mlir.Value.Evidence (root.GetProperty("MlirEvidence"))
-    Assert.Equal(SHA256.HashData(File.ReadAllBytes binary) |> Convert.ToHexString,root.GetProperty("ArtifactSha256").GetString())
-    Assert.True(root.GetProperty("Claims").GetArrayLength()>0)
+            Assert.Equal(outcome.Anchor,(row |> J.field "Anchor" |> J.asText))
+            Assert.Equal(outcome.Source,(row |> J.field "Source" |> J.asText))
+            Assert.Equal("unsat",(row |> J.field "Verdict" |> J.asText))
+    checkEvidence input.Catalog.Value.Proof.Value.Source.Value.Evidence ((root |> J.field "SourceEvidence"))
+    checkEvidence input.Catalog.Value.Proof.Value.Mlir.Value.Evidence ((root |> J.field "MlirEvidence"))
+    Assert.Equal(SHA256.HashData(File.ReadAllBytes binary) |> Convert.ToHexString,(root |> J.field "ArtifactSha256" |> J.asText))
+    Assert.True((root |> J.field "Claims" |> J.asArray |> List.length)>0)
     let boundary=Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.tryBoundary graph |> good
     let expected=boundary.IntrinsicWrites.Values |> Seq.sumBy (fun call -> boundary.ByteViews[call.Buffer].StaticOrigins.Count)
-    Assert.Equal(expected,root.GetProperty("Origins").GetArrayLength())
-    Assert.True(root.GetProperty("ForeignExtents").GetArrayLength()>0)
+    Assert.Equal(expected,(root |> J.field "Origins" |> J.asArray |> List.length))
+    Assert.True((root |> J.field "ForeignExtents" |> J.asArray |> List.length)>0)
     let proof=File.ReadAllText(Path.Combine(directory,"MemoryMap.v"))
     Assert.Contains("_bytes_accounted",proof)
     Assert.Contains("_tiled",proof)
@@ -302,9 +303,9 @@ let ``no pool still checks actual ELF sections while required array storage refu
     try
         BackEnd.LLVM.Pipeline.backend.Compile input (context(Path.Combine(directory,"scalar"))) |> good |> ignore
         let evidence=Directory.GetDirectories(directory,"scalar.proof-*") |> Assert.Single
-        use receipt=JsonDocument.Parse(File.ReadAllText(Path.Combine(evidence,"artifact-receipt.json")))
-        Assert.Equal(0,receipt.RootElement.GetProperty("Claims").GetArrayLength())
-        Assert.True(receipt.RootElement.GetProperty("ForeignExtents").GetArrayLength()>0)
+        let receipt = J.parse(File.ReadAllText(Path.Combine(evidence,"artifact-receipt.json")))
+        Assert.Equal(0,(receipt |> J.field "Claims" |> J.asArray |> List.length))
+        Assert.True((receipt |> J.field "ForeignExtents" |> J.asArray |> List.length)>0)
         Assert.True(File.Exists(Path.Combine(evidence,"MemoryMap.vo")))
     finally Directory.Delete(directory,true)
     let _,array=checkProgram "    let values = [| 7; 11 |]\n    values.[1]\n"

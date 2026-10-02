@@ -9,6 +9,16 @@ open System.Runtime.InteropServices
 open System.Text
 open BAREWire.Platform
 open Fidelity.PSG
+module J = Core.JsonEncoding
+
+/// Persist the existing target commitment schema with exact address/extent
+/// numbers. JSON does not choose a floating-point representation for them.
+let encodeCommitment (value: WritableCommitment) =
+    let object (value: WritableObject) =
+        J.object [ "Name", J.text value.Name; "Address", J.int64 value.Address; "Length", J.int64 value.Length ]
+    J.object [ "Space", J.text value.Space; "Section", J.text value.Section; "Address", J.int64 value.Address
+               "UsedSize", J.int64 value.UsedSize; "AllocationSize", J.int64 value.AllocationSize
+               "Objects", J.array object value.Objects ]
 
 type RegionPlan = {
     Section: string

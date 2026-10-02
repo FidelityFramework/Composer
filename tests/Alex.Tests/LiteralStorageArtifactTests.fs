@@ -10,7 +10,8 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Text
-open System.Text.Json
+open Fidelity.Data.JSON
+module J = Core.JsonEncoding
 open Xunit
 open Clef.Compiler.NativeTypedTree.NativeTypes
 open Clef.Compiler.PSGSaturation.SemanticGraph.Types
@@ -99,16 +100,16 @@ let private compileText (text: string) : Compiled =
 
 let private compile formal = compileText (source formal)
 
-let private anchors (element: JsonElement) = element.EnumerateArray() |> Seq.map (fun row -> row.GetString()) |> Set.ofSeq
+let private anchors (element: JsonValue) = (element |> J.asArray) |> Seq.map (fun row -> (row |> J.asText)) |> Set.ofSeq
 
 /// Both solver stages returned `unsat` for every obligation of the revision.
-let private discharged (compiled: Compiled) (root: JsonElement) =
+let private discharged (compiled: Compiled) (root: JsonValue) =
     let expected = compiled.Revision.Obligations |> List.map _.Id |> Set.ofList
     for stage in ["SourceEvidence"; "MlirEvidence"] do
-        let outcomes = root.GetProperty(stage).GetProperty("Outcomes").EnumerateArray() |> Seq.toList
+        let outcomes = (root |> J.field stage |> J.field "Outcomes" |> J.asArray) |> Seq.toList
         Assert.Equal(compiled.Revision.Obligations.Length, outcomes.Length)
-        Assert.Equal<Set<string>>(expected, outcomes |> List.map (fun row -> row.GetProperty("Anchor").GetString()) |> Set.ofList)
-        Assert.All(outcomes, fun row -> Assert.Equal("unsat", row.GetProperty("Verdict").GetString()))
+        Assert.Equal<Set<string>>(expected, outcomes |> List.map (fun row -> (row |> J.field "Anchor" |> J.asText)) |> Set.ofList)
+        Assert.All(outcomes, fun row -> Assert.Equal("unsat", (row |> J.field "Verdict" |> J.asText)))
     expected
 
 let private literalProofs = set ["storage_never_demanded"; "view_never_demanded"; "sentinel_never_demanded"]
@@ -139,26 +140,26 @@ let ``a literal no demanded position reads compiles links runs and its receipt s
     Assert.Equal(0, compiled.Exit)
     Assert.Equal("kept\n", compiled.Output)
     Assert.Equal("", compiled.Errors)
-    use receipt = JsonDocument.Parse compiled.Receipt
-    let root = receipt.RootElement
+    let receipt = J.parse compiled.Receipt
+    let root = receipt
     let obligations = discharged compiled root
     Assert.True(Set.isSubset literalProofs obligations)
-    let claimed = root.GetProperty("Claims").EnumerateArray() |> Seq.map (fun row -> row.GetProperty("Anchor").GetString()) |> Set.ofSeq
+    let claimed = (root |> J.field "Claims" |> J.asArray) |> Seq.map (fun row -> (row |> J.field "Anchor" |> J.asText)) |> Set.ofSeq
     Assert.Empty(Set.intersect claimed literalProofs)
     let never = literal compiled.Graph "never demanded"
     let premise = omissionsContaining compiled.Graph never
     Assert.NotEmpty premise
-    let row = root.GetProperty("UnmaterializedLiterals").EnumerateArray() |> Assert.Single
+    let row = (root |> J.field "UnmaterializedLiterals" |> J.asArray) |> Assert.Single
     let (NodeId expected) = never
-    Assert.Equal(expected, row.GetProperty("Literal").GetInt32())
-    Assert.Equal<Set<string>>(literalProofs, anchors (row.GetProperty "Anchors"))
+    Assert.Equal(expected, (row |> J.field "Literal" |> J.asInt32))
+    Assert.Equal<Set<string>>(literalProofs, anchors (row |> J.field "Anchors"))
     let stated =
-        row.GetProperty("Omissions").EnumerateArray()
-        |> Seq.map (fun omission -> omission.GetProperty("Site").GetInt32(), omission.GetProperty("Ordinal").GetInt32(), omission.GetProperty("Actual").GetInt32())
+        (row |> J.field "Omissions" |> J.asArray)
+        |> Seq.map (fun omission -> (omission |> J.field "Site" |> J.asInt32), (omission |> J.field "Ordinal" |> J.asInt32), (omission |> J.field "Actual" |> J.asInt32))
         |> Set.ofSeq
     Assert.Equal<Set<int * int * int>>(premise, stated)
     // Every obligation is accounted once: a claim, a solver-only anchor, or a literal proof without storage.
-    let solverOnly = anchors (root.GetProperty "SolverOnlyAnchors")
+    let solverOnly = anchors (root |> J.field "SolverOnlyAnchors")
     Assert.Equal(obligations.Count, claimed.Count + solverOnly.Count + literalProofs.Count)
     Assert.Equal<Set<string>>(obligations, Set.unionMany [claimed; solverOnly; literalProofs])
 
@@ -168,13 +169,13 @@ let ``the same literal demanded compiles links runs and its proofs are claims of
     Assert.Equal(0, compiled.Exit)
     Assert.Equal("never demanded\nkept\n", compiled.Output)
     Assert.Equal("", compiled.Errors)
-    use receipt = JsonDocument.Parse compiled.Receipt
-    let root = receipt.RootElement
+    let receipt = J.parse compiled.Receipt
+    let root = receipt
     let obligations = discharged compiled root
-    let claimed = root.GetProperty("Claims").EnumerateArray() |> Seq.map (fun row -> row.GetProperty("Anchor").GetString()) |> Set.ofSeq
+    let claimed = (root |> J.field "Claims" |> J.asArray) |> Seq.map (fun row -> (row |> J.field "Anchor" |> J.asText)) |> Set.ofSeq
     Assert.True(Set.isSubset literalProofs claimed)
     // Every obligation is a claim or a solver-only anchor.
-    let solverOnly = anchors (root.GetProperty "SolverOnlyAnchors")
+    let solverOnly = anchors (root |> J.field "SolverOnlyAnchors")
     Assert.Equal<Set<string>>(obligations, Set.union claimed solverOnly)
 
 [<Fact>]
@@ -183,8 +184,8 @@ let ``a text written by a demanded call and inside an omitted actual runs and it
     Assert.Equal(0, compiled.Exit)
     Assert.Equal("both\n", compiled.Output)
     Assert.Equal("", compiled.Errors)
-    use receipt = JsonDocument.Parse compiled.Receipt
-    let root = receipt.RootElement
+    let receipt = J.parse compiled.Receipt
+    let root = receipt
     let obligations = discharged compiled root
     let occurrences =
         compiled.Graph.Nodes.Values |> Seq.filter (fun node -> node.IsReachable && node.Kind = SemanticKind.Literal(NativeLiteral.String "both"))
@@ -193,20 +194,20 @@ let ``a text written by a demanded call and inside an omitted actual runs and it
     let omitted, demanded = occurrences |> List.partition (fun id -> not (omissionsContaining compiled.Graph id).IsEmpty)
     let omitted, demanded = Assert.Single omitted, Assert.Single demanded
     let (NodeId omittedNumber), (NodeId demandedNumber) = omitted, demanded
-    let rows = root.GetProperty("UnmaterializedLiterals").EnumerateArray() |> Seq.toList
+    let rows = (root |> J.field "UnmaterializedLiterals" |> J.asArray) |> Seq.toList
     // The occurrence inside the omitted actual is listed with its premise, although
     // the demanded occurrence of the same text is materialized.
-    let row = rows |> List.filter (fun row -> row.GetProperty("Literal").GetInt32() = omittedNumber) |> Assert.Single
+    let row = rows |> List.filter (fun row -> (row |> J.field "Literal" |> J.asInt32) = omittedNumber) |> Assert.Single
     Assert.Single rows |> ignore
-    Assert.DoesNotContain(rows, fun row -> row.GetProperty("Literal").GetInt32() = demandedNumber)
+    Assert.DoesNotContain(rows, fun row -> (row |> J.field "Literal" |> J.asInt32) = demandedNumber)
     let stated =
-        row.GetProperty("Omissions").EnumerateArray()
-        |> Seq.map (fun omission -> omission.GetProperty("Site").GetInt32(), omission.GetProperty("Ordinal").GetInt32(), omission.GetProperty("Actual").GetInt32())
+        (row |> J.field "Omissions" |> J.asArray)
+        |> Seq.map (fun omission -> (omission |> J.field "Site" |> J.asInt32), (omission |> J.field "Ordinal" |> J.asInt32), (omission |> J.field "Actual" |> J.asInt32))
         |> Set.ofSeq
     Assert.Equal<Set<int * int * int>>(omissionsContaining compiled.Graph omitted, stated)
     let proofs = set ["storage_both"; "view_both"; "sentinel_both"]
-    Assert.Equal<Set<string>>(proofs, anchors (row.GetProperty "Anchors"))
+    Assert.Equal<Set<string>>(proofs, anchors (row |> J.field "Anchors"))
     // The proofs of the text keep their claims, from the entry of the demanded occurrence.
-    let claimed = root.GetProperty("Claims").EnumerateArray() |> Seq.map (fun row -> row.GetProperty("Anchor").GetString()) |> Set.ofSeq
+    let claimed = (root |> J.field "Claims" |> J.asArray) |> Seq.map (fun row -> (row |> J.field "Anchor" |> J.asText)) |> Set.ofSeq
     Assert.True(Set.isSubset proofs claimed)
-    Assert.Equal<Set<string>>(obligations, Set.union claimed (anchors (root.GetProperty "SolverOnlyAnchors")))
+    Assert.Equal<Set<string>>(obligations, Set.union claimed (anchors (root |> J.field "SolverOnlyAnchors")))

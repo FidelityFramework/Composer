@@ -9,11 +9,11 @@ open System.Diagnostics
 open System.Runtime.ExceptionServices
 open System.Security.Cryptography
 open System.Text
-open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Core.Types.Pipeline
 open Core.Types.WitnessArtifacts
+module J = Core.JsonEncoding
 
 [<assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Alex.Tests")>]
 do ()
@@ -144,12 +144,13 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
                         completion.TrySetResult() |> ignore)
         }
     let writeStatus (ticket: Ticket) status (accepted: Accepted option) reason =
-        let text = JsonSerializer.Serialize(
-            {| schema = 1; session = identity; generation = ticket.Generation; sourceVersion = ticket.SourceVersion; status = status
-               artifact = accepted |> Option.map _.ArtifactPath |> Option.defaultValue ""
-               artifactSha256 = accepted |> Option.map _.ArtifactSha256 |> Option.defaultValue ""
-               objectManifest = accepted |> Option.map _.ObjectManifest |> Option.defaultValue ""
-               reason = reason |}, JsonSerializerOptions(WriteIndented = true))
+        let text =
+            J.object [ "schema", J.integer 1; "session", J.guid identity; "generation", J.int64 ticket.Generation
+                       "sourceVersion", J.text ticket.SourceVersion; "status", J.text status
+                       "artifact", J.text (accepted |> Option.map _.ArtifactPath |> Option.defaultValue "")
+                       "artifactSha256", J.text (accepted |> Option.map _.ArtifactSha256 |> Option.defaultValue "")
+                       "objectManifest", J.text (accepted |> Option.map _.ObjectManifest |> Option.defaultValue "")
+                       "reason", J.text reason ] |> J.pretty
         let temporary = Path.Combine(directory, ".current-" + Guid.NewGuid().ToString("N") + ".json")
         try
             let bytes = Encoding.UTF8.GetBytes text
@@ -290,17 +291,19 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
                                               ArtifactPath = artifact; ArtifactSha256 = fileHash artifact
                                               ObjectManifest = native.ManifestPath; Witnesses = witnessed.Statistics
                                               CompiledObjects = native.Compiled; ReusedObjects = native.Reused; RetiredObjects = native.Retired }
-                                        File.WriteAllText(Path.Combine(generationDirectory, "accepted.json"), JsonSerializer.Serialize(
-                                            {| schema = 1; generation = accepted.Generation; sourceVersion = accepted.SourceVersion
-                                               artifact = accepted.ArtifactPath; artifactSha256 = accepted.ArtifactSha256
-                                               objectManifest = accepted.ObjectManifest
-                                               changedWitnesses = List.toArray accepted.Witnesses.Changed
-                                               retainedWitnesses = List.toArray accepted.Witnesses.Retained
-                                               retiredWitnesses = List.toArray accepted.Witnesses.Retired
-                                               witnessVisits = accepted.Witnesses.WitnessedNodes |> Map.toArray |> Array.map (fun (region, count) -> {| region = region; count = count |})
-                                               compiledObjects = List.toArray accepted.CompiledObjects
-                                               reusedObjects = List.toArray accepted.ReusedObjects
-                                               retiredObjects = List.toArray accepted.RetiredObjects |}, JsonSerializerOptions(WriteIndented = true)))
+                                        let evidence =
+                                            J.object [ "schema", J.integer 1; "generation", J.int64 accepted.Generation; "sourceVersion", J.text accepted.SourceVersion
+                                                       "artifact", J.text accepted.ArtifactPath; "artifactSha256", J.text accepted.ArtifactSha256
+                                                       "objectManifest", J.text accepted.ObjectManifest
+                                                       "changedWitnesses", J.list J.text accepted.Witnesses.Changed
+                                                       "retainedWitnesses", J.list J.text accepted.Witnesses.Retained
+                                                       "retiredWitnesses", J.list J.text accepted.Witnesses.Retired
+                                                       "witnessVisits", accepted.Witnesses.WitnessedNodes |> Map.toList |> J.list (fun (region, count) ->
+                                                           J.object [ "region", J.text region; "count", J.integer count ])
+                                                       "compiledObjects", J.list J.text accepted.CompiledObjects
+                                                       "reusedObjects", J.list J.text accepted.ReusedObjects
+                                                       "retiredObjects", J.list J.text accepted.RetiredObjects ]
+                                        File.WriteAllText(Path.Combine(generationDirectory, "accepted.json"), J.pretty evidence)
                                         writeStatus ticket "accepted" (Some accepted) ""
                                         witnesses <- Some witnessed.State
                                         objects <- Some native.State

@@ -7,11 +7,11 @@ open System.IO
 open System.Globalization
 open System.Security.Cryptography
 open System.Text
-open System.Text.Json
 open Fidelity.PSG
 open Alex.Dialects.Core.Types
 open Core.Types.Pipeline
 open Core.Types.WitnessArtifacts
+module J = Core.JsonEncoding
 
 type ObjectReceipt = {
     Identity: string
@@ -166,13 +166,18 @@ let private implementation (prior: State option) (input: BackEndInput) (context:
         let outputPath = match artifact with NativeBinary path -> path | _ -> failwith "Selective object backend did not return a native artifact"
         let currentIds = objects |> List.map _.Identity |> Set.ofList
         let retired = prior |> Option.map (fun state -> Set.difference (state.Objects.Keys |> Set.ofSeq) currentIds |> Set.toList) |> Option.defaultValue []
-        File.WriteAllText(manifest, JsonSerializer.Serialize(
-            {| schema = 1; recipe = recipe; toolIdentities = toolIdentities
-               currentWitness = Alex.Correspondence.witnessRun catalog.Scope
-               combinedBitcode = combined; combinedBitcodeSha256 = combinedHash
-               linkedObjects = objects; retired = retired; artifact = outputPath; artifactSha256 = fileHash outputPath
-               assumption = "Exact region bitcode-to-object llc invocation and content identities; LLVM lowering/code generation trusted as in the full backend; no instruction equivalence theorem" |},
-            JsonSerializerOptions(WriteIndented = true)))
+        let object (value: ObjectReceipt) =
+            J.object [ "Identity", J.text value.Identity; "Key", J.text value.Key; "SourceFingerprint", J.text value.SourceFingerprint
+                       "PortableSha256", J.text value.PortableSha256; "ObjectPath", J.text value.ObjectPath; "ObjectSha256", J.text value.ObjectSha256
+                       "BitcodePath", J.text value.BitcodePath; "BitcodeSha256", J.text value.BitcodeSha256; "Reused", J.boolean value.Reused ]
+        let tool (name, path, hash) = J.object [ "Item1", J.text name; "Item2", J.text path; "Item3", J.text hash ]
+        J.object [ "schema", J.integer 1; "recipe", J.text recipe; "toolIdentities", J.list tool toolIdentities
+                   "currentWitness", J.guid (Alex.Correspondence.witnessRun catalog.Scope)
+                   "combinedBitcode", J.text combined; "combinedBitcodeSha256", J.text combinedHash
+                   "linkedObjects", J.list object objects; "retired", J.list J.text retired
+                   "artifact", J.text outputPath; "artifactSha256", J.text (fileHash outputPath)
+                   "assumption", J.text "Exact region bitcode-to-object llc invocation and content identities; LLVM lowering/code generation trusted as in the full backend; no instruction equivalence theorem" ]
+        |> J.pretty |> fun json -> File.WriteAllText(manifest, json)
         Ok { Artifact = artifact; State = { Objects = objects |> List.map (fun row -> row.Identity, row) |> Map.ofList }
              Objects = objects; Compiled = objects |> List.filter (fun row -> not row.Reused) |> List.map _.Identity
              Reused = objects |> List.filter _.Reused |> List.map _.Identity; Retired = retired; ManifestPath = manifest }

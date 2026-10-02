@@ -86,10 +86,14 @@ let build llPath (ctx: BackEndContext) (target: EmbeddedTarget) =
     let image, elf = File.ReadAllBytes binary, File.ReadAllBytes elfPath
     verify target elf image table
     Tools.writeJson evidencePath
-        {| artifact = Path.GetFileName elfPath; sha256 = Tools.sha256 elf; binarySha256 = Tools.sha256 image
-           binaryBytes = image.Length; vectorCount = target.Vectors.Layout.Size / 4; stackBytes = target.Image.StackBytes
-           targetTriple = triple; cpu = cpu; floatAbi = floatAbi
-           platform = target.PlatformId; orchestrator = "Composer"; unresolvedSymbols = ([||] : string array)
-           boardExecution = "not established by this build" |}
+        (Core.JsonEncoding.object [
+            "artifact", Core.JsonEncoding.text (Path.GetFileName elfPath)
+            "sha256", Core.JsonEncoding.text (Tools.sha256 elf); "binarySha256", Core.JsonEncoding.text (Tools.sha256 image)
+            "binaryBytes", Core.JsonEncoding.integer image.Length; "vectorCount", Core.JsonEncoding.integer (target.Vectors.Layout.Size / 4)
+            "stackBytes", Core.JsonEncoding.integer target.Image.StackBytes; "targetTriple", Core.JsonEncoding.text triple
+            "cpu", Core.JsonEncoding.text cpu; "floatAbi", Core.JsonEncoding.text floatAbi
+            "platform", Core.JsonEncoding.text target.PlatformId; "orchestrator", Core.JsonEncoding.text "Composer"
+            "unresolvedSymbols", Core.JsonEncoding.list Core.JsonEncoding.text []
+            "boardExecution", Core.JsonEncoding.text "not established by this build" ])
     printfn "MCU image verified: %d bytes, %d vectors; BAREWire layout and entry ABI passed" image.Length (target.Vectors.Layout.Size / 4)
     elfPath

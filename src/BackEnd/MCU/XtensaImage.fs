@@ -256,20 +256,17 @@ let build llPath (ctx: BackEndContext) (target: XtensaTarget) =
     let parsed = verify target elf image table
 
     Tools.writeJson evidencePath
-        {| artifact = Path.GetFileName elfPath
-           sha256 = Tools.sha256 elf
-           binarySha256 = Tools.sha256 image
-           binaryBytes = image.Length
-           segmentCount = parsed.SegmentCount
-           entryAddress = sprintf "0x%08X" parsed.EntryAddress
-           chipId = parsed.ChipId
-           vectorBytes = target.Vectors.Layout.Size
-           stackBytes = core.StackBytes
-           platform = target.PlatformId
-           orchestrator = "Composer"
-           unresolvedSymbols = ([||] : string array)
-           toolchain = "llvm (opt/llc/llvm-mc/ld.lld); no clang in the lowering path"
-           boardExecution = "not established by this build" |}
+        (Core.JsonEncoding.object [
+            "artifact", Core.JsonEncoding.text (Path.GetFileName elfPath)
+            "sha256", Core.JsonEncoding.text (Tools.sha256 elf); "binarySha256", Core.JsonEncoding.text (Tools.sha256 image)
+            "binaryBytes", Core.JsonEncoding.integer image.Length; "segmentCount", Core.JsonEncoding.integer parsed.SegmentCount
+            "entryAddress", Core.JsonEncoding.text (sprintf "0x%08X" parsed.EntryAddress)
+            "chipId", Core.JsonEncoding.uint64 (uint64 parsed.ChipId)
+            "vectorBytes", Core.JsonEncoding.integer target.Vectors.Layout.Size; "stackBytes", Core.JsonEncoding.integer core.StackBytes
+            "platform", Core.JsonEncoding.text target.PlatformId; "orchestrator", Core.JsonEncoding.text "Composer"
+            "unresolvedSymbols", Core.JsonEncoding.list Core.JsonEncoding.text []
+            "toolchain", Core.JsonEncoding.text "llvm (opt/llc/llvm-mc/ld.lld); no clang in the lowering path"
+            "boardExecution", Core.JsonEncoding.text "not established by this build" ])
     printfn "ESP image verified: %d bytes, %d segments, %d-byte vector block; BAREWire layout and SRAM partition passed"
         image.Length parsed.SegmentCount (target.Vectors.Layout.Size)
     elfPath
