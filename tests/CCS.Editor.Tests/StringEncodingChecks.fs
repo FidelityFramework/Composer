@@ -2,7 +2,6 @@ module StringEncodingChecks
 
 open System
 open System.IO
-open System.Text.Json
 open Clef.Compiler.Editor
 
 let run root =
@@ -46,7 +45,7 @@ let description = { Id="encoding-editor"; Core=Some core; Spaces=[|image;stack|]
     let first = check Map.empty
     require (errors first |> List.isEmpty) $"Valid encoding failed: {first.Diagnostics}"
     require (first.Obligations |> List.exists (fun obligation -> obligation.Kind = "string-byte-storage")) "Selected encoding lost its compiler-owned storage obligation"
-    let retained = JsonSerializer.Serialize first
+    let retained = EditorViewJson.snapshot first
     let invalid = source.Replace("[| 65 |]", "[| 256 |]")
     let failed = check (Map.ofList [file, invalid])
     let diagnostic = errors failed |> List.exactlyOne
@@ -57,7 +56,7 @@ let description = { Id="encoding-editor"; Core=Some core; Spaces=[|image;stack|]
     let repaired = check Map.empty
     require (errors repaired |> List.isEmpty) $"Unsaved repair did not clear encoding error: {repaired.Diagnostics}"
     require (first.Revision < failed.Revision && failed.Revision < repaired.Revision) "Encoding edit and repair lost revision identity"
-    require (File.ReadAllText file = source && JsonSerializer.Serialize first = retained) "Encoding edit mutated disk or an earlier snapshot"
+    require (File.ReadAllText file = source && EditorViewJson.snapshot first = retained) "Encoding edit mutated disk or an earlier snapshot"
     let logicalProject = write "SourceOnly.fidproj" "[package]\nname=\"LogicalEncoding\"\n[compilation]\ntarget=\"library\"\n[build]\nsources=[\"Main.clef\"]\noutput_kind=\"library\"\n"
     let logical = EditorSession(logicalProject).CheckAsync(Map.empty).Result |> current
     require (errors logical |> List.isEmpty) $"Source-only intent acquired target errors: {logical.Diagnostics}"

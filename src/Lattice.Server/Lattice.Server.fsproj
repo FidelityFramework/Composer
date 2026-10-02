@@ -5,9 +5,12 @@
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Core/JsonEncoding.fs" Link="JsonEncoding.fs" />
+    <Compile Include="FidelityJsonFormatter.fs" />
     <Compile Include="Server.fs" />
     <Compile Include="Program.fs" />
     <ProjectReference Include="../CCS.Editor/CCS.Editor.fsproj" />
+    <ProjectReference Include="../../../Fidelity.Data/src/Fidelity.Data/Fidelity.Data.fsproj" />
     <PackageReference Include="StreamJsonRpc" Version="2.25.29" />
   </ItemGroup>
 </Project>

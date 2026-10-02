@@ -3,7 +3,7 @@ module SourceAdmissionTests
 open System
 open System.IO
 open System.Security.Cryptography
-open System.Text.Json
+module J = Core.JsonEncoding
 open System.Text.RegularExpressions
 
 type Case = { Name: string; Source: string; ErrorLine: int; ErrorCode: string; ErrorMessage: string }
@@ -175,7 +175,7 @@ let private check compiler platform work (test: Case) =
     File.WriteAllText(project, source [
         "[package]"; "name = \"Admission\""; "version = \"0.1.0\""
         "[compilation]"; "target = \"cpu\""
-        "[dependencies]"; "platform = { path = " + JsonSerializer.Serialize(platform: string) + " }"
+        "[dependencies]"; "platform = { path = " + (J.text platform |> J.serialize) + " }"
         "[build]"; "sources = [\"Main.clef\"]"; "output = \"admission\""; "output_kind = \"console\""
     ])
     // The CLI prefix is project-relative; a type mismatch's embedded source
@@ -247,6 +247,13 @@ let main args =
         |> List.map (fun path -> {| path = path; sha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes path)) |})
     let results = selected |> List.map (check compiler platform work)
     let passed = results |> List.filter (fun result -> result.Passed) |> List.length
-    File.WriteAllText(Path.Combine(work, "evidence.json"), JsonSerializer.Serialize({| compiler = compilerFiles; cases = results; passed = passed; total = results.Length |}, JsonSerializerOptions(WriteIndented = true)))
+    let encodeCase (value: Evidence) =
+        J.object [ "Name", J.text value.Name; "Passed", J.boolean value.Passed
+                   "ExpectedDiagnostic", J.text value.ExpectedDiagnostic; "ExpectedDiagnostics", J.list J.text value.ExpectedDiagnostics
+                   "ActualDiagnostics", J.list J.text value.ActualDiagnostics; "CompileExit", J.integer value.CompileExit
+                   "VerifyExit", J.integer value.VerifyExit; "NativeExit", J.integer value.NativeExit; "Failure", J.text value.Failure ]
+    J.object [ "compiler", compilerFiles |> J.list (fun file -> J.object [ "path", J.text file.path; "sha256", J.text file.sha256 ])
+               "cases", J.list encodeCase results; "passed", J.integer passed; "total", J.integer results.Length ]
+    |> J.pretty |> fun json -> File.WriteAllText(Path.Combine(work, "evidence.json"), json)
     printfn "%d/%d source admission cases passed. Evidence: %s" passed results.Length work
     if passed = results.Length then 0 else 1

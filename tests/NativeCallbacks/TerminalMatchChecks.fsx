@@ -5,7 +5,7 @@
 open System
 open System.IO
 open System.Runtime.InteropServices
-open System.Text.Json
+module J = Core.JsonEncoding
 open System.Threading.Tasks
 open RunnerCore
 
@@ -55,10 +55,11 @@ let samples =
     cases |> List.map (fun (name, binary, _) ->
         { Name = "NativeCallbacks"; ProjectFile = name + ".fidproj"; BinaryName = binary
           StdinFile = None; ExpectedOutput = ""; TimeoutSeconds = 180; CompileTimeoutSeconds = 180; Skip = false; SkipReason = None })
-File.WriteAllText(Path.Combine(root, "run.json"), JsonSerializer.Serialize(
-    {| Compiler = compiler; SourceDirectory = __SOURCE_DIRECTORY__; CompilerRebuiltByThisRun = false
-       FullIntermediates = true; CoreFilesDisabled = OperatingSystem.IsLinux(); Selection = cases |},
-    JsonSerializerOptions(WriteIndented = true)))
+File.WriteAllText(Path.Combine(root, "run.json"),
+    J.object [ "Compiler", J.text compiler; "SourceDirectory", J.text __SOURCE_DIRECTORY__; "CompilerRebuiltByThisRun", J.boolean false
+               "FullIntermediates", J.boolean true; "CoreFilesDisabled", J.boolean (OperatingSystem.IsLinux())
+               "Selection", cases |> J.list (fun (name, binary, control) ->
+                   J.object [ "Item1", J.text name; "Item2", J.text binary; "Item3", J.boolean control ]) ] |> J.pretty)
 
 // Keep a compile/run phase barrier. Every invocation has distinct artifacts and
 // the native failure controls use the existing bounded .NET ProcessHost.

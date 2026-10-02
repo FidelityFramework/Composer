@@ -3,7 +3,7 @@
 open System
 open System.IO
 open System.Security.Cryptography
-open System.Text.Json
+module J = Core.JsonEncoding
 
 let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 let compiler =
@@ -25,7 +25,7 @@ let project = Path.Combine(work, "Boundaries.fidproj")
 File.WriteAllText(project,
     "[package]\nname = \"FormatBoundaries\"\nversion = \"0.1.0\"\n" +
     "[compilation]\ntarget = \"cpu\"\n[dependencies]\nplatform = { path = " +
-    JsonSerializer.Serialize(surface) + " }\n[build]\nsources = [\"Format.clef\", \"Boundaries.clef\"]\n" +
+    (J.text surface |> J.serialize) + " }\n[build]\nsources = [\"Format.clef\", \"Boundaries.clef\"]\n" +
     "output = \"format-boundaries\"\noutput_kind = \"console\"\n")
 let inputs =
     [ compiler
@@ -38,7 +38,7 @@ let inputs =
         use stream = File.OpenRead path
         {| path = path; sha256 = Convert.ToHexString(SHA256.HashData stream) |})
 File.WriteAllText(Path.Combine(work, "inputs.json"),
-    JsonSerializer.Serialize(inputs, JsonSerializerOptions(WriteIndented = true)))
+    inputs |> J.list (fun row -> J.object [ "path", J.text row.path; "sha256", J.text row.sha256 ]) |> J.pretty)
 
 let runStage name executable arguments timeout =
     let result, _ = RunnerCore.runProcess executable arguments work None timeout
@@ -68,8 +68,7 @@ let failure =
         ""
     with error -> error.Message
 File.WriteAllText(Path.Combine(work, "evidence.json"),
-    JsonSerializer.Serialize({| passed = failure = ""; stage = stage; failure = failure |},
-                             JsonSerializerOptions(WriteIndented = true)))
+    J.object [ "passed", J.boolean (failure = ""); "stage", J.text stage; "failure", J.text failure ] |> J.pretty)
 if failure <> "" then
     eprintfn "FAIL: %s" failure
     exit 1

@@ -1,3 +1,6 @@
+#r "../../src/bin/Debug/net10.0/XParsec.dll"
+#r "../../src/bin/Debug/net10.0/Fidelity.Data.dll"
+#load "../../src/Core/JsonEncoding.fs"
 #load "../../src/Core/Timing.fs"
 
 open System
@@ -71,9 +74,9 @@ check (failed.Phases.Length = 1 && failed.ActiveSpans = 0) "A throwing phase lef
 let report = System.IO.Path.GetTempFileName()
 try
     writeReport report concurrent
-    use json = System.Text.Json.JsonDocument.Parse(System.IO.File.ReadAllText report)
-    check (json.RootElement.GetProperty("Phases").GetArrayLength() = 48) "Machine report lost spans."
-    check (json.RootElement.GetProperty("WallElapsedMilliseconds").GetDouble() = concurrent.WallElapsedMs) "Machine report substituted a span sum for elapsed time."
+    let json = System.IO.File.ReadAllText report |> Core.JsonEncoding.parse
+    check ((json |> Core.JsonEncoding.field "Phases" |> Core.JsonEncoding.asArray |> List.length) = 48) "Machine report lost spans."
+    check ((json |> Core.JsonEncoding.field "WallElapsedMilliseconds" |> Fidelity.Data.JSON.JsonValue.asNumber) = Some concurrent.WallElapsedMs) "Machine report substituted a span sum for elapsed time."
 finally
     System.IO.File.Delete report
 printfn "PASS: overlapping, concurrent, isolated, disabled, failed and completed timing sessions"

@@ -1,6 +1,7 @@
 // Testable implementation for Runner.fsx.
 #r "../../src/bin/Debug/net10.0/XParsec.dll"
 #r "../../src/bin/Debug/net10.0/Fidelity.Data.dll"
+#load "../../src/Core/JsonEncoding.fs"
 
 open System
 open System.IO
@@ -11,6 +12,7 @@ open System.Security.Cryptography
 open System.Text
 open System.Runtime.InteropServices
 open Fidelity.Data.TOML
+module J = Core.JsonEncoding
 
 // =============================================================================
 // Types
@@ -669,16 +671,15 @@ let private execute argv =
             File.WriteAllLines(Path.Combine(runDirectory, "selection.txt"), samplesToRun |> List.mapi (fun i sample ->
                 sprintf "%04d\t%s\tcompile_timeout=%ds\trun_timeout=%ds" (i + 1) sample.Name sample.CompileTimeoutSeconds sample.TimeoutSeconds))
             let provenance =
-                {| Manifest = opts.ManifestPath; SamplesRoot = config.SamplesRoot
-                   CompilerSourceOutput = config.CompilerPath; Jobs = opts.Jobs
-                   PruneIntermediates = config.PruneIntermediates
-                   Samples = samplesToRun |> List.mapi (fun i sample ->
-                       {| Name = sample.Name; Project = Path.GetFullPath(Path.Combine(config.SamplesRoot, sample.Name, sample.ProjectFile))
-                          Artifacts = jobDirectory runDirectory i; TimeoutSeconds = sample.TimeoutSeconds
-                          CompileTimeoutSeconds = sample.CompileTimeoutSeconds
-                          ExpectedOutput = sample.ExpectedOutput; Skipped = sample.Skip |}) |> List.toArray |}
-            let jsonOptions = System.Text.Json.JsonSerializerOptions(WriteIndented = true)
-            File.WriteAllText(Path.Combine(runDirectory, "run.json"), System.Text.Json.JsonSerializer.Serialize(provenance, jsonOptions))
+                J.object [ "Manifest", J.text opts.ManifestPath; "SamplesRoot", J.text config.SamplesRoot
+                           "CompilerSourceOutput", J.text config.CompilerPath; "Jobs", J.integer opts.Jobs
+                           "PruneIntermediates", J.boolean config.PruneIntermediates
+                           "Samples", samplesToRun |> List.mapi (fun i sample ->
+                               J.object [ "Name", J.text sample.Name; "Project", J.text (Path.GetFullPath(Path.Combine(config.SamplesRoot, sample.Name, sample.ProjectFile)))
+                                          "Artifacts", J.text (jobDirectory runDirectory i); "TimeoutSeconds", J.integer sample.TimeoutSeconds
+                                          "CompileTimeoutSeconds", J.integer sample.CompileTimeoutSeconds
+                                          "ExpectedOutput", J.text sample.ExpectedOutput; "Skipped", J.boolean sample.Skip ]) |> J.list id ]
+            File.WriteAllText(Path.Combine(runDirectory, "run.json"), J.pretty provenance)
             let compiler = task {
                 let! ready = prepareProcessHost runDirectory
                 if ready then return! prepareCompiler config runDirectory
@@ -704,9 +705,9 @@ let private execute argv =
 
                 generateReport report opts.Verbose
                 let outcomes = results |> List.map (fun result ->
-                    {| Name = result.Sample.Name; Compile = sprintf "%A" result.CompileResult
-                       Run = result.RunResult |> Option.map (sprintf "%A") |> Option.defaultValue "Not run" |}) |> List.toArray
-                File.WriteAllText(Path.Combine(runDirectory, "results.json"), System.Text.Json.JsonSerializer.Serialize(outcomes, jsonOptions))
+                    J.object [ "Name", J.text result.Sample.Name; "Compile", J.text (sprintf "%A" result.CompileResult)
+                               "Run", J.text (result.RunResult |> Option.map (sprintf "%A") |> Option.defaultValue "Not run") ])
+                File.WriteAllText(Path.Combine(runDirectory, "results.json"), J.list id outcomes |> J.pretty)
                 if didPass report then 0 else 1
 
 let main argv =

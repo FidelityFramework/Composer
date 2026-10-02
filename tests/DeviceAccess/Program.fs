@@ -2,10 +2,13 @@ module DeviceAccessTests
 
 open System
 open System.IO
-open System.Text.Json
+open Fidelity.Data.JSON
+module J = Core.JsonEncoding
 open System.Text.RegularExpressions
 open Clef.Compiler.Project
 open Clef.Compiler.PSGSaturation.SemanticGraph.Types
+
+let private quote value = J.text value |> J.serialize
 
 let mcuSource = """module DeviceAccessCheck
 open Fidelity.Platform.Contracts
@@ -120,13 +123,13 @@ let main args =
                     File.WriteAllText(localMachine, String.concat "\n" [
                         "[package]"; "name=\"InvalidGuestMachine\""; "version=\"0.1.0\""
                         "[compilation]"; "target=\"library\""
-                        "[dependencies]"; "contracts={path=" + JsonSerializer.Serialize(contracts) + "}"
+                        "[dependencies]"; "contracts={path=" + quote(contracts) + "}"
                         "[build]"; "sources=[\"Machine.clef\"]"; "output_kind=\"library\"" ])
                     File.Copy(Path.Combine(Path.GetDirectoryName originalPlatform, "Description.clef"), Path.Combine(local, "Description.clef"))
                     let manifest = Regex.Replace(File.ReadAllText(originalPlatform), "path\\s*=\\s*\"([^\"]+)\"", MatchEvaluator(fun m ->
                         let original = Path.GetFullPath(Path.Combine(Path.GetDirectoryName originalPlatform, m.Groups[1].Value))
                         let selected = if original.Contains("Hardware/VirtualMachines/Synthetic/RestrictedGuest64/") then localMachine else original
-                        "path = " + JsonSerializer.Serialize selected))
+                        "path = " + quote selected))
                     let project = Path.Combine(local, "Fidelity.Platform.fidproj")
                     File.WriteAllText(project, manifest)
                     project
@@ -141,7 +144,7 @@ let main args =
                 "[package]"; "name=\"DeviceAccessCheck\""; "version=\"0.1.0\""
                 "[compilation]"; "target=\"" + (if guest then "cpu" else "mcu") + "\""
                 "[platform]"; "runtime_model=\"bare\""; "os=\"none\""; "arch=\"" + (if guest then "x86_64" else "arm_cortex_m33") + "\""
-                "[dependencies]"; "platform={path=" + JsonSerializer.Serialize(platform) + "}"
+                "[dependencies]"; "platform={path=" + quote(platform) + "}"
                 "[build]"; "sources=[\"Declarations.clef\",\"Main.clef\"]"; "output=\"test.elf\""; "output_kind=\"embedded\"" ])
             let checkedProject = FrontEnd.ProjectLoader.load project |> function Ok p -> p | Error e -> failwith e
             let messages = ProjectChecker.getErrorMessages checkedProject |> String.concat "\n"
@@ -172,11 +175,10 @@ let main args =
                 let baseText, nextText = if name = "guest64_high_address" then "-4096", "-4092" else "8589934592", "8589934596"
                 if guest && not (text.Contains baseText && text.Contains nextText) then failwith "64-bit guest virtual addresses lost in lowering"
                 let ledger = Path.Combine(directory, "targets/intermediates/device-access.json")
-                use report = JsonDocument.Parse(File.ReadAllText ledger)
-                let recorded = report.RootElement.GetProperty("sites")
-                if recorded.GetArrayLength() <> sites.Length then failwith "Access ledger differs from CCS codata"
-                for site in recorded.EnumerateArray() do
-                    if site.GetProperty("binding").ValueKind = JsonValueKind.Null then failwith "Ledger lost a selected grant"
+                let recorded = File.ReadAllText ledger |> J.parse |> J.field "sites" |> J.asArray
+                if recorded.Length <> sites.Length then failwith "Access ledger differs from CCS codata"
+                for site in recorded do
+                    if (site |> J.field "binding") = JsonValue.Null then failwith "Ledger lost a selected grant"
                 if name = "mcu_bound" then
                     File.Copy(ledger, Path.Combine(directory, "accepted-device-access.json"))
                     let wrongTarget = Tests.Process.run compiler ["compile"; project; "--target"; "x86_64-unknown-linux-gnu"; "--emit-mlir"; "--no-color"] 600000 (Some(Path.Combine(directory, "wrong-target.log")))
@@ -197,14 +199,14 @@ let main args =
                         let originalDir = Path.GetDirectoryName original
                         File.WriteAllText(Path.Combine(destination, "Description.clef"), File.ReadAllText(Path.Combine(originalDir, "Description.clef")) |> transform)
                         let manifest = Regex.Replace(File.ReadAllText original, "path\\s*=\\s*\"([^\"]+)\"", MatchEvaluator(fun m ->
-                            "path = " + (Path.GetFullPath(Path.Combine(originalDir, m.Groups[1].Value)) |> remap |> JsonSerializer.Serialize)))
+                            "path = " + (Path.GetFullPath(Path.Combine(originalDir, m.Groups[1].Value)) |> remap |> quote)))
                         let path = Path.Combine(destination, "Fidelity.Platform.fidproj")
                         File.WriteAllText(path, manifest)
                         path
                     let incompleteEnvironment = clonePackage environment (Path.Combine(incomplete, "environment")) id (replace "Triple = \"thumbv8m.main-none-eabi\"" "Triple = \"\"")
                     let incompleteProfile = clonePackage originalPlatform (Path.Combine(incomplete, "profile")) (fun path -> if path = environment then incompleteEnvironment else path) id
                     let incompleteProject = Path.Combine(directory, "MissingTriple.fidproj")
-                    File.WriteAllText(incompleteProject, File.ReadAllText(project).Replace(JsonSerializer.Serialize platform, JsonSerializer.Serialize incompleteProfile))
+                    File.WriteAllText(incompleteProject, File.ReadAllText(project).Replace(quote platform, quote incompleteProfile))
                     File.Copy(Path.Combine(directory, "accepted-device-access.json"), ledger)
                     let missingTriple = Tests.Process.run compiler ["compile"; incompleteProject; "--emit-mlir"; "--no-color"] 600000 (Some(Path.Combine(directory, "missing-triple.log")))
                     if missingTriple.ExitCode = 0 || not (missingTriple.Output.Contains "requires a target triple") then failwith "Incomplete explicit profile accepted build-host fallback"
@@ -219,6 +221,7 @@ let main args =
                     if File.Exists ledger then failwith "Failed recheck retained stale access evidence"
             printfn "PASS %s" name
             results.Add {| name = name; outcome = if expected = "" then "CCS evidence and optimized lowering" else "CCS rejection" |}
-    File.WriteAllText(Path.Combine(work, "evidence.json"), JsonSerializer.Serialize(results, JsonSerializerOptions(WriteIndented = true)))
+    results |> Seq.toList |> J.list (fun result -> J.object [ "name", J.text result.name; "outcome", J.text result.outcome ])
+    |> J.pretty |> fun json -> File.WriteAllText(Path.Combine(work, "evidence.json"), json)
     printfn "%d device-access cases passed. Evidence: %s" results.Count work
     0

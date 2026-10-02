@@ -3,7 +3,7 @@ module NativeCallbackTests
 open System
 open System.IO
 open System.Security.Cryptography
-open System.Text.Json
+module J = Core.JsonEncoding
 
 let cases = [
     "CallableArgumentComponents", "CallableArgumentComponents.clef", "callable-argument-components", ["func.call @CallableArgumentComponents.apply"; "func.call @CallableArgumentComponents.make"]
@@ -64,7 +64,7 @@ let main args =
             File.Copy(Path.Combine(source,companion), Path.Combine(directory,companion))
         let mutable project = File.ReadAllText(Path.Combine(source,name + ".fidproj"))
         for binding in ["Fidelity.Platform.CompilerSurface.fidproj";"Fidelity.Pthread.fidproj"] do
-            project <- project.Replace("\"../../../Fidelity.Platform/Environments/Linux/x86_64/" + binding + "\"", JsonSerializer.Serialize(Path.Combine(platform,binding)))
+            project <- project.Replace("\"../../../Fidelity.Platform/Environments/Linux/x86_64/" + binding + "\"", J.text (Path.Combine(platform,binding)) |> J.serialize)
         let fidproj = Path.Combine(directory,name + ".fidproj")
         File.WriteAllText(fidproj,project)
         Tests.Process.requireSuccess compiler ["compile";fidproj;"-k";"--no-color"] 600000 (Some (Path.Combine(directory,"compile.log"))) |> ignore
@@ -82,6 +82,10 @@ let main args =
         |> List.map (fun path ->
             use stream = File.OpenRead path
             {| path = path; sha256 = Convert.ToHexString(SHA256.HashData stream) |})
-    File.WriteAllText(Path.Combine(work,"evidence.json"),JsonSerializer.Serialize({| runner = "F# / .NET"; compiler = compilerFiles; cases = selected |> List.map (fun (name,_,_,_) -> name); passed = selected.Length; mlirVerifier = "mlir-opt --verify-each" |},JsonSerializerOptions(WriteIndented = true)))
+    J.object [ "runner", J.text "F# / .NET"
+               "compiler", compilerFiles |> J.list (fun file -> J.object [ "path", J.text file.path; "sha256", J.text file.sha256 ])
+               "cases", selected |> J.list (fun (name,_,_,_) -> J.text name); "passed", J.integer selected.Length
+               "mlirVerifier", J.text "mlir-opt --verify-each" ]
+    |> J.pretty |> fun json -> File.WriteAllText(Path.Combine(work,"evidence.json"), json)
     printfn "%d fresh hosted executables passed. Evidence: %s" selected.Length work
     0

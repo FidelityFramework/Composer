@@ -722,7 +722,7 @@ let main _ =
     equal (Some "[1, 9]") (read first source "let observedBeforeCall").ValueRange
     let reads = markers |> List.map (read first source)
     for hover in reads do equal (Some "[1, 300]") hover.ValueRange
-    let retained = System.Text.Json.JsonSerializer.Serialize {| snapshot = first; reads = reads |}
+    let retained = EditorViewJson.snapshot first, List.map EditorViewJson.hover reads
     let changedSource = source.Replace("300", "700")
     let changedTask = session.CheckAsync(Map.ofList [file, changedSource])
     let line, column = at source markers.Head
@@ -734,7 +734,7 @@ let main _ =
     equal (Some "[1, 9]") (read changed changedSource "let observedBeforeCall").ValueRange
     for marker in markers do
         equal (Some "[1, 700]") (read changed changedSource marker).ValueRange
-    equal retained (System.Text.Json.JsonSerializer.Serialize {| snapshot = first; reads = reads |})
+    equal retained (EditorViewJson.snapshot first, List.map EditorViewJson.hover reads)
     equal source (File.ReadAllText file)
     printfn "PASS call-write and stored-predicate range invalidation, fresh hover and retained immutable snapshot"
 
@@ -879,7 +879,9 @@ let inspectSample project =
 let main args =
     try
         try
+            JsonRpcChecks.run ()
             match args with
+            | [| "--live-capture"; server; evidence |] -> LiveCaptureChecks.run server evidence
             | [| "--sample"; project |] -> inspectSample project
             | [| "--proof-dispatch" |] -> proofDispatchChecks ()
             | [| "--direct-captures" |] -> directCaptureChecks ()
@@ -891,7 +893,7 @@ let main args =
             | [| "--program-lifetime" |] -> programLifetimeChecks ()
             | [| "--string-encoding" |] -> StringEncodingChecks.run root
             | [||] -> checks ()
-            | _ -> failwith "Usage: CCS.Editor.Tests [--sample path.fidproj | --proof-dispatch | --direct-captures | --closure-environments | --lazy-captures | --sequence-applications | --loop-obligations | --call-effects | --program-lifetime | --string-encoding]"
+            | _ -> failwith "Usage: CCS.Editor.Tests [--live-capture Lattice.Server.dll new-evidence-directory | --sample path.fidproj | --proof-dispatch | --direct-captures | --closure-environments | --lazy-captures | --sequence-applications | --loop-obligations | --call-effects | --program-lifetime | --string-encoding]"
             0
         with error -> eprintfn "%O" error; 1
     finally if Directory.Exists root then Directory.Delete(root, true)

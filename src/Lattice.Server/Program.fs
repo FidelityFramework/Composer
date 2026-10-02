@@ -15,7 +15,7 @@ let main argv =
         let output = Console.OpenStandardOutput()
         // Compiler tracing belongs on stderr; stdout is reserved for LSP framing.
         Console.SetOut(Console.Error)
-        use formatter = new SystemTextJsonFormatter()
+        let formatter = FidelityJsonFormatter()
         use handler = new HeaderDelimitedMessageHandler(output, Console.OpenStandardInput(), formatter)
         use rpc = new JsonRpc(handler)
         use server = new Server(rpc, project, solver)

@@ -5,9 +5,13 @@
     <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../src/Core/JsonEncoding.fs" Link="JsonEncoding.fs" />
+    <Compile Include="../Infrastructure/EditorViewJson.fs" Link="EditorViewJson.fs" />
     <Compile Include="../Infrastructure/ProgramLifetimeProjection.fs" Link="ProgramLifetimeProjection.fs" />
     <Compile Include="StringEncodingChecks.fs" />
     <Compile Include="LifetimeChecks.fs" />
+    <Compile Include="JsonRpcChecks.fs" />
+    <Compile Include="LiveCaptureChecks.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>

@@ -3,7 +3,7 @@ module NativeSequenceTests
 open System
 open System.IO
 open System.Security.Cryptography
-open System.Text.Json
+module J = Core.JsonEncoding
 
 type Evidence = {
     Passed: bool
@@ -60,7 +60,7 @@ let main args =
           "../../../../../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj" ]
         |> List.fold (fun (text: string) relative ->
             let absolute = Path.GetFullPath(Path.Combine(sample, relative))
-            text.Replace(JsonSerializer.Serialize relative, JsonSerializer.Serialize absolute)) project
+            text.Replace(J.text relative |> J.serialize, J.text absolute |> J.serialize)) project
     let projectPath = Path.Combine(work, sourceName + ".fidproj")
     File.WriteAllText(projectPath, copiedProject)
     let expected = File.ReadAllText(Path.Combine(work, "ExpectedOutput.txt")) |> normalized
@@ -94,8 +94,12 @@ let main args =
         Passed = failure = ""; CompileExit = compileExit; VerifyExit = verifyExit
         NativeExit = nativeExit; Failure = failure; ExpectedOutput = expected; ActualOutput = actual }
     File.WriteAllText(Path.Combine(work, "evidence.json"),
-        JsonSerializer.Serialize({| compiler = compilerFiles; sample = sampleName; result = result |},
-                                 JsonSerializerOptions(WriteIndented = true)))
+        J.object [ "compiler", compilerFiles |> J.list (fun file -> J.object [ "path", J.text file.path; "sha256", J.text file.sha256 ])
+                   "sample", J.text sampleName
+                   "result", J.object [ "Passed", J.boolean result.Passed; "CompileExit", J.integer result.CompileExit
+                                        "VerifyExit", J.integer result.VerifyExit; "NativeExit", J.integer result.NativeExit
+                                        "Failure", J.text result.Failure; "ExpectedOutput", J.text result.ExpectedOutput
+                                        "ActualOutput", J.text result.ActualOutput ] ] |> J.pretty)
     printfn "%s %s%s" (if result.Passed then "PASS" else "FAIL") sampleName (if result.Passed then "" else ": " + failure)
     printfn "Evidence: %s" work
     if result.Passed then 0 else 1

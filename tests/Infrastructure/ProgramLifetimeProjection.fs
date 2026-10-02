@@ -4,7 +4,7 @@ module ProgramLifetimeProjection
 
 open System
 open System.IO
-open System.Text.Json
+module J = Core.JsonEncoding
 open Clef.Compiler.Editor
 
 type Case = { name: string; before: string; after: string; code: string; message: string }
@@ -46,7 +46,7 @@ let run fixtureDirectory evidenceDirectory =
     provenance first
     require (Set.isSubset (Set.ofList [path "App.fidproj"; path "Platform.fidproj"; namesFile; platformFile; path "Main.clef"]) (Set.ofList first.InputFiles))
         "Selected platform sources/manifests were omitted from editor inputs"
-    let retained = JsonSerializer.Serialize first
+    let retained = EditorViewJson.snapshot first
     let renamed = namesText.Replace("constant-vault", "renamed-image").Replace("state-vault", "renamed-state")
     let renamedSnapshot = check (Map.ofList [namesFile, renamed])
     admitted renamedSnapshot
@@ -54,7 +54,10 @@ let run fixtureDirectory evidenceDirectory =
     require (renamedSnapshot.Revision > first.Revision) "Unsaved designation rename did not advance revision"
     require ((renamedSnapshot.Sources |> List.find (fun source -> source.FilePath = namesFile)).Content = renamed)
         "Selected platform checking ignored unsaved dependency text"
-    let cases = JsonSerializer.Deserialize<Case array>(File.ReadAllText(path "Cases.json"))
+    let cases = File.ReadAllText(path "Cases.json") |> J.parse |> J.asArray |> List.map (fun row ->
+        { name = row |> J.field "name" |> J.asText; before = row |> J.field "before" |> J.asText
+          after = row |> J.field "after" |> J.asText; code = row |> J.field "code" |> J.asText
+          message = row |> J.field "message" |> J.asText }) |> List.toArray
     let mutable revision = renamedSnapshot.Revision
     let evidence =
         cases |> Array.map (fun case ->
@@ -84,7 +87,7 @@ let run fixtureDirectory evidenceDirectory =
             revision <- repaired.Revision
             {| name = case.name; diagnostic = diagnostic; errorRevision = bad.Revision; repairRevision = repaired.Revision |})
     require (File.ReadAllText namesFile = namesText && File.ReadAllText platformFile = platformText) "Unsaved edits changed disk files"
-    require (JsonSerializer.Serialize first = retained) "A later platform check mutated an earlier public snapshot"
+    require (EditorViewJson.snapshot first = retained) "A later platform check mutated an earlier public snapshot"
     let startupFile = path "Startup.clef"
     let startupText = File.ReadAllText startupFile
     let startupSession = EditorSession(path "Startup.fidproj")
@@ -100,7 +103,7 @@ let run fixtureDirectory evidenceDirectory =
         require (not row.HasProgramAuthority) "A source-only check invented native program-space authority"
     require ((plan.Initializers |> List.filter _.RequiresProgramStorage |> List.map (fun row -> row.Binding.Name)) = [Some "state"; Some "stored"])
         "Startup storage intent lost its source values"
-    let startupRetained = JsonSerializer.Serialize startup
+    let startupRetained = EditorViewJson.snapshot startup
     let opaque = startupText.Replace("let initialize () = state <- true", "let mutable initialize = fun () -> state <- true")
     let pending = startupSession.CheckAsync(Map.ofList [startupFile, opaque]).Result |> current
     admitted pending
@@ -113,11 +116,14 @@ let run fixtureDirectory evidenceDirectory =
     admitted repairedStartup
     require (repairedStartup.ProgramInitialization.IsSome && repairedStartup.ProgramInitializationPending.IsEmpty)
         "Unsaved repair did not restore the compiler startup plan"
-    require (JsonSerializer.Serialize startup = startupRetained && File.ReadAllText startupFile = startupText)
+    require (EditorViewJson.snapshot startup = startupRetained && File.ReadAllText startupFile = startupText)
         "Startup query edited source or mutated an earlier snapshot"
-    let result = {| compilerIdentity = first.CompilerIdentity; firstRevision = first.Revision; finalRevision = revision
-                    renamedImmutable = "renamed-image"; renamedMutable = "renamed-state"; cases = evidence
-                    startup = plan; startupPending = fact; startupRepairRevision = repairedStartup.Revision |}
-    File.WriteAllText(path "evidence.json", JsonSerializer.Serialize(result, JsonSerializerOptions(WriteIndented = true)))
+    J.object [ "compilerIdentity", J.text first.CompilerIdentity; "firstRevision", J.int64 first.Revision; "finalRevision", J.int64 revision
+               "renamedImmutable", J.text "renamed-image"; "renamedMutable", J.text "renamed-state"
+               "cases", evidence |> J.array (fun row -> J.object [ "name", J.text row.name; "diagnostic", EditorViewJson.diagnostic row.diagnostic
+                                                                  "errorRevision", J.int64 row.errorRevision; "repairRevision", J.int64 row.repairRevision ])
+               "startup", EditorViewJson.initialization plan; "startupPending", EditorViewJson.pending fact
+               "startupRepairRevision", J.int64 repairedStartup.Revision ]
+    |> J.pretty |> fun json -> File.WriteAllText(path "evidence.json", json)
     printfn "PASS selected program-lifetime roles, exact declaration errors, source definitions and unsaved repairs"
     printfn "Evidence: %s" evidenceDirectory

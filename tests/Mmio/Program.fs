@@ -2,7 +2,7 @@ module MmioTests
 
 open System
 open System.IO
-open System.Text.Json
+module J = Core.JsonEncoding
 open System.Text.RegularExpressions
 open System.Threading.Tasks
 
@@ -38,7 +38,7 @@ let check compiler platform work (name, body, expected) =
         "[package]"; "name=\"MmioCheck\""; "version=\"0.1.0\""
         "[compilation]"; "target=\"mcu\""
         "[platform]"; "runtime_model=\"bare\""; "os=\"none\""; "arch=\"arm_cortex_m33\""
-        "[dependencies]"; "platform={path=" + JsonSerializer.Serialize(platform: string) + "}"
+        "[dependencies]"; "platform={path=" + (J.text platform |> J.serialize) + "}"
         "[build]"; "sources=[\"Main.clef\"]"; "output=\"test.elf\""; "output_kind=\"embedded\"" ])
     let result = Tests.Process.run compiler ["compile";project;"--emit-llvm";"-k";"--no-color"] 600000 (Some (Path.Combine(directory,"compile.log")))
     if expected <> "" then
@@ -71,6 +71,8 @@ let main args =
     let work = Path.Combine(Path.GetTempPath(),"composer-mmio-fsharp-" + Guid.NewGuid().ToString("N"))
     let results = Array.zeroCreate cases.Length
     Parallel.For(0, cases.Length, ParallelOptions(MaxDegreeOfParallelism = 2), fun i -> results.[i] <- check compiler platform work cases.[i]) |> ignore
-    File.WriteAllText(Path.Combine(work,"evidence.json"), JsonSerializer.Serialize({| runner = "F# / .NET"; work = work; cases = results |},JsonSerializerOptions(WriteIndented = true)))
+    J.object [ "runner", J.text "F# / .NET"; "work", J.text work
+               "cases", results |> J.array (fun result -> J.object [ "name", J.text result.name; "result", J.text result.result ]) ]
+    |> J.pretty |> fun json -> File.WriteAllText(Path.Combine(work,"evidence.json"), json)
     printfn "%d MMIO cases passed; generated ARM code was not executed on the host. Evidence: %s" results.Length work
     0

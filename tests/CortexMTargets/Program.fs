@@ -2,7 +2,7 @@ module CortexMTargetTests
 
 open System
 open System.IO
-open System.Text.Json
+module J = Core.JsonEncoding
 open System.Buffers.Binary
 open Clef.Compiler.Project
 open Core.Types.Pipeline
@@ -11,7 +11,7 @@ open BackEnd.MCU
 let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 let work = Path.Combine(Path.GetTempPath(), "composer-cortexm-targets-" + Guid.NewGuid().ToString("N"))
 let compiler = Path.Combine(root, "src/bin/Debug/net10.0/Composer")
-let quote (text: string) = JsonSerializer.Serialize text
+let quote (text: string) = J.text text |> J.serialize
 let require holds message = if not holds then failwith message
 let mutable passed = 0
 let succeeds name action = action (); passed <- passed + 1; printfn "PASS %s" name

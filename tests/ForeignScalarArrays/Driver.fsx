@@ -1,12 +1,15 @@
-// BCL-only host for the existing native scalar-reference regression.
+// Hosted driver for the existing native scalar-reference regression.
 // This file neither builds Composer nor substitutes a host implementation for Clef.
+#r "../../src/bin/Debug/net10.0/XParsec.dll"
+#r "../../src/bin/Debug/net10.0/Fidelity.Data.dll"
+#load "../../src/Core/JsonEncoding.fs"
 open System
 open System.Diagnostics
 open System.IO
 open System.Runtime.InteropServices
 open System.Security.Cryptography
 open System.Text
-open System.Text.Json
+module J = Core.JsonEncoding
 open System.Text.RegularExpressions
 open System.Threading
 open System.Threading.Tasks
@@ -58,7 +61,7 @@ let disableCoreFiles () =
         failwithf "Cannot disable core dumps: errno %d" (Marshal.GetLastPInvokeError())
 
 let private writeJson path value =
-    File.WriteAllText(path, JsonSerializer.Serialize(value, JsonSerializerOptions(WriteIndented = true)))
+    File.WriteAllText(path, J.pretty value)
 
 /// Direct arguments, independent raw streams, EOF input and one deadline for
 /// process exit plus both pipes. ProcessHost gives every job a Linux process group.
@@ -112,9 +115,10 @@ let runProcess host directory stage command (arguments: string list) (environmen
     stdout.Flush()
     stderr.Flush()
     writeJson (Path.Combine(directory, stage + ".json"))
-        {| Command = command; Arguments = arguments; Environment = environment; TimeoutMs = timeoutMs
-           Status = outcome.Status; ExitCode = outcome.ExitCode |> Option.toNullable
-           ElapsedMs = outcome.ElapsedMs; Detail = outcome.Detail |}
+        (J.object [ "Command", J.text command; "Arguments", J.list J.text arguments
+                    "Environment", environment |> J.list (fun (name, value) -> J.object [ "Item1", J.text name; "Item2", J.text value ])
+                    "TimeoutMs", J.integer timeoutMs; "Status", J.text outcome.Status; "ExitCode", J.optional J.integer outcome.ExitCode
+                    "ElapsedMs", J.int64 outcome.ElapsedMs; "Detail", J.text outcome.Detail ])
     return outcome
 }
 
@@ -155,6 +159,7 @@ let private hash path =
     Convert.ToHexString(SHA256.HashData input)
 
 let private inventory paths = paths |> List.distinct |> List.sort |> List.map (fun path -> path, hash path)
+let private inventoryJson values = values |> J.list (fun (path, hash) -> J.object [ "Item1", J.text path; "Item2", J.text hash ])
 
 let compilerInventory compiler =
     Directory.EnumerateFiles(Path.GetDirectoryName compiler, "*", SearchOption.AllDirectories)
@@ -187,10 +192,10 @@ let stageCase root name sourceFile =
         ["Fidelity.Platform.CompilerSurface"; "Fidelity.Pthread"]
         |> List.fold (fun (text: string) dependency ->
             let relative = "Fidelity.Platform/Environments/Linux/x86_64/" + dependency + ".fidproj"
-            let original = JsonSerializer.Serialize("../../../" + relative)
+            let original = J.text ("../../../" + relative) |> J.serialize
             if not (text.Contains(original, StringComparison.Ordinal)) then
                 failwith ("Declared fixture dependency was not found: " + relative)
-            text.Replace(original, JsonSerializer.Serialize(Path.Combine(repos, relative)), StringComparison.Ordinal))
+            text.Replace(original, J.text (Path.Combine(repos, relative)) |> J.serialize, StringComparison.Ordinal))
             (File.ReadAllText(Path.Combine(__SOURCE_DIRECTORY__, "ForeignScalarArrays.fidproj")))
     let path = Path.Combine(directory, "ForeignScalarArrays.fidproj")
     File.WriteAllText(path, project)
@@ -204,12 +209,12 @@ let run options = task {
     printfn "Artifacts: %s" options.Artifacts
     disableCoreFiles ()
     let compilerBefore, sourceBefore = compilerInventory options.Compiler, sourceInventory ()
-    writeJson (Path.Combine(options.Artifacts, "compiler.before.json")) compilerBefore
-    writeJson (Path.Combine(options.Artifacts, "inputs.before.json")) sourceBefore
+    writeJson (Path.Combine(options.Artifacts, "compiler.before.json")) (inventoryJson compilerBefore)
+    writeJson (Path.Combine(options.Artifacts, "inputs.before.json")) (inventoryJson sourceBefore)
     writeJson (Path.Combine(options.Artifacts, "run.json"))
-        {| Compiler = options.Compiler; CompilerRebuiltByThisRun = false; SourceDirectory = __SOURCE_DIRECTORY__
-           CompileTimeoutMs = 600000; RuntimeTimeoutMs = 10000; Perturbations = ["0"; "165"]
-           ExpectedNegativeExitCodes = [134; 132]; CoreFilesDisabled = true |}
+        (J.object [ "Compiler", J.text options.Compiler; "CompilerRebuiltByThisRun", J.boolean false; "SourceDirectory", J.text __SOURCE_DIRECTORY__
+                    "CompileTimeoutMs", J.integer 600000; "RuntimeTimeoutMs", J.integer 10000; "Perturbations", J.list J.text ["0"; "165"]
+                    "ExpectedNegativeExitCodes", J.list J.integer [134; 132]; "CoreFilesDisabled", J.boolean true ])
     let failures = ResizeArray<string>()
     try
         let! host = prepareHost options.Artifacts
@@ -237,11 +242,11 @@ let run options = task {
                     printfn "%s/%s %s exit=%A elapsed=%dms" name stage (if errors.IsEmpty then "PASS" else "FAIL") outcome.ExitCode outcome.ElapsedMs
     with ex -> failures.Add(ex.ToString())
     let compilerAfter, sourceAfter = compilerInventory options.Compiler, sourceInventory ()
-    writeJson (Path.Combine(options.Artifacts, "compiler.after.json")) compilerAfter
-    writeJson (Path.Combine(options.Artifacts, "inputs.after.json")) sourceAfter
+    writeJson (Path.Combine(options.Artifacts, "compiler.after.json")) (inventoryJson compilerAfter)
+    writeJson (Path.Combine(options.Artifacts, "inputs.after.json")) (inventoryJson sourceAfter)
     if compilerAfter <> compilerBefore then failures.Add "Compiler snapshot changed during the run."
     if sourceAfter <> sourceBefore then failures.Add "Fixture or dependency inputs changed during the run."
-    writeJson (Path.Combine(options.Artifacts, "result.json")) {| Passed = failures.Count = 0; Failures = failures.ToArray() |}
+    writeJson (Path.Combine(options.Artifacts, "result.json")) (J.object [ "Passed", J.boolean (failures.Count = 0); "Failures", J.array J.text (failures.ToArray()) ])
     if failures.Count <> 0 then
         for failure in failures do eprintfn "%s" failure
         return 1

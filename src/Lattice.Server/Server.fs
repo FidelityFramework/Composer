@@ -2,12 +2,14 @@ namespace Lattice.Server
 
 open System
 open System.IO
-open System.Text.Json
+open Fidelity.Data.JSON
 open System.Threading
 open System.Threading.Tasks
 open System.Collections.Generic
 open Clef.Compiler.Editor
 open StreamJsonRpc
+
+module J = Core.JsonEncoding
 
 [<assembly: System.Runtime.CompilerServices.InternalsVisibleTo("CCS.Editor.Tests")>]
 do ()
@@ -88,21 +90,25 @@ type internal ProofTaskOwnership() =
     }
 
 module private Wire =
-    let field (name: string) (value: JsonElement) = value.GetProperty(name)
-    let text name value = (field name value).GetString()
-    let number name value = (field name value).GetInt32()
+    let field = J.field
+    let text name value = field name value |> J.asText
+    let number name value = field name value |> J.asInt32
+    let optional name = function
+        | JsonValue.Object fields -> fields |> List.rev |> List.tryPick (fun (key, value) -> if key = name then Some value else None)
+        | _ -> invalidOp "Expected LSP parameters."
     let path (uri: string) =
         let value = Uri(uri)
         if not value.IsFile then invalidArg "uri" "Only local file URIs are supported."
         Path.GetFullPath(value.LocalPath).Replace('\\', '/')
     let uri file = Uri(Path.GetFullPath file).AbsoluteUri
     let range (span: SourceSpan) =
-        {| start = {| line = span.StartLine; character = span.StartCharacter |}
-           ``end`` = {| line = span.EndLine; character = span.EndCharacter |} |}
-    let location (span: SourceSpan) = box {| uri = uri span.FilePath; range = range span |}
+        J.object [
+            "start", J.object ["line", J.integer span.StartLine; "character", J.integer span.StartCharacter]
+            "end", J.object ["line", J.integer span.EndLine; "character", J.integer span.EndCharacter] ]
+    let location (span: SourceSpan) = J.object ["uri", J.text (uri span.FilePath); "range", range span]
     let node (value: NodeView) =
-        {| nodeId = value.NodeId; name = value.Name |> Option.toObj; kind = value.Kind; ``type`` = value.Type
-           location = value.Range |> Option.map location |> Option.defaultValue null |}
+        J.object ["nodeId", J.integer value.NodeId; "name", J.optional J.text value.Name
+                  "kind", J.text value.Kind; "type", J.text value.Type; "location", J.optional location value.Range]
     let error code message = LocalRpcException(message, ErrorCode = code)
     let changed () = error -32801 "The checked project changed; request current results."
 
@@ -151,8 +157,15 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
                     yield watcher ]
         changed
 
-    let notify methodName value = rpc.NotifyWithParameterObjectAsync(methodName, box value)
-    let log message = notify "window/logMessage" {| ``type`` = 1; message = message |}
+    let notify methodName value =
+        let fields =
+            match value with
+            | JsonValue.Object fields -> fields
+            | _ -> invalidOp "LSP notifications require an explicit parameter object."
+        let parameters = Dictionary<string, obj>()
+        for name, value in fields do parameters[name] <- box value
+        rpc.NotifyWithParameterObjectAsync(methodName, parameters)
+    let log message = notify "window/logMessage" (J.object ["type", J.integer 1; "message", J.text message])
     let invalidateProofs () =
         generation <- generation + 1L
         let previous = proofCancellation
@@ -222,17 +235,18 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
                     let diagnostics =
                         Map.tryFind file byFile |> Option.defaultValue []
                         |> List.map (fun (_, (d, span)) ->
-                            {| range = Wire.range span
-                               severity = match d.EffectiveSeverity with "Error" -> 1 | "Warning" -> 2 | _ -> 3
-                               tags = if d.IsUnnecessary then [1] else [] // LSP DiagnosticTag.Unnecessary enables normal editor fading.
-                               code = d.Code; source = "CCS"; message = d.Message |})
+                            J.object [
+                                "range", Wire.range span
+                                "severity", J.integer (match d.EffectiveSeverity with "Error" -> 1 | "Warning" -> 2 | _ -> 3)
+                                "tags", J.list J.integer (if d.IsUnnecessary then [1] else [])
+                                "code", J.text d.Code; "source", J.text "CCS"; "message", J.text d.Message ])
                     // Omit version for a file that has not been opened by this client.
-                    let payload: obj =
-                        match Map.tryFind file versions with
-                        | Some version -> box {| uri = Wire.uri file; version = version; diagnostics = diagnostics |}
-                        | None -> box {| uri = Wire.uri file; diagnostics = diagnostics |}
-                    yield rpc.NotifyWithParameterObjectAsync("textDocument/publishDiagnostics", payload)
-                  yield notify "clef/proofsChanged" {| checkGeneration = string stamp |} ])
+                    let payload = J.object [
+                        "uri", J.text (Wire.uri file)
+                        match Map.tryFind file versions with Some version -> "version", J.integer version | None -> ()
+                        "diagnostics", JsonValue.Array diagnostics ]
+                    yield notify "textDocument/publishDiagnostics" payload
+                  yield notify "clef/proofsChanged" (J.object ["checkGeneration", J.text (string stamp)]) ])
         do! Task.WhenAll(sends)
         if lock gate (fun () -> generation = stamp) then
             for failure in snapshot.ParseFailures do
@@ -270,7 +284,7 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
         | None -> ()
         | Some (stamp, work) ->
             let completion = task {
-                do! notify "clef/proofsChanged" {| checkGeneration = string stamp |}
+                do! notify "clef/proofsChanged" (J.object ["checkGeneration", J.text (string stamp)])
                 let! result = work
                 match result with
                 | Some snapshot -> do! publish stamp snapshot
@@ -303,12 +317,12 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
             | None -> raise (Wire.error -32002 "No checked project is available."))
     }
 
-    [<JsonRpcMethod("initialize", UseSingleObjectParameterDeserialization = true)>]
-    member _.Initialize(parameters: JsonElement) =
+    [<JsonRpcMethod("initialize")>]
+    member _.Initialize(parameters: JsonValue) =
         let root =
-            let mutable value = Unchecked.defaultof<JsonElement>
-            if parameters.TryGetProperty("rootUri", &value) && value.ValueKind = JsonValueKind.String then Wire.path (value.GetString())
-            else Directory.GetCurrentDirectory()
+            match Wire.optional "rootUri" parameters with
+            | Some (JsonValue.String value) -> Wire.path value
+            | _ -> Directory.GetCurrentDirectory()
         let project =
             if configuredProject <> "" then Path.GetFullPath configuredProject
             else
@@ -327,19 +341,19 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
                 previous)
             closeOwners previous
             lock gate (fun () -> session <- Some (EditorSession project)))
-        box {| capabilities =
-                   {| positionEncoding = "utf-16"
-                      textDocumentSync = {| openClose = true; change = 1 |}
-                      hoverProvider = true
-                      definitionProvider = true
-                      experimental = {| clefProofs = {| version = 1 |} |} |}
-               serverInfo = {| name = "Lattice (CCS)"; version = "0.1.0" |} |}
+        J.object [
+            "capabilities", J.object [
+                "positionEncoding", J.text "utf-16"
+                "textDocumentSync", J.object ["openClose", J.boolean true; "change", J.integer 1]
+                "hoverProvider", J.boolean true; "definitionProvider", J.boolean true
+                "experimental", J.object ["clefProofs", J.object ["version", J.integer 1]] ]
+            "serverInfo", J.object ["name", J.text "Lattice (CCS)"; "version", J.text "0.1.0"] ]
 
-    [<JsonRpcMethod("initialized", UseSingleObjectParameterDeserialization = true)>]
-    member _.Initialized(_parameters: JsonElement) = startCheck()
+    [<JsonRpcMethod("initialized")>]
+    member _.Initialized(_parameters: JsonValue) = startCheck()
 
-    [<JsonRpcMethod("textDocument/didOpen", UseSingleObjectParameterDeserialization = true)>]
-    member _.Open(parameters: JsonElement) =
+    [<JsonRpcMethod("textDocument/didOpen")>]
+    member _.Open(parameters: JsonValue) =
         let document = Wire.field "textDocument" parameters
         let file = Wire.path (Wire.text "uri" document)
         if Wire.text "languageId" document = "clef" && file.EndsWith(".clef", StringComparison.Ordinal) then
@@ -348,15 +362,14 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
                 versions <- Map.add file (Wire.number "version" document) versions
                 startCheck())
 
-    [<JsonRpcMethod("textDocument/didChange", UseSingleObjectParameterDeserialization = true)>]
-    member _.Change(parameters: JsonElement) =
+    [<JsonRpcMethod("textDocument/didChange")>]
+    member _.Change(parameters: JsonValue) =
         let document = Wire.field "textDocument" parameters
         let file = Wire.path (Wire.text "uri" document)
         let version = Wire.number "version" document
-        let changes = Wire.field "contentChanges" parameters |> fun v -> v.EnumerateArray() |> Seq.toArray
+        let changes = Wire.field "contentChanges" parameters |> J.asArray |> List.toArray
         if changes.Length <> 1 then raise (Wire.error -32602 "Lattice currently requires full-document synchronization.")
-        let mutable ranged = Unchecked.defaultof<JsonElement>
-        if changes[0].TryGetProperty("range", &ranged) then raise (Wire.error -32602 "Ranged edits were not negotiated.")
+        if Wire.optional "range" changes[0] |> Option.isSome then raise (Wire.error -32602 "Ranged edits were not negotiated.")
         lock gate (fun () ->
             match Map.tryFind file versions with
             | Some previous when version > previous ->
@@ -365,50 +378,51 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
                 startCheck()
             | _ -> ())
 
-    [<JsonRpcMethod("textDocument/didClose", UseSingleObjectParameterDeserialization = true)>]
-    member _.Close(parameters: JsonElement) =
+    [<JsonRpcMethod("textDocument/didClose")>]
+    member _.Close(parameters: JsonValue) =
         let file = Wire.field "textDocument" parameters |> Wire.text "uri" |> Wire.path
         lock gate (fun () ->
             sources <- Map.remove file sources
             versions <- Map.remove file versions
             startCheck())
 
-    [<JsonRpcMethod("workspace/didChangeWatchedFiles", UseSingleObjectParameterDeserialization = true)>]
-    member _.FilesChanged(_parameters: JsonElement) = startCheck()
+    [<JsonRpcMethod("workspace/didChangeWatchedFiles")>]
+    member _.FilesChanged(_parameters: JsonValue) = startCheck()
 
-    [<JsonRpcMethod("$/setTrace", UseSingleObjectParameterDeserialization = true)>]
-    member _.Trace(_parameters: JsonElement) = ()
+    [<JsonRpcMethod("$/setTrace")>]
+    member _.Trace(_parameters: JsonValue) = ()
 
-    [<JsonRpcMethod("textDocument/hover", UseSingleObjectParameterDeserialization = true)>]
-    member _.Hover(parameters: JsonElement) = task {
+    [<JsonRpcMethod("textDocument/hover")>]
+    member _.Hover(parameters: JsonValue) = task {
         let file = Wire.field "textDocument" parameters |> Wire.text "uri" |> Wire.path
         let position = Wire.field "position" parameters
         let! stamp, snapshot = current file None CancellationToken.None
         return lock gate (fun () ->
             if stamp <> generation then raise (Wire.changed())
             match session |> Option.bind (fun s -> s.TryHover(snapshot.Revision, file, Wire.number "line" position, Wire.number "character" position)) with
-            | None -> null
+            | None -> JsonValue.Null
             | Some hover ->
                 let title = match hover.Name with Some name -> name + ": " + hover.Type | None -> hover.Type
                 let facts = hover.ValueRange |> Option.map (fun r -> "\nRange: " + r) |> Option.defaultValue ""
-                box {| contents = {| kind = "plaintext"; value = title + facts |}; range = Wire.range hover.Range |})
+                J.object ["contents", J.object ["kind", J.text "plaintext"; "value", J.text (title + facts)]
+                          "range", Wire.range hover.Range])
     }
 
-    [<JsonRpcMethod("textDocument/definition", UseSingleObjectParameterDeserialization = true)>]
-    member _.Definition(parameters: JsonElement) = task {
+    [<JsonRpcMethod("textDocument/definition")>]
+    member _.Definition(parameters: JsonValue) = task {
         let file = Wire.field "textDocument" parameters |> Wire.text "uri" |> Wire.path
         let position = Wire.field "position" parameters
         let! stamp, snapshot = current file None CancellationToken.None
         return lock gate (fun () ->
             if stamp <> generation then raise (Wire.changed())
             session |> Option.bind (fun s -> s.TryHover(snapshot.Revision, file, Wire.number "line" position, Wire.number "character" position))
-            |> Option.bind (fun h -> h.Definition) |> Option.map Wire.location |> Option.defaultValue null)
+            |> Option.bind (fun h -> h.Definition) |> J.optional Wire.location)
     }
 
     /// Read-only startup projection; all order, source identity and pending
     /// facts were constructed in CCS. The transport performs no selection.
-    [<JsonRpcMethod("clef/programInitialization", UseSingleObjectParameterDeserialization = true)>]
-    member _.ProgramInitialization(parameters: JsonElement) = task {
+    [<JsonRpcMethod("clef/programInitialization")>]
+    member _.ProgramInitialization(parameters: JsonValue) = task {
         let document = Wire.field "textDocument" parameters
         let uri = Wire.text "uri" document
         let file = Wire.path uri
@@ -416,21 +430,22 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
         let! stamp, snapshot = current file (Some version) CancellationToken.None
         return lock gate (fun () ->
             if generation <> stamp || Map.tryFind file versions <> Some version then raise (Wire.changed())
-            let plan = snapshot.ProgramInitialization |> Option.map (fun value ->
-                box {| entry = Wire.node value.Entry; sourceEntry = Wire.node value.SourceEntry
-                       spineNodeId = value.SpineNodeId; entryCallNodeId = value.EntryCallNodeId
-                       initializers = value.Initializers |> List.map (fun row ->
-                           {| ordinal = row.Ordinal; ``module`` = Wire.node row.Module
-                              binding = Wire.node row.Binding; value = Wire.node row.Value
-                              requiresProgramStorage = row.RequiresProgramStorage; hasProgramAuthority = row.HasProgramAuthority |}) |})
-            box {| textDocument = {| uri = uri; version = version |}; checkGeneration = string stamp
-                   compilerIdentity = snapshot.CompilerIdentity; plan = plan |> Option.defaultValue null
-                   pending = snapshot.ProgramInitializationPending |> List.map (fun value ->
-                       {| site = Wire.node value.Site; sources = value.Sources |> List.map Wire.node; reason = value.Reason |}) |})
+            let plan = snapshot.ProgramInitialization |> J.optional (fun value ->
+                J.object ["entry", Wire.node value.Entry; "sourceEntry", Wire.node value.SourceEntry
+                          "spineNodeId", J.integer value.SpineNodeId; "entryCallNodeId", J.integer value.EntryCallNodeId
+                          "initializers", value.Initializers |> J.list (fun row ->
+                              J.object ["ordinal", J.integer row.Ordinal; "module", Wire.node row.Module
+                                        "binding", Wire.node row.Binding; "value", Wire.node row.Value
+                                        "requiresProgramStorage", J.boolean row.RequiresProgramStorage
+                                        "hasProgramAuthority", J.boolean row.HasProgramAuthority]) ])
+            J.object ["textDocument", J.object ["uri", J.text uri; "version", J.integer version]
+                      "checkGeneration", J.text (string stamp); "compilerIdentity", J.text snapshot.CompilerIdentity; "plan", plan
+                      "pending", snapshot.ProgramInitializationPending |> J.list (fun value ->
+                          J.object ["site", Wire.node value.Site; "sources", J.list Wire.node value.Sources; "reason", J.text value.Reason]) ])
     }
 
-    [<JsonRpcMethod("clef/proofs", UseSingleObjectParameterDeserialization = true)>]
-    member _.Proofs(parameters: JsonElement, cancellation: CancellationToken) = task {
+    [<JsonRpcMethod("clef/proofs")>]
+    member _.Proofs(parameters: JsonValue, cancellation: CancellationToken) = task {
         let document = Wire.field "textDocument" parameters
         let uri = Wire.text "uri" document
         let file = Wire.path uri
@@ -464,13 +479,13 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
             // A caller may stop waiting without cancelling another document's
             // identical query. An edit still cancels all work for this generation.
             let! result = work.WaitAsync(linked.Token)
-            return box {| id = obligation.Id; kind = obligation.Kind; logic = obligation.Logic
-                          statement = obligation.Statement; source = obligation.Source; refs = obligation.Refs
-                          premises = obligation.Premises |> List.map (fun p -> sprintf "%s: %s (%s, node %d)" (p.Name |> Option.defaultValue p.Kind) p.Type p.Kind p.NodeId)
-                          location = obligation.Range |> Option.map Wire.location |> Option.defaultValue null
-                          smtLib = obligation.SmtLib |> Option.toObj; queryHash = obligation.QueryHash |> Option.toObj
-                          missingPremises = obligation.MissingPremises
-                          status = {| phase = "source"; state = result.State; detail = result.Detail; solver = result.Solver |} |}
+            return J.object [
+                "id", J.text obligation.Id; "kind", J.text obligation.Kind; "logic", J.text obligation.Logic
+                "statement", J.text obligation.Statement; "source", J.text obligation.Source; "refs", J.list J.text obligation.Refs
+                "premises", obligation.Premises |> J.list (fun p -> J.text (sprintf "%s: %s (%s, node %d)" (p.Name |> Option.defaultValue p.Kind) p.Type p.Kind p.NodeId))
+                "location", J.optional Wire.location obligation.Range; "smtLib", J.optional J.text obligation.SmtLib
+                "queryHash", J.optional J.text obligation.QueryHash; "missingPremises", J.list J.text obligation.MissingPremises
+                "status", J.object ["phase", J.text "source"; "state", J.text result.State; "detail", J.text result.Detail; "solver", J.text result.Solver] ]
         }
         try
             linked.Token.ThrowIfCancellationRequested()
@@ -479,10 +494,9 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
                 // An empty inventory has no per-obligation wait to observe this.
                 linked.Token.ThrowIfCancellationRequested()
                 if generation <> stamp || Map.tryFind file versions <> Some version then raise (Wire.changed())
-                box {| textDocument = {| uri = uri; version = version |}
-                       checkGeneration = string stamp
-                       compilerIdentity = snapshot.CompilerIdentity
-                       obligations = obligations |})
+                J.object ["textDocument", J.object ["uri", J.text uri; "version", J.integer version]
+                          "checkGeneration", J.text (string stamp); "compilerIdentity", J.text snapshot.CompilerIdentity
+                          "obligations", J.array id obligations])
         with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
             return raise (Wire.changed())
     }
@@ -490,7 +504,7 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
     [<JsonRpcMethod("shutdown")>]
     member _.Shutdown() =
         stop()
-        null : obj
+        JsonValue.Null
 
     [<JsonRpcMethod("exit")>]
     member _.Exit() = rpc.Dispose()
