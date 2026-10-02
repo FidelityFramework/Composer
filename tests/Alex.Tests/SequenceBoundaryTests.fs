@@ -3,46 +3,8 @@ module Alex.Tests.SequenceBoundaryTests
 open Xunit
 open Clef.Compiler.NativeTypedTree.NativeTypes
 open Clef.Compiler.PSGSaturation.SemanticGraph.Types
-open Alex.Dialects.Core.Types
-open Alex.Traversal.TransferTypes
-open Alex.Traversal.NanopassArchitecture
-open Alex.Traversal.ScopeContext
 open Alex.Tests.Fixtures
 module Zipper = Alex.Traversal.PSGZipper
-
-let private observe (position: Zipper.PSGZipper) =
-    let operands = MLIRAccumulator.empty ()
-    MLIRAccumulator.bindNode position.Focus.Id (Arg 0) (TInt(IntWidth 1)) operands
-    let nodes, types = operands.NodeAssoc, operands.SSATypes
-    let rootScope = ref (ScopeContext.root ())
-    let scope = ref (ScopeContext.createChild rootScope.Value FunctionLevel)
-    let originalRoot, originalScope = rootScope.Value, scope.Value
-    let visited = ref Set.empty
-    let ctx: WitnessContext =
-        { Coeffects = coeffects position.Graph 64
-          Accumulator = operands; RootAccumulator = operands
-          ScopeContext = scope; RootScopeContext = rootScope
-          Graph = position.Graph; Zipper = position
-          GlobalVisited = visited; TraversalVisited = visited }
-    let output = Alex.Witnesses.SeqWitness.nanopass.Witness ctx position.Focus
-    Assert.Empty(output.InlineOps)
-    Assert.Empty(output.TopLevelOps)
-    Assert.Same(position.Graph, ctx.Graph)
-    Assert.Same(position.Graph.Nodes, ctx.Graph.Nodes)
-    Assert.Same(position.Graph.ObligationSources, ctx.Graph.ObligationSources)
-    Assert.Same(position, ctx.Zipper)
-    Assert.Same(position.Path, ctx.Zipper.Path)
-    Assert.Same(nodes, operands.NodeAssoc)
-    Assert.Same(types, operands.SSATypes)
-    Assert.Same(originalRoot, rootScope.Value)
-    Assert.Same(originalScope, scope.Value)
-    Assert.Empty(visited.Value)
-    Assert.Empty(operands.AllOps)
-    Assert.Empty(operands.Errors)
-    Assert.Empty(operands.EmittedGlobals)
-    Assert.Empty(operands.EmittedStaticGlobals)
-    Assert.Empty(operands.PendingStaticGlobals)
-    output.Result
 
 let private retainedYield (graph: SemanticGraph) owner site =
     let generator = match graph.Nodes[owner].Kind with
@@ -71,12 +33,12 @@ let private retainedYield (graph: SemanticGraph) owner site =
     Assert.Equal(psg owner, frame.Owner)
     Assert.Equal(psg generator, frame.Generator)
     Assert.Contains(state, frame.ResumeStates)
-    Assert.False(revision.Nodes[psg site].IsReachable)
-    // The raw Yield is retained source history tied to the current machine
-    // above. Its old Parent chain is not an executable zipper path. Observe
-    // that actual resident node directly: provenance and even a recalled SSA
-    // cannot authorize replaying it or reconstructing its continuation.
-    Zipper.create revision (psg site) |> require "Missing retained source yield"
+    Assert.False(graph.Nodes[site].IsReachable)
+    // The raw Yield remains source history tied to the current machine above.
+    // It supplies no body or occurrence account to a passive reader.
+    Assert.False(revision.Nodes.ContainsKey(psg site))
+    Assert.False(revision.SourceReadings.Contexts.ContainsKey(psg site))
+    Assert.True((Zipper.create revision (psg site)).IsNone)
 
 [<Fact>]
 let ``checked delegation retains origin and ownership without authorizing frame-less witnessing`` () =
@@ -114,12 +76,7 @@ let main _ = ignore outer; 0
             | kind -> failwithf "Delegated yield has no sequence owner: %A" kind
             owner
         | sources -> failwithf "Delegated yield lost its owner/generator: %A" sources
-    let position = retainedYield graph owner origin.Target
-    Assert.Empty(position.Path)
-    match observe position with
-    | TRError diagnostic ->
-        Assert.Equal("Yield requires Baker-settled suspension segments, frame and resumption; delimiter ownership alone is insufficient", diagnostic.Message)
-    | result -> failwithf "Ownership and delegation provenance authorized an unsettled frame: %A" result
+    retainedYield graph owner origin.Target
 
 [<Fact>]
 let ``checked guarded loop retains evaluation facts without authorizing frame-less witnessing`` () =
@@ -171,9 +128,4 @@ let main _ = ignore (outer true); 0
         flow loop.Id (EvaluationPort.OperandExit 0) (EvaluationPort.OperandEntry 1) EvaluationTransfer.WhenTrue |> ignore
         flow loop.Id (EvaluationPort.OperandExit 0) EvaluationPort.Ready EvaluationTransfer.WhenFalse |> ignore
     | _ -> failwith "Missing loop"
-    let position = retainedYield graph owner site.Id
-    Assert.Empty(position.Path)
-    match observe position with
-    | TRError diagnostic ->
-        Assert.Equal("Yield requires Baker-settled suspension segments, frame and resumption; delimiter ownership alone is insufficient", diagnostic.Message)
-    | result -> failwithf "Local evaluation contracts authorized an unsettled frame: %A" result
+    retainedYield graph owner site.Id

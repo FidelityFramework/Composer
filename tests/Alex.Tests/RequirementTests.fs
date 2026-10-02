@@ -10,6 +10,16 @@ open Alex.Traversal.ScopeContext
 open Alex.Tests.Fixtures
 module Zipper = Alex.Traversal.PSGZipper
 
+// The component's physical target is explicit. Its bool/unit participants need
+// no source integer representation offer or runtime/storage declaration.
+let private platform : PlatformContext =
+    { PlatformId = "requirement-component"; Dimensions = Map.ofList ["Pointer", 64; "Register", 64]
+      Representations = Map.empty; EndpointReturns = Map.empty
+      PlatformLibraryPath = None; PlatformDescription = None; PlatformArchitecture = None; PlatformOS = None
+      PlatformSourcePaths = Set.empty; Predicates = Map.empty; FreestandingStartup = None
+      SubstrateKind = None; RuntimeModel = None; AvailableMemorySpaces = []; DefaultMemorySpace = None
+      ClockFrequencyMhz = None; NsPerWeightUnit = None }
+
 let fixture () =
     let builder = NodeBuilder()
     let condition = builder.Create(SemanticKind.PatternBinding "condition", Types.boolType, dummyRange)
@@ -17,7 +27,7 @@ let fixture () =
     let required = builder.Create(SemanticKind.Require(condition.Id, "Pattern match failed"), Types.unitType, dummyRange)
     let frontier = builder.Create(SemanticKind.Sequential [required.Id; body.Id], Types.unitType, dummyRange)
     let root = builder.Create(SemanticKind.Sequential [frontier.Id], Types.unitType, dummyRange)
-    let raw = builder.Build []
+    let raw = builder.BuildWithPlatform([], platform)
     let row =
         { Sources = [required.Id; condition.Id; body.Id]; Target = frontier.Id
           Class = EdgeClass.Provenance; Role = EdgeRole.MatchRequirement; Ordinal = 1 }

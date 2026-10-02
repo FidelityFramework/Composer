@@ -70,12 +70,25 @@ open Alex.Tests.Fixtures
 module Zipper = Alex.Traversal.PSGZipper
 module SequenceValues = Alex.Traversal.SequenceOperands
 
-let private context graph occurrence accumulator =
+/// Observe every occurrence Baker authorized; never choose a path for a shared
+/// identity or derive one from the retained native graph.
+let private positions (graph: Fidelity.PSG.Revision) identity =
+    let paths = graph.SourceReadings.Contexts.TryFind identity |> require "Missing published program occurrence contexts"
+    Assert.NotEmpty paths
+    paths |> List.map (fun path ->
+        Zipper.createAt graph identity path |> require "Published program occurrence account was refused")
+
+let private references (graph: Fidelity.PSG.Revision) binding =
+    let uses = graph.SourceReadings.BindingUses |> Map.toList |> List.filter (fun (_, account) -> account.Binding = binding)
+    Assert.NotEmpty uses
+    uses |> List.collect (fun (identity, _) -> positions graph identity)
+
+let private context graph position accumulator =
     let scope = ref (Alex.Traversal.ScopeContext.ScopeContext.root ())
     let visited = ref Set.empty
     { Coeffects = coeffects graph 64; Accumulator = accumulator; RootAccumulator = accumulator
       ScopeContext = scope; RootScopeContext = scope; Graph = graph
-      Zipper = Zipper.create graph occurrence |> require "Missing program sequence occurrence"
+      Zipper = position
       GlobalVisited = visited; TraversalVisited = visited }
 
 [<Fact>]
@@ -86,15 +99,12 @@ let ``program references read exact template code and allocation without replayi
     for name in ["first"; "second"; "alias"] do
         let binding = SequenceProgramFixture.binding name graph
         let instance = SequenceProgramFixture.instance graph name
-        let references = graph.Nodes.Values |> Seq.filter (fun node ->
-            node.IsReachable && match node.Kind with SemanticKind.VarRef(_, Some source) -> source = binding.Id | _ -> false) |> Seq.toList
-        Assert.NotEmpty references
-        for reference in references do
+        for position in references revision (psg binding.Id) do
             let accumulator = MLIRAccumulator.empty ()
-            let ctx = context revision (psg reference.Id) accumulator
+            let ctx = context revision position accumulator
             let output = Alex.Witnesses.VarRefWitness.nanopass.Witness ctx ctx.Zipper.Focus
             let sequence = match output.Result with TRSequence sequence -> sequence | other -> failwithf "Missing sequence pair: %A %A" other output.InlineOps
-            MLIRAccumulator.bindSequence (psg reference.Id) sequence accumulator |> Result.defaultWith failwith
+            MLIRAccumulator.bindSequence position.Focus.Id sequence accumulator |> Result.defaultWith failwith
             match output.InlineOps with
             | [MLIROp.MemRefOp(MemRefOp.GetGlobal(_, name, _)); MLIROp.FuncOp _] ->
                 Assert.Equal(Alex.Patterns.MemoryPatterns.staticValueName (psg instance.Allocation), name)
@@ -109,24 +119,28 @@ let ``program binding forwards the actual witnessed pair without allocation or r
     let binding = SequenceProgramFixture.binding "first" graph
     let source = binding.Children |> List.exactlyOne |> psg
     let graph = publish graph
-    let accumulator = MLIRAccumulator.empty ()
-    let sourceCtx = context graph source accumulator
-    let shape = SequenceValues.project sourceCtx source |> Result.defaultWith failwith
-    let code = { SSA = Arg 0; Type = SequenceValues.functionType shape }
-    let environment = { SSA = Arg 1; Type = SequenceValues.environmentType shape }
-    let value = SequenceValues.create shape code environment |> Result.defaultWith failwith
-    MLIRAccumulator.bindSequence source value accumulator |> Result.defaultWith failwith
-    let ctx = context graph (psg binding.Id) accumulator
-    let output = Alex.Witnesses.BindingWitness.nanopass.Witness ctx ctx.Zipper.Focus
-    match output.Result with
-    | TRSequence actual ->
-        Assert.Equal(code, SequenceValues.code actual)
-        Assert.Equal(environment, SequenceValues.environment actual)
-        MLIRAccumulator.bindSequence (psg binding.Id) actual accumulator |> Result.defaultWith failwith
-    | other -> failwithf "Missing actual initialized pair: %A %A" other output.InlineOps
-    Assert.Empty output.InlineOps
-    Assert.Empty output.TopLevelOps
-    Assert.Empty(MLIRAccumulator.drainPendingStaticGlobals accumulator)
+    for position in positions graph (psg binding.Id) do
+        let accumulator = MLIRAccumulator.empty ()
+        Assert.Equal<Fidelity.PSG.NodeId list>([source], position.Focus.Children)
+        let initializer = Zipper.down 0 position |> require "Missing published sequence initializer occurrence"
+        Assert.Equal(source, initializer.Focus.Id)
+        let sourceCtx = context graph initializer accumulator
+        let shape = SequenceValues.project sourceCtx source |> Result.defaultWith failwith
+        let code = { SSA = Arg 0; Type = SequenceValues.functionType shape }
+        let environment = { SSA = Arg 1; Type = SequenceValues.environmentType shape }
+        let value = SequenceValues.create shape code environment |> Result.defaultWith failwith
+        MLIRAccumulator.bindSequence source value accumulator |> Result.defaultWith failwith
+        let ctx = context graph position accumulator
+        let output = Alex.Witnesses.BindingWitness.nanopass.Witness ctx ctx.Zipper.Focus
+        match output.Result with
+        | TRSequence actual ->
+            Assert.Equal(code, SequenceValues.code actual)
+            Assert.Equal(environment, SequenceValues.environment actual)
+            MLIRAccumulator.bindSequence (psg binding.Id) actual accumulator |> Result.defaultWith failwith
+        | other -> failwithf "Missing actual initialized pair: %A %A" other output.InlineOps
+        Assert.Empty output.InlineOps
+        Assert.Empty output.TopLevelOps
+        Assert.Empty(MLIRAccumulator.drainPendingStaticGlobals accumulator)
 
 [<Theory>]
 [<InlineData("storage")>]
@@ -137,8 +151,6 @@ let ``program sequence references refuse changed authority or occurrence without
     let original = SequenceProgramFixture.direct ()
     let originalRevision = publish original
     let binding = SequenceProgramFixture.binding "first" original
-    let reference = original.Nodes.Values |> Seq.find (fun node ->
-        node.IsReachable && match node.Kind with SemanticKind.VarRef(_, Some source) -> source = binding.Id | _ -> false)
     let graph =
         match defect with
         | "storage" -> { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.SequenceProgramStorage) }
@@ -166,21 +178,23 @@ let ``program sequence references refuse changed authority or occurrence without
                     Startup = if defect = "startup" then None else storage.Startup }
             { originalRevision with Emission = { originalRevision.Emission with Storage = withdrawn } }
         | _ -> originalRevision
-    let accumulator = MLIRAccumulator.empty ()
-    let originalCtx = context revision (psg reference.Id) accumulator
-    let ctx = if defect = "foreign-graph" then { originalCtx with Graph = { graph with Edges = List.rev graph.Edges } |> prepareSource |> publish } else originalCtx
-    let position = if defect = "foreign-focus" then Zipper.create revision (psg binding.Id) |> Option.get else ctx.Zipper
-    match matchAt (Alex.Patterns.SequencePatterns.pProgramSequenceReference ctx (psg binding.Id)) position 64 accumulator with
-    | Result.Error reason ->
-        if defect = "storage" || defect = "startup" then
-            Assert.Contains("Program sequence lacks its source-published instance and storage authority.", reason)
-    | result -> failwithf "Expected source authority refusal: %A" result
-    Assert.Empty accumulator.AllOps
-    Assert.Empty accumulator.NodeAssoc
-    Assert.Empty accumulator.SequenceAssoc
-    Assert.Empty accumulator.SSATypes
-    Assert.Empty accumulator.EmittedDefinitions
-    Assert.Empty accumulator.EmittedStaticGlobals
-    Assert.Empty(MLIRAccumulator.drainPendingStaticGlobals accumulator)
-    Assert.Empty ctx.TraversalVisited.Value
-    Assert.Empty ctx.GlobalVisited.Value
+    for reference in references revision (psg binding.Id) do
+        let accumulator = MLIRAccumulator.empty ()
+        let originalCtx = context revision reference accumulator
+        let ctx = if defect = "foreign-graph" then { originalCtx with Graph = { graph with Edges = List.rev graph.Edges } |> prepareSource |> publish } else originalCtx
+        let observed = if defect = "foreign-focus" then positions revision (psg binding.Id) else [ctx.Zipper]
+        for position in observed do
+            match matchAt (Alex.Patterns.SequencePatterns.pProgramSequenceReference ctx (psg binding.Id)) position 64 accumulator with
+            | Result.Error reason ->
+                if defect = "storage" || defect = "startup" then
+                    Assert.Contains("Program sequence lacks its source-published instance and storage authority.", reason)
+            | result -> failwithf "Expected source authority refusal: %A" result
+            Assert.Empty accumulator.AllOps
+            Assert.Empty accumulator.NodeAssoc
+            Assert.Empty accumulator.SequenceAssoc
+            Assert.Empty accumulator.SSATypes
+            Assert.Empty accumulator.EmittedDefinitions
+            Assert.Empty accumulator.EmittedStaticGlobals
+            Assert.Empty(MLIRAccumulator.drainPendingStaticGlobals accumulator)
+            Assert.Empty ctx.TraversalVisited.Value
+            Assert.Empty ctx.GlobalVisited.Value

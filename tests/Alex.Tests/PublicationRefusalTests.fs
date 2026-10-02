@@ -6,10 +6,10 @@ module Alex.Tests.PublicationRefusalTests
 // and the compiler service refused to publish a fixture after a change. The Alex
 // repository holds no compiler service, so those assertions are kept here.
 //
-// Each test builds the fixture of commit 896ef98 unchanged with the NodeBuilder of
-// the compiler service. A test of a refusal first requires that the compiler service
-// accepts the fixture as built. It then applies the change of commit 896ef98 and
-// requires the refusal with the reason fragment of commit 896ef98.
+// Each finite fixture states its resolved declarations, resident participants and
+// physical widths explicitly. A refusal test first requires source preparation and
+// publication of that fixture, then changes the relevant premise and requires the
+// owning diagnostic. These fixtures do not establish whole-language conformance.
 //
 // A fixture that the compiler service refuses as built has no test here, because a
 // refusal of its changed copy would not show that the change caused it.
@@ -23,6 +23,17 @@ module Carriers = Clef.Compiler.PSGSaturation.SemanticGraph.CallableCarriers
 module Flows = Clef.Compiler.PSGSaturation.SemanticGraph.CallableFlows
 module Storage = Clef.Compiler.PSGSaturation.SemanticGraph.MutableCallableStorage
 module Emission = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
+
+// These component fixtures use the 64-bit physical forms their tests inspect.
+// Bool/unit and explicitly Fixed64 reals need no invented integer offers, source
+// representation declaration, runtime or program storage authority.
+let private platform : PlatformContext =
+    { PlatformId = "publication-component"; Dimensions = Map.ofList ["Pointer", 64; "Register", 64]
+      Representations = Map.empty; EndpointReturns = Map.empty
+      PlatformLibraryPath = None; PlatformDescription = None; PlatformArchitecture = None; PlatformOS = None
+      PlatformSourcePaths = Set.empty; Predicates = Map.empty; FreestandingStartup = None
+      SubstrateKind = None; RuntimeModel = None; AvailableMemorySpaces = []; DefaultMemorySpace = None
+      ClockFrequencyMhz = None; NsPerWeightUnit = None }
 
 /// The compiler service accepts the graph as built. It publishes the graph, and it
 /// prepares the graph again through the steps that Fixtures.refusePublication applies
@@ -71,7 +82,7 @@ module private CallableFlow =
                                                      [], None, LambdaContext.RegularClosure), entryType, dummyRange)
         let main = builder.Create(SemanticKind.Binding("main", false, false, Some DeclRoot.EntryPoint), entryType, dummyRange, children = [entry.Id])
         builder.SetParent(entry.Id, main.Id)
-        let raw, startupErrors = Clef.Compiler.Nanopass.ProgramInitialization.normalize [main.Id] (builder.Build [main.Id, DeclRoot.EntryPoint])
+        let raw, startupErrors = Clef.Compiler.Nanopass.ProgramInitialization.normalize [main.Id] (builder.BuildWithPlatform([main.Id, DeclRoot.EntryPoint], platform))
         Assert.Empty startupErrors
         let raw = Clef.Compiler.Nanopass.OrdinaryDemand.normalize raw
         let carriers, _ = Carriers.settle { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty } raw
@@ -110,7 +121,7 @@ module private CallableSymbol =
             builder.SetParent(argument.Id, call.Id)
             { Binding = binding.Id; Lambda = fn.Id; Argument = argument.Id; Reference = reference.Id; Call = call.Id }
         let first, second = callable (), callable ()
-        let raw = builder.Build []
+        let raw = builder.BuildWithPlatform([], platform)
         let codata =
             if saturated then
                 let calls =
@@ -127,16 +138,48 @@ module private CallableSymbol =
 /// The fixtures of CallableOperandTests that are built on the fixture which stays in
 /// that file.
 module private CallableOperand =
-    let fixture captured = Alex.Tests.CallableOperandTests.fixture captured
+    /// Adapt the carrier-projector participants to a source publication fixture.
+    /// A resolved use names a declaration; the closure value remains the distinct
+    /// resident environment owner and retains its existing capture provenance.
+    let fixture captured =
+        let carrierFixture = Alex.Tests.CallableOperandTests.fixture captured
+        let raw = { carrierFixture.Graph with Platform = Some platform }
+        if not captured then
+            { carrierFixture with Graph = prepareSource raw }, carrierFixture.Owner
+        else
+            let builder = NodeBuilder()
+            let declaration =
+                builder.Create(SemanticKind.Binding("capturedCode", false, false, None), raw.Nodes[carrierFixture.Owner].Type,
+                               dummyRange, children = [carrierFixture.Owner])
+            let reference id =
+                { raw.Nodes[id] with Kind = SemanticKind.VarRef("capturedCode", Some declaration.Id) }
+            let owner = { raw.Nodes[carrierFixture.Owner] with Parent = Some declaration.Id }
+            let nodes =
+                raw.Nodes.Add(declaration.Id, declaration).Add(owner.Id, owner)
+                    .Add(carrierFixture.Alias, reference carrierFixture.Alias).Add(carrierFixture.Other, reference carrierFixture.Other)
+            let known = carrierFixture.Inputs.Known[carrierFixture.Owner]
+            let inputs =
+                { carrierFixture.Inputs with
+                    Known = carrierFixture.Inputs.Known.Add(declaration.Id, known)
+                    Origins = carrierFixture.Inputs.Origins.Add(declaration.Id, carrierFixture.Owner) }
+            let raw = { raw with Nodes = nodes }
+            let carriers, residuals = Carriers.settle inputs raw
+            Assert.Empty residuals
+            let graph =
+                { raw with Codata = lazy { raw.Codata.Value with
+                                            CallableCarriers = carriers; KnownCallables = inputs.Known
+                                            EnvironmentOrigins = inputs.Origins } }
+                |> prepareSource
+            { carrierFixture with Graph = graph; Inputs = inputs }, declaration.Id
 
     let higherOrder captured returnsCallable =
-        let fixture = fixture captured
+        let fixture, declaration = fixture captured
         let builder = NodeBuilder()
         let callableType = fixture.Graph.Nodes[fixture.Owner].Type
         let parameterType = if returnsCallable then Types.boolType else callableType
         let parameter = builder.Create(SemanticKind.PatternBinding "input", parameterType, dummyRange)
         let body =
-            if returnsCallable then builder.Create(SemanticKind.VarRef("returned", Some fixture.Owner), callableType, dummyRange)
+            if returnsCallable then builder.Create(SemanticKind.VarRef("returned", Some declaration), callableType, dummyRange)
             else
                 // This fixture tests transported callable components. Its formal is
                 // demanded, because an unused argument is lawfully omitted.
@@ -189,7 +232,7 @@ module private CallableOperand =
     /// Component fixture for a checker-quantified, representation-neutral measure.
     /// The code and capture layout stay shared. Each alias retains its exact unit.
     let measuredFixture () =
-        let existing = fixture true
+        let existing, oldDeclaration = fixture true
         let graph = existing.Graph
         let variable = Clef.Compiler.NativeTypedTree.UnionFind.freshMeasureVar (Some "u")
         let parameter = Clef.Compiler.NativeTypedTree.UnionFind.measureCellOf variable
@@ -224,14 +267,14 @@ module private CallableOperand =
                                                           SchemeMetadata.Declaration, MetadataValue.Type scheme
                                                           SchemeMetadata.argument 0, MetadataValue.Type(NativeType.TMeasure dimension)] }
         let nodes =
-            graph.Nodes.Add(code.Id, code).Add(owner.Id, owner).Add(declarationId, declaration)
+            graph.Nodes.Remove(oldDeclaration).Add(code.Id, code).Add(owner.Id, owner).Add(declarationId, declaration)
                 .Add(argument, { graph.Nodes[argument] with Type = measured measure })
                 .Add(body, { graph.Nodes[body] with Type = measured measure })
                 .Add(existing.Alias, alias existing.Alias "m")
                 .Add(existing.Other, alias existing.Other "s")
         let inputs =
-            { existing.Inputs with Known = existing.Inputs.Known.Add(declarationId, existing.Inputs.Known[owner.Id])
-                                   Origins = existing.Inputs.Origins.Add(declarationId, owner.Id) }
+            { existing.Inputs with Known = existing.Inputs.Known.Remove(oldDeclaration).Add(declarationId, existing.Inputs.Known[owner.Id])
+                                   Origins = existing.Inputs.Origins.Remove(oldDeclaration).Add(declarationId, owner.Id) }
         let raw = { graph with Nodes = nodes }
         let carriers, residuals = Carriers.settle inputs raw
         Assert.Empty residuals
@@ -296,7 +339,7 @@ module private CallableTransport =
             { Layouts = if captured then Map.ofList [owner.Id, layout] else Map.empty
               Origins = if captured then (formal.Id :: ids) |> List.map (fun id -> id, owner.Id) |> Map.ofList else Map.empty
               Known = if captured then ids |> List.map (fun id -> id, { Implementation = implementation.Id; EnvironmentOwner = owner.Id }) |> Map.ofList else Map.empty }
-        let raw = builder.Build []
+        let raw = builder.BuildWithPlatform([], platform)
         let edges =
             if captured then
                 [{ Class = EdgeClass.Provenance; Role = EdgeRole.EnvironmentFormal; Sources = [owner.Id; implementation.Id]; Target = formal.Id; Ordinal = 0 }
@@ -340,7 +383,7 @@ module private CallableTransport =
         let root = builder.Create(SemanticKind.Sequential [declaration.Id; application.Id], Types.boolType, dummyRange, children = [declaration.Id; application.Id])
         builder.SetParent(declaration.Id, root.Id)
         builder.SetParent(application.Id, root.Id)
-        let raw = builder.Build []
+        let raw = builder.BuildWithPlatform([], platform)
         let carriers, residuals = Carriers.settle { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty } raw
         Assert.Empty residuals
         let graph = { raw with Codata = lazy { raw.Codata.Value with CallableCarriers = carriers } } |> prepareSource
@@ -376,7 +419,7 @@ module private MutableClosure =
         let root = builder.Create(SemanticKind.Sequential
                                     [firstCode.Id; secondCode.Id; cell.Id; snapshot.Id; assignment.Id
                                      latestRead.Id; snapshotRead.Id; immutableFunction.Id], functionType, dummyRange)
-        let raw = builder.Build []
+        let raw = builder.BuildWithPlatform([], platform)
         let carriers, residuals = Carriers.settle { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty } raw
         Assert.Empty residuals
         let storage = Storage.settle carriers Map.empty raw
@@ -415,7 +458,7 @@ module private LambdaOccurrence =
         let dependency, dependencyLambda = makeFunction "dependency" []
         let middle, _ = makeFunction "middle" [dependency]
         let caller, callerLambda = makeFunction "caller" [middle; dependency]
-        let raw = builder.Build []
+        let raw = builder.BuildWithPlatform([], platform)
         let graph =
             if structuralOccurrence then
                 let bodyId =
@@ -509,7 +552,7 @@ let ``the compiler service refuses to publish a higher order callable whose carr
 
 [<Fact>]
 let ``the compiler service refuses to publish a carrier that names another implementation of equal shape`` () =
-    let fixture = CallableOperand.fixture false
+    let fixture, _ = CallableOperand.fixture false
     accepted fixture.Graph |> ignore
     let builder = NodeBuilder()
     let original = fixture.Graph.Nodes[fixture.Implementation]
@@ -611,7 +654,7 @@ let ``the compiler service settles the carriers of a dependency chain with no re
 let ``the compiler service reads a copied projection and refuses to publish an invalidated one`` () =
     let builder = NodeBuilder()
     builder.Create(SemanticKind.Literal(NativeLiteral.Bool true), Types.boolType, dummyRange) |> ignore
-    let original = builder.Build [] |> prepareSource |> accepted
+    let original = builder.BuildWithPlatform([], platform) |> prepareSource |> accepted
     let copied = { original with Nodes = original.Nodes }
     Assert.True(Result.isOk(Emission.tryRead copied))
     let graph = unpublished copied

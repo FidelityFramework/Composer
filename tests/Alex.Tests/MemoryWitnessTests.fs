@@ -28,7 +28,7 @@ let private source = lazy (
         | _ -> None) |> Seq.toList
     Assert.NotEmpty extents
     // Published once: every witness in this file receives this revision.
-    graph, Fixtures.publishWith graph.Platform.Value graph, extents)
+    graph, Fixtures.publish graph, extents)
 
 let private context graph site operands =
     let position = Zipper.create graph site |> Fixtures.require "Missing memory occurrence"
@@ -206,7 +206,7 @@ let private checkedPrograms =
         let memory = Publication.tryMemory graph |> Result.defaultWith failwith |> Published.mapMemoryWitnessProjection
         // Published once per program: the proof, the witnessing and every
         // component witness receive this revision.
-        Fixtures.publishWith graph.Platform.Value graph,memory)) |> Map.ofList
+        Fixtures.publish graph,memory)) |> Map.ofList
 
 let private witnessedPrograms =
     checkedPrograms |> Map.map (fun _ checkedSource -> lazy (

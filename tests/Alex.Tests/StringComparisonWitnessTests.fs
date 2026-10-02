@@ -79,7 +79,7 @@ let ``actual registry witnesses source string comparison lengths guards and byte
         Assert.DoesNotContain(view.ExtentSource, origins.Keys)
     let reads = memory.Operations.Values |> Seq.choose (function MemoryWitnessOperation.ArrayAccess read -> Some read | _ -> None) |> Seq.toList
     Assert.Equal((if lengthOnly then 0 else 2),reads.Length)
-    let revision = Fixtures.publishWith graph.Platform.Value graph
+    let revision = Fixtures.publish graph
     let proof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
     let witnessed,_ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
@@ -119,7 +119,7 @@ let ``actual registry witnesses source string extents through callable forms`` f
     let extents = memory.Operations.Values |> Seq.choose (function MemoryWitnessOperation.BufferExtent extent -> Some extent | _ -> None) |> Seq.toList
     Assert.NotEmpty extents
     Assert.Contains(extents,fun extent -> extent.Extent.StaticOrigins.IsEmpty)
-    let revision = Fixtures.publishWith graph.Platform.Value graph
+    let revision = Fixtures.publish graph
     let proof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
     let witnessed,_ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith

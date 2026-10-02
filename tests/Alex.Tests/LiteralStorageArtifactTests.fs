@@ -83,7 +83,7 @@ let private compileText (text: string) : Compiled =
         Assert.Empty errors
         let graph = checkedProject.CheckResult.Graph
         let platformContext = Core.CCS.Integration.platformContext checkedProject.CheckResult |> Option.defaultWith (fun () -> failwith "No platform context")
-        let revision = Core.Witnessing.publish platformContext graph |> good
+        let revision = Core.Witnessing.publish graph |> good
         let sourceProof = Core.ProofDispatch.dischargeSource revision None |> good
         let witnessed, _ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> good
         let output = Path.Combine(directory, "literal_storage")

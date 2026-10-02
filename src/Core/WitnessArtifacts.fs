@@ -302,9 +302,10 @@ let write path (catalog: Catalog) =
                definitions = unit.Definitions |> List.map (fun row ->
                    {| symbol = definitionSymbol row.Operation |> Option.defaultValue "<opaque-target-unit>"
                       sourceNode = NodeId.value row.Occurrence.Focus.Id
-                      traversalRoot = NodeId.value row.Occurrence.Anchor.Id
-                      path = row.Occurrence.Path |> List.map (fun (parent, left, right) ->
-                          {| parent = NodeId.value parent.Id; left = List.map NodeId.value left; right = List.map NodeId.value right |}) |})
+                      traversalRoot = NodeId.value row.Occurrence.Anchor
+                      path = row.Occurrence.Path |> List.map (fun frame ->
+                          {| parent = NodeId.value frame.Parent; port = string frame.Port
+                             ordinal = frame.Ordinal; extent = frame.Extent; stamp = frame.Stamp |}) |})
                imports = unit.Imports |> List.map (fun row ->
                    {| symbol = row.Symbol; arguments = List.map string row.Arguments; results = List.map string row.Results
                       sourceBoundary = row.Boundary |> Option.map (fun declaration ->

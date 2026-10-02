@@ -12,6 +12,19 @@ open Alex.Tests.Fixtures
 module Startup = Clef.Compiler.PSGSaturation.SemanticGraph.ProgramInitialization
 module Zipper = Alex.Traversal.PSGZipper
 
+/// A component observes exact source-authored paths, including every declared
+/// alternative of a shared identity. Observation never writes these accounts.
+let private positions (graph: Fidelity.PSG.Revision) identity =
+    let paths = graph.SourceReadings.Contexts.TryFind identity |> require "Missing published program occurrence contexts"
+    Assert.NotEmpty paths
+    paths |> List.map (fun path ->
+        Zipper.createAt graph identity path |> require "Published program occurrence account was refused")
+
+let private references (graph: Fidelity.PSG.Revision) binding =
+    let uses = graph.SourceReadings.BindingUses |> Map.toList |> List.filter (fun (_, account) -> account.Binding = binding)
+    Assert.NotEmpty uses
+    uses |> List.collect (fun (identity, _) -> positions graph identity)
+
 let private fixture () =
     let file = System.IO.Path.GetFullPath "program-value-pattern.clef"
     let integer: NumericRepresentation =
@@ -76,23 +89,23 @@ let private withoutValueAuthority
 let ``program slot initialization consumes the declared writable authority`` () =
     let source, binding = fixture ()
     let graph, binding = publish source, psg binding
-    let accumulator = MLIRAccumulator.empty ()
-    let focus = Zipper.create graph binding |> require "Missing slot fixture"
-    let ty = TInt(IntWidth 1)
-    let ops =
-        match matchAt (pGlobalSlotInit binding "program_slot" (Arg 0) ty) focus 64 accumulator with
-        | Result.Ok ((ops, TRValue _), _) -> ops
-        | result -> failwithf "Program slot initialization failed: %A" result
-    let globals = MLIRAccumulator.drainPendingStaticGlobals accumulator
-    Assert.Single globals |> ignore
-    let zero = V(-2, 0)
-    let resultType = TInt(IntWidth 32)
-    let body = ops @ [MLIROp.ArithOp(ArithOp.ConstI(zero, 0L, resultType)); MLIROp.FuncOp(FuncOp.Return([{ SSA = zero; Type = resultType }]))]
-    let functionOp = MLIROp.FuncOp(FuncOp.FuncDef("initialize_program_slot", [Arg 0, ty], [resultType], body, FuncVisibility.Public))
-    let source = Alex.Dialects.Core.Serialize.moduleToString (Ok 64) "program_slot_component" (globals @ [functionOp])
-    let verified = Alex.Tests.Fixtures.mlirOpt ["--verify-each"] source
-    Assert.Contains("memref.global", verified)
-    Assert.Contains("memref.store", verified)
+    for focus in positions graph binding do
+        let accumulator = MLIRAccumulator.empty ()
+        let ty = TInt(IntWidth 1)
+        let ops =
+            match matchAt (pGlobalSlotInit binding "program_slot" (Arg 0) ty) focus 64 accumulator with
+            | Result.Ok ((ops, TRValue _), _) -> ops
+            | result -> failwithf "Program slot initialization failed: %A" result
+        let globals = MLIRAccumulator.drainPendingStaticGlobals accumulator
+        Assert.Single globals |> ignore
+        let zero = V(-2, 0)
+        let resultType = TInt(IntWidth 32)
+        let body = ops @ [MLIROp.ArithOp(ArithOp.ConstI(zero, 0L, resultType)); MLIROp.FuncOp(FuncOp.Return([{ SSA = zero; Type = resultType }]))]
+        let functionOp = MLIROp.FuncOp(FuncOp.FuncDef("initialize_program_slot", [Arg 0, ty], [resultType], body, FuncVisibility.Public))
+        let source = Alex.Dialects.Core.Serialize.moduleToString (Ok 64) "program_slot_component" (globals @ [functionOp])
+        let verified = Alex.Tests.Fixtures.mlirOpt ["--verify-each"] source
+        Assert.Contains("memref.global", verified)
+        Assert.Contains("memref.store", verified)
 
 [<Theory>]
 [<InlineData(false)>]
@@ -113,15 +126,15 @@ let ``missing or mismatched authority preserves slot intent and emits no storage
     let graph =
         publish source
         |> withoutValueAuthority (fun edge -> if malformed then Some { edge with Sources = List.rev edge.Sources } else None)
-    let accumulator = MLIRAccumulator.empty ()
-    let focus = Zipper.create graph binding |> require "Missing slot fixture"
-    match matchAt (pGlobalSlotInit binding "program_slot" (Arg 0) (TInt(IntWidth 1))) focus 64 accumulator with
-    | Result.Error message ->
-        Assert.Contains(sprintf "Program value %d lacks its settled startup and writable-space authority" (psgValue binding), message)
-    | result -> failwithf "Expected a missing authority boundary: %A" result
-    Assert.Empty(MLIRAccumulator.drainPendingStaticGlobals accumulator)
-    Assert.Empty accumulator.AllOps
-    Assert.Empty accumulator.NodeAssoc
+    for focus in positions graph binding do
+        let accumulator = MLIRAccumulator.empty ()
+        match matchAt (pGlobalSlotInit binding "program_slot" (Arg 0) (TInt(IntWidth 1))) focus 64 accumulator with
+        | Result.Error message ->
+            Assert.Contains(sprintf "Program value %d lacks its settled startup and writable-space authority" (psgValue binding), message)
+        | result -> failwithf "Expected a missing authority boundary: %A" result
+        Assert.Empty(MLIRAccumulator.drainPendingStaticGlobals accumulator)
+        Assert.Empty accumulator.AllOps
+        Assert.Empty accumulator.NodeAssoc
 
 let private programCallables () =
     let file = System.IO.Path.GetFullPath "program-callable-pattern.clef"
@@ -166,12 +179,12 @@ let main _ =
     Assert.Empty(result.Diagnostics |> List.filter (fun diagnostic -> Diagnostic.effectiveSeverity diagnostic = NativeDiagnosticSeverity.Error))
     result.Graph
 
-let private callableContext graph occurrence accumulator =
+let private callableContext graph position accumulator =
     let scope = ref (Alex.Traversal.ScopeContext.ScopeContext.root ())
     let visited = ref Set.empty
     { Coeffects = coeffects graph 64; Accumulator = accumulator; RootAccumulator = accumulator
       ScopeContext = scope; RootScopeContext = scope; Graph = graph
-      Zipper = Zipper.create graph occurrence |> require "Missing program callable occurrence"
+      Zipper = position
       GlobalVisited = visited; TraversalVisited = visited }
 
 [<Fact>]
@@ -189,16 +202,13 @@ let ``program callable references retain distinct measured instances through pas
     // Published once: every reference is witnessed in this revision.
     let revision = publish graph
     for binding, instance in instances do
-        let references = graph.Nodes.Values |> Seq.filter (fun node ->
-            node.IsReachable && match node.Kind with SemanticKind.VarRef(_, Some id) -> id = binding.Id | _ -> false) |> Seq.toList
-        Assert.NotEmpty references
-        for reference in references do
+        for reference in references revision (psg binding.Id) do
             let accumulator = MLIRAccumulator.empty ()
-            let ctx = callableContext revision (psg reference.Id) accumulator
+            let ctx = callableContext revision reference accumulator
             let output = Alex.Witnesses.VarRefWitness.nanopass.Witness ctx ctx.Zipper.Focus
             let callable =
                 match output.Result with TRCallable value -> value | other -> failwithf "Expected program callable: %A; %A" other output.InlineOps
-            Assert.Equal(psg reference.Id, (Alex.Traversal.CallableOperands.carrier callable).Occurrence)
+            Assert.Equal(reference.Focus.Id, (Alex.Traversal.CallableOperands.carrier callable).Occurrence)
             match output.InlineOps with
             | [MLIROp.MemRefOp(MemRefOp.GetGlobal(_, name, _)); MLIROp.FuncOp _] ->
                 Assert.Equal(Alex.Patterns.MemoryPatterns.staticValueName (psg instance.Allocation.Value), name)
@@ -216,8 +226,6 @@ let ``program callable witness retracts with its exact source authority`` defect
     let original = programCallables ()
     let binding = original.Nodes.Values |> Seq.filter (fun node ->
         node.IsReachable && match node.Kind with SemanticKind.Binding("first", false, _, _) -> true | _ -> false) |> Assert.Single
-    let reference = original.Nodes.Values |> Seq.find (fun node ->
-        node.IsReachable && match node.Kind with SemanticKind.VarRef(_, Some id) -> id = binding.Id | _ -> false)
     let graph =
         match defect with
         | "startup" -> { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.ProgramValue) }
@@ -246,65 +254,67 @@ let ``program callable witness retracts with its exact source authority`` defect
                                 ProgramStorage = Fidelity.PSG.Empty.programStorage } } }
         // A foreign occurrence and a foreign graph are read against the published revision.
         else published
-    let accumulator = MLIRAccumulator.empty ()
-    let current = callableContext revision (psg reference.Id) accumulator
-    let ctx = if defect = "foreign-graph" then { current with Graph = { graph with Edges = graph.Edges |> List.rev } |> prepareSource |> publish } else current
-    let position = if defect = "foreign-occurrence" then Zipper.create revision (psg binding.Id) |> Option.get else ctx.Zipper
-    match matchAt (Alex.Patterns.CallablePatterns.pProgramCallableReference ctx (psg binding.Id)) position 64 accumulator with
-    | Result.Error reason ->
-        if retracted then
-            Assert.Contains("Program callable lacks its source-published initialized instance and static storage authority.", reason)
-    | result -> failwithf "Expected stale or foreign source authority rejection: %A" result
-    Assert.Empty accumulator.AllOps
-    Assert.Empty(MLIRAccumulator.drainPendingStaticGlobals accumulator)
-    Assert.Empty accumulator.NodeAssoc
-    Assert.Empty accumulator.CallableAssoc
+    for reference in references revision (psg binding.Id) do
+        let accumulator = MLIRAccumulator.empty ()
+        let current = callableContext revision reference accumulator
+        let ctx = if defect = "foreign-graph" then { current with Graph = { graph with Edges = graph.Edges |> List.rev } |> prepareSource |> publish } else current
+        let observed = if defect = "foreign-occurrence" then positions revision (psg binding.Id) else [ctx.Zipper]
+        for position in observed do
+            match matchAt (Alex.Patterns.CallablePatterns.pProgramCallableReference ctx (psg binding.Id)) position 64 accumulator with
+            | Result.Error reason ->
+                if retracted then
+                    Assert.Contains("Program callable lacks its source-published initialized instance and static storage authority.", reason)
+            | result -> failwithf "Expected stale or foreign source authority rejection: %A" result
+            Assert.Empty accumulator.AllOps
+            Assert.Empty(MLIRAccumulator.drainPendingStaticGlobals accumulator)
+            Assert.Empty accumulator.NodeAssoc
+            Assert.Empty accumulator.CallableAssoc
 
 [<Fact>]
 let ``writable declaration correspondence retains exact source identity and type`` () =
     let source, binding = fixture ()
     let graph, binding = publish source, psg binding
-    let accumulator = MLIRAccumulator.empty ()
-    let focus = Zipper.create graph binding |> require "Missing slot fixture"
-    let ty = TInt(IntWidth 1)
-    let ops =
-        match matchAt (pGlobalSlotInit binding "owned_slot" (Arg 0) ty) focus 64 accumulator with
-        | Ok((ops, _), _) -> ops
-        | result -> failwithf "Expected source-owned slot: %A" result
-    let declaration = MLIRAccumulator.drainPendingStaticGlobals accumulator |> Assert.Single
-    let arch = (coeffects graph 64).Platform.TargetArch
-    let validate operations = Alex.Traversal.StaticStorageValidation.validateWritable arch graph operations
-    let entry =
-        match declaration with
-        | MLIROp.GlobalMemref(_, _, Some entry) -> entry
-        | other -> failwithf "Expected exact storage authority: %A" other
-    Assert.Equal(Fidelity.PSG.ProgramStorageIdentity.BindingSlot binding, entry.Identity)
-    match validate (declaration :: ops) with
-    | Ok [name, held] -> Assert.Equal("owned_slot", name); Assert.Equal(entry, held)
-    | other -> failwithf "Expected complete inventory correspondence: %A" other
-    let variants = [
-        ops
-        declaration :: declaration :: ops
-        MLIROp.GlobalMemref("owned_slot", TMemRefStatic(1, ty), None) :: ops
-        MLIROp.GlobalMemref("owned_slot", TMemRefStatic(2, ty), Some entry) :: ops
-        MLIROp.GlobalMemref("owned_slot", TMemRefStatic(1, ty), Some { entry with Bytes = entry.Bytes + 1 }) :: ops
-        [declaration]
-    ]
-    for changed in variants do
-        match validate changed with
-        | Result.Error _ -> ()
-        | Ok _ -> failwith "A missing, duplicate, stale or differently typed writable declaration was admitted"
-    let staleEdges = source.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.ProgramValue)
-    // The compiler service publishes no revision once the startup relation is removed.
-    let changed = { source with Edges = staleEdges }
-    Assert.Contains(changedAdmission, publicationRefusal changed)
-    changed |> refusePublication inventoryRefusal |> ignore
-    // Alex is given the published revision with the same relation withdrawn.
-    let stale = graph |> withoutValueAuthority (fun _ -> None)
-    match Alex.Traversal.StaticStorageValidation.validateWritable arch stale (declaration :: ops) with
-    | Result.Error reason ->
-        Assert.Contains("writable declaration carries a stale or foreign inventory entry: owned_slot", reason)
-    | Ok _ -> failwith "Removed startup/storage authority retained native permission"
+    for focus in positions graph binding do
+        let accumulator = MLIRAccumulator.empty ()
+        let ty = TInt(IntWidth 1)
+        let ops =
+            match matchAt (pGlobalSlotInit binding "owned_slot" (Arg 0) ty) focus 64 accumulator with
+            | Ok((ops, _), _) -> ops
+            | result -> failwithf "Expected source-owned slot: %A" result
+        let declaration = MLIRAccumulator.drainPendingStaticGlobals accumulator |> Assert.Single
+        let arch = (coeffects graph 64).Platform.TargetArch
+        let validate operations = Alex.Traversal.StaticStorageValidation.validateWritable arch graph operations
+        let entry =
+            match declaration with
+            | MLIROp.GlobalMemref(_, _, Some entry) -> entry
+            | other -> failwithf "Expected exact storage authority: %A" other
+        Assert.Equal(Fidelity.PSG.ProgramStorageIdentity.BindingSlot binding, entry.Identity)
+        match validate (declaration :: ops) with
+        | Ok [name, held] -> Assert.Equal("owned_slot", name); Assert.Equal(entry, held)
+        | other -> failwithf "Expected complete inventory correspondence: %A" other
+        let variants = [
+            ops
+            declaration :: declaration :: ops
+            MLIROp.GlobalMemref("owned_slot", TMemRefStatic(1, ty), None) :: ops
+            MLIROp.GlobalMemref("owned_slot", TMemRefStatic(2, ty), Some entry) :: ops
+            MLIROp.GlobalMemref("owned_slot", TMemRefStatic(1, ty), Some { entry with Bytes = entry.Bytes + 1 }) :: ops
+            [declaration]
+        ]
+        for changed in variants do
+            match validate changed with
+            | Result.Error _ -> ()
+            | Ok _ -> failwith "A missing, duplicate, stale or differently typed writable declaration was admitted"
+        let staleEdges = source.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.ProgramValue)
+        // The compiler service publishes no revision once the startup relation is removed.
+        let changed = { source with Edges = staleEdges }
+        Assert.Contains(changedAdmission, publicationRefusal changed)
+        changed |> refusePublication inventoryRefusal |> ignore
+        // Alex is given the published revision with the same relation withdrawn.
+        let stale = graph |> withoutValueAuthority (fun _ -> None)
+        match Alex.Traversal.StaticStorageValidation.validateWritable arch stale (declaration :: ops) with
+        | Result.Error reason ->
+            Assert.Contains("writable declaration carries a stale or foreign inventory entry: owned_slot", reason)
+        | Ok _ -> failwith "Removed startup/storage authority retained native permission"
 
 [<Fact>]
 let ``writable declaration deduplication rejects conflicting identity and type`` () =

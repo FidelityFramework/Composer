@@ -81,7 +81,7 @@ let ``source normalized constant decisions retain exact full width values throug
         | _ -> SettledSlot.Integer(64,Some "uint64"), NumericOperationForm.Integer false
     Assert.Equal(Some expectedSlot, comparison.OperationCarrier)
     Assert.Equal(expectedForm, comparison.Form)
-    let revision = publishWith graph.Platform.Value graph
+    let revision = publish graph
     let sourceProof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
     let witnessed, _ = witness revision Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> Result.defaultWith failwith
     let verified = Alex.Tests.Fixtures.mlirOpt ["--verify-each"] witnessed.Text

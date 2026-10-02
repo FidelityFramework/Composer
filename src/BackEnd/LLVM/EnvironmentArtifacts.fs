@@ -72,9 +72,9 @@ let prepare (input: BackEndInput) : Plan option =
     let fieldType = TMemRefStatic(1, scalarType)
     let nodes = graph.Nodes
     let info id =
-        match nodes.TryFind id with
-        | Some { Kind = SemanticKind.Obligation info } when List.contains info graph.Obligations -> info
-        | _ -> invalidOp "Environment artifact correspondence: Required current proof citizen is absent."
+        match graph.CurrentClaims.TryFind id with
+        | Some info when List.contains info graph.Obligations -> info
+        | _ -> invalidOp "Environment artifact correspondence: Required current claim is absent."
     let constraintSources id expected =
         require (graph.ObligationSources.TryFind id = Some [expected]) "Proof citizen has missing, duplicated or stale constraints."
     let proofClaims = ResizeArray<ObligationInfo>()
@@ -119,7 +119,7 @@ let prepare (input: BackEndInput) : Plan option =
         require (match nodes[allocation].Kind with SemanticKind.EnvironmentAllocate owner -> owner = layout.Owner | _ -> false)
             "Only explicit program environment allocations are admitted."
         let edge, participants = reservations |> List.filter (fun (_, ps) -> rows ParticipantRole.EnvironmentAllocation allocation ps |> List.exists (fun p -> p.Node = allocation)) |> only "Allocation lacks one current reservation relation."
-        require (edge.Ordinal = 0 && edge.Sources = List.map _.Node participants) "Reservation relation changed its occurrence inventory."
+        require (edge.Ordinal = 0 && edge.Sources = List.map (fun (participant: Participant) -> participant.Node) participants) "Reservation relation changed its occurrence inventory."
         constraintSources edge.Target edge.Sources
         let binding = one ParticipantRole.EnvironmentBinding allocation participants
         let initializer = one ParticipantRole.EnvironmentInitializer allocation participants
@@ -241,7 +241,7 @@ let prepare (input: BackEndInput) : Plan option =
         initializationPositions.Add(object.Ordinal, position)
         callFacts.Add { Site = object.Call; Function = startupSymbol; Position = position; Callee = factorySymbol; Object = object.Symbol; Extent = layout.Bytes; Scalar = value; Bits = bits }
     for edge, participants in orderRows do
-        require (edge.Class = EdgeClass.Provenance && edge.Ordinal = 0 && edge.Sources = List.map _.Node participants) "Order relation changed its source occurrence inventory."
+        require (edge.Class = EdgeClass.Provenance && edge.Ordinal = 0 && edge.Sources = List.map (fun (participant: Participant) -> participant.Node) participants) "Order relation changed its source occurrence inventory."
         constraintSources edge.Target edge.Sources
         let bindingParticipant = participants |> List.filter (fun p -> p.Role = ParticipantRole.InitializationBinding) |> only "Order proof lacks its exact binding."
         let binding = bindingParticipant.Node

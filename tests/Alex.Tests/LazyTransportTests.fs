@@ -227,11 +227,20 @@ let ``validated lazy code is globally observed once while formations remain loca
     let accumulator = MLIRAccumulator.empty ()
     let globalVisited = ref Set.empty
     let observations = ResizeArray<Fidelity.PSG.NodeId>()
-    // This is a traversal-ownership check. The real source contract supplies
-    // the code/value distinction; the observer does not pretend to emit MLIR.
-    let observer (_: WitnessContext) (node: Fidelity.PSG.SemanticNode) =
+    // This checks traversal ownership, not native emission or lazy pair
+    // transport. The observer supplies the exact declared scalar-result
+    // protocol with placeholder SSA identities; it emits no MLIR operations.
+    let observer (ctx: WitnessContext) (node: Fidelity.PSG.SemanticNode) =
         observations.Add node.Id
-        WitnessOutput.empty
+        let numeric = ctx.Graph.Emission.Numeric
+        if numeric.ResultSites.Contains node.Id then
+            Assert.False(ctx.Graph.Emission.Storage.LazyValues.Contains node.Id,
+                         "A scalar-only observer cannot stand in for a required lazy pair.")
+            let carrier = numeric.Values.TryFind node.Id |> require "Missing declared scalar result carrier"
+            { WitnessOutput.empty with
+                Result = TRValue { SSA = Alex.Traversal.Values.value node.Id 0
+                                   Type = Alex.CodeGeneration.TypeMapping.scalarCarrierType carrier } }
+        else WitnessOutput.empty
     if invalidated then
         // The compiler service publishes no revision once the layout proof is removed.
         { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.LazyLayout) }
@@ -246,9 +255,23 @@ let ``validated lazy code is globally observed once while formations remain loca
             Assert.Empty refusal.Witnessed
     else
         let graph = settleDemand original |> publish
-        let position = Zipper.create graph owner |> require "Missing formation"
+        let ownerContext = graph.SourceReadings.Contexts.TryFind owner |> require "Missing formation contexts" |> Assert.Single
+        let position = Zipper.createAt graph owner ownerContext |> require "Missing declared formation occurrence"
+        Assert.Contains(thunk, graph.Emission.Storage.DefinitionOnlyThunks)
+        let thunkOrdinal = position.Focus.Children |> List.findIndex ((=) thunk)
+        let children = graph.SourceReadings.Children.TryFind owner |> require "Missing formation child dispositions"
+        let child = children |> List.item thunkOrdinal
+        Assert.Equal(thunkOrdinal, child.Ordinal)
+        match child.Traversal with
+        | Fidelity.PSG.ChildTraversal.EnterLocal identity -> Assert.Equal(thunk, identity)
+        | other -> failwithf "This formation fixture must explicitly admit its thunk code child: %A" other
+        // The source admits this code child locally. Observing its definition
+        // during formation traversal does not execute the lazy body. Its exact
+        // global code identity is observed once across local formation revisits.
         for _ in [1; 2] do
             let ctx = { context graph position accumulator with GlobalVisited = globalVisited }
             Alex.Traversal.NanopassArchitecture.visitAllNodes observer ctx position.Focus ctx.TraversalVisited
         Assert.Equal(2, observations |> Seq.filter ((=) owner) |> Seq.length)
         Assert.Equal(1, observations |> Seq.filter ((=) thunk) |> Seq.length)
+        Assert.Empty accumulator.Errors
+        Assert.Empty accumulator.AllOps

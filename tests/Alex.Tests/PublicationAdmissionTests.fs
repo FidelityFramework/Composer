@@ -32,7 +32,7 @@ let private refused original changed =
     // the changed graph's provenance before any witness or output exists, and
     // not rely on fixture invalidation. The original platform is supplied.
     let output = Path.Combine(Path.GetTempPath(), "clef-publication-admission-" + Guid.NewGuid().ToString("N"))
-    match Core.Witnessing.publish (original.Platform |> Option.defaultValue undeclaredPlatform) changed with
+    match Core.Witnessing.publish changed with
     | Result.Error reason -> Assert.Contains("Source emission admission", reason)
     | Result.Ok _ -> failwith "A changed raw graph retained production witness authority"
     Assert.False(Directory.Exists output)
@@ -128,14 +128,13 @@ let ``materializing replacement codata does not authorize a copied publication``
     refused original changed
 
 [<Fact>]
-let ``public generation refuses stale input before platform readers codata or output`` () =
+let ``public generation refuses stale input before codata or output`` () =
     let original = program ()
     let mutable forced = false
     let changed = { original with Codata = lazy (forced <- true; failwith "Premature codata read") }
     let output = Path.Combine(Path.GetTempPath(), "clef-publication-generation-" + Guid.NewGuid().ToString("N"))
-    // The invalid platform argument is a sentinel: admission must precede the
-    // platform reader as well as the deliberately deferred codata computation.
-    match Core.Witnessing.publish Unchecked.defaultof<PlatformContext> changed with
+    // Admission precedes even deliberately deferred source computations.
+    match Core.Witnessing.publish changed with
     | Result.Error reason -> Assert.Contains("Source emission admission", reason)
     | Result.Ok _ -> failwith "Public generation accepted stale publication"
     Assert.False forced

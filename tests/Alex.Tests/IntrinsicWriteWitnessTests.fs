@@ -23,7 +23,7 @@ let private sample = lazy (
     let graph = checkedProject.CheckResult.Graph
     let boundary = Publication.tryBoundary graph |> Result.defaultWith failwith |> Published.mapBoundaryEmissionProjection
     // Published once: the proof, the witnessing and every Pattern receive this revision.
-    let revision = Fixtures.publishWith graph.Platform.Value graph
+    let revision = Fixtures.publish graph
     let sourceProof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
     let witnessed, _ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> Result.defaultWith failwith
     revision, boundary, witnessed)
@@ -222,7 +222,7 @@ let ``Published factory borrow premises name the moved invocation`` () =
         Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity diagnostic =
             Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
     Assert.Empty errors
-    let revision = Fixtures.publishWith MovedFactoryFixture.platform result.Graph
+    let revision = Fixtures.publish result.Graph
     Assert.Empty(Fidelity.PSG.Integrity.check revision)
     let views = revision.Edges |> List.choose (fun edge -> match edge.Role with Fidelity.PSG.EdgeRole.StringByteView view -> Some view | _ -> None)
     Assert.NotEmpty views

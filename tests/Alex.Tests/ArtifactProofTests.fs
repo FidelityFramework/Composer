@@ -27,7 +27,7 @@ let private context output =
 
 let private witness graph =
     // Published once: the source proof and the witnessing receive this revision.
-    let revision=Fixtures.publishWith graph.Platform.Value graph
+    let revision=Fixtures.publish graph
     let source=Core.ProofDispatch.dischargeSource revision None |> good
     let input,_=Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some source) |> good
     let catalog=input.Catalog.Value
@@ -161,7 +161,7 @@ let ``equal source query from a different graph object cannot authorize the arti
     let catalog=input.Catalog.Value
     let proof=catalog.Proof.Value
     // A different graph object is a different revision, published from its own copy.
-    let other=Core.ProofDispatch.dischargeSource (Fixtures.publishWith graph.Platform.Value {graph with Nodes=graph.Nodes}) None |> good
+    let other=Core.ProofDispatch.dischargeSource (Fixtures.publish {graph with Nodes=graph.Nodes}) None |> good
     Assert.Equal(proof.Source.Value.Query,other.Query)
     let changed={input with Catalog=Some {catalog with Proof=Some {proof with Source=Some other}}}
     match prepare changed with

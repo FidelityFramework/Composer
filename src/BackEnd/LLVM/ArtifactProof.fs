@@ -87,9 +87,8 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         require ((origins |> List.map fst |> Set.ofList).Count=origins.Length)
             "Static pool contains a duplicated source origin identity"
         let originEntries = Map.ofList origins
-        let obligationNodes = graph.Nodes |> Map.toList |> List.choose (fun (id,node) ->
-            match node.Kind with SemanticKind.Obligation info when List.contains info proof.Obligations -> Some(id,info) | _ -> None)
-        let infoAt id = obligationNodes |> List.choose (fun (node,info) -> if node=id then Some info else None) |> only "Published proof has no unique current obligation citizen"
+        let currentClaims = graph.CurrentClaims |> Map.filter (fun _ info -> List.contains info proof.Obligations)
+        let infoAt id = currentClaims.TryFind id |> Option.defaultWith (fun () -> invalidOp "Published proof has no current claim at its required identity")
         let all = input.Operations |> List.collect (Catalog.flatten >> Seq.toList)
         let definitions = catalog.Units |> List.collect _.Definitions
         let expectedMemory = ResizeArray<MemRefOp>()
@@ -219,7 +218,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         // of the literal's bytes, or the omission relations under which no
         // demanded position reads it. No entry is looked for and no absence is a fact.
         let literalCitizens =
-            obligationNodes
+            currentClaims |> Map.toList
             |> List.filter (fun (_,info) ->
                 match info.Body with
                 | ObligationBody.StorageReservation _ | ObligationBody.ViewContainment _ | ObligationBody.NulSentinel _ -> true

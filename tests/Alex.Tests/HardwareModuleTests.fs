@@ -84,7 +84,7 @@ let ``source hardware contract retains reset pins and exact Step declaration`` (
     Assert.Contains(plan.ClockDeclaration,plan.Participants)
     Assert.Contains(plan.ResetDeclaration,plan.Participants)
     Assert.DoesNotContain(plan.StepBinding,plan.MetadataOnly)
-    let revision = Alex.Tests.Fixtures.publishWith graph.Platform.Value graph
+    let revision = Alex.Tests.Fixtures.publish graph
     let proof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
     let witnessed,_ = Alex.Tests.Fixtures.witness revision Core.Types.Dialects.FPGA None Set.empty (Some proof) |> Result.defaultWith failwith
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith

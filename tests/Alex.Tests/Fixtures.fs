@@ -70,42 +70,24 @@ let psgValue (Fidelity.PSG.NodeId value) = value
 /// The source identity a published identity was published from.
 let sourceId (Fidelity.PSG.NodeId value) : NodeId = NodeId value
 
-/// A source that selects no platform declares no width. Publication records
-/// the absence with the source's own diagnostic and never supplies a width.
-let undeclaredPlatform : PlatformContext =
-    { PlatformId="undeclared-fixture"; Dimensions=Map.empty; Representations=Map.empty; EndpointReturns=Map.empty
-      PlatformLibraryPath=None; PlatformDescription=None; PlatformArchitecture=None; PlatformOS=None
-      PlatformSourcePaths=Set.empty; Predicates=Map.empty; FreestandingStartup=None; SubstrateKind=None
-      RuntimeModel=None; AvailableMemorySpaces=[]; DefaultMemorySpace=None
-      ClockFrequencyMhz=None; NsPerWeightUnit=None }
-
-/// Publish a prepared source graph, under the given platform, as the one
-/// revision Alex and the backend receive. A test publishes once and hands the
-/// same revision to every consumer.
-let publishWith (platform: PlatformContext) (graph: SemanticGraph) : Fidelity.PSG.Revision =
-    match Core.Witnessing.publish platform graph with
+/// Publish the source's already settled target and facts as the one revision
+/// Alex and the backend receive. No caller supplies another physical target.
+let publish (graph: SemanticGraph) : Fidelity.PSG.Revision =
+    match Core.Witnessing.publish graph with
     | Result.Ok revision -> revision
     | Result.Error reason -> failwith reason
 
-/// Publish under the platform the source itself selected.
-let publish (graph: SemanticGraph) : Fidelity.PSG.Revision =
-    publishWith (graph.Platform |> Option.defaultValue undeclaredPlatform) graph
-
 /// Publication under the platform the source itself selected, as its result.
 let tryPublish (graph: SemanticGraph) : Result<Fidelity.PSG.Revision, string> =
-    Core.Witnessing.publish (graph.Platform |> Option.defaultValue undeclaredPlatform) graph
+    Core.Witnessing.publish graph
 
 /// Admission happens at publication. A graph that is unpublished, or changed
 /// after its source projection, is refused there; this returns the refusal text.
 /// A graph that publication admits fails the test.
-let publicationRefusalWith (platform: PlatformContext) (graph: SemanticGraph) : string =
-    match Core.Witnessing.publish platform graph with
+let publicationRefusal (graph: SemanticGraph) : string =
+    match Core.Witnessing.publish graph with
     | Result.Ok _ -> failwith "Publication admitted a graph the test requires it to refuse"
     | Result.Error reason -> reason
-
-/// The publication refusal under the platform the source itself selected.
-let publicationRefusal (graph: SemanticGraph) : string =
-    publicationRefusalWith (graph.Platform |> Option.defaultValue undeclaredPlatform) graph
 
 /// Witness one published revision through Composer's hand-off to Alex.
 /// Intermediate layers are written by independent sinks: every layer started

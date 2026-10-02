@@ -20,10 +20,9 @@ let private targetOf (platform: Core.Types.Dialects.TargetPlatform) : Alex.Targe
 
 /// Ask CCS to publish the checked graph as one revision.
 let publish
-    (platform: Clef.Compiler.NativeTypedTree.NativeTypes.PlatformContext)
     (graph: Clef.Compiler.PSGSaturation.SemanticGraph.Types.SemanticGraph)
     : Result<Fidelity.PSG.Revision, string> =
-    Clef.Compiler.PSGSaturation.Publication.RevisionPublication.publish platform graph
+    Clef.Compiler.PSGSaturation.Publication.RevisionPublication.publish graph
     |> Result.mapError (fun failures ->
         failures
         |> List.map (fun failure ->

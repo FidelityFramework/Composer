@@ -24,13 +24,23 @@ let private refused (part: string) (result: Result<'a, string>) =
     | Result.Error message -> Assert.Contains(part, message)
     | Result.Ok _ -> failwith "Expected exact correspondence to be refused"
 
+/// This Boolean/unit catalog component explicitly selects its physical context.
+/// It makes no integer offer, runtime claim or program-storage declaration.
+let private componentPlatform: PlatformContext =
+    { PlatformId = "witness-catalog-component"; Dimensions = Map.ofList ["Pointer", 64; "Register", 64]
+      Representations = Map.empty; EndpointReturns = Map.empty; PlatformLibraryPath = None
+      PlatformDescription = None; PlatformArchitecture = None; PlatformOS = None
+      PlatformSourcePaths = Set.empty; Predicates = Map.empty; FreestandingStartup = None
+      SubstrateKind = None; RuntimeModel = None; AvailableMemorySpaces = []
+      DefaultMemorySpace = None; ClockFrequencyMhz = None; NsPerWeightUnit = None }
+
 /// The source graph as built, before its source projection is prepared.
 let private unprepared () =
     let builder = NodeBuilder()
     let first = builder.Create(SemanticKind.Literal(NativeLiteral.Bool true), Types.boolType, dummyRange)
     let sibling = builder.Create(SemanticKind.Literal(NativeLiteral.Bool false), Types.boolType, dummyRange)
     let root = builder.Create(SemanticKind.Sequential [first.Id; sibling.Id], Types.boolType, dummyRange)
-    builder.Build [], root.Id
+    builder.BuildWithPlatform([], componentPlatform), root.Id
 
 /// The prepared source, and a witness context over the revision published from it
 /// with the change given applied.
@@ -66,6 +76,7 @@ let ``selective region catalog requires exact current contract operations and oc
         let common : Fidelity.PSG.WitnessRegion =
             { Identity = "common"; Flavor = Fidelity.PSG.WitnessRegionKind.Common
               Root = None; Anchor = None; Path = []; Members = graph.Nodes.Keys |> Set.ofSeq
+              OwnerSupport = Fidelity.PSG.SupportKey.WholeOwningAnalysisRegion "fixture-owner"
               Supports = Set.empty; Fingerprint = "fixture-region"; Dependencies = Set.empty }
         { graph with Codata = { graph.Codata with WitnessSegmentation = Some { Version = 1; Regions = [common] } } })
     let operations = [definition "body" []]
@@ -97,8 +108,8 @@ let ``actual witness occurrence accompanies explicit module import inventory`` (
     Assert.Equal("foreign", (Assert.Single catalog.Units.Head.Imports).Symbol)
     let row = Assert.Single catalog.Units.Head.Definitions
     Assert.Same(ctx.Zipper.Focus, row.Occurrence.Focus)
-    Assert.Same(ctx.Zipper.Path.Head.Parent, row.Occurrence.Anchor)
-    Assert.Equal<Fidelity.PSG.NodeId list>(ctx.Zipper.Path.Head.RightSiblings, (List.head row.Occurrence.Path |> fun (_, _, right) -> right))
+    Assert.Equal(ctx.Zipper.Path.Head.Parent, row.Occurrence.Anchor)
+    Assert.Equal<Fidelity.PSG.OccurrenceBreadcrumb>(ctx.Zipper.Path, row.Occurrence.Path)
 
 [<Theory>]
 [<InlineData(0)>]
@@ -135,7 +146,7 @@ let ``same numeric ids do not authorize stale graph or mixed generation occurren
 [<InlineData(0)>]
 [<InlineData(1)>]
 [<InlineData(2)>]
-let ``shared occurrence rejects truncated path wrong siblings or copied focus`` mutation =
+let ``shared occurrence rejects truncated path wrong ordinal or copied focus`` mutation =
     let ctx = fixture ()
     let operations = [definition "body" []]
     let scope, _, catalog = recorded ctx operations
@@ -144,8 +155,7 @@ let ``shared occurrence rejects truncated path wrong siblings or copied focus`` 
         match mutation with
         | 0 -> { row.Occurrence with Path = [] }
         | 1 ->
-            let parent, _, right = row.Occurrence.Path.Head
-            { row.Occurrence with Path = [parent, [ctx.Zipper.Focus.Id], right] }
+            { row.Occurrence with Path = [{ row.Occurrence.Path.Head with Ordinal = 1 }] }
         | _ -> { row.Occurrence with Focus = { row.Occurrence.Focus with IsReachable = not row.Occurrence.Focus.IsReachable } }
     let changed = { catalog with Units = [{ catalog.Units.Head with Definitions = [{ row with Occurrence = occurrence }] }] }
     Catalog.validate scope operations (text operations) [] changed |> refused "actual current PSG focus and Huet path"
@@ -221,7 +231,10 @@ let ``planned startup cannot disappear from the emitted unit`` () =
     let graph = publish checkedProgram
     let scope = beginWholeGraphWitness graph
     let operation = definition plan.Symbol []
-    let occurrence = { Scope = scope; Focus = graph.Nodes[psg plan.EntryLambda]; Anchor = graph.Nodes[psg plan.EntryLambda]; Path = [] }
+    let zipper = Zipper.create graph (psg plan.EntryLambda) |> require "Missing source startup occurrence"
+    let occurrence = { Scope = scope; Focus = zipper.Focus
+                       Anchor = zipper.Path |> List.tryLast |> Option.map _.Parent |> Option.defaultValue zipper.Focus.Id
+                       Path = zipper.Path }
     let row = { Operation = operation; Occurrence = occurrence }
     Catalog.create scope CheckedProgramStartup [row] [operation] (text [operation]) [] |> good |> ignore
     Catalog.create scope CheckedProgramStartup [] [] (text []) [] |> refused "planned startup"
@@ -251,7 +264,15 @@ let ``unpublished physical catalog cannot enter production or trigger serializat
     let _, ctx =
         fixtureOver (fun revision ->
             if defect = "absent-node" then
-                let absent = revision.Nodes |> Map.toList |> List.map fst |> List.max
+                // Remove the distinct demanded sibling, keeping the recorded
+                // focus and its source-authored root/path available. The backend
+                // must diagnose the missing body before invoking serialization.
+                let absent =
+                    revision.Nodes |> Map.toList |> List.choose (fun (id, node) ->
+                        match node.Kind with
+                        | Fidelity.PSG.SemanticKind.Literal(Fidelity.PSG.NativeLiteral.Bool false) -> Some id
+                        | _ -> None)
+                    |> Assert.Single
                 { revision with Nodes = revision.Nodes.Remove absent }
             else { revision with Header = { revision.Header with Schema = revision.Header.Schema + 1 } })
     let operations = [definition "body" []]

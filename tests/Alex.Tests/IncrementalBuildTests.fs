@@ -34,7 +34,7 @@ let private source insertion includeFirst second =
 let private request source =
     let checkedSource = MemoryWitnessTests.checkMemoryProgram source "incremental-fixture.clef"
     Assert.Empty(errors checkedSource.Diagnostics)
-    let revision = Fixtures.publishWith checkedSource.Graph.Platform.Value checkedSource.Graph
+    let revision = Fixtures.publish checkedSource.Graph
     let proof = Core.ProofDispatch.dischargeSource revision None |> good
     { Revision = revision; SourceProof = proof; Target = Core.Types.Dialects.CPU; Libraries = Set.empty; Context = context }
 
@@ -591,7 +591,7 @@ let ``unchanged original program closures retain objects with combined bitcode a
     let checkedProject = Clef.Compiler.Project.ProjectChecker.checkProject projectPath |> good
     Assert.Empty(errors checkedProject.CheckResult.Diagnostics)
     let native = checkedProject.CheckResult.Graph
-    let revision = Fixtures.publishWith native.Platform.Value native
+    let revision = Fixtures.publish native
     let evidence = Environment.GetEnvironmentVariable("COMPOSER_INCREMENTAL_EVIDENCE") |> Option.ofObj
     let directory = Path.Combine(Option.defaultValue (Path.GetTempPath()) evidence, "closures-session-" + Guid.NewGuid().ToString("N"))
     use session = new Session(directory)
@@ -633,7 +633,7 @@ let ``Result branch authority rebuilds its whole scope and rejects another revis
         let checkedSource =
             MemoryWitnessTests.checkMemoryProgramWithRepresentations [tag] source "branch-native.clef"
         Assert.Empty(errors checkedSource.Diagnostics)
-        let revision = Fixtures.publishWith checkedSource.Graph.Platform.Value checkedSource.Graph
+        let revision = Fixtures.publish checkedSource.Graph
         let proof = Core.ProofDispatch.dischargeSource revision None |> good
         { Revision = revision; SourceProof = proof; Target = Core.Types.Dialects.CPU; Libraries = Set.empty; Context = context }
     let text ok =

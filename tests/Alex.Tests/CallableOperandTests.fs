@@ -4,7 +4,6 @@ open Xunit
 open Clef.Compiler.NativeTypedTree.NativeTypes
 open Clef.Compiler.PSGSaturation.SemanticGraph.Types
 open Clef.Compiler.PSGSaturation.SemanticGraph.NodeBuilder
-open Alex.Tests.Fixtures
 module Carriers = Clef.Compiler.PSGSaturation.SemanticGraph.CallableCarriers
 
 type Fixture = {
@@ -17,8 +16,10 @@ type Fixture = {
     Formal: NodeId
 }
 
-/// These are already settled component participants. They establish no source
-/// residence proof; source admission and native execution remain separate gates.
+/// These are the resident participants supplied to the source carrier projector.
+/// They establish its physical-signature/environment checks while final Codata
+/// is being constructed. They are not a fully prepared source publication:
+/// declaration, residence and native execution admission are separate gates.
 let fixture captured =
     let builder = NodeBuilder()
     let sourceType = NativeType.TFun(Types.boolType, Types.boolType)
@@ -68,7 +69,7 @@ let fixture captured =
         { raw with Codata = lazy { raw.Codata.Value with
                                       CallableCarriers = carriers; KnownCallables = inputs.Known
                                       EnvironmentLayouts = inputs.Layouts; EnvironmentOrigins = inputs.Origins } }
-    ({ Graph = prepareSource graph; Inputs = inputs; Owner = owner.Id; Alias = alias.Id; Other = other.Id
+    ({ Graph = graph; Inputs = inputs; Owner = owner.Id; Alias = alias.Id; Other = other.Id
        Implementation = implementation.Id; Formal = formal.Id } : Fixture)
 
 [<Fact>]
@@ -114,4 +115,3 @@ let ``source carrier rejects changed signature and environment participants`` de
     let carriers, residuals = Carriers.settle inputs graph
     Assert.False(carriers.ContainsKey fixture.Alias)
     Assert.Contains(residuals, fun residual -> residual.Occurrence = fixture.Alias)
-

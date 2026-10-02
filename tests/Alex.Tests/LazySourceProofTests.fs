@@ -48,7 +48,7 @@ let private checkedRevision directory =
             Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
     Assert.True(errors.IsEmpty, sprintf "Source admission failed before publication: %A" errors)
     let native = checkedProject.CheckResult.Graph
-    let revision = Fixtures.publishWith native.Platform.Value native
+    let revision = Fixtures.publish native
     let sourceProof = Core.ProofDispatch.dischargeSource revision (Some directory) |> good
     let original, _ = Fixtures.witness revision Core.Types.Dialects.CPU (Some directory) Set.empty (Some sourceProof) |> good
     let catalog = original.Catalog.Value
@@ -62,9 +62,9 @@ let private checkedRevision directory =
         Assert.Equal("", receipt.StandardError)
         Assert.All(receipt.Outcomes, fun outcome -> Assert.Equal("unsat", outcome.Verdict))
     Core.WitnessArtifacts.validateProof catalog.Scope { proof with Mlir = Some mlirProof } |> good
-    revision
+    native, revision
 
-let private contracts (revision: Revision) =
+let private contracts (native: Clef.Compiler.PSGSaturation.SemanticGraph.Types.SemanticGraph) (revision: Revision) =
     let storage = revision.Emission.Storage
     Assert.Equal(2, storage.Lazies.Count)
     Assert.Empty storage.LazyPrograms
@@ -79,8 +79,12 @@ let private contracts (revision: Revision) =
     Assert.NotEqual(left, right)
     Assert.Equal(left, owner "alias")
     let layouts = [storage.Lazies[left].Layout; storage.Lazies[right].Layout]
-    let rows role target = revision.Edges |> List.filter (fun edge -> edge.Role = role && edge.Target = target)
-    let forces = revision.Edges |> List.filter (fun edge -> edge.Role = EdgeRole.LazyMemoization)
+    // Formation, residence and force incidence are checked at their source owner.
+    // They are not an emission query or a delivered analysis-edge inventory.
+    let incidence = native.Edges |> List.map Clef.Compiler.Baker.Ingredients.PublishedFactRows.mapHyperedge
+    Assert.Empty revision.Edges
+    let rows role target = incidence |> List.filter (fun edge -> edge.Role = role && edge.Target = target)
+    let forces = incidence |> List.filter (fun edge -> edge.Role = EdgeRole.LazyMemoization)
     Assert.Equal(4, forces.Length)
     for layout in layouts do
         Assert.Equal(layout, revision.Codata.LazyLayouts[layout.Owner])
@@ -97,7 +101,8 @@ let private contracts (revision: Revision) =
                 Assert.Equal(layout.Formal, formal)
                 Assert.Equal(layout.Computed, computed)
                 Assert.Equal(layout.Cached, cached)
-                Assert.Equal(SemanticKind.Literal(NativeLiteral.Bool false), revision.Nodes[initial].Kind)
+                let initialKind = native.Nodes[Fixtures.sourceId initial].Kind |> Clef.Compiler.Baker.Ingredients.PublishedFactRows.mapSemanticKind
+                Assert.Equal(SemanticKind.Literal(NativeLiteral.Bool false), initialKind)
                 environment
             | other -> failwithf "Incomplete lazy formation participants: %A" other
         Assert.Equal(Some EscapeKind.StackScoped, revision.Codata.Escapes.TryFind environment)
@@ -109,10 +114,12 @@ let private contracts (revision: Revision) =
         Assert.NotEmpty layout.Obligations
         for obligation in layout.Obligations do
             Assert.Contains(obligation, layoutRow.Sources)
-            match revision.Nodes[obligation].Kind with
-            | SemanticKind.Obligation info -> Assert.Contains(info, revision.Obligations)
-            | other -> failwithf "Missing current lazy layout obligation: %A" other
-        Assert.Empty(revision.Edges |> List.filter (fun edge ->
+            let info = revision.CurrentClaims.TryFind obligation |> Option.defaultWith (fun () -> failwith "Missing current lazy layout claim")
+            Assert.Contains(info, revision.Obligations)
+            Assert.False(revision.Nodes.ContainsKey obligation)
+            let sourceGroups = incidence |> List.filter (fun edge -> edge.Role = EdgeRole.Constrains && edge.Target = obligation) |> List.map _.Sources
+            Assert.Equal<NodeId list list>(sourceGroups, revision.ObligationSources[obligation])
+        Assert.Empty(incidence |> List.filter (fun edge ->
             match edge.Role, edge.Sources with
             | EdgeRole.LazyCapture _, owner :: _ -> owner = layout.Owner
             | _ -> false))
@@ -130,5 +137,5 @@ let private contracts (revision: Revision) =
 [<Fact>]
 let ``capture free Boolean lazy effects retain two stack instances and four source force protocols`` () =
     withDirectory (fun directory ->
-        let revision = checkedRevision directory
-        contracts revision |> ignore)
+        let native, revision = checkedRevision directory
+        contracts native revision |> ignore)

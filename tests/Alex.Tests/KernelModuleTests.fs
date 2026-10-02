@@ -98,7 +98,7 @@ let ``complete source kernel expression survives portable token and backend scal
         let actualNames=operation.Operands |> List.map (fun operand ->
             match graph.Nodes[operand.Actual].Kind with SemanticKind.VarRef(name,_) -> name | _ -> failwith "Expected exact source formal reference.")
         Assert.Equal<string list>(["right";"left"],actualNames)
-    let revision=publishWith graph.Platform.Value graph
+    let revision=publish graph
     let proof=Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
     let witnessed,_=witness revision Core.Types.Dialects.NPU None Set.empty (Some proof) |> Result.defaultWith failwith
     let tokens=witnessed.Operations |> List.choose (function MLIROp.SpatialModule(Fidelity.PSG.SpatialModuleWitness.Kernel declaration) -> Some declaration | _ -> None)
