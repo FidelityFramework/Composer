@@ -2,6 +2,7 @@ module NativeToolOwnerTests
 
 open System
 open System.Diagnostics
+open System.IO
 open System.Threading
 open System.Threading.Tasks
 open Composer.Hosting
@@ -115,3 +116,58 @@ let ``a completed result is retained for repeated cold observations after retire
     owner.RetireAsync() |> observe |> join |> good
     let again = child.Await() |> observe |> join |> good
     Assert.Equal(first, again)
+
+[<Fact>]
+let ``closing a project tool scope stops a stuck native child while its sibling remains live`` () =
+    let directory = Path.Combine(Path.GetTempPath(), "composer-native-scope-" + Guid.NewGuid().ToString("N"))
+    Directory.CreateDirectory directory |> ignore
+    let fixture = Path.Combine(AppContext.BaseDirectory, "native-tool-fixture", "NativeToolFixture.dll")
+    Assert.True(File.Exists fixture, "The portable native-tool fixture must be built and copied")
+    let worker = ManagedTools.create()
+    let mutable projectScope = None
+    let openProjectScope () =
+        let scope = worker.OpenScope()
+        projectScope <- scope |> Result.toOption
+        scope
+    let projectParent = { worker with OpenScope = openProjectScope }
+    use session = new Core.IncrementalBuild.Session(Path.Combine(directory, "session"), projectParent)
+    let project = projectScope |> Option.defaultWith (fun () -> failwith "Session did not acquire its project scope")
+    let sibling = worker.OpenScope() |> good
+    let request marker = ToolRequest.create host [fixture; "--hold"; marker]
+    let readProcess marker =
+        Assert.True(SpinWait.SpinUntil((fun () -> File.Exists marker), TimeSpan.FromSeconds 5.), "Managed child did not publish its live identity")
+        Process.GetProcessById(Int32.Parse(File.ReadAllText marker))
+    let projectMarker = Path.Combine(directory, "project.pid")
+    let siblingMarker = Path.Combine(directory, "sibling.pid")
+    let running = session.OwnAsync(CancellationToken.None, fun _ ->
+        // Model a backend already blocked on synchronous external tool work.
+        // Only its explicit owner can retire it; caller cancellation is ignored.
+        Task.Run(fun () -> Tool.runSynchronously project (request projectMarker)))
+    let siblingChild = sibling.Start (request siblingMarker) |> good
+    try
+        use projectProcess = readProcess projectMarker
+        use siblingProcess = readProcess siblingMarker
+        Assert.False(projectProcess.HasExited)
+        Assert.False(siblingProcess.HasExited)
+        session.CloseAsync().WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+        Assert.True(projectProcess.HasExited, "Project close returned before the exact native child exited")
+        let output = running |> join |> good
+        Assert.Contains("owned child ready", output.StandardOutput)
+        Assert.Contains("owned child error stream ready", output.StandardError)
+        Assert.False(siblingProcess.HasExited, "Project close retired an unrelated worker scope")
+        Assert.True(Result.isError (project.Start (ToolRequest.create host ["--info"])))
+        Assert.True(Result.isError (project.OpenScope()))
+        let stillAvailable = Tool.run sibling (ToolRequest.create host ["--info"]) |> observe |> join |> good
+        Assert.Equal(0, stillAvailable.ExitCode)
+        worker.Seal()
+        Assert.True(Result.isError (sibling.Start (ToolRequest.create host ["--info"])))
+        Assert.True(Result.isError (sibling.OpenScope()))
+        worker.RetireAsync() |> observe |> join |> good
+        Assert.True(siblingProcess.HasExited, "Parent retirement did not reach its remaining native descendant")
+        siblingChild.Await() |> observe |> join |> good |> ignore
+    finally
+        worker.Seal()
+        worker.RetireAsync() |> observe |> join |> good
+        running |> join |> ignore
+        session.CloseAsync().WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+        Directory.Delete(directory, true)

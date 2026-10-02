@@ -146,7 +146,7 @@ let ``retirement releases lease but a held native build cannot publish into its 
         replacement.Reserve "replacement-owner" |> ignore
         let replacementStatus = File.ReadAllText replacement.ManifestPath
         Assert.True session.Current.IsNone
-        Assert.NotEmpty(Directory.GetFiles(directory, "program", SearchOption.AllDirectories))
+        Assert.Empty(Directory.GetFiles(directory, "program", SearchOption.AllDirectories))
         Assert.Empty(Directory.GetFiles(directory, "accepted.json", SearchOption.AllDirectories))
         Assert.Same(closing, session.CloseAsync())
         Assert.Equal(replacementStatus, File.ReadAllText replacement.ManifestPath)

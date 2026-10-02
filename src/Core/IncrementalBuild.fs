@@ -189,7 +189,9 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
             reraise ()
 
     new(directory: string) = new Session(directory, Composer.Hosting.ManagedTools.create(), true, None)
-    new(directory: string, tools: Composer.Hosting.ToolOwner) = new Session(directory, tools, false, None)
+    new(directory: string, parentTools: Composer.Hosting.ToolOwner) =
+        let tools = parentTools.OpenScope() |> Result.defaultWith invalidOp
+        new Session(directory, tools, true, None)
     internal new(directory: string, launch: Process -> bool) =
         let tools, startArtifact = Composer.Hosting.ManagedTools.createWithArtifactLauncher launch
         new Session(directory, tools, true, Some startArtifact)
@@ -266,10 +268,13 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
                                 else
                                     validateCurrent()
                                     |> Result.bind (fun () ->
+                                        cancellation.ThrowIfCancellationRequested()
                                         let context = { context with ExternLibraries = Set.union context.ExternLibraries witnessed.Outcome.Links }
                                         BackEnd.LLVM.IncrementalRegions.compile priorObjects witnessed.Outcome.Input context
                                         |> Result.map (fun native -> witnessed, native)))), cancellation)
                         match built with
+                        | Error reason when cancellation.IsCancellationRequested ->
+                            return fail ticket ("Build generation was canceled: " + reason)
                         | Error reason -> return fail ticket reason
                         | Ok(witnessed, native) ->
                             cancellation.ThrowIfCancellationRequested()
@@ -366,22 +371,21 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
                 try writeStatus { Session = identity; Generation = generation; SourceVersion = "" } "closed" None ""
                 with error -> disposalFailure <- Some(ExceptionDispatchInfo.Capture error)
                 let pending = owned |> Seq.map (fun completion -> completion.Task) |> Seq.toArray
+                if ownsTools then tools.Seal()
                 let closing = Task.Run(Func<Task>(fun () -> task {
+                    let toolClose =
+                        if ownsTools then
+                            Async.StartAsTask(tools.RetireAsync(), cancellationToken = CancellationToken.None)
+                        else Task.FromResult(Ok ())
                     // Cancel invokes registrations synchronously, hence it too
                     // belongs to this physical join and never runs under gate.
                     try shutdown.Cancel()
                     with error ->
                         if disposalFailure.IsNone then disposalFailure <- Some(ExceptionDispatchInfo.Capture error)
                     let! _ = Task.WhenAll pending
-                    // Session retirement withdraws publication immediately but
-                    // preserves admitted work until its physical join. Only the
-                    // worker supervisor seals the shared owner ahead of that
-                    // join when retiring the whole compiler worker.
-                    let! toolsClosed =
-                        if ownsTools then
-                            tools.Seal()
-                            Async.StartAsTask(tools.RetireAsync(), cancellationToken = CancellationToken.None)
-                        else Task.FromResult(Ok ())
+                    // Native retirement is already running: no admitted
+                    // operation can hold this close behind a stuck tool.
+                    let! toolsClosed = toolClose
                     match toolsClosed with
                     | Error reason when disposalFailure.IsNone -> disposalFailure <- Some(ExceptionDispatchInfo.Capture(InvalidOperationException reason))
                     | _ -> ()

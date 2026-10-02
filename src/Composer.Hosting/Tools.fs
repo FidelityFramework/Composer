@@ -36,6 +36,9 @@ module OwnedTool =
 /// result is delivered only after physical drain, and retirement may be retried.
 type ToolOwner = {
     Start: ToolRequest -> Result<OwnedTool, string>
+    /// Descendant ownership shares its parent's physical registry. Closing a
+    /// child refuses and retires only that subtree; closing a parent covers all.
+    OpenScope: unit -> Result<ToolOwner, string>
     Seal: unit -> unit
     RetireAsync: unit -> Async<Result<unit, string>>
 }
@@ -64,6 +67,14 @@ module ManagedTools =
     open System.Threading
     open System.Threading.Tasks
 
+    type private Scope = { Parent: Scope option; mutable IsSealed: bool }
+
+    let rec private isSealed scope =
+        scope.IsSealed || (scope.Parent |> Option.exists isSealed)
+
+    let rec private belongsTo ancestor scope =
+        obj.ReferenceEquals(ancestor, scope) || (scope.Parent |> Option.exists (belongsTo ancestor))
+
     // Joining cleanup cannot be abandoned by the caller's ambient cancellation.
     let private join (pending: Task<'T>) =
         Async.FromContinuations(fun (success, failure, _) ->
@@ -74,15 +85,15 @@ module ManagedTools =
 
     let private createBoundary (terminate: Process -> unit) =
         let gate = obj()
-        let children = System.Collections.Generic.Dictionary<int64, unit -> Task<Result<unit, string>>>()
-        let mutable sealedOwner = false
+        let children = System.Collections.Generic.Dictionary<int64, Scope * (unit -> Task<Result<unit, string>>)>()
+        let root = { Parent = None; IsSealed = false }
         let mutable nextId = 0L
 
-        let start (launch: Process -> bool) (request: ToolRequest) =
+        let start scope (launch: Process -> bool) (request: ToolRequest) =
             let acquired = lock gate (fun () ->
                 if request.TimeoutMilliseconds |> Option.exists (fun timeout -> timeout < 0) then
                     Error "Native tool timeout must be nonnegative; use None for an unbounded observation."
-                elif sealedOwner then Error "Native tool owner is retiring; new launches are refused."
+                elif isSealed scope then Error "Native tool owner is retiring; new launches are refused."
                 else
                     let start = ProcessStartInfo(request.Executable, UseShellExecute = false, CreateNoWindow = true,
                                                  RedirectStandardOutput = true, RedirectStandardError = true,
@@ -118,11 +129,14 @@ module ManagedTools =
                             let id = nextId
                             let completed = TaskCompletionSource<Result<ToolOutput, string>>(TaskCreationOptions.RunContinuationsAsynchronously)
                             let completion = completed.Task
+                            let mutable killRequested = false
                             let stop () = task {
                                 let mutable killFailure = None
                                 try
                                     lock gate (fun () ->
-                                        if not completion.IsCompleted && not child.HasExited then terminate child)
+                                        if not completion.IsCompleted && not killRequested && not child.HasExited then
+                                            terminate child
+                                            killRequested <- true)
                                 with error -> killFailure <- Some ("Native tool termination failed: " + error.Message)
                                 // Failure to request termination is not completion.
                                 // Retain ownership until actual exit and I/O join.
@@ -133,7 +147,7 @@ module ManagedTools =
                                        | Some error, Error cleanup -> Error (error + "\n" + cleanup)
                             }
                             // Register before starting any I/O that could fail.
-                            children.Add(id, stop)
+                            children.Add(id, (scope, stop))
                             registered <- true
                             let read (getStream: unit -> System.IO.StreamReader) =
                                 try getStream().ReadToEndAsync()
@@ -204,18 +218,23 @@ module ManagedTools =
                 | Ok () -> Error launchFailure
                 | Error cleanup -> Error (launchFailure + "\n" + cleanup)
 
-        let owner =
-            { Start = start (fun child -> child.Start())
-              Seal = fun () -> lock gate (fun () -> sealedOwner <- true)
+        let rec owner scope =
+            { Start = start scope (fun child -> child.Start())
+              OpenScope = fun () -> lock gate (fun () ->
+                  if isSealed scope then Error "Native tool owner is retiring; new scopes are refused."
+                  else Ok (owner { Parent = Some scope; IsSealed = false }))
+              Seal = fun () -> lock gate (fun () -> scope.IsSealed <- true)
               RetireAsync = fun () -> async {
                   let stops = lock gate (fun () ->
-                      sealedOwner <- true
-                      children.Values |> Seq.toArray)
+                      scope.IsSealed <- true
+                      children.Values
+                      |> Seq.choose (fun (childScope, stop) -> if belongsTo scope childScope then Some stop else None)
+                      |> Seq.toArray)
                   let! results = join (Task.WhenAll(stops |> Array.map (fun stop -> stop())))
                   let errors = results |> Array.choose (function Error error -> Some error | Ok () -> None)
                   return if Array.isEmpty errors then Ok () else Error (String.concat "\n" errors)
               } }
-        owner, start
+        owner root, start root
 
     let internal createWithOperations launch terminate =
         let owner, start = createBoundary terminate

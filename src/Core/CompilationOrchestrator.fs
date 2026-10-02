@@ -434,7 +434,9 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
     let workspaceError error = sprintf "Project checking refused: %A" error
 
     new(options, directory) = new ProjectSession(options, directory, ignore, Composer.Hosting.ManagedTools.create(), true)
-    new(options, directory, tools: Composer.Hosting.ToolOwner) = new ProjectSession(options, directory, ignore, tools, false)
+    new(options, directory, parentTools: Composer.Hosting.ToolOwner) =
+        let tools = parentTools.OpenScope() |> Result.defaultWith invalidOp
+        new ProjectSession(options, directory, ignore, tools, true)
     internal new(options, directory, reservationAdmitted) = new ProjectSession(options, directory, reservationAdmitted, Composer.Hosting.ManagedTools.create(), true)
 
     member _.Current = session.Current
@@ -559,16 +561,18 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                     let! result = workspace.CloseAsync() |> observed
                     return result |> Result.mapError workspaceError
                 })
+                // Withdrawal cascades to every project tool before joining
+                // compiler work that may itself be blocked on one of them.
+                if ownsTools then tools.Seal()
+                let toolClose =
+                    if ownsTools then tools.RetireAsync() |> observed
+                    else System.Threading.Tasks.Task.FromResult(Ok ())
                 let nativeClose = session.CloseAsync()
                 let closing: System.Threading.Tasks.Task = task {
                     let failures = System.Collections.Generic.List<exn>()
                     try do! ProjectLifetime.joinAsync sourceClose nativeClose
                     with error -> failures.Add error
-                    let! closed =
-                        if ownsTools then
-                            tools.Seal()
-                            tools.RetireAsync() |> observed
-                        else System.Threading.Tasks.Task.FromResult(Ok ())
+                    let! closed = toolClose
                     match closed with Error error -> failures.Add(System.InvalidOperationException error) | Ok () -> ()
                     match failures.Count with
                     | 0 -> ()

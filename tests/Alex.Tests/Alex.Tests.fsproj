@@ -55,5 +55,12 @@
     <PackageReference Include="xunit" Version="2.9.2" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" PrivateAssets="all" />
     <ProjectReference Include="../../src/Composer.fsproj" />
+    <ProjectReference Include="../NativeToolFixture/NativeToolFixture.fsproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
+  <Target Name="CopyNativeToolFixture" AfterTargets="Build">
+    <ItemGroup>
+      <NativeToolFixtureFiles Include="../NativeToolFixture/bin/$(Configuration)/net10.0/*.dll;../NativeToolFixture/bin/$(Configuration)/net10.0/*.json" />
+    </ItemGroup>
+    <Copy SourceFiles="@(NativeToolFixtureFiles)" DestinationFolder="$(TargetDir)native-tool-fixture/" SkipUnchangedFiles="true" />
+  </Target>
 </Project>
