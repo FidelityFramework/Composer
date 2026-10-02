@@ -33,7 +33,7 @@ let ``scalar program environments have production artifact correspondence`` () =
     | Ok _ -> ()
     | Error reason ->
         failwithf "%s\nLayouts: %A\nInstances: %A\nReservations: %A" reason graph.Codata.EnvironmentLayouts graph.Emission.Callable.ProgramInstances
-            (graph.Edges |> List.choose (fun edge -> match edge.Role with EdgeRole.EnvironmentReservation rows -> Some(edge.Target, rows) | _ -> None))
+            graph.Emission.Storage.EnvironmentReservations
 
 let private altered (input: BackEndInput) change =
     let catalog = input.Catalog.Value

@@ -102,10 +102,7 @@ let prepare (input: BackEndInput) : Plan option =
     let environmentFormal = formal implementationOwner layout.Formal
     require (environmentFormal = 0 && (implementationParameters |> List.tryHead |> Option.exists (fun (_, ty) -> ty = envType)))
         "Implementation environment is not its exact leading formal."
-    let reservations = graph.Edges |> List.choose (fun edge ->
-        match edge.Class, edge.Role with
-        | EdgeClass.Provenance, EdgeRole.EnvironmentReservation participants -> Some(edge, participants)
-        | _ -> None)
+    let reservations = publication.Storage.EnvironmentReservations
     let objects = input.WritableStorage |> List.map (fun (name, entry) ->
         let allocation = match entry.Identity with ProgramStorageIdentity.Allocation id -> id | _ -> invalidOp "Environment artifact correspondence: Binding-slot storage requires a separate correspondence."
         require (publication.Storage.ProgramStorage.Entries.TryFind entry.Identity = Some entry && entry.Shape = ProgramStorageShape.Bytes)
@@ -118,11 +115,19 @@ let prepare (input: BackEndInput) : Plan option =
         require (name = Alex.Patterns.MemoryPatterns.staticValueName allocation) "Writable symbol no longer names its source allocation."
         require (match nodes[allocation].Kind with SemanticKind.EnvironmentAllocate owner -> owner = layout.Owner | _ -> false)
             "Only explicit program environment allocations are admitted."
-        let edge, participants = reservations |> List.filter (fun (_, ps) -> rows ParticipantRole.EnvironmentAllocation allocation ps |> List.exists (fun p -> p.Node = allocation)) |> only "Allocation lacks one current reservation relation."
-        require (edge.Ordinal = 0 && edge.Sources = List.map (fun (participant: Participant) -> participant.Node) participants) "Reservation relation changed its occurrence inventory."
-        constraintSources edge.Target edge.Sources
+        let residence = publication.Storage.EnvironmentResidences.TryFind allocation |> need "Allocation lacks its current admitted residence account."
+        let reservationAccount = reservations.TryFind residence.ReservationClaim |> need "Allocation lacks its exact current reservation account."
+        let participants = reservationAccount.Participants
+        require (residence.Allocation = allocation && reservationAccount.Claim = residence.ReservationClaim &&
+                 reservationAccount.Allocation = allocation && reservationAccount.Binding = residence.Binding &&
+                 residence.Owner = layout.Owner && residence.Implementation = layout.Implementation && residence.Formal = layout.Formal &&
+                 residence.LayoutClaims = layout.Obligations)
+            "Residence and reservation accounts disagree with the current allocation and layout."
+        constraintSources reservationAccount.Claim (List.map (fun (participant: Participant) -> participant.Node) participants)
         let binding = one ParticipantRole.EnvironmentBinding allocation participants
         let initializer = one ParticipantRole.EnvironmentInitializer allocation participants
+        require (binding = reservationAccount.Binding && initializer = reservationAccount.Initializer)
+            "Reservation binding or initializer differs from its current participant account."
         require (one ParticipantRole.EnvironmentOwner allocation participants = layout.Owner &&
                  one ParticipantRole.EnvironmentImplementation allocation participants = layout.Implementation &&
                  one ParticipantRole.EnvironmentFormal allocation participants = layout.Formal &&
@@ -144,25 +149,24 @@ let prepare (input: BackEndInput) : Plan option =
                  one ParticipantRole.EnvironmentAllocation call participants = allocation &&
                  graph.Codata.EnvironmentDestinations.TryFind constructor = Some resultFormal)
             "Factory destination no longer owns this allocation."
-        let resultEdges = graph.Edges |> List.filter (fun row -> row.Role = EdgeRole.EnvironmentResultCall && row.Target = call)
-        require (resultEdges |> List.exists (fun row -> row.Class = EdgeClass.Provenance && row.Ordinal = callParticipant.Ordinal && row.Sources = [factory; constructor; resultFormal; allocation; destination]))
+        let resultAccount = publication.Storage.EnvironmentFactoryResults.TryFind call |> need "Factory call lacks its current result account."
+        require (resultAccount.Call = call && resultAccount.Ordinal = callParticipant.Ordinal &&
+                 resultAccount.Factory = factory && resultAccount.Constructor = constructor && resultAccount.Formal = resultFormal &&
+                 resultAccount.Allocation = allocation && resultAccount.Destination = destination)
             "Factory call has no exact source result correspondence."
-        let resident = graph.Edges |> List.exists (fun row ->
-            row.Role = EdgeRole.EnvironmentResidence && row.Target = layout.Owner &&
-            ([allocation; binding; layout.Owner; layout.Implementation; layout.Formal; edge.Target] |> List.forall (fun id -> List.contains id row.Sources)))
-        require resident
-            "Program allocation has no source residence relation."
         let instance = publication.Callable.ProgramInstances.TryFind binding |> need "Binding has no source-owned program instance."
         require (instance.Allocation = Some allocation && instance.Carrier.Implementation = layout.Implementation && instance.Participants.Contains allocation)
             "Binding instance differs from its owned allocation."
         let initialization = startup.Initializers |> List.filter (fun row -> row.Binding = binding && row.Initializer = initializer) |> only "Allocation has no exact startup initializer."
-        let reservation = info edge.Target
+        let reservation = info reservationAccount.Claim
         require (reservation.Body = ObligationBody.EnvironmentStorageReservation(Some entry.Bytes, Some entry.Alignment, Some entry.Space.Capacity, Some entry.Space.Alignment, Some entry.Space.Granularity))
             "Reservation formula differs from actual source object and space."
         proofClaims.Add reservation
         { Allocation = allocation; Binding = binding; Initializer = initializer; Ordinal = initialization.Ordinal; Symbol = name; Entry = entry
           Call = call; Constructor = constructor; Factory = factory; Destination = destination; Reservation = reservation })
-    require (objects.Length = publication.Storage.ProgramStorage.Entries.Count && objects.Length = reservations.Length)
+    let admittedClaims = objects |> List.map (fun row -> publication.Storage.EnvironmentResidences[row.Allocation].ReservationClaim) |> Set.ofList
+    require (objects.Length = publication.Storage.ProgramStorage.Entries.Count &&
+             admittedClaims = Set.ofSeq reservations.Keys && objects.Length = publication.Storage.EnvironmentResidences.Count)
         "Source writable/reservation inventories have an unpaired object."
     let factory = objects |> List.map _.Factory |> List.distinct |> only "Only one scalar-copy factory is currently admitted."
     let constructor = objects |> List.map _.Constructor |> List.distinct |> only "Factory constructors differ."
@@ -209,7 +213,7 @@ let prepare (input: BackEndInput) : Plan option =
         expectMemory implementationBody (MemRefOp.View(s 3, Arg environmentFormal, s 2, envType, fieldType))
         expect implementationBody (MLIROp.ArithOp(ArithOp.ConstI(s 4, 0L, TIndex)))
         expectMemory implementationBody (MemRefOp.LoadAligned(s 0, s 3, [s 4], scalarType, fieldType, 1))
-    let orderRows = graph.Edges |> List.choose (fun edge -> match edge.Role with EdgeRole.ProgramInitializationOrder participants -> Some(edge, participants) | _ -> None)
+    let orderRows = publication.Storage.ProgramInitializationOrders |> Map.toList
     let observedReads = ResizeArray<OrderedRead>()
     let initializationPositions = ResizeArray<int * int>()
     let callFacts = ResizeArray<Call>()
@@ -240,19 +244,20 @@ let prepare (input: BackEndInput) : Plan option =
         let position, value = exactCall object.Call factorySymbol startupOwner startupBody (Names.value object.Allocation 0) scalar
         initializationPositions.Add(object.Ordinal, position)
         callFacts.Add { Site = object.Call; Function = startupSymbol; Position = position; Callee = factorySymbol; Object = object.Symbol; Extent = layout.Bytes; Scalar = value; Bits = bits }
-    for edge, participants in orderRows do
-        require (edge.Class = EdgeClass.Provenance && edge.Ordinal = 0 && edge.Sources = List.map (fun (participant: Participant) -> participant.Node) participants) "Order relation changed its source occurrence inventory."
-        constraintSources edge.Target edge.Sources
+    for bindingKey, orderAccount in orderRows do
+        let participants = orderAccount.Participants
+        require (bindingKey = orderAccount.Binding) "Order account differs from its current binding identity."
+        constraintSources orderAccount.Claim (List.map (fun (participant: Participant) -> participant.Node) participants)
         let bindingParticipant = participants |> List.filter (fun p -> p.Role = ParticipantRole.InitializationBinding) |> only "Order proof lacks its exact binding."
         let binding = bindingParticipant.Node
-        require (bindingParticipant.Group = binding) "Order binding group is stale."
+        require (bindingParticipant.Group = binding && binding = orderAccount.Binding) "Order binding group is stale."
         let initialization = startup.Initializers |> List.filter (fun row -> row.Binding = binding) |> only "Order binding is absent from startup."
         require (one ParticipantRole.InitializationValue binding participants = initialization.Initializer &&
                  one ParticipantRole.InitializationSpine binding participants = startup.Spine &&
                  one ParticipantRole.InitializationEntry binding participants = startup.EntryLambda)
             "Order relation disagrees with current startup identities."
         let phases = participants |> List.filter (fun p -> p.Role = ParticipantRole.InitializationPhase)
-        let proof = info edge.Target
+        let proof = info orderAccount.Claim
         require (proof.Body = ObligationBody.ProgramInitializationOrder(initialization.Ordinal, startup.Initializers.Length, phases |> List.map (fun (p: Participant) -> p.Ordinal)))
             "Order formula does not retain its source phases."
         proofClaims.Add proof
