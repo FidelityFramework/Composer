@@ -19,8 +19,6 @@
   </PropertyGroup>
 
   <ItemGroup>
-      <!-- Shared physical process ownership; also linked by CCS.Editor. -->
-      <Compile Include="Shared/ProcessLifetime.fs" />
       <!-- Core Utilities -->
       <Compile Include="Core/Utilities/IntermediateWriter.fs" />
       <Compile Include="Core/Utilities/RemoveIntermediates.fs" />
@@ -116,6 +114,7 @@
   <ItemGroup>
     <PackageReference Include="FSharp.Core" Version="10.1.401" />
     <!-- CCS: F# Native Compiler Services (native type universe) -->
+    <ProjectReference Include="Composer.Hosting/Composer.Hosting.fsproj" />
     <ProjectReference Include="$(ClefCompilerServiceProject)" />
     <!-- Alex: the passive witness, built from its own repository -->
     <ProjectReference Include="$(AlexProject)" />

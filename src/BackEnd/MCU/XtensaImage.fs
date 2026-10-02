@@ -184,7 +184,7 @@ let build llPath (ctx: BackEndContext) (target: XtensaTarget) =
         match target.ToolDirectory with
         | Some directory -> Path.Combine(directory, name)
         | None -> name
-    let run name args = Tools.run (tool name) args None |> ignore
+    let run name args = Tools.run ctx.NativeTools (tool name) args None |> ignore
 
     let optimized = artifact "ll"
     run "opt" [ "-S"; "-passes=default<O2>"; llPath; "-o"; optimized ]
@@ -226,11 +226,11 @@ let build llPath (ctx: BackEndContext) (target: XtensaTarget) =
                    "-Map=" + artifact "map"
                    startup; obj; "-o"; elfPath ]
 
-    Tools.run (tool "llvm-objdump") [ "-d"; elfPath ] (Some (artifact "disassembly.txt")) |> ignore
-    Tools.run (tool "llvm-readelf") [ "-h"; "-l"; "-S"; elfPath ] (Some (artifact "elf-report.txt")) |> ignore
-    let undefined = Tools.run (tool "llvm-nm") [ "--undefined-only"; elfPath ] None
+    Tools.run ctx.NativeTools (tool "llvm-objdump") [ "-d"; elfPath ] (Some (artifact "disassembly.txt")) |> ignore
+    Tools.run ctx.NativeTools (tool "llvm-readelf") [ "-h"; "-l"; "-S"; elfPath ] (Some (artifact "elf-report.txt")) |> ignore
+    let undefined = Tools.run ctx.NativeTools (tool "llvm-nm") [ "--undefined-only"; elfPath ] None
     if not (String.IsNullOrWhiteSpace undefined) then failwith ("Unresolved MCU symbols: " + undefined)
-    let table = Tools.run (tool "llvm-nm") [ "-n"; elfPath ] (Some (artifact "symbols.txt")) |> symbols
+    let table = Tools.run ctx.NativeTools (tool "llvm-nm") [ "-n"; elfPath ] (Some (artifact "symbols.txt")) |> symbols
 
     // The container is written here, from the ELF's own PT_LOAD segments.
     let elf = File.ReadAllBytes elfPath

@@ -39,48 +39,34 @@ let private resolveTool name =
 /// stdin, stdout and stderr flow concurrently. One process has at most thirty
 /// seconds before cancellation, including query input; cleanup then kills and
 /// joins actual exit and all I/O rather than treating the deadline as a join.
-let private run executable arguments input =
+let private run owner executable arguments input =
     try
-        let start = ProcessStartInfo(executable)
-        start.UseShellExecute <- false
-        start.RedirectStandardInput <- true
-        start.RedirectStandardOutput <- true
-        start.RedirectStandardError <- true
-        for argument in arguments do start.ArgumentList.Add argument
-        use child = new Process(StartInfo = start)
-        if not (child.Start()) then Error (sprintf "Could not start proof tool %s" executable)
-        else
-            use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
-            let output = child.StandardOutput.ReadToEndAsync()
-            let errors = child.StandardError.ReadToEndAsync()
-            let writer = task {
-                do! child.StandardInput.WriteAsync(input: string)
-                child.StandardInput.Close()
-            }
-            let stdout, stderr =
-                Composer.Hosting.ProcessLifetime.collectAsync child output errors (Some(writer :> Task)) deadline.Token
-                |> fun pending -> pending.GetAwaiter().GetResult()
-            if child.ExitCode <> 0 then
-                Error (sprintf "Proof tool %s exited %d: %s%s" executable child.ExitCode stderr stdout)
-            else Ok (stdout, stderr)
+        let request =
+            { Composer.Hosting.ToolRequest.create executable arguments with
+                StandardInput = Some input; TimeoutMilliseconds = Some 30000 }
+        Composer.Hosting.Tool.runSynchronously owner request
+        |> Result.bind (fun output ->
+            if output.ExitCode <> 0 then
+                Error (sprintf "Proof tool %s exited %d: %s%s" executable output.ExitCode output.StandardError output.StandardOutput)
+            else Ok (output.StandardOutput, output.StandardError))
     with
     | :? OperationCanceledException -> Error (sprintf "Proof tool %s timed out after 30 seconds; process and I/O joined" executable)
     | error -> Error (sprintf "Proof tool %s failed: %s" executable error.Message)
 
-let private identify name arguments =
+let private identify owner name arguments =
     resolveTool name
     |> Result.bind (fun executable ->
         let before = fileHash executable
-        run executable ["--version"] ""
+        run owner executable ["--version"] ""
         |> Result.bind (fun (version, _) ->
             if String.IsNullOrWhiteSpace version || fileHash executable <> before then
                 Error (sprintf "Proof tool '%s' has no stable executable/version identity" name)
             else Ok { Executable = executable; Sha256 = before; Version = version.Trim(); Arguments = arguments }))
 
-let private runIdentified (tool: ProofTool) input =
+let private runIdentified owner (tool: ProofTool) input =
     if fileHash tool.Executable <> tool.Sha256 then Error (sprintf "Proof tool changed before execution: %s" tool.Executable)
     else
-        run tool.Executable tool.Arguments input
+        run owner tool.Executable tool.Arguments input
         |> Result.bind (fun result ->
             if fileHash tool.Executable <> tool.Sha256 then Error (sprintf "Proof tool changed during execution: %s" tool.Executable)
             else Ok result)
@@ -125,15 +111,15 @@ let private outcomes (obligations: ObligationInfo list) (stdout: string) =
            | Some reason -> Error reason
            | None -> Ok (List.zip obligations verdicts |> List.map (fun (ob, verdict) -> { Anchor = ob.Id; Source = ob.Source; Verdict = verdict }))
 
-let private solve invocation stage inputHash tools obligations query artifacts prefix =
+let private solve owner invocation stage inputHash tools obligations query artifacts prefix =
     validateQuery obligations query
     |> Result.bind (fun () ->
         let check =
             if List.isEmpty obligations then Ok ([], "", "", tools)
             else
-                identify "cvc5" ["--lang=smt2"; "--tlimit=25000"]
+                identify owner "cvc5" ["--lang=smt2"; "--tlimit=25000"]
                 |> Result.bind (fun solver ->
-                    runIdentified solver query
+                    runIdentified owner solver query
                     |> Result.bind (fun (stdout, stderr) ->
                         write artifacts (prefix + ".stdout") stdout
                         write artifacts (prefix + ".stderr") stderr
@@ -149,7 +135,7 @@ let private solve invocation stage inputHash tools obligations query artifacts p
 
 /// Called by core orchestration after publication and before Alex. This dispatches
 /// the design-time query the revision carries; it performs no settlement.
-let dischargeSource (revision: Revision) artifacts : Result<SourceProofReceipt, string> =
+let dischargeSourceWithOwner owner (revision: Revision) artifacts : Result<SourceProofReceipt, string> =
     try
         let obligations = revision.Obligations
         let query = revision.ObligationQuery
@@ -157,13 +143,13 @@ let dischargeSource (revision: Revision) artifacts : Result<SourceProofReceipt, 
         write artifacts "06b_obligations.smt2" query
         if (obligations |> List.map _.Id |> Set.ofList).Count <> obligations.Length then Error "PSG proof stage has duplicate obligation anchors"
         else
-            solve invocation "psg" (hash query) [] obligations query artifacts "06c_psg_discharge"
+            solve owner invocation "psg" (hash query) [] obligations query artifacts "06c_psg_discharge"
             |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence))
     with error -> Error ("PSG proof dispatch failed: " + error.Message)
 
 /// Called by common backend admission before any target realization. Every
 /// invocation exports and solves the exact witnessed module again; no reuse.
-let dischargeMlir (proof: ProofEnvelope) artifacts : Result<MlirProofReceipt, string> =
+let dischargeMlirWithOwner owner (proof: ProofEnvelope) artifacts : Result<MlirProofReceipt, string> =
     try
         Core.WitnessArtifacts.validateProof proof.Scope proof
         |> Result.bind (fun () ->
@@ -174,12 +160,18 @@ let dischargeMlir (proof: ProofEnvelope) artifacts : Result<MlirProofReceipt, st
                 let exported =
                     if proof.Obligations.IsEmpty then Ok ("", [])
                     else
-                        identify "mlir-translate" ["--export-smtlib"]
-                        |> Result.bind (fun translator -> runIdentified translator proof.Text |> Result.map (fun (query, _) -> query, [translator]))
+                        identify owner "mlir-translate" ["--export-smtlib"]
+                        |> Result.bind (fun translator -> runIdentified owner translator proof.Text |> Result.map (fun (query, _) -> query, [translator]))
                 exported
                 |> Result.mapError (fun reason -> sprintf "MLIR proof export (%s): %s" (anchors proof.Obligations) reason)
                 |> Result.bind (fun (query, translators) ->
                     write artifacts "09_obligations.smt2" query
-                    solve source.Evidence.Invocation "mlir" (hash proof.Text) translators proof.Obligations query artifacts "09_mlir_discharge"
+                    solve owner source.Evidence.Invocation "mlir" (hash proof.Text) translators proof.Obligations query artifacts "09_mlir_discharge"
                     |> Result.map (fun evidence -> MlirProofReceipt(proof.Scope, source, proof.Operations, proof.Text, query, evidence))))
     with error -> Error ("MLIR proof dispatch failed: " + error.Message)
+
+let dischargeSource revision artifacts =
+    Composer.Hosting.ManagedTools.withOwner (fun owner -> dischargeSourceWithOwner owner revision artifacts)
+
+let dischargeMlir proof artifacts =
+    Composer.Hosting.ManagedTools.withOwner (fun owner -> dischargeMlirWithOwner owner proof artifacts)

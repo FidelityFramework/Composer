@@ -40,7 +40,7 @@ let private project =
     "[build]\nsources = [\"LiteralStorage.clef\"]\noutput = \"literal_storage\"\noutput_kind = \"console\"\n"
 
 let private context output =
-    { Timing = Core.Timing.silent(); OutputPath = output; IntermediatesDir = None
+    { NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent(); OutputPath = output; IntermediatesDir = None
       TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64; TargetCpu = None
       PlatformOS = Some "linux"; RuntimeModel = Some RuntimeModel.Libc; DeploymentMode = Core.Types.Dialects.Console
       EmitIntermediateOnly = false; ExternLibraries = Set.empty; NativeLink = NativeLinkOptions.Empty

@@ -13,7 +13,7 @@ open Core.Types.Pipeline
 open BackEnd.LLVM.IntrinsicWriteRealization
 
 let private context =
-    { Timing = Core.Timing.silent(); OutputPath = "unused"; IntermediatesDir = None
+    { NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent(); OutputPath = "unused"; IntermediatesDir = None
       TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64; TargetCpu = None
       PlatformOS = Some "linux"; RuntimeModel = Some RuntimeModel.Libc
       DeploymentMode = Core.Types.Dialects.Console; EmitIntermediateOnly = false

@@ -44,7 +44,7 @@ let private implementation : BackEnd = {
                     File.WriteAllText(path, realized.Text)
                     path
             timePhase ctx.Timing "BackEnd.MLIRLower" "Lowering MLIR to LLVM IR" (fun () ->
-                Lowering.lowerToLLVM inputPath llPath targetTriple ctx.TargetPointerBits)
+                Lowering.lowerToLLVMWithOwner ctx.NativeTools inputPath llPath targetTriple ctx.TargetPointerBits)
             |> Result.map (fun () -> realized.Text))
         |> Result.bind (fun runtimeText ->
             if ctx.EmitIntermediateOnly then
@@ -55,7 +55,7 @@ let private implementation : BackEnd = {
                 ArtifactProof.publishObserved witnessed runtimeText ctx (fun observeBitcode provisional ->
                     let pool=(Alex.Correspondence.graph witnessed.Catalog.Value.Scope).StaticStringPool
                     timePhase ctx.Timing "BackEnd.Link" "Linking provisional native binary" (fun () ->
-                        Codegen.compileToNativeWithArtifactObserver observeBitcode llPath provisional targetTriple ctx.DeploymentMode ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool)))
+                        Codegen.compileToNativeWithOwnedArtifactObserver ctx.NativeTools observeBitcode llPath provisional targetTriple ctx.DeploymentMode ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool)))
 }
 
 /// Current source/witness ownership is validated before target realization.

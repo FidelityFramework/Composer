@@ -181,7 +181,7 @@ let private setupContext (options: CompilationOptions) (project: ProjectCheckRes
 // Main Pipeline
 // ═══════════════════════════════════════════════════════════════════════════
 
-let private backendContextWithCore timing (options: CompilationOptions) (project: ProjectCheckResult) (ctx: CompilationContext) externLibraries
+let private backendContextWithCore tools timing (options: CompilationOptions) (project: ProjectCheckResult) (ctx: CompilationContext) externLibraries
         (declaredCore: Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.DeclaredCore option) : BackEndContext =
     // Backends need disk inputs even without retained diagnostic
     // dumps. An explicit artifact root owns that working storage
@@ -193,6 +193,7 @@ let private backendContextWithCore timing (options: CompilationOptions) (project
                 Directory.CreateDirectory directory |> ignore
                 directory))
     {
+        NativeTools = tools
         Timing = timing
         OutputPath = ctx.OutputPath
         IntermediatesDir = backendWorkDirectory
@@ -225,13 +226,13 @@ let private backendContextWithCore timing (options: CompilationOptions) (project
         Deploy = options.Deploy
     }
 
-let private backendContext timing options (project: ProjectCheckResult) ctx externLibraries =
+let private backendContext tools timing options (project: ProjectCheckResult) ctx externLibraries =
     let declaredCore =
         Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.resolve project.CheckResult.Graph
         |> Option.bind (fun platform -> platform.Core)
-    backendContextWithCore timing options project ctx externLibraries declaredCore
+    backendContextWithCore tools timing options project ctx externLibraries declaredCore
 
-let private compileProjectCore (options: CompilationOptions) : int =
+let private compileProjectCore tools (options: CompilationOptions) : int =
     if options.Deploy && (options.EmitMLIROnly || options.EmitLLVMOnly) then
         printfn "Error: Deployment requires a complete build; remove intermediate-only flags"
         1
@@ -300,7 +301,7 @@ let private compileProjectCore (options: CompilationOptions) : int =
                 publishRevision timing project
                 |> Result.bind (fun revision ->
                     timePhase timing "FrontEnd.ProofDischarge" "PSG proof discharge" (fun () ->
-                        Core.ProofDispatch.dischargeSource revision ctx.IntermediatesDir)
+                        Core.ProofDispatch.dischargeSourceWithOwner tools revision ctx.IntermediatesDir)
                     |> Result.map (fun sourceProof -> revision, sourceProof))
             match discharged with
             | Error message -> [], Error message
@@ -325,7 +326,7 @@ let private compileProjectCore (options: CompilationOptions) : int =
                     outcome.Layers @ stopped, Ok ()
                 else
                     // Phase 3+: BackEnd — the backend function runs its own pipeline
-                    let backEndCtx = backendContext timing options project ctx externLibraries
+                    let backEndCtx = backendContext tools timing options project ctx externLibraries
                     outcome.Layers,
                     (backEnd.Compile witnessed backEndCtx
                      |> Result.bind (fun artifact ->
@@ -379,7 +380,8 @@ let private compileProjectCore (options: CompilationOptions) : int =
 
 /// CLI and project sessions serialize CCS process-global checking state.
 let compileProject options =
-    Clef.Compiler.CheckExecution.run defaultConfig (fun () -> compileProjectCore options)
+    Composer.Hosting.ManagedTools.withOwner (fun tools ->
+        Clef.Compiler.CheckExecution.run defaultConfig (fun () -> compileProjectCore tools options))
 
 /// Join both owners even if either close fails. Check diagnostics remain a
 /// separate channel; only failures of physical close are combined here.
@@ -411,10 +413,10 @@ module internal ProjectLifetime =
 /// A process-local project host. Every edit still receives fresh Baker checking,
 /// publication, and complete source/MLIR/native proof; only published eligible
 /// Alex regions and their exact native objects can survive between generations.
-type ProjectSession internal (options: CompilationOptions, directory: string, reservationAdmitted: string -> unit) =
+type ProjectSession internal (options: CompilationOptions, directory: string, reservationAdmitted: string -> unit, tools: Composer.Hosting.ToolOwner, ownsTools: bool) =
     let directory = Path.GetFullPath directory
     let projectPath = Path.GetFullPath options.ProjectPath
-    let session = new Core.IncrementalBuild.Session(directory)
+    let session = new Core.IncrementalBuild.Session(directory, tools)
     let snapshots = System.Collections.Concurrent.ConcurrentDictionary<string, Core.ProjectInputs.Snapshot>()
     let reservations = System.Collections.Concurrent.ConcurrentDictionary<Core.IncrementalBuild.Ticket, ProjectReservation>()
     let workspace = ProjectLifetime.initializeWorkspace session (fun () -> new ProjectWorkspace<_>(projectPath, fun project ->
@@ -431,7 +433,9 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
     let observed work = Async.StartAsTask(work, cancellationToken = System.Threading.CancellationToken.None)
     let workspaceError error = sprintf "Project checking refused: %A" error
 
-    new(options, directory) = new ProjectSession(options, directory, ignore)
+    new(options, directory) = new ProjectSession(options, directory, ignore, Composer.Hosting.ManagedTools.create(), true)
+    new(options, directory, tools: Composer.Hosting.ToolOwner) = new ProjectSession(options, directory, ignore, tools, false)
+    internal new(options, directory, reservationAdmitted) = new ProjectSession(options, directory, reservationAdmitted, Composer.Hosting.ManagedTools.create(), true)
 
     member _.Current = session.Current
     member _.ManifestPath = session.ManifestPath
@@ -519,14 +523,14 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                     | Ok bound ->
                         snapshots[sourceVersion] <- snapshot
                         let! discharged = System.Threading.Tasks.Task.Run((fun () ->
-                            Core.ProofDispatch.dischargeSource revision (Some proofDirectory)), cancellation)
+                            Core.ProofDispatch.dischargeSourceWithOwner tools revision (Some proofDirectory)), cancellation)
                         match discharged with
                         | Error reason -> return session.Reject(bound, reason)
                         | Ok sourceProof ->
                             let libraries = Set.ofList project.Options.LinkedLibraries
                             let request: Core.IncrementalBuild.Request =
                                 { Revision = revision; SourceProof = sourceProof; Target = context.TargetPlatform; Libraries = libraries
-                                  Context = backendContextWithCore timing options project context libraries declaredCore }
+                                  Context = backendContextWithCore tools timing options project context libraries declaredCore }
                             return! session.BuildValidatedAsync(bound, request, (fun () -> Core.ProjectInputs.validateCurrent snapshot), cancellation)
         with
         | :? System.OperationCanceledException -> return session.Reject(ticket, "Project generation was canceled")
@@ -556,7 +560,19 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                     return result |> Result.mapError workspaceError
                 })
                 let nativeClose = session.CloseAsync()
-                let closing: System.Threading.Tasks.Task = ProjectLifetime.joinAsync sourceClose nativeClose
+                let closing: System.Threading.Tasks.Task = task {
+                    let toolClose =
+                        if ownsTools then
+                            tools.Seal()
+                            tools.RetireAsync() |> observed
+                        else System.Threading.Tasks.Task.FromResult(Ok ())
+                    let failures = System.Collections.Generic.List<exn>()
+                    try do! ProjectLifetime.joinAsync sourceClose nativeClose
+                    with error -> failures.Add error
+                    let! closed = toolClose
+                    match closed with Error error -> failures.Add(System.InvalidOperationException error) | Ok () -> ()
+                    if failures.Count > 0 then raise (System.AggregateException("Project close failed.", failures))
+                }
                 closeTask <- Some closing
                 closing)
 

@@ -27,6 +27,7 @@
     <Compile Include="PublicationAdmissionTests.fs" />
     <Compile Include="WitnessArtifactTests.fs" />
     <Compile Include="IncrementalBuildTests.fs" />
+    <Compile Include="NativeToolOwnerTests.fs" />
     <Compile Include="ProjectSessionTests.fs" />
     <Compile Include="RequirementTests.fs" />
     <Compile Include="EagerWitnessTests.fs" />

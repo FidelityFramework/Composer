@@ -107,6 +107,7 @@ type NativeLinkOptions = {
 /// Contains backend-internal configuration — the orchestrator assembles
 /// this but doesn't interpret it.
 type BackEndContext = {
+    NativeTools: Composer.Hosting.ToolOwner
     /// One compilation's overlap-safe timing collector, shared by its workers.
     Timing: Core.Timing.TimingSession
     OutputPath: string
@@ -170,7 +171,7 @@ module WitnessedInput =
             | Some catalog ->
                 match catalog.Proof with
                 | Some proof when proof.Source.IsSome ->
-                    Core.ProofDispatch.dischargeMlir proof context.IntermediatesDir
+                    Core.ProofDispatch.dischargeMlirWithOwner context.NativeTools proof context.IntermediatesDir
                     |> Result.map (fun receipt ->
                         { input with Catalog = Some { catalog with Proof = Some { proof with Mlir = Some receipt } } })
                 | _ -> Ok input // No required obligations; validate admitted this case.

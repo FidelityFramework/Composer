@@ -40,7 +40,7 @@ let private implementation: BackEnd = {
                 | Some _, Some _, _ -> failwith "Exactly one MCU image target may be resolved"
                 | _, _, Some declared -> declared
                 | _, _, None -> failwith "The MCU image target requires a declared triple"
-            BackEnd.LLVM.Lowering.lowerToLLVM mlir llvm triple ctx.TargetPointerBits
+            BackEnd.LLVM.Lowering.lowerToLLVMWithOwner ctx.NativeTools mlir llvm triple ctx.TargetPointerBits
             |> Result.map (fun () ->
                 if ctx.EmitIntermediateOnly then IntermediateOnly "LLVM IR"
                 else

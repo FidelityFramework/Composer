@@ -585,20 +585,13 @@ let private render (plan:Plan) (image:ObservedImage) (commitments: BAREWire.Plat
     for name in List.rev theoremNames do line("Print Assumptions "+name+".")
     text.ToString(),List.rev theoremNames
 
-let private run executable arguments =
-    let start=ProcessStartInfo(executable,UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true)
-    for argument in arguments do start.ArgumentList.Add argument
-    use child=new Process(StartInfo=start)
-    require (child.Start()) ("Cannot start required proof tool "+executable)
-    use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
-    let output,errors=child.StandardOutput.ReadToEndAsync(),child.StandardError.ReadToEndAsync()
-    let stdout, stderr =
-        Composer.Hosting.ProcessLifetime.collectAsync child output errors None deadline.Token
-        |> fun pending -> pending.GetAwaiter().GetResult()
-    require (child.ExitCode=0) (sprintf "%s exited %d: %s%s" executable child.ExitCode stdout stderr)
-    stdout,stderr
+let private run owner executable arguments =
+    let request = { Composer.Hosting.ToolRequest.create executable arguments with TimeoutMilliseconds = Some 30000 }
+    let output = Composer.Hosting.Tool.runSynchronously owner request |> need
+    require (output.ExitCode=0) (sprintf "%s exited %d: %s%s" executable output.ExitCode output.StandardOutput output.StandardError)
+    output.StandardOutput,output.StandardError
 
-let private identify (executable:string) arguments =
+let private identify owner (executable:string) arguments =
     let path=
         if Path.IsPathRooted executable then executable
         else
@@ -609,7 +602,7 @@ let private identify (executable:string) arguments =
     let target=file.ResolveLinkTarget true
     let path=if isNull target then file.FullName else target.FullName
     let hash=fileHash path
-    let version,_=run path ["--version"]
+    let version,_=run owner path ["--version"]
     require (not(String.IsNullOrWhiteSpace version) && fileHash path=hash) "Proof executable changed while identifying its version"
     {Executable=path;Sha256=hash;Version=version.Trim();Arguments=arguments}
 
@@ -619,7 +612,7 @@ type CheckedRocq = {
 }
 
 /// A generated file or an old .vo is never a successful checker result.
-let checkWith executable (directory:string) (proof:string) : Result<CheckedRocq,string> =
+let checkWithOwner owner executable (directory:string) (proof:string) : Result<CheckedRocq,string> =
     try
         Directory.CreateDirectory directory |> ignore
         let path=Path.GetFullPath(Path.Combine(directory,"MemoryMap.v"))
@@ -627,9 +620,9 @@ let checkWith executable (directory:string) (proof:string) : Result<CheckedRocq,
         if File.Exists compiled then File.Delete compiled
         File.WriteAllText(path,proof,UTF8Encoding(false))
         let hash=fileHash path
-        let tool=identify executable ["compile";path]
+        let tool=identify owner executable ["compile";path]
         require (fileHash tool.Executable=tool.Sha256) "Rocq executable changed before checking"
-        let output,errors=run tool.Executable tool.Arguments
+        let output,errors=run owner tool.Executable tool.Arguments
         File.WriteAllText(Path.Combine(directory,"rocq.stdout"),output)
         File.WriteAllText(Path.Combine(directory,"rocq.stderr"),errors)
         require (fileHash tool.Executable=tool.Sha256 && fileHash path=hash) "Rocq executable or generated proof changed while checking"
@@ -679,7 +672,7 @@ type ArtifactReceipt = {
     LoweredEnvironments: EnvironmentArtifacts.LoweredEvidence array
 }
 
-let private verifyWithLowered executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
+let private verifyWithLowered owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
     try
         prepare plan.Input |> need |> ignore
         let checkLowered () =
@@ -702,7 +695,7 @@ let private verifyWithLowered executable directory (runtimeText:string) artifact
         File.WriteAllText(Path.Combine(directory,"obligations.mlir"),plan.Mlir.Text)
         File.WriteAllText(Path.Combine(directory,"lowered.smt2"),plan.Mlir.Query)
         lowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
-        let checkedProof=checkWith executable directory proof |> need
+        let checkedProof=checkWithOwner owner executable directory proof |> need
         require (fileHash artifact=image.Sha256) "Linked artifact changed while Rocq checked its model"
         prepare plan.Input |> need |> ignore
         checkLowered ()
@@ -744,7 +737,11 @@ let private verifyWithLowered executable directory (runtimeText:string) artifact
         Ok receipt
     with error -> Error("Required artifact stage: "+error.Message)
 
-let verifyWith executable directory runtimeText artifact plan = verifyWithLowered executable directory runtimeText artifact None plan
+let checkWith executable directory proof =
+    Composer.Hosting.ManagedTools.withOwner (fun owner -> checkWithOwner owner executable directory proof)
+
+let verifyWith executable directory runtimeText artifact plan =
+    Composer.Hosting.ManagedTools.withOwner (fun owner -> verifyWithLowered owner executable directory runtimeText artifact None plan)
 
 /// Link to a same-directory provisional file. The existing output remains
 /// untouched until the exact fresh ELF and generated Rocq object are checked.
@@ -768,7 +765,7 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
             | Some _ -> Error "Environment artifact observation was invoked more than once"
         try
             produce observeBitcode provisional |> need
-            let receipt=verifyWithLowered executable evidence runtimeText provisional lowered plan |> need
+            let receipt=verifyWithLowered context.NativeTools executable evidence runtimeText provisional lowered plan |> need
             require (fileHash provisional=receipt.ArtifactSha256) "Verified artifact changed before publication"
             File.Move(provisional,output,true)
             Ok(NativeBinary output)

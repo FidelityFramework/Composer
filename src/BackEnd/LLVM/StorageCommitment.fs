@@ -110,20 +110,14 @@ module private LLVM =
 
 /// Work on the actual target-filled bitcode, using the installed LLVM C API.
 /// No LLVM/MLIR text substitution supplies layout or symbol correspondence.
-let realizeBitcodeWithPool (path: string) (plans: RegionPlan list) (pool: StaticStringPool option) =
+let realizeBitcodeWithOwnedPool owner (path: string) (plans: RegionPlan list) (pool: StaticStringPool option) =
     if plans.IsEmpty && pool.IsNone then Ok () else
     try
         let mutable major, minor, patch = 0u, 0u, 0u
         LLVM.LLVMGetVersion(&major, &minor, &patch)
-        use version = new Diagnostics.Process()
-        version.StartInfo <- Diagnostics.ProcessStartInfo("opt", "--version", UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
-        if not (version.Start()) then failwith "Cannot observe the selected LLVM toolchain version"
-        let output = version.StandardOutput.ReadToEndAsync()
-        let errors = version.StandardError.ReadToEndAsync()
-        version.WaitForExit()
-        let output, errors = output.GetAwaiter().GetResult(), errors.GetAwaiter().GetResult()
-        if version.ExitCode <> 0 || not (output.Contains(sprintf "version %d.%d.%d" major minor patch, StringComparison.Ordinal)) then
-            failwithf "LLVM library %d.%d.%d and selected opt version disagree: %s%s" major minor patch output errors
+        let version = Composer.Hosting.Tool.runSynchronously owner (Composer.Hosting.ToolRequest.create "opt" ["--version"]) |> Result.defaultWith failwith
+        if version.ExitCode <> 0 || not (version.StandardOutput.Contains(sprintf "version %d.%d.%d" major minor patch, StringComparison.Ordinal)) then
+            failwithf "LLVM library %d.%d.%d and selected opt version disagree: %s%s" major minor patch version.StandardOutput version.StandardError
         let context = LLVM.LLVMContextCreate()
         if context = 0n then failwith "LLVM context creation failed"
         let mutable buffer, llvmModule, targetData, error = 0n, 0n, 0n, 0n
@@ -185,6 +179,9 @@ let realizeBitcodeWithPool (path: string) (plans: RegionPlan list) (pool: Static
             if buffer <> 0n then LLVM.LLVMDisposeMemoryBuffer buffer
             LLVM.LLVMContextDispose context
     with error -> Error("LLVM storage realization failed: " + error.Message)
+
+let realizeBitcodeWithPool path plans pool =
+    Composer.Hosting.ManagedTools.withOwner (fun owner -> realizeBitcodeWithOwnedPool owner path plans pool)
 
 let realizeBitcode path plans = realizeBitcodeWithPool path plans None
 

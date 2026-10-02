@@ -57,7 +57,7 @@ let build llPath (ctx: BackEndContext) (target: EmbeddedTarget) =
     if not signature.Success || (signature.Groups.[1].Value.Split(',') |> Array.map (fun p -> p.Trim().Split(' ').[0])) <> [|"ptr";"ptr";"i32";"i32";"i32"|] then
         failwith "Clef entry ABI changed: review the owned startup adapter before linking"
     if not (text.Contains("target triple = \"" + triple + "\"")) then failwith "Missing pre-lowering MCU target selection"
-    let run tool args = Tools.run tool args None |> ignore
+    let run tool args = Tools.run ctx.NativeTools tool args None |> ignore
     let binutils = Tools.armToolDirectory target.ToolDirectory
     let tool name = Path.Combine(binutils, "arm-none-eabi-" + name)
     let optimized = artifact "ll"
@@ -73,16 +73,16 @@ let build llPath (ctx: BackEndContext) (target: EmbeddedTarget) =
     run (tool "as") (["-mcpu=" + cpu; "-mthumb"; "-mfloat-abi=" + floatAbi; "-I"; boot; target.StartupSource; "-o"; startup] @ fpu)
     if target.Profile = CortexMProfile.Stm32H747HardFloat then
         for path in [obj; startup] do
-            Tools.run (tool "readelf") ["-A";path] None |> verifyM7Attributes path
+            Tools.run ctx.NativeTools (tool "readelf") ["-A";path] None |> verifyM7Attributes path
     run "ld.lld" ["--static"; "--fatal-warnings"; "--gc-sections"; "--entry=" + target.Image.EntrySymbol; "-T"; Path.Combine(boot,"memory.ld"); "-Map=" + artifact "map"; startup; obj; "-o"; elfPath]
     let binary = artifact "bin"
     run (tool "objcopy") ["-O"; "binary"; elfPath; binary]
-    Tools.run (tool "objdump") ["-d"; elfPath] (Some (artifact "disassembly.txt")) |> ignore
-    let report = Tools.run (tool "readelf") ["-h";"-l";"-S";"-A";elfPath] (Some (artifact "elf-report.txt"))
+    Tools.run ctx.NativeTools (tool "objdump") ["-d"; elfPath] (Some (artifact "disassembly.txt")) |> ignore
+    let report = Tools.run ctx.NativeTools (tool "readelf") ["-h";"-l";"-S";"-A";elfPath] (Some (artifact "elf-report.txt"))
     if target.Profile = CortexMProfile.Stm32H747HardFloat then verifyM7Attributes elfPath report
-    let undefined = Tools.run (tool "nm") ["--undefined-only";elfPath] None
+    let undefined = Tools.run ctx.NativeTools (tool "nm") ["--undefined-only";elfPath] None
     if not (String.IsNullOrWhiteSpace undefined) then failwith ("Unresolved MCU symbols: " + undefined)
-    let table = Tools.run (tool "nm") ["-n";elfPath] (Some (artifact "symbols.txt")) |> symbols
+    let table = Tools.run ctx.NativeTools (tool "nm") ["-n";elfPath] (Some (artifact "symbols.txt")) |> symbols
     let image, elf = File.ReadAllBytes binary, File.ReadAllBytes elfPath
     verify target elf image table
     Tools.writeJson evidencePath

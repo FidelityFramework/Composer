@@ -37,7 +37,7 @@ let private implementation : BackEnd = {
             let instsPath = Path.Combine(outputDir, baseName + "_insts.bin")
 
             timePhase ctx.Timing "BackEnd.AIECompile" "Compiling MLIR-AIE to xclbin" (fun () ->
-                Lowering.lowerToXclbin plan.Target.Device (plan.Tiles |> List.map (fun tile -> tile.Column,tile.ComputeRow)) plan.Tiles.Length mlirPath xclbinPath instsPath)
+                Lowering.lowerToXclbin ctx.NativeTools plan.Target.Device (plan.Tiles |> List.map (fun tile -> tile.Column,tile.ComputeRow)) plan.Tiles.Length mlirPath xclbinPath instsPath)
             |> Result.map (fun () -> Xclbin (xclbinPath, instsPath))
 }
 

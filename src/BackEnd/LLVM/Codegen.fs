@@ -33,21 +33,11 @@ let getDefaultTarget() =
         failwithf "backend (LLVM) has no established triple for build host %O on %s"
             RuntimeInformation.ProcessArchitecture RuntimeInformation.OSDescription)
 
-let private run tool (arguments: string list) =
-    let start = ProcessStartInfo(tool)
-    start.UseShellExecute <- false
-    start.RedirectStandardOutput <- true
-    start.RedirectStandardError <- true
-    for argument in arguments do start.ArgumentList.Add argument
-    use toolProcess = new Process(StartInfo = start)
-    if not (toolProcess.Start()) then Error (sprintf "Could not start %s" tool)
-    else
-        let output = toolProcess.StandardOutput.ReadToEndAsync()
-        let errors = toolProcess.StandardError.ReadToEndAsync()
-        toolProcess.WaitForExit()
-        let stdout, stderr = output.GetAwaiter().GetResult(), errors.GetAwaiter().GetResult()
-        if toolProcess.ExitCode = 0 then Ok ()
-        else Error (sprintf "%s failed (%d): %s%s" tool toolProcess.ExitCode stderr stdout)
+let private run owner tool (arguments: string list) =
+    Composer.Hosting.Tool.runSynchronously owner (Composer.Hosting.ToolRequest.create tool arguments)
+    |> Result.bind (fun output ->
+        if output.ExitCode = 0 then Ok ()
+        else Error (sprintf "%s failed (%d): %s%s" tool output.ExitCode output.StandardError output.StandardOutput))
 
 let private elfTarget (triple: string) =
     not (["windows"; "mingw"; "darwin"; "apple"; "wasm"] |> List.exists triple.Contains)
@@ -130,7 +120,7 @@ let private linkArguments target mode libraries (options: NativeLinkOptions) inp
     @ (libraries |> Set.toList |> List.map (fun name -> "-l" + name))
     @ endFiles
 
-let compileToNativeWithArtifactObserver
+let compileToNativeWithOwnedArtifactObserver owner
     (observeBitcode: string -> Result<unit, string>)
     (llvmPath: string)
     (outputPath: string)
@@ -168,10 +158,10 @@ let compileToNativeWithArtifactObserver
             // TargetMachine supplies missing DataLayout from the selected triple.
             // This verifies and serializes IR without running an optimization pipeline.
             // Keep the bitcode beside retained LLVM IR for inspecting the exact LLD input.
-            run "opt" ["-mtriple=" + targetTriple; "-passes=no-op-module"; llvmPath; "-o"; bitcodePath]
-            |> Result.bind (fun () -> StorageCommitment.realizeBitcodeWithPool bitcodePath plans pool)
+            run owner "opt" ["-mtriple=" + targetTriple; "-passes=no-op-module"; llvmPath; "-o"; bitcodePath]
+            |> Result.bind (fun () -> StorageCommitment.realizeBitcodeWithOwnedPool owner bitcodePath plans pool)
             |> Result.bind (fun () -> observeBitcode bitcodePath)
-            |> Result.bind (fun () -> run "ld.lld" arguments)
+            |> Result.bind (fun () -> run owner "ld.lld" arguments)
             |> Result.bind (fun () -> StorageCommitment.verifyNative outputPath plans)
             |> Result.map (fun commitments ->
                 if not commitments.IsEmpty then
@@ -180,6 +170,9 @@ let compileToNativeWithArtifactObserver
 
 /// Existing isolated backend callers retain their interface. Production artifact
 /// publication supplies its observer for the exact target-filled linker input.
+let compileToNativeWithArtifactObserver observer llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage pool =
+    Composer.Hosting.ManagedTools.withOwner (fun owner -> compileToNativeWithOwnedArtifactObserver owner observer llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage pool)
+
 let compileToNativeWithArtifacts llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage pool =
     compileToNativeWithArtifactObserver (fun _ -> Ok ()) llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage pool
 
@@ -195,28 +188,28 @@ let compileToNative llvmPath outputPath targetTriple deploymentMode externLibrar
 /// Keeping both permits a fresh combined-module proof without repeating llc.
 type ObjectFiles = { ObjectPath: string; BitcodePath: string }
 
-let compileToObject (llvmPath: string) (objectPath: string) targetTriple cpu storage pool =
+let compileToObject owner (llvmPath: string) (objectPath: string) targetTriple cpu storage pool =
     try
         if not (elfTarget targetTriple) then Error "Region object generation currently requires an ELF target"
         else
             let plans = StorageCommitment.plan targetTriple storage |> Result.defaultWith failwith
             let bitcode = Path.ChangeExtension(llvmPath, ".bc")
-            run "opt" ["-mtriple=" + targetTriple; "-passes=no-op-module"; llvmPath; "-o"; bitcode]
-            |> Result.bind (fun () -> StorageCommitment.realizeBitcodeWithPool bitcode plans pool)
+            run owner "opt" ["-mtriple=" + targetTriple; "-passes=no-op-module"; llvmPath; "-o"; bitcode]
+            |> Result.bind (fun () -> StorageCommitment.realizeBitcodeWithOwnedPool owner bitcode plans pool)
             |> Result.bind (fun () ->
-                run "llc" (["-filetype=obj"; "-O=0"; "-relocation-model=pic"; "-mtriple=" + targetTriple]
+                run owner "llc" (["-filetype=obj"; "-O=0"; "-relocation-model=pic"; "-mtriple=" + targetTriple]
                            @ (cpu |> Option.map (fun value -> ["-mcpu=" + value]) |> Option.defaultValue [])
                            @ [bitcode; "-o"; objectPath]))
             |> Result.map (fun () -> { ObjectPath = objectPath; BitcodePath = bitcode })
     with error -> Error ("Region object generation failed: " + error.Message)
 
-let combineBitcode bitcodePaths outputPath =
+let combineBitcode owner bitcodePaths outputPath =
     if List.isEmpty bitcodePaths then Error "No current region bitcode inputs"
-    else run "llvm-link" (bitcodePaths @ ["-o"; outputPath])
+    else run owner "llvm-link" (bitcodePaths @ ["-o"; outputPath])
 
 /// Link native objects. No bitcode input is handed to LLD, so a retained object
 /// bypasses native code generation as well as Alex and MLIR lowering.
-let linkObjects objectPaths outputPath targetTriple deploymentMode externLibraries (linkOptions: NativeLinkOptions) storage =
+let linkObjects owner objectPaths outputPath targetTriple deploymentMode externLibraries (linkOptions: NativeLinkOptions) storage =
     try
         if not (elfTarget targetTriple) || List.isEmpty objectPaths then Error "Region linking requires ELF and current object inputs"
         else
@@ -224,7 +217,7 @@ let linkObjects objectPaths outputPath targetTriple deploymentMode externLibrari
             let options =
                 if linkOptions.LinkerScript.IsSome then linkOptions else
                 { linkOptions with LinkerScript = StorageCommitment.linkerScript (Path.ChangeExtension(outputPath, ".storage.ld")) plans }
-            run "ld.lld" (linkArguments targetTriple deploymentMode externLibraries options objectPaths outputPath)
+            run owner "ld.lld" (linkArguments targetTriple deploymentMode externLibraries options objectPaths outputPath)
             |> Result.bind (fun () -> StorageCommitment.verifyNative outputPath plans)
             |> Result.map ignore
     with error -> Error ("Region object linking failed: " + error.Message)

@@ -49,33 +49,22 @@ let private resolveTool (envVar: string) (name: string) : Result<string, string>
 
 /// Run an external tool with environment augmentation.
 /// Returns Ok(stdout) or Error(message).
-let private runTool
+let private runTool owner
     (tool: string)
     (args: string)
     (workDir: string)
     (extraEnv: (string * string) list)
     : Result<string, string> =
     try
-        let proc = new System.Diagnostics.Process()
-        proc.StartInfo.FileName <- tool
-        proc.StartInfo.Arguments <- args
-        proc.StartInfo.UseShellExecute <- false
-        proc.StartInfo.RedirectStandardOutput <- true
-        proc.StartInfo.RedirectStandardError <- true
-        proc.StartInfo.WorkingDirectory <- workDir
-
-        for (key, value) in extraEnv do
-            proc.StartInfo.EnvironmentVariables.[key] <- value
-
-        proc.Start() |> ignore
-        let stdout = proc.StandardOutput.ReadToEnd()
-        let stderr = proc.StandardError.ReadToEnd()
-        proc.WaitForExit()
-
-        if proc.ExitCode <> 0 then
-            Error (sprintf "%s failed (exit %d):\n%s" tool proc.ExitCode stderr)
+        let request =
+            { Composer.Hosting.ToolRequest.create tool [] with
+                Arguments = Composer.Hosting.CommandLine args
+                WorkingDirectory = Some workDir; Environment = Map.ofList extraEnv }
+        let output = Composer.Hosting.Tool.runSynchronously owner request |> Result.defaultWith failwith
+        if output.ExitCode <> 0 then
+            Error (sprintf "%s failed (exit %d):\n%s" tool output.ExitCode output.StandardError)
         else
-            Ok stdout
+            Ok output.StandardOutput
     with
     | :? System.ComponentModel.Win32Exception ->
         Error (sprintf "%s not found. Ensure it is on PATH (installed with LLVM/MLIR)." tool)
@@ -83,8 +72,8 @@ let private runTool
         Error (sprintf "%s failed: %s" tool ex.Message)
 
 /// Run a tool, discarding stdout, returning Ok () or Error.
-let private runToolUnit tool args workDir extraEnv =
-    runTool tool args workDir extraEnv |> Result.map ignore
+let private runToolUnit owner tool args workDir extraEnv =
+    runTool owner tool args workDir extraEnv |> Result.map ignore
 
 // ═══════════════════════════════════════════════════════════
 // DEVICE CALL-GRAPH CLOSURE
@@ -296,7 +285,7 @@ let private extractCodeObject (binMlirPath: string) (hsacoPath: string) : Result
 // ═══════════════════════════════════════════════════════════
 
 /// Lower portable MLIR to an AMD GPU code object.
-let lowerToCodeObject (mlirPath: string) (hsacoPath: string) : Result<unit, string> =
+let lowerToCodeObject owner (mlirPath: string) (hsacoPath: string) : Result<unit, string> =
     let workDir = Path.GetDirectoryName(mlirPath)
     match resolveTool "FIDELITY_MLIR_OPT" "mlir-opt" |> Result.bind (fun tool -> resolveChip () |> Result.map (fun chip -> tool, chip)) with
     | Error e -> Error e
@@ -317,12 +306,12 @@ let lowerToCodeObject (mlirPath: string) (hsacoPath: string) : Result<unit, stri
 
     let rocdlArgs =
         sprintf "%s --convert-scf-to-cf --convert-gpu-to-rocdl -o %s" devicePath rocdlPath
-    match runToolUnit mlirOpt rocdlArgs workDir [] with
+    match runToolUnit owner mlirOpt rocdlArgs workDir [] with
     | Error e -> Error (sprintf "mlir-opt ROCDL conversion failed:\n%s" e)
     | Ok () ->
 
     let binArgs = sprintf "%s --gpu-module-to-binary -o %s" rocdlPath binPath
-    match runToolUnit mlirOpt binArgs workDir [] with
+    match runToolUnit owner mlirOpt binArgs workDir [] with
     | Error e -> Error (sprintf "mlir-opt code object generation failed:\n%s" e)
     | Ok () ->
 

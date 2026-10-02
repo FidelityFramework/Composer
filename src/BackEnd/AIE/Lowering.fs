@@ -58,33 +58,22 @@ let private resolvePeanoBin (toolchainRoot: string) =
 
 /// Run an external tool with environment augmentation.
 /// Returns Ok(stdout) or Error(message).
-let private runTool
+let private runTool owner
     (tool: string)
     (args: string)
     (workDir: string)
     (extraEnv: (string * string) list)
     : Result<string, string> =
     try
-        let proc = new System.Diagnostics.Process()
-        proc.StartInfo.FileName <- tool
-        proc.StartInfo.Arguments <- args
-        proc.StartInfo.UseShellExecute <- false
-        proc.StartInfo.RedirectStandardOutput <- true
-        proc.StartInfo.RedirectStandardError <- true
-        proc.StartInfo.WorkingDirectory <- workDir
-
-        for (key, value) in extraEnv do
-            proc.StartInfo.EnvironmentVariables.[key] <- value
-
-        proc.Start() |> ignore
-        let stdout = proc.StandardOutput.ReadToEnd()
-        let stderr = proc.StandardError.ReadToEnd()
-        proc.WaitForExit()
-
-        if proc.ExitCode <> 0 then
-            Error (sprintf "%s failed (exit %d):\n%s" tool proc.ExitCode stderr)
+        let request =
+            { Composer.Hosting.ToolRequest.create tool [] with
+                Arguments = Composer.Hosting.CommandLine args
+                WorkingDirectory = Some workDir; Environment = Map.ofList extraEnv }
+        let output = Composer.Hosting.Tool.runSynchronously owner request |> Result.defaultWith failwith
+        if output.ExitCode <> 0 then
+            Error (sprintf "%s failed (exit %d):\n%s" tool output.ExitCode output.StandardError)
         else
-            Ok stdout
+            Ok output.StandardOutput
     with
     | :? System.ComponentModel.Win32Exception ->
         Error (sprintf "%s not found. Ensure AIE_TOOLCHAIN is set or the tool is on PATH." tool)
@@ -92,12 +81,12 @@ let private runTool
         Error (sprintf "%s failed: %s" tool ex.Message)
 
 /// Run a tool, discarding stdout, returning Ok () or Error.
-let private runToolUnit tool args workDir extraEnv =
-    runTool tool args workDir extraEnv |> Result.map ignore
+let private runToolUnit owner tool args workDir extraEnv =
+    runTool owner tool args workDir extraEnv |> Result.map ignore
 
 /// Run a tool, capturing stdout to a file.
-let private runToolToFile tool args workDir extraEnv (outputPath: string) =
-    match runTool tool args workDir extraEnv with
+let private runToolToFile owner tool args workDir extraEnv (outputPath: string) =
+    match runTool owner tool args workDir extraEnv with
     | Ok stdout ->
         File.WriteAllText(outputPath, stdout)
         Ok ()
@@ -310,7 +299,7 @@ let private patchPhysicalMlirWithElfs
 /// All steps use native binaries. No Python, no scripting.
 /// The pipeline mirrors aiecc.py's --no-xchesscc --no-xbridge flow
 /// but implemented as direct tool invocations.
-let lowerToXclbin (device: string) (coreTiles: (int * int) list) (columnCount: int) (mlirPath: string) (xclbinPath: string) (instsPath: string) : Result<unit, string> =
+let lowerToXclbin owner (device: string) (coreTiles: (int * int) list) (columnCount: int) (mlirPath: string) (xclbinPath: string) (instsPath: string) : Result<unit, string> =
     let toolchainRoot = resolveToolchainRoot ()
     let tools =
         (match device with "npu2" -> Ok "aie2p" | _ -> Error $"AIE native compilation has no admitted architecture mapping for source device '{device}'.")
@@ -355,13 +344,13 @@ let lowerToXclbin (device: string) (coreTiles: (int * int) list) (columnCount: i
 
     // ── Step 1: aie-opt phase 1 — resource allocation ──
     let withAddresses = Path.Combine(tmpDir, "input_with_addresses.mlir")
-    match runToolUnit aieOpt (sprintf "--pass-pipeline=\"%s\" %s -o %s" phase1 mlirPath withAddresses) workDir env with
+    match runToolUnit owner aieOpt (sprintf "--pass-pipeline=\"%s\" %s -o %s" phase1 mlirPath withAddresses) workDir env with
     | Error e -> Error (sprintf "aie-opt phase 1 (resource allocation) failed:\n%s" e)
     | Ok () ->
 
     // ── Step 2: aie-opt phase 2 — pathfinder routing ──
     let physical = Path.Combine(tmpDir, "input_physical.mlir")
-    match runToolUnit aieOpt (sprintf "--pass-pipeline=\"%s\" %s -o %s" phase2 withAddresses physical) workDir env with
+    match runToolUnit owner aieOpt (sprintf "--pass-pipeline=\"%s\" %s -o %s" phase2 withAddresses physical) workDir env with
     | Error e -> Error (sprintf "aie-opt phase 2 (routing) failed:\n%s" e)
     | Ok () ->
 
@@ -380,7 +369,7 @@ let lowerToXclbin (device: string) (coreTiles: (int * int) list) (columnCount: i
     let loweredMlir = Path.Combine(tmpDir, "input_lowered.mlir")
 
     // 3a: Core lowering to LLVM dialect
-    match runToolUnit aieOpt (sprintf "--pass-pipeline=\"%s\" %s -o %s" corePipeline withAddresses loweredMlir) workDir env with
+    match runToolUnit owner aieOpt (sprintf "--pass-pipeline=\"%s\" %s -o %s" corePipeline withAddresses loweredMlir) workDir env with
     | Error e -> Error (sprintf "aie-opt core lowering failed:\n%s" e)
     | Ok () ->
 
@@ -394,17 +383,17 @@ let lowerToXclbin (device: string) (coreTiles: (int * int) list) (columnCount: i
         let coreOptLl = Path.Combine(tmpDir, sprintf "%s.opt.ll" coreName)
         let coreObj = Path.Combine(tmpDir, sprintf "%s.o" coreName)
 
-        match runToolToFile aieTranslate
+        match runToolToFile owner aieTranslate
                 (sprintf "--mlir-to-llvmir --tilecol=%d --tilerow=%d %s" col row loweredMlir)
                 workDir env coreLl with
         | Error e -> Error (sprintf "aie-translate LLVM IR for core (%d,%d) failed:\n%s" col row e)
         | Ok () ->
-        match runToolUnit peanoOpt
+        match runToolUnit owner peanoOpt
                 (sprintf "--passes=default<O2> -inline-threshold=10 -S %s -o %s" coreLl coreOptLl)
                 workDir env with
         | Error e -> Error (sprintf "Peano opt for core (%d,%d) failed:\n%s" col row e)
         | Ok () ->
-        match runToolUnit peanoLlc
+        match runToolUnit owner peanoLlc
                 (sprintf "%s -O2 --march=%s --function-sections --filetype=obj -o %s" coreOptLl aieTarget coreObj)
                 workDir env with
         | Error e -> Error (sprintf "Peano llc for core (%d,%d) failed:\n%s" col row e)
@@ -429,7 +418,7 @@ let lowerToXclbin (device: string) (coreTiles: (int * int) list) (columnCount: i
     // Convert to generic format first (required for attribute patching), then
     // patch, and write the result as the new physical MLIR for CDO generation.
     let physicalGeneric = Path.Combine(tmpDir, "input_physical_generic.mlir")
-    match runToolToFile aieOpt
+    match runToolToFile owner aieOpt
             (sprintf "--mlir-print-op-generic %s" physical)
             workDir env physicalGeneric with
     | Error e -> Error (sprintf "aie-opt generic print failed:\n%s" e)
@@ -444,17 +433,17 @@ let lowerToXclbin (device: string) (coreTiles: (int * int) list) (columnCount: i
 
     // ── Step 4: NPU instruction lowering + binary ──
     let npuLowered = Path.Combine(tmpDir, "npu_insts.mlir")
-    match runToolUnit aieOpt (sprintf "--pass-pipeline=\"%s\" %s -o %s" phase3 physical npuLowered) workDir env with
+    match runToolUnit owner aieOpt (sprintf "--pass-pipeline=\"%s\" %s -o %s" phase3 physical npuLowered) workDir env with
     | Error e -> Error (sprintf "aie-opt phase 3 (NPU lowering) failed:\n%s" e)
     | Ok () ->
 
     // Generate insts.bin from lowered NPU instructions
-    match runToolUnit aieTranslate (sprintf "--aie-npu-to-binary --aie-output-binary %s -o %s" npuLowered instsPath) workDir env with
+    match runToolUnit owner aieTranslate (sprintf "--aie-npu-to-binary --aie-output-binary %s -o %s" npuLowered instsPath) workDir env with
     | Error e -> Error (sprintf "aie-translate (NPU binary) failed:\n%s" e)
     | Ok () ->
 
     // ── Step 5: CDO generation (uses patched physical MLIR with elf_file attrs) ──
-    match runToolUnit aieTranslate (sprintf "--aie-generate-cdo %s --work-dir-path=%s" physicalPatched tmpDir) workDir env with
+    match runToolUnit owner aieTranslate (sprintf "--aie-generate-cdo %s --work-dir-path=%s" physicalPatched tmpDir) workDir env with
     | Error e -> Error (sprintf "aie-translate (CDO) failed:\n%s" e)
     | Ok () ->
 
@@ -463,7 +452,7 @@ let lowerToXclbin (device: string) (coreTiles: (int * int) list) (columnCount: i
     let pdiFile = Path.Combine(tmpDir, "design.pdi")
     File.WriteAllText(bifFile, emitDesignBif tmpDir deviceName)
 
-    match runToolUnit bootgen (sprintf "-arch versal -image %s -o %s -w" bifFile pdiFile) workDir env with
+    match runToolUnit owner bootgen (sprintf "-arch versal -image %s -o %s -w" bifFile pdiFile) workDir env with
     | Error e -> Error (sprintf "bootgen failed:\n%s" e)
     | Ok () ->
 
@@ -480,7 +469,7 @@ let lowerToXclbin (device: string) (coreTiles: (int * int) list) (columnCount: i
         sprintf "--add-replace-section MEM_TOPOLOGY:JSON:%s --add-kernel %s --add-replace-section AIE_PARTITION:JSON:%s --force --quiet --output %s"
             memTopoFile kernelsFile partitionFile xclbinPath
 
-    match runToolUnit "xclbinutil" xclbinutilArgs workDir env with
+    match runToolUnit owner "xclbinutil" xclbinutilArgs workDir env with
     | Error e -> Error (sprintf "xclbinutil failed:\n%s" e)
     | Ok () ->
 

@@ -67,8 +67,9 @@ let private disposeFailedConstruction failure (resources: IDisposable list) =
 
 /// One serialized build worker and an independently reservable edit generation.
 /// Cancellation can supersede a running external tool; its result stays private
-/// and cannot become Current. Tool termination itself is not promised here.
-type Session internal (directory: string, launch: Process -> bool) =
+/// and cannot become Current. The explicit host owner retains native tools
+/// through physical termination and all redirected I/O.
+type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, ownsTools: bool) =
     let directory = Path.GetFullPath directory
     let identity = Guid.NewGuid()
     let gate = obj()
@@ -185,7 +186,9 @@ type Session internal (directory: string, launch: Process -> bool) =
             disposeFailedConstruction error [lease; shutdown; worker]
             reraise ()
 
-    new(directory: string) = new Session(directory, fun childProcess -> childProcess.Start())
+    new(directory: string) = new Session(directory, Composer.Hosting.ManagedTools.create(), true)
+    new(directory: string, tools: Composer.Hosting.ToolOwner) = new Session(directory, tools, false)
+    internal new(directory: string, launch: Process -> bool) = new Session(directory, Composer.Hosting.ManagedTools.createWithLauncher launch, true)
 
     /// Source preparation shares the native session's physical ownership. This
     /// does not grant checking, proof or artifact authority to arbitrary work.
@@ -247,7 +250,8 @@ type Session internal (directory: string, launch: Process -> bool) =
                         let artifacts = Path.Combine(generationDirectory, "evidence")
                         Directory.CreateDirectory artifacts |> ignore
                         let context =
-                            { request.Context with OutputPath = Path.Combine(generationDirectory, "program")
+                            { request.Context with NativeTools = tools
+                                                   OutputPath = Path.Combine(generationDirectory, "program")
                                                    IntermediatesDir = Some artifacts }
                         let! built = System.Threading.Tasks.Task.Run((fun () ->
                             Core.Witnessing.witnessSelective request.Revision request.Target (Some artifacts) request.Libraries (Some request.SourceProof) priorWitnesses
@@ -317,26 +321,25 @@ type Session internal (directory: string, launch: Process -> bool) =
                     |> Result.mapError (withdraw accepted)
                     |> Result.bind (fun () ->
                         cancellation.ThrowIfCancellationRequested()
-                        let start = ProcessStartInfo(accepted.ArtifactPath, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
-                        for argument in arguments do start.ArgumentList.Add argument
-                        let programProcess = new Process(StartInfo = start)
-                        if launch programProcess then Ok(accepted, programProcess)
-                        else programProcess.Dispose(); Error "Could not start the accepted native artifact"))
+                        tools.Start (Composer.Hosting.ToolRequest.create accepted.ArtifactPath arguments)
+                        |> Result.map (fun child -> accepted, child)))
             match started with
             | Error reason -> return Error reason
-            | Ok(accepted, programProcess) ->
-                use programProcess = programProcess
-                let stdout = programProcess.StandardOutput.ReadToEndAsync()
-                let stderr = programProcess.StandardError.ReadToEndAsync()
-                let! output, errors = ProcessLifetime.collectAsync programProcess stdout stderr cancellation
-                return lock gate (fun () ->
+            | Ok(accepted, child) ->
+                let! outcome = task {
+                    try return! Async.StartAsTask(child.Await(), cancellationToken = cancellation)
+                    with error ->
+                        let! _ = Async.StartAsTask(child.Stop(), cancellationToken = CancellationToken.None)
+                        return raise error
+                }
+                return outcome |> Result.bind (fun output -> lock gate (fun () ->
                     if current |> Option.exists (fun latest -> latest.Generation = accepted.Generation && latest.ArtifactSha256 = accepted.ArtifactSha256) then
                         validateArtifact validateCurrent accepted
                         |> Result.mapError (withdraw accepted)
                         |> Result.map (fun () ->
-                            { Generation = accepted.Generation; SourceVersion = accepted.SourceVersion; ExitCode = programProcess.ExitCode
-                              StandardOutput = output; StandardError = errors })
-                    else Error "Execution result belongs to a superseded source generation")
+                            { Generation = accepted.Generation; SourceVersion = accepted.SourceVersion; ExitCode = output.ExitCode
+                              StandardOutput = output.StandardOutput; StandardError = output.StandardError })
+                    else Error "Execution result belongs to a superseded source generation"))
         with
         | :? OperationCanceledException -> return Error "Current generation execution was canceled"
         | error -> return Error ("Current generation execution refused: " + error.Message)
@@ -360,12 +363,21 @@ type Session internal (directory: string, launch: Process -> bool) =
                 with error -> disposalFailure <- Some(ExceptionDispatchInfo.Capture error)
                 let pending = owned |> Seq.map (fun completion -> completion.Task) |> Seq.toArray
                 let closing = Task.Run(Func<Task>(fun () -> task {
+                    let toolClose =
+                        if ownsTools then
+                            tools.Seal()
+                            Async.StartAsTask(tools.RetireAsync(), cancellationToken = CancellationToken.None)
+                        else Task.FromResult(Ok ())
                     // Cancel invokes registrations synchronously, hence it too
                     // belongs to this physical join and never runs under gate.
                     try shutdown.Cancel()
                     with error ->
                         if disposalFailure.IsNone then disposalFailure <- Some(ExceptionDispatchInfo.Capture error)
                     let! _ = Task.WhenAll pending
+                    let! toolsClosed = toolClose
+                    match toolsClosed with
+                    | Error reason when disposalFailure.IsNone -> disposalFailure <- Some(ExceptionDispatchInfo.Capture(InvalidOperationException reason))
+                    | _ -> ()
                     try lease.Dispose()
                     with error ->
                         if disposalFailure.IsNone then disposalFailure <- Some(ExceptionDispatchInfo.Capture error)

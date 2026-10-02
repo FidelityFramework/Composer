@@ -60,7 +60,7 @@ let ``ordered source requirement retains its diagnostic through backend realizat
     Assert.Contains("cf.assert %arg0", verified)
     let triple = "x86_64-unknown-linux-gnu"
     let backendContext: Core.Types.Pipeline.BackEndContext =
-        { Timing = Core.Timing.silent(); OutputPath = "unused"; IntermediatesDir = None; TargetTripleOverride = Some triple
+        { NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent(); OutputPath = "unused"; IntermediatesDir = None; TargetTripleOverride = Some triple
           TargetPointerBits = Some 64; TargetCpu = None; PlatformOS = Some "linux"
           RuntimeModel = Some RuntimeModel.Libc; DeploymentMode = Core.Types.Dialects.Console
           EmitIntermediateOnly = false; ExternLibraries = Set.empty

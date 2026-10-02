@@ -28,7 +28,7 @@ let private implementation : BackEnd = {
         // Step 1: Optimize hw/comb/seq (canonicalize + CSE)
         let optimizedPath = intermediateFile "output.opt.mlir"
         timePhase ctx.Timing "BackEnd.CIRCTOptimize" "Optimizing hardware MLIR" (fun () ->
-            Lowering.optimizeHW mlirPath optimizedPath)
+            Lowering.optimizeHW ctx.NativeTools mlirPath optimizedPath)
         |> Result.bind (fun () ->
             if ctx.EmitIntermediateOnly then
                 printfn "Stopped after CIRCT optimization"
@@ -43,7 +43,7 @@ let private implementation : BackEnd = {
                     | None -> Path.ChangeExtension(ctx.OutputPath, ".sv")
 
                 timePhase ctx.Timing "BackEnd.VerilogExport" "Exporting SystemVerilog" (fun () ->
-                    Lowering.exportToVerilog optimizedPath svPath)
+                    Lowering.exportToVerilog ctx.NativeTools optimizedPath svPath)
                 |> Result.map (fun () -> Verilog svPath)))
 }
 

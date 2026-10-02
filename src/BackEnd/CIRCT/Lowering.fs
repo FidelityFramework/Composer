@@ -16,21 +16,12 @@ let internal circtOptPath =
     else "circt-opt"
 
 /// Run an external tool, returning Ok () or Error with stderr
-let internal runTool (tool: string) (args: string) : Result<unit, string> =
+let internal runTool owner (tool: string) (args: string) : Result<unit, string> =
     try
-        let proc = new System.Diagnostics.Process()
-        proc.StartInfo.FileName <- tool
-        proc.StartInfo.Arguments <- args
-        proc.StartInfo.UseShellExecute <- false
-        proc.StartInfo.RedirectStandardOutput <- true
-        proc.StartInfo.RedirectStandardError <- true
-        proc.Start() |> ignore
-        let _stdout = proc.StandardOutput.ReadToEnd()
-        let stderr = proc.StandardError.ReadToEnd()
-        proc.WaitForExit()
-
-        if proc.ExitCode <> 0 then
-            Error (sprintf "%s failed (exit %d): %s" tool proc.ExitCode stderr)
+        let request = { Composer.Hosting.ToolRequest.create tool [] with Arguments = Composer.Hosting.CommandLine args }
+        let output = Composer.Hosting.Tool.runSynchronously owner request |> Result.defaultWith failwith
+        if output.ExitCode <> 0 then
+            Error (sprintf "%s failed (exit %d): %s" tool output.ExitCode output.StandardError)
         else
             Ok ()
     with
@@ -41,28 +32,19 @@ let internal runTool (tool: string) (args: string) : Result<unit, string> =
 
 /// Step 1: Optimize hw/comb/seq MLIR
 /// Alex elides directly to hw/comb/seq — map residual arith ops to comb, then optimize.
-let optimizeHW (mlirPath: string) (optimizedPath: string) : Result<unit, string> =
+let optimizeHW owner (mlirPath: string) (optimizedPath: string) : Result<unit, string> =
     let args = sprintf "%s --map-arith-to-comb --canonicalize --cse -o %s" mlirPath optimizedPath
-    runTool circtOptPath args
+    runTool owner circtOptPath args
 
 /// Run an external tool, capturing stdout to a file
-let internal runToolToFile (tool: string) (args: string) (outputPath: string) : Result<unit, string> =
+let internal runToolToFile owner (tool: string) (args: string) (outputPath: string) : Result<unit, string> =
     try
-        let proc = new System.Diagnostics.Process()
-        proc.StartInfo.FileName <- tool
-        proc.StartInfo.Arguments <- args
-        proc.StartInfo.UseShellExecute <- false
-        proc.StartInfo.RedirectStandardOutput <- true
-        proc.StartInfo.RedirectStandardError <- true
-        proc.Start() |> ignore
-        let stdout = proc.StandardOutput.ReadToEnd()
-        let stderr = proc.StandardError.ReadToEnd()
-        proc.WaitForExit()
-
-        if proc.ExitCode <> 0 then
-            Error (sprintf "%s failed (exit %d): %s" tool proc.ExitCode stderr)
+        let request = { Composer.Hosting.ToolRequest.create tool [] with Arguments = Composer.Hosting.CommandLine args }
+        let output = Composer.Hosting.Tool.runSynchronously owner request |> Result.defaultWith failwith
+        if output.ExitCode <> 0 then
+            Error (sprintf "%s failed (exit %d): %s" tool output.ExitCode output.StandardError)
         else
-            File.WriteAllText(outputPath, stdout)
+            File.WriteAllText(outputPath, output.StandardOutput)
             Ok ()
     with
     | :? System.ComponentModel.Win32Exception ->
@@ -72,8 +54,8 @@ let internal runToolToFile (tool: string) (args: string) (outputPath: string) : 
 
 /// Step 2: Export hw/comb/seq to SystemVerilog via SV dialect
 /// --export-verilog writes SystemVerilog to stdout; -o /dev/null suppresses MLIR residual
-let exportToVerilog (hwPath: string) (svPath: string) : Result<unit, string> =
+let exportToVerilog owner (hwPath: string) (svPath: string) : Result<unit, string> =
     let args =
         sprintf "%s --lower-seq-to-sv --lower-hw-to-sv --export-verilog -o /dev/null"
             hwPath
-    runToolToFile circtOptPath args svPath
+    runToolToFile owner circtOptPath args svPath

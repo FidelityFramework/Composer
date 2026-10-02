@@ -11,17 +11,12 @@ let writeJson path value = File.WriteAllText(path, JsonSerializer.Serialize(valu
 
 /// ArgumentList goes directly to the executable. No shell, script interpreter,
 /// command substitutions, or per-application build hooks.
-let run tool (args: string list) log =
+let run owner tool (args: string list) log =
     printfn "MCU: %s %s" tool (String.concat " " args)
-    let start = ProcessStartInfo(tool, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
-    for arg in args do start.ArgumentList.Add arg
-    use child = new Process(StartInfo = start)
-    if not (child.Start()) then failwith ("Could not start " + tool)
-    let stdout, stderr = child.StandardOutput.ReadToEndAsync(), child.StandardError.ReadToEndAsync()
-    child.WaitForExit()
-    let output = stdout.GetAwaiter().GetResult() + stderr.GetAwaiter().GetResult()
+    let result = Composer.Hosting.Tool.runSynchronously owner (Composer.Hosting.ToolRequest.create tool args) |> Result.defaultWith failwith
+    let output = result.StandardOutput + result.StandardError
     log |> Option.iter (fun path -> File.WriteAllText(path, output))
-    if child.ExitCode <> 0 then failwithf "%s failed (%d): %s" tool child.ExitCode output
+    if result.ExitCode <> 0 then failwithf "%s failed (%d): %s" tool result.ExitCode output
     output
 
 let private environment name = Environment.GetEnvironmentVariable name |> Option.ofObj |> Option.filter (String.IsNullOrWhiteSpace >> not)

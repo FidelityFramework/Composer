@@ -99,7 +99,7 @@ let private compile input directory =
     Directory.CreateDirectory directory |> ignore
     let output = Path.Combine(directory, "program")
     let context: BackEndContext =
-        { Timing = Core.Timing.silent(); OutputPath = output; IntermediatesDir = Some directory
+        { NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent(); OutputPath = output; IntermediatesDir = Some directory
           TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64; TargetCpu = None
           PlatformOS = Some "linux"; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc
           DeploymentMode = Core.Types.Dialects.Console; EmitIntermediateOnly = false

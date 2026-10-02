@@ -11,7 +11,7 @@ module BackEnd.LLVM.Lowering
 open System.IO
 
 /// Lower MLIR to LLVM IR using mlir-opt and mlir-translate
-let lowerToLLVM (mlirPath: string) (llvmPath: string) (triple: string) (pointerBits: int option) : Result<unit, string> =
+let lowerToLLVMWithOwner owner (mlirPath: string) (llvmPath: string) (triple: string) (pointerBits: int option) : Result<unit, string> =
     // Set index width BEFORE converting memrefs/functions. A late LLVM
     // target triple cannot repair already materialized i64 descriptors.
     // The width is the declared core's Pointer dimension, never assumed.
@@ -48,46 +48,19 @@ let lowerToLLVM (mlirPath: string) (llvmPath: string) (triple: string) (pointerB
               indexPass "convert-arith-to-llvm"
               "reconcile-unrealized-casts"; "canonicalize" ]
         let pipeline = "builtin.module(" + String.concat "," passes + ")"
-        use mlirOptProcess = new System.Diagnostics.Process()
-        mlirOptProcess.StartInfo.FileName <- "mlir-opt"
-        mlirOptProcess.StartInfo.ArgumentList.Add("--pass-pipeline=" + pipeline)
-        mlirOptProcess.StartInfo.ArgumentList.Add mlirPath
-        mlirOptProcess.StartInfo.UseShellExecute <- false
-        mlirOptProcess.StartInfo.RedirectStandardOutput <- true
-        mlirOptProcess.StartInfo.RedirectStandardError <- true
-        mlirOptProcess.Start() |> ignore
-        // Diagnostic globals can be large. Drain both pipes concurrently so
-        // an invalid input's stderr cannot block completion of stdout.
-        let mlirOptOutputTask = mlirOptProcess.StandardOutput.ReadToEndAsync()
-        let mlirOptErrorTask = mlirOptProcess.StandardError.ReadToEndAsync()
-        mlirOptProcess.WaitForExit()
-        let mlirOptOutput = mlirOptOutputTask.GetAwaiter().GetResult()
-        let mlirOptError = mlirOptErrorTask.GetAwaiter().GetResult()
-
-        if mlirOptProcess.ExitCode <> 0 then
-            Error (sprintf "mlir-opt failed: %s" mlirOptError)
+        let optimized = Composer.Hosting.Tool.runSynchronously owner (Composer.Hosting.ToolRequest.create "mlir-opt" ["--pass-pipeline=" + pipeline; mlirPath]) |> Result.defaultWith failwith
+        if optimized.ExitCode <> 0 then
+            Error (sprintf "mlir-opt failed: %s" optimized.StandardError)
         else
-            // Step 2: mlir-translate to convert LLVM dialect to LLVM IR
-            use mlirTranslateProcess = new System.Diagnostics.Process()
-            mlirTranslateProcess.StartInfo.FileName <- "mlir-translate"
-            mlirTranslateProcess.StartInfo.Arguments <- "--mlir-to-llvmir"
-            mlirTranslateProcess.StartInfo.UseShellExecute <- false
-            mlirTranslateProcess.StartInfo.RedirectStandardInput <- true
-            mlirTranslateProcess.StartInfo.RedirectStandardOutput <- true
-            mlirTranslateProcess.StartInfo.RedirectStandardError <- true
-            mlirTranslateProcess.Start() |> ignore
-            let llvmOutputTask = mlirTranslateProcess.StandardOutput.ReadToEndAsync()
-            let translateErrorTask = mlirTranslateProcess.StandardError.ReadToEndAsync()
-            mlirTranslateProcess.StandardInput.Write(mlirOptOutput)
-            mlirTranslateProcess.StandardInput.Close()
-            mlirTranslateProcess.WaitForExit()
-            let llvmOutput = llvmOutputTask.GetAwaiter().GetResult()
-            let translateError = translateErrorTask.GetAwaiter().GetResult()
-
-            if mlirTranslateProcess.ExitCode <> 0 then
-                Error (sprintf "mlir-translate failed: %s" translateError)
+            let request = { Composer.Hosting.ToolRequest.create "mlir-translate" ["--mlir-to-llvmir"] with StandardInput = Some optimized.StandardOutput }
+            let translated = Composer.Hosting.Tool.runSynchronously owner request |> Result.defaultWith failwith
+            if translated.ExitCode <> 0 then
+                Error (sprintf "mlir-translate failed: %s" translated.StandardError)
             else
-                File.WriteAllText(llvmPath, llvmOutput)
+                File.WriteAllText(llvmPath, translated.StandardOutput)
                 Ok ()
     with ex ->
         Error (sprintf "MLIR lowering failed: %s" ex.Message)
+
+let lowerToLLVM mlirPath llvmPath triple pointerBits =
+    Composer.Hosting.ManagedTools.withOwner (fun owner -> lowerToLLVMWithOwner owner mlirPath llvmPath triple pointerBits)

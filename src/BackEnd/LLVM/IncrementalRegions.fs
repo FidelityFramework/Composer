@@ -139,15 +139,15 @@ let private implementation (prior: State option) (input: BackEndInput) (context:
                 let mlir = Path.Combine(unitDirectory, "module.mlir")
                 let llvm = Path.Combine(unitDirectory, "module.ll")
                 File.WriteAllText(mlir, text)
-                Lowering.lowerToLLVM mlir llvm target context.TargetPointerBits |> need
+                Lowering.lowerToLLVMWithOwner context.NativeTools mlir llvm target context.TargetPointerBits |> need
                 let storage, pool =
                     if region.Region.Flavor = WitnessRegionKind.Common then input.WritableStorage, revision.StaticStringPool else [], None
-                let files = Codegen.compileToObject llvm (Path.Combine(unitDirectory, "module.o")) target context.TargetCpu storage pool |> need
+                let files = Codegen.compileToObject context.NativeTools llvm (Path.Combine(unitDirectory, "module.o")) target context.TargetCpu storage pool |> need
                 { Identity = region.Region.Identity; Key = key; SourceFingerprint = region.Region.Fingerprint
                   PortableSha256 = portableHash; ObjectPath = files.ObjectPath; ObjectSha256 = fileHash files.ObjectPath
                   BitcodePath = files.BitcodePath; BitcodeSha256 = fileHash files.BitcodePath; Reused = false })
         let combined = Path.Combine(directory, "current-regions.bc")
-        Codegen.combineBitcode (objects |> List.map _.BitcodePath) combined |> need
+        Codegen.combineBitcode context.NativeTools (objects |> List.map _.BitcodePath) combined |> need
         let combinedHash = fileHash combined
         let manifest = Path.Combine(directory, "region-object-manifest.json")
         let produce observe output =
@@ -155,7 +155,7 @@ let private implementation (prior: State option) (input: BackEndInput) (context:
                 List.iter intact objects
                 require (fileHash combined = combinedHash) "Combined current bitcode changed before linking"
                 observe combined |> need
-                Codegen.linkObjects (objects |> List.map _.ObjectPath) output target context.DeploymentMode context.ExternLibraries context.NativeLink input.WritableStorage |> need
+                Codegen.linkObjects context.NativeTools (objects |> List.map _.ObjectPath) output target context.DeploymentMode context.ExternLibraries context.NativeLink input.WritableStorage |> need
                 List.iter intact objects
                 require (fileHash combined = combinedHash) "Combined current bitcode changed during linking"
                 require (tools () = toolIdentities) "Region tool identities changed during realization"

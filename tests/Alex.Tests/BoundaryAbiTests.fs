@@ -12,7 +12,7 @@ open Core.Types.Pipeline
 module Published = Clef.Compiler.Baker.Ingredients.PublishedFactRows
 
 let private context =
-    { Timing = Core.Timing.silent(); OutputPath = "unused"; IntermediatesDir = None
+    { NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent(); OutputPath = "unused"; IntermediatesDir = None
       TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64; TargetCpu = None
       PlatformOS = Some "linux"; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc
       DeploymentMode = Core.Types.Dialects.Console; EmitIntermediateOnly = false

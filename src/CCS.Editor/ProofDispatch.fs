@@ -67,5 +67,44 @@ module ProofDispatch =
                      Solver = solver; QueryHash = None }
     }
 
-    let checkAsync solver obligation cancellation =
-        checkAsyncWithCollector Composer.Hosting.ProcessLifetime.collectAsync solver obligation cancellation
+    /// The editor's explicit owner can be supervised alongside compiler tools.
+    let checkOwnedAsync (owner: Composer.Hosting.ToolOwner) solver (obligation: ObligationView) = async {
+        let result state detail = { State = state; Detail = detail; Solver = solver; QueryHash = obligation.QueryHash }
+        match obligation.SmtLib with
+        | None -> return result "unavailable" ("Required source premises are unavailable: " + String.concat "; " obligation.MissingPremises)
+        | Some query ->
+            let request =
+                { Composer.Hosting.ToolRequest.create solver ["--lang=smt2"; "--tlimit-per=2000"] with
+                    StandardInput = Some (query + "\n"); TimeoutMilliseconds = Some 5000 }
+            let! answer = Composer.Hosting.Tool.run owner request
+            return match answer with
+                   | Error error when error.Contains("exceeded its deadline") -> result "unknown" "Solver execution exceeded the wall-clock limit."
+                   | Error error -> result "error" error
+                   | Ok output when output.ExitCode <> 0 -> result "error" (sprintf "Solver exited %d: %s" output.ExitCode (output.StandardError.Trim()))
+                   | Ok output ->
+                       match output.StandardOutput.Trim() with
+                       | "unsat" -> result "proved" "cvc5 returned unsat for the negated source obligation."
+                       | "sat" -> result "counterexample" "cvc5 returned sat: the source obligation does not hold under these premises."
+                       | "unknown" -> result "unknown" "cvc5 could not decide this query within the configured limit."
+                       | answer -> result "error" (sprintf "Unexpected solver response: %s %s" answer (output.StandardError.Trim()))
+    }
+
+    /// CLR compatibility edge for existing LSP callers. The scoped owner is
+    /// drained even when cancellation prevents entering the cold observation.
+    let checkAsync solver obligation (cancellation: CancellationToken) = task {
+        cancellation.ThrowIfCancellationRequested()
+        let owner = Composer.Hosting.ManagedTools.create()
+        let mutable failure = None
+        let mutable outcome = None
+        try
+            let! result = Async.StartAsTask(checkOwnedAsync owner solver obligation, cancellationToken = cancellation)
+            outcome <- Some result
+        with error -> failure <- Some error
+        owner.Seal()
+        let! closed = Async.StartAsTask(owner.RetireAsync(), cancellationToken = CancellationToken.None)
+        match failure, closed, outcome with
+        | Some error, _, _ -> return raise error
+        | _, Error error, _ -> return raise (InvalidOperationException error)
+        | _, _, Some result -> return result
+        | _ -> return failwith "Solver observation produced no result."
+    }

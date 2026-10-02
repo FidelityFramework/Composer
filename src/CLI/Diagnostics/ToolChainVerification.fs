@@ -77,26 +77,21 @@ module CommandDetection =
         
         let tryExecuteCommand (cmd: string) (arguments: string) : bool * string =
             try
-                let processInfo = System.Diagnostics.ProcessStartInfo()
-                processInfo.FileName <- cmd
-                processInfo.Arguments <- arguments
-                processInfo.UseShellExecute <- false
-                processInfo.RedirectStandardOutput <- true
-                processInfo.RedirectStandardError <- true
-                processInfo.CreateNoWindow <- true
-                processInfo.WindowStyle <- System.Diagnostics.ProcessWindowStyle.Hidden
-                
-                use proc = System.Diagnostics.Process.Start(processInfo)
-                let output = proc.StandardOutput.ReadToEnd()
-                let error = proc.StandardError.ReadToEnd()
-                proc.WaitForExit(5000) |> ignore
+                let request =
+                    { Composer.Hosting.ToolRequest.create cmd [] with
+                        Arguments = Composer.Hosting.CommandLine arguments
+                        TimeoutMilliseconds = Some 5000 }
+                let output =
+                    Composer.Hosting.ManagedTools.withOwner (fun owner ->
+                        Composer.Hosting.Tool.runSynchronously owner request)
+                    |> Result.defaultWith failwith
                 
                 let combinedOutput = 
-                    [output; error] 
+                    [output.StandardOutput; output.StandardError]
                     |> List.filter (not << String.IsNullOrWhiteSpace)
                     |> String.concat " "
                 
-                (proc.ExitCode = 0, combinedOutput)
+                (output.ExitCode = 0, combinedOutput)
             with
             | ex -> (false, ex.Message)
         

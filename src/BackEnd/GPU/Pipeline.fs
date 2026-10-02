@@ -35,7 +35,7 @@ let private implementation : BackEnd = {
             Directory.CreateDirectory(outputDir) |> ignore
 
             timePhase ctx.Timing "BackEnd.GPUCompile" "Compiling MLIR to AMDGPU code object" (fun () ->
-                Lowering.lowerToCodeObject mlirPath hsacoPath)
+                Lowering.lowerToCodeObject ctx.NativeTools mlirPath hsacoPath)
             |> Result.map (fun () -> GpuCodeObject hsacoPath)
 }
 
