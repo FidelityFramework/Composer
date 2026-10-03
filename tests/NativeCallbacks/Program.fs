@@ -41,8 +41,16 @@ let exactOutputs = Map.ofList ["MixedDimensionSchemes", ""; "NominalIdentity", "
 
 let companionSources = Map.ofList ["NominalIdentity", ["NominalIdentityLeft.clef"; "NominalIdentityRight.clef"]]
 
-[<EntryPoint>]
-let main args =
+type CaseObservation = {
+    Name: string
+    Passed: bool
+    Phase: string
+    Compilation: string
+    NativeExecution: string
+    Directory: string
+}
+
+let run (args: string array) =
     let source = __SOURCE_DIRECTORY__
     let root = Path.GetFullPath(Path.Combine(source,"../.."))
     let compiler = if args.Length > 0 then Path.GetFullPath args.[0] else Path.Combine(root,"src/bin/Debug/net10.0/Composer")
@@ -56,27 +64,50 @@ let main args =
             cases |> List.filter (fun (name,_,_,_) -> List.contains name requested)
     let platform = Path.GetFullPath(Path.Combine(root,"../Fidelity.Platform/Environments/Linux/x86_64"))
     let work = Path.Combine(Path.GetTempPath(),"composer-callbacks-fsharp-" + Guid.NewGuid().ToString("N"))
+    Directory.CreateDirectory work |> ignore
+    printfn "Native callback evidence: %s" work
+    let observations = ResizeArray<CaseObservation>()
     for name, file, executable, operations in selected do
         let directory = Path.Combine(work,name)
         Directory.CreateDirectory directory |> ignore
-        File.Copy(Path.Combine(source,file), Path.Combine(directory,file))
-        for companion in companionSources.TryFind name |> Option.defaultValue [] do
-            File.Copy(Path.Combine(source,companion), Path.Combine(directory,companion))
-        let mutable project = File.ReadAllText(Path.Combine(source,name + ".fidproj"))
-        for binding in ["Fidelity.Platform.CompilerSurface.fidproj";"Fidelity.Pthread.fidproj"] do
-            project <- project.Replace("\"../../../Fidelity.Platform/Environments/Linux/x86_64/" + binding + "\"", J.text (Path.Combine(platform,binding)) |> J.serialize)
-        let fidproj = Path.Combine(directory,name + ".fidproj")
-        File.WriteAllText(fidproj,project)
-        Tests.Process.requireSuccess compiler ["compile";fidproj;"-k";"--no-color"] 600000 (Some (Path.Combine(directory,"compile.log"))) |> ignore
-        let mlirPath = Path.Combine(directory,"targets/intermediates/10_output.mlir")
-        let mlir = File.ReadAllText mlirPath
-        for operation in operations do
-            if not (mlir.Contains operation) then failwith ("Missing compiler-owned callback operation: " + operation)
-        Tests.Process.requireSuccess "mlir-opt" [mlirPath;"--verify-each";"-o";Path.Combine(directory,"verified.mlir")] 60000 (Some (Path.Combine(directory,"verify.log"))) |> ignore
-        let output = Tests.Process.requireSuccess (Path.Combine(directory,"targets",executable)) [] 10000 (Some (Path.Combine(directory,"run.log")))
-        exactOutputs.TryFind name |> Option.iter (fun expected ->
-            if output <> expected then failwithf "%s output mismatch: expected %A, got %A" name expected output)
-        printfn "PASS %s" name
+        let mutable phase = "setup"
+        let mutable compilation = "not attempted"
+        let mutable nativeExecution = "not attempted"
+        try
+            File.Copy(Path.Combine(source,file), Path.Combine(directory,file))
+            for companion in companionSources.TryFind name |> Option.defaultValue [] do
+                File.Copy(Path.Combine(source,companion), Path.Combine(directory,companion))
+            let mutable project = File.ReadAllText(Path.Combine(source,name + ".fidproj"))
+            for binding in ["Fidelity.Platform.CompilerSurface.fidproj";"Fidelity.Pthread.fidproj"] do
+                project <- project.Replace("\"../../../Fidelity.Platform/Environments/Linux/x86_64/" + binding + "\"", J.text (Path.Combine(platform,binding)) |> J.serialize)
+            let fidproj = Path.Combine(directory,name + ".fidproj")
+            File.WriteAllText(fidproj,project)
+            phase <- "compile"
+            compilation <- "attempted"
+            Tests.Process.requireSuccess compiler ["compile";fidproj;"-k";"--no-color"] 600000 (Some (Path.Combine(directory,"compile.log"))) |> ignore
+            compilation <- "passed"
+            phase <- "callback witness"
+            let mlirPath = Path.Combine(directory,"targets/intermediates/10_output.mlir")
+            let mlir = File.ReadAllText mlirPath
+            for operation in operations do
+                if not (mlir.Contains operation) then failwith ("Missing compiler-owned callback operation: " + operation)
+            phase <- "MLIR verification"
+            Tests.Process.requireSuccess "mlir-opt" [mlirPath;"--verify-each";"-o";Path.Combine(directory,"verified.mlir")] 60000 (Some (Path.Combine(directory,"verify.log"))) |> ignore
+            phase <- "native launch or execution"
+            nativeExecution <- "attempted"
+            let output = Tests.Process.requireSuccess (Path.Combine(directory,"targets",executable)) [] 10000 (Some (Path.Combine(directory,"run.log")))
+            phase <- "native output"
+            exactOutputs.TryFind name |> Option.iter (fun expected ->
+                if output <> expected then failwithf "%s output mismatch: expected %A, got %A" name expected output)
+            nativeExecution <- "passed"
+            observations.Add { Name = name; Passed = true; Phase = "complete"; Compilation = compilation; NativeExecution = nativeExecution; Directory = directory }
+            printfn "PASS %s" name
+        with error ->
+            if compilation = "attempted" then compilation <- "failed"
+            if nativeExecution = "attempted" then nativeExecution <- "failed"
+            File.WriteAllText(Path.Combine(directory,"failure.txt"), error.ToString())
+            observations.Add { Name = name; Passed = false; Phase = phase; Compilation = compilation; NativeExecution = nativeExecution; Directory = directory }
+            eprintfn "FAIL %s during %s; native execution: %s. Evidence: %s" name phase nativeExecution directory
     let compilerFiles =
         [compiler; Path.Combine(Path.GetDirectoryName compiler,"Composer.dll"); Path.Combine(Path.GetDirectoryName compiler,"Clef.Compiler.Service.dll")]
         |> List.map (fun path ->
@@ -84,8 +115,20 @@ let main args =
             {| path = path; sha256 = Convert.ToHexString(SHA256.HashData stream) |})
     J.object [ "runner", J.text "F# / .NET"
                "compiler", compilerFiles |> J.list (fun file -> J.object [ "path", J.text file.path; "sha256", J.text file.sha256 ])
-               "cases", selected |> J.list (fun (name,_,_,_) -> J.text name); "passed", J.integer selected.Length
+               "cases", selected |> J.list (fun (name,_,_,_) -> J.text name)
+               "outcomes", observations |> Seq.toList |> J.list (fun observation ->
+                   J.object [ "name", J.text observation.Name; "passed", J.boolean observation.Passed
+                              "phase", J.text observation.Phase; "compilation", J.text observation.Compilation
+                              "nativeExecution", J.text observation.NativeExecution; "directory", J.text observation.Directory ])
+               "passed", J.integer (observations |> Seq.filter _.Passed |> Seq.length)
                "mlirVerifier", J.text "mlir-opt --verify-each" ]
     |> J.pretty |> fun json -> File.WriteAllText(Path.Combine(work,"evidence.json"), json)
-    printfn "%d fresh hosted executables passed. Evidence: %s" selected.Length work
-    0
+    printfn "%d/%d fresh hosted executables passed. Evidence: %s" (observations |> Seq.filter _.Passed |> Seq.length) observations.Count work
+    if observations |> Seq.forall _.Passed then 0 else 1
+
+[<EntryPoint>]
+let main args =
+    try run args
+    with error ->
+        eprintfn "Native callback runner setup/evidence failure: %s" (error.ToString())
+        1

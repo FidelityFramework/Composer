@@ -8,6 +8,32 @@ fields followed by later allocations. `IgnoreValues` checks that discarding
 ordinary and optional opaque-handle values preserves evaluation effects and
 produces a usable Clef unit value.
 
+## Current FFI checkpoint — October 3, 2026
+
+The current `NativeCallbacks` project passes Clef source checking, but native
+compilation is refused: Baker has not yet published the complete target ABI
+realization required for function addresses and indirect native calls through
+Fidelity.PSG. The current `ListenerEntry` gate is refused with `CCS8403` for
+unavailable foreign lifetime and pointer adapters. Neither gate ran a native
+executable. The earlier native passes recorded below apply to their named
+compiler revisions.
+
+The runner now catches compilation, verification and execution failures per
+case, retains `compile.log` and `failure.txt`, records each phase in
+`evidence.json`, continues the remaining selected cases and returns exit 1.
+The original failing compiler-log replay is handled without an uncaught runner
+exception. These are harness improvements, not native callback acceptance.
+
+When regenerating bindings, first run Farscape's complete generated-source
+conformance suite, then check each full generated project with CCS. A source
+check alone does not establish a boundary conversion or resource lifetime.
+Keep the exact named `func.constant` operations, `func.call_indirect`, stock
+MLIR verification and fresh native execution gates. Missing ABI/proof facts
+must be settled by Baker and published through PSG before Alex witnesses them;
+no pointer cast or synthetic proof may stand in for that work.
+
+## Running the gates
+
 To select cases, pass the compiler executable followed by exact case names:
 
 ```sh
@@ -18,6 +44,13 @@ Unknown names fail before compilation. With no names, the runner selects all
 cases. A selected passing subset does not establish the remaining cases. Each
 retained MLIR module must also pass `mlir-opt --verify-each`; missing tooling is
 a failed gate. The evidence records the executable and compiler assembly hashes.
+
+Each case reports compilation and native execution separately. A compilation or
+launch failure is caught, recorded with its phase and retained logs, and returns
+exit 1 after the remaining selected cases have been attempted. Compiler errors
+leave `nativeExecution` as `not attempted`; they never count as native execution
+or a passing callback gate. `failure.txt` preserves details without an unhandled
+runner exception.
 
 `ResultCases` passes native execution and stock MLIR verification. Its eight groups
 (141–148) check both tags, direct and piped factories exactly once, stored
