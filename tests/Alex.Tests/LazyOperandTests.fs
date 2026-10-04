@@ -113,7 +113,7 @@ let ``changed lazy source proof retracts cached physical projection`` defect =
 let ``physical thunk formal uses the exact environment extent of its lazy value`` () =
     let graph, first, _, _ = fixture ()
     let inputs: Clef.Compiler.PSGSaturation.SemanticGraph.CallableCarriers.Inputs =
-        { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty }
+        { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty; Contracts = graph.Codata.Value.CallableContracts }
     let carriers, _ = Clef.Compiler.PSGSaturation.SemanticGraph.CallableCarriers.settle inputs graph
     let previous = graph.Codata.Value
     let graph = { graph with Codata = lazy { previous with CallableCarriers = carriers } } |> settleDemand

@@ -85,7 +85,7 @@ module private CallableFlow =
         let raw, startupErrors = Clef.Compiler.Nanopass.ProgramInitialization.normalize [main.Id] (builder.BuildWithPlatform([main.Id, DeclRoot.EntryPoint], platform))
         Assert.Empty startupErrors
         let raw = Clef.Compiler.Nanopass.OrdinaryDemand.normalize raw
-        let carriers, _ = Carriers.settle { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty } raw
+        let carriers, _ = Carriers.settle { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty; Contracts = Map.empty } raw
         let flows, residuals = Flows.settle
                                 { Carriers = carriers; Joins = Map.empty; Layouts = Map.empty
                                   SequenceFlows = Map.empty; SequenceFamilies = Map.empty } raw
@@ -131,7 +131,7 @@ module private CallableSymbol =
                 { Codata.empty with Curry = { Codata.empty.Curry with SaturatedCalls = calls } }
             else Codata.empty
         let carriers, residuals = Clef.Compiler.PSGSaturation.SemanticGraph.CallableCarriers.settle
-                                    { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty } raw
+                                    { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty; Contracts = Map.empty } raw
         Assert.Empty residuals
         prepareSource { raw with Codata = lazy { codata with CallableCarriers = carriers } }, [first; second]
 
@@ -338,7 +338,8 @@ module private CallableTransport =
         let inputs: Carriers.Inputs =
             { Layouts = if captured then Map.ofList [owner.Id, layout] else Map.empty
               Origins = if captured then (formal.Id :: ids) |> List.map (fun id -> id, owner.Id) |> Map.ofList else Map.empty
-              Known = if captured then ids |> List.map (fun id -> id, { Implementation = implementation.Id; EnvironmentOwner = owner.Id }) |> Map.ofList else Map.empty }
+              Known = if captured then ids |> List.map (fun id -> id, { Implementation = implementation.Id; EnvironmentOwner = owner.Id }) |> Map.ofList else Map.empty
+              Contracts = Map.empty }
         let raw = builder.BuildWithPlatform([], platform)
         let edges =
             if captured then
@@ -384,7 +385,7 @@ module private CallableTransport =
         builder.SetParent(declaration.Id, root.Id)
         builder.SetParent(application.Id, root.Id)
         let raw = builder.BuildWithPlatform([], platform)
-        let carriers, residuals = Carriers.settle { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty } raw
+        let carriers, residuals = Carriers.settle { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty; Contracts = Map.empty } raw
         Assert.Empty residuals
         let graph = { raw with Codata = lazy { raw.Codata.Value with CallableCarriers = carriers } } |> prepareSource
         graph
@@ -420,7 +421,7 @@ module private MutableClosure =
                                     [firstCode.Id; secondCode.Id; cell.Id; snapshot.Id; assignment.Id
                                      latestRead.Id; snapshotRead.Id; immutableFunction.Id], functionType, dummyRange)
         let raw = builder.BuildWithPlatform([], platform)
-        let carriers, residuals = Carriers.settle { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty } raw
+        let carriers, residuals = Carriers.settle { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty; Contracts = Map.empty } raw
         Assert.Empty residuals
         let storage = Storage.settle carriers Map.empty raw
         Assert.Empty storage.Residuals
@@ -473,7 +474,8 @@ module private LambdaOccurrence =
                 let updated = { body with Kind = SemanticKind.Sequential children; Children = children }
                 { raw with Nodes = Map.add bodyId updated raw.Nodes }
             else raw
-        let inputs: Clef.Compiler.PSGSaturation.SemanticGraph.CallableCarriers.Inputs = { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty }
+        let inputs: Clef.Compiler.PSGSaturation.SemanticGraph.CallableCarriers.Inputs =
+            { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty; Contracts = Map.empty }
         let carriers, residuals = Clef.Compiler.PSGSaturation.SemanticGraph.CallableCarriers.settle inputs graph
         Assert.Empty residuals
         let graph = { graph with Codata = lazy { graph.Codata.Value with CallableCarriers = carriers } } |> prepareSource

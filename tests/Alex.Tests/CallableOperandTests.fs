@@ -51,7 +51,8 @@ let fixture captured =
     let inputs: Carriers.Inputs =
         { Layouts = if captured then Map.ofList [owner.Id, layout] else Map.empty
           Origins = if captured then (formal.Id :: ids) |> List.map (fun id -> id, owner.Id) |> Map.ofList else Map.empty
-          Known = if captured then ids |> List.map (fun id -> id, { Implementation = implementation.Id; EnvironmentOwner = owner.Id }) |> Map.ofList else Map.empty }
+          Known = if captured then ids |> List.map (fun id -> id, { Implementation = implementation.Id; EnvironmentOwner = owner.Id }) |> Map.ofList else Map.empty
+          Contracts = Map.empty }
     let raw = builder.Build []
     let raw =
         { raw with Edges = raw.Edges @
