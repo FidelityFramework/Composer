@@ -120,7 +120,7 @@ let run fixtureDirectory evidenceDirectory =
         "Startup query edited source or mutated an earlier snapshot"
     J.object [ "compilerIdentity", J.text first.CompilerIdentity; "firstRevision", J.int64 first.Revision; "finalRevision", J.int64 revision
                "renamedImmutable", J.text "renamed-image"; "renamedMutable", J.text "renamed-state"
-               "cases", evidence |> J.array (fun row -> J.object [ "name", J.text row.name; "diagnostic", EditorViewJson.diagnostic row.diagnostic
+               "cases", evidence |> J.array (fun row -> J.object [ "name", J.text row.name; "diagnostic", EditorViewJson.diagnostic row.diagnostic;
                                                                   "errorRevision", J.int64 row.errorRevision; "repairRevision", J.int64 row.repairRevision ])
                "startup", EditorViewJson.initialization plan; "startupPending", EditorViewJson.pending fact
                "startupRepairRevision", J.int64 repairedStartup.Revision ]

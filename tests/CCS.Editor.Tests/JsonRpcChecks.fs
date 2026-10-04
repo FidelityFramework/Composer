@@ -16,10 +16,12 @@ module J = Core.JsonEncoding
 
 let private check condition message = if not condition then failwith message
 
-type private CancellationTarget(entered: TaskCompletionSource<unit>, cancelled: TaskCompletionSource<unit>) =
+// StreamJsonRpc's default target discovery exposes public CLR methods. Keep
+// this fixture public so its attributed hold method is actually registered.
+type CancellationTarget(entered: TaskCompletionSource<JsonValue>, cancelled: TaskCompletionSource<unit>) =
     [<JsonRpcMethod("hold")>]
-    member _.Hold(_parameters: JsonValue, cancellation: CancellationToken) = task {
-        entered.TrySetResult () |> ignore
+    member _.Hold(parameters: JsonValue, cancellation: CancellationToken) = task {
+        entered.TrySetResult parameters |> ignore
         try
             do! Task.Delay(Timeout.Infinite, cancellation)
             return JsonValue.Null
@@ -74,9 +76,17 @@ let run () =
     use clientHandler = new HeaderDelimitedMessageHandler(clientPipe, clientPipe, FidelityJsonFormatter())
     use server = new JsonRpc(serverHandler)
     use client = new JsonRpc(clientHandler)
-    let entered = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let entered = TaskCompletionSource<JsonValue>(TaskCreationOptions.RunContinuationsAsynchronously)
     let cancelled = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
     server.AddLocalRpcTarget(CancellationTarget(entered, cancelled))
+    let hold = typeof<CancellationTarget>.GetMethod("Hold")
+    check (not (isNull hold) && hold.IsPublic) "The remote hold fixture is not publicly discoverable."
+    let signature = hold.GetParameters()
+    check (signature.Length = 2 && signature[0].ParameterType = typeof<JsonValue> &&
+           signature[1].ParameterType = typeof<CancellationToken>)
+        "The remote hold fixture lost its explicit payload or injected cancellation parameter."
+    let registered = server.GetJsonRpcMethodAttribute("hold", ReadOnlySpan<System.Reflection.ParameterInfo>(signature, 0, 1))
+    check (not (isNull registered) && registered.Name = "hold") "The actual RPC target has no registered hold method."
     server.CancelLocallyInvokedMethodsWhenConnectionIsClosed <- true
     server.StartListening()
     client.StartListening()
@@ -84,11 +94,34 @@ let run () =
     let parameters = Dictionary<string, obj>()
     parameters.Add("marker", box (J.text "carried cancellation"))
     let work = client.InvokeWithParameterObjectAsync<JsonValue>("hold", parameters, requestCancellation.Token)
-    entered.Task.WaitAsync(timeout.Token).GetAwaiter().GetResult()
-    requestCancellation.Cancel()
-    cancelled.Task.WaitAsync(timeout.Token).GetAwaiter().GetResult()
-    let mutable observed = false
-    try work.WaitAsync(timeout.Token).GetAwaiter().GetResult() |> ignore
-    with :? OperationCanceledException -> observed <- true
-    check observed "The cancelled request did not complete as cancellation."
+    let unexpected = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let outcome = work.ContinueWith(
+        (fun (completed: Task<JsonValue>) ->
+            if not completed.IsCanceled || not requestCancellation.IsCancellationRequested then
+                unexpected.TrySetResult () |> ignore),
+        CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default)
+    let waitForRemote phase (signal: Task) =
+        let next = Task.WhenAny([| signal; unexpected.Task :> Task; server.Completion; client.Completion |])
+        next.WaitAsync(timeout.Token).GetAwaiter().GetResult() |> ignore
+        if signal.IsCompleted then signal.GetAwaiter().GetResult()
+        elif unexpected.Task.IsCompleted then
+            work.GetAwaiter().GetResult() |> ignore
+            failwith ($"The RPC request completed before remote {phase}.")
+        else
+            let connection = if server.Completion.IsCompleted then server.Completion else client.Completion
+            connection.GetAwaiter().GetResult()
+            failwith ($"The RPC connection closed before remote {phase}.")
+    try
+        waitForRemote "entry" entered.Task
+        check (entered.Task.GetAwaiter().GetResult() = J.object ["marker", J.text "carried cancellation"])
+            "The remote method did not receive the exact explicit parameter object."
+        requestCancellation.Cancel()
+        waitForRemote "cancellation" cancelled.Task
+        let mutable observed = false
+        try work.WaitAsync(timeout.Token).GetAwaiter().GetResult() |> ignore
+        with :? OperationCanceledException -> observed <- true
+        check observed "The cancelled request did not complete as cancellation."
+        outcome.GetAwaiter().GetResult()
+    finally
+        requestCancellation.Cancel()
     printfn "PASS Fidelity.Data LSP envelopes, exact ids, notifications, strict payloads and actual request cancellation"

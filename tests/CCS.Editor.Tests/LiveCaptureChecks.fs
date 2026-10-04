@@ -106,7 +106,7 @@ let main _ =
                         "position", J.object ["line", J.integer line; "character", J.integer character]])
     let proofs version = request "clef/proofs" (Some (J.object ["textDocument", document version]))
     let change version source =
-        notify "textDocument/didChange" (Some (J.object ["textDocument", document version
+        notify "textDocument/didChange" (Some (J.object ["textDocument", document version;
                                                        "contentChanges", J.list id [J.object ["text", J.text source]]]))
     let hasErrors items = items |> Array.exists (fun item -> (property "severity" item |> J.asInt32) = 1)
     try
