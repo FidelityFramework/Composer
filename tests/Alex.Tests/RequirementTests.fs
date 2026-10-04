@@ -31,7 +31,7 @@ let fixture () =
     let row =
         { Sources = [required.Id; condition.Id; body.Id]; Target = frontier.Id
           Class = EdgeClass.Provenance; Role = EdgeRole.MatchRequirement; Ordinal = 1 }
-    ({ raw with Edges = row :: raw.Edges } |> prepareSource), root.Id, frontier.Id, required.Id, condition.Id
+    ({ raw with Edges = row :: raw.Edges } |> settleDataComponent), root.Id, frontier.Id, required.Id, condition.Id
 
 let private context graph root frontier site condition conditionType =
     let position = Zipper.create graph root |> require "Missing root" |> atChild frontier |> atChild site

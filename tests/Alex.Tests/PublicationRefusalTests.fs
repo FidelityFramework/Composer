@@ -91,7 +91,7 @@ module private CallableFlow =
                                   SequenceFlows = Map.empty; SequenceFamilies = Map.empty } raw
         Assert.Empty residuals
         let codata = { raw.Codata.Value with CallableCarriers = carriers; CallableFlows = flows }
-        prepareSource { raw with Codata = lazy codata }, formal.Id, alias.Id, first.Id, secondCall.Id, opaque.Id
+        settleCallableComponent { raw with Codata = lazy codata }, formal.Id, alias.Id, first.Id, secondCall.Id, opaque.Id
 
 /// The fixture of CallableSymbolTests.
 module private CallableSymbol =
@@ -133,7 +133,7 @@ module private CallableSymbol =
         let carriers, residuals = Clef.Compiler.PSGSaturation.SemanticGraph.CallableCarriers.settle
                                     { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty; Contracts = Map.empty } raw
         Assert.Empty residuals
-        prepareSource { raw with Codata = lazy { codata with CallableCarriers = carriers } }, [first; second]
+        settleCallableComponent { raw with Codata = lazy { codata with CallableCarriers = carriers } }, [first; second]
 
 /// The fixtures of CallableOperandTests that are built on the fixture which stays in
 /// that file.
@@ -145,7 +145,7 @@ module private CallableOperand =
         let carrierFixture = Alex.Tests.CallableOperandTests.fixture captured
         let raw = { carrierFixture.Graph with Platform = Some platform }
         if not captured then
-            { carrierFixture with Graph = prepareSource raw }, carrierFixture.Owner
+            { carrierFixture with Graph = settleCallableComponent raw }, carrierFixture.Owner
         else
             let builder = NodeBuilder()
             let declaration =
@@ -169,7 +169,7 @@ module private CallableOperand =
                 { raw with Codata = lazy { raw.Codata.Value with
                                             CallableCarriers = carriers; KnownCallables = inputs.Known
                                             EnvironmentOrigins = inputs.Origins } }
-                |> prepareSource
+                |> settleCallableComponent
             { carrierFixture with Graph = graph; Inputs = inputs }, declaration.Id
 
     let higherOrder captured returnsCallable =
@@ -227,7 +227,7 @@ module private CallableOperand =
             { raw with Codata = lazy { raw.Codata.Value with
                                           CallableCarriers = carriers; KnownCallables = inputs.Known
                                           EnvironmentLayouts = inputs.Layouts; EnvironmentOrigins = inputs.Origins } }
-        prepareSource graph, binding.Id, callable, fixture.Owner
+        settleCallableComponent graph, binding.Id, callable, fixture.Owner
 
     /// Component fixture for a checker-quantified, representation-neutral measure.
     /// The code and capture layout stay shared. Each alias retains its exact unit.
@@ -279,7 +279,7 @@ module private CallableOperand =
         let carriers, residuals = Carriers.settle inputs raw
         Assert.Empty residuals
         let graph = { raw with Codata = lazy { graph.Codata.Value with CallableCarriers = carriers; KnownCallables = inputs.Known; EnvironmentOrigins = inputs.Origins } }
-        prepareSource graph, declarationId, existing.Alias, existing.Other, code.Id
+        settleCallableComponent graph, declarationId, existing.Alias, existing.Other, code.Id
 
     let measuredCallFixture () =
         let graph, _, occurrence, _, implementation = measuredFixture ()
@@ -296,7 +296,7 @@ module private CallableOperand =
         let nodes = [binding; callee; environment; argument; call] |> List.fold (fun nodes node -> Map.add node.Id node nodes) graph.Nodes
         let row = { Sources = [occurrence; implementation; environment.Id; argument.Id]; Target = call.Id
                     Class = EdgeClass.Provenance; Role = EdgeRole.EnvironmentInvocation; Ordinal = 0 }
-        prepareSource { graph with Nodes = nodes; Edges = row :: graph.Edges }, call.Id, implementation, parameters, row
+        settleCallableComponent { graph with Nodes = nodes; Edges = row :: graph.Edges }, call.Id, implementation, parameters, row
 
 /// The fixtures of CallableTransportTests.
 module private CallableTransport =
@@ -355,7 +355,7 @@ module private CallableTransport =
                                         EnvironmentLayouts = inputs.Layouts
                                         EnvironmentOrigins = inputs.Origins
                                         KnownCallables = inputs.Known } }
-        prepareSource graph, owner.Id, alias.Id, reference.Id, annotation.Id, sequence.Id, named.Id
+        settleCallableComponent graph, owner.Id, alias.Id, reference.Id, annotation.Id, sequence.Id, named.Id
 
     /// A named callee under the given number of type annotations, applied once.
     let namedCallee depth =
@@ -387,7 +387,7 @@ module private CallableTransport =
         let raw = builder.BuildWithPlatform([], platform)
         let carriers, residuals = Carriers.settle { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty; Contracts = Map.empty } raw
         Assert.Empty residuals
-        let graph = { raw with Codata = lazy { raw.Codata.Value with CallableCarriers = carriers } } |> prepareSource
+        let graph = { raw with Codata = lazy { raw.Codata.Value with CallableCarriers = carriers } } |> settleCallableComponent
         graph
 
 /// The fixture of MutableClosureTests.
@@ -431,7 +431,7 @@ module private MutableClosure =
                 CallableJoins = storage.Joins
                 MutableCallableStorage = storage.Storage
                 Escapes = Map.ofList [cell.Id, EscapeKind.StackScoped] }
-        let graph = { raw with Codata = lazy codata } |> prepareSource
+        let graph = { raw with Codata = lazy codata } |> settleCallableComponent
         graph, assignment.Id, target.Id, initial.Id
 
 /// The fixture of LambdaOccurrenceTests for a definition that a dependency reaches first.
@@ -478,7 +478,7 @@ module private LambdaOccurrence =
             { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty; Contracts = Map.empty }
         let carriers, residuals = Clef.Compiler.PSGSaturation.SemanticGraph.CallableCarriers.settle inputs graph
         Assert.Empty residuals
-        let graph = { graph with Codata = lazy { graph.Codata.Value with CallableCarriers = carriers } } |> prepareSource
+        let graph = { graph with Codata = lazy { graph.Codata.Value with CallableCarriers = carriers } } |> settleCallableComponent
         graph
 
 // The compiler service steps of CallableFlowTests.
@@ -516,12 +516,12 @@ let ``the compiler service prepares a callable under a module, as an external an
     let builder = NodeBuilder()
     let moduleNode = builder.Create(SemanticKind.ModuleDef("Library", [fn.Binding]), Types.unitType, dummyRange)
     let binding = graph.Nodes[fn.Binding]
-    let moduleGraph = { graph with Nodes = graph.Nodes.Add(moduleNode.Id, moduleNode).Add(fn.Binding, { binding with Parent = Some moduleNode.Id }) } |> prepareSource
+    let moduleGraph = { graph with Nodes = graph.Nodes.Add(moduleNode.Id, moduleNode).Add(fn.Binding, { binding with Parent = Some moduleNode.Id }) } |> settleCallableComponent
     publish moduleGraph |> ignore
-    let externalGraph = { graph with Nodes = graph.Nodes.Add(fn.Binding, { binding with Parent = None }) } |> prepareSource
+    let externalGraph = { graph with Nodes = graph.Nodes.Add(fn.Binding, { binding with Parent = None }) } |> settleCallableComponent
     publish externalGraph |> ignore
     let addresses = Map.ofList [fn.Call, FunctionPointerPlan.Address("Library.read", fn.Lambda)]
-    let addressGraph = { moduleGraph with Codata = lazy { moduleGraph.Codata.Value with FunctionPointers = addresses } } |> prepareSource
+    let addressGraph = { moduleGraph with Codata = lazy { moduleGraph.Codata.Value with FunctionPointers = addresses } } |> settleCallableComponent
     publish addressGraph |> ignore
 
 // The compiler service steps of CallableOperandTests.
@@ -656,12 +656,48 @@ let ``the compiler service settles the carriers of a dependency chain with no re
 let ``the compiler service reads a copied projection and refuses to publish an invalidated one`` () =
     let builder = NodeBuilder()
     builder.Create(SemanticKind.Literal(NativeLiteral.Bool true), Types.boolType, dummyRange) |> ignore
-    let original = builder.BuildWithPlatform([], platform) |> prepareSource |> accepted
+    let original = builder.BuildWithPlatform([], platform) |> settleDataComponent |> accepted
     let copied = { original with Nodes = original.Nodes }
     Assert.True(Result.isOk(Emission.tryRead copied))
     let graph = unpublished copied
     Assert.False(obj.ReferenceEquals(original, graph))
     Assert.Contains("Source emission admission: The current graph has no complete source witness projection.", publicationRefusal graph)
+
+[<Fact>]
+let ``source republication preserves exact callable support and refuses retired numeric premises`` () =
+    // Baker Saturation Architecture §3: the owner of changed support must renew
+    // its dependent facts. Preparing a witness cannot replay that owner or mint
+    // a replacement receiving convention after numeric evidence was retired.
+    let source = """module PreparedSource
+let compare (left: unit) (right: unit) = left = right
+[<EntryPoint>]
+let main _ = if compare () () then 0 else 1
+"""
+    let graph = checkScalarProgram source "prepared-source.clef"
+    let contracts = graph.Codata.Value.CallableContracts
+    Assert.NotEmpty contracts
+    let ownerIds (graph: SemanticGraph) =
+        graph.Edges |> List.choose (fun edge ->
+            match edge.Role with EdgeRole.NumericDomain _ -> Some edge.Target | _ -> None)
+    let prepared = prepareSource graph
+    Assert.Equal<Map<NodeId, CallableContract>>(contracts, prepared.Codata.Value.CallableContracts)
+    Assert.Equal<NodeId list>(ownerIds graph, ownerIds prepared)
+    publish prepared |> ignore
+
+    let retired = graph |> unpublished |> Clef.Compiler.Nanopass.NumericSettlement.normalize
+    Assert.NotEqual<NodeId list>(ownerIds graph, ownerIds retired)
+    Assert.Equal<Map<NodeId, CallableContract>>(contracts, retired.Codata.Value.CallableContracts)
+    let heldSupport =
+        contracts.Values |> Seq.collect (fun contract -> contract.Participants)
+        |> Seq.filter (fun participant -> participant.Role = ParticipantRole.Source)
+        |> Seq.map _.Node |> Set.ofSeq
+    Assert.Contains(heldSupport, fun node -> not (retired.Nodes.ContainsKey node))
+    let refusal = Assert.Throws<System.Exception>(fun () -> prepareSource retired |> ignore)
+    Assert.Contains("Callable contract:", refusal.Message)
+    Assert.Contains("owning recipe must settle the convention", refusal.Message)
+    // Initial data fixtures also cannot silently repair a held callable graph.
+    let wrongOwner = Assert.Throws<System.Exception>(fun () -> settleDataComponent retired |> ignore)
+    Assert.Contains("cannot renew callable owners", wrongOwner.Message)
 
 // The compiler service steps of RequirementTests.
 

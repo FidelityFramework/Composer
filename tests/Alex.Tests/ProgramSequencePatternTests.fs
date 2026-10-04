@@ -178,16 +178,30 @@ let ``program sequence references refuse changed authority or occurrence without
                     Startup = if defect = "startup" then None else storage.Startup }
             { originalRevision with Emission = { originalRevision.Emission with Storage = withdrawn } }
         | _ -> originalRevision
+    let foreignRevision =
+        if defect = "foreign-graph" then
+            // The negative is a context/zipper identity mismatch between two
+            // admitted revisions. Reordering source proof relations would
+            // instead test source refusal before Alex sees either revision.
+            let other = SequenceProgramFixture.direct () |> publish
+            Assert.NotSame(revision, other)
+            Some other
+        else None
     for reference in references revision (psg binding.Id) do
         let accumulator = MLIRAccumulator.empty ()
         let originalCtx = context revision reference accumulator
-        let ctx = if defect = "foreign-graph" then { originalCtx with Graph = { graph with Edges = List.rev graph.Edges } |> prepareSource |> publish } else originalCtx
+        let ctx =
+            match foreignRevision with
+            | Some other -> { originalCtx with Graph = other }
+            | None -> originalCtx
         let observed = if defect = "foreign-focus" then positions revision (psg binding.Id) else [ctx.Zipper]
         for position in observed do
             match matchAt (Alex.Patterns.SequencePatterns.pProgramSequenceReference ctx (psg binding.Id)) position 64 accumulator with
             | Result.Error reason ->
                 if defect = "storage" || defect = "startup" then
                     Assert.Contains("Program sequence lacks its source-published instance and storage authority.", reason)
+                elif defect = "foreign-graph" then
+                    Assert.Contains("Program sequence evidence belongs to a different graph occurrence.", reason)
             | result -> failwithf "Expected source authority refusal: %A" result
             Assert.Empty accumulator.AllOps
             Assert.Empty accumulator.NodeAssoc

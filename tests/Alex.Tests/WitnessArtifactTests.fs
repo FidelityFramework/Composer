@@ -46,7 +46,7 @@ let private unprepared () =
 /// with the change given applied.
 let private fixtureOver (change: Fidelity.PSG.Revision -> Fidelity.PSG.Revision) =
     let raw, root = unprepared ()
-    let source = prepareSource raw
+    let source = settleDataComponent raw
     let graph = publish source |> change
     let position = Zipper.create graph (psg root) |> require "Missing fixture root" |> Zipper.down 0 |> require "Missing child"
     let accumulator = MLIRAccumulator.empty ()

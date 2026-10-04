@@ -44,21 +44,55 @@ let unrealizedBackendContext : Core.Types.Pipeline.BackEndContext =
 let unpublished (graph: SemanticGraph) =
     Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.invalidate graph
 
-/// A component fixture publishes through the same source owner as compilation.
+/// Read the source owners' current facts, without settling any replacement.
+/// Baker Saturation Architecture §3 assigns renewal to each owning fold;
+/// publication must preserve exact proof support or report its withdrawal.
 /// Callers must use the returned graph when constructing their zipper/context.
 let prepareSource (graph: SemanticGraph) =
-    let settled =
-        graph
-        |> unpublished
-        |> Clef.Compiler.Nanopass.NumericSettlement.normalize
-        |> Clef.Compiler.Nanopass.MemorySettlement.normalize
-        |> Clef.Compiler.Nanopass.SpatialSettlement.normalize
-        |> Clef.Compiler.Nanopass.BoundarySettlement.normalize
-    match Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.prepare settled with
+    match graph |> unpublished |> Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.prepare with
     | Result.Ok prepared -> prepared
     | Result.Error failures ->
         failures |> List.map (fun failure -> sprintf "%A: %s" failure.Occurrence failure.Reason)
         |> String.concat "\n" |> failwith
+
+let private settleComponentObligations graph =
+    graph
+        |> Clef.Compiler.Nanopass.MemorySettlement.normalize
+        |> Clef.Compiler.Nanopass.SpatialSettlement.normalize
+        |> Clef.Compiler.Nanopass.BoundarySettlement.normalize
+
+/// Initial settlement for explicitly constructed scalar component graphs.
+/// A held callable contract is not repaired by this data-only fixture path.
+let settleDataComponent (graph: SemanticGraph) =
+    let facts = graph.Codata.Value
+    if not facts.CallableContracts.IsEmpty || not facts.CallableCarriers.IsEmpty then
+        failwith "The data component fixture cannot renew callable owners."
+    graph
+    |> unpublished
+    |> Clef.Compiler.Nanopass.NumericSettlement.normalize
+    |> settleComponentObligations
+    |> prepareSource
+
+/// Explicit receiving-contract ownership for hand-built callable components.
+/// The caller supplies and checks its carrier/flow/layout facts. As in
+/// NativeService's final forward fold, numeric ownership precedes the contract
+/// recipe and later obligation owners. No failed publication triggers repair.
+let settleCallableComponent (graph: SemanticGraph) =
+    let graph = graph |> unpublished |> Clef.Compiler.Nanopass.NumericSettlement.normalize
+    let facts = graph.Codata.Value
+    let contracts, carriers =
+        Clef.Compiler.Baker.Recipes.CallableContractRecipes.settle
+            graph facts.EnvironmentLayouts facts.CallableContracts facts.CallableCarriers
+    let storage =
+        Clef.Compiler.Baker.Ingredients.CallableContracts.refreshStorage carriers facts.MutableCallableStorage
+    let facts =
+        { facts with
+            CallableContracts = contracts
+            CallableCarriers = carriers
+            MutableCallableStorage = storage }
+    { graph with Codata = lazy facts }
+    |> settleComponentObligations
+    |> prepareSource
 
 /// The published identity of a source node.
 let psg (id: NodeId) : Fidelity.PSG.NodeId =
@@ -127,8 +161,9 @@ let proofEnvelope (scope: Alex.Correspondence.SemanticScope) : Core.Types.Witnes
       Mlir = None }
 
 /// Check a complete program with explicit source-declared scalar platform
-/// authority, then ask CCS to publish every witness domain. No host defaults
-/// or fixture-created empty projection stand in for source settlement.
+/// authority. NativeService already settles and publishes every witness domain;
+/// preserve those exact contracts and proof identities instead of replaying owners.
+/// No host defaults or empty projection stand in for source settlement.
 let checkScalarProgram source path =
     let representation: NumericRepresentation =
         { Name="int32"; Capability="native"; Family="int"; Bits=32
@@ -169,7 +204,7 @@ let description = {
     let errors = result.Diagnostics |> List.filter (fun diagnostic ->
         diagnostic.Severity = Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
     if not errors.IsEmpty then failwithf "Source did not admit scalar program: %A" errors
-    prepareSource result.Graph
+    result.Graph
 
 /// Check a complete program through the pipeline a compilation uses, under a platform
 /// description that offers every native integer representation. The graph is returned
