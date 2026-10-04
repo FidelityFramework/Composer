@@ -76,8 +76,12 @@ let settleDataComponent (graph: SemanticGraph) =
 /// Explicit receiving-contract ownership for hand-built callable components.
 /// The caller supplies and checks its carrier/flow/layout facts. As in
 /// NativeService's final forward fold, numeric ownership precedes the contract
-/// recipe and later obligation owners. No failed publication triggers repair.
+/// recipe and later obligation owners. This is initial settlement only: held
+/// receiving contracts must go through their current owners or prepareSource.
+/// No failed publication triggers repair.
 let settleCallableComponent (graph: SemanticGraph) =
+    if not graph.Codata.Value.CallableContracts.IsEmpty then
+        failwith "The callable component fixture cannot replay numeric settlement for held receiving contracts."
     let graph = graph |> unpublished |> Clef.Compiler.Nanopass.NumericSettlement.normalize
     let facts = graph.Codata.Value
     let contracts, carriers =

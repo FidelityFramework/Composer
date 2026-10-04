@@ -254,16 +254,26 @@ let ``program callable witness retracts with its exact source authority`` defect
                                 ProgramStorage = Fidelity.PSG.Empty.programStorage } } }
         // A foreign occurrence and a foreign graph are read against the published revision.
         else published
+    let foreignRevision =
+        if defect = "foreign-graph" then
+            // Both source graphs are independently admitted. This reaches the
+            // graph-occurrence guard without first invalidating proof support.
+            let other = programCallables () |> publish
+            Assert.NotSame(revision, other)
+            Some other
+        else None
     for reference in references revision (psg binding.Id) do
         let accumulator = MLIRAccumulator.empty ()
         let current = callableContext revision reference accumulator
-        let ctx = if defect = "foreign-graph" then { current with Graph = { graph with Edges = graph.Edges |> List.rev } |> prepareSource |> publish } else current
+        let ctx = match foreignRevision with Some other -> {current with Graph = other} | None -> current
         let observed = if defect = "foreign-occurrence" then positions revision (psg binding.Id) else [ctx.Zipper]
         for position in observed do
             match matchAt (Alex.Patterns.CallablePatterns.pProgramCallableReference ctx (psg binding.Id)) position 64 accumulator with
             | Result.Error reason ->
                 if retracted then
                     Assert.Contains("Program callable lacks its source-published initialized instance and static storage authority.", reason)
+                elif defect = "foreign-graph" then
+                    Assert.Contains("Program callable evidence must belong to the current graph occurrence.", reason)
             | result -> failwithf "Expected stale or foreign source authority rejection: %A" result
             Assert.Empty accumulator.AllOps
             Assert.Empty(MLIRAccumulator.drainPendingStaticGlobals accumulator)

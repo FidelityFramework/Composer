@@ -99,7 +99,7 @@ module private CallableSymbol =
 
     /// Resolved component inputs: two separate scopes deliberately use the same
     /// source spelling. This does not reproduce name resolution or curry analysis.
-    let fixture saturated =
+    let unsettledFixture saturated =
         let builder = NodeBuilder()
         let callable () =
             let parameter = builder.Create(SemanticKind.PatternBinding "value", Types.boolType, dummyRange)
@@ -133,7 +133,11 @@ module private CallableSymbol =
         let carriers, residuals = Clef.Compiler.PSGSaturation.SemanticGraph.CallableCarriers.settle
                                     { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty; Contracts = Map.empty } raw
         Assert.Empty residuals
-        settleCallableComponent { raw with Codata = lazy { codata with CallableCarriers = carriers } }, [first; second]
+        { raw with Codata = lazy { codata with CallableCarriers = carriers } }, [first; second]
+
+    let fixture saturated =
+        let graph, functions = unsettledFixture saturated
+        settleCallableComponent graph, functions
 
 /// The fixtures of CallableOperandTests that are built on the fixture which stays in
 /// that file.
@@ -141,11 +145,11 @@ module private CallableOperand =
     /// Adapt the carrier-projector participants to a source publication fixture.
     /// A resolved use names a declaration; the closure value remains the distinct
     /// resident environment owner and retains its existing capture provenance.
-    let fixture captured =
+    let private unsettledFixture captured =
         let carrierFixture = Alex.Tests.CallableOperandTests.fixture captured
         let raw = { carrierFixture.Graph with Platform = Some platform }
         if not captured then
-            { carrierFixture with Graph = settleCallableComponent raw }, carrierFixture.Owner
+            { carrierFixture with Graph = raw }, carrierFixture.Owner
         else
             let builder = NodeBuilder()
             let declaration =
@@ -169,11 +173,16 @@ module private CallableOperand =
                 { raw with Codata = lazy { raw.Codata.Value with
                                             CallableCarriers = carriers; KnownCallables = inputs.Known
                                             EnvironmentOrigins = inputs.Origins } }
-                |> settleCallableComponent
             { carrierFixture with Graph = graph; Inputs = inputs }, declaration.Id
 
+    // Extended components finish construction before any receiving contract is
+    // authored. No builder renews a previously prepared component as a shortcut.
+    let fixture captured =
+        let callableValue, declaration = unsettledFixture captured
+        {callableValue with Graph = settleCallableComponent callableValue.Graph}, declaration
+
     let higherOrder captured returnsCallable =
-        let fixture, declaration = fixture captured
+        let fixture, declaration = unsettledFixture captured
         let builder = NodeBuilder()
         let callableType = fixture.Graph.Nodes[fixture.Owner].Type
         let parameterType = if returnsCallable then Types.boolType else callableType
@@ -231,8 +240,8 @@ module private CallableOperand =
 
     /// Component fixture for a checker-quantified, representation-neutral measure.
     /// The code and capture layout stay shared. Each alias retains its exact unit.
-    let measuredFixture () =
-        let existing, oldDeclaration = fixture true
+    let private unsettledMeasuredFixture () =
+        let existing, oldDeclaration = unsettledFixture true
         let graph = existing.Graph
         let variable = Clef.Compiler.NativeTypedTree.UnionFind.freshMeasureVar (Some "u")
         let parameter = Clef.Compiler.NativeTypedTree.UnionFind.measureCellOf variable
@@ -279,10 +288,14 @@ module private CallableOperand =
         let carriers, residuals = Carriers.settle inputs raw
         Assert.Empty residuals
         let graph = { raw with Codata = lazy { graph.Codata.Value with CallableCarriers = carriers; KnownCallables = inputs.Known; EnvironmentOrigins = inputs.Origins } }
-        settleCallableComponent graph, declarationId, existing.Alias, existing.Other, code.Id
+        graph, declarationId, existing.Alias, existing.Other, code.Id
+
+    let measuredFixture () =
+        let graph, declaration, alias, other, implementation = unsettledMeasuredFixture ()
+        settleCallableComponent graph, declaration, alias, other, implementation
 
     let measuredCallFixture () =
-        let graph, _, occurrence, _, implementation = measuredFixture ()
+        let graph, _, occurrence, _, implementation = unsettledMeasuredFixture ()
         let code = graph.Nodes[implementation]
         let parameters, _ = match code.Kind with SemanticKind.Lambda(parameters, body, _, _, _) -> parameters, body | _ -> failwith "Missing code"
         let valueType = match graph.Nodes[occurrence].Type with NativeType.TFun(input, _) -> input | _ -> failwith "Missing public signature"
@@ -511,7 +524,9 @@ let ``the compiler service settles the carriers of two callables of one local na
 
 [<Fact>]
 let ``the compiler service prepares a callable under a module, as an external and with a native address plan`` () =
-    let graph, functions = CallableSymbol.fixture false
+    // Scope is part of the component's initial source, before its receiving
+    // convention is settled. Only the address-plan edit below has held facts.
+    let graph, functions = CallableSymbol.unsettledFixture false
     let fn = functions.Head
     let builder = NodeBuilder()
     let moduleNode = builder.Create(SemanticKind.ModuleDef("Library", [fn.Binding]), Types.unitType, dummyRange)
@@ -521,7 +536,8 @@ let ``the compiler service prepares a callable under a module, as an external an
     let externalGraph = { graph with Nodes = graph.Nodes.Add(fn.Binding, { binding with Parent = None }) } |> settleCallableComponent
     publish externalGraph |> ignore
     let addresses = Map.ofList [fn.Call, FunctionPointerPlan.Address("Library.read", fn.Lambda)]
-    let addressGraph = { moduleGraph with Codata = lazy { moduleGraph.Codata.Value with FunctionPointers = addresses } } |> settleCallableComponent
+    let addressGraph = { moduleGraph with Codata = lazy { moduleGraph.Codata.Value with FunctionPointers = addresses } } |> prepareSource
+    Assert.Same(moduleGraph.Codata.Value.CallableContracts, addressGraph.Codata.Value.CallableContracts)
     publish addressGraph |> ignore
 
 // The compiler service steps of CallableOperandTests.
@@ -698,6 +714,24 @@ let main _ = if compare () () then 0 else 1
     // Initial data fixtures also cannot silently repair a held callable graph.
     let wrongOwner = Assert.Throws<System.Exception>(fun () -> settleDataComponent retired |> ignore)
     Assert.Contains("cannot renew callable owners", wrongOwner.Message)
+
+[<Fact>]
+let ``initial callable settlement refuses held receiving contracts without changing their source`` () =
+    // Baker Saturation Architecture §3 assigns renewal to the owning fold. An
+    // initial component helper cannot replay numeric ownership on held facts.
+    let graph, _ = CallableSymbol.fixture false
+    let nodes, edges, facts = graph.Nodes, graph.Edges, graph.Codata.Value
+    Assert.NotEmpty facts.CallableContracts
+    let admitted = publish graph
+    let refusal = Assert.Throws<System.Exception>(fun () -> settleCallableComponent graph |> ignore)
+    Assert.Equal("The callable component fixture cannot replay numeric settlement for held receiving contracts.", refusal.Message)
+    Assert.Same(nodes, graph.Nodes)
+    Assert.Same(edges, graph.Edges)
+    Assert.Same(facts, graph.Codata.Value)
+    Assert.True(Result.isOk(Emission.tryRead graph))
+    let stillAdmitted = publish graph
+    Assert.Equal<Map<Fidelity.PSG.NodeId, Fidelity.PSG.CallableContract>>(
+        admitted.Emission.Callable.Contracts, stillAdmitted.Emission.Callable.Contracts)
 
 // The compiler service steps of RequirementTests.
 

@@ -25,7 +25,7 @@ let private aieOpt (text:string) =
     Assert.True(child.ExitCode=0,sprintf "aie-opt rejected the complete target realization:\n%s\n%s" (stderr.GetAwaiter().GetResult()) text)
     stdout.GetAwaiter().GetResult()
 
-let private check expression alterAuthority =
+let private checkWithUse expression alterAuthority additionalSource =
     let authority = """namespace Fidelity.Platform.Contracts
 type KernelTarget = { Device: string; Columns: int; ShimRow: int; ComputeRow: int; FifoDepth: int; Iterations: int; Inputs: string array; Result: string }
 type WidthDeclaration = { Name: string; Bits: int }
@@ -69,7 +69,16 @@ let kernel: ElementKernel = { Compute=calculate; Shape={Elements=64;Grain=16} }
         match Clef.Compiler.NativeService.parseStringWithDefaults text path with
         | Clef.Compiler.NativeService.ParseSuccess input -> input
         | Clef.Compiler.NativeService.ParseError errors -> failwithf "Kernel source fixture parse failed: %A" errors
-    Clef.Compiler.NativeService.checkParsedInputsWithPlatform [parse (alterAuthority authority) "kernel-authority.clef";parse source "kernel-computation.clef"] (Some context)
+    // Declaration-root flavor is selected per source module. A demanded
+    // ordinary-use control needs its own module, so the earlier KernelModule
+    // does not become the sole flavor of a module also containing main.
+    let inputs =
+        [parse (alterAuthority authority) "kernel-authority.clef"; parse source "kernel-computation.clef"] @
+        (if System.String.IsNullOrWhiteSpace additionalSource then []
+         else [parse additionalSource "kernel-ordinary-use.clef"])
+    Clef.Compiler.NativeService.checkParsedInputsWithPlatform inputs (Some context)
+
+let private check expression alterAuthority = checkWithUse expression alterAuthority ""
 
 let private fixture expression =
     let checkedProgram=check expression id
@@ -205,3 +214,49 @@ let ``a kernel declaration whose ingress does not settle is reported at its site
     | SemanticKind.Binding(_, _, _, Some DeclRoot.KernelModule) -> ()
     | other -> failwithf "The ingress diagnostic names %A, not the kernel declaration." other
     Assert.DoesNotContain(checkedProgram.Graph.Edges, fun edge -> match edge.Role with EdgeRole.KernelIngress _ -> true | _ -> false)
+
+[<Fact>]
+let ``kernel compute stored in a demanded native callable record loses external only ingress`` () =
+    // The unchanged kernel is a source-admitted control under the same selected
+    // NPU authority. This probe adds a demanded ordinary use of its Compute;
+    // it does not assume host program-image residence for kernel code.
+    let baseline, plan = fixture "left * right"
+    publish baseline |> ignore
+    Assert.Contains(baseline.Edges, fun edge ->
+        match edge.Role with
+        | EdgeRole.KernelIngress ingress -> ingress.Site = plan.Site
+        | _ -> false)
+
+    let checkedProgram = checkWithUse "left * right" id """
+module OrdinaryKernelUse
+open KernelComputation
+type Holder = { Entry: FnPtr<int -> int -> int> }
+[<EntryPoint>]
+let main _ =
+    let holder: Holder = { Entry = FnPtr.ofFunction calculate }
+    FnPtr.invoke holder.Entry 3 4
+"""
+    let graph = checkedProgram.Graph
+    Assert.Contains(graph.DeclarationRoots, fun (_, role) -> role = DeclRoot.KernelModule)
+    Assert.Contains(graph.DeclarationRoots, fun (_, role) -> role = DeclRoot.EntryPoint)
+    let expected =
+        "Kernel ingress requires further settlement: Kernel Compute used outside its declaration path requires a callable/transport instantiation contract."
+    let reported = checkedProgram.Diagnostics |> List.filter (fun diagnostic -> diagnostic.Code = "CCS8403")
+    let diagnostic = Assert.Single reported
+    Assert.Equal(expected, diagnostic.Message)
+    Assert.Equal(
+        Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error,
+        Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity diagnostic)
+    let site = Assert.Single diagnostic.RelatedNodes
+    let declaration = graph.Nodes[site]
+    match declaration.Kind with
+    | SemanticKind.Binding("kernel", _, _, Some DeclRoot.KernelModule) -> ()
+    | other -> failwithf "The Compute residence diagnostic is not located at its kernel declaration: %A" other
+    Assert.Equal(declaration.Range, diagnostic.Range)
+    Assert.DoesNotContain(graph.Edges, fun edge ->
+        match edge.Role with EdgeRole.KernelIngress _ -> true | _ -> false)
+    // The exact owner refusal above is required even if later domains also
+    // report missing ingress; those secondary refusals cannot satisfy this test.
+    match tryPublish graph with
+    | Result.Error reason -> Assert.Contains("Source emission admission:", reason)
+    | Result.Ok _ -> failwith "Kernel Compute reached publication through an ordinary native callable record without its joint transport contract."

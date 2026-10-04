@@ -21,6 +21,7 @@
     <Compile Include="StringBoundaryTests.fs" />
     <Compile Include="UnitResultTests.fs" />
     <Compile Include="CallableOperandTests.fs" />
+    <Compile Include="CallableAggregateSourceTests.fs" />
     <Compile Include="LazyOperandTests.fs" />
     <Compile Include="LazyTransportTests.fs" />
     <Compile Include="LambdaOccurrenceTests.fs" />
