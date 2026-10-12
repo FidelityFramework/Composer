@@ -208,3 +208,68 @@ let ``driver commits an arbitrary witness only at its exact published scalar car
     Assert.Empty accumulator.Errors
     Assert.Single (ScopeContext.getOps scope.Value) |> ignore
     Assert.Equal(Some(supplied, ty), MLIRAccumulator.recallNode (psg literal.Id) accumulator)
+
+[<Theory>]
+[<InlineData(false, 6, 200000, 100000)>]
+[<InlineData(true, 12, 400, 200)>]
+let ``application result carriers preserve shared callable interfaces through full witnessing``
+  (higherOrder: bool) (smallResult: int) (largeResult: int) (largestInput: int) =
+  let source =
+    String.concat "\n"
+      ([ "module ApplicationNumericWitness"
+         "let double (input: int) : int = input * 2" ] @
+       (if higherOrder then [ "let twice (callback: int -> int) (start: int) : int = callback (callback start)" ] else []) @
+       [ "[<EntryPoint>]"; "let main _ =" ] @
+       (if higherOrder then
+          [ "    let small = twice double 3"; "    let large = twice double 100" ]
+        else
+          [ "    let small = double 3"; "    let large = double 100000" ]) @
+       [ "    small + large" ])
+  // Use the compilation pipeline once. The witness receives the exact published
+  // occurrence carriers and the shared implementation's distinct interface.
+  let graph = checkProgram 32 source "application-numeric-witness.clef"
+  let numeric = Publication.tryNumeric graph |> Result.defaultWith failwith
+  let revision = publish graph
+  Assert.Empty(Fidelity.PSG.Integrity.check revision)
+  let binding name =
+    graph.Nodes.Values
+    |> Seq.filter (fun node ->
+      node.IsReachable &&
+      match node.Kind with SemanticKind.Binding(actual, _, _, _) -> actual = name | _ -> false)
+    |> Assert.Single
+  let input =
+    graph.Nodes.Values
+    |> Seq.filter (fun node ->
+      node.IsReachable &&
+      match node.Kind with SemanticKind.PatternBinding "input" -> true | _ -> false)
+    |> Assert.Single
+  let body =
+    graph.Nodes.Values
+    |> Seq.choose (fun node ->
+      match node.Kind with
+      | SemanticKind.Lambda(parameters, body, _, _, _)
+          when parameters |> List.exists (fun (_, _, id) -> id = input.Id) -> Some body
+      | _ -> None)
+    |> Assert.Single
+  Assert.Equal(Some(ValueRange.Bounded(3I, bigint largestInput)), input.ValueRange)
+  Assert.Equal(Some(ValueRange.Bounded(6I, bigint largeResult)), graph.Nodes[body].ValueRange)
+  Assert.Equal(
+    scalarCarrierType (Published.mapScalarCarrier numeric.Values[input.Id]),
+    valueTypeAt revision (psg input.Id))
+  Assert.Equal(TInt(IntWidth 32), valueTypeAt revision (psg body))
+  for name, expected, bits in [ "small", smallResult, 8; "large", largeResult, 32 ] do
+    let result = binding name
+    let call = Assert.Single result.Children
+    Assert.Equal(Some(ValueRange.point (bigint expected)), result.ValueRange)
+    Assert.Equal(Some(ValueRange.point (bigint expected)), graph.Nodes[call].ValueRange)
+    let carrier = scalarCarrierType (Published.mapScalarCarrier numeric.Values[call])
+    Assert.Equal(TInt(IntWidth bits), carrier)
+    Assert.Equal(carrier, valueTypeAt revision (psg call))
+  let witnessed =
+    match Alex.Generation.generate { Revision = revision; Target = Alex.Target.CPU; LinkedLibraries = Set.empty } with
+    | Result.Ok witnessed -> witnessed
+    | Result.Error refusal -> failwithf "Application source witnessing refused: %A" refusal
+  Assert.NotEmpty witnessed.Operations
+  // The verifier checks complete definitions, arguments and results together;
+  // a narrow occurrence must not change the common callee's physical signature.
+  mlirOpt [ "--verify-each" ] witnessed.Text |> ignore

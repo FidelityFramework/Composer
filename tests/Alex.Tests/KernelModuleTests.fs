@@ -89,6 +89,42 @@ let private fixture expression =
     graph,Assert.Single spatial.Kernels.Values
 
 [<Theory>]
+[<InlineData("changed")>]
+[<InlineData("duplicate")>]
+[<InlineData("removed")>]
+let ``numeric invocation authority retains exact kernel ingress payload and membership`` defect =
+    let graph,_=fixture "left * right"
+    let row,ingress=graph.Edges |> List.choose (fun edge ->
+        match edge.Role with EdgeRole.KernelIngress ingress -> Some(edge,ingress) | _ -> None) |> Assert.Single
+    let receipt=graph.RangeContextFacts |> Option.defaultWith (fun () -> failwith "Kernel range issuance is absent.")
+    Assert.True(Clef.Compiler.Baker.Recipes.KernelDeclarations.read graph ingress.Site = Ok ingress)
+    Assert.True(Clef.Compiler.Baker.Ingredients.NumericValues.rangeContextCurrent graph receipt)
+    Assert.True(Clef.Compiler.PSGSaturation.SemanticGraph.NumericPublication.project graph |> Result.isOk)
+    let edges=
+        match defect with
+        | "changed" ->
+            let first=ingress.Inputs.Head
+            Assert.NotEqual(ValueRange.point 0I,first.Range)
+            let changed={ingress with Inputs={first with Range=ValueRange.point 0I}::ingress.Inputs.Tail}
+            graph.Edges |> List.map (fun edge -> if obj.ReferenceEquals(edge,row) then {edge with Role=EdgeRole.KernelIngress changed} else edge)
+        | "duplicate" -> graph.Edges @ [row]
+        | "removed" -> graph.Edges |> List.filter (fun edge -> not(obj.ReferenceEquals(edge,row)))
+        | _ -> failwith "Unknown ingress defect."
+    let changed={graph with Edges=edges}
+    Assert.Same(graph.Nodes,changed.Nodes)
+    let expected=if defect="changed" then "Kernel ingress declaration, ordered formals, transport or source authority changed" else "Exactly one source kernel ingress row is required"
+    match Clef.Compiler.Baker.Recipes.KernelDeclarations.read changed ingress.Site with
+    | Error reason -> Assert.Contains(expected,reason)
+    | Ok _ -> failwith "Changed kernel ingress remained admitted."
+    Assert.False(Clef.Compiler.Baker.Ingredients.NumericValues.rangeContextCurrent changed receipt)
+    match Clef.Compiler.PSGSaturation.SemanticGraph.NumericPublication.project changed with
+    | Error failures -> Assert.Contains(failures,fun failure -> failure.Reason.Contains "Invocation-context range premises changed")
+    | Ok _ -> failwith "Numeric publication ignored changed kernel ingress evidence."
+    let restored={changed with Edges=graph.Edges}
+    Assert.True(Clef.Compiler.Baker.Ingredients.NumericValues.rangeContextCurrent restored receipt)
+    Assert.True(Clef.Compiler.PSGSaturation.SemanticGraph.NumericPublication.project restored |> Result.isOk)
+
+[<Theory>]
 [<InlineData("left * right", "muli", 1)>]
 [<InlineData("right - left", "subi", 1)>]
 [<InlineData("let product = left * right in product + left", "addi", 2)>]
