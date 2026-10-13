@@ -632,9 +632,9 @@ let checkWithOwner owner executable (directory:string) (proof:string) : Result<C
 
 type ArtifactClaimEvidence = { Anchor:string; Source:string; Theorem:string }
 type ArtifactOriginEvidence = { Site:int; Origin:int; Entry:int; Count:string; Extent:string; Anchor:string }
-/// One omission relation of ordinary demand: the call, the ordinal of the actual
-/// it does not enter, and that actual.
-type OmissionEvidence = { Site:int; Ordinal:int; Actual:int }
+/// One omission relation of ordinary demand, preserving whether its boundary is
+/// a positioned call argument or an unentered binding initializer.
+type OmissionEvidence = { Site:int; Origin:OrdinaryOmissionOrigin; Actual:int }
 /// A literal whose storage row states that its storage was not materialized, the
 /// premise the row states (the omission relations under which no demanded position
 /// reads it) and the anchors of the literal proofs that name it. A proof has an
@@ -672,6 +672,15 @@ type ArtifactReceipt = {
     LoweredEnvironments: EnvironmentArtifacts.LoweredEvidence array
 }
 
+let encodeOmissionEvidence (value: OmissionEvidence) =
+    let origin =
+        match value.Origin with
+        | OrdinaryOmissionOrigin.CallArgument ordinal ->
+            J.object [ "Kind", J.text "CallArgument"; "Ordinal", J.integer ordinal ]
+        | OrdinaryOmissionOrigin.BindingInitializer ->
+            J.object [ "Kind", J.text "BindingInitializer" ]
+    J.object [ "Site", J.integer value.Site; "Origin", origin; "Actual", J.integer value.Actual ]
+
 let encodeReceipt (value: ArtifactReceipt) =
     let rocq (value: CheckedRocq) =
         J.object [ "Tool", Core.ProofEvidenceJson.tool value.Tool; "SourcePath", J.text value.SourcePath
@@ -683,11 +692,9 @@ let encodeReceipt (value: ArtifactReceipt) =
     let origin (value: ArtifactOriginEvidence) =
         J.object [ "Site", J.integer value.Site; "Origin", J.integer value.Origin; "Entry", J.integer value.Entry
                    "Count", J.text value.Count; "Extent", J.text value.Extent; "Anchor", J.text value.Anchor ]
-    let omission (value: OmissionEvidence) =
-        J.object [ "Site", J.integer value.Site; "Ordinal", J.integer value.Ordinal; "Actual", J.integer value.Actual ]
     let literal (value: UnmaterializedLiteralEvidence) =
         J.object [ "Literal", J.integer value.Literal; "Anchors", J.array J.text value.Anchors
-                   "Omissions", J.array omission value.Omissions ]
+                   "Omissions", J.array encodeOmissionEvidence value.Omissions ]
     let foreign (value: ForeignExtentEvidence) =
         J.object [ "Section", J.text value.Section; "Role", J.text value.Role; "Address", J.text value.Address
                    "Size", J.integer value.Size; "BytesSha256", J.text value.BytesSha256 ]
@@ -761,7 +768,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                 plan.Unmaterialized |> List.map (fun (literal,omissions,proofs) ->
                     {Literal=NodeId.value literal;Anchors=proofs |> List.map _.Id |> List.toArray
                      Omissions=omissions |> List.map (fun omission ->
-                        {Site=NodeId.value omission.Site;Ordinal=omission.Ordinal;Actual=NodeId.value omission.Actual}) |> List.toArray}) |> List.toArray
+                        {Site=NodeId.value omission.Site;Origin=omission.Origin;Actual=NodeId.value omission.Actual}) |> List.toArray}) |> List.toArray
              ForeignExtents=List.toArray foreign;Theorems=List.toArray theorems
              WritableEnvironments=
                 plan.Environment |> Option.map (fun environment -> EnvironmentArtifacts.objects environment |> List.map (fun object ->

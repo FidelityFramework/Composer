@@ -19,6 +19,26 @@ open Core.Types.Pipeline
 
 let private good = function Ok value -> value | Error reason -> failwith reason
 
+[<Theory>]
+[<InlineData(0)>]
+[<InlineData(3)>]
+let ``artifact omission evidence preserves call position and distinguishes an initializer`` ordinal =
+    let call =
+        BackEnd.LLVM.ArtifactProof.encodeOmissionEvidence
+            { Site = 11; Origin = Fidelity.PSG.OrdinaryOmissionOrigin.CallArgument ordinal; Actual = 29 }
+    let initializer =
+        BackEnd.LLVM.ArtifactProof.encodeOmissionEvidence
+            { Site = 11; Origin = Fidelity.PSG.OrdinaryOmissionOrigin.BindingInitializer; Actual = 29 }
+    for encoded in [call; initializer] do
+        Assert.Equal(11, encoded |> J.field "Site" |> J.asInt32)
+        Assert.Equal(29, encoded |> J.field "Actual" |> J.asInt32)
+    let callOrigin = call |> J.field "Origin"
+    Assert.Equal("CallArgument", callOrigin |> J.field "Kind" |> J.asText)
+    Assert.Equal(ordinal, callOrigin |> J.field "Ordinal" |> J.asInt32)
+    Assert.Equal("BindingInitializer", initializer |> J.field "Origin" |> J.field "Kind" |> J.asText)
+    Assert.DoesNotContain("\"Ordinal\"", initializer |> J.pretty)
+    Assert.DoesNotContain("CallArgument", initializer |> J.pretty)
+
 let private platform =
     Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj"))
 
@@ -155,7 +175,10 @@ let ``a literal no demanded position reads compiles links runs and its receipt s
     Assert.Equal<Set<string>>(literalProofs, anchors (row |> J.field "Anchors"))
     let stated =
         (row |> J.field "Omissions" |> J.asArray)
-        |> Seq.map (fun omission -> (omission |> J.field "Site" |> J.asInt32), (omission |> J.field "Ordinal" |> J.asInt32), (omission |> J.field "Actual" |> J.asInt32))
+        |> Seq.map (fun omission ->
+            let origin = omission |> J.field "Origin"
+            Assert.Equal("CallArgument", origin |> J.field "Kind" |> J.asText)
+            (omission |> J.field "Site" |> J.asInt32), (origin |> J.field "Ordinal" |> J.asInt32), (omission |> J.field "Actual" |> J.asInt32))
         |> Set.ofSeq
     Assert.Equal<Set<int * int * int>>(premise, stated)
     // Every obligation is accounted once: a claim, a solver-only anchor, or a literal proof without storage.
@@ -202,7 +225,10 @@ let ``a text written by a demanded call and inside an omitted actual runs and it
     Assert.DoesNotContain(rows, fun row -> (row |> J.field "Literal" |> J.asInt32) = demandedNumber)
     let stated =
         (row |> J.field "Omissions" |> J.asArray)
-        |> Seq.map (fun omission -> (omission |> J.field "Site" |> J.asInt32), (omission |> J.field "Ordinal" |> J.asInt32), (omission |> J.field "Actual" |> J.asInt32))
+        |> Seq.map (fun omission ->
+            let origin = omission |> J.field "Origin"
+            Assert.Equal("CallArgument", origin |> J.field "Kind" |> J.asText)
+            (omission |> J.field "Site" |> J.asInt32), (origin |> J.field "Ordinal" |> J.asInt32), (omission |> J.field "Actual" |> J.asInt32))
         |> Set.ofSeq
     Assert.Equal<Set<int * int * int>>(omissionsContaining compiled.Graph omitted, stated)
     let proofs = set ["storage_both"; "view_both"; "sentinel_both"]
