@@ -20,7 +20,7 @@ let sum (data: int array) : int =
     let mutable i = 0
     while i < Array.length data do
         let b = data.[i]
-        acc <- acc + int b
+        acc <- acc + b
         i <- i + 1
     acc
 
@@ -44,7 +44,7 @@ let copySlice () : int =
     Array.set src 1 6
     let dst = Array.zeroCreate<int> 8
     Array.blit src 0 dst 2 2
-    int (Array.get dst 3)
+    Array.get dst 3
 
 /// Array literal in argument position, joined with a separator.
 let join (sep: string) (parts: string array) : string =
@@ -65,7 +65,7 @@ let main argv =
     data.[0] <- 7
     data.[1] <- 9
     show "sum bytes: " (sum data)
-    show "d0: " (int data.[0])
+    show "d0: " data.[0]
     show "triangle 4: " (triangle 4)
     show "countdown 3: " (countdown 3)
     show "blit dst[3]: " (copySlice ())

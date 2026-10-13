@@ -69,11 +69,11 @@ module Options =
     let scaled (v: float) : float option = if v > 0.0 then Some (v * 2.0) else None
     let half' (v: int) : int =
         match halfOf v with
-        | Some h -> int h
+        | Some h -> h
         | None -> -1
     let scale' (v: float) : int =
         match scaled v with
-        | Some s -> int s
+        | Some s -> Math.truncate s
         | None -> -1
 
 [<EntryPoint>]

@@ -15,10 +15,10 @@ let useK (x: int) : int = x + k
 let main argv =
     Console.writeln "=== Module Values Test ==="
     Console.writeln (String.concat2 "rodata name: " Spaces.rodata.Name)
-    show "rodata capacity: " (int Spaces.rodata.Capacity)
+    show "rodata capacity: " Spaces.rodata.Capacity
     show "wordSize: " Spaces.wordSize
     Console.writeln (String.concat2 "first of all: " (Spaces.first Spaces.all))
-    show "total capacity: " (int (Spaces.total Spaces.all))
+    show "total capacity: " (Spaces.total Spaces.all)
     show "bump 1: " (Spaces.bump ())
     show "bump 2: " (Spaces.bump ())
     show "counter: " Spaces.counter

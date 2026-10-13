@@ -82,7 +82,7 @@ let main argv =
     Writer.push w 3
     Writer.push w 4
     show "writer position: " w.Position
-    show "writer byte 1: " (int (Array.get w.Data 1))
+    show "writer byte 1: " (Array.get w.Data 1)
     showBool "isAsk Ask: " (Frames.isAsk (Frames.mk Ask 7))
     showBool "isAsk Reply: " (Frames.isAsk (Frames.mk Reply 9))
     show "index Reply: " (Frames.index Reply)

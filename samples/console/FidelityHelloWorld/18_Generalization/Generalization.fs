@@ -35,7 +35,7 @@ let main argv =
     Console.writeln (String.concat2 "firstOf record: " (Format.int (c.A + c.B)))
     Console.writeln (String.concat2 "firstOf empty: " (Format.int none))
     Console.writeln (String.concat2 "applyTwice incr 1: " (Format.int (Gen.applyTwice Gen.incr 1)))
-    Console.writeln (String.concat2 "applyTwice dbl 3: " (Format.int (int (Gen.applyTwice Gen.dbl 3.0))))
+    Console.writeln (String.concat2 "applyTwice dbl 3: " (Format.int (Math.truncate (Gen.applyTwice Gen.dbl 3.0))))
     let o = Gen.wrap 5
     let v = match o with | Some x -> x | None -> 0
     Console.writeln (String.concat2 "wrap int: " (Format.int v))

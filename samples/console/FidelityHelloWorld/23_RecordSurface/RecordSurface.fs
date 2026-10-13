@@ -79,7 +79,7 @@ let main argv =
     show "N count: " n.Count
     show "F extra: " f.Extra
     show "linux spaces: " (Array.length Spaces.linux.Spaces)
-    show "linux total: " (int (Spaces.total Spaces.linux))
+    show "linux total: " (Spaces.total Spaces.linux)
     showBool "orDiv 0 0: " (Guards.orDiv 0 0)
     showBool "andDiv 0 0: " (Guards.andDiv 0 0)
     showBool "orDiv 1 2: " (Guards.orDiv 1 2)
