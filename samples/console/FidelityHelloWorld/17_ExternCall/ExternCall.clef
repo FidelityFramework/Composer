@@ -15,7 +15,7 @@ let main _ =
     Console.writeln "=== ExternCall Test ==="
 
     // Call malloc via ExternCall — returns option<nativeint>
-    let result = malloc 64un
+    let result = malloc 64
 
     match result with
     | Some ptr ->

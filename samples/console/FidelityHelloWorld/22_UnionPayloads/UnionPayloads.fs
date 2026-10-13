@@ -65,7 +65,7 @@ module Shapes =
     let field (name: string) (t: Shape) : Field = { Name = name; Type = t }
 
 module Options =
-    let halfOf (v: int) : int64 option = if v % 2 = 0 then Some (int64 (v / 2)) else None
+    let halfOf (v: int) : int option = if v % 2 = 0 then Some (v / 2) else None
     let scaled (v: float) : float option = if v > 0.0 then Some (v * 2.0) else None
     let half' (v: int) : int =
         match halfOf v with

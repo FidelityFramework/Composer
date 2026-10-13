@@ -3,11 +3,11 @@
 /// reference, in any function of any module, reloads from the slot.
 namespace Examples.ModuleValuesLib
 
-type Space = { Name: string; Capacity: int64 }
+type Space = { Name: string; Capacity: int }
 
 module Spaces =
-    let rodata : Space = { Name = "rodata"; Capacity = 4096L }
-    let stack : Space = { Name = "stack"; Capacity = 8388608L }
+    let rodata : Space = { Name = "rodata"; Capacity = 4096 }
+    let stack : Space = { Name = "stack"; Capacity = 8388608 }
     let all : Space array = [| rodata; stack |]
     let wordSize : int = 8
     let mutable counter : int = 0
@@ -22,8 +22,8 @@ module Spaces =
         let s = Array.get spaces 0
         s.Name
 
-    let total (spaces: Space array) : int64 =
-        let mutable acc = 0L
+    let total (spaces: Space array) : int =
+        let mutable acc = 0
         let mutable i = 0
         while i < Array.length spaces do
             let s = Array.get spaces i

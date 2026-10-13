@@ -15,7 +15,7 @@ let count (xs: int array) : int =
     n + 0
 
 /// Indexer read in a loop and indexer write.
-let sum (data: byte array) : int =
+let sum (data: int array) : int =
     let mutable acc = 0
     let mutable i = 0
     while i < Array.length data do
@@ -39,10 +39,10 @@ let countdown (n: int) : int =
 
 /// Array.blit: copy a slice between arrays.
 let copySlice () : int =
-    let src = Array.zeroCreate<byte> 4
-    Array.set src 0 5uy
-    Array.set src 1 6uy
-    let dst = Array.zeroCreate<byte> 8
+    let src = Array.zeroCreate<int> 4
+    Array.set src 0 5
+    Array.set src 1 6
+    let dst = Array.zeroCreate<int> 8
     Array.blit src 0 dst 2 2
     int (Array.get dst 3)
 
@@ -61,9 +61,9 @@ let main argv =
     let xs = [| 1; 2; 3 |]
     show "count [|1;2;3|]: " (count xs)
     show "first: " (Array.get xs 0)
-    let data = Array.zeroCreate<byte> 4
-    data.[0] <- 7uy
-    data.[1] <- 9uy
+    let data = Array.zeroCreate<int> 4
+    data.[0] <- 7
+    data.[1] <- 9
     show "sum bytes: " (sum data)
     show "d0: " (int data.[0])
     show "triangle 4: " (triangle 4)

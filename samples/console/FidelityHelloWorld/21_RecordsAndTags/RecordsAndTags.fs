@@ -21,7 +21,7 @@ type FrameKind =
     | Ask
     | Reply
 
-type Frame = { Kind: FrameKind; Correlation: uint32 }
+type Frame = { Kind: FrameKind; Correlation: int }
 
 type PairPayload = { A: int; B: int }
 
@@ -31,16 +31,16 @@ type Shape =
     | Empty
 
 /// A write cursor whose position is advanced through the parameter.
-type Writer = { Data: byte array; mutable Position: int }
+type Writer = { Data: int array; mutable Position: int }
 
 module Writer =
     let create (n: int) : Writer = { Data = Array.zeroCreate n; Position = 0 }
-    let push (w: Writer) (b: byte) : unit =
+    let push (w: Writer) (b: int) : unit =
         Array.set w.Data w.Position b
         w.Position <- w.Position + 1
 
 module Frames =
-    let mk (k: FrameKind) (c: uint32) : Frame = { Kind = k; Correlation = c }
+    let mk (k: FrameKind) (c: int) : Frame = { Kind = k; Correlation = c }
     let isAsk (f: Frame) : bool =
         match f.Kind with
         | Ask -> true
@@ -79,12 +79,12 @@ let showBool (label: string) (b: bool) : unit =
 let main argv =
     Console.writeln "=== Records and Tags Test ==="
     let w = Writer.create 4
-    Writer.push w 3uy
-    Writer.push w 4uy
+    Writer.push w 3
+    Writer.push w 4
     show "writer position: " w.Position
     show "writer byte 1: " (int (Array.get w.Data 1))
-    showBool "isAsk Ask: " (Frames.isAsk (Frames.mk Ask (uint32 7)))
-    showBool "isAsk Reply: " (Frames.isAsk (Frames.mk Reply (uint32 9)))
+    showBool "isAsk Ask: " (Frames.isAsk (Frames.mk Ask 7))
+    showBool "isAsk Reply: " (Frames.isAsk (Frames.mk Reply 9))
     show "index Reply: " (Frames.index Reply)
     show "weight Leaf 7: " (Shapes.weight (Leaf 7))
     show "weight Pair 2 3: " (Shapes.weight (Pair { A = 2; B = 3 }))

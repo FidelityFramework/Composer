@@ -12,7 +12,7 @@ type Fld = { Name: string; Offset: int; Bits: Bit array }
 type N = { Name: string; Count: int }
 type F = { Name: string; Count: int; Extra: int }
 
-type Space = { Name: string; Capacity: int64 }
+type Space = { Name: string; Capacity: int }
 type Desc = { Id: string; Spaces: Space array }
 
 let show (label: string) (n: int) : unit =
@@ -47,15 +47,15 @@ module Records =
     let mkF (n: string) (c: int) (e: int) : F = { Name = n; Count = c; Extra = e }
 
 module Spaces =
-    let create (name: string) (capacity: int64) : Space = { Name = name; Capacity = capacity }
+    let create (name: string) (capacity: int) : Space = { Name = name; Capacity = capacity }
     /// A module-level value whose initializer binds locals and calls functions.
     let linux : Desc =
-        let a = create "stack" 8388608L
-        let b = create "arena" 4096L
+        let a = create "stack" 8388608
+        let b = create "arena" 4096
         let spaces = [| a; b |]
         { Id = "linux-x86_64"; Spaces = spaces }
-    let total (d: Desc) : int64 =
-        let mutable acc = 0L
+    let total (d: Desc) : int =
+        let mutable acc = 0
         let mutable i = 0
         while i < Array.length d.Spaces do
             acc <- acc + (Array.get d.Spaces i).Capacity

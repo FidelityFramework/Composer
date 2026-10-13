@@ -12,7 +12,7 @@ module Gen =
     let firstOf (items: 'a array) (fallback: 'a) : 'a =
         if Array.length items > 0 then Array.get items 0 else fallback
 
-    /// Generic higher-order combinator: instantiated at int and int64 below.
+    /// Generic higher-order combinator: instantiated at int and float below.
     let applyTwice (f: 'a -> 'a) (x: 'a) : 'a =
         f (f x)
 
@@ -21,7 +21,7 @@ module Gen =
         Some v
 
     let incr (n: int) : int = n + 1
-    let dbl (v: int64) : int64 = v * 2L
+    let dbl (v: float) : float = v * 2.0
 
 [<EntryPoint>]
 let main argv =
@@ -35,7 +35,7 @@ let main argv =
     Console.writeln (String.concat2 "firstOf record: " (Format.int (c.A + c.B)))
     Console.writeln (String.concat2 "firstOf empty: " (Format.int none))
     Console.writeln (String.concat2 "applyTwice incr 1: " (Format.int (Gen.applyTwice Gen.incr 1)))
-    Console.writeln (String.concat2 "applyTwice dbl 3: " (Format.int (int (Gen.applyTwice Gen.dbl 3L))))
+    Console.writeln (String.concat2 "applyTwice dbl 3: " (Format.int (int (Gen.applyTwice Gen.dbl 3.0))))
     let o = Gen.wrap 5
     let v = match o with | Some x -> x | None -> 0
     Console.writeln (String.concat2 "wrap int: " (Format.int v))
