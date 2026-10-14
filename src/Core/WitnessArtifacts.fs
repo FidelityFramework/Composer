@@ -42,15 +42,62 @@ let validateProof scope (proof: ProofEnvelope) =
     let current = (graph scope).Obligations
     let sourceQuery = (graph scope).ObligationQuery
     let sourceFailure =
-        proof.Source |> Option.bind (fun receipt ->
-            if not (Object.ReferenceEquals(receipt.Revision, graph scope)) || receipt.Obligations <> current then
+        proof.Source
+        |> Option.bind (fun receipt ->
+            let conditional =
+                current
+                |> List.choose (fun obligation ->
+                    match obligation.Body with
+                    | ObligationBody.ForeignResultCoverage model ->
+                        Some(
+                            obligation,
+                            ForeignResultCoverage.ofModel model
+                            |> Result.map (ForeignResultCoverage.anchoredPremisesQuery obligation.Id)
+                        )
+                    | _ -> None)
+
+            let premisesAgree =
+                conditional.Length = receipt.Premises.Length
+                && List.forall2
+                    (fun ((obligation: ObligationInfo), query) (evidence: ProofStageEvidence) ->
+                        match query with
+                        | Error _ -> false
+                        | Ok query ->
+                            evidence.Invocation = receipt.Evidence.Invocation
+                            && evidence.Stage = "psg-premises"
+                            && evidence.InputSha256 = hash query
+                            && evidence.QuerySha256 = hash query
+                            && evidence.Tools = receipt.Evidence.Tools
+                            && evidence.Outcomes =
+                                [
+                                    {
+                                        Anchor = obligation.Id
+                                        Source = obligation.Source
+                                        Verdict = "sat"
+                                    }
+                                ])
+                    conditional
+                    receipt.Premises
+
+            if
+                not (Object.ReferenceEquals(receipt.Revision, graph scope))
+                || receipt.Obligations <> current
+            then
                 Some "PSG discharge belongs to a different graph snapshot or obligation inventory"
-            elif receipt.Query <> sourceQuery || receipt.Evidence.InputSha256 <> hash sourceQuery
-                 || receipt.Evidence.QuerySha256 <> hash sourceQuery
-                 || receipt.Evidence.Stage <> "psg" || receipt.Evidence.Invocation = Guid.Empty
-                 || receipt.Evidence.Outcomes <> expectedOutcomes current then
+            elif not premisesAgree then
+                Some "PSG conditional discharge lacks exact satisfiable-premise evidence"
+            elif
+                receipt.Query <> sourceQuery
+                || receipt.Evidence.InputSha256 <> hash sourceQuery
+                || receipt.Evidence.QuerySha256 <> hash sourceQuery
+                || receipt.Evidence.Stage <> "psg"
+                || receipt.Evidence.Invocation = Guid.Empty
+                || receipt.Evidence.Outcomes <> expectedOutcomes current
+            then
                 Some "PSG discharge evidence differs from the exact required queries and outcomes"
-            else None)
+            else
+                None)
+
     let mlirFailure =
         proof.Mlir |> Option.bind (fun receipt ->
             if not (sameScope scope receipt.Scope) || receipt.Operations <> proof.Operations || receipt.Text <> proof.Text then
@@ -113,7 +160,182 @@ let private startup scope activation =
 let private regionHash scope operations =
     Alex.Generation.serialize (graph scope).Platform.Pointer (Some "main") operations |> hash
 
-let private validateRegions scope operations definitions (regions: RegionUnit list) =
+/// Read only the source-issued FFI consumption census. The initial retained
+/// cohort has no foreign/storage authority in scalar regions; Common owns it.
+let private consumedClaims (catalog: Catalog) =
+    let revision = graph catalog.Scope
+    let uses = revision.Emission.Numeric.ForeignResultUses
+
+    let pairs =
+        uses
+        |> List.collect (fun account -> account.Claims |> List.map (fun (role, citizen) -> account, role, citizen))
+
+    let citizens = pairs |> List.map (fun (_, _, citizen) -> citizen)
+
+    let current =
+        revision.CurrentClaims
+        |> Map.toList
+        |> List.choose (fun (citizen, claim) ->
+            match claim.Body with
+            | ObligationBody.ForeignResultCoverage _ -> Some citizen
+            | _ -> None)
+
+    let fail reason =
+        Error("Witness foreign consumption: " + reason)
+
+    let common =
+        catalog.Regions
+        |> List.filter (fun region -> region.Region.Flavor = WitnessRegionKind.Common)
+
+    if
+        citizens.Length <> (Set.ofList citizens).Count
+        || Set.ofList citizens <> Set.ofList current
+    then
+        fail "missing, duplicate or extra source-issued foreign claim citizens"
+    elif not pairs.IsEmpty && common.Length <> 1 then
+        fail "foreign consumption requires exactly one current Common region"
+    elif
+        not pairs.IsEmpty
+        && (uses
+            |> List.exists (fun account -> not (common.Head.Region.Members.Contains account.Application.Call)))
+    then
+        fail "foreign call is outside the supported Common region"
+    else
+        let projected =
+            pairs
+            |> List.fold
+                (fun state (account, role, citizen) ->
+                    state
+                    |> Result.bind (fun held ->
+                        match revision.CurrentClaims.TryFind citizen with
+                        | Some info when List.contains info revision.Obligations ->
+                            match info.Body with
+                            | ObligationBody.ForeignResultCoverage model when
+                                model.Application = account.Application && model.Role = role
+                                ->
+                                ForeignResultCoverage.ofModel model
+                                |> Result.bind (fun projection ->
+                                    match model.Application.Hypothesis with
+                                    | None -> fail "foreign consumption has no behavior hypothesis"
+                                    | Some hypothesis ->
+                                        let destinationReusable =
+                                            model.DestinationDeclaration.IsNone || model.DestinationIdentity.IsSome
+
+                                        let row =
+                                            {
+                                                Identity = info.Id
+                                                Premises = ForeignResultCoverage.smtLib projection.Premises
+                                                Proposition = ForeignResultCoverage.smtLib projection.Conclusion
+                                                HypothesisIdentity = hypothesis.Identity
+                                                HypothesisVersion = hypothesis.Version
+                                                HypothesisSource = hypothesis.Source
+                                                AbiIdentity = model.AbiIdentity
+                                                DestinationIdentity = model.DestinationIdentity
+                                                Reusable =
+                                                    info.Id.StartsWith("foreign_result_", StringComparison.Ordinal)
+                                                    && model.AbiIdentity.IsSome
+                                                    && destinationReusable
+                                            }
+
+                                        Ok(row :: held))
+                            | _ -> fail "claim differs from its exact invocation and proof role"
+                        | _ -> fail "foreign use lacks its exact current required claim"))
+                (Ok [])
+
+        projected
+        |> Result.bind (fun rows ->
+            if (rows |> List.map _.Identity |> Set.ofList).Count <> rows.Length then
+                fail "duplicate issued foreign claim identities"
+            else
+                let rows = rows |> List.sortBy _.Identity
+
+                catalog.Regions
+                |> List.map (fun region ->
+                    region.Region.Identity,
+                    (if region.Region.Flavor = WitnessRegionKind.Common then
+                         rows
+                     else
+                         []))
+                |> Map.ofList
+                |> Ok)
+
+let private encodeClaim (claim: ClaimConsumption) =
+    J.object
+        [
+            "identity", J.text claim.Identity
+            "premises", J.text claim.Premises
+            "proposition", J.text claim.Proposition
+            "hypothesisIdentity", J.text claim.HypothesisIdentity
+            "hypothesisVersion", J.text claim.HypothesisVersion
+            "hypothesisSource", J.text claim.HypothesisSource
+            "abiIdentity", J.optional J.text claim.AbiIdentity
+            "destinationIdentity", J.optional J.text claim.DestinationIdentity
+            "reusable", J.boolean claim.Reusable
+        ]
+
+let internal withConsumedClaims (catalog: Catalog) =
+    consumedClaims catalog
+    |> Result.map (fun claims ->
+        { catalog with
+            Regions =
+                catalog.Regions
+                |> List.map (fun region ->
+                    { region with
+                        ConsumedClaims = claims[region.Region.Identity]
+                    })
+        })
+
+/// Tool pins arrive at backend admission, after the existing fresh MLIR check.
+/// This derives a key account; it grants no discharge or persistent authority.
+let finalizeConsumedProofs (catalog: Catalog) =
+    consumedClaims catalog
+    |> Result.bind (fun expected ->
+        if
+            catalog.Regions
+            |> List.exists (fun region -> region.ConsumedClaims <> expected[region.Region.Identity])
+        then
+            Error "Witness foreign consumption: stored region claim account is missing, changed or extra"
+        elif expected |> Map.exists (fun _ claims -> not claims.IsEmpty) then
+            match catalog.Proof with
+            | Some proof ->
+                validateProof catalog.Scope proof
+                |> Result.bind (fun () ->
+                    match proof.Source, proof.Mlir with
+                    | Some source, Some mlir when not source.Evidence.Tools.IsEmpty && not mlir.Evidence.Tools.IsEmpty ->
+                        let tool (value: ProofTool) =
+                            J.object
+                                [
+                                    "executable", J.text value.Executable
+                                    "sha256", J.text value.Sha256
+                                    "version", J.text value.Version
+                                    "arguments", J.list J.text value.Arguments
+                                ]
+
+                        let pins =
+                            J.object
+                                [
+                                    "source", J.list tool source.Evidence.Tools
+                                    "mlir", J.list tool mlir.Evidence.Tools
+                                ]
+
+                        expected
+                        |> Map.map (fun _ claims ->
+                            claims
+                            |> List.map (fun claim ->
+                                let validity =
+                                    J.object [ "claim", encodeClaim claim; "tools", pins ] |> J.serialize |> hash
+
+                                { Claim = claim; Validity = validity }))
+                        |> Ok
+                    | _ ->
+                        Error
+                            "Witness foreign consumption: current source and MLIR checker pins are required before object reuse")
+            | None -> Error "Witness foreign consumption: current proof receipts are required before object reuse"
+        else
+            expected |> Map.map (fun _ _ -> []) |> Ok)
+
+let private validateRegions scope operations definitions (catalog: Catalog) =
+    let regions = catalog.Regions
     if regions.IsEmpty then Ok ()
     else
         let revision = graph scope
@@ -121,6 +343,7 @@ let private validateRegions scope operations definitions (regions: RegionUnit li
         let current = regions |> List.map _.Region
         let expectedById = expected |> List.map (fun region -> region.Identity, region) |> Map.ofList
         let currentById = current |> List.map (fun region -> region.Identity, region) |> Map.ofList
+        let consumption = consumedClaims catalog
         if expected.IsEmpty || expectedById <> currentById || currentById.Count <> current.Length then
             Error "region inventory differs from the complete current Baker segmentation"
         elif regions |> List.exists (fun region -> not (sameScope scope region.Scope)) then
@@ -139,6 +362,9 @@ let private validateRegions scope operations definitions (regions: RegionUnit li
         elif regions |> List.exists (fun region ->
             (region.Operations |> List.filter isOwnedOperation) <> (region.Definitions |> List.map _.Operation)) then
             Error "region has missing or changed definition ownership"
+        elif Result.isError consumption then consumption |> Result.map (fun _ -> ())
+        elif regions |> List.exists (fun region -> region.ConsumedClaims <> (Result.defaultWith invalidOp consumption)[region.Region.Identity]) then
+            Error "region has missing, changed or extra consumed foreign claims"
         else Ok ()
 
 let validate scope operations text writable (catalog: Catalog) =
@@ -238,7 +464,7 @@ let validate scope operations text writable (catalog: Catalog) =
                 catalog.Proof |> Option.bind (fun proof ->
                     match validateProof scope proof with Error reason -> Some reason | Ok () -> None)
             let regionFailure =
-                match validateRegions scope operations unit.Definitions catalog.Regions with
+                match validateRegions scope operations unit.Definitions catalog with
                 | Error reason -> Some reason
                 | Ok () -> None
             if occurrenceFailure.IsSome then fail occurrenceFailure.Value
@@ -289,8 +515,9 @@ let withRegions (regions: Alex.Traversal.SelectiveTraversal.RegionOutput list) o
             Regions = regions |> List.map (fun region ->
                 { Region = region.Region; Scope = catalog.Scope; Operations = region.Operations
                   Definitions = region.Definitions; Reused = region.Reused
-                  ContentHash = regionHash catalog.Scope region.Operations }) }
-    validate catalog.Scope operations text writable current |> Result.map (fun () -> current)
+                  ContentHash = regionHash catalog.Scope region.Operations; ConsumedClaims = [] }) }
+    withConsumedClaims current |> Result.bind (fun current ->
+        validate catalog.Scope operations text writable current |> Result.map (fun () -> current))
 
 /// A diagnostic manifest of validated current correspondence. It is not a
 /// persistent cache key or permission to reuse another generation's objects.
@@ -330,12 +557,14 @@ let write path (catalog: Catalog) =
                            J.object [ "anchor", J.text ob.Id; "source", J.text ob.Source; "kind", J.text ob.Kind ])
                        "mlirSha256", J.text (hash envelope.Text)
                        "source", envelope.Source |> J.optional (fun value -> Core.ProofEvidenceJson.stage value.Evidence)
+                       "premises", envelope.Source |> J.optional (fun value -> J.list Core.ProofEvidenceJson.stage value.Premises)
                        "mlir", envelope.Mlir |> J.optional (fun value -> Core.ProofEvidenceJson.stage value.Evidence) ])
     let regions = catalog.Regions |> List.map (fun region ->
         J.object [ "identity", J.text region.Region.Identity; "flavor", J.text (string region.Region.Flavor)
                    "fingerprint", J.text region.Region.Fingerprint; "dependencies", region.Region.Dependencies |> Set.toList |> J.list J.text
                    "members", region.Region.Members |> Set.toList |> J.list (NodeId.value >> J.integer)
                    "contentSha256", J.text region.ContentHash; "reusedWitness", J.boolean region.Reused
+                   "consumedClaims", J.list encodeClaim region.ConsumedClaims
                    "definitions", region.Definitions |> List.choose (fun definition -> definitionSymbol definition.Operation) |> J.list J.text ])
     J.object [ "schema", J.integer 3; "witnessRun", J.guid (witnessRun catalog.Scope); "semanticScope", J.text "whole-checked-graph"
                "activation", J.text (string catalog.Activation); "units", J.list id units; "regions", J.list id regions; "proof", proof ]

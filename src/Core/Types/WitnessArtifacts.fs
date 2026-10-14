@@ -39,12 +39,22 @@ type ProofStageEvidence = {
 
 /// Created only by the current-invocation source solver dispatch. Keeping the
 /// actual revision object prevents a receipt authorizing a different revision.
-type SourceProofReceipt internal
-    (revision: Revision, obligations: ObligationInfo list, query: string, evidence: ProofStageEvidence) =
+type SourceProofReceipt
+    internal
+    (
+        revision: Revision,
+        obligations: ObligationInfo list,
+        query: string,
+        evidence: ProofStageEvidence,
+        premises: ProofStageEvidence list
+    ) =
     member _.Revision = revision
     member _.Obligations = obligations
     member _.Query = query
     member _.Evidence = evidence
+    /// Conditional foreign claims require separately witnessed satisfiable
+    /// premises; an unsatisfiable setup cannot discharge any conclusion.
+    member _.Premises = premises
 
 /// Created only after the witnessed MLIR has been exported and checked by cvc5.
 type MlirProofReceipt internal
@@ -101,17 +111,40 @@ type Unit = {
     ContentHash: string
 }
 
+/// Passive source-issued claim consumption. Numeric citizens locate these
+/// records but are not their identity or a retained-evidence key.
+type ClaimConsumption =
+    {
+        Identity: string
+        Premises: string
+        Proposition: string
+        HypothesisIdentity: string
+        HypothesisVersion: string
+        HypothesisSource: string
+        AbiIdentity: string option
+        DestinationIdentity: string option
+        Reusable: bool
+    }
+
+type ProofConsumption =
+    {
+        Claim: ClaimConsumption
+        Validity: string
+    }
+
 /// Exact Baker domain paired with Alex's current occurrence-bound output.
 /// The complete catalog still owns shared proof, imports, storage and startup.
 [<NoEquality; NoComparison>]
-type RegionUnit = {
-    Region: WitnessRegion
-    Scope: SemanticScope
-    Operations: MLIROp list
-    Definitions: EmittedDefinition list
-    ContentHash: string
-    Reused: bool
-}
+type RegionUnit =
+    {
+        Region: WitnessRegion
+        Scope: SemanticScope
+        Operations: MLIROp list
+        Definitions: EmittedDefinition list
+        ContentHash: string
+        Reused: bool
+        ConsumedClaims: ClaimConsumption list
+    }
 
 [<NoEquality; NoComparison>]
 type Catalog = {

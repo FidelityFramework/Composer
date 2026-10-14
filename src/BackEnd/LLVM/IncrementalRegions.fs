@@ -23,6 +23,7 @@ type ObjectReceipt = {
     BitcodePath: string
     BitcodeSha256: string
     Reused: bool
+    Proofs: ProofConsumption list
 }
 
 [<NoEquality; NoComparison>]
@@ -46,6 +47,29 @@ let private encodeStrings values =
 let private optional render value = value |> Option.map render |> Option.toList |> encodeStrings
 let private need result = Result.defaultWith failwith result
 let private require condition reason = if not condition then failwith reason
+
+/// The current recipe and code remain independent of unrelated claims. Only
+/// proofs this source region consumed enter its retained-object key.
+let internal objectKey recipe (region: RegionUnit) portableHash (proofs: ProofConsumption list) =
+    let consumed =
+        proofs
+        |> List.map (fun proof -> encodeStrings [ proof.Claim.Identity; proof.Validity ])
+        |> encodeStrings
+
+    textHash (
+        encodeStrings
+            [
+                recipe
+                region.Region.Identity
+                region.Region.Fingerprint
+                region.ContentHash
+                portableHash
+                consumed
+            ]
+    )
+
+let internal canReuse key (proofs: ProofConsumption list) (previous: ObjectReceipt) =
+    previous.Key = key && List.forall (fun proof -> proof.Claim.Reusable) proofs
 
 let private tools () =
     let paths = Environment.GetEnvironmentVariable("PATH") |> Option.ofObj |> Option.defaultValue "" |> _.Split(Path.PathSeparator)
@@ -107,6 +131,7 @@ let private implementation (prior: State option) (input: BackEndInput) (context:
         let catalog = input.Catalog |> Option.defaultWith (fun () -> failwith "Selective object build requires a current catalog")
         require (not catalog.Regions.IsEmpty) "Selective object build requires Baker's complete current region catalog"
         let revision = Alex.Correspondence.graph catalog.Scope
+        let proofConsumptions = Core.WitnessArtifacts.finalizeConsumedProofs catalog |> need
         let toolIdentities = tools ()
         let implementationIdentities =
             [typeof<BackEndInput>.Assembly; typeof<Alex.Generation.Request>.Assembly; typeof<Revision>.Assembly]
@@ -128,9 +153,10 @@ let private implementation (prior: State option) (input: BackEndInput) (context:
         let objects = partition input realized catalog.Regions |> List.map (fun (region, operations) ->
             let text = Alex.Generation.serialize input.PointerBits input.ModuleName operations
             let portableHash = textHash text
-            let key = textHash (encodeStrings [recipe; region.Region.Identity; region.Region.Fingerprint; region.ContentHash; portableHash])
+            let proofs = proofConsumptions[region.Region.Identity]
+            let key = objectKey recipe region portableHash proofs
             match prior |> Option.bind (fun state -> state.Objects.TryFind region.Region.Identity) with
-            | Some previous when previous.Key = key ->
+            | Some previous when canReuse key proofs previous ->
                 intact previous
                 { previous with Reused = true }
             | _ ->
@@ -145,7 +171,7 @@ let private implementation (prior: State option) (input: BackEndInput) (context:
                 let files = Codegen.compileToObjectWithImmutable context.NativeTools llvm (Path.Combine(unitDirectory, "module.o")) target context.TargetCpu storage pool (Codegen.immutableStorage operations) |> need
                 { Identity = region.Region.Identity; Key = key; SourceFingerprint = region.Region.Fingerprint
                   PortableSha256 = portableHash; ObjectPath = files.ObjectPath; ObjectSha256 = fileHash files.ObjectPath
-                  BitcodePath = files.BitcodePath; BitcodeSha256 = fileHash files.BitcodePath; Reused = false })
+                  BitcodePath = files.BitcodePath; BitcodeSha256 = fileHash files.BitcodePath; Reused = false; Proofs = proofs })
         let combined = Path.Combine(directory, "current-regions.bc")
         Codegen.combineBitcode context.NativeTools (objects |> List.map _.BitcodePath) combined |> need
         let combinedHash = fileHash combined
@@ -169,7 +195,12 @@ let private implementation (prior: State option) (input: BackEndInput) (context:
         let object (value: ObjectReceipt) =
             J.object [ "Identity", J.text value.Identity; "Key", J.text value.Key; "SourceFingerprint", J.text value.SourceFingerprint
                        "PortableSha256", J.text value.PortableSha256; "ObjectPath", J.text value.ObjectPath; "ObjectSha256", J.text value.ObjectSha256
-                       "BitcodePath", J.text value.BitcodePath; "BitcodeSha256", J.text value.BitcodeSha256; "Reused", J.boolean value.Reused ]
+                       "BitcodePath", J.text value.BitcodePath; "BitcodeSha256", J.text value.BitcodeSha256; "Reused", J.boolean value.Reused
+                       "ConsumedProofs", value.Proofs |> J.list (fun proof ->
+                           J.object ["Identity", J.text proof.Claim.Identity; "Validity", J.text proof.Validity
+                                     "HypothesisIdentity", J.text proof.Claim.HypothesisIdentity; "HypothesisVersion", J.text proof.Claim.HypothesisVersion
+                                     "HypothesisSource", J.text proof.Claim.HypothesisSource; "AbiIdentity", J.optional J.text proof.Claim.AbiIdentity
+                                     "DestinationIdentity", J.optional J.text proof.Claim.DestinationIdentity; "Reusable", J.boolean proof.Claim.Reusable]) ]
         let tool (name, path, hash) = J.object [ "Item1", J.text name; "Item2", J.text path; "Item3", J.text hash ]
         J.object [ "schema", J.integer 1; "recipe", J.text recipe; "toolIdentities", J.list tool toolIdentities
                    "currentWitness", J.guid (Alex.Correspondence.witnessRun catalog.Scope)

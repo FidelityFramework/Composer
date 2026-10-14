@@ -97,20 +97,22 @@ let private validateQuery (obligations: ObligationInfo list) (query: string) =
         if positions <> List.sort positions then Error "Proof query changed the ordered obligation anchor inventory"
         else Ok ()
 
-let private outcomes (obligations: ObligationInfo list) (stdout: string) =
+let private outcomes expected (obligations: ObligationInfo list) (stdout: string) =
     let verdicts = stdout.Split([|'\r'; '\n'|], StringSplitOptions.RemoveEmptyEntries) |> Array.map _.Trim() |> Array.toList
     if verdicts.Length <> obligations.Length then
         Error (sprintf "Proof solver returned %d outcomes for %d obligations (%s): %s" verdicts.Length obligations.Length (anchors obligations) stdout)
     else
         List.zip obligations verdicts
         |> List.tryPick (fun (ob, verdict) ->
-            if verdict = "unsat" then None
+            if verdict = expected then None
+            elif expected = "sat" && verdict = "unsat" then
+                Some(sprintf "Foreign result premises for '%s' (%s) are vacuous (unsatisfiable)" ob.Id ob.Source)
             else Some (sprintf "Required obligation '%s' (%s) was not discharged: %s" ob.Id ob.Source verdict))
         |> function
            | Some reason -> Error reason
            | None -> Ok (List.zip obligations verdicts |> List.map (fun (ob, verdict) -> { Anchor = ob.Id; Source = ob.Source; Verdict = verdict }))
 
-let private solve owner invocation stage inputHash tools obligations query artifacts prefix =
+let private solve expected owner invocation stage inputHash tools obligations query artifacts prefix =
     validateQuery obligations query
     |> Result.bind (fun () ->
         let check =
@@ -122,7 +124,7 @@ let private solve owner invocation stage inputHash tools obligations query artif
                     |> Result.bind (fun (stdout, stderr) ->
                         write artifacts (prefix + ".stdout") stdout
                         write artifacts (prefix + ".stderr") stderr
-                        outcomes obligations stdout |> Result.map (fun results -> results, stdout, stderr, tools @ [solver])))
+                        outcomes expected obligations stdout |> Result.map (fun results -> results, stdout, stderr, tools @ [solver])))
         check
         |> Result.mapError (fun reason -> sprintf "%s proof stage (%s): %s" stage (anchors obligations) reason)
         |> Result.map (fun (results, stdout, stderr, checkedTools) ->
@@ -131,6 +133,45 @@ let private solve owner invocation stage inputHash tools obligations query artif
                   Tools = checkedTools; Outcomes = results; StandardOutput = stdout; StandardError = stderr }
             writeEvidence artifacts (prefix + ".json") evidence
             evidence))
+
+/// Each conditional claim has a separate satisfiability check. The same
+/// canonical predicate supplies both this query and the coverage conclusion.
+let private foreignPremises (obligation: ObligationInfo) =
+    match obligation.Body with
+    | ObligationBody.ForeignResultCoverage model ->
+        ForeignResultCoverage.ofModel model
+        |> Result.map (fun projection -> ForeignResultCoverage.anchoredPremisesQuery obligation.Id projection)
+        |> Result.map Some
+    | _ -> Ok None
+
+let private dischargePremises owner invocation obligations artifacts =
+    obligations
+    |> List.mapi (fun index obligation -> index, obligation)
+    |> List.fold
+        (fun state (index, obligation) ->
+            state
+            |> Result.bind (fun held ->
+                foreignPremises obligation
+                |> Result.bind (function
+                    | None -> Ok held
+                    | Some query ->
+                        let prefix = sprintf "06c_psg_premises_%d" index
+                        write artifacts (prefix + ".smt2") query
+
+                        solve
+                            "sat"
+                            owner
+                            invocation
+                            "psg-premises"
+                            (hash query)
+                            []
+                            [ obligation ]
+                            query
+                            artifacts
+                            prefix
+                        |> Result.map (fun evidence -> evidence :: held))))
+        (Ok [])
+    |> Result.map List.rev
 
 /// Called by core orchestration after publication and before Alex. This dispatches
 /// the design-time query the revision carries; it performs no settlement.
@@ -142,8 +183,10 @@ let dischargeSourceWithOwner owner (revision: Revision) artifacts : Result<Sourc
         write artifacts "06b_obligations.smt2" query
         if (obligations |> List.map _.Id |> Set.ofList).Count <> obligations.Length then Error "PSG proof stage has duplicate obligation anchors"
         else
-            solve owner invocation "psg" (hash query) [] obligations query artifacts "06c_psg_discharge"
-            |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence))
+            dischargePremises owner invocation obligations artifacts
+            |> Result.bind (fun premises ->
+                solve "unsat" owner invocation "psg" (hash query) [] obligations query artifacts "06c_psg_discharge"
+                |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence, premises)))
     with error -> Error ("PSG proof dispatch failed: " + error.Message)
 
 /// Called by common backend admission before any target realization. Every
@@ -165,7 +208,7 @@ let dischargeMlirWithOwner owner (proof: ProofEnvelope) artifacts : Result<MlirP
                 |> Result.mapError (fun reason -> sprintf "MLIR proof export (%s): %s" (anchors proof.Obligations) reason)
                 |> Result.bind (fun (query, translators) ->
                     write artifacts "09_obligations.smt2" query
-                    solve owner source.Evidence.Invocation "mlir" (hash proof.Text) translators proof.Obligations query artifacts "09_mlir_discharge"
+                    solve "unsat" owner source.Evidence.Invocation "mlir" (hash proof.Text) translators proof.Obligations query artifacts "09_mlir_discharge"
                     |> Result.map (fun evidence -> MlirProofReceipt(proof.Scope, source, proof.Operations, proof.Text, query, evidence))))
     with error -> Error ("MLIR proof dispatch failed: " + error.Message)
 

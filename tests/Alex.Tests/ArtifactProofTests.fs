@@ -53,6 +53,642 @@ let private checkProgram body =
 
 let private scalar=lazy(checkProgram "    7\n")
 
+// These are typed conditional-proof fixtures. The real source owner's
+// publication/incidence controls are separate; no foreign code is executed.
+let private conditionalModel
+    lower
+    upper
+    arguments
+    resultRange
+    destination
+    abiRange
+    : Fidelity.PSG.ForeignResultCoverageModel =
+    {
+        Application =
+            {
+                Declaration = Fidelity.PSG.NodeId 1
+                Call = Fidelity.PSG.NodeId 2
+                Context = []
+                Hypothesis =
+                    Some
+                        {
+                            Quote = Fidelity.PSG.NodeId 3
+                            Declaration = Fidelity.PSG.NodeId 1
+                            Identity = "posix.read"
+                            Version = "fixture-v1"
+                            Source = "pilot:read"
+                            Lower = lower
+                            Upper = upper
+                        }
+                Arguments =
+                    arguments
+                    |> List.map (fun (index, range) ->
+                        {
+                            Fidelity.PSG.ForeignResultArgument.Index = index
+                            Node = Fidelity.PSG.NodeId(10 + index)
+                            Enclosure = range
+                        })
+            }
+        Role = Fidelity.PSG.ForeignResultProofRole.LogicalCoverage
+        ResultRange = resultRange
+        Destination = destination
+        DestinationDeclaration = None
+        Abi = Some(Fidelity.PSG.NodeId 4)
+        AbiRange = abiRange
+        AbiIdentity = None
+        DestinationIdentity = None
+    }
+
+let private conditionalRevision model =
+    let graph, _ = scalar.Value
+    let original = Fixtures.publish graph
+
+    let obligation: Fidelity.PSG.ObligationInfo =
+        {
+            Id = "foreign_read_result"
+            Kind = "foreign-result-coverage"
+            Logic = "QF_LIA"
+            Statement = "External read result fits its inferred range and destination"
+            Source = "conditional-proof.clef:7:3"
+            Refs = []
+            Body = Fidelity.PSG.ObligationBody.ForeignResultCoverage model
+        }
+
+    let projection = Fidelity.PSG.ForeignResultCoverage.ofModel model |> good
+
+    let query =
+        [ "(set-logic QF_LIA)" ]
+        @ Fidelity.PSG.ForeignResultCoverage.declarations projection
+        @ [
+            sprintf "(declare-fun %s () Bool)" obligation.Id
+            sprintf "(assert (= %s %s))" obligation.Id (Fidelity.PSG.ForeignResultCoverage.smtLib projection.Conclusion)
+            sprintf "(assert (not %s))" obligation.Id
+            "(check-sat)"
+        ]
+        |> String.concat "\n"
+
+    { original with
+        Obligations = [ obligation ]
+        ObligationQuery = query
+    }
+
+[<Theory>]
+[<InlineData("read")>]
+[<InlineData("constant-pointer")>]
+let ``conditional foreign proof records satisfiable premises separately`` shape =
+    let bounded (lower: int) (upper: int) =
+        Fidelity.PSG.ValueRange.Bounded(bigint lower, bigint upper)
+
+    let constant (value: int) =
+        Fidelity.PSG.ForeignResultBound.Constant(bigint value)
+
+    let model =
+        if shape = "read" then
+            conditionalModel
+                (constant -1)
+                (Fidelity.PSG.ForeignResultBound.Argument 2)
+                [ 0, Fidelity.PSG.ValueRange.Unbounded; 2, bounded 0 16 ]
+                (bounded -1 16)
+                (bounded -1 16)
+                (bounded -128 127)
+        else
+            conditionalModel
+                (constant 3)
+                (constant 3)
+                [ 0, Fidelity.PSG.ValueRange.Unbounded ]
+                (bounded 3 3)
+                (bounded 0 16)
+                (bounded -128 127)
+
+    let revision = conditionalRevision model
+    let receipt = Core.ProofDispatch.dischargeSource revision None |> good
+    let premises = Assert.Single receipt.Premises
+    Assert.Equal("sat", (Assert.Single premises.Outcomes).Verdict)
+    Assert.Equal("unsat", (Assert.Single receipt.Evidence.Outcomes).Verdict)
+    Assert.Equal(receipt.Evidence.Invocation, premises.Invocation)
+    Assert.Equal<Core.Types.WitnessArtifacts.ProofTool list>(receipt.Evidence.Tools, premises.Tools)
+    let text = Alex.Traversal.SMTTransfer.transfer revision.Obligations
+    Assert.Contains("foreign_result", text)
+    Assert.DoesNotContain("foreign_arg_0", text)
+    let scope = Alex.Correspondence.beginWholeGraphWitness revision
+
+    let proof: Core.Types.WitnessArtifacts.ProofEnvelope =
+        {
+            Scope = scope
+            Source = Some receipt
+            Obligations = revision.Obligations
+            Operations = Alex.Traversal.SMTTransfer.operations revision.Obligations
+            Text = text
+            Mlir = None
+        }
+
+    let lowered = Core.ProofDispatch.dischargeMlir proof None |> good
+    Assert.Equal("unsat", (Assert.Single lowered.Evidence.Outcomes).Verdict)
+    // The conditional receipt's separate SAT account cannot be withdrawn
+    // while the identical UNSAT conclusion is retained.
+    let incomplete =
+        Core.Types.WitnessArtifacts.SourceProofReceipt(
+            revision,
+            receipt.Obligations,
+            receipt.Query,
+            receipt.Evidence,
+            []
+        )
+
+    match Core.WitnessArtifacts.validateProof scope { proof with Source = Some incomplete } with
+    | Error reason -> Assert.Contains("exact satisfiable-premise evidence", reason)
+    | Ok _ -> failwith "An UNSAT conclusion hid missing premise-satisfiability evidence"
+
+[<Theory>]
+[<InlineData("result")>]
+[<InlineData("destination")>]
+[<InlineData("zero")>]
+[<InlineData("partial-tuple")>]
+[<InlineData("abi-partial-tuple")>]
+[<InlineData("vacuous")>]
+[<InlineData("abi-vacuous")>]
+[<InlineData("empty-vacuous")>]
+let ``conditional foreign proof refuses counterexamples and vacuity`` defect =
+    let bounded (lower: int) (upper: int) =
+        Fidelity.PSG.ValueRange.Bounded(bigint lower, bigint upper)
+
+    let constant (value: int) =
+        Fidelity.PSG.ForeignResultBound.Constant(bigint value)
+
+    let model =
+        match defect with
+        | "result" -> conditionalModel (constant -1) (constant 16) [] (bounded 0 16) (bounded -1 16) (bounded -128 127)
+        | "destination" ->
+            conditionalModel (constant -1) (constant 16) [] (bounded -1 16) (bounded 0 16) (bounded -128 127)
+        | "zero" -> conditionalModel (constant 0) (constant 16) [] (bounded 0 16) (bounded 1 16) (bounded -128 127)
+        | "partial-tuple" ->
+            conditionalModel
+                (constant 1)
+                (Fidelity.PSG.ForeignResultBound.Argument 2)
+                [ 2, bounded 0 2 ]
+                (bounded 1 2)
+                (bounded 1 2)
+                (bounded -128 127)
+        | "abi-vacuous" ->
+            conditionalModel (constant 300) (constant 300) [] (bounded 300 300) (bounded 0 1000) (bounded 0 255)
+        | "empty-vacuous" ->
+            conditionalModel
+                (constant 2)
+                (constant 1)
+                []
+                Fidelity.PSG.ValueRange.Empty
+                Fidelity.PSG.ValueRange.Empty
+                (bounded -128 127)
+        | "abi-partial-tuple" ->
+            conditionalModel
+                (Fidelity.PSG.ForeignResultBound.Argument 2)
+                (constant 300)
+                [ 2, bounded 0 300 ]
+                (bounded 0 300)
+                (bounded 0 1000)
+                (bounded 0 255)
+        | _ -> conditionalModel (constant 2) (constant 1) [] (bounded 0 16) (bounded 0 16) (bounded -128 127)
+
+    match Core.ProofDispatch.dischargeSource (conditionalRevision model) None with
+    | Ok _ -> failwith "A conditional counterexample or vacuous setup acquired a discharge"
+    | Error reason ->
+        if defect.EndsWith("vacuous") then
+            Assert.Contains("vacuous (unsatisfiable)", reason)
+        else
+            Assert.Contains("was not discharged: sat", reason)
+
+[<Theory>]
+[<InlineData("hypothesis")>]
+[<InlineData("argument")>]
+[<InlineData("abi")>]
+[<InlineData("abi-node")>]
+let ``conditional foreign projection leaves missing authority unavailable`` missing =
+    let bounded = Fidelity.PSG.ValueRange.Bounded(0I, 16I)
+
+    let original =
+        conditionalModel
+            (Fidelity.PSG.ForeignResultBound.Constant 0I)
+            (Fidelity.PSG.ForeignResultBound.Argument 2)
+            [ 2, bounded ]
+            bounded
+            bounded
+            bounded
+
+    let model =
+        match missing with
+        | "hypothesis" ->
+            { original with
+                Application =
+                    { original.Application with
+                        Hypothesis = None
+                    }
+            }
+        | "argument" ->
+            { original with
+                Application =
+                    { original.Application with
+                        Arguments = []
+                    }
+            }
+        | "abi-node" -> { original with Abi = None }
+        | _ ->
+            { original with
+                AbiRange = Fidelity.PSG.ValueRange.Unbounded
+            }
+
+    match Fidelity.PSG.ForeignResultCoverage.ofModel model with
+    | Error reason ->
+        Assert.True(
+            reason.Contains("missing")
+            || reason.Contains("absent")
+            || reason.Contains("no established")
+            || reason.Contains("no actual ABI"),
+            reason
+        )
+    | Ok _ -> failwith "Missing foreign proof authority received a mathematical default"
+
+// This component fixture stipulates source-authored consumption and regions.
+// It exercises the production account/key owners, not native cache execution.
+let private consumptionFixture prefix version transform =
+    let graph, _ = scalar.Value
+    let original = Fixtures.publish graph
+    let call = original.Nodes |> Map.toList |> List.head |> fst
+    let range = Fidelity.PSG.ValueRange.Bounded(-1I, 16I)
+
+    let model =
+        conditionalModel
+            (Fidelity.PSG.ForeignResultBound.Constant -1I)
+            (Fidelity.PSG.ForeignResultBound.Constant 16I)
+            []
+            range
+            range
+            (Fidelity.PSG.ValueRange.Bounded(-128I, 127I))
+
+    let application =
+        { model.Application with
+            Call = call
+            Hypothesis =
+                model.Application.Hypothesis
+                |> Option.map (fun hypothesis -> { hypothesis with Version = version })
+        }
+
+    let roles =
+        [
+            Fidelity.PSG.ForeignResultProofRole.LogicalCoverage, Fidelity.PSG.NodeId 100001
+            Fidelity.PSG.ForeignResultProofRole.AbiNarrowing, Fidelity.PSG.NodeId 100002
+        ]
+
+    let claims =
+        roles
+        |> List.map (fun (role, citizen) ->
+            let model =
+                { model with
+                    Application = application
+                    Role = role
+                    AbiIdentity = Some "source:abi:incarnation-1"
+                    DestinationDeclaration =
+                        if role = Fidelity.PSG.ForeignResultProofRole.AbiNarrowing then
+                            Some call
+                        else
+                            None
+                    DestinationIdentity =
+                        if role = Fidelity.PSG.ForeignResultProofRole.AbiNarrowing then
+                            Some "source:destination:incarnation-1"
+                        else
+                            None
+                }
+                |> transform
+
+            let info: Fidelity.PSG.ObligationInfo =
+                {
+                    Id = prefix + string role
+                    Kind = "foreign-result-coverage"
+                    Logic = "QF_LIA"
+                    Statement = "Stipulated conditional account"
+                    Source = "component.clef:7:3"
+                    Refs = []
+                    Body = Fidelity.PSG.ObligationBody.ForeignResultCoverage model
+                }
+
+            citizen, info)
+
+    let obligations = List.map snd claims
+
+    let query =
+        (obligations
+           |> List.collect (fun info ->
+               let model =
+                   match info.Body with
+                   | Fidelity.PSG.ObligationBody.ForeignResultCoverage model -> model
+                   | _ -> failwith "Wrong fixture body"
+
+               let projection = Fidelity.PSG.ForeignResultCoverage.ofModel model |> good
+
+               [ "(reset)"; "(set-logic QF_LIA)" ]
+               @ Fidelity.PSG.ForeignResultCoverage.declarations projection
+               @ [
+                   sprintf "(declare-fun %s () Bool)" info.Id
+                   sprintf
+                       "(assert (= %s %s))"
+                       info.Id
+                       (Fidelity.PSG.ForeignResultCoverage.smtLib projection.Conclusion)
+                   sprintf "(assert (not %s))" info.Id
+                   "(check-sat)"
+               ])
+           |> String.concat "\n")
+
+    let account: Fidelity.PSG.ForeignResultUse =
+        {
+            Application =
+                (match (List.head claims |> snd).Body with
+                 | Fidelity.PSG.ObligationBody.ForeignResultCoverage model -> model.Application
+                 | _ -> failwith "Wrong fixture")
+            Participants = Fidelity.PSG.ParticipantEvidence.Established []
+            Claims = roles
+        }
+
+    let revision =
+        { original with
+            CurrentClaims = Map.ofList claims
+            Obligations = obligations
+            ObligationQuery = query
+            Emission =
+                { original.Emission with
+                    Numeric =
+                        { original.Emission.Numeric with
+                            ForeignResultUses = [ account ]
+                        }
+                }
+        }
+
+    let source = Core.ProofDispatch.dischargeSource revision None |> good
+    let scope = Alex.Correspondence.beginWholeGraphWitness revision
+
+    let proof: Core.Types.WitnessArtifacts.ProofEnvelope =
+        {
+            Scope = scope
+            Source = Some source
+            Obligations = obligations
+            Operations = Alex.Traversal.SMTTransfer.operations obligations
+            Text = Alex.Traversal.SMTTransfer.transfer obligations
+            Mlir = None
+        }
+
+    let mlir = Core.ProofDispatch.dischargeMlir proof None |> good
+
+    let region flavor identity members : Fidelity.PSG.WitnessRegion =
+        {
+            Identity = identity
+            Flavor = flavor
+            Root = None
+            Anchor = None
+            Path = []
+            Members = members
+            Supports = Set.empty
+            OwnerSupport = Fidelity.PSG.SupportKey.WholeOwningAnalysisRegion "component"
+            Fingerprint = "fixed-source"
+            Dependencies = Set.empty
+        }
+
+    let unit region : Core.Types.WitnessArtifacts.RegionUnit =
+        {
+            Region = region
+            Scope = scope
+            Operations = []
+            Definitions = []
+            ContentHash = "fixed-operations"
+            Reused = false
+            ConsumedClaims = []
+        }
+
+    let catalog: Core.Types.WitnessArtifacts.Catalog =
+        {
+            Scope = scope
+            Activation = Core.Types.WitnessArtifacts.TargetModuleActivation
+            Units = []
+            Regions =
+                [
+                    unit (region Fidelity.PSG.WitnessRegionKind.Common "common" (Set.singleton call))
+                    unit (region Fidelity.PSG.WitnessRegionKind.ScalarCallable "scalar" Set.empty)
+                ]
+            Proof = Some { proof with Mlir = Some mlir }
+        }
+
+    Core.WitnessArtifacts.withConsumedClaims catalog |> good
+
+let private consumption =
+    lazy (consumptionFixture "foreign_result_component_" "profile-1" id)
+
+let private objectReceipt key proofs : BackEnd.LLVM.IncrementalRegions.ObjectReceipt =
+    {
+        Identity = "component"
+        Key = key
+        SourceFingerprint = "fixed-source"
+        PortableSha256 = "fixed-portable"
+        ObjectPath = "unused"
+        ObjectSha256 = "unused"
+        BitcodePath = "unused"
+        BitcodeSha256 = "unused"
+        Reused = false
+        Proofs = proofs
+    }
+
+[<Theory>]
+[<InlineData("same")>]
+[<InlineData("hypothesis")>]
+[<InlineData("checker")>]
+let ``foreign consumed proof changes only its region reuse key`` change =
+    let original = consumption.Value
+
+    let changed =
+        if change = "hypothesis" then
+            consumptionFixture "foreign_result_component_" "profile-2" id
+        elif change = "checker" then
+            // Stipulated pin replacement tests key binding, not a new solver run.
+            let proof = original.Proof.Value
+            let source = proof.Source.Value
+
+            let pins tools =
+                tools
+                |> List.map (fun (tool: Core.Types.WitnessArtifacts.ProofTool) ->
+                    { tool with
+                        Sha256 = String.replicate 64 "A"
+                    })
+
+            let source =
+                Core.Types.WitnessArtifacts.SourceProofReceipt(
+                    source.Revision,
+                    source.Obligations,
+                    source.Query,
+                    { source.Evidence with
+                        Tools = pins source.Evidence.Tools
+                    },
+                    source.Premises
+                    |> List.map (fun evidence ->
+                        { evidence with
+                            Tools = pins evidence.Tools
+                        })
+                )
+
+            let mlir = proof.Mlir.Value
+
+            let mlir =
+                Core.Types.WitnessArtifacts.MlirProofReceipt(
+                    mlir.Scope,
+                    source,
+                    mlir.Operations,
+                    mlir.Text,
+                    mlir.Query,
+                    { mlir.Evidence with
+                        Tools = pins mlir.Evidence.Tools
+                    }
+                )
+
+            { original with
+                Proof =
+                    Some
+                        { proof with
+                            Source = Some source
+                            Mlir = Some mlir
+                        }
+            }
+        else
+            original
+
+    let prior = Core.WitnessArtifacts.finalizeConsumedProofs original |> good
+    let current = Core.WitnessArtifacts.finalizeConsumedProofs changed |> good
+
+    for region in original.Regions do
+        let oldKey =
+            BackEnd.LLVM.IncrementalRegions.objectKey
+                "fixed-recipe"
+                region
+                "fixed-portable"
+                prior[region.Region.Identity]
+
+        let newKey =
+            BackEnd.LLVM.IncrementalRegions.objectKey
+                "fixed-recipe"
+                region
+                "fixed-portable"
+                current[region.Region.Identity]
+
+        let retained =
+            BackEnd.LLVM.IncrementalRegions.canReuse
+                newKey
+                current[region.Region.Identity]
+                (objectReceipt oldKey prior[region.Region.Identity])
+
+        Assert.Equal(change = "same" || region.Region.Identity = "scalar", retained)
+
+[<Theory>]
+[<InlineData("omitted")>]
+[<InlineData("extra")>]
+[<InlineData("outside")>]
+let ``foreign consumed proof admission refuses incomplete region accounts`` defect =
+    let original = consumption.Value
+
+    let changed =
+        { original with
+            Regions =
+                original.Regions
+                |> List.map (fun region ->
+                    if region.Region.Identity <> "common" then
+                        region
+                    else
+                        match defect with
+                        | "omitted" -> { region with ConsumedClaims = [] }
+                        | "extra" ->
+                            { region with
+                                ConsumedClaims = List.head region.ConsumedClaims :: region.ConsumedClaims
+                            }
+                        | _ ->
+                            { region with
+                                Region =
+                                    { region.Region with
+                                        Members = Set.empty
+                                    }
+                            })
+        }
+
+    match Core.WitnessArtifacts.finalizeConsumedProofs changed with
+    | Error reason ->
+        Assert.Contains(
+            (if defect = "outside" then
+                 "outside the supported Common"
+             else
+                 "stored region claim account"),
+            reason
+        )
+    | Ok _ -> failwith "A missing, extra or misplaced foreign consumption acquired reuse authority"
+
+[<Theory>]
+[<InlineData("abi")>]
+[<InlineData("destination")>]
+[<InlineData("transient")>]
+let ``foreign proof without premise incarnation permits fresh check but no object reuse`` missing =
+    let prefix =
+        if missing = "transient" then
+            "transient_foreign_result_component_"
+        else
+            "foreign_result_component_"
+
+    let catalog =
+        consumptionFixture prefix "profile-1" (fun model ->
+            if missing = "abi" then
+                { model with AbiIdentity = None }
+            elif missing = "destination" then
+                { model with
+                    DestinationIdentity = None
+                }
+            else
+                model)
+
+    let proofs = Core.WitnessArtifacts.finalizeConsumedProofs catalog |> good
+
+    let common =
+        catalog.Regions |> List.find (fun region -> region.Region.Identity = "common")
+
+    let key =
+        BackEnd.LLVM.IncrementalRegions.objectKey "fixed-recipe" common "fixed-portable" proofs["common"]
+
+    Assert.False(BackEnd.LLVM.IncrementalRegions.canReuse key proofs["common"] (objectReceipt key proofs["common"]))
+
+[<Fact>]
+let ``foreign source role census refuses withdrawn issued consumption`` () =
+    let original = consumption.Value
+    let revision = Alex.Correspondence.graph original.Scope
+    let account = List.head revision.Emission.Numeric.ForeignResultUses
+
+    let revision =
+        { revision with
+            Emission =
+                { revision.Emission with
+                    Numeric =
+                        { revision.Emission.Numeric with
+                            ForeignResultUses =
+                                [
+                                    { account with
+                                        Claims = List.tail account.Claims
+                                    }
+                                ]
+                        }
+                }
+        }
+
+    let scope = Alex.Correspondence.beginWholeGraphWitness revision
+
+    let changed =
+        { original with
+            Scope = scope
+            Regions = original.Regions |> List.map (fun region -> { region with Scope = scope })
+            Proof = None
+        }
+
+    match Core.WitnessArtifacts.withConsumedClaims changed with
+    | Error reason -> Assert.Contains("missing, duplicate or extra source-issued foreign claim citizens", reason)
+    | Ok _ -> failwith "A source-issued role vanished from the region consumption census"
+
 // Every artifact used below is produced by this current compiler invocation.
 let private linked=lazy (
     let graph,input=sample.Value

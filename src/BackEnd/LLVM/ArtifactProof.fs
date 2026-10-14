@@ -310,7 +310,8 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             | ObligationBody.AdditiveLoopInvariant _ | ObligationBody.FiniteLinearRecurrence _
             | ObligationBody.FiniteAdditiveEffects _ | ObligationBody.IntegerLiteralRange _ | ObligationBody.IntegerRepresentationCoverage _
             | ObligationBody.IntegerDivisorNonzero _ | ObligationBody.IntegerShiftCount _ | ObligationBody.ApplicationDimensions _
-            | ObligationBody.RealLiteralRange _ | ObligationBody.RealRepresentationCoverage _ | ObligationBody.DimensionalRelation _ -> claims,info::solver,named) ([],[],[])
+            | ObligationBody.RealLiteralRange _ | ObligationBody.RealRepresentationCoverage _ | ObligationBody.DimensionalRelation _
+            | ObligationBody.ForeignResultCoverage _ -> claims,info::solver,named) ([],[],[])
         // Every literal whose row states no materialization is accounted with its
         // premise and the literal proofs that name it, whether or not another
         // occurrence of the same text is materialized.
