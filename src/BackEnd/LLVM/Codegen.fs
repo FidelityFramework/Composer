@@ -6,6 +6,7 @@ open System
 open System.IO
 open System.Diagnostics
 open System.Runtime.InteropServices
+open System.Security.Cryptography
 open Core.Types.Dialects
 open Core.Types.Pipeline
 
@@ -42,9 +43,88 @@ let private run owner tool (arguments: string list) =
 let private elfTarget (triple: string) =
     not (["windows"; "mingw"; "darwin"; "apple"; "wasm"] |> List.exists triple.Contains)
 
+/// Exact declared paths only. Library search directories never select archives.
+let resolveArchives (libraries: string list) (paths: Map<string, string>) : Result<NativeArchiveInput list, string> =
+    try
+        paths
+        |> Map.toList
+        |> List.map (fun (library, path) ->
+            if not (List.contains library libraries) then
+                failwithf "Archive '%s' has no declared library" library
+
+            let path = Path.GetFullPath path
+            let bytes = File.ReadAllBytes path
+
+            if
+                bytes.Length < 8
+                || System.Text.Encoding.ASCII.GetString(bytes, 0, 8) <> "!<arch>\n"
+            then
+                failwithf "Explicit archive '%s' is not a regular static archive" library
+
+            {
+                Library = library
+                Path = path
+                Sha256 = SHA256.HashData bytes |> Convert.ToHexString
+            })
+        |> Ok
+    with error ->
+        Error("Explicit archive input refused: " + error.Message)
+
+let validateArchives (archives: NativeArchiveInput list) =
+    resolveArchives (archives |> List.map _.Library) (archives |> List.map (fun input -> input.Library, input.Path) |> Map.ofList)
+    |> Result.bind (fun current ->
+        if current = archives then
+            Ok()
+        else
+            Error "Explicit archive inputs changed; reserve and build a new generation")
+
+let private runArchiveLink owner arguments archives outputPath =
+    try
+        let directory = Path.GetFullPath(outputPath) + ".archive-inputs"
+
+        let snapshots =
+            archives
+            |> List.mapi (fun ordinal input ->
+                let bytes = File.ReadAllBytes input.Path
+
+                if (SHA256.HashData bytes |> Convert.ToHexString) <> input.Sha256 then
+                    failwith "Explicit archive changed before its link-input snapshot"
+
+                Directory.CreateDirectory directory |> ignore
+                let path = Path.Combine(directory, string ordinal + "-" + input.Sha256 + ".a")
+                File.WriteAllBytes(path, bytes)
+                input, path)
+
+        let validateSnapshots () =
+            snapshots
+            |> List.iter (fun (input, path) ->
+                if
+                    (File.ReadAllBytes path |> SHA256.HashData |> Convert.ToHexString)
+                    <> input.Sha256
+                then
+                    failwith "Explicit archive link-input snapshot changed")
+
+        let arguments =
+            arguments
+            |> List.map (fun argument ->
+                snapshots
+                |> List.tryPick (fun (input, path) -> if argument = input.Path then Some path else None)
+                |> Option.defaultValue argument)
+
+        validateSnapshots ()
+        let outcome = run owner "ld.lld" arguments
+        validateSnapshots ()
+        validateArchives archives |> Result.bind (fun () -> outcome)
+    with error ->
+        Error("Explicit archive link input refused: " + error.Message)
+
 /// Resolve only the selected target's runtime. Native Linux has a convenience
 /// profile for its installed libc; a cross runtime needs a sysroot or explicit inputs.
 let private linkArguments target mode libraries (options: NativeLinkOptions) inputs output =
+    validateArchives options.Archives |> Result.defaultWith failwith
+    let archiveLibraries = options.Archives |> List.map _.Library |> Set.ofList
+    if not (Set.isSubset archiveLibraries libraries) then
+        failwith "An explicit archive does not name a current declared link library"
     let root = options.Sysroot |> Option.map Path.GetFullPath
     let onTarget (path: string) =
         match root with
@@ -117,7 +197,10 @@ let private linkArguments target mode libraries (options: NativeLinkOptions) inp
     @ (options.LinkerScript |> Option.map (fun path -> "--script=" + Path.GetFullPath path) |> Option.toList)
     @ (directories |> List.map (fun path -> "-L" + path))
     @ startFiles @ inputs
-    @ (libraries |> Set.toList |> List.map (fun name -> "-l" + name))
+    @ (libraries |> Set.toList |> List.map (fun name ->
+        match options.Archives |> List.tryFind (fun input -> input.Library = name) with
+        | Some input -> input.Path
+        | None -> "-l" + name))
     @ endFiles
 
 /// Project source-owned immutable declarations without inferring storage facts.
@@ -168,7 +251,7 @@ let compileToNativeWithOwnedSourceObserver owner
             run owner "opt" ["-mtriple=" + targetTriple; "-passes=no-op-module"; llvmPath; "-o"; bitcodePath]
             |> Result.bind (fun () -> StorageCommitment.realizeBitcodeWithOwnedObjects owner bitcodePath plans pool immutable)
             |> Result.bind (fun () -> observeBitcode bitcodePath)
-            |> Result.bind (fun () -> run owner "ld.lld" arguments)
+            |> Result.bind (fun () -> runArchiveLink owner arguments linkOptions.Archives outputPath)
             |> Result.bind (fun () -> StorageCommitment.verifyNative outputPath plans)
             |> Result.map (fun commitments ->
                 if not commitments.IsEmpty then
@@ -231,7 +314,7 @@ let linkObjects owner objectPaths outputPath targetTriple deploymentMode externL
             let options =
                 if linkOptions.LinkerScript.IsSome then linkOptions else
                 { linkOptions with LinkerScript = StorageCommitment.linkerScript (Path.ChangeExtension(outputPath, ".storage.ld")) plans }
-            run owner "ld.lld" (linkArguments targetTriple deploymentMode externLibraries options objectPaths outputPath)
+            runArchiveLink owner (linkArguments targetTriple deploymentMode externLibraries options objectPaths outputPath) options.Archives outputPath
             |> Result.bind (fun () -> StorageCommitment.verifyNative outputPath plans)
             |> Result.map ignore
     with error -> Error ("Region object linking failed: " + error.Message)

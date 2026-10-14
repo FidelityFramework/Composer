@@ -112,6 +112,7 @@ let private executeCompile (args: ParseResults<CompileArgs>) : int =
             EndFiles = args.GetResults(Link_End_File)
             DynamicLinker = args.TryGetResult(Dynamic_Linker)
             LinkerScript = args.TryGetResult(Linker_Script)
+            Archives = []
         }
         KeepIntermediates = args.Contains(Keep_Intermediates)
         PruneIntermediates = args.Contains(Prune_Intermediates)

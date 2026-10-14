@@ -14,10 +14,15 @@ let internal validateLoading (boundary: BoundaryEmissionProjection) (context: Ba
         |> Seq.filter (fun call -> call.Entry.IsSome)
         |> Seq.toList
 
+    let customImports =
+        boundary.Imports.Values
+        |> Seq.filter (fun imported -> imported.Library <> "c")
+        |> Seq.toList
+
     let fail reason =
         Error("Boundary entry loading: " + reason)
 
-    if boundary.Entries.IsEmpty && calls.IsEmpty then
+    if boundary.Entries.IsEmpty && calls.IsEmpty && customImports.IsEmpty && context.NativeLink.Archives.IsEmpty then
         Ok()
     else
         match boundary.Loading with
@@ -29,7 +34,13 @@ let internal validateLoading (boundary: BoundaryEmissionProjection) (context: Ba
                 context.TargetTripleOverride |> Option.bind (TargetProfiles.libcAmd64 context)
 
             if
-                [ contract.Identity; contract.Version; contract.Source; loading.Selector ]
+                [
+                    contract.Identity
+                    contract.Version
+                    contract.Source
+                    contract.Library
+                    loading.Selector
+                ]
                 |> List.exists System.String.IsNullOrWhiteSpace
             then
                 fail "the external loading assumption has incomplete identity, version, source or selector"
@@ -38,12 +49,25 @@ let internal validateLoading (boundary: BoundaryEmissionProjection) (context: Ba
             elif runtime.IsNone then
                 fail "the actual target/runtime is not the admitted Linux AMD64 libc process"
             elif
-                contract.Library <> "c"
-                || contract.Runtime <> "libc"
+                contract.Runtime <> "libc"
                 || contract.Os <> "linux"
                 || contract.Arch <> "x86_64"
             then
                 fail "the stated library/runtime/OS/architecture differs from the actual Console libc link recipe"
+            elif
+                (contract.Library <> "c"
+                 && not (context.ExternLibraries.Contains contract.Library))
+                || (customImports
+                    |> List.exists (fun imported -> imported.Library <> contract.Library))
+            then
+                fail "the custom import library differs from the exact selected source loading contract or actual link libraries"
+            elif context.NativeLink.Archives |> List.exists (fun input -> input.Library <> contract.Library) then
+                fail "the explicit archive differs from the exact selected source loading library"
+            elif contract.Library <> "c" &&
+                (match context.NativeLink.Archives with
+                 | [input] -> not (System.IO.Path.IsPathRooted input.Path) || System.String.IsNullOrWhiteSpace input.Sha256
+                 | _ -> true) then
+                fail "the custom library has no exact explicitly selected static archive input"
             elif
                 contract.LoadAt <> "ProcessStartup"
                 || contract.LiveUntil <> "ProcessTermination"
@@ -107,7 +131,7 @@ let validate (input: BackEndInput) (context: BackEndContext) =
 
     let loading =
         match input.Catalog with
-        | None when not entryImports.IsEmpty ->
+        | None when not entryImports.IsEmpty || (imports |> List.exists (fun imported -> imported.Library <> "c")) ->
             Error "Boundary entry loading: a native function constant has no current source catalog"
         | None -> Ok()
         | Some catalog ->

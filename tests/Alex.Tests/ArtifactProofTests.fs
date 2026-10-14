@@ -109,7 +109,7 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
             LoweredSnapshots = [||]
             NativeEntries =
                 if conditional then
-                    [|
+                    let first: BackEnd.LLVM.EnvironmentArtifacts.NativeEntryLoweredEvidence =
                         {
                             BitcodeSha256 = "projection-only"
                             DataLayout = "projection-only"
@@ -135,7 +135,7 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
                                     }
                                 |]
                         }
-                    |]
+                    [| first; { first with Symbol = "second_slot"; Binding = 5; Formation = 6; HelperCalls = [||] } |]
                 else
                     [||]
         }
@@ -144,9 +144,11 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
     let native = encoded |> J.field "NativeEntries" |> J.asArray
 
     if conditional then
+        Assert.Equal(2, native.Length)
+        Assert.Equal<string list>([ "slot"; "second_slot" ], native |> List.map (J.field "Symbol" >> J.asText))
         let helper =
             native
-            |> List.exactlyOne
+            |> List.head
             |> J.field "HelperCalls"
             |> J.asArray
             |> List.exactlyOne
@@ -516,7 +518,7 @@ let ``boundary entry loading matches Console libc and admits formation without i
 [<Theory>]
 [<InlineData("loading", "source loading account is absent")>]
 [<InlineData("provenance", "incomplete identity, version, source or selector")>]
-[<InlineData("library", "library/runtime/OS/architecture")>]
+[<InlineData("library", "custom import library differs")>]
 [<InlineData("policy", "load, residence, unloading or exported-library policy")>]
 [<InlineData("mode", "not a process executable")>]
 [<InlineData("target", "actual target/runtime")>]
@@ -613,6 +615,114 @@ let ``boundary entry loading refuses withdrawn or incompatible current account``
     match checkLoading boundary ctx with
     | Error message -> Assert.Contains(reason, message)
     | Ok() -> failwithf "Incompatible loading account was admitted: %s" variant
+
+let private customArchive library : Core.Types.Pipeline.NativeArchiveInput =
+    // Loading admission consumes a stipulated receipt; Codegen owns byte validation.
+    {
+        Library = library
+        Path = System.IO.Path.GetFullPath(__SOURCE_DIRECTORY__ + "/../../artifacts/libcall_twice.a")
+        Sha256 = "fixture-explicit-archive-digest"
+    }
+
+[<Fact>]
+let ``custom scalar library loading requires its exact declaration and actual link library`` () =
+    let original = loadingFixture ()
+    let library = "call_twice"
+    let loading = original.Loading.Value
+
+    let boundary =
+        { original with
+            Loading =
+                Some
+                    { loading with
+                        Contract =
+                            { loading.Contract with
+                                Library = library
+                            }
+                    }
+            Imports =
+                original.Imports
+                |> Map.map (fun _ imported -> { imported with Library = library })
+            Entries = Map.empty
+            Calls = Map.empty
+        }
+
+    checkLoading
+        boundary
+        { context "unused" with
+            ExternLibraries = Set.singleton library
+            NativeLink =
+                { Core.Types.Pipeline.NativeLinkOptions.Empty with
+                    Archives = [ customArchive library ]
+                }
+        }
+    |> good
+
+[<Theory>]
+[<InlineData("loading", "source loading account is absent")>]
+[<InlineData("declared-library", "custom import library differs")>]
+[<InlineData("linked-library", "custom import library differs")>]
+[<InlineData("archive", "no exact explicitly selected static archive input")>]
+[<InlineData("archive-library", "explicit archive differs")>]
+let ``custom scalar library loading refuses missing or mismatched declaration and link inputs`` variant reason =
+    let original = loadingFixture ()
+    let library = "call_twice"
+    let loading = original.Loading.Value
+
+    let boundary =
+        { original with
+            Loading =
+                Some
+                    { loading with
+                        Contract =
+                            { loading.Contract with
+                                Library = library
+                            }
+                    }
+            Imports =
+                original.Imports
+                |> Map.map (fun _ imported -> { imported with Library = library })
+            Entries = Map.empty
+            Calls = Map.empty
+        }
+
+    let boundary, libraries =
+        match variant with
+        | "loading" -> { boundary with Loading = None }, Set.singleton library
+        | "declared-library" ->
+            { boundary with
+                Loading =
+                    Some
+                        { loading with
+                            Contract =
+                                { loading.Contract with
+                                    Library = "other_library"
+                                }
+                        }
+            },
+            Set.singleton library
+        | "linked-library" -> boundary, Set.empty
+        | _ -> boundary, Set.singleton library
+
+    let archives =
+        match variant with
+        | "archive" -> []
+        | "archive-library" -> [ customArchive "other_library" ]
+        | _ -> [ customArchive library ]
+
+    match
+        checkLoading
+            boundary
+            { context "unused" with
+                ExternLibraries = libraries
+                NativeLink =
+                    { Core.Types.Pipeline.NativeLinkOptions.Empty with
+                        Archives = archives
+                    }
+            }
+    with
+    | Error actual -> Assert.Contains(reason, actual)
+    | Ok() -> failwithf "Custom library loading bypassed exact declaration/link correspondence: %s" variant
 
 let private loadingInput boundary catalogPresent =
     let revision =

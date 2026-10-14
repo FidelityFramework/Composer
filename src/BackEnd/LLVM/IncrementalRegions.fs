@@ -142,6 +142,7 @@ let private implementation (prior: State option) (input: BackEndInput) (context:
             optional id context.PlatformOS; optional string context.RuntimeModel; string context.DeploymentMode
             optional id link.Sysroot; encodeStrings link.LibraryPaths; encodeStrings link.StartFiles; encodeStrings link.EndFiles
             optional id link.DynamicLinker; optional id link.LinkerScript; context.ExternLibraries |> Set.toList |> encodeStrings
+            link.Archives |> List.map (fun input -> encodeStrings [input.Library;input.Path;input.Sha256]) |> encodeStrings
             toolIdentities |> List.map (fun (name, path, digest) -> encodeStrings [name; path; digest]) |> encodeStrings
             implementationIdentities |> List.map (fun (name, digest) -> encodeStrings [name; digest]) |> encodeStrings ]
         let directory =

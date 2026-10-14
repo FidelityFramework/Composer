@@ -1379,7 +1379,7 @@ type NativeEntryHelperCall =
         Position: int
     }
 
-type NativeEntryPlan =
+type private NativeEntrySlotPlan =
     private
         {
             Symbol: string
@@ -1389,12 +1389,15 @@ type NativeEntryPlan =
             Loading: BoundaryLoading
             Startup: string
             Entry: string
+            InitializerOrdinal: int
             Store: int
             EntryCall: int
             Reads: NativeEntryRead list
             Helpers: NativeEntryHelperCall list
             Memory: MemRefOp list
         }
+
+type NativeEntryPlan = private NativeEntryPlan of NativeEntrySlotPlan list
 
 type NativeEntryLoweredRead =
     {
@@ -1423,25 +1426,9 @@ type NativeEntryLoweredEvidence =
         ClosedStorage: bool
     }
 
-let nativeEntryMemory (plan: NativeEntryPlan) = plan.Memory
+let nativeEntryMemory (NativeEntryPlan plans) = plans |> List.collect _.Memory
 
-let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
-    let natives =
-        input.WritableStorage
-        |> List.filter (fun (_, entry) ->
-            match entry.Shape with
-            | ProgramStorageShape.NativeEntry _ -> true
-            | _ -> false)
-
-    if natives.IsEmpty then
-        None
-    else
-        require
-            (natives = input.WritableStorage)
-            "Mixed native-entry and scalar environment storage requires a separate complete correspondence."
-
-        let symbol, storage =
-            natives |> only "Only one private immutable imported-entry slot is admitted."
+let private prepareNativeEntrySlot (input: BackEndInput) (symbol, storage: ProgramStorageEntry) : NativeEntrySlotPlan =
 
         let binding =
             match storage.Identity with
@@ -1455,10 +1442,6 @@ let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
 
         let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
         let publication = graph.Emission
-
-        require
-            (publication.Storage.ProgramStorage.Entries = Map.ofList [ storage.Identity, storage ])
-            "Native entry source inventory changed or contains unaccounted storage."
 
         let startup =
             publication.Storage.Startup |> need "Native entry lacks its settled startup."
@@ -1483,13 +1466,12 @@ let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
 
         let initializer =
             startup.Initializers
-            |> only "Native entry requires exactly one settled module initializer."
+            |> List.filter (fun row -> row.Binding = binding)
+            |> only "Native entry requires its exact settled module initializer."
 
         require
             (initializer.Binding = binding
-             && initializer.Initializer = formation
-             && initializer.Ordinal = 0
-             && startup.ValueBindings = Set.singleton binding)
+             && initializer.Initializer = formation)
             "Native entry initializer differs from the exact source startup."
 
         let definitions =
@@ -1528,7 +1510,7 @@ let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
         let declared =
             all
             |> List.choose (function
-                | MLIROp.NativeEntrySlotDecl(name, authority, original, signature) ->
+                | MLIROp.NativeEntrySlotDecl(name, authority, original, signature) when authority.Identity = storage.Identity ->
                     Some(name, authority, original, signature)
                 | _ -> None)
 
@@ -1542,7 +1524,7 @@ let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
         let stores =
             all
             |> List.choose (function
-                | MLIROp.NativeEntrySlotStore(identity, original, destination, value) ->
+                | MLIROp.NativeEntrySlotStore(identity, original, destination, value) when identity = storage.Identity ->
                     Some(identity, original, destination, value)
                 | _ -> None)
 
@@ -1592,7 +1574,7 @@ let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
                 |> List.indexed
                 |> List.choose (fun (position, op) ->
                     match op with
-                    | MLIROp.NativeEntrySlotLoad(identity, original, address, result) ->
+                    | MLIROp.NativeEntrySlotLoad(identity, original, address, result) when identity = storage.Identity ->
                         let site =
                             match result.SSA with
                             | V(site, _) -> NodeId site
@@ -1724,7 +1706,7 @@ let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
         let typedLoads =
             all
             |> List.filter (function
-                | MLIROp.NativeEntrySlotLoad _ -> true
+                | MLIROp.NativeEntrySlotLoad(identity, _, _, _) -> identity = storage.Identity
                 | _ -> false)
 
         require (typedLoads.Length = reads.Length) "Native entry has a reload outside the admitted source function."
@@ -1737,25 +1719,60 @@ let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
 
         require (memory.Length = reads.Length + 1) "Native entry address inventory differs from initializer/reloads."
 
-        Some
-            {
-                Symbol = symbol
-                Storage = storage
-                Formation = formation
-                Import = imported.Symbol
-                Loading = loading
-                Startup = startup.Symbol
-                Entry = entrySymbol
-                Store = store
-                EntryCall = entryCall
-                Reads = reads
-                Helpers = helpers
-                Memory = memory
-            }
+        {
+            Symbol = symbol
+            Storage = storage
+            Formation = formation
+            Import = imported.Symbol
+            Loading = loading
+            Startup = startup.Symbol
+            Entry = entrySymbol
+            InitializerOrdinal = initializer.Ordinal
+            Store = store
+            EntryCall = entryCall
+            Reads = reads
+            Helpers = helpers
+            Memory = memory
+        }
+
+let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
+    let natives =
+        input.WritableStorage
+        |> List.filter (fun (_, entry) ->
+            match entry.Shape with
+            | ProgramStorageShape.NativeEntry _ -> true
+            | _ -> false)
+
+    match natives with
+    | [] -> None
+    | _ ->
+        require (natives = input.WritableStorage)
+            "Mixed native-entry and scalar environment storage requires a separate complete correspondence."
+        let inventory = natives |> List.map (fun (_, entry) -> entry.Identity, entry) |> Map.ofList
+        let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
+        require (inventory.Count = natives.Length
+                 && (natives |> List.map fst |> List.distinct |> List.length) = natives.Length
+                 && inventory = graph.Emission.Storage.ProgramStorage.Entries)
+            "Native entry source inventory is omitted, duplicated or changed."
+        let startup = graph.Emission.Storage.Startup |> need "Native entry lacks its settled startup."
+        let bindings = inventory.Keys |> Seq.map (function ProgramStorageIdentity.BindingSlot node -> node | _ -> invalidOp "Native entry artifact: slot is not a binding.") |> Set.ofSeq
+        require (startup.ValueBindings = bindings && startup.Initializers.Length = natives.Length
+                 && (startup.Initializers |> List.map _.Ordinal |> List.sort) = [0 .. natives.Length - 1])
+            "Native entry startup initializer inventory is omitted, duplicated or changed."
+        let plans = natives |> List.map (prepareNativeEntrySlot input) |> List.sortBy _.InitializerOrdinal
+        require ((plans |> List.map _.Store) = (plans |> List.map _.Store |> List.sort))
+            "Native entry typed initializer order differs from its source startup."
+        let all = input.Operations |> List.collect (Catalog.flatten >> Seq.toList)
+        let count predicate = all |> List.filter predicate |> List.length
+        require (count (function MLIROp.NativeEntrySlotDecl _ -> true | _ -> false) = plans.Length
+                 && count (function MLIROp.NativeEntrySlotStore _ -> true | _ -> false) = plans.Length
+                 && count (function MLIROp.NativeEntrySlotLoad _ -> true | _ -> false) = (plans |> List.sumBy (fun plan -> plan.Reads.Length)))
+            "Native entry typed slot inventory is omitted, duplicated or unaccounted."
+        Some(NativeEntryPlan plans)
 
 /// This establishes structural correspondence of the actual linked bitcode.
 /// The foreign function's address, behavior and loader guarantees remain assumptions.
-let verifyNativeEntryBitcode path (plan: NativeEntryPlan) : Result<NativeEntryLoweredEvidence, string> =
+let private verifyNativeEntrySlotBitcode path (plan: NativeEntrySlotPlan) : Result<NativeEntryLoweredEvidence, string> =
     try
         let image = EnvironmentLLVM.observe path |> Result.defaultWith invalidOp
 
@@ -1928,3 +1945,11 @@ let verifyNativeEntryBitcode path (plan: NativeEntryPlan) : Result<NativeEntryLo
         |> Ok
     with error ->
         Error("Native entry lowered correspondence: " + error.Message)
+
+let verifyNativeEntryBitcode path (NativeEntryPlan plans) : Result<NativeEntryLoweredEvidence array, string> =
+    try
+        let observations = plans |> List.map (fun plan -> verifyNativeEntrySlotBitcode path plan |> Result.defaultWith invalidOp)
+        require ((observations |> List.map _.Store) = (observations |> List.map _.Store |> List.sort))
+            "Native entry lowered initializer order differs from its source startup."
+        Ok(List.toArray observations)
+    with error -> Error("Native entry family correspondence: " + error.Message)

@@ -857,7 +857,7 @@ let encodeReceipt (value: ArtifactReceipt) =
                "RuntimeSnapshots", J.array snapshot value.RuntimeSnapshots; "LoweredSnapshots", J.array loweredSnapshot value.LoweredSnapshots
                "NativeEntries", J.array nativeEntry value.NativeEntries ]
 
-let private verifyWithLowered owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (snapshotLowered: (string * EnvironmentArtifacts.SnapshotLoweredEvidence) option) (nativeLowered: (string * EnvironmentArtifacts.NativeEntryLoweredEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
+let private verifyWithLowered owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (snapshotLowered: (string * EnvironmentArtifacts.SnapshotLoweredEvidence) option) (nativeLowered: (string * EnvironmentArtifacts.NativeEntryLoweredEvidence array) option) (plan:Plan) : Result<ArtifactReceipt,string> =
     try
         prepare plan.Input |> need |> ignore
         let checkLowered () =
@@ -906,7 +906,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                 {Section=section.Name;Role="trusted-foreign-"+role;Address=number(section.Address+bigint offset);Size=size
                  BytesSha256=section.Bytes |> List.skip offset |> List.take size |> List.toArray |> sha})) |> List.concat
         let receipt=
-            {Invocation=plan.Source.Evidence.Invocation;Stage="elf-rocq";Scope=(if plan.NativeEntry.IsSome then "Linux AMD64 ELF immutable module imported-entry slot; structural source/typed/linked-LLVM initializer and reload correspondence, exact writable symbol/extent/capacity and complete selected-section byte accounting; foreign address and behavior remain trusted" elif plan.Snapshot.IsSome then "Linux AMD64 ELF immutable byte source, same-activation stack snapshot and bounded write; structural LLVM correspondence and finite Rocq bounds; complete selected-section accounting" elif plan.Environment.IsSome then "Linux AMD64 ELF static strings and closed scalar-copy program environments; current source/portable/LLVM/ELF correspondence and complete selected-section accounting" else "Linux AMD64 ELF static string pool and complete bounded-write origin correspondence; whole selected-section bytes accounted")
+            {Invocation=plan.Source.Evidence.Invocation;Stage="elf-rocq";Scope=(if plan.NativeEntry.IsSome then "Linux AMD64 ELF immutable module imported-entry slots; structural source/typed/linked-LLVM initializer and reload correspondence, exact writable symbol/extent/capacity and complete selected-section byte accounting; foreign address and behavior remain trusted" elif plan.Snapshot.IsSome then "Linux AMD64 ELF immutable byte source, same-activation stack snapshot and bounded write; structural LLVM correspondence and finite Rocq bounds; complete selected-section accounting" elif plan.Environment.IsSome then "Linux AMD64 ELF static strings and closed scalar-copy program environments; current source/portable/LLVM/ELF correspondence and complete selected-section accounting" else "Linux AMD64 ELF static string pool and complete bounded-write origin correspondence; whole selected-section bytes accounted")
              ArtifactSha256=image.Sha256;PortableMlirSha256=textHash plan.Input.Text;RuntimeMlirSha256=textHash runtimeText
              SourceQuerySha256=plan.Source.Evidence.QuerySha256;MlirInputSha256=plan.Mlir.Evidence.InputSha256;MlirQuerySha256=plan.Mlir.Evidence.QuerySha256
              SourceEvidence=plan.Source.Evidence;SourcePremises=plan.Source.Premises;MlirEvidence=plan.Mlir.Evidence
@@ -928,7 +928,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                       Space=object.Entry.Space.Name; ReservationAnchor=object.Reservation.Id }) |> List.toArray) |> Option.defaultValue [||]
              WritableRegions=List.toArray commitments
              LoweredEnvironments=lowered |> Option.map (snd >> fun value -> [|value|]) |> Option.defaultValue [||]
-             NativeEntries=nativeLowered |> Option.map (snd >> fun value -> [|value|]) |> Option.defaultValue [||]
+             NativeEntries=nativeLowered |> Option.map snd |> Option.defaultValue [||]
              RuntimeSnapshots=plan.Snapshot |> Option.map (fun snapshot ->
                  let source=EnvironmentArtifacts.snapshotSource snapshot
                  let identity=EnvironmentArtifacts.snapshotIdentity snapshot

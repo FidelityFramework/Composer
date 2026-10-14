@@ -90,6 +90,9 @@ type XtensaTarget = {
     Features: string list
 }
 
+/// One explicitly selected archive, shared by input freshness and native linking.
+type NativeArchiveInput = { Library: string; Path: string; Sha256: string }
+
 /// Explicit ELF link inputs. Paths name target files; cross links never search host libraries.
 type NativeLinkOptions = {
     Sysroot: string option
@@ -98,10 +101,11 @@ type NativeLinkOptions = {
     EndFiles: string list
     DynamicLinker: string option
     LinkerScript: string option
+    Archives: NativeArchiveInput list
 } with
     static member Empty =
         { Sysroot = None; LibraryPaths = []; StartFiles = []; EndFiles = []
-          DynamicLinker = None; LinkerScript = None }
+          DynamicLinker = None; LinkerScript = None; Archives = [] }
 
 /// Context passed to a backend for compilation.
 /// Contains backend-internal configuration — the orchestrator assembles

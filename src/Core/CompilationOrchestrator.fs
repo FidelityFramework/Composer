@@ -193,7 +193,8 @@ let private setupContext (options: CompilationOptions) (project: ProjectCheckRes
 // ═══════════════════════════════════════════════════════════════════════════
 
 let private backendContextWithCore tools timing (options: CompilationOptions) (project: ProjectCheckResult) (ctx: CompilationContext) externLibraries
-        (declaredCore: Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.DeclaredCore option) : BackEndContext =
+        (declaredCore: Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.DeclaredCore option)
+        (archives: NativeArchiveInput list) : BackEndContext =
     // Backends need disk inputs even without retained diagnostic
     // dumps. An explicit artifact root owns that working storage
     // too; this path does not enable CCS/Alex evidence emission.
@@ -216,7 +217,7 @@ let private backendContextWithCore tools timing (options: CompilationOptions) (p
         DeploymentMode = ctx.DeploymentMode
         EmitIntermediateOnly = options.EmitLLVMOnly
         ExternLibraries = externLibraries
-        NativeLink = options.NativeLink
+        NativeLink = { options.NativeLink with Archives = archives }
         // Exactly one embedded target is resolved, chosen by the
         // declared architecture. The two MCU image paths are
         // siblings: Cortex-M executes from selected flash with an
@@ -241,7 +242,10 @@ let private backendContext tools timing options (project: ProjectCheckResult) ct
     let declaredCore =
         Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.resolve project.CheckResult.Graph
         |> Option.bind (fun platform -> platform.Core)
-    backendContextWithCore tools timing options project ctx externLibraries declaredCore
+    let archives =
+        BackEnd.LLVM.Codegen.resolveArchives project.Options.LinkedLibraries project.Options.LinkedArchives
+        |> Result.defaultWith failwith
+    backendContextWithCore tools timing options project ctx externLibraries declaredCore archives
 
 let private compileProjectCore tools (options: CompilationOptions) : int =
     if options.Deploy && (options.EmitMLIROnly || options.EmitLLVMOnly) then
@@ -573,7 +577,7 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                             let libraries = Set.ofList project.Options.LinkedLibraries
                             let request: Core.IncrementalBuild.Request =
                                 { Revision = revision; SourceProof = sourceProof; Target = context.TargetPlatform; Libraries = libraries
-                                  Context = backendContextWithCore tools timing options project context libraries declaredCore }
+                                  Context = backendContextWithCore tools timing options project context libraries declaredCore (Core.ProjectInputs.archives snapshot) }
                             return! session.BuildValidatedAsync(bound, request, (fun () -> Core.ProjectInputs.validateCurrent snapshot), cancellation)
         with
         | :? System.OperationCanceledException -> return session.Reject(ticket, "Project generation was canceled")

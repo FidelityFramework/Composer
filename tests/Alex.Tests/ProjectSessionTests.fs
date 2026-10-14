@@ -46,6 +46,281 @@ let private fixtureFor realComparisons =
 
 let private fixture () = fixtureFor false
 
+/// Binary input controls do not assert that this empty archive implements a function.
+let private archiveFixture mapping =
+    let root =
+        Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts/explicit-archive-inputs"))
+
+    let directory = Path.Combine(root, Guid.NewGuid().ToString("N"))
+    Directory.CreateDirectory directory |> ignore
+    let archive = Path.Combine(directory, "libcall_twice.a")
+    File.WriteAllBytes(archive, System.Text.Encoding.ASCII.GetBytes("!<arch>\n"))
+    let project = Path.Combine(directory, "ArchiveInput.fidproj")
+    File.WriteAllText(Path.Combine(directory, "ArchiveInput.clef"), "module ArchiveInput\nlet value = 0\n")
+
+    File.WriteAllText(
+        project,
+        "[package]\nname=\"ArchiveInput\"\n[compilation]\ntarget=\"cpu\"\n[build]\nsources=[\"ArchiveInput.clef\"]\n[link]\nlibraries=[\"call_twice\"]\narchives="
+        + mapping
+        + "\n"
+    )
+
+    project, archive
+
+[<Fact>]
+let ``explicit archive bytes change sourceVersion while timestamps do not`` () =
+    let project, archive = archiveFixture "{call_twice=\"libcall_twice.a\"}"
+    let first = Core.ProjectInputs.capture project |> good
+    Assert.Contains(archive, Core.ProjectInputs.dependencies first)
+    let input = Core.ProjectInputs.archives first |> List.exactlyOne
+    Assert.Equal(archive, input.Path)
+    File.SetLastWriteTimeUtc(archive, File.GetLastWriteTimeUtc(archive).AddSeconds(2.0))
+    let timestampOnly = Core.ProjectInputs.capture project |> good
+    Assert.Equal(Core.ProjectInputs.identity first, Core.ProjectInputs.identity timestampOnly)
+    File.AppendAllText(archive, "changed")
+    let changed = Core.ProjectInputs.capture project |> good
+    Assert.NotEqual<string>(Core.ProjectInputs.identity first, Core.ProjectInputs.identity changed)
+    Assert.NotEqual<string>(input.Sha256, (Core.ProjectInputs.archives changed |> List.exactlyOne).Sha256)
+
+    match Core.ProjectInputs.validateCurrent first with
+    | Error reason -> Assert.Contains("changed", reason)
+    | Ok _ -> failwith "Changed archive retained current input authority"
+
+[<Fact>]
+let ``explicit archive links its selected absolute file without library lookup`` () =
+    let project, archive = archiveFixture "{call_twice=\"libcall_twice.a\"}"
+    let snapshot = Core.ProjectInputs.capture project |> good
+
+    let options =
+        { Core.Types.Pipeline.NativeLinkOptions.Empty with
+            Archives = Core.ProjectInputs.archives snapshot
+        }
+
+    let owner =
+        typeof<Core.Types.Pipeline.NativeLinkOptions>.Assembly.GetType("BackEnd.LLVM.Codegen")
+
+    let method =
+        owner.GetMethod(
+            "linkArguments",
+            System.Reflection.BindingFlags.Static
+            ||| System.Reflection.BindingFlags.NonPublic
+        )
+
+    let arguments =
+        method.Invoke(
+            null,
+            [|
+                box "x86_64-unknown-linux-gnu"
+                box Core.Types.Dialects.DeploymentMode.Freestanding
+                box (Set.singleton "call_twice")
+                box options
+                box [ "current.o" ]
+                box "archive-output"
+            |]
+        )
+        :?> string list
+
+    Assert.Contains(archive, arguments)
+    Assert.DoesNotContain("-lcall_twice", arguments)
+
+[<Theory>]
+[<InlineData("{other=\"libcall_twice.a\"}", "must name a declared")>]
+[<InlineData("{call_twice=3}", "must be a non-empty path string")>]
+[<InlineData("[]", "archives to be a table")>]
+let ``explicit archive malformed declaration refuses`` (mapping: string) (reason: string) =
+    let project, _ = archiveFixture mapping
+
+    match Core.ProjectInputs.capture project with
+    | Error error -> Assert.Contains(reason, error)
+    | Ok _ -> failwith "Malformed archive declaration was accepted"
+
+[<Fact>]
+let ``explicit archive missing file refuses without search fallback`` () =
+    let project, archive = archiveFixture "{call_twice=\"libcall_twice.a\"}"
+    File.Delete archive
+
+    match Core.ProjectInputs.capture project with
+    | Error reason -> Assert.Contains("Explicit archive input refused", reason)
+    | Ok _ -> failwith "Missing archive was accepted"
+
+[<Fact>]
+let ``explicit dependency archive refuses instead of silently dropping its input`` () =
+    let project, _ = archiveFixture "{}"
+    let dependency = Path.Combine(Path.GetDirectoryName project, "Dependency.fidproj")
+
+    File.WriteAllText(
+        dependency,
+        "[package]\nname=\"Dependency\"\n[compilation]\ntarget=\"library\"\n[link]\nlibraries=[\"call_twice\"]\narchives={call_twice=\"libcall_twice.a\"}\n"
+    )
+
+    File.AppendAllText(project, "[dependencies]\nDependency={path=\"Dependency.fidproj\"}\n")
+
+    match Core.ProjectInputs.capture project with
+    | Error reason -> Assert.Contains("Dependency archive declarations are unsupported", reason)
+    | Ok _ -> failwith "Dependency archive input was silently dropped"
+
+[<Fact>]
+let ``explicit archive change during the link attempt refuses`` () =
+    let project, archive = archiveFixture "{call_twice=\"libcall_twice.a\"}"
+    let snapshot = Core.ProjectInputs.capture project |> good
+
+    let options =
+        { Core.Types.Pipeline.NativeLinkOptions.Empty with
+            Archives = Core.ProjectInputs.archives snapshot
+        }
+
+    let root = Composer.Hosting.ManagedTools.create ()
+    let mutable attempted = false
+
+    let owner =
+        { root with
+            Start =
+                fun _ ->
+                    attempted <- true
+                    File.AppendAllText(archive, "changed-during-link")
+                    Error "deliberate controlled link attempt; no native tool launched"
+        }
+
+    let result =
+        BackEnd.LLVM.Codegen.linkObjects
+            owner
+            [ "held-object.o" ]
+            (Path.Combine(Path.GetDirectoryName project, "held-output"))
+            "x86_64-unknown-linux-gnu"
+            Core.Types.Dialects.DeploymentMode.Freestanding
+            (Set.singleton "call_twice")
+            options
+            []
+
+    Assert.True attempted
+
+    match result with
+    | Error reason -> Assert.Contains("Explicit archive inputs changed", reason)
+    | Ok _ -> failwith "Archive change during linking was accepted"
+
+    root.RetireAsync() |> Async.RunSynchronously |> good
+
+[<Fact>]
+let ``explicit archive link consumes its frozen bytes across source ABA`` () =
+    let project, archive = archiveFixture "{call_twice=\"libcall_twice.a\"}"
+    let original = File.ReadAllBytes archive
+    let snapshot = Core.ProjectInputs.capture project |> good
+
+    let options =
+        { Core.Types.Pipeline.NativeLinkOptions.Empty with
+            Archives = Core.ProjectInputs.archives snapshot
+        }
+
+    let root = Composer.Hosting.ManagedTools.create ()
+    let mutable attempted = false
+
+    let owner =
+        { root with
+            Start =
+                fun request ->
+                    attempted <- true
+                    File.AppendAllText(archive, "temporary-source-change")
+
+                    let arguments =
+                        match request.Arguments with
+                        | Composer.Hosting.ToolArguments.Arguments values -> values
+                        | Composer.Hosting.ToolArguments.CommandLine _ -> failwith "Archive link unexpectedly used a command-line string"
+
+                    let linked =
+                        arguments
+                        |> List.find (fun path -> path.EndsWith(".a", StringComparison.Ordinal))
+
+                    Assert.NotEqual<string>(archive, linked)
+                    Assert.Equal<byte>(original, File.ReadAllBytes linked)
+                    File.WriteAllBytes(archive, original)
+                    Error "deliberate controlled snapshot link attempt"
+        }
+
+    let result =
+        BackEnd.LLVM.Codegen.linkObjects
+            owner
+            [ "held-object.o" ]
+            (Path.Combine(Path.GetDirectoryName project, "held-output"))
+            "x86_64-unknown-linux-gnu"
+            Core.Types.Dialects.DeploymentMode.Freestanding
+            (Set.singleton "call_twice")
+            options
+            []
+
+    Assert.True attempted
+
+    match result with
+    | Error reason -> Assert.Contains("deliberate controlled snapshot link attempt", reason)
+    | Ok _ -> failwith "Controlled link attempt unexpectedly produced an artifact"
+
+    Core.ProjectInputs.validateCurrent snapshot |> good
+    root.RetireAsync() |> Async.RunSynchronously |> good
+
+[<Fact>]
+let ``explicit archive change before run refuses before process launch`` () =
+    let project, archive = archiveFixture "{call_twice=\"libcall_twice.a\"}"
+    let snapshot = Core.ProjectInputs.capture project |> good
+    let directory = Path.GetDirectoryName project
+    // A held accepted-state fixture exercises the execution validator only;
+    // it does not assert source discharge, ELF admission or native execution.
+    let artifact = Path.Combine(directory, "held-artifact")
+    File.WriteAllBytes(artifact, [| 1uy |])
+
+    let accepted: Core.IncrementalBuild.Accepted =
+        {
+            Generation = 1L
+            SourceVersion = Core.ProjectInputs.identity snapshot
+            ArtifactPath = artifact
+            ArtifactSha256 =
+                File.ReadAllBytes artifact
+                |> System.Security.Cryptography.SHA256.HashData
+                |> Convert.ToHexString
+            ObjectManifest = ""
+            Witnesses =
+                {
+                    Changed = []
+                    Retained = []
+                    Retired = []
+                    WitnessedNodes = Map.empty
+                }
+            CompiledObjects = []
+            ReusedObjects = []
+            RetiredObjects = []
+        }
+
+    let mutable launched = false
+
+    use session =
+        new Core.IncrementalBuild.Session(
+            Path.Combine(directory, "run"),
+            (fun _ ->
+                launched <- true
+                false)
+        )
+
+    let held =
+        typeof<Core.IncrementalBuild.Session>
+            .GetFields(
+                System.Reflection.BindingFlags.Instance
+                ||| System.Reflection.BindingFlags.NonPublic
+            )
+        |> Array.filter (fun field -> field.FieldType = typeof<Core.IncrementalBuild.Accepted option>)
+        |> Array.exactlyOne
+
+    held.SetValue(session, Some accepted)
+    File.AppendAllText(archive, "changed-before-run")
+
+    let result =
+        session.RunValidatedAsync([], (fun _ -> Core.ProjectInputs.validateCurrent snapshot), CancellationToken.None)
+        |> await
+
+    Assert.False launched
+    Assert.True session.Current.IsNone
+
+    match result with
+    | Error reason -> Assert.Contains("changed", reason)
+    | Ok _ -> failwith "Changed archive launched the held artifact"
+
 [<Fact>]
 let ``diagnostic capture is demanded after reservation and precedes every native proof tool`` () =
     let directory, source, _, options = fixture ()

@@ -16,6 +16,7 @@ type Snapshot = private {
     Files: FileReceipt list
     Sources: string list
     Options: FidprojOptions
+    Archives: Core.Types.Pipeline.NativeArchiveInput list
 }
 
 let private hash (bytes: byte array) = SHA256.HashData bytes |> Convert.ToHexString
@@ -29,34 +30,93 @@ let private receipt path =
     { Path = path; Sha256 = hash bytes; TextSha256 = reader.ReadToEnd() |> textHash }
 
 let identity snapshot = snapshot.Identity
+let archives snapshot = snapshot.Archives
+let dependencies snapshot =
+    (snapshot.Files |> List.map _.Path) @ (snapshot.Archives |> List.map _.Path) |> List.distinct
 
 let capture projectPath =
     try
         let projectPath = normalize projectPath
         let options = FidprojLoader.load projectPath |> need
-        let resolved = SourceResolver.getSourcesAndLibraries options |> Result.mapError SourceResolutionError.format |> need
+
+        let resolved =
+            SourceResolver.getSourcesAndLibraries options
+            |> Result.mapError SourceResolutionError.format
+            |> need
+
         let rec manifests seen (options: FidprojOptions) =
             let path = normalize options.ProjectPath
-            if Set.contains path seen then seen
+
+            if Set.contains path seen then
+                seen
             else
                 let dependencies =
-                    (options.Dependencies |> List.choose _.Path) @
-                    (options.AlloyPath |> Option.toList) @ (options.PlatformPath |> Option.toList)
-                    |> List.map normalize |> List.distinct
-                dependencies |> List.fold (fun state dependency ->
-                    if Set.contains dependency state then state
-                    else FidprojLoader.load dependency |> need |> manifests state) (Set.add path seen)
+                    (options.Dependencies |> List.choose _.Path)
+                    @ (options.AlloyPath |> Option.toList)
+                    @ (options.PlatformPath |> Option.toList)
+                    |> List.map normalize
+                    |> List.distinct
+
+                dependencies
+                |> List.fold
+                    (fun state dependency ->
+                        if Set.contains dependency state then
+                            state
+                        else
+                            FidprojLoader.load dependency |> need |> manifests state)
+                    (Set.add path seen)
+
         let sources = resolved.SourcePaths |> List.map normalize
-        let files = Set.union (Set.ofList sources) (manifests Set.empty options) |> Set.toList |> List.map receipt
+
+        let files =
+            Set.union (Set.ofList sources) (manifests Set.empty options)
+            |> Set.toList
+            |> List.map receipt
+
+        let archives =
+            BackEnd.LLVM.Codegen.resolveArchives resolved.LinkedLibraries options.LinkedArchives
+            |> need
         // Lengths frame arbitrary paths and lists without printer truncation.
         let frame (values: string list) =
-            values |> List.map (fun value -> string value.Length + ":" + value) |> String.concat ""
+            values
+            |> List.map (fun value -> string value.Length + ":" + value)
+            |> String.concat ""
+
+        let components =
+            [
+                "project-inputs-v1"
+                projectPath
+                frame sources
+                files |> List.map (fun file -> frame [ file.Path; file.Sha256 ]) |> frame
+            ]
+
         let identity =
-            frame [ "project-inputs-v1"; projectPath; frame sources
-                    files |> List.map (fun file -> frame [file.Path; file.Sha256]) |> frame ] |> textHash
-        Ok { Identity = identity; ProjectPath = projectPath; Files = files; Sources = sources
-             Options = { options with LinkedLibraries = resolved.LinkedLibraries } }
-    with error -> Error ("Project input snapshot refused: " + error.Message)
+            (if archives.IsEmpty then
+                 components
+             else
+                 "project-inputs-archives-v1" :: components
+                 @ [
+                     archives
+                     |> List.map (fun input -> frame [ input.Library; input.Path; input.Sha256 ])
+                     |> frame
+                 ])
+            |> frame
+            |> textHash
+
+        Ok
+            {
+                Identity = identity
+                ProjectPath = projectPath
+                Files = files
+                Sources = sources
+                Options =
+                    { options with
+                        LinkedLibraries = resolved.LinkedLibraries
+                    }
+                Archives = archives
+            }
+    with error ->
+        Error("Project input snapshot refused: " + error.Message)
 
 let validateCurrent snapshot =
     capture snapshot.ProjectPath
@@ -82,6 +142,9 @@ let validateChecked snapshot (project: ProjectCheckResult) =
 let write path snapshot =
     let receipt (file: FileReceipt) =
         J.object [ "Path", J.text file.Path; "Sha256", J.text file.Sha256; "TextSha256", J.text file.TextSha256 ]
+    let archive (input: Core.Types.Pipeline.NativeArchiveInput) =
+        J.object ["Library",J.text input.Library;"Path",J.text input.Path;"Sha256",J.text input.Sha256]
     J.object [ "schema", J.integer 1; "sourceVersion", J.text snapshot.Identity; "project", J.text snapshot.ProjectPath
-               "sourcesInCheckOrder", J.list J.text snapshot.Sources; "files", J.list receipt snapshot.Files ]
+               "sourcesInCheckOrder", J.list J.text snapshot.Sources; "files", J.list receipt snapshot.Files
+               "archives", J.list archive snapshot.Archives ]
     |> J.pretty |> fun text -> File.WriteAllText(path, text)
