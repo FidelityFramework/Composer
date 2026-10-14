@@ -19,6 +19,114 @@ let private temporary name =
     Directory.CreateDirectory directory |> ignore
     directory
 
+[<Theory>]
+[<InlineData(true)>]
+[<InlineData(false)>]
+let ``artifact receipt projection retains conditional premise evidence or ordinary empty account`` conditional =
+    // This is a projection-only receipt, granting no solver or artifact authority.
+    let tool: Core.Types.WitnessArtifacts.ProofTool =
+        {
+            Executable = "projection-only"
+            Sha256 = "tool-hash"
+            Version = "test"
+            Arguments = [ "--test" ]
+        }
+
+    let evidence: Core.Types.WitnessArtifacts.ProofStageEvidence =
+        {
+            Invocation = Guid.NewGuid()
+            Stage = "psg"
+            InputSha256 = "source-input"
+            QuerySha256 = "source-query"
+            Tools = [ tool ]
+            Outcomes =
+                [
+                    {
+                        Anchor = "foreign-claim"
+                        Source = "test.clef:1:1"
+                        Verdict = "unsat"
+                    }
+                ]
+            StandardOutput = "unsat\n"
+            StandardError = ""
+        }
+
+    let premise =
+        { evidence with
+            Stage = "psg-premises"
+            InputSha256 = "premise-query"
+            QuerySha256 = "premise-query"
+            Outcomes =
+                [
+                    {
+                        Anchor = "foreign-claim"
+                        Source = "test.clef:1:1"
+                        Verdict = "sat"
+                    }
+                ]
+            StandardOutput = "sat\n"
+        }
+
+    let premises = if conditional then [ premise ] else []
+
+    let receipt: ArtifactReceipt =
+        {
+            Invocation = evidence.Invocation
+            Stage = "projection-only"
+            Scope = "no artifact admission"
+            ArtifactSha256 = "artifact"
+            PortableMlirSha256 = "portable"
+            RuntimeMlirSha256 = "runtime"
+            SourceQuerySha256 = evidence.QuerySha256
+            MlirInputSha256 = "mlir-input"
+            MlirQuerySha256 = "mlir-query"
+            SourceEvidence = evidence
+            SourcePremises = premises
+            MlirEvidence = { evidence with Stage = "mlir" }
+            ComposerSha256 = "composer"
+            CcsSha256 = "ccs"
+            Rocq =
+                {
+                    Tool = tool
+                    SourcePath = "none"
+                    ObjectPath = "none"
+                    SourceSha256 = "none"
+                    ObjectSha256 = "none"
+                    StandardOutput = ""
+                    StandardError = ""
+                }
+            Claims = [||]
+            Origins = [||]
+            SolverOnlyAnchors = [||]
+            UnmaterializedLiterals = [||]
+            ForeignExtents = [||]
+            Theorems = [||]
+            Assumptions = [||]
+            WritableEnvironments = [||]
+            WritableRegions = [||]
+            LoweredEnvironments = [||]
+            RuntimeSnapshots = [||]
+            LoweredSnapshots = [||]
+        }
+
+    let encoded = encodeReceipt receipt
+    let rows = encoded |> J.field "SourcePremises" |> J.asArray
+    Assert.Equal(premises.Length, rows.Length)
+
+    for expected, actual in List.zip premises rows do
+        Assert.Equal(Core.ProofEvidenceJson.stage expected |> J.pretty, actual |> J.pretty)
+
+    Assert.Equal(
+        "unsat",
+        encoded
+        |> J.field "SourceEvidence"
+        |> J.field "Outcomes"
+        |> J.asArray
+        |> List.head
+        |> J.field "Verdict"
+        |> J.asText
+    )
+
 let private context output =
     {NativeTools=Composer.Hosting.ManagedTools.create();Timing=Core.Timing.silent();OutputPath=output;IntermediatesDir=None
      TargetTripleOverride=Some "x86_64-unknown-linux-gnu";TargetPointerBits=Some 64;TargetCpu=None

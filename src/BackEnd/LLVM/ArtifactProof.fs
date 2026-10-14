@@ -757,6 +757,7 @@ type ArtifactReceipt = {
     MlirInputSha256:string
     MlirQuerySha256:string
     SourceEvidence:ProofStageEvidence
+    SourcePremises:ProofStageEvidence list
     MlirEvidence:ProofStageEvidence
     ComposerSha256:string
     CcsSha256:string
@@ -832,6 +833,7 @@ let encodeReceipt (value: ArtifactReceipt) =
                "RuntimeMlirSha256", J.text value.RuntimeMlirSha256; "SourceQuerySha256", J.text value.SourceQuerySha256
                "MlirInputSha256", J.text value.MlirInputSha256; "MlirQuerySha256", J.text value.MlirQuerySha256
                "SourceEvidence", Core.ProofEvidenceJson.stage value.SourceEvidence; "MlirEvidence", Core.ProofEvidenceJson.stage value.MlirEvidence
+               "SourcePremises", J.list Core.ProofEvidenceJson.stage value.SourcePremises
                "ComposerSha256", J.text value.ComposerSha256; "CcsSha256", J.text value.CcsSha256; "Rocq", rocq value.Rocq
                "Claims", J.array claim value.Claims; "Origins", J.array origin value.Origins
                "SolverOnlyAnchors", J.array J.text value.SolverOnlyAnchors; "UnmaterializedLiterals", J.array literal value.UnmaterializedLiterals
@@ -886,7 +888,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
             {Invocation=plan.Source.Evidence.Invocation;Stage="elf-rocq";Scope=(if plan.Snapshot.IsSome then "Linux AMD64 ELF immutable byte source, same-activation stack snapshot and bounded write; structural LLVM correspondence and finite Rocq bounds; complete selected-section accounting" elif plan.Environment.IsSome then "Linux AMD64 ELF static strings and closed scalar-copy program environments; current source/portable/LLVM/ELF correspondence and complete selected-section accounting" else "Linux AMD64 ELF static string pool and complete bounded-write origin correspondence; whole selected-section bytes accounted")
              ArtifactSha256=image.Sha256;PortableMlirSha256=textHash plan.Input.Text;RuntimeMlirSha256=textHash runtimeText
              SourceQuerySha256=plan.Source.Evidence.QuerySha256;MlirInputSha256=plan.Mlir.Evidence.InputSha256;MlirQuerySha256=plan.Mlir.Evidence.QuerySha256
-             SourceEvidence=plan.Source.Evidence;MlirEvidence=plan.Mlir.Evidence
+             SourceEvidence=plan.Source.Evidence;SourcePremises=plan.Source.Premises;MlirEvidence=plan.Mlir.Evidence
              ComposerSha256=fileHash typeof<BackEndInput>.Assembly.Location;CcsSha256=fileHash typeof<Clef.Compiler.PSGSaturation.SemanticGraph.Types.SemanticGraph>.Assembly.Location;Rocq=checkedProof
              Claims=plan.Claims |> List.mapi (fun ordinal (info,_) -> {Anchor=info.Id;Source=info.Source;Theorem=sprintf "claim_%d" ordinal}) |> List.toArray
              Origins=plan.Writes |> List.map (fun write -> {Site=NodeId.value write.Site;Origin=NodeId.value write.Origin;Entry=write.Entry;Count=number write.Count;Extent=number write.Extent;Anchor=write.Anchor}) |> List.toArray
