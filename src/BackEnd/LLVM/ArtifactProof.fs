@@ -49,6 +49,7 @@ type Plan = private {
     Writes: WriteOrigin list
     Environment: EnvironmentArtifacts.Plan option
     Snapshot: EnvironmentArtifacts.SnapshotPlan option
+    NativeEntry: EnvironmentArtifacts.NativeEntryPlan option
 }
 
 let private sameKeys (left: Map<_,_>) (right: Map<_,_>) = Set.ofSeq left.Keys = Set.ofSeq right.Keys
@@ -67,11 +68,12 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let publication = graph.Emission
         let boundary, callable, memory, storage = publication.Boundary, publication.Callable, publication.Memory, publication.Storage
         require (catalog.Units |> List.forall (fun unit -> not unit.HasOpaqueTargetContent)) "Unsupported artifact family: opaque source target content"
+        let nativeEntry = EnvironmentArtifacts.prepareNativeEntry input
         let environment = EnvironmentArtifacts.prepare input
         let snapshot = EnvironmentArtifacts.prepareSnapshot input
         let snapshotSites = snapshot |> Option.map EnvironmentArtifacts.snapshotSites |> Option.defaultValue Set.empty
-        require (input.WritableStorage.IsEmpty || environment.IsSome) "Unsupported artifact family: writable program storage"
-        require (storage.Lazies.IsEmpty && storage.Sequences.IsEmpty && (storage.ProgramStorage.Entries.IsEmpty || environment.IsSome))
+        require (input.WritableStorage.IsEmpty || environment.IsSome || nativeEntry.IsSome) "Unsupported artifact family: writable program storage"
+        require (storage.Lazies.IsEmpty && storage.Sequences.IsEmpty && (storage.ProgramStorage.Entries.IsEmpty || environment.IsSome || nativeEntry.IsSome))
             "Unsupported artifact family: lazy, sequence or program allocation"
         for KeyValue(site, operation) in memory.Operations do
             let unsupported=
@@ -212,6 +214,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         // when the graph has no pool, before permitting artifact extraction.
         for dimension in expectedDimensions.Values do expectedMemory.Add dimension
         environment |> Option.iter (EnvironmentArtifacts.memory >> List.iter expectedMemory.Add)
+        nativeEntry |> Option.iter (EnvironmentArtifacts.nativeEntryMemory >> List.iter expectedMemory.Add)
         snapshot |> Option.iter (EnvironmentArtifacts.snapshotMemory >> List.iter expectedMemory.Add)
         let actualMemory=all |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
         let remaining=ResizeArray<MemRefOp>(expectedMemory)
@@ -227,7 +230,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 invalidOp (sprintf "Unsupported required artifact memory or opaque target form: %A" operation)
             | MLIROp.GlobalArray _ when snapshot |> Option.exists (fun plan -> EnvironmentArtifacts.snapshotGlobal plan=operation) -> ()
             | MLIROp.GlobalArray _ -> invalidOp "Unsupported required artifact immutable array declaration"
-            | MLIROp.GlobalMemref(symbol, _, Some authority) when environment.IsSome && List.contains (symbol, authority) input.WritableStorage -> ()
+            | MLIROp.GlobalMemref(symbol, _, Some authority) when (environment.IsSome || nativeEntry.IsSome) && List.contains (symbol, authority) input.WritableStorage -> ()
             | MLIROp.GlobalMemref _ -> invalidOp "Unsupported required artifact writable declaration"
             | _ -> ()
         // A literal proof reads the storage rows of the literals it names. The
@@ -346,7 +349,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 require (claims |> List.filter (fun (actual,claim) -> actual=info && claim=Snapshot info) |> List.length = 1)
                     "Runtime snapshot lacks exactly one consumed current source claim")
         Ok {Input=input;Source=source;Mlir=mlir;Pool=pool;Claims=List.rev claims;SolverClaims=List.rev solverClaims
-            Unmaterialized=unmaterialized;Writes=writes;Environment=environment;Snapshot=snapshot}
+            Unmaterialized=unmaterialized;Writes=writes;Environment=environment;Snapshot=snapshot;NativeEntry=nativeEntry}
     with error -> Error("Artifact claim admission: " + error.Message)
 
 /// Addresses are ELF virtual addresses. A PIE loader's load bias and execution
@@ -774,6 +777,7 @@ type ArtifactReceipt = {
     LoweredEnvironments: EnvironmentArtifacts.LoweredEvidence array
     RuntimeSnapshots: RuntimeSnapshotEvidence array
     LoweredSnapshots: EnvironmentArtifacts.SnapshotLoweredEvidence array
+    NativeEntries: EnvironmentArtifacts.NativeEntryLoweredEvidence array
 }
 
 let encodeOmissionEvidence (value: OmissionEvidence) =
@@ -828,6 +832,14 @@ let encodeReceipt (value: ArtifactReceipt) =
                    "Read", J.integer value.Read; "Copy", J.integer value.Copy; "Increment", J.integer value.Increment
                    "LoopExit", J.integer value.LoopExit; "Write", J.integer value.Write
                    "Count", J.int64 value.Count; "ClosedPointers", J.boolean value.ClosedPointers ]
+    let nativeEntry (value: EnvironmentArtifacts.NativeEntryLoweredEvidence) =
+        J.object [ "BitcodeSha256",J.text value.BitcodeSha256; "DataLayout",J.text value.DataLayout
+                   "Symbol",J.text value.Symbol; "Binding",J.integer value.Binding; "Formation",J.integer value.Formation
+                   "Loading",J.text value.Loading; "LoadingVersion",J.text value.LoadingVersion; "LoadingSource",J.text value.LoadingSource
+                   "Import",J.text value.Import; "Startup",J.text value.Startup; "Store",J.integer value.Store; "EntryCall",J.integer value.EntryCall
+                   "ClosedStorage",J.boolean value.ClosedStorage
+                   "Reads", J.array (fun (read:EnvironmentArtifacts.NativeEntryLoweredRead) ->
+                       J.object ["Site",J.integer read.Site;"Function",J.text read.Function;"Read",J.integer read.Read;"Calls",J.array J.integer read.Calls]) value.Reads ]
     J.object [ "Invocation", J.guid value.Invocation; "Stage", J.text value.Stage; "Scope", J.text value.Scope
                "ArtifactSha256", J.text value.ArtifactSha256; "PortableMlirSha256", J.text value.PortableMlirSha256
                "RuntimeMlirSha256", J.text value.RuntimeMlirSha256; "SourceQuerySha256", J.text value.SourceQuerySha256
@@ -841,9 +853,10 @@ let encodeReceipt (value: ArtifactReceipt) =
                "Assumptions", J.array J.text value.Assumptions; "WritableEnvironments", J.array environment value.WritableEnvironments
                "WritableRegions", J.array StorageCommitment.encodeCommitment value.WritableRegions
                "LoweredEnvironments", J.array lowered value.LoweredEnvironments
-               "RuntimeSnapshots", J.array snapshot value.RuntimeSnapshots; "LoweredSnapshots", J.array loweredSnapshot value.LoweredSnapshots ]
+               "RuntimeSnapshots", J.array snapshot value.RuntimeSnapshots; "LoweredSnapshots", J.array loweredSnapshot value.LoweredSnapshots
+               "NativeEntries", J.array nativeEntry value.NativeEntries ]
 
-let private verifyWithLowered owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (snapshotLowered: (string * EnvironmentArtifacts.SnapshotLoweredEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
+let private verifyWithLowered owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (snapshotLowered: (string * EnvironmentArtifacts.SnapshotLoweredEvidence) option) (nativeLowered: (string * EnvironmentArtifacts.NativeEntryLoweredEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
     try
         prepare plan.Input |> need |> ignore
         let checkLowered () =
@@ -859,6 +872,12 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                 require (actual=previous) "Runtime snapshot linker input changed after its checked observation"
             | None,None -> ()
             | _ -> invalidOp "Required runtime snapshot claims lack current linker-input observation"
+            match plan.NativeEntry,nativeLowered with
+            | Some entry,Some(path,previous) ->
+                let actual = EnvironmentArtifacts.verifyNativeEntryBitcode path entry |> need
+                require (actual = previous) "Native entry linker input changed after its checked observation"
+            | None,None -> ()
+            | _ -> invalidOp "Native entry storage lacks current linker-input observation"
         checkLowered ()
         let plans = StorageCommitment.plan "x86_64-unknown-linux-gnu" plan.Input.WritableStorage |> need
         let commitments = StorageCommitment.verifyNative artifact plans |> need
@@ -875,6 +894,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
         File.WriteAllText(Path.Combine(directory,"lowered.smt2"),plan.Mlir.Query)
         lowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
         snapshotLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
+        nativeLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
         let checkedProof=checkWithOwner owner executable directory proof |> need
         require (fileHash artifact=image.Sha256) "Linked artifact changed while Rocq checked its model"
         prepare plan.Input |> need |> ignore
@@ -885,7 +905,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                 {Section=section.Name;Role="trusted-foreign-"+role;Address=number(section.Address+bigint offset);Size=size
                  BytesSha256=section.Bytes |> List.skip offset |> List.take size |> List.toArray |> sha})) |> List.concat
         let receipt=
-            {Invocation=plan.Source.Evidence.Invocation;Stage="elf-rocq";Scope=(if plan.Snapshot.IsSome then "Linux AMD64 ELF immutable byte source, same-activation stack snapshot and bounded write; structural LLVM correspondence and finite Rocq bounds; complete selected-section accounting" elif plan.Environment.IsSome then "Linux AMD64 ELF static strings and closed scalar-copy program environments; current source/portable/LLVM/ELF correspondence and complete selected-section accounting" else "Linux AMD64 ELF static string pool and complete bounded-write origin correspondence; whole selected-section bytes accounted")
+            {Invocation=plan.Source.Evidence.Invocation;Stage="elf-rocq";Scope=(if plan.NativeEntry.IsSome then "Linux AMD64 ELF immutable module imported-entry slot; structural source/typed/linked-LLVM initializer and reload correspondence, exact writable symbol/extent/capacity and complete selected-section byte accounting; foreign address and behavior remain trusted" elif plan.Snapshot.IsSome then "Linux AMD64 ELF immutable byte source, same-activation stack snapshot and bounded write; structural LLVM correspondence and finite Rocq bounds; complete selected-section accounting" elif plan.Environment.IsSome then "Linux AMD64 ELF static strings and closed scalar-copy program environments; current source/portable/LLVM/ELF correspondence and complete selected-section accounting" else "Linux AMD64 ELF static string pool and complete bounded-write origin correspondence; whole selected-section bytes accounted")
              ArtifactSha256=image.Sha256;PortableMlirSha256=textHash plan.Input.Text;RuntimeMlirSha256=textHash runtimeText
              SourceQuerySha256=plan.Source.Evidence.QuerySha256;MlirInputSha256=plan.Mlir.Evidence.InputSha256;MlirQuerySha256=plan.Mlir.Evidence.QuerySha256
              SourceEvidence=plan.Source.Evidence;SourcePremises=plan.Source.Premises;MlirEvidence=plan.Mlir.Evidence
@@ -907,6 +927,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                       Space=object.Entry.Space.Name; ReservationAnchor=object.Reservation.Id }) |> List.toArray) |> Option.defaultValue [||]
              WritableRegions=List.toArray commitments
              LoweredEnvironments=lowered |> Option.map (snd >> fun value -> [|value|]) |> Option.defaultValue [||]
+             NativeEntries=nativeLowered |> Option.map (snd >> fun value -> [|value|]) |> Option.defaultValue [||]
              RuntimeSnapshots=plan.Snapshot |> Option.map (fun snapshot ->
                  let source=EnvironmentArtifacts.snapshotSource snapshot
                  let identity=EnvironmentArtifacts.snapshotIdentity snapshot
@@ -930,7 +951,7 @@ let checkWith executable directory proof =
     Composer.Hosting.ManagedTools.withOwner (fun owner -> checkWithOwner owner executable directory proof)
 
 let verifyWith executable directory runtimeText artifact plan =
-    Composer.Hosting.ManagedTools.withOwner (fun owner -> verifyWithLowered owner executable directory runtimeText artifact None None plan)
+    Composer.Hosting.ManagedTools.withOwner (fun owner -> verifyWithLowered owner executable directory runtimeText artifact None None None plan)
 
 /// Link to a same-directory provisional file. The existing output remains
 /// untouched until the exact fresh ELF and generated Rocq object are checked.
@@ -947,6 +968,7 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
         let evidence=Path.Combine(directory,Path.GetFileName(output)+".proof-"+invocation)
         let mutable lowered = None
         let mutable snapshotLowered = None
+        let mutable nativeLowered = None
         let mutable observed = false
         let observeBitcode path =
             if observed then Error "Artifact linker-input observation was invoked more than once" else
@@ -954,11 +976,12 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
                 observed <- true
                 plan.Environment |> Option.iter (fun environment -> lowered <- Some(path,EnvironmentArtifacts.verifyBitcode path environment |> need))
                 plan.Snapshot |> Option.iter (fun snapshot -> snapshotLowered <- Some(path,EnvironmentArtifacts.verifySnapshotBitcode path snapshot |> need))
+                plan.NativeEntry |> Option.iter (fun entry -> nativeLowered <- Some(path,EnvironmentArtifacts.verifyNativeEntryBitcode path entry |> need))
                 Ok ()
             with error -> Error error.Message
         try
             produce observeBitcode provisional |> need
-            let receipt=verifyWithLowered context.NativeTools executable evidence runtimeText provisional lowered snapshotLowered plan |> need
+            let receipt=verifyWithLowered context.NativeTools executable evidence runtimeText provisional lowered snapshotLowered nativeLowered plan |> need
             require (fileHash provisional=receipt.ArtifactSha256) "Verified artifact changed before publication"
             File.Move(provisional,output,true)
             Ok(NativeBinary output)

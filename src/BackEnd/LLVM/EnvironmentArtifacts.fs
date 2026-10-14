@@ -49,7 +49,7 @@ let calls plan = plan.Calls
 /// Absence of writable source objects does not admit stack/cell environments.
 /// Their operations remain outside the enclosing artifact inventory.
 let prepare (input: BackEndInput) : Plan option =
-    if input.WritableStorage.IsEmpty then None else
+    if input.WritableStorage.IsEmpty || (input.WritableStorage |> List.forall (fun (_, entry) -> match entry.Shape with ProgramStorageShape.NativeEntry _ -> true | _ -> false)) then None else
     let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
     let publication = graph.Emission
     let startup = publication.Storage.Startup |> need "Writable environment lacks its settled startup."
@@ -1359,3 +1359,426 @@ let verifySnapshotBitcode path (plan: SnapshotPlan) : Result<SnapshotLoweredEvid
             }
     with error ->
         Error("Snapshot lowered correspondence: " + error.Message)
+
+/// A native entry slot is an initialized typed entry reference, not a copied
+/// scalar closure. This account reads the existing source and typed inventory;
+/// loading admission remains owned by BoundaryAdmission/Lowering.
+type NativeEntryRead =
+    {
+        Site: NodeId
+        Function: string
+        Position: int
+        Calls: int list
+    }
+
+type NativeEntryPlan =
+    private
+        {
+            Symbol: string
+            Storage: ProgramStorageEntry
+            Formation: NodeId
+            Import: string
+            Loading: BoundaryLoading
+            Startup: string
+            Entry: string
+            Store: int
+            EntryCall: int
+            Reads: NativeEntryRead list
+            Memory: MemRefOp list
+        }
+
+type NativeEntryLoweredRead =
+    {
+        Site: int
+        Function: string
+        Read: int
+        Calls: int array
+    }
+
+type NativeEntryLoweredEvidence =
+    {
+        BitcodeSha256: string
+        DataLayout: string
+        Symbol: string
+        Binding: int
+        Formation: int
+        Loading: string
+        LoadingVersion: string
+        LoadingSource: string
+        Import: string
+        Startup: string
+        Store: int
+        EntryCall: int
+        Reads: NativeEntryLoweredRead array
+        ClosedStorage: bool
+    }
+
+let nativeEntryMemory (plan: NativeEntryPlan) = plan.Memory
+
+let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
+    let natives =
+        input.WritableStorage
+        |> List.filter (fun (_, entry) ->
+            match entry.Shape with
+            | ProgramStorageShape.NativeEntry _ -> true
+            | _ -> false)
+
+    if natives.IsEmpty then
+        None
+    else
+        require
+            (natives = input.WritableStorage)
+            "Mixed native-entry and scalar environment storage requires a separate complete correspondence."
+
+        let symbol, storage =
+            natives |> only "Only one private immutable imported-entry slot is admitted."
+
+        let binding =
+            match storage.Identity with
+            | ProgramStorageIdentity.BindingSlot node -> node
+            | _ -> invalidOp "Native entry artifact: slot is not a binding."
+
+        let formation =
+            match storage.Shape with
+            | ProgramStorageShape.NativeEntry node -> node
+            | _ -> invalidOp "Native entry artifact: slot shape changed."
+
+        let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
+        let publication = graph.Emission
+
+        require
+            (publication.Storage.ProgramStorage.Entries = Map.ofList [ storage.Identity, storage ])
+            "Native entry source inventory changed or contains unaccounted storage."
+
+        let startup =
+            publication.Storage.Startup |> need "Native entry lacks its settled startup."
+
+        let entry =
+            publication.Boundary.Entries.TryFind formation
+            |> need "Native entry lacks its exact source formation."
+
+        let imported =
+            publication.Boundary.Imports.TryFind entry.Import
+            |> need "Native entry lacks its exact import."
+
+        let loading =
+            publication.Boundary.Loading
+            |> need "Native entry lacks its selected loading premise."
+
+        require
+            (entry.Loading = loading.Identity
+             && entry.Transport.Contains binding
+             && storage.SourceType = entry.SourceType)
+            "Native entry source slot/formation/loading relation changed."
+
+        let initializer =
+            startup.Initializers
+            |> only "Native entry requires exactly one settled module initializer."
+
+        require
+            (initializer.Binding = binding
+             && initializer.Initializer = formation
+             && initializer.Ordinal = 0
+             && startup.ValueBindings = Set.singleton binding)
+            "Native entry initializer differs from the exact source startup."
+
+        let definitions =
+            input.Operations
+            |> List.choose (function
+                | MLIROp.FuncOp(FuncDef(name, _, _, body, _))
+                | MLIROp.NoUnwindFunction(FuncDef(name, _, _, body, _)) -> Some(name, body)
+                | _ -> None)
+
+        let body name =
+            definitions
+            |> List.filter (fst >> (=) name)
+            |> only "Native entry lacks one exact function definition."
+            |> snd
+
+        let entrySymbol =
+            Alex.CodeGeneration.CallableSymbols.tryBinding graph startup.SourceLambda
+            |> need "Native entry source entry lacks its callable symbol."
+
+        let start = body startup.Symbol
+        let all = input.Operations |> List.collect (Catalog.flatten >> Seq.toList)
+
+        let declared =
+            all
+            |> List.choose (function
+                | MLIROp.NativeEntrySlotDecl(name, authority, original, signature) ->
+                    Some(name, authority, original, signature)
+                | _ -> None)
+
+        let name, authority, original, signature =
+            declared |> only "Native entry typed declaration is omitted or duplicated."
+
+        require
+            (name = symbol && authority = storage && original = formation)
+            "Native entry typed declaration differs from its source slot."
+
+        let stores =
+            all
+            |> List.choose (function
+                | MLIROp.NativeEntrySlotStore(identity, original, destination, value) ->
+                    Some(identity, original, destination, value)
+                | _ -> None)
+
+        let identity, original, destination, value =
+            stores |> only "Native entry initialization store is omitted or duplicated."
+
+        let entryValues =
+            all
+            |> List.choose (function
+                | MLIROp.FuncOp(FuncConstant((V(node, _) as value), name, ty)) when
+                    node = NodeId.value formation && name = imported.Symbol && ty = signature
+                    ->
+                    Some value
+                | _ -> None)
+
+        require
+            (identity = storage.Identity
+             && original = formation
+             && value.Type = signature
+             && entryValues = [ value.SSA ])
+            "Native entry initialization store differs from its original typed formation."
+
+        let exactStore = MLIROp.NativeEntrySlotStore(identity, original, destination, value)
+
+        let store =
+            start
+            |> List.indexed
+            |> List.filter (snd >> (=) exactStore)
+            |> only "Native entry initialization store is outside its source startup."
+            |> fst
+
+        let entryCall =
+            start
+            |> List.indexed
+            |> List.choose (fun (index, op) ->
+                match op with
+                | MLIROp.FuncOp(FuncCall(_, name, [])) when name = entrySymbol -> Some index
+                | _ -> None)
+            |> only "Native entry startup lacks one source-entry call."
+
+        require (store < entryCall) "Native entry is read before its startup initializer store."
+
+        let reads =
+            definitions
+            |> List.collect (fun (name, operations) ->
+                operations
+                |> List.indexed
+                |> List.choose (fun (position, op) ->
+                    match op with
+                    | MLIROp.NativeEntrySlotLoad(identity, original, address, result) ->
+                        let site =
+                            match result.SSA with
+                            | V(site, _) -> NodeId site
+                            | _ -> invalidOp "Native entry reload has no source occurrence."
+
+                        require
+                            (identity = storage.Identity
+                             && original = formation
+                             && result.Type = signature
+                             && entry.Transport.Contains site
+                             && name = entrySymbol)
+                            "Native entry reload differs from its source slot/entry transport."
+
+                        let calls =
+                            operations
+                            |> List.indexed
+                            |> List.choose (fun (index, op) ->
+                                match op with
+                                | MLIROp.FuncOp(FuncCallIndirect(_, callee, _)) when callee = result.SSA ->
+                                    Some index
+                                | _ -> None)
+
+                        require
+                            (not calls.IsEmpty && List.forall ((<) position) calls)
+                            "Native entry reload has no following exact indirect invocation."
+
+                        Some
+                            {
+                                Site = site
+                                Function = name
+                                Position = position
+                                Calls = calls
+                            }
+                    | _ -> None))
+
+        let uses =
+            graph.SourceReadings.BindingUses
+            |> Map.toList
+            |> List.choose (fun (site, contract) -> if contract.Binding = binding then Some site else None)
+            |> Set.ofList
+
+        require
+            (not reads.IsEmpty
+             && Set.ofList (List.map (fun (read: NativeEntryRead) -> read.Site) reads) = uses)
+            "Native entry source read inventory is omitted, duplicated or changed."
+
+        let typedLoads =
+            all
+            |> List.filter (function
+                | MLIROp.NativeEntrySlotLoad _ -> true
+                | _ -> false)
+
+        require (typedLoads.Length = reads.Length) "Native entry has a reload outside the admitted source function."
+
+        let memory =
+            all
+            |> List.choose (function
+                | MLIROp.MemRefOp(GetGlobal(_, name, _) as op) when name = symbol -> Some op
+                | _ -> None)
+
+        require (memory.Length = reads.Length + 1) "Native entry address inventory differs from initializer/reloads."
+
+        Some
+            {
+                Symbol = symbol
+                Storage = storage
+                Formation = formation
+                Import = imported.Symbol
+                Loading = loading
+                Startup = startup.Symbol
+                Entry = entrySymbol
+                Store = store
+                EntryCall = entryCall
+                Reads = reads
+                Memory = memory
+            }
+
+/// This establishes structural correspondence of the actual linked bitcode.
+/// The foreign function's address, behavior and loader guarantees remain assumptions.
+let verifyNativeEntryBitcode path (plan: NativeEntryPlan) : Result<NativeEntryLoweredEvidence, string> =
+    try
+        let image = EnvironmentLLVM.observe path |> Result.defaultWith invalidOp
+
+        let fn name =
+            image.Functions
+            |> List.filter (fun row -> row.Symbol = name)
+            |> only "Native entry lowered function is absent or duplicated."
+
+        let pointer =
+            image.PointerGlobals
+            |> List.filter (fun row -> row.Symbol = plan.Symbol)
+            |> only "Native entry lowered pointer global is absent or duplicated."
+
+        require
+            (pointer.Type.Kind = 12
+             && pointer.Alignment = plan.Storage.Alignment
+             && not pointer.Constant
+             && pointer.AddressSpace = 0u
+             && pointer.NullInitializer
+             && pointer.Linkage = 0
+             && pointer.Visibility = 1)
+            "Native entry lowered pointer global type, initializer, alignment or linkage changed."
+
+        let startup, implementation = fn plan.Startup, fn plan.Entry
+
+        let all =
+            image.Functions
+            |> List.collect (fun fn -> fn.Instructions |> List.map (fun row -> fn.Symbol, row))
+
+        let stores =
+            all
+            |> List.filter (fun (_, row) ->
+                row.Opcode = 28
+                && List.contains (EnvironmentLLVM.Global plan.Symbol) row.Operands)
+
+        let functionName, store =
+            stores
+            |> only "Native entry lowered initialization store is absent or duplicated."
+
+        require
+            (functionName = plan.Startup
+             && store.Block = 0
+             && store.Operands = [ EnvironmentLLVM.Global plan.Import; EnvironmentLLVM.Global plan.Symbol ]
+             && store.Alignment = plan.Storage.Alignment
+             && (store.MemoryType |> Option.exists (fun ty -> ty.Kind = 12)))
+            "Native entry lowered initialization store changed its source entry or pointer slot."
+
+        let entry =
+            startup.Instructions
+            |> List.filter (fun row -> row.Opcode = 45 && row.Callee = Some plan.Entry)
+            |> only "Native entry lowered startup lacks one source-entry call."
+
+        require
+            (entry.Block = 0 && store.Index < entry.Index)
+            "Native entry lowered source entry precedes initialization."
+
+        let loads =
+            implementation.Instructions
+            |> List.filter (fun row -> row.Opcode = 27 && row.Operands = [ EnvironmentLLVM.Global plan.Symbol ])
+
+        require (loads.Length = plan.Reads.Length) "Native entry lowered reload inventory is omitted or duplicated."
+
+        let reads =
+            List.zip plan.Reads loads
+            |> List.map (fun (source, load) ->
+                require
+                    (load.Alignment = plan.Storage.Alignment
+                     && (load.MemoryType |> Option.exists (fun ty -> ty.Kind = 12)))
+                    "Native entry lowered reload changed its pointer type or alignment."
+
+                let calls =
+                    implementation.Instructions
+                    |> List.filter (fun row ->
+                        row.Opcode = 45 && row.CallTarget = Some(EnvironmentLLVM.Computed load.Index))
+
+                require
+                    (calls.Length = source.Calls.Length
+                     && (calls
+                         |> List.forall (fun row -> row.Block = load.Block && load.Index < row.Index)))
+                    "Native entry lowered reload has a missing or changed following indirect invocation."
+
+                let consumers =
+                    implementation.Instructions
+                    |> List.filter (fun row -> row.Operands |> List.contains (EnvironmentLLVM.Computed load.Index))
+
+                require (consumers.IsEmpty) "Native entry lowered entry value escapes its exact indirect call targets."
+
+                {
+                    Site = NodeId.value source.Site
+                    Function = source.Function
+                    Read = load.Index
+                    Calls = calls |> List.map _.Index |> List.toArray
+                })
+
+        let allowed =
+            Set.ofList (
+                (plan.Startup, store.Index)
+                :: (loads |> List.map (fun row -> plan.Entry, row.Index))
+            )
+
+        for name, instruction in all do
+            if instruction.Operands |> List.contains (EnvironmentLLVM.Global plan.Symbol) then
+                require
+                    (allowed.Contains(name, instruction.Index))
+                    "Native entry lowered slot address escapes the closed initialization/reload inventory."
+
+        require
+            (not (List.contains plan.Symbol image.GlobalReferences))
+            "Native entry lowered slot address escapes through a global initializer."
+
+        {
+            BitcodeSha256 = image.Sha256
+            DataLayout = image.DataLayout
+            Symbol = plan.Symbol
+            Binding =
+                (match plan.Storage.Identity with
+                 | ProgramStorageIdentity.BindingSlot site -> NodeId.value site
+                 | _ -> invalidOp "Native entry binding changed")
+            Formation = NodeId.value plan.Formation
+            Loading = plan.Loading.Contract.Identity
+            LoadingVersion = plan.Loading.Contract.Version
+            LoadingSource = plan.Loading.Contract.Source
+            Import = plan.Import
+            Startup = plan.Startup
+            Store = store.Index
+            EntryCall = entry.Index
+            Reads = List.toArray reads
+            ClosedStorage = true
+        }
+        |> Ok
+    with error ->
+        Error("Native entry lowered correspondence: " + error.Message)

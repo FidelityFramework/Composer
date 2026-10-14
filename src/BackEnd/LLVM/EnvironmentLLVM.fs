@@ -38,7 +38,15 @@ type Instruction = {
 type Block = { Index: int; Instructions: int list; Terminator: int; Successors: int list }
 type Function = { Symbol: string; ParameterCount: int; Blocks: int; Instructions: Instruction list; ControlFlow: Block list }
 type ByteGlobal = { Symbol: string; Bytes: byte list; Alignment: int; Constant: bool }
-type Image = { Sha256: string; DataLayout: string; Functions: Function list; GlobalReferences: string list; ByteGlobals: ByteGlobal list }
+/// Actual pointer-valued global storage; neither functionhood nor residence is inferred.
+type PointerGlobal = {
+    Symbol: string; Alignment: int; Constant: bool; AddressSpace: uint32
+    NullInitializer: bool; Linkage: int; Visibility: int; Type: MemoryType
+}
+type Image = {
+    Sha256: string; DataLayout: string; Functions: Function list
+    GlobalReferences: string list; ByteGlobals: ByteGlobal list; PointerGlobals: PointerGlobal list
+}
 
 module private C =
     [<Literal>]
@@ -69,6 +77,14 @@ module private C =
     extern nativeint LLVMGetNextGlobal(nativeint value)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMGetInitializer(nativeint value)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGlobalGetValueType(nativeint value)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern int LLVMIsNull(nativeint value)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern int LLVMGetLinkage(nativeint value)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern int LLVMGetVisibility(nativeint value)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern int LLVMIsGlobalConstant(nativeint value)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
@@ -216,6 +232,16 @@ let observe path : Result<Image, string> =
                 Marshal.Copy(data, bytes, 0, bytes.Length)
                 Some { Symbol = name value; Bytes = List.ofArray bytes; Alignment = int(C.LLVMGetAlignment value)
                        Constant = C.LLVMIsGlobalConstant value <> 0 })
+            let pointerGlobals = chain (C.LLVMGetFirstGlobal llvmModule) C.LLVMGetNextGlobal |> List.choose (fun value ->
+                let ty = C.LLVMGlobalGetValueType value
+                if C.LLVMGetTypeKind ty <> 12 then None else
+                let initializer = C.LLVMGetInitializer value
+                Some { Symbol = name value; Alignment = int(C.LLVMGetAlignment value)
+                       Constant = C.LLVMIsGlobalConstant value <> 0
+                       AddressSpace = C.LLVMGetPointerAddressSpace(C.LLVMTypeOf value)
+                       NullInitializer = initializer <> 0n && C.LLVMIsNull initializer <> 0
+                       Linkage = C.LLVMGetLinkage value; Visibility = C.LLVMGetVisibility value
+                       Type = memoryType ty })
             let functions = chain (C.LLVMGetFirstFunction llvmModule) C.LLVMGetNextFunction |> List.choose (fun fn ->
                 let blocks = chain (C.LLVMGetFirstBasicBlock fn) C.LLVMGetNextBasicBlock
                 if blocks.IsEmpty then None else
@@ -267,6 +293,8 @@ let observe path : Result<Image, string> =
                                               Predecessor = blockId (C.LLVMGetIncomingBlock(instruction, uint32 ordinal)) }]
                                     else []
                       MemoryType = if opcode = 26 then Some(memoryType (C.LLVMGetAllocatedType instruction))
+                                   elif opcode = 27 then Some(memoryType (C.LLVMTypeOf instruction))
+                                   elif opcode = 28 then Some(memoryType (C.LLVMTypeOf(C.LLVMGetOperand(instruction, 0u))))
                                    elif opcode = 29 then Some(memoryType (C.LLVMGetGEPSourceElementType instruction)) else None
                       AddressSpace = if (opcode = 26 || opcode = 29) && C.LLVMGetTypeKind(C.LLVMTypeOf instruction) = 12 then
                                          Some(C.LLVMGetPointerAddressSpace(C.LLVMTypeOf instruction))
@@ -275,7 +303,8 @@ let observe path : Result<Image, string> =
                       Comparison = if opcode = 42 then Some(C.LLVMGetICmpPredicate instruction) else None })
                 Some { Symbol = name fn; ParameterCount = parameters.Count; Blocks = blocks.Length; Instructions = rows; ControlFlow = controlFlow })
             if hash path <> before then invalidOp "Bitcode changed during observation."
-            Ok { Sha256 = before; DataLayout = layout; Functions = functions; GlobalReferences = references; ByteGlobals = byteGlobals }
+            Ok { Sha256 = before; DataLayout = layout; Functions = functions; GlobalReferences = references
+                 ByteGlobals = byteGlobals; PointerGlobals = pointerGlobals }
         finally
             if error <> 0n then C.LLVMDisposeMessage error
             if llvmModule <> 0n then C.LLVMDisposeModule llvmModule

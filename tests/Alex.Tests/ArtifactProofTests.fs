@@ -107,9 +107,11 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
             LoweredEnvironments = [||]
             RuntimeSnapshots = [||]
             LoweredSnapshots = [||]
+            NativeEntries = [||]
         }
 
     let encoded = encodeReceipt receipt
+    Assert.Empty(encoded |> J.field "NativeEntries" |> J.asArray)
     let rows = encoded |> J.field "SourcePremises" |> J.asArray
     Assert.Equal(premises.Length, rows.Length)
 
