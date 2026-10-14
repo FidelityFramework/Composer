@@ -1516,6 +1516,7 @@ let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
                 path
                 |> List.tryPick (fun breadcrumb ->
                     Alex.CodeGeneration.CallableSymbols.tryBinding graph breadcrumb.Parent
+                    |> Option.filter (fun name -> definitions |> List.exists (fun (symbol, _) -> symbol = name))
                     |> Option.map (fun name -> breadcrumb.Parent, name))
                 |> need "Native entry occurrence lacks its containing source callable.")
             |> List.distinct
@@ -1630,8 +1631,6 @@ let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
         let helperNames =
             reads |> List.map _.Function |> List.filter ((<>) entrySymbol) |> List.distinct
 
-        require (helperNames.Length <= 1) "Native entry supports only one closed ordinary helper from source main."
-
         let helpers =
             helperNames
             |> List.collect (fun helper ->
@@ -1660,7 +1659,6 @@ let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
                     |> Seq.toList
 
                 require (not sourceCalls.IsEmpty) "Native entry helper is disconnected from source main."
-                require (sourceCalls.Length = 1) "Native entry supports exactly one source main-to-helper invocation."
                 let entryBody = body entrySymbol
 
                 sourceCalls
@@ -1688,6 +1686,11 @@ let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
                         Callee = helper
                         Position = position
                     }))
+            |> List.sortBy (fun call -> call.Caller, call.Position)
+
+        require
+            ((helpers |> List.map _.Site |> List.distinct |> List.length) = helpers.Length)
+            "Native entry helper source invocation is duplicated."
 
         let observedHelperCalls =
             definitions
@@ -1811,14 +1814,19 @@ let verifyNativeEntryBitcode path (plan: NativeEntryPlan) : Result<NativeEntryLo
 
         let helperCalls =
             plan.Helpers
-            |> List.groupBy (fun call -> call.Caller, call.Callee)
-            |> List.collect (fun ((caller, callee), expected) ->
+            |> List.groupBy _.Caller
+            |> List.collect (fun (caller, expected) ->
+                let expected = expected |> List.sortBy _.Position
+                let callees = plan.Helpers |> List.map _.Callee |> Set.ofList
                 let actual =
                     (fn caller).Instructions
-                    |> List.filter (fun row -> row.Opcode = 45 && row.Callee = Some callee)
+                    |> List.filter (fun row -> row.Opcode = 45 && (row.Callee |> Option.exists callees.Contains))
+                    |> List.sortBy _.Index
 
                 require
-                    (actual.Length = expected.Length && List.forall (fun (row: EnvironmentLLVM.Instruction) -> row.Block = 0) actual)
+                    (actual.Length = expected.Length
+                     && List.forall (fun (row: EnvironmentLLVM.Instruction) -> row.Block = 0) actual
+                     && (actual |> List.map _.Callee) = (expected |> List.map (fun call -> Some call.Callee)))
                     "Native entry lowered helper call inventory is omitted or changed."
 
                 List.zip expected actual
@@ -1845,7 +1853,7 @@ let verifyNativeEntryBitcode path (plan: NativeEntryPlan) : Result<NativeEntryLo
                     (actual.Length = expected.Length)
                     "Native entry lowered reload inventory is omitted or duplicated."
 
-                List.zip expected actual)
+                List.zip (expected |> List.sortBy _.Position) (actual |> List.sortBy _.Index))
 
         let reads =
             loads
