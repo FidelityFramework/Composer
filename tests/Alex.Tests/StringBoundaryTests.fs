@@ -115,8 +115,8 @@ let ``constructed string comparison retracts when admitted snapshot authority di
     let graph=checkedGraph "fromBytes"
     let domain=graph.Edges |> List.choose(fun edge ->
         match edge.Role with EdgeRole.BoundaryDomain domain -> Some domain | _ -> None) |> Assert.Single
-    let snapshot=Assert.Single domain.StringComparisonSnapshots
-    let copy=Assert.Single domain.StringComparisonCopies
+    let snapshot=Assert.Single domain.StringBorrowSnapshots
+    let copy=Assert.Single domain.StringBorrowCopies
     Assert.Equal(snapshot.Snapshot,copy.Site)
     let retained edge =
         match missing,edge.Role with
