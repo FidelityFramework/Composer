@@ -149,6 +149,7 @@ let private implementation (prior: State option) (input: BackEndInput) (context:
         Directory.CreateDirectory directory |> ignore
         let realized =
             IntrinsicWriteRealization.realize context input
+            |> Result.bind (Lowering.realizeEntryStorage context)
             |> Result.bind (RequirementRealization.realize (RequirementRealization.selectRuntime context target)) |> need
         let objects = partition input realized catalog.Regions |> List.map (fun (region, operations) ->
             let text = Alex.Generation.serialize input.PointerBits input.ModuleName operations

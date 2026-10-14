@@ -33,6 +33,7 @@ let private implementation : BackEnd = {
             | None -> Core.Utilities.IntermediateWriter.scratchPath "output.ll"
 
         IntrinsicWriteRealization.realize ctx witnessed
+        |> Result.bind (Lowering.realizeEntryStorage ctx)
         |> Result.bind (RequirementRealization.realize (RequirementRealization.selectRuntime ctx targetTriple))
         |> Result.bind (fun realized ->
             // Keep the portable artifact intact. Runtime realization is a

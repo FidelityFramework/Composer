@@ -223,6 +223,219 @@ let private loadingFixture () =
         Calls = Map.ofList [ call.Site, call ]
     }
 
+// Stipulated typed storage projection only; source publication and proof
+// discharge are separate gates. This exercises the actual target owner.
+let private entryStorageInput () =
+    let id value = Fidelity.PSG.NodeId value
+    let boundary = loadingFixture ()
+    let entry = boundary.Entries[id 1]
+
+    let storage: Fidelity.PSG.ProgramStorageEntry =
+        {
+            Identity = Fidelity.PSG.ProgramStorageIdentity.BindingSlot(id 6)
+            SourceType = entry.SourceType
+            Shape = Fidelity.PSG.ProgramStorageShape.NativeEntry entry.Formation
+            Bytes = 8
+            Alignment = 8
+            SpaceNode = id 12
+            Space =
+                {
+                    Name = "program"
+                    Kind = "ram"
+                    Capacity = 4096L
+                    Alignment = 8
+                    Granularity = 8
+                    Growth = "fixed"
+                    Access = "rw"
+                    Base = None
+                    Notes = ""
+                    MapKind = ""
+                    Since = ""
+                    Until = ""
+                }
+            Participants = Set.ofList [ id 1; id 6; id 12 ]
+        }
+
+    let signature = TFunc([ TInt(IntWidth 64) ], [ TInt(IntWidth 64) ])
+    let container = TMemRefStatic(8, TInt(IntWidth 8))
+    let address = { SSA = V(30, 0); Type = container }
+    let value = { SSA = V(1, 0); Type = signature }
+    let loaded = { SSA = V(6, 0); Type = signature }
+
+    let operations =
+        [
+            MLIROp.GlobalMemref("entrySlot", container, Some storage)
+            MLIROp.NativeEntrySlotDecl("entrySlot", storage, id 1, signature)
+            MLIROp.FuncOp(BoundaryFuncDecl boundary.Imports[id 2])
+            MLIROp.FuncOp(
+                FuncDef(
+                    "initialize",
+                    [],
+                    [],
+                    [
+                        MLIROp.FuncOp(FuncConstant(value.SSA, "labs", signature))
+                        MLIROp.MemRefOp(GetGlobal(address.SSA, "entrySlot", container))
+                        MLIROp.NativeEntrySlotStore(storage.Identity, id 1, address, value)
+                        MLIROp.FuncOp(Return [])
+                    ],
+                    FuncVisibility.Private
+                )
+            )
+            MLIROp.FuncOp(
+                FuncDef(
+                    "invoke",
+                    [],
+                    [ TInt(IntWidth 64) ],
+                    [
+                        MLIROp.MemRefOp(GetGlobal(address.SSA, "entrySlot", container))
+                        MLIROp.NativeEntrySlotLoad(storage.Identity, id 1, address, loaded)
+                        MLIROp.ArithOp(ConstI(V(32, 0), 5L, TInt(IntWidth 64)))
+                        MLIROp.FuncOp(
+                            FuncCallIndirect(
+                                [
+                                    {
+                                        SSA = V(33, 0)
+                                        Type = TInt(IntWidth 64)
+                                    }
+                                ],
+                                loaded.SSA,
+                                [
+                                    {
+                                        SSA = V(32, 0)
+                                        Type = TInt(IntWidth 64)
+                                    }
+                                ]
+                            )
+                        )
+                        MLIROp.FuncOp(
+                            Return
+                                [
+                                    {
+                                        SSA = V(33, 0)
+                                        Type = TInt(IntWidth 64)
+                                    }
+                                ]
+                        )
+                    ],
+                    FuncVisibility.Public
+                )
+            )
+        ]
+
+    let empty = Fidelity.PSG.Revision.empty "entry-storage-unit"
+
+    let program =
+        { empty.Emission.Storage.ProgramStorage with
+            Entries = Map.ofList [ storage.Identity, storage ]
+        }
+
+    let slots =
+        { empty.Emission.Storage with
+            SlotAuthorities = Set.singleton (id 6)
+            ProgramStorage = program
+        }
+
+    let emission =
+        { empty.Emission with
+            Boundary = boundary
+            Storage = slots
+        }
+
+    let revision = { empty with Emission = emission }
+
+    let catalog: Core.Types.WitnessArtifacts.Catalog =
+        {
+            Scope = Alex.Correspondence.beginWholeGraphWitness revision
+            Activation = Core.Types.WitnessArtifacts.CheckedProgramStartup
+            Units = []
+            Regions = []
+            Proof = None
+        }
+
+    {
+        Operations = operations
+        PointerBits = Ok 64
+        ModuleName = None
+        Text = ""
+        WritableStorage = [ "entrySlot", storage ]
+        Catalog = Some catalog
+    }
+
+[<Fact>]
+let ``native entry slot target preserves typed value through stock pointer lowering`` () =
+    let realized =
+        BackEnd.LLVM.Lowering.realizeEntryStorage (context "unused") (entryStorageInput ())
+        |> good
+
+    Assert.Contains("llvm.store", realized.Text)
+    Assert.Contains("llvm.load", realized.Text)
+    Assert.Contains("builtin.unrealized_conversion_cast", realized.Text)
+    Assert.DoesNotContain("__clef_native_entry_slot_", realized.Text)
+    Assert.DoesNotContain("memref<", realized.Text)
+    let directory = temporary "entry-storage"
+
+    let source, output =
+        Path.Combine(directory, "target.mlir"), Path.Combine(directory, "target.ll")
+
+    File.WriteAllText(source, realized.Text)
+
+    BackEnd.LLVM.Lowering.lowerToLLVM source output "x86_64-unknown-linux-gnu" (Some 64)
+    |> good
+
+    let llvm = File.ReadAllText output
+    Assert.Contains("store ptr @labs", llvm)
+    Assert.Contains("load ptr", llvm)
+    Assert.DoesNotContain("inttoptr", llvm)
+    Assert.DoesNotContain("ptrtoint", llvm)
+
+[<Theory>]
+[<InlineData("withdrawal", "source inventory and typed slot declarations disagree")>]
+[<InlineData("initializer", "exactly one source initializer store")>]
+[<InlineData("entry", "a reload lost its exact slot, entry transport or native signature")>]
+[<InlineData("signature", "typed storage signature differs")>]
+[<InlineData("escape", "escaped compiler storage placeholder")>]
+[<InlineData("solver", "native storage placeholder occurs inside a solver container")>]
+let ``native entry slot target refuses incomplete or escaped typed account`` defect reason =
+    let input = entryStorageInput ()
+
+    let rec change operation =
+        match operation, defect with
+        | MLIROp.NativeEntrySlotDecl _, "withdrawal"
+        | MLIROp.NativeEntrySlotStore _, "withdrawal"
+        | MLIROp.NativeEntrySlotLoad _, "withdrawal"
+        | MLIROp.NativeEntrySlotStore _, "initializer" -> []
+        | MLIROp.NativeEntrySlotLoad(identity, _, source, result), "entry" ->
+            [ MLIROp.NativeEntrySlotLoad(identity, Fidelity.PSG.NodeId 99, source, result) ]
+        | MLIROp.NativeEntrySlotDecl(name, storage, entry, _), "signature" ->
+            [ MLIROp.NativeEntrySlotDecl(name, storage, entry, TFunc([], [])) ]
+        | MLIROp.FuncOp(FuncDef(name, args, results, body, visibility)), _ ->
+            [
+                MLIROp.FuncOp(FuncDef(name, args, results, List.collect change body, visibility))
+            ]
+        | _ -> [ operation ]
+
+    let operations = input.Operations |> List.collect change
+
+    let operations =
+        if defect = "escape" then
+            MLIROp.FuncOp(FuncCall([], "__clef_native_entry_slot_store_6", []))
+            :: operations
+        else
+            operations
+
+    let input =
+        if defect = "solver" then
+            { input with
+                Operations = [ MLIROp.SMTOp(SMTSolver operations) ]
+                WritableStorage = []
+            }
+        else
+            { input with Operations = operations }
+
+    match BackEnd.LLVM.Lowering.realizeEntryStorage (context "unused") input with
+    | Error actual -> Assert.Contains(reason, actual)
+    | Ok _ -> failwithf "Incomplete target entry storage was admitted: %s" defect
+
 let private checkLoading boundary ctx =
     let owner =
         typeof<BackEndInput>.Assembly.GetType("BackEnd.LLVM.BoundaryAdmission", true)
