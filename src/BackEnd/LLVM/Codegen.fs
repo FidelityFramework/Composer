@@ -120,7 +120,13 @@ let private linkArguments target mode libraries (options: NativeLinkOptions) inp
     @ (libraries |> Set.toList |> List.map (fun name -> "-l" + name))
     @ endFiles
 
-let compileToNativeWithOwnedArtifactObserver owner
+/// Project source-owned immutable declarations without inferring storage facts.
+let immutableStorage operations =
+    operations |> List.choose (function
+        | Alex.Dialects.Core.Types.MLIROp.GlobalArray(name, _, authority) -> Some(name, authority)
+        | _ -> None)
+
+let compileToNativeWithOwnedSourceObserver owner
     (observeBitcode: string -> Result<unit, string>)
     (llvmPath: string)
     (outputPath: string)
@@ -130,7 +136,8 @@ let compileToNativeWithOwnedArtifactObserver owner
     (linkOptions: NativeLinkOptions)
     (cpu: string option)
     (storage: (string * Fidelity.PSG.ProgramStorageEntry) list)
-    (pool: Fidelity.PSG.StaticStringPool option) : Result<unit, string> =
+    (pool: Fidelity.PSG.StaticStringPool option)
+    (immutable: (string * Fidelity.PSG.MemoryArrayLiteralWitness) list) : Result<unit, string> =
     try
         if not (elfTarget targetTriple) then
             Error (sprintf "The direct LLVM backend currently emits ELF. Target %s requires a separate LLD PE/COFF, Mach-O or Wasm link profile." targetTriple)
@@ -159,7 +166,7 @@ let compileToNativeWithOwnedArtifactObserver owner
             // This verifies and serializes IR without running an optimization pipeline.
             // Keep the bitcode beside retained LLVM IR for inspecting the exact LLD input.
             run owner "opt" ["-mtriple=" + targetTriple; "-passes=no-op-module"; llvmPath; "-o"; bitcodePath]
-            |> Result.bind (fun () -> StorageCommitment.realizeBitcodeWithOwnedPool owner bitcodePath plans pool)
+            |> Result.bind (fun () -> StorageCommitment.realizeBitcodeWithOwnedObjects owner bitcodePath plans pool immutable)
             |> Result.bind (fun () -> observeBitcode bitcodePath)
             |> Result.bind (fun () -> run owner "ld.lld" arguments)
             |> Result.bind (fun () -> StorageCommitment.verifyNative outputPath plans)
@@ -171,6 +178,9 @@ let compileToNativeWithOwnedArtifactObserver owner
 
 /// Existing isolated backend callers retain their interface. Production artifact
 /// publication supplies its observer for the exact target-filled linker input.
+let compileToNativeWithOwnedArtifactObserver owner observer llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage pool =
+    compileToNativeWithOwnedSourceObserver owner observer llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage pool []
+
 let compileToNativeWithArtifactObserver observer llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage pool =
     Composer.Hosting.ManagedTools.withOwner (fun owner -> compileToNativeWithOwnedArtifactObserver owner observer llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage pool)
 
@@ -189,20 +199,23 @@ let compileToNative llvmPath outputPath targetTriple deploymentMode externLibrar
 /// Keeping both permits a fresh combined-module proof without repeating llc.
 type ObjectFiles = { ObjectPath: string; BitcodePath: string }
 
-let compileToObject owner (llvmPath: string) (objectPath: string) targetTriple cpu storage pool =
+let compileToObjectWithImmutable owner (llvmPath: string) (objectPath: string) targetTriple cpu storage pool immutable =
     try
         if not (elfTarget targetTriple) then Error "Region object generation currently requires an ELF target"
         else
             let plans = StorageCommitment.plan targetTriple storage |> Result.defaultWith failwith
             let bitcode = Path.ChangeExtension(llvmPath, ".bc")
             run owner "opt" ["-mtriple=" + targetTriple; "-passes=no-op-module"; llvmPath; "-o"; bitcode]
-            |> Result.bind (fun () -> StorageCommitment.realizeBitcodeWithOwnedPool owner bitcode plans pool)
+            |> Result.bind (fun () -> StorageCommitment.realizeBitcodeWithOwnedObjects owner bitcode plans pool immutable)
             |> Result.bind (fun () ->
                 run owner "llc" (["-filetype=obj"; "-O=0"; "-relocation-model=pic"; "-mtriple=" + targetTriple]
                            @ (cpu |> Option.map (fun value -> ["-mcpu=" + value]) |> Option.defaultValue [])
                            @ [bitcode; "-o"; objectPath]))
             |> Result.map (fun () -> { ObjectPath = objectPath; BitcodePath = bitcode })
     with error -> Error ("Region object generation failed: " + error.Message)
+
+let compileToObject owner llvmPath objectPath targetTriple cpu storage pool =
+    compileToObjectWithImmutable owner llvmPath objectPath targetTriple cpu storage pool []
 
 let combineBitcode owner bitcodePaths outputPath =
     if List.isEmpty bitcodePaths then Error "No current region bitcode inputs"

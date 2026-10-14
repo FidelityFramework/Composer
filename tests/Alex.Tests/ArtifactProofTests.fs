@@ -312,3 +312,37 @@ let ``no pool still checks actual ELF sections while required array storage refu
     match prepare array with
     | Error reason -> Assert.Contains("Unsupported required artifact memory operation",reason)
     | Ok _ -> failwith "Array storage disappeared into an empty string-pool proof"
+
+[<Fact>]
+let ``runtime snapshot immutable ELF source keeps exact bytes and readonly residence`` () =
+    let source:BackEnd.LLVM.EnvironmentArtifacts.SnapshotSourceObject=
+        {Site=Fidelity.PSG.NodeId 125;Symbol="runtime_bytes";Bytes=[195uy;169uy];Alignment=2}
+    let image:ObservedImage=
+        {Sha256="current-artifact";Sections=[{Name=".rodata";Address=4096I;Offset=0;Bytes=source.Bytes;Flags=2UL}]
+         Loads=[{Address=4096I;MemorySize=2I;Offset=0I;FileSize=2I;Flags=4UL}]
+         Pool=Some{Symbol=source.Symbol;Section=0;Address=4096I;Offset=0;Size=2}}
+    verifyImmutableSourceObject source image |> good
+
+[<Theory>]
+[<InlineData("bytes", "initializer bytes")>]
+[<InlineData("extent", "identity or extent")>]
+[<InlineData("symbol", "identity or extent")>]
+[<InlineData("alignment", "alignment")>]
+[<InlineData("section-write", "section is writable or executable")>]
+[<InlineData("section-exec", "section is writable or executable")>]
+[<InlineData("load-write", "load is writable or executable")>]
+[<InlineData("missing", "no actual immutable ELF source object")>]
+let ``runtime snapshot refuses changed immutable ELF source account`` defect expected =
+    let source:BackEnd.LLVM.EnvironmentArtifacts.SnapshotSourceObject=
+        {Site=Fidelity.PSG.NodeId 125;Symbol="runtime_bytes";Bytes=[195uy;169uy];Alignment=2}
+    let section:ObservedSection={Name=".rodata";Address=4096I;Offset=0;Bytes=source.Bytes;Flags=2UL}
+    let load:ObservedLoad={Address=4096I;MemorySize=2I;Offset=0I;FileSize=2I;Flags=4UL}
+    let placed:ObservedPool={Symbol=source.Symbol;Section=0;Address=4096I;Offset=0;Size=2}
+    let image:ObservedImage=
+        {Sha256="current-artifact"
+         Sections=[match defect with "bytes" -> {section with Bytes=[195uy;168uy]} | "section-write" -> {section with Flags=3UL} | "section-exec" -> {section with Flags=6UL} | "alignment" -> {section with Address=4097I} | _ -> section]
+         Loads=[match defect with "load-write" -> {load with Flags=6UL} | "alignment" -> {load with Address=4097I} | _ -> load]
+         Pool=match defect with "missing" -> None | "symbol" -> Some{placed with Symbol="other"} | "extent" -> Some{placed with Size=1} | "alignment" -> Some{placed with Address=4097I} | _ -> Some placed}
+    match verifyImmutableSourceObject source image with
+    | Error reason -> Assert.Contains(expected,reason)
+    | Ok () -> failwith "Changed source ELF account acquired runtime snapshot authority"

@@ -195,6 +195,24 @@ let checkMemoryProgramWithRepresentations (additional: NumericRepresentation lis
 
 let checkMemoryProgram source path = checkMemoryProgramWithRepresentations [] source path
 
+/// The artifact snapshot controls extend this fixture's declared memory authority
+/// with the same explicit Linux write contract used by the source borrow owner.
+let checkMemoryWriteProgram source path =
+    let platform = { memoryPlatform with RuntimeModel = Some RuntimeModel.Libc }
+    let authority =
+        (memoryAuthority platform)
+            .Replace("Runtime=\"freestanding\"", "Runtime=\"libc\"")
+            .Replace("type PlatformDescription =", "type Contract = { Floor: int; AtMost: string }\ntype Endpoint = { Name: string; Location: string; Address: string; Contracts: Contract array }\ntype BoundarySurface = { Endpoints: Endpoint array }\ntype PlatformDescription =")
+            .Replace("ProgramLifetime: ProgramLifetimeSpaces option }", "ProgramLifetime: ProgramLifetimeSpaces option; Surfaces: BoundarySurface array }")
+            .Replace("let description =", "let write = { Name=\"write\"; Location=\"syscall-number\"; Address=\"1\"; Contracts=[| { Floor = -4095; AtMost=\"count\" } |] }\nlet description =")
+            .Replace("Mutable=None } }", "Mutable=None }; Surfaces=[| { Endpoints=[| write |] } |] }")
+    let parse text file =
+        match Clef.Compiler.NativeService.parseStringWithDefaults text file with
+        | Clef.Compiler.NativeService.ParseSuccess input -> input
+        | Clef.Compiler.NativeService.ParseError errors -> failwithf "Memory-write source did not parse: %A" errors
+    Clef.Compiler.NativeService.checkParsedInputsWithPlatform
+        [parse authority "memory-authority.clef"; parse source path] (Some platform)
+
 let private checkedPrograms =
     programs |> List.map (fun (name, source) -> name, lazy (
         let checkedSource = checkMemoryProgram source ("memory-" + name + ".clef")

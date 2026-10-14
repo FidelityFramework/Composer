@@ -55,7 +55,7 @@ let private implementation : BackEnd = {
                 ArtifactProof.publishObserved witnessed runtimeText ctx (fun observeBitcode provisional ->
                     let pool=(Alex.Correspondence.graph witnessed.Catalog.Value.Scope).StaticStringPool
                     timePhase ctx.Timing "BackEnd.Link" "Linking provisional native binary" (fun () ->
-                        Codegen.compileToNativeWithOwnedArtifactObserver ctx.NativeTools observeBitcode llPath provisional targetTriple ctx.DeploymentMode ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool)))
+                        Codegen.compileToNativeWithOwnedSourceObserver ctx.NativeTools observeBitcode llPath provisional targetTriple ctx.DeploymentMode ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool (Codegen.immutableStorage witnessed.Operations))))
 }
 
 /// Current source/witness ownership is validated before target realization.

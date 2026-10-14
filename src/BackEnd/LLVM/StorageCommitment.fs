@@ -120,8 +120,8 @@ module private LLVM =
 
 /// Work on the actual target-filled bitcode, using the installed LLVM C API.
 /// No LLVM/MLIR text substitution supplies layout or symbol correspondence.
-let realizeBitcodeWithOwnedPool owner (path: string) (plans: RegionPlan list) (pool: StaticStringPool option) =
-    if plans.IsEmpty && pool.IsNone then Ok () else
+let realizeBitcodeWithOwnedObjects owner (path: string) (plans: RegionPlan list) (pool: StaticStringPool option) (immutable: (string * MemoryArrayLiteralWitness) list) =
+    if plans.IsEmpty && pool.IsNone && immutable.IsEmpty then Ok () else
     try
         let mutable major, minor, patch = 0u, 0u, 0u
         LLVM.LLVMGetVersion(&major, &minor, &patch)
@@ -154,28 +154,53 @@ let realizeBitcodeWithOwnedPool owner (path: string) (plans: RegionPlan list) (p
                     LLVM.LLVMSetLinkage(globalValue, 0)
                     LLVM.LLVMSetVisibility(globalValue, 1)
                     LLVM.LLVMSetUnnamedAddress(globalValue, 0)
-            match pool with
-            | None -> ()
-            | Some pool ->
-                let globalValue=LLVM.LLVMGetNamedGlobal(llvmModule,pool.Symbol)
-                if globalValue=0n || LLVM.LLVMIsDeclaration globalValue<>0 then
-                    failwithf "Admitted immutable pool '%s' is absent from target bitcode" pool.Symbol
-                if LLVM.LLVMIsGlobalConstant globalValue=0 then failwith "Admitted immutable pool became writable"
-                if LLVM.LLVMABISizeOfType(targetData,LLVM.LLVMGlobalGetValueType globalValue)<>uint64 pool.Size then
-                    failwith "Target pool extent differs from its admitted source inventory"
-                if not(List.contains (LLVM.LLVMGetLinkage globalValue) [8;9]) then
-                    failwith "Immutable pool has unexpected nonlocal linkage"
+            // Pools and literal arrays share one retention inventory and one
+            // llvm.used list. Neither becomes an exported source declaration.
+            let retained =
+                (pool |> Option.map (fun value -> value.Symbol, int64 value.Size, None) |> Option.toList)
+                @ (immutable |> List.map (fun (name, entry) ->
+                    if entry.Initializers.IsNone then failwithf "Immutable source object '%s' has no source initializer" name
+                    match entry.Residence with
+                    | MemoryResidence.ImmutableProgram _ -> ()
+                    | _ -> failwithf "Immutable source object '%s' has no immutable program residence" name
+                    if entry.Length <= 0 || entry.ElementBytes <= 0 || entry.Initializers.Value.Length <> entry.Length then
+                        failwithf "Immutable source object '%s' has inconsistent source extent" name
+                    name, int64 entry.Length * int64 entry.ElementBytes, Some entry.Alignment))
+            if retained |> List.map (fun (name, _, _) -> name) |> List.distinct |> List.length <> retained.Length then
+                failwith "Immutable source symbols are not unique"
+            if not retained.IsEmpty then
                 if LLVM.LLVMGetNamedGlobal(llvmModule,"llvm.used")<>0n then
-                    failwith "Immutable pool retention requires a joint inventory for an existing llvm.used list"
+                    failwith "Immutable retention requires a joint inventory for an existing llvm.used list"
+                let globals = retained |> List.map (fun (name, size, alignment) ->
+                    if size <= 0 then failwithf "Immutable source object '%s' has no positive extent" name
+                    let globalValue = LLVM.LLVMGetNamedGlobal(llvmModule, name)
+                    if globalValue = 0n || LLVM.LLVMIsDeclaration globalValue <> 0 then
+                        failwithf "Admitted immutable object '%s' is absent from target bitcode" name
+                    if LLVM.LLVMIsGlobalConstant globalValue = 0 then failwithf "Admitted immutable object '%s' became writable" name
+                    let valueType = LLVM.LLVMGlobalGetValueType globalValue
+                    if LLVM.LLVMABISizeOfType(targetData, valueType) <> uint64 size then
+                        failwithf "Target immutable extent differs from source inventory '%s'" name
+                    alignment |> Option.iter (fun required ->
+                        if required <= 0 || LLVM.LLVMABIAlignmentOfType(targetData, valueType) > uint32 required then
+                            failwithf "Target ABI alignment exceeds immutable source storage '%s'" name)
+                    if not (List.contains (LLVM.LLVMGetLinkage globalValue) [8;9]) then
+                        failwithf "Immutable object '%s' has unexpected nonlocal linkage" name
+                    globalValue, alignment)
                 // LLVM private linkage suppresses the symbol table entry.
                 // Internal + llvm.used keeps exact local artifact identity;
-                // it neither exports the pool nor changes its readonly data.
-                LLVM.LLVMSetLinkage(globalValue,8)
-                LLVM.LLVMSetVisibility(globalValue,0)
-                LLVM.LLVMSetUnnamedAddress(globalValue,0)
-                let pointerType=LLVM.LLVMTypeOf globalValue
-                let used=LLVM.LLVMAddGlobal(llvmModule,LLVM.LLVMArrayType2(pointerType,1UL),"llvm.used")
-                LLVM.LLVMSetInitializer(used,LLVM.LLVMConstArray2(pointerType,[|globalValue|],1UL))
+                // it neither exports these objects nor changes readonly bytes.
+                globals |> List.iter (fun (globalValue, alignment) ->
+                    LLVM.LLVMSetLinkage(globalValue,8)
+                    LLVM.LLVMSetVisibility(globalValue,0)
+                    LLVM.LLVMSetUnnamedAddress(globalValue,0)
+                    alignment |> Option.iter (uint32 >> fun value -> LLVM.LLVMSetAlignment(globalValue, value)))
+                let values = globals |> List.map fst |> List.toArray
+                let pointerType = LLVM.LLVMTypeOf values[0]
+                if values |> Array.exists (fun value -> LLVM.LLVMTypeOf value <> pointerType) then
+                    failwith "Immutable retention requires one target pointer address space"
+                let count = uint64 values.Length
+                let used=LLVM.LLVMAddGlobal(llvmModule,LLVM.LLVMArrayType2(pointerType,count),"llvm.used")
+                LLVM.LLVMSetInitializer(used,LLVM.LLVMConstArray2(pointerType,values,count))
                 LLVM.LLVMSetLinkage(used,7)
                 LLVM.LLVMSetSection(used,"llvm.metadata")
             if error <> 0n then LLVM.LLVMDisposeMessage error; error <- 0n
@@ -189,6 +214,9 @@ let realizeBitcodeWithOwnedPool owner (path: string) (plans: RegionPlan list) (p
             if buffer <> 0n then LLVM.LLVMDisposeMemoryBuffer buffer
             LLVM.LLVMContextDispose context
     with error -> Error("LLVM storage realization failed: " + error.Message)
+
+let realizeBitcodeWithOwnedPool owner path plans pool =
+    realizeBitcodeWithOwnedObjects owner path plans pool []
 
 let realizeBitcodeWithPool path plans pool =
     Composer.Hosting.ManagedTools.withOwner (fun owner -> realizeBitcodeWithOwnedPool owner path plans pool)

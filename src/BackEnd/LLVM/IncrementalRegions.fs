@@ -142,7 +142,7 @@ let private implementation (prior: State option) (input: BackEndInput) (context:
                 Lowering.lowerToLLVMWithOwner context.NativeTools mlir llvm target context.TargetPointerBits |> need
                 let storage, pool =
                     if region.Region.Flavor = WitnessRegionKind.Common then input.WritableStorage, revision.StaticStringPool else [], None
-                let files = Codegen.compileToObject context.NativeTools llvm (Path.Combine(unitDirectory, "module.o")) target context.TargetCpu storage pool |> need
+                let files = Codegen.compileToObjectWithImmutable context.NativeTools llvm (Path.Combine(unitDirectory, "module.o")) target context.TargetCpu storage pool (Codegen.immutableStorage operations) |> need
                 { Identity = region.Region.Identity; Key = key; SourceFingerprint = region.Region.Fingerprint
                   PortableSha256 = portableHash; ObjectPath = files.ObjectPath; ObjectSha256 = fileHash files.ObjectPath
                   BitcodePath = files.BitcodePath; BitcodeSha256 = fileHash files.BitcodePath; Reused = false })

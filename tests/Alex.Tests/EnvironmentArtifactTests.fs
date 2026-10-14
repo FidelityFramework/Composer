@@ -5,6 +5,7 @@ open System.IO
 open System.Diagnostics
 open Fidelity.Data.JSON
 module J = Core.JsonEncoding
+module Snapshot = BackEnd.LLVM.EnvironmentArtifacts
 open Xunit
 open Fidelity.PSG
 open Alex.Dialects.Core.Types
@@ -27,6 +28,32 @@ let private witnessed project =
 
 let private sample = lazy (witnessed projectPath)
 
+let private snapshotInput = lazy (
+    let source = "module RuntimeSnapshotArtifact\n[<EntryPoint>]\nlet main _ =\n    let input = [| 195; 169 |]\n    let text = String.fromBytes input\n    let _ = Sys.write 1 text.Bytes text.Length\n    0\n"
+    let checkedSource = MemoryWitnessTests.checkMemoryWriteProgram source "snapshot-artifact.clef"
+    let errors = checkedSource.Diagnostics |> List.filter (fun diagnostic ->
+        Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity diagnostic =
+            Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
+    Assert.Empty errors
+    let revision = Fixtures.publish checkedSource.Graph
+    let sourceProof = Core.ProofDispatch.dischargeSource revision None |> good
+    let input, _ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> good
+    let catalog = input.Catalog.Value
+    let proof = catalog.Proof.Value
+    let mlir = Core.ProofDispatch.dischargeMlir proof None |> good
+    { input with Catalog = Some { catalog with Proof = Some { proof with Mlir = Some mlir } } })
+
+[<Fact>]
+let ``runtime snapshot artifact retains complete source and typed memory accounts`` () =
+    let input = snapshotInput.Value
+    let plan = Snapshot.prepareSnapshot input |> Option.get
+    Assert.Equal(2L, (Snapshot.snapshotIdentity plan).Count)
+    Assert.Equal<byte list>([0xC3uy; 0xA9uy], (Snapshot.snapshotSource plan).Bytes)
+    Assert.Equal(5, (Snapshot.snapshotClaims plan).Count)
+    Assert.True((Snapshot.snapshotSites plan).Count > 5)
+    Assert.True((Snapshot.snapshotMemory plan).Length > 10)
+    BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+
 [<Fact>]
 let ``scalar program environments have production artifact correspondence`` () =
     let graph, input = sample.Value
@@ -48,6 +75,28 @@ let private altered (input: BackEndInput) change =
     let text = Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value operations
     let catalog = Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions operations text input.WritableStorage |> good
     { input with Operations = operations; Text = text; Catalog = Some catalog }
+
+[<Theory>]
+[<InlineData("allocation", "memory inventory is incomplete")>]
+[<InlineData("global", "immutable array inventory differs")>]
+let ``runtime snapshot artifact refuses incomplete or changed typed memory`` (defect, reason) =
+    let input = snapshotInput.Value
+    let mutable reached = false
+    let refusal = Assert.ThrowsAny<System.Exception>(fun () ->
+      let changed = altered input (function
+        | MLIROp.MemRefOp(MemRefOp.AllocaDynamic _) when defect = "allocation" ->
+            reached <- true
+            MLIROp.ArithOp(ArithOp.ConstI(Alex.Traversal.Values.undefined, 0L, TInt(IntWidth 8)))
+        | MLIROp.GlobalArray(symbol, shape, literal) when defect = "global" ->
+            reached <- true
+            let values = literal.Initializers.Value |> List.map (function
+                | NativeLiteral.Int(195L, kind) -> NativeLiteral.Int(194L, kind)
+                | value -> value)
+            MLIROp.GlobalArray(symbol, shape, {literal with Initializers = Some values})
+        | operation -> operation)
+      Snapshot.prepareSnapshot changed |> ignore)
+    Assert.True reached
+    Assert.Contains(reason, refusal.Message)
 
 [<Theory>]
 [<InlineData("allocation")>]
@@ -95,6 +144,152 @@ let private run executable arguments =
     let stdout, stderr = output.GetAwaiter().GetResult(), errors.GetAwaiter().GetResult()
     Assert.True(child.ExitCode = 0, sprintf "%s exited %d: %s" executable child.ExitCode stderr)
     stdout
+
+// Only intermediate LLVM is produced here. Native publication/execution belongs
+// to the controller's current-artifact session gate.
+let private snapshotLowered = lazy (
+    let input = snapshotInput.Value
+    let plan = Snapshot.prepareSnapshot input |> Option.get
+    let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts/snapshot-artifact", Guid.NewGuid().ToString("N")))
+    Directory.CreateDirectory directory |> ignore
+    let context: BackEndContext =
+        { NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent(); OutputPath = Path.Combine(directory, "unused"); IntermediatesDir = Some directory
+          TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64; TargetCpu = None
+          PlatformOS = Some "linux"; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc
+          DeploymentMode = Core.Types.Dialects.Console; EmitIntermediateOnly = true
+          ExternLibraries = Set.empty; NativeLink = NativeLinkOptions.Empty
+          EmbeddedTarget = None; XtensaTarget = None; Deploy = false }
+    BackEnd.LLVM.Pipeline.backend.Compile input context |> good |> ignore
+    let llvm = Directory.GetFiles(directory, "*.ll") |> Assert.Single
+    let bitcode = Path.Combine(directory, "actual.bc")
+    run "opt" ["-mtriple=x86_64-unknown-linux-gnu"; "-passes=no-op-module"; llvm; "-o"; bitcode] |> ignore
+    let evidence = Snapshot.verifySnapshotBitcode bitcode plan |> good
+    input, plan, directory, File.ReadAllText llvm, evidence)
+
+[<Fact>]
+let ``runtime snapshot artifact checks actual LLVM copy completion and byte source`` () =
+    let _, plan, _, _, evidence = snapshotLowered.Value
+    Assert.Equal((Snapshot.snapshotIdentity plan).Count, evidence.Count)
+    Assert.True evidence.ClosedPointers
+    Assert.True(evidence.Initialization < evidence.Read && evidence.Read < evidence.Copy && evidence.Copy < evidence.Increment)
+    Assert.NotEmpty evidence.CheckerSha256
+    Assert.NotEmpty evidence.ObserverLibrarySha256
+
+[<Fact>]
+let ``runtime snapshot rendered actual ordinal facts pass Rocq`` () =
+    let input, snapshot, directory, _, evidence = snapshotLowered.Value
+    let plan = BackEnd.LLVM.ArtifactProof.prepare input |> good
+    let source = Snapshot.snapshotSource snapshot
+    // Only the ordinal evidence is actual lowered LLVM here. This synthetic
+    // section exercises rendering; it does not establish linked ELF admission.
+    let image:BackEnd.LLVM.ArtifactProof.ObservedImage =
+        { Sha256 = "synthetic-render-control"
+          Sections = [{ Name = ".rodata"; Address = 4096I; Offset = 0; Bytes = source.Bytes; Flags = 2UL }]
+          Loads = [{ Address = 4096I; MemorySize = bigint source.Bytes.Length; Offset = 0I; FileSize = bigint source.Bytes.Length; Flags = 4UL }]
+          Pool = Some { Symbol = source.Symbol; Section = 0; Address = 4096I; Offset = 0; Size = source.Bytes.Length } }
+    let renderer = typeof<BackEnd.LLVM.ArtifactProof.Plan>.Assembly.GetType("BackEnd.LLVM.ArtifactProof").GetMethod(
+        "render", System.Reflection.BindingFlags.Static ||| System.Reflection.BindingFlags.NonPublic)
+    Assert.NotNull renderer
+    let proof, _ = renderer.Invoke(null, [| box plan; box image; box ([]:BAREWire.Platform.WritableCommitment list);
+                                          box (None:Snapshot.LoweredEvidence option); box (Some evidence) |]) :?> (string * string list)
+    BackEnd.LLVM.ArtifactProof.checkWith "rocq" (Path.Combine(directory, "actual-ordinal-render")) proof |> good |> ignore
+
+[<Fact>]
+let ``runtime snapshot immutable source retains its exact local object identity`` () =
+    let input, plan, directory, llvm, _ = snapshotLowered.Value
+    let source = Path.Combine(directory, "retained.ll")
+    let target = Path.Combine(directory, "retained.o")
+    File.WriteAllText(source, llvm)
+    let inventory = BackEnd.LLVM.Codegen.immutableStorage input.Operations
+    Assert.Single inventory |> ignore
+    Composer.Hosting.ManagedTools.withOwner (fun owner ->
+        BackEnd.LLVM.Codegen.compileToObjectWithImmutable owner source target "x86_64-unknown-linux-gnu" None [] None inventory)
+    |> good |> ignore
+    let symbols = run "readelf" ["--wide"; "--symbols"; target]
+    Assert.Contains((Snapshot.snapshotSource plan).Symbol, symbols)
+    let objectRow = symbols.Split('\n') |> Array.filter (fun row -> row.Contains((Snapshot.snapshotSource plan).Symbol) && row.Contains(" OBJECT ")) |> Assert.Single
+    Assert.Contains("OBJECT  LOCAL  DEFAULT", objectRow)
+    let observed = BackEnd.LLVM.EnvironmentLLVM.observe (Path.ChangeExtension(source, ".bc")) |> good
+    let actual = observed.ByteGlobals |> List.filter (fun row -> row.Symbol = (Snapshot.snapshotSource plan).Symbol) |> Assert.Single
+    Assert.Equal<byte list>((Snapshot.snapshotSource plan).Bytes, actual.Bytes)
+    Assert.True actual.Constant
+    Assert.Equal((Snapshot.snapshotSource plan).Alignment, actual.Alignment)
+
+[<Theory>]
+[<InlineData("missing", "absent from target bitcode")>]
+[<InlineData("extent", "extent differs")>]
+[<InlineData("writable", "became writable")>]
+[<InlineData("nonlocal", "nonlocal linkage")>]
+[<InlineData("existing-used", "joint inventory")>]
+let ``runtime snapshot retention refuses changed actual immutable declarations`` (defect, reason) =
+    let input, plan, directory, llvm, _ = snapshotLowered.Value
+    let inventory = BackEnd.LLVM.Codegen.immutableStorage input.Operations
+    let symbol = (Snapshot.snapshotSource plan).Symbol
+    let changed =
+        match defect with
+        | "missing" -> llvm.Replace("@" + symbol, "@unowned_source")
+        | "extent" -> llvm.Replace("[2 x i8] c\"\\C3\\A9\"", "[3 x i8] c\"\\C3\\A9\\00\"")
+        | "writable" -> llvm.Replace("@" + symbol + " = private constant", "@" + symbol + " = private global")
+        | "nonlocal" -> llvm.Replace("@" + symbol + " = private constant", "@" + symbol + " = constant")
+        | "existing-used" -> llvm + "\n@llvm.used = appending global [1 x ptr] [ptr @" + symbol + "], section \"llvm.metadata\"\n"
+        | other -> failwithf "Unknown retention change: %s" other
+    Assert.NotEqual<string>(llvm, changed)
+    let source = Path.Combine(directory, "retention-" + defect + ".ll")
+    let target = Path.ChangeExtension(source, ".o")
+    File.WriteAllText(source, changed)
+    let result = Composer.Hosting.ManagedTools.withOwner (fun owner ->
+        BackEnd.LLVM.Codegen.compileToObjectWithImmutable owner source target "x86_64-unknown-linux-gnu" None [] None inventory)
+    match result with
+    | Error refusal -> Assert.Contains(reason, refusal)
+    | Ok _ -> failwith "Changed immutable declaration acquired source-object retention authority."
+
+[<Theory>]
+[<InlineData("bytes", "source global bytes")>]
+[<InlineData("allocation", "allocation count")>]
+[<InlineData("initialization", "zero index initialization")>]
+[<InlineData("guard", "index/count loop guard")>]
+[<InlineData("increment", "unit index increment")>]
+[<InlineData("write-pointer", "write pointer")>]
+[<InlineData("write-count", "write pointer")>]
+[<InlineData("copy", "copied byte store")>]
+[<InlineData("extra-memory", "zero index initialization")>]
+[<InlineData("order", "native write can occur before complete loop exit")>]
+let ``runtime snapshot artifact refuses altered actual LLVM memory and bounds`` (defect, reason) =
+    let _, plan, directory, original, _ = snapshotLowered.Value
+    let regex expression = System.Text.RegularExpressions.Regex(expression)
+    let allocation = (regex @"(%\d+) = alloca i8, i64 2, align 1").Match(original).Groups[1].Value
+    let cell = (regex @"(%\d+) = alloca i8, i64 1, align 1").Match(original).Groups[1].Value
+    Assert.NotEmpty allocation
+    Assert.NotEmpty cell
+    let changed =
+        match defect with
+        | "bytes" -> original.Replace(@"\C3\A9", @"\C2\A9")
+        | "allocation" -> original.Replace("alloca i8, i64 2, align 1", "alloca i8, i64 3, align 1")
+        | "initialization" -> original.Replace("store i8 0, ptr " + cell, "store i8 1, ptr " + cell)
+        | "guard" -> (regex "icmp ult i8").Replace(original, "icmp ule i8", 1)
+        | "increment" -> (regex @"add i8 (%\d+), 1").Replace(original, "add i8 $1, 2", 1)
+        | "write-pointer" -> original.Replace("ptr " + allocation + ", ptr " + allocation, "ptr " + cell + ", ptr " + cell)
+        | "write-count" -> original.Replace("i64 0, i64 2, i64 1, i64 2)", "i64 0, i64 2, i64 1, i64 1)")
+        | "copy" -> (regex @"store i8 %\d+, (ptr %\d+, align 1)").Replace(original, "store i8 0, $1", 1)
+        | "extra-memory" -> original.Replace("store i8 0, ptr " + cell + ", align 1", "store i8 0, ptr " + cell + ", align 1\n  store i8 0, ptr " + cell + ", align 1")
+        | "order" ->
+            let write = (regex @"(?m)^  %\d+ = call i64 @__clef_sys_write_[^\r\n]+").Match(original)
+            Assert.True write.Success
+            let call = (regex @"%\d+ =").Replace(write.Value, "%early_write =", 1)
+            let without = original.Remove(write.Index, write.Length)
+            let initialization = without.IndexOf("store i8 0, ptr " + cell, StringComparison.Ordinal)
+            Assert.True(initialization >= 0)
+            without.Substring(0, initialization) +
+                (regex @"(?m)^  br label %(\d+)").Replace(without.Substring(initialization), call + "\n$0", 1)
+        | other -> failwithf "Unknown LLVM snapshot mutation: %s" other
+    Assert.NotEqual<string>(original, changed)
+    let source = Path.Combine(directory, "changed-" + defect + ".ll")
+    let bitcode = Path.ChangeExtension(source, ".bc")
+    File.WriteAllText(source, changed)
+    run "opt" ["-mtriple=x86_64-unknown-linux-gnu"; "-passes=no-op-module"; source; "-o"; bitcode] |> ignore
+    match Snapshot.verifySnapshotBitcode bitcode plan with
+    | Error refusal -> Assert.Contains(reason, refusal)
+    | Ok _ -> failwith "Changed actual linker input retained the previous snapshot authority."
 
 let private compile input directory =
     Directory.CreateDirectory directory |> ignore

@@ -28,6 +28,7 @@ type Instruction = {
     Operands: Operand list; Callee: string option; CallTarget: Operand option
     BranchCondition: Operand option; PhiIncoming: PhiIncoming list
     MemoryType: MemoryType option; AddressSpace: uint32 option; InBounds: bool option
+    Comparison: int option
 }
 // This inventory does not certify execution. BranchCondition is specific to
 // br; InBounds is not a complete GEP flag inventory. AddressSpace describes
@@ -36,7 +37,8 @@ type Instruction = {
 /// terminator API; conditional branches retain true then false destinations.
 type Block = { Index: int; Instructions: int list; Terminator: int; Successors: int list }
 type Function = { Symbol: string; ParameterCount: int; Blocks: int; Instructions: Instruction list; ControlFlow: Block list }
-type Image = { Sha256: string; DataLayout: string; Functions: Function list; GlobalReferences: string list }
+type ByteGlobal = { Symbol: string; Bytes: byte list; Alignment: int; Constant: bool }
+type Image = { Sha256: string; DataLayout: string; Functions: Function list; GlobalReferences: string list; ByteGlobals: ByteGlobal list }
 
 module private C =
     [<Literal>]
@@ -67,6 +69,14 @@ module private C =
     extern nativeint LLVMGetNextGlobal(nativeint value)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMGetInitializer(nativeint value)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern int LLVMIsGlobalConstant(nativeint value)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMIsAConstantDataSequential(nativeint value)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetAsString(nativeint value, unativeint& length)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern int LLVMGetICmpPredicate(nativeint instruction)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMGetFirstGlobalAlias(nativeint llvmModule)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
@@ -117,6 +127,8 @@ module private C =
     extern nativeint LLVMTypeOf(nativeint value)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern int LLVMGetTypeKind(nativeint ty)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetElementType(nativeint ty)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern uint32 LLVMGetIntTypeWidth(nativeint ty)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
@@ -189,6 +201,21 @@ let observe path : Result<Image, string> =
                 elif C.LLVMIsAGlobalValue value <> 0n then [name value]
                 else [for index in 0 .. C.LLVMGetNumOperands value - 1 do yield! globalReferences (depth + 1) (C.LLVMGetOperand(value, uint32 index))]
             let references = chain (C.LLVMGetFirstGlobal llvmModule) C.LLVMGetNextGlobal |> List.collect (fun value -> globalReferences 0 (C.LLVMGetInitializer value))
+            let byteGlobals = chain (C.LLVMGetFirstGlobal llvmModule) C.LLVMGetNextGlobal |> List.choose (fun value ->
+                let initializer = C.LLVMGetInitializer value
+                if initializer = 0n || C.LLVMIsAConstantDataSequential initializer = 0n then None else
+                let initializerType = C.LLVMTypeOf initializer
+                if C.LLVMGetTypeKind initializerType <> 11 then None else
+                let element = C.LLVMGetElementType initializerType
+                if C.LLVMGetTypeKind element <> 8 || C.LLVMGetIntTypeWidth element <> 8u then None else
+                let mutable length = 0un
+                let data = C.LLVMGetAsString(initializer, &length)
+                if data = 0n then None else
+                if length > 1048576un then invalidOp "LLVM byte initializer exceeds bounded observation."
+                let bytes = Array.zeroCreate<byte> (int length)
+                Marshal.Copy(data, bytes, 0, bytes.Length)
+                Some { Symbol = name value; Bytes = List.ofArray bytes; Alignment = int(C.LLVMGetAlignment value)
+                       Constant = C.LLVMIsGlobalConstant value <> 0 })
             let functions = chain (C.LLVMGetFirstFunction llvmModule) C.LLVMGetNextFunction |> List.choose (fun fn ->
                 let blocks = chain (C.LLVMGetFirstBasicBlock fn) C.LLVMGetNextBasicBlock
                 if blocks.IsEmpty then None else
@@ -244,10 +271,11 @@ let observe path : Result<Image, string> =
                       AddressSpace = if (opcode = 26 || opcode = 29) && C.LLVMGetTypeKind(C.LLVMTypeOf instruction) = 12 then
                                          Some(C.LLVMGetPointerAddressSpace(C.LLVMTypeOf instruction))
                                      else None
-                      InBounds = if opcode = 29 then Some(C.LLVMIsInBounds instruction <> 0) else None })
+                      InBounds = if opcode = 29 then Some(C.LLVMIsInBounds instruction <> 0) else None
+                      Comparison = if opcode = 42 then Some(C.LLVMGetICmpPredicate instruction) else None })
                 Some { Symbol = name fn; ParameterCount = parameters.Count; Blocks = blocks.Length; Instructions = rows; ControlFlow = controlFlow })
             if hash path <> before then invalidOp "Bitcode changed during observation."
-            Ok { Sha256 = before; DataLayout = layout; Functions = functions; GlobalReferences = references }
+            Ok { Sha256 = before; DataLayout = layout; Functions = functions; GlobalReferences = references; ByteGlobals = byteGlobals }
         finally
             if error <> 0n then C.LLVMDisposeMessage error
             if llvmModule <> 0n then C.LLVMDisposeModule llvmModule

@@ -411,3 +411,951 @@ let verifyBitcode path (plan: Plan) : Result<LoweredEvidence, string> =
              FactoryStore = store.Index; FactoryReturn = returned.Index; ImplementationReads = loads |> List.map _.Index |> List.toArray
              StartupEntry = entry.Index; NoRelease = true }
     with error -> Error("Environment lowered correspondence: " + error.Message)
+
+/// One bounded snapshot's source objects, never ELF addresses for stack data.
+type SnapshotSourceObject =
+    {
+        Site: NodeId
+        Symbol: string
+        Bytes: byte list
+        Alignment: int
+    }
+
+type SnapshotIdentity =
+    {
+        View: NodeId
+        Copy: NodeId
+        Allocation: NodeId
+        IndexCell: NodeId
+        Count: int64
+        Function: string
+        Write: NodeId
+        WriteSymbol: string
+        Fd: int64
+    }
+
+type SnapshotPlan =
+    private
+        {
+            Source: SnapshotSourceObject
+            Identity: SnapshotIdentity
+            Memory: MemRefOp list
+            Sites: Set<NodeId>
+            Claims: Map<string, ObligationInfo>
+            Buffers: Map<NodeId, SSA>
+            Global: MLIROp
+            CounterBits: int
+        }
+
+let snapshotSource plan = plan.Source
+let snapshotIdentity plan = plan.Identity
+let snapshotMemory plan = plan.Memory
+let snapshotSites plan = plan.Sites
+let snapshotClaims plan = plan.Claims
+let snapshotBuffer plan id = plan.Buffers.TryFind id
+let snapshotGlobal plan = plan.Global
+
+/// Match only the finite immutable-byte-source / copied stack snapshot family.
+/// Every identity and range below is a published source-owner account. The
+/// portable inventory is checked against those accounts, not used to infer them.
+let prepareSnapshot (input: BackEndInput) : SnapshotPlan option =
+    let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
+
+    let boundary, memory, numeric =
+        graph.Emission.Boundary, graph.Emission.Memory, graph.Emission.Numeric
+
+    let runtime =
+        boundary.IntrinsicWrites.Values
+        |> Seq.filter (fun call ->
+            boundary.ByteViews.TryFind call.Buffer
+            |> Option.exists (fun view -> view.StaticOrigins.IsEmpty))
+        |> Seq.toList
+
+    if runtime.IsEmpty then
+        None
+    else
+        let call = runtime |> only "Runtime snapshot requires one exact native write."
+
+        require
+            (boundary.IntrinsicWrites.Count = 1 && memory.ArrayCopies.Count = 1)
+            "Mixed or multiple runtime snapshot writes require separate artifact correspondence."
+
+        let view = boundary.ByteViews[call.Buffer]
+        let extent = boundary.StringExtents[call.Count]
+
+        let snapshot =
+            match memory.Operations.TryFind view.ExtentSource with
+            | Some(MemoryWitnessOperation.StringView fact) when fact.Direction = MemoryStringViewDirection.FromBytes ->
+                fact
+            | _ -> invalidOp "Runtime snapshot lacks its exact FromBytes source view."
+
+        let copy =
+            memory.ArrayCopies.TryFind snapshot.Snapshot
+            |> need "Runtime snapshot lacks its exact copy."
+
+        let allocationSite =
+            copy.Allocation |> need "Runtime snapshot copy has no stated allocation."
+
+        let allocation =
+            match memory.Operations.TryFind allocationSite with
+            | Some(MemoryWitnessOperation.ArrayAllocation fact) -> fact
+            | _ -> invalidOp "Runtime snapshot lacks its exact allocation."
+
+        let alias id =
+            graph.Emission.Callable.AliasTargets.TryFind id
+            |> need "Snapshot operand has no source-published alias endpoint."
+
+        let point (range: ValueRange) =
+            match range with
+            | ValueRange.Bounded(lower, upper) when lower = upper -> lower
+            | _ -> invalidOp "Runtime snapshot requires an actual singleton extent."
+
+        let count = point copy.CountCarrier.Range
+
+        require
+            (count > 0I
+             && count <= 255I
+             && point allocation.CountCarrier.Range = count
+             && allocation.MinimumCount = count
+             && allocation.MaximumCount = count
+             && alias allocation.Count = alias copy.Count
+             && snapshot.Extent = copy.CountCarrier
+             && view.ExtentSource = extent.ExtentSource
+             && extent.StaticOrigins.IsEmpty)
+            "Runtime snapshot count, allocation and borrowed descriptor correspondence changed."
+
+        let sourceSite = alias copy.Source
+
+        let literal =
+            match memory.Operations.TryFind sourceSite with
+            | Some(MemoryWitnessOperation.ArrayLiteral fact) -> fact
+            | _ -> invalidOp "Runtime snapshot requires its admitted immutable byte-array source."
+
+        require
+            (match literal.Residence with
+             | MemoryResidence.ImmutableProgram _ -> true
+             | _ -> false)
+            "Runtime snapshot source is not an immutable program array."
+
+        require
+            (match allocation.Residence with
+             | MemoryResidence.Stack _ -> true
+             | _ -> false)
+            "Runtime snapshot has no same-activation stack residence."
+
+        let octet =
+            function
+            | SettledSlot.Integer(8, _) -> true
+            | _ -> false
+
+        require
+            (octet literal.Element
+             && octet allocation.Element
+             && literal.ElementBytes = 1
+             && allocation.ElementBytes = 1
+             && literal.Length = int count
+             && literal.Elements.Length = int count
+             && literal.Alignment = 1
+             && allocation.Alignment = 1)
+            "Runtime snapshot requires exact byte elements, initializer extent and alignment."
+
+        let bytes =
+            literal.Initializers
+            |> need "Immutable snapshot source has no complete initializer."
+            |> List.map (function
+                | NativeLiteral.Int(value, _) when value >= 0L && value <= 255L -> byte value
+                | _ -> invalidOp "Runtime snapshot source initializer is not an exact byte.")
+
+        require
+            (bytes.Length = literal.Length
+             && point numeric.Values[copy.SourceOffset].Range = 0I
+             && point numeric.Values[copy.DestinationOffset].Range = 0I)
+            "Runtime snapshot source bytes or zero-based copy window changed."
+
+        let read, write =
+            copy.Read |> need "Snapshot has no source read.", copy.Write |> need "Snapshot has no destination write."
+
+        require
+            (write.Value = Some read.Site
+             && read.Value.IsNone
+             && read.Adaptation.IsNone
+             && write.Adaptation.IsNone
+             && alias read.Buffer = sourceSite
+             && alias write.Buffer = allocationSite)
+            "Snapshot copy changed its exact source/destination byte correspondence."
+
+        let cells =
+            graph.SourceReadings.BindingUses
+            |> Map.toList
+            |> List.filter (fun (site, reading) ->
+                copy.Participants.Contains site
+                && reading.Class = SourceBindingClass.MutableCell
+                && not reading.IsProgramSlotIntent)
+
+        let cell =
+            cells
+            |> List.map (snd >> _.Binding)
+            |> List.distinct
+            |> only "Snapshot loop lacks one source-owned local index cell."
+
+        let cellType =
+            Alex.CodeGeneration.TypeMapping.scalarCarrierType numeric.Values[cell]
+
+        let bits =
+            match cellType with
+            | TInt(IntWidth bits) when bits > 0 && bits <= 64 -> bits
+            | _ -> invalidOp "Snapshot counter is not a settled integer."
+
+        require (count < (1I <<< bits)) "Snapshot counter would wrap before completing the copy."
+        let definitions = input.Catalog.Value.Units |> List.collect _.Definitions
+        let declaration = boundary.IntrinsicWriteImports[call.Import]
+
+        let functions =
+            definitions
+            |> List.choose (fun row ->
+                match row.Operation with
+                | MLIROp.FuncOp(FuncDef(name, _, _, body, _)) ->
+                    let flat = body |> List.collect (Catalog.flatten >> Seq.toList)
+
+                    if
+                        flat
+                        |> List.exists (function
+                            | MLIROp.FuncOp(FuncCall(_, symbol, _)) -> symbol = declaration.Symbol
+                            | _ -> false)
+                    then
+                        Some(name, row.Occurrence.Focus.Id, body, flat)
+                    else
+                        None
+                | _ -> None)
+
+        let functionName, owner, body, flat =
+            functions |> only "Snapshot has no unique native-write definition."
+
+        let scalar id =
+            Names.resultOf Alex.Target.CPU graph [ owner ] id
+
+        let buffer id =
+            Names.value (alias id) (Names.Family - 1)
+
+        let dynamicType, staticType =
+            TMemRef(TInt(IntWidth 8)), TMemRefStatic(literal.Length, TInt(IntWidth 8))
+
+        let sourceBuffer, destinationBuffer, cellBuffer =
+            buffer copy.Source, buffer copy.Destination, Names.value cell 0
+
+        let symbol = Alex.Patterns.MemoryPatterns.staticValueName literal.Site
+        let sourceGlobal = MLIROp.GlobalArray(symbol, staticType, literal)
+        let expected = ResizeArray<MemRefOp>()
+        expected.Add(MemRefOp.GetGlobal(Names.value literal.Site 0, symbol, staticType))
+        expected.Add(MemRefOp.Cast(sourceBuffer, Names.value literal.Site 0, staticType, dynamicType))
+
+        expected.Add(
+            MemRefOp.AllocaDynamic(
+                destinationBuffer,
+                Names.value allocation.Site 0,
+                TInt(IntWidth 8),
+                allocation.Alignment
+            )
+        )
+
+        let countCast =
+            if allocation.IndexUnsigned then
+                IndexOp.IndexCastU(
+                    Names.value allocation.Site 0,
+                    scalar allocation.Count,
+                    Alex.CodeGeneration.TypeMapping.scalarCarrierType allocation.CountCarrier,
+                    TIndex
+                )
+            else
+                IndexOp.IndexCastS(
+                    Names.value allocation.Site 0,
+                    scalar allocation.Count,
+                    Alex.CodeGeneration.TypeMapping.scalarCarrierType allocation.CountCarrier,
+                    TIndex
+                )
+
+        require
+            (flat |> List.filter ((=) (MLIROp.IndexOp countCast)) |> List.length = 1)
+            "Snapshot allocation lost its actual count transport."
+
+        let cellMemory = TMemRefStatic(1, cellType)
+        expected.Add(MemRefOp.Alloca(cellBuffer, cellMemory, None))
+
+        let initial =
+            graph.Nodes[cell].Children
+            |> only "Snapshot index binding has no exact initializer."
+
+        require (point numeric.Values[initial].Range = 0I) "Snapshot index is not initialized to zero."
+        expected.Add(MemRefOp.Store(scalar initial, cellBuffer, [ Names.value cell 1 ], cellType, cellMemory))
+
+        for site, _ in cells do
+            expected.Add(MemRefOp.Load(Names.value site 1, cellBuffer, [ Names.value site 0 ], cellType, cellMemory))
+
+        let cellUses = cells |> List.map fst |> Set.ofList
+
+        let loopGuard =
+            numeric.Operations.Values
+            |> Seq.filter (fun operation ->
+                operation.Kind = NumericOperationKind.Less
+                && operation.Operands.Length = 2
+                && cellUses.Contains operation.Operands[0].Actual
+                && alias operation.Operands[1].Actual = alias copy.Count)
+            |> Seq.toList
+            |> only "Snapshot loop lacks its exact source count guard."
+
+        let increments =
+            numeric.Operations.Values
+            |> Seq.filter (fun operation ->
+                operation.Kind = NumericOperationKind.Add
+                && operation.Operands.Length = 2
+                && copy.Participants.Contains operation.Site
+                && cellUses.Contains operation.Operands[0].Actual
+                && point numeric.Values[operation.Operands[1].Actual].Range = 1I)
+            |> Seq.toList
+
+        let increment =
+            increments |> only "Snapshot loop lacks one source-owned unit increment."
+
+        let loops =
+            body
+            |> List.choose (function
+                | MLIROp.SCFOp(SCFOp.While(before, after)) -> Some(before, after)
+                | _ -> None)
+
+        let before, after =
+            loops |> only "Snapshot copy requires its unique source-owned structured loop."
+
+        let comparison =
+            MLIROp.ArithOp(
+                ArithOp.CmpI(
+                    scalar loopGuard.Site,
+                    ICmpPred.Ult,
+                    Names.value loopGuard.Operands[0].Actual 1,
+                    scalar copy.Count,
+                    cellType
+                )
+            )
+
+        require
+            (List.contains comparison before
+             && List.contains (MLIROp.SCFOp(SCFOp.Condition(scalar loopGuard.Site, []))) before)
+            "Snapshot typed loop guard no longer compares its own index with the actual count."
+
+        require
+            (List.contains
+                (MLIROp.ArithOp(
+                    ArithOp.AddI(
+                        scalar increment.Site,
+                        Names.value increment.Operands[0].Actual 1,
+                        scalar increment.Operands[1].Actual,
+                        cellType
+                    )
+                ))
+                after)
+            "Snapshot typed loop increment no longer advances its own index by one."
+
+        let cellStores =
+            after
+            |> List.choose (function
+                | MLIROp.MemRefOp(MemRefOp.Store(value, target, indices, element, memory)) when target = cellBuffer ->
+                    Some(value, target, indices, element, memory)
+                | _ -> None)
+
+        let value, target, indices, element, cellShape =
+            cellStores |> only "Snapshot loop has no unique index update."
+
+        require
+            (value = scalar increment.Site
+             && element = cellType
+             && cellShape = cellMemory
+             && indices.Length = 1)
+            "Snapshot loop changed its exact index update."
+
+        expected.Add(MemRefOp.Store(value, target, indices, element, cellShape))
+
+        let supported =
+            ResizeArray<NodeId>([ literal.Site; allocation.Site; snapshot.Site; read.Site; write.Site ])
+
+        for KeyValue(site, operation) in memory.Operations do
+            match operation with
+            | MemoryWitnessOperation.BufferExtent fact when
+                fact.Extent.ExtentSource = snapshot.Site
+                ->
+                supported.Add site
+                expected.Add(MemRefOp.Dim(Names.value site 1, destinationBuffer, Names.value site 0, dynamicType))
+            | MemoryWitnessOperation.ArrayExtent fact when
+                alias fact.Source = sourceSite || alias fact.Source = allocationSite
+                ->
+                supported.Add site
+                expected.Add(MemRefOp.Dim(Names.value site 1, scalar fact.Source, Names.value site 0, dynamicType))
+            | _ -> ()
+
+        expected.Add(
+            MemRefOp.Load(
+                Names.value read.Site 1,
+                sourceBuffer,
+                [ Names.value read.Site 0 ],
+                TInt(IntWidth 8),
+                dynamicType
+            )
+        )
+
+        expected.Add(
+            MemRefOp.Store(
+                Names.value read.Site 1,
+                destinationBuffer,
+                [ Names.value write.Site 0 ],
+                TInt(IntWidth 8),
+                dynamicType
+            )
+        )
+
+        let actual =
+            flat
+            |> List.choose (function
+                | MLIROp.MemRefOp operation -> Some operation
+                | _ -> None)
+
+        let remaining = ResizeArray<MemRefOp>(expected)
+
+        for operation in actual do
+            let index = remaining.IndexOf operation
+            require (index >= 0) (sprintf "Snapshot typed memory inventory contains an unaccounted operation: %A" operation)
+            remaining.RemoveAt index
+
+        require (remaining.Count = 0) "Snapshot typed memory inventory is incomplete."
+
+        require
+            (input.Operations
+             |> List.collect (Catalog.flatten >> Seq.toList)
+             |> List.filter ((=) sourceGlobal)
+             |> List.length
+                =
+                1)
+            "Snapshot source global changed its exact initializer or residence."
+
+        let callArgs =
+            flat
+            |> List.choose (function
+                | MLIROp.FuncOp(FuncCall(_, symbol, args)) when symbol = declaration.Symbol -> Some args
+                | _ -> None)
+            |> only "Snapshot has no unique typed native write."
+
+        require
+            (callArgs.Length = 3 && callArgs[1].SSA = destinationBuffer)
+            "Snapshot native write consumes a different pointer."
+
+        let loopPosition =
+            body
+            |> List.findIndex (function
+                | MLIROp.SCFOp(SCFOp.While _) -> true
+                | _ -> false)
+
+        let writePosition =
+            body
+            |> List.findIndex (function
+                | MLIROp.FuncOp(FuncCall(_, symbol, _)) -> symbol = declaration.Symbol
+                | _ -> false)
+
+        require (loopPosition < writePosition) "Snapshot native write occurs before its complete copy."
+
+        let proof =
+            input.Catalog.Value.Proof |> need "Snapshot has no current proof account."
+
+        let sourceClaims site predicate =
+            graph.CurrentClaims
+            |> Map.toList
+            |> List.choose (fun (citizen, info) ->
+                if
+                    predicate info.Body
+                    && graph.ObligationSources.TryFind citizen
+                       |> Option.exists (fun rows ->
+                           rows
+                           |> List.exists (function
+                               | first :: _ -> first = site
+                               | _ -> false))
+                    && List.contains info proof.Obligations
+                then
+                    Some info
+                else
+                    None)
+
+        let layout site slots extent =
+            sourceClaims site (function
+                | ObligationBody.ContinuationLayout(actual, bytes, alignment) ->
+                    actual = slots && bytes = extent && alignment = 1
+                | _ -> false)
+            |> only "Snapshot object lacks its exact current layout claim."
+
+        let capacity site bytes =
+            sourceClaims site (function
+                | ObligationBody.CapacityFits(actual, capacity) -> actual = bytes && bytes > 0L && bytes <= capacity
+                | _ -> false)
+            |> only "Snapshot object lacks its exact current capacity claim."
+
+        let borrow =
+            boundary.IntrinsicWriteProofs[call.Site]
+            |> List.filter (fun row ->
+                row.Ordinal = 1
+                && row.Body = ObligationBody.InputBufferBound(int64 count, int64 count))
+            |> only "Snapshot write lacks its actual inclusive count/allocation claim."
+
+        let borrowInfo = graph.CurrentClaims[borrow.Obligation]
+
+        require
+            (List.contains borrowInfo proof.Obligations && borrowInfo.Body = borrow.Body)
+            "Snapshot consumed borrow claim is absent or stale."
+
+        let claims =
+            [
+                layout literal.Site (List.init literal.Length (fun index -> index, 1, 1)) literal.Length
+                capacity literal.Site (int64 count)
+                layout allocation.Site [ 0, 1, 1 ] 1
+                capacity allocation.Site (int64 count)
+                borrowInfo
+            ]
+            |> List.map (fun info -> info.Id, info)
+            |> Map.ofList
+
+        require (claims.Count = 5) "Snapshot consumed claims are duplicated."
+
+        let buffers =
+            graph.Emission.Callable.AliasTargets
+            |> Map.toList
+            |> List.choose (fun (id, endpoint) ->
+                if endpoint = sourceSite then
+                    Some(id, sourceBuffer)
+                elif endpoint = allocationSite || endpoint = snapshot.Site then
+                    Some(id, destinationBuffer)
+                else
+                    None)
+            |> Map.ofList
+            |> Map.add sourceSite sourceBuffer
+            |> Map.add allocationSite destinationBuffer
+            |> Map.add snapshot.Site destinationBuffer
+            |> Map.add (alias call.Buffer) destinationBuffer
+            |> fun buffers ->
+                memory.Operations.Values
+                |> Seq.fold (fun buffers operation ->
+                    match operation with
+                    | MemoryWitnessOperation.BufferExtent fact when fact.Extent.ExtentSource = snapshot.Site ->
+                        buffers |> Map.add fact.Source destinationBuffer |> Map.add (alias fact.Source) destinationBuffer
+                    | _ -> buffers) buffers
+
+        Some
+            {
+                Source =
+                    {
+                        Site = literal.Site
+                        Symbol = symbol
+                        Bytes = bytes
+                        Alignment = literal.Alignment
+                    }
+                Identity =
+                    {
+                        View = snapshot.Site
+                        Copy = copy.Site
+                        Allocation = allocation.Site
+                        IndexCell = cell
+                        Count = int64 count
+                        Function = functionName
+                        Write = call.Site
+                        WriteSymbol = declaration.Symbol
+                        Fd = int64 (point numeric.Values[call.Fd].Range)
+                    }
+                Memory = List.ofSeq expected
+                Sites = Set.ofSeq supported
+                Claims = claims
+                Buffers = buffers
+                Global = sourceGlobal
+                CounterBits = bits
+            }
+
+type SnapshotLoweredEvidence =
+    {
+        BitcodeSha256: string
+        DataLayout: string
+        SourceBytesSha256: string
+        Function: string
+        Allocation: int
+        IndexCell: int
+        Initialization: int
+        LoopHeader: int
+        Read: int
+        Copy: int
+        Increment: int
+        LoopExit: int
+        Write: int
+        Count: int64
+        ClosedPointers: bool
+        CheckerSha256: string
+        ObserverLibrarySha256: string
+    }
+
+/// Structural correspondence of the exact module the linker consumes. Finite
+/// arithmetic facts are proved separately; this is not instruction equivalence.
+let verifySnapshotBitcode path (plan: SnapshotPlan) : Result<SnapshotLoweredEvidence, string> =
+    try
+        let image =
+            EnvironmentLLVM.observe path
+            |> function
+                | Ok image -> image
+                | Error reason -> invalidOp reason
+
+        let source =
+            image.ByteGlobals
+            |> List.filter (fun row -> row.Symbol = plan.Source.Symbol)
+            |> only "Snapshot linker input lost its source byte global."
+
+        require
+            (source.Bytes = plan.Source.Bytes
+             && source.Constant
+             && source.Alignment = plan.Source.Alignment)
+            "Snapshot linker input changed source global bytes, mutability or alignment."
+
+        let fn =
+            image.Functions
+            |> List.filter (fun row -> row.Symbol = plan.Identity.Function)
+            |> only "Snapshot linker input lost its exact owning function."
+
+        require (fn.ParameterCount = 0) "Snapshot stack observer requires the source's closed activation."
+        let rows = fn.Instructions
+
+        let instruction id =
+            rows |> List.find (fun row -> row.Index = id)
+
+        let computed = EnvironmentLLVM.Computed
+        let integer bits value = EnvironmentLLVM.Integer(bits, value)
+        let storage = rows |> List.filter (fun row -> row.Opcode = 26)
+        require (storage.Length = 2) "Snapshot linker input changed its complete allocation inventory."
+
+        let initializations =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 28
+                && row.Operands.Length = 2
+                && row.Operands[0] = integer plan.CounterBits 0L
+                && storage
+                   |> List.exists (fun allocation -> row.Operands[1] = computed allocation.Index))
+
+        let initialization =
+            initializations
+            |> only "Snapshot linker input lost its zero index initialization."
+
+        let cell =
+            storage
+            |> List.filter (fun row -> initialization.Operands[1] = computed row.Index)
+            |> only "Snapshot initialization names no exact index cell."
+
+        let allocation =
+            storage
+            |> List.filter (fun row -> row.Index <> cell.Index)
+            |> only "Snapshot has no distinct actual byte allocation."
+
+        let scalarStorage bits count (row: EnvironmentLLVM.Instruction) =
+            row.MemoryType
+            |> Option.exists (fun observed -> observed.IntegerBits = Some bits)
+            && row.AddressSpace = Some 0u
+            && row.Operands = [ integer 64 count ]
+            && row.Alignment = 1
+
+        require
+            (scalarStorage 8 plan.Identity.Count allocation
+             && scalarStorage plan.CounterBits 1L cell)
+            "Snapshot linker input changed actual allocation count, type, address space or alignment."
+
+        let cellLoads =
+            rows
+            |> List.filter (fun row -> row.Opcode = 27 && row.Operands = [ computed cell.Index ])
+
+        require
+            (cellLoads.Length = 2
+             && cellLoads
+                |> List.forall (fun row -> row.Bits = plan.CounterBits && row.Alignment = 1))
+            "Snapshot linker input changed the index-cell read inventory."
+
+        let cellRead operand =
+            cellLoads |> List.tryFind (fun row -> operand = computed row.Index)
+
+        let comparisons =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 42
+                && row.Comparison = Some 36
+                && row.Operands.Length = 2
+                && (cellRead row.Operands[0]).IsSome
+                && row.Operands[1] = integer plan.CounterBits plan.Identity.Count
+                && rows
+                   |> List.exists (fun branch -> branch.BranchCondition = Some(computed row.Index)))
+
+        let comparison =
+            comparisons
+            |> only "Snapshot linker input changed the exact unsigned index/count loop guard."
+
+        let guard =
+            rows
+            |> List.filter (fun row -> row.Opcode = 2 && row.BranchCondition = Some(computed comparison.Index))
+            |> only "Snapshot count guard has no exact controlling branch."
+
+        let header = fn.ControlFlow |> List.find (fun block -> block.Index = guard.Block)
+
+        require
+            (header.Successors.Length = 2
+             && header.Terminator = guard.Index
+             && comparison.Block = header.Index)
+            "Snapshot loop guard no longer controls its exact copy and exit edges."
+
+        let exit = header.Successors[1]
+
+        let sourceAddresses =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 29
+                && row.Operands.Length = 2
+                && row.Operands[0] = EnvironmentLLVM.Global plan.Source.Symbol)
+
+        let sourceAddress =
+            sourceAddresses
+            |> only "Snapshot linker input lost its exact source byte address."
+
+        let destinationAddresses =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 29
+                && row.Operands.Length = 2
+                && row.Operands[0] = computed allocation.Index)
+
+        let destinationAddress =
+            destinationAddresses
+            |> only "Snapshot linker input lost its exact destination byte address."
+
+        let indexRead operand =
+            match operand with
+            | EnvironmentLLVM.Computed index ->
+                let cast = instruction index
+
+                if cast.Opcode = 31 && cast.Bits = 64 && cast.Operands.Length = 1 then
+                    cellRead cast.Operands[0]
+                else
+                    None
+            | _ -> None
+
+        let index =
+            indexRead sourceAddress.Operands[1]
+            |> need "Snapshot source byte index is not its own current loop index."
+
+        require
+            (indexRead destinationAddress.Operands[1] = Some index
+             && [ sourceAddress; destinationAddress ]
+                |> List.forall (fun row ->
+                    row.AddressSpace = Some 0u
+                    && row.InBounds = Some true
+                    && row.MemoryType |> Option.exists (fun observed -> observed.IntegerBits = Some 8)))
+            "Snapshot linker input changed source/destination indices, byte layout or address space."
+
+        let read =
+            rows
+            |> List.filter (fun row -> row.Opcode = 27 && row.Operands = [ computed sourceAddress.Index ])
+            |> only "Snapshot linker input lost its exact source byte load."
+
+        let copy =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 28
+                && row.Operands = [ computed read.Index; computed destinationAddress.Index ])
+            |> only "Snapshot linker input lost its exact copied byte store."
+
+        require
+            (read.Bits = 8 && copy.Bits = 8 && read.Alignment = 1 && copy.Alignment = 1)
+            "Snapshot linker input changed copied byte width or alignment."
+
+        let additions =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 8
+                && row.Bits = plan.CounterBits
+                && row.Operands = [ computed index.Index; integer plan.CounterBits 1L ])
+
+        let increment =
+            additions
+            |> only "Snapshot linker input changed its exact unit index increment."
+
+        let update =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 28
+                && row.Operands = [ computed increment.Index; computed cell.Index ])
+            |> only "Snapshot linker input lost its exact index update."
+
+        require
+            (update.Bits = plan.CounterBits && update.Alignment = 1)
+            "Snapshot index update changed its physical carrier."
+
+        let writes =
+            rows
+            |> List.filter (fun row -> row.Opcode = 45 && row.Callee = Some plan.Identity.WriteSymbol)
+
+        let write = writes |> only "Snapshot linker input has no exact native write."
+
+        require
+            (write.Operands =
+                [
+                    integer 64 plan.Identity.Fd
+                    computed allocation.Index
+                    computed allocation.Index
+                    integer 64 0L
+                    integer 64 plan.Identity.Count
+                    integer 64 1L
+                    integer 64 plan.Identity.Count
+                ])
+            "Snapshot linker input changed its exact write pointer, descriptor or count."
+        // Compute dominance over the observed finite control graph. This checks
+        // actual branch correspondence, not source control-flow reconstruction.
+        let blocks = fn.ControlFlow |> List.map _.Index |> Set.ofList
+
+        let predecessors target =
+            fn.ControlFlow
+            |> List.filter (fun block -> List.contains target block.Successors)
+            |> List.map _.Index
+
+        let mutable dominators =
+            blocks
+            |> Seq.map (fun block -> block, if block = 0 then Set.singleton 0 else blocks)
+            |> Map.ofSeq
+
+        let mutable changed = true
+
+        while changed do
+            changed <- false
+
+            for block in fn.ControlFlow do
+                if block.Index <> 0 then
+                    let incoming = predecessors block.Index
+                    require (not incoming.IsEmpty) "Snapshot control graph contains an unaccounted detached block."
+
+                    let common =
+                        incoming
+                        |> List.map (fun predecessor -> dominators[predecessor])
+                        |> List.reduce Set.intersect
+
+                    let next = Set.add block.Index common
+
+                    if next <> dominators[block.Index] then
+                        dominators <- dominators.Add(block.Index, next)
+                        changed <- true
+
+        let dominates (before: EnvironmentLLVM.Instruction) (after: EnvironmentLLVM.Instruction) =
+            dominators[after.Block].Contains before.Block
+            && (before.Block <> after.Block || before.Index < after.Index)
+
+        require
+            (dominates allocation initialization
+             && dominates initialization comparison
+             && dominates comparison read
+             && dominates read copy
+             && dominates copy update
+             && dominates increment update)
+            "Snapshot linker input changed allocation, initialization or complete-copy instruction order."
+
+        let backEdges =
+            fn.ControlFlow
+            |> List.filter (fun block ->
+                List.contains header.Index block.Successors
+                && block.Index <> initialization.Block)
+
+        let backEdge = backEdges |> only "Snapshot loop has an unaccounted back edge."
+
+        require
+            (update.Block = backEdge.Index
+             && copy.Block = backEdge.Index
+             && (predecessors exit = [ header.Index ])
+             && write.Block = exit)
+            "Snapshot copy can be bypassed or native write can occur before complete loop exit."
+
+        let memoryRows =
+            rows
+            |> List.filter (fun row -> row.Opcode = 26 || row.Opcode = 27 || row.Opcode = 28)
+
+        let expectedMemoryRows =
+            Set.ofList (
+                [
+                    allocation.Index
+                    cell.Index
+                    initialization.Index
+                    read.Index
+                    copy.Index
+                    update.Index
+                ]
+                @ (cellLoads |> List.map _.Index)
+            )
+
+        require
+            (memoryRows.Length = 8
+             && Set.ofList (memoryRows |> List.map _.Index) = expectedMemoryRows)
+            "Snapshot linker input contains an omitted or unaccounted memory operation."
+
+        let rec refers root =
+            function
+            | EnvironmentLLVM.Computed index -> index = root
+            | EnvironmentLLVM.Aggregate values
+            | EnvironmentLLVM.Expression(_, values) -> List.exists (refers root) values
+            | EnvironmentLLVM.Insert(previous, value, _) -> refers root previous || refers root value
+            | _ -> false
+
+        for row in rows do
+            if row.Operands |> List.exists (refers allocation.Index) then
+                require
+                    (row.Index = destinationAddress.Index || row.Index = write.Index)
+                    "Snapshot stack pointer escaped its exact copied-read-only use inventory."
+
+            if row.Operands |> List.exists (refers cell.Index) then
+                require
+                    (row.Index = initialization.Index
+                     || row.Index = update.Index
+                     || cellLoads |> List.exists (fun load -> load.Index = row.Index))
+                    "Snapshot index-cell address escaped its exact local loop inventory."
+
+            if row.Operands |> List.exists (refers destinationAddress.Index) then
+                require (row.Index = copy.Index) "Snapshot byte address escapes its exact initialization store."
+
+            if row.Operands |> List.exists (refers sourceAddress.Index) then
+                require (row.Index = read.Index) "Snapshot source address escapes its exact byte read."
+
+        let library =
+            System.Diagnostics.Process.GetCurrentProcess().Modules
+            |> Seq.cast<System.Diagnostics.ProcessModule>
+            |> Seq.filter (fun moduleInfo ->
+                moduleInfo.ModuleName.StartsWith("libLLVM", System.StringComparison.Ordinal))
+            |> Seq.toList
+            |> only "Snapshot LLVM observer has no unique loaded library identity."
+
+        let hash file =
+            use stream = System.IO.File.OpenRead file in
+
+            System.Security.Cryptography.SHA256.HashData stream
+            |> System.Convert.ToHexString
+
+        Ok
+            {
+                BitcodeSha256 = image.Sha256
+                DataLayout = image.DataLayout
+                SourceBytesSha256 =
+                    System.Security.Cryptography.SHA256.HashData(Array.ofList source.Bytes)
+                    |> System.Convert.ToHexString
+                Function = fn.Symbol
+                Allocation = allocation.Index
+                IndexCell = cell.Index
+                Initialization = initialization.Index
+                LoopHeader = header.Index
+                Read = read.Index
+                Copy = copy.Index
+                Increment = increment.Index
+                LoopExit = exit
+                Write = write.Index
+                Count = plan.Identity.Count
+                ClosedPointers = true
+                CheckerSha256 = hash typeof<SnapshotLoweredEvidence>.Assembly.Location
+                ObserverLibrarySha256 = hash library.FileName
+            }
+    with error ->
+        Error("Snapshot lowered correspondence: " + error.Message)
