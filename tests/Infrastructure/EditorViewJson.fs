@@ -50,7 +50,10 @@ let snapshot (value: EditorSnapshot) =
                               "Logic", J.text row.Logic; "Statement", J.text row.Statement; "Source", J.text row.Source
                               "Refs", J.list J.text row.Refs; "Range", J.optional span row.Range; "Premises", J.list node row.Premises
                               "SmtLib", J.optional J.text row.SmtLib; "QueryHash", J.optional J.text row.QueryHash
-                              "MissingPremises", J.list J.text row.MissingPremises ])
+                              "MissingPremises", J.list J.text row.MissingPremises
+                              "PremisesSmtLib", J.optional J.text row.PremisesSmtLib
+                              "Role", J.optional J.text row.Role
+                              "TrustedBase", Fidelity.Data.JSON.JsonValue.Array row.TrustedBase ])
                "ProgramInitialization", J.optional initialization value.ProgramInitialization
                "ProgramInitializationPending", J.list pending value.ProgramInitializationPending
                "Failure", J.optional J.text value.Failure ]

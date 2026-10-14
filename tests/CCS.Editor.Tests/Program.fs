@@ -5,7 +5,10 @@ open System.IO
 open System.Security.Cryptography
 open System.Text
 open System.Threading
+open System.Reflection
+open Fidelity.Data.JSON
 open Clef.Compiler.Editor
+open Clef.Compiler.NativeTypedTree.NativeTypes
 open Clef.Compiler.NativeTypedTree.DimensionAlgebra
 open Clef.Compiler.PSGSaturation.SemanticGraph.Types
 
@@ -81,6 +84,216 @@ let proofChecks (obligation: ObligationView) =
     check observed "Caller cancellation must not be reported as a solver verdict."
     printfn "PASS actual cvc5 proved/counterexample/unknown/error and cancellation boundaries"
 
+let foreignProofChecks () =
+    let id value =
+        Clef.Compiler.NativeTypedTree.NativeTypes.NodeId value
+
+    let hypothesis: ForeignResultHypothesis =
+        {
+            Quote = id 4
+            Declaration = id 1
+            Identity = "posix-read"
+            Version = "profile-1"
+            Source = "pilot/read"
+            Lower = ForeignResultBound.Constant -1I
+            Upper = ForeignResultBound.Argument 0
+        }
+
+    let model: ForeignResultCoverageModel =
+        {
+            Application =
+                {
+                    Declaration = id 1
+                    Call = id 2
+                    Context = [ id 5 ]
+                    Hypothesis = Some hypothesis
+                    Arguments =
+                        [
+                            {
+                                Index = 0
+                                Node = id 3
+                                Enclosure = ValueRange.Bounded(4I, 4I)
+                            }
+                        ]
+                }
+            Role = ForeignResultProofRole.LogicalCoverage
+            ResultRange = ValueRange.Bounded(-1I, 4I)
+            Destination = ValueRange.Bounded(-8I, 7I)
+            DestinationDeclaration = Some(id 6)
+            Abi = Some(id 7)
+            AbiRange = ValueRange.Bounded(-8I, 7I)
+            AbiIdentity = Some "issued-abi"
+            DestinationIdentity = Some "issued-destination"
+        }
+
+    let projection =
+        typeof<EditorSnapshot>.Assembly.GetType("Clef.Compiler.Editor.Projection", true)
+
+    let invoke name argument =
+        let methodInfo =
+            projection.GetMethod(name, BindingFlags.Static ||| BindingFlags.Public ||| BindingFlags.NonPublic)
+
+        check (not (isNull methodInfo)) ("Existing editor projection missing: " + name)
+        methodInfo.Invoke(null, [| argument |])
+
+    let view (current: ForeignResultCoverageModel) =
+        let info: ObligationInfo =
+            {
+                Id = "editor_foreign"
+                Kind = "foreign-result-coverage"
+                Logic = "QF_LIA"
+                Statement = "conditional foreign result"
+                Source = "read.clef:4:2"
+                Refs = []
+                Body = ObligationBody.ForeignResultCoverage current
+            }
+
+        let query, missing =
+            match Clef.Compiler.Nanopass.ObligationDischarge.trySmtLib [ info ] with
+            | Ok query -> Some query, []
+            | Error rows -> None, rows |> List.collect _.MissingPremises
+
+        let role, trusted =
+            invoke "ledgerFields" (box info) :?> (string option * JsonValue list)
+
+        let premises = invoke "premisesQuery" (box info) :?> string option
+
+        {
+            Id = info.Id
+            NodeId = 1
+            Kind = info.Kind
+            Logic = info.Logic
+            Statement = info.Statement
+            Source = info.Source
+            Refs = []
+            Range = None
+            Premises = []
+            SmtLib = query
+            QueryHash =
+                query
+                |> Option.map (Encoding.UTF8.GetBytes >> SHA256.HashData >> Convert.ToHexStringLower)
+            MissingPremises = missing
+            PremisesSmtLib = premises
+            Role = role
+            TrustedBase = trusted
+        }
+
+    let run candidate =
+        ProofDispatch.checkAsync "cvc5" candidate CancellationToken.None
+        |> fun work -> work.GetAwaiter().GetResult()
+
+    let ready = view model
+    equal (Some "logical-coverage") ready.Role
+    equal 2 ready.TrustedBase.Length
+
+    let field name =
+        function
+        | JsonValue.Object fields -> fields |> List.find (fst >> (=) name) |> snd
+        | _ -> failwith "Compiler trusted-base entry is not an object."
+
+    equal (JsonValue.String "external-execution-hypothesis") (field "kind" ready.TrustedBase[0])
+    equal (JsonValue.String hypothesis.Identity) (field "identity" ready.TrustedBase[0])
+    equal (JsonValue.String hypothesis.Version) (field "version" ready.TrustedBase[0])
+    equal (JsonValue.String hypothesis.Source) (field "source" ready.TrustedBase[0])
+    equal (JsonValue.String "stated-target-abi") (field "kind" ready.TrustedBase[1])
+    equal (JsonValue.String "issued-abi") (field "identity" ready.TrustedBase[1])
+    let proved = run ready
+    equal "proved" proved.State
+    check (proved.Detail.Contains("under the stated hypotheses")) "Conditional proof lost its trust qualification."
+
+    equal
+        "refuted"
+        (run (
+            view
+                { model with
+                    Destination = ValueRange.Bounded(2I, 2I)
+                }
+        ))
+            .State
+
+    let contradictory =
+        { model with
+            Application =
+                { model.Application with
+                    Hypothesis =
+                        Some
+                            { hypothesis with
+                                Lower = ForeignResultBound.Constant 5I
+                                Upper = ForeignResultBound.Constant 4I
+                            }
+                }
+        }
+
+    equal "vacuous" (run (view contradictory)).State
+
+    let empty =
+        { model with
+            Application =
+                { model.Application with
+                    Arguments =
+                        [
+                            { model.Application.Arguments.Head with
+                                Enclosure = ValueRange.Empty
+                            }
+                        ]
+                }
+        }
+    // The sole negated claim is unsat here too; accepting it without the
+    // satisfiability query would incorrectly report a vacuous setup as proved.
+    equal "vacuous" (run (view empty)).State
+
+    let unknown =
+        { model with
+            Application =
+                { model.Application with
+                    Arguments =
+                        [
+                            { model.Application.Arguments.Head with
+                                Enclosure = ValueRange.Unbounded
+                            }
+                        ]
+                }
+        }
+
+    equal "pending" (run (view unknown)).State
+
+    let missing =
+        view
+            { model with
+                Application =
+                    { model.Application with
+                        Hypothesis = None
+                    }
+            }
+
+    equal 1 missing.TrustedBase.Length
+    equal "pending" (run missing).State
+    let mutable calls = 0
+
+    let collect child stdout stderr input token =
+        calls <- calls + 1
+        Composer.Hosting.ProcessLifetime.collectAsync child stdout stderr input token
+
+    let refused =
+        ProofDispatch.checkAsyncWithCollector collect "cvc5" { ready with PremisesSmtLib = None } CancellationToken.None
+        |> fun work -> work.GetAwaiter().GetResult()
+
+    equal "pending" refused.State
+    equal None refused.QueryHash
+    equal 0 calls
+
+    let undecided =
+        { ready with
+            PremisesSmtLib =
+                Some
+                    "(set-logic QF_LIA)\n(set-option :rlimit-per 1)\n(declare-const x Int)\n(assert (> x 0))\n(check-sat)"
+        }
+
+    equal "unknown" (run undecided).State
+
+    printfn
+        "PASS compiler foreign metadata, conditional SAT-before-UNSAT, vacuous/refuted/unknown/Pending and missing-premise zero dispatch"
+
 let proofDispatchChecks () =
     // Dispatch mechanics use an explicit ready query; source correspondence is
     // established separately by the compiler-backed editor checks below.
@@ -89,7 +302,8 @@ let proofDispatchChecks () =
         { Id = "editor_dispatch"; NodeId = 1; Kind = "dispatch-test"; Logic = "QF_LIA"
           Statement = "dispatch test"; Source = "test"; Refs = []; Range = None; Premises = []
           SmtLib = Some text; QueryHash = Some (Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes text)))
-          MissingPremises = [] }
+          MissingPremises = []; PremisesSmtLib = None; Role = None; TrustedBase = [] }
+    foreignProofChecks ()
     LifetimeChecks.run ()
 
 let dimensionalSolverChecks (template: ObligationView) =
@@ -796,6 +1010,7 @@ let main _ = if message = "proof fixture" then 0 else 1
         check (not obligation.Premises.IsEmpty) "Obligation lost its graph dependencies."
     printfn "PASS compiler-authored obligations and premise projections"
     proofChecks first.Obligations.Head
+    foreignProofChecks ()
     LifetimeChecks.run ()
 
     let retained = sprintf "%A" first

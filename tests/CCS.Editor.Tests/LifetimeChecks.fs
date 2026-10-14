@@ -172,7 +172,8 @@ let private actualSolverJoinsInput () =
     let obligation: ObligationView =
         { Id = "editor_input_join"; NodeId = 1; Kind = "dispatch-test"; Logic = "QF_LIA"
           Statement = "dispatch lifetime test"; Source = "test"; Refs = []; Range = None; Premises = []
-          SmtLib = Some query; QueryHash = Some "editor_input_join"; MissingPremises = [] }
+          SmtLib = Some query; QueryHash = Some "editor_input_join"; MissingPremises = []
+          PremisesSmtLib = None; Role = None; TrustedBase = [] }
     let collect (child: Process) stdout stderr (input: Task option) token = task {
         // The production writer really ran. Keep its ownership boundary open
         // independently of the child process and redirected output readers.

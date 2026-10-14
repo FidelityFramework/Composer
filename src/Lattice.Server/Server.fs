@@ -461,7 +461,10 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
         let check (obligation: ObligationView) = task {
             let work = lock gate (fun () ->
                 if stopping || generation <> stamp then raise (Wire.changed())
-                match obligation.QueryHash |> Option.bind (fun key -> Map.tryFind key proofCache) with
+                // Conditional evidence includes hypotheses and a second query;
+                // the old query-only cache conveys no authority for that account.
+                let cacheKey = if obligation.Role.IsSome then None else obligation.QueryHash
+                match cacheKey |> Option.bind (fun key -> Map.tryFind key proofCache) with
                 | Some work -> work
                 | None ->
                     let work = proofOwnership.Own(fun () -> task {
@@ -474,7 +477,7 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
                             try return! ProofDispatch.checkAsync solver obligation token
                             finally dispatchSlots.Release() |> ignore
                     })
-                    obligation.QueryHash |> Option.iter (fun key -> proofCache <- Map.add key work proofCache)
+                    cacheKey |> Option.iter (fun key -> proofCache <- Map.add key work proofCache)
                     work)
             // A caller may stop waiting without cancelling another document's
             // identical query. An edit still cancels all work for this generation.
@@ -485,6 +488,8 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
                 "premises", obligation.Premises |> J.list (fun p -> J.text (sprintf "%s: %s (%s, node %d)" (p.Name |> Option.defaultValue p.Kind) p.Type p.Kind p.NodeId))
                 "location", J.optional Wire.location obligation.Range; "smtLib", J.optional J.text obligation.SmtLib
                 "queryHash", J.optional J.text obligation.QueryHash; "missingPremises", J.list J.text obligation.MissingPremises
+                "premisesSmtLib", J.optional J.text obligation.PremisesSmtLib
+                "role", J.optional J.text obligation.Role; "trustedBase", JsonValue.Array obligation.TrustedBase
                 "status", J.object ["phase", J.text "source"; "state", J.text result.State; "detail", J.text result.Detail; "solver", J.text result.Solver] ]
         }
         try

@@ -7,6 +7,7 @@ open System.Text
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.FSharp.Reflection
+open Fidelity.Data.JSON
 open Clef.Compiler.NativeTypedTree.NativeTypes
 open Clef.Compiler.PSGSaturation.SemanticGraph.Types
 open Clef.Compiler.PSGSaturation.SemanticGraph.Core
@@ -106,6 +107,43 @@ module private Projection =
         IsUnnecessary = CompilerDiagnostics.Diagnostic.isUnnecessary value
     }
 
+    let private ledgerFields (obligation: ObligationInfo) =
+        let field name fields =
+            fields
+            |> List.tryPick (fun (key, value) -> if key = name then Some value else None)
+
+        let fields =
+            match Discharge.ledgerJson [ obligation ] |> Json.parseOrFail with
+            | JsonValue.Object root ->
+                match field "obligations" root with
+                | Some(JsonValue.Array [ JsonValue.Object fields ]) -> fields
+                | _ -> invalidOp "Compiler obligation ledger omitted its exact row."
+            | _ -> invalidOp "Compiler obligation ledger is not an object."
+
+        let role =
+            match field "role" fields with
+            | None -> None
+            | Some(JsonValue.String value) -> Some value
+            | _ -> invalidOp "Compiler obligation role is not text."
+
+        let trusted =
+            match field "trustedBase" fields with
+            | None -> []
+            | Some(JsonValue.Array rows) -> rows
+            | _ -> invalidOp "Compiler obligation trusted base is not an array."
+
+        role, trusted
+
+    let private premisesQuery (obligation: ObligationInfo) =
+        match obligation.Body with
+        | ObligationBody.ForeignResultCoverage model ->
+            model
+            |> Clef.Compiler.Baker.Ingredients.PublishedFactRows.mapForeignResultCoverageModel
+            |> Fidelity.PSG.ForeignResultCoverage.ofModel
+            |> Result.toOption
+            |> Option.map Fidelity.PSG.ForeignResultCoverage.premisesQuery
+        | _ -> None
+
     let freeze revision projectPath (result: ProjectCheckResult) =
         let graph = result.CheckResult.Graph
         let nodes = graph.Nodes |> Map.map (fun _ value -> node value)
@@ -135,6 +173,7 @@ module private Projection =
                     |> List.collect (fun edge -> edge.Sources)
                     |> List.distinct
                     |> List.choose (fun id -> Map.tryFind id nodes)
+                let role, trusted = ledgerFields obligation
                 {
                     Id = obligation.Id; NodeId = NodeId.value value.Id
                     Kind = obligation.Kind; Logic = obligation.Logic
@@ -142,6 +181,8 @@ module private Projection =
                     Range = span value.Range; Premises = premises
                     SmtLib = query; QueryHash = query |> Option.map (Encoding.UTF8.GetBytes >> hash)
                     MissingPremises = missing
+                    PremisesSmtLib = premisesQuery obligation
+                    Role = role; TrustedBase = trusted
                 })
         let sourceDefinition = sourceDefinition graph
         let capturedReference = capturedReference graph

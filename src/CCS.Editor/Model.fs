@@ -1,5 +1,7 @@
 namespace Clef.Compiler.Editor
 
+open Fidelity.Data.JSON
+
 /// Zero-based lines and UTF-16 columns, with an exclusive end. No dummy ranges.
 type SourceSpan = {
     FilePath: string
@@ -64,6 +66,11 @@ type ObligationView = {
     SmtLib: string option
     QueryHash: string option
     MissingPremises: string list
+    /// Compiler-authored conditional setup, separate from the negated claim.
+    PremisesSmtLib: string option
+    Role: string option
+    /// Immutable ledger data, never graph-derived assumptions invented here.
+    TrustedBase: JsonValue list
 }
 
 /// Only immutable display values leave a check. No compiler union-find cells,
