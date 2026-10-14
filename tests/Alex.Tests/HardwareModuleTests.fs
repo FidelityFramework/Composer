@@ -36,7 +36,7 @@ let design = { InitialState = { On = false }; Step = step; Clock = clock }
 
 let private platform : PlatformContext =
     { PlatformId="hardware-test"; Dimensions=Map.empty; Representations=Map.empty; EndpointReturns=Map.empty
-      PlatformLibraryPath=None; PlatformDescription=Some "HardwareAuthority.description"; PlatformArchitecture=None; PlatformOS=None
+      PlatformLibraryPath=None; PlatformLoading = None; PlatformDescription =Some "HardwareAuthority.description"; PlatformArchitecture=None; PlatformOS=None
       PlatformSourcePaths=Set.singleton(System.IO.Path.GetFullPath "hardware-authority.clef")
       Predicates=Map.empty; FreestandingStartup=None; SubstrateKind=Some SubstrateKind.FPGA; RuntimeModel=None
       AvailableMemorySpaces=[]; DefaultMemorySpace=None; ClockFrequencyMhz=Some 100; NsPerWeightUnit=Some 1.6 }

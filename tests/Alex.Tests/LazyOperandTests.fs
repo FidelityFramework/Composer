@@ -15,7 +15,7 @@ let private ok = function Result.Ok value -> value | Result.Error reason -> fail
 let private platform : PlatformContext =
     { PlatformId = "lazy-operand-test"; Dimensions = Map.ofList ["Pointer", 64; "Register", 64]
       Representations = Map.empty; EndpointReturns = Map.empty
-      PlatformLibraryPath = None; PlatformDescription = None; PlatformArchitecture = None; PlatformOS = None
+      PlatformLibraryPath = None; PlatformLoading = None; PlatformDescription = None; PlatformArchitecture = None; PlatformOS = None
       PlatformSourcePaths = Set.empty; Predicates = Map.empty; FreestandingStartup = None
       SubstrateKind = None; RuntimeModel = None; AvailableMemorySpaces = []; DefaultMemorySpace = None
       ClockFrequencyMhz = None; NsPerWeightUnit = None }

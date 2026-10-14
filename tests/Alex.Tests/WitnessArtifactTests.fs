@@ -29,7 +29,7 @@ let private refused (part: string) (result: Result<'a, string>) =
 let private componentPlatform: PlatformContext =
     { PlatformId = "witness-catalog-component"; Dimensions = Map.ofList ["Pointer", 64; "Register", 64]
       Representations = Map.empty; EndpointReturns = Map.empty; PlatformLibraryPath = None
-      PlatformDescription = None; PlatformArchitecture = None; PlatformOS = None
+      PlatformLoading = None; PlatformDescription = None; PlatformArchitecture = None; PlatformOS = None
       PlatformSourcePaths = Set.empty; Predicates = Map.empty; FreestandingStartup = None
       SubstrateKind = None; RuntimeModel = None; AvailableMemorySpaces = []
       DefaultMemorySpace = None; ClockFrequencyMhz = None; NsPerWeightUnit = None }

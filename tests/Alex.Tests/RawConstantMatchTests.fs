@@ -39,7 +39,7 @@ let description: PlatformDescription = {
     let platform : PlatformContext =
         { PlatformId="normalized-match"; Dimensions=Map.ofList ["Pointer",64; "Register",64]
           Representations=offers |> List.map (fun offer -> offer.Name,offer) |> Map.ofList; EndpointReturns=Map.empty
-          PlatformLibraryPath=None; PlatformDescription=Some "MatchAuthority.description"; PlatformArchitecture=None; PlatformOS=None
+          PlatformLibraryPath=None; PlatformLoading = None; PlatformDescription =Some "MatchAuthority.description"; PlatformArchitecture=None; PlatformOS=None
           PlatformSourcePaths=Set.singleton (System.IO.Path.GetFullPath "match-authority.clef"); Predicates=Map.empty; FreestandingStartup=None; SubstrateKind=None
           RuntimeModel=Some RuntimeModel.Libc; AvailableMemorySpaces=[]; DefaultMemorySpace=None
           ClockFrequencyMhz=None; NsPerWeightUnit=None }

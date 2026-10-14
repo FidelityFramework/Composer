@@ -52,7 +52,7 @@ module KernelAuthority =
     let context : PlatformContext =
         { PlatformId="kernel-witness"; Dimensions=Map.ofList["Pointer",32;"Register",16]
           Representations=offers |> List.map (fun offer -> offer.Name,offer) |> Map.ofList; EndpointReturns=Map.empty
-          PlatformLibraryPath=None; PlatformDescription=Some "Fidelity.Platform.Contracts.KernelAuthority.description"
+          PlatformLibraryPath=None; PlatformLoading = None; PlatformDescription =Some "Fidelity.Platform.Contracts.KernelAuthority.description"
           PlatformArchitecture=Some "xdna2"; PlatformOS=None
           PlatformSourcePaths=Set.singleton(System.IO.Path.GetFullPath "kernel-authority.clef")
           Predicates=Map.empty;FreestandingStartup=None;SubstrateKind=Some SubstrateKind.NPU;RuntimeModel=Some RuntimeModel.XDNA

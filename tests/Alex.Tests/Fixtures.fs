@@ -196,7 +196,7 @@ let description = {
     let platform: PlatformContext =
         { PlatformId="published-boundary-witness"; Dimensions=Map.ofList ["Pointer",64; "Register",32]
           Representations=Map.ofList [representation.Name, representation; unsignedRepresentation.Name, unsignedRepresentation; narrowRepresentation.Name, narrowRepresentation]; EndpointReturns=Map.empty
-          PlatformLibraryPath=None; PlatformDescription=Some "PublishedAuthority.description"; PlatformArchitecture=None; PlatformOS=None
+          PlatformLibraryPath=None; PlatformLoading = None; PlatformDescription =Some "PublishedAuthority.description"; PlatformArchitecture=None; PlatformOS=None
           PlatformSourcePaths=Set.singleton (System.IO.Path.GetFullPath "published-authority.clef"); Predicates=Map.empty; FreestandingStartup=None; SubstrateKind=None
           RuntimeModel=Some RuntimeModel.Libc; AvailableMemorySpaces=[]; DefaultMemorySpace=None
           ClockFrequencyMhz=None; NsPerWeightUnit=None }
@@ -256,7 +256,7 @@ let private checkComplete (programSpaces: bool) (registerBits: int) (source: str
     let platform: PlatformContext =
         { PlatformId="complete-witness"; Dimensions=Map.ofList ["Pointer",64; "Register",registerBits]
           Representations=representations; EndpointReturns=Map.empty
-          PlatformLibraryPath=None; PlatformDescription=Some "PublishedAuthority.description"; PlatformArchitecture=None; PlatformOS=None
+          PlatformLibraryPath=None; PlatformLoading = None; PlatformDescription =Some "PublishedAuthority.description"; PlatformArchitecture=None; PlatformOS=None
           PlatformSourcePaths=Set.singleton (System.IO.Path.GetFullPath "published-authority.clef"); Predicates=Map.empty; FreestandingStartup=None; SubstrateKind=None
           RuntimeModel=Some RuntimeModel.Libc; AvailableMemorySpaces=[]; DefaultMemorySpace=None
           ClockFrequencyMhz=None; NsPerWeightUnit=None }

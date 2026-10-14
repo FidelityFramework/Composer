@@ -185,7 +185,7 @@ module private MovedFactoryFixture =
     let platform : PlatformContext =
         { PlatformId = "factory-test"; Dimensions = Map.ofList ["Pointer",64; "Register",64]
           Representations = representations |> List.map (fun representation -> representation.Name, representation) |> Map.ofList
-          EndpointReturns = Map.empty; PlatformLibraryPath = None; PlatformDescription = Some "FactoryAuthority.description"
+          EndpointReturns = Map.empty; PlatformLibraryPath = None; PlatformLoading = None; PlatformDescription = Some "FactoryAuthority.description"
           PlatformArchitecture = None; PlatformOS = None; PlatformSourcePaths = Set.singleton (Path.GetFullPath "factory-authority.clef")
           Predicates = Map.empty; FreestandingStartup = None; SubstrateKind = None; RuntimeModel = None
           AvailableMemorySpaces = []; DefaultMemorySpace = None; ClockFrequencyMhz = None; NsPerWeightUnit = None }

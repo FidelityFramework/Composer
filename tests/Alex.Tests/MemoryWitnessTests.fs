@@ -145,7 +145,7 @@ let private memoryPlatform : PlatformContext =
           representation "unsigned64" "uint" 64 "0" "18446744073709551615" ]
     { PlatformId="memory-witness-test"; Dimensions=Map.ofList ["Pointer",64;"Register",64]
       Representations=representations |> List.map (fun value -> value.Name,value) |> Map.ofList
-      EndpointReturns=Map.empty; PlatformLibraryPath=None; PlatformDescription=Some "MemoryAuthority.description"
+      EndpointReturns=Map.empty; PlatformLibraryPath=None; PlatformLoading = None; PlatformDescription =Some "MemoryAuthority.description"
       PlatformArchitecture=None; PlatformOS=None; PlatformSourcePaths=Set.singleton(Path.GetFullPath "memory-authority.clef")
       Predicates=Map.empty; FreestandingStartup=None; SubstrateKind=None; RuntimeModel=None
       AvailableMemorySpaces=[]; DefaultMemorySpace=None; ClockFrequencyMhz=None; NsPerWeightUnit=None }

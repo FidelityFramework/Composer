@@ -30,7 +30,7 @@ module Emission = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission
 let private platform : PlatformContext =
     { PlatformId = "publication-component"; Dimensions = Map.ofList ["Pointer", 64; "Register", 64]
       Representations = Map.empty; EndpointReturns = Map.empty
-      PlatformLibraryPath = None; PlatformDescription = None; PlatformArchitecture = None; PlatformOS = None
+      PlatformLibraryPath = None; PlatformLoading = None; PlatformDescription = None; PlatformArchitecture = None; PlatformOS = None
       PlatformSourcePaths = Set.empty; Predicates = Map.empty; FreestandingStartup = None
       SubstrateKind = None; RuntimeModel = None; AvailableMemorySpaces = []; DefaultMemorySpace = None
       ClockFrequencyMhz = None; NsPerWeightUnit = None }

@@ -33,7 +33,7 @@ let private fixture () =
     let context: PlatformContext = {
         PlatformId = "program-value-pattern"; Dimensions = Map.ofList ["Pointer", 64; "Register", 64]
         Representations = Map.ofList [integer.Name, integer]; EndpointReturns = Map.empty; PlatformLibraryPath = None
-        PlatformDescription = Some "ProgramValuePattern.description"; PlatformArchitecture = None; PlatformOS = None
+        PlatformLoading = None; PlatformDescription = Some "ProgramValuePattern.description"; PlatformArchitecture = None; PlatformOS = None
         PlatformSourcePaths = Set.singleton file; Predicates = Map.empty; FreestandingStartup = None
         SubstrateKind = None; RuntimeModel = None; AvailableMemorySpaces = []
         DefaultMemorySpace = None; ClockFrequencyMhz = None; NsPerWeightUnit = None }
@@ -147,7 +147,7 @@ let private programCallables () =
     let platform: PlatformContext =
         { PlatformId = "program-callable-pattern"; Dimensions = Map.ofList ["Pointer", 64; "Register", 64]
           Representations = Map.ofList [integer.Name, integer; octet.Name, octet]; EndpointReturns = Map.empty
-          PlatformLibraryPath = None; PlatformDescription = Some "ProgramCallablePattern.description"
+          PlatformLibraryPath = None; PlatformLoading = None; PlatformDescription = Some "ProgramCallablePattern.description"
           PlatformArchitecture = None; PlatformOS = None; PlatformSourcePaths = Set.singleton file
           Predicates = Map.empty; FreestandingStartup = None; SubstrateKind = None; RuntimeModel = None
           AvailableMemorySpaces = []; DefaultMemorySpace = None; ClockFrequencyMhz = None; NsPerWeightUnit = None }

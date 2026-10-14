@@ -134,6 +134,321 @@ let private context output =
      EmitIntermediateOnly=false;ExternLibraries=Set.empty;NativeLink=NativeLinkOptions.Empty
      EmbeddedTarget=None;XtensaTarget=None;Deploy=false}
 
+// Typed loading-admission fixtures only: structural publication, solver and
+// native artifact acceptance are separate gates owned by their components.
+let private loadingFixture () =
+    let id value = Fidelity.PSG.NodeId value
+
+    let contract: BAREWire.Platform.ProcessLinkContract =
+        {
+            Identity = "test.libc"
+            Version = "v1"
+            Source = "test platform declaration"
+            Library = "c"
+            Runtime = "libc"
+            Os = "linux"
+            Arch = "x86_64"
+            LoadAt = "ProcessStartup"
+            LiveUntil = "ProcessTermination"
+            Unloading = "Forbidden"
+            ExportedLibrary = "Forbidden"
+        }
+
+    let loading: Fidelity.PSG.BoundaryLoading =
+        {
+            Identity = id 10
+            Binding = id 11
+            Selector = "Test.libcProcessLink"
+            Contract = contract
+            Platform = id 12
+            Core = id 13
+            DeclarationFacts = Map.empty
+            Participants = Set.empty
+        }
+
+    let imported: Fidelity.PSG.BoundaryImport =
+        {
+            Identity = id 2
+            Binding = id 3
+            Scope = id 4
+            Library = "c"
+            Symbol = "labs"
+            CallingConvention = "CDecl"
+            DeclarationPath = []
+            Parameters = [ id 8, Fidelity.PSG.BoundaryScalar.Integer(64, true) ]
+            Result = Some(Fidelity.PSG.BoundaryScalar.Integer(64, true))
+            Participants = Set.empty
+            SourceTypes = Map.empty
+            DeclarationFacts = Map.empty
+        }
+
+    let entry: Fidelity.PSG.BoundaryEntry =
+        {
+            Formation = id 1
+            Operand = id 3
+            Import = id 2
+            Declaration = id 3
+            Loading = id 10
+            SourceType =
+                Fidelity.PSG.TypeIdentity.Application(
+                    {
+                        Declaration = { Module = [ "Test" ]; Name = "Entry" }
+                        Parameters = []
+                        NativeKind = None
+                    },
+                    []
+                )
+            Transport = Set.ofList [ id 1; id 6 ]
+            Participants = Set.empty
+        }
+
+    let call: Fidelity.PSG.BoundaryCall =
+        {
+            Site = id 5
+            Import = id 2
+            Callee = id 6
+            Entry = Some(id 1)
+            Arguments = []
+            ErasedUnitArguments = []
+            Result = imported.Result
+            ResultAdaptation = None
+            Participants = Set.empty
+            SourceTypes = Map.empty
+        }
+
+    { (Fidelity.PSG.Revision.empty "loading-unit").Emission.Boundary with
+        Loading = Some loading
+        Imports = Map.ofList [ imported.Identity, imported ]
+        Entries = Map.ofList [ entry.Formation, entry ]
+        Calls = Map.ofList [ call.Site, call ]
+    }
+
+let private checkLoading boundary ctx =
+    let owner =
+        typeof<BackEndInput>.Assembly.GetType("BackEnd.LLVM.BoundaryAdmission", true)
+
+    let check =
+        owner.GetMethod(
+            "validateLoading",
+            System.Reflection.BindingFlags.Static
+            ||| System.Reflection.BindingFlags.NonPublic
+            ||| System.Reflection.BindingFlags.Public
+        )
+
+    Assert.NotNull check
+    check.Invoke(null, [| box boundary; box ctx |]) :?> Result<unit, string>
+
+[<Fact>]
+let ``boundary entry loading matches Console libc and admits formation without invoke`` () =
+    let boundary = loadingFixture ()
+    checkLoading boundary (context "unused") |> good
+    checkLoading { boundary with Calls = Map.empty } (context "unused") |> good
+
+    checkLoading
+        { boundary with
+            Entries = Map.empty
+            Calls = Map.empty
+            Loading = None
+        }
+        (context "unused")
+    |> good
+
+[<Theory>]
+[<InlineData("loading", "source loading account is absent")>]
+[<InlineData("provenance", "incomplete identity, version, source or selector")>]
+[<InlineData("library", "library/runtime/OS/architecture")>]
+[<InlineData("policy", "load, residence, unloading or exported-library policy")>]
+[<InlineData("mode", "not a process executable")>]
+[<InlineData("target", "actual target/runtime")>]
+[<InlineData("formation", "formation/loading/transport account")>]
+[<InlineData("import", "exact declared import")>]
+[<InlineData("entry", "entry/import/callee transport account")>]
+[<InlineData("callee", "entry/import/callee transport account")>]
+let ``boundary entry loading refuses withdrawn or incompatible current account`` variant reason =
+    let boundary = loadingFixture ()
+    let loading = boundary.Loading.Value
+    let entry = boundary.Entries[Fidelity.PSG.NodeId 1]
+
+    let boundary, ctx =
+        match variant with
+        | "loading" -> { boundary with Loading = None }, context "unused"
+        | "provenance" ->
+            { boundary with
+                Loading =
+                    Some
+                        { loading with
+                            Contract = { loading.Contract with Version = "" }
+                        }
+            },
+            context "unused"
+        | "library" ->
+            { boundary with
+                Loading =
+                    Some
+                        { loading with
+                            Contract =
+                                { loading.Contract with
+                                    Library = "other"
+                                }
+                        }
+            },
+            context "unused"
+        | "policy" ->
+            { boundary with
+                Loading =
+                    Some
+                        { loading with
+                            Contract =
+                                { loading.Contract with
+                                    Unloading = "Allowed"
+                                }
+                        }
+            },
+            context "unused"
+        | "mode" ->
+            boundary,
+            { context "unused" with
+                DeploymentMode = Core.Types.Dialects.DeploymentMode.Library
+            }
+        | "target" ->
+            boundary,
+            { context "unused" with
+                PlatformOS = Some "other"
+            }
+        | "formation" ->
+            { boundary with
+                Entries =
+                    boundary.Entries.Add(
+                        entry.Formation,
+                        { entry with
+                            Loading = Fidelity.PSG.NodeId 99
+                        }
+                    )
+            },
+            context "unused"
+        | "import" ->
+            { boundary with
+                Entries =
+                    boundary.Entries.Add(
+                        entry.Formation,
+                        { entry with
+                            Declaration = Fidelity.PSG.NodeId 99
+                        }
+                    )
+            },
+            context "unused"
+        | "entry" -> { boundary with Entries = Map.empty }, context "unused"
+        | _ ->
+            { boundary with
+                Entries =
+                    boundary.Entries.Add(
+                        entry.Formation,
+                        { entry with
+                            Transport = Set.singleton entry.Formation
+                        }
+                    )
+            },
+            context "unused"
+
+    match checkLoading boundary ctx with
+    | Error message -> Assert.Contains(reason, message)
+    | Ok() -> failwithf "Incompatible loading account was admitted: %s" variant
+
+let private loadingInput boundary catalogPresent =
+    let revision =
+        { Fidelity.PSG.Revision.empty "loading-admission-only" with
+            Emission =
+                { (Fidelity.PSG.Revision.empty "loading-admission-only").Emission with
+                    Boundary = boundary
+                }
+        }
+
+    let catalog: Core.Types.WitnessArtifacts.Catalog =
+        {
+            Scope = Alex.Correspondence.beginWholeGraphWitness revision
+            Activation = Core.Types.WitnessArtifacts.CheckedProgramStartup
+            Units = []
+            Regions = []
+            Proof = None
+        }
+
+    let imported = boundary.Imports[Fidelity.PSG.NodeId 2]
+
+    {
+        Operations =
+            (boundary.Imports.Values
+             |> Seq.map (BoundaryFuncDecl >> MLIROp.FuncOp)
+             |> Seq.toList)
+            @ [
+                MLIROp.FuncOp(
+                    FuncConstant(V(1, 0), imported.Symbol, TFunc([ TInt(IntWidth 64) ], [ TInt(IntWidth 64) ]))
+                )
+            ]
+        PointerBits = Ok 64
+        ModuleName = None
+        Text = ""
+        WritableStorage = []
+        Catalog = if catalogPresent then Some catalog else None
+    }
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``boundary entry production admission refuses imported constant without source entry`` catalogPresent =
+    let boundary =
+        { loadingFixture () with
+            Entries = Map.empty
+            Calls = Map.empty
+        }
+
+    match BackEnd.LLVM.BoundaryAdmission.validate (loadingInput boundary catalogPresent) (context "unused") with
+    | Error reason ->
+        Assert.Contains(
+            (if catalogPresent then
+                 "source-issued entry account"
+             else
+                 "current source catalog"),
+            reason
+        )
+    | Ok() -> failwith "An imported native constant bypassed source entry/loading admission"
+
+[<Fact>]
+let ``boundary entry production admission requires the exact imported identity`` () =
+    let boundary = loadingFixture ()
+
+    BackEnd.LLVM.BoundaryAdmission.validate (loadingInput boundary true) (context "unused")
+    |> good
+
+    let imported = boundary.Imports[Fidelity.PSG.NodeId 2]
+
+    let other =
+        { imported with
+            Identity = Fidelity.PSG.NodeId 14
+            Binding = Fidelity.PSG.NodeId 15
+            Symbol = "other"
+        }
+
+    let entry = boundary.Entries[Fidelity.PSG.NodeId 1]
+
+    let unrelated =
+        { boundary with
+            Imports = boundary.Imports.Add(other.Identity, other)
+            Entries =
+                Map.ofList
+                    [
+                        entry.Formation,
+                        { entry with
+                            Import = other.Identity
+                            Declaration = other.Binding
+                        }
+                    ]
+            Calls = Map.empty
+        }
+
+    match BackEnd.LLVM.BoundaryAdmission.validate (loadingInput unrelated true) (context "unused") with
+    | Error reason -> Assert.Contains("source-issued entry account for its exact import", reason)
+    | Ok() -> failwith "An unrelated source entry masked the emitted import's missing account"
+
 let private witness graph =
     // Published once: the source proof and the witnessing receive this revision.
     let revision=Fixtures.publish graph
