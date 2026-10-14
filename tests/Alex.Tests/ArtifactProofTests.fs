@@ -107,11 +107,56 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
             LoweredEnvironments = [||]
             RuntimeSnapshots = [||]
             LoweredSnapshots = [||]
-            NativeEntries = [||]
+            NativeEntries =
+                if conditional then
+                    [|
+                        {
+                            BitcodeSha256 = "projection-only"
+                            DataLayout = "projection-only"
+                            Symbol = "slot"
+                            Binding = 1
+                            Formation = 2
+                            Loading = "loader"
+                            LoadingVersion = "v1"
+                            LoadingSource = "test"
+                            Import = "foreign"
+                            Startup = "wrapper"
+                            Store = 0
+                            EntryCall = 1
+                            Reads = [||]
+                            ClosedStorage = true
+                            HelperCalls =
+                                [|
+                                    {
+                                        Site = Fidelity.PSG.NodeId 3
+                                        Caller = "main"
+                                        Callee = "helper"
+                                        Position = 4
+                                    }
+                                |]
+                        }
+                    |]
+                else
+                    [||]
         }
 
     let encoded = encodeReceipt receipt
-    Assert.Empty(encoded |> J.field "NativeEntries" |> J.asArray)
+    let native = encoded |> J.field "NativeEntries" |> J.asArray
+
+    if conditional then
+        let helper =
+            native
+            |> List.exactlyOne
+            |> J.field "HelperCalls"
+            |> J.asArray
+            |> List.exactlyOne
+
+        Assert.Equal("main", helper |> J.field "Caller" |> J.asText)
+        Assert.Equal("helper", helper |> J.field "Callee" |> J.asText)
+        Assert.Equal(J.integer 4 |> J.pretty, helper |> J.field "Instruction" |> J.pretty)
+    else
+        Assert.Empty native
+
     let rows = encoded |> J.field "SourcePremises" |> J.asArray
     Assert.Equal(premises.Length, rows.Length)
 

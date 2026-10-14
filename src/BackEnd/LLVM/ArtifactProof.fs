@@ -838,6 +838,7 @@ let encodeReceipt (value: ArtifactReceipt) =
                    "Loading",J.text value.Loading; "LoadingVersion",J.text value.LoadingVersion; "LoadingSource",J.text value.LoadingSource
                    "Import",J.text value.Import; "Startup",J.text value.Startup; "Store",J.integer value.Store; "EntryCall",J.integer value.EntryCall
                    "ClosedStorage",J.boolean value.ClosedStorage
+                   "HelperCalls",J.array (fun (call:EnvironmentArtifacts.NativeEntryHelperCall) -> J.object ["Site",J.integer(NodeId.value call.Site);"Caller",J.text call.Caller;"Callee",J.text call.Callee;"Instruction",J.integer call.Position]) value.HelperCalls
                    "Reads", J.array (fun (read:EnvironmentArtifacts.NativeEntryLoweredRead) ->
                        J.object ["Site",J.integer read.Site;"Function",J.text read.Function;"Read",J.integer read.Read;"Calls",J.array J.integer read.Calls]) value.Reads ]
     J.object [ "Invocation", J.guid value.Invocation; "Stage", J.text value.Stage; "Scope", J.text value.Scope

@@ -1371,6 +1371,14 @@ type NativeEntryRead =
         Calls: int list
     }
 
+type NativeEntryHelperCall =
+    {
+        Site: NodeId
+        Caller: string
+        Callee: string
+        Position: int
+    }
+
 type NativeEntryPlan =
     private
         {
@@ -1384,6 +1392,7 @@ type NativeEntryPlan =
             Store: int
             EntryCall: int
             Reads: NativeEntryRead list
+            Helpers: NativeEntryHelperCall list
             Memory: MemRefOp list
         }
 
@@ -1410,6 +1419,7 @@ type NativeEntryLoweredEvidence =
         Store: int
         EntryCall: int
         Reads: NativeEntryLoweredRead array
+        HelperCalls: NativeEntryHelperCall array
         ClosedStorage: bool
     }
 
@@ -1499,6 +1509,18 @@ let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
             Alex.CodeGeneration.CallableSymbols.tryBinding graph startup.SourceLambda
             |> need "Native entry source entry lacks its callable symbol."
 
+        let containing site =
+            graph.SourceReadings.Contexts.TryFind site
+            |> need "Native entry occurrence lacks its current source context."
+            |> List.map (fun path ->
+                path
+                |> List.tryPick (fun breadcrumb ->
+                    Alex.CodeGeneration.CallableSymbols.tryBinding graph breadcrumb.Parent
+                    |> Option.map (fun name -> breadcrumb.Parent, name))
+                |> need "Native entry occurrence lacks its containing source callable.")
+            |> List.distinct
+            |> only "Native entry occurrence has conflicting source callable contexts."
+
         let start = body startup.Symbol
         let all = input.Operations |> List.collect (Catalog.flatten >> Seq.toList)
 
@@ -1580,7 +1602,7 @@ let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
                              && original = formation
                              && result.Type = signature
                              && entry.Transport.Contains site
-                             && name = entrySymbol)
+                             && snd (containing site) = name)
                             "Native entry reload differs from its source slot/entry transport."
 
                         let calls =
@@ -1604,6 +1626,86 @@ let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
                                 Calls = calls
                             }
                     | _ -> None))
+
+        let helperNames =
+            reads |> List.map _.Function |> List.filter ((<>) entrySymbol) |> List.distinct
+
+        require (helperNames.Length <= 1) "Native entry supports only one closed ordinary helper from source main."
+
+        let helpers =
+            helperNames
+            |> List.collect (fun helper ->
+                let owner =
+                    reads |> List.filter (fun read -> read.Function = helper)
+                    |> List.map (fun read -> fst(containing read.Site))
+                    |> List.distinct
+                    |> only "Native entry helper lacks one source callable symbol."
+
+                let definition =
+                    input.Catalog.Value.Units
+                    |> List.collect _.Definitions
+                    |> List.filter (fun row ->
+                        Alex.CodeGeneration.CallableSymbols.tryBinding graph row.Occurrence.Focus.Id = Some helper
+                        && Alex.Correspondence.definitionSymbol row.Operation = Some helper)
+                    |> only "Native entry helper lacks its exact source definition occurrence."
+
+                match definition.Operation with
+                | MLIROp.FuncOp(FuncDef(_, [], _, _, _))
+                | MLIROp.NoUnwindFunction(FuncDef(_, [], _, _, _)) -> ()
+                | _ -> invalidOp "Native entry helper requires a closed ordinary unit invocation."
+
+                let sourceCalls =
+                    publication.Callable.Calls.Values
+                    |> Seq.filter (fun call -> call.Implementation = owner)
+                    |> Seq.toList
+
+                require (not sourceCalls.IsEmpty) "Native entry helper is disconnected from source main."
+                require (sourceCalls.Length = 1) "Native entry supports exactly one source main-to-helper invocation."
+                let entryBody = body entrySymbol
+
+                sourceCalls
+                |> List.map (fun call ->
+                    require
+                        (snd (containing call.Site) = entrySymbol)
+                        "Native entry helper has a caller outside source main."
+
+                    let position =
+                        entryBody
+                        |> List.indexed
+                        |> List.choose (fun (index, op) ->
+                            match op with
+                            | MLIROp.FuncOp(FuncCall(results, name, [])) when
+                                name = helper
+                                && List.exists (fun (value: Val) -> value.SSA = Names.value call.Site 0) results
+                                ->
+                                Some index
+                            | _ -> None)
+                        |> only "Native entry helper call differs from its exact source invocation."
+
+                    {
+                        Site = call.Site
+                        Caller = entrySymbol
+                        Callee = helper
+                        Position = position
+                    }))
+
+        let observedHelperCalls =
+            definitions
+            |> List.collect (fun (name, operations) ->
+                operations
+                |> List.indexed
+                |> List.choose (fun (index, op) ->
+                    match op with
+                    | MLIROp.FuncOp(FuncCall(_, callee, _)) when List.contains callee helperNames ->
+                        Some(name, callee, index)
+                    | _ -> None))
+
+        require
+            (List.sort observedHelperCalls =
+                (helpers
+                 |> List.map (fun call -> call.Caller, call.Callee, call.Position)
+                 |> List.sort))
+            "Native entry helper invocation inventory is omitted, duplicated or disconnected."
 
         let uses =
             graph.SourceReadings.BindingUses
@@ -1644,6 +1746,7 @@ let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
                 Store = store
                 EntryCall = entryCall
                 Reads = reads
+                Helpers = helpers
                 Memory = memory
             }
 
@@ -1673,7 +1776,7 @@ let verifyNativeEntryBitcode path (plan: NativeEntryPlan) : Result<NativeEntryLo
              && pointer.Visibility = 1)
             "Native entry lowered pointer global type, initializer, alignment or linkage changed."
 
-        let startup, implementation = fn plan.Startup, fn plan.Entry
+        let startup = fn plan.Startup
 
         let all =
             image.Functions
@@ -1706,15 +1809,49 @@ let verifyNativeEntryBitcode path (plan: NativeEntryPlan) : Result<NativeEntryLo
             (entry.Block = 0 && store.Index < entry.Index)
             "Native entry lowered source entry precedes initialization."
 
-        let loads =
-            implementation.Instructions
-            |> List.filter (fun row -> row.Opcode = 27 && row.Operands = [ EnvironmentLLVM.Global plan.Symbol ])
+        let helperCalls =
+            plan.Helpers
+            |> List.groupBy (fun call -> call.Caller, call.Callee)
+            |> List.collect (fun ((caller, callee), expected) ->
+                let actual =
+                    (fn caller).Instructions
+                    |> List.filter (fun row -> row.Opcode = 45 && row.Callee = Some callee)
 
-        require (loads.Length = plan.Reads.Length) "Native entry lowered reload inventory is omitted or duplicated."
+                require
+                    (actual.Length = expected.Length && List.forall (fun (row: EnvironmentLLVM.Instruction) -> row.Block = 0) actual)
+                    "Native entry lowered helper call inventory is omitted or changed."
+
+                List.zip expected actual
+                |> List.map (fun (source, actual) -> { source with Position = actual.Index }))
+
+        let allHelperCalls =
+            all
+            |> List.filter (fun (_, instruction) ->
+                instruction.Opcode = 45
+                && (helperCalls |> List.exists (fun call -> instruction.Callee = Some call.Callee)))
+
+        require (allHelperCalls.Length = helperCalls.Length) "Native entry lowered helper has an unaccounted caller."
+
+        let loads =
+            plan.Reads
+            |> List.groupBy _.Function
+            |> List.collect (fun (name, expected) ->
+                let actual =
+                    (fn name).Instructions
+                    |> List.filter (fun row ->
+                        row.Opcode = 27 && row.Operands = [ EnvironmentLLVM.Global plan.Symbol ])
+
+                require
+                    (actual.Length = expected.Length)
+                    "Native entry lowered reload inventory is omitted or duplicated."
+
+                List.zip expected actual)
 
         let reads =
-            List.zip plan.Reads loads
+            loads
             |> List.map (fun (source, load) ->
+                let implementation = fn source.Function
+
                 require
                     (load.Alignment = plan.Storage.Alignment
                      && (load.MemoryType |> Option.exists (fun ty -> ty.Kind = 12)))
@@ -1747,7 +1884,7 @@ let verifyNativeEntryBitcode path (plan: NativeEntryPlan) : Result<NativeEntryLo
         let allowed =
             Set.ofList (
                 (plan.Startup, store.Index)
-                :: (loads |> List.map (fun row -> plan.Entry, row.Index))
+                :: (loads |> List.map (fun (source, row) -> source.Function, row.Index))
             )
 
         for name, instruction in all do
@@ -1777,6 +1914,7 @@ let verifyNativeEntryBitcode path (plan: NativeEntryPlan) : Result<NativeEntryLo
             Store = store.Index
             EntryCall = entry.Index
             Reads = List.toArray reads
+            HelperCalls = List.toArray helperCalls
             ClosedStorage = true
         }
         |> Ok
