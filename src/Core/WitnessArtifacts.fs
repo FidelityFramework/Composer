@@ -178,6 +178,9 @@ let private consumedClaims (catalog: Catalog) =
         |> List.choose (fun (citizen, claim) ->
             match claim.Body with
             | ObligationBody.ForeignResultCoverage _ -> Some citizen
+            | ObligationBody.IntegerRepresentationCoverage _ when
+                pairs |> List.exists (fun (_, role, issued) ->
+                    role = ForeignResultProofRole.AbiNarrowing && issued = citizen) -> Some citizen
             | _ -> None)
 
     let fail reason =
@@ -215,9 +218,10 @@ let private consumedClaims (catalog: Catalog) =
                                 ->
                                 ForeignResultCoverage.ofModel model
                                 |> Result.bind (fun projection ->
-                                    match model.Application.Hypothesis with
-                                    | None -> fail "foreign consumption has no behavior hypothesis"
-                                    | Some hypothesis ->
+                                    match model.Application.Hypothesis, account.Participants with
+                                    | None, _ -> fail "foreign consumption has no behavior hypothesis"
+                                    | _, ParticipantEvidence.Pending _ -> fail "conditional consumption has pending source participants"
+                                    | Some hypothesis, ParticipantEvidence.Established participants ->
                                         let destinationReusable =
                                             model.DestinationDeclaration.IsNone || model.DestinationIdentity.IsSome
 
@@ -226,9 +230,10 @@ let private consumedClaims (catalog: Catalog) =
                                                 Identity = info.Id
                                                 Premises = ForeignResultCoverage.smtLib projection.Premises
                                                 Proposition = ForeignResultCoverage.smtLib projection.Conclusion
-                                                HypothesisIdentity = hypothesis.Identity
-                                                HypothesisVersion = hypothesis.Version
-                                                HypothesisSource = hypothesis.Source
+                                                HypothesisIdentity = Some hypothesis.Identity
+                                                HypothesisVersion = Some hypothesis.Version
+                                                HypothesisSource = Some hypothesis.Source
+                                                Participants = participants
                                                 AbiIdentity = model.AbiIdentity
                                                 DestinationIdentity = model.DestinationIdentity
                                                 Reusable =
@@ -238,6 +243,42 @@ let private consumedClaims (catalog: Catalog) =
                                             }
 
                                         Ok(row :: held))
+                            | ObligationBody.IntegerRepresentationCoverage(lower, upper, minimum, maximum) when
+                                role = ForeignResultProofRole.AbiNarrowing
+                                && account.Application.Hypothesis.IsNone ->
+                                match account.Participants with
+                                | ParticipantEvidence.Established participants when
+                                    participants |> List.exists (fun row -> row.Role = ParticipantRole.ForeignResultAbi)
+                                    && (revision.Emission.Numeric.Values.TryFind account.Application.Call
+                                        |> Option.exists (fun carrier ->
+                                            carrier.Obligations |> List.exists (fun proof ->
+                                                revision.CurrentClaims.TryFind proof
+                                                |> Option.exists (fun current -> current.Body = info.Body))))
+                                    && revision.ObligationSources.TryFind citizen = Some [participants |> List.map _.Node] ->
+                                    // The PSG integrity owner checks the exact ABI/carrier embedding.
+                                    // Read its ground coverage claim; do not invent a result contract.
+                                    Ok({
+                                        Identity = info.Id
+                                        Premises = "true"
+                                        Proposition =
+                                            ForeignResultCoverage.Predicate.And [
+                                                ForeignResultCoverage.Predicate.LessOrEqual(
+                                                    ForeignResultCoverage.Term.Constant minimum,
+                                                    ForeignResultCoverage.Term.Constant lower)
+                                                ForeignResultCoverage.Predicate.LessOrEqual(
+                                                    ForeignResultCoverage.Term.Constant upper,
+                                                    ForeignResultCoverage.Term.Constant maximum)
+                                            ] |> ForeignResultCoverage.smtLib
+                                        HypothesisIdentity = None
+                                        HypothesisVersion = None
+                                        HypothesisSource = None
+                                        Participants = participants
+                                        AbiIdentity = None
+                                        DestinationIdentity = None
+                                        // This carrier has no published durable premise identities yet.
+                                        Reusable = false
+                                    } :: held)
+                                | _ -> fail "ABI ingress lacks its established source participants or current carrier claim"
                             | _ -> fail "claim differs from its exact invocation and proof role"
                         | _ -> fail "foreign use lacks its exact current required claim"))
                 (Ok [])
@@ -265,9 +306,12 @@ let private encodeClaim (claim: ClaimConsumption) =
             "identity", J.text claim.Identity
             "premises", J.text claim.Premises
             "proposition", J.text claim.Proposition
-            "hypothesisIdentity", J.text claim.HypothesisIdentity
-            "hypothesisVersion", J.text claim.HypothesisVersion
-            "hypothesisSource", J.text claim.HypothesisSource
+            "hypothesisIdentity", J.optional J.text claim.HypothesisIdentity
+            "hypothesisVersion", J.optional J.text claim.HypothesisVersion
+            "hypothesisSource", J.optional J.text claim.HypothesisSource
+            "participants", claim.Participants |> J.list (fun row ->
+                J.object ["node", J.integer (NodeId.value row.Node); "role", J.text (string row.Role)
+                          "ordinal", J.integer row.Ordinal; "group", J.integer (NodeId.value row.Group)])
             "abiIdentity", J.optional J.text claim.AbiIdentity
             "destinationIdentity", J.optional J.text claim.DestinationIdentity
             "reusable", J.boolean claim.Reusable

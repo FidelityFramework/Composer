@@ -200,8 +200,12 @@ let private implementation (prior: State option) (input: BackEndInput) (context:
                        "BitcodePath", J.text value.BitcodePath; "BitcodeSha256", J.text value.BitcodeSha256; "Reused", J.boolean value.Reused
                        "ConsumedProofs", value.Proofs |> J.list (fun proof ->
                            J.object ["Identity", J.text proof.Claim.Identity; "Validity", J.text proof.Validity
-                                     "HypothesisIdentity", J.text proof.Claim.HypothesisIdentity; "HypothesisVersion", J.text proof.Claim.HypothesisVersion
-                                     "HypothesisSource", J.text proof.Claim.HypothesisSource; "AbiIdentity", J.optional J.text proof.Claim.AbiIdentity
+                                     "HypothesisIdentity", J.optional J.text proof.Claim.HypothesisIdentity; "HypothesisVersion", J.optional J.text proof.Claim.HypothesisVersion
+                                     "HypothesisSource", J.optional J.text proof.Claim.HypothesisSource
+                                     "Participants", proof.Claim.Participants |> J.list (fun row ->
+                                         J.object ["Node", J.integer (NodeId.value row.Node); "Role", J.text (string row.Role)
+                                                   "Ordinal", J.integer row.Ordinal; "Group", J.integer (NodeId.value row.Group)])
+                                     "AbiIdentity", J.optional J.text proof.Claim.AbiIdentity
                                      "DestinationIdentity", J.optional J.text proof.Claim.DestinationIdentity; "Reusable", J.boolean proof.Claim.Reusable]) ]
         let tool (name, path, hash) = J.object [ "Item1", J.text name; "Item2", J.text path; "Item3", J.text hash ]
         J.object [ "schema", J.integer 1; "recipe", J.text recipe; "toolIdentities", J.list tool toolIdentities

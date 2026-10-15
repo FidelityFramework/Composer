@@ -118,9 +118,11 @@ type ClaimConsumption =
         Identity: string
         Premises: string
         Proposition: string
-        HypothesisIdentity: string
-        HypothesisVersion: string
-        HypothesisSource: string
+        HypothesisIdentity: string option
+        HypothesisVersion: string option
+        HypothesisSource: string option
+        /// Current source incidence, never a durable declaration identity.
+        Participants: Participant list
         AbiIdentity: string option
         DestinationIdentity: string option
         Reusable: bool
