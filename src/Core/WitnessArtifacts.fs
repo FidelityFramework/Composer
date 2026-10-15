@@ -39,6 +39,12 @@ let conditionalPremises (obligations: ObligationInfo list) =
         | ObligationBody.ForeignResultCoverage model ->
             ForeignResultCoverage.ofModel model
             |> Result.map (ForeignResultCoverage.anchoredPremisesQuery obligation.Id >> List.singleton)
+        | ObligationBody.SnapshotBorrowBound(_, _, _, _, minimum, maximum) ->
+            SnapshotBorrowProof.ofBounds minimum maximum
+            |> Result.bind (fun projection ->
+                match ResourceProof.anchoredPremisesQueries obligation.Id projection with
+                | [query] -> Ok [query]
+                | _ -> Error (sprintf "Snapshot borrow obligation '%s' lacks its satisfiable-domain probe" obligation.Id))
         | ObligationBody.ResourceConversion model -> ResourceProof.ofConversion model |> resource
         | ObligationBody.ResourceCleanup model -> ResourceProof.ofCleanup model |> resource
         | _ -> Ok []

@@ -319,7 +319,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             | ObligationBody.FiniteAdditiveEffects _ | ObligationBody.IntegerLiteralRange _ | ObligationBody.IntegerRepresentationCoverage _
             | ObligationBody.IntegerDivisorNonzero _ | ObligationBody.IntegerShiftCount _ | ObligationBody.ApplicationDimensions _
             | ObligationBody.RealLiteralRange _ | ObligationBody.RealRepresentationCoverage _ | ObligationBody.DimensionalRelation _
-            | ObligationBody.ForeignResultCoverage _ -> claims,info::solver,named
+            | ObligationBody.ForeignResultCoverage _ | ObligationBody.SnapshotBorrowBound _ -> claims,info::solver,named
             | ObligationBody.ResourceConversion _ | ObligationBody.ResourceCleanup _ ->
                 require (EnvironmentArtifacts.resourceClaims resources |> List.contains info)
                     "Resource solver claim has no exact original acquisition/conversion/cleanup account"

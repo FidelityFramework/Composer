@@ -999,6 +999,52 @@ let ``conditional foreign proof records satisfiable premises separately`` shape 
 
 // Projection-only finite models exercise the dispatcher and receipt boundary;
 // these fixtures do not claim source incidence or foreign execution authority.
+let private snapshotBorrowObligation minimum maximum : Fidelity.PSG.ObligationInfo =
+    { Id = "snapshot_borrow_claim"; Kind = "snapshot-borrow-bound"; Logic = "QF_LIA"
+      Statement = "Stipulated same-activation snapshot count domain"; Source = "snapshot-projection.clef:1:1"; Refs = []
+      Body = Fidelity.PSG.ObligationBody.SnapshotBorrowBound(Fidelity.PSG.NodeId 101, Fidelity.PSG.NodeId 102,
+                  Fidelity.PSG.NodeId 103, Fidelity.PSG.NodeId 104, minimum, maximum) }
+
+[<Theory>]
+[<InlineData("0", "8")>]
+[<InlineData("5", "17")>]
+[<InlineData("1180591620717411303424", "1180591620717411303440")>]
+let ``snapshot borrow projection retains one symbolic count and exact bigint bounds`` (minimum: string) (maximum: string) =
+    let minimum, maximum = bigint.Parse minimum, bigint.Parse maximum
+    let obligation = snapshotBorrowObligation minimum maximum
+    let operations = Alex.Traversal.SMTTransfer.operations [obligation] |> OperationStructure.flatten
+    let counts = operations |> List.choose (function MLIROp.SMTOp(SMTDeclareFun(_, name, SMTInt)) -> Some name | _ -> None)
+    Assert.Equal("snapshot_count", Assert.Single counts)
+    let constants = operations |> List.choose (function MLIROp.SMTOp(SMTBigIntConstant(_, value)) -> Some value | _ -> None)
+    Assert.Contains(minimum, constants)
+    Assert.Contains(maximum, constants)
+    Assert.All(constants, fun value -> Assert.True(value = 0I || value = minimum || value = maximum))
+    let changedIds =
+        { obligation with
+            Body = Fidelity.PSG.ObligationBody.SnapshotBorrowBound(
+                Fidelity.PSG.NodeId 201, Fidelity.PSG.NodeId 202, Fidelity.PSG.NodeId 203, Fidelity.PSG.NodeId 204, minimum, maximum) }
+    Assert.Equal(Alex.Traversal.SMTTransfer.transfer [obligation], Alex.Traversal.SMTTransfer.transfer [changedIds])
+    let queries = Core.WitnessArtifacts.conditionalPremises [obligation] |> good
+    let held, query = Assert.Single queries
+    Assert.Equal(obligation, held)
+    Assert.Contains("snapshot_count", query)
+
+[<Theory>]
+[<InlineData("-1", "8")>]
+[<InlineData("8", "7")>]
+let ``snapshot borrow projection refuses negative or empty count domains`` (minimum: string) (maximum: string) =
+    let minimum, maximum = bigint.Parse minimum, bigint.Parse maximum
+    let obligation = snapshotBorrowObligation minimum maximum
+    let reason =
+        match Fidelity.PSG.SnapshotBorrowProof.ofBounds minimum maximum with
+        | Error reason -> reason
+        | Ok _ -> failwith "An invalid snapshot count domain was projected"
+    let error = Assert.Throws<ArgumentException>(fun () -> Alex.Traversal.SMTTransfer.operations [obligation] |> ignore)
+    Assert.Contains(reason, error.Message)
+    match Core.WitnessArtifacts.conditionalPremises [obligation] with
+    | Error actual -> Assert.Equal(reason, actual)
+    | Ok _ -> failwith "An invalid snapshot count domain supplied premise evidence"
+
 let private resourceConversionModel () : Fidelity.PSG.ResourceConversionModel =
     let constructor name : Fidelity.PSG.ConstructorIdentity =
         { Declaration = { Module = ["ResourceProjectionTest"]; Name = name }
