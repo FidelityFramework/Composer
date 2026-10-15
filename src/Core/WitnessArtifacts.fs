@@ -24,6 +24,30 @@ let private contentHash = function
 let private expectedOutcomes obligations =
     obligations |> List.map (fun (ob: ObligationInfo) -> { Anchor = ob.Id; Source = ob.Source; Verdict = "unsat" })
 
+/// Canonical premise inventory shared by dispatch and receipt correspondence.
+/// Resource alternatives retain the original claim anchor; their ordered query
+/// hashes distinguish null/non-null coverage without inventing new claims.
+let conditionalPremises (obligations: ObligationInfo list) =
+    let queries (obligation: ObligationInfo) =
+        let resource projection =
+            projection
+            |> Result.bind (fun projection ->
+                match ResourceProof.anchoredPremisesQueries obligation.Id projection with
+                | [nullQuery; nonNullQuery] -> Ok [nullQuery; nonNullQuery]
+                | _ -> Error (sprintf "Resource obligation '%s' lacks both native alternative probes" obligation.Id))
+        match obligation.Body with
+        | ObligationBody.ForeignResultCoverage model ->
+            ForeignResultCoverage.ofModel model
+            |> Result.map (ForeignResultCoverage.anchoredPremisesQuery obligation.Id >> List.singleton)
+        | ObligationBody.ResourceConversion model -> ResourceProof.ofConversion model |> resource
+        | ObligationBody.ResourceCleanup model -> ResourceProof.ofCleanup model |> resource
+        | _ -> Ok []
+        |> Result.map (List.map (fun query -> obligation, query))
+    obligations
+    |> List.fold (fun state obligation ->
+        state |> Result.bind (fun held -> queries obligation |> Result.map (fun rows -> rows :: held))) (Ok [])
+    |> Result.map (List.rev >> List.concat)
+
 /// Exact current-source and physical-transcription correspondence. This checks
 /// evidence identity; it does not decide an obligation or invoke a solver.
 let validateProof scope (proof: ProofEnvelope) =
@@ -33,25 +57,13 @@ let validateProof scope (proof: ProofEnvelope) =
     let sourceFailure =
         proof.Source
         |> Option.bind (fun receipt ->
-            let conditional =
-                current
-                |> List.choose (fun obligation ->
-                    match obligation.Body with
-                    | ObligationBody.ForeignResultCoverage model ->
-                        Some(
-                            obligation,
-                            ForeignResultCoverage.ofModel model
-                            |> Result.map (ForeignResultCoverage.anchoredPremisesQuery obligation.Id)
-                        )
-                    | _ -> None)
-
             let premisesAgree =
-                conditional.Length = receipt.Premises.Length
-                && List.forall2
-                    (fun ((obligation: ObligationInfo), query) (evidence: ProofStageEvidence) ->
-                        match query with
-                        | Error _ -> false
-                        | Ok query ->
+                match conditionalPremises current with
+                | Error _ -> false
+                | Ok conditional ->
+                    conditional.Length = receipt.Premises.Length
+                    && List.forall2
+                        (fun ((obligation: ObligationInfo), query) (evidence: ProofStageEvidence) ->
                             evidence.Invocation = receipt.Evidence.Invocation
                             && evidence.Stage = "psg-premises"
                             && evidence.InputSha256 = hash query
@@ -65,8 +77,8 @@ let validateProof scope (proof: ProofEnvelope) =
                                         Verdict = "sat"
                                     }
                                 ])
-                    conditional
-                    receipt.Premises
+                        conditional
+                        receipt.Premises
 
             if
                 not (Object.ReferenceEquals(receipt.Revision, graph scope))
@@ -451,12 +463,26 @@ let validate scope operations text writable (catalog: Catalog) =
             let opaque = definitions |> List.exists (function MLIROp.RawMLIR _ -> true | _ -> false)
             let expectedStartup = startup scope catalog.Activation
             let boundaryFailure =
-                let retained = unit.Imports |> List.choose _.Boundary
+                let resources = operations |> List.choose (function MLIROp.ResourceImport declaration -> Some declaration | _ -> None)
+                let retained = (unit.Imports |> List.choose _.Boundary) @ resources
                 let writes = unit.Imports |> List.choose _.IntrinsicWrite
                 let publication = (graph scope).Emission.Boundary
                 let retainedMap = retained |> List.map (fun declaration -> declaration.Identity, declaration) |> Map.ofList
                 let writeMap = writes |> List.map (fun declaration -> declaration.Identity, declaration) |> Map.ofList
-                if retainedMap = publication.Imports && retained.Length = retainedMap.Count
+                let allResources = all |> List.choose (function MLIROp.ResourceImport declaration -> Some declaration | _ -> None)
+                let calls = all |> List.choose (function ResourceCall(site, _, _) -> Some site | _ -> None)
+                let expectedCalls = publication.Calls |> Map.toList |> List.choose (fun (site, call) -> if call.Resource.IsSome then Some site else None) |> Set.ofList
+                let accesses = all |> List.choose (function
+                    | ResourceOptionTag(site, _, _) -> Some(site, BoundaryResourceAccessKind.OptionTag)
+                    | ResourceOptionPayload(site, _, _) -> Some(site, BoundaryResourceAccessKind.OptionPayload)
+                    | ResourceAlias(site, _) -> Some(site, BoundaryResourceAccessKind.ImmutableAlias)
+                    | _ -> None)
+                let expectedAccesses = publication.ResourceAccesses |> Map.toList |> List.map (fun (site, row) -> site, row.Kind) |> Set.ofList
+                if Set.ofList calls <> expectedCalls || calls.Length <> expectedCalls.Count
+                   || Set.ofList accesses <> expectedAccesses || accesses.Length <> expectedAccesses.Count then
+                    Some "resource invocation or access inventory differs from its complete source-published account"
+                elif retainedMap = publication.Imports && retained.Length = retainedMap.Count
+                   && resources = allResources
                    && writeMap = publication.IntrinsicWriteImports && writes.Length = writeMap.Count then None
                 else Some "boundary declaration differs from its source-published ABI"
             let startupOwners =
@@ -513,7 +539,11 @@ let validate scope operations text writable (catalog: Catalog) =
             elif all |> List.choose (function MLIROp.FuncOp(FuncDecl _ | BoundaryFuncDecl _ | IntrinsicWriteDecl _) as op -> Some op | _ -> None) |> List.length <> (imports operations).Length then
                 fail "nested external declaration has no module import ownership"
             elif conflicting then fail "conflicting typed import/definition signatures"
-            elif unit.Imports <> imports operations || unit.Imports.Length <> (unit.Imports |> List.map _.Symbol |> Set.ofList).Count then
+            elif unit.Imports <> imports operations ||
+                 (let symbols =
+                      (unit.Imports |> List.map _.Symbol)
+                      @ (operations |> List.choose (function MLIROp.ResourceImport declaration -> Some declaration.Symbol | _ -> None))
+                  symbols.Length <> (Set.ofList symbols).Count) then
                 fail "missing, changed or duplicate typed import inventory"
             elif referenceFailure.IsSome then fail referenceFailure.Value
             elif unownedWritable || unit.WritableStorage <> writable || ownedWritable <> writable then fail "writable storage ownership differs from admitted source inventory"
@@ -567,6 +597,14 @@ let write path (catalog: Catalog) =
                                       "path", row.Occurrence.Path |> J.list (fun frame ->
                                           J.object [ "parent", J.integer (NodeId.value frame.Parent); "port", J.text (string frame.Port)
                                                      "ordinal", J.integer frame.Ordinal; "extent", J.integer frame.Extent; "stamp", J.text frame.Stamp ]) ])
+                       "resourceImports", unit.Operations |> List.choose (function ResourceImport declaration -> Some declaration | _ -> None)
+                           |> J.list (fun declaration ->
+                               J.object [ "symbol", J.text declaration.Symbol
+                                          "sourceBoundary", J.integer (NodeId.value declaration.Identity)
+                                          "library", J.text declaration.Library
+                                          "parameters", declaration.Parameters |> J.list (snd >> string >> J.text)
+                                          "result", declaration.Result |> J.optional (string >> J.text)
+                                          "requiresTargetRealization", J.boolean true ])
                        "imports", unit.Imports |> J.list (fun row ->
                            J.object [ "symbol", J.text row.Symbol; "arguments", J.list (string >> J.text) row.Arguments
                                       "results", J.list (string >> J.text) row.Results

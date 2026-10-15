@@ -15,20 +15,24 @@ type Operand =
     | Address of int64
     | Aggregate of Operand list
     | Insert of aggregate: Operand * value: Operand * indices: int list
+    | Extract of aggregate: Operand * indices: int list
     | Expression of opcode: int * operands: Operand list
+    | NullPointer
     | Unknown
     | Computed of int
 
 /// Native type observations, not inferred storage layouts. Spelling retains
 /// types outside the scalar subset without assigning them a convenient width.
 type MemoryType = { Kind: int; IntegerBits: int option; Spelling: string }
+type CallSignature = { Parameters: MemoryType list; Result: MemoryType; CallingConvention: uint32; Variadic: bool }
+type StructureLayout = { Type: MemoryType; Bytes: uint64; Alignment: uint32; Offsets: uint64 list; Elements: MemoryType list }
 type PhiIncoming = { Value: Operand; Predecessor: int }
 type Instruction = {
     Index: int; Block: int; Opcode: int; Bits: int; Alignment: int
     Operands: Operand list; Callee: string option; CallTarget: Operand option
     BranchCondition: Operand option; PhiIncoming: PhiIncoming list
     MemoryType: MemoryType option; AddressSpace: uint32 option; InBounds: bool option
-    Comparison: int option
+    Comparison: int option; CallSignature: CallSignature option
 }
 // This inventory does not certify execution. BranchCondition is specific to
 // br; InBounds is not a complete GEP flag inventory. AddressSpace describes
@@ -49,6 +53,10 @@ type PointerGlobal = {
 type Image = {
     Sha256: string; DataLayout: string; Functions: Function list
     GlobalReferences: string list; ByteGlobals: ByteGlobal list; PointerGlobals: PointerGlobal list
+    StructureLayouts: StructureLayout list
+    /// Explicit backend carrier queries against this module's actual data
+    /// layout, distinct from aggregate types still present in its instructions.
+    RequestedResourceLayouts: StructureLayout list
 }
 
 module private C =
@@ -184,10 +192,39 @@ module private C =
     extern uint32 LLVMGetNumArgOperands(nativeint call)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMGetCalledValue(nativeint call)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetCalledFunctionType(nativeint call)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern uint32 LLVMGetInstructionCallConv(nativeint call)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern uint32 LLVMCountParamTypes(nativeint ty)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern void LLVMGetParamTypes(nativeint ty, [<Out>] nativeint[] types)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetModuleDataLayout(nativeint llvmModule)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern uint64 LLVMABISizeOfType(nativeint layout, nativeint ty)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern uint32 LLVMABIAlignmentOfType(nativeint layout, nativeint ty)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern uint32 LLVMCountStructElementTypes(nativeint ty)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern void LLVMGetStructElementTypes(nativeint ty, [<Out>] nativeint[] elements)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern uint64 LLVMOffsetOfElement(nativeint layout, nativeint ty, uint32 ordinal)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMIntTypeInContext(nativeint context, uint32 bits)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMPointerTypeInContext(nativeint context, uint32 addressSpace)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMArrayType2(nativeint element, uint64 count)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMStructTypeInContext(nativeint context, [<In>] nativeint[] elements, uint32 count, int packed)
+
 
 let private hash path = use stream = File.OpenRead path in SHA256.HashData stream |> Convert.ToHexString
 
-let observe path : Result<Image, string> =
+let internal observeResourceCarriers (requested: Lowering.ResourceCarrier list) path : Result<Image, string> =
     try
         let before = hash path
         let context = C.LLVMContextCreate()
@@ -251,6 +288,39 @@ let observe path : Result<Image, string> =
                        NullInitializer = initializer <> 0n && C.LLVMIsNull initializer <> 0
                        Linkage = C.LLVMGetLinkage value; Visibility = C.LLVMGetVisibility value
                        Type = memoryType ty })
+            let readStructure ty =
+                if C.LLVMGetTypeKind ty <> 10 then None else
+                    let count = int(C.LLVMCountStructElementTypes ty)
+                    if count > 1024 then invalidOp "LLVM structure exceeds bounded layout observation."
+                    let elements = Array.zeroCreate<nativeint> count
+                    C.LLVMGetStructElementTypes(ty, elements)
+                    // Only the finite scalar/pointer/byte-padding carrier is
+                    // queried here; opaque or scalable foreign types receive no
+                    // invented fixed layout and remain outside this inventory.
+                    let fixedElement element =
+                        match C.LLVMGetTypeKind element with
+                        | 8 | 12 -> true
+                        | 11 ->
+                            let item = C.LLVMGetElementType element
+                            C.LLVMGetTypeKind item = 8 && C.LLVMGetIntTypeWidth item = 8u
+                        | _ -> false
+                    if count > 0 && (elements |> Array.forall fixedElement) then
+                        let data = C.LLVMGetModuleDataLayout llvmModule
+                        Some { Type = memoryType ty; Bytes = C.LLVMABISizeOfType(data, ty)
+                               Alignment = C.LLVMABIAlignmentOfType(data, ty)
+                               Offsets = [for ordinal in 0 .. count - 1 -> C.LLVMOffsetOfElement(data, ty, uint32 ordinal)]
+                               Elements = elements |> Array.map memoryType |> Array.toList }
+                    else None
+            let requestedLayouts = requested |> List.map (fun carrier ->
+                let fields = carrier.Fields |> List.map (function
+                    | Lowering.ResourceField.Tag bits -> C.LLVMIntTypeInContext(context, uint32 bits)
+                    | Lowering.ResourceField.BytePadding bytes -> C.LLVMArrayType2(C.LLVMIntTypeInContext(context, 8u), uint64 bytes)
+                    | Lowering.ResourceField.OpaquePointer -> C.LLVMPointerTypeInContext(context, 0u)) |> List.toArray
+                let ty = C.LLVMStructTypeInContext(context, fields, uint32 fields.Length, 0)
+                readStructure ty |> Option.defaultWith (fun () -> invalidOp "Cannot query the exact selected-backend resource carrier."))
+            let structureLayouts = ResizeArray<StructureLayout>()
+            let observeStructure ty =
+                readStructure ty |> Option.iter (fun row -> if not (structureLayouts.Contains row) then structureLayouts.Add row)
             let functions = chain (C.LLVMGetFirstFunction llvmModule) C.LLVMGetNextFunction |> List.choose (fun fn ->
                 let blocks = chain (C.LLVMGetFirstBasicBlock fn) C.LLVMGetNextBasicBlock
                 if blocks.IsEmpty then None else
@@ -276,12 +346,17 @@ let observe path : Result<Image, string> =
                     | None when C.LLVMIsAConstantInt value <> 0n ->
                         let width = bits value
                         if width > 64 then Unknown else Integer(width, C.LLVMConstIntGetSExtValue value)
+                    | None when C.LLVMGetTypeKind(C.LLVMTypeOf value) = 12 && C.LLVMIsNull value <> 0 -> NullPointer
                     | None when C.LLVMIsAGlobalValue value <> 0n -> Global(name value)
                     | None when C.LLVMIsAConstantStruct value <> 0n -> Aggregate [for i in 0 .. C.LLVMGetNumOperands value - 1 -> at i]
                     | None when C.LLVMIsAConstantExpr value <> 0n && C.LLVMGetConstOpcode value = 40 ->
                         match at 0 with Integer(_, address) -> Address address | _ -> Unknown
                     | None when C.LLVMIsAConstantExpr value <> 0n ->
                         Expression(C.LLVMGetConstOpcode value, [for i in 0 .. C.LLVMGetNumOperands value - 1 -> at i])
+                    | None when instructionIds.ContainsKey value && C.LLVMGetInstructionOpcode value = 53 ->
+                        let count = int(C.LLVMGetNumIndices value)
+                        let indices = C.LLVMGetIndices value
+                        Extract(at 0, [for index in 0 .. count - 1 -> Marshal.ReadInt32(indices, index * 4)])
                     | None when C.LLVMIsAInsertValueInst value <> 0n ->
                         let count = int(C.LLVMGetNumIndices value)
                         let indices = C.LLVMGetIndices value
@@ -289,6 +364,16 @@ let observe path : Result<Image, string> =
                     | None -> instructionIds.TryFind value |> Option.map Computed |> Option.defaultValue Unknown
                 let rows = instructions |> List.mapi (fun index instruction ->
                     let opcode = C.LLVMGetInstructionOpcode instruction
+                    observeStructure (C.LLVMTypeOf instruction)
+                    let signature =
+                        if opcode <> 45 then None else
+                        let ty = C.LLVMGetCalledFunctionType instruction
+                        let parameterTypes = Array.zeroCreate<nativeint> (int(C.LLVMCountParamTypes ty))
+                        C.LLVMGetParamTypes(ty, parameterTypes)
+                        Some { Parameters = parameterTypes |> Array.map memoryType |> Array.toList
+                               Result = memoryType(C.LLVMGetReturnType ty)
+                               CallingConvention = C.LLVMGetInstructionCallConv instruction
+                               Variadic = C.LLVMIsFunctionVarArg ty <> 0 }
                     let count = if opcode = 45 then int(C.LLVMGetNumArgOperands instruction) else C.LLVMGetNumOperands instruction
                     let operands = [for i in 0 .. count - 1 -> operand 0 (C.LLVMGetOperand(instruction, uint32 i))]
                     { Index = index; Block = instructionBlocks[instruction]; Opcode = opcode; Bits = (if opcode = 28 then bits (C.LLVMGetOperand(instruction, 0u)) else bits instruction)
@@ -309,7 +394,8 @@ let observe path : Result<Image, string> =
                                          Some(C.LLVMGetPointerAddressSpace(C.LLVMTypeOf instruction))
                                      else None
                       InBounds = if opcode = 29 then Some(C.LLVMIsInBounds instruction <> 0) else None
-                      Comparison = if opcode = 42 then Some(C.LLVMGetICmpPredicate instruction) else None })
+                      Comparison = if opcode = 42 then Some(C.LLVMGetICmpPredicate instruction) else None
+                      CallSignature = signature })
                 let signature = C.LLVMGlobalGetValueType fn
                 Some { Symbol = name fn; ParameterCount = parameters.Count; Blocks = blocks.Length; Instructions = rows; ControlFlow = controlFlow
                        Parameters = [for ordinal in 0 .. parameters.Count - 1 -> memoryType(C.LLVMTypeOf(C.LLVMGetParam(fn, uint32 ordinal)))]
@@ -317,13 +403,16 @@ let observe path : Result<Image, string> =
                        CallingConvention = C.LLVMGetFunctionCallConv fn; Variadic = C.LLVMIsFunctionVarArg signature <> 0 })
             if hash path <> before then invalidOp "Bitcode changed during observation."
             Ok { Sha256 = before; DataLayout = layout; Functions = functions; GlobalReferences = references
-                 ByteGlobals = byteGlobals; PointerGlobals = pointerGlobals }
+                 ByteGlobals = byteGlobals; PointerGlobals = pointerGlobals; StructureLayouts = List.ofSeq structureLayouts
+                 RequestedResourceLayouts = requestedLayouts }
         finally
             if error <> 0n then C.LLVMDisposeMessage error
             if llvmModule <> 0n then C.LLVMDisposeModule llvmModule
             if buffer <> 0n then C.LLVMDisposeMemoryBuffer buffer
             C.LLVMContextDispose context
     with error -> Error("Environment LLVM observation: " + error.Message)
+
+let observe path = observeResourceCarriers [] path
 
 /// Read aggregate operands already present in LLVM, including nested descriptor
 /// insertion. No absent field receives a value or a default.
@@ -332,6 +421,7 @@ let private startsWith prefix values = List.length prefix <= List.length values 
 let rec field indices value =
     match indices, value with
     | [], _ -> Some value
+    | _, Extract(aggregate, path) -> field (path @ indices) aggregate
     | index :: tail, Aggregate fields -> List.tryItem index fields |> Option.bind (field tail)
     | _, Insert(_, replacement, path) when startsWith path indices -> field (List.skip path.Length indices) replacement
     | _, Insert(previous, _, path) when not (startsWith indices path) -> field indices previous

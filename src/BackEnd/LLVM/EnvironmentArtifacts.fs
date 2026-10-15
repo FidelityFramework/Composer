@@ -2405,3 +2405,203 @@ let verifyNativeEntryBitcode path (NativeEntryPlan plans) : Result<NativeEntryLo
             "Native entry lowered initializer order differs from its source startup."
         Ok(List.toArray observations)
     with error -> Error("Native entry family correspondence: " + error.Message)
+
+/// Correspondence for source-owned nullable acquisition and explicit release.
+/// This records the selected foreign hypothesis, not allocator/release truth.
+type ResourceCallPlan = { Site: NodeId; Symbol: string; Arguments: Val list; Position: int }
+type ResourcePlan = private {
+    Acquisition: NodeId
+    Declaration: BoundaryResourceDeclaration
+    Import: BoundaryImport
+    Function: string
+    NativeArguments: Val list
+    Conversion: ObligationInfo
+    Cleanup: ObligationInfo
+    Model: ResourceConversionModel
+    Releases: ResourceCallPlan list
+}
+
+type ResourceEvidence = {
+    Acquisition: int; Declaration: int; Function: string; Symbol: string
+    BitcodeSha256: string; DataLayout: string; NativeCall: int
+    NullComparison: int; ReleaseSites: int array; Releases: int array
+    Conversion: string; Cleanup: string
+    TargetBytes: int; TargetAlignment: int; TargetPayloadOffset: int
+}
+
+let resourceClaims (plans: ResourcePlan list) =
+    plans |> List.collect (fun plan -> [plan.Conversion; plan.Cleanup])
+
+let prepareResources (input: BackEndInput) =
+    let catalog = input.Catalog.Value
+    let graph = Alex.Correspondence.graph catalog.Scope
+    let boundary = graph.Emission.Boundary
+    let functions = catalog.Units |> List.collect _.Definitions |> List.choose (fun row ->
+        match row.Operation with
+        | FuncOp(FuncDef(symbol, _, _, body, _)) -> Some(row.Occurrence.Focus.Id, symbol, OperationStructure.flatten body)
+        | _ -> None)
+    let citizen id =
+        match graph.CurrentClaims.TryFind id with
+        | Some current when List.contains current graph.Obligations ->
+            match catalog.Proof |> Option.bind (fun proof -> proof.Source) with
+            | Some receipt when List.contains current receipt.Obligations -> current
+            | _ -> invalidOp "Resource artifact lacks its exact current source checker receipt."
+        | _ -> invalidOp "Resource artifact lacks its exact current obligation citizen."
+    let occurrence site =
+        functions |> List.collect (fun (owner, symbol, body) ->
+            body |> List.mapi (fun position operation -> symbol, position, operation)
+            |> List.choose (fun (symbol, position, operation) ->
+                match operation with ResourceCall(actual, arguments, result) when actual = site -> Some(owner, symbol, position, arguments, result) | _ -> None))
+        |> only "Resource call has no unique original containing definition."
+    boundary.Calls |> Map.toList |> List.choose (fun (site, call) ->
+        match call.Resource with
+        | Some(BoundaryResourceUse.AcquireNullable acquisition) ->
+            let evidence = boundary.ResourceEvidence |> need "Resource acquisition lacks its independent current source evidence."
+            require (Set.ofList evidence.Accesses = Set.ofSeq boundary.ResourceAccesses.Keys
+                     && evidence.Accesses.Length = boundary.ResourceAccesses.Count)
+                "Resource artifact access census differs from its independent source evidence."
+            let declaration = boundary.ResourceDeclarations[acquisition.Declaration]
+            let imported = boundary.Imports[call.Import]
+            let conversion = citizen acquisition.Conversion
+            let cleanup = citizen acquisition.Cleanup
+            let model = match conversion.Body with ObligationBody.ResourceConversion model -> model | _ -> invalidOp "Resource conversion has a different current proof body."
+            let cleanupModel = match cleanup.Body with ObligationBody.ResourceCleanup model -> model | _ -> invalidOp "Resource cleanup has a different current proof body."
+            require (model.Acquisition = site && model.Declaration = declaration.Identity && model.Import = imported.Identity
+                     && cleanupModel.Acquisition = site && cleanupModel.Declaration = declaration.Identity
+                     && cleanupModel.Conversion = acquisition.Conversion && cleanupModel.ConversionModel = model
+                     && cleanupModel.Release = declaration.Release)
+                "Resource artifact proof bodies differ from the original acquisition/declaration."
+            let implementation, owner, _, arguments, result = occurrence site
+            let declarationRow = graph.Emission.Callable.Declarations.TryFind implementation
+                                 |> need "Resource original containing callable has no current source declaration."
+            let root =
+                evidence.Roots |> List.filter (fun (_, implementation, body) ->
+                    implementation = declarationRow.Implementation && body = declarationRow.Result)
+                |> only "Resource call has no exact original root tuple in the current independent evidence."
+            let rootOwner, rootImplementation, rootBody = root
+            require ((cleanupModel.Points |> List.exists (fun point ->
+                        point.Label = cleanupModel.Entry && point.Site = rootBody
+                        && point.Context.IsEmpty && point.Port = EvaluationPort.Entry))
+                     && (cleanupModel.Relations |> List.exists (fun relation ->
+                         relation.Role = ResourceEvaluationRole.Root && relation.Sources = [rootOwner; rootImplementation]
+                         && relation.Target = rootBody)))
+                "Resource artifact model lost its original source root entry/relation."
+            require (call.Entry.IsNone && result.IsSome && imported.Binding = declaration.Acquisition)
+                "Resource acquisition lost its original direct converted result."
+            let releases = boundary.Calls |> Map.toList |> List.choose (fun (releaseSite, releaseCall) ->
+                match releaseCall.Resource with
+                | Some(BoundaryResourceUse.ReleaseOwned release) when release.Acquisition = site ->
+                    let _, caller, position, arguments, result = occurrence releaseSite
+                    let imported = boundary.Imports[releaseCall.Import]
+                    require (caller = owner && result.IsNone && releaseCall.Entry.IsNone
+                             && release.Declaration = declaration.Identity && release.Cleanup = acquisition.Cleanup
+                             && imported.Binding = declaration.Release)
+                        "Resource release differs from its original local acquisition and cleanup."
+                    Some { Site = releaseSite; Symbol = imported.Symbol; Arguments = arguments; Position = position }
+                | _ -> None) |> List.sortBy _.Position
+            Some { Acquisition = site; Declaration = declaration; Import = imported; Function = owner
+                   NativeArguments = arguments; Conversion = conversion; Cleanup = cleanup; Model = model; Releases = releases }
+        | _ -> None)
+
+let verifyResourceBitcode path (plans: ResourcePlan list) =
+    try
+        let carriers = plans |> List.map (fun plan -> Lowering.resourceCarrier plan.Model |> Result.defaultWith invalidOp)
+        let image = EnvironmentLLVM.observeResourceCarriers carriers path |> Result.defaultWith invalidOp
+        let pointer (ty: EnvironmentLLVM.MemoryType) = ty.Kind = 12 && ty.Spelling = "ptr"
+        let integer bits (ty: EnvironmentLLVM.MemoryType) = ty.Kind = 8 && ty.IntegerBits = Some bits
+        let onlyCall (signature: EnvironmentLLVM.CallSignature -> bool) (row: EnvironmentLLVM.Instruction) =
+            match row.CallSignature with
+            | Some actual when actual.CallingConvention = 0u && not actual.Variadic && signature actual -> ()
+            | _ -> invalidOp "Resource lowered call has a changed native parameter/result signature."
+        let evidence = plans |> List.mapi (fun ordinal plan ->
+            let carrier = carriers[ordinal]
+            let payloadIndex = carrier.PayloadIndex
+            let layout = image.RequestedResourceLayouts[ordinal]
+            require (layout.Elements.Length = carrier.Fields.Length
+                     && layout.Bytes = uint64 plan.Model.OptionBytes && layout.Alignment = uint32 plan.Model.OptionAlignment
+                     && layout.Offsets.Head = 0UL && layout.Offsets[payloadIndex] = uint64 plan.Model.PayloadOffset
+                     && integer plan.Model.TagBits layout.Elements.Head && pointer layout.Elements[payloadIndex])
+                "Resource backend carrier query differs from its source-settled extent, alignment or payload offset."
+            let implementation = image.Functions |> List.filter (fun row -> row.Symbol = plan.Function)
+                                 |> only "Resource lowered original containing function is absent."
+            let calls symbol = implementation.Instructions |> List.filter (fun row ->
+                row.Opcode = 45 && row.Callee = Some symbol && row.CallTarget = Some(EnvironmentLLVM.Global symbol))
+            let native = calls plan.Import.Symbol |> only "Resource lowered acquisition is absent or duplicated."
+            let scalarType scalar =
+                match scalar with
+                | BoundaryScalar.Integer(bits, _) -> integer bits
+                | BoundaryScalar.Boolean -> integer 1
+                | _ -> fun _ -> false
+            onlyCall (fun signature -> pointer signature.Result && signature.Parameters.Length = plan.Import.Parameters.Length
+                                      && List.forall2 (fun (_, scalar) actual -> scalarType scalar actual) plan.Import.Parameters signature.Parameters) native
+            let nativeValue = EnvironmentLLVM.Computed native.Index
+            let nullComparison =
+                implementation.Instructions |> List.filter (fun row ->
+                    row.Opcode = 42 && row.Comparison = Some 33
+                    && (row.Operands = [nativeValue; EnvironmentLLVM.NullPointer] || row.Operands = [EnvironmentLLVM.NullPointer; nativeValue]))
+                |> only "Resource lowered conversion lacks its exact native null comparison."
+            let instructions = implementation.Instructions |> List.map (fun row -> row.Index, row) |> Map.ofList
+            let rec pointerOrigin = function
+                | EnvironmentLLVM.Extract(aggregate, indices) -> EnvironmentLLVM.field indices aggregate |> Option.bind pointerOrigin
+                | EnvironmentLLVM.Computed index when index = native.Index -> Some index
+                | _ -> None
+            let rec integerValue nonnull visited operand =
+                match operand with
+                | EnvironmentLLVM.Integer(_, value) -> Some(bigint value)
+                | EnvironmentLLVM.Extract(aggregate, indices) -> EnvironmentLLVM.field indices aggregate |> Option.bind (integerValue nonnull visited)
+                | EnvironmentLLVM.Computed index when not (Set.contains index visited) ->
+                    let visited = Set.add index visited
+                    match instructions.TryFind index with
+                    | Some row when index = nullComparison.Index -> Some(if nonnull then 1I else 0I)
+                    | Some { Opcode = 46; Operands = [condition; whenTrue; whenFalse] } ->
+                        integerValue nonnull visited condition |> Option.bind (fun value -> integerValue nonnull visited (if value = 0I then whenFalse else whenTrue))
+                    | Some { Opcode = 42; Comparison = Some predicate; Operands = [left; right] } ->
+                        match integerValue nonnull visited left, integerValue nonnull visited right with
+                        | Some left, Some right when predicate = 32 || predicate = 33 ->
+                            Some(if (left = right) = (predicate = 32) then 1I else 0I)
+                        | _ -> None
+                    | _ -> None
+                | _ -> None
+            let reachable nonnull target =
+                let blocks = implementation.ControlFlow |> List.map (fun block -> block.Index, block) |> Map.ofList
+                let step (pending, visited) =
+                    match pending with
+                    | [] -> None
+                    | block :: rest when Set.contains block visited -> Some(false, (rest, visited))
+                    | block :: rest ->
+                        let row = blocks[block]
+                        let terminator = instructions[row.Terminator]
+                        let successors =
+                            match terminator.BranchCondition, row.Successors with
+                            | Some condition, [whenTrue; whenFalse] ->
+                                match integerValue nonnull Set.empty condition with
+                                | Some value -> [if value = 0I then whenFalse else whenTrue]
+                                | None -> row.Successors
+                            | _ -> row.Successors
+                        Some((block = target), (successors @ rest, Set.add block visited))
+                List.unfold step ([0], Set.empty) |> List.exists id
+            let actualReleases = plan.Releases |> List.groupBy _.Symbol |> List.collect (fun (symbol, expected) ->
+                let actual = calls symbol
+                require (actual.Length = expected.Length) "Resource lowered release inventory omits or duplicates an original source call."
+                List.zip expected actual |> List.map (fun (source, row) ->
+                    onlyCall (fun signature -> signature.Result.Kind = 0 && signature.Parameters.Length = 1 && pointer signature.Parameters.Head) row
+                    require (row.Operands.Length = 1 && pointerOrigin row.Operands.Head = Some native.Index)
+                        "Resource lowered release does not consume the exact acquired opaque pointer."
+                    require (not (reachable false row.Block)) "Resource lowered release remains reachable on the native-null alternative."
+                    source, row))
+            // Every pointer consumer stays within the observed conversion or an
+            // exact source release. No Unknown operand counts as null or lineage.
+            let releaseIndices = actualReleases |> List.map (snd >> _.Index) |> Set.ofList
+            for instruction in implementation.Instructions do
+                if instruction.Operands |> List.exists (fun operand -> pointerOrigin operand = Some native.Index) then
+                    require (instruction.Index = nullComparison.Index || instruction.Opcode = 54 || releaseIndices.Contains instruction.Index)
+                        "Resource lowered opaque pointer escapes its conversion/release inventory."
+            { Acquisition = NodeId.value plan.Acquisition; Declaration = NodeId.value plan.Declaration.Identity
+              Function = plan.Function; Symbol = plan.Import.Symbol; BitcodeSha256 = image.Sha256; DataLayout = image.DataLayout
+              NativeCall = native.Index; NullComparison = nullComparison.Index
+              ReleaseSites = actualReleases |> List.map (fst >> _.Site >> NodeId.value) |> List.toArray
+              Releases = actualReleases |> List.map (snd >> _.Index) |> List.toArray
+              Conversion = plan.Conversion.Id; Cleanup = plan.Cleanup.Id
+              TargetBytes = int layout.Bytes; TargetAlignment = int layout.Alignment; TargetPayloadOffset = int layout.Offsets[payloadIndex] })
+        Ok(List.toArray evidence)
+    with error -> Error("Resource lowered correspondence: " + error.Message)

@@ -70,14 +70,257 @@ open Alex.Dialects.Core.Types
 open Alex.Dialects.Core.Serialize
 open Core.Types.Pipeline
 
+/// The one selected-backend carrier recipe. The observer queries these same
+/// target fields against the actual linked data layout; neither consumer owns
+/// another source placement rule.
+[<RequireQualifiedAccess>]
+type ResourceField = Tag of int | BytePadding of int | OpaquePointer
+
+type ResourceCarrier = { Fields: ResourceField list; PayloadIndex: int }
+
+let internal resourceCarrier (model: ResourceConversionModel) =
+    let before = model.PayloadOffset - model.TagBytes
+    let after = model.OptionBytes - model.PayloadOffset - model.HandleBytes
+    if model.TagBits <= 0 || model.TagBits % 8 <> 0 || model.TagBytes <> model.TagBits / 8
+       || before < 0 || after < 0 then
+        Error "the source resource placement has no exact selected-backend carrier"
+    else
+        Ok { Fields = [yield ResourceField.Tag model.TagBits
+                       if before > 0 then yield ResourceField.BytePadding before
+                       yield ResourceField.OpaquePointer
+                       if after > 0 then yield ResourceField.BytePadding after]
+             PayloadIndex = if before > 0 then 2 else 1 }
+
+let private resourceCarrierType carrier =
+    carrier.Fields |> List.map (function
+        | ResourceField.Tag bits -> sprintf "i%d" bits
+        | ResourceField.BytePadding bytes -> sprintf "!llvm.array<%d x i8>" bytes
+        | ResourceField.OpaquePointer -> "!llvm.ptr")
+    |> String.concat ", " |> sprintf "!llvm.struct<(%s)>"
+
+/// This renderer receives the original witnessed source envelope. It consumes
+/// the source's current conversion/cleanup models and never constructs them.
+let private resourceRenderer (context: BackEndContext) (source: BackEndInput) =
+    let refuse reason = invalidOp ("LLVM resource realization: " + reason)
+    let catalog = source.Catalog |> Option.defaultWith (fun () -> refuse "the current source catalog is absent")
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let boundary = revision.Emission.Boundary
+    let evidence = boundary.ResourceEvidence |> Option.defaultWith (fun () -> refuse "the current independent source resource evidence is absent")
+    if Set.ofList evidence.Accesses <> Set.ofSeq boundary.ResourceAccesses.Keys
+       || evidence.Accesses.Length <> boundary.ResourceAccesses.Count then
+        refuse "the issued resource access census differs from the current independent source evidence"
+    let original = OperationStructure.flatten source.Operations
+    let requireCitizen citizen =
+        match revision.CurrentClaims.TryFind citizen, catalog.Proof with
+        | Some current, Some proof when List.contains current revision.Obligations ->
+            match proof.Source with
+            | Some receipt when List.contains current receipt.Obligations -> current
+            | _ -> refuse "a resource claim has no exact current source checker receipt"
+        | _ -> refuse "a resource conversion or cleanup claim is absent from the current required proof inventory"
+    let resourceDeclaration identity =
+        match boundary.ResourceDeclarations.TryFind identity with
+        | Some declaration when declaration.Identity = identity -> declaration
+        | _ -> refuse "the original resource declaration is absent"
+    let currentImport identity =
+        boundary.Imports.TryFind identity |> Option.defaultWith (fun () -> refuse "the original resource import is absent")
+    let acquisition site =
+        match boundary.Calls.TryFind site with
+        | Some call when call.Site = site && call.Entry.IsNone && call.ResultAdaptation.IsNone ->
+            match call.Resource with
+            | Some(BoundaryResourceUse.AcquireNullable resource) ->
+                let declaration = resourceDeclaration resource.Declaration
+                let imported = currentImport call.Import
+                if imported.Binding <> declaration.Acquisition
+                   || imported.Result <> Some(BoundaryScalar.ResourceHandle(resource.Declaration, true))
+                   || call.Result <> imported.Result then
+                    refuse "the acquisition differs from its original direct import and nullable result"
+                let conversion =
+                    match (requireCitizen resource.Conversion).Body with
+                    | ObligationBody.ResourceConversion model -> model
+                    | _ -> refuse "the conversion citizen has a different required proof body"
+                let cleanup =
+                    match (requireCitizen resource.Cleanup).Body with
+                    | ObligationBody.ResourceCleanup model -> model
+                    | _ -> refuse "the cleanup citizen has a different required proof body"
+                if conversion.Acquisition <> site || conversion.Declaration <> resource.Declaration
+                   || conversion.Import <> call.Import || conversion.OptionType <> declaration.ResultType
+                   || conversion.HandleType <> declaration.HandleType || conversion.PointerBits <> declaration.PointerBits
+                   || conversion.Core <> evidence.Core
+                   || conversion.SelectedPointerBits <> conversion.PointerBits
+                   || cleanup.Acquisition <> site || cleanup.Declaration <> resource.Declaration
+                   || cleanup.Release <> declaration.Release || cleanup.Conversion <> resource.Conversion
+                   || cleanup.ConversionModel <> conversion then
+                    refuse "the current proof bodies differ from the exact acquisition, declaration or conversion arms"
+                if source.PointerBits <> Ok conversion.SelectedPointerBits
+                   || context.TargetPointerBits <> Some conversion.SelectedPointerBits then
+                    refuse "the selected target differs from the source-proved resource pointer width"
+                call, resource, declaration, imported, conversion, cleanup
+            | _ -> refuse "the original call has no nullable acquisition account"
+        | _ -> refuse "the original direct acquisition is absent"
+    let layout site =
+        let _, resource, declaration, _, model, _ = acquisition site
+        let tagType =
+            match SettledScalar.tryType resource.Tag with
+            | Some(TInt(IntWidth bits) as ty) when bits = model.TagBits -> ty
+            | _ -> refuse "the tag differs from its exact source discriminant carrier"
+        let representation = Alex.CodeGeneration.TypeMapping.typeOfIdentity revision declaration.ResultType
+        match representation with
+        | TResourceOption(ValueRepresentation.Union(cases, Some(offset, bytes, alignment))) when
+            cases.Length = model.CaseCount && offset = model.PayloadOffset
+            && bytes = model.OptionBytes && alignment = model.OptionAlignment
+            && resource.NoneCase = model.NoneCase && resource.SomeCase = model.SomeCase
+            && resource.NoneCase >= 0 && resource.SomeCase >= 0
+            && resource.NoneCase < cases.Length && resource.SomeCase < cases.Length ->
+            let _, nonePayload = cases[resource.NoneCase]
+            let _, somePayload = cases[resource.SomeCase]
+            match nonePayload, somePayload with
+            | [], [ValueRepresentation.Scalar(SettledSlot.CHandle(handleType, bits, handleAlignment))] when
+                handleType = declaration.HandleType && bits = model.PointerBits
+                && bits > 0 && bits % 8 = 0 && model.HandleBytes = bits / 8
+                && handleAlignment = model.HandleAlignment && handleAlignment > 0
+                && model.TagBits > 0 && model.TagBits % 8 = 0 && model.TagBytes = model.TagBits / 8
+                && offset >= model.TagBytes && offset % handleAlignment = 0
+                && bytes >= offset + model.HandleBytes && alignment > 0 ->
+                let carrier = resourceCarrier model |> Result.defaultWith refuse
+                representation, resourceCarrierType carrier, tagType, carrier.PayloadIndex, model
+            | _ -> refuse "the opaque payload differs from its original source placement or handle carrier"
+        | _ -> refuse "the resource Option differs from its exact source union placement"
+    let access site kind (sourceValue: Val) =
+        let row =
+            boundary.ResourceAccesses.TryFind site
+            |> Option.defaultWith (fun () -> refuse "an original resource read has no current access account")
+        BoundaryAbi.resourceAccessAt boundary site row.Source kind |> Result.defaultWith refuse |> ignore
+        let _, _, declaration, _, _, cleanup = acquisition row.Acquisition
+        if sourceValue.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision row.Source then
+            refuse "the resource read operand differs from its exact source subject representation"
+        row, declaration, cleanup
+    let valueName (value: Val) = ssaToString value.SSA
+    fun operation ->
+        if not (List.contains operation original) then
+            refuse "resource intent differs from its original witnessed operation"
+        match operation with
+        | ResourceImport imported ->
+            if currentImport imported.Identity <> imported then
+                refuse "the deferred import differs from the complete current source import inventory"
+            let ids =
+                (List.map snd imported.Parameters @ Option.toList imported.Result)
+                |> List.choose (function BoundaryScalar.ResourceHandle(identity, _) -> Some identity | _ -> None)
+                |> List.distinct
+            let declaration =
+                match ids with
+                | [identity] -> resourceDeclaration identity
+                | _ -> refuse "a resource import has no unique original resource declaration"
+            let parameter scalar =
+                match scalar with
+                | BoundaryScalar.ResourceHandle(identity, false) when identity = declaration.Identity -> "!llvm.ptr"
+                | BoundaryScalar.Integer _ | BoundaryScalar.Boolean -> BoundaryAbi.scalarType scalar |> typeToString source.PointerBits
+                | _ -> refuse "the resource import has an unsupported native parameter"
+            let result =
+                match imported.Result with
+                | Some(BoundaryScalar.ResourceHandle(identity, true)) when
+                    identity = declaration.Identity && imported.Binding = declaration.Acquisition -> "!llvm.ptr"
+                | None when imported.Binding = declaration.Release -> "()"
+                | _ -> refuse "the resource import differs from the acquisition/release ABI"
+            sprintf "llvm.func @%s(%s) -> %s" (symbolName imported.Symbol)
+                (imported.Parameters |> List.map (snd >> parameter) |> String.concat ", ") result
+        | ResourceCall(site, arguments, result) ->
+            let call = boundary.Calls.TryFind site |> Option.defaultWith (fun () -> refuse "the current resource call is absent")
+            if call.Entry.IsSome || call.Arguments.Length <> arguments.Length then
+                refuse "resource calls require their original direct ordered actual vector"
+            List.zip call.Arguments arguments |> List.iter (fun (operand, value) ->
+                let expected =
+                    match operand.Abi with
+                    | BoundaryScalar.ResourceHandle _ -> Alex.CodeGeneration.TypeMapping.valueTypeAt revision operand.Actual
+                    | scalar -> BoundaryAbi.scalarType scalar
+                if value.Type <> expected then refuse "a resource actual differs from its source carrier")
+            match call.Resource, result with
+            | Some(BoundaryResourceUse.AcquireNullable _), Some result ->
+                let _, _, _, imported, _, _ = acquisition site
+                let representation, targetType, tagType, payloadIndex, model = layout site
+                if result.Type <> representation then refuse "the converted result differs from its source Option carrier"
+                let arm nonnull =
+                    match model.Arms |> List.filter (fun arm -> arm.NativeNonNull = nonnull) with
+                    | [arm] -> arm
+                    | _ -> refuse "the source conversion lacks its exact native alternatives"
+                let none = arm false
+                let some = arm true
+                if none.CaseOrdinal <> model.NoneCase || none.PayloadOrigin.IsSome
+                   || some.CaseOrdinal <> model.SomeCase || some.PayloadOrigin <> Some site then
+                    refuse "the actual native alternatives differ from the source conversion arms"
+                let prefix = sprintf "%%__clef_resource_%d" (NodeId.value site)
+                let tag = typeToString source.PointerBits tagType
+                let nativeArguments = arguments |> List.map valueName |> String.concat ", "
+                let argumentTypes = arguments |> List.map (fun value -> typeToString source.PointerBits value.Type) |> String.concat ", "
+                String.concat "\n" [
+                    sprintf "%s_native = llvm.call @%s(%s) : (%s) -> !llvm.ptr" prefix (symbolName imported.Symbol) nativeArguments argumentTypes
+                    sprintf "%s_null = llvm.mlir.zero : !llvm.ptr" prefix
+                    sprintf "%s_nonnull = llvm.icmp \"ne\" %s_native, %s_null : !llvm.ptr" prefix prefix prefix
+                    sprintf "%s_none = arith.constant %d : %s" prefix none.CaseOrdinal tag
+                    sprintf "%s_some = arith.constant %d : %s" prefix some.CaseOrdinal tag
+                    sprintf "%s_tag = arith.select %s_nonnull, %s_some, %s_none : %s" prefix prefix prefix prefix tag
+                    sprintf "%s_aggregate = llvm.mlir.undef : %s" prefix targetType
+                    sprintf "%s_tagged = llvm.insertvalue %s_tag, %s_aggregate[0] : %s" prefix prefix prefix targetType
+                    sprintf "%s = llvm.insertvalue %s_native, %s_tagged[%d] : %s" (valueName result) prefix prefix payloadIndex targetType ]
+            | Some(BoundaryResourceUse.ReleaseOwned release), None ->
+                let _, _, declaration, _, _, cleanup = acquisition release.Acquisition
+                let imported = currentImport call.Import
+                match call.Arguments, arguments with
+                | [operand], [value] when
+                    release.Declaration = declaration.Identity && imported.Binding = declaration.Release
+                    && imported.Result.IsNone && call.Result.IsNone && call.ResultAdaptation.IsNone
+                    && operand.Abi = BoundaryScalar.ResourceHandle(declaration.Identity, false)
+                    && operand.Adaptation.IsNone ->
+                    let kind =
+                        match boundary.ResourceAccesses.TryFind operand.Actual with
+                        | Some row when row.Kind = BoundaryResourceAccessKind.OptionPayload -> row.Kind
+                        | _ -> BoundaryResourceAccessKind.ImmutableAlias
+                    let row, _, _ = access operand.Actual kind value
+                    if row.Acquisition <> release.Acquisition || row.Cleanup <> release.Cleanup
+                       || not (cleanup.Points |> List.exists (fun point ->
+                           point.Site = site && point.Port = EvaluationPort.Exit
+                           && point.Event = Some(ResourceFlowEvent.Release(operand.Actual, declaration.Release)))) then
+                        refuse "the release differs from its current completed event and handle lineage"
+                    sprintf "llvm.call @%s(%s) : (!llvm.ptr) -> ()" (symbolName imported.Symbol) (valueName value)
+                | _ -> refuse "the release lacks its exact unary nonnull handle actual"
+            | _ -> refuse "the call has no exact resource conversion/release result account"
+        | ResourceOptionTag(site, sourceValue, None) ->
+            let row, _, _ = access site BoundaryResourceAccessKind.OptionTag sourceValue
+            let representation, _, _, _, _ = layout row.Acquisition
+            if sourceValue.Type <> representation then refuse "the selected match has a different original Option carrier"
+            match revision.Nodes.TryFind site with
+            | Some { Kind = SemanticKind.CaseElimination(_, [_]) } ->
+                sprintf "// source-selected resource match %d" (NodeId.value site)
+            | _ -> refuse "an unused tag result requires the original source-selected singleton match"
+        | ResourceOptionTag(site, sourceValue, Some result) ->
+            let row, _, _ = access site BoundaryResourceAccessKind.OptionTag sourceValue
+            let representation, targetType, tagType, _, _ = layout row.Acquisition
+            if sourceValue.Type <> representation || result.Type <> tagType then
+                refuse "the resource discriminant differs from its current source carrier"
+            sprintf "%s = llvm.extractvalue %s[0] : %s" (valueName result) (valueName sourceValue) targetType
+        | ResourceOptionPayload(site, sourceValue, result) ->
+            let row, _, _ = access site BoundaryResourceAccessKind.OptionPayload sourceValue
+            let representation, targetType, _, payloadIndex, model = layout row.Acquisition
+            if sourceValue.Type <> representation || result.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision site then
+                refuse "the resource payload differs from its current source carrier"
+            if row.Selection.IsEmpty || not (row.Selection |> List.exists (fun selection -> selection.CaseOrdinal = Some model.SomeCase)) then
+                refuse "the opaque payload lacks its actual source nonnull case selection"
+            sprintf "%s = llvm.extractvalue %s[%d] : %s" (valueName result) (valueName sourceValue) payloadIndex targetType
+        | ResourceAlias(site, sourceValue) ->
+            let row, _, _ = access site BoundaryResourceAccessKind.ImmutableAlias sourceValue
+            if sourceValue.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision site then
+                refuse "the immutable alias changes its original resource representation"
+            sprintf "// exact immutable resource alias %d from %d" (NodeId.value site) (NodeId.value row.Source)
+        | _ -> refuse "an unsupported operation requested resource realization"
+
 /// Target-only composition. The caller supplies source validation before any
 /// unresolved access is realized; portable container grammar remains in Alex.
-let private renderOperations pointer moduleName mmioOperation operations =
+let private renderOperations pointer moduleName mmioOperation resourceOperation operations =
     let rec render operation =
         match containerFrame pointer operation with
         | Some parts -> renderParts parts
         | None ->
             match operation with
+            | ResourceImport _ | ResourceCall _ | ResourceOptionTag _ | ResourceOptionPayload _ | ResourceAlias _ -> resourceOperation operation
             | MLIROp.MmioLoad(site, result, address, bits) ->
                 mmioOperation site bits true operation
                 let pointerWidth = pointer |> Result.defaultWith invalidOp
@@ -94,8 +337,11 @@ let private renderOperations pointer moduleName mmioOperation operations =
                     (ssaToString value) prefix (bits / 8) bits
             | MLIROp.RawMLIR text -> text // Source escapes were checked before backend realization.
             | _ ->
-                let pending = OperationStructure.flatten [operation] |> List.exists (function MmioLoad _ | MmioStore _ -> true | _ -> false)
-                if pending then invalidOp "LLVM MMIO target realization has no portable frame for its enclosing operation"
+                let children = OperationStructure.flatten [operation]
+                if children |> List.exists (function MmioLoad _ | MmioStore _ -> true | _ -> false) then
+                    invalidOp "LLVM MMIO target realization has no portable frame for its enclosing operation"
+                if children |> List.exists (function ResourceImport _ | ResourceCall _ | ResourceOptionTag _ | ResourceOptionPayload _ | ResourceAlias _ -> true | _ -> false) then
+                    invalidOp "LLVM resource target realization has no portable frame for its enclosing operation"
                 opToString pointer operation
     and renderParts parts =
         parts |> List.map (function
@@ -113,7 +359,8 @@ let private renderOperations pointer moduleName mmioOperation operations =
 let internal renderRealizedModule pointer moduleName operations =
     try
         renderOperations pointer moduleName
-            (fun _ _ _ _ -> invalidOp "Unresolved MMIO intent requires its current source access account") operations |> Ok
+            (fun _ _ _ _ -> invalidOp "Unresolved MMIO intent requires its current source access account")
+            (fun _ -> invalidOp "Unresolved resource intent requires its current conversion and cleanup accounts") operations |> Ok
     with error -> Error("LLVM target formatting: " + error.Message)
 
 /// Only the selected backend composes target leaves with portable container
@@ -137,7 +384,7 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
                 && declared.Operation.StartsWith((if read then "read" else "write"), System.StringComparison.Ordinal)
                 && declared.Arguments.Length = (if read then 1 else 2) -> ()
             | _ -> invalidOp "LLVM MMIO intent lacks its exact current source access account"
-        renderOperations source.PointerBits source.ModuleName mmioOperation operations |> Ok
+        renderOperations source.PointerBits source.ModuleName mmioOperation (fun operation -> resourceRenderer context source operation) operations |> Ok
     with error -> Error("LLVM target realization: " + error.Message)
 
 /// Target storage consumes the source-owned entry slot and typed intrinsic
@@ -241,6 +488,7 @@ let realizeEntryStorage (context: BackEndContext) (input: BackEndInput) =
                 | BoundaryScalar.Integer(bits, _) -> TInt(IntWidth bits)
                 | BoundaryScalar.Boolean -> TInt(IntWidth 1)
                 | BoundaryScalar.Entry _ -> refuse "an imported-entry slot with a nested callback carrier requires its own physical correspondence"
+                | BoundaryScalar.ResourceHandle _ -> refuse "a resource signature requires its exact direct conversion and cleanup account; imported-entry storage is not admitted"
 
             let nativeSlots =
                 declarations

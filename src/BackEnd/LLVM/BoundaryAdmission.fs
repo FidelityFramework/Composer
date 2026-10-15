@@ -113,9 +113,10 @@ let internal validateLoading (boundary: BoundaryEmissionProjection) (context: Ba
 /// admitting them from their signless MLIR types would lose source ABI facts.
 /// LLVM ABI attributes: https://llvm.org/docs/LangRef.html#parameter-attributes
 let validate (input: BackEndInput) (context: BackEndContext) =
+    let resourceImports = input.Operations |> List.choose (function ResourceImport declaration -> Some declaration | _ -> None)
     let imports = input.Operations |> List.choose (function
         | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) -> Some declaration
-        | _ -> None)
+        | _ -> None) |> fun portable -> portable @ resourceImports
     let runtime = context.TargetTripleOverride |> Option.bind (TargetProfiles.libcAmd64 context)
     let boundary =
         input.Catalog
@@ -179,6 +180,48 @@ let validate (input: BackEndInput) (context: BackEndContext) =
                     Some $"Boundary '{declaration.Symbol}' has no exact source-issued physical signature"
             | _ -> None)
 
+    let resourceFailure (imported: BoundaryImport) =
+        let fail reason = Some $"Resource boundary '{imported.Symbol}': {reason}"
+        match boundary with
+        | None -> fail "the current source catalog is absent"
+        | Some current when current.Imports.TryFind imported.Identity <> Some imported ->
+            fail "the deferred import differs from its complete current source declaration"
+        | Some current ->
+            let identities =
+                (List.map snd imported.Parameters @ Option.toList imported.Result)
+                |> List.choose (function BoundaryScalar.ResourceHandle(identity, _) -> Some identity | _ -> None)
+                |> List.distinct
+            match identities with
+            | [identity] ->
+                match current.ResourceDeclarations.TryFind identity with
+                | Some declaration when declaration.Identity = identity && declaration.PointerBits = 64 ->
+                    let signature =
+                        if imported.Binding = declaration.Acquisition then
+                            imported.Result = Some(BoundaryScalar.ResourceHandle(identity, true))
+                            && (imported.Parameters |> List.forall (fun (_, scalar) ->
+                                match scalar with
+                                | BoundaryScalar.Integer _ -> not (unsupportedInteger scalar)
+                                | BoundaryScalar.Boolean -> true
+                                | _ -> false))
+                        elif imported.Binding = declaration.Release then
+                            declaration.ReleaseOrdinal = 0 && imported.Result.IsNone
+                            && imported.Parameters = [declaration.ReleaseFormal, BoundaryScalar.ResourceHandle(identity, false)]
+                        else false
+                    if not signature then fail "the native signature differs from the exact acquisition/unary-void release profile"
+                    elif current.Calls.Values |> Seq.exists (fun call ->
+                        call.Import = imported.Identity
+                        && (call.Entry.IsSome ||
+                            (match call.Resource with
+                             | Some(BoundaryResourceUse.AcquireNullable resource) ->
+                                 imported.Binding <> declaration.Acquisition || resource.Declaration <> identity
+                             | Some(BoundaryResourceUse.ReleaseOwned resource) ->
+                                 imported.Binding <> declaration.Release || resource.Declaration <> identity
+                             | None -> true))) then
+                        fail "an invocation lacks its exact direct resource conversion and cleanup account"
+                    else None
+                | _ -> fail "the selected target has no exact current opaque resource declaration"
+            | _ -> fail "the native signature has no unique source resource declaration"
+
     if loading.IsError then loading
     elif signatureFailure.IsSome then Error signatureFailure.Value
     elif spatial then Error "LLVM has no realization of source spatial declarations; select their declared hardware or kernel backend."
@@ -190,6 +233,7 @@ let validate (input: BackEndInput) (context: BackEndContext) =
                 Some $"Boundary '{declaration.Symbol}' witnessed pointer dimension disagrees with the selected 64-bit ABI"
             elif declaration.CallingConvention <> "CDecl" then
                 Some $"Boundary '{declaration.Symbol}' requires an unimplemented calling convention: {declaration.CallingConvention}"
+            elif List.contains declaration resourceImports then resourceFailure declaration
             else
                 let scalars = List.map snd declaration.Parameters @ Option.toList declaration.Result
                 scalars |> List.tryFind unsupportedScalar |> Option.map (fun scalar ->

@@ -79,8 +79,9 @@ type ProofEnvelope = {
     Mlir: MlirProofReceipt option
 }
 
-/// Exact typed declaration, including ABI attributes, not a signature inferred
-/// from a call or recovered from serialized text.
+/// Exact portable function declaration, including ABI attributes. Deferred
+/// ResourceImport intent stays verbatim in Unit.Operations; this list is not
+/// the complete native import inventory and invents no resource signature.
 type FunctionImport = {
     Symbol: string
     Arguments: MLIRType list

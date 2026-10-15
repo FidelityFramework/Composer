@@ -98,6 +98,7 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
             Claims = [||]
             Origins = [||]
             SolverOnlyAnchors = [||]
+            Resources = [||]
             UnmaterializedLiterals = [||]
             ForeignExtents = [||]
             Theorems = [||]
@@ -264,6 +265,7 @@ let private loadingFixture () =
             ErasedUnitArguments = []
             Result = imported.Result
             ResultAdaptation = None
+            Resource = None
             Participants = Set.empty
             SourceTypes = Map.empty
         }
@@ -995,6 +997,109 @@ let ``conditional foreign proof records satisfiable premises separately`` shape 
     | Error reason -> Assert.Contains("exact satisfiable-premise evidence", reason)
     | Ok _ -> failwith "An UNSAT conclusion hid missing premise-satisfiability evidence"
 
+// Projection-only finite models exercise the dispatcher and receipt boundary;
+// these fixtures do not claim source incidence or foreign execution authority.
+let private resourceConversionModel () : Fidelity.PSG.ResourceConversionModel =
+    let constructor name : Fidelity.PSG.ConstructorIdentity =
+        { Declaration = { Module = ["ResourceProjectionTest"]; Name = name }
+          Parameters = []; NativeKind = None }
+    { Acquisition = Fidelity.PSG.NodeId 1; Declaration = Fidelity.PSG.NodeId 2
+      Import = Fidelity.PSG.NodeId 3; Core = Fidelity.PSG.NodeId 4
+      OptionType = Fidelity.PSG.TypeIdentity.Application(constructor "OptionHandle", [])
+      HandleType = Fidelity.PSG.TypeIdentity.Application(constructor "Handle", [])
+      PointerBits = 64; SelectedPointerBits = 64; HandleBytes = 8; HandleAlignment = 8
+      TagBits = 8; TagBytes = 1; NoneCase = 0; SomeCase = 1; CaseCount = 2
+      PayloadOffset = 8; OptionBytes = 16; OptionAlignment = 8
+      Arms =
+        [ { NativeNonNull = false; CaseOrdinal = 0; PayloadOrigin = None }
+          { NativeNonNull = true; CaseOrdinal = 1; PayloadOrigin = Some(Fidelity.PSG.NodeId 1) } ] }
+
+let private resourceConversionRevision model =
+    let obligation: Fidelity.PSG.ObligationInfo =
+        { Id = "resource_conversion_claim"; Kind = "foreign-resource-nullable-conversion"
+          Logic = "QF_LIA"; Statement = "Stipulated finite conversion model"
+          Source = "resource-projection.clef:1:1"; Refs = []
+          Body = Fidelity.PSG.ObligationBody.ResourceConversion model }
+    let projection = Fidelity.PSG.ResourceProof.ofConversion model |> good
+    let query =
+        [ "(set-logic QF_LIA)"; sprintf "(declare-fun %s () Bool)" obligation.Id ]
+        @ Fidelity.PSG.ResourceProof.refutation obligation.Id projection
+        @ [ "(check-sat)" ]
+        |> String.concat "\n"
+    { Fidelity.PSG.Revision.empty "resource-projection" with
+        Obligations = [obligation]; ObligationQuery = query }
+
+[<Fact>]
+let ``resource conversion dispatch retains both satisfiable native alternatives`` () =
+    let revision = resourceConversionRevision (resourceConversionModel ())
+    let queries = Core.WitnessArtifacts.conditionalPremises revision.Obligations |> good
+    Assert.Equal(2, queries.Length)
+    Assert.Equal((fst queries[0]).Id, (fst queries[1]).Id)
+    Assert.NotEqual<string>(snd queries[0], snd queries[1])
+    let receipt = Core.ProofDispatch.dischargeSource revision None |> good
+    Assert.Equal(2, receipt.Premises.Length)
+    Assert.NotEqual<string>(receipt.Premises[0].QuerySha256, receipt.Premises[1].QuerySha256)
+    for premise in receipt.Premises do
+        Assert.Equal("sat", (Assert.Single premise.Outcomes).Verdict)
+        Assert.Equal(revision.Obligations.Head.Id, (Assert.Single premise.Outcomes).Anchor)
+        Assert.Equal(receipt.Evidence.Invocation, premise.Invocation)
+    Assert.Equal("unsat", (Assert.Single receipt.Evidence.Outcomes).Verdict)
+    let proof: Core.Types.WitnessArtifacts.ProofEnvelope =
+        { Scope = Alex.Correspondence.beginWholeGraphWitness revision; Source = Some receipt
+          Obligations = revision.Obligations
+          Operations = Alex.Traversal.SMTTransfer.operations revision.Obligations
+          Text = Alex.Traversal.SMTTransfer.transfer revision.Obligations; Mlir = None }
+    let lowered = Core.ProofDispatch.dischargeMlir proof None |> good
+    Assert.Equal("unsat", (Assert.Single lowered.Evidence.Outcomes).Verdict)
+
+[<Theory>]
+[<InlineData("missing")>]
+[<InlineData("reordered")>]
+[<InlineData("duplicate")>]
+[<InlineData("query")>]
+[<InlineData("invocation")>]
+[<InlineData("tool")>]
+let ``resource conversion receipt refuses missing changed or reordered alternative evidence`` defect =
+    let revision = resourceConversionRevision (resourceConversionModel ())
+    let receipt = Core.ProofDispatch.dischargeSource revision None |> good
+    let first, second = receipt.Premises[0], receipt.Premises[1]
+    let premises =
+        match defect with
+        | "missing" -> [first]
+        | "reordered" -> [second; first]
+        | "duplicate" -> [first; first]
+        | "query" -> [first; {second with QuerySha256 = first.QuerySha256}]
+        | "tool" ->
+            [first; {second with Tools = second.Tools |> List.map (fun tool -> {tool with Version = tool.Version + "-changed"})}]
+        | _ -> [first; {second with Invocation = Guid.NewGuid()}]
+    let altered =
+        Core.Types.WitnessArtifacts.SourceProofReceipt(
+            revision, receipt.Obligations, receipt.Query, receipt.Evidence, premises)
+    let scope = Alex.Correspondence.beginWholeGraphWitness revision
+    let proof: Core.Types.WitnessArtifacts.ProofEnvelope =
+        { Scope = scope; Source = Some altered; Obligations = revision.Obligations
+          Operations = Alex.Traversal.SMTTransfer.operations revision.Obligations
+          Text = Alex.Traversal.SMTTransfer.transfer revision.Obligations; Mlir = None }
+    match Core.WitnessArtifacts.validateProof scope proof with
+    | Error reason -> Assert.Contains("exact satisfiable-premise evidence", reason)
+    | Ok _ -> failwith "An incomplete alternative account acquired discharge authority"
+
+[<Theory>]
+[<InlineData("arm")>]
+[<InlineData("origin")>]
+[<InlineData("overlap")>]
+let ``resource conversion dispatch refuses defective arm origin or representation`` defect =
+    let model = resourceConversionModel ()
+    let changed =
+        match defect with
+        | "arm" -> {model with Arms = [model.Arms.Head]}
+        | "origin" ->
+            {model with Arms = [model.Arms.Head; {model.Arms[1] with PayloadOrigin = Some(Fidelity.PSG.NodeId 99)}]}
+        | _ -> {model with PayloadOffset = 0}
+    match Core.ProofDispatch.dischargeSource (resourceConversionRevision changed) None with
+    | Error reason -> Assert.Contains("was not discharged: sat", reason)
+    | Ok _ -> failwith "A malformed conversion acquired discharge authority"
+
 [<Theory>]
 [<InlineData("result")>]
 [<InlineData("destination")>]
@@ -1710,6 +1815,17 @@ let ``missing Rocq refuses publication and preserves an existing output`` () =
 let ``empty source memory inventory does not authorize residual typed memory instructions`` defect =
     let graph,original=scalar.Value
     Assert.True graph.StaticStringPool.IsNone
+    let obligations = original.Catalog.Value.Proof.Value.Obligations
+    Assert.True(obligations |> List.exists (fun info ->
+        match info.Body with
+        | Fidelity.PSG.ObligationBody.IntegerLiteralRange _
+        | Fidelity.PSG.ObligationBody.IntegerRepresentationCoverage _ -> true
+        | _ -> false), "The scalar source must exercise ordinary numeric solver-only admission")
+    Assert.False(obligations |> List.exists (fun info ->
+        match info.Body with
+        | Fidelity.PSG.ObligationBody.ResourceConversion _
+        | Fidelity.PSG.ObligationBody.ResourceCleanup _ -> true
+        | _ -> false), "Ordinary numeric admission must not require a resource claim")
     prepare original |> good |> ignore
     let catalog=original.Catalog.Value
     let row=catalog.Units.Head.Definitions |> List.find (fun row ->

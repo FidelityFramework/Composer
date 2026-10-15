@@ -106,7 +106,11 @@ let private outcomes expected (obligations: ObligationInfo list) (stdout: string
         |> List.tryPick (fun (ob, verdict) ->
             if verdict = expected then None
             elif expected = "sat" && verdict = "unsat" then
-                Some(sprintf "Foreign result premises for '%s' (%s) are vacuous (unsatisfiable)" ob.Id ob.Source)
+                let kind =
+                    match ob.Body with
+                    | ObligationBody.ForeignResultCoverage _ -> "Foreign result"
+                    | _ -> "Resource alternative"
+                Some(sprintf "%s premises for '%s' (%s) are vacuous (unsatisfiable)" kind ob.Id ob.Source)
             else Some (sprintf "Required obligation '%s' (%s) was not discharged: %s" ob.Id ob.Source verdict))
         |> function
            | Some reason -> Error reason
@@ -134,44 +138,24 @@ let private solve expected owner invocation stage inputHash tools obligations qu
             writeEvidence artifacts (prefix + ".json") evidence
             evidence))
 
-/// Each conditional claim has a separate satisfiability check. The same
-/// canonical predicate supplies both this query and the coverage conclusion.
-let private foreignPremises (obligation: ObligationInfo) =
-    match obligation.Body with
-    | ObligationBody.ForeignResultCoverage model ->
-        ForeignResultCoverage.ofModel model
-        |> Result.map (fun projection -> ForeignResultCoverage.anchoredPremisesQuery obligation.Id projection)
-        |> Result.map Some
-    | _ -> Ok None
-
+/// Each canonical premise query has its own receipt. Resource claims retain
+/// both native alternatives before any refutation can authorize realization.
 let private dischargePremises owner invocation obligations artifacts =
-    obligations
-    |> List.mapi (fun index obligation -> index, obligation)
-    |> List.fold
-        (fun state (index, obligation) ->
-            state
-            |> Result.bind (fun held ->
-                foreignPremises obligation
-                |> Result.bind (function
-                    | None -> Ok held
-                    | Some query ->
-                        let prefix = sprintf "06c_psg_premises_%d" index
-                        write artifacts (prefix + ".smt2") query
-
-                        solve
-                            "sat"
-                            owner
-                            invocation
-                            "psg-premises"
-                            (hash query)
-                            []
-                            [ obligation ]
-                            query
-                            artifacts
-                            prefix
-                        |> Result.map (fun evidence -> evidence :: held))))
-        (Ok [])
-    |> Result.map List.rev
+    Core.WitnessArtifacts.conditionalPremises obligations
+    |> Result.bind (fun queries ->
+        queries
+        |> List.mapi (fun index (obligation, query) -> index, obligation, query)
+        |> List.fold
+            (fun state (index, obligation, query) ->
+                state
+                |> Result.bind (fun held ->
+                    let prefix = sprintf "06c_psg_premises_%d" index
+                    write artifacts (prefix + ".smt2") query
+                    solve "sat" owner invocation "psg-premises" (hash query) []
+                        [ obligation ] query artifacts prefix
+                    |> Result.map (fun evidence -> evidence :: held)))
+            (Ok [])
+        |> Result.map List.rev)
 
 /// Called by core orchestration after publication and before Alex. This dispatches
 /// the design-time query the revision carries; it performs no settlement.

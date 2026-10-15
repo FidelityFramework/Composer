@@ -195,6 +195,8 @@ module WitnessedInput =
     let compile implementation input context =
         let noRealization (input: BackEndInput) _ =
             input.Operations |> List.tryPick (function
+                | Alex.Dialects.Core.Types.MLIROp.ResourceImport declaration ->
+                    Some $"Selected backend has no owned resource ABI realization for '{declaration.Symbol}'"
                 | Alex.Dialects.Core.Types.MLIROp.FuncOp(Alex.Dialects.Core.Types.BoundaryFuncDecl(declaration, _, _)) ->
                     Some $"Selected backend has no boundary ABI realization for '{declaration.Symbol}'"
                 | Alex.Dialects.Core.Types.MLIROp.FuncOp(Alex.Dialects.Core.Types.IntrinsicWriteDecl declaration) ->
