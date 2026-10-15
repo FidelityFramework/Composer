@@ -134,11 +134,19 @@ let prepareClosedCallbacks (input: BackEndInput) =
             |> List.filter (fun (owner, _, _, _, _) -> owner = entry.Implementation)
             |> only "Closed callback lacks its unique original definition."
 
+        let carrier =
+            graph.Emission.Callable.Carriers.TryFind formation
+            |> need "Closed callback lacks its source parameter account."
+
+        let nativeFormals =
+            entry.Formals
+            |> List.filter (fun formal -> not (carrier.OmittedParameters.Contains formal))
+
         require
             (formation = entry.Formation
              && entry.Lifetime.Binding = entry.Declaration
              && entry.Lifetime.Implementation = owner
-             && entry.Formals.Length = parameters.Length
+             && nativeFormals.Length = parameters.Length
              && actualParameters = (parameters |> List.mapi (fun ordinal ty -> Arg ordinal, ty))
              && actualResults = results)
             "Closed callback definition changed its original identity or full native signature."
