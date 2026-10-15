@@ -12,6 +12,9 @@ open Alex.Dialects.Core.Types
 open Core.Types.Pipeline
 
 let private good = function Ok value -> value | Error reason -> failwith reason
+let private staticSource plan = Snapshot.snapshotSource plan |> Option.defaultWith(fun () -> failwith "Expected the static source profile")
+let private staticIdentity plan = Snapshot.snapshotIdentity plan |> Option.defaultWith(fun () -> failwith "Expected the static identity profile")
+let private staticEvidence = function Snapshot.StaticSnapshotEvidence value -> value | _ -> failwith "Expected static lowered correspondence"
 
 let private projectPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../samples/console/FidelityHelloWorld/04a_ProgramClosures/ProgramClosures.fidproj"))
 
@@ -28,27 +31,39 @@ let private witnessed project =
 
 let private sample = lazy (witnessed projectPath)
 
-let private snapshotInput = lazy (
-    let source = "module RuntimeSnapshotArtifact\n[<EntryPoint>]\nlet main _ =\n    let input = [| 195; 169 |]\n    let text = String.fromBytes input\n    let _ = Sys.write 1 text.Bytes text.Length\n    0\n"
+let private snapshotInputFor source =
     let checkedSource = MemoryWitnessTests.checkMemoryWriteProgram source "snapshot-artifact.clef"
     let errors = checkedSource.Diagnostics |> List.filter (fun diagnostic ->
         Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity diagnostic =
             Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
     Assert.Empty errors
     let revision = Fixtures.publish checkedSource.Graph
+    let digest (bytes: byte array) = System.Security.Cryptography.SHA256.HashData bytes |> Convert.ToHexString
+    let limits:Binary.Limits =
+        {MaxBytes=16000000;MaxCollectionLength=100000;MaxDepth=128;MaxStringBytes=1000000;MaxBigIntegerBytes=4096;MaxValues=10000000}
+    let sourceHash = source |> System.Text.Encoding.UTF8.GetBytes |> digest
+    let inputHash () = Binary.encode limits revision |> Result.defaultWith (failwithf "%A") |> digest
+    let before = inputHash ()
     let sourceProof = Core.ProofDispatch.dischargeSource revision None |> good
     let input, _ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> good
     let catalog = input.Catalog.Value
     let proof = catalog.Proof.Value
     let mlir = Core.ProofDispatch.dischargeMlir proof None |> good
-    { input with Catalog = Some { catalog with Proof = Some { proof with Mlir = Some mlir } } })
+    let after = inputHash ()
+    Assert.Equal<string>(before,after)
+    printfn "SNAPSHOT_INPUT source=%s publishedBefore=%s publishedAfter=%s" sourceHash before after
+    { input with Catalog = Some { catalog with Proof = Some { proof with Mlir = Some mlir } } }
+
+let private snapshotInput = lazy (snapshotInputFor "module RuntimeSnapshotArtifact\n[<EntryPoint>]\nlet main _ =\n    let input = [| 195; 169 |]\n    let text = String.fromBytes input\n    let _ = Sys.write 1 text.Bytes text.Length\n    0\n")
+
+let private dynamicSnapshotInput = lazy (snapshotInputFor "module DynamicSnapshotWrite\nlet emit flag =\n    let n = if flag then 2 else 3\n    let input = Array.zeroCreate n\n    let text = String.fromBytes input\n    let result = Sys.write 1 text.Bytes text.Length\n    result\n[<EntryPoint>]\nlet main _ =\n    let first = emit true\n    let second = emit false\n    if first < 0 then 1 else if second < 0 then 1 else 0\n")
 
 [<Fact>]
 let ``runtime snapshot artifact retains complete source and typed memory accounts`` () =
     let input = snapshotInput.Value
     let plan = Snapshot.prepareSnapshot input |> Option.get
-    Assert.Equal(2L, (Snapshot.snapshotIdentity plan).Count)
-    Assert.Equal<byte list>([0xC3uy; 0xA9uy], (Snapshot.snapshotSource plan).Bytes)
+    Assert.Equal(2L, (staticIdentity plan).Count)
+    Assert.Equal<byte list>([0xC3uy; 0xA9uy], (staticSource plan).Bytes)
     Assert.Equal(5, (Snapshot.snapshotClaims plan).Count)
     Assert.True((Snapshot.snapshotSites plan).Count > 5)
     Assert.True((Snapshot.snapshotMemory plan).Length > 10)
@@ -147,10 +162,9 @@ let private run executable arguments =
 
 // Only intermediate LLVM is produced here. Native publication/execution belongs
 // to the controller's current-artifact session gate.
-let private snapshotLowered = lazy (
-    let input = snapshotInput.Value
+let private lowerSnapshot input family =
     let plan = Snapshot.prepareSnapshot input |> Option.get
-    let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts/snapshot-artifact", Guid.NewGuid().ToString("N")))
+    let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts", family, Guid.NewGuid().ToString("N")))
     Directory.CreateDirectory directory |> ignore
     let context: BackEndContext =
         { NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent(); OutputPath = Path.Combine(directory, "unused"); IntermediatesDir = Some directory
@@ -164,12 +178,104 @@ let private snapshotLowered = lazy (
     let bitcode = Path.Combine(directory, "actual.bc")
     run "opt" ["-mtriple=x86_64-unknown-linux-gnu"; "-passes=no-op-module"; llvm; "-o"; bitcode] |> ignore
     let evidence = Snapshot.verifySnapshotBitcode bitcode plan |> good
-    input, plan, directory, File.ReadAllText llvm, evidence)
+    input, plan, directory, File.ReadAllText llvm, evidence
+
+let private snapshotLowered = lazy (lowerSnapshot snapshotInput.Value "snapshot-artifact")
+let private dynamicSnapshotLowered = lazy (lowerSnapshot dynamicSnapshotInput.Value "dynamic-snapshot-artifact")
+
+[<Fact>]
+let ``dynamic zero snapshot retains actual selected counts and independent storage`` () =
+    let input, plan, directory, _, evidence = dynamicSnapshotLowered.Value
+    Assert.True((Snapshot.snapshotSource plan).IsNone)
+    Assert.True((Snapshot.snapshotIdentity plan).IsNone)
+    Assert.Equal(4, (Snapshot.snapshotClaims plan).Count)
+    let artifactPlan = BackEnd.LLVM.ArtifactProof.prepare input |> good
+    match evidence with
+    | Snapshot.DynamicSnapshotEvidence actual ->
+        Assert.Equal(2L, actual.TrueCount)
+        Assert.Equal(3L, actual.FalseCount)
+        Assert.Equal(2I, actual.Minimum)
+        Assert.Equal(3I, actual.Maximum)
+        Assert.NotEqual(actual.SourceAllocation, actual.Allocation)
+        Assert.NotEqual(actual.FillIndexCell, actual.CopyIndexCell)
+        Assert.True actual.ClosedPointers
+    | _ -> failwith "Dynamic source was relabeled as an immutable static snapshot"
+    // Actual lowered evidence and source receipts; this empty image exercises
+    // only conditional arithmetic rendering, never linked ELF admission.
+    let image:BackEnd.LLVM.ArtifactProof.ObservedImage =
+        {Sha256="dynamic-render-only";Sections=[];Loads=[];Pool=None}
+    let renderer = typeof<BackEnd.LLVM.ArtifactProof.Plan>.Assembly.GetType("BackEnd.LLVM.ArtifactProof").GetMethod(
+        "render", System.Reflection.BindingFlags.Static ||| System.Reflection.BindingFlags.NonPublic)
+    Assert.NotNull renderer
+    let proof,_ = renderer.Invoke(null,[|box artifactPlan;box image;box ([]:BAREWire.Platform.WritableCommitment list);
+                                        box (None:Snapshot.LoweredEvidence option);box (Some evidence)|]) :?> (string * string list)
+    Assert.Contains("snapshot_conditional_copy_bounds",proof)
+    Assert.DoesNotContain("snapshot_observed_order",proof)
+    BackEnd.LLVM.ArtifactProof.checkWith "rocq" (Path.Combine(directory,"dynamic-conditional-render")) proof |> good |> ignore
+
+[<Theory>]
+[<InlineData("count", "allocation lost its actual selected count")>]
+[<InlineData("branch", "selected true/false count correspondence")>]
+[<InlineData("zero", "zero initialization changed")>]
+[<InlineData("storage", "write pointer/descriptor/actual count changed")>]
+[<InlineData("early-exit", "loop exit bypasses its own header")>]
+[<InlineData("extra", "complete instruction inventory changed")>]
+[<InlineData("whole-loop-bypass", "loop exit bypasses its own header")>]
+[<InlineData("stale-guard-load", "guard does not freshly read its index in the header")>]
+[<InlineData("initialization-reset", "initialization is not in its unique preheader")>]
+[<InlineData("internal-cycle", "loop body contains an internal cycle")>]
+[<InlineData("pointer-phi", "pointer escaped its exact access inventory")>]
+[<InlineData("external-cycle", "control flow contains a cycle outside its two exact loop backedges")>]
+let ``dynamic zero snapshot refuses altered actual count initialization and control`` (defect, reason) =
+    let _, plan, directory, original, _ = dynamicSnapshotLowered.Value
+    let _,_,_,_,_,functionName,_,_ = Snapshot.snapshotDynamicFacts plan |> Option.get
+    let start = original.IndexOf("define i32 @"+functionName+"(",StringComparison.Ordinal)
+    Assert.True(start >= 0)
+    let finish = original.IndexOf("\n}\n",start,StringComparison.Ordinal)+3
+    Assert.True(finish > start)
+    let body = original.Substring(start,finish-start)
+    let changedBody =
+        match defect with
+        | "count" -> body.Replace("%9 = alloca i8, i64 %8", "%9 = alloca i8, i64 3")
+        | "branch" -> body.Replace("phi i8 [ 3, %3 ], [ 2, %2 ]", "phi i8 [ 2, %3 ], [ 3, %2 ]")
+        | "zero" -> body.Replace("store i8 0, ptr %25", "store i8 65, ptr %25")
+        | "storage" -> body.Replace("i64 1, ptr %43, ptr %43, i64 0", "i64 1, ptr %9, ptr %9, i64 0")
+        | "early-exit" -> body.Replace("  br label %21\n\n21:", "  br label %27\n\n21:").Replace("phi i1 [ false, %20 ], [ %19, %17 ]", "phi i1 [ %19, %17 ]")
+        | "extra" -> body.Replace("  ret i32 %76", "  %unused = add i32 %76, 0\n  ret i32 %76")
+        | "whole-loop-bypass" -> body.Replace("  br label %11\n\n11:", "  br i1 %0, label %11, label %27\n\n11:")
+        | "stale-guard-load" ->
+            body.Replace("  %12 = load i8, ptr %10, align 1\n", "").Replace("  br label %11\n\n11:", "  %12 = load i8, ptr %10, align 1\n  br label %11\n\n11:")
+        | "initialization-reset" ->
+            body.Replace("  store i8 0, ptr %10, align 1\n", "").Replace("  %12 = load i8, ptr %10, align 1", "  store i8 0, ptr %10, align 1\n  %12 = load i8, ptr %10, align 1")
+        | "internal-cycle" ->
+            body.Replace("  br label %21\n\n21:", "  br label %14\n\n21:").Replace("phi i1 [ false, %20 ], [ %19, %17 ]", "phi i1 [ %19, %17 ]")
+        | "pointer-phi" ->
+            body.Replace("%22 = phi i1 [ false, %20 ], [ %19, %17 ]", "%22 = phi ptr [ %9, %20 ], [ null, %17 ]").Replace("call void @__clef_requirement_1(i1 %22)", "call void @__clef_requirement_1(i1 true)")
+        | "external-cycle" ->
+            System.Text.RegularExpressions.Regex.Replace(body,"  br label %37\\n\\n37:[^\\n]*\\n  br label %39", "  br label %39")
+                .Replace("[ %36, %37 ]","[ %36, %35 ]")
+                .Replace("  ret i32 %76", "  br i1 %0, label %41, label %external_return\n\nexternal_return:\n  ret i32 %76")
+        | _ -> failwith "Unknown dynamic snapshot perturbation"
+    Assert.NotEqual<string>(body,changedBody)
+    // Named local identifiers permit a valid moved-load fixture without LLVM's
+    // textual numbering-order constraint; observation uses structural IDs.
+    let named = System.Text.RegularExpressions.Regex.Replace(changedBody,@"%(\d+)\b","%fixture_$1")
+    let named = System.Text.RegularExpressions.Regex.Replace(named,@"(?m)^(\d+):","fixture_$1:")
+    let changed = original.Remove(start,finish-start).Insert(start,named)
+    Assert.NotEqual<string>(original,changed)
+    let source = Path.Combine(directory, "changed-"+defect+".ll")
+    let bitcode = Path.ChangeExtension(source,".bc")
+    File.WriteAllText(source,changed)
+    run "opt" ["-mtriple=x86_64-unknown-linux-gnu";"-passes=no-op-module";source;"-o";bitcode] |> ignore
+    match Snapshot.verifySnapshotBitcode bitcode plan with
+    | Error refusal -> Assert.Contains(reason, refusal)
+    | Ok _ -> failwith "Changed actual dynamic snapshot retained artifact authority"
 
 [<Fact>]
 let ``runtime snapshot artifact checks actual LLVM copy completion and byte source`` () =
     let _, plan, _, _, evidence = snapshotLowered.Value
-    Assert.Equal((Snapshot.snapshotIdentity plan).Count, evidence.Count)
+    let evidence = staticEvidence evidence
+    Assert.Equal((staticIdentity plan).Count, evidence.Count)
     Assert.True evidence.ClosedPointers
     Assert.True(evidence.Initialization < evidence.Read && evidence.Read < evidence.Copy && evidence.Copy < evidence.Increment)
     Assert.NotEmpty evidence.CheckerSha256
@@ -179,7 +285,7 @@ let ``runtime snapshot artifact checks actual LLVM copy completion and byte sour
 let ``runtime snapshot rendered actual ordinal facts pass Rocq`` () =
     let input, snapshot, directory, _, evidence = snapshotLowered.Value
     let plan = BackEnd.LLVM.ArtifactProof.prepare input |> good
-    let source = Snapshot.snapshotSource snapshot
+    let source = staticSource snapshot
     // Only the ordinal evidence is actual lowered LLVM here. This synthetic
     // section exercises rendering; it does not establish linked ELF admission.
     let image:BackEnd.LLVM.ArtifactProof.ObservedImage =
@@ -206,14 +312,14 @@ let ``runtime snapshot immutable source retains its exact local object identity`
         BackEnd.LLVM.Codegen.compileToObjectWithImmutable owner source target "x86_64-unknown-linux-gnu" None [] None inventory)
     |> good |> ignore
     let symbols = run "readelf" ["--wide"; "--symbols"; target]
-    Assert.Contains((Snapshot.snapshotSource plan).Symbol, symbols)
-    let objectRow = symbols.Split('\n') |> Array.filter (fun row -> row.Contains((Snapshot.snapshotSource plan).Symbol) && row.Contains(" OBJECT ")) |> Assert.Single
+    Assert.Contains((staticSource plan).Symbol, symbols)
+    let objectRow = symbols.Split('\n') |> Array.filter (fun row -> row.Contains((staticSource plan).Symbol) && row.Contains(" OBJECT ")) |> Assert.Single
     Assert.Contains("OBJECT  LOCAL  DEFAULT", objectRow)
     let observed = BackEnd.LLVM.EnvironmentLLVM.observe (Path.ChangeExtension(source, ".bc")) |> good
-    let actual = observed.ByteGlobals |> List.filter (fun row -> row.Symbol = (Snapshot.snapshotSource plan).Symbol) |> Assert.Single
-    Assert.Equal<byte list>((Snapshot.snapshotSource plan).Bytes, actual.Bytes)
+    let actual = observed.ByteGlobals |> List.filter (fun row -> row.Symbol = (staticSource plan).Symbol) |> Assert.Single
+    Assert.Equal<byte list>((staticSource plan).Bytes, actual.Bytes)
     Assert.True actual.Constant
-    Assert.Equal((Snapshot.snapshotSource plan).Alignment, actual.Alignment)
+    Assert.Equal((staticSource plan).Alignment, actual.Alignment)
 
 [<Theory>]
 [<InlineData("missing", "absent from target bitcode")>]
@@ -224,7 +330,7 @@ let ``runtime snapshot immutable source retains its exact local object identity`
 let ``runtime snapshot retention refuses changed actual immutable declarations`` (defect, reason) =
     let input, plan, directory, llvm, _ = snapshotLowered.Value
     let inventory = BackEnd.LLVM.Codegen.immutableStorage input.Operations
-    let symbol = (Snapshot.snapshotSource plan).Symbol
+    let symbol = (staticSource plan).Symbol
     let changed =
         match defect with
         | "missing" -> llvm.Replace("@" + symbol, "@unowned_source")

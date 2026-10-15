@@ -170,7 +170,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             declaration,view,owner,body,buffer
         let writes = boundary.IntrinsicWrites |> Map.toList |> List.collect (fun (site,call) ->
             let declaration,view,owner,body,buffer=writeOperands site
-            if snapshot |> Option.exists (fun plan -> (EnvironmentArtifacts.snapshotIdentity plan).Write=site) then [] else
+            if snapshot |> Option.exists (fun plan -> EnvironmentArtifacts.snapshotWrite plan=site) then [] else
             let pool = pool |> Option.defaultWith (fun () -> invalidOp "Required bounded write has no static string pool")
             let extent = boundary.StringExtents.TryFind call.Count |> Option.defaultWith (fun () -> invalidOp "Write has no published string extent")
             require (view.ExtentSource=extent.ExtentSource && view.StaticOrigins=extent.StaticOrigins && not view.StaticOrigins.IsEmpty)
@@ -233,7 +233,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             | MLIROp.MmioLoad _ | MLIROp.MmioStore _ | MLIROp.GlobalString _
             | MLIROp.RawMLIR _ ->
                 invalidOp (sprintf "Unsupported required artifact memory or opaque target form: %A" operation)
-            | MLIROp.GlobalArray _ when snapshot |> Option.exists (fun plan -> EnvironmentArtifacts.snapshotGlobal plan=operation) -> ()
+            | MLIROp.GlobalArray _ when snapshot |> Option.exists (fun plan -> EnvironmentArtifacts.snapshotGlobal plan=Some operation) -> ()
             | MLIROp.GlobalArray _ -> invalidOp "Unsupported required artifact immutable array declaration"
             | MLIROp.GlobalMemref(symbol, _, Some authority) when (environment.IsSome || nativeEntry.IsSome) && List.contains (symbol, authority) input.WritableStorage -> ()
             | MLIROp.GlobalMemref _ -> invalidOp "Unsupported required artifact writable declaration"
@@ -352,7 +352,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                     require (claims |> List.exists (fun (_,claim) -> claim=expected)) "Static pool entry lacks storage/view/sentinel claim coverage"
         | None -> require ((claims |> List.forall (function _, Environment _ | _, Snapshot _ -> true | _ -> false)) && writes.IsEmpty) "Required artifact claim has no admitted pool"
         snapshot |> Option.iter (fun snapshot ->
-            require (all |> List.filter (function MLIROp.GlobalArray _ -> true | _ -> false) = [EnvironmentArtifacts.snapshotGlobal snapshot])
+            require (all |> List.filter (function MLIROp.GlobalArray _ -> true | _ -> false) = (EnvironmentArtifacts.snapshotGlobal snapshot |> Option.toList))
                 "Runtime snapshot immutable global inventory is incomplete or duplicated"
             for info in (EnvironmentArtifacts.snapshotClaims snapshot).Values do
                 require (claims |> List.filter (fun (actual,claim) -> actual=info && claim=Snapshot info) |> List.length = 1)
@@ -638,9 +638,9 @@ let private render (plan:Plan) (image:ObservedImage) (commitments: BAREWire.Plat
     | None, None -> ()
     | _ -> invalidOp "Required environment has no exact current linker-input evidence"
     match plan.Snapshot,snapshotLowered with
-    | Some snapshot,Some observed ->
-        let source=EnvironmentArtifacts.snapshotSource snapshot
-        let identity=EnvironmentArtifacts.snapshotIdentity snapshot
+    | Some snapshot,Some(EnvironmentArtifacts.StaticSnapshotEvidence observed) ->
+        let source=EnvironmentArtifacts.snapshotSource snapshot |> Option.defaultWith(fun()->invalidOp "Static snapshot lacks its immutable source object")
+        let identity=EnvironmentArtifacts.snapshotIdentity snapshot |> Option.defaultWith(fun()->invalidOp "Static snapshot lacks its concrete identity")
         verifyImmutableSourceObject source image |> need
         require (observed.ClosedPointers && observed.Count=identity.Count && observed.Function=identity.Function &&
                  observed.SourceBytesSha256=sha(List.toArray source.Bytes)) "Runtime snapshot lacks exact current lowered source correspondence"
@@ -655,6 +655,21 @@ let private render (plan:Plan) (image:ObservedImage) (commitments: BAREWire.Plat
         prove "snapshot_count_extent" (sprintf "0 < %d /\\ %d = %d" identity.Count identity.Count source.Bytes.Length) "lia."
         prove "snapshot_copy_index_bounds" (sprintf "forall i : Z, 0 <= i /\\ i < %d -> 0 <= i /\\ i + 1 <= %d" identity.Count identity.Count) "intros; lia."
         prove "snapshot_observed_order" (sprintf "%d < %d /\\ %d < %d /\\ %d < %d" observed.Initialization observed.Read observed.Read observed.Copy observed.Copy observed.Increment) "lia."
+        line "(* Immutable source bytes have exact ELF correspondence; stack storage has no assigned ELF address. *)"
+    | Some snapshot,Some(EnvironmentArtifacts.DynamicSnapshotEvidence observed) ->
+        let source,view,copy,allocation,write,functionName,minimum,maximum =
+            EnvironmentArtifacts.snapshotDynamicFacts snapshot |> Option.defaultWith(fun()->invalidOp "Dynamic snapshot lacks its original source account")
+        require (observed.ClosedPointers && observed.Source=NodeId.value source && observed.View=NodeId.value view &&
+                 observed.CopySite=NodeId.value copy && observed.AllocationSite=NodeId.value allocation &&
+                 observed.WriteSite=NodeId.value write && observed.Function=functionName &&
+                 observed.Minimum=minimum && observed.Maximum=maximum)
+            "Dynamic snapshot lacks exact current lowered source correspondence"
+        prove "snapshot_conditional_copy_bounds"
+            (sprintf "forall n i : Z, %s <= n /\\ n <= %s /\\ 0 <= i /\\ i < n -> 0 <= i /\\ i + 1 <= n" (number minimum) (number maximum)) "intros; lia."
+        line "(* Dynamic count is the observed formal-selected SSA, never its upper endpoint. Zero-fill, independent copy, loop exits and pointer closure are structural LLVM checks; conditional arithmetic is not execution equivalence. *)"
+    | None,None -> ()
+    | _ -> invalidOp "Required runtime snapshot lacks exact current linker-input evidence"
+    if plan.Snapshot.IsSome then
         for ordinal,(_,claim) in List.indexed plan.Claims do
             match claim with
             | Snapshot info ->
@@ -687,9 +702,7 @@ let private render (plan:Plan) (image:ObservedImage) (commitments: BAREWire.Plat
                     | _ -> invalidOp "Unexpected admitted runtime snapshot claim"
                 prove (sprintf "claim_%d" ordinal) proposition "vm_compute; intuition congruence."
             | _ -> ()
-        line "(* Snapshot count and copy index facts are finite arithmetic. Numeric instruction order compares instruction ordinals only. Loop control, exit/write ordering and closed pointers are structural LLVM checks, not an instruction-equivalence theorem. Stack storage has no assigned ELF address. *)"
-    | None,None -> ()
-    | _ -> invalidOp "Required runtime snapshot lacks exact current linker-input evidence"
+        line "(* Snapshot geometry is finite arithmetic. Instruction ordinal inequalities do not prove instruction equivalence. *)"
     for name in List.rev theoremNames do line("Print Assumptions "+name+".")
     text.ToString(),List.rev theoremNames
 
@@ -834,7 +847,8 @@ let encodeReceipt (value: ArtifactReceipt) =
                    "BytesSha256", J.text value.BytesSha256; "Alignment", J.integer value.Alignment
                    "View", J.integer value.View; "Allocation", J.integer value.Allocation; "Copy", J.integer value.Copy
                    "IndexCell", J.integer value.IndexCell; "Count", J.int64 value.Count; "ConsumedAnchors", J.array J.text value.ConsumedAnchors ]
-    let loweredSnapshot (value: EnvironmentArtifacts.SnapshotLoweredEvidence) =
+    let loweredSnapshot = function
+      | EnvironmentArtifacts.StaticSnapshotEvidence value ->
         J.object [ "BitcodeSha256", J.text value.BitcodeSha256; "DataLayout", J.text value.DataLayout
                    "CheckerSha256", J.text value.CheckerSha256; "ObserverLibrarySha256", J.text value.ObserverLibrarySha256
                    "SourceBytesSha256", J.text value.SourceBytesSha256; "Function", J.text value.Function
@@ -843,6 +857,23 @@ let encodeReceipt (value: ArtifactReceipt) =
                    "Read", J.integer value.Read; "Copy", J.integer value.Copy; "Increment", J.integer value.Increment
                    "LoopExit", J.integer value.LoopExit; "Write", J.integer value.Write
                    "Count", J.int64 value.Count; "ClosedPointers", J.boolean value.ClosedPointers ]
+      | EnvironmentArtifacts.DynamicSnapshotEvidence value ->
+        J.object [ "Profile", J.text "dynamic-zero-create"; "BitcodeSha256", J.text value.BitcodeSha256
+                   "DataLayout", J.text value.DataLayout; "Function", J.text value.Function
+                   "CheckerSha256", J.text value.CheckerSha256; "ObserverLibrarySha256", J.text value.ObserverLibrarySha256
+                   "Source", J.integer value.Source; "View", J.integer value.View; "CopySite", J.integer value.CopySite
+                   "AllocationSite", J.integer value.AllocationSite; "WriteSite", J.integer value.WriteSite
+                   "Minimum", J.text (string value.Minimum); "Maximum", J.text (string value.Maximum)
+                   "CountPhi", J.integer value.CountPhi; "TruePredecessor", J.integer value.TruePredecessor
+                   "FalsePredecessor", J.integer value.FalsePredecessor; "TrueCount", J.int64 value.TrueCount; "FalseCount", J.int64 value.FalseCount
+                   "SourceAllocation", J.integer value.SourceAllocation; "Allocation", J.integer value.Allocation
+                   "FillIndexCell", J.integer value.FillIndexCell; "CopyIndexCell", J.integer value.CopyIndexCell
+                   "FillInitialization", J.integer value.FillInitialization; "CopyInitialization", J.integer value.CopyInitialization
+                   "FillHeader", J.integer value.FillHeader; "CopyHeader", J.integer value.CopyHeader
+                   "Fill", J.integer value.Fill; "Read", J.integer value.Read; "Copy", J.integer value.Copy
+                   "FillIncrement", J.integer value.FillIncrement; "CopyIncrement", J.integer value.CopyIncrement
+                   "FillExit", J.integer value.FillExit; "CopyExit", J.integer value.CopyExit; "Write", J.integer value.Write
+                   "ClosedPointers", J.boolean value.ClosedPointers ]
     let nativeEntry (value: EnvironmentArtifacts.NativeEntryLoweredEvidence) =
         J.object [ "BitcodeSha256",J.text value.BitcodeSha256; "DataLayout",J.text value.DataLayout
                    "Symbol",J.text value.Symbol; "Binding",J.integer value.Binding; "Formation",J.integer value.Formation
@@ -936,9 +967,9 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
         let plans = StorageCommitment.plan "x86_64-unknown-linux-gnu" plan.Input.WritableStorage |> need
         let commitments = StorageCommitment.verifyNative artifact plans |> need
         let sections = commitments |> List.map _.Section |> Set.ofList
-        let sourceSymbol=plan.Pool |> Option.map _.Symbol |> Option.orElseWith (fun () -> plan.Snapshot |> Option.map (EnvironmentArtifacts.snapshotSource >> _.Symbol))
+        let sourceSymbol=plan.Pool |> Option.map _.Symbol |> Option.orElseWith (fun () -> plan.Snapshot |> Option.bind EnvironmentArtifacts.snapshotSource |> Option.map _.Symbol)
         let image=observeSections sections artifact sourceSymbol |> need
-        plan.Snapshot |> Option.iter (fun snapshot -> verifyImmutableSourceObject (EnvironmentArtifacts.snapshotSource snapshot) image |> need)
+        plan.Snapshot |> Option.bind EnvironmentArtifacts.snapshotSource |> Option.iter (fun source -> verifyImmutableSourceObject source image |> need)
         let proof,theorems=render plan image commitments (lowered |> Option.map snd) (snapshotLowered |> Option.map snd)
         Directory.CreateDirectory directory |> ignore
         let portableHash =
@@ -989,14 +1020,14 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
              NativeEntries=nativeLowered |> Option.map snd |> Option.defaultValue [||]
              ClosedCallbacks=callbackLowered |> Option.map snd |> Option.defaultValue [||]
              Resources=resourceLowered |> Option.map snd |> Option.defaultValue [||]
-             RuntimeSnapshots=plan.Snapshot |> Option.map (fun snapshot ->
-                 let source=EnvironmentArtifacts.snapshotSource snapshot
-                 let identity=EnvironmentArtifacts.snapshotIdentity snapshot
+             RuntimeSnapshots=plan.Snapshot |> Option.bind (fun snapshot ->
+                 EnvironmentArtifacts.snapshotSource snapshot |> Option.map (fun source ->
+                 let identity=EnvironmentArtifacts.snapshotIdentity snapshot |> Option.defaultWith(fun()->invalidOp "Static snapshot receipt lacks its concrete identity")
                  [|{Source=NodeId.value source.Site;Symbol=source.Symbol;Address=number image.Pool.Value.Address
                     BytesSha256=sha(List.toArray source.Bytes);Alignment=source.Alignment
                     View=NodeId.value identity.View;Allocation=NodeId.value identity.Allocation;Copy=NodeId.value identity.Copy
                     IndexCell=NodeId.value identity.IndexCell;Count=identity.Count
-                    ConsumedAnchors=(EnvironmentArtifacts.snapshotClaims snapshot).Keys |> Seq.toArray}|]) |> Option.defaultValue [||]
+                    ConsumedAnchors=(EnvironmentArtifacts.snapshotClaims snapshot).Keys |> Seq.toArray}|])) |> Option.defaultValue [||]
              LoweredSnapshots=snapshotLowered |> Option.map (snd >> fun value -> [|value|]) |> Option.defaultValue [||]
              Assumptions=[|"CCS source semantics and obligation encoding; source and MLIR cvc5 verdicts are solver-dependent"
                            "Resource null-conversion and completed release accounts retain source proof and linked pointer/branch correspondence; foreign acquisition/release behavior remains the versioned external hypothesis"
@@ -1007,6 +1038,10 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                            "ELF loader mapping, load bias and permissions; declared Linux AMD64 syscall and external runtime behavior"
                            "Rocq kernel, selected executable and installed Stdlib; foreign extents are byte-accounted, not source-proved"
                            "Current graph-object publication identity; no accepted-source-revision or deeply frozen checker-cell claim"|]}
+        let receipt =
+            if plan.Snapshot |> Option.bind EnvironmentArtifacts.snapshotDynamicFacts |> Option.isSome then
+                {receipt with Scope="Linux AMD64 ELF dynamic zero-created source and independent same-activation byte snapshot; observed selected-count, initialization/copy/write control correspondence and conditional Rocq bounds, with complete selected-section byte accounting; no execution-equivalence theorem"}
+            else receipt
         File.WriteAllText(Path.Combine(directory,"artifact-receipt.json"), receipt |> encodeReceipt |> J.pretty)
         Ok receipt
     with error -> Error("Required artifact stage: "+error.Message)

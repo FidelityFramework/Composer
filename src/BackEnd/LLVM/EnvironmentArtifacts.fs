@@ -886,7 +886,7 @@ type SnapshotIdentity =
         Fd: int64
     }
 
-type SnapshotPlan =
+type private StaticSnapshotPlan =
     private
         {
             Source: SnapshotSourceObject
@@ -899,18 +899,50 @@ type SnapshotPlan =
             CounterBits: int
         }
 
-let snapshotSource plan = plan.Source
-let snapshotIdentity plan = plan.Identity
-let snapshotMemory plan = plan.Memory
-let snapshotSites plan = plan.Sites
-let snapshotClaims plan = plan.Claims
-let snapshotBuffer plan id = plan.Buffers.TryFind id
-let snapshotGlobal plan = plan.Global
+type private DynamicSnapshotPlan = {
+    Source: MemoryArrayAllocationWitness
+    Allocation: MemoryArrayAllocationWitness
+    Copy: MemoryArrayCopyWitness
+    View: MemoryStringViewWitness
+    Write: IntrinsicWriteCall
+    Function: string
+    Owner: NodeId
+    Count: SSA
+    TrueCount: int64
+    FalseCount: int64
+    Minimum: bigint
+    Maximum: bigint
+    Fill: MemoryArrayAccessWitness
+    FillCell: NodeId
+    CopyCell: NodeId
+    Memory: MemRefOp list
+    Sites: Set<NodeId>
+    Claims: Map<string, ObligationInfo>
+    Buffers: Map<NodeId, SSA>
+    Symbol: string
+    Fd: int64
+}
+
+type SnapshotPlan = private StaticSnapshot of StaticSnapshotPlan | DynamicZeroSnapshot of DynamicSnapshotPlan
+
+let snapshotSource = function StaticSnapshot plan -> Some plan.Source | DynamicZeroSnapshot _ -> None
+let snapshotIdentity = function StaticSnapshot plan -> Some plan.Identity | DynamicZeroSnapshot _ -> None
+let snapshotWrite = function StaticSnapshot plan -> plan.Identity.Write | DynamicZeroSnapshot plan -> plan.Write.Site
+let snapshotMemory = function StaticSnapshot plan -> plan.Memory | DynamicZeroSnapshot plan -> plan.Memory
+let snapshotSites = function StaticSnapshot plan -> plan.Sites | DynamicZeroSnapshot plan -> plan.Sites
+let snapshotClaims = function StaticSnapshot plan -> plan.Claims | DynamicZeroSnapshot plan -> plan.Claims
+let snapshotBuffer plan id =
+    match plan with StaticSnapshot plan -> plan.Buffers.TryFind id | DynamicZeroSnapshot plan -> plan.Buffers.TryFind id
+let snapshotGlobal = function StaticSnapshot plan -> Some plan.Global | DynamicZeroSnapshot _ -> None
+let snapshotDynamicFacts = function
+    | StaticSnapshot _ -> None
+    | DynamicZeroSnapshot plan -> Some(plan.Source.Site, plan.View.Site, plan.Copy.Site, plan.Allocation.Site,
+                                      plan.Write.Site, plan.Function, plan.Minimum, plan.Maximum)
 
 /// Match only the finite immutable-byte-source / copied stack snapshot family.
 /// Every identity and range below is a published source-owner account. The
 /// portable inventory is checked against those accounts, not used to infer them.
-let prepareSnapshot (input: BackEndInput) : SnapshotPlan option =
+let private prepareStaticSnapshot (input: BackEndInput) : StaticSnapshotPlan option =
     let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
 
     let boundary, memory, numeric =
@@ -1423,7 +1455,181 @@ let prepareSnapshot (input: BackEndInput) : SnapshotPlan option =
                 CounterBits = bits
             }
 
-type SnapshotLoweredEvidence =
+let private prepareDynamicSnapshot (input: BackEndInput) =
+    let catalog = input.Catalog |> need "Dynamic snapshot lacks its current source catalog."
+    let graph = Alex.Correspondence.graph catalog.Scope
+    let boundary, memory, numeric = graph.Emission.Boundary, graph.Emission.Memory, graph.Emission.Numeric
+    let alias id = graph.Emission.Callable.AliasTargets.TryFind id |> need "Dynamic snapshot lacks its published alias endpoint."
+    let call = boundary.IntrinsicWrites.Values |> Seq.toList |> only "Dynamic snapshot requires one exact write."
+    let view = boundary.ByteViews[call.Buffer]
+    let snapshot = match memory.Operations[view.ExtentSource] with
+                   | MemoryWitnessOperation.StringView row when row.Direction = MemoryStringViewDirection.FromBytes -> row
+                   | _ -> invalidOp "Dynamic snapshot lacks its original FromBytes view."
+    let copy = memory.ArrayCopies[snapshot.Snapshot]
+    let allocation id = match memory.Operations[id] with
+                        | MemoryWitnessOperation.ArrayAllocation row -> row
+                        | _ -> invalidOp "Dynamic snapshot lacks its published allocation."
+    let sourceOwner = alias copy.Source
+    let source = memory.Operations.Values |> Seq.choose (function
+        | MemoryWitnessOperation.ArrayAllocation row when row.Construction.Owner = sourceOwner -> Some row
+        | _ -> None) |> Seq.toList |> only "Dynamic snapshot source lacks its exact construction/allocation join."
+    let destination = copy.Allocation |> need "Dynamic snapshot copy lacks its allocation account." |> allocation
+    let init = source.Construction.Initialization |> need "Dynamic snapshot source lacks its zero-create initialization account."
+    let zero = source.Construction.Default |> need "Dynamic snapshot source lacks its published zero default."
+    let point id value = numeric.Values.TryFind id |> Option.exists (fun row -> row.Range = ValueRange.Bounded(value, value))
+    let lower, upper = match copy.CountCarrier.Range with
+                       | ValueRange.Bounded(lo, hi) when 0I < lo && lo <= hi && hi < 256I -> lo, hi
+                       | _ -> invalidOp "Dynamic snapshot requires a finite positive octet count domain."
+    require (point zero 0I && point copy.SourceOffset 0I && point copy.DestinationOffset 0I
+             && source.Site <> destination.Site && source.CountCarrier.Range = copy.CountCarrier.Range
+             && destination.CountCarrier.Range = copy.CountCarrier.Range && snapshot.Extent = copy.CountCarrier
+             && destination.Construction.Count = copy.CountOperand
+             && destination.Construction.Default.IsNone && destination.Construction.Initialization.IsNone)
+        "Dynamic snapshot construction/count/zero-based copy accounts disagree."
+    let owner = match source.Residence, destination.Residence with
+                | MemoryResidence.Stack(owner, space), MemoryResidence.Stack(other, otherSpace) when owner = other && space = otherSpace -> owner
+                | _ -> invalidOp "Dynamic snapshot allocations lack one exact stack activation."
+    require (source.Element = destination.Element && source.ElementBytes = 1 && destination.ElementBytes = 1
+             && source.Alignment = 1 && destination.Alignment = 1 && source.Element = SettledSlot.Integer(8, Some "octet"))
+        "Dynamic zero snapshot requires the source-settled octet layout."
+    let fill = memory.Operations.Values |> Seq.choose (function
+        | MemoryWitnessOperation.ArrayAccess row when row.Bounds.Requirement.Frontier = init.Write -> Some row
+        | _ -> None) |> Seq.toList |> only "Dynamic snapshot initialization lost its original guarded write."
+    require (fill.Bounds.Requirement.Continuation = fill.Site && fill.Buffer = init.Buffer && alias fill.Buffer = source.Site
+             && fill.Index = init.Current && fill.Value = Some zero && fill.Adaptation.IsNone)
+        "Dynamic snapshot guarded write differs from its original initialization."
+    let read = copy.Read |> need "Dynamic snapshot copy lacks its guarded source read."
+    let write = copy.Write |> need "Dynamic snapshot copy lacks its guarded destination write."
+    require (alias read.Buffer = source.Construction.Owner && alias write.Buffer = destination.Site
+             && write.Value = Some read.Site && read.Value.IsNone && read.Adaptation.IsNone && write.Adaptation.IsNone)
+        "Dynamic snapshot copy changed its exact byte source/destination."
+    let definitions = catalog.Units |> List.collect _.Definitions
+    let functionName, arguments, body =
+        definitions
+        |> List.choose (fun row ->
+            match row.Operation with
+            | MLIROp.FuncOp(FuncDef(name, arguments, _, body, _)) when row.Occurrence.Focus.Id = owner -> Some(name, arguments, body)
+            | _ -> None)
+        |> only "Dynamic snapshot lacks its original containing definition."
+    require (arguments = [Arg 0, TInt(IntWidth 1)]) "Dynamic zero snapshot requires its original single Boolean formal."
+    let flat = OperationStructure.flatten body
+    let scalar id = Names.resultOf Alex.Target.CPU graph [owner] id
+    let sourceBuffer, destinationBuffer = scalar source.Site, scalar destination.Site
+    let buffer id =
+        let endpoint = alias id
+        if endpoint = source.Construction.Owner || endpoint = source.Site then sourceBuffer
+        elif endpoint = destination.Site || endpoint = snapshot.Site then destinationBuffer
+        else invalidOp "Dynamic snapshot names an unrelated buffer."
+    let countSite = NodeId.value (alias source.Count)
+    let choices = body |> List.choose (function
+        | MLIROp.SCFOp(SCFOp.If(Arg 0, [MLIROp.ArithOp(ArithOp.ConstI(a, yes, ty)); MLIROp.SCFOp(SCFOp.Yield [(a', ty')])],
+             Some [MLIROp.ArithOp(ArithOp.ConstI(b, no, otherTy)); MLIROp.SCFOp(SCFOp.Yield [(b', otherTy')])], Some(result, resultTy)))
+             when (match result with V(node,_) -> node=countSite | _ -> false) && a = a' && b = b' && ty = TInt(IntWidth 8) && ty' = ty && otherTy = ty && otherTy' = ty && resultTy = ty -> Some(result, yes, no)
+        | _ -> None) |> only "Dynamic snapshot count lost its exact original Boolean selection."
+    let count, yes, no = choices
+    require (bigint(min yes no) = lower && bigint(max yes no) = upper && yes <> no)
+        "Dynamic snapshot selected count differs from its complete source domain."
+    let binding id = graph.SourceReadings.BindingUses.TryFind id |> Option.bind (fun row ->
+        if row.Class = SourceBindingClass.MutableCell && not row.IsProgramSlotIntent then Some row.Binding else None)
+    let copyGuard = numeric.Operations.Values |> Seq.filter (fun row ->
+        row.Kind = NumericOperationKind.Less && row.Operands.Length = 2 && copy.Participants.Contains row.Site
+        && binding row.Operands[0].Actual |> Option.isSome
+        && alias row.Operands[1].Actual = alias copy.Count) |> Seq.toList |> only "Dynamic snapshot copy lacks its published count guard."
+    let copyCell = binding copyGuard.Operands[0].Actual |> need "Dynamic snapshot copy guard lacks its original index cell."
+    require (copyCell <> init.Index) "Dynamic snapshot fill/copy index cells are not independent."
+    let dynamicType, cellType = TMemRef(TInt(IntWidth 8)), TInt(IntWidth 8)
+    let cellMemory = TMemRefStatic(1, cellType)
+    let requireOp op reason = require (flat |> List.filter ((=) op) |> List.length = 1) reason
+    let arrayMemory = [source; destination] |> List.map (fun row ->
+        let countValue = if row.Site = source.Site then count else scalar row.Count
+        requireOp (MLIROp.IndexOp(IndexOp.IndexCastU(Names.value row.Site 0, countValue, cellType, TIndex)))
+            "Dynamic snapshot allocation lost its actual source count."
+        MemRefOp.AllocaDynamic(scalar row.Site, Names.value row.Site 0, cellType, 1))
+    let indexMemory = [init.Index, source.Construction.Participants; copyCell, copy.Participants] |> List.collect (fun (cell, participants) ->
+        let cellBuffer = Names.value cell 0
+        let initial = graph.Nodes[cell].Children |> only "Dynamic snapshot index has no exact initializer."
+        require (point initial 0I) "Dynamic snapshot index is not initialized to zero."
+        let loads = graph.SourceReadings.BindingUses |> Map.toList |> List.choose (fun (site, use') ->
+            if participants.Contains site && use'.Binding = cell && use'.Class = SourceBindingClass.MutableCell then
+                Some(MemRefOp.Load(Names.value site 1, cellBuffer, [Names.value site 0], cellType, cellMemory))
+            else None)
+        let increment =
+            numeric.Operations.Values |> Seq.filter (fun row ->
+                row.Kind = NumericOperationKind.Add && row.Operands.Length = 2 && participants.Contains row.Site
+                && binding row.Operands[0].Actual = Some cell && point row.Operands[1].Actual 1I)
+            |> Seq.toList |> only "Dynamic snapshot lacks its exact index increment."
+        requireOp (MLIROp.ArithOp(ArithOp.AddI(scalar increment.Site, Names.value increment.Operands[0].Actual 1, scalar increment.Operands[1].Actual, cellType)))
+            "Dynamic snapshot changed its typed index step."
+        let stores = flat |> List.choose (function
+            | MLIROp.MemRefOp(MemRefOp.Store(value, target, indices, element, shape) as operation)
+                when target = cellBuffer && value = scalar increment.Site && element = cellType && shape = cellMemory && indices.Length = 1 -> Some operation
+            | _ -> None)
+        [MemRefOp.Alloca(cellBuffer, cellMemory, None)
+         MemRefOp.Store(scalar initial, cellBuffer, [Names.value cell 1], cellType, cellMemory)] @ loads @
+        [stores |> only "Dynamic snapshot index update is absent or duplicated."])
+    let allowed = Set.ofList [source.Site; destination.Site; snapshot.Site; fill.Site; read.Site; write.Site]
+    let accesses = memory.Operations |> Map.toList |> List.choose (fun (site, operation) ->
+        match operation with
+        | MemoryWitnessOperation.ArrayAccess row when allowed.Contains site ->
+            let operation = match row.Value with
+                            | None -> MemRefOp.Load(Names.value row.Site 1, buffer row.Buffer, [Names.value row.Site 0], cellType, dynamicType)
+                            | Some value -> MemRefOp.Store((if value = read.Site then Names.value value 1 else scalar value), buffer row.Buffer, [Names.value row.Site 0], cellType, dynamicType)
+            Some(site, operation)
+        | MemoryWitnessOperation.ArrayExtent row ->
+            Some(site, MemRefOp.Dim(Names.value site 1, buffer row.Source, Names.value site 0, dynamicType))
+        | MemoryWitnessOperation.BufferExtent row when row.Extent.ExtentSource = snapshot.Site ->
+            Some(site, MemRefOp.Dim(Names.value site 1, destinationBuffer, Names.value site 0, dynamicType))
+        | _ when allowed.Contains site -> None
+        | _ -> invalidOp "Dynamic snapshot contains an unrelated source memory operation.")
+    let expected = arrayMemory @ indexMemory @ List.map snd accesses
+    let sites = Set.union allowed (accesses |> List.map fst |> Set.ofList)
+    let actual = flat |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
+    require (List.sort actual = List.sort expected) "Dynamic snapshot typed memory inventory changed."
+    let loops = body |> List.indexed |> List.choose (fun (position, operation) -> match operation with MLIROp.SCFOp(SCFOp.While _) -> Some position | _ -> None)
+    let declaration = boundary.IntrinsicWriteImports[call.Import]
+    let callPosition =
+        body |> List.indexed |> List.choose (fun (position, operation) ->
+            match operation with MLIROp.FuncOp(FuncCall(_, symbol, _)) when symbol = declaration.Symbol -> Some position | _ -> None)
+        |> only "Dynamic snapshot lacks its exact typed write."
+    require (loops.Length = 2 && loops[0] < loops[1] && loops[1] < callPosition) "Dynamic snapshot fill/copy/write order changed."
+    let proof = catalog.Proof |> need "Dynamic snapshot lacks its current required proof inventory."
+    let claims = graph.CurrentClaims |> Map.toList |> List.choose (fun (citizen, info) ->
+        let owned = graph.ObligationSources.TryFind citizen |> Option.exists (List.exists (function first :: _ -> first = source.Site || first = destination.Site | _ -> false))
+        match info.Body with
+        | ObligationBody.ContinuationLayout _ | ObligationBody.CapacityFits _ when owned && List.contains info proof.Obligations -> Some(info.Id, info)
+        | _ -> None) |> Map.ofList
+    for allocation in [source;destination] do
+        let owned = claims.Values |> Seq.filter (fun info -> graph.CurrentClaims |> Map.exists (fun citizen current ->
+            current = info && (graph.ObligationSources.TryFind citizen |> Option.exists (List.exists (function first::_ -> first=allocation.Site | _ -> false))))) |> Seq.toList
+        require (owned.Length = 2 && (owned |> List.exists (fun info -> info.Body = ObligationBody.ContinuationLayout([(0,1,1)],1,1))) &&
+                 (owned |> List.exists (fun info -> match info.Body with ObligationBody.CapacityFits(count,capacity) -> bigint count = upper && count <= capacity | _ -> false)))
+            "Dynamic snapshot lacks its exact current byte-layout/capacity claims."
+    require (claims.Count = 4) "Dynamic snapshot geometry claims are duplicated."
+    let buffers =
+        graph.Emission.Callable.AliasTargets |> Map.toList |> List.choose (fun (site, endpoint) ->
+            if endpoint = source.Construction.Owner || endpoint = source.Site then Some(site, sourceBuffer)
+            elif endpoint = destination.Site || endpoint = snapshot.Site then Some(site, destinationBuffer)
+            else None)
+        |> Map.ofList |> Map.add source.Site sourceBuffer |> Map.add destination.Site destinationBuffer |> Map.add snapshot.Site destinationBuffer
+    let buffers = memory.Operations.Values |> Seq.fold (fun buffers operation ->
+        match operation with
+        | MemoryWitnessOperation.BufferExtent row when row.Extent.ExtentSource = snapshot.Site ->
+            buffers |> Map.add row.Source destinationBuffer |> Map.add (alias row.Source) destinationBuffer
+        | _ -> buffers) buffers
+    {Source=source;Allocation=destination;Copy=copy;View=snapshot;Write=call;Function=functionName;Owner=owner;Count=count
+     TrueCount=yes;FalseCount=no;Minimum=lower;Maximum=upper;Fill=fill;FillCell=init.Index;CopyCell=copyCell
+     Memory=expected;Sites=sites;Claims=claims;Buffers=buffers;Symbol=declaration.Symbol
+     Fd=(match numeric.Values[call.Fd].Range with ValueRange.Bounded(a,b) when a=b -> int64 a | _ -> invalidOp "Dynamic snapshot fd is not exact.")}
+
+let prepareSnapshot (input: BackEndInput) : SnapshotPlan option =
+    let catalog = input.Catalog |> need "Snapshot lacks its current source catalog."
+    let graph = Alex.Correspondence.graph catalog.Scope
+    let dynamic = graph.Emission.Boundary.IntrinsicWriteProofs.Values |> Seq.collect id |> Seq.exists (fun row ->
+        match row.Body with ObligationBody.SnapshotBorrowBound _ -> true | _ -> false)
+    if dynamic then Some(DynamicZeroSnapshot(prepareDynamicSnapshot input))
+    else prepareStaticSnapshot input |> Option.map StaticSnapshot
+
+type StaticSnapshotLoweredEvidence =
     {
         BitcodeSha256: string
         DataLayout: string
@@ -1446,7 +1652,7 @@ type SnapshotLoweredEvidence =
 
 /// Structural correspondence of the exact module the linker consumes. Finite
 /// arithmetic facts are proved separately; this is not instruction equivalence.
-let verifySnapshotBitcode path (plan: SnapshotPlan) : Result<SnapshotLoweredEvidence, string> =
+let private verifyStaticSnapshotBitcode path (plan: StaticSnapshotPlan) : Result<StaticSnapshotLoweredEvidence, string> =
     try
         let image =
             EnvironmentLLVM.observe path
@@ -1806,11 +2012,271 @@ let verifySnapshotBitcode path (plan: SnapshotPlan) : Result<SnapshotLoweredEvid
                 Write = write.Index
                 Count = plan.Identity.Count
                 ClosedPointers = true
-                CheckerSha256 = hash typeof<SnapshotLoweredEvidence>.Assembly.Location
+                CheckerSha256 = hash typeof<StaticSnapshotLoweredEvidence>.Assembly.Location
                 ObserverLibrarySha256 = hash library.FileName
             }
     with error ->
         Error("Snapshot lowered correspondence: " + error.Message)
+
+type DynamicSnapshotLoweredEvidence = {
+    BitcodeSha256: string; DataLayout: string; Function: string
+    Source: int; View: int; CopySite: int; AllocationSite: int; WriteSite: int
+    CountPhi: int; TruePredecessor: int; FalsePredecessor: int; TrueCount: int64; FalseCount: int64
+    Minimum: bigint; Maximum: bigint
+    SourceAllocation: int; Allocation: int; FillIndexCell: int; CopyIndexCell: int
+    FillInitialization: int; CopyInitialization: int; FillHeader: int; CopyHeader: int
+    Fill: int; Read: int; Copy: int; FillIncrement: int; CopyIncrement: int
+    FillExit: int; CopyExit: int; Write: int; ClosedPointers: bool
+    CheckerSha256: string; ObserverLibrarySha256: string
+}
+
+type SnapshotLoweredEvidence =
+    | StaticSnapshotEvidence of StaticSnapshotLoweredEvidence
+    | DynamicSnapshotEvidence of DynamicSnapshotLoweredEvidence
+
+let private verifyDynamicSnapshotBitcode path (plan: DynamicSnapshotPlan) =
+    try
+        let image = EnvironmentLLVM.observe path |> Result.defaultWith invalidOp
+        let fn = image.Functions |> List.filter (fun row -> row.Symbol = plan.Function) |> only "Dynamic snapshot lost its original function."
+        require (fn.Parameters |> List.map (fun ty -> ty.Kind, ty.IntegerBits) = [8, Some 1]
+                 && fn.CallingConvention = 0u && not fn.Variadic)
+            "Dynamic snapshot changed its original Boolean formal."
+        let rows = fn.Instructions
+        let instructions = rows |> List.map (fun row -> row.Index, row) |> Map.ofList
+        let blocks = fn.ControlFlow |> List.map (fun row -> row.Index, row) |> Map.ofList
+        let entry = blocks[0]
+        let branch = instructions[entry.Terminator]
+        require (branch.BranchCondition = Some(EnvironmentLLVM.Parameter 0) && entry.Successors.Length = 2)
+            "Dynamic snapshot lost its exact formal-controlled count selection."
+        let yes, no = entry.Successors[0], entry.Successors[1]
+        let expectedIncoming: EnvironmentLLVM.PhiIncoming list =
+            [{Value=EnvironmentLLVM.Integer(8,plan.TrueCount);Predecessor=yes}
+             {Value=EnvironmentLLVM.Integer(8,plan.FalseCount);Predecessor=no}]
+        let count =
+            rows |> List.filter (fun row ->
+                row.Bits = 8 && row.PhiIncoming.Length = 2
+                && Set.ofList row.PhiIncoming = Set.ofList expectedIncoming)
+            |> only "Dynamic snapshot changed its selected true/false count correspondence."
+        require (blocks[yes].Successors = [count.Block] && blocks[no].Successors = [count.Block])
+            "Dynamic snapshot count predecessor no longer belongs to its formal branch."
+        let root = EnvironmentLLVM.Computed count.Index
+        let normalize operand =
+            let step (value, seen) =
+                match value with
+                | EnvironmentLLVM.Computed index when not(Set.contains index seen) ->
+                    match instructions.TryFind index with
+                    | Some row when (row.Opcode = 31 && row.Bits = 64 || row.Opcode = 30 && row.Bits = 8) && row.Operands.Length = 1 ->
+                        Some(row.Operands.Head, (row.Operands.Head, seen.Add index))
+                    | _ -> None
+                | _ -> None
+            operand :: List.unfold step (operand, Set.empty) |> List.last
+        let isByte (row: EnvironmentLLVM.Instruction) =
+            row.MemoryType |> Option.exists (fun ty -> ty.Kind = 8 && ty.IntegerBits = Some 8)
+        let allocations = rows |> List.filter (fun row -> row.Opcode = 26)
+        require (allocations.Length = 4 && allocations |> List.forall (fun row -> isByte row && row.Alignment = 1 && row.AddressSpace = Some 0u))
+            "Dynamic snapshot changed its complete byte/index allocation inventory."
+        let arrays = allocations |> List.filter (fun row -> row.Operands.Length = 1 && normalize row.Operands.Head = root)
+        require (arrays.Length = 2) "Dynamic snapshot source/destination allocation lost its actual selected count."
+        let source, destination = arrays[0], arrays[1]
+        let cells = allocations |> List.filter (fun row -> row.Operands = [EnvironmentLLVM.Integer(64,1L)])
+        require (cells.Length = 2) "Dynamic snapshot lost its independent fill/copy index cells."
+        let computed (row: EnvironmentLLVM.Instruction) = EnvironmentLLVM.Computed row.Index
+        let predecessors target = fn.ControlFlow |> List.filter (fun block -> List.contains target block.Successors) |> List.map _.Index
+        let blockSet = fn.ControlFlow |> List.map _.Index |> Set.ofList
+        let initialDominators = blockSet |> Seq.map (fun block -> block, if block = 0 then Set.singleton 0 else blockSet) |> Map.ofSeq
+        let advance (held: Map<int,Set<int>>) =
+            fn.ControlFlow |> List.fold (fun updated block ->
+                if block.Index = 0 then updated
+                else
+                    let incoming = predecessors block.Index
+                    require (not incoming.IsEmpty) "Dynamic snapshot has a detached control block."
+                    let common = incoming |> List.map (fun parent -> held[parent]) |> List.reduce Set.intersect
+                    Map.add block.Index (common.Add block.Index) updated) held
+        let dominators = initialDominators :: (List.unfold (fun held -> let next = advance held in if next = held then None else Some(next,next)) initialDominators) |> List.last
+        let dominates (first: EnvironmentLLVM.Instruction) (last: EnvironmentLLVM.Instruction) =
+            if first.Block = last.Block then first.Index <= last.Index else dominators[last.Block].Contains first.Block
+        let loop (cell: EnvironmentLLVM.Instruction) =
+            let init =
+                rows |> List.filter (fun row ->
+                    row.Opcode = 28 && row.Bits = 8 && row.Alignment = 1
+                    && row.Operands = [EnvironmentLLVM.Integer(8,0L); computed cell])
+                |> only "Dynamic snapshot index initialization changed."
+            let loads = rows |> List.filter (fun row -> row.Opcode = 27 && row.Operands = [computed cell])
+            require (loads.Length = 2 && loads |> List.forall (fun row -> row.Bits = 8 && row.Alignment = 1))
+                "Dynamic snapshot index-read inventory changed."
+            let guard =
+                rows |> List.filter (fun row ->
+                    row.Opcode = 42 && row.Comparison = Some 36 && row.Operands.Length = 2
+                    && (loads |> List.exists (fun load -> row.Operands.Head = computed load))
+                    && normalize row.Operands[1] = root
+                    && instructions[blocks[row.Block].Terminator].BranchCondition = Some(computed row))
+                |> only "Dynamic snapshot loop lost its actual count bound."
+            let header = blocks[guard.Block]
+            let guardLoad = loads |> List.filter (fun row -> guard.Operands.Head = computed row)
+                            |> only "Dynamic snapshot guard lost its exact index read."
+            require (header.Successors.Length = 2 && instructions[header.Terminator].BranchCondition = Some(computed guard) && dominates init guard)
+                "Dynamic snapshot loop guard/initialization control changed."
+            let increment =
+                rows |> List.filter (fun row ->
+                    row.Opcode = 8 && row.Bits = 8 && row.Operands.Length = 2
+                    && (loads |> List.exists (fun load -> row.Operands.Head = computed load))
+                    && row.Operands[1] = EnvironmentLLVM.Integer(8,1L))
+                |> only "Dynamic snapshot index step changed."
+            let current = loads |> List.filter (fun row -> increment.Operands.Head = computed row) |> only "Dynamic snapshot index step lost its own read."
+            require (current.Block = header.Successors[0]) "Dynamic snapshot loop body no longer follows its true edge."
+            let update =
+                rows |> List.filter (fun row ->
+                    row.Opcode = 28 && row.Bits = 8 && row.Alignment = 1
+                    && row.Operands = [computed increment; computed cell])
+                |> only "Dynamic snapshot index update changed."
+            require (blocks[update.Block].Successors = [header.Index] && dominates increment update)
+                "Dynamic snapshot loop lost its own backedge."
+            init, loads, header, guardLoad, current, increment, update
+        let fillInit, fillLoads, fillHeader, fillGuardLoad, fillCurrent, fillIncrement, fillUpdate = loop cells[0]
+        let copyInit, copyLoads, copyHeader, copyGuardLoad, copyCurrent, copyIncrement, copyUpdate = loop cells[1]
+        let gep allocation current =
+            rows |> List.filter (fun row ->
+                row.Opcode = 29 && row.Operands.Length = 2 && row.Operands.Head = computed allocation
+                && normalize row.Operands[1] = computed current && isByte row && row.AddressSpace = Some 0u && row.InBounds = Some true)
+            |> only "Dynamic snapshot byte address lost its actual source/index/layout."
+        let fillAddress, readAddress, copyAddress = gep source fillCurrent, gep source copyCurrent, gep destination copyCurrent
+        let fill =
+            rows |> List.filter (fun row ->
+                row.Opcode = 28 && row.Bits = 8 && row.Alignment = 1
+                && row.Operands = [EnvironmentLLVM.Integer(8,0L); computed fillAddress])
+            |> only "Dynamic snapshot zero initialization changed."
+        let read =
+            rows |> List.filter (fun row ->
+                row.Opcode = 27 && row.Bits = 8 && row.Alignment = 1
+                && row.Operands = [computed readAddress])
+            |> only "Dynamic snapshot copy lost its source byte read."
+        let copy =
+            rows |> List.filter (fun row ->
+                row.Opcode = 28 && row.Bits = 8 && row.Alignment = 1
+                && row.Operands = [computed read; computed copyAddress])
+            |> only "Dynamic snapshot copy changed its exact read byte."
+        let write = rows |> List.filter (fun row -> row.Opcode = 45 && row.Callee = Some plan.Symbol && row.CallTarget = Some(EnvironmentLLVM.Global plan.Symbol))
+                    |> only "Dynamic snapshot lost its exact native write."
+        require (write.CallSignature |> Option.exists (fun signature ->
+            signature.Parameters |> List.map (fun ty -> ty.Kind, ty.IntegerBits) =
+                [8,Some 64;12,None;12,None;8,Some 64;8,Some 64;8,Some 64;8,Some 64]
+            && signature.Result.Kind = 8 && signature.Result.IntegerBits = Some 64
+            && signature.CallingConvention = 0u && not signature.Variadic))
+            "Dynamic snapshot native write signature changed."
+        require (write.Operands.Length = 7 && write.Operands[0] = EnvironmentLLVM.Integer(64,plan.Fd)
+                 && write.Operands[1] = computed destination && write.Operands[2] = computed destination
+                 && write.Operands[3] = EnvironmentLLVM.Integer(64,0L) && write.Operands[5] = EnvironmentLLVM.Integer(64,1L)
+                 && normalize write.Operands[4] = root && normalize write.Operands[6] = root)
+            "Dynamic snapshot write pointer/descriptor/actual count changed."
+        let fillExit, copyExit = fillHeader.Successors[1], copyHeader.Successors[1]
+        let requireAcyclic incoming reason region =
+            let removeReady (remaining: Set<int>) =
+                if remaining.IsEmpty then None
+                else
+                    let ready = remaining |> Set.filter (fun block ->
+                        incoming block |> List.forall (fun parent -> not(remaining.Contains parent)))
+                    require (not ready.IsEmpty) reason
+                    Some((),Set.difference remaining ready)
+            List.unfold removeReady region |> ignore
+        let closedLoop (initial: EnvironmentLLVM.Instruction) (header: EnvironmentLLVM.Block)
+                       (guardLoad: EnvironmentLLVM.Instruction) (update: EnvironmentLLVM.Instruction) =
+            let exit = header.Successors[1]
+            require (predecessors exit = [header.Index] && dominators[exit].Contains header.Index)
+                "Dynamic snapshot loop exit bypasses its own header."
+            require (guardLoad.Block = header.Index && guardLoad.Index < header.Terminator)
+                "Dynamic snapshot loop guard does not freshly read its index in the header."
+            let preheader = blocks[initial.Block]
+            require (initial.Block <> header.Index && initial.Block <> update.Block
+                     && preheader.Successors = [header.Index] && initial.Index < preheader.Terminator
+                     && instructions[preheader.Terminator].Opcode = 2
+                     && instructions[preheader.Terminator].BranchCondition.IsNone)
+                "Dynamic snapshot index initialization is not in its unique preheader."
+            require (Set.ofList (predecessors header.Index) = Set.ofList [initial.Block;update.Block]
+                     && (predecessors header.Index).Length = 2)
+                "Dynamic snapshot header has an omitted or extra initialization/backedge predecessor."
+            let step (pending: int list, seen: Set<int>) =
+                match pending with
+                | [] -> None
+                | block::rest when block = header.Index || seen.Contains block -> Some(None,(rest,seen))
+                | block::rest ->
+                    require (block <> exit) "Dynamic snapshot loop body bypasses its complete iteration."
+                    let current = blocks[block]
+                    require (not current.Successors.IsEmpty && dominators[block].Contains header.Index)
+                        "Dynamic snapshot loop body has an unsupported exit or outside entry."
+                    Some(Some block,(current.Successors @ rest,seen.Add block))
+            let region = List.unfold step ([header.Successors[0]],Set.empty) |> List.choose id |> Set.ofList
+            require (not(region.Contains initial.Block))
+                "Dynamic snapshot index initialization is inside its loop body."
+            for block in region do
+                require (predecessors block |> List.forall (fun parent -> parent = header.Index || region.Contains parent))
+                    "Dynamic snapshot loop body has an outside entry."
+            let backedges = predecessors header.Index |> List.filter region.Contains
+            require (backedges = [update.Block]) "Dynamic snapshot iteration bypasses its complete index update."
+            // Removing the sole header backedge must leave an acyclic body;
+            // a seen set alone would conceal a non-progressing internal cycle.
+            requireAcyclic predecessors "Dynamic snapshot loop body contains an internal cycle." region
+        closedLoop fillInit fillHeader fillGuardLoad fillUpdate
+        closedLoop copyInit copyHeader copyGuardLoad copyUpdate
+        let loopBackedges = Set.ofList [fillUpdate.Block,fillHeader.Index;copyUpdate.Block,copyHeader.Index]
+        let forwardPredecessors target = predecessors target |> List.filter (fun source -> not(loopBackedges.Contains(source,target)))
+        requireAcyclic forwardPredecessors "Dynamic snapshot control flow contains a cycle outside its two exact loop backedges." blockSet
+        require (source.Index <> destination.Index && dominates source fillInit
+                 && dominators[destination.Block].Contains fillExit && dominates destination copyInit
+                 && dominators[write.Block].Contains copyExit && dominates fill fillUpdate && dominates read copy
+                 && dominates copy copyUpdate)
+            "Dynamic snapshot fill/copy/write order or distinct storage changed."
+        let memory = rows |> List.filter (fun row -> row.Opcode = 26 || row.Opcode = 27 || row.Opcode = 28)
+        let expectedMemory = allocations @ fillLoads @ copyLoads @ [fillInit;copyInit;fillUpdate;copyUpdate;fill;read;copy]
+        require (memory.Length = 15 && Set.ofList (List.map (fun (row: EnvironmentLLVM.Instruction) -> row.Index) memory) = Set.ofList (List.map (fun (row: EnvironmentLLVM.Instruction) -> row.Index) expectedMemory))
+            "Dynamic snapshot memory inventory contains an omitted or extra access."
+        // This selected zero-create profile retains the stock-lowered guard
+        // diamonds and adapters observed from the original witnessed input.
+        // An extra non-memory instruction is not silently outside the census.
+        let inventory = rows |> List.countBy _.Opcode |> Map.ofList
+        require (inventory = Map.ofList [1,1;2,30;8,2;26,4;27,5;28,6;29,3;30,7;31,6;42,11;44,6;45,6])
+            "Dynamic snapshot complete instruction inventory changed."
+        let helperCalls = rows |> List.filter (fun row -> row.Opcode = 45 && row.Index <> write.Index)
+        let expectedHelpers = [Some "__clef_requirement_0";Some "__clef_requirement_1";Some "__clef_requirement_2";Some "__clef_requirement_3";Some "__clef_requirement_3"]
+        require ((helperCalls |> List.map _.Callee |> List.sort) = expectedHelpers
+                 && (helperCalls |> List.forall (fun row -> row.CallTarget = Option.map EnvironmentLLVM.Global row.Callee && row.Operands.Length = 1)))
+            "Dynamic snapshot requirement call inventory changed."
+        let contains root operand =
+            let step (pending, seen) =
+                match pending with
+                | [] -> None
+                | value::rest when Set.contains value seen -> Some(false,(rest,seen))
+                | value::rest ->
+                    let children =
+                        match value with
+                        | EnvironmentLLVM.Aggregate values | EnvironmentLLVM.Expression(_,values) -> values
+                        | EnvironmentLLVM.Insert(previous,value,_) -> [previous;value]
+                        | EnvironmentLLVM.Extract(aggregate,indices) -> EnvironmentLLVM.field indices aggregate |> Option.map List.singleton |> Option.defaultValue [aggregate]
+                        | _ -> []
+                    Some((value=root),(children@rest,seen.Add value))
+            List.unfold step ([operand],Set.empty) |> List.exists id
+        for root, consumers in [source,[fillAddress.Index;readAddress.Index]; destination,[copyAddress.Index;write.Index]
+                                cells[0], [fillInit.Index;fillUpdate.Index] @ List.map (fun (row: EnvironmentLLVM.Instruction) -> row.Index) fillLoads
+                                cells[1], [copyInit.Index;copyUpdate.Index] @ List.map (fun (row: EnvironmentLLVM.Instruction) -> row.Index) copyLoads
+                                fillAddress,[fill.Index];readAddress,[read.Index];copyAddress,[copy.Index]] do
+            for row in rows do
+                if (row.Operands @ (row.PhiIncoming |> List.map (fun incoming -> incoming.Value))) |> List.exists (contains (computed root)) then
+                    require (List.contains row.Index consumers) "Dynamic snapshot pointer escaped its exact access inventory."
+        let hash file = System.IO.File.ReadAllBytes file |> System.Security.Cryptography.SHA256.HashData |> System.Convert.ToHexString
+        let library = System.Diagnostics.Process.GetCurrentProcess().Modules |> Seq.cast<System.Diagnostics.ProcessModule>
+                      |> Seq.filter (fun row -> row.ModuleName.StartsWith("libLLVM",System.StringComparison.Ordinal)) |> Seq.toList |> only "Dynamic snapshot observer lacks its loaded library identity."
+        Ok {BitcodeSha256=image.Sha256;DataLayout=image.DataLayout;Function=fn.Symbol
+            Source=NodeId.value plan.Source.Site;View=NodeId.value plan.View.Site;CopySite=NodeId.value plan.Copy.Site;AllocationSite=NodeId.value plan.Allocation.Site;WriteSite=NodeId.value plan.Write.Site
+            CountPhi=count.Index;TruePredecessor=yes;FalsePredecessor=no;TrueCount=plan.TrueCount;FalseCount=plan.FalseCount;Minimum=plan.Minimum;Maximum=plan.Maximum
+            SourceAllocation=source.Index;Allocation=destination.Index;FillIndexCell=cells[0].Index;CopyIndexCell=cells[1].Index
+            FillInitialization=fillInit.Index;CopyInitialization=copyInit.Index;FillHeader=fillHeader.Index;CopyHeader=copyHeader.Index
+            Fill=fill.Index;Read=read.Index;Copy=copy.Index;FillIncrement=fillIncrement.Index;CopyIncrement=copyIncrement.Index
+            FillExit=fillExit;CopyExit=copyExit;Write=write.Index;ClosedPointers=true
+            CheckerSha256=hash typeof<DynamicSnapshotLoweredEvidence>.Assembly.Location;ObserverLibrarySha256=hash library.FileName}
+    with error -> Error("Dynamic snapshot lowered correspondence: " + error.Message)
+
+let verifySnapshotBitcode path = function
+    | StaticSnapshot plan -> verifyStaticSnapshotBitcode path plan |> Result.map StaticSnapshotEvidence
+    | DynamicZeroSnapshot plan -> verifyDynamicSnapshotBitcode path plan |> Result.map DynamicSnapshotEvidence
 
 /// A native entry slot is an initialized typed entry reference, not a copied
 /// scalar closure. This account reads the existing source and typed inventory;
