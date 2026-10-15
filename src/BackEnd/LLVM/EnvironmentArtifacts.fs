@@ -2503,6 +2503,32 @@ let prepareResources (input: BackEndInput) =
                    NativeArguments = arguments; Conversion = conversion; Cleanup = cleanup; Model = model; Releases = releases }
         | _ -> None)
 
+/// Observe uses of an already identified acquisition. This grants no source or
+/// release authority; callers supply the independently checked consumer indices.
+let internal verifyResourceConsumers nativeIndex nullComparisonIndex releaseIndices (implementation: EnvironmentLLVM.Function) =
+    let containsPointer operand =
+        let step (pending, seen) =
+            match pending with
+            | [] -> None
+            | value :: rest when Set.contains value seen -> Some(false, (rest, seen))
+            | value :: rest ->
+                let children =
+                    match value with
+                    | EnvironmentLLVM.Aggregate values -> values
+                    | EnvironmentLLVM.Insert(previous, replacement, _) -> [previous; replacement]
+                    | EnvironmentLLVM.Extract(aggregate, indices) -> EnvironmentLLVM.field indices aggregate |> Option.map List.singleton |> Option.defaultValue [aggregate]
+                    | _ -> []
+                Some((value = EnvironmentLLVM.Computed nativeIndex), (children @ rest, Set.add value seen))
+        List.unfold step ([operand], Set.empty) |> List.exists id
+    let escapes (instruction: EnvironmentLLVM.Instruction) =
+        instruction.Operands |> List.exists containsPointer
+        && instruction.Index <> nullComparisonIndex
+        && instruction.Opcode <> 54 && instruction.Opcode <> 53
+        && not (Set.contains instruction.Index releaseIndices)
+    if implementation.Instructions |> List.exists escapes then
+        Error "Resource lowered opaque pointer escapes its conversion/release inventory."
+    else Ok()
+
 let verifyResourceBitcode path (plans: ResourcePlan list) =
     try
         let carriers = plans |> List.map (fun plan -> Lowering.resourceCarrier plan.Model |> Result.defaultWith invalidOp)
@@ -2589,13 +2615,10 @@ let verifyResourceBitcode path (plans: ResourcePlan list) =
                         "Resource lowered release does not consume the exact acquired opaque pointer."
                     require (not (reachable false row.Block)) "Resource lowered release remains reachable on the native-null alternative."
                     source, row))
-            // Every pointer consumer stays within the observed conversion or an
-            // exact source release. No Unknown operand counts as null or lineage.
+            // Include aggregates containing the pointer, not only extracted raw
+            // payloads. Transparent insertion/extraction does not authorize escape.
             let releaseIndices = actualReleases |> List.map (snd >> _.Index) |> Set.ofList
-            for instruction in implementation.Instructions do
-                if instruction.Operands |> List.exists (fun operand -> pointerOrigin operand = Some native.Index) then
-                    require (instruction.Index = nullComparison.Index || instruction.Opcode = 54 || releaseIndices.Contains instruction.Index)
-                        "Resource lowered opaque pointer escapes its conversion/release inventory."
+            verifyResourceConsumers native.Index nullComparison.Index releaseIndices implementation |> Result.defaultWith invalidOp
             { Acquisition = NodeId.value plan.Acquisition; Declaration = NodeId.value plan.Declaration.Identity
               Function = plan.Function; Symbol = plan.Import.Symbol; BitcodeSha256 = image.Sha256; DataLayout = image.DataLayout
               NativeCall = native.Index; NullComparison = nullComparison.Index

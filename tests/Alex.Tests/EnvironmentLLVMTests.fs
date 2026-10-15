@@ -56,6 +56,67 @@ let private observe (text: string) =
     finally
         Directory.Delete(directory, true)
 
+let private resourceConsumers nested escape =
+    let nestedLines = [
+        "target datalayout = \"e-p:64:64-i64:64-n8:16:32:64-S128\""
+        "declare ptr @acquire()"
+        "declare void @release(ptr)"
+        "declare void @escape({ptr})"
+        "define void @resource() {"
+        "  %pointer = call ptr @acquire()"
+        "  %nonnull = icmp ne ptr %pointer, null"
+        "  %option = insertvalue {i8, {ptr}} undef, ptr %pointer, 1, 0"
+        "  %part = extractvalue {i8, {ptr}} %option, 1"
+        "  call void @escape({ptr} %part)"
+        "  call void @release(ptr %pointer)"
+        "  ret void"
+        "}" ]
+    let flatLines = [
+        "target datalayout = \"e-p:64:64-i64:64-n8:16:32:64-S128\""
+        "declare ptr @acquire()"
+        "declare void @release(ptr)"
+        "declare void @escape({i8, ptr})"
+        "declare void @tag(i8)"
+        "define void @resource() {"
+        "  %pointer = call ptr @acquire()"
+        "  %nonnull = icmp ne ptr %pointer, null"
+        "  %tagged = insertvalue {i8, ptr} undef, i8 1, 0"
+        "  %option = insertvalue {i8, ptr} %tagged, ptr %pointer, 1"
+        "  %tag = extractvalue {i8, ptr} %option, 0"
+        "  call void @tag(i8 %tag)"
+        "  %payload = extractvalue {i8, ptr} %option, 1"
+        "  call void @release(ptr %payload)"
+        (if escape then "  call void @escape({i8, ptr} %option)" else "")
+        "  ret void"
+        "}" ]
+    let text = String.concat "\n" (if nested then nestedLines else flatLines)
+    let implementation = (observe text).Functions |> List.find (fun row -> row.Symbol = "resource")
+    let call symbol = implementation.Instructions |> List.find (fun row -> row.Callee = Some symbol)
+    let comparison = implementation.Instructions |> List.find (fun row -> row.Opcode = 42)
+    let owner = typeof<LLVM.Image>.Assembly.GetType("BackEnd.LLVM.EnvironmentArtifacts", true)
+    let check = owner.GetMethod("verifyResourceConsumers", Reflection.BindingFlags.Static ||| Reflection.BindingFlags.NonPublic ||| Reflection.BindingFlags.Public)
+    Assert.NotNull check
+    // Actual IR observation only: these indices confer no source/proof admission.
+    check.Invoke(null, [| box (call "acquire").Index; box comparison.Index; box (Set.singleton (call "release").Index); box implementation |]) :?> Result<unit, string>
+
+[<Fact>]
+let ``resource aggregate observation permits tag and exact payload extraction`` () =
+    match resourceConsumers false false with
+    | Ok() -> ()
+    | Error reason -> failwith reason
+
+[<Fact>]
+let ``resource aggregate observation refuses aggregate escape`` () =
+    match resourceConsumers false true with
+    | Error reason -> Assert.Equal("Resource lowered opaque pointer escapes its conversion/release inventory.", reason)
+    | Ok() -> failwith "An aggregate containing the acquired pointer escaped its conversion/release inventory"
+
+[<Fact>]
+let ``resource aggregate observation refuses unresolved subaggregate escape`` () =
+    match resourceConsumers true true with
+    | Error reason -> Assert.Equal("Resource lowered opaque pointer escapes its conversion/release inventory.", reason)
+    | Ok() -> failwith "An unresolved subaggregate containing the acquired pointer escaped its conversion/release inventory"
+
 [<Fact>]
 let ``function signature readback retains unused formals result convention and variadic status`` () =
     let image =
