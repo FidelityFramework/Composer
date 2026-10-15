@@ -140,13 +140,38 @@ let prepareClosedCallbacks (input: BackEndInput) =
 
         let all = input.Operations |> List.collect (Catalog.flatten >> Seq.toList)
 
-        let code =
+        let codeAt role occurrence =
             all
             |> List.choose (function
                 | MLIROp.FuncOp(FuncConstant((V(node, _) as value), name, ty)) when
-                    node = NodeId.value formation && name = symbol && ty = signature -> Some value
+                    node = NodeId.value occurrence && name = symbol && ty = signature -> Some value
                 | _ -> None)
-            |> only "Closed callback lacks its unique exact typed formation."
+            |> only $"Closed callback lacks its unique exact typed {role}."
+
+        let originalCode = codeAt "formation" formation
+
+        let receivingCode actual =
+            match graph.Nodes.TryFind actual with
+            | Some { Kind = SemanticKind.FieldGet _ } ->
+                let projection =
+                    graph.Emission.Callable.AggregateValues.TryFind actual
+                    |> Option.defaultValue []
+                    |> List.filter (fun row -> row.Operation = CallableAggregateOperation.Project)
+                    |> only "Closed callback lacks its exact source-published projection."
+
+                require
+                    (projection.Occurrence = actual
+                     && (match projection.FormationInputs, projection.Alternatives with
+                         | [_; selected], [alternative] ->
+                             selected = formation && alternative.Formation = formation && alternative.Carrier = formation
+                         | _ -> false))
+                    "Closed callback projection changed its original formation."
+
+                codeAt "projection" actual
+            | Some { Kind = (SemanticKind.TupleGet _ | SemanticKind.DUEliminate _) } ->
+                invalidOp "Closed callback transport requires the supported source record-field profile."
+            | Some _ -> originalCode
+            | None -> invalidOp "Closed callback receiving operand is absent from the current source revision."
 
         let calls =
             boundary.Calls
@@ -166,6 +191,8 @@ let prepareClosedCallbacks (input: BackEndInput) =
                         require
                             (argument.Abi = BoundaryScalar.Entry entry.Invocation)
                             "Closed callback receiving operand changed its source contract."
+
+                        let code = receivingCode argument.Actual
 
                         let candidates =
                             definitions
