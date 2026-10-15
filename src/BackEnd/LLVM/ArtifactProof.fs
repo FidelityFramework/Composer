@@ -218,6 +218,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         environment |> Option.iter (EnvironmentArtifacts.memory >> List.iter expectedMemory.Add)
         nativeEntry |> Option.iter (EnvironmentArtifacts.nativeEntryMemory >> List.iter expectedMemory.Add)
         snapshot |> Option.iter (EnvironmentArtifacts.snapshotMemory >> List.iter expectedMemory.Add)
+        closedCallbacks |> List.collect EnvironmentArtifacts.closedCallbackMemory |> List.iter expectedMemory.Add
         let actualMemory=all |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
         let remaining=ResizeArray<MemRefOp>(expectedMemory)
         for operation in actualMemory do
@@ -962,6 +963,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
              LoweredSnapshots=snapshotLowered |> Option.map (snd >> fun value -> [|value|]) |> Option.defaultValue [||]
              Assumptions=[|"CCS source semantics and obligation encoding; source and MLIR cvc5 verdicts are solver-dependent"
                            "Closed callback invocation metadata is an external execution hypothesis; scope/activation grants no foreign functionhood, argument values or invocation count"
+                           "Zero-payload callback record tokens, when present, have source/typed allocation and call-use correspondence only; lowering and allocator semantics remain trusted, with no allocation-elimination, nonnull or leak-freedom theorem"
                            "Clerical ELF/typed-operand extraction and compiler/backend lowering; no instruction-level semantic equivalence theorem"
                            "Environment no-release evidence covers the closed observed pointer inventory of owned static globals and copied scalar fields; foreign code and backend semantic correctness remain trusted"
                            "ELF loader mapping, load bias and permissions; declared Linux AMD64 syscall and external runtime behavior"

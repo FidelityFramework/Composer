@@ -73,7 +73,12 @@ type ClosedCallbackPlan =
             Results: MLIRType list
             Hypothesis: BAREWire.Descriptors.ExternalExecutionHypothesis
             Calls: ClosedCallbackCall list
+            Memory: MemRefOp list
         }
+
+/// Typed token correspondence only; this does not certify allocator success,
+/// release, or absence of leaks after the standard target lowering.
+let closedCallbackMemory (plan: ClosedCallbackPlan) = plan.Memory
 
 type ClosedCallbackEvidence =
     {
@@ -149,6 +154,101 @@ let prepareClosedCallbacks (input: BackEndInput) =
             |> only $"Closed callback lacks its unique exact typed {role}."
 
         let originalCode = codeAt "formation" formation
+        let expectedMemory = ResizeArray<MemRefOp>()
+
+        let recordToken (projection: CallableAggregateValue) =
+            let construction =
+                match projection.FormationInputs with
+                | [construction; selected] when selected = formation -> construction
+                | _ -> invalidOp "Closed callback record token lost its exact source construction."
+            let node = graph.Nodes[construction]
+            let constructed =
+                match Alex.Patterns.CallableAggregatePatterns.validateOperation graph construction node.Kind with
+                | Ok rows -> rows |> only "Closed callback record token requires one current component."
+                | Error error -> invalidOp ("Closed callback record token: " + error.Message)
+            let representation =
+                graph.Emission.Numeric.OccurrenceRepresentations.TryFind construction
+                |> Option.bind Result.toOption
+                |> need "Closed callback record token lacks its settled data layout."
+            let logicalType = Alex.CodeGeneration.TypeMapping.representationType representation
+            require
+                (match node.Kind, representation, constructed.Alternatives with
+                 | SemanticKind.RecordExpr([(_, actual)], None),
+                   ValueRepresentation.Record([(_, ValueRepresentation.CallableComponent(slot, ValueRepresentation.Record([], Some([], 0, 1))))], Some([0], 0, 1)),
+                   [alternative] ->
+                     actual = formation && slot = projection.Slot && constructed.Slot = slot &&
+                     constructed.Value = Some formation && constructed.SelectedAlternative = Some 0 &&
+                     constructed.Bytes = 0 && constructed.Alignment = 1 &&
+                     alternative.Formation = formation && alternative.EnvironmentValue.IsNone &&
+                     alternative.EnvironmentPlacement.IsNone && alternative.Adapter.IsNone
+                 | _ -> false)
+                "Closed callback record token requires its exact zero-byte singleton native layout."
+            let wrapperFormal =
+                graph.SourceReadings.BindingUses.TryFind projection.Aggregate
+                |> Option.filter (fun useRow ->
+                    match graph.Nodes.TryFind projection.Aggregate with
+                    | Some { Kind = SemanticKind.VarRef(_, Some binding) } -> binding = useRow.Binding
+                    | _ -> false)
+                |> Option.map _.Binding
+                |> need "Closed callback record token lacks its exact source wrapper formal read."
+            let wrapperOwner, wrapper, wrapperParameters, _, wrapperBody =
+                definitions
+                |> List.filter (fun (owner, _, _, _, body) ->
+                    match graph.Nodes[owner].Kind with
+                    | SemanticKind.Lambda([(_, _, formal)], _, [], _, _) ->
+                        formal = wrapperFormal &&
+                        (body |> List.exists (function
+                            | MLIROp.FuncOp(FuncConstant(V(site, _), _, _)) -> site = NodeId.value projection.Occurrence
+                            | _ -> false))
+                    | _ -> false)
+                |> only "Closed callback record token lacks its exact source wrapper formal."
+            let token = Names.value construction 0
+            let tokenType = TMemRefStatic(0, TInt(IntWidth 8))
+            let allocation = MemRefOp.AllocStatic(token, tokenType, None)
+            let _, _, _, _, callerBody =
+                definitions
+                |> List.filter (fun (_, _, _, _, body) -> List.contains (MLIROp.MemRefOp allocation) body)
+                |> only "Closed callback record token lacks its exact zero-byte allocation."
+            require
+                (wrapperParameters = [Arg 0, logicalType] || wrapperParameters = [Arg 0, tokenType])
+                "Closed callback record token changed its typed wrapper formal."
+            let actualCall, sourceCall =
+                callerBody
+                |> List.choose (function
+                    | MLIROp.FuncOp(FuncCall([result], name, [argument])) when
+                        name = wrapper && argument.SSA = token && argument.Type = logicalType ->
+                            match result.SSA with
+                            | V(site, _) -> Some(MLIROp.FuncOp(FuncCall([result], name, [argument])), NodeId site)
+                            | _ -> None
+                    | _ -> None)
+                |> only "Closed callback record token changed its typed source wrapper call use."
+            require
+                (match graph.Nodes.TryFind sourceCall with
+                 | Some { Kind = SemanticKind.Application(callee, [actual]) } when actual = construction ->
+                     graph.SourceReadings.BindingUses.TryFind callee
+                     |> Option.exists (fun useRow ->
+                         graph.Nodes.TryFind useRow.Binding
+                         |> Option.exists (fun binding -> binding.Children = [wrapperOwner]))
+                 | _ -> false)
+                "Closed callback record token lacks its exact source wrapper call."
+            // A bounded token profile, not a general alias/escape analysis. No
+            // operation outside this finite scalar/call vocabulary is admitted.
+            let scoped token allowed operation =
+                match operation with
+                | operation when List.contains operation allowed -> true
+                | MLIROp.FuncOp(FuncConstant(result, _, _)) -> result <> token
+                | MLIROp.ArithOp(ArithOp.ConstI(result, _, _)) -> result <> token
+                | MLIROp.ArithOp(ArithOp.ConstF(result, _, _)) -> result <> token
+                | MLIROp.FuncOp(FuncCall(results, _, arguments)) ->
+                    results @ arguments |> List.forall (fun value -> value.SSA <> token)
+                | MLIROp.FuncOp(Return values) -> values |> List.forall (fun value -> value.SSA <> token)
+                | _ -> false
+            require
+                ((callerBody |> List.filter ((=) actualCall) |> List.length) = 1 &&
+                 (callerBody |> List.forall (scoped token [MLIROp.MemRefOp allocation; actualCall])) &&
+                 (wrapperBody |> List.forall (scoped (Arg 0) [])))
+                "Closed callback record token has an extra or unsupported typed use or escape."
+            expectedMemory.Add allocation
 
         let receivingCode actual =
             match graph.Nodes.TryFind actual with
@@ -167,7 +267,9 @@ let prepareClosedCallbacks (input: BackEndInput) =
                          | _ -> false))
                     "Closed callback projection changed its original formation."
 
-                codeAt "projection" actual
+                let code = codeAt "projection" actual
+                recordToken projection
+                code
             | Some { Kind = (SemanticKind.TupleGet _ | SemanticKind.DUEliminate _) } ->
                 invalidOp "Closed callback transport requires the supported source record-field profile."
             | Some _ -> originalCode
@@ -238,6 +340,7 @@ let prepareClosedCallbacks (input: BackEndInput) =
             Results = results
             Hypothesis = invocation.Contract.Hypothesis
             Calls = calls
+            Memory = expectedMemory |> Seq.distinct |> Seq.toList
         })
 
 let verifyClosedCallbackImage (image: EnvironmentLLVM.Image) (plans: ClosedCallbackPlan list) =
