@@ -46,6 +46,274 @@ let layout plan = plan.Layout
 let orderedReads plan = plan.Reads
 let calls plan = plan.Calls
 
+/// A closed callback retains the original source function and the exact native
+/// receiving position. This is correspondence, not a contract about foreign effects.
+type ClosedCallbackCall =
+    {
+        Site: NodeId
+        Caller: string
+        Receiver: string
+        Position: int
+        Parameter: int
+        Arity: int
+    }
+
+type ClosedCallbackPlan =
+    private
+        {
+            Formation: NodeId
+            Declaration: NodeId
+            Implementation: NodeId
+            Invocation: NodeId
+            Import: NodeId
+            Formal: NodeId
+            Scope: NodeId
+            Symbol: string
+            Parameters: MLIRType list
+            Results: MLIRType list
+            Hypothesis: BAREWire.Descriptors.ExternalExecutionHypothesis
+            Calls: ClosedCallbackCall list
+        }
+
+type ClosedCallbackEvidence =
+    {
+        Formation: int
+        Declaration: int
+        Implementation: int
+        Invocation: int
+        Import: int
+        Formal: int
+        Scope: int
+        Symbol: string
+        BitcodeSha256: string
+        DataLayout: string
+        Parameters: int list
+        Result: int option
+        Hypothesis: BAREWire.Descriptors.ExternalExecutionHypothesis
+        Calls: ClosedCallbackCall array
+    }
+
+let prepareClosedCallbacks (input: BackEndInput) =
+    let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
+    let boundary = graph.Emission.Boundary
+
+    let definitions =
+        input.Catalog.Value.Units
+        |> List.collect _.Definitions
+        |> List.choose (fun row ->
+            match row.Operation with
+            | MLIROp.FuncOp(FuncDef(symbol, parameters, results, body, _)) ->
+                Some(row.Occurrence.Focus.Id, symbol, parameters, results, body |> List.collect (Catalog.flatten >> Seq.toList))
+            | _ -> None)
+
+    boundary.ClosedEntries
+    |> Map.toList
+    |> List.map (fun (formation, entry) ->
+        let invocation =
+            boundary.CallbackInvocations.TryFind entry.Invocation
+            |> need "Closed callback lacks its receiving contract."
+
+        let imported =
+            boundary.Imports.TryFind invocation.Import
+            |> need "Closed callback lacks its exact receiving import."
+
+        let signature = BoundaryAbi.signatureType invocation.Signature
+
+        let parameters, results =
+            match signature with
+            | TFunc(parameters, results) -> parameters, results
+            | _ -> invalidOp "Closed callback signature is not a function."
+
+        let owner, symbol, actualParameters, actualResults, _ =
+            definitions
+            |> List.filter (fun (owner, _, _, _, _) -> owner = entry.Implementation)
+            |> only "Closed callback lacks its unique original definition."
+
+        require
+            (formation = entry.Formation
+             && entry.Lifetime.Binding = entry.Declaration
+             && entry.Lifetime.Implementation = owner
+             && entry.Formals.Length = parameters.Length
+             && actualParameters = (parameters |> List.mapi (fun ordinal ty -> Arg ordinal, ty))
+             && actualResults = results)
+            "Closed callback definition changed its original identity or full native signature."
+
+        let all = input.Operations |> List.collect (Catalog.flatten >> Seq.toList)
+
+        let code =
+            all
+            |> List.choose (function
+                | MLIROp.FuncOp(FuncConstant((V(node, _) as value), name, ty)) when
+                    node = NodeId.value formation && name = symbol && ty = signature -> Some value
+                | _ -> None)
+            |> only "Closed callback lacks its unique exact typed formation."
+
+        let calls =
+            boundary.Calls
+            |> Map.toList
+            |> List.choose (fun (site, call) ->
+                if call.Import <> invocation.Import then
+                    None
+                else
+                    let argument =
+                        call.Arguments
+                        |> List.tryItem invocation.Parameter
+                        |> need "Closed callback receiving ordinal is missing."
+
+                    if not (entry.Transport.Contains argument.Actual) then
+                        None
+                    else
+                        require
+                            (argument.Abi = BoundaryScalar.Entry entry.Invocation)
+                            "Closed callback receiving operand changed its source contract."
+
+                        let candidates =
+                            definitions
+                            |> List.collect (fun (_, caller, _, _, body) ->
+                                body
+                                |> List.indexed
+                                |> List.choose (fun (position, operation) ->
+                                    match operation with
+                                    | MLIROp.FuncOp(FuncCall(_, receiver, arguments)) when
+                                        receiver = imported.Symbol && arguments.Length = call.Arguments.Length
+                                        ->
+                                        match List.tryItem invocation.Parameter arguments with
+                                        | Some actual when actual.SSA = code && actual.Type = signature ->
+                                            Some
+                                                {
+                                                    Site = site
+                                                    Caller = caller
+                                                    Receiver = receiver
+                                                    Position = position
+                                                    Parameter = invocation.Parameter
+                                                    Arity = arguments.Length
+                                                }
+                                        | _ -> None
+                                    | _ -> None))
+
+                        Some(
+                            candidates
+                            |> only "Closed callback lacks one exact typed receiving call operand."
+                        ))
+
+        require (not calls.IsEmpty) "Closed callback has no source-accounted receiving call."
+
+        {
+            Formation = formation
+            Declaration = entry.Declaration
+            Implementation = entry.Implementation
+            Invocation = entry.Invocation
+            Import = invocation.Import
+            Formal = invocation.Formal
+            Scope = invocation.Scope
+            Symbol = symbol
+            Parameters = parameters
+            Results = results
+            Hypothesis = invocation.Contract.Hypothesis
+            Calls = calls
+        })
+
+let verifyClosedCallbackImage (image: EnvironmentLLVM.Image) (plans: ClosedCallbackPlan list) =
+    let functionAt symbol =
+        image.Functions
+        |> List.filter (fun row -> row.Symbol = symbol)
+        |> only "Closed callback lacks its exact lowered definition."
+
+    let integer =
+        function
+        | TInt(IntWidth bits) when bits = 32 || bits = 64 -> bits
+        | _ -> invalidOp "Closed callback has an unsupported native carrier."
+
+    let exact bits (actual: EnvironmentLLVM.MemoryType) =
+        actual.Kind = 8 && actual.IntegerBits = Some bits
+
+    plans
+    |> List.map (fun plan ->
+        let implementation = functionAt plan.Symbol
+        let parameters = plan.Parameters |> List.map integer
+
+        let result =
+            match plan.Results with
+            | [] -> None
+            | [ result ] -> Some(integer result)
+            | _ -> invalidOp "Closed callback has multiple native results."
+
+        require
+            (implementation.CallingConvention = 0u
+             && not implementation.Variadic
+             && implementation.ParameterCount = parameters.Length
+             && implementation.Parameters.Length = parameters.Length
+             && List.forall2 exact parameters implementation.Parameters
+             && (match result with
+                 | Some bits -> exact bits implementation.Result
+                 | None -> implementation.Result.Kind = 0))
+            "Closed callback lowered definition changed its exact CDecl signature."
+
+        require (not (List.contains plan.Symbol image.GlobalReferences)) "Closed callback escapes through a global initializer."
+
+        let calls =
+            plan.Calls
+            |> List.groupBy (fun call -> call.Caller, call.Receiver)
+            |> List.collect (fun ((caller, receiver), expected) ->
+                let actual =
+                    (functionAt caller).Instructions
+                    |> List.filter (fun row -> row.Opcode = 45 && row.Callee = Some receiver)
+
+                require (actual.Length = expected.Length) "Closed callback lowered receiving-call inventory changed."
+
+                List.zip (expected |> List.sortBy _.Position) (actual |> List.sortBy _.Index)
+                |> List.map (fun (source, row) ->
+                    require
+                        (row.Operands.Length = source.Arity
+                         && List.tryItem source.Parameter row.Operands = Some(EnvironmentLLVM.Global plan.Symbol))
+                        "Closed callback lowered receiving operand changed its original code identity or ordinal."
+
+                    { source with Position = row.Index }))
+
+        let uses =
+            image.Functions
+            |> List.collect (fun fn ->
+                fn.Instructions
+                |> List.choose (fun row ->
+                    if List.contains (EnvironmentLLVM.Global plan.Symbol) row.Operands then
+                        Some(fn.Symbol, row.Index)
+                    else
+                        None))
+
+        require
+            (uses |> List.sort =
+                (calls
+                 |> List.map (fun call -> call.Caller, call.Position)
+                 |> List.distinct
+                 |> List.sort))
+            "Closed callback code address has an unaccounted lowered use."
+
+        {
+            Formation = NodeId.value plan.Formation
+            Declaration = NodeId.value plan.Declaration
+            Implementation = NodeId.value plan.Implementation
+            Invocation = NodeId.value plan.Invocation
+            Import = NodeId.value plan.Import
+            Formal = NodeId.value plan.Formal
+            Scope = NodeId.value plan.Scope
+            Symbol = plan.Symbol
+            BitcodeSha256 = image.Sha256
+            DataLayout = image.DataLayout
+            Parameters = parameters
+            Result = result
+            Hypothesis = plan.Hypothesis
+            Calls = List.toArray calls
+        })
+    |> List.toArray
+
+let verifyClosedCallbackBitcode path plans =
+    EnvironmentLLVM.observe path
+    |> Result.bind (fun image ->
+        try
+            Ok(verifyClosedCallbackImage image plans)
+        with error ->
+            Error("Closed callback lowered correspondence: " + error.Message))
+
 /// Absence of writable source objects does not admit stack/cell environments.
 /// Their operations remain outside the enclosing artifact inventory.
 let prepare (input: BackEndInput) : Plan option =

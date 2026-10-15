@@ -87,7 +87,7 @@ let private definitionDeclaration = function
 
 let private declaration = function
     | MLIROp.FuncOp(FuncDecl(name, _, _, _, _)) as operation -> Some(name, operation)
-    | MLIROp.FuncOp(BoundaryFuncDecl row) as operation -> Some(row.Symbol, operation)
+    | MLIROp.FuncOp(BoundaryFuncDecl(row, _, _)) as operation -> Some(row.Symbol, operation)
     | MLIROp.FuncOp(IntrinsicWriteDecl row) as operation -> Some(row.Symbol, operation)
     | operation -> definitionDeclaration operation
 

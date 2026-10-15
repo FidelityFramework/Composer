@@ -25,12 +25,18 @@ type CallConv = | CDecl
 type Transfer = | Borrowed
 type ParameterInfo = { Name: string; Type: TypeRef; PassBy: PassBy }
 type FunctionDescriptor = { CName: string; Parameters: ParameterInfo array; ReturnType: TypeRef; CallingConvention: CallConv; OwnershipTransfer: Transfer }
+type ResultRole = | ReturnValue
+type ResultBound = Constant of int | Argument of int
+type ExternalExecutionHypothesis = { Identity: string; Version: string; Source: string }
+type ResultRangeDescriptor = { Binding: string; Role: ResultRole; Lower: ResultBound; Upper: ResultBound; Hypothesis: ExternalExecutionHypothesis }
 [<FidelityExtern("c", "combine")>]
 let combine (left: int) (right: int) : int = NativeDefault.zeroed ()
 let combineDescriptor: Expr<FunctionDescriptor> = <@ {
     CName = "combine"
     Parameters = [| { Name="left"; Type=Integer(Signed,32); PassBy=Value }; { Name="right"; Type=Integer(Signed,32); PassBy=Value } |]
     ReturnType=Integer(Signed,32); CallingConvention=CDecl; OwnershipTransfer=Borrowed } @>
+// Explicit test-stated external behavior; these bounds are not inferred from the ABI.
+let resultContract: Expr<ResultRangeDescriptor> = <@ { Binding = "PublishedForeign.combine"; Role = ReturnValue; Lower = Constant (-2147483648); Upper = Constant 2147483647; Hypothesis = { Identity = "PublishedForeign.combine.fixture-result"; Version = "1"; Source = "fixture:ForeignDeclarationTests" } } @>
 """
     let graph = Fixtures.checkScalarProgram (source + tail) "published-boundary.clef"
     let boundary = Publication.tryBoundary graph |> Result.defaultWith failwith
@@ -66,6 +72,7 @@ let private recalledBoundary (call: BoundaryCall) wrongType =
     let parameters = call.Arguments |> List.mapi (fun ordinal operand ->
         let bits =
             match operand.Adaptation, operand.Abi with
+            | _, BoundaryScalar.Entry _ -> invalidArg "call" "This scalar fixture requires a separate source-published callback signature."
             | Some meet, _ -> meet.From
             | None, BoundaryScalar.Integer(bits, _) -> bits
             | None, BoundaryScalar.Boolean -> 1
@@ -89,7 +96,8 @@ let ``foreign declarations retain their published symbols without repair attribu
 [<Fact>]
 let ``catalog retains published boundary signedness when portable types are identical`` () =
     let _, graph, declaration, _ = boundaryFixture ()
-    let operation = MLIROp.FuncOp(FuncOp.BoundaryFuncDecl (Published.mapBoundaryImport declaration))
+    let imported = Published.mapBoundaryImport declaration
+    let operation = MLIROp.FuncOp(FuncOp.BoundaryFuncDecl(imported, BoundaryAbi.parameters imported, BoundaryAbi.results imported))
     let text = serialize [operation]
     let scope = Alex.Correspondence.beginWholeGraphWitness graph
     let catalog =
@@ -100,7 +108,8 @@ let ``catalog retains published boundary signedness when portable types are iden
         { declaration with
             Parameters = declaration.Parameters |> List.map (fun (formal, scalar) ->
                 formal, match scalar with BoundaryScalar.Integer(bits, sign) -> BoundaryScalar.Integer(bits, not sign) | other -> other) }
-    let changedOperation = MLIROp.FuncOp(FuncOp.BoundaryFuncDecl (Published.mapBoundaryImport changed))
+    let importedChanged = Published.mapBoundaryImport changed
+    let changedOperation = MLIROp.FuncOp(FuncOp.BoundaryFuncDecl(importedChanged, BoundaryAbi.parameters importedChanged, BoundaryAbi.results importedChanged))
     let erased = MLIROp.FuncOp(FuncDecl(declaration.Symbol, BoundaryAbi.parameters (Published.mapBoundaryImport declaration),
                                        BoundaryAbi.results (Published.mapBoundaryImport declaration), FuncVisibility.Private, []))
     for changedOperation in [changedOperation; erased] do
@@ -112,7 +121,8 @@ let ``catalog retains published boundary signedness when portable types are iden
 [<Fact>]
 let ``backend without a boundary realization refuses before its implementation runs`` () =
     let _, graph, declaration, _ = boundaryFixture ()
-    let operations = [MLIROp.FuncOp(BoundaryFuncDecl (Published.mapBoundaryImport declaration))]
+    let imported = Published.mapBoundaryImport declaration
+    let operations = [MLIROp.FuncOp(BoundaryFuncDecl(imported, BoundaryAbi.parameters imported, BoundaryAbi.results imported))]
     let text = serialize operations
     // The source declares obligations, so the catalog enters the backend with their proof.
     let scope = Alex.Correspondence.beginWholeGraphWitness graph
@@ -149,7 +159,7 @@ let ``published import and ordered scalar call witness separately and verify as 
         | Result.Ok operations -> operations
         | Result.Error reason -> failwith reason
     match Assert.Single imports with
-    | MLIROp.FuncOp(FuncOp.BoundaryFuncDecl published) ->
+    | MLIROp.FuncOp(FuncOp.BoundaryFuncDecl(published, _, _)) ->
         Assert.Equal<Fidelity.PSG.BoundaryImport>(Published.mapBoundaryImport declaration, published)
         Assert.Equal("combine", published.Symbol)
         Assert.Equal<Fidelity.PSG.BoundaryScalar list>([BoundaryScalar.Integer(32, true); BoundaryScalar.Integer(32, true)] |> List.map Published.mapBoundaryScalar, published.Parameters |> List.map snd)
@@ -234,7 +244,7 @@ let ``declaration scope is witnessed once independently of runtime reachability`
         Alex.Traversal.CoverageValidation.validateBoundaryCoverage graph (accumulator.BoundaryScopes.Remove declarationScope)
     Assert.Contains(missingImportScope, fun diagnostic -> diagnostic.NodeId = Some declarationScope)
     match Assert.Single (ScopeContext.getOps root.Value) with
-    | MLIROp.FuncOp(FuncOp.BoundaryFuncDecl published) -> Assert.Equal<Fidelity.PSG.BoundaryImport>(Published.mapBoundaryImport declaration, published)
+    | MLIROp.FuncOp(FuncOp.BoundaryFuncDecl(published, _, _)) -> Assert.Equal<Fidelity.PSG.BoundaryImport>(Published.mapBoundaryImport declaration, published)
     | other -> failwithf "Expected one module import at its declared occurrence, got %A" other
 
 [<Fact>]
@@ -304,7 +314,7 @@ let main _ = invoke combine
         Fixtures.witness graph Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
     Assert.Contains(declaration.Library, libraries)
-    let imports = witnessed.Operations |> List.choose (function MLIROp.FuncOp(BoundaryFuncDecl imported) -> Some imported | _ -> None)
+    let imports = witnessed.Operations |> List.choose (function MLIROp.FuncOp(BoundaryFuncDecl(imported, _, _)) -> Some imported | _ -> None)
     Assert.Equal<Fidelity.PSG.BoundaryImport>(Published.mapBoundaryImport declaration, Assert.Single imports)
     let calls = witnessed.Operations |> List.collect (Catalog.flatten >> Seq.toList) |> List.choose (function
         | MLIROp.FuncOp(FuncCall(_, symbol, arguments)) when symbol = declaration.Symbol -> Some arguments

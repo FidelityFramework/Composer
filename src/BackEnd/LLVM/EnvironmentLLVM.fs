@@ -36,7 +36,10 @@ type Instruction = {
 /// IDs are function-local ordinals. Successor order comes from LLVM's
 /// terminator API; conditional branches retain true then false destinations.
 type Block = { Index: int; Instructions: int list; Terminator: int; Successors: int list }
-type Function = { Symbol: string; ParameterCount: int; Blocks: int; Instructions: Instruction list; ControlFlow: Block list }
+type Function = {
+    Symbol: string; ParameterCount: int; Blocks: int; Instructions: Instruction list; ControlFlow: Block list
+    Parameters: MemoryType list; Result: MemoryType; CallingConvention: uint32; Variadic: bool
+}
 type ByteGlobal = { Symbol: string; Bytes: byte list; Alignment: int; Constant: bool }
 /// Actual pointer-valued global storage; neither functionhood nor residence is inferred.
 type PointerGlobal = {
@@ -103,6 +106,12 @@ module private C =
     extern uint32 LLVMCountParams(nativeint fn)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMGetParam(nativeint fn, uint32 index)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetReturnType(nativeint functionType)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern uint32 LLVMGetFunctionCallConv(nativeint fn)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern int LLVMIsFunctionVarArg(nativeint functionType)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMGetFirstBasicBlock(nativeint fn)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
@@ -301,7 +310,11 @@ let observe path : Result<Image, string> =
                                      else None
                       InBounds = if opcode = 29 then Some(C.LLVMIsInBounds instruction <> 0) else None
                       Comparison = if opcode = 42 then Some(C.LLVMGetICmpPredicate instruction) else None })
-                Some { Symbol = name fn; ParameterCount = parameters.Count; Blocks = blocks.Length; Instructions = rows; ControlFlow = controlFlow })
+                let signature = C.LLVMGlobalGetValueType fn
+                Some { Symbol = name fn; ParameterCount = parameters.Count; Blocks = blocks.Length; Instructions = rows; ControlFlow = controlFlow
+                       Parameters = [for ordinal in 0 .. parameters.Count - 1 -> memoryType(C.LLVMTypeOf(C.LLVMGetParam(fn, uint32 ordinal)))]
+                       Result = memoryType(C.LLVMGetReturnType signature)
+                       CallingConvention = C.LLVMGetFunctionCallConv fn; Variadic = C.LLVMIsFunctionVarArg signature <> 0 })
             if hash path <> before then invalidOp "Bitcode changed during observation."
             Ok { Sha256 = before; DataLayout = layout; Functions = functions; GlobalReferences = references
                  ByteGlobals = byteGlobals; PointerGlobals = pointerGlobals }

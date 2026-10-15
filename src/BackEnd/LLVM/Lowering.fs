@@ -170,6 +170,7 @@ let realizeEntryStorage (context: BackEndContext) (input: BackEndInput) =
                 function
                 | BoundaryScalar.Integer(bits, _) -> TInt(IntWidth bits)
                 | BoundaryScalar.Boolean -> TInt(IntWidth 1)
+                | BoundaryScalar.Entry _ -> refuse "an imported-entry slot with a nested callback carrier requires its own physical correspondence"
 
             let nativeSlots =
                 declarations

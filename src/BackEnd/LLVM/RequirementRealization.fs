@@ -91,7 +91,7 @@ let realize (runtime: LinuxX64Process option) (input: BackEndInput) : Result<Bac
             | MLIROp.NoUnwindFunction(FuncDef(name, _, _, body, _)) ->
                 names.Add name |> ignore
                 List.iter inspect body
-            | MLIROp.FuncOp(BoundaryFuncDecl declaration) -> names.Add declaration.Symbol |> ignore
+            | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) -> names.Add declaration.Symbol |> ignore
             | MLIROp.FuncOp(IntrinsicWriteDecl declaration) -> names.Add declaration.Symbol |> ignore
             | MLIROp.FuncOp(FuncDecl(name, _, _, _, _))
             | MLIROp.FuncOp(FuncCall(_, name, _))

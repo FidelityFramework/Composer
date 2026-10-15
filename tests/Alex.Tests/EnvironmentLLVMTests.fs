@@ -32,7 +32,7 @@ let private diamond =
           "" ]
 
 let private observe (text: string) =
-    let directory = Path.Combine(Path.GetTempPath(), "composer-llvm-observation-" + Guid.NewGuid().ToString("N"))
+    let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", "..", "artifacts", "llvm-observation", Guid.NewGuid().ToString("N")))
     Directory.CreateDirectory directory |> ignore
     try
         let source, bitcode = Path.Combine(directory, "input.ll"), Path.Combine(directory, "input.bc")
@@ -55,6 +55,35 @@ let private observe (text: string) =
         | Error reason -> failwith reason
     finally
         Directory.Delete(directory, true)
+
+[<Fact>]
+let ``function signature readback retains unused formals result convention and variadic status`` () =
+    let image =
+        observe (String.concat "\n" [
+            "target datalayout = \"e-p:64:64-i64:64-n8:16:32:64-S128\""
+            "define fastcc i64 @typed(i64 %unused, i32 %value) { ret i64 7 }"
+            "define i32 @variadic(i8 %fixed, ...) { ret i32 0 }"
+            "define void @no_result() { ret void }"
+            "" ])
+    let functionValue name = image.Functions |> List.find (fun value -> value.Symbol = name)
+    let integer bits: LLVM.MemoryType = { Kind = 8; IntegerBits = Some bits; Spelling = "i" + string bits }
+    let typed = functionValue "typed"
+    Assert.Equal(2, typed.ParameterCount)
+    Assert.Equal<LLVM.MemoryType list>([integer 64; integer 32], typed.Parameters)
+    Assert.Equal(integer 64, typed.Result)
+    Assert.Equal(8u, typed.CallingConvention)
+    Assert.False typed.Variadic
+    let variadic = functionValue "variadic"
+    Assert.Equal<LLVM.MemoryType list>([integer 8], variadic.Parameters)
+    Assert.Equal(integer 32, variadic.Result)
+    Assert.Equal(0u, variadic.CallingConvention)
+    Assert.True variadic.Variadic
+    let noResult = functionValue "no_result"
+    Assert.Empty noResult.Parameters
+    let voidType: LLVM.MemoryType = { Kind = 0; IntegerBits = None; Spelling = "void" }
+    Assert.Equal(voidType, noResult.Result)
+    Assert.Equal(0u, noResult.CallingConvention)
+    Assert.False noResult.Variadic
 
 [<Theory>]
 [<InlineData("branch-successors")>]

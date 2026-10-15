@@ -22,7 +22,8 @@ let internal validateLoading (boundary: BoundaryEmissionProjection) (context: Ba
     let fail reason =
         Error("Boundary entry loading: " + reason)
 
-    if boundary.Entries.IsEmpty && calls.IsEmpty && customImports.IsEmpty && context.NativeLink.Archives.IsEmpty then
+    if boundary.Entries.IsEmpty && boundary.ClosedEntries.IsEmpty && boundary.CallbackInvocations.IsEmpty
+       && calls.IsEmpty && customImports.IsEmpty && context.NativeLink.Archives.IsEmpty then
         Ok()
     else
         match boundary.Loading with
@@ -113,12 +114,24 @@ let internal validateLoading (boundary: BoundaryEmissionProjection) (context: Ba
 /// LLVM ABI attributes: https://llvm.org/docs/LangRef.html#parameter-attributes
 let validate (input: BackEndInput) (context: BackEndContext) =
     let imports = input.Operations |> List.choose (function
-        | MLIROp.FuncOp(BoundaryFuncDecl declaration) -> Some declaration
+        | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) -> Some declaration
         | _ -> None)
     let runtime = context.TargetTripleOverride |> Option.bind (TargetProfiles.libcAmd64 context)
-    let unsupportedScalar = function
+    let boundary =
+        input.Catalog
+        |> Option.map (fun catalog -> (Alex.Correspondence.graph catalog.Scope).Emission.Boundary)
+    let unsupportedInteger = function
         | BoundaryScalar.Integer((32 | 64), _) -> false
         | _ -> true
+    let unsupportedScalar = function
+        | BoundaryScalar.Entry invocation ->
+            match boundary |> Option.bind (fun current -> current.CallbackInvocations.TryFind invocation) with
+            | Some callback ->
+                callback.Signature.CallingConvention <> "CDecl"
+                || (callback.Signature.Parameters @ Option.toList callback.Signature.Result
+                    |> List.exists unsupportedInteger)
+            | None -> true
+        | scalar -> unsupportedInteger scalar
     let spatial = input.Operations |> List.exists (function MLIROp.SpatialModule _ -> true | _ -> false)
     let entryImports =
         input.Operations
@@ -130,13 +143,11 @@ let validate (input: BackEndInput) (context: BackEndContext) =
         |> Set.ofSeq
 
     let loading =
-        match input.Catalog with
+        match boundary with
         | None when not entryImports.IsEmpty || (imports |> List.exists (fun imported -> imported.Library <> "c")) ->
             Error "Boundary entry loading: a native function constant has no current source catalog"
         | None -> Ok()
-        | Some catalog ->
-            let boundary = (Alex.Correspondence.graph catalog.Scope).Emission.Boundary
-
+        | Some boundary ->
             if entryImports |> Set.exists (fun imported ->
                 boundary.Entries |> Map.exists (fun _ entry -> entry.Import = imported) |> not) then
                 Error "Boundary entry loading: a native function constant has no source-issued entry account for its exact import"
@@ -150,7 +161,26 @@ let validate (input: BackEndInput) (context: BackEndContext) =
             else
                 validateLoading boundary context
 
+    let signatureFailure =
+        input.Operations
+        |> List.tryPick (function
+            | MLIROp.FuncOp(BoundaryFuncDecl(declaration, parameters, results)) ->
+                try
+                    let expected =
+                        match boundary with
+                        | Some current -> BoundaryAbi.parametersIn current declaration
+                        | None -> BoundaryAbi.parameters declaration
+
+                    if parameters <> expected || results <> BoundaryAbi.results declaration then
+                        Some $"Boundary '{declaration.Symbol}' physical declaration differs from its current source signature"
+                    else
+                        None
+                with _ ->
+                    Some $"Boundary '{declaration.Symbol}' has no exact source-issued physical signature"
+            | _ -> None)
+
     if loading.IsError then loading
+    elif signatureFailure.IsSome then Error signatureFailure.Value
     elif spatial then Error "LLVM has no realization of source spatial declarations; select their declared hardware or kernel backend."
     else
         imports |> List.tryPick (fun declaration ->
@@ -163,5 +193,9 @@ let validate (input: BackEndInput) (context: BackEndContext) =
             else
                 let scalars = List.map snd declaration.Parameters @ Option.toList declaration.Result
                 scalars |> List.tryFind unsupportedScalar |> Option.map (fun scalar ->
-                    $"Boundary '{declaration.Symbol}' requires ABI realization for {scalar}; the LLVM SysV AMD64 profile currently realizes only signed/unsigned 32- and 64-bit scalar carriers"))
+                    match scalar with
+                    | BoundaryScalar.Entry _ ->
+                        $"Boundary '{declaration.Symbol}' requires an exact source-issued CDecl entry account with unextended 32/64-bit integer carriers"
+                    | _ ->
+                        $"Boundary '{declaration.Symbol}' requires ABI realization for {scalar}; the LLVM SysV AMD64 profile currently realizes only signed/unsigned 32- and 64-bit scalar carriers"))
         |> function Some reason -> Error reason | None -> IntrinsicWriteRealization.validate input context

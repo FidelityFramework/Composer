@@ -304,19 +304,25 @@ type CallConv = | CDecl
 type Transfer = | Borrowed
 type ParameterInfo = { Name: string; Type: TypeRef; PassBy: PassBy }
 type FunctionDescriptor = { CName: string; Parameters: ParameterInfo array; ReturnType: TypeRef; CallingConvention: CallConv; OwnershipTransfer: Transfer }
+type ResultRole = | ReturnValue
+type ResultBound = Constant of int | Argument of int
+type ExternalExecutionHypothesis = { Identity: string; Version: string; Source: string }
+type ResultRangeDescriptor = { Binding: string; Role: ResultRole; Lower: ResultBound; Upper: ResultBound; Hypothesis: ExternalExecutionHypothesis }
 [<FidelityExtern("c", "observe")>]
 let observe (value: int) : int = NativeDefault.zeroed ()
 let observeDescriptor: Expr<FunctionDescriptor> = <@ {
     CName = "observe"
     Parameters = [| { Name="value"; Type=Integer(Signed,32); PassBy=Value } |]
     ReturnType=Integer(Signed,32); CallingConvention=CDecl; OwnershipTransfer=Borrowed } @>
+// Explicit test-stated external behavior; these bounds are not inferred from the ABI.
+let resultContract: Expr<ResultRangeDescriptor> = <@ { Binding = "BackendAdmission.observe"; Role = ReturnValue; Lower = Constant (-2147483648); Upper = Constant 2147483647; Hypothesis = { Identity = "BackendAdmission.observe.fixture-result"; Version = "1"; Source = "fixture:WitnessArtifactTests" } } @>
 [<EntryPoint>]
 let main _ = observe (-11)
 """
     let original = checkScalarProgram source "backend-admission.clef"
     let publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.tryBoundary original |> good
     let declaration = Assert.Single publication.Imports.Values |> Published.mapBoundaryImport
-    let operation = MLIROp.FuncOp(BoundaryFuncDecl declaration)
+    let operation = MLIROp.FuncOp(BoundaryFuncDecl(declaration, BoundaryAbi.parameters declaration, BoundaryAbi.results declaration))
     let revision = publish original
     let scope = beginWholeGraphWitness revision
     // The source declares obligations, so a catalog enters a backend with their proof.

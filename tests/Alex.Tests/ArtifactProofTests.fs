@@ -107,6 +107,7 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
             LoweredEnvironments = [||]
             RuntimeSnapshots = [||]
             LoweredSnapshots = [||]
+            ClosedCallbacks = [||]
             NativeEntries =
                 if conditional then
                     let first: BackEnd.LLVM.EnvironmentArtifacts.NativeEntryLoweredEvidence =
@@ -315,7 +316,7 @@ let private entryStorageInput () =
         [
             MLIROp.GlobalMemref("entrySlot", container, Some storage)
             MLIROp.NativeEntrySlotDecl("entrySlot", storage, id 1, signature)
-            MLIROp.FuncOp(BoundaryFuncDecl boundary.Imports[id 2])
+            MLIROp.FuncOp(BoundaryFuncDecl(boundary.Imports[id 2], [TInt(IntWidth 64)], [TInt(IntWidth 64)]))
             MLIROp.FuncOp(
                 FuncDef(
                     "initialize",
@@ -747,7 +748,7 @@ let private loadingInput boundary catalogPresent =
     {
         Operations =
             (boundary.Imports.Values
-             |> Seq.map (BoundaryFuncDecl >> MLIROp.FuncOp)
+             |> Seq.map (fun imported -> MLIROp.FuncOp(BoundaryFuncDecl(imported, BoundaryAbi.parameters imported, BoundaryAbi.results imported)))
              |> Seq.toList)
             @ [
                 MLIROp.FuncOp(

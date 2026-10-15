@@ -31,7 +31,9 @@ let private input operations =
     { Operations = operations; PointerBits = Ok 64; ModuleName = Some "boundary_abi"
       Text = moduleToString (Ok 64) "boundary_abi" operations; WritableStorage = []; Catalog = None }
 
-let private checkedInput declaration = input [MLIROp.FuncOp(BoundaryFuncDecl (Published.mapBoundaryImport declaration))]
+let private checkedInput declaration =
+    let imported = Published.mapBoundaryImport declaration
+    input [MLIROp.FuncOp(BoundaryFuncDecl(imported, BoundaryAbi.parameters imported, BoundaryAbi.results imported))]
 let private good = Result.defaultWith failwith
 
 [<Theory>]
@@ -99,7 +101,7 @@ let ``admitted signed and unsigned 32 and 64 bit carriers interoperate with C in
         let ty = BoundaryAbi.scalarType (Published.mapBoundaryScalar scalar)
         let declaration = Published.mapBoundaryImport declaration
         let result = { SSA = V(20, 0); Type = ty }
-        [ MLIROp.FuncOp(BoundaryFuncDecl declaration)
+        [ MLIROp.FuncOp(BoundaryFuncDecl(declaration, BoundaryAbi.parameters declaration, BoundaryAbi.results declaration))
           MLIROp.FuncOp(FuncDef("invoke_" + suffix, [Arg 0, ty; Arg 1, ty], [ty],
               [MLIROp.FuncOp(FuncCall([result], declaration.Symbol, [{ SSA = Arg 0; Type = ty }; { SSA = Arg 1; Type = ty }]))
                MLIROp.FuncOp(Return [result])], FuncVisibility.Public)) ])

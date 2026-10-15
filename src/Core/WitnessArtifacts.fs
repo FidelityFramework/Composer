@@ -137,9 +137,9 @@ let private imports operations =
     operations |> List.choose (function
         | MLIROp.FuncOp(FuncDecl(name, arguments, results, visibility, byval)) ->
             Some { Symbol = name; Arguments = arguments; Results = results; Visibility = visibility; Byval = byval; Boundary = None; IntrinsicWrite = None }
-        | MLIROp.FuncOp(BoundaryFuncDecl declaration) ->
-            Some { Symbol = declaration.Symbol; Arguments = BoundaryAbi.parameters declaration
-                   Results = BoundaryAbi.results declaration; Visibility = FuncVisibility.Private
+        | MLIROp.FuncOp(BoundaryFuncDecl(declaration, parameters, results)) ->
+            Some { Symbol = declaration.Symbol; Arguments = parameters
+                   Results = results; Visibility = FuncVisibility.Private
                    Byval = []; Boundary = Some declaration; IntrinsicWrite = None }
         | MLIROp.FuncOp(IntrinsicWriteDecl declaration) ->
             Some { Symbol = declaration.Symbol; Arguments = IntrinsicWriteAbi.parameters declaration
@@ -385,8 +385,8 @@ let validate scope operations text writable (catalog: Catalog) =
                     | MLIROp.FuncOp(FuncDef(name, args, results, _, _))
                     | MLIROp.NoUnwindFunction(FuncDef(name, args, results, _, _)) -> Some(name, (List.map snd args, results))
                     | MLIROp.FuncOp(FuncDecl(name, args, results, _, _)) -> Some(name, (args, results))
-                    | MLIROp.FuncOp(BoundaryFuncDecl declaration) ->
-                        Some(declaration.Symbol, (BoundaryAbi.parameters declaration, BoundaryAbi.results declaration))
+                    | MLIROp.FuncOp(BoundaryFuncDecl(declaration, parameters, results)) ->
+                        Some(declaration.Symbol, (parameters, results))
                     | MLIROp.FuncOp(IntrinsicWriteDecl declaration) ->
                         Some(declaration.Symbol, (IntrinsicWriteAbi.parameters declaration, IntrinsicWriteAbi.results declaration))
                     | _ -> None)
