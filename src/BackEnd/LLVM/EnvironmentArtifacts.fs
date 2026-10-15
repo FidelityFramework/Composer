@@ -72,6 +72,8 @@ type ClosedCallbackPlan =
             Parameters: MLIRType list
             Results: MLIRType list
             Hypothesis: BAREWire.Descriptors.ExternalExecutionHypothesis
+            Extent: BoundaryCallbackExtent
+            Registrations: BoundaryCallbackRegistration list
             Calls: ClosedCallbackCall list
             Memory: MemRefOp list
         }
@@ -95,6 +97,10 @@ type ClosedCallbackEvidence =
         Parameters: int list
         Result: int option
         Hypothesis: BAREWire.Descriptors.ExternalExecutionHypothesis
+        Extent: string
+        ExitBinding: int option
+        SuccessStatus: int option
+        Registrations: BoundaryCallbackRegistration array
         Calls: ClosedCallbackCall array
     }
 
@@ -313,11 +319,17 @@ let prepareClosedCallbacks (input: BackEndInput) =
                                 |> List.indexed
                                 |> List.choose (fun (position, operation) ->
                                     match operation with
-                                    | MLIROp.FuncOp(FuncCall(_, receiver, arguments)) when
+                                    | MLIROp.FuncOp(FuncCall(results, receiver, arguments)) when
                                         receiver = imported.Symbol && arguments.Length = call.Arguments.Length
                                         ->
                                         match List.tryItem invocation.Parameter arguments with
                                         | Some actual when actual.SSA = code && actual.Type = signature ->
+                                            require
+                                                (match invocation.Extent, results with
+                                                 | BoundaryCallbackExtent.DuringCall, _ -> true
+                                                 | BoundaryCallbackExtent.ProcessExit _, [result] -> result.Type = TInt(IntWidth 32)
+                                                 | _ -> false)
+                                                "Process-exit callback registration changed its signed32 result carrier."
                                             Some
                                                 {
                                                     Site = site
@@ -337,6 +349,26 @@ let prepareClosedCallbacks (input: BackEndInput) =
 
         require (not calls.IsEmpty) "Closed callback has no source-accounted receiving call."
 
+        let registrations =
+            entry.Registrations
+            |> Map.toList
+            |> List.map (fun ((site, parameter, context), row) ->
+                require
+                    (site = row.Call && parameter = row.Parameter && context = row.Context
+                     && row.Formation = formation && row.Invocation = entry.Invocation
+                     && row.Result = site && parameter = invocation.Parameter
+                     && (calls |> List.exists (fun call -> call.Site = site)))
+                    "Process-exit callback registration lost its source call, result or application context."
+                row)
+
+        require
+            (match invocation.Extent with
+             | BoundaryCallbackExtent.DuringCall -> registrations.IsEmpty
+             | BoundaryCallbackExtent.ProcessExit _ ->
+                 not registrations.IsEmpty
+                 && (calls |> List.forall (fun call -> registrations |> List.exists (fun row -> row.Call = call.Site))))
+            "Closed callback registration inventory disagrees with its published extent."
+
         {
             Formation = formation
             Declaration = entry.Declaration
@@ -349,6 +381,8 @@ let prepareClosedCallbacks (input: BackEndInput) =
             Parameters = parameters
             Results = results
             Hypothesis = invocation.Contract.Hypothesis
+            Extent = invocation.Extent
+            Registrations = registrations
             Calls = calls
             Memory = expectedMemory |> Seq.distinct |> Seq.toList
         })
@@ -408,6 +442,12 @@ let verifyClosedCallbackImage (image: EnvironmentLLVM.Image) (plans: ClosedCallb
                          && List.tryItem source.Parameter row.Operands = Some(EnvironmentLLVM.Global plan.Symbol))
                         "Closed callback lowered receiving operand changed its original code identity or ordinal."
 
+                    require
+                        (match plan.Extent with
+                         | BoundaryCallbackExtent.DuringCall -> true
+                         | BoundaryCallbackExtent.ProcessExit _ -> row.Bits = 32)
+                        "Process-exit callback lowered registration changed its signed32 result carrier."
+
                     { source with Position = row.Index }))
 
         let uses =
@@ -442,6 +482,10 @@ let verifyClosedCallbackImage (image: EnvironmentLLVM.Image) (plans: ClosedCallb
             Parameters = parameters
             Result = result
             Hypothesis = plan.Hypothesis
+            Extent = match plan.Extent with BoundaryCallbackExtent.DuringCall -> "during_call" | BoundaryCallbackExtent.ProcessExit _ -> "process_exit"
+            ExitBinding = match plan.Extent with BoundaryCallbackExtent.DuringCall -> None | BoundaryCallbackExtent.ProcessExit(binding, _) -> binding |> Option.map NodeId.value
+            SuccessStatus = match plan.Extent with BoundaryCallbackExtent.DuringCall -> None | BoundaryCallbackExtent.ProcessExit(_, status) -> Some status
+            Registrations = List.toArray plan.Registrations
             Calls = List.toArray calls
         })
     |> List.toArray

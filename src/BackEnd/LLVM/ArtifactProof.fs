@@ -868,6 +868,15 @@ let encodeReceipt (value: ArtifactReceipt) =
                              "Parameters",J.array J.integer (List.toArray callback.Parameters)
                              "Results",J.array J.integer (callback.Result |> Option.toArray)
                              "Hypothesis",J.object ["Identity",J.text callback.Hypothesis.Identity;"Version",J.text callback.Hypothesis.Version;"Source",J.text callback.Hypothesis.Source]
+                             "Extent",J.text callback.Extent
+                             "ExitBinding",J.array J.integer (Option.toArray callback.ExitBinding)
+                             "SuccessStatus",J.array J.integer (Option.toArray callback.SuccessStatus)
+                             "Registrations",J.array (fun (registration: BoundaryCallbackRegistration) ->
+                                 J.object ["Call",J.integer(NodeId.value registration.Call);"Parameter",J.integer registration.Parameter
+                                           "Formation",J.integer(NodeId.value registration.Formation);"Invocation",J.integer(NodeId.value registration.Invocation)
+                                           "Result",J.integer(NodeId.value registration.Result)
+                                           "Context",J.list (NodeId.value >> J.integer) registration.Context
+                                           "Participants",J.array (NodeId.value >> J.integer) (Set.toArray registration.Participants)]) callback.Registrations
                              "Calls",J.array (fun (call: EnvironmentArtifacts.ClosedCallbackCall) ->
                                  J.object ["Site",J.integer(NodeId.value call.Site);"Caller",J.text call.Caller;"Receiver",J.text call.Receiver
                                            "Instruction",J.integer call.Position;"Parameter",J.integer call.Parameter;"Arity",J.integer call.Arity]) callback.Calls]) value.ClosedCallbacks ]
