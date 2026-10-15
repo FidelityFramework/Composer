@@ -83,12 +83,12 @@ let ``actual registry witnesses source string comparison lengths guards and byte
     let proof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
     let witnessed,_ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
-    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] witnessed.Text |> ignore
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] (Alex.Tests.Fixtures.requirePortableText witnessed.Text) |> ignore
     let operations = witnessed.Operations |> List.collect (Catalog.flatten >> Seq.toList)
     if lengthOnly then
         Assert.DoesNotContain(operations,fun operation -> match operation with MLIROp.SCFOp(SCFOp.While _) -> true | _ -> false)
     else Assert.Contains(operations,fun operation -> match operation with MLIROp.SCFOp(SCFOp.While _) -> true | _ -> false)
-    Assert.DoesNotContain("memcmp",witnessed.Text)
+    Assert.DoesNotContain("memcmp",(Alex.Tests.Fixtures.requirePortableText witnessed.Text))
     for read in reads do
         Assert.Contains(operations,fun operation -> match operation with MLIROp.Assert(_,diagnostic) -> diagnostic=read.Bounds.Requirement.Diagnostic | _ -> false)
         let value = Alex.Traversal.Values.value (Fixtures.psg read.Site)
@@ -123,5 +123,5 @@ let ``actual registry witnesses source string extents through callable forms`` f
     let proof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
     let witnessed,_ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
-    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] witnessed.Text |> ignore
-    Assert.Contains("memref.dim", witnessed.Text)
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] (Alex.Tests.Fixtures.requirePortableText witnessed.Text) |> ignore
+    Assert.Contains("memref.dim", (Alex.Tests.Fixtures.requirePortableText witnessed.Text))

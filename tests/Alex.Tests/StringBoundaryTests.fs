@@ -92,8 +92,8 @@ let ``actual string conversions retain independent snapshot storage before subse
     let proof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
     let witnessed,_ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
-    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] witnessed.Text |> ignore
-    Assert.DoesNotContain("@memcpy",witnessed.Text)
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] (Alex.Tests.Fixtures.requirePortableText witnessed.Text) |> ignore
+    Assert.DoesNotContain("@memcpy",(Alex.Tests.Fixtures.requirePortableText witnessed.Text))
     let operations = witnessed.Operations |> List.collect (Core.WitnessArtifacts.flatten >> Seq.toList)
     Assert.Contains(operations,fun operation -> match operation with MLIROp.MemRefOp(MemRefOp.Store _) -> true | _ -> false)
     executeSnapshot witnessed

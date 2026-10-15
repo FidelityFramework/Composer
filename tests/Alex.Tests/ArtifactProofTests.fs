@@ -75,7 +75,7 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
             Stage = "projection-only"
             Scope = "no artifact admission"
             ArtifactSha256 = "artifact"
-            PortableMlirSha256 = "portable"
+            PortableMlirSha256 = Some "portable"
             RuntimeMlirSha256 = "runtime"
             SourceQuerySha256 = evidence.QuerySha256
             MlirInputSha256 = "mlir-input"
@@ -143,6 +143,8 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
 
     let encoded = encodeReceipt receipt
     let native = encoded |> J.field "NativeEntries" |> J.asArray
+    Assert.Equal("null", encodeReceipt {receipt with PortableMlirSha256=None}
+                            |> J.field "PortableMlirSha256" |> J.pretty)
 
     if conditional then
         Assert.Equal(2, native.Length)
@@ -406,7 +408,7 @@ let private entryStorageInput () =
         Operations = operations
         PointerBits = Ok 64
         ModuleName = None
-        Text = ""
+        Text = Available ""
         WritableStorage = [ "entrySlot", storage ]
         Catalog = Some catalog
     }
@@ -417,17 +419,17 @@ let ``native entry slot target preserves typed value through stock pointer lower
         BackEnd.LLVM.Lowering.realizeEntryStorage (context "unused") (entryStorageInput ())
         |> good
 
-    Assert.Contains("llvm.store", realized.Text)
-    Assert.Contains("llvm.load", realized.Text)
-    Assert.Contains("builtin.unrealized_conversion_cast", realized.Text)
-    Assert.DoesNotContain("__clef_native_entry_slot_", realized.Text)
-    Assert.DoesNotContain("memref<", realized.Text)
+    Assert.Contains("llvm.store", (Alex.Tests.Fixtures.renderBackendText realized))
+    Assert.Contains("llvm.load", (Alex.Tests.Fixtures.renderBackendText realized))
+    Assert.Contains("builtin.unrealized_conversion_cast", (Alex.Tests.Fixtures.renderBackendText realized))
+    Assert.DoesNotContain("__clef_native_entry_slot_", (Alex.Tests.Fixtures.renderBackendText realized))
+    Assert.DoesNotContain("memref<", (Alex.Tests.Fixtures.renderBackendText realized))
     let directory = temporary "entry-storage"
 
     let source, output =
         Path.Combine(directory, "target.mlir"), Path.Combine(directory, "target.ll")
 
-    File.WriteAllText(source, realized.Text)
+    File.WriteAllText(source, (Alex.Tests.Fixtures.renderBackendText realized))
 
     BackEnd.LLVM.Lowering.lowerToLLVM source output "x86_64-unknown-linux-gnu" (Some 64)
     |> good
@@ -757,7 +759,7 @@ let private loadingInput boundary catalogPresent =
             ]
         PointerBits = Ok 64
         ModuleName = None
-        Text = ""
+        Text = Available ""
         WritableStorage = []
         Catalog = if catalogPresent then Some catalog else None
     }
@@ -1250,7 +1252,7 @@ let private consumptionFixture prefix version transform =
             Scope = scope
             Operations = []
             Definitions = []
-            ContentHash = "fixed-operations"
+            ContentHash = Some "fixed-operations"
             Reused = false
             ConsumedClaims = []
         }
@@ -1278,7 +1280,7 @@ let private objectReceipt key proofs : BackEnd.LLVM.IncrementalRegions.ObjectRec
         Identity = "component"
         Key = key
         SourceFingerprint = "fixed-source"
-        PortableSha256 = "fixed-portable"
+        TargetMlirSha256 = "fixed-target"
         ObjectPath = "unused"
         ObjectSha256 = "unused"
         BitcodePath = "unused"
@@ -1449,6 +1451,19 @@ let ``foreign proof without premise incarnation permits fresh check but no objec
     Assert.False(BackEnd.LLVM.IncrementalRegions.canReuse key proofs["common"] (objectReceipt key proofs["common"]))
 
 [<Fact>]
+let ``deferred portable content has no reusable object key even when previous key is absent`` () =
+    // Key policy only: no solver, source-admission or execution authority.
+    let region = consumption.Value.Regions.Head
+    let present = { region with ContentHash = Some "portable-content" }
+    let key = BackEnd.LLVM.IncrementalRegions.objectKey "recipe" present "target-content" []
+    Assert.True(key.IsSome)
+    Assert.True(BackEnd.LLVM.IncrementalRegions.canReuse key [] (objectReceipt key []))
+    let deferred = { region with ContentHash = None }
+    let absent = BackEnd.LLVM.IncrementalRegions.objectKey "recipe" deferred "target-content" []
+    Assert.True(absent.IsNone)
+    Assert.False(BackEnd.LLVM.IncrementalRegions.canReuse absent [] (objectReceipt absent []))
+
+[<Fact>]
 let ``foreign source role census refuses withdrawn issued consumption`` () =
     let original = consumption.Value
     let revision = Alex.Correspondence.graph original.Scope
@@ -1509,7 +1524,7 @@ let private linked=lazy (
     let runtime=BackEnd.LLVM.IntrinsicWriteRealization.realize ctx input |> good
     let runtime=BackEnd.LLVM.RequirementRealization.realize (BackEnd.LLVM.RequirementRealization.selectRuntime ctx ctx.TargetTripleOverride.Value) runtime |> good
     let evidence=Directory.GetDirectories(directory,"hello.proof-*") |> Assert.Single
-    graph,input,output,runtime.Text,evidence)
+    graph,input,output,(BackEnd.LLVM.Lowering.renderTargetModule (context output) input runtime.Operations |> good),evidence)
 
 [<Fact>]
 let ``native publication requires fresh source MLIR and actual ELF Rocq evidence`` () =
@@ -1629,8 +1644,8 @@ let ``write operand dimension and conversion tampering fails production artifact
     Assert.True changed
     let definitions=catalog.Units.Head.Definitions |> List.map (fun row -> {row with Operation=change row.Operation})
     let text=Alex.Dialects.Core.Serialize.moduleToString original.PointerBits original.ModuleName.Value operations
-    let altered=Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions operations text original.WritableStorage |> good
-    let input={original with Operations=operations;Text=text;Catalog=Some altered}
+    let altered=Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions operations (Available text) original.WritableStorage |> good
+    let input={original with Operations=operations;Text=Available text;Catalog=Some altered}
     match prepare input with
     | Error reason -> Assert.Contains((if defect="argument" then "ordered source operands" else "dimension"),reason)
     | Ok _ -> failwith "A same-width count replacement retained artifact authority"
@@ -1718,8 +1733,8 @@ let ``empty source memory inventory does not authorize residual typed memory ins
     let operations=List.map replace original.Operations
     let definitions=catalog.Units.Head.Definitions |> List.map (fun row -> {row with Operation=replace row.Operation})
     let text=Alex.Dialects.Core.Serialize.moduleToString original.PointerBits original.ModuleName.Value operations
-    let altered=Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions operations text original.WritableStorage |> good
-    let input={original with Operations=operations;Text=text;Catalog=Some altered}
+    let altered=Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions operations (Available text) original.WritableStorage |> good
+    let input={original with Operations=operations;Text=Available text;Catalog=Some altered}
     WitnessedInput.validate input |> good
     match prepare input with
     | Error reason -> Assert.Contains("Unsupported required artifact typed memory operation",reason)

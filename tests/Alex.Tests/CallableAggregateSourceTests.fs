@@ -61,7 +61,7 @@ let main _ = if Result.defaultValue fallback (input ()) true then 0 else 1
         match Alex.Generation.generate {Revision = revision; Target = Alex.Target.CPU; LinkedLibraries = Set.empty} with
         | Ok witnessed -> witnessed
         | Error refusal -> failwithf "Aggregate source witnessing refused: %s" refusal.Reason
-    mlirOpt ["--verify-each"] witnessed.Text |> ignore
+    mlirOpt ["--verify-each"] (Alex.Tests.Fixtures.requirePortableText witnessed.Text) |> ignore
     let emitted = operations witnessed.Operations
     let construction =
         rows |> List.filter (fun row -> row.Operation = Fidelity.PSG.CallableAggregateOperation.Construct)

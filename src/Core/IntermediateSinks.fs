@@ -26,7 +26,7 @@ type SinkFailure = {
 }
 
 type private Message =
-    | Write of render: (unit -> Segment list)
+    | Write of render: (unit -> (string * string option) list)
     | Await of AsyncReplyChannel<SinkFailure option>
 
 /// The sink of one intermediate layer.
@@ -35,16 +35,22 @@ type Sink = private {
     Agent: MailboxProcessor<Message>
 }
 
-let private writeLayer (directory: string) (layer: string) (render: unit -> Segment list) : SinkFailure option =
+/// Own exactly this artifact path. Absence removes an earlier generation's file.
+let writeOptional (path: string) (text: string option) =
+    match text with
+    | Some value -> File.WriteAllText(path, value)
+    | None -> File.Delete path
+
+let private writeLayer (directory: string) (layer: string) (render: unit -> (string * string option) list) : SinkFailure option =
     try
         Directory.CreateDirectory directory |> ignore
-        render () |> List.iter (fun segment -> File.WriteAllText(Path.Combine(directory, segment.File), segment.Text))
+        render () |> List.iter (fun (file, text) -> writeOptional (Path.Combine(directory, file)) text)
         None
     with error -> Some { Layer = layer; Reason = error.Message }
 
 /// Start the sink of one layer. This returns at once; the layer is rendered and
 /// written by the sink.
-let startSegmented (directory: string) (layer: string) (render: unit -> Segment list) : Sink =
+let private startLayer (directory: string) (layer: string) render : Sink =
     let agent =
         MailboxProcessor.Start(fun inbox ->
             let rec written outcome = async {
@@ -64,6 +70,13 @@ let startSegmented (directory: string) (layer: string) (render: unit -> Segment 
             })
     agent.Post (Write render)
     { Layer = layer; Agent = agent }
+
+let startSegmented (directory: string) (layer: string) (render: unit -> Segment list) : Sink =
+    startLayer directory layer (fun () -> render () |> List.map (fun segment -> segment.File, Some segment.Text))
+
+/// A deferred layer removes only the file this sink owns.
+let startOptional (directory: string) (layer: string) (render: unit -> string option) : Sink =
+    startLayer directory layer (fun () -> [layer, render ()])
 
 /// Start the sink of a layer that is one file, named as the layer.
 let start (directory: string) (layer: string) (render: unit -> string) : Sink =

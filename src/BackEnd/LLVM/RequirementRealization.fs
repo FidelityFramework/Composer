@@ -171,9 +171,5 @@ let realize (runtime: LinuxX64Process option) (input: BackEndInput) : Result<Bac
         if definitions.Count = 0 then Ok input
         else
             let operations = List.ofSeq definitions @ transformed
-            let text =
-                match input.ModuleName with
-                | Some name -> moduleToString input.PointerBits name operations
-                | None -> sprintf "module {\n%s\n}" (opsToString input.PointerBits operations "  ")
-            Ok { input with Operations = operations; Text = text }
+            Ok { input with Operations = operations }
     with error -> Error ("LLVM requirement realization failed: " + error.Message)

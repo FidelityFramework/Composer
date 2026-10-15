@@ -29,7 +29,7 @@ let private declaration scalar =
 
 let private input operations =
     { Operations = operations; PointerBits = Ok 64; ModuleName = Some "boundary_abi"
-      Text = moduleToString (Ok 64) "boundary_abi" operations; WritableStorage = []; Catalog = None }
+      Text = Available(moduleToString (Ok 64) "boundary_abi" operations); WritableStorage = []; Catalog = None }
 
 let private checkedInput declaration =
     let imported = Published.mapBoundaryImport declaration
@@ -111,7 +111,7 @@ let ``admitted signed and unsigned 32 and 64 bit carriers interoperate with C in
     Directory.CreateDirectory directory |> ignore
     try
         let mlir, llvm, c, executable = Path.Combine(directory, "input.mlir"), Path.Combine(directory, "output.ll"), Path.Combine(directory, "foreign.c"), Path.Combine(directory, "check")
-        File.WriteAllText(mlir, witnessed.Text)
+        File.WriteAllText(mlir, Alex.Tests.Fixtures.requirePortableText witnessed.Text)
         BackEnd.LLVM.Lowering.lowerToLLVM mlir llvm context.TargetTripleOverride.Value (Some 64) |> good
         File.WriteAllText(c, """
 #include <stdint.h>

@@ -8,6 +8,7 @@ open System.IO
 open Core.Types.Pipeline
 open Core.Timing
 open Clef.Compiler.NativeTypedTree.Infrastructure.PhaseConfig
+open Alex.Dialects.Core.Types
 
 /// The LLVM backend: witnessed portable module → target realization → native binary
 let private implementation : BackEnd = {
@@ -24,7 +25,8 @@ let private implementation : BackEnd = {
             match ctx.IntermediatesDir with
             | Some dir -> Path.Combine(dir, artifactFilename ArtifactId.Mlir)
             | None -> Core.Utilities.IntermediateWriter.scratchPath "output.mlir"
-        File.WriteAllText(mlirPath, witnessed.Text)
+        Core.IntermediateSinks.writeOptional mlirPath
+            (match witnessed.Text with Available text -> Some text | NeedsTargetRealization -> None)
 
         // Phase 1: Lower MLIR → LLVM IR (mlir-opt + mlir-translate)
         let llPath =
@@ -38,15 +40,13 @@ let private implementation : BackEnd = {
         |> Result.bind (fun realized ->
             // Keep the portable artifact intact. Runtime realization is a
             // separate backend input, selected by the declared process ABI.
-            let inputPath =
-                if System.Object.ReferenceEquals(realized, witnessed) then mlirPath
-                else
-                    let path = Path.ChangeExtension(mlirPath, ".runtime.mlir")
-                    File.WriteAllText(path, realized.Text)
-                    path
-            timePhase ctx.Timing "BackEnd.MLIRLower" "Lowering MLIR to LLVM IR" (fun () ->
-                Lowering.lowerToLLVMWithOwner ctx.NativeTools inputPath llPath targetTriple ctx.TargetPointerBits)
-            |> Result.map (fun () -> realized.Text))
+            Lowering.renderTargetModule ctx witnessed realized.Operations
+            |> Result.bind (fun targetText ->
+                let path = Path.ChangeExtension(mlirPath, ".runtime.mlir")
+                File.WriteAllText(path, targetText)
+                timePhase ctx.Timing "BackEnd.MLIRLower" "Lowering MLIR to LLVM IR" (fun () ->
+                    Lowering.lowerToLLVMWithOwner ctx.NativeTools path llPath targetTriple ctx.TargetPointerBits)
+                |> Result.map (fun () -> targetText)))
         |> Result.bind (fun runtimeText ->
             if ctx.EmitIntermediateOnly then
                 printfn "Stopped after LLVM IR generation (--emit-llvm)"

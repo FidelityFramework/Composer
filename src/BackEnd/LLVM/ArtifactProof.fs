@@ -757,7 +757,7 @@ type ArtifactReceipt = {
     Stage:string
     Scope:string
     ArtifactSha256:string
-    PortableMlirSha256:string
+    PortableMlirSha256:string option
     RuntimeMlirSha256:string
     SourceQuerySha256:string
     MlirInputSha256:string
@@ -846,7 +846,7 @@ let encodeReceipt (value: ArtifactReceipt) =
                    "Reads", J.array (fun (read:EnvironmentArtifacts.NativeEntryLoweredRead) ->
                        J.object ["Site",J.integer read.Site;"Function",J.text read.Function;"Read",J.integer read.Read;"Calls",J.array J.integer read.Calls]) value.Reads ]
     J.object [ "Invocation", J.guid value.Invocation; "Stage", J.text value.Stage; "Scope", J.text value.Scope
-               "ArtifactSha256", J.text value.ArtifactSha256; "PortableMlirSha256", J.text value.PortableMlirSha256
+               "ArtifactSha256", J.text value.ArtifactSha256; "PortableMlirSha256", J.optional J.text value.PortableMlirSha256
                "RuntimeMlirSha256", J.text value.RuntimeMlirSha256; "SourceQuerySha256", J.text value.SourceQuerySha256
                "MlirInputSha256", J.text value.MlirInputSha256; "MlirQuerySha256", J.text value.MlirQuerySha256
                "SourceEvidence", Core.ProofEvidenceJson.stage value.SourceEvidence; "MlirEvidence", Core.ProofEvidenceJson.stage value.MlirEvidence
@@ -918,7 +918,10 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
         plan.Snapshot |> Option.iter (fun snapshot -> verifyImmutableSourceObject (EnvironmentArtifacts.snapshotSource snapshot) image |> need)
         let proof,theorems=render plan image commitments (lowered |> Option.map snd) (snapshotLowered |> Option.map snd)
         Directory.CreateDirectory directory |> ignore
-        File.WriteAllText(Path.Combine(directory,"portable.mlir"),plan.Input.Text)
+        let portableHash =
+            let portable = match plan.Input.Text with Available text -> Some text | NeedsTargetRealization -> None
+            Core.IntermediateSinks.writeOptional (Path.Combine(directory,"portable.mlir")) portable
+            portable |> Option.map textHash
         File.WriteAllText(Path.Combine(directory,"runtime.mlir"),runtimeText)
         File.WriteAllText(Path.Combine(directory,"source.smt2"),plan.Source.Query)
         File.WriteAllText(Path.Combine(directory,"obligations.mlir"),plan.Mlir.Text)
@@ -938,7 +941,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                  BytesSha256=section.Bytes |> List.skip offset |> List.take size |> List.toArray |> sha})) |> List.concat
         let receipt=
             {Invocation=plan.Source.Evidence.Invocation;Stage="elf-rocq";Scope=(if not plan.ClosedCallbacks.IsEmpty then "Linux AMD64 ELF closed CDecl callbacks; structural source/typed/linker-input code identity, full signature and receiving-operand correspondence, with complete selected-section byte accounting; foreign activation and effects remain hypotheses" elif plan.NativeEntry.IsSome then "Linux AMD64 ELF immutable module imported-entry slots; structural source/typed/linked-LLVM initializer and reload correspondence, exact writable symbol/extent/capacity and complete selected-section byte accounting; foreign address and behavior remain trusted" elif plan.Snapshot.IsSome then "Linux AMD64 ELF immutable byte source, same-activation stack snapshot and bounded write; structural LLVM correspondence and finite Rocq bounds; complete selected-section accounting" elif plan.Environment.IsSome then "Linux AMD64 ELF static strings and closed scalar-copy program environments; current source/portable/LLVM/ELF correspondence and complete selected-section accounting" else "Linux AMD64 ELF static string pool and complete bounded-write origin correspondence; whole selected-section bytes accounted")
-             ArtifactSha256=image.Sha256;PortableMlirSha256=textHash plan.Input.Text;RuntimeMlirSha256=textHash runtimeText
+             ArtifactSha256=image.Sha256;PortableMlirSha256=portableHash;RuntimeMlirSha256=textHash runtimeText
              SourceQuerySha256=plan.Source.Evidence.QuerySha256;MlirInputSha256=plan.Mlir.Evidence.InputSha256;MlirQuerySha256=plan.Mlir.Evidence.QuerySha256
              SourceEvidence=plan.Source.Evidence;SourcePremises=plan.Source.Premises;MlirEvidence=plan.Mlir.Evidence
              ComposerSha256=fileHash typeof<BackEndInput>.Assembly.Location;CcsSha256=fileHash typeof<Clef.Compiler.PSGSaturation.SemanticGraph.Types.SemanticGraph>.Assembly.Location;Rocq=checkedProof

@@ -9,6 +9,16 @@ module Zipper = Alex.Traversal.PSGZipper
 
 let require label = Option.defaultWith (fun () -> failwith label)
 
+/// A portable-text assertion; deferred source intent is never empty text.
+let requirePortableText = function
+    | Available text -> text
+    | NeedsTargetRealization -> failwith "This component expected portable text, but its intent requires target realization."
+
+/// Low-level target formatter only; this grants no catalog or execution proof.
+let renderBackendText (input: Core.Types.Pipeline.BackEndInput) =
+    BackEnd.LLVM.Lowering.renderRealizedModule input.PointerBits input.ModuleName input.Operations
+    |> Result.defaultWith failwith
+
 /// Runs the real tool over text serialized from Alex operations. A missing tool
 /// fails the test. These are component gates, not language or native-run oracles.
 let mlirOpt (arguments: string list) (input: string) : string =

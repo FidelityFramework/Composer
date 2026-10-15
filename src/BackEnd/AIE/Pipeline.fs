@@ -14,8 +14,7 @@ let private implementation : BackEnd = {
     Compile = fun witnessed ctx ->
         match KernelRealization.realize ctx witnessed with
         | Error reason -> Error reason
-        | Ok (realized,plan) ->
-        let mlirText = realized.Text
+        | Ok (_,mlirText,plan) ->
         // Write the target realization for the native AIE tools.
         let mlirPath =
             match ctx.IntermediatesDir with

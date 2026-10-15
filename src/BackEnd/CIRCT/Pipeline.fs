@@ -14,8 +14,7 @@ open Core.Timing
 let private implementation : BackEnd = {
     Name = "CIRCT"
     Compile = fun witnessed ctx ->
-        HardwareRealization.realize witnessed |> Result.bind (fun realized ->
-        let mlirText = realized.Text
+        HardwareRealization.realize witnessed |> Result.bind (fun (_,mlirText) ->
         let intermediateFile name =
             match ctx.IntermediatesDir with
             | Some dir -> Path.Combine(dir, name)

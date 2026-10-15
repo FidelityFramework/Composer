@@ -12,7 +12,7 @@ type BackEndInput = {
     Operations: Alex.Dialects.Core.Types.MLIROp list
     PointerBits: Result<int, string>
     ModuleName: string option
-    Text: string
+    Text: Alex.Dialects.Core.Types.ModuleText
     /// Exact source writable objects and the witnessed symbol that realizes
     /// each one. A backend still owes placement/capacity correspondence.
     WritableStorage: (string * Fidelity.PSG.ProgramStorageEntry) list
@@ -162,9 +162,13 @@ module WitnessedInput =
             match Fidelity.PSG.Integrity.check (Alex.Correspondence.graph catalog.Scope) with
             | _ :: _ as violations -> Error (Fidelity.PSG.Integrity.describe violations)
             | [] ->
-            let serialized = Alex.Generation.serialize input.PointerBits input.ModuleName input.Operations
-            if serialized <> input.Text then Error "Backend portable text differs from its actual witnessed operations"
-            else
+            let serialized =
+                try Ok(Alex.Generation.serialize input.PointerBits input.ModuleName input.Operations)
+                with error -> Error("Backend portable serialization refused: " + error.Message)
+            match serialized with
+            | Error reason -> Error reason
+            | Ok text when text <> input.Text -> Error "Backend portable text differs from its actual witnessed operations"
+            | Ok _ ->
                 Core.WitnessArtifacts.validate catalog.Scope input.Operations input.Text input.WritableStorage catalog
                 |> Result.bind (fun () -> Core.WitnessArtifacts.validateRequiredProof catalog)
 

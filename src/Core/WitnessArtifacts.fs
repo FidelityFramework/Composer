@@ -13,24 +13,13 @@ open Core.Types.WitnessArtifacts
 
 /// Structural operation walking is only physical inventory validation; it does
 /// not traverse or reconstruct any source computation.
-let rec flatten operation = seq {
-    yield operation
-    match operation with
-    | MLIROp.FuncOp(FuncDef(_, _, _, body, _))
-    | MLIROp.NoUnwindFunction(FuncDef(_, _, _, body, _))
-    | MLIROp.HWOp(HWModule(_, _, _, body))
-    | MLIROp.Block(_, body) | MLIROp.Region body -> yield! Seq.collect flatten body
-    | MLIROp.SCFOp(SCFOp.If(_, yes, no, _)) ->
-        yield! Seq.collect flatten yes
-        yield! Seq.collect flatten (Option.defaultValue [] no)
-    | MLIROp.SCFOp(SCFOp.While(condition, body)) -> yield! Seq.collect flatten (condition @ body)
-    | MLIROp.SCFOp(SCFOp.For(_, _, _, _, body)) -> yield! Seq.collect flatten body
-    | MLIROp.SCFOp(SCFOp.IndexSwitch(_, cases, fallback, _)) ->
-        yield! Seq.collect flatten ((List.collect snd cases) @ fallback)
-    | _ -> ()
-}
+let flatten operation = OperationStructure.flatten [operation] :> seq<_>
 
 let private hash text = SHA256.HashData(Encoding.UTF8.GetBytes(text: string)) |> Convert.ToHexString
+
+let private contentHash = function
+    | Available text -> Some(hash text)
+    | NeedsTargetRealization -> None
 
 let private expectedOutcomes obligations =
     obligations |> List.map (fun (ob: ObligationInfo) -> { Anchor = ob.Id; Source = ob.Source; Verdict = "unsat" })
@@ -158,7 +147,7 @@ let private startup scope activation =
         |> Option.map (fun plan -> plan.EntryLambda, plan.Symbol)
 
 let private regionHash scope operations =
-    Alex.Generation.serialize (graph scope).Platform.Pointer (Some "main") operations |> hash
+    Alex.Generation.serialize (graph scope).Platform.Pointer (Some "main") operations |> contentHash
 
 /// Read only the source-issued FFI consumption census. The initial retained
 /// cohort has no foreign/storage authority in scalar regions; Common owns it.
@@ -531,17 +520,18 @@ let validate scope operations text writable (catalog: Catalog) =
             elif unit.Startup <> expectedStartup || (expectedStartup.IsSome && startupOwners <> 1) then
                 fail "planned startup requires exactly one corresponding emitted definition"
             elif unit.HasOpaqueTargetContent <> opaque then fail "opaque target-content coverage differs"
-            elif unit.ContentHash <> hash text then fail "portable artifact content changed after catalog construction"
+            elif unit.Operations <> operations then fail "portable operations changed after catalog construction"
+            elif unit.ContentHash <> contentHash text then fail "portable artifact content changed after catalog construction"
             else Ok ()
         | _ -> fail "current whole-graph witness run requires exactly one whole-module unit"
 
 let private createCore proof scope activation definitions operations text writable =
     let unit =
-        { Id = "whole-module"; Scope = scope; Definitions = definitions
+        { Id = "whole-module"; Scope = scope; Definitions = definitions; Operations = operations
           Imports = imports operations; SpatialModules = spatialModules operations; WritableStorage = writable
           Startup = startup scope activation
           HasOpaqueTargetContent = operations |> List.exists (function MLIROp.RawMLIR _ -> true | _ -> false)
-          ContentHash = hash text }
+          ContentHash = contentHash text }
     let catalog = { Scope = scope; Activation = activation; Units = [unit]; Regions = []; Proof = proof }
     validate scope operations text writable catalog |> Result.map (fun () -> catalog)
 
@@ -568,7 +558,7 @@ let withRegions (regions: Alex.Traversal.SelectiveTraversal.RegionOutput list) o
 let write path (catalog: Catalog) =
     let units =
         catalog.Units |> List.map (fun unit ->
-            J.object [ "id", J.text unit.Id; "contentSha256", J.text unit.ContentHash
+            J.object [ "id", J.text unit.Id; "contentSha256", J.optional J.text unit.ContentHash
                        "opaqueTargetContent", J.boolean unit.HasOpaqueTargetContent
                        "definitions", unit.Definitions |> J.list (fun row ->
                            J.object [ "symbol", J.text (definitionSymbol row.Operation |> Option.defaultValue "<opaque-target-unit>")
@@ -607,7 +597,7 @@ let write path (catalog: Catalog) =
         J.object [ "identity", J.text region.Region.Identity; "flavor", J.text (string region.Region.Flavor)
                    "fingerprint", J.text region.Region.Fingerprint; "dependencies", region.Region.Dependencies |> Set.toList |> J.list J.text
                    "members", region.Region.Members |> Set.toList |> J.list (NodeId.value >> J.integer)
-                   "contentSha256", J.text region.ContentHash; "reusedWitness", J.boolean region.Reused
+                   "contentSha256", J.optional J.text region.ContentHash; "reusedWitness", J.boolean region.Reused
                    "consumedClaims", J.list encodeClaim region.ConsumedClaims
                    "definitions", region.Definitions |> List.choose (fun definition -> definitionSymbol definition.Operation) |> J.list J.text ])
     J.object [ "schema", J.integer 3; "witnessRun", J.guid (witnessRun catalog.Scope); "semanticScope", J.text "whole-checked-graph"

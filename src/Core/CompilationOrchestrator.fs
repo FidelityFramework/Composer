@@ -327,18 +327,22 @@ let private compileProjectCore tools (options: CompilationOptions) : int =
                 let witnessed = outcome.Input
                 let externLibraries = outcome.Links
                 if options.EmitMLIROnly then
-                    // No backend follows, so these layers have no other writer.
-                    let stopped =
-                        ctx.IntermediatesDir
-                        |> Option.map (fun directory ->
-                            [ Core.IntermediateSinks.start directory (artifactFilename ArtifactId.Mlir) (fun () -> witnessed.Text) ]
-                            @ (match witnessed.Catalog |> Option.bind _.Proof with
-                               | Some proof when not proof.Obligations.IsEmpty ->
-                                   [ Core.IntermediateSinks.start directory "09_obligations.mlir" (fun () -> proof.Text) ]
-                               | _ -> []))
-                        |> Option.defaultValue []
-                    printfn "Stopped after MLIR generation (--emit-mlir)"
-                    outcome.Layers @ stopped, Ok ()
+                    match witnessed.Text with
+                    | Alex.Dialects.Core.Types.NeedsTargetRealization ->
+                        outcome.Layers, Error "Portable MLIR text requires realization by the selected backend; --emit-mlir cannot realize MMIO"
+                    | Alex.Dialects.Core.Types.Available portableText ->
+                        // No backend follows, so these layers have no other writer.
+                        let stopped =
+                            ctx.IntermediatesDir
+                            |> Option.map (fun directory ->
+                                [ Core.IntermediateSinks.start directory (artifactFilename ArtifactId.Mlir) (fun () -> portableText) ]
+                                @ (match witnessed.Catalog |> Option.bind _.Proof with
+                                   | Some proof when not proof.Obligations.IsEmpty ->
+                                       [ Core.IntermediateSinks.start directory "09_obligations.mlir" (fun () -> proof.Text) ]
+                                   | _ -> []))
+                            |> Option.defaultValue []
+                        printfn "Stopped after MLIR generation (--emit-mlir)"
+                        outcome.Layers @ stopped, Ok ()
                 else
                     // Phase 3+: BackEnd — the backend function runs its own pipeline
                     let backEndCtx = backendContext tools timing options project ctx externLibraries

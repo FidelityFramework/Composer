@@ -101,6 +101,7 @@ type Unit = {
     Id: string
     Scope: SemanticScope
     Definitions: EmittedDefinition list
+    Operations: MLIROp list
     Imports: FunctionImport list
     SpatialModules: SpatialModuleWitness list
     WritableStorage: (string * ProgramStorageEntry) list
@@ -108,7 +109,7 @@ type Unit = {
     /// Existing target-owned opaque modules have source/content correspondence,
     /// but their internals do not acquire a typed symbol inventory by being here.
     HasOpaqueTargetContent: bool
-    ContentHash: string
+    ContentHash: string option
 }
 
 /// Passive source-issued claim consumption. Numeric citizens locate these
@@ -143,7 +144,7 @@ type RegionUnit =
         Scope: SemanticScope
         Operations: MLIROp list
         Definitions: EmittedDefinition list
-        ContentHash: string
+        ContentHash: string option
         Reused: bool
         ConsumedClaims: ClaimConsumption list
     }

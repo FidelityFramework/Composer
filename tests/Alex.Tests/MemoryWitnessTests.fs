@@ -246,7 +246,7 @@ let ``actual registry witnesses admitted array storage guards and actual mutable
     Assert.NotEmpty memory.Operations
     let witnessed = witnessedPrograms[name].Value
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
-    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] witnessed.Text |> ignore
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] (Alex.Tests.Fixtures.requirePortableText witnessed.Text) |> ignore
     let operations = allOperations witnessed
     let expectedGuards =
         memory.Operations.Values |> Seq.choose (function
@@ -363,6 +363,6 @@ let ``immutable array catalog refuses erased or altered source storage inventory
         match witnessed.ModuleName with
         | Some name -> Alex.Dialects.Core.Serialize.moduleToString witnessed.PointerBits name operations
         | None -> "module {\n" + Alex.Dialects.Core.Serialize.opsToString witnessed.PointerBits operations "  " + "\n}"
-    match Catalog.create catalog.Scope catalog.Activation definitions operations text witnessed.WritableStorage with
+    match Catalog.create catalog.Scope catalog.Activation definitions operations (Available text) witnessed.WritableStorage with
     | Result.Error reason -> Assert.Contains("immutable array inventory",reason)
     | Result.Ok _ -> failwith "Altered physical declarations retained source array authority."

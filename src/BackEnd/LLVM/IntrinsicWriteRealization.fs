@@ -59,9 +59,5 @@ let realize (context: BackEndContext) (input: BackEndInput) : Result<BackEndInpu
                 let operations = input.Operations |> List.map (function
                     | MLIROp.FuncOp(IntrinsicWriteDecl declaration) -> helper declaration
                     | operation -> operation)
-                let text =
-                    match input.ModuleName with
-                    | Some name -> moduleToString input.PointerBits name operations
-                    | None -> sprintf "module {\n%s\n}" (opsToString input.PointerBits operations "  ")
-                Ok { input with Operations = operations; Text = text }
+                Ok { input with Operations = operations }
             with error -> Error ("LLVM Sys.write realization failed: " + error.Message))

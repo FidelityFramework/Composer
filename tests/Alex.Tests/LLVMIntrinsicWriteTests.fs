@@ -37,7 +37,7 @@ let private declaration : Fidelity.PSG.IntrinsicWriteImport =
 
 let private input operations =
     { Operations = operations; PointerBits = Ok 64; ModuleName = Some "intrinsic_write"
-      Text = moduleToString (Ok 64) "intrinsic_write" operations; WritableStorage = []; Catalog = None }
+      Text = Available(moduleToString (Ok 64) "intrinsic_write" operations); WritableStorage = []; Catalog = None }
 
 let private declared declaration = input [MLIROp.FuncOp(IntrinsicWriteDecl declaration)]
 let private good result = Result.defaultWith failwith result
@@ -108,14 +108,14 @@ let ``typed target realization preserves the exact portable call and descriptor 
     let original = input [MLIROp.FuncOp(IntrinsicWriteDecl declaration); wrapper]
     let actual = realize context original |> good
     Assert.Equal<MLIROp>(wrapper, actual.Operations[1])
-    Assert.DoesNotContain("llvm.inline_asm", original.Text)
-    Assert.Contains("memref.extract_strided_metadata", actual.Text)
-    Assert.Contains("arith.addi %base_address, %offset", actual.Text)
-    Assert.Contains("has_side_effects", actual.Text)
-    Assert.Contains("~{memory}", actual.Text)
-    Assert.DoesNotContain("@write(", actual.Text)
+    Assert.DoesNotContain("llvm.inline_asm", (Alex.Tests.Fixtures.requirePortableText original.Text))
+    Assert.Contains("memref.extract_strided_metadata", (Alex.Tests.Fixtures.renderBackendText actual))
+    Assert.Contains("arith.addi %base_address, %offset", (Alex.Tests.Fixtures.renderBackendText actual))
+    Assert.Contains("has_side_effects", (Alex.Tests.Fixtures.renderBackendText actual))
+    Assert.Contains("~{memory}", (Alex.Tests.Fixtures.renderBackendText actual))
+    Assert.DoesNotContain("@write(", (Alex.Tests.Fixtures.renderBackendText actual))
     Assert.Single(actual.Operations |> List.choose (function MLIROp.RawMLIR helper when helper.Contains("llvm.inline_asm") -> Some helper | _ -> None)) |> ignore
-    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] actual.Text |> ignore
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] (Alex.Tests.Fixtures.renderBackendText actual) |> ignore
 
 let private execute (program: string) =
     let start = ProcessStartInfo(program, UseShellExecute = false,
@@ -158,7 +158,7 @@ func.func @main() -> i32 {
     Directory.CreateDirectory directory |> ignore
     try
         let source, llvm, binary = Path.Combine(directory, "input.mlir"), Path.Combine(directory, "output.ll"), Path.Combine(directory, "program")
-        File.WriteAllText(source, realized.Text)
+        File.WriteAllText(source, (Alex.Tests.Fixtures.renderBackendText realized))
         BackEnd.LLVM.Lowering.lowerToLLVM source llvm context.TargetTripleOverride.Value (Some 64) |> good
         BackEnd.LLVM.Codegen.compileToNative llvm binary context.TargetTripleOverride.Value Core.Types.Dialects.Console Set.empty NativeLinkOptions.Empty None |> good
         let exitCode, stdout, stderr = execute binary

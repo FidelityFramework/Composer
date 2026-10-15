@@ -17,8 +17,46 @@ module Zipper = Alex.Traversal.PSGZipper
 module Published = Clef.Compiler.Baker.Ingredients.PublishedFactRows
 
 let private definition name body = MLIROp.FuncOp(FuncDef(name, [], [], body @ [MLIROp.FuncOp(Return [])], FuncVisibility.Private))
-let private text ops = Alex.Dialects.Core.Serialize.moduleToString (Ok 64) "catalog" ops
+let private text ops = Alex.Generation.serialize (Ok 64) (Some "catalog") ops
 let private good result = Result.defaultWith failwith result
+
+[<Fact>]
+let ``deferred portable files and layers remove only their owned prior artifacts`` () =
+    let directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "portable-layer-" + Guid.NewGuid().ToString("N"))
+    System.IO.Directory.CreateDirectory directory |> ignore
+    try
+        let unrelated = System.IO.Path.Combine(directory,"unrelated.txt")
+        System.IO.File.WriteAllText(unrelated,"keep")
+        for name in ["output.mlir";"portable.mlir"] do
+            let path = System.IO.Path.Combine(directory,name)
+            Core.IntermediateSinks.writeOptional path (Some "portable")
+            Assert.Equal("portable",System.IO.File.ReadAllText path)
+            Core.IntermediateSinks.writeOptional path None
+            Assert.False(System.IO.File.Exists path)
+        for name in ["07_output.mlir";"10_output.mlir"] do
+            let written = Core.IntermediateSinks.startOptional directory name (fun () -> Some "portable") |> Core.IntermediateSinks.await
+            Assert.True(written.IsNone)
+            Assert.Equal("portable",System.IO.File.ReadAllText(System.IO.Path.Combine(directory,name)))
+            let removed = Core.IntermediateSinks.startOptional directory name (fun () -> None) |> Core.IntermediateSinks.await
+            Assert.True(removed.IsNone)
+            Assert.False(System.IO.File.Exists(System.IO.Path.Combine(directory,name)))
+        Assert.Equal("keep",System.IO.File.ReadAllText unrelated)
+    finally System.IO.Directory.Delete(directory,true)
+
+[<Fact>]
+let ``portable container framing preserves exact text without demanding an unused pointer width`` () =
+    let operations =
+        [ FuncOp(FuncDef("framed", [Arg 0,TInt(IntWidth 1)], [],
+            [SCFOp(If(Arg 0,[FuncOp(Return [])],Some[FuncOp(Return [])],None))],FuncVisibility.Private)) ]
+    let expected = "module @framing {\n  func.func @framed(%arg0: i1) -> () {\n    scf.if %arg0 {\n      func.return\n    } else {\n      func.return\n    }\n}\n}"
+    Assert.Equal(Available expected, Alex.Generation.serialize (Result.Error "unused pointer width") (Some "framing") operations)
+    Assert.Equal(expected, BackEnd.LLVM.Lowering.renderRealizedModule (Result.Error "unused pointer width") (Some "framing") operations |> good)
+
+[<Fact>]
+let ``low level target formatter refuses unresolved MMIO instead of granting source authority`` () =
+    match BackEnd.LLVM.Lowering.renderRealizedModule (Ok 64) None [MmioLoad(Fidelity.PSG.NodeId 1,V(1,0),Arg 0,8)] with
+    | Result.Error reason -> Assert.Contains("Unresolved MMIO intent requires its current source access account",reason)
+    | Result.Ok _ -> failwith "A low-level formatter realized unaccounted source MMIO"
 let private refused (part: string) (result: Result<'a, string>) =
     match result with
     | Result.Error message -> Assert.Contains(part, message)
@@ -88,7 +126,7 @@ let ``selective region catalog requires exact current contract operations and oc
     Assert.Single current.Regions |> ignore
     let changedContract = { region with Region = { region.Region with Fingerprint = "stale" } }
     Catalog.withRegions [changedContract] operations (text operations) [] catalog |> refused "current Baker segmentation"
-    let changedContent = { current with Regions = [{ current.Regions.Head with ContentHash = "stale" }] }
+    let changedContent = { current with Regions = [{ current.Regions.Head with ContentHash = Some "stale" }] }
     Catalog.validate scope operations (text operations) [] changedContent |> refused "region operation content changed"
     let staleScope = beginWholeGraphWitness ctx.Graph
     let staleRows = rows |> List.map (fun row -> { row with Occurrence = { row.Occurrence with Scope = staleScope } })
@@ -202,7 +240,7 @@ let ``catalog rejects duplicate imports with conflicting byval or visibility`` m
     let ctx = fixture ()
     let operations = [first; second; definition "body" []]
     EmissionCorrespondence.record ctx operations
-    Catalog.create ctx.Accumulator.WitnessScope.Value CheckedProgramStartup ctx.Accumulator.EmittedDefinitions operations "physical inventory" []
+    Catalog.create ctx.Accumulator.WitnessScope.Value CheckedProgramStartup ctx.Accumulator.EmittedDefinitions operations (Available "physical inventory") []
     |> refused "duplicate typed import inventory"
 
 [<Fact>]
@@ -249,7 +287,7 @@ let ``backend entry rejects missing catalog changed text and changed content`` (
           Text = text operations; WritableStorage = []; Catalog = Some catalog }
     WitnessedInput.validate input |> good
     WitnessedInput.validate { input with Catalog = None } |> refused "requires a current source"
-    WitnessedInput.validate { input with Text = input.Text + "\n" } |> refused "portable text differs"
+    WitnessedInput.validate { input with Text = Available "changed portable text" } |> refused "portable text differs"
     let changed = [definition "replacement" []]
     WitnessedInput.validate { input with Operations = changed; Text = text changed } |> refused "definition correspondence"
 

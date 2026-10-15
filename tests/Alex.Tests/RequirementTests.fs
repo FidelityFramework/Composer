@@ -67,13 +67,13 @@ let ``ordered source requirement retains its diagnostic through backend realizat
           NativeLink = Core.Types.Pipeline.NativeLinkOptions.Empty
           EmbeddedTarget = None; XtensaTarget = None; Deploy = false }
     let witnessed: Core.Types.Pipeline.BackEndInput =
-        { Operations = [declaration]; PointerBits = Ok 64; ModuleName = Some "requirement_component"; Text = text; WritableStorage = []; Catalog = None }
+        { Operations = [declaration]; PointerBits = Ok 64; ModuleName = Some "requirement_component"; Text = Available text; WritableStorage = []; Catalog = None }
     let realized =
         BackEnd.LLVM.RequirementRealization.realize
             (BackEnd.LLVM.RequirementRealization.selectRuntime backendContext triple) witnessed
         |> Result.defaultWith failwith
     let lowered =
         Alex.Tests.Fixtures.mlirOpt
-            ["--verify-each"; "--pass-pipeline=builtin.module(convert-cf-to-llvm,convert-arith-to-llvm,convert-func-to-llvm,reconcile-unrealized-casts)"] realized.Text
+            ["--verify-each"; "--pass-pipeline=builtin.module(convert-cf-to-llvm,convert-arith-to-llvm,convert-func-to-llvm,reconcile-unrealized-casts)"] (BackEnd.LLVM.Lowering.renderRealizedModule realized.PointerBits realized.ModuleName realized.Operations |> Result.defaultWith failwith)
     Assert.Contains("llvm.unreachable", lowered)
     Assert.Contains("Pattern match failed", lowered)

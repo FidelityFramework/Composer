@@ -8,6 +8,27 @@ open Alex.Dialects.Core.Types
 open Alex.Dialects.Core.Serialize
 open Core.Types.Pipeline
 
+/// Target payloads remain in this backend; Alex supplies only neutral frames.
+let internal formatTargetModule pointer moduleName operations =
+    let rec operationText operation =
+        match containerFrame pointer operation with
+        | Some parts -> partsText parts
+        | None ->
+            match operation with
+            | RawMLIR text -> text
+            | MmioLoad _ | MmioStore _ -> invalidOp "AIE MMIO target realization is not implemented for the selected backend"
+            | _ -> opToString pointer operation
+    and partsText parts =
+        parts |> List.map (function
+            | Text text -> text
+            | Children(prefix, separator, children) -> children |> List.map (fun child -> prefix + operationText child) |> String.concat separator
+            | NamedChildren(prefix, separator, arguments, children) ->
+                let body = children |> List.map (fun child -> prefix + operationText child) |> String.concat separator
+                arguments |> List.indexed |> List.rev
+                |> List.fold (fun (text:string) (ordinal,name) -> text.Replace(sprintf "%%arg%d" ordinal,sprintf "%%%s" name)) body)
+        |> String.concat ""
+    moduleFrame moduleName operations |> partsText
+
 let private require condition reason = if not condition then invalidOp reason
 let private scalar slot =
     match SettledScalar.tryType slot with
@@ -131,8 +152,9 @@ let private plans (input: BackEndInput) = input.Operations |> List.choose (funct
 
 let validate (input: BackEndInput) (_context: BackEndContext) =
     let foreign = input.Operations |> List.exists (function MLIROp.SpatialModule(SpatialModuleWitness.Hardware _) | MLIROp.FuncOp(BoundaryFuncDecl _ | IntrinsicWriteDecl _) -> true | _ -> false)
-    match plans input with
-    | [plan] when not foreign ->
+    match input.Text, plans input with
+    | NeedsTargetRealization, _ -> Error "AIE MMIO target realization is not implemented for the selected backend"
+    | Available _, [plan] when not foreign ->
         // Verified against MLIR-AIE's documented npu2 topology: 8 columns,
         // shim row 0, memory row 1, compute rows 2 through 5.
         if plan.Target.Device<>"npu2" || plan.Target.Columns<>8 || plan.Target.ShimRow<>0 || plan.Target.ComputeRow<2 || plan.Target.ComputeRow>5 then
@@ -142,7 +164,7 @@ let validate (input: BackEndInput) (_context: BackEndContext) =
         else scalarFunction plan |> Result.map ignore
     | _ -> Error "AIE realization requires exactly one complete kernel plan and no foreign/hardware declarations."
 
-let realize (context: BackEndContext) (input: BackEndInput) : Result<BackEndInput * KernelModuleWitness,string> =
+let realize (context: BackEndContext) (input: BackEndInput) : Result<BackEndInput * string * KernelModuleWitness,string> =
     validate input context |> Result.bind (fun () ->
         let plan = (plans input).Head
         scalarFunction plan |> Result.map (fun compute ->
@@ -191,5 +213,5 @@ let realize (context: BackEndContext) (input: BackEndInput) : Result<BackEndInpu
             emit "  }"
             emit "}"
             let operations=input.Operations |> List.map (function MLIROp.SpatialModule(SpatialModuleWitness.Kernel _) -> MLIROp.RawMLIR(sb.ToString()) | operation -> operation)
-            let text=match input.ModuleName with Some name -> moduleToString input.PointerBits name operations | None -> sprintf "module {\n%s\n}" (opsToString input.PointerBits operations "  ")
-            {input with Operations=operations;Text=text},plan))
+            let text=formatTargetModule input.PointerBits input.ModuleName operations
+            {input with Operations=operations},text,plan))

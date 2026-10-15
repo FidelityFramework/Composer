@@ -101,7 +101,7 @@ let ``catalog retains published boundary signedness when portable types are iden
     let text = serialize [operation]
     let scope = Alex.Correspondence.beginWholeGraphWitness graph
     let catalog =
-        Catalog.create scope Core.Types.WitnessArtifacts.TargetModuleActivation [] [operation] text []
+        Catalog.create scope Core.Types.WitnessArtifacts.TargetModuleActivation [] [operation] (Available text) []
         |> Result.defaultWith failwith
     Assert.Equal(Some (Published.mapBoundaryImport declaration), (Assert.Single catalog.Units.Head.Imports).Boundary)
     let changed =
@@ -114,7 +114,7 @@ let ``catalog retains published boundary signedness when portable types are iden
                                        BoundaryAbi.results (Published.mapBoundaryImport declaration), FuncVisibility.Private, []))
     for changedOperation in [changedOperation; erased] do
         Assert.Equal(text, serialize [changedOperation])
-        match Catalog.create scope Core.Types.WitnessArtifacts.TargetModuleActivation [] [changedOperation] text [] with
+        match Catalog.create scope Core.Types.WitnessArtifacts.TargetModuleActivation [] [changedOperation] (Available text) [] with
         | Result.Error reason -> Assert.Contains("source-published ABI", reason)
         | Result.Ok _ -> failwith "Catalog erased boundary signedness because its portable spelling was unchanged"
 
@@ -127,9 +127,9 @@ let ``backend without a boundary realization refuses before its implementation r
     // The source declares obligations, so the catalog enters the backend with their proof.
     let scope = Alex.Correspondence.beginWholeGraphWitness graph
     let catalog = Catalog.createWithProof (Fixtures.proofEnvelope scope) scope
-                      Core.Types.WitnessArtifacts.TargetModuleActivation [] operations text [] |> Result.defaultWith failwith
+                      Core.Types.WitnessArtifacts.TargetModuleActivation [] operations (Available text) [] |> Result.defaultWith failwith
     let input: Core.Types.Pipeline.BackEndInput =
-        { Operations = operations; Text = text; PointerBits = Ok 64; ModuleName = Some "foreign_declarations"
+        { Operations = operations; Text = Available text; PointerBits = Ok 64; ModuleName = Some "foreign_declarations"
           WritableStorage = []; Catalog = Some catalog }
     let mutable called = false
     let implementation _ _ = called <- true; Ok (Core.Types.Pipeline.IntermediateOnly "sentinel")
@@ -320,4 +320,4 @@ let main _ = invoke combine
         | MLIROp.FuncOp(FuncCall(_, symbol, arguments)) when symbol = declaration.Symbol -> Some arguments
         | _ -> None)
     Assert.Equal(2, (Assert.Single calls).Length)
-    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] witnessed.Text |> ignore
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] (Alex.Tests.Fixtures.requirePortableText witnessed.Text) |> ignore

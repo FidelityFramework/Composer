@@ -44,7 +44,7 @@ let ``Hello World witnesses source byte views and explicit ordered intrinsic ope
         let declaration = imports |> List.find (fun declaration -> declaration.Symbol = symbol)
         Assert.Equal<MLIRType list>(IntrinsicWriteAbi.parameters declaration, args |> List.map _.Type)
         Assert.Equal<MLIRType list>(IntrinsicWriteAbi.results declaration, results |> List.map _.Type)
-    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] witnessed.Text |> ignore
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] (Alex.Tests.Fixtures.requirePortableText witnessed.Text) |> ignore
 
 [<Fact>]
 let ``intrinsic Pattern preserves distinct actuals and their canonical source meets in operand order`` () =
@@ -130,8 +130,8 @@ let ``catalog rejects erased or changed intrinsic authority despite identical po
             match witnessed.ModuleName with
             | Some name -> Alex.Dialects.Core.Serialize.moduleToString witnessed.PointerBits name operations
             | None -> sprintf "module {\n%s\n}" (Alex.Dialects.Core.Serialize.opsToString witnessed.PointerBits operations "  ")
-        Assert.Equal(witnessed.Text, text)
-        match Catalog.create catalog.Scope catalog.Activation catalog.Units.Head.Definitions operations text witnessed.WritableStorage with
+        Assert.Equal(witnessed.Text, Available text)
+        match Catalog.create catalog.Scope catalog.Activation catalog.Units.Head.Definitions operations (Available text) witnessed.WritableStorage with
         | Result.Error reason -> Assert.Contains("source-published ABI", reason)
         | Ok _ -> failwith "Identical portable spelling erased intrinsic authority"
 

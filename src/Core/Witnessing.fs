@@ -8,6 +8,7 @@ module Core.Witnessing
 
 open Core.Types.Pipeline
 open Core.Types.WitnessArtifacts
+open Alex.Dialects.Core.Types
 
 let private targetOf (platform: Core.Types.Dialects.TargetPlatform) : Alex.Target.TargetPlatform =
     match platform with
@@ -58,20 +59,25 @@ let private witnessWith
     : Result<Outcome * 'state, Refusal> =
     let layer name render =
         intermediatesDir |> Option.map (fun directory -> Core.IntermediateSinks.start directory name render) |> Option.toList
+    let portableLayer name text =
+        intermediatesDir
+        |> Option.map (fun directory -> Core.IntermediateSinks.startOptional directory name (fun () ->
+            match text with Available value -> Some value | NeedsTargetRealization -> None))
+        |> Option.toList
     let request : Alex.Generation.Request =
         { Revision = revision; Target = targetOf targetPlatform; LinkedLibraries = linkedLibraries }
     match generate request with
     | Error refusal ->
         let layers =
             if List.isEmpty refusal.Witnessed then []
-            else layer "07_output.mlir" (fun () -> Alex.Generation.serialize refusal.PointerBits refusal.ModuleName refusal.Witnessed)
+            else portableLayer "07_output.mlir" (Alex.Generation.serialize refusal.PointerBits refusal.ModuleName refusal.Witnessed)
         Error { Reason = refusal.Reason; Layers = layers }
     | Ok (witnessed: Alex.Generation.Witnessed, regions, state) ->
         // Each layer has one writer. The obligation module and the backend's MLIR
         // input are written by the stage that feeds them to a tool, not here.
         let layers =
-            layer "07_output.mlir" (fun () -> witnessed.Text)
-            @ layer "10_output.mlir" (fun () -> witnessed.Text)
+            portableLayer "07_output.mlir" witnessed.Text
+            @ portableLayer "10_output.mlir" witnessed.Text
             @ (witnessed.Constraints |> Option.map (fun artifact -> layer artifact.Name (fun () -> artifact.Text)) |> Option.defaultValue [])
         let activation =
             match targetPlatform with

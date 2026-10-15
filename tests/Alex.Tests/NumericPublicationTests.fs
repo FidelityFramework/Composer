@@ -272,4 +272,4 @@ let ``application result carriers preserve shared callable interfaces through fu
   Assert.NotEmpty witnessed.Operations
   // The verifier checks complete definitions, arguments and results together;
   // a narrow occurrence must not change the common callee's physical signature.
-  mlirOpt [ "--verify-each" ] witnessed.Text |> ignore
+  mlirOpt [ "--verify-each" ] (Alex.Tests.Fixtures.requirePortableText witnessed.Text) |> ignore

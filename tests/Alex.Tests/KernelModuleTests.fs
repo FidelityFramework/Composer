@@ -1,5 +1,11 @@
 module Alex.Tests.KernelModuleTests
 
+[<Xunit.Fact>]
+let ``AIE backend formats its target LLVM attribute without the Alex portable guard`` () =
+    let target = Alex.Dialects.Core.Types.RawMLIR "func.func private @target() attributes {llvm.emit_c_interface}"
+    let text = BackEnd.AIE.KernelRealization.formatTargetModule (Ok 64) (Some "aie") [target]
+    Xunit.Assert.Equal("module @aie {\n  func.func private @target() attributes {llvm.emit_c_interface}\n}",text)
+
 open Xunit
 open Clef.Compiler.NativeTypedTree.NativeTypes
 open Clef.Compiler.PSGSaturation.SemanticGraph.Types
@@ -148,16 +154,16 @@ let ``complete source kernel expression survives portable token and backend scal
     let witnessed,_=witness revision Core.Types.Dialects.NPU None Set.empty (Some proof) |> Result.defaultWith failwith
     let tokens=witnessed.Operations |> List.choose (function MLIROp.SpatialModule(Fidelity.PSG.SpatialModuleWitness.Kernel declaration) -> Some declaration | _ -> None)
     Assert.Equal<Fidelity.PSG.KernelModuleWitness list>([Published.mapKernelModuleWitness plan],tokens)
-    Assert.DoesNotContain("aie.device",witnessed.Text)
+    Assert.DoesNotContain("aie.device",(Alex.Tests.Fixtures.requirePortableText witnessed.Text))
     Assert.DoesNotContain(witnessed.Operations,fun operation -> match operation with MLIROp.RawMLIR _ -> true | _ -> false)
-    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] witnessed.Text |> ignore
-    let realized,_=BackEnd.AIE.KernelRealization.realize unrealizedBackendContext witnessed |> Result.defaultWith failwith
-    Assert.Contains("aie.device(npu2)",realized.Text)
-    Assert.Contains("arith."+opcode,realized.Text)
-    Assert.Contains("memref<16xi16>",realized.Text)
-    Assert.Contains("memref<16xi32>",realized.Text)
-    Assert.Contains("(%host_0: memref<64xi16>, %host_1: memref<64xi16>, %host_2: memref<64xi32>)",realized.Text)
-    let target=aieOpt realized.Text
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] (Alex.Tests.Fixtures.requirePortableText witnessed.Text) |> ignore
+    let _,targetText,_=BackEnd.AIE.KernelRealization.realize unrealizedBackendContext witnessed |> Result.defaultWith failwith
+    Assert.Contains("aie.device(npu2)",targetText)
+    Assert.Contains("arith."+opcode,targetText)
+    Assert.Contains("memref<16xi16>",targetText)
+    Assert.Contains("memref<16xi32>",targetText)
+    Assert.Contains("(%host_0: memref<64xi16>, %host_1: memref<64xi16>, %host_2: memref<64xi32>)",targetText)
+    let target=aieOpt targetText
     Assert.Contains("arith."+opcode,target)
 
 [<Theory>]

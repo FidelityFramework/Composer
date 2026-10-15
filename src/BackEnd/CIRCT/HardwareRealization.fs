@@ -9,6 +9,27 @@ open Alex.Dialects.Core.Serialize
 open Core.Types.Pipeline
 module Representation = Alex.CodeGeneration.TypeMapping
 
+/// Target payloads remain in this backend; Alex supplies only neutral frames.
+let internal formatTargetModule pointer moduleName operations =
+    let rec operationText operation =
+        match containerFrame pointer operation with
+        | Some parts -> partsText parts
+        | None ->
+            match operation with
+            | RawMLIR text -> text
+            | MmioLoad _ | MmioStore _ -> invalidOp "CIRCT MMIO target realization is not implemented for the selected backend"
+            | _ -> opToString pointer operation
+    and partsText parts =
+        parts |> List.map (function
+            | Text text -> text
+            | Children(prefix, separator, children) -> children |> List.map (fun child -> prefix + operationText child) |> String.concat separator
+            | NamedChildren(prefix, separator, arguments, children) ->
+                let body = children |> List.map (fun child -> prefix + operationText child) |> String.concat separator
+                arguments |> List.indexed |> List.rev
+                |> List.fold (fun (text:string) (ordinal,name) -> text.Replace(sprintf "%%arg%d" ordinal,sprintf "%%%s" name)) body)
+        |> String.concat ""
+    moduleFrame moduleName operations |> partsText
+
 let private moduleFor (pointer: Result<int,string>) (stepSymbol: string) (plan: HardwareModuleWitness) =
     let operations = ResizeArray<MLIROp>()
     // Names are local to this backend-created hw.module region.
@@ -105,6 +126,8 @@ let private moduleFor (pointer: Result<int,string>) (stepSymbol: string) (plan: 
     MLIROp.HWOp(HWModule(plan.Name, ports, outputPorts, List.ofSeq operations))
 
 let private declarations (input: BackEndInput) =
+    if input.Text = NeedsTargetRealization then
+        invalidOp "CIRCT MMIO target realization is not implemented for the selected backend"
     let catalog = input.Catalog |> Option.defaultWith (fun () -> invalidOp "CIRCT realization requires the current source catalog.")
     let graph = Alex.Correspondence.graph catalog.Scope
     let published = graph.Emission.Spatial
@@ -131,7 +154,7 @@ let validate (input: BackEndInput) (_context: BackEndContext) =
     try declarations input |> ignore; Ok ()
     with error -> Error("CIRCT hardware admission: " + error.Message)
 
-let realize (input: BackEndInput) : Result<BackEndInput,string> =
+let realize (input: BackEndInput) : Result<BackEndInput * string,string> =
     try
         let symbols = declarations input
         let operations = input.Operations |> List.map (function
@@ -139,9 +162,6 @@ let realize (input: BackEndInput) : Result<BackEndInput,string> =
             | MLIROp.SpatialModule(SpatialModuleWitness.Hardware plan) ->
                 moduleFor input.PointerBits symbols[plan.Site] plan
             | operation -> operation)
-        let text =
-            match input.ModuleName with
-            | Some name -> moduleToString input.PointerBits name operations
-            | None -> sprintf "module {\n%s\n}" (opsToString input.PointerBits operations "  ")
-        Ok { input with Operations = operations; Text = text }
+        let text = formatTargetModule input.PointerBits input.ModuleName operations
+        Ok ({ input with Operations = operations }, text)
     with error -> Error("CIRCT hardware realization: " + error.Message)

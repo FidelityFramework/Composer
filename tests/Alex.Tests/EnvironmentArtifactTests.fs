@@ -73,8 +73,8 @@ let private altered (input: BackEndInput) change =
     let operations = List.map rewrite input.Operations
     let definitions = catalog.Units |> List.collect _.Definitions |> List.map (fun row -> { row with Operation = rewrite row.Operation })
     let text = Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value operations
-    let catalog = Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions operations text input.WritableStorage |> good
-    { input with Operations = operations; Text = text; Catalog = Some catalog }
+    let catalog = Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions operations (Available text) input.WritableStorage |> good
+    { input with Operations = operations; Text = Available text; Catalog = Some catalog }
 
 [<Theory>]
 [<InlineData("allocation", "memory inventory is incomplete")>]

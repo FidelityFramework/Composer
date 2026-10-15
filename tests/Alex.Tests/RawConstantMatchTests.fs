@@ -84,5 +84,5 @@ let ``source normalized constant decisions retain exact full width values throug
     let revision = publish graph
     let sourceProof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
     let witnessed, _ = witness revision Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> Result.defaultWith failwith
-    let verified = Alex.Tests.Fixtures.mlirOpt ["--verify-each"] witnessed.Text
+    let verified = Alex.Tests.Fixtures.mlirOpt ["--verify-each"] (Alex.Tests.Fixtures.requirePortableText witnessed.Text)
     Assert.Contains(expected, verified)

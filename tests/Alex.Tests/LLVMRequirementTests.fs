@@ -22,7 +22,7 @@ let private context =
 
 let private input operations =
     { Operations = operations; PointerBits = Ok 64; ModuleName = Some "requirement_backend"
-      Text = moduleToString (Ok 64) "requirement_backend" operations; WritableStorage = []; Catalog = None }
+      Text = Available(moduleToString (Ok 64) "requirement_backend" operations); WritableStorage = []; Catalog = None }
 
 let private required message =
     input [MLIROp.FuncOp(FuncDef("check", [(Arg 0, TInt(IntWidth 1))], [],
@@ -73,8 +73,8 @@ let ``target realization preserves portable assertions and original ordered cond
           MLIROp.FuncOp(Return []) ]
     let original = input [collision; escapedCollision; MLIROp.FuncOp(FuncDef("ordered", [Arg 0, TInt(IntWidth 1); Arg 1, TInt(IntWidth 1); Arg 2, TInt(IntWidth 1)], [], functionBody, FuncVisibility.Public))]
     let actual = realize (selectRuntime context triple) original |> succeed
-    Assert.Contains("cf.assert %arg0", original.Text)
-    Assert.DoesNotContain("cf.assert", actual.Text)
+    Assert.Contains("cf.assert %arg0", (Alex.Tests.Fixtures.requirePortableText original.Text))
+    Assert.DoesNotContain("cf.assert", (Alex.Tests.Fixtures.renderBackendText actual))
     let body = actual.Operations |> List.pick (function MLIROp.FuncOp(FuncDef("ordered", _, _, body, _)) -> Some body | _ -> None)
     match body with
     | [MLIROp.FuncOp(FuncCall([], first, [{ SSA = Arg 0; Type = TInt(IntWidth 1) }]));
@@ -84,7 +84,7 @@ let ``target realization preserves portable assertions and original ordered cond
         Assert.NotEqual<string>("__clef_requirement_1", first)
         Assert.NotEqual<string>(first, second)
     | other -> failwithf "Target realization changed assertion order/conditions: %A" other
-    let verified = Alex.Tests.Fixtures.mlirOpt ["--verify-each"] actual.Text
+    let verified = Alex.Tests.Fixtures.mlirOpt ["--verify-each"] (Alex.Tests.Fixtures.renderBackendText actual)
     Assert.Contains("has_side_effects", verified)
     let lowered = Alex.Tests.Fixtures.mlirOpt
                       ["--verify-each"; "--pass-pipeline=builtin.module(convert-scf-to-cf,convert-cf-to-llvm,convert-arith-to-llvm,convert-func-to-llvm,reconcile-unrealized-casts)"] verified
@@ -125,7 +125,7 @@ let ``native runtime preserves exact diagnostic bytes and never reports a satisf
     Directory.CreateDirectory directory |> ignore
     try
         let source, llvm, binary = Path.Combine(directory, "runtime.mlir"), Path.Combine(directory, "runtime.ll"), Path.Combine(directory, "program")
-        File.WriteAllText(source, realized.Text)
+        File.WriteAllText(source, (Alex.Tests.Fixtures.renderBackendText realized))
         BackEnd.LLVM.Lowering.lowerToLLVM source llvm triple (Some 64) |> succeed
         BackEnd.LLVM.Codegen.compileToNative llvm binary triple Core.Types.Dialects.Console Set.empty NativeLinkOptions.Empty None |> succeed
         let exitCode, stdout, stderr = execute binary

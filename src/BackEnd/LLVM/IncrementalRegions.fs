@@ -15,9 +15,9 @@ module J = Core.JsonEncoding
 
 type ObjectReceipt = {
     Identity: string
-    Key: string
+    Key: string option
     SourceFingerprint: string
-    PortableSha256: string
+    TargetMlirSha256: string
     ObjectPath: string
     ObjectSha256: string
     BitcodePath: string
@@ -50,26 +50,26 @@ let private require condition reason = if not condition then failwith reason
 
 /// The current recipe and code remain independent of unrelated claims. Only
 /// proofs this source region consumed enter its retained-object key.
-let internal objectKey recipe (region: RegionUnit) portableHash (proofs: ProofConsumption list) =
+let internal objectKey recipe (region: RegionUnit) targetHash (proofs: ProofConsumption list) =
     let consumed =
         proofs
         |> List.map (fun proof -> encodeStrings [ proof.Claim.Identity; proof.Validity ])
         |> encodeStrings
 
-    textHash (
+    region.ContentHash |> Option.map (fun contentHash -> textHash (
         encodeStrings
             [
                 recipe
                 region.Region.Identity
                 region.Region.Fingerprint
-                region.ContentHash
-                portableHash
+                contentHash
+                targetHash
                 consumed
             ]
-    )
+    ))
 
 let internal canReuse key (proofs: ProofConsumption list) (previous: ObjectReceipt) =
-    previous.Key = key && List.forall (fun proof -> proof.Claim.Reusable) proofs
+    Option.isSome key && previous.Key = key && List.forall (fun proof -> proof.Claim.Reusable) proofs
 
 let private tools () =
     let paths = Environment.GetEnvironmentVariable("PATH") |> Option.ofObj |> Option.defaultValue "" |> _.Split(Path.PathSeparator)
@@ -153,10 +153,10 @@ let private implementation (prior: State option) (input: BackEndInput) (context:
             |> Result.bind (Lowering.realizeEntryStorage context)
             |> Result.bind (RequirementRealization.realize (RequirementRealization.selectRuntime context target)) |> need
         let objects = partition input realized catalog.Regions |> List.map (fun (region, operations) ->
-            let text = Alex.Generation.serialize input.PointerBits input.ModuleName operations
-            let portableHash = textHash text
+            let text = Lowering.renderTargetModule context input operations |> need
+            let targetHash = textHash text
             let proofs = proofConsumptions[region.Region.Identity]
-            let key = objectKey recipe region portableHash proofs
+            let key = objectKey recipe region targetHash proofs
             match prior |> Option.bind (fun state -> state.Objects.TryFind region.Region.Identity) with
             | Some previous when canReuse key proofs previous ->
                 intact previous
@@ -172,7 +172,7 @@ let private implementation (prior: State option) (input: BackEndInput) (context:
                     if region.Region.Flavor = WitnessRegionKind.Common then input.WritableStorage, revision.StaticStringPool else [], None
                 let files = Codegen.compileToObjectWithImmutable context.NativeTools llvm (Path.Combine(unitDirectory, "module.o")) target context.TargetCpu storage pool (Codegen.immutableStorage operations) |> need
                 { Identity = region.Region.Identity; Key = key; SourceFingerprint = region.Region.Fingerprint
-                  PortableSha256 = portableHash; ObjectPath = files.ObjectPath; ObjectSha256 = fileHash files.ObjectPath
+                  TargetMlirSha256 = targetHash; ObjectPath = files.ObjectPath; ObjectSha256 = fileHash files.ObjectPath
                   BitcodePath = files.BitcodePath; BitcodeSha256 = fileHash files.BitcodePath; Reused = false; Proofs = proofs })
         let combined = Path.Combine(directory, "current-regions.bc")
         Codegen.combineBitcode context.NativeTools (objects |> List.map _.BitcodePath) combined |> need
@@ -189,14 +189,15 @@ let private implementation (prior: State option) (input: BackEndInput) (context:
                 require (tools () = toolIdentities) "Region tool identities changed during realization"
                 Ok ()
             with error -> Error error.Message
-        let artifact = ArtifactProof.publishObserved input realized.Text context produce |> need
+        let targetText = Lowering.renderTargetModule context input realized.Operations |> need
+        let artifact = ArtifactProof.publishObserved input targetText context produce |> need
         List.iter intact objects
         let outputPath = match artifact with NativeBinary path -> path | _ -> failwith "Selective object backend did not return a native artifact"
         let currentIds = objects |> List.map _.Identity |> Set.ofList
         let retired = prior |> Option.map (fun state -> Set.difference (state.Objects.Keys |> Set.ofSeq) currentIds |> Set.toList) |> Option.defaultValue []
         let object (value: ObjectReceipt) =
-            J.object [ "Identity", J.text value.Identity; "Key", J.text value.Key; "SourceFingerprint", J.text value.SourceFingerprint
-                       "PortableSha256", J.text value.PortableSha256; "ObjectPath", J.text value.ObjectPath; "ObjectSha256", J.text value.ObjectSha256
+            J.object [ "Identity", J.text value.Identity; "Key", J.optional J.text value.Key; "SourceFingerprint", J.text value.SourceFingerprint
+                       "TargetMlirSha256", J.text value.TargetMlirSha256; "ObjectPath", J.text value.ObjectPath; "ObjectSha256", J.text value.ObjectSha256
                        "BitcodePath", J.text value.BitcodePath; "BitcodeSha256", J.text value.BitcodeSha256; "Reused", J.boolean value.Reused
                        "ConsumedProofs", value.Proofs |> J.list (fun proof ->
                            J.object ["Identity", J.text proof.Claim.Identity; "Validity", J.text proof.Validity

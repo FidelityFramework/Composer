@@ -70,6 +70,76 @@ open Alex.Dialects.Core.Types
 open Alex.Dialects.Core.Serialize
 open Core.Types.Pipeline
 
+/// Target-only composition. The caller supplies source validation before any
+/// unresolved access is realized; portable container grammar remains in Alex.
+let private renderOperations pointer moduleName mmioOperation operations =
+    let rec render operation =
+        match containerFrame pointer operation with
+        | Some parts -> renderParts parts
+        | None ->
+            match operation with
+            | MLIROp.MmioLoad(site, result, address, bits) ->
+                mmioOperation site bits true operation
+                let pointerWidth = pointer |> Result.defaultWith invalidOp
+                let prefix = sprintf "%%__clef_mmio_%d" (NodeId.value site)
+                sprintf "%s_address = arith.index_castui %s : index to i%d\n    %s_pointer = llvm.inttoptr %s_address : i%d to !llvm.ptr\n    %s = llvm.load volatile %s_pointer {alignment = %d : i64} : !llvm.ptr -> i%d"
+                    prefix (ssaToString address) pointerWidth prefix prefix pointerWidth
+                    (ssaToString result) prefix (bits / 8) bits
+            | MLIROp.MmioStore(site, value, address, bits) ->
+                mmioOperation site bits false operation
+                let pointerWidth = pointer |> Result.defaultWith invalidOp
+                let prefix = sprintf "%%__clef_mmio_%d" (NodeId.value site)
+                sprintf "%s_address = arith.index_castui %s : index to i%d\n    %s_pointer = llvm.inttoptr %s_address : i%d to !llvm.ptr\n    llvm.store volatile %s, %s_pointer {alignment = %d : i64} : i%d, !llvm.ptr"
+                    prefix (ssaToString address) pointerWidth prefix prefix pointerWidth
+                    (ssaToString value) prefix (bits / 8) bits
+            | MLIROp.RawMLIR text -> text // Source escapes were checked before backend realization.
+            | _ ->
+                let pending = OperationStructure.flatten [operation] |> List.exists (function MmioLoad _ | MmioStore _ -> true | _ -> false)
+                if pending then invalidOp "LLVM MMIO target realization has no portable frame for its enclosing operation"
+                opToString pointer operation
+    and renderParts parts =
+        parts |> List.map (function
+            | ContainerPart.Text text -> text
+            | Children(prefix, separator, children) -> children |> List.map (fun child -> prefix + render child) |> String.concat separator
+            | NamedChildren(prefix, separator, arguments, children) ->
+                let body = children |> List.map (fun child -> prefix + render child) |> String.concat separator
+                arguments |> List.indexed |> List.rev
+                |> List.fold (fun (text:string) (ordinal,name) -> text.Replace(sprintf "%%arg%d" ordinal,sprintf "%%%s" name)) body)
+        |> String.concat ""
+    moduleFrame moduleName operations |> renderParts
+
+/// Low-level formatter for operations already created by this backend. It grants
+/// no source, proof or execution authority and cannot realize source MMIO.
+let internal renderRealizedModule pointer moduleName operations =
+    try
+        renderOperations pointer moduleName
+            (fun _ _ _ _ -> invalidOp "Unresolved MMIO intent requires its current source access account") operations |> Ok
+    with error -> Error("LLVM target formatting: " + error.Message)
+
+/// Only the selected backend composes target leaves with portable container
+/// frames. The source input and its portable-text status remain unchanged.
+let renderTargetModule (context: BackEndContext) (source: BackEndInput) operations =
+    try
+        WitnessedInput.validate source |> Result.defaultWith invalidOp
+        let catalog = source.Catalog |> Option.defaultWith (fun () -> invalidOp "LLVM target text requires the current source catalog")
+        let revision = Alex.Correspondence.graph catalog.Scope
+        let sourceOperations = OperationStructure.flatten source.Operations
+        let mmioOperation site bits read operation =
+            let pointerWidth = source.PointerBits |> Result.defaultWith invalidOp
+            if context.TargetPointerBits <> Some pointerWidth then
+                invalidOp "LLVM target realization differs from the source-declared pointer width"
+            if not (List.contains operation sourceOperations) then
+                invalidOp "LLVM MMIO intent differs from its original witnessed operation"
+            match revision.Foreign.Mmio.TryFind site, revision.Codata.Mmio.TryFind site with
+            | Some declared, Some evidence when
+                declared.Site = site && evidence.Bits = bits && (bits = 8 || bits = 16 || bits = 32)
+                && declared.Operation = evidence.Operation
+                && declared.Operation.StartsWith((if read then "read" else "write"), System.StringComparison.Ordinal)
+                && declared.Arguments.Length = (if read then 1 else 2) -> ()
+            | _ -> invalidOp "LLVM MMIO intent lacks its exact current source access account"
+        renderOperations source.PointerBits source.ModuleName mmioOperation operations |> Ok
+    with error -> Error("LLVM target realization: " + error.Message)
+
 /// Target storage consumes the source-owned entry slot and typed intrinsic
 /// incidence. Pointer spelling exists only in this LLVM realization.
 let realizeEntryStorage (context: BackEndContext) (input: BackEndInput) =
@@ -93,14 +163,6 @@ let realizeEntryStorage (context: BackEndContext) (input: BackEndInput) =
                 | ProgramStorageShape.NativeEntry _ -> true
                 | _ -> false)
 
-        if
-            (required |> List.sort)
-            <> (declarations
-                |> List.map (fun (name, storage, _, _) -> name, storage)
-                |> List.sort)
-        then
-            refuse "the selected source inventory and typed slot declarations disagree"
-
         let reserved (name: string) =
             name.StartsWith("__clef_native_entry_slot_", System.StringComparison.Ordinal)
 
@@ -113,10 +175,7 @@ let realizeEntryStorage (context: BackEndContext) (input: BackEndInput) =
             | MLIROp.NoUnwindFunction(FuncDef(name, _, _, _, _)) -> reserved name
             | _ -> false
 
-        if operations |> List.exists escaped then
-            refuse "an unowned or escaped compiler storage placeholder was emitted"
-
-        // Solver bodies are outside native realization; flatten leaves them opaque.
+        // Reject solver-contained placeholders before interpreting module inventory.
         let rec refuseSolverStorage operation =
             match operation with
             | MLIROp.SMTOp(SMTSolver body) ->
@@ -133,6 +192,17 @@ let realizeEntryStorage (context: BackEndContext) (input: BackEndInput) =
             | _ -> ()
 
         List.iter refuseSolverStorage operations
+
+        if
+            (required |> List.sort)
+            <> (declarations
+                |> List.map (fun (name, storage, _, _) -> name, storage)
+                |> List.sort)
+        then
+            refuse "the selected source inventory and typed slot declarations disagree"
+
+        if operations |> List.exists escaped then
+            refuse "an unowned or escaped compiler storage placeholder was emitted"
 
         if declarations.IsEmpty then
             if
@@ -433,15 +503,9 @@ let realizeEntryStorage (context: BackEndContext) (input: BackEndInput) =
             then
                 refuse "a compiler storage placeholder escaped target realization"
 
-            let text =
-                match input.ModuleName with
-                | Some name -> moduleToString input.PointerBits name realized
-                | None -> sprintf "module {\n%s\n}" (opsToString input.PointerBits realized "  ")
-
             Ok
                 { input with
                     Operations = realized
-                    Text = text
                 }
     with error ->
         Error error.Message

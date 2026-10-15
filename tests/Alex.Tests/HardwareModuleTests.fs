@@ -1,5 +1,11 @@
 module Alex.Tests.HardwareModuleTests
 
+[<Xunit.Fact>]
+let ``CIRCT backend formats its target LLVM attribute without the Alex portable guard`` () =
+    let target = Alex.Dialects.Core.Types.RawMLIR "func.func private @target() attributes {llvm.emit_c_interface}"
+    let text = BackEnd.CIRCT.HardwareRealization.formatTargetModule (Ok 64) (Some "circt") [target]
+    Xunit.Assert.Equal("module @circt {\n  func.func private @target() attributes {llvm.emit_c_interface}\n}",text)
+
 open System.Diagnostics
 open Xunit
 open Clef.Compiler.NativeService
@@ -90,9 +96,9 @@ let ``source hardware contract retains reset pins and exact Step declaration`` (
     Core.Types.Pipeline.WitnessedInput.validate witnessed |> Result.defaultWith failwith
     let plans = witnessed.Operations |> List.choose (function MLIROp.SpatialModule(Fidelity.PSG.SpatialModuleWitness.Hardware value) -> Some value | _ -> None)
     Assert.Equal<Fidelity.PSG.HardwareModuleWitness list>([Published.mapHardwareModuleWitness plan],plans)
-    Assert.DoesNotContain("seq.compreg",witnessed.Text)
-    let realized = BackEnd.CIRCT.HardwareRealization.realize witnessed |> Result.defaultWith failwith
-    let checkedText = circtOpt realized.Text
+    Assert.DoesNotContain("seq.compreg",(Alex.Tests.Fixtures.requirePortableText witnessed.Text))
+    let realized, targetText = BackEnd.CIRCT.HardwareRealization.realize witnessed |> Result.defaultWith failwith
+    let checkedText = circtOpt targetText
     Assert.Contains("seq.initial",checkedText)
     Assert.Contains("seq.compreg",checkedText)
     Assert.Contains("hw.instance",checkedText)
