@@ -239,6 +239,8 @@ let prepareClosedCallbacks (input: BackEndInput) =
                 | MLIROp.FuncOp(FuncConstant(result, _, _)) -> result <> token
                 | MLIROp.ArithOp(ArithOp.ConstI(result, _, _)) -> result <> token
                 | MLIROp.ArithOp(ArithOp.ConstF(result, _, _)) -> result <> token
+                | MLIROp.ArithOp(ArithOp.ExtUI(result, operand, TInt _, TInt _)) ->
+                    result <> token && operand <> token
                 | MLIROp.FuncOp(FuncCall(results, _, arguments)) ->
                     results @ arguments |> List.forall (fun value -> value.SSA <> token)
                 | MLIROp.FuncOp(Return values) -> values |> List.forall (fun value -> value.SSA <> token)
