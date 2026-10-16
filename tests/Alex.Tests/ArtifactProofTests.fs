@@ -856,7 +856,7 @@ let private scalar=lazy(checkProgram "    7\n")
 /// The source owner's exact receiving declarations and Some/None construction
 /// are checked through Composer's existing platform fixture, then published.
 /// No optional native operation or source fact is manufactured here.
-let private publishedOptionalProgram absence alias present applications =
+let private publishedOptionalProgramWith transform absence alias present applications =
     let source = """module ReceivingCallback
 type Signedness = Signed | Unsigned
 type TypeRef = Integer of Signedness * int | Void | Entry of string
@@ -896,7 +896,7 @@ let main _ =
                 File.ReadAllText file, file)
             source.Replace("let callback (_unused: int) = 7", contract + "let callback (_unused: int) = 7"), units
         else source, []
-    let checkedSource = MemoryWitnessTests.checkMemoryWriteProgramWithSources additional source "receiving-callback.clef"
+    let checkedSource = MemoryWitnessTests.checkMemoryWriteProgramWithSources additional (transform source) "receiving-callback.clef"
     if absence then
         Assert.False(Clef.Compiler.NativeService.hasErrors checkedSource, sprintf "%A" checkedSource.Diagnostics)
     else
@@ -908,6 +908,9 @@ let main _ =
     Assert.Empty(Fidelity.PSG.Integrity.check revision)
     Assert.Empty revision.Edges
     revision
+
+let private publishedOptionalProgram absence alias present applications =
+    publishedOptionalProgramWith id absence alias present applications
 
 let private publishedOptionalFixtureWith absence alias present =
     let revision = publishedOptionalProgram absence alias present None
@@ -1072,6 +1075,28 @@ let private mixedOptionalFixtures =
                 + "    0"
             publishedOptionalProgram true false true (Some body) |> witnessOptional))
     |> Map.ofList
+
+let private sharedOptionalSomeFixtures =
+    [false; true] |> List.map (fun alias -> alias, lazy (
+        let pair (source: string) =
+            let lines = source.Split('\n')
+            let scope = lines |> Array.find (fun line -> line.StartsWith("let scope:"))
+            let invocation = lines |> Array.find (fun line -> line.StartsWith("let invocation:"))
+            let second =
+                scope.Replace("let scope:", "let scope2:").Replace("Parameter = \"callback\"", "Parameter = \"other\"") + "\n"
+                + invocation.Replace("let invocation:", "let invocation2:").Replace("Parameter = 0", "Parameter = 1")
+                    .Replace("ReceivingCallback.scope\"", "ReceivingCallback.scope2\"")
+                    .Replace("Identity = \"receiving-test\"", "Identity = \"receiving-second-test\"")
+                    .Replace("Version = \"v1\"", "Version = \"second-v1\"")
+                    .Replace("Source = \"declared-source-fixture\"", "Source = \"declared-second-fixture\"")
+            source.Replace("(callback: option<FnPtr<int -> int>>) : unit", "(callback: option<FnPtr<int -> int>>) (other: option<FnPtr<int -> int>>) : unit")
+                .Replace("Entry \"ReceivingCallback.invocation\"; PassBy = Value } |]", "Entry \"ReceivingCallback.invocation\"; PassBy = Value }; { Name = \"other\"; Type = Entry \"ReceivingCallback.invocation2\"; PassBy = Value } |]")
+                .Replace("let callback (_unused: int) = 7", second + "\nlet callback (_unused: int) = 7")
+        let body =
+            "    let present = Some (FnPtr.ofFunction callback)\n"
+            + (if alias then "    let selected = present\n    receive selected selected\n" else "    receive present present\n")
+            + "    0"
+        publishedOptionalProgramWith pair false false true (Some body) |> witnessOptional)) |> Map.ofList
 
 [<Theory>]
 [<InlineData(true, false)>]
@@ -1751,6 +1776,124 @@ let ``mixed optional source plans share one complete token and receiving invento
     BackEnd.LLVM.ArtifactProof.validateOptionalEntryObservedClaims source typedCallbacks
         (Array.toList observedCallbacks) (Array.toList observedCallbacks) typedAbsences
         (Array.toList observedAbsences) (Array.toList observedAbsences) |> good
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``shared optional Some retains each ordinal activation with one formation and token`` alias =
+    let nodeValue (Fidelity.PSG.NodeId value) = value
+    let input, source = sharedOptionalSomeFixtures[alias].Value
+    let revision = Alex.Correspondence.graph input.Catalog.Value.Scope
+    let models = revision.Obligations |> List.choose (fun claim ->
+        match claim.Body with
+        | Fidelity.PSG.ObligationBody.OptionalEntryArgumentConversion model -> Some(claim, model)
+        | _ -> None) |> List.sortBy (snd >> _.Parameter)
+    Assert.Equal(2, models.Length)
+    Assert.Equal<int list>([0; 1], models |> List.map (snd >> _.Parameter))
+    Assert.Single(models |> List.map (snd >> _.Formation) |> List.distinct) |> ignore
+    Assert.Single(models |> List.map (snd >> _.Construction) |> List.distinct) |> ignore
+    Assert.Equal(2, models |> List.map (snd >> _.Invocation) |> List.distinct |> List.length)
+    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input
+    Assert.Empty absences
+    let typed = BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls callbacks
+    Assert.Equal(2, typed.Length)
+    Assert.Single(typed |> List.map (fun (_, _, _, call) -> call.Site, call.Position) |> List.distinct) |> ignore
+    let _, _, symbol, first = typed.Head
+    input.Operations |> OperationStructure.flatten |> List.filter (function
+        | MLIROp.FuncOp(FuncDef(name, _, _, _, _)) -> name = symbol
+        | _ -> false) |> Assert.Single |> ignore
+    input.Operations |> OperationStructure.flatten |> List.filter (function
+        | MLIROp.OptionalEntryCall(site, _, _, _) -> site = first.Site
+        | _ -> false) |> Assert.Single |> ignore
+    let integer: BackEnd.LLVM.EnvironmentLLVM.MemoryType = {Kind = 8; IntegerBits = Some 64; Spelling = "i64"}
+    let pointer: BackEnd.LLVM.EnvironmentLLVM.MemoryType = {Kind = 12; IntegerBits = None; Spelling = "ptr"}
+    let voidType: BackEnd.LLVM.EnvironmentLLVM.MemoryType = {Kind = 0; IntegerBits = None; Spelling = "void"}
+    let receiving: BackEnd.LLVM.EnvironmentLLVM.Instruction =
+        { Index = 4; Block = 0; Opcode = 45; Bits = 0; Alignment = 0
+          Operands = [BackEnd.LLVM.EnvironmentLLVM.Global symbol; BackEnd.LLVM.EnvironmentLLVM.Global symbol]
+          Callee = Some first.Receiver; CallTarget = Some(BackEnd.LLVM.EnvironmentLLVM.Global first.Receiver)
+          BranchCondition = None; PhiIncoming = []; MemoryType = None; AddressSpace = None; InBounds = None; Comparison = None
+          CallSignature = Some {Parameters = [pointer; pointer]; Result = voidType; CallingConvention = 0u; Variadic = false} }
+    let fn name parameters result instructions: BackEnd.LLVM.EnvironmentLLVM.Function =
+        { Symbol = name; ParameterCount = List.length parameters; Parameters = parameters; Result = result
+          CallingConvention = 0u; Variadic = false; Blocks = 1; Instructions = instructions; ControlFlow = [] }
+    let image: BackEnd.LLVM.EnvironmentLLVM.Image =
+        { Sha256 = "shared-optional-observer-projection"; DataLayout = "e-m:e-p:64:64-i64:64-n8:16:32:64-S128"
+          Functions = [fn symbol [integer] integer []; fn first.Caller [] voidType [receiving]]
+          GlobalReferences = []; ByteGlobals = []; PointerGlobals = []; StructureLayouts = []; RequestedResourceLayouts = [] }
+    let observed, absent = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences
+    Assert.Empty absent
+    Assert.Equal(2, observed.Length)
+    for claim, model in models do
+        let invocation = revision.Emission.Boundary.CallbackInvocations[model.Invocation]
+        let evidence = observed |> Array.filter (fun row -> row.Invocation = nodeValue model.Invocation) |> Assert.Single
+        let call = Assert.Single evidence.Calls
+        Assert.Equal(model.Parameter, call.Parameter)
+        Assert.Equal(Some(1, claim.Id), call.OptionalConversion)
+        Assert.Equal(nodeValue invocation.Import, evidence.Import)
+        Assert.Equal(nodeValue invocation.Formal, evidence.Formal)
+        Assert.Equal(nodeValue invocation.Scope, evidence.Scope)
+        Assert.Equal(invocation.Contract.Hypothesis, evidence.Hypothesis)
+        let consumed = input.Catalog.Value.Regions |> List.collect _.ConsumedClaims |> List.filter (fun row -> row.Identity = claim.Id) |> Assert.Single
+        Assert.Equal(Some invocation.Contract.Hypothesis.Identity, consumed.HypothesisIdentity)
+        Assert.False consumed.Reusable
+    Assert.Equal(2, observed |> Array.map _.Hypothesis |> Array.distinct |> Array.length)
+    let memory = callbacks |> List.collect BackEnd.LLVM.EnvironmentArtifacts.closedCallbackMemory |> List.distinct
+    Assert.Equal(3, memory.Length)
+    let actual = input.Operations |> OperationStructure.flatten |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
+    Assert.Equal<MemRefOp list>(List.sort actual, List.sort memory)
+    BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+    BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source typed [] |> good
+    BackEnd.LLVM.ArtifactProof.validateOptionalEntryObservedClaims source typed (Array.toList observed) (Array.toList observed) [] [] [] |> good
+    // A clean representative permutation changes no citizen or invocation use.
+    let formation = (snd models.Head).Formation
+    let entry = revision.Emission.Boundary.ClosedEntries[formation]
+    let other = models |> List.map (snd >> _.Invocation) |> List.find ((<>) entry.Invocation)
+    let boundary = {revision.Emission.Boundary with ClosedEntries = revision.Emission.Boundary.ClosedEntries.Add(formation, {entry with Invocation = other})}
+    let swapped = {revision with Emission = {revision.Emission with Boundary = boundary}}
+    Assert.Empty(Fidelity.PSG.Integrity.check swapped)
+    Assert.Equal<Map<Fidelity.PSG.NodeId, Fidelity.PSG.ObligationInfo>>(revision.CurrentClaims, swapped.CurrentClaims)
+    let alternate, _ = witnessOptional swapped
+    Assert.Equal<MLIROp list>(input.Operations, alternate.Operations)
+    let alternateCallbacks, alternateAbsences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries alternate
+    let alternateObserved, _ = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image alternateCallbacks alternateAbsences
+    Assert.Equal<BackEnd.LLVM.EnvironmentArtifacts.ClosedCallbackEvidence list>(
+        observed |> Array.toList |> List.sortBy _.Invocation,
+        alternateObserved |> Array.toList |> List.sortBy _.Invocation)
+    Assert.Equal<MemRefOp list>(memory, alternateCallbacks |> List.collect BackEnd.LLVM.EnvironmentArtifacts.closedCallbackMemory |> List.distinct)
+    BackEnd.LLVM.ArtifactProof.prepare alternate |> good |> ignore
+
+[<Theory>]
+[<InlineData("invocation", "Optional native-entry boundary conversion requires target-pathway authority; this consumer does not admit it.")>]
+[<InlineData("abi", "Environment artifact correspondence: Shared optional callback invocation disagrees with its common native ABI or extent.")>]
+[<InlineData("extent", "Environment artifact correspondence: Optional callback changed its exact per-use invocation, import or ordinal.")>]
+let ``shared optional Some refuses borrowed invocation incompatible ABI or retirement context`` defect reason =
+    let input, _ = sharedOptionalSomeFixtures[false].Value
+    let catalog = input.Catalog.Value
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let claims = revision.CurrentClaims |> Map.toList |> List.choose (fun (id, claim) ->
+        match claim.Body with
+        | Fidelity.PSG.ObligationBody.OptionalEntryArgumentConversion model -> Some(id, claim, model)
+        | _ -> None) |> List.sortBy (fun (_, _, model) -> model.Parameter)
+    let _, _, first = claims[0]
+    let id, claim, second = claims[1]
+    let changed =
+        if defect = "invocation" then
+            let claim = {claim with Body = Fidelity.PSG.ObligationBody.OptionalEntryArgumentConversion {second with Invocation = first.Invocation}}
+            {revision with CurrentClaims = revision.CurrentClaims.Add(id, claim)
+                           Obligations = revision.Obligations |> List.map (fun old -> if old.Id = claim.Id then claim else old)}
+        else
+            let invocation = revision.Emission.Boundary.CallbackInvocations[second.Invocation]
+            let invocation =
+                if defect = "abi" then {invocation with Signature = {invocation.Signature with Parameters = [Fidelity.PSG.BoundaryScalar.Integer(32, true)]}}
+                else {invocation with Extent = Fidelity.PSG.BoundaryCallbackExtent.ProcessExit(None, 0)}
+            let boundary = {revision.Emission.Boundary with CallbackInvocations = revision.Emission.Boundary.CallbackInvocations.Add(second.Invocation, invocation)}
+            {revision with Emission = {revision.Emission with Boundary = boundary}}
+    let changed = {input with Catalog = Some {catalog with Scope = Alex.Correspondence.beginWholeGraphWitness changed}}
+    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changed |> ignore)
+    Assert.Equal(reason, error.Message)
+    Assert.Equal<MLIROp list>(input.Operations, changed.Operations)
+    Assert.Equal(input.Text, changed.Text)
 
 [<Theory>]
 [<InlineData("swap", "Closed callback lowered receiving operand changed its original code identity or ordinal.")>]

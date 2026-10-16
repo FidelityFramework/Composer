@@ -203,9 +203,46 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
 
     boundary.ClosedEntries
     |> Map.toList
-    |> List.map (fun (formation, entry) ->
+    |> List.collect (fun (formation, entry) ->
+        let optionalUses =
+            boundary.Calls.Values |> Seq.collect (fun call ->
+                call.Arguments |> List.mapi (fun ordinal operand -> ordinal, operand)
+                |> List.choose (fun (ordinal, operand) ->
+                    match operand.OptionalEntry with
+                    | Some selected when selected.Formation = Some formation ->
+                        let _, _, model =
+                            BoundaryAbi.optionalEntryConversionAt graph call ordinal operand
+                            |> Result.defaultWith invalidOp
+                        let invocation = boundary.CallbackInvocations[model.Invocation]
+                        require (model.Formation = formation && model.Call = call.Site && invocation.Identity = model.Invocation
+                                 && model.Parameter = ordinal && invocation.Parameter = ordinal
+                                 && invocation.Import = call.Import && invocation.Formal = operand.Formal
+                                 && invocation.Extent = BoundaryCallbackExtent.DuringCall)
+                            "Optional callback changed its exact per-use invocation, import or ordinal."
+                        Some(model.Invocation, (call.Site, ordinal))
+                    | _ -> None)) |> Seq.toList
+        let plainUse =
+            boundary.Calls.Values |> Seq.exists (fun call ->
+                call.Arguments |> List.exists (fun operand ->
+                    operand.OptionalEntry.IsNone && entry.Transport.Contains operand.Actual
+                    && (match operand.Abi with BoundaryScalar.Entry _ -> true | _ -> false)))
+        if optionalUses.IsEmpty || plainUse then
+            require (optionalUses |> List.forall (fst >> (=) entry.Invocation))
+                "A non-optional closed callback cannot share different receiving invocation contracts."
+            [formation, entry, entry.Invocation, None]
+        else
+            let witness = boundary.CallbackInvocations[entry.Invocation]
+            require (witness.Extent = BoundaryCallbackExtent.DuringCall && entry.Registrations.IsEmpty)
+                "Shared optional callback requires its common during-call ABI witness."
+            optionalUses |> List.groupBy fst |> List.map (fun (identity, uses) ->
+                let invocation = boundary.CallbackInvocations[identity]
+                require (invocation.Signature = witness.Signature
+                         && invocation.Extent = BoundaryCallbackExtent.DuringCall)
+                    "Shared optional callback invocation disagrees with its common native ABI or extent."
+                formation, entry, identity, Some(uses |> List.map snd |> Set.ofList)))
+    |> List.map (fun (formation, entry, invocationIdentity, optionalUses) ->
         let invocation =
-            boundary.CallbackInvocations.TryFind entry.Invocation
+            boundary.CallbackInvocations.TryFind invocationIdentity
             |> need "Closed callback lacks its receiving contract."
 
         let imported =
@@ -425,7 +462,8 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
             boundary.Calls
             |> Map.toList
             |> List.choose (fun (site, call) ->
-                if call.Import <> invocation.Import then
+                if call.Import <> invocation.Import
+                   || (optionalUses |> Option.exists (fun uses -> not (uses.Contains(site, invocation.Parameter)))) then
                     None
                 else
                     let argument =
@@ -437,7 +475,7 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                         None
                     else
                         require
-                            (argument.Abi = BoundaryScalar.Entry entry.Invocation)
+                            (argument.Abi = BoundaryScalar.Entry invocation.Identity)
                             "Closed callback receiving operand changed its source contract."
 
                         let conversion, code =
@@ -447,7 +485,9 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                                 let selected, claim, model =
                                     BoundaryAbi.optionalEntryConversionAt graph call invocation.Parameter argument
                                     |> Result.defaultWith invalidOp
-                                require (model.Formation = formation && selected.Formation = Some formation)
+                                require (model.Formation = formation && selected.Formation = Some formation
+                                         && model.Invocation = invocation.Identity && model.Call = site
+                                         && model.Parameter = invocation.Parameter && invocation.Import = call.Import)
                                     "Optional callback changed its retained source formation."
                                 optionalToken call argument model
                                 Some(selected.CaseOrdinal, claim.Id), originalCode
@@ -530,7 +570,7 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
             Formation = formation
             Declaration = entry.Declaration
             Implementation = entry.Implementation
-            Invocation = entry.Invocation
+            Invocation = invocation.Identity
             Import = invocation.Import
             Formal = invocation.Formal
             Scope = invocation.Scope
@@ -618,6 +658,23 @@ let private closedCallbackEvidence (image: EnvironmentLLVM.Image)
     let exact bits (actual: EnvironmentLLVM.MemoryType) =
         actual.Kind = 8 && actual.IntegerBits = Some bits
 
+    // Invocation groups share one code address. Count every native use once
+    // against the complete formation inventory, retaining separate activations.
+    plans |> List.groupBy _.Formation |> List.iter (fun (_, shared) ->
+        let symbol = shared.Head.Symbol
+        require (shared |> List.forall (fun plan -> plan.Symbol = symbol))
+            "Shared closed callback changed its original code symbol."
+        let uses =
+            image.Functions |> List.collect (fun fn ->
+                fn.Instructions |> List.choose (fun row ->
+                    if List.contains (EnvironmentLLVM.Global symbol) row.Operands then Some(fn.Symbol, row.Index)
+                    else None))
+        let expected =
+            shared |> List.collect (fun plan -> plan.Calls)
+            |> List.map (fun call -> call.Caller, observed[call].Index) |> List.distinct
+        require (List.sort uses = List.sort expected)
+            "Closed callback code address has an unaccounted lowered use.")
+
     plans
     |> List.map (fun plan ->
         let implementation = functionAt plan.Symbol
@@ -653,24 +710,6 @@ let private closedCallbackEvidence (image: EnvironmentLLVM.Image)
                         "Process-exit callback lowered registration changed its signed32 result carrier."
 
                     { source with Position = row.Index })
-
-        let uses =
-            image.Functions
-            |> List.collect (fun fn ->
-                fn.Instructions
-                |> List.choose (fun row ->
-                    if List.contains (EnvironmentLLVM.Global plan.Symbol) row.Operands then
-                        Some(fn.Symbol, row.Index)
-                    else
-                        None))
-
-        require
-            (uses |> List.sort =
-                (calls
-                 |> List.map (fun call -> call.Caller, call.Position)
-                 |> List.distinct
-                 |> List.sort))
-            "Closed callback code address has an unaccounted lowered use."
 
         {
             Formation = NodeId.value plan.Formation

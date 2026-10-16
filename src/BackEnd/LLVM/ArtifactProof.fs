@@ -394,7 +394,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         nativeEntry |> Option.iter (EnvironmentArtifacts.nativeEntryMemory >> List.iter expectedMemory.Add)
         snapshot |> Option.iter (EnvironmentArtifacts.snapshotMemory >> List.iter expectedMemory.Add)
         writableBuffer |> Option.iter (EnvironmentArtifacts.writableBufferMemory >> List.iter expectedMemory.Add)
-        closedCallbacks |> List.collect EnvironmentArtifacts.closedCallbackMemory |> List.iter expectedMemory.Add
+        closedCallbacks |> List.collect EnvironmentArtifacts.closedCallbackMemory |> List.distinct |> List.iter expectedMemory.Add
         optionalAbsences |> List.collect EnvironmentArtifacts.optionalAbsenceMemory |> List.distinct |> List.iter expectedMemory.Add
         let actualMemory=all |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
         let remaining=ResizeArray<MemRefOp>(expectedMemory)
