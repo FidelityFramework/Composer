@@ -312,9 +312,9 @@ let private resourceRenderer (context: BackEndContext) (source: BackEndInput) =
             sprintf "// exact immutable resource alias %d from %d" (NodeId.value site) (NodeId.value row.Source)
         | _ -> refuse "an unsupported operation requested resource realization"
 
-/// Realize only the source-selected Some code value. The Option actual and
-/// per-use citizen remain explicit in the original neutral operation.
-let private optionalEntryRenderer (context: BackEndContext) (source: BackEndInput) operation =
+/// Realize the source-selected code or absence. The Option actual and per-use
+/// citizen remain explicit in the original neutral operation.
+let internal optionalEntryRenderer (context: BackEndContext) (source: BackEndInput) operation =
     let refuse reason = invalidOp ("LLVM optional entry realization: " + reason)
     let catalog = source.Catalog |> Option.defaultWith (fun () -> refuse "the current source catalog is absent")
     let revision = Alex.Correspondence.graph catalog.Scope
@@ -356,30 +356,40 @@ let private optionalEntryRenderer (context: BackEndContext) (source: BackEndInpu
         let expectedSlots =
             call.Arguments |> List.mapi (fun ordinal operand ->
                 operand.OptionalEntry |> Option.map (fun _ ->
-                    let selected, _, model = BoundaryAbi.optionalEntryConversionAt revision call ordinal operand |> Result.defaultWith refuse
-                    ordinal, selected, model)) |> List.choose id
+                    match operand.OptionalEntry.Value.CaseOrdinal with
+                    | 0 ->
+                        let selected, _, model, _ = BoundaryAbi.optionalEntryAbsenceConversionAt revision call ordinal operand |> Result.defaultWith refuse
+                        ordinal, selected, Choice2Of2 model
+                    | _ ->
+                        let selected, _, model = BoundaryAbi.optionalEntryConversionAt revision call ordinal operand |> Result.defaultWith refuse
+                        ordinal, selected, Choice1Of2 model)) |> List.choose id
         if expectedSlots.IsEmpty || List.map (fun (ordinal, _, _) -> ordinal) expectedSlots <> List.map _.Ordinal slots then
             refuse "the optional slot inventory differs from the exact original receiver ordinals"
         let converted =
             List.zip expectedSlots slots |> List.map (fun ((ordinal, selected, model), slot) ->
                 let operand = call.Arguments[ordinal]
                 let originalValue = arguments[ordinal]
-                let _, symbol, signature =
-                    Alex.Patterns.FunctionPointerPatterns.closedFunctionAddress revision model.Formation |> Result.defaultWith refuse
-                let constants = original |> List.choose (function
-                    | MLIROp.FuncOp(FuncConstant(ssa, name, ty)) when
-                        ssa = slot.Code.SSA && name = symbol && ty = signature -> Some ssa
-                    | _ -> None)
                 if slot.CaseOrdinal <> selected.CaseOrdinal || slot.Claim <> selected.Obligation
-                   || slot.Code.Type <> signature || constants.Length <> 1
                    || operand.Adaptation.IsSome
                    || originalValue.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision operand.Actual then
                     refuse "the optional slot changed its exact case, citizen, Option operand or canonical closed code"
                 let name = sprintf "%%__clef_optional_%d_%d" (NodeId.value site) ordinal
-                // The existing native-entry slot pathway uses this same stock
-                // function-to-pointer materialization before dialect conversion.
-                ordinal, name, sprintf "%s = builtin.unrealized_conversion_cast %s : %s to !llvm.ptr"
-                                    name (ssaToString slot.Code.SSA) (typeToString source.PointerBits signature))
+                let text =
+                    match model, slot.CaseOrdinal, slot.Code with
+                    | Choice1Of2 model, 1, Some code ->
+                        let _, symbol, signature =
+                            Alex.Patterns.FunctionPointerPatterns.closedFunctionAddress revision model.Formation |> Result.defaultWith refuse
+                        let constants = original |> List.choose (function
+                            | MLIROp.FuncOp(FuncConstant(ssa, target, ty)) when
+                                ssa = code.SSA && target = symbol && ty = signature -> Some ssa
+                            | _ -> None)
+                        if code.Type <> signature || constants.Length <> 1 then
+                            refuse "the optional slot changed its canonical closed code"
+                        sprintf "%s = builtin.unrealized_conversion_cast %s : %s to !llvm.ptr"
+                            name (ssaToString code.SSA) (typeToString source.PointerBits signature)
+                    | Choice2Of2 _, 0, None -> sprintf "%s = llvm.mlir.zero : !llvm.ptr" name
+                    | _ -> refuse "the optional slot code presence differs from its exact case and source-plan body"
+                ordinal, name, text)
         call.Arguments |> List.mapi (fun ordinal operand -> ordinal, operand)
         |> List.iter (fun (ordinal, operand) ->
             if operand.OptionalEntry.IsNone && arguments[ordinal].Type <> BoundaryAbi.scalarTypeIn boundary operand.Abi then

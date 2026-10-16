@@ -6,7 +6,7 @@ open Fidelity.PSG
 open Alex.Dialects.Core.Types
 open Core.Types.Pipeline
 
-/// Only a current Some source plan may reach target realization. Its source
+/// Only a current per-use source plan may reach target realization. Its source
 /// receipt alone never fulfills the corresponding native conversion claim.
 let internal validateEntryArguments (revision: Revision) =
     revision.Emission.Boundary.Calls.Values
@@ -17,6 +17,7 @@ let internal validateEntryArguments (revision: Revision) =
             state |> Result.bind (fun () ->
                 match operand.OptionalEntry with
                 | None -> Ok()
+                | Some selected when selected.CaseOrdinal = 0 -> BoundaryAbi.optionalEntryAbsenceConversionAt revision call ordinal operand |> Result.map ignore
                 | Some _ -> BoundaryAbi.optionalEntryConversionAt revision call ordinal operand |> Result.map ignore)) state) (Ok())
 
 /// The selected backend's finite writable ABI profiles. Source ordinals and

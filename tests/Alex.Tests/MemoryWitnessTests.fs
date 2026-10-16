@@ -197,7 +197,7 @@ let checkMemoryProgram source path = checkMemoryProgramWithRepresentations [] so
 
 /// The artifact snapshot controls extend this fixture's declared memory authority
 /// with the same explicit Linux write contract used by the source borrow owner.
-let checkMemoryWriteProgram source path =
+let checkMemoryWriteProgramWithSources (additional: (string * string) list) source path =
     let platform = { memoryPlatform with RuntimeModel = Some RuntimeModel.Libc }
     let authority =
         (memoryAuthority platform)
@@ -210,8 +210,22 @@ let checkMemoryWriteProgram source path =
         match Clef.Compiler.NativeService.parseStringWithDefaults text file with
         | Clef.Compiler.NativeService.ParseSuccess input -> input
         | Clef.Compiler.NativeService.ParseError errors -> failwithf "Memory-write source did not parse: %A" errors
-    Clef.Compiler.NativeService.checkParsedInputsWithPlatform
-        [parse authority "memory-authority.clef"; parse source path] (Some platform)
+    let applicationPath file =
+        if additional.IsEmpty then file
+        else Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, file)).Replace('\\', '/')
+    let authorityPath, sourcePath = applicationPath "memory-authority.clef", applicationPath path
+    let platform =
+        if additional.IsEmpty then platform
+        else {platform with PlatformSourcePaths = Set.singleton authorityPath}
+    let inputs = (additional |> List.map (fun (text, file) -> parse text file))
+                 @ [parse authority authorityPath; parse source sourcePath]
+    if additional.IsEmpty then
+        Clef.Compiler.NativeService.checkParsedInputsWithPlatform inputs (Some platform)
+    else
+        let owned = Set.ofList [authorityPath; sourcePath]
+        Clef.Compiler.NativeService.checkParsedInputsWithPlatformAndSources inputs (Some platform) owned
+
+let checkMemoryWriteProgram source path = checkMemoryWriteProgramWithSources [] source path
 
 let private checkedPrograms =
     programs |> List.map (fun (name, source) -> name, lazy (

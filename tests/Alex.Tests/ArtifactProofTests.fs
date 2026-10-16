@@ -110,6 +110,7 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
             RuntimeSnapshots = [||]
             LoweredSnapshots = [||]
             ClosedCallbacks = [||]
+            OptionalAbsences = [||]
             NativeEntries =
                 if conditional then
                     let first: BackEnd.LLVM.EnvironmentArtifacts.NativeEntryLoweredEvidence =
@@ -855,7 +856,7 @@ let private scalar=lazy(checkProgram "    7\n")
 /// The source owner's exact receiving declarations and Some/None construction
 /// are checked through Composer's existing platform fixture, then published.
 /// No optional native operation or source fact is manufactured here.
-let private publishedOptionalFixture present =
+let private publishedOptionalFixtureWith absence alias present =
     let source = """module ReceivingCallback
 type Signedness = Signed | Unsigned
 type TypeRef = Integer of Signedness * int | Void | Entry of string
@@ -880,11 +881,25 @@ let main _ =
     0
 """
     let source = source.Replace("OPTIONAL_ACTUAL", if present then "Some (FnPtr.ofFunction callback)" else "None")
-    let checkedSource = MemoryWitnessTests.checkMemoryWriteProgram source "receiving-callback.clef"
-    let errors = checkedSource.Diagnostics |> List.filter (fun diagnostic ->
-        Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity diagnostic =
-            Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
-    Assert.Empty errors
+    let source =
+        if alias then source.Replace("    receive (None)", "    let entry: option<FnPtr<int -> int>> = None\n    receive entry")
+        else source
+    let source, additional =
+        if absence then
+            let contract = "let absence: Expr<BAREWire.Descriptors.CallbackAbsenceContract> = <@ { BAREWire.Descriptors.CallbackAbsenceContract.Binding = \"ReceivingCallback.receive\"; Parameter = 0; Hypothesis = { BAREWire.Descriptors.ExternalExecutionHypothesis.Identity = \"receiving-absence\"; Version = \"v1\"; Source = \"declared-absence-fixture\" } } @>\n"
+            let units = ["Hardware/Descriptors.fs"; "Descriptors/Bindings.fs"] |> List.map (fun relative ->
+                let file = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../../BAREWire/src", relative))
+                File.ReadAllText file, file)
+            source.Replace("let callback (_unused: int) = 7", contract + "let callback (_unused: int) = 7"), units
+        else source, []
+    let checkedSource = MemoryWitnessTests.checkMemoryWriteProgramWithSources additional source "receiving-callback.clef"
+    if absence then
+        Assert.False(Clef.Compiler.NativeService.hasErrors checkedSource, sprintf "%A" checkedSource.Diagnostics)
+    else
+        let errors = checkedSource.Diagnostics |> List.filter (fun diagnostic ->
+            Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity diagnostic =
+                Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
+        Assert.Empty errors
     let revision = Fixtures.publish checkedSource.Graph
     Assert.Empty(Fidelity.PSG.Integrity.check revision)
     Assert.Empty revision.Edges
@@ -902,12 +917,23 @@ let main _ =
             Assert.Equal(account.Formation.Value, model.Formation)
             Assert.Contains(selection.Id, revision.ObligationQuery)
         | other -> failwithf "Some did not retain its finite source-plan claim: %A" other
+    elif absence then
+        match selection.Body with
+        | Fidelity.PSG.ObligationBody.OptionalEntryAbsenceArgumentConversion model ->
+            Assert.Equal(call.Site, model.Call)
+            Assert.Equal(0, model.SourceCase)
+            Assert.True(account.Payload.IsNone && account.Formation.IsNone)
+            Assert.Equal(model.Absence, revision.Emission.Boundary.CallbackAbsences[model.Absence].Quote)
+            Assert.Contains(selection.Id, revision.ObligationQuery)
+        | other -> failwithf "None did not retain its finite absence source-plan claim: %A" other
     else
         Assert.DoesNotContain(selection.Id, revision.ObligationQuery)
     let ready = revision.Obligations |> List.filter (fun info -> match info.Body with Fidelity.PSG.ObligationBody.Pending _ -> false | _ -> true)
     Assert.NotEmpty ready
     for info in ready do Assert.Contains(info.Id, revision.ObligationQuery)
     revision, call, operand, account, ready
+
+let private publishedOptionalFixture present = publishedOptionalFixtureWith false false present
 
 let private absentOptional = lazy (publishedOptionalFixture false)
 let private presentOptional = lazy (publishedOptionalFixture true)
@@ -1006,8 +1032,7 @@ let ``Pending blocks generic discharge and artifact readiness before receipts or
             | Error reason -> Assert.Contains("remains Pending; native emission and execution require discharge", reason)
             | Ok () -> failwith "Pending became vacuously discharged before native consumers."
 
-let private witnessedOptionalSome = lazy (
-    let revision, _, _, _, _ = pendingCensusFixture true
+let private witnessOptional revision =
     let source = Core.ProofDispatch.dischargeSource revision None |> good
     let selected =
         Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None Set.empty (Some source) None
@@ -1016,7 +1041,45 @@ let private witnessedOptionalSome = lazy (
     let catalog = input.Catalog.Value
     let proof = catalog.Proof.Value
     let mlir = Core.ProofDispatch.dischargeMlir proof None |> good
-    {input with Catalog = Some {catalog with Proof = Some {proof with Mlir = Some mlir}}}, source)
+    {input with Catalog = Some {catalog with Proof = Some {proof with Mlir = Some mlir}}}, source
+
+let private witnessedOptionalSome = lazy (
+    let revision, _, _, _, _ = pendingCensusFixture true
+    witnessOptional revision)
+
+let private witnessedOptionalNone = lazy (
+    let revision, _, _, _, _ = publishedOptionalFixtureWith true false false
+    witnessOptional revision)
+
+[<Theory>]
+[<InlineData(true, false)>]
+[<InlineData(true, true)>]
+[<InlineData(false, false)>]
+[<InlineData(false, true)>]
+let ``optional entry parser refuses source code presence or case inconsistent with its body`` present flipCase =
+    let revision, call, operand, selected, _ = publishedOptionalFixtureWith true false present
+    let selected =
+        if flipCase then {selected with CaseOrdinal = if present then 0 else 1}
+        elif present then {selected with Payload = None; Formation = None}
+        else {selected with Payload = Some(Fidelity.PSG.NodeId(-1)); Formation = Some(Fidelity.PSG.NodeId(-1))}
+    let changedOperand = {operand with OptionalEntry = Some selected}
+    let changedCall = {call with Arguments = call.Arguments |> List.map (fun value -> if value = operand then changedOperand else value)}
+    let boundary = {revision.Emission.Boundary with Calls = revision.Emission.Boundary.Calls.Add(call.Site, changedCall)}
+    let revision = {revision with Emission = {revision.Emission with Boundary = boundary}}
+    let accumulator = Alex.Traversal.TransferTypes.MLIRAccumulator.empty ()
+    let position = Alex.Traversal.PSGZipper.create revision call.Site |> Option.defaultWith (fun () -> failwith "Missing real boundary site")
+    let coeffects: Alex.Traversal.TransferTypes.TransferCoeffects =
+        { Platform = {TargetArch = {Register = Ok 64; Pointer = Ok 64}; LinkedLibraries = Set.empty}
+          TargetPlatform = Alex.Target.CPU }
+    match Alex.XParsec.PSGCombinators.tryMatchWithDiagnostics
+              Alex.Patterns.PlatformPatterns.pBoundaryCall revision revision.Nodes[call.Site] position coeffects accumulator with
+    | Error reason ->
+        Assert.Contains((if selected.CaseOrdinal = 0 then "absence conversion lacks its exact current source account"
+                         else "requires target-pathway authority"), reason)
+    | Ok _ -> failwith "An inconsistent source case or code presence acquired portable call intent."
+    Assert.Empty accumulator.AllOps
+    Assert.Null(Alex.Traversal.TransferTypes.MLIRAccumulator.recallNode operand.Actual accumulator)
+    Assert.Null(Alex.Traversal.TransferTypes.MLIRAccumulator.recallNode call.Site accumulator)
 
 [<Fact>]
 let ``optional Some aggregate commitment retains its original published construction`` () =
@@ -1107,8 +1170,8 @@ let ``optional Some source plan requires its exact callback row after SAT and UN
     let callbacks = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks input
     let rows = BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls callbacks
     Assert.Single rows |> ignore
-    BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source rows |> good
-    match BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source [] with
+    BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source rows [] |> good
+    match BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source [] [] with
     | Error reason -> Assert.Contains("remains target-pending", reason)
     | Ok () -> failwith "Source-only UNSAT fulfilled a native optional conversion."
     Assert.Contains(input.Operations |> OperationStructure.flatten, function OptionalEntryCall _ -> true | _ -> false)
@@ -1205,7 +1268,7 @@ let ``optional Some artifact census refuses detached or incomplete conversion bi
     let source =
         Core.Types.WitnessArtifacts.SourceProofReceipt(normal.Revision, normal.Obligations, normal.Query,
             evidence, premises)
-    match BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source rows with
+    match BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source rows [] with
     | Error actual -> Assert.Contains(reason, actual)
     | Ok () -> failwith "An incomplete optional conversion binding retained target authority."
 
@@ -1227,7 +1290,7 @@ let ``optional Some renderer retains the source Option and materializes only its
             | _ -> None) |> Assert.Single
     let arguments, slots = operation
     let slot = Assert.Single slots
-    Assert.NotEqual(arguments[slot.Ordinal].Type, slot.Code.Type)
+    Assert.NotEqual(arguments[slot.Ordinal].Type, slot.Code.Value.Type)
     let text = BackEnd.LLVM.Lowering.renderTargetModule (optionalTargetContext ()) input input.Operations |> good
     Assert.Contains("builtin.unrealized_conversion_cast", text)
     Assert.Contains("llvm.call @consume_callback", text)
@@ -1248,6 +1311,24 @@ let ``optional Some renderer refuses a shifted ordinal or flipped case intent`` 
     match BackEnd.LLVM.Lowering.renderTargetModule (optionalTargetContext ()) input changed with
     | Error reason -> Assert.Contains("intent differs from its original witnessed operation", reason)
     | Ok _ -> failwith "A changed optional slot acquired target realization."
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``optional Some renderer checks code presence against the current case and body`` flipCase =
+    let input, _ = witnessedOptionalSome.Value
+    let operations = input.Operations |> OperationStructure.flatten |> List.choose (function
+        | OptionalEntryCall(site, arguments, slots, results) ->
+            Some(OptionalEntryCall(site, arguments, slots |> List.map (fun slot ->
+                if flipCase then {slot with CaseOrdinal = 0} else {slot with Code = None}), results))
+        | _ -> None)
+    let operation = Assert.Single operations
+    // Isolate the production leaf guard. Full target admission also compares
+    // against the original witnessed catalog before invoking this same leaf.
+    let changed = {input with Operations = [operation]}
+    let error = Assert.ThrowsAny<Exception>(fun () ->
+        BackEnd.LLVM.Lowering.optionalEntryRenderer (optionalTargetContext ()) changed operation |> ignore)
+    Assert.Contains((if flipCase then "exact case, citizen" else "code presence differs"), error.Message)
 
 // A bounded observer projection, not emitted native code or execution evidence.
 // The real source/typed fixture above supplies the canonical plan and identities.
@@ -1296,7 +1377,7 @@ let ``optional Some final observed census refuses stripped conversion metadata``
         else fresh
     // The full artifact path first requires fresh=previous. This isolates the
     // same subsequent census as a second defense; no native artifact is made.
-    match BackEnd.LLVM.ArtifactProof.validateOptionalEntryObservedClaims source typed fresh observed with
+    match BackEnd.LLVM.ArtifactProof.validateOptionalEntryObservedClaims source typed fresh observed [] [] [] with
     | Error reason when strip -> Assert.Contains("remains target-pending", reason)
     | Ok () when not strip -> ()
     | Error reason -> failwith reason
@@ -1329,6 +1410,267 @@ let ``optional Some observer refuses an extra native code address use`` () =
     let image = {image with Functions = functions}
     let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.verifyClosedCallbackImage image plans |> ignore)
     Assert.Contains("code address has an unaccounted lowered use", error.Message)
+
+[<Fact>]
+let ``optional None source plan retains neutral Option intent and independent consumed promise`` () =
+    let input, source = witnessedOptionalNone.Value
+    let catalog = input.Catalog.Value
+    let revision = Alex.Correspondence.graph catalog.Scope
+    Assert.Empty(Fidelity.PSG.Integrity.check revision)
+    let info, model =
+        revision.Obligations |> List.choose (fun info ->
+            match info.Body with Fidelity.PSG.ObligationBody.OptionalEntryAbsenceArgumentConversion model -> Some(info, model) | _ -> None) |> Assert.Single
+    let account = revision.Emission.Boundary.CallbackAbsences[model.Absence]
+    let actual, slot =
+        input.Operations |> OperationStructure.flatten |> List.choose (function
+            | OptionalEntryCall(_, [actual], [slot], _) -> Some(actual, slot)
+            | _ -> None) |> Assert.Single
+    Assert.Equal(0, slot.CaseOrdinal)
+    Assert.True(slot.Code.IsNone)
+    Assert.Equal(NeedsTargetRealization, input.Text)
+    Assert.Equal(Alex.CodeGeneration.TypeMapping.valueTypeAt revision model.Actual, actual.Type)
+    let text = BackEnd.LLVM.Lowering.renderTargetModule (optionalTargetContext ()) input input.Operations |> good
+    Assert.Contains("llvm.mlir.zero : !llvm.ptr", text)
+    let nativeCall = text.Split('\n') |> Array.find (fun line -> line.Contains("llvm.call @consume_callback"))
+    Assert.DoesNotContain(Alex.Dialects.Core.Serialize.ssaToString actual.SSA, nativeCall)
+    let claim = catalog.Regions |> List.collect _.ConsumedClaims |> List.filter (fun row -> row.Identity = info.Id) |> Assert.Single
+    let projection = Fidelity.PSG.OptionalEntryArgumentProof.projectAbsence model |> good
+    Assert.Equal(Fidelity.PSG.ResourceProof.smtLib projection.Premises, claim.Premises)
+    Assert.Equal(Fidelity.PSG.ResourceProof.smtLib projection.Conclusion, claim.Proposition)
+    Assert.Equal(Some account.Contract.Hypothesis.Identity, claim.HypothesisIdentity)
+    Assert.NotEqual(Some revision.Emission.Boundary.CallbackInvocations[account.Invocation].Contract.Hypothesis.Identity, claim.HypothesisIdentity)
+    let citizen = revision.CurrentClaims |> Map.toList |> List.find (fun (_, current) -> current = info) |> fst
+    Assert.Equal<Fidelity.PSG.NodeId list>(List.exactlyOne revision.ObligationSources[citizen], claim.Participants |> List.map _.Node)
+    Assert.False claim.Reusable
+    let plans = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences input
+    let rows = BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls plans
+    BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source [] rows |> good
+
+[<Fact>]
+let ``optional None full artifact preparation retains every tag token memory operation`` () =
+    let input, _ = witnessedOptionalNone.Value
+    BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+    let expected = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences input |> List.collect BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceMemory
+    let actual = input.Operations |> OperationStructure.flatten |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
+    Assert.Equal<MemRefOp list>(actual, expected)
+    Assert.Equal(3, expected.Length)
+
+[<Theory>]
+[<InlineData("tag", "exact allocation, tag, view, offset, extent or aligned store")>]
+[<InlineData("duplicate", "exact allocation, tag, view, offset, extent or aligned store")>]
+[<InlineData("escape", "extra or unsupported typed use, redefinition or escape")>]
+[<InlineData("native-token", "exact unique original typed intent")>]
+let ``optional None tag token account refuses a changed tag duplicate store or escape`` defect reason =
+    let input, _ = witnessedOptionalNone.Value
+    let catalog = input.Catalog.Value
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let model =
+        revision.Obligations |> List.choose (fun info ->
+            match info.Body with Fidelity.PSG.ObligationBody.OptionalEntryAbsenceArgumentConversion model -> Some model | _ -> None) |> Assert.Single
+    let (Fidelity.PSG.NodeId construction) = model.Construction
+    let receiver = revision.Emission.Boundary.Imports[revision.Emission.Boundary.Calls[model.Call].Import].Symbol
+    let rewrite = function
+        | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) ->
+            let tokens = body |> List.choose (function OptionalEntryCall(_, [actual], _, _) -> Some actual | _ -> None)
+            let body = body |> List.collect (function
+                | MLIROp.ArithOp(ArithOp.ConstI(V(node, 1), 0L, ty)) when node = construction && defect = "tag" ->
+                    [MLIROp.ArithOp(ArithOp.ConstI(V(node, 1), 1L, ty))]
+                | (MLIROp.MemRefOp(MemRefOp.StoreAligned(V(node, 1), _, _, _, _, _)) as operation)
+                    when node = construction && defect = "duplicate" -> [operation; operation]
+                | MLIROp.OptionalEntryCall(site, arguments, _, results) when site = model.Call && defect = "native-token" ->
+                    [MLIROp.FuncOp(FuncCall(results, receiver, arguments))]
+                | operation -> [operation])
+            let body = if defect = "escape" && not tokens.IsEmpty then body @ [MLIROp.FuncOp(FuncCall([], "unaccounted-absence-token-use", tokens))] else body
+            MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility))
+        | operation -> operation
+    let units = catalog.Units |> List.map (fun unit ->
+        {unit with Definitions = unit.Definitions |> List.map (fun definition -> {definition with Operation = rewrite definition.Operation})})
+    let changed = {input with Operations = List.map rewrite input.Operations; Catalog = Some {catalog with Units = units}}
+    Assert.NotEqual<MLIROp list>(input.Operations, changed.Operations)
+    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences changed |> ignore)
+    Assert.Contains(reason, error.Message)
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``optional None renderer refuses code or a flipped case on its absence body`` flipCase =
+    let input, _ = witnessedOptionalNone.Value
+    let some, _ = witnessedOptionalSome.Value
+    let code = some.Operations |> OperationStructure.flatten |> List.choose (function OptionalEntryCall(_, _, [slot], _) -> slot.Code | _ -> None) |> Assert.Single
+    let operation =
+        input.Operations |> OperationStructure.flatten |> List.choose (function
+            | OptionalEntryCall(site, arguments, slots, results) ->
+                Some(OptionalEntryCall(site, arguments, slots |> List.map (fun slot ->
+                    if flipCase then {slot with CaseOrdinal = 1} else {slot with Code = Some code}), results))
+            | _ -> None) |> Assert.Single
+    let changed = {input with Operations = [operation]}
+    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.Lowering.optionalEntryRenderer (optionalTargetContext ()) changed operation |> ignore)
+    Assert.Contains((if flipCase then "exact case, citizen" else "code presence differs"), error.Message)
+
+[<Theory>]
+[<InlineData("missing", "claim-bound absence row")>]
+[<InlineData("duplicate", "claim-bound absence row")>]
+[<InlineData("claim", "claim-bound absence row")>]
+[<InlineData("case", "claim-bound absence row")>]
+[<InlineData("ordinal", "exact account, call")>]
+[<InlineData("site", "exact account, call")>]
+[<InlineData("position", "exact account, call")>]
+[<InlineData("callback", "claim-bound absence row")>]
+[<InlineData("sat", "unique same-anchor SAT premise")>]
+let ``optional None artifact census refuses incomplete or cross-kind conversion binding`` defect reason =
+    let input, normal = witnessedOptionalNone.Value
+    let quote, invocation, row = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences input |> BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls |> Assert.Single
+    let changed =
+        match defect with
+        | "claim" -> {row with OptionalConversion = Some(0, "wrong-anchor")}
+        | "case" -> {row with OptionalConversion = Some(1, snd row.OptionalConversion.Value)}
+        | "ordinal" -> {row with Parameter = row.Parameter + 1}
+        | "site" -> {row with Site = Fidelity.PSG.NodeId(-1)}
+        | "position" -> {row with Position = row.Position + 1}
+        | _ -> row
+    let absences =
+        match defect with
+        | "missing" | "callback" -> []
+        | "duplicate" -> [quote, invocation, row; quote, invocation, row]
+        | _ -> [quote, invocation, changed]
+    let callbacks =
+        if defect = "callback" then
+            let some, _ = witnessedOptionalSome.Value
+            BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks some |> BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls
+            |> List.map (fun (formation, invocation, symbol, callback) -> formation, invocation, symbol, {callback with OptionalConversion = Some(1, snd row.OptionalConversion.Value)})
+        else []
+    let source = Core.Types.WitnessArtifacts.SourceProofReceipt(normal.Revision, normal.Obligations, normal.Query,
+        normal.Evidence, if defect = "sat" then [] else normal.Premises)
+    match BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source callbacks absences with
+    | Error actual -> Assert.Contains(reason, actual)
+    | Ok () -> failwith "An incomplete or cross-kind absence conversion acquired target authority."
+
+[<Fact>]
+let ``optional Some artifact census refuses an absence row carrying its anchor`` () =
+    let some, source = witnessedOptionalSome.Value
+    let someRow = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks some |> BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls |> Assert.Single
+    let _, _, _, expected = someRow
+    let none, _ = witnessedOptionalNone.Value
+    let quote, invocation, absent = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences none |> BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls |> Assert.Single
+    let substituted = {absent with Site = expected.Site; Parameter = expected.Parameter
+                                   OptionalConversion = Some(0, snd expected.OptionalConversion.Value)}
+    match BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims some source [] [quote, invocation, substituted] with
+    | Error reason -> Assert.Contains("claim-bound Some callback row", reason)
+    | Ok () -> failwith "An absence row fulfilled a Some source claim."
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``optional None reader refuses withdrawn or stale absence quote facts`` withdraw =
+    let input, _ = witnessedOptionalNone.Value
+    let revision = Alex.Correspondence.graph input.Catalog.Value.Scope
+    let model =
+        revision.Obligations |> List.choose (fun info ->
+            match info.Body with Fidelity.PSG.ObligationBody.OptionalEntryAbsenceArgumentConversion model -> Some model | _ -> None) |> Assert.Single
+    let boundary = revision.Emission.Boundary
+    let account = boundary.CallbackAbsences[model.Absence]
+    let accounts =
+        if withdraw then boundary.CallbackAbsences.Remove model.Absence
+        else boundary.CallbackAbsences.Add(model.Absence,
+            {account with Contract = {account.Contract with Hypothesis = {account.Contract.Hypothesis with Version = "stale-version"}}})
+    let changed = {revision with Emission = {revision.Emission with Boundary = {boundary with CallbackAbsences = accounts}}}
+    let call = boundary.Calls[model.Call]
+    match BoundaryAbi.optionalEntryAbsenceConversionAt changed call model.Parameter call.Arguments[model.Parameter] with
+    | Error reason -> Assert.Contains((if withdraw then "exact current source account" else "stale published source facts"), reason)
+    | Ok _ -> failwith "A withdrawn or stale absence account retained conversion authority."
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``optional None census refuses a detached source receipt or withdrawn current claims`` detached =
+    let input, normal = witnessedOptionalNone.Value
+    let rows = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences input |> BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls
+    let source =
+        Core.Types.WitnessArtifacts.SourceProofReceipt(
+            (if detached then {normal.Revision with Edges = normal.Revision.Edges} else normal.Revision),
+            (if detached then normal.Obligations else []), normal.Query, normal.Evidence, normal.Premises)
+    match BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source [] rows with
+    | Error reason -> Assert.Contains("source-plan ledger differs from its exact current required citizens", reason)
+    | Ok () -> failwith "A detached source receipt or withdrawn claim census retained target authority."
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``optional None consumed proof refuses changed premise or ordered source support`` support =
+    let input, _ = witnessedOptionalNone.Value
+    let catalog = input.Catalog.Value
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let identity =
+        revision.Obligations |> List.choose (fun info ->
+            match info.Body with Fidelity.PSG.ObligationBody.OptionalEntryAbsenceArgumentConversion _ -> Some info.Id | _ -> None) |> Assert.Single
+    let regions =
+        catalog.Regions |> List.map (fun region ->
+            let claims =
+                region.ConsumedClaims |> List.map (fun claim ->
+                    if claim.Identity <> identity then claim
+                    elif support then {claim with Participants = List.rev claim.Participants}
+                    else {claim with Premises = "true"})
+            {region with ConsumedClaims = claims})
+    match Core.WitnessArtifacts.finalizeConsumedProofs {catalog with Regions = regions} with
+    | Error reason -> Assert.Contains("stored region claim account is missing, changed or extra", reason)
+    | Ok _ -> failwith "A changed absence claim retained currentness with identical code operations."
+
+// Projection-only LLVM observations use the real published source and typed
+// absence plan. They certify no emitted artifact or foreign execution.
+let private optionalAbsenceImage () =
+    let input, _ = witnessedOptionalNone.Value
+    let plans = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences input
+    let _, _, call = BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls plans |> Assert.Single
+    let pointer: BackEnd.LLVM.EnvironmentLLVM.MemoryType = {Kind = 12; IntegerBits = None; Spelling = "ptr"}
+    let voidType: BackEnd.LLVM.EnvironmentLLVM.MemoryType = {Kind = 0; IntegerBits = None; Spelling = "void"}
+    let receiving: BackEnd.LLVM.EnvironmentLLVM.Instruction =
+        { Index = 4; Block = 0; Opcode = 45; Bits = 0; Alignment = 0
+          Operands = [BackEnd.LLVM.EnvironmentLLVM.NullPointer]; Callee = Some call.Receiver
+          CallTarget = Some(BackEnd.LLVM.EnvironmentLLVM.Global call.Receiver)
+          BranchCondition = None; PhiIncoming = []; MemoryType = None; AddressSpace = None
+          InBounds = None; Comparison = None
+          CallSignature = Some {Parameters = [pointer]; Result = voidType; CallingConvention = 0u; Variadic = false} }
+    let fn: BackEnd.LLVM.EnvironmentLLVM.Function =
+        { Symbol = call.Caller; ParameterCount = 0; Parameters = []; Result = voidType
+          CallingConvention = 0u; Variadic = false; Blocks = 1; Instructions = [receiving]; ControlFlow = [] }
+    let image: BackEnd.LLVM.EnvironmentLLVM.Image =
+        { Sha256 = "absence-observer-projection"; DataLayout = "e-m:e-p:64:64-i64:64-n8:16:32:64-S128"
+          Functions = [fn]; GlobalReferences = []; ByteGlobals = []; PointerGlobals = []; StructureLayouts = []; RequestedResourceLayouts = [] }
+    plans, image, receiving
+
+[<Fact>]
+let ``optional None observer binds direct null at the exact foreign ordinal`` () =
+    let plans, image, _ = optionalAbsenceImage ()
+    let observed = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalAbsenceImage image plans |> Assert.Single
+    Assert.Equal(4, observed.Call.Position)
+    Assert.True(observed.Call.OptionalConversion.IsSome)
+
+[<Theory>]
+[<InlineData(40)>]
+[<InlineData(46)>]
+[<InlineData(44)>]
+[<InlineData(27)>]
+let ``optional None observer refuses computed null instead of direct absence`` opcode =
+    let plans, image, call = optionalAbsenceImage ()
+    let computed = BackEnd.LLVM.EnvironmentLLVM.Expression(opcode, [BackEnd.LLVM.EnvironmentLLVM.Integer(64, 0L)])
+    let changed = {image with Functions = image.Functions |> List.map (fun fn -> {fn with Instructions = [{call with Operands = [computed]}]})}
+    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalAbsenceImage changed plans |> ignore)
+    Assert.Contains("not direct null at its exact receiving ordinal", error.Message)
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``optional None final observed census refuses stripped conversion metadata`` strip =
+    let _, source = witnessedOptionalNone.Value
+    let plans, image, _ = optionalAbsenceImage ()
+    let typed = BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls plans
+    let fresh = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalAbsenceImage image plans |> Array.toList
+    let observed = if strip then fresh |> List.map (fun row -> {row with Call = {row.Call with OptionalConversion = None}}) else fresh
+    match BackEnd.LLVM.ArtifactProof.validateOptionalEntryObservedClaims source [] [] [] typed fresh observed with
+    | Error reason when strip -> Assert.Contains("remains target-pending", reason)
+    | Ok () when not strip -> ()
+    | Error reason -> failwith reason
+    | Ok () -> failwith "Stripped observed absence metadata retained target authority."
 
 // These are typed conditional-proof fixtures. The real source owner's
 // publication/incidence controls are separate; no foreign code is executed.

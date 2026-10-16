@@ -51,6 +51,7 @@ type Plan = private {
     Snapshot: EnvironmentArtifacts.SnapshotPlan option
     NativeEntry: EnvironmentArtifacts.NativeEntryPlan option
     ClosedCallbacks: EnvironmentArtifacts.ClosedCallbackPlan list
+    OptionalAbsences: EnvironmentArtifacts.OptionalAbsencePlan list
     Resources: EnvironmentArtifacts.ResourcePlan list
     WritableBuffer: EnvironmentArtifacts.WritableBufferPlan option
 }
@@ -60,11 +61,15 @@ let private sameKeys (left: Map<_,_>) (right: Map<_,_>) = Set.ofSeq left.Keys = 
 /// Source UNSAT checks the finite plan only. Every such current claim must
 /// retain its own typed callback row before any artifact can be produced.
 let internal validateOptionalEntryConversionClaims (input: BackEndInput) (source: SourceProofReceipt)
-        (rows: (NodeId * NodeId * string * EnvironmentArtifacts.ClosedCallbackCall) list) =
+        (rows: (NodeId * NodeId * string * EnvironmentArtifacts.ClosedCallbackCall) list)
+        (absenceRows: (NodeId * NodeId * EnvironmentArtifacts.ClosedCallbackCall) list) =
     try
         let catalog = input.Catalog.Value
         let revision = Alex.Correspondence.graph catalog.Scope
-        let typed (info: ObligationInfo) = match info.Body with ObligationBody.OptionalEntryArgumentConversion _ -> true | _ -> false
+        let typed (info: ObligationInfo) =
+            match info.Body with
+            | ObligationBody.OptionalEntryArgumentConversion _ | ObligationBody.OptionalEntryAbsenceArgumentConversion _ -> true
+            | _ -> false
         let required = source.Obligations |> List.filter typed
         let current = revision.CurrentClaims.Values |> Seq.filter typed |> Seq.toList
         require (Object.ReferenceEquals(source.Revision, revision)
@@ -77,36 +82,40 @@ let internal validateOptionalEntryConversionClaims (input: BackEndInput) (source
             | MLIROp.FuncOp(FuncDef(symbol, _, _, body, _)) ->
                 Some(symbol, OperationStructure.flatten body)
             | _ -> None)
-        for info in required do
+        let sourceOutcomes (info: ObligationInfo) =
+            let outcomes = source.Evidence.Outcomes |> List.filter (fun outcome -> outcome.Anchor = info.Id)
+            let premises = source.Premises |> List.collect (fun evidence ->
+                evidence.Outcomes |> List.filter (fun outcome -> outcome.Anchor = info.Id) |> List.map (fun outcome -> evidence, outcome))
+            require (match outcomes with [outcome] -> outcome.Verdict = "unsat" && outcome.Source = info.Source | _ -> false)
+                "Optional entry unique source-plan UNSAT outcome is absent"
+            require (match premises with
+                     | [evidence, outcome] -> outcome.Verdict = "sat" && outcome.Source = info.Source
+                                              && evidence.Invocation = source.Evidence.Invocation
+                     | _ -> false) "Optional entry source-plan unique same-anchor SAT premise is absent"
+        let candidatesAt site ordinal claim case =
+            definitions |> List.collect (fun (caller, body) ->
+                body |> List.indexed |> List.choose (fun (position, operation) ->
+                    match operation with
+                    | OptionalEntryCall(actualSite, arguments, slots, _) when actualSite = site ->
+                        match slots |> List.filter (fun slot -> slot.Ordinal = ordinal) with
+                        | [slot] when slot.Claim = claim && slot.CaseOrdinal = case
+                                      && slot.Code.IsSome = (case = 1) -> Some(caller, position, arguments.Length)
+                        | _ -> None
+                    | _ -> None))
+        for info in required |> List.filter (fun info -> match info.Body with ObligationBody.OptionalEntryArgumentConversion _ -> true | _ -> false) do
             let at reason = sprintf "Optional entry conversion '%s' remains target-pending: %s" info.Id reason
             let model = match info.Body with ObligationBody.OptionalEntryArgumentConversion model -> model | _ -> invalidOp "Not an optional plan"
             let call = revision.Emission.Boundary.Calls.TryFind model.Call |> Option.defaultWith (fun () -> invalidOp (at "the original call is absent"))
             let operand = List.tryItem model.Parameter call.Arguments |> Option.defaultWith (fun () -> invalidOp (at "the original receiver ordinal is absent"))
             let selected, claim, actualModel = BoundaryAbi.optionalEntryConversionAt revision call model.Parameter operand |> need
             require (claim = info && actualModel = model) (at "the current per-use source plan changed")
-            let sourceOutcomes = source.Evidence.Outcomes |> List.filter (fun outcome -> outcome.Anchor = info.Id)
-            let premises = source.Premises |> List.collect (fun evidence ->
-                evidence.Outcomes |> List.filter (fun outcome -> outcome.Anchor = info.Id) |> List.map (fun outcome -> evidence, outcome))
-            require (match sourceOutcomes with [outcome] -> outcome.Verdict = "unsat" && outcome.Source = info.Source | _ -> false)
-                (at "the unique source-plan UNSAT outcome is absent")
-            require (match premises with
-                     | [evidence, outcome] -> outcome.Verdict = "sat" && outcome.Source = info.Source
-                                              && evidence.Invocation = source.Evidence.Invocation
-                     | _ -> false) (at "the unique same-anchor SAT premise is absent")
+            sourceOutcomes info
             let formation, invocation, symbol, row =
                 optionalRows |> List.filter (fun (_, _, _, row) -> row.OptionalConversion |> Option.exists (fun (_, anchor) -> anchor = info.Id))
                 |> only (at "there is not exactly one claim-bound Some callback row")
             let imported = revision.Emission.Boundary.Imports[call.Import]
             let _, expectedSymbol, _ = Alex.Patterns.FunctionPointerPatterns.closedFunctionAddress revision model.Formation |> need
-            let candidates = definitions |> List.collect (fun (caller, body) ->
-                body |> List.indexed |> List.choose (fun (position, operation) ->
-                    match operation with
-                    | OptionalEntryCall(site, arguments, slots, _) when site = model.Call ->
-                        match slots |> List.filter (fun slot -> slot.Ordinal = model.Parameter) with
-                        | [slot] when slot.Claim = selected.Obligation && slot.CaseOrdinal = model.SourceCase ->
-                            Some(caller, position, arguments.Length)
-                        | _ -> None
-                    | _ -> None))
+            let candidates = candidatesAt model.Call model.Parameter selected.Obligation model.SourceCase
             let caller, position, arity = candidates |> only (at "the exact typed intent is absent or duplicated")
             require (formation = model.Formation && invocation = model.Invocation && symbol = expectedSymbol
                      && row.Site = model.Call && row.Caller = caller && row.Receiver = imported.Symbol
@@ -116,10 +125,34 @@ let internal validateOptionalEntryConversionClaims (input: BackEndInput) (source
             require (rows |> List.forall (fun (_, _, _, row) ->
                 row.Site <> model.Call || row.Parameter <> model.Parameter || row.OptionalConversion.IsSome))
                 (at "a plain callback row occupies the optional call site")
+            require (absenceRows |> List.forall (fun (_, _, row) ->
+                row.Site <> model.Call || row.Parameter <> model.Parameter)) (at "an absence row occupies a Some conversion")
+        for info in required |> List.filter (fun info -> match info.Body with ObligationBody.OptionalEntryAbsenceArgumentConversion _ -> true | _ -> false) do
+            let at reason = sprintf "Optional absence conversion '%s' remains target-pending: %s" info.Id reason
+            let model = match info.Body with ObligationBody.OptionalEntryAbsenceArgumentConversion model -> model | _ -> invalidOp "Not an absence plan"
+            let call = revision.Emission.Boundary.Calls.TryFind model.Call |> Option.defaultWith (fun () -> invalidOp (at "the original call is absent"))
+            let operand = List.tryItem model.Parameter call.Arguments |> Option.defaultWith (fun () -> invalidOp (at "the original receiver ordinal is absent"))
+            let selected, claim, actualModel, account = BoundaryAbi.optionalEntryAbsenceConversionAt revision call model.Parameter operand |> need
+            require (claim = info && actualModel = model) (at "the current per-use source plan changed")
+            sourceOutcomes info
+            let absence, invocation, row = absenceRows |> List.filter (fun (_, _, row) -> row.OptionalConversion = Some(0, info.Id))
+                                           |> only (at "there is not exactly one claim-bound absence row")
+            let caller, position, arity = candidatesAt model.Call model.Parameter selected.Obligation 0 |> only (at "the exact typed intent is absent or duplicated")
+            require (absence = model.Absence && invocation = account.Invocation
+                     && row.Site = model.Call && row.Caller = caller && row.Receiver = revision.Emission.Boundary.Imports[call.Import].Symbol
+                     && row.Position = position && row.Parameter = model.Parameter && row.Arity = arity
+                     && arity = call.Arguments.Length && row.OptionalConversion = Some(0, info.Id))
+                (at "the absence row changed its exact account, call, position, ordinal, arity or case")
+            require (rows |> List.forall (fun (_, _, _, row) -> row.Site <> model.Call || row.Parameter <> model.Parameter))
+                (at "a callback row occupies an absence conversion")
         for _, _, _, row in optionalRows do
             let _, anchor = row.OptionalConversion.Value
-            require ((required |> List.filter (fun info -> info.Id = anchor)).Length = 1)
+            require ((required |> List.filter (fun info -> info.Id = anchor && match info.Body with ObligationBody.OptionalEntryArgumentConversion _ -> true | _ -> false)).Length = 1)
                 "Optional callback row has no unique current required source-plan claim"
+        for _, _, row in absenceRows do
+            require (match row.OptionalConversion with
+                     | Some(0, anchor) -> (required |> List.filter (fun info -> info.Id = anchor && match info.Body with ObligationBody.OptionalEntryAbsenceArgumentConversion _ -> true | _ -> false)).Length = 1
+                     | _ -> false) "Optional absence row has no unique current required absence claim"
         Ok ()
     with error -> Error error.Message
 
@@ -128,7 +161,10 @@ let internal validateOptionalEntryConversionClaims (input: BackEndInput) (source
 let internal validateOptionalEntryObservedClaims (source: SourceProofReceipt)
         (typedRows: (NodeId * NodeId * string * EnvironmentArtifacts.ClosedCallbackCall) list)
         (freshCallbacks: EnvironmentArtifacts.ClosedCallbackEvidence list)
-        (observedRows: EnvironmentArtifacts.ClosedCallbackEvidence list) =
+        (observedRows: EnvironmentArtifacts.ClosedCallbackEvidence list)
+        (typedAbsences: (NodeId * NodeId * EnvironmentArtifacts.ClosedCallbackCall) list)
+        (freshAbsences: EnvironmentArtifacts.OptionalAbsenceEvidence list)
+        (observedAbsences: EnvironmentArtifacts.OptionalAbsenceEvidence list) =
     try
         let requiredOptional = source.Obligations |> List.filter (fun info ->
             match info.Body with ObligationBody.OptionalEntryArgumentConversion _ -> true | _ -> false)
@@ -162,6 +198,29 @@ let internal validateOptionalEntryObservedClaims (source: SourceProofReceipt)
                 row.OptionalConversion |> Option.iter (fun (_, anchor) ->
                     require ((requiredOptional |> List.filter (fun info -> info.Id = anchor)).Length = 1)
                         "Observed optional callback row has no unique current source-plan claim")
+        let requiredAbsence = source.Obligations |> List.filter (fun info ->
+            match info.Body with ObligationBody.OptionalEntryAbsenceArgumentConversion _ -> true | _ -> false)
+        for info in requiredAbsence do
+            let absence, invocation, expected = typedAbsences |> List.filter (fun (_, _, row) -> row.OptionalConversion = Some(0, info.Id))
+                                                |> only "Optional absence target requirement lost its unique typed row"
+            let actual = observedAbsences |> List.filter (fun row -> row.Call.OptionalConversion = Some(0, info.Id))
+                                         |> only (sprintf "Optional absence conversion '%s' remains target-pending: its exact observed row is absent or duplicated" info.Id)
+            let fresh = freshAbsences |> List.filter (fun row -> row.Call.OptionalConversion = Some(0, info.Id))
+                                      |> only "Optional absence conversion lost its unique fresh native position"
+            require (actual.Absence = NodeId.value absence && actual.Invocation = NodeId.value invocation
+                     && actual.Call = {expected with Position = fresh.Call.Position}
+                     && actual = fresh && not (String.IsNullOrWhiteSpace actual.BitcodeSha256))
+                "Optional absence observed conversion changed its exact account, claim, call, ordinal or case"
+            require (observedRows |> List.forall (fun callback -> callback.Calls |> Array.forall (fun row ->
+                row.Site <> expected.Site || row.Parameter <> expected.Parameter)))
+                "An observed callback row occupies an absence conversion call site"
+        for actual in observedAbsences do
+            require (match actual.Call.OptionalConversion with
+                     | Some(0, anchor) -> (requiredAbsence |> List.filter (fun info -> info.Id = anchor)).Length = 1
+                     | _ -> false) "Observed absence row has no unique current absence source-plan claim"
+        for _, _, _, row in typedRows do
+            require (observedAbsences |> List.forall (fun absence -> absence.Call.Site <> row.Site || absence.Call.Parameter <> row.Parameter))
+                "An observed absence row occupies a Some conversion call site"
         Ok ()
     with error -> Error error.Message
 
@@ -181,14 +240,15 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         require (catalog.Units |> List.forall (fun unit -> not unit.HasOpaqueTargetContent)) "Unsupported artifact family: opaque source target content"
         let nativeEntry = EnvironmentArtifacts.prepareNativeEntry input
         let closedCallbacks = EnvironmentArtifacts.prepareClosedCallbacks input
-        validateOptionalEntryConversionClaims input source (EnvironmentArtifacts.closedCallbackCalls closedCallbacks) |> need
+        let optionalAbsences = EnvironmentArtifacts.prepareOptionalAbsences input
+        validateOptionalEntryConversionClaims input source (EnvironmentArtifacts.closedCallbackCalls closedCallbacks) (EnvironmentArtifacts.optionalAbsenceCalls optionalAbsences) |> need
         let resources = EnvironmentArtifacts.prepareResources input
         let writableBuffer = EnvironmentArtifacts.prepareWritableBuffer input
         let environment = EnvironmentArtifacts.prepare input
         let snapshot = EnvironmentArtifacts.prepareSnapshot input
         let snapshotSites = snapshot |> Option.map EnvironmentArtifacts.snapshotSites |> Option.defaultValue Set.empty
         let memorySites = Set.union snapshotSites (writableBuffer |> Option.map EnvironmentArtifacts.writableBufferSites |> Option.defaultValue Set.empty)
-        require (writableBuffer.IsNone || (snapshot.IsNone && environment.IsNone && nativeEntry.IsNone && closedCallbacks.IsEmpty && resources.IsEmpty))
+        require (writableBuffer.IsNone || (snapshot.IsNone && environment.IsNone && nativeEntry.IsNone && closedCallbacks.IsEmpty && optionalAbsences.IsEmpty && resources.IsEmpty))
             "Unsupported artifact family: writable borrow mixed with another memory profile"
         require (input.WritableStorage.IsEmpty || environment.IsSome || nativeEntry.IsSome) "Unsupported artifact family: writable program storage"
         require (storage.Lazies.IsEmpty && storage.Sequences.IsEmpty && (storage.ProgramStorage.Entries.IsEmpty || environment.IsSome || nativeEntry.IsSome))
@@ -336,6 +396,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         snapshot |> Option.iter (EnvironmentArtifacts.snapshotMemory >> List.iter expectedMemory.Add)
         writableBuffer |> Option.iter (EnvironmentArtifacts.writableBufferMemory >> List.iter expectedMemory.Add)
         closedCallbacks |> List.collect EnvironmentArtifacts.closedCallbackMemory |> List.iter expectedMemory.Add
+        optionalAbsences |> List.collect EnvironmentArtifacts.optionalAbsenceMemory |> List.distinct |> List.iter expectedMemory.Add
         let actualMemory=all |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
         let remaining=ResizeArray<MemRefOp>(expectedMemory)
         for operation in actualMemory do
@@ -448,6 +509,11 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 require (EnvironmentArtifacts.closedCallbackCalls closedCallbacks |> List.exists (fun (_, _, _, row) ->
                     row.OptionalConversion |> Option.exists (fun (_, anchor) -> anchor = info.Id)))
                     "Optional entry source-plan anchor has no exact current typed callback conversion row"
+                claims,info::solver,named
+            | ObligationBody.OptionalEntryAbsenceArgumentConversion _ ->
+                require (EnvironmentArtifacts.optionalAbsenceCalls optionalAbsences |> List.exists (fun (_, _, row) ->
+                    row.OptionalConversion = Some(0, info.Id)))
+                    "Optional absence source-plan anchor has no exact current typed absence row"
                 claims,info::solver,named) ([],[],[])
         // Every literal whose row states no materialization is accounted with its
         // premise and the literal proofs that name it, whether or not another
@@ -483,7 +549,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 require (claims |> List.filter (fun (actual,claim) -> actual=info && claim=Snapshot info) |> List.length = 1)
                     "Runtime snapshot lacks exactly one consumed current source claim")
         Ok {Input=input;Source=source;Mlir=mlir;Pool=pool;Claims=List.rev claims;SolverClaims=List.rev solverClaims
-            Unmaterialized=unmaterialized;Writes=writes;Environment=environment;Snapshot=snapshot;NativeEntry=nativeEntry;ClosedCallbacks=closedCallbacks;Resources=resources;WritableBuffer=writableBuffer}
+            Unmaterialized=unmaterialized;Writes=writes;Environment=environment;Snapshot=snapshot;NativeEntry=nativeEntry;ClosedCallbacks=closedCallbacks;OptionalAbsences=optionalAbsences;Resources=resources;WritableBuffer=writableBuffer}
     with error -> Error("Artifact claim admission: " + error.Message)
 
 /// Addresses are ELF virtual addresses. A PIE loader's load bias and execution
@@ -926,6 +992,7 @@ type ArtifactReceipt = {
     LoweredSnapshots: EnvironmentArtifacts.SnapshotLoweredEvidence array
     NativeEntries: EnvironmentArtifacts.NativeEntryLoweredEvidence array
     ClosedCallbacks: EnvironmentArtifacts.ClosedCallbackEvidence array
+    OptionalAbsences: EnvironmentArtifacts.OptionalAbsenceEvidence array
     Resources: EnvironmentArtifacts.ResourceEvidence array
     WritableBuffers: EnvironmentArtifacts.WritableBufferEvidence array
 }
@@ -1058,6 +1125,18 @@ let encodeReceipt (value: ArtifactReceipt) =
                "RuntimeSnapshots", J.array snapshot value.RuntimeSnapshots; "LoweredSnapshots", J.array loweredSnapshot value.LoweredSnapshots
                "NativeEntries", J.array nativeEntry value.NativeEntries
                "WritableBuffers", J.array encodeWritableBufferEvidence value.WritableBuffers
+               "OptionalAbsences", J.array (fun (absence: EnvironmentArtifacts.OptionalAbsenceEvidence) ->
+                   J.object ["Absence",J.integer absence.Absence;"Invocation",J.integer absence.Invocation
+                             "Import",J.integer absence.Import;"Formal",J.integer absence.Formal
+                             "BitcodeSha256",J.text absence.BitcodeSha256;"DataLayout",J.text absence.DataLayout
+                             "Hypothesis",J.object ["Identity",J.text absence.Hypothesis.Identity
+                                                    "Version",J.text absence.Hypothesis.Version;"Source",J.text absence.Hypothesis.Source]
+                             "Call",J.object ["Site",J.integer(NodeId.value absence.Call.Site)
+                                              "Caller",J.text absence.Call.Caller;"Receiver",J.text absence.Call.Receiver
+                                              "Instruction",J.integer absence.Call.Position;"Parameter",J.integer absence.Call.Parameter
+                                              "Arity",J.integer absence.Call.Arity
+                                              "OptionalConversion",J.optional (fun (case, anchor) ->
+                                                  J.object ["CaseOrdinal",J.integer case;"Claim",J.text anchor]) absence.Call.OptionalConversion]]) value.OptionalAbsences
                "Resources", J.array (fun (resource: EnvironmentArtifacts.ResourceEvidence) ->
                    J.object ["Acquisition",J.integer resource.Acquisition;"Declaration",J.integer resource.Declaration
                              "Function",J.text resource.Function;"Symbol",J.text resource.Symbol
@@ -1091,7 +1170,7 @@ let encodeReceipt (value: ArtifactReceipt) =
                                            "OptionalConversion",J.optional (fun (case, anchor) ->
                                                J.object ["CaseOrdinal",J.integer case;"Claim",J.text anchor]) call.OptionalConversion]) callback.Calls]) value.ClosedCallbacks ]
 
-let private verifyWithLowered owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (snapshotLowered: (string * EnvironmentArtifacts.SnapshotLoweredEvidence) option) (nativeLowered: (string * EnvironmentArtifacts.NativeEntryLoweredEvidence array) option) (callbackLowered: (string * EnvironmentArtifacts.ClosedCallbackEvidence array) option) (resourceLowered: (string * EnvironmentArtifacts.ResourceEvidence array) option) (writableLowered: (string * EnvironmentArtifacts.WritableBufferEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
+let private verifyWithLowered owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (snapshotLowered: (string * EnvironmentArtifacts.SnapshotLoweredEvidence) option) (nativeLowered: (string * EnvironmentArtifacts.NativeEntryLoweredEvidence array) option) (callbackLowered: (string * EnvironmentArtifacts.ClosedCallbackEvidence array) option) (absenceLowered: (string * EnvironmentArtifacts.OptionalAbsenceEvidence array) option) (resourceLowered: (string * EnvironmentArtifacts.ResourceEvidence array) option) (writableLowered: (string * EnvironmentArtifacts.WritableBufferEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
     try
         prepare plan.Input |> need |> ignore
         let checkLowered () =
@@ -1123,7 +1202,17 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                 | _ -> invalidOp "Closed callback lacks current linker-input observation"
             let typedRows = EnvironmentArtifacts.closedCallbackCalls plan.ClosedCallbacks
             let observedRows = callbackLowered |> Option.map (snd >> Array.toList) |> Option.defaultValue []
-            validateOptionalEntryObservedClaims plan.Source typedRows freshCallbacks observedRows |> need
+            let freshAbsences =
+                match plan.OptionalAbsences, absenceLowered with
+                | [], None -> []
+                | (_ :: _ as absences), Some(path, previous) ->
+                    let actual = EnvironmentArtifacts.verifyOptionalAbsenceBitcode path absences |> need
+                    require (actual = previous) "Optional absence linker input changed after its checked observation"
+                    Array.toList actual
+                | _ -> invalidOp "Optional absence lacks current linker-input observation"
+            let observedAbsences = absenceLowered |> Option.map (snd >> Array.toList) |> Option.defaultValue []
+            validateOptionalEntryObservedClaims plan.Source typedRows freshCallbacks observedRows
+                (EnvironmentArtifacts.optionalAbsenceCalls plan.OptionalAbsences) freshAbsences observedAbsences |> need
             match plan.Resources,resourceLowered with
             | [],None -> ()
             | (_::_ as resources),Some(path,previous) ->
@@ -1193,6 +1282,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
              LoweredEnvironments=lowered |> Option.map (snd >> fun value -> [|value|]) |> Option.defaultValue [||]
              NativeEntries=nativeLowered |> Option.map snd |> Option.defaultValue [||]
              ClosedCallbacks=callbackLowered |> Option.map snd |> Option.defaultValue [||]
+             OptionalAbsences=absenceLowered |> Option.map snd |> Option.defaultValue [||]
              Resources=resourceLowered |> Option.map snd |> Option.defaultValue [||]
              WritableBuffers=writableLowered |> Option.map (snd >> Array.singleton) |> Option.defaultValue [||]
              RuntimeSnapshots=plan.Snapshot |> Option.bind (fun snapshot ->
@@ -1208,6 +1298,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                            "Writable buffer native behavior remains the exact versioned external hypothesis; observed byte comparisons do not prove foreign output, termination or complete instruction equivalence"
                            "Resource null-conversion and completed release accounts retain source proof and linked pointer/branch correspondence; foreign acquisition/release behavior remains the versioned external hypothesis"
                            "Closed callback invocation metadata is an external execution hypothesis; scope/activation grants no foreign functionhood, argument values or invocation count"
+                           "Optional entry absence acceptance remains the independent versioned receiving hypothesis; finite source-choice discharge and direct native-null correspondence prove no foreign behavior"
                            "Zero-payload callback record tokens, when present, have source/typed allocation and call-use correspondence only; lowering and allocator semantics remain trusted, with no allocation-elimination, nonnull or leak-freedom theorem"
                            "Clerical ELF/typed-operand extraction and compiler/backend lowering; no instruction-level semantic equivalence theorem"
                            "Environment no-release evidence covers the closed observed pointer inventory of owned static globals and copied scalar fields; foreign code and backend semantic correctness remain trusted"
@@ -1215,7 +1306,9 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                            "Rocq kernel, selected executable and installed Stdlib; foreign extents are byte-accounted, not source-proved"
                            "Current graph-object publication identity; no accepted-source-revision or deeply frozen checker-cell claim"|]}
         let receipt =
-            if plan.Snapshot |> Option.bind EnvironmentArtifacts.snapshotDynamicFacts |> Option.isSome then
+            if not plan.OptionalAbsences.IsEmpty then
+                {receipt with Scope="Linux AMD64 ELF optional native entries; exact per-use source and MLIR receipts, independent absence promises and direct native-null receiving operands, with current linker-input correspondence and complete selected-section byte accounting; no foreign functionhood or durable reuse"}
+            elif plan.Snapshot |> Option.bind EnvironmentArtifacts.snapshotDynamicFacts |> Option.isSome then
                 {receipt with Scope="Linux AMD64 ELF dynamic zero-created source and independent same-activation byte snapshot; observed selected-count, initialization/copy/write control correspondence and conditional Rocq bounds, with complete selected-section byte accounting; no execution-equivalence theorem"}
             elif plan.WritableBuffer.IsSome then
                 {receipt with Scope="Linux AMD64 ELF finite four-byte caller allocation and three-byte writable call; current source/typed receipts and structural allocation, zero-initialization, native address/count, declared signed result adaptations and ordinary branch paths where present, and fresh guarded read correspondence; no foreign-output, termination or instruction-equivalence theorem"}
@@ -1228,7 +1321,7 @@ let checkWith executable directory proof =
     Composer.Hosting.ManagedTools.withOwner (fun owner -> checkWithOwner owner executable directory proof)
 
 let verifyWith executable directory runtimeText artifact plan =
-    Composer.Hosting.ManagedTools.withOwner (fun owner -> verifyWithLowered owner executable directory runtimeText artifact None None None None None None plan)
+    Composer.Hosting.ManagedTools.withOwner (fun owner -> verifyWithLowered owner executable directory runtimeText artifact None None None None None None None plan)
 
 /// Link to a same-directory provisional file. The existing output remains
 /// untouched until the exact fresh ELF and generated Rocq object are checked.
@@ -1247,6 +1340,7 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
         let mutable snapshotLowered = None
         let mutable nativeLowered = None
         let mutable callbackLowered = None
+        let mutable absenceLowered = None
         let mutable resourceLowered = None
         let mutable writableLowered = None
         let mutable observed = false
@@ -1259,6 +1353,8 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
                 plan.NativeEntry |> Option.iter (fun entry -> nativeLowered <- Some(path,EnvironmentArtifacts.verifyNativeEntryBitcode path entry |> need))
                 if not plan.ClosedCallbacks.IsEmpty then
                     callbackLowered <- Some(path,EnvironmentArtifacts.verifyClosedCallbackBitcode path plan.ClosedCallbacks |> need)
+                if not plan.OptionalAbsences.IsEmpty then
+                    absenceLowered <- Some(path,EnvironmentArtifacts.verifyOptionalAbsenceBitcode path plan.OptionalAbsences |> need)
                 if not plan.Resources.IsEmpty then
                     resourceLowered <- Some(path,EnvironmentArtifacts.verifyResourceBitcode path plan.Resources |> need)
                 plan.WritableBuffer |> Option.iter (fun buffer ->
@@ -1267,7 +1363,7 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
             with error -> Error error.Message
         try
             produce observeBitcode provisional |> need
-            let receipt=verifyWithLowered context.NativeTools executable evidence runtimeText provisional lowered snapshotLowered nativeLowered callbackLowered resourceLowered writableLowered plan |> need
+            let receipt=verifyWithLowered context.NativeTools executable evidence runtimeText provisional lowered snapshotLowered nativeLowered callbackLowered absenceLowered resourceLowered writableLowered plan |> need
             require (fileHash provisional=receipt.ArtifactSha256) "Verified artifact changed before publication"
             File.Move(provisional,output,true)
             Ok(NativeBinary output)

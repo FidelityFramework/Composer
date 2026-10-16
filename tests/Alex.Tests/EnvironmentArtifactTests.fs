@@ -293,7 +293,9 @@ let ``optional native entry consumers refuse Some and None before plain entry em
   let input = entryArgumentInput (Some account)
   let operations = input.Operations
   let text = input.Text
-  let reason = "Optional native-entry boundary conversion requires target-pathway authority; this consumer does not admit it."
+  let reason =
+    if present then "Optional native-entry boundary conversion requires target-pathway authority; this consumer does not admit it."
+    else "Optional native-entry absence conversion lacks its exact current source account."
   let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareClosedCallbacks input |> ignore)
   Assert.Equal(reason, refusal.Message)
   let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareNativeEntry input |> ignore)
