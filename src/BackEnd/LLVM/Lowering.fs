@@ -434,9 +434,10 @@ let internal renderRealizedModule pointer moduleName operations =
 /// frames. The source input and its portable-text status remain unchanged.
 let renderTargetModule (context: BackEndContext) (source: BackEndInput) operations =
     try
-        WitnessedInput.validate source |> Result.defaultWith invalidOp
         let catalog = source.Catalog |> Option.defaultWith (fun () -> invalidOp "LLVM target text requires the current source catalog")
         let revision = Alex.Correspondence.graph catalog.Scope
+        BoundaryAdmission.validateEntryArguments revision.Emission.Boundary |> Result.defaultWith invalidOp
+        WitnessedInput.validate source |> Result.defaultWith invalidOp
         let sourceOperations = OperationStructure.flatten source.Operations
         let mmioOperation site bits read operation =
             let pointerWidth = source.PointerBits |> Result.defaultWith invalidOp
@@ -468,6 +469,10 @@ let realizeEntryStorage (context: BackEndContext) (input: BackEndInput) =
         invalidOp ("LLVM native-entry storage: " + reason)
 
     try
+        input.Catalog
+        |> Option.iter (fun catalog ->
+            let boundary = (Alex.Correspondence.graph catalog.Scope).Emission.Boundary
+            BoundaryAdmission.validateEntryArguments boundary |> Result.defaultWith invalidOp)
         let operations =
             input.Operations |> List.collect (Core.WitnessArtifacts.flatten >> Seq.toList)
 

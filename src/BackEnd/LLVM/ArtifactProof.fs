@@ -293,6 +293,8 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 claims,info::solver,named
             else
             match info.Body with
+            | ObligationBody.Pending _ ->
+                invalidOp (sprintf "Required artifact obligation '%s' (%s) remains Pending; native emission and execution require discharge" info.Id info.Source)
             | ObligationBody.StorageReservation(length,size) ->
                 literal (fun entry ->
                     require (entries[entry].Length=length && entries[entry].StorageLength=size) "Storage claim differs from pool"

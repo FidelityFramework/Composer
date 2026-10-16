@@ -182,6 +182,8 @@ let prepareClosedCallbacks (input: BackEndInput) =
     let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
     let boundary = graph.Emission.Boundary
 
+    BoundaryAdmission.validateEntryArguments boundary |> Result.defaultWith invalidOp
+
     let definitions =
         input.Catalog.Value.Units
         |> List.collect _.Definitions
@@ -4075,6 +4077,10 @@ let private prepareNativeEntrySlot (input: BackEndInput) (symbol, storage: Progr
         }
 
 let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
+    input.Catalog
+    |> Option.iter (fun catalog ->
+        let boundary = (Alex.Correspondence.graph catalog.Scope).Emission.Boundary
+        BoundaryAdmission.validateEntryArguments boundary |> Result.defaultWith invalidOp)
     let natives =
         input.WritableStorage
         |> List.filter (fun (_, entry) ->

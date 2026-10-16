@@ -852,6 +852,152 @@ let private checkProgram body =
 
 let private scalar=lazy(checkProgram "    7\n")
 
+/// The source owner's exact receiving declarations and Some/None construction
+/// are checked through Composer's existing platform fixture, then published.
+/// No optional native operation or source fact is manufactured here.
+let private publishedOptionalFixture present =
+    let source = """module ReceivingCallback
+type Signedness = Signed | Unsigned
+type TypeRef = Integer of Signedness * int | Void | Entry of string
+type PassBy = | Value
+type CallConv = | CDecl
+type Transfer = | Undeclared
+type ParameterInfo = { Name: string; Type: TypeRef; PassBy: PassBy }
+type FunctionDescriptor = { CName: string; Parameters: ParameterInfo array; ReturnType: TypeRef; CallingConvention: CallConv; OwnershipTransfer: Transfer }
+type EntrySignature = { Parameters: ParameterInfo array; ReturnType: TypeRef; CallingConvention: CallConv }
+type ExternalExecutionHypothesis = { Identity: string; Version: string; Source: string }
+type ScopedCallbackDescriptor = { Binding: string; Parameter: string }
+type CallbackInvocationContract = { Binding: string; Parameter: int; Signature: EntrySignature; Hypothesis: ExternalExecutionHypothesis; Scope: string }
+[<FidelityExtern("c", "consume_callback")>]
+let private receive (callback: option<FnPtr<int -> int>>) : unit = NativeDefault.zeroed ()
+let receiveDescriptor: Expr<FunctionDescriptor> = <@ { CName = "consume_callback"; Parameters = [| { Name = "callback"; Type = Entry "ReceivingCallback.invocation"; PassBy = Value } |]; ReturnType = Void; CallingConvention = CDecl; OwnershipTransfer = Undeclared } @>
+let scope: Expr<ScopedCallbackDescriptor> = <@ { Binding = "ReceivingCallback.receive"; Parameter = "callback" } @>
+let invocation: Expr<CallbackInvocationContract> = <@ { Binding = "ReceivingCallback.receive"; Parameter = 0; Signature = { Parameters = [| { Name = "arg0"; Type = Integer (Signed, 64); PassBy = Value } |]; ReturnType = Integer (Signed, 64); CallingConvention = CDecl }; Hypothesis = { Identity = "receiving-test"; Version = "v1"; Source = "declared-source-fixture" }; Scope = "ReceivingCallback.scope" } @>
+let callback (_unused: int) = 7
+[<EntryPoint>]
+let main _ =
+    receive (OPTIONAL_ACTUAL)
+    0
+"""
+    let source = source.Replace("OPTIONAL_ACTUAL", if present then "Some (FnPtr.ofFunction callback)" else "None")
+    let checkedSource = MemoryWitnessTests.checkMemoryWriteProgram source "receiving-callback.clef"
+    let errors = checkedSource.Diagnostics |> List.filter (fun diagnostic ->
+        Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity diagnostic =
+            Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
+    Assert.Empty errors
+    let revision = Fixtures.publish checkedSource.Graph
+    Assert.Empty(Fidelity.PSG.Integrity.check revision)
+    Assert.Empty revision.Edges
+    let call, operand, account =
+        revision.Emission.Boundary.Calls.Values
+        |> Seq.collect (fun call -> call.Arguments |> List.choose (fun operand -> operand.OptionalEntry |> Option.map (fun account -> call, operand, account)))
+        |> Assert.Single
+    Assert.Equal((if present then 1 else 0), account.CaseOrdinal)
+    let pending = revision.CurrentClaims[account.Obligation]
+    Assert.Contains(pending, revision.Obligations)
+    Assert.DoesNotContain(pending.Id, revision.ObligationQuery)
+    let ready = revision.Obligations |> List.filter (fun info -> match info.Body with Fidelity.PSG.ObligationBody.Pending _ -> false | _ -> true)
+    Assert.NotEmpty ready
+    for info in ready do Assert.Contains(info.Id, revision.ObligationQuery)
+    revision, call, operand, account, ready
+
+let private absentOptional = lazy (publishedOptionalFixture false)
+let private presentOptional = lazy (publishedOptionalFixture true)
+let private pendingCensusFixture present = if present then presentOptional.Value else absentOptional.Value
+
+[<Fact>]
+let ``Pending census retains full ledger and exact nonPending solver partition`` () =
+    for present in [false; true] do
+        let revision, _, _, _, _ = pendingCensusFixture present
+        Core.WitnessArtifacts.validateSourceCensus revision |> good
+        match Core.WitnessArtifacts.validateSourceReadiness revision with
+        | Error reason -> Assert.Contains("remains Pending; native emission and execution require discharge", reason)
+        | Ok () -> failwith "A complete Pending ledger became executable."
+
+[<Fact>]
+let ``Pending census ignores analytical edges while published source groups retain authority`` () =
+    for present in [false; true] do
+        let revision, call, _, account, _ = pendingCensusFixture present
+        let group = revision.ObligationSources[account.Obligation] |> List.exactlyOne
+        let edge: Fidelity.PSG.Hyperedge =
+            {Sources = group; Target = account.Obligation; Class = Fidelity.PSG.EdgeClass.Obligation
+             Role = Fidelity.PSG.EdgeRole.Constrains; Ordinal = 0}
+        let withEdges = {revision with Edges = [edge]}
+        Assert.Equal(Core.WitnessArtifacts.validateSourceCensus revision, Core.WitnessArtifacts.validateSourceCensus withEdges)
+        Assert.Equal(Core.WitnessArtifacts.validateSourceReadiness revision, Core.WitnessArtifacts.validateSourceReadiness withEdges)
+        Assert.Contains(call.Site, group)
+
+[<Theory>]
+[<InlineData("ledger", "Pending obligation ledger")>]
+[<InlineData("current", "Pending obligation ledger")>]
+[<InlineData("sources", "OptionalEntry.Obligation")>]
+[<InlineData("reorder", "OptionalEntry.Obligation")>]
+[<InlineData("add", "OptionalEntry.Obligation")>]
+[<InlineData("substitute", "OptionalEntry.Obligation")>]
+[<InlineData("pending-declaration", "occurs in the solver query")>]
+[<InlineData("pending-assertion", "occurs in the solver query")>]
+[<InlineData("ready", "exactly one declaration of obligation")>]
+let ``Pending census refuses ledger source group and query partition withdrawal`` defect reason =
+    for present in [false; true] do
+        let revision, _, _, account, ready = pendingCensusFixture present
+        let citizen = account.Obligation
+        let pending = revision.CurrentClaims[citizen]
+        let group = revision.ObligationSources[citizen] |> List.exactlyOne
+        Assert.True(group.Length > 1)
+        let sources nodes = {revision with ObligationSources = revision.ObligationSources.Add(citizen, [nodes])}
+        let changed =
+            match defect with
+            | "ledger" -> {revision with Obligations = revision.Obligations |> List.filter ((<>) pending)}
+            | "current" -> {revision with CurrentClaims = revision.CurrentClaims.Remove citizen}
+            | "sources" -> {revision with ObligationSources = revision.ObligationSources.Remove citizen}
+            | "reorder" -> sources (List.rev group)
+            | "add" ->
+                let extra = revision.Nodes.Keys |> Seq.find (fun node -> not (List.contains node group))
+                sources (group @ [extra])
+            | "substitute" -> sources (group.Tail.Head :: group.Tail)
+            | "pending-declaration" -> {revision with ObligationQuery = revision.ObligationQuery + "\n(declare-fun " + pending.Id + " () Bool)"}
+            | "pending-assertion" -> {revision with ObligationQuery = revision.ObligationQuery + "\n(assert " + pending.Id + ")"}
+            | "ready" ->
+                let symbol = System.Text.RegularExpressions.Regex.Escape ready.Head.Id
+                let pattern = @"\(\s*declare-(?:fun|const)\s+(?:\|" + symbol + @"\||" + symbol + @")(?=\s|\))[^\r\n]*\r?\n?"
+                let query = System.Text.RegularExpressions.Regex(pattern).Replace(revision.ObligationQuery, "", 1)
+                Assert.NotEqual<string>(revision.ObligationQuery, query)
+                {revision with ObligationQuery = query}
+            | _ -> failwith "Unknown Pending census control"
+        for result in [Core.WitnessArtifacts.validateSourceCensus changed; Core.WitnessArtifacts.validateSourceReadiness changed] do
+            match result with
+            | Error actual -> Assert.Contains(reason, actual)
+            | Ok () -> failwith "An incomplete Pending partition retained readiness."
+
+[<Fact>]
+let ``Pending query census refuses a required anchor when only its longer prefixed anchor is declared`` () =
+    let revision, _, _, _, ready = pendingCensusFixture false
+    let declared = ready.Head
+    Assert.True(declared.Id.Length > 1)
+    let prefix = declared.Id.Substring(0, 1)
+    Assert.DoesNotContain(ready, fun info -> info.Id = prefix)
+    let requested = {declared with Id = prefix}
+    match Core.WitnessArtifacts.validateQuery [requested] revision.ObligationQuery with
+    | Error reason -> Assert.Contains("exactly one declaration of obligation '" + prefix + "'", reason)
+    | Ok () -> failwith "A longer query anchor discharged a distinct prefix obligation."
+
+[<Fact>]
+let ``Pending blocks generic discharge and artifact readiness before receipts or native consumers`` () =
+    let _, input = scalar.Value
+    for present in [false; true] do
+        let revision, _, _, _, _ = pendingCensusFixture present
+        let scope = Alex.Correspondence.beginWholeGraphWitness revision
+        let catalog = {input.Catalog.Value with Scope = scope; Proof = None}
+        let proof = {input.Catalog.Value.Proof.Value with Scope = scope; Obligations = revision.Obligations}
+        let results =
+            [Core.ProofDispatch.dischargeSource revision None |> Result.map ignore
+             Core.WitnessArtifacts.validateRequiredProof catalog
+             Core.WitnessArtifacts.validateProof scope proof]
+        for result in results do
+            match result with
+            | Error reason -> Assert.Contains("remains Pending; native emission and execution require discharge", reason)
+            | Ok () -> failwith "Pending became vacuously discharged before native consumers."
+
 // These are typed conditional-proof fixtures. The real source owner's
 // publication/incidence controls are separate; no foreign code is executed.
 let private conditionalModel

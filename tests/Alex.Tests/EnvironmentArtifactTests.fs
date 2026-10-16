@@ -242,6 +242,75 @@ let writableResultFixtureInput = lazy (writableFixtureInputFor true false "0")
 let posixWritableFixtureInput = lazy (writableFixtureInputFor true true "0")
 let private negativePosixWritableFixtureInput = lazy (writableFixtureInputFor true true "(-1)")
 
+// Passive current-data controls only. No target optional-entry conversion,
+// foreign execution or complete source-revision admission is claimed here.
+let private entryArgumentInput optional =
+  let revision, original = writableFixtureInput.Value
+  let site, call = revision.Emission.Boundary.Calls |> Map.toList |> List.exactlyOne
+  let operand =
+    { call.Arguments.Head with
+        Abi = BoundaryScalar.Entry(NodeId 90001)
+        Adaptation = None
+        OptionalEntry = optional }
+  let boundary =
+    { revision.Emission.Boundary with
+        Calls = Map.ofList [site,
+          {call with Arguments = [operand]
+                     Participants = Set.union call.Participants (optional |> Option.map _.Transport |> Option.defaultValue Set.empty)}]
+        ClosedEntries = Map.empty }
+  let revision = {revision with Emission = {revision.Emission with Boundary = boundary}}
+  let catalog = original.Catalog.Value
+  {original with Catalog = Some {catalog with Scope = Alex.Correspondence.beginWholeGraphWitness revision}}
+
+let private entryConsumerContext () : BackEndContext =
+  { NativeTools = Composer.Hosting.ManagedTools.create (); Timing = Core.Timing.silent ()
+    OutputPath = "unused-optional-entry-control"; IntermediatesDir = None
+    TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64
+    TargetCpu = None; PlatformOS = Some "linux"; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc
+    DeploymentMode = Core.Types.Dialects.Console; EmitIntermediateOnly = true
+    ExternLibraries = Set.empty; NativeLink = NativeLinkOptions.Empty
+    EmbeddedTarget = None; XtensaTarget = None; Deploy = false }
+
+[<Fact>]
+let ``plain native entry argument does not trigger optional conversion refusal`` () =
+  let input = entryArgumentInput None
+  let call = (Alex.Correspondence.graph input.Catalog.Value.Scope).Emission.Boundary.Calls.Values |> Seq.exactlyOne
+  Assert.True(call.Arguments.Head.OptionalEntry.IsNone)
+  Assert.Equal(BoundaryScalar.Entry(NodeId 90001), call.Arguments.Head.Abi)
+  // No ClosedEntry is supplied: this checks only the passive account barrier.
+  Assert.Empty(Snapshot.prepareClosedCallbacks input)
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``optional native entry consumers refuse Some and None before plain entry emission`` present =
+  let account: BoundaryOptionalEntry =
+    { Construction = NodeId 90002; CaseOrdinal = if present then 1 else 0
+      Payload = if present then Some(NodeId 90003) else None
+      Formation = if present then Some(NodeId 90004) else None
+      Transport = Set.singleton (NodeId 90002)
+      Obligation = NodeId 90005 }
+  let input = entryArgumentInput (Some account)
+  let operations = input.Operations
+  let text = input.Text
+  let reason = "Optional native-entry boundary conversion requires target-pathway authority; this consumer does not admit it."
+  let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareClosedCallbacks input |> ignore)
+  Assert.Equal(reason, refusal.Message)
+  let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareNativeEntry input |> ignore)
+  Assert.Equal(reason, refusal.Message)
+  let context = entryConsumerContext ()
+  match BackEnd.LLVM.BoundaryAdmission.validate input context with
+  | Error actual -> Assert.Equal(reason, actual)
+  | Ok () -> failwith "Optional entry acquired native ABI admission."
+  match BackEnd.LLVM.Lowering.renderTargetModule context input input.Operations with
+  | Error actual -> Assert.Equal("LLVM target realization: " + reason, actual)
+  | Ok emitted -> failwithf "Optional entry acquired target text: %s" emitted
+  match BackEnd.LLVM.Lowering.realizeEntryStorage context input with
+  | Error actual -> Assert.Equal(reason, actual)
+  | Ok _ -> failwith "Optional entry acquired native storage realization."
+  Assert.Equal<MLIROp list>(operations, input.Operations)
+  Assert.Equal(text, input.Text)
+
 [<Fact>]
 let ``runtime snapshot artifact retains complete source and typed memory accounts`` () =
     let input = snapshotInput.Value

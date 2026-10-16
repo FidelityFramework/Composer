@@ -8,7 +8,6 @@ open System.Diagnostics
 open System.IO
 open System.Security.Cryptography
 open System.Text
-open System.Text.RegularExpressions
 open System.Threading
 open System.Threading.Tasks
 open Fidelity.PSG
@@ -83,19 +82,7 @@ let private writeEvidence artifacts name (evidence: ProofStageEvidence) =
 /// Reject missing/duplicate/reordered query anchors and check commands before
 /// dispatch. This validates physical correspondence, not the predicate itself.
 let private validateQuery (obligations: ObligationInfo list) (query: string) =
-    let withoutComments = Regex.Replace(query, @";[^\r\n]*", "")
-    let checks = Regex.Matches(withoutComments, @"\(\s*check-sat\s*\)").Count
-    let matches =
-        obligations |> List.map (fun ob ->
-            let symbol = Regex.Escape ob.Id
-            ob, Regex.Matches(withoutComments, @"\(\s*declare-(?:fun|const)\s+(?:\|" + symbol + @"\||" + symbol + @")(?=\s|\))"))
-    match matches |> List.tryFind (fun (_, found) -> found.Count <> 1) with
-    | Some(ob, _) -> Error (sprintf "Proof query does not retain exactly one declaration of obligation '%s' (%s)" ob.Id ob.Source)
-    | None when checks <> obligations.Length -> Error (sprintf "Proof query contains %d checks for %d required obligations: %s" checks obligations.Length (anchors obligations))
-    | None ->
-        let positions = matches |> List.map (fun (_, found) -> found[0].Index)
-        if positions <> List.sort positions then Error "Proof query changed the ordered obligation anchor inventory"
-        else Ok ()
+    Core.WitnessArtifacts.validateQuery obligations query
 
 let private outcomes expected (obligations: ObligationInfo list) (stdout: string) =
     let verdicts = stdout.Split([|'\r'; '\n'|], StringSplitOptions.RemoveEmptyEntries) |> Array.map _.Trim() |> Array.toList
@@ -163,6 +150,7 @@ let dischargeSourceWithOwner owner (revision: Revision) artifacts : Result<Sourc
     try
         let obligations = revision.Obligations
         let query = revision.ObligationQuery
+        Core.WitnessArtifacts.validateSourceReadiness revision |> Result.defaultWith invalidOp
         let invocation = Guid.NewGuid()
         write artifacts "06b_obligations.smt2" query
         if (obligations |> List.map _.Id |> Set.ofList).Count <> obligations.Length then Error "PSG proof stage has duplicate obligation anchors"

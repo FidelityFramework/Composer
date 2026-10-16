@@ -5,6 +5,7 @@ open System
 open System.Security.Cryptography
 open System.Text
 open System.IO
+open System.Text.RegularExpressions
 module J = Core.JsonEncoding
 open Fidelity.PSG
 open Alex.Correspondence
@@ -23,6 +24,54 @@ let private contentHash = function
 
 let private expectedOutcomes obligations =
     obligations |> List.map (fun (ob: ObligationInfo) -> { Anchor = ob.Id; Source = ob.Source; Verdict = "unsat" })
+
+/// One physical query census for both dispatch and artifact readiness.
+let validateQuery (obligations: ObligationInfo list) (query: string) =
+    let withoutComments = Regex.Replace(query, @";[^\r\n]*", "")
+    let pending, ready = obligations |> List.partition (fun ob -> match ob.Body with ObligationBody.Pending _ -> true | _ -> false)
+    let pendingInQuery =
+        pending |> List.tryFind (fun ob ->
+            Regex.IsMatch(withoutComments, @"(?<![^\s()])(?:\|" + Regex.Escape ob.Id + @"\||" + Regex.Escape ob.Id + @")(?=\s|\)|$)"))
+    let checks = Regex.Matches(withoutComments, @"\(\s*check-sat\s*\)").Count
+    let matches =
+        ready |> List.map (fun ob ->
+            let symbol = Regex.Escape ob.Id
+            ob, Regex.Matches(withoutComments, @"\(\s*declare-(?:fun|const)\s+(?:\|" + symbol + @"\||" + symbol + @")(?=\s|\))"))
+    match pendingInQuery, matches |> List.tryFind (fun (_, found) -> found.Count <> 1) with
+    | Some ob, _ -> Error (sprintf "Pending obligation '%s' (%s) occurs in the solver query" ob.Id ob.Source)
+    | _, Some(ob, _) -> Error (sprintf "Proof query does not retain exactly one declaration of obligation '%s' (%s)" ob.Id ob.Source)
+    | _ when checks <> ready.Length ->
+        let anchors = ready |> List.map (fun ob -> sprintf "'%s' (%s)" ob.Id ob.Source) |> String.concat ", "
+        Error (sprintf "Proof query contains %d checks for %d required obligations: %s" checks ready.Length anchors)
+    | _ ->
+        let positions = matches |> List.map (fun (_, found) -> found[0].Index)
+        if positions <> List.sort positions then Error "Proof query changed the ordered obligation anchor inventory"
+        else Ok ()
+
+/// Pending remains Required and must retain its current citizen and exact
+/// Constrains groups even though it contributes no solver query.
+let validateSourceCensus (revision: Revision) =
+    let pending = function ObligationBody.Pending _ -> true | _ -> false
+    let required = revision.Obligations |> List.filter (fun ob -> pending ob.Body)
+    let current = revision.CurrentClaims |> Map.toList |> List.filter (fun (_, ob) -> pending ob.Body)
+    if (required |> List.sortBy _.Id) <> (current |> List.map snd |> List.sortBy _.Id) then
+        Error "Pending obligation ledger differs from the exact current required claims"
+    else
+        let sourceIncidence = if current.IsEmpty then [] else Integrity.check revision
+        match sourceIncidence with
+        | [] -> validateQuery revision.Obligations revision.ObligationQuery
+        | violations -> Error ("Pending obligation source incidence: " + Integrity.describe violations)
+
+let private pendingReadiness (revision: Revision) =
+    match revision.Obligations |> List.tryFind (fun ob -> match ob.Body with ObligationBody.Pending _ -> true | _ -> false) with
+    | Some ob -> Error (sprintf "Required obligation '%s' (%s) remains Pending; native emission and execution require discharge" ob.Id ob.Source)
+    | None -> Ok ()
+
+let validateSourceReadiness (revision: Revision) =
+    if revision.Obligations @ (revision.CurrentClaims.Values |> Seq.toList)
+       |> List.exists (fun ob -> match ob.Body with ObligationBody.Pending _ -> true | _ -> false) then
+        validateSourceCensus revision |> Result.bind (fun () -> pendingReadiness revision)
+    else Ok ()
 
 /// Canonical premise inventory shared by dispatch and receipt correspondence.
 /// Resource alternatives retain the original claim anchor; their ordered query
@@ -56,7 +105,7 @@ let conditionalPremises (obligations: ObligationInfo list) =
 
 /// Exact current-source and physical-transcription correspondence. This checks
 /// evidence identity; it does not decide an obligation or invoke a solver.
-let validateProof scope (proof: ProofEnvelope) =
+let private validateDischargedProof scope (proof: ProofEnvelope) =
     let fail message = Error ("Witness proof envelope: " + message)
     let current = (graph scope).Obligations
     let sourceQuery = (graph scope).ObligationQuery
@@ -127,14 +176,19 @@ let validateProof scope (proof: ProofEnvelope) =
     elif mlirFailure.IsSome then fail mlirFailure.Value
     else Ok ()
 
+let validateProof scope (proof: ProofEnvelope) =
+    validateSourceReadiness (graph scope)
+    |> Result.bind (fun () -> validateDischargedProof scope proof)
+
 /// Backend production admission requires a current source-stage receipt before
 /// native realization. Fixture catalog construction alone does not grant it.
 let validateRequiredProof (catalog: Catalog) =
     let required = (graph catalog.Scope).Obligations
-    match catalog.Proof with
-    | None when not required.IsEmpty -> Error "Required proof envelope is missing for the current source obligations"
-    | None -> Ok ()
-    | Some proof ->
+    match validateSourceReadiness (graph catalog.Scope), catalog.Proof with
+    | Error reason, _ -> Error reason
+    | _, None when not required.IsEmpty -> Error "Required proof envelope is missing for the current source obligations"
+    | _, None -> Ok ()
+    | _, Some proof ->
         validateProof catalog.Scope proof
         |> Result.bind (fun () ->
             if not required.IsEmpty && proof.Source.IsNone then Error "Required PSG obligations have no current compilation solver discharge"

@@ -6,6 +6,12 @@ open Fidelity.PSG
 open Alex.Dialects.Core.Types
 open Core.Types.Pipeline
 
+/// Optional entry accounts await their selected target conversion pathway.
+let internal validateEntryArguments (boundary: BoundaryEmissionProjection) =
+    if boundary.Calls |> Map.exists (fun _ call -> call.Arguments |> List.exists (fun operand -> operand.OptionalEntry.IsSome)) then
+        Error "Optional native-entry boundary conversion requires target-pathway authority; this consumer does not admit it."
+    else Ok()
+
 /// The selected backend's finite writable ABI profiles. Source ordinals and
 /// adaptation authority remain in the current declaration and call accounts.
 let internal writableSignature (imported: BoundaryImport) =
@@ -122,7 +128,7 @@ let internal validateLoading (boundary: BoundaryEmissionProjection) (context: Ba
 /// integers and Boolean need explicit argument AND result extension attributes;
 /// admitting them from their signless MLIR types would lose source ABI facts.
 /// LLVM ABI attributes: https://llvm.org/docs/LangRef.html#parameter-attributes
-let validate (input: BackEndInput) (context: BackEndContext) =
+let private validatePlain (input: BackEndInput) (context: BackEndContext) =
     let resourceImports = input.Operations |> List.choose (function ResourceImport declaration -> Some declaration | _ -> None)
     let imports = input.Operations |> List.choose (function
         | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) -> Some declaration
@@ -289,3 +295,11 @@ let validate (input: BackEndInput) (context: BackEndContext) =
                     | _ ->
                         $"Boundary '{declaration.Symbol}' requires ABI realization for {scalar}; the LLVM SysV AMD64 profile currently realizes only signed/unsigned 32- and 64-bit scalar carriers"))
         |> function Some reason -> Error reason | None -> IntrinsicWriteRealization.validate input context
+
+let validate (input: BackEndInput) (context: BackEndContext) =
+    let admission =
+        input.Catalog
+        |> Option.map (fun catalog -> (Alex.Correspondence.graph catalog.Scope).Emission.Boundary)
+        |> Option.map validateEntryArguments
+        |> Option.defaultValue (Ok())
+    admission |> Result.bind (fun () -> validatePlain input context)
