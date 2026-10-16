@@ -96,6 +96,12 @@ let conditionalPremises (obligations: ObligationInfo list) =
                 | _ -> Error (sprintf "Snapshot borrow obligation '%s' lacks its satisfiable-domain probe" obligation.Id))
         | ObligationBody.ResourceConversion model -> ResourceProof.ofConversion model |> resource
         | ObligationBody.ResourceCleanup model -> ResourceProof.ofCleanup model |> resource
+        | ObligationBody.OptionalEntryArgumentConversion model ->
+            OptionalEntryArgumentProof.project model
+            |> Result.bind (fun projection ->
+                match ResourceProof.anchoredPremisesQueries obligation.Id projection with
+                | [query] -> Ok [query]
+                | _ -> Error (sprintf "Optional entry obligation '%s' lacks its unique feasible Some probe" obligation.Id))
         | _ -> Ok []
         |> Result.map (List.map (fun query -> obligation, query))
     obligations
@@ -227,6 +233,14 @@ let private consumedClaims (catalog: Catalog) =
     let revision = graph catalog.Scope
     let uses = revision.Emission.Numeric.ForeignResultUses
     let writableUses = revision.Emission.Boundary.WritableBufferUses |> Map.toList |> List.map snd
+    let optionalClaims =
+        revision.Obligations |> List.choose (fun info ->
+            match info.Body with
+            | ObligationBody.OptionalEntryArgumentConversion model -> Some(info, model)
+            | _ -> None)
+    let currentOptionalClaims =
+        revision.CurrentClaims |> Map.toList |> List.choose (fun (_, info) ->
+            match info.Body with ObligationBody.OptionalEntryArgumentConversion _ -> Some info | _ -> None)
 
     let pairs =
         uses
@@ -257,7 +271,10 @@ let private consumedClaims (catalog: Catalog) =
         || Set.ofList citizens <> Set.ofList current
     then
         fail "missing, duplicate or extra source-issued foreign claim citizens"
-    elif (not pairs.IsEmpty || not writableUses.IsEmpty) && common.Length <> 1 then
+    elif (optionalClaims |> List.map fst |> List.sortBy (fun (info: ObligationInfo) -> info.Id))
+         <> (currentOptionalClaims |> List.sortBy (fun (info: ObligationInfo) -> info.Id)) then
+        fail "optional entry consumption differs from the exact current required claims"
+    elif (not pairs.IsEmpty || not writableUses.IsEmpty || not optionalClaims.IsEmpty) && common.Length <> 1 then
         fail "foreign consumption requires exactly one current Common region"
     elif
         not pairs.IsEmpty
@@ -267,6 +284,8 @@ let private consumedClaims (catalog: Catalog) =
         fail "foreign call is outside the supported Common region"
     elif writableUses |> List.exists (fun account -> not (common.Head.Region.Members.Contains account.Call)) then
         fail "writable call is outside the supported Common region"
+    elif optionalClaims |> List.exists (fun (_, model) -> not (common.Head.Region.Members.Contains model.Call)) then
+        fail "optional entry call is outside the supported Common region"
     else
         let projected =
             pairs
@@ -388,8 +407,45 @@ let private consumedClaims (catalog: Catalog) =
                                     | _ -> fail "writable consumption differs from its exact current coverage citizen"
                                 | _ -> fail "writable consumption lost its exact required claim or ordered source support")) (Ok held))) (Ok [])
 
+        let optional =
+            optionalClaims |> List.fold (fun state ((info: ObligationInfo), (model: OptionalEntryArgumentConversionModel)) ->
+                state |> Result.bind (fun held ->
+                    let citizen = revision.CurrentClaims |> Map.toList |> List.tryFind (fun (_, current) -> current = info) |> Option.map fst
+                    match revision.Emission.Boundary.Calls.TryFind model.Call,
+                          revision.Emission.Boundary.CallbackInvocations.TryFind model.Invocation,
+                          citizen |> Option.bind revision.CurrentClaims.TryFind,
+                          citizen |> Option.bind revision.ObligationSources.TryFind with
+                    | Some call, Some invocation, Some current, Some [support]
+                        when current = info && not support.IsEmpty && support.Head = model.Call
+                             && (Set.ofList support).Count = support.Length
+                             && Set.isSubset (Set.ofList support) call.Participants ->
+                        match List.tryItem model.Parameter call.Arguments with
+                        | Some operand ->
+                            BoundaryAbi.optionalEntryConversionAt revision call model.Parameter operand
+                            |> Result.bind (fun (_, selected, _) ->
+                                if selected <> info then fail "optional entry consumption changed its current claim"
+                                else
+                                    OptionalEntryArgumentProof.project model
+                                    |> Result.map (fun projection ->
+                                        let hypothesis = invocation.Contract.Hypothesis
+                                        { Identity = info.Id
+                                          Premises = ResourceProof.smtLib projection.Premises
+                                          Proposition = ResourceProof.smtLib projection.Conclusion
+                                          HypothesisIdentity = Some hypothesis.Identity
+                                          HypothesisVersion = Some hypothesis.Version
+                                          HypothesisSource = Some hypothesis.Source
+                                          Participants = support |> List.mapi (fun ordinal node ->
+                                              { Node = node; Role = if ordinal = 0 then ParticipantRole.Site else ParticipantRole.Construction
+                                                Ordinal = ordinal; Group = model.Call })
+                                          AbiIdentity = None; DestinationIdentity = None
+                                          // Current per-use source and target checks confer no durable reuse authority.
+                                          Reusable = false } :: held))
+                        | None -> fail "optional entry consumption lost its exact argument ordinal"
+                    | _ -> fail "optional entry consumption lost its exact current claim, invocation or source support")) (Ok [])
+
         projected
         |> Result.bind (fun foreignRows -> writable |> Result.map (fun writableRows -> foreignRows @ writableRows))
+        |> Result.bind (fun rows -> optional |> Result.map (fun optionalRows -> rows @ optionalRows))
         |> Result.bind (fun rows ->
             if (rows |> List.map _.Identity |> Set.ofList).Count <> rows.Length then
                 fail "duplicate issued foreign claim identities"

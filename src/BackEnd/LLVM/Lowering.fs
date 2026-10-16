@@ -312,6 +312,91 @@ let private resourceRenderer (context: BackEndContext) (source: BackEndInput) =
             sprintf "// exact immutable resource alias %d from %d" (NodeId.value site) (NodeId.value row.Source)
         | _ -> refuse "an unsupported operation requested resource realization"
 
+/// Realize only the source-selected Some code value. The Option actual and
+/// per-use citizen remain explicit in the original neutral operation.
+let private optionalEntryRenderer (context: BackEndContext) (source: BackEndInput) operation =
+    let refuse reason = invalidOp ("LLVM optional entry realization: " + reason)
+    let catalog = source.Catalog |> Option.defaultWith (fun () -> refuse "the current source catalog is absent")
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let boundary = revision.Emission.Boundary
+    let original = OperationStructure.flatten source.Operations
+    if not (List.contains operation original) then refuse "the intent differs from its original witnessed operation"
+    if source.PointerBits <> Ok 64 || context.TargetPointerBits <> Some 64 then
+        refuse "the source-declared and selected pointer dimensions are not the admitted 64-bit profile"
+    let currentImport identity =
+        boundary.Imports.TryFind identity |> Option.defaultWith (fun () -> refuse "the current receiving import is absent")
+    let nativeType = function
+        | BoundaryScalar.Entry _ -> "!llvm.ptr"
+        | scalar -> BoundaryAbi.scalarType scalar |> typeToString source.PointerBits
+    let parameters (imported: BoundaryImport) = imported.Parameters |> List.map (snd >> nativeType) |> String.concat ", "
+    let results (imported: BoundaryImport) =
+        imported.Result |> Option.map nativeType |> Option.defaultValue "()"
+    match operation with
+    | MLIROp.FuncOp(BoundaryFuncDecl(imported, actualParameters, actualResults)) ->
+        if currentImport imported.Identity <> imported || imported.CallingConvention <> "CDecl"
+           || actualParameters <> BoundaryAbi.parametersIn boundary imported
+           || actualResults <> BoundaryAbi.results imported then
+            refuse "the declaration differs from its complete current source signature"
+        let calls = boundary.Calls.Values |> Seq.filter (fun call -> call.Import = imported.Identity) |> Seq.toList
+        if calls.IsEmpty || (calls |> List.exists (fun call ->
+            not (call.Arguments |> List.exists (fun argument -> argument.OptionalEntry.IsSome)))) then
+            refuse "the receiving import mixes optional and ordinary call pathways"
+        sprintf "llvm.func @%s(%s) -> %s" (symbolName imported.Symbol) (parameters imported) (results imported)
+    | OptionalEntryCall(site, arguments, slots, actualResults) ->
+        let call = boundary.Calls.TryFind site |> Option.defaultWith (fun () -> refuse "the current source call is absent")
+        let imported = currentImport call.Import
+        if call.Entry.IsSome || call.Resource.IsSome || call.Result <> imported.Result
+           || imported.CallingConvention <> "CDecl" || arguments.Length <> call.Arguments.Length
+           || (call.Arguments |> List.map (fun operand -> operand.Formal, operand.Abi)) <> imported.Parameters
+           || (actualResults |> List.map _.Type) <> BoundaryAbi.results imported then
+            refuse "the direct call differs from its original full ordered signature"
+        if call.Arguments |> List.exists (fun operand ->
+            operand.OptionalEntry.IsNone && match operand.Abi with BoundaryScalar.Entry _ -> true | _ -> false) then
+            refuse "the first optional entry profile does not mix optional and plain callback operands"
+        let expectedSlots =
+            call.Arguments |> List.mapi (fun ordinal operand ->
+                operand.OptionalEntry |> Option.map (fun _ ->
+                    let selected, _, model = BoundaryAbi.optionalEntryConversionAt revision call ordinal operand |> Result.defaultWith refuse
+                    ordinal, selected, model)) |> List.choose id
+        if expectedSlots.IsEmpty || List.map (fun (ordinal, _, _) -> ordinal) expectedSlots <> List.map _.Ordinal slots then
+            refuse "the optional slot inventory differs from the exact original receiver ordinals"
+        let converted =
+            List.zip expectedSlots slots |> List.map (fun ((ordinal, selected, model), slot) ->
+                let operand = call.Arguments[ordinal]
+                let originalValue = arguments[ordinal]
+                let _, symbol, signature =
+                    Alex.Patterns.FunctionPointerPatterns.closedFunctionAddress revision model.Formation |> Result.defaultWith refuse
+                let constants = original |> List.choose (function
+                    | MLIROp.FuncOp(FuncConstant(ssa, name, ty)) when
+                        ssa = slot.Code.SSA && name = symbol && ty = signature -> Some ssa
+                    | _ -> None)
+                if slot.CaseOrdinal <> selected.CaseOrdinal || slot.Claim <> selected.Obligation
+                   || slot.Code.Type <> signature || constants.Length <> 1
+                   || operand.Adaptation.IsSome
+                   || originalValue.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision operand.Actual then
+                    refuse "the optional slot changed its exact case, citizen, Option operand or canonical closed code"
+                let name = sprintf "%%__clef_optional_%d_%d" (NodeId.value site) ordinal
+                // The existing native-entry slot pathway uses this same stock
+                // function-to-pointer materialization before dialect conversion.
+                ordinal, name, sprintf "%s = builtin.unrealized_conversion_cast %s : %s to !llvm.ptr"
+                                    name (ssaToString slot.Code.SSA) (typeToString source.PointerBits signature))
+        call.Arguments |> List.mapi (fun ordinal operand -> ordinal, operand)
+        |> List.iter (fun (ordinal, operand) ->
+            if operand.OptionalEntry.IsNone && arguments[ordinal].Type <> BoundaryAbi.scalarTypeIn boundary operand.Abi then
+                refuse "an ordinary operand changed its published native carrier")
+        let actualArguments = arguments |> List.mapi (fun ordinal value ->
+            converted |> List.tryPick (fun (position, name, _) -> if position = ordinal then Some name else None)
+            |> Option.defaultValue (ssaToString value.SSA)) |> String.concat ", "
+        let assignment =
+            match actualResults with
+            | [] -> ""
+            | [value] -> ssaToString value.SSA + " = "
+            | _ -> refuse "the optional call has more than one native result"
+        String.concat "\n" ((converted |> List.map (fun (_, _, text) -> text)) @
+            [sprintf "%sllvm.call @%s(%s) : (%s) -> %s" assignment (symbolName imported.Symbol)
+                actualArguments (parameters imported) (results imported)])
+    | _ -> refuse "an unsupported operation requested optional entry realization"
+
 /// Realize the exact source-issued mutable borrow, retaining the caller's
 /// descriptor offset and actual count. Pointer spelling stays in this backend.
 let private writableRenderer (context: BackEndContext) (source: BackEndInput) operation =
@@ -386,8 +471,8 @@ let private renderOperations pointer moduleName mmioOperation resourceOperation 
             match operation with
             | ResourceImport _ | ResourceCall _ | ResourceOptionTag _ | ResourceOptionPayload _ | ResourceAlias _ -> resourceOperation operation
             | WritableBufferCall _ -> resourceOperation operation
-            | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) when
-                declaration.Parameters |> List.exists (function _, BoundaryScalar.WritableBytes _ -> true | _ -> false) -> resourceOperation operation
+            | OptionalEntryCall _ -> resourceOperation operation
+            | MLIROp.FuncOp(BoundaryFuncDecl _) -> resourceOperation operation
             | MLIROp.MmioLoad(site, result, address, bits) ->
                 mmioOperation site bits true operation
                 let pointerWidth = pointer |> Result.defaultWith invalidOp
@@ -407,7 +492,7 @@ let private renderOperations pointer moduleName mmioOperation resourceOperation 
                 let children = OperationStructure.flatten [operation]
                 if children |> List.exists (function MmioLoad _ | MmioStore _ -> true | _ -> false) then
                     invalidOp "LLVM MMIO target realization has no portable frame for its enclosing operation"
-                if children |> List.exists (function ResourceImport _ | ResourceCall _ | ResourceOptionTag _ | ResourceOptionPayload _ | ResourceAlias _ | WritableBufferCall _ -> true | _ -> false) then
+                if children |> List.exists (function ResourceImport _ | ResourceCall _ | ResourceOptionTag _ | ResourceOptionPayload _ | ResourceAlias _ | WritableBufferCall _ | OptionalEntryCall _ -> true | _ -> false) then
                     invalidOp "LLVM resource target realization has no portable frame for its enclosing operation"
                 opToString pointer operation
     and renderParts parts =
@@ -427,7 +512,12 @@ let internal renderRealizedModule pointer moduleName operations =
     try
         renderOperations pointer moduleName
             (fun _ _ _ _ -> invalidOp "Unresolved MMIO intent requires its current source access account")
-            (fun _ -> invalidOp "Unresolved resource intent requires its current conversion and cleanup accounts") operations |> Ok
+            (fun operation ->
+                match operation with
+                | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) when
+                    not (declaration.Parameters |> List.exists (function _, BoundaryScalar.WritableBytes _ -> true | _ -> false)) ->
+                    opToString pointer operation
+                | _ -> invalidOp "Unresolved boundary intent requires its current conversion accounts") operations |> Ok
     with error -> Error("LLVM target formatting: " + error.Message)
 
 /// Only the selected backend composes target leaves with portable container
@@ -436,7 +526,7 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
     try
         let catalog = source.Catalog |> Option.defaultWith (fun () -> invalidOp "LLVM target text requires the current source catalog")
         let revision = Alex.Correspondence.graph catalog.Scope
-        BoundaryAdmission.validateEntryArguments revision.Emission.Boundary |> Result.defaultWith invalidOp
+        BoundaryAdmission.validateEntryArguments revision |> Result.defaultWith invalidOp
         WitnessedInput.validate source |> Result.defaultWith invalidOp
         let sourceOperations = OperationStructure.flatten source.Operations
         let mmioOperation site bits read operation =
@@ -454,10 +544,16 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
             | _ -> invalidOp "LLVM MMIO intent lacks its exact current source access account"
         let boundaryOperation operation =
             match operation with
+            | OptionalEntryCall _ -> optionalEntryRenderer context source operation
+            | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) when
+                revision.Emission.Boundary.Calls.Values |> Seq.exists (fun call ->
+                    call.Import = declaration.Identity && (call.Arguments |> List.exists (fun operand -> operand.OptionalEntry.IsSome))) ->
+                optionalEntryRenderer context source operation
             | WritableBufferCall _ -> writableRenderer context source operation
             | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) when
                 declaration.Parameters |> List.exists (function _, BoundaryScalar.WritableBytes _ -> true | _ -> false) ->
                 writableRenderer context source operation
+            | MLIROp.FuncOp(BoundaryFuncDecl _) -> opToString source.PointerBits operation
             | _ -> resourceRenderer context source operation
         renderOperations source.PointerBits source.ModuleName mmioOperation boundaryOperation operations |> Ok
     with error -> Error("LLVM target realization: " + error.Message)
@@ -471,8 +567,8 @@ let realizeEntryStorage (context: BackEndContext) (input: BackEndInput) =
     try
         input.Catalog
         |> Option.iter (fun catalog ->
-            let boundary = (Alex.Correspondence.graph catalog.Scope).Emission.Boundary
-            BoundaryAdmission.validateEntryArguments boundary |> Result.defaultWith invalidOp)
+            let revision = Alex.Correspondence.graph catalog.Scope
+            BoundaryAdmission.validateEntryArguments revision |> Result.defaultWith invalidOp)
         let operations =
             input.Operations |> List.collect (Core.WitnessArtifacts.flatten >> Seq.toList)
 

@@ -893,9 +893,17 @@ let main _ =
         |> Seq.collect (fun call -> call.Arguments |> List.choose (fun operand -> operand.OptionalEntry |> Option.map (fun account -> call, operand, account)))
         |> Assert.Single
     Assert.Equal((if present then 1 else 0), account.CaseOrdinal)
-    let pending = revision.CurrentClaims[account.Obligation]
-    Assert.Contains(pending, revision.Obligations)
-    Assert.DoesNotContain(pending.Id, revision.ObligationQuery)
+    let selection = revision.CurrentClaims[account.Obligation]
+    Assert.Contains(selection, revision.Obligations)
+    if present then
+        match selection.Body with
+        | Fidelity.PSG.ObligationBody.OptionalEntryArgumentConversion model ->
+            Assert.Equal(call.Site, model.Call)
+            Assert.Equal(account.Formation.Value, model.Formation)
+            Assert.Contains(selection.Id, revision.ObligationQuery)
+        | other -> failwithf "Some did not retain its finite source-plan claim: %A" other
+    else
+        Assert.DoesNotContain(selection.Id, revision.ObligationQuery)
     let ready = revision.Obligations |> List.filter (fun info -> match info.Body with Fidelity.PSG.ObligationBody.Pending _ -> false | _ -> true)
     Assert.NotEmpty ready
     for info in ready do Assert.Contains(info.Id, revision.ObligationQuery)
@@ -907,7 +915,7 @@ let private pendingCensusFixture present = if present then presentOptional.Value
 
 [<Fact>]
 let ``Pending census retains full ledger and exact nonPending solver partition`` () =
-    for present in [false; true] do
+    for present in [false] do
         let revision, _, _, _, _ = pendingCensusFixture present
         Core.WitnessArtifacts.validateSourceCensus revision |> good
         match Core.WitnessArtifacts.validateSourceReadiness revision with
@@ -916,7 +924,7 @@ let ``Pending census retains full ledger and exact nonPending solver partition``
 
 [<Fact>]
 let ``Pending census ignores analytical edges while published source groups retain authority`` () =
-    for present in [false; true] do
+    for present in [false] do
         let revision, call, _, account, _ = pendingCensusFixture present
         let group = revision.ObligationSources[account.Obligation] |> List.exactlyOne
         let edge: Fidelity.PSG.Hyperedge =
@@ -938,7 +946,7 @@ let ``Pending census ignores analytical edges while published source groups reta
 [<InlineData("pending-assertion", "occurs in the solver query")>]
 [<InlineData("ready", "exactly one declaration of obligation")>]
 let ``Pending census refuses ledger source group and query partition withdrawal`` defect reason =
-    for present in [false; true] do
+    for present in [false] do
         let revision, _, _, account, ready = pendingCensusFixture present
         let citizen = account.Obligation
         let pending = revision.CurrentClaims[citizen]
@@ -984,7 +992,7 @@ let ``Pending query census refuses a required anchor when only its longer prefix
 [<Fact>]
 let ``Pending blocks generic discharge and artifact readiness before receipts or native consumers`` () =
     let _, input = scalar.Value
-    for present in [false; true] do
+    for present in [false] do
         let revision, _, _, _, _ = pendingCensusFixture present
         let scope = Alex.Correspondence.beginWholeGraphWitness revision
         let catalog = {input.Catalog.Value with Scope = scope; Proof = None}
@@ -997,6 +1005,307 @@ let ``Pending blocks generic discharge and artifact readiness before receipts or
             match result with
             | Error reason -> Assert.Contains("remains Pending; native emission and execution require discharge", reason)
             | Ok () -> failwith "Pending became vacuously discharged before native consumers."
+
+let private witnessedOptionalSome = lazy (
+    let revision, _, _, _, _ = pendingCensusFixture true
+    let source = Core.ProofDispatch.dischargeSource revision None |> good
+    let selected =
+        Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None Set.empty (Some source) None
+        |> Result.mapError (fun refusal -> refusal.Reason) |> good
+    let input = selected.Outcome.Input
+    let catalog = input.Catalog.Value
+    let proof = catalog.Proof.Value
+    let mlir = Core.ProofDispatch.dischargeMlir proof None |> good
+    {input with Catalog = Some {catalog with Proof = Some {proof with Mlir = Some mlir}}}, source)
+
+[<Fact>]
+let ``optional Some aggregate commitment retains its original published construction`` () =
+    let revision, _, _, account, _ = pendingCensusFixture true
+    let construction = revision.Nodes[account.Construction]
+    match construction.Kind with
+    | Fidelity.PSG.SemanticKind.DUConstruct(_, 1, Some payload, _)
+    | Fidelity.PSG.SemanticKind.UnionCase(_, 1, Some payload) -> Assert.Equal(account.Payload.Value, payload)
+    | other -> failwithf "The source Some construction was replaced: %A" other
+    let rows =
+        Alex.Patterns.CallableAggregatePatterns.validateOperation revision construction.Id construction.Kind
+        |> Result.mapError (fun diagnostic -> diagnostic.Message) |> good
+    Assert.NotEmpty rows
+    let input, _ = witnessedOptionalSome.Value
+    let (Fidelity.PSG.NodeId constructionId) = construction.Id
+    let all = input.Operations |> OperationStructure.flatten
+    let actual = all |> List.choose (function OptionalEntryCall(_, [actual], _, _) -> Some actual | _ -> None) |> Assert.Single
+    match actual.SSA with V(node, _) -> Assert.Equal(constructionId, node) | _ -> failwith "Some lost its construction SSA."
+    let bytes =
+        match revision.Emission.Numeric.OccurrenceRepresentations[construction.Id] with
+        | Ok(Fidelity.PSG.ValueRepresentation.Union(_, Some(_, bytes, _))) -> bytes
+        | _ -> failwith "Some lost its published union layout."
+    Assert.Contains(MemRefOp(MemRefOp.AllocStatic(actual.SSA, TMemRefStatic(bytes, TInt(IntWidth 8)), None)), all)
+    Assert.Contains(ArithOp(ArithOp.ConstI(V(constructionId, 1), 1L, TInt(IntWidth 8))), all)
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``optional Some aggregate commitment refuses an unaccounted or wrong case native union`` wrongCase =
+    let revision, call, operand, account, _ = pendingCensusFixture true
+    let changedOperand =
+        {operand with OptionalEntry = if wrongCase then Some {account with CaseOrdinal = 0} else None}
+    let changedCall = {call with Arguments = call.Arguments |> List.map (fun current -> if current = operand then changedOperand else current)}
+    let boundary = {revision.Emission.Boundary with Calls = revision.Emission.Boundary.Calls.Add(call.Site, changedCall)}
+    let revision = {revision with Emission = {revision.Emission with Boundary = boundary}}
+    let construction = revision.Nodes[account.Construction]
+    match Alex.Patterns.CallableAggregatePatterns.validateOperation revision construction.Id construction.Kind with
+    | Error diagnostic -> Assert.Contains("other union transport is not admitted", diagnostic.Message)
+    | Ok _ -> failwith "An arbitrary native callable union acquired an optional construction witness."
+
+[<Fact>]
+let ``optional Some consumed proof retains the exact source law support and external invocation`` () =
+    let input, _ = witnessedOptionalSome.Value
+    let catalog = input.Catalog.Value
+    let revision, _, _, account, _ = pendingCensusFixture true
+    let model =
+        match revision.CurrentClaims[account.Obligation].Body with
+        | Fidelity.PSG.ObligationBody.OptionalEntryArgumentConversion model -> model
+        | _ -> failwith "The Some source claim was not refined."
+    let projection = Fidelity.PSG.OptionalEntryArgumentProof.project model |> good
+    let identity = revision.CurrentClaims[account.Obligation].Id
+    let claim = catalog.Regions |> List.collect _.ConsumedClaims |> List.filter (fun row -> row.Identity = identity) |> Assert.Single
+    Assert.Equal(Fidelity.PSG.ResourceProof.smtLib projection.Premises, claim.Premises)
+    Assert.Equal(Fidelity.PSG.ResourceProof.smtLib projection.Conclusion, claim.Proposition)
+    Assert.Equal<Fidelity.PSG.NodeId list>(List.exactlyOne revision.ObligationSources[account.Obligation], claim.Participants |> List.map _.Node)
+    Assert.Equal(Some revision.Emission.Boundary.CallbackInvocations[model.Invocation].Contract.Hypothesis.Identity, claim.HypothesisIdentity)
+    Assert.False claim.Reusable
+    let current = Core.WitnessArtifacts.finalizeConsumedProofs catalog |> good
+    let consumed = current |> Map.toList |> List.collect snd |> List.filter (fun row -> row.Claim.Identity = identity) |> Assert.Single
+    Assert.NotEmpty consumed.Validity
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``optional Some consumed proof refuses changed premise or ordered source support`` support =
+    let input, _ = witnessedOptionalSome.Value
+    let catalog = input.Catalog.Value
+    let revision, _, _, account, _ = pendingCensusFixture true
+    let identity = revision.CurrentClaims[account.Obligation].Id
+    let regions =
+        catalog.Regions |> List.map (fun region ->
+            let claims =
+                region.ConsumedClaims |> List.map (fun claim ->
+                    if claim.Identity <> identity then claim
+                    elif support then {claim with Participants = List.rev claim.Participants}
+                    else {claim with Premises = "true"})
+            {region with ConsumedClaims = claims})
+    match Core.WitnessArtifacts.finalizeConsumedProofs {catalog with Regions = regions} with
+    | Error reason -> Assert.Contains("stored region claim account is missing, changed or extra", reason)
+    | Ok _ -> failwith "A changed optional proof footprint retained currentness with identical code operations."
+
+[<Fact>]
+let ``optional Some source plan requires its exact callback row after SAT and UNSAT`` () =
+    let input, source = witnessedOptionalSome.Value
+    let callbacks = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks input
+    let rows = BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls callbacks
+    Assert.Single rows |> ignore
+    BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source rows |> good
+    match BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source [] with
+    | Error reason -> Assert.Contains("remains target-pending", reason)
+    | Ok () -> failwith "Source-only UNSAT fulfilled a native optional conversion."
+    Assert.Contains(input.Operations |> OperationStructure.flatten, function OptionalEntryCall _ -> true | _ -> false)
+    Assert.Equal(NeedsTargetRealization, input.Text)
+
+[<Fact>]
+let ``optional Some full artifact preparation retains every tag token memory operation`` () =
+    let input, _ = witnessedOptionalSome.Value
+    BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+    let plans = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks input
+    let expected = plans |> List.collect BackEnd.LLVM.EnvironmentArtifacts.closedCallbackMemory
+    let actual = input.Operations |> OperationStructure.flatten |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
+    Assert.Equal<MemRefOp list>(actual, expected)
+    Assert.Equal(3, expected.Length)
+
+[<Theory>]
+[<InlineData("allocation", "exact allocation, tag, view, offset, extent or aligned store")>]
+[<InlineData("tag", "exact allocation, tag, view, offset, extent or aligned store")>]
+[<InlineData("duplicate", "exact allocation, tag, view, offset, extent or aligned store")>]
+[<InlineData("escape", "extra or unsupported typed use, redefinition or escape")>]
+let ``optional Some tag token account refuses changed allocation tag or extra use`` defect reason =
+    let input, _ = witnessedOptionalSome.Value
+    let catalog = input.Catalog.Value
+    let revision, _, _, account, _ = pendingCensusFixture true
+    let (Fidelity.PSG.NodeId construction) = account.Construction
+    let rewrite = function
+        | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) ->
+            let body =
+                body |> List.map (function
+                    | MLIROp.MemRefOp(MemRefOp.AllocStatic((V(node, _) as value), _, alignment)) when node = construction && defect = "allocation" ->
+                        MLIROp.MemRefOp(MemRefOp.AllocStatic(value, TMemRefStatic(2, TInt(IntWidth 8)), alignment))
+                    | MLIROp.ArithOp(ArithOp.ConstI(V(node, 1), 1L, ty)) when node = construction && defect = "tag" ->
+                        MLIROp.ArithOp(ArithOp.ConstI(V(node, 1), 0L, ty))
+                    | operation -> operation)
+            let body = body |> List.collect (function
+                | (MLIROp.MemRefOp(MemRefOp.StoreAligned(V(node, 1), _, _, _, _, _)) as operation)
+                    when node = construction && defect = "duplicate" -> [operation; operation]
+                | operation -> [operation])
+            let token = body |> List.choose (function
+                | MLIROp.OptionalEntryCall(_, [actual], _, _) -> Some actual
+                | _ -> None)
+            let body =
+                if defect = "escape" && not token.IsEmpty then body @ [MLIROp.FuncOp(FuncCall([], "unaccounted-token-use", token))]
+                else body
+            MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility))
+        | operation -> operation
+    let units = catalog.Units |> List.map (fun unit ->
+        {unit with Definitions = unit.Definitions |> List.map (fun definition -> {definition with Operation = rewrite definition.Operation})})
+    let changed = {input with Operations = List.map rewrite input.Operations; Catalog = Some {catalog with Units = units}}
+    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks changed |> ignore)
+    Assert.Contains(reason, error.Message)
+
+[<Theory>]
+[<InlineData("plain", "remains target-pending")>]
+[<InlineData("claim", "remains target-pending")>]
+[<InlineData("site", "original call, position, ordinal")>]
+[<InlineData("ordinal", "original call, position, ordinal")>]
+[<InlineData("position", "original call, position, ordinal")>]
+[<InlineData("caller", "original call, position, ordinal")>]
+[<InlineData("receiver", "original call, position, ordinal")>]
+[<InlineData("arity", "original call, position, ordinal")>]
+[<InlineData("duplicate", "remains target-pending")>]
+[<InlineData("extra-plain", "plain callback row")>]
+[<InlineData("extra-claim", "no unique current required source-plan claim")>]
+[<InlineData("sat", "unique same-anchor SAT premise")>]
+[<InlineData("sat-invocation", "unique same-anchor SAT premise")>]
+[<InlineData("unsat", "unique source-plan UNSAT outcome")>]
+let ``optional Some artifact census refuses detached or incomplete conversion binding`` defect reason =
+    let input, normal = witnessedOptionalSome.Value
+    let rows = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks input |> BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls
+    let formation, invocation, symbol, row = Assert.Single rows
+    let changed =
+        match defect with
+        | "plain" -> {row with OptionalConversion = None}
+        | "claim" -> {row with OptionalConversion = Some(1, "different-claim")}
+        | "site" -> {row with Site = Fidelity.PSG.NodeId(-1)}
+        | "ordinal" -> {row with Parameter = row.Parameter + 1}
+        | "position" -> {row with Position = row.Position + 1}
+        | "caller" -> {row with Caller = "different-caller"}
+        | "receiver" -> {row with Receiver = "different-receiver"}
+        | "arity" -> {row with Arity = row.Arity + 1}
+        | _ -> row
+    let rows =
+        match defect with
+        | "duplicate" -> rows @ rows
+        | "extra-plain" -> rows @ [formation, invocation, symbol, {row with OptionalConversion = None}]
+        | "extra-claim" -> rows @ [formation, invocation, symbol, {row with OptionalConversion = Some(1, "unissued-claim")}]
+        | _ -> [formation, invocation, symbol, changed]
+    let evidence = if defect = "unsat" then {normal.Evidence with Outcomes = []} else normal.Evidence
+    let premises =
+        if defect = "sat" then []
+        elif defect = "sat-invocation" then normal.Premises |> List.map (fun premise -> {premise with Invocation = Guid.NewGuid()})
+        else normal.Premises
+    let source =
+        Core.Types.WitnessArtifacts.SourceProofReceipt(normal.Revision, normal.Obligations, normal.Query,
+            evidence, premises)
+    match BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source rows with
+    | Error actual -> Assert.Contains(reason, actual)
+    | Ok () -> failwith "An incomplete optional conversion binding retained target authority."
+
+let private optionalTargetContext () : Core.Types.Pipeline.BackEndContext =
+    { NativeTools = Composer.Hosting.ManagedTools.create (); Timing = Core.Timing.silent ()
+      OutputPath = "unused-optional-Some-control"; IntermediatesDir = None
+      TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64
+      TargetCpu = None; PlatformOS = Some "linux"; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc
+      DeploymentMode = Core.Types.Dialects.Console; EmitIntermediateOnly = true
+      ExternLibraries = Set.empty; NativeLink = Core.Types.Pipeline.NativeLinkOptions.Empty
+      EmbeddedTarget = None; XtensaTarget = None; Deploy = false }
+
+[<Fact>]
+let ``optional Some renderer retains the source Option and materializes only its canonical code`` () =
+    let input, _ = witnessedOptionalSome.Value
+    let operation =
+        input.Operations |> OperationStructure.flatten |> List.choose (function
+            | OptionalEntryCall(_, arguments, slots, _) -> Some(arguments, slots)
+            | _ -> None) |> Assert.Single
+    let arguments, slots = operation
+    let slot = Assert.Single slots
+    Assert.NotEqual(arguments[slot.Ordinal].Type, slot.Code.Type)
+    let text = BackEnd.LLVM.Lowering.renderTargetModule (optionalTargetContext ()) input input.Operations |> good
+    Assert.Contains("builtin.unrealized_conversion_cast", text)
+    Assert.Contains("llvm.call @consume_callback", text)
+    Assert.DoesNotContain("llvm.mlir.zero", text)
+    Assert.Equal(NeedsTargetRealization, input.Text)
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``optional Some renderer refuses a shifted ordinal or flipped case intent`` case =
+    let input, _ = witnessedOptionalSome.Value
+    let changed =
+        input.Operations |> OperationStructure.flatten |> List.choose (function
+            | OptionalEntryCall(site, arguments, slots, results) ->
+                Some(OptionalEntryCall(site, arguments, slots |> List.map (fun slot ->
+                    if case then {slot with CaseOrdinal = 0} else {slot with Ordinal = slot.Ordinal + 1}), results))
+            | _ -> None)
+    match BackEnd.LLVM.Lowering.renderTargetModule (optionalTargetContext ()) input changed with
+    | Error reason -> Assert.Contains("intent differs from its original witnessed operation", reason)
+    | Ok _ -> failwith "A changed optional slot acquired target realization."
+
+// A bounded observer projection, not emitted native code or execution evidence.
+// The real source/typed fixture above supplies the canonical plan and identities.
+let private optionalCallbackImage () =
+    let input, _ = witnessedOptionalSome.Value
+    let plans = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks input
+    let _, _, symbol, call = BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls plans |> Assert.Single
+    let integer: BackEnd.LLVM.EnvironmentLLVM.MemoryType = {Kind = 8; IntegerBits = Some 64; Spelling = "i64"}
+    let pointer: BackEnd.LLVM.EnvironmentLLVM.MemoryType = {Kind = 12; IntegerBits = None; Spelling = "ptr"}
+    let voidType: BackEnd.LLVM.EnvironmentLLVM.MemoryType = {Kind = 0; IntegerBits = None; Spelling = "void"}
+    let receiving: BackEnd.LLVM.EnvironmentLLVM.Instruction =
+        { Index = 4; Block = 0; Opcode = 45; Bits = 0; Alignment = 0
+          Operands = [BackEnd.LLVM.EnvironmentLLVM.Global symbol]; Callee = Some call.Receiver
+          CallTarget = Some(BackEnd.LLVM.EnvironmentLLVM.Global call.Receiver)
+          BranchCondition = None; PhiIncoming = []; MemoryType = None; AddressSpace = None
+          InBounds = None; Comparison = None
+          CallSignature = Some {Parameters = [pointer]; Result = voidType; CallingConvention = 0u; Variadic = false} }
+    let functionAt name (parameters: BackEnd.LLVM.EnvironmentLLVM.MemoryType list) result instructions : BackEnd.LLVM.EnvironmentLLVM.Function =
+        { Symbol = name; ParameterCount = parameters.Length; Parameters = parameters; Result = result
+          CallingConvention = 0u; Variadic = false; Blocks = 1; Instructions = instructions; ControlFlow = [] }
+    let image: BackEnd.LLVM.EnvironmentLLVM.Image =
+        { Sha256 = "component-observer-image"; DataLayout = "e-m:e-p:64:64-i64:64-n8:16:32:64-S128"
+          Functions = [functionAt symbol [integer] integer []; functionAt call.Caller [] voidType [receiving]]
+          GlobalReferences = []; ByteGlobals = []; PointerGlobals = []; StructureLayouts = []; RequestedResourceLayouts = [] }
+    plans, image, receiving, symbol
+
+[<Fact>]
+let ``optional Some observer binds the direct retained symbol and conversion anchor`` () =
+    let plans, image, _, _ = optionalCallbackImage ()
+    let actual = BackEnd.LLVM.EnvironmentArtifacts.verifyClosedCallbackImage image plans |> Assert.Single
+    let row = Assert.Single actual.Calls
+    Assert.True(row.OptionalConversion.IsSome)
+    Assert.Equal(4, row.Position)
+
+[<Theory>]
+[<InlineData(39)>]
+[<InlineData(40)>]
+[<InlineData(46)>]
+[<InlineData(44)>]
+[<InlineData(27)>]
+let ``optional Some observer refuses computed code instead of the direct retained symbol`` opcode =
+    let plans, image, call, symbol = optionalCallbackImage ()
+    let changed = {call with Operands = [BackEnd.LLVM.EnvironmentLLVM.Expression(opcode, [BackEnd.LLVM.EnvironmentLLVM.Global symbol])]}
+    let functions =
+        image.Functions |> List.map (fun fn ->
+            if fn.Instructions.IsEmpty then fn else {fn with Instructions = [changed]})
+    let image = {image with Functions = functions}
+    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.verifyClosedCallbackImage image plans |> ignore)
+    Assert.Contains("receiving operand changed its original code identity or ordinal", error.Message)
+
+[<Fact>]
+let ``optional Some observer refuses an extra native code address use`` () =
+    let plans, image, call, symbol = optionalCallbackImage ()
+    let extra = {call with Index = 3; Opcode = 39; Callee = None; CallTarget = None; CallSignature = None
+                           Operands = [BackEnd.LLVM.EnvironmentLLVM.Global symbol]}
+    let functions =
+        image.Functions |> List.map (fun fn ->
+            if fn.Instructions.IsEmpty then fn else {fn with Instructions = [extra; call]})
+    let image = {image with Functions = functions}
+    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.verifyClosedCallbackImage image plans |> ignore)
+    Assert.Contains("code address has an unaccounted lowered use", error.Message)
 
 // These are typed conditional-proof fixtures. The real source owner's
 // publication/incidence controls are separate; no foreign code is executed.

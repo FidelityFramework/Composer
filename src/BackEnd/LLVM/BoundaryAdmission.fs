@@ -6,11 +6,18 @@ open Fidelity.PSG
 open Alex.Dialects.Core.Types
 open Core.Types.Pipeline
 
-/// Optional entry accounts await their selected target conversion pathway.
-let internal validateEntryArguments (boundary: BoundaryEmissionProjection) =
-    if boundary.Calls |> Map.exists (fun _ call -> call.Arguments |> List.exists (fun operand -> operand.OptionalEntry.IsSome)) then
-        Error "Optional native-entry boundary conversion requires target-pathway authority; this consumer does not admit it."
-    else Ok()
+/// Only a current Some source plan may reach target realization. Its source
+/// receipt alone never fulfills the corresponding native conversion claim.
+let internal validateEntryArguments (revision: Revision) =
+    revision.Emission.Boundary.Calls.Values
+    |> Seq.toList
+    |> List.fold (fun state call ->
+        call.Arguments |> List.mapi (fun ordinal operand -> ordinal, operand)
+        |> List.fold (fun state (ordinal, operand) ->
+            state |> Result.bind (fun () ->
+                match operand.OptionalEntry with
+                | None -> Ok()
+                | Some _ -> BoundaryAbi.optionalEntryConversionAt revision call ordinal operand |> Result.map ignore)) state) (Ok())
 
 /// The selected backend's finite writable ABI profiles. Source ordinals and
 /// adaptation authority remain in the current declaration and call accounts.
@@ -299,7 +306,7 @@ let private validatePlain (input: BackEndInput) (context: BackEndContext) =
 let validate (input: BackEndInput) (context: BackEndContext) =
     let admission =
         input.Catalog
-        |> Option.map (fun catalog -> (Alex.Correspondence.graph catalog.Scope).Emission.Boundary)
+        |> Option.map (fun catalog -> Alex.Correspondence.graph catalog.Scope)
         |> Option.map validateEntryArguments
         |> Option.defaultValue (Ok())
     admission |> Result.bind (fun () -> validatePlain input context)

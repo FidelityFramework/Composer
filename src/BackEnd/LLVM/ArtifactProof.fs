@@ -57,6 +57,72 @@ type Plan = private {
 
 let private sameKeys (left: Map<_,_>) (right: Map<_,_>) = Set.ofSeq left.Keys = Set.ofSeq right.Keys
 
+/// Source UNSAT checks the finite plan only. Every such current claim must
+/// retain its own typed callback row before any artifact can be produced.
+let internal validateOptionalEntryConversionClaims (input: BackEndInput) (source: SourceProofReceipt)
+        (rows: (NodeId * NodeId * string * EnvironmentArtifacts.ClosedCallbackCall) list) =
+    try
+        let catalog = input.Catalog.Value
+        let revision = Alex.Correspondence.graph catalog.Scope
+        let typed (info: ObligationInfo) = match info.Body with ObligationBody.OptionalEntryArgumentConversion _ -> true | _ -> false
+        let required = source.Obligations |> List.filter typed
+        let current = revision.CurrentClaims.Values |> Seq.filter typed |> Seq.toList
+        require (Object.ReferenceEquals(source.Revision, revision)
+                 && List.sortBy (fun (info: ObligationInfo) -> info.Id) required = List.sortBy (fun (info: ObligationInfo) -> info.Id) current
+                 && (required |> List.map _.Id |> Set.ofList).Count = required.Length)
+            "Optional entry source-plan ledger differs from its exact current required citizens"
+        let optionalRows = rows |> List.filter (fun (_, _, _, row) -> row.OptionalConversion.IsSome)
+        let definitions = catalog.Units |> List.collect _.Definitions |> List.choose (fun definition ->
+            match definition.Operation with
+            | MLIROp.FuncOp(FuncDef(symbol, _, _, body, _)) ->
+                Some(symbol, OperationStructure.flatten body)
+            | _ -> None)
+        for info in required do
+            let at reason = sprintf "Optional entry conversion '%s' remains target-pending: %s" info.Id reason
+            let model = match info.Body with ObligationBody.OptionalEntryArgumentConversion model -> model | _ -> invalidOp "Not an optional plan"
+            let call = revision.Emission.Boundary.Calls.TryFind model.Call |> Option.defaultWith (fun () -> invalidOp (at "the original call is absent"))
+            let operand = List.tryItem model.Parameter call.Arguments |> Option.defaultWith (fun () -> invalidOp (at "the original receiver ordinal is absent"))
+            let selected, claim, actualModel = BoundaryAbi.optionalEntryConversionAt revision call model.Parameter operand |> need
+            require (claim = info && actualModel = model) (at "the current per-use source plan changed")
+            let sourceOutcomes = source.Evidence.Outcomes |> List.filter (fun outcome -> outcome.Anchor = info.Id)
+            let premises = source.Premises |> List.collect (fun evidence ->
+                evidence.Outcomes |> List.filter (fun outcome -> outcome.Anchor = info.Id) |> List.map (fun outcome -> evidence, outcome))
+            require (match sourceOutcomes with [outcome] -> outcome.Verdict = "unsat" && outcome.Source = info.Source | _ -> false)
+                (at "the unique source-plan UNSAT outcome is absent")
+            require (match premises with
+                     | [evidence, outcome] -> outcome.Verdict = "sat" && outcome.Source = info.Source
+                                              && evidence.Invocation = source.Evidence.Invocation
+                     | _ -> false) (at "the unique same-anchor SAT premise is absent")
+            let formation, invocation, symbol, row =
+                optionalRows |> List.filter (fun (_, _, _, row) -> row.OptionalConversion |> Option.exists (fun (_, anchor) -> anchor = info.Id))
+                |> only (at "there is not exactly one claim-bound Some callback row")
+            let imported = revision.Emission.Boundary.Imports[call.Import]
+            let _, expectedSymbol, _ = Alex.Patterns.FunctionPointerPatterns.closedFunctionAddress revision model.Formation |> need
+            let candidates = definitions |> List.collect (fun (caller, body) ->
+                body |> List.indexed |> List.choose (fun (position, operation) ->
+                    match operation with
+                    | OptionalEntryCall(site, arguments, slots, _) when site = model.Call ->
+                        match slots |> List.filter (fun slot -> slot.Ordinal = model.Parameter) with
+                        | [slot] when slot.Claim = selected.Obligation && slot.CaseOrdinal = model.SourceCase ->
+                            Some(caller, position, arguments.Length)
+                        | _ -> None
+                    | _ -> None))
+            let caller, position, arity = candidates |> only (at "the exact typed intent is absent or duplicated")
+            require (formation = model.Formation && invocation = model.Invocation && symbol = expectedSymbol
+                     && row.Site = model.Call && row.Caller = caller && row.Receiver = imported.Symbol
+                     && row.Position = position && row.Parameter = model.Parameter && row.Arity = arity
+                     && arity = call.Arguments.Length && row.OptionalConversion = Some(model.SourceCase, info.Id))
+                (at "the callback row changed its original call, position, ordinal, arity, case or retained code")
+            require (rows |> List.forall (fun (_, _, _, row) ->
+                row.Site <> model.Call || row.Parameter <> model.Parameter || row.OptionalConversion.IsSome))
+                (at "a plain callback row occupies the optional call site")
+        for _, _, _, row in optionalRows do
+            let _, anchor = row.OptionalConversion.Value
+            require ((required |> List.filter (fun info -> info.Id = anchor)).Length = 1)
+                "Optional callback row has no unique current required source-plan claim"
+        Ok ()
+    with error -> Error error.Message
+
 /// Inventory checks read published aliases/formals and exact typed operations.
 /// They do not follow source syntax to discover a replacement source meaning.
 let prepare (input: BackEndInput) : Result<Plan,string> =
@@ -73,6 +139,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         require (catalog.Units |> List.forall (fun unit -> not unit.HasOpaqueTargetContent)) "Unsupported artifact family: opaque source target content"
         let nativeEntry = EnvironmentArtifacts.prepareNativeEntry input
         let closedCallbacks = EnvironmentArtifacts.prepareClosedCallbacks input
+        validateOptionalEntryConversionClaims input source (EnvironmentArtifacts.closedCallbackCalls closedCallbacks) |> need
         let resources = EnvironmentArtifacts.prepareResources input
         let writableBuffer = EnvironmentArtifacts.prepareWritableBuffer input
         let environment = EnvironmentArtifacts.prepare input
@@ -334,6 +401,11 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             | ObligationBody.ResourceConversion _ | ObligationBody.ResourceCleanup _ ->
                 require (EnvironmentArtifacts.resourceClaims resources |> List.contains info)
                     "Resource solver claim has no exact original acquisition/conversion/cleanup account"
+                claims,info::solver,named
+            | ObligationBody.OptionalEntryArgumentConversion _ ->
+                require (EnvironmentArtifacts.closedCallbackCalls closedCallbacks |> List.exists (fun (_, _, _, row) ->
+                    row.OptionalConversion |> Option.exists (fun (_, anchor) -> anchor = info.Id)))
+                    "Optional entry source-plan anchor has no exact current typed callback conversion row"
                 claims,info::solver,named) ([],[],[])
         // Every literal whose row states no materialization is accounted with its
         // premise and the literal proofs that name it, whether or not another
@@ -973,7 +1045,9 @@ let encodeReceipt (value: ArtifactReceipt) =
                                            "Participants",J.array (NodeId.value >> J.integer) (Set.toArray registration.Participants)]) callback.Registrations
                              "Calls",J.array (fun (call: EnvironmentArtifacts.ClosedCallbackCall) ->
                                  J.object ["Site",J.integer(NodeId.value call.Site);"Caller",J.text call.Caller;"Receiver",J.text call.Receiver
-                                           "Instruction",J.integer call.Position;"Parameter",J.integer call.Parameter;"Arity",J.integer call.Arity]) callback.Calls]) value.ClosedCallbacks ]
+                                           "Instruction",J.integer call.Position;"Parameter",J.integer call.Parameter;"Arity",J.integer call.Arity
+                                           "OptionalConversion",J.optional (fun (case, anchor) ->
+                                               J.object ["CaseOrdinal",J.integer case;"Claim",J.text anchor]) call.OptionalConversion]) callback.Calls]) value.ClosedCallbacks ]
 
 let private verifyWithLowered owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (snapshotLowered: (string * EnvironmentArtifacts.SnapshotLoweredEvidence) option) (nativeLowered: (string * EnvironmentArtifacts.NativeEntryLoweredEvidence array) option) (callbackLowered: (string * EnvironmentArtifacts.ClosedCallbackEvidence array) option) (resourceLowered: (string * EnvironmentArtifacts.ResourceEvidence array) option) (writableLowered: (string * EnvironmentArtifacts.WritableBufferEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
     try
@@ -997,12 +1071,50 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                 require (actual = previous) "Native entry linker input changed after its checked observation"
             | None,None -> ()
             | _ -> invalidOp "Native entry storage lacks current linker-input observation"
-            match plan.ClosedCallbacks,callbackLowered with
-            | [],None -> ()
-            | (_::_ as callbacks),Some(path,previous) ->
-                let actual = EnvironmentArtifacts.verifyClosedCallbackBitcode path callbacks |> need
-                require (actual = previous) "Closed callback linker input changed after its checked observation"
-            | _ -> invalidOp "Closed callback lacks current linker-input observation"
+            let freshCallbacks =
+                match plan.ClosedCallbacks,callbackLowered with
+                | [],None -> []
+                | (_::_ as callbacks),Some(path,previous) ->
+                    let actual = EnvironmentArtifacts.verifyClosedCallbackBitcode path callbacks |> need
+                    require (actual = previous) "Closed callback linker input changed after its checked observation"
+                    Array.toList actual
+                | _ -> invalidOp "Closed callback lacks current linker-input observation"
+            // Start from source obligations even if an observer or row producer
+            // were to omit every optional row. Source-only UNSAT is insufficient.
+            let requiredOptional = plan.Source.Obligations |> List.filter (fun info ->
+                match info.Body with ObligationBody.OptionalEntryArgumentConversion _ -> true | _ -> false)
+            let typedRows = EnvironmentArtifacts.closedCallbackCalls plan.ClosedCallbacks
+            let observedRows = callbackLowered |> Option.map (snd >> Array.toList) |> Option.defaultValue []
+            for info in requiredOptional do
+                let formation, invocation, symbol, expected =
+                    typedRows |> List.filter (fun (_, _, _, row) -> row.OptionalConversion |> Option.exists (fun (_, anchor) -> anchor = info.Id))
+                    |> only "Optional entry target requirement lost its unique typed call row"
+                let matches = observedRows |> List.collect (fun callback ->
+                    callback.Calls |> Array.toList |> List.choose (fun row ->
+                        if row.OptionalConversion |> Option.exists (fun (_, anchor) -> anchor = info.Id) then Some(callback, row) else None))
+                let callback, actual = matches |> only (sprintf "Optional entry conversion '%s' remains target-pending: its exact observed callback row is absent or duplicated" info.Id)
+                let freshCallback, freshPosition =
+                    freshCallbacks |> List.collect (fun callback ->
+                        callback.Calls |> Array.toList |> List.choose (fun row ->
+                            if row.OptionalConversion |> Option.exists (fun (_, anchor) -> anchor = info.Id) then
+                                Some(callback, row.Position)
+                            else None))
+                    |> only "Optional entry conversion lost its unique fresh native position"
+                require (callback.Formation = NodeId.value formation && callback.Invocation = NodeId.value invocation
+                         && callback.Symbol = symbol && actual.Site = expected.Site && actual.Caller = expected.Caller
+                         && actual.Receiver = expected.Receiver && actual.Parameter = expected.Parameter
+                         && actual.Arity = expected.Arity && actual.OptionalConversion = expected.OptionalConversion
+                         && actual.Position = freshPosition && callback.BitcodeSha256 = freshCallback.BitcodeSha256
+                         && not (String.IsNullOrWhiteSpace callback.BitcodeSha256))
+                    "Optional entry observed conversion changed its exact claim, call, ordinal, case or retained code"
+                require (observedRows |> List.forall (fun callback -> callback.Calls |> Array.forall (fun row ->
+                    row.Site <> expected.Site || row.Parameter <> expected.Parameter || row.OptionalConversion.IsSome)))
+                    "A plain observed callback row occupies an optional conversion call site"
+            for callback in observedRows do
+                for row in callback.Calls do
+                    row.OptionalConversion |> Option.iter (fun (_, anchor) ->
+                        require ((requiredOptional |> List.filter (fun info -> info.Id = anchor)).Length = 1)
+                            "Observed optional callback row has no unique current source-plan claim")
             match plan.Resources,resourceLowered with
             | [],None -> ()
             | (_::_ as resources),Some(path,previous) ->

@@ -130,6 +130,8 @@ type ClosedCallbackCall =
         Position: int
         Parameter: int
         Arity: int
+        /// Source-plan case and anchor. None belongs only to a plain callback.
+        OptionalConversion: (int * string) option
     }
 
 type ClosedCallbackPlan =
@@ -145,6 +147,8 @@ type ClosedCallbackPlan =
             Symbol: string
             Parameters: MLIRType list
             Results: MLIRType list
+            ReceiverParameters: MLIRType list
+            ReceiverResults: MLIRType list
             Hypothesis: BAREWire.Descriptors.ExternalExecutionHypothesis
             Extent: BoundaryCallbackExtent
             Registrations: BoundaryCallbackRegistration list
@@ -155,6 +159,10 @@ type ClosedCallbackPlan =
 /// Typed token correspondence only; this does not certify allocator success,
 /// release, or absence of leaks after the standard target lowering.
 let closedCallbackMemory (plan: ClosedCallbackPlan) = plan.Memory
+
+let internal closedCallbackCalls (plans: ClosedCallbackPlan list) =
+    plans |> List.collect (fun plan ->
+        plan.Calls |> List.map (fun call -> plan.Formation, plan.Invocation, plan.Symbol, call))
 
 type ClosedCallbackEvidence =
     {
@@ -182,7 +190,7 @@ let prepareClosedCallbacks (input: BackEndInput) =
     let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
     let boundary = graph.Emission.Boundary
 
-    BoundaryAdmission.validateEntryArguments boundary |> Result.defaultWith invalidOp
+    BoundaryAdmission.validateEntryArguments graph |> Result.defaultWith invalidOp
 
     let definitions =
         input.Catalog.Value.Units
@@ -245,6 +253,52 @@ let prepareClosedCallbacks (input: BackEndInput) =
 
         let originalCode = codeAt "formation" formation
         let expectedMemory = ResizeArray<MemRefOp>()
+        let optionalTokenScopes = ResizeArray<SSA list * MLIROp list * MLIROp * MLIROp list>()
+
+        let optionalToken (call: BoundaryCall) (argument: BoundaryOperand) (model: OptionalEntryArgumentConversionModel) =
+            let node = graph.Nodes[model.Construction]
+            let row =
+                match Alex.Patterns.CallableAggregatePatterns.validateOperation graph node.Id node.Kind with
+                | Ok rows -> rows |> only "Optional callback token requires one current source component."
+                | Error diagnostic -> invalidOp ("Optional callback token: " + diagnostic.Message)
+            let nativePayload = ValueRepresentation.CallableComponent(row.Slot, ValueRepresentation.Record([], Some([], 0, 1)))
+            require
+                (row.Operation = CallableAggregateOperation.Construct && row.Aggregate = model.Construction
+                 && row.Value = Some model.Payload && model.Formation = formation
+                 && (match graph.Emission.Numeric.OccurrenceRepresentations.TryFind model.Construction with
+                     | Some(Ok(ValueRepresentation.Union([(_, []); (_, [payload])], Some(1, 1, 1)))) -> payload = nativePayload
+                     | _ -> false))
+                "Optional callback token requires its exact published one-byte tag and zero-byte native payload."
+            let owner, body, operation, actual =
+                definitions |> List.collect (fun (owner, _, _, _, body) ->
+                    body |> List.choose (function
+                        | (MLIROp.OptionalEntryCall(site, arguments, slots, _) as operation) when site = call.Site ->
+                            match List.tryItem invocation.Parameter arguments,
+                                  slots |> List.filter (fun slot -> slot.Ordinal = invocation.Parameter) with
+                            | Some actual, [slot] when slot.Claim = argument.OptionalEntry.Value.Obligation
+                                                       && slot.CaseOrdinal = 1 && slot.Code = {SSA = originalCode; Type = signature} ->
+                                Some(owner, body, operation, actual)
+                            | _ -> None
+                        | _ -> None))
+                |> only "Optional callback token lacks its unique original typed call use."
+            let token = Names.resultOf Alex.Target.TargetPlatform.CPU graph [owner] model.Construction
+            let tag, view, index = Names.value model.Construction 1, Names.value model.Construction 2, Names.value model.Construction 3
+            let bytes = TMemRefStatic(1, TInt(IntWidth 8))
+            require (actual = {SSA = token; Type = bytes}
+                     && actual.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph argument.Actual)
+                "Optional callback token changed its original construction SSA or source argument type."
+            let memory =
+                [MemRefOp.AllocStatic(token, bytes, None)
+                 MemRefOp.ReinterpretCast(view, token, 0, 1, bytes, bytes)
+                 MemRefOp.StoreAligned(tag, view, [index], TInt(IntWidth 8), bytes, 1)]
+            let constants =
+                [MLIROp.ArithOp(ArithOp.ConstI(tag, 1L, TInt(IntWidth 8)))
+                 MLIROp.ArithOp(ArithOp.ConstI(index, 0L, TIndex))]
+            for expected in (memory |> List.map MLIROp.MemRefOp) @ constants do
+                require ((body |> List.filter ((=) expected)).Length = 1)
+                    "Optional callback token changed its exact allocation, tag, view, offset, extent or aligned store."
+            memory |> List.iter expectedMemory.Add
+            optionalTokenScopes.Add([token; tag; view; index], constants, operation, body)
 
         let recordToken (projection: CallableAggregateValue) =
             let construction =
@@ -386,7 +440,17 @@ let prepareClosedCallbacks (input: BackEndInput) =
                             (argument.Abi = BoundaryScalar.Entry entry.Invocation)
                             "Closed callback receiving operand changed its source contract."
 
-                        let code = receivingCode argument.Actual
+                        let conversion, code =
+                            match argument.OptionalEntry with
+                            | None -> None, receivingCode argument.Actual
+                            | Some _ ->
+                                let selected, claim, model =
+                                    BoundaryAbi.optionalEntryConversionAt graph call invocation.Parameter argument
+                                    |> Result.defaultWith invalidOp
+                                require (model.Formation = formation && selected.Formation = Some formation)
+                                    "Optional callback changed its retained source formation."
+                                optionalToken call argument model
+                                Some(selected.CaseOrdinal, claim.Id), originalCode
 
                         let candidates =
                             definitions
@@ -396,7 +460,7 @@ let prepareClosedCallbacks (input: BackEndInput) =
                                 |> List.choose (fun (position, operation) ->
                                     match operation with
                                     | MLIROp.FuncOp(FuncCall(results, receiver, arguments)) when
-                                        receiver = imported.Symbol && arguments.Length = call.Arguments.Length
+                                        conversion.IsNone && receiver = imported.Symbol && arguments.Length = call.Arguments.Length
                                         ->
                                         match List.tryItem invocation.Parameter arguments with
                                         | Some actual when actual.SSA = code && actual.Type = signature ->
@@ -414,7 +478,24 @@ let prepareClosedCallbacks (input: BackEndInput) =
                                                     Position = position
                                                     Parameter = invocation.Parameter
                                                     Arity = arguments.Length
+                                                    OptionalConversion = None
                                                 }
+                                        | _ -> None
+                                    | MLIROp.OptionalEntryCall(actualSite, arguments, slots, results) when
+                                        actualSite = site && conversion.IsSome
+                                        && arguments.Length = call.Arguments.Length ->
+                                        let selected = argument.OptionalEntry.Value
+                                        let expected = slots |> List.filter (fun slot -> slot.Ordinal = invocation.Parameter)
+                                        match expected with
+                                        | [slot] when slot.Claim = selected.Obligation && slot.CaseOrdinal = selected.CaseOrdinal
+                                                      && slot.Code = {SSA = code; Type = signature}
+                                                      && arguments[invocation.Parameter].Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph argument.Actual ->
+                                            require (invocation.Extent = BoundaryCallbackExtent.DuringCall
+                                                     && List.map (fun (value: Val) -> value.Type) results = BoundaryAbi.results imported)
+                                                "Optional callbacks require their exact during-call signature and result carriers."
+                                            Some { Site = site; Caller = caller; Receiver = imported.Symbol
+                                                   Position = position; Parameter = invocation.Parameter; Arity = arguments.Length
+                                                   OptionalConversion = conversion }
                                         | _ -> None
                                     | _ -> None))
 
@@ -445,6 +526,32 @@ let prepareClosedCallbacks (input: BackEndInput) =
                  && (calls |> List.forall (fun call -> registrations |> List.exists (fun row -> row.Call = call.Site))))
             "Closed callback registration inventory disagrees with its published extent."
 
+        for protectedValues, constants, _, body in optionalTokenScopes do
+            let safe value = not (List.contains value protectedValues)
+            let values rows = rows |> List.forall (fun (value: Val) -> safe value.SSA)
+            let allowedCalls =
+                optionalTokenScopes |> Seq.choose (fun (held, _, call, _) ->
+                    if held = protectedValues then Some call else None) |> Seq.toList
+            let scoped = function
+                | operation when List.contains operation constants || List.contains operation allowedCalls -> true
+                | MLIROp.MemRefOp operation -> expectedMemory.Contains operation
+                | MLIROp.FuncOp(FuncConstant(result, _, _)) -> safe result
+                | MLIROp.ArithOp(ArithOp.ConstI(result, _, _))
+                | MLIROp.ArithOp(ArithOp.ConstF(result, _, _)) -> safe result
+                | MLIROp.ArithOp(ArithOp.ExtUI(result, operand, TInt _, TInt _))
+                | MLIROp.ArithOp(ArithOp.ExtSI(result, operand, TInt _, TInt _))
+                | MLIROp.ArithOp(ArithOp.TruncI(result, operand, TInt _, TInt _)) -> safe result && safe operand
+                | MLIROp.ArithOp(ArithOp.CmpI(result, _, left, right, TInt _)) -> List.forall safe [result; left; right]
+                | MLIROp.FuncOp(FuncCall(results, _, arguments)) -> values (results @ arguments)
+                | MLIROp.OptionalEntryCall(_, arguments, slots, results) -> values (arguments @ results @ (slots |> List.map _.Code))
+                | MLIROp.FuncOp(Return arguments) -> values arguments
+                | MLIROp.SCFOp(SCFOp.If(condition, _, _, result)) -> safe condition && (result |> Option.forall (fst >> safe))
+                | MLIROp.SCFOp(SCFOp.Yield arguments) -> arguments |> List.forall (fst >> safe)
+                | MLIROp.Assert(condition, _) -> safe condition
+                | _ -> false
+            require (body |> List.forall scoped)
+                "Optional callback token has an extra or unsupported typed use, redefinition or escape."
+
         {
             Formation = formation
             Declaration = entry.Declaration
@@ -456,6 +563,8 @@ let prepareClosedCallbacks (input: BackEndInput) =
             Symbol = symbol
             Parameters = parameters
             Results = results
+            ReceiverParameters = BoundaryAbi.parametersIn boundary imported
+            ReceiverResults = BoundaryAbi.results imported
             Hypothesis = invocation.Contract.Hypothesis
             Extent = invocation.Extent
             Registrations = registrations
@@ -476,6 +585,12 @@ let verifyClosedCallbackImage (image: EnvironmentLLVM.Image) (plans: ClosedCallb
 
     let exact bits (actual: EnvironmentLLVM.MemoryType) =
         actual.Kind = 8 && actual.IntegerBits = Some bits
+
+    let exactReceiverType expected (actual: EnvironmentLLVM.MemoryType) =
+        match expected with
+        | TFunc _ -> actual.Kind = 12
+        | TInt(IntWidth bits) when bits = 32 || bits = 64 -> exact bits actual
+        | _ -> false
 
     plans
     |> List.map (fun plan ->
@@ -517,6 +632,19 @@ let verifyClosedCallbackImage (image: EnvironmentLLVM.Image) (plans: ClosedCallb
                         (row.Operands.Length = source.Arity
                          && List.tryItem source.Parameter row.Operands = Some(EnvironmentLLVM.Global plan.Symbol))
                         "Closed callback lowered receiving operand changed its original code identity or ordinal."
+
+                    require
+                        (match row.CallSignature with
+                         | Some signature ->
+                             signature.CallingConvention = 0u && not signature.Variadic
+                             && signature.Parameters.Length = plan.ReceiverParameters.Length
+                             && List.forall2 exactReceiverType plan.ReceiverParameters signature.Parameters
+                             && (match plan.ReceiverResults with
+                                 | [] -> signature.Result.Kind = 0
+                                 | [result] -> exactReceiverType result signature.Result
+                                 | _ -> false)
+                         | None -> false)
+                        "Closed callback lowered receiving call changed its complete CDecl signature."
 
                     require
                         (match plan.Extent with
@@ -4079,8 +4207,8 @@ let private prepareNativeEntrySlot (input: BackEndInput) (symbol, storage: Progr
 let prepareNativeEntry (input: BackEndInput) : NativeEntryPlan option =
     input.Catalog
     |> Option.iter (fun catalog ->
-        let boundary = (Alex.Correspondence.graph catalog.Scope).Emission.Boundary
-        BoundaryAdmission.validateEntryArguments boundary |> Result.defaultWith invalidOp)
+        let revision = Alex.Correspondence.graph catalog.Scope
+        BoundaryAdmission.validateEntryArguments revision |> Result.defaultWith invalidOp)
     let natives =
         input.WritableStorage
         |> List.filter (fun (_, entry) ->
