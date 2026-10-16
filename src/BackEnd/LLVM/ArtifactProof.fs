@@ -239,8 +239,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let boundary, callable, memory, storage = publication.Boundary, publication.Callable, publication.Memory, publication.Storage
         require (catalog.Units |> List.forall (fun unit -> not unit.HasOpaqueTargetContent)) "Unsupported artifact family: opaque source target content"
         let nativeEntry = EnvironmentArtifacts.prepareNativeEntry input
-        let closedCallbacks = EnvironmentArtifacts.prepareClosedCallbacks input
-        let optionalAbsences = EnvironmentArtifacts.prepareOptionalAbsences input
+        let closedCallbacks, optionalAbsences = EnvironmentArtifacts.prepareOptionalEntries input
         validateOptionalEntryConversionClaims input source (EnvironmentArtifacts.closedCallbackCalls closedCallbacks) (EnvironmentArtifacts.optionalAbsenceCalls optionalAbsences) |> need
         let resources = EnvironmentArtifacts.prepareResources input
         let writableBuffer = EnvironmentArtifacts.prepareWritableBuffer input
@@ -1170,7 +1169,7 @@ let encodeReceipt (value: ArtifactReceipt) =
                                            "OptionalConversion",J.optional (fun (case, anchor) ->
                                                J.object ["CaseOrdinal",J.integer case;"Claim",J.text anchor]) call.OptionalConversion]) callback.Calls]) value.ClosedCallbacks ]
 
-let private verifyWithLowered owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (snapshotLowered: (string * EnvironmentArtifacts.SnapshotLoweredEvidence) option) (nativeLowered: (string * EnvironmentArtifacts.NativeEntryLoweredEvidence array) option) (callbackLowered: (string * EnvironmentArtifacts.ClosedCallbackEvidence array) option) (absenceLowered: (string * EnvironmentArtifacts.OptionalAbsenceEvidence array) option) (resourceLowered: (string * EnvironmentArtifacts.ResourceEvidence array) option) (writableLowered: (string * EnvironmentArtifacts.WritableBufferEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
+let private verifyWithLowered owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (snapshotLowered: (string * EnvironmentArtifacts.SnapshotLoweredEvidence) option) (nativeLowered: (string * EnvironmentArtifacts.NativeEntryLoweredEvidence array) option) (entryLowered: (string * (EnvironmentArtifacts.ClosedCallbackEvidence array * EnvironmentArtifacts.OptionalAbsenceEvidence array)) option) (resourceLowered: (string * EnvironmentArtifacts.ResourceEvidence array) option) (writableLowered: (string * EnvironmentArtifacts.WritableBufferEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
     try
         prepare plan.Input |> need |> ignore
         let checkLowered () =
@@ -1192,25 +1191,18 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                 require (actual = previous) "Native entry linker input changed after its checked observation"
             | None,None -> ()
             | _ -> invalidOp "Native entry storage lacks current linker-input observation"
-            let freshCallbacks =
-                match plan.ClosedCallbacks,callbackLowered with
-                | [],None -> []
-                | (_::_ as callbacks),Some(path,previous) ->
-                    let actual = EnvironmentArtifacts.verifyClosedCallbackBitcode path callbacks |> need
-                    require (actual = previous) "Closed callback linker input changed after its checked observation"
-                    Array.toList actual
-                | _ -> invalidOp "Closed callback lacks current linker-input observation"
+            let freshCallbacks, freshAbsences =
+                match plan.ClosedCallbacks, plan.OptionalAbsences, entryLowered with
+                | [], [], None -> [], []
+                | callbacks, absences, Some(path, previous) when not callbacks.IsEmpty || not absences.IsEmpty ->
+                    let actual = EnvironmentArtifacts.verifyOptionalEntriesBitcode path callbacks absences |> need
+                    require (actual = previous) "Native entry linker input changed after its checked observation"
+                    let callbacks, absences = actual
+                    Array.toList callbacks, Array.toList absences
+                | _ -> invalidOp "Native entries lack current joint linker-input observation"
             let typedRows = EnvironmentArtifacts.closedCallbackCalls plan.ClosedCallbacks
-            let observedRows = callbackLowered |> Option.map (snd >> Array.toList) |> Option.defaultValue []
-            let freshAbsences =
-                match plan.OptionalAbsences, absenceLowered with
-                | [], None -> []
-                | (_ :: _ as absences), Some(path, previous) ->
-                    let actual = EnvironmentArtifacts.verifyOptionalAbsenceBitcode path absences |> need
-                    require (actual = previous) "Optional absence linker input changed after its checked observation"
-                    Array.toList actual
-                | _ -> invalidOp "Optional absence lacks current linker-input observation"
-            let observedAbsences = absenceLowered |> Option.map (snd >> Array.toList) |> Option.defaultValue []
+            let observedRows = entryLowered |> Option.map (snd >> fst >> Array.toList) |> Option.defaultValue []
+            let observedAbsences = entryLowered |> Option.map (snd >> snd >> Array.toList) |> Option.defaultValue []
             validateOptionalEntryObservedClaims plan.Source typedRows freshCallbacks observedRows
                 (EnvironmentArtifacts.optionalAbsenceCalls plan.OptionalAbsences) freshAbsences observedAbsences |> need
             match plan.Resources,resourceLowered with
@@ -1245,7 +1237,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
         lowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
         snapshotLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
         nativeLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
-        callbackLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
+        entryLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
         resourceLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
         writableLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
         let checkedProof=checkWithOwner owner executable directory proof |> need
@@ -1281,8 +1273,8 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
              WritableRegions=List.toArray commitments
              LoweredEnvironments=lowered |> Option.map (snd >> fun value -> [|value|]) |> Option.defaultValue [||]
              NativeEntries=nativeLowered |> Option.map snd |> Option.defaultValue [||]
-             ClosedCallbacks=callbackLowered |> Option.map snd |> Option.defaultValue [||]
-             OptionalAbsences=absenceLowered |> Option.map snd |> Option.defaultValue [||]
+             ClosedCallbacks=entryLowered |> Option.map (snd >> fst) |> Option.defaultValue [||]
+             OptionalAbsences=entryLowered |> Option.map (snd >> snd) |> Option.defaultValue [||]
              Resources=resourceLowered |> Option.map snd |> Option.defaultValue [||]
              WritableBuffers=writableLowered |> Option.map (snd >> Array.singleton) |> Option.defaultValue [||]
              RuntimeSnapshots=plan.Snapshot |> Option.bind (fun snapshot ->
@@ -1321,7 +1313,7 @@ let checkWith executable directory proof =
     Composer.Hosting.ManagedTools.withOwner (fun owner -> checkWithOwner owner executable directory proof)
 
 let verifyWith executable directory runtimeText artifact plan =
-    Composer.Hosting.ManagedTools.withOwner (fun owner -> verifyWithLowered owner executable directory runtimeText artifact None None None None None None None plan)
+    Composer.Hosting.ManagedTools.withOwner (fun owner -> verifyWithLowered owner executable directory runtimeText artifact None None None None None None plan)
 
 /// Link to a same-directory provisional file. The existing output remains
 /// untouched until the exact fresh ELF and generated Rocq object are checked.
@@ -1339,8 +1331,7 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
         let mutable lowered = None
         let mutable snapshotLowered = None
         let mutable nativeLowered = None
-        let mutable callbackLowered = None
-        let mutable absenceLowered = None
+        let mutable entryLowered = None
         let mutable resourceLowered = None
         let mutable writableLowered = None
         let mutable observed = false
@@ -1351,10 +1342,8 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
                 plan.Environment |> Option.iter (fun environment -> lowered <- Some(path,EnvironmentArtifacts.verifyBitcode path environment |> need))
                 plan.Snapshot |> Option.iter (fun snapshot -> snapshotLowered <- Some(path,EnvironmentArtifacts.verifySnapshotBitcode path snapshot |> need))
                 plan.NativeEntry |> Option.iter (fun entry -> nativeLowered <- Some(path,EnvironmentArtifacts.verifyNativeEntryBitcode path entry |> need))
-                if not plan.ClosedCallbacks.IsEmpty then
-                    callbackLowered <- Some(path,EnvironmentArtifacts.verifyClosedCallbackBitcode path plan.ClosedCallbacks |> need)
-                if not plan.OptionalAbsences.IsEmpty then
-                    absenceLowered <- Some(path,EnvironmentArtifacts.verifyOptionalAbsenceBitcode path plan.OptionalAbsences |> need)
+                if not plan.ClosedCallbacks.IsEmpty || not plan.OptionalAbsences.IsEmpty then
+                    entryLowered <- Some(path,EnvironmentArtifacts.verifyOptionalEntriesBitcode path plan.ClosedCallbacks plan.OptionalAbsences |> need)
                 if not plan.Resources.IsEmpty then
                     resourceLowered <- Some(path,EnvironmentArtifacts.verifyResourceBitcode path plan.Resources |> need)
                 plan.WritableBuffer |> Option.iter (fun buffer ->
@@ -1363,7 +1352,7 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
             with error -> Error error.Message
         try
             produce observeBitcode provisional |> need
-            let receipt=verifyWithLowered context.NativeTools executable evidence runtimeText provisional lowered snapshotLowered nativeLowered callbackLowered absenceLowered resourceLowered writableLowered plan |> need
+            let receipt=verifyWithLowered context.NativeTools executable evidence runtimeText provisional lowered snapshotLowered nativeLowered entryLowered resourceLowered writableLowered plan |> need
             require (fileHash provisional=receipt.ArtifactSha256) "Verified artifact changed before publication"
             File.Move(provisional,output,true)
             Ok(NativeBinary output)

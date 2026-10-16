@@ -856,7 +856,7 @@ let private scalar=lazy(checkProgram "    7\n")
 /// The source owner's exact receiving declarations and Some/None construction
 /// are checked through Composer's existing platform fixture, then published.
 /// No optional native operation or source fact is manufactured here.
-let private publishedOptionalFixtureWith absence alias present =
+let private publishedOptionalProgram absence alias present applications =
     let source = """module ReceivingCallback
 type Signedness = Signed | Unsigned
 type TypeRef = Integer of Signedness * int | Void | Entry of string
@@ -880,6 +880,10 @@ let main _ =
     receive (OPTIONAL_ACTUAL)
     0
 """
+    let source =
+        match applications with
+        | Some body -> source.Replace("    receive (OPTIONAL_ACTUAL)\n    0", body)
+        | None -> source
     let source = source.Replace("OPTIONAL_ACTUAL", if present then "Some (FnPtr.ofFunction callback)" else "None")
     let source =
         if alias then source.Replace("    receive (None)", "    let entry: option<FnPtr<int -> int>> = None\n    receive entry")
@@ -903,6 +907,10 @@ let main _ =
     let revision = Fixtures.publish checkedSource.Graph
     Assert.Empty(Fidelity.PSG.Integrity.check revision)
     Assert.Empty revision.Edges
+    revision
+
+let private publishedOptionalFixtureWith absence alias present =
+    let revision = publishedOptionalProgram absence alias present None
     let call, operand, account =
         revision.Emission.Boundary.Calls.Values
         |> Seq.collect (fun call -> call.Arguments |> List.choose (fun operand -> operand.OptionalEntry |> Option.map (fun account -> call, operand, account)))
@@ -1050,6 +1058,20 @@ let private witnessedOptionalSome = lazy (
 let private witnessedOptionalNone = lazy (
     let revision, _, _, _, _ = publishedOptionalFixtureWith true false false
     witnessOptional revision)
+
+let private mixedOptionalFixtures =
+    [false, false; true, false; false, true]
+    |> List.map (fun ((reverse, aliases) as shape) ->
+        shape, lazy (
+            let values = if reverse then ["absent"; "present"] else ["present"; "absent"]
+            let values = if aliases then values @ values |> List.map (fun value -> value + "Alias") else values
+            let body =
+                "    let present = Some (FnPtr.ofFunction callback)\n    let absent: option<FnPtr<int -> int>> = None\n"
+                + (if aliases then "    let presentAlias = present\n    let absentAlias = absent\n" else "")
+                + (values |> List.map (fun value -> "    receive " + value + "\n") |> String.concat "")
+                + "    0"
+            publishedOptionalProgram true false true (Some body) |> witnessOptional))
+    |> Map.ofList
 
 [<Theory>]
 [<InlineData(true, false)>]
@@ -1671,6 +1693,144 @@ let ``optional None final observed census refuses stripped conversion metadata``
     | Ok () when not strip -> ()
     | Error reason -> failwith reason
     | Ok () -> failwith "Stripped observed absence metadata retained target authority."
+
+// Projection-only observations below use genuine mixed source/typed plans.
+// They establish neither emitted bitcode nor native execution.
+let private mixedOptionalImage reverse aliases =
+    let input, source = mixedOptionalFixtures[(reverse, aliases)].Value
+    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input
+    let callbackRows = BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls callbacks
+    let _, _, symbol, first = List.head callbackRows
+    let expected =
+        (callbackRows |> List.map (fun (_, _, symbol, call) -> call, BackEnd.LLVM.EnvironmentLLVM.Global symbol))
+        @ (BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls absences |> List.map (fun (_, _, call) -> call, BackEnd.LLVM.EnvironmentLLVM.NullPointer))
+        |> List.sortBy (fst >> _.Position)
+    let integer: BackEnd.LLVM.EnvironmentLLVM.MemoryType = {Kind = 8; IntegerBits = Some 64; Spelling = "i64"}
+    let pointer: BackEnd.LLVM.EnvironmentLLVM.MemoryType = {Kind = 12; IntegerBits = None; Spelling = "ptr"}
+    let voidType: BackEnd.LLVM.EnvironmentLLVM.MemoryType = {Kind = 0; IntegerBits = None; Spelling = "void"}
+    let calls: BackEnd.LLVM.EnvironmentLLVM.Instruction list = expected |> List.mapi (fun index (call, operand) ->
+        { Index = 4 + index; Block = 0; Opcode = 45; Bits = 0; Alignment = 0
+          Operands = [operand]; Callee = Some call.Receiver; CallTarget = Some(BackEnd.LLVM.EnvironmentLLVM.Global call.Receiver)
+          BranchCondition = None; PhiIncoming = []; MemoryType = None; AddressSpace = None; InBounds = None; Comparison = None
+          CallSignature = Some {Parameters = [pointer]; Result = voidType; CallingConvention = 0u; Variadic = false} })
+    let fn name parameters result instructions: BackEnd.LLVM.EnvironmentLLVM.Function =
+        { Symbol = name; ParameterCount = List.length parameters; Parameters = parameters; Result = result
+          CallingConvention = 0u; Variadic = false; Blocks = 1; Instructions = instructions; ControlFlow = [] }
+    let image: BackEnd.LLVM.EnvironmentLLVM.Image =
+        { Sha256 = "mixed-observer-projection"; DataLayout = "e-m:e-p:64:64-i64:64-n8:16:32:64-S128"
+          Functions = [fn symbol [integer] integer []; fn first.Caller [] voidType calls]
+          GlobalReferences = []; ByteGlobals = []; PointerGlobals = []; StructureLayouts = []; RequestedResourceLayouts = [] }
+    input, source, callbacks, absences, image, expected
+
+[<Theory>]
+[<InlineData(false, false)>]
+[<InlineData(true, false)>]
+[<InlineData(false, true)>]
+let ``mixed optional source plans share one complete token and receiving inventory`` reverse aliases =
+    let input, source, callbacks, absences, image, expected = mixedOptionalImage reverse aliases
+    let count = if aliases then 4 else 2
+    let typedCallbacks = BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls callbacks
+    let typedAbsences = BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls absences
+    Assert.Equal(count, expected.Length)
+    Assert.Equal(count / 2, typedCallbacks.Length)
+    Assert.Equal(count / 2, typedAbsences.Length)
+    Assert.Equal(1, expected |> List.map (fst >> _.Caller) |> Set.ofList |> Set.count)
+    Assert.Equal(1, expected |> List.map (fst >> _.Receiver) |> Set.ofList |> Set.count)
+    let revision = Alex.Correspondence.graph input.Catalog.Value.Scope
+    let constructions = revision.Emission.Boundary.Calls.Values |> Seq.collect (fun call -> call.Arguments |> List.choose _.OptionalEntry) |> Seq.map _.Construction |> Set.ofSeq
+    Assert.Equal(2, constructions.Count)
+    BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+    let memory = (callbacks |> List.collect BackEnd.LLVM.EnvironmentArtifacts.closedCallbackMemory)
+                 @ (absences |> List.collect BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceMemory) |> List.distinct
+    let actual = input.Operations |> OperationStructure.flatten |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
+    Assert.Equal<MemRefOp list>(List.sort actual, List.sort memory)
+    Assert.Equal(6, memory.Length)
+    BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source typedCallbacks typedAbsences |> good
+    let observedCallbacks, observedAbsences = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences
+    Assert.Equal(count, observedCallbacks |> Array.sumBy (fun row -> row.Calls.Length) |> (+) observedAbsences.Length)
+    BackEnd.LLVM.ArtifactProof.validateOptionalEntryObservedClaims source typedCallbacks
+        (Array.toList observedCallbacks) (Array.toList observedCallbacks) typedAbsences
+        (Array.toList observedAbsences) (Array.toList observedAbsences) |> good
+
+[<Theory>]
+[<InlineData("swap", "Closed callback lowered receiving operand changed its original code identity or ordinal.")>]
+[<InlineData("missing", "Native entry complete receiving-call inventory changed.")>]
+[<InlineData("extra", "Native entry complete receiving-call inventory changed.")>]
+let ``mixed optional observer refuses swapped missing or extra receiving calls`` defect reason =
+    let _, _, callbacks, absences, image, _ = mixedOptionalImage false false
+    let functions = image.Functions |> List.map (fun fn ->
+        if fn.Instructions.IsEmpty then fn else
+        let first, second = fn.Instructions[0], fn.Instructions[1]
+        let calls =
+            match defect with
+            | "swap" -> [{first with Operands = second.Operands}; {second with Operands = first.Operands}]
+            | "missing" -> [first]
+            | "extra" -> [first; second; {second with Index = second.Index + 1}]
+            | _ -> failwith "Unknown mixed inventory control"
+        {fn with Instructions = calls})
+    let error = Assert.ThrowsAny<Exception>(fun () ->
+        BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage {image with Functions = functions} callbacks absences |> ignore)
+    Assert.Equal("Environment artifact correspondence: " + reason, error.Message)
+
+[<Theory>]
+[<InlineData("collision", "Native entry typed receiving-call ordinals are duplicated.")>]
+[<InlineData("ordinal", "Native entry typed receiving-call ordinal is out of range.")>]
+[<InlineData("arity", "Native entry typed receiving-call signatures disagree.")>]
+[<InlineData("signature", "Native entry typed receiving-call signatures disagree.")>]
+let ``mixed optional shared observer refuses cross-kind ordinal and signature disagreement`` defect reason =
+    let input, _, _, _, image, expected = mixedOptionalImage false false
+    let revision = Alex.Correspondence.graph input.Catalog.Value.Scope
+    let first, code = expected[0]
+    let absent, nullValue = expected[1]
+    let imported = revision.Emission.Boundary.Imports[revision.Emission.Boundary.Calls[first.Site].Import]
+    let parameters, results = BoundaryAbi.parametersIn revision.Emission.Boundary imported, BoundaryAbi.results imported
+    let absent =
+        match defect with
+        | "collision" -> {absent with Site = first.Site; Position = first.Position}
+        | "ordinal" -> {absent with Parameter = 1}
+        | "arity" -> {absent with Arity = absent.Arity + 1}
+        | _ -> absent
+    let rows = [first, parameters, results, code
+                absent, (if defect = "signature" then [TInt(IntWidth 32)] else parameters), results, nullValue]
+    let image =
+        if defect <> "collision" then image
+        else {image with Functions = image.Functions |> List.map (fun fn -> {fn with Instructions = fn.Instructions |> List.truncate 1})}
+    // Isolate the same production matcher without constructing private plans.
+    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.receivingCalls image rows |> ignore)
+    Assert.Equal("Environment artifact correspondence: " + reason, error.Message)
+
+[<Theory>]
+[<InlineData("duplicate", "Optional absence token changed its exact allocation, tag, view, offset, extent or aligned store.")>]
+[<InlineData("escape", "Optional absence token has an extra or unsupported typed use, redefinition or escape.")>]
+[<InlineData("cross-load", "Optional callback token has an extra or unsupported typed use, redefinition or escape.")>]
+let ``mixed optional shared token inventory refuses duplicate store escape or cross-kind load`` defect reason =
+    let input, _, _, _, _, _ = mixedOptionalImage false false
+    let catalog = input.Catalog.Value
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let model =
+        revision.Obligations |> List.choose (fun info ->
+            match info.Body with Fidelity.PSG.ObligationBody.OptionalEntryAbsenceArgumentConversion model -> Some model | _ -> None) |> List.exactlyOne
+    let (Fidelity.PSG.NodeId construction) = model.Construction
+    let tag, view, index = V(construction, 1), V(construction, 2), V(construction, 3)
+    let rewrite = function
+        | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) ->
+            let tokens = body |> List.choose (function OptionalEntryCall(_, arguments, [slot], _) when slot.CaseOrdinal = 0 -> Some arguments[slot.Ordinal] | _ -> None)
+            let body = body |> List.collect (function
+                | (MLIROp.MemRefOp(MemRefOp.StoreAligned(actual, _, _, _, _, _)) as operation) when actual = tag && defect = "duplicate" -> [operation; operation]
+                | operation -> [operation])
+            let body =
+                if tokens.IsEmpty then body
+                elif defect = "escape" then body @ [MLIROp.FuncOp(FuncCall([], "unaccounted-mixed-token-use", tokens))]
+                elif defect = "cross-load" then body @ [MLIROp.MemRefOp(MemRefOp.LoadAligned(V(construction, 99), view, [index], TInt(IntWidth 8), TMemRefStatic(1, TInt(IntWidth 8)), 1))]
+                else body
+            MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility))
+        | operation -> operation
+    let units = catalog.Units |> List.map (fun unit ->
+        {unit with Definitions = unit.Definitions |> List.map (fun definition -> {definition with Operation = rewrite definition.Operation})})
+    let changed = {input with Operations = List.map rewrite input.Operations; Catalog = Some {catalog with Units = units}}
+    Assert.NotEqual<MLIROp list>(input.Operations, changed.Operations)
+    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changed |> ignore)
+    Assert.Equal("Environment artifact correspondence: " + reason, error.Message)
 
 // These are typed conditional-proof fixtures. The real source owner's
 // publication/incidence controls are separate; no foreign code is executed.

@@ -186,7 +186,7 @@ type ClosedCallbackEvidence =
         Calls: ClosedCallbackCall array
     }
 
-let prepareClosedCallbacks (input: BackEndInput) =
+let private prepareClosedCallbackPlans (input: BackEndInput) =
     let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
     let boundary = graph.Emission.Boundary
 
@@ -526,32 +526,6 @@ let prepareClosedCallbacks (input: BackEndInput) =
                  && (calls |> List.forall (fun call -> registrations |> List.exists (fun row -> row.Call = call.Site))))
             "Closed callback registration inventory disagrees with its published extent."
 
-        for protectedValues, constants, _, body in optionalTokenScopes do
-            let safe value = not (List.contains value protectedValues)
-            let values rows = rows |> List.forall (fun (value: Val) -> safe value.SSA)
-            let allowedCalls =
-                optionalTokenScopes |> Seq.choose (fun (held, _, call, _) ->
-                    if held = protectedValues then Some call else None) |> Seq.toList
-            let scoped = function
-                | operation when List.contains operation constants || List.contains operation allowedCalls -> true
-                | MLIROp.MemRefOp operation -> expectedMemory.Contains operation
-                | MLIROp.FuncOp(FuncConstant(result, _, _)) -> safe result
-                | MLIROp.ArithOp(ArithOp.ConstI(result, _, _))
-                | MLIROp.ArithOp(ArithOp.ConstF(result, _, _)) -> safe result
-                | MLIROp.ArithOp(ArithOp.ExtUI(result, operand, TInt _, TInt _))
-                | MLIROp.ArithOp(ArithOp.ExtSI(result, operand, TInt _, TInt _))
-                | MLIROp.ArithOp(ArithOp.TruncI(result, operand, TInt _, TInt _)) -> safe result && safe operand
-                | MLIROp.ArithOp(ArithOp.CmpI(result, _, left, right, TInt _)) -> List.forall safe [result; left; right]
-                | MLIROp.FuncOp(FuncCall(results, _, arguments)) -> values (results @ arguments)
-                | MLIROp.OptionalEntryCall(_, arguments, slots, results) -> values (arguments @ results @ (slots |> List.choose _.Code))
-                | MLIROp.FuncOp(Return arguments) -> values arguments
-                | MLIROp.SCFOp(SCFOp.If(condition, _, _, result)) -> safe condition && (result |> Option.forall (fst >> safe))
-                | MLIROp.SCFOp(SCFOp.Yield arguments) -> arguments |> List.forall (fst >> safe)
-                | MLIROp.Assert(condition, _) -> safe condition
-                | _ -> false
-            require (body |> List.forall scoped)
-                "Optional callback token has an extra or unsupported typed use, redefinition or escape."
-
         {
             Formation = formation
             Declaration = entry.Declaration
@@ -570,9 +544,67 @@ let prepareClosedCallbacks (input: BackEndInput) =
             Registrations = registrations
             Calls = calls
             Memory = expectedMemory |> Seq.distinct |> Seq.toList
-        })
+        }, List.ofSeq optionalTokenScopes)
 
-let verifyClosedCallbackImage (image: EnvironmentLLVM.Image) (plans: ClosedCallbackPlan list) =
+/// Match complete receiving calls once, then retain each source ordinal's
+/// correspondence. Present code and absence never select separate inventories.
+let internal receivingCalls (image: EnvironmentLLVM.Image)
+        (rows: (ClosedCallbackCall * MLIRType list * MLIRType list * EnvironmentLLVM.Operand) list) =
+    let exact expected (actual: EnvironmentLLVM.MemoryType) =
+        match expected with
+        | TFunc _ -> actual.Kind = 12
+        | TInt(IntWidth bits) when bits = 32 || bits = 64 -> actual.Kind = 8 && actual.IntegerBits = Some bits
+        | _ -> false
+    let groups = rows |> List.groupBy (fun ((call: ClosedCallbackCall), _, _, _) -> call.Caller, call.Receiver)
+    let receivers = groups |> List.map (fst >> snd) |> Set.ofList
+    let actualGroups =
+        image.Functions |> List.collect (fun fn ->
+            fn.Instructions |> List.choose (fun row ->
+                match row.Opcode, row.Callee with
+                | 45, Some receiver when receivers.Contains receiver -> Some((fn.Symbol, receiver), row)
+                | _ -> None))
+        |> List.groupBy fst |> List.map (fun (key, rows) -> key, List.map snd rows) |> Map.ofList
+    require (Set.ofList (List.map fst groups) = Set.ofSeq actualGroups.Keys)
+        "Native entry complete receiving-call caller inventory changed."
+    groups |> List.collect (fun ((caller, receiver), slots) ->
+        image.Functions |> List.filter (fun fn -> fn.Symbol = caller) |> only "Native entry lost its exact lowered caller." |> ignore
+        let first, parameters, results, _ = List.head slots
+        require (slots |> List.forall (fun (call, actualParameters, actualResults, _) ->
+            call.Arity = first.Arity && actualParameters = parameters && actualResults = results))
+            "Native entry typed receiving-call signatures disagree."
+        let expected = slots |> List.groupBy (fun (call, _, _, _) -> call.Site, call.Position) |> List.sortBy (fst >> snd)
+        require ((expected |> List.map (fst >> snd) |> Set.ofList).Count = expected.Length)
+            "Native entry typed receiving-call positions are duplicated."
+        let actual = Map.find (caller, receiver) actualGroups |> List.sortBy _.Index
+        require (actual.Length = expected.Length) "Native entry complete receiving-call inventory changed."
+        List.zip expected actual |> List.collect (fun ((_, slots), row) ->
+            let source, _, _, _ = List.head slots
+            require ((slots |> List.map (fun (call, _, _, _) -> call.Parameter) |> Set.ofList).Count = slots.Length)
+                "Native entry typed receiving-call ordinals are duplicated."
+            require (slots |> List.forall (fun (call, _, _, _) -> call.Parameter >= 0 && call.Parameter < call.Arity))
+                "Native entry typed receiving-call ordinal is out of range."
+            require (row.CallTarget = Some(EnvironmentLLVM.Global receiver) && row.Operands.Length = source.Arity)
+                "Native entry changed its exact direct receiving target or arity."
+            require (match row.CallSignature with
+                     | Some signature -> signature.CallingConvention = 0u && not signature.Variadic
+                                         && signature.Parameters.Length = parameters.Length
+                                         && List.forall2 exact parameters signature.Parameters
+                                         && (match results with
+                                             | [] -> signature.Result.Kind = 0
+                                             | [result] -> exact result signature.Result
+                                             | _ -> false)
+                     | None -> false)
+                "Native entry lowered receiving call changed its complete CDecl signature."
+            slots |> List.map (fun (call, _, _, operand) ->
+                require (List.tryItem call.Parameter row.Operands = Some operand)
+                    (match operand with
+                     | EnvironmentLLVM.NullPointer -> "Optional absence native operand is not direct null at its exact receiving ordinal."
+                     | _ -> "Closed callback lowered receiving operand changed its original code identity or ordinal.")
+                call, row)))
+    |> Map.ofList
+
+let private closedCallbackEvidence (image: EnvironmentLLVM.Image)
+        (observed: Map<ClosedCallbackCall, EnvironmentLLVM.Instruction>) (plans: ClosedCallbackPlan list) =
     let functionAt symbol =
         image.Functions
         |> List.filter (fun row -> row.Symbol = symbol)
@@ -585,12 +617,6 @@ let verifyClosedCallbackImage (image: EnvironmentLLVM.Image) (plans: ClosedCallb
 
     let exact bits (actual: EnvironmentLLVM.MemoryType) =
         actual.Kind = 8 && actual.IntegerBits = Some bits
-
-    let exactReceiverType expected (actual: EnvironmentLLVM.MemoryType) =
-        match expected with
-        | TFunc _ -> actual.Kind = 12
-        | TInt(IntWidth bits) when bits = 32 || bits = 64 -> exact bits actual
-        | _ -> false
 
     plans
     |> List.map (fun plan ->
@@ -618,41 +644,15 @@ let verifyClosedCallbackImage (image: EnvironmentLLVM.Image) (plans: ClosedCallb
 
         let calls =
             plan.Calls
-            |> List.groupBy (fun call -> call.Caller, call.Receiver)
-            |> List.collect (fun ((caller, receiver), expected) ->
-                let actual =
-                    (functionAt caller).Instructions
-                    |> List.filter (fun row -> row.Opcode = 45 && row.Callee = Some receiver)
-
-                require (actual.Length = expected.Length) "Closed callback lowered receiving-call inventory changed."
-
-                List.zip (expected |> List.sortBy _.Position) (actual |> List.sortBy _.Index)
-                |> List.map (fun (source, row) ->
-                    require
-                        (row.Operands.Length = source.Arity
-                         && List.tryItem source.Parameter row.Operands = Some(EnvironmentLLVM.Global plan.Symbol))
-                        "Closed callback lowered receiving operand changed its original code identity or ordinal."
-
-                    require
-                        (match row.CallSignature with
-                         | Some signature ->
-                             signature.CallingConvention = 0u && not signature.Variadic
-                             && signature.Parameters.Length = plan.ReceiverParameters.Length
-                             && List.forall2 exactReceiverType plan.ReceiverParameters signature.Parameters
-                             && (match plan.ReceiverResults with
-                                 | [] -> signature.Result.Kind = 0
-                                 | [result] -> exactReceiverType result signature.Result
-                                 | _ -> false)
-                         | None -> false)
-                        "Closed callback lowered receiving call changed its complete CDecl signature."
-
+            |> List.map (fun source ->
+                    let row = observed[source]
                     require
                         (match plan.Extent with
                          | BoundaryCallbackExtent.DuringCall -> true
                          | BoundaryCallbackExtent.ProcessExit _ -> row.Bits = 32)
                         "Process-exit callback lowered registration changed its signed32 result carrier."
 
-                    { source with Position = row.Index }))
+                    { source with Position = row.Index })
 
         let uses =
             image.Functions
@@ -694,14 +694,6 @@ let verifyClosedCallbackImage (image: EnvironmentLLVM.Image) (plans: ClosedCallb
         })
     |> List.toArray
 
-let verifyClosedCallbackBitcode path plans =
-    EnvironmentLLVM.observe path
-    |> Result.bind (fun image ->
-        try
-            Ok(verifyClosedCallbackImage image plans)
-        with error ->
-            Error("Closed callback lowered correspondence: " + error.Message))
-
 /// Absence retains its own receiving promise. It has no code formation,
 /// implementation, callback symbol or code-lifetime surrogate.
 type OptionalAbsencePlan = private {
@@ -727,7 +719,7 @@ let optionalAbsenceMemory (plan: OptionalAbsencePlan) = plan.Memory
 let internal optionalAbsenceCalls (plans: OptionalAbsencePlan list) =
     plans |> List.map (fun plan -> plan.Account.Quote, plan.Account.Invocation, plan.Call)
 
-let prepareOptionalAbsences (input: BackEndInput) : OptionalAbsencePlan list =
+let private prepareOptionalAbsencePlans (input: BackEndInput) =
     let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
     let boundary = graph.Emission.Boundary
     let definitions = input.Catalog.Value.Units |> List.collect _.Definitions |> List.choose (fun definition ->
@@ -789,11 +781,26 @@ let prepareOptionalAbsences (input: BackEndInput) : OptionalAbsencePlan list =
                        ReceiverResults = BoundaryAbi.results imported; Memory = memory },
                      [token; tag; view; index], constants, operation, body)
             | _ -> None))
-    let memory = prepared |> List.collect (fun (plan, _, _, _, _) -> plan.Memory) |> List.distinct
-    for _, protectedValues, constants, _, body in prepared do
+    prepared
+
+/// Both source-selected cases share one token-use inventory. Their source
+/// accounts and exact tag operations remain owned by the distinct builders.
+let prepareOptionalEntries (input: BackEndInput) =
+    let callbacks = prepareClosedCallbackPlans input
+    let absences = prepareOptionalAbsencePlans input
+    let callbackPlans = callbacks |> List.map fst
+    let absencePlans = absences |> List.map (fun (plan, _, _, _, _) -> plan)
+    let memory =
+        (callbackPlans |> List.collect _.Memory) @ (absencePlans |> List.collect _.Memory)
+        |> List.distinct
+    let scopes =
+        (callbacks |> List.collect (fun (_, scopes) -> scopes |> List.map (fun scope -> "Optional callback", scope)))
+        @ (absences |> List.map (fun (_, protectedValues, constants, operation, body) ->
+            "Optional absence", (protectedValues, constants, operation, body)))
+    for label, (protectedValues, constants, _, body) in scopes do
         let safe value = not (List.contains value protectedValues)
         let values rows = rows |> List.forall (fun (value: Val) -> safe value.SSA)
-        let allowedCalls = prepared |> List.choose (fun (_, held, _, call, _) -> if held = protectedValues then Some call else None)
+        let allowedCalls = scopes |> List.choose (fun (_, (held, _, call, _)) -> if held = protectedValues then Some call else None)
         let scoped = function
             | operation when List.contains operation constants || List.contains operation allowedCalls -> true
             | MLIROp.MemRefOp operation -> List.contains operation memory
@@ -812,46 +819,38 @@ let prepareOptionalAbsences (input: BackEndInput) : OptionalAbsencePlan list =
             | MLIROp.Assert(condition, _) -> safe condition
             | _ -> false
         require (body |> List.forall scoped)
-            "Optional absence token has an extra or unsupported typed use, redefinition or escape."
-    prepared |> List.map (fun (plan, _, _, _, _) -> plan)
+            (label + " token has an extra or unsupported typed use, redefinition or escape.")
+    callbackPlans, absencePlans
 
-let verifyOptionalAbsenceImage (image: EnvironmentLLVM.Image) (plans: OptionalAbsencePlan list) : OptionalAbsenceEvidence array =
-    let exact (expected: MLIRType) (actual: EnvironmentLLVM.MemoryType) =
-        match expected with
-        | TFunc _ -> actual.Kind = 12
-        | TInt(IntWidth bits) when bits = 32 || bits = 64 -> actual.Kind = 8 && actual.IntegerBits = Some bits
-        | _ -> false
-    plans |> List.groupBy (fun plan -> plan.Call.Caller, plan.Call.Receiver)
-    |> List.collect (fun ((caller, receiver), plans) ->
-        let fn = image.Functions |> List.filter (fun fn -> fn.Symbol = caller) |> only "Optional absence lost its original native caller."
-        let calls = fn.Instructions |> List.filter (fun row -> row.Opcode = 45 && row.Callee = Some receiver) |> List.sortBy _.Index
-        let expected = plans |> List.sortBy (fun plan -> plan.Call.Position)
-        require (calls.Length = expected.Length) "Optional absence changed its complete native receiving-call inventory."
-        List.zip expected calls |> List.map (fun (plan, actual) ->
-            require (actual.CallTarget = Some(EnvironmentLLVM.Global receiver)
-                     && actual.Operands.Length = plan.Call.Arity
-                     && List.tryItem plan.Call.Parameter actual.Operands = Some EnvironmentLLVM.NullPointer)
-                "Optional absence native operand is not direct null at its exact receiving ordinal."
-            require (match actual.CallSignature with
-                     | Some signature -> signature.CallingConvention = 0u && not signature.Variadic
-                                         && signature.Parameters.Length = plan.ReceiverParameters.Length
-                                         && List.forall2 exact plan.ReceiverParameters signature.Parameters
-                                         && (match plan.ReceiverResults with
-                                             | [] -> signature.Result.Kind = 0
-                                             | [result] -> exact result signature.Result
-                                             | _ -> false)
-                     | None -> false)
-                "Optional absence changed its complete native CDecl receiving signature."
-            { Absence = NodeId.value plan.Account.Quote; Invocation = NodeId.value plan.Account.Invocation
-              Import = NodeId.value plan.Account.Import; Formal = NodeId.value plan.Account.Formal
-              Hypothesis = plan.Account.Contract.Hypothesis; BitcodeSha256 = image.Sha256; DataLayout = image.DataLayout
-              Call = {plan.Call with Position = actual.Index} }))
-    |> List.toArray
+let prepareClosedCallbacks input = prepareOptionalEntries input |> fst
+let prepareOptionalAbsences input = prepareOptionalEntries input |> snd
 
-let verifyOptionalAbsenceBitcode path plans =
+let verifyOptionalEntriesImage (image: EnvironmentLLVM.Image)
+        (callbacks: ClosedCallbackPlan list) (absences: OptionalAbsencePlan list) =
+    let rows =
+        (callbacks |> List.collect (fun plan -> plan.Calls |> List.map (fun call ->
+            call, plan.ReceiverParameters, plan.ReceiverResults, EnvironmentLLVM.Global plan.Symbol)))
+        @ (absences |> List.map (fun plan ->
+            plan.Call, plan.ReceiverParameters, plan.ReceiverResults, EnvironmentLLVM.NullPointer))
+    let observed = receivingCalls image rows
+    let absent = absences |> List.map (fun plan ->
+        let actual = observed[plan.Call]
+        { Absence = NodeId.value plan.Account.Quote; Invocation = NodeId.value plan.Account.Invocation
+          Import = NodeId.value plan.Account.Import; Formal = NodeId.value plan.Account.Formal
+          Hypothesis = plan.Account.Contract.Hypothesis; BitcodeSha256 = image.Sha256; DataLayout = image.DataLayout
+          Call = {plan.Call with Position = actual.Index} }) |> List.toArray
+    closedCallbackEvidence image observed callbacks, absent
+
+let verifyClosedCallbackImage image plans = verifyOptionalEntriesImage image plans [] |> fst
+let verifyOptionalAbsenceImage image plans = verifyOptionalEntriesImage image [] plans |> snd
+
+let verifyOptionalEntriesBitcode path callbacks absences =
     EnvironmentLLVM.observe path |> Result.bind (fun image ->
-        try Ok(verifyOptionalAbsenceImage image plans)
-        with error -> Error("Optional absence lowered correspondence: " + error.Message))
+        try Ok(verifyOptionalEntriesImage image callbacks absences)
+        with error -> Error("Native entry lowered correspondence: " + error.Message))
+
+let verifyClosedCallbackBitcode path plans = verifyOptionalEntriesBitcode path plans [] |> Result.map fst
+let verifyOptionalAbsenceBitcode path plans = verifyOptionalEntriesBitcode path [] plans |> Result.map snd
 
 /// Absence of writable source objects does not admit stack/cell environments.
 /// Their operations remain outside the enclosing artifact inventory.
