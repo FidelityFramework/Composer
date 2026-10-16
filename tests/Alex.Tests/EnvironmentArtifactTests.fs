@@ -149,7 +149,7 @@ let private dynamicSnapshotInput = lazy (snapshotInputFor "module DynamicSnapsho
 
 // Same explicit local descriptor vocabulary as the source foreign-reference
 // controls. The actual generated custom archive is a separate integration gate.
-let private writableFixtureInputFor hasResult withFd =
+let private writableFixtureInputFor hasResult withFd (fdLiteral: string) =
   let source =
      """module WritableBoundaryFixture
 type Signedness = Signed | Unsigned
@@ -203,7 +203,7 @@ let main _ =
               .Replace("Parameters=[| { Name=\"buffer\"", "Parameters=[| { Name=\"fd\"; Type=Integer(Signed,32); PassBy=Value }\n                  { Name=\"buffer\"")
               .Replace("Parameter=0; CountParameter=1", "Parameter=1; CountParameter=2")
               .Replace("Upper=Argument 1", "Upper=Argument 2")
-              .Replace("fill buffer 3", "fill 0 buffer 3")
+              .Replace("fill buffer 3", "fill " + fdLiteral + " buffer 3")
 
   let checkedSource =
       MemoryWitnessTests.checkMemoryWriteProgram source "writable-artifact.clef"
@@ -237,9 +237,10 @@ let main _ =
               }
   }
 
-let writableFixtureInput = lazy (writableFixtureInputFor false false)
-let writableResultFixtureInput = lazy (writableFixtureInputFor true false)
-let posixWritableFixtureInput = lazy (writableFixtureInputFor true true)
+let writableFixtureInput = lazy (writableFixtureInputFor false false "0")
+let writableResultFixtureInput = lazy (writableFixtureInputFor true false "0")
+let posixWritableFixtureInput = lazy (writableFixtureInputFor true true "0")
+let private negativePosixWritableFixtureInput = lazy (writableFixtureInputFor true true "(-1)")
 
 [<Fact>]
 let ``runtime snapshot artifact retains complete source and typed memory accounts`` () =
@@ -735,6 +736,8 @@ let private writableLowered = lazy (writableFixtureInput.Value |> snd |> lowerWr
 let private writableResultLowered = lazy (writableResultFixtureInput.Value |> snd |> lowerWritableFixture "writable-buffer-observer")
 let private posixWritableLowered =
     lazy (posixWritableFixtureInput.Value |> snd |> lowerWritableFixture "ffi-resource-owned/posix-buffer-prep/observer/inline")
+let private negativePosixWritableLowered =
+    lazy (negativePosixWritableFixtureInput.Value |> snd |> lowerWritableFixture "ffi-resource-owned/libc-read-error-20261016/observer")
 
 [<Fact>]
 let ``finite writable artifact observes original allocation call and fresh byte read`` () =
@@ -795,22 +798,103 @@ let ``finite POSIX writable artifact retains source ordinals scalar carrier and 
     Assert.Equal(ForeignResultBound.Argument useRow.CountParameter, account.Application.Hypothesis.Value.Upper)
     BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
 
-[<Fact>]
-let ``finite POSIX writable artifact observes complete native fd buffer count vector`` () =
-    let _, _, _, observed = posixWritableLowered.Value
+[<Theory>]
+[<InlineData(false, 0L)>]
+[<InlineData(true, -1L)>]
+let ``finite POSIX writable artifact observes complete native fd buffer count vector`` (negative, expected) =
+    let _, _, _, observed =
+        if negative then negativePosixWritableLowered.Value else posixWritableLowered.Value
     let fd = observed.Fd |> Option.get
     Assert.Equal(1, observed.BufferParameter)
     Assert.Equal(2, observed.CountParameter)
     Assert.Equal(0, fd.Ordinal)
     Assert.Equal(32, fd.AbiBits)
-    Assert.Equal(0L, fd.Value)
+    Assert.Equal(expected, fd.Value)
     Assert.True observed.ClosedPointers
     Assert.Equal(2, observed.Result.Value.Coverage.Length)
     let encoded = BackEnd.LLVM.ArtifactProof.encodeWritableBufferEvidence observed
     Assert.Equal(1L, encoded |> J.field "BufferParameter" |> J.asInt64)
     Assert.Equal(2L, encoded |> J.field "CountParameter" |> J.asInt64)
     Assert.Equal(32L, encoded |> J.field "Fd" |> J.field "AbiBits" |> J.asInt64)
-    Assert.Equal(0L, encoded |> J.field "Fd" |> J.field "Value" |> J.asInt64)
+    Assert.Equal(expected, encoded |> J.field "Fd" |> J.field "Value" |> J.asInt64)
+
+[<Theory>]
+[<InlineData("(-1)", -1L)>]
+[<InlineData("(-2147483648)", -2147483648L)>]
+[<InlineData("2147483647", 2147483647L)>]
+let ``finite POSIX writable artifact admits current signed32 singleton fd literals`` (literal, expected: int64) =
+    let revision, input =
+        if expected = -1L then negativePosixWritableFixtureInput.Value
+        else writableFixtureInputFor true true literal
+    let useRow = revision.Emission.Boundary.WritableBufferUses.Values |> Assert.Single
+    let call = revision.Emission.Boundary.Calls[useRow.Call]
+    let fd = call.Arguments[0]
+    let account = revision.Emission.Numeric.Values[fd.Actual]
+    Assert.Equal(ValueRange.Bounded(bigint expected, bigint expected), account.Range)
+    Assert.Equal(BoundaryScalar.Integer(32, true), fd.Abi)
+    let bits =
+        match account.Slot with
+        | SettledSlot.Integer(bits, _) -> bits
+        | other -> failwithf "Source fd has no settled integer slot: %A" other
+    match fd.Adaptation, Alex.Traversal.TransferTypes.meetFor revision call.Site fd.Actual with
+    | None, None -> Assert.Equal(32, bits)
+    | Some expectedMeet, Some(current, _) ->
+        Assert.Equal(expectedMeet, current)
+        Assert.Equal(call.Site, current.Consumer)
+        Assert.Equal(fd.Actual, current.Operand)
+        Assert.Equal(bits, current.From)
+        Assert.Equal(32, current.To)
+        Assert.Equal((if bits < 32 then MeetKind.ExtendSigned else MeetKind.Truncate), current.Adapt)
+    | _ -> failwith "The source fd lost its exact current scalar adaptation"
+    let plan = Snapshot.prepareWritableBuffer input |> Option.get
+    Assert.Equal(6, (Snapshot.writableBufferClaims plan).Count)
+    BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+
+[<Theory>]
+[<InlineData("non-singleton")>]
+[<InlineData("below")>]
+[<InlineData("above")>]
+let ``finite POSIX writable artifact refuses fd domains outside a signed32 singleton`` defect =
+    let revision, original = posixWritableFixtureInput.Value
+    let useRow = revision.Emission.Boundary.WritableBufferUses.Values |> Assert.Single
+    let call = revision.Emission.Boundary.Calls[useRow.Call]
+    let fd = call.Arguments[0]
+    let numeric = revision.Emission.Numeric
+    let account = numeric.Values[fd.Actual]
+    let range =
+        match defect with
+        | "non-singleton" -> ValueRange.Bounded(0I, 1I)
+        | "below" ->
+            let value = bigint Int32.MinValue - 1I
+            ValueRange.Bounded(value, value)
+        | "above" ->
+            let value = bigint Int32.MaxValue + 1I
+            ValueRange.Bounded(value, value)
+        | other -> failwithf "Unknown fd source domain %s" other
+    let values = numeric.Values.Add(fd.Actual, { account with Range = range })
+    let changed = { revision with Emission = { revision.Emission with Numeric = { numeric with Values = values } } }
+    let catalog = original.Catalog.Value
+    let input = { original with Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness changed } }
+    let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer input |> ignore)
+    Assert.Contains("Writable fd requires a current singleton within its declared signed32 ABI.", refusal.Message)
+
+[<Fact>]
+let ``finite POSIX writable artifact refuses changed typed negative fd literal`` () =
+    let revision, original = negativePosixWritableFixtureInput.Value
+    let useRow = revision.Emission.Boundary.WritableBufferUses.Values |> Assert.Single
+    let call = revision.Emission.Boundary.Calls[useRow.Call]
+    let fd = call.Arguments[0]
+    Assert.Equal(ValueRange.Bounded(-1I, -1I), revision.Emission.Numeric.Values[fd.Actual].Range)
+    let mutable reached = 0
+    let input = altered original (function
+        | MLIROp.ArithOp(ArithOp.ConstI(destination, -1L, nativeType)) ->
+            reached <- reached + 1
+            MLIROp.ArithOp(ArithOp.ConstI(destination, 0L, nativeType))
+        | other -> other)
+    // altered rewrites both the emitted module and its catalog definition.
+    Assert.Equal(2, reached)
+    let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer input |> ignore)
+    Assert.Contains("Writable fd lost its exact source literal.", refusal.Message)
 
 [<Theory>]
 [<InlineData("source-meet", "Writable fd adaptation differs from its original source account")>]
@@ -845,20 +929,25 @@ let ``finite POSIX writable artifact refuses changed current scalar meet and cou
 
 [<Theory>]
 [<InlineData("fd-value", "ordered native argument vector or fd scalar")>]
+[<InlineData("negative-fd-value", "ordered native argument vector or fd scalar")>]
 [<InlineData("fd-type", "exact native byte-pointer/count/result signature")>]
 [<InlineData("order", "exact native byte-pointer/count/result signature")>]
 [<InlineData("missing", "exact native byte-pointer/count/result signature")>]
 [<InlineData("extra", "exact native byte-pointer/count/result signature")>]
 let ``finite POSIX writable artifact refuses changed native scalar type and ordered vector`` (defect, reason) =
-    let plan, directory, original, _ = posixWritableLowered.Value
+    let negative = defect = "negative-fd-value"
+    let plan, directory, original, _ =
+        if negative then negativePosixWritableLowered.Value else posixWritableLowered.Value
     let regex expression = System.Text.RegularExpressions.Regex(expression)
-    let call = (regex @"(?m)^  %\d+ = call i64 @fixture_fill\(i32 0, ptr (%\d+), i64 3\)").Match(original)
+    let value = if negative then "-1" else "0"
+    let call = (regex (@"(?m)^  %\d+ = call i64 @fixture_fill\(i32 " + value + @", ptr (%\d+), i64 3\)")).Match(original)
     let declaration = "declare i64 @fixture_fill(i32, ptr, i64)"
-    Assert.True(call.Success, "The actual finite fd profile must expose its checked native i32 zero operand.")
+    Assert.True(call.Success, "The actual finite fd profile must expose its checked native i32 literal operand.")
     Assert.Contains(declaration, original)
     let changed =
         match defect with
         | "fd-value" -> original.Replace(call.Value, call.Value.Replace("i32 0,", "i32 1,"))
+        | "negative-fd-value" -> original.Replace(call.Value, call.Value.Replace("i32 -1,", "i32 0,"))
         | "fd-type" -> original.Replace("@fixture_fill(i32", "@fixture_fill(i64")
         | "order" ->
             original

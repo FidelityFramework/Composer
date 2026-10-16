@@ -2657,15 +2657,18 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
                     match value.Slot with
                     | SettledSlot.Integer(bits, _) -> bits
                     | _ -> invalidOp "Writable fd requires its current integer carrier."
-                require
-                    (value.Range = ValueRange.Bounded(0I, 0I)
-                     && operand.Abi = BoundaryScalar.Integer(32, true))
-                    "Writable fd differs from its exact source zero and declared signed32 ABI."
+                let literal =
+                    match value.Range, operand.Abi with
+                    | ValueRange.Bounded(lower, upper), BoundaryScalar.Integer(32, true)
+                        when lower = upper
+                             && lower >= bigint System.Int32.MinValue
+                             && upper <= bigint System.Int32.MaxValue -> int64 lower
+                    | _ -> invalidOp "Writable fd requires a current singleton within its declared signed32 ABI."
                 let source = scalar operand.Actual
                 let sourceType = TInt(IntWidth logicalBits)
                 let abiType = TInt(IntWidth 32)
-                exact (MLIROp.ArithOp(ArithOp.ConstI(source, 0L, sourceType)))
-                    "Writable fd lost its exact source zero literal."
+                exact (MLIROp.ArithOp(ArithOp.ConstI(source, literal, sourceType)))
+                    "Writable fd lost its exact source literal."
                 let actual =
                     match operand.Adaptation, Alex.Traversal.TransferTypes.meetFor graph site operand.Actual with
                     | None, None when logicalBits = 32 -> source
@@ -2688,7 +2691,7 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
                     Source = operand.Actual
                     LogicalBits = logicalBits
                     AbiBits = 32
-                    Value = 0L
+                    Value = literal
                     Adaptation = operand.Adaptation
                 }, Some { SSA = actual; Type = abiType }
 
