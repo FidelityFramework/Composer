@@ -222,6 +222,35 @@ let validate (input: BackEndInput) (context: BackEndContext) =
                 | _ -> fail "the selected target has no exact current opaque resource declaration"
             | _ -> fail "the native signature has no unique source resource declaration"
 
+    let writableFailure (imported: BoundaryImport) =
+        let fail reason = Some $"Writable boundary '{imported.Symbol}': {reason}"
+        match boundary with
+        | None -> fail "the current source catalog is absent"
+        | Some current when current.Imports.TryFind imported.Identity <> Some imported ->
+            fail "the import differs from its exact current source declaration"
+        | Some current ->
+            match imported.Parameters, imported.Result with
+            | [bufferFormal, BoundaryScalar.WritableBytes identity; countFormal, BoundaryScalar.Integer(64, false)], None ->
+                match current.WritableBufferDeclarations.TryFind identity with
+                | Some declaration when declaration.Declaration = imported.Binding
+                                        && declaration.Parameter = 0 && declaration.CountParameter = 1
+                                        && declaration.BufferFormal = bufferFormal && declaration.CountFormal = countFormal ->
+                    let calls = current.Calls |> Map.toList |> List.filter (fun (_, call) -> call.Import = imported.Identity)
+                    if calls.IsEmpty then fail "the writable import has no exact direct source invocation"
+                    elif calls |> List.exists (fun (site, call) ->
+                        match current.WritableBufferUses.TryFind(site, 0), call.Arguments with
+                        | Some borrow, [buffer; count] ->
+                            borrow.Call <> site || borrow.Declaration <> identity || borrow.Parameter <> 0 || borrow.CountParameter <> 1
+                            || borrow.Buffer <> buffer.Actual || borrow.Count <> count.Actual
+                            || buffer.Abi <> BoundaryScalar.WritableBytes identity || buffer.Adaptation.IsSome
+                            || count.Abi <> BoundaryScalar.Integer(64, false)
+                            || call.Entry.IsSome || call.Resource.IsSome || call.Result.IsSome || call.ResultAdaptation.IsSome
+                        | _ -> true) then
+                        fail "an invocation lost its exact direct buffer/count use or void result"
+                    else None
+                | _ -> fail "the import differs from its exact source writable declaration and native ordinals"
+            | _ -> fail "the first writable realization requires one byte buffer, unsigned-64 count and void result"
+
     if loading.IsError then loading
     elif signatureFailure.IsSome then Error signatureFailure.Value
     elif spatial then Error "LLVM has no realization of source spatial declarations; select their declared hardware or kernel backend."
@@ -234,6 +263,8 @@ let validate (input: BackEndInput) (context: BackEndContext) =
             elif declaration.CallingConvention <> "CDecl" then
                 Some $"Boundary '{declaration.Symbol}' requires an unimplemented calling convention: {declaration.CallingConvention}"
             elif List.contains declaration resourceImports then resourceFailure declaration
+            elif declaration.Parameters |> List.exists (function _, BoundaryScalar.WritableBytes _ -> true | _ -> false) then
+                writableFailure declaration
             else
                 let scalars = List.map snd declaration.Parameters @ Option.toList declaration.Result
                 scalars |> List.tryFind unsupportedScalar |> Option.map (fun scalar ->

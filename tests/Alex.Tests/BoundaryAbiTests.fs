@@ -34,7 +34,95 @@ let private input operations =
 let private checkedInput declaration =
     let imported = Published.mapBoundaryImport declaration
     input [MLIROp.FuncOp(BoundaryFuncDecl(imported, BoundaryAbi.parameters imported, BoundaryAbi.results imported))]
-let private good = Result.defaultWith failwith
+let private good value = Result.defaultWith failwith value
+
+// Shared source fixture is issued by the compiler and witnessed through the
+// fresh differential route. Its Common region owns these two proof citizens.
+let private writableFixture () = EnvironmentArtifactTests.writableFixtureInput.Value
+
+[<Fact>]
+let ``writable boundary consumes both exact descriptor claims without durable reuse`` () =
+    let revision, original = writableFixture ()
+    let catalog = original.Catalog.Value
+    let useRow = Assert.Single revision.Emission.Boundary.WritableBufferUses.Values
+    let declaration = revision.Emission.Boundary.WritableBufferDeclarations[useRow.Declaration]
+    let consumed = catalog.Regions |> List.collect _.ConsumedClaims
+    let citizens = [useRow.CountCoverage; useRow.StorageCoverage]
+    Assert.Equal(2, consumed.Length)
+    Assert.Equal<Set<string>>(
+        citizens |> List.map (fun citizen -> revision.CurrentClaims[citizen].Id) |> Set.ofList,
+        consumed |> List.map _.Identity |> Set.ofList)
+    for citizen in citizens do
+        let issued = revision.CurrentClaims[citizen]
+        let claim = consumed |> List.find (fun row -> row.Identity = issued.Id)
+        Assert.Equal(Some declaration.Contract.Hypothesis.Identity, claim.HypothesisIdentity)
+        Assert.Equal(Some declaration.Contract.Hypothesis.Version, claim.HypothesisVersion)
+        Assert.Equal(Some declaration.Contract.Hypothesis.Source, claim.HypothesisSource)
+        Assert.False claim.Reusable
+        Assert.Equal<Fidelity.PSG.NodeId list>(
+            Assert.Single revision.ObligationSources[citizen], claim.Participants |> List.map _.Node)
+    Core.WitnessArtifacts.finalizeConsumedProofs catalog |> good |> ignore
+    BackEnd.LLVM.BoundaryAdmission.validate original context |> good
+
+[<Theory>]
+[<InlineData("claim")>]
+[<InlineData("ordered-support")>]
+let ``writable consumption refuses a withdrawn current claim or changed ordered source support`` defect =
+    let revision, original = writableFixture ()
+    let catalog = original.Catalog.Value
+    let useRow = Assert.Single revision.Emission.Boundary.WritableBufferUses.Values
+    let changed =
+        if defect = "claim" then { revision with CurrentClaims = revision.CurrentClaims.Remove useRow.CountCoverage }
+        else
+            let sources = Assert.Single revision.ObligationSources[useRow.CountCoverage]
+            Assert.Equal(useRow.Call, sources.Head)
+            { revision with ObligationSources = revision.ObligationSources.Add(useRow.CountCoverage, [useRow.Declaration :: sources.Tail]) }
+    // Invoke the consumption owner directly, before any public-preflight or
+    // proof-scope mismatch can mask the exact required-claim/support check.
+    let scope = Alex.Correspondence.WholeCheckedGraph(Alex.Correspondence.witnessRun catalog.Scope, changed)
+    match Core.WitnessArtifacts.finalizeConsumedProofs { catalog with Scope = scope } with
+    | Error reason -> Assert.Contains("writable consumption lost its exact required claim or ordered source support", reason)
+    | Ok _ -> failwith "Withdrawn writable evidence retained consumption authority"
+
+[<Fact>]
+let ``writable selected renderer requires the current proof envelope`` () =
+    let _, original = writableFixture ()
+    let catalog = original.Catalog.Value
+    let unproved = { original with Catalog = Some { catalog with Proof = None } }
+    match BackEnd.LLVM.Lowering.renderTargetModule context unproved unproved.Operations with
+    | Error reason -> Assert.Equal("LLVM target realization: Required proof envelope is missing for the current source obligations", reason)
+    | Ok text -> failwithf "Writable pointer realization proceeded without a checker receipt: %s" text
+
+[<Theory>]
+[<InlineData("buffer")>]
+[<InlineData("count")>]
+[<InlineData("missing")>]
+[<InlineData("duplicate")>]
+let ``writable typed arguments and call census remain bound to the original catalog`` defect =
+    let _, original = writableFixture ()
+    let catalog = original.Catalog.Value
+    let rec rewrite operations =
+        operations |> List.collect (function
+            | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) ->
+                [MLIROp.FuncOp(FuncDef(name, parameters, results, rewrite body, visibility))]
+            | MLIROp.NoUnwindFunction(FuncDef(name, parameters, results, body, visibility)) ->
+                [MLIROp.NoUnwindFunction(FuncDef(name, parameters, results, rewrite body, visibility))]
+            | WritableBufferCall(site, arguments) as operation ->
+                match defect with
+                | "missing" -> []
+                | "duplicate" -> [operation; operation]
+                | _ ->
+                    let ordinal = if defect = "buffer" then 0 else 1
+                    [WritableBufferCall(site, arguments |> List.mapi (fun index value ->
+                        if index = ordinal then { value with SSA = V(999999, ordinal) } else value))]
+            | operation -> [operation])
+    let operations = rewrite original.Operations
+    Assert.NotEqual<MLIROp list>(original.Operations, operations)
+    // The retained catalog supplies the witnessed correspondence. The renderer
+    // is not asked to reconstruct a source operand from an arbitrary SSA name.
+    match Core.WitnessArtifacts.validate catalog.Scope operations original.Text original.WritableStorage catalog with
+    | Error reason -> Assert.Contains("region operations do not exactly cover the assembled portable module", reason)
+    | Ok () -> failwithf "Changed writable %s operations retained their original correspondence" defect
 
 [<Theory>]
 [<InlineData(1, false)>]

@@ -52,6 +52,7 @@ type Plan = private {
     NativeEntry: EnvironmentArtifacts.NativeEntryPlan option
     ClosedCallbacks: EnvironmentArtifacts.ClosedCallbackPlan list
     Resources: EnvironmentArtifacts.ResourcePlan list
+    WritableBuffer: EnvironmentArtifacts.WritableBufferPlan option
 }
 
 let private sameKeys (left: Map<_,_>) (right: Map<_,_>) = Set.ofSeq left.Keys = Set.ofSeq right.Keys
@@ -73,9 +74,13 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let nativeEntry = EnvironmentArtifacts.prepareNativeEntry input
         let closedCallbacks = EnvironmentArtifacts.prepareClosedCallbacks input
         let resources = EnvironmentArtifacts.prepareResources input
+        let writableBuffer = EnvironmentArtifacts.prepareWritableBuffer input
         let environment = EnvironmentArtifacts.prepare input
         let snapshot = EnvironmentArtifacts.prepareSnapshot input
         let snapshotSites = snapshot |> Option.map EnvironmentArtifacts.snapshotSites |> Option.defaultValue Set.empty
+        let memorySites = Set.union snapshotSites (writableBuffer |> Option.map EnvironmentArtifacts.writableBufferSites |> Option.defaultValue Set.empty)
+        require (writableBuffer.IsNone || (snapshot.IsNone && environment.IsNone && nativeEntry.IsNone && closedCallbacks.IsEmpty && resources.IsEmpty))
+            "Unsupported artifact family: writable borrow mixed with another memory profile"
         require (input.WritableStorage.IsEmpty || environment.IsSome || nativeEntry.IsSome) "Unsupported artifact family: writable program storage"
         require (storage.Lazies.IsEmpty && storage.Sequences.IsEmpty && (storage.ProgramStorage.Entries.IsEmpty || environment.IsSome || nativeEntry.IsSome))
             "Unsupported artifact family: lazy, sequence or program allocation"
@@ -89,7 +94,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 | MemoryWitnessOperation.ArrayAllocation _ -> Some "array allocation and initialization"
                 | MemoryWitnessOperation.Address _ -> Some "actual-place address"
                 | MemoryWitnessOperation.StringView _ -> Some "constructed string snapshot and byte view"
-            if not (snapshotSites.Contains site) then
+            if not (memorySites.Contains site) then
                 unsupported |> Option.iter (fun family -> invalidOp (sprintf "Unsupported required artifact memory operation at %d: %s" (NodeId.value site) family))
         Alex.Traversal.StaticStorageValidation.validate graph input.Operations |> need
         let pool = graph.StaticStringPool
@@ -211,7 +216,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let usedViews = boundary.IntrinsicWrites.Values |> Seq.map _.Buffer |> Set.ofSeq
         require (usedViews=Set.ofSeq boundary.ByteViews.Keys) "Unsupported required artifact family: byte views used outside bounded writes"
         let usedCounts = boundary.IntrinsicWrites.Values |> Seq.map _.Count |> Set.ofSeq
-        require (Set.ofSeq memory.Operations.Keys=Set.union usedCounts snapshotSites && Set.ofSeq boundary.StringExtents.Keys=usedCounts)
+        require (Set.ofSeq memory.Operations.Keys=Set.union usedCounts memorySites && Set.ofSeq boundary.StringExtents.Keys=usedCounts)
             "Unsupported required artifact family: memory extents outside bounded writes"
         // An empty source claim inventory cannot authorize residual legacy
         // memory operations. Account for every typed memory instruction, even
@@ -220,6 +225,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         environment |> Option.iter (EnvironmentArtifacts.memory >> List.iter expectedMemory.Add)
         nativeEntry |> Option.iter (EnvironmentArtifacts.nativeEntryMemory >> List.iter expectedMemory.Add)
         snapshot |> Option.iter (EnvironmentArtifacts.snapshotMemory >> List.iter expectedMemory.Add)
+        writableBuffer |> Option.iter (EnvironmentArtifacts.writableBufferMemory >> List.iter expectedMemory.Add)
         closedCallbacks |> List.collect EnvironmentArtifacts.closedCallbackMemory |> List.iter expectedMemory.Add
         let actualMemory=all |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
         let remaining=ResizeArray<MemRefOp>(expectedMemory)
@@ -283,6 +289,9 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 | Some entry -> (info,claim entry)::claims,solver,named
                 | None -> claims,solver,named
             if snapshot |> Option.exists (fun plan -> (EnvironmentArtifacts.snapshotClaims plan).TryFind info.Id=Some info) then add(Snapshot info) else
+            if writableBuffer |> Option.exists (fun plan -> (EnvironmentArtifacts.writableBufferClaims plan).TryFind info.Id=Some info) then
+                claims,info::solver,named
+            else
             match info.Body with
             | ObligationBody.StorageReservation(length,size) ->
                 literal (fun entry ->
@@ -358,7 +367,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 require (claims |> List.filter (fun (actual,claim) -> actual=info && claim=Snapshot info) |> List.length = 1)
                     "Runtime snapshot lacks exactly one consumed current source claim")
         Ok {Input=input;Source=source;Mlir=mlir;Pool=pool;Claims=List.rev claims;SolverClaims=List.rev solverClaims
-            Unmaterialized=unmaterialized;Writes=writes;Environment=environment;Snapshot=snapshot;NativeEntry=nativeEntry;ClosedCallbacks=closedCallbacks;Resources=resources}
+            Unmaterialized=unmaterialized;Writes=writes;Environment=environment;Snapshot=snapshot;NativeEntry=nativeEntry;ClosedCallbacks=closedCallbacks;Resources=resources;WritableBuffer=writableBuffer}
     with error -> Error("Artifact claim admission: " + error.Message)
 
 /// Addresses are ELF virtual addresses. A PIE loader's load bias and execution
@@ -802,6 +811,7 @@ type ArtifactReceipt = {
     NativeEntries: EnvironmentArtifacts.NativeEntryLoweredEvidence array
     ClosedCallbacks: EnvironmentArtifacts.ClosedCallbackEvidence array
     Resources: EnvironmentArtifacts.ResourceEvidence array
+    WritableBuffers: EnvironmentArtifacts.WritableBufferEvidence array
 }
 
 let encodeOmissionEvidence (value: OmissionEvidence) =
@@ -898,6 +908,21 @@ let encodeReceipt (value: ArtifactReceipt) =
                "LoweredEnvironments", J.array lowered value.LoweredEnvironments
                "RuntimeSnapshots", J.array snapshot value.RuntimeSnapshots; "LoweredSnapshots", J.array loweredSnapshot value.LoweredSnapshots
                "NativeEntries", J.array nativeEntry value.NativeEntries
+               "WritableBuffers", J.array (fun (buffer: EnvironmentArtifacts.WritableBufferEvidence) ->
+                   J.object ["CallSite",J.integer buffer.CallSite;"Declaration",J.integer buffer.Declaration
+                             "AllocationSite",J.integer buffer.AllocationSite;"ReadSite",J.integer buffer.ReadSite
+                             "Function",J.text buffer.Function;"Symbol",J.text buffer.Symbol
+                             "BitcodeSha256",J.text buffer.BitcodeSha256;"DataLayout",J.text buffer.DataLayout
+                             "Capacity",J.integer(int buffer.Capacity);"Count",J.integer(int buffer.Count)
+                             "ReadIndex",J.integer(int buffer.ReadIndex);"ComparedByte",J.integer(int buffer.ComparedByte)
+                             "Allocation",J.integer buffer.Allocation;"IndexCell",J.integer buffer.IndexCell
+                             "Initialization",J.integer buffer.Initialization;"Fill",J.integer buffer.Fill
+                             "LoopHeader",J.integer buffer.LoopHeader;"LoopExit",J.integer buffer.LoopExit
+                             "NativeCall",J.integer buffer.NativeCall;"Read",J.integer buffer.Read;"Comparison",J.integer buffer.Comparison
+                             "CountCoverage",J.text buffer.CountCoverage;"StorageCoverage",J.text buffer.StorageCoverage
+                             "Hypothesis",J.object ["Identity",J.text buffer.Hypothesis.Identity;"Version",J.text buffer.Hypothesis.Version;"Source",J.text buffer.Hypothesis.Source]
+                             "ClosedPointers",J.boolean buffer.ClosedPointers
+                             "CheckerSha256",J.text buffer.CheckerSha256;"ObserverLibrarySha256",J.text buffer.ObserverLibrarySha256]) value.WritableBuffers
                "Resources", J.array (fun (resource: EnvironmentArtifacts.ResourceEvidence) ->
                    J.object ["Acquisition",J.integer resource.Acquisition;"Declaration",J.integer resource.Declaration
                              "Function",J.text resource.Function;"Symbol",J.text resource.Symbol
@@ -929,7 +954,7 @@ let encodeReceipt (value: ArtifactReceipt) =
                                  J.object ["Site",J.integer(NodeId.value call.Site);"Caller",J.text call.Caller;"Receiver",J.text call.Receiver
                                            "Instruction",J.integer call.Position;"Parameter",J.integer call.Parameter;"Arity",J.integer call.Arity]) callback.Calls]) value.ClosedCallbacks ]
 
-let private verifyWithLowered owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (snapshotLowered: (string * EnvironmentArtifacts.SnapshotLoweredEvidence) option) (nativeLowered: (string * EnvironmentArtifacts.NativeEntryLoweredEvidence array) option) (callbackLowered: (string * EnvironmentArtifacts.ClosedCallbackEvidence array) option) (resourceLowered: (string * EnvironmentArtifacts.ResourceEvidence array) option) (plan:Plan) : Result<ArtifactReceipt,string> =
+let private verifyWithLowered owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (snapshotLowered: (string * EnvironmentArtifacts.SnapshotLoweredEvidence) option) (nativeLowered: (string * EnvironmentArtifacts.NativeEntryLoweredEvidence array) option) (callbackLowered: (string * EnvironmentArtifacts.ClosedCallbackEvidence array) option) (resourceLowered: (string * EnvironmentArtifacts.ResourceEvidence array) option) (writableLowered: (string * EnvironmentArtifacts.WritableBufferEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
     try
         prepare plan.Input |> need |> ignore
         let checkLowered () =
@@ -963,6 +988,12 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                 let actual = EnvironmentArtifacts.verifyResourceBitcode path resources |> need
                 require (actual = previous) "Resource linker input changed after its checked observation"
             | _ -> invalidOp "Resource conversion/release lacks current linker-input observation"
+            match plan.WritableBuffer,writableLowered with
+            | None,None -> ()
+            | Some buffer,Some(path,previous) ->
+                let actual = EnvironmentArtifacts.verifyWritableBufferBitcode path buffer |> need
+                require (actual = previous) "Writable buffer linker input changed after its checked observation"
+            | _ -> invalidOp "Writable buffer lacks its current linker-input observation"
         checkLowered ()
         let plans = StorageCommitment.plan "x86_64-unknown-linux-gnu" plan.Input.WritableStorage |> need
         let commitments = StorageCommitment.verifyNative artifact plans |> need
@@ -985,6 +1016,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
         nativeLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
         callbackLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
         resourceLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
+        writableLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
         let checkedProof=checkWithOwner owner executable directory proof |> need
         require (fileHash artifact=image.Sha256) "Linked artifact changed while Rocq checked its model"
         prepare plan.Input |> need |> ignore
@@ -1020,6 +1052,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
              NativeEntries=nativeLowered |> Option.map snd |> Option.defaultValue [||]
              ClosedCallbacks=callbackLowered |> Option.map snd |> Option.defaultValue [||]
              Resources=resourceLowered |> Option.map snd |> Option.defaultValue [||]
+             WritableBuffers=writableLowered |> Option.map (snd >> Array.singleton) |> Option.defaultValue [||]
              RuntimeSnapshots=plan.Snapshot |> Option.bind (fun snapshot ->
                  EnvironmentArtifacts.snapshotSource snapshot |> Option.map (fun source ->
                  let identity=EnvironmentArtifacts.snapshotIdentity snapshot |> Option.defaultWith(fun()->invalidOp "Static snapshot receipt lacks its concrete identity")
@@ -1030,6 +1063,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                     ConsumedAnchors=(EnvironmentArtifacts.snapshotClaims snapshot).Keys |> Seq.toArray}|])) |> Option.defaultValue [||]
              LoweredSnapshots=snapshotLowered |> Option.map (snd >> fun value -> [|value|]) |> Option.defaultValue [||]
              Assumptions=[|"CCS source semantics and obligation encoding; source and MLIR cvc5 verdicts are solver-dependent"
+                           "Writable buffer native behavior remains the exact versioned external hypothesis; observed byte comparisons do not prove foreign output, termination or complete instruction equivalence"
                            "Resource null-conversion and completed release accounts retain source proof and linked pointer/branch correspondence; foreign acquisition/release behavior remains the versioned external hypothesis"
                            "Closed callback invocation metadata is an external execution hypothesis; scope/activation grants no foreign functionhood, argument values or invocation count"
                            "Zero-payload callback record tokens, when present, have source/typed allocation and call-use correspondence only; lowering and allocator semantics remain trusted, with no allocation-elimination, nonnull or leak-freedom theorem"
@@ -1041,6 +1075,8 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
         let receipt =
             if plan.Snapshot |> Option.bind EnvironmentArtifacts.snapshotDynamicFacts |> Option.isSome then
                 {receipt with Scope="Linux AMD64 ELF dynamic zero-created source and independent same-activation byte snapshot; observed selected-count, initialization/copy/write control correspondence and conditional Rocq bounds, with complete selected-section byte accounting; no execution-equivalence theorem"}
+            elif plan.WritableBuffer.IsSome then
+                {receipt with Scope="Linux AMD64 ELF finite four-byte caller allocation and three-byte writable call; current source/typed receipts and structural allocation, zero-initialization, native address/count and fresh guarded read correspondence; no foreign-output, termination or instruction-equivalence theorem"}
             else receipt
         File.WriteAllText(Path.Combine(directory,"artifact-receipt.json"), receipt |> encodeReceipt |> J.pretty)
         Ok receipt
@@ -1050,7 +1086,7 @@ let checkWith executable directory proof =
     Composer.Hosting.ManagedTools.withOwner (fun owner -> checkWithOwner owner executable directory proof)
 
 let verifyWith executable directory runtimeText artifact plan =
-    Composer.Hosting.ManagedTools.withOwner (fun owner -> verifyWithLowered owner executable directory runtimeText artifact None None None None None plan)
+    Composer.Hosting.ManagedTools.withOwner (fun owner -> verifyWithLowered owner executable directory runtimeText artifact None None None None None None plan)
 
 /// Link to a same-directory provisional file. The existing output remains
 /// untouched until the exact fresh ELF and generated Rocq object are checked.
@@ -1070,6 +1106,7 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
         let mutable nativeLowered = None
         let mutable callbackLowered = None
         let mutable resourceLowered = None
+        let mutable writableLowered = None
         let mutable observed = false
         let observeBitcode path =
             if observed then Error "Artifact linker-input observation was invoked more than once" else
@@ -1082,11 +1119,13 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
                     callbackLowered <- Some(path,EnvironmentArtifacts.verifyClosedCallbackBitcode path plan.ClosedCallbacks |> need)
                 if not plan.Resources.IsEmpty then
                     resourceLowered <- Some(path,EnvironmentArtifacts.verifyResourceBitcode path plan.Resources |> need)
+                plan.WritableBuffer |> Option.iter (fun buffer ->
+                    writableLowered <- Some(path,EnvironmentArtifacts.verifyWritableBufferBitcode path buffer |> need))
                 Ok ()
             with error -> Error error.Message
         try
             produce observeBitcode provisional |> need
-            let receipt=verifyWithLowered context.NativeTools executable evidence runtimeText provisional lowered snapshotLowered nativeLowered callbackLowered resourceLowered plan |> need
+            let receipt=verifyWithLowered context.NativeTools executable evidence runtimeText provisional lowered snapshotLowered nativeLowered callbackLowered resourceLowered writableLowered plan |> need
             require (fileHash provisional=receipt.ArtifactSha256) "Verified artifact changed before publication"
             File.Move(provisional,output,true)
             Ok(NativeBinary output)

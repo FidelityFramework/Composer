@@ -312,6 +312,53 @@ let private resourceRenderer (context: BackEndContext) (source: BackEndInput) =
             sprintf "// exact immutable resource alias %d from %d" (NodeId.value site) (NodeId.value row.Source)
         | _ -> refuse "an unsupported operation requested resource realization"
 
+/// Realize the exact source-issued mutable borrow, retaining the caller's
+/// descriptor offset and actual count. Pointer spelling stays in this backend.
+let private writableRenderer (context: BackEndContext) (source: BackEndInput) operation =
+    let refuse reason = invalidOp ("LLVM writable boundary realization: " + reason)
+    let catalog = source.Catalog |> Option.defaultWith (fun () -> refuse "the current source catalog is absent")
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let boundary = revision.Emission.Boundary
+    if source.PointerBits <> Ok 64 || context.TargetPointerBits <> Some 64 then
+        refuse "the first writable profile requires the source-declared and selected 64-bit pointer dimension"
+    let signature (imported: BoundaryImport) =
+        match imported.Parameters, imported.Result with
+        | [_, BoundaryScalar.WritableBytes identity; _, BoundaryScalar.Integer(64, false)], None -> identity
+        | _ -> refuse "the first writable profile requires byte buffer/count and void result"
+    let currentImport identity =
+        boundary.Imports.TryFind identity |> Option.defaultWith (fun () -> refuse "the exact source import is absent")
+    match operation with
+    | MLIROp.FuncOp(BoundaryFuncDecl(imported, parameters, results)) ->
+        let current = currentImport imported.Identity
+        if current <> imported || parameters <> BoundaryAbi.parametersIn boundary imported || not results.IsEmpty then
+            refuse "the writable declaration differs from its original neutral signature"
+        signature imported |> ignore
+        sprintf "llvm.func @%s(!llvm.ptr, i64) -> ()" (symbolName imported.Symbol)
+    | WritableBufferCall(site, arguments) ->
+        let call = boundary.Calls.TryFind site |> Option.defaultWith (fun () -> refuse "the exact source call is absent")
+        let imported = currentImport call.Import
+        let declaration = signature imported
+        let borrow = boundary.WritableBufferUses.TryFind(site, 0) |> Option.defaultWith (fun () -> refuse "the exact source buffer use is absent")
+        if call.Site <> site || call.Entry.IsSome || call.Resource.IsSome || call.Result.IsSome || call.ResultAdaptation.IsSome
+           || borrow.Call <> site || borrow.Declaration <> declaration || borrow.Parameter <> 0 || borrow.CountParameter <> 1
+           || arguments.Length <> call.Arguments.Length || List.map (fun (value: Val) -> value.Type) arguments <> BoundaryAbi.parametersIn boundary imported then
+            refuse "the direct invocation differs from its original ordered byte buffer/count account"
+        match call.Arguments, arguments with
+        | [buffer; count], [bufferValue; countValue] when
+            buffer.Actual = borrow.Buffer && count.Actual = borrow.Count && buffer.Adaptation.IsNone ->
+            let prefix = sprintf "%%__clef_writable_%d" (NodeId.value site)
+            String.concat "\n" [
+                sprintf "%s_base, %s_offset, %s_size, %s_stride = memref.extract_strided_metadata %s : memref<?xi8> -> memref<i8>, index, index, index"
+                    prefix prefix prefix prefix (ssaToString bufferValue.SSA)
+                sprintf "%s_base_address = memref.extract_aligned_pointer_as_index %s_base : memref<i8> -> index" prefix prefix
+                sprintf "%s_address = arith.addi %s_base_address, %s_offset : index" prefix prefix prefix
+                sprintf "%s_bits = arith.index_castui %s_address : index to i64" prefix prefix
+                sprintf "%s_pointer = llvm.inttoptr %s_bits : i64 to !llvm.ptr" prefix prefix
+                sprintf "llvm.call @%s(%s_pointer, %s) : (!llvm.ptr, i64) -> ()"
+                    (symbolName imported.Symbol) prefix (ssaToString countValue.SSA) ]
+        | _ -> refuse "the buffer/count actuals differ from their exact current source incidence"
+    | _ -> refuse "an unsupported operation requested writable boundary realization"
+
 /// Target-only composition. The caller supplies source validation before any
 /// unresolved access is realized; portable container grammar remains in Alex.
 let private renderOperations pointer moduleName mmioOperation resourceOperation operations =
@@ -321,6 +368,9 @@ let private renderOperations pointer moduleName mmioOperation resourceOperation 
         | None ->
             match operation with
             | ResourceImport _ | ResourceCall _ | ResourceOptionTag _ | ResourceOptionPayload _ | ResourceAlias _ -> resourceOperation operation
+            | WritableBufferCall _ -> resourceOperation operation
+            | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) when
+                declaration.Parameters |> List.exists (function _, BoundaryScalar.WritableBytes _ -> true | _ -> false) -> resourceOperation operation
             | MLIROp.MmioLoad(site, result, address, bits) ->
                 mmioOperation site bits true operation
                 let pointerWidth = pointer |> Result.defaultWith invalidOp
@@ -340,7 +390,7 @@ let private renderOperations pointer moduleName mmioOperation resourceOperation 
                 let children = OperationStructure.flatten [operation]
                 if children |> List.exists (function MmioLoad _ | MmioStore _ -> true | _ -> false) then
                     invalidOp "LLVM MMIO target realization has no portable frame for its enclosing operation"
-                if children |> List.exists (function ResourceImport _ | ResourceCall _ | ResourceOptionTag _ | ResourceOptionPayload _ | ResourceAlias _ -> true | _ -> false) then
+                if children |> List.exists (function ResourceImport _ | ResourceCall _ | ResourceOptionTag _ | ResourceOptionPayload _ | ResourceAlias _ | WritableBufferCall _ -> true | _ -> false) then
                     invalidOp "LLVM resource target realization has no portable frame for its enclosing operation"
                 opToString pointer operation
     and renderParts parts =
@@ -384,7 +434,14 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
                 && declared.Operation.StartsWith((if read then "read" else "write"), System.StringComparison.Ordinal)
                 && declared.Arguments.Length = (if read then 1 else 2) -> ()
             | _ -> invalidOp "LLVM MMIO intent lacks its exact current source access account"
-        renderOperations source.PointerBits source.ModuleName mmioOperation (fun operation -> resourceRenderer context source operation) operations |> Ok
+        let boundaryOperation operation =
+            match operation with
+            | WritableBufferCall _ -> writableRenderer context source operation
+            | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) when
+                declaration.Parameters |> List.exists (function _, BoundaryScalar.WritableBytes _ -> true | _ -> false) ->
+                writableRenderer context source operation
+            | _ -> resourceRenderer context source operation
+        renderOperations source.PointerBits source.ModuleName mmioOperation boundaryOperation operations |> Ok
     with error -> Error("LLVM target realization: " + error.Message)
 
 /// Target storage consumes the source-owned entry slot and typed intrinsic
@@ -489,6 +546,7 @@ let realizeEntryStorage (context: BackEndContext) (input: BackEndInput) =
                 | BoundaryScalar.Boolean -> TInt(IntWidth 1)
                 | BoundaryScalar.Entry _ -> refuse "an imported-entry slot with a nested callback carrier requires its own physical correspondence"
                 | BoundaryScalar.ResourceHandle _ -> refuse "a resource signature requires its exact direct conversion and cleanup account; imported-entry storage is not admitted"
+                | BoundaryScalar.WritableBytes _ -> refuse "a writable borrow requires its exact direct call; imported-entry storage is not admitted"
 
             let nativeSlots =
                 declarations

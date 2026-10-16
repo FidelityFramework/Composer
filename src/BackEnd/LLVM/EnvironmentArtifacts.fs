@@ -13,6 +13,80 @@ let private require condition reason = if not condition then invalidOp ("Environ
 let private only reason = function [value] -> value | _ -> invalidOp ("Environment artifact correspondence: " + reason)
 let private need reason = Option.defaultWith (fun () -> invalidOp ("Environment artifact correspondence: " + reason))
 
+// Finite observation helpers shared by the closed array profiles. These inspect
+// actual LLVM incidence, never source syntax or a replacement memory plan.
+let private requireAcyclic incoming reason region =
+    let removeReady (remaining: Set<int>) =
+        if remaining.IsEmpty then
+            None
+        else
+            let ready =
+                remaining
+                |> Set.filter (fun block ->
+                    incoming block |> List.forall (fun parent -> not (remaining.Contains parent)))
+
+            require (not ready.IsEmpty) reason
+            Some((), Set.difference remaining ready)
+
+    List.unfold removeReady region |> ignore
+
+let private containsOperand root operand =
+    let step (pending, seen) =
+        match pending with
+        | [] -> None
+        | value :: rest when Set.contains value seen -> Some(false, (rest, seen))
+        | value :: rest ->
+            let children =
+                match value with
+                | EnvironmentLLVM.Aggregate values
+                | EnvironmentLLVM.Expression(_, values) -> values
+                | EnvironmentLLVM.Insert(previous, value, _) -> [ previous; value ]
+                | EnvironmentLLVM.Extract(aggregate, indices) ->
+                    EnvironmentLLVM.field indices aggregate
+                    |> Option.map List.singleton
+                    |> Option.defaultValue [ aggregate ]
+                | _ -> []
+
+            Some((value = root), (children @ rest, seen.Add value))
+
+    List.unfold step ([ operand ], Set.empty) |> List.exists id
+
+let private observedDominators (fn: EnvironmentLLVM.Function) =
+    let predecessors target =
+        fn.ControlFlow
+        |> List.filter (fun block -> List.contains target block.Successors)
+        |> List.map _.Index
+
+    let blockSet = fn.ControlFlow |> List.map _.Index |> Set.ofList
+
+    let initial =
+        blockSet
+        |> Seq.map (fun block -> block, if block = 0 then Set.singleton 0 else blockSet)
+        |> Map.ofSeq
+
+    let advance (held: Map<int, Set<int>>) =
+        fn.ControlFlow
+        |> List.fold
+            (fun updated block ->
+                if block.Index = 0 then
+                    updated
+                else
+                    let incoming = predecessors block.Index
+                    require (not incoming.IsEmpty) "Observed array profile has a detached control block."
+
+                    let common =
+                        incoming |> List.map (fun parent -> held[parent]) |> List.reduce Set.intersect
+
+                    Map.add block.Index (common.Add block.Index) updated)
+            held
+
+    let dominators =
+        initial
+        :: (List.unfold (fun held -> let next = advance held in if next = held then None else Some(next, next)) initial)
+        |> List.last
+
+    predecessors, blockSet, dominators
+
 type Object = {
     Allocation: NodeId; Binding: NodeId; Initializer: NodeId; Ordinal: int
     Symbol: string; Entry: ProgramStorageEntry; Call: NodeId
@@ -2169,15 +2243,6 @@ let private verifyDynamicSnapshotBitcode path (plan: DynamicSnapshotPlan) =
                  && normalize write.Operands[4] = root && normalize write.Operands[6] = root)
             "Dynamic snapshot write pointer/descriptor/actual count changed."
         let fillExit, copyExit = fillHeader.Successors[1], copyHeader.Successors[1]
-        let requireAcyclic incoming reason region =
-            let removeReady (remaining: Set<int>) =
-                if remaining.IsEmpty then None
-                else
-                    let ready = remaining |> Set.filter (fun block ->
-                        incoming block |> List.forall (fun parent -> not(remaining.Contains parent)))
-                    require (not ready.IsEmpty) reason
-                    Some((),Set.difference remaining ready)
-            List.unfold removeReady region |> ignore
         let closedLoop (initial: EnvironmentLLVM.Instruction) (header: EnvironmentLLVM.Block)
                        (guardLoad: EnvironmentLLVM.Instruction) (update: EnvironmentLLVM.Instruction) =
             let exit = header.Successors[1]
@@ -2240,26 +2305,12 @@ let private verifyDynamicSnapshotBitcode path (plan: DynamicSnapshotPlan) =
         require ((helperCalls |> List.map _.Callee |> List.sort) = expectedHelpers
                  && (helperCalls |> List.forall (fun row -> row.CallTarget = Option.map EnvironmentLLVM.Global row.Callee && row.Operands.Length = 1)))
             "Dynamic snapshot requirement call inventory changed."
-        let contains root operand =
-            let step (pending, seen) =
-                match pending with
-                | [] -> None
-                | value::rest when Set.contains value seen -> Some(false,(rest,seen))
-                | value::rest ->
-                    let children =
-                        match value with
-                        | EnvironmentLLVM.Aggregate values | EnvironmentLLVM.Expression(_,values) -> values
-                        | EnvironmentLLVM.Insert(previous,value,_) -> [previous;value]
-                        | EnvironmentLLVM.Extract(aggregate,indices) -> EnvironmentLLVM.field indices aggregate |> Option.map List.singleton |> Option.defaultValue [aggregate]
-                        | _ -> []
-                    Some((value=root),(children@rest,seen.Add value))
-            List.unfold step ([operand],Set.empty) |> List.exists id
         for root, consumers in [source,[fillAddress.Index;readAddress.Index]; destination,[copyAddress.Index;write.Index]
                                 cells[0], [fillInit.Index;fillUpdate.Index] @ List.map (fun (row: EnvironmentLLVM.Instruction) -> row.Index) fillLoads
                                 cells[1], [copyInit.Index;copyUpdate.Index] @ List.map (fun (row: EnvironmentLLVM.Instruction) -> row.Index) copyLoads
                                 fillAddress,[fill.Index];readAddress,[read.Index];copyAddress,[copy.Index]] do
             for row in rows do
-                if (row.Operands @ (row.PhiIncoming |> List.map (fun incoming -> incoming.Value))) |> List.exists (contains (computed root)) then
+                if (row.Operands @ (row.PhiIncoming |> List.map (fun incoming -> incoming.Value))) |> List.exists (containsOperand (computed root)) then
                     require (List.contains row.Index consumers) "Dynamic snapshot pointer escaped its exact access inventory."
         let hash file = System.IO.File.ReadAllBytes file |> System.Security.Cryptography.SHA256.HashData |> System.Convert.ToHexString
         let library = System.Diagnostics.Process.GetCurrentProcess().Modules |> Seq.cast<System.Diagnostics.ProcessModule>
@@ -2277,6 +2328,1008 @@ let private verifyDynamicSnapshotBitcode path (plan: DynamicSnapshotPlan) =
 let verifySnapshotBitcode path = function
     | StaticSnapshot plan -> verifyStaticSnapshotBitcode path plan |> Result.map StaticSnapshotEvidence
     | DynamicZeroSnapshot plan -> verifyDynamicSnapshotBitcode path plan |> Result.map DynamicSnapshotEvidence
+
+/// A finite, source-issued writable borrow. The foreign implementation remains
+/// an external hypothesis; this plan checks addresses, counts and fresh reads.
+type WritableBufferPlan =
+    private
+        {
+            Use: BoundaryWritableBufferUse
+            Declaration: BoundaryWritableBufferDeclaration
+            Allocation: MemoryArrayAllocationWitness
+            Function: string
+            Symbol: string
+            Memory: MemRefOp list
+            Sites: Set<NodeId>
+            Claims: Map<string, ObligationInfo>
+            Read: NodeId
+            ReadIndex: int64
+            ExpectedByte: int64
+            FillIndex: NodeId
+            Fill: NodeId
+            CounterBits: int
+        }
+
+let writableBufferMemory (plan: WritableBufferPlan) = plan.Memory
+let writableBufferSites (plan: WritableBufferPlan) = plan.Sites
+let writableBufferClaims (plan: WritableBufferPlan) = plan.Claims
+
+let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
+    let catalog =
+        input.Catalog |> need "Writable borrow lacks its current source catalog."
+
+    let graph = Alex.Correspondence.graph catalog.Scope
+
+    let boundary, memory, numeric =
+        graph.Emission.Boundary, graph.Emission.Memory, graph.Emission.Numeric
+
+    if boundary.WritableBufferUses.IsEmpty then
+        None
+    else
+        let use' =
+            boundary.WritableBufferUses.Values
+            |> Seq.toList
+            |> only "Writable artifact requires one exact direct borrow."
+
+        let declaration = boundary.WritableBufferDeclarations[use'.Declaration]
+        let call = boundary.Calls[use'.Call]
+        let imported = boundary.Imports[call.Import]
+
+        let allocation =
+            match memory.Operations[use'.Allocation] with
+            | MemoryWitnessOperation.ArrayAllocation row -> row
+            | _ -> invalidOp "Writable borrow lacks its original allocation."
+
+        let init =
+            allocation.Construction.Initialization
+            |> need "Writable borrow lacks its zero initialization."
+
+        let zero =
+            allocation.Construction.Default
+            |> need "Writable borrow lacks its zero default."
+
+        let alias id =
+            graph.Emission.Callable.AliasTargets.TryFind id
+            |> need "Writable borrow lacks an exact alias endpoint."
+
+        let point id value =
+            numeric.Values.TryFind id
+            |> Option.exists (fun row -> row.Range = ValueRange.Bounded(value, value))
+
+        require
+            (use'.Parameter = 0
+             && use'.CountParameter = 1
+             && point use'.Count 3I
+             && point use'.Capacity 4I
+             && point zero 0I
+             && allocation.MinimumCount = 4I
+             && allocation.MaximumCount = 4I
+             && allocation.ElementBytes = 1
+             && allocation.Alignment = 1
+             && allocation.Construction.Count.Actual = use'.Capacity
+             && alias use'.Buffer = allocation.Construction.Owner
+             && call.Entry.IsNone
+             && call.Resource.IsNone
+             && call.Result.IsNone
+             && call.Arguments.Length = 2
+             && call.Arguments[0].Actual = use'.Buffer
+             && call.Arguments[1].Actual = use'.Count)
+            "Writable artifact requires the exact four-byte zero allocation and three-byte direct void borrow."
+
+        let owner =
+            match allocation.Residence with
+            | MemoryResidence.Stack(owner, _) -> owner
+            | _ -> invalidOp "Writable artifact requires one stack activation."
+
+        let definition =
+            catalog.Units
+            |> List.collect _.Definitions
+            |> List.choose (fun row ->
+                match row.Operation with
+                | MLIROp.FuncOp(FuncDef(name, arguments, results, body, _)) when row.Occurrence.Focus.Id = owner ->
+                    Some(name, arguments, results, body)
+                | _ -> None)
+            |> only "Writable artifact lost its original containing definition."
+
+        let name, arguments, _, body = definition
+        require arguments.IsEmpty "Writable artifact requires a closed activation."
+        let flat = OperationStructure.flatten body
+
+        let scalar id =
+            Names.resultOf Alex.Target.CPU graph [ owner ] id
+
+        let buffer = scalar allocation.Site
+        let byteType = TInt(IntWidth 8)
+        let arrayType = TMemRef byteType
+        let cellType = TMemRefStatic(1, byteType)
+
+        let exact operation reason =
+            require (flat |> List.filter ((=) operation) |> List.length = 1) reason
+
+        let fill =
+            memory.Operations.Values
+            |> Seq.choose (function
+                | MemoryWitnessOperation.ArrayAccess row when row.Bounds.Requirement.Frontier = init.Write -> Some row
+                | _ -> None)
+            |> Seq.toList
+            |> only "Writable initialization lost its original guarded write."
+
+        require
+            (fill.Bounds.Requirement.Continuation = fill.Site
+             && fill.Buffer = init.Buffer
+             && fill.Index = init.Current
+             && fill.Value = Some zero
+             && fill.Adaptation.IsNone
+             && alias fill.Buffer = allocation.Site)
+            "Writable initialization changed its exact buffer/index/default incidence."
+
+        let reads =
+            memory.Operations.Values
+            |> Seq.choose (function
+                | MemoryWitnessOperation.ArrayAccess row when row.Value.IsNone -> Some row
+                | _ -> None)
+            |> Seq.toList
+
+        let read =
+            reads
+            |> only "Writable artifact requires one exact guarded post-call byte read."
+
+        require
+            (alias read.Buffer = allocation.Construction.Owner
+             && point read.Index 0I
+             && read.Adaptation.IsNone)
+            "Writable artifact post-call read differs from the original byte-zero access."
+
+        let indexInitial =
+            graph.Nodes[init.Index].Children
+            |> only "Writable initialization index lacks its exact initializer."
+
+        require (point indexInitial 0I) "Writable initialization index is not zero."
+        let cell = Names.value init.Index 0
+
+        let loads =
+            graph.SourceReadings.BindingUses
+            |> Map.toList
+            |> List.choose (fun (site, row) ->
+                if
+                    allocation.Construction.Participants.Contains site
+                    && row.Binding = init.Index
+                    && row.Class = SourceBindingClass.MutableCell
+                then
+                    Some(MemRefOp.Load(Names.value site 1, cell, [ Names.value site 0 ], byteType, cellType))
+                else
+                    None)
+
+        let increment =
+            numeric.Operations.Values
+            |> Seq.filter (fun row ->
+                row.Kind = NumericOperationKind.Add
+                && row.Operands.Length = 2
+                && allocation.Construction.Participants.Contains row.Site
+                && (graph.SourceReadings.BindingUses.TryFind row.Operands[0].Actual
+                    |> Option.exists (fun use' -> use'.Binding = init.Index))
+                && point row.Operands[1].Actual 1I)
+            |> Seq.toList
+            |> only "Writable initialization lost its exact index increment."
+
+        exact
+            (MLIROp.ArithOp(
+                ArithOp.AddI(
+                    scalar increment.Site,
+                    Names.value increment.Operands[0].Actual 1,
+                    scalar increment.Operands[1].Actual,
+                    byteType
+                )
+            ))
+            "Writable initialization changed its typed unit increment."
+
+        let update =
+            flat
+            |> List.choose (function
+                | MLIROp.MemRefOp(MemRefOp.Store(value, target, indices, element, shape) as operation) when
+                    target = cell
+                    && value = scalar increment.Site
+                    && element = byteType
+                    && shape = cellType
+                    && indices.Length = 1
+                    ->
+                    Some operation
+                | _ -> None)
+            |> only "Writable initialization lost its typed index update."
+
+        exact
+            (MLIROp.IndexOp(
+                IndexOp.IndexCastU(Names.value allocation.Site 0, scalar allocation.Count, byteType, TIndex)
+            ))
+            "Writable allocation changed its actual capacity operand."
+
+        let expected =
+            [
+                MemRefOp.AllocaDynamic(buffer, Names.value allocation.Site 0, byteType, 1)
+                MemRefOp.Alloca(cell, cellType, None)
+                MemRefOp.Store(scalar indexInitial, cell, [ Names.value init.Index 1 ], byteType, cellType)
+            ]
+            @ loads
+            @ [ update ]
+
+        let accesses =
+            memory.Operations
+            |> Map.toList
+            |> List.choose (fun (site, operation) ->
+                match operation with
+                | MemoryWitnessOperation.ArrayAllocation row when row = allocation -> None
+                | MemoryWitnessOperation.ArrayAccess row when row = fill ->
+                    Some(site, MemRefOp.Store(scalar zero, buffer, [ Names.value site 0 ], byteType, arrayType))
+                | MemoryWitnessOperation.ArrayAccess row when row = read ->
+                    Some(site, MemRefOp.Load(Names.value site 1, buffer, [ Names.value site 0 ], byteType, arrayType))
+                | MemoryWitnessOperation.ArrayExtent row when
+                    (site = fill.Bounds.Length && row.Source = fill.Buffer)
+                    || (site = read.Bounds.Length && row.Source = read.Buffer) ->
+                    Some(site, MemRefOp.Dim(Names.value site 1, buffer, Names.value site 0, arrayType))
+                | _ -> invalidOp "Writable artifact contains an unrelated source memory operation.")
+
+        let expected = expected @ List.map snd accesses
+
+        let actual =
+            flat
+            |> List.choose (function
+                | MLIROp.MemRefOp row -> Some row
+                | _ -> None)
+
+        require (List.sort actual = List.sort expected) "Writable artifact typed memory inventory changed."
+
+        let typedCalls =
+            flat
+            |> List.choose (function
+                | WritableBufferCall(site, args) -> Some(site, args)
+                | _ -> None)
+
+        let site, args =
+            typedCalls |> only "Writable artifact lost its unique typed native call."
+
+        let countValue =
+            match call.Arguments[1].Adaptation, Alex.Traversal.TransferTypes.meetFor graph site use'.Count with
+            | None, None -> scalar use'.Count
+            | Some expected, Some(actual, destination) when expected = actual ->
+                require
+                    (actual.Adapt = MeetKind.ExtendUnsigned && actual.To = 64)
+                    "Writable count has an unsupported source-selected ABI adaptation."
+
+                exact
+                    (MLIROp.ArithOp(
+                        ArithOp.ExtUI(
+                            destination,
+                            scalar use'.Count,
+                            TInt(IntWidth actual.From),
+                            TInt(IntWidth actual.To)
+                        )
+                    ))
+                    "Writable count lost its exact source-selected unsigned extension."
+
+                destination
+            | _ -> invalidOp "Writable count adaptation differs from its original source account."
+
+        require
+            (site = use'.Call
+             && args.Length = 2
+             && args[0] = { SSA = buffer; Type = arrayType }
+             && args[1] =
+                 {
+                     SSA = countValue
+                     Type = TInt(IntWidth 64)
+                 })
+            "Writable artifact changed its typed ordered buffer/count operands."
+
+        let comparison, compared =
+            flat
+            |> List.choose (function
+                | MLIROp.ArithOp(ArithOp.CmpI(result, ICmpPred.Eq, left, right, TInt(IntWidth 8))) when
+                    left = Names.value read.Site 1
+                    ->
+                    Some(result, right)
+                | _ -> None)
+            |> only "Writable artifact lost its fresh byte equality observation."
+
+        let expectedByte =
+            flat
+            |> List.choose (function
+                | MLIROp.ArithOp(ArithOp.ConstI(result, value, TInt(IntWidth 8))) when result = compared -> Some value
+                | _ -> None)
+            |> only "Writable artifact lost its source observation constant."
+
+        require (expectedByte = 102L) "Writable artifact requires the original byte-102 observation profile."
+
+        let returned =
+            body
+            |> List.choose (function
+                | MLIROp.SCFOp(SCFOp.If(condition,
+                                        [ MLIROp.ArithOp(ArithOp.ConstI(yes, 0L, TInt(IntWidth 8)))
+                                          MLIROp.SCFOp(SCFOp.Yield [ (yes', TInt(IntWidth 8)) ]) ],
+                                        Some [ MLIROp.ArithOp(ArithOp.ConstI(no, 1L, TInt(IntWidth 8)))
+                                               MLIROp.SCFOp(SCFOp.Yield [ (no', TInt(IntWidth 8)) ]) ],
+                                        Some(result, TInt(IntWidth 8)))) when
+                    condition = comparison && yes = yes' && no = no'
+                    ->
+                    Some result
+                | _ -> None)
+            |> only "Writable artifact lost its original observed-byte success/failure branch."
+
+        exact
+            (MLIROp.FuncOp(
+                Return
+                    [
+                        {
+                            SSA = returned
+                            Type = TInt(IntWidth 8)
+                        }
+                    ]
+            ))
+            "Writable artifact return differs from its original observed-byte branch."
+
+        let proof =
+            catalog.Proof
+            |> need "Writable artifact lacks its source and typed proof inventory."
+
+        let coverage citizen body =
+            let info =
+                graph.CurrentClaims.TryFind citizen
+                |> need "Writable artifact lost its exact coverage citizen."
+
+            require
+                (info.Body = body && List.contains info proof.Obligations)
+                "Writable artifact coverage is absent or stale."
+
+            info
+
+        let sourceClaims =
+            graph.CurrentClaims
+            |> Map.toList
+            |> List.choose (fun (citizen, info) ->
+                let owned =
+                    graph.ObligationSources.TryFind citizen
+                    |> Option.exists (
+                        List.exists (function
+                            | first :: _ -> first = allocation.Site
+                            | _ -> false)
+                    )
+
+                match info.Body with
+                | ObligationBody.ContinuationLayout _
+                | ObligationBody.CapacityFits _ when owned && List.contains info proof.Obligations -> Some info
+                | _ -> None)
+
+        require (sourceClaims.Length = 2) "Writable artifact lacks its exact byte-layout/capacity claims."
+
+        let coverageClaims =
+            [
+                coverage use'.CountCoverage (ObligationBody.IntegerRepresentationCoverage(3I, 3I, 0I, 4I))
+                coverage use'.StorageCoverage (ObligationBody.IntegerRepresentationCoverage(0I, 255I, 0I, 255I))
+            ]
+
+        Some
+            {
+                Use = use'
+                Declaration = declaration
+                Allocation = allocation
+                Function = name
+                Symbol = imported.Symbol
+                Memory = expected
+                Sites = Set.ofSeq memory.Operations.Keys
+                Claims = (sourceClaims @ coverageClaims |> List.map (fun row -> row.Id, row) |> Map.ofList)
+                Read = read.Site
+                ReadIndex = 0L
+                ExpectedByte = expectedByte
+                FillIndex = init.Index
+                Fill = fill.Site
+                CounterBits = 8
+            }
+
+type WritableBufferEvidence =
+    {
+        BitcodeSha256: string
+        DataLayout: string
+        Function: string
+        Symbol: string
+        CallSite: int
+        Declaration: int
+        AllocationSite: int
+        ReadSite: int
+        Capacity: int64
+        Count: int64
+        ReadIndex: int64
+        ComparedByte: int64
+        Allocation: int
+        IndexCell: int
+        Initialization: int
+        Fill: int
+        LoopHeader: int
+        LoopExit: int
+        NativeCall: int
+        Read: int
+        Comparison: int
+        CountCoverage: string
+        StorageCoverage: string
+        Hypothesis: BAREWire.Descriptors.ExternalExecutionHypothesis
+        ClosedPointers: bool
+        CheckerSha256: string
+        ObserverLibrarySha256: string
+    }
+
+/// Finite backend correspondence only. The descriptor does not prove that the
+/// external function writes any particular byte or returns successfully.
+let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<WritableBufferEvidence, string> =
+    try
+        let image = EnvironmentLLVM.observe path |> Result.defaultWith invalidOp
+
+        let fn =
+            image.Functions
+            |> List.filter (fun row -> row.Symbol = plan.Function)
+            |> only "Writable linker input lost its original function."
+
+        require
+            (fn.Parameters.IsEmpty
+             && fn.Result.IntegerBits = Some 8
+             && fn.CallingConvention = 0u
+             && not fn.Variadic)
+            "Writable linker input changed its original closed byte-result activation."
+
+        let rows = fn.Instructions
+        let instructions = rows |> List.map (fun row -> row.Index, row) |> Map.ofList
+        let blocks = fn.ControlFlow |> List.map (fun row -> row.Index, row) |> Map.ofList
+        let predecessors, blockSet, dominators = observedDominators fn
+        let computed (row: EnvironmentLLVM.Instruction) = EnvironmentLLVM.Computed row.Index
+        let integer value = EnvironmentLLVM.Integer(8, value)
+
+        let dominates (first: EnvironmentLLVM.Instruction) (last: EnvironmentLLVM.Instruction) =
+            if first.Block = last.Block then
+                first.Index < last.Index
+            else
+                dominators[last.Block].Contains first.Block
+
+        let byteStorage (row: EnvironmentLLVM.Instruction) =
+            row.MemoryType
+            |> Option.exists (fun ty -> ty.Kind = 8 && ty.IntegerBits = Some 8)
+
+        let allocations = rows |> List.filter (fun row -> row.Opcode = 26)
+
+        require
+            (allocations.Length = 2
+             && (allocations
+                 |> List.forall (fun row -> byteStorage row && row.Alignment = 1 && row.AddressSpace = Some 0u)))
+            "Writable linker input changed its complete byte/index allocation inventory."
+
+        let allocation =
+            allocations
+            |> List.filter (fun row -> row.Operands = [ EnvironmentLLVM.Integer(64, 4L) ])
+            |> only "Writable linker input changed its exact four-byte allocation."
+
+        let cell =
+            allocations
+            |> List.filter (fun row -> row.Operands = [ EnvironmentLLVM.Integer(64, 1L) ])
+            |> only "Writable linker input lost its distinct initialization index cell."
+
+        let initialization =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 28
+                && row.Bits = 8
+                && row.Alignment = 1
+                && row.Operands = [ integer 0L; computed cell ])
+            |> only "Writable linker input changed its zero index initialization."
+
+        let loads =
+            rows
+            |> List.filter (fun row -> row.Opcode = 27 && row.Operands = [ computed cell ])
+
+        require
+            (loads.Length = 2
+             && (loads |> List.forall (fun row -> row.Bits = 8 && row.Alignment = 1)))
+            "Writable linker input changed its exact index-read inventory."
+
+        let guard =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 42
+                && row.Comparison = Some 36
+                && row.Operands.Length = 2
+                && (loads |> List.exists (fun load -> row.Operands.Head = computed load))
+                && row.Operands[1] = integer 4L
+                && instructions[blocks[row.Block].Terminator].BranchCondition = Some(computed row))
+            |> only "Writable linker input lost its exact initialization count bound."
+
+        let header = blocks[guard.Block]
+
+        let guardLoad =
+            loads
+            |> List.filter (fun row -> guard.Operands.Head = computed row)
+            |> only "Writable initialization guard lost its own index read."
+
+        require
+            (header.Successors.Length = 2
+             && guardLoad.Block = header.Index
+             && guardLoad.Index < header.Terminator
+             && dominates initialization guard)
+            "Writable initialization guard does not freshly read its initialized index."
+
+        let increment =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 8
+                && row.Bits = 8
+                && row.Operands.Length = 2
+                && (loads |> List.exists (fun load -> row.Operands.Head = computed load))
+                && row.Operands[1] = integer 1L)
+            |> only "Writable initialization changed its exact unit increment."
+
+        let current =
+            loads
+            |> List.filter (fun row -> increment.Operands.Head = computed row)
+            |> only "Writable initialization increment lost its own index read."
+
+        let update =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 28
+                && row.Bits = 8
+                && row.Alignment = 1
+                && row.Operands = [ computed increment; computed cell ])
+            |> only "Writable initialization lost its exact index update."
+
+        let normalizeIndex operand =
+            match operand with
+            | EnvironmentLLVM.Computed id ->
+                match instructions.TryFind id with
+                | Some row when row.Opcode = 31 && row.Bits = 64 && row.Operands.Length = 1 -> row.Operands.Head
+                | _ -> operand
+            | _ -> operand
+
+        let fillAddress =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 29
+                && row.Operands.Length = 2
+                && row.Operands.Head = computed allocation
+                && normalizeIndex row.Operands[1] = computed current
+                && byteStorage row
+                && row.AddressSpace = Some 0u
+                && row.InBounds = Some true)
+            |> only "Writable initialization address lost its original allocation/index."
+
+        let fill =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 28
+                && row.Bits = 8
+                && row.Alignment = 1
+                && row.Operands = [ integer 0L; computed fillAddress ])
+            |> only "Writable linker input changed its exact zero fill."
+
+        let exit = header.Successors[1]
+
+        require
+            (predecessors exit = [ header.Index ] && dominators[exit].Contains header.Index)
+            "Writable initialization exit bypasses its complete loop."
+
+        let preheader = blocks[initialization.Block]
+
+        require
+            (initialization.Block <> header.Index
+             && initialization.Block <> update.Block
+             && preheader.Successors = [ header.Index ]
+             && initialization.Index < preheader.Terminator
+             && instructions[preheader.Terminator].Opcode = 2
+             && instructions[preheader.Terminator].BranchCondition.IsNone
+             && Set.ofList (predecessors header.Index) = Set.ofList [ initialization.Block; update.Block ]
+             && (predecessors header.Index).Length = 2)
+            "Writable initialization lost its unique preheader and backedge."
+
+        let step (pending, seen: Set<int>) =
+            match pending with
+            | [] -> None
+            | block :: rest when block = header.Index || seen.Contains block -> Some(None, (rest, seen))
+            | block :: rest ->
+                require
+                    (block <> exit
+                     && not blocks[block].Successors.IsEmpty
+                     && dominators[block].Contains header.Index)
+                    "Writable initialization body bypasses its complete iteration."
+
+                Some(Some block, (blocks[block].Successors @ rest, seen.Add block))
+
+        let region =
+            List.unfold step ([ header.Successors[0] ], Set.empty)
+            |> List.choose id
+            |> Set.ofList
+
+        require
+            (not (region.Contains initialization.Block)
+             && blocks[update.Block].Successors = [ header.Index ]
+             && (predecessors header.Index |> List.filter region.Contains) = [ update.Block ]
+             && dominates fill update
+             && dominates increment update)
+            "Writable initialization can reset or bypass its complete zero fill/index update."
+
+        for block in region do
+            require
+                (predecessors block
+                 |> List.forall (fun parent -> parent = header.Index || region.Contains parent))
+                "Writable initialization body has an outside entry."
+
+        requireAcyclic predecessors "Writable initialization body contains an internal cycle." region
+
+        let forward target =
+            predecessors target
+            |> List.filter (fun source -> source <> update.Block || target <> header.Index)
+
+        requireAcyclic forward "Writable control flow contains an unaccounted cycle." blockSet
+
+        let nativeCall =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 45
+                && row.Callee = Some plan.Symbol
+                && row.CallTarget = Some(EnvironmentLLVM.Global plan.Symbol))
+            |> only "Writable linker input lost its exact native call."
+
+        require
+            (nativeCall.CallSignature
+             |> Option.exists (fun signature ->
+                 signature.Parameters |> List.map (fun ty -> ty.Kind, ty.IntegerBits) = [ 12, None; 8, Some 64 ]
+                 && signature.Result.Kind = 0
+                 && signature.CallingConvention = 0u
+                 && not signature.Variadic))
+            "Writable linker input changed its exact native byte-pointer/count/void signature."
+
+        require
+            (nativeCall.Operands.Length = 2
+             && nativeCall.Operands[1] = EnvironmentLLVM.Integer(64, 3L))
+            "Writable linker input changed its exact requested native count."
+
+        let addressChain =
+            if nativeCall.Operands.Head = computed allocation then
+                []
+            else
+                let pointer =
+                    match nativeCall.Operands.Head with
+                    | EnvironmentLLVM.Computed id -> instructions[id]
+                    | _ -> invalidOp "Writable native pointer is not its original allocated byte address."
+
+                require
+                    (pointer.Opcode = 40 && pointer.Operands.Length = 1)
+                    "Writable native pointer has an unsupported address conversion."
+
+                let address =
+                    match pointer.Operands.Head with
+                    | EnvironmentLLVM.Computed id -> instructions[id]
+                    | _ -> invalidOp "Writable native address lost its exact allocation."
+
+                let baseAddress, offset =
+                    if
+                        address.Opcode = 8
+                        && address.Bits = 64
+                        && address.Operands.Length = 2
+                        && address.Operands[1] = EnvironmentLLVM.Integer(64, 0L)
+                    then
+                        match address.Operands.Head with
+                        | EnvironmentLLVM.Computed id -> instructions[id], [ address ]
+                        | _ -> invalidOp "Writable descriptor base address is unsupported."
+                    else
+                        address, []
+
+                require
+                    (baseAddress.Opcode = 39
+                     && baseAddress.Bits = 64
+                     && baseAddress.Operands = [ computed allocation ])
+                    "Writable native pointer changed its actual allocation or descriptor offset."
+
+                baseAddress :: offset @ [ pointer ]
+
+        let readAddress =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 29
+                && row.Operands = [ computed allocation; EnvironmentLLVM.Integer(64, plan.ReadIndex) ]
+                && byteStorage row
+                && row.AddressSpace = Some 0u
+                && row.InBounds = Some true)
+
+        let readPointer =
+            match readAddress with
+            | [] -> computed allocation
+            | [ row ] -> computed row
+            | _ -> invalidOp "Writable fresh-read byte address is duplicated."
+
+        let read =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 27
+                && row.Operands = [ readPointer ]
+                && row.Bits = 8
+                && row.Alignment = 1)
+            |> only "Writable linker input lost its original fresh byte read."
+
+        require
+            (dominators[nativeCall.Block].Contains exit)
+            "Writable native call precedes complete source zero initialization."
+
+        require (dominates nativeCall read) "Writable fresh byte read is not after the completed native call."
+
+        let comparison =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 42
+                && row.Comparison = Some 32
+                && row.Operands = [ computed read; integer plan.ExpectedByte ])
+            |> only "Writable fresh-read comparison changed its exact observed source byte."
+
+        let branch = instructions[blocks[comparison.Block].Terminator]
+
+        require
+            (branch.BranchCondition = Some(computed comparison)
+             && blocks[branch.Block].Successors.Length = 2)
+            "Writable observed-byte comparison lost its actual controlling branch."
+
+        let yes, no = blocks[branch.Block].Successors[0], blocks[branch.Block].Successors[1]
+
+        let expectedResult: EnvironmentLLVM.PhiIncoming list =
+            [
+                {
+                    Value = integer 0L
+                    Predecessor = yes
+                }
+                { Value = integer 1L; Predecessor = no }
+            ]
+
+        let result =
+            rows
+            |> List.filter (fun row -> row.Bits = 8 && Set.ofList row.PhiIncoming = Set.ofList expectedResult)
+            |> only "Writable result lost its exact observed-byte success/failure alternatives."
+
+        require
+            (blocks[yes].Successors = [ result.Block ]
+             && blocks[no].Successors = [ result.Block ]
+             && (rows |> List.filter (fun row -> row.Opcode = 1) |> List.map _.Operands) = [ [ computed result ] ])
+            "Writable result does not return its original observed-byte branch."
+
+        let expectedMemory = allocations @ loads @ [ initialization; fill; update; read ]
+
+        let actualMemory =
+            rows |> List.filter (fun row -> List.contains row.Opcode [ 26; 27; 28 ])
+
+        require
+            (actualMemory.Length = expectedMemory.Length
+             && Set.ofList (List.map (fun (row: EnvironmentLLVM.Instruction) -> row.Index) actualMemory) =
+                 Set.ofList (List.map (fun (row: EnvironmentLLVM.Instruction) -> row.Index) expectedMemory))
+            "Writable linker input contains an omitted or extra memory access."
+
+        let helpers =
+            rows
+            |> List.filter (fun row -> row.Opcode = 45 && row.Index <> nativeCall.Index)
+
+        require
+            ((helpers |> List.map _.Callee |> List.sort) =
+                [
+                    Some "__clef_requirement_0"
+                    Some "__clef_requirement_1"
+                    Some "__clef_requirement_2"
+                ]
+             && (helpers
+                 |> List.forall (fun row ->
+                     row.CallTarget = Option.map EnvironmentLLVM.Global row.Callee
+                     && row.Operands.Length = 1)))
+            "Writable linker input contains an unaccounted call."
+
+        let helper name =
+            helpers
+            |> List.filter (fun row -> row.Callee = Some name)
+            |> only "Writable linker input lost its original requirement call."
+
+        let constructionGuard, fillGuard, readGuard =
+            helper "__clef_requirement_0", helper "__clef_requirement_1", helper "__clef_requirement_2"
+
+        // EnvironmentLLVM records LLVM's sign-extended integer observation:
+        // the true i1 bit pattern is -1 here, not a source integer convention.
+        require
+            (constructionGuard.Operands = [ EnvironmentLLVM.Integer(1, -1L) ]
+             && dominates constructionGuard allocation)
+            "Writable allocation lost its original nonnegative construction guard."
+
+        let lower =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 42
+                && row.Comparison = Some 35
+                && row.Operands = [ computed current; integer 0L ])
+            |> only "Writable initialization lost its original lower index guard."
+
+        let lowerBlock = blocks[lower.Block]
+
+        require
+            (lower.Block = current.Block
+             && lower.Block = header.Successors[0]
+             && lowerBlock.Successors.Length = 2
+             && instructions[lowerBlock.Terminator].BranchCondition = Some(computed lower))
+            "Writable initialization lower bound lost its exact controlling branch."
+
+        let upper =
+            rows
+            |> List.filter (fun row ->
+                row.Opcode = 42
+                && row.Comparison = Some 36
+                && row.Operands = [ computed current; integer 4L ]
+                && row.Block = lowerBlock.Successors[0])
+            |> only "Writable initialization lost its original upper index guard."
+
+        let expectedFillPredicate: EnvironmentLLVM.PhiIncoming list =
+            [
+                {
+                    Value = EnvironmentLLVM.Integer(1, 0L)
+                    Predecessor = lowerBlock.Successors[1]
+                }
+                {
+                    Value = computed upper
+                    Predecessor = lowerBlock.Successors[0]
+                }
+            ]
+
+        let fillPredicate =
+            rows
+            |> List.filter (fun row -> row.Bits = 1 && Set.ofList row.PhiIncoming = Set.ofList expectedFillPredicate)
+            |> only "Writable initialization lost its exact guarded write predicate."
+
+        require
+            (fillGuard.Operands = [ computed fillPredicate ]
+             && dominates fillGuard fill
+             && blocks[lowerBlock.Successors[0]].Successors = [ fillPredicate.Block ]
+             && blocks[lowerBlock.Successors[1]].Successors = [ fillPredicate.Block ])
+            "Writable initialization store bypasses its exact original requirement."
+
+        let readGuardBranch =
+            rows
+            |> List.filter (fun row -> row.Opcode = 2 && row.BranchCondition = Some(EnvironmentLLVM.Integer(1, -1L)))
+            |> only "Writable fresh read lost its original constant-index guard branch."
+
+        let postCallBlock = blocks[readGuardBranch.Block]
+
+        require
+            (postCallBlock.Successors.Length = 2
+             && instructions[postCallBlock.Terminator].BranchCondition = Some(EnvironmentLLVM.Integer(1, -1L)))
+            "Writable fresh read lost its original constant-index guard branch."
+
+        let expectedReadPredicate: EnvironmentLLVM.PhiIncoming list =
+            [
+                {
+                    Value = EnvironmentLLVM.Integer(1, -1L)
+                    Predecessor = postCallBlock.Successors[0]
+                }
+                {
+                    Value = EnvironmentLLVM.Integer(1, 0L)
+                    Predecessor = postCallBlock.Successors[1]
+                }
+            ]
+
+        let readPredicate =
+            rows
+            |> List.filter (fun row -> row.Bits = 1 && Set.ofList row.PhiIncoming = Set.ofList expectedReadPredicate)
+            |> only "Writable fresh read lost its exact guarded index predicate."
+
+        require
+            (readGuard.Operands = [ computed readPredicate ]
+             && dominates readGuard read
+             && blocks[postCallBlock.Successors[0]].Successors = [ readPredicate.Block ]
+             && blocks[postCallBlock.Successors[1]].Successors = [ readPredicate.Block ])
+            "Writable fresh byte read bypasses its exact original requirement."
+
+        let inventory = rows |> List.countBy _.Opcode |> Map.ofList
+
+        require
+            (inventory =
+                Map.ofList
+                    [
+                        1, 1
+                        2, 15
+                        8, 1
+                        26, 2
+                        27, 3
+                        28, 3
+                        29, 1
+                        31, 1
+                        39, 1
+                        40, 1
+                        42, 4
+                        44, 3
+                        45, 4
+                    ])
+            "Writable complete instruction inventory changed."
+
+        let allowedAllocationUses =
+            [ fillAddress.Index; read.Index ]
+            @ List.map (fun (row: EnvironmentLLVM.Instruction) -> row.Index) readAddress
+            @ (if addressChain.IsEmpty then
+                   [ nativeCall.Index ]
+               else
+                   [ addressChain.Head.Index ])
+
+        let pointerUses =
+            [
+                allocation, allowedAllocationUses
+                cell,
+                ([ initialization.Index; update.Index ]
+                 @ List.map (fun (row: EnvironmentLLVM.Instruction) -> row.Index) loads)
+                fillAddress, [ fill.Index ]
+            ]
+            @ (readAddress |> List.map (fun address -> address, [ read.Index ]))
+            @ (addressChain
+               |> List.mapi (fun index row ->
+                   row,
+                   [
+                       if index + 1 < addressChain.Length then
+                           addressChain[index + 1].Index
+                       else
+                           nativeCall.Index
+                   ]))
+
+        for pointer, consumers in pointerUses do
+            for row in rows do
+                if
+                    row.Operands
+                    @ List.map (fun (incoming: EnvironmentLLVM.PhiIncoming) -> incoming.Value) row.PhiIncoming
+                    |> List.exists (containsOperand (computed pointer))
+                then
+                    require
+                        (List.contains row.Index consumers)
+                        "Writable pointer escaped its exact call/read/initialization inventory."
+
+        let hash file =
+            System.IO.File.ReadAllBytes file
+            |> System.Security.Cryptography.SHA256.HashData
+            |> System.Convert.ToHexString
+
+        let library =
+            System.Diagnostics.Process.GetCurrentProcess().Modules
+            |> Seq.cast<System.Diagnostics.ProcessModule>
+            |> Seq.filter (fun row -> row.ModuleName.StartsWith("libLLVM", System.StringComparison.Ordinal))
+            |> Seq.toList
+            |> only "Writable observer lacks its loaded library identity."
+
+        let coverage body =
+            plan.Claims.Values
+            |> Seq.filter (fun info -> info.Body = body)
+            |> Seq.toList
+            |> only "Writable evidence lost its exact coverage anchor."
+
+        Ok
+            {
+                BitcodeSha256 = image.Sha256
+                DataLayout = image.DataLayout
+                Function = fn.Symbol
+                Symbol = plan.Symbol
+                CallSite = NodeId.value plan.Use.Call
+                Declaration = NodeId.value plan.Use.Declaration
+                AllocationSite = NodeId.value plan.Allocation.Site
+                ReadSite = NodeId.value plan.Read
+                Capacity = 4L
+                Count = 3L
+                ReadIndex = plan.ReadIndex
+                ComparedByte = plan.ExpectedByte
+                Allocation = allocation.Index
+                IndexCell = cell.Index
+                Initialization = initialization.Index
+                Fill = fill.Index
+                LoopHeader = header.Index
+                LoopExit = exit
+                NativeCall = nativeCall.Index
+                Read = read.Index
+                Comparison = comparison.Index
+                CountCoverage = (coverage (ObligationBody.IntegerRepresentationCoverage(3I, 3I, 0I, 4I))).Id
+                StorageCoverage = (coverage (ObligationBody.IntegerRepresentationCoverage(0I, 255I, 0I, 255I))).Id
+                Hypothesis = plan.Declaration.Contract.Hypothesis
+                ClosedPointers = true
+                CheckerSha256 = hash typeof<WritableBufferEvidence>.Assembly.Location
+                ObserverLibrarySha256 = hash library.FileName
+            }
+    with error ->
+        Error("Writable buffer lowered correspondence: " + error.Message)
 
 /// A native entry slot is an initialized typed entry reference, not a copied
 /// scalar closure. This account reads the existing source and typed inventory;

@@ -172,6 +172,7 @@ let private regionHash scope operations =
 let private consumedClaims (catalog: Catalog) =
     let revision = graph catalog.Scope
     let uses = revision.Emission.Numeric.ForeignResultUses
+    let writableUses = revision.Emission.Boundary.WritableBufferUses |> Map.toList |> List.map snd
 
     let pairs =
         uses
@@ -202,7 +203,7 @@ let private consumedClaims (catalog: Catalog) =
         || Set.ofList citizens <> Set.ofList current
     then
         fail "missing, duplicate or extra source-issued foreign claim citizens"
-    elif not pairs.IsEmpty && common.Length <> 1 then
+    elif (not pairs.IsEmpty || not writableUses.IsEmpty) && common.Length <> 1 then
         fail "foreign consumption requires exactly one current Common region"
     elif
         not pairs.IsEmpty
@@ -210,6 +211,8 @@ let private consumedClaims (catalog: Catalog) =
             |> List.exists (fun account -> not (common.Head.Region.Members.Contains account.Application.Call)))
     then
         fail "foreign call is outside the supported Common region"
+    elif writableUses |> List.exists (fun account -> not (common.Head.Region.Members.Contains account.Call)) then
+        fail "writable call is outside the supported Common region"
     else
         let projected =
             pairs
@@ -290,7 +293,49 @@ let private consumedClaims (catalog: Catalog) =
                         | _ -> fail "foreign use lacks its exact current required claim"))
                 (Ok [])
 
+        let writable =
+            writableUses
+            |> List.fold (fun state account ->
+                state |> Result.bind (fun held ->
+                    match revision.Emission.Boundary.WritableBufferDeclarations.TryFind account.Declaration with
+                    | None -> fail "writable consumption has no exact current declaration"
+                    | Some declaration ->
+                        [account.CountCoverage; account.StorageCoverage]
+                        |> List.fold (fun claims citizen ->
+                            claims |> Result.bind (fun rows ->
+                                match revision.CurrentClaims.TryFind citizen, revision.ObligationSources.TryFind citizen with
+                                | Some info, Some [support] when List.contains info revision.Obligations
+                                                               && not support.IsEmpty && support.Head = account.Call
+                                                               && (Set.ofList support).Count = support.Length
+                                                               && Set.isSubset (Set.ofList support) account.Participants ->
+                                    match info.Body with
+                                    | ObligationBody.IntegerRepresentationCoverage(lower, upper, minimum, maximum) ->
+                                        let participants =
+                                            support |> List.mapi (fun ordinal node ->
+                                                { Node = node
+                                                  Role = if ordinal = 0 then ParticipantRole.Site
+                                                         elif node = account.ByteFormat then ParticipantRole.RepresentationDeclaration
+                                                         else ParticipantRole.Construction
+                                                  Ordinal = ordinal; Group = account.Call })
+                                        let constant = ForeignResultCoverage.Term.Constant
+                                        let atMost left right = ForeignResultCoverage.Predicate.LessOrEqual(constant left, constant right)
+                                        let hypothesis = declaration.Contract.Hypothesis
+                                        Ok({ Identity = info.Id
+                                             Premises = "true"
+                                             Proposition = ForeignResultCoverage.Predicate.And [atMost lower upper; atMost minimum lower; atMost upper maximum]
+                                                           |> ForeignResultCoverage.smtLib
+                                             HypothesisIdentity = Some hypothesis.Identity
+                                             HypothesisVersion = Some hypothesis.Version
+                                             HypothesisSource = Some hypothesis.Source
+                                             Participants = participants
+                                             AbiIdentity = None; DestinationIdentity = None
+                                             // Source incidence is current; durable declaration incarnations are not published yet.
+                                             Reusable = false } :: rows)
+                                    | _ -> fail "writable consumption differs from its exact current coverage citizen"
+                                | _ -> fail "writable consumption lost its exact required claim or ordered source support")) (Ok held))) (Ok [])
+
         projected
+        |> Result.bind (fun foreignRows -> writable |> Result.map (fun writableRows -> foreignRows @ writableRows))
         |> Result.bind (fun rows ->
             if (rows |> List.map _.Identity |> Set.ofList).Count <> rows.Length then
                 fail "duplicate issued foreign claim identities"
@@ -478,13 +523,35 @@ let validate scope operations text writable (catalog: Catalog) =
                 let allResources = all |> List.choose (function MLIROp.ResourceImport declaration -> Some declaration | _ -> None)
                 let calls = all |> List.choose (function ResourceCall(site, _, _) -> Some site | _ -> None)
                 let expectedCalls = publication.Calls |> Map.toList |> List.choose (fun (site, call) -> if call.Resource.IsSome then Some site else None) |> Set.ofList
+                let writableCalls = all |> List.choose (function WritableBufferCall(site, arguments) -> Some(site, arguments) | _ -> None)
+                let writableSites = publication.WritableBufferUses.Keys |> Seq.map fst |> Set.ofSeq
+                let writableAgrees (site, arguments) =
+                    match publication.Calls.TryFind site with
+                    | Some call when call.Site = site && call.Entry.IsNone && call.Resource.IsNone && call.Result.IsNone ->
+                        match publication.Imports.TryFind call.Import with
+                        | Some imported ->
+                            BoundaryAbi.parametersIn publication imported = List.map (fun (value: Val) -> value.Type) arguments
+                            && call.Arguments.Length = arguments.Length
+                            && (call.Arguments |> List.mapi (fun ordinal argument -> ordinal, argument)
+                                |> List.forall (fun (ordinal, argument) ->
+                                    match argument.Abi with
+                                    | BoundaryScalar.WritableBytes declaration ->
+                                        publication.WritableBufferUses.TryFind(site, ordinal)
+                                        |> Option.exists (fun borrow -> borrow.Call = site && borrow.Parameter = ordinal
+                                                                       && borrow.Declaration = declaration && borrow.Buffer = argument.Actual)
+                                    | _ -> true))
+                        | None -> false
+                    | _ -> false
                 let accesses = all |> List.choose (function
                     | ResourceOptionTag(site, _, _) -> Some(site, BoundaryResourceAccessKind.OptionTag)
                     | ResourceOptionPayload(site, _, _) -> Some(site, BoundaryResourceAccessKind.OptionPayload)
                     | ResourceAlias(site, _) -> Some(site, BoundaryResourceAccessKind.ImmutableAlias)
                     | _ -> None)
                 let expectedAccesses = publication.ResourceAccesses |> Map.toList |> List.map (fun (site, row) -> site, row.Kind) |> Set.ofList
-                if Set.ofList calls <> expectedCalls || calls.Length <> expectedCalls.Count
+                if (writableCalls |> List.map fst |> Set.ofList) <> writableSites
+                   || writableCalls.Length <> writableSites.Count || not (List.forall writableAgrees writableCalls) then
+                    Some "writable invocation inventory differs from its exact source-issued per-use account"
+                elif Set.ofList calls <> expectedCalls || calls.Length <> expectedCalls.Count
                    || Set.ofList accesses <> expectedAccesses || accesses.Length <> expectedAccesses.Count then
                     Some "resource invocation or access inventory differs from its complete source-published account"
                 elif retainedMap = publication.Imports && retained.Length = retainedMap.Count

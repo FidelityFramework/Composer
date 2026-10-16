@@ -99,6 +99,7 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
             Origins = [||]
             SolverOnlyAnchors = [||]
             Resources = [||]
+            WritableBuffers = [||]
             UnmaterializedLiterals = [||]
             ForeignExtents = [||]
             Theorems = [||]
