@@ -434,7 +434,8 @@ module internal ProjectLifetime =
 /// Alex regions and their exact native objects can survive between generations.
 type ProjectSession internal (options: CompilationOptions, directory: string, reservationAdmitted: string -> unit,
                               tools: Composer.Hosting.ToolOwner, ownsTools: bool,
-                              capture: (Result<BuildCapture, string> -> Async<unit>) option) =
+                              capture: (Result<BuildCapture, string> -> Async<unit>) option,
+                              beforeArchiveWatch: unit -> unit) =
     let directory = Path.GetFullPath directory
     let projectPath = Path.GetFullPath options.ProjectPath
     let session = new Core.IncrementalBuild.Session(directory, tools)
@@ -454,19 +455,43 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                 project, revision, declaredCore, occurrenceRows))))
     let closeGate = obj()
     let mutable closeTask: System.Threading.Tasks.Task option = None
+    let inputChanged = Event<Core.IncrementalBuild.Ticket * Core.ProjectInputs.ArchiveChange>()
+    let mutable archiveWatch: System.IDisposable option = None
+    let stopArchiveWatch () =
+        archiveWatch |> Option.iter _.Dispose()
+        archiveWatch <- None
+    let watchArchives ticket snapshot =
+        // Initial observation can synchronously publish to a provider whose
+        // reservation owns another gate. Never publish while holding closeGate.
+        let candidate = Core.ProjectInputs.watchArchives snapshot (fun change ->
+            let revoked = lock closeGate (fun () ->
+                if closeTask.IsSome then false
+                else
+                    let observed = change.ObservedSha256 |> Option.defaultValue "missing/unreadable"
+                    let reason = sprintf "Selected archive input changed: %s (expected %s, observed %s); reserve and build a new generation" change.Path change.ExpectedSha256 observed
+                    session.InvalidateInputs(ticket, Core.ProjectInputs.identity snapshot, reason))
+            if revoked then inputChanged.Trigger(ticket, change))
+        lock closeGate (fun () ->
+            if closeTask.IsNone && session.IsCurrent ticket then
+                stopArchiveWatch ()
+                archiveWatch <- Some candidate
+            else candidate.Dispose())
     let observed work = Async.StartAsTask(work, cancellationToken = System.Threading.CancellationToken.None)
     let workspaceError error = sprintf "Project checking refused: %A" error
 
     new(options, directory, ?capture) =
-        new ProjectSession(options, directory, ignore, Composer.Hosting.ManagedTools.create(), true, capture)
+        new ProjectSession(options, directory, ignore, Composer.Hosting.ManagedTools.create(), true, capture, ignore)
     new(options, directory, parentTools: Composer.Hosting.ToolOwner, ?capture) =
         let tools = parentTools.OpenScope() |> Result.defaultWith invalidOp
-        new ProjectSession(options, directory, ignore, tools, true, capture)
+        new ProjectSession(options, directory, ignore, tools, true, capture, ignore)
     internal new(options, directory, reservationAdmitted) =
-        new ProjectSession(options, directory, reservationAdmitted, Composer.Hosting.ManagedTools.create(), true, None)
+        new ProjectSession(options, directory, reservationAdmitted, Composer.Hosting.ManagedTools.create(), true, None, ignore)
+    internal new(options, directory, reservationAdmitted, beforeArchiveWatch) =
+        new ProjectSession(options, directory, reservationAdmitted, Composer.Hosting.ManagedTools.create(), true, None, beforeArchiveWatch)
 
     member _.Current = session.Current
     member _.ManifestPath = session.ManifestPath
+    member _.InputChanged = inputChanged.Publish
     member _.DrainDiagnostics() : Fidelity.FSharp.Incremental.Hosting.HostDiagnostic list = workspace.DrainDiagnostics()
 
     /// Reserve before applying an editor change. This immediately withdraws the
@@ -475,6 +500,7 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
         // One admission orders both authorities against every other reservation
         // and close. Acknowledgement and caller notification do not hold it.
         let ticket, sourceAdmission = lock closeGate (fun () ->
+            stopArchiveWatch ()
             let ticket = session.Reserve editLabel
             ticket, workspace.BeginReserve())
         reservationAdmitted editLabel
@@ -512,6 +538,8 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                         match Core.ProjectInputs.capture projectPath with
                         | Error reason -> return Error reason
                         | Ok snapshot ->
+                            beforeArchiveWatch ()
+                            watchArchives ticket snapshot
                             match workspace.BeginDemand(reservation.Revision, Map.empty) with
                             | Error error -> return Error(workspaceError error)
                             | Ok demand ->
@@ -604,6 +632,7 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
             match closeTask with
             | Some closing -> closing
             | None ->
+                stopArchiveWatch ()
                 // Register the source owner's physical close before retiring
                 // native ownership: its checker must finish before lease release.
                 let sourceClose = session.OwnAsync(System.Threading.CancellationToken.None, fun _ -> task {

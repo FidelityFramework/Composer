@@ -34,6 +34,36 @@ let archives snapshot = snapshot.Archives
 let dependencies snapshot =
     (snapshot.Files |> List.map _.Path) @ (snapshot.Archives |> List.map _.Path) |> List.distinct
 
+/// An artifact-input observation, not a changed source claim. The expected
+/// digest belongs to the checked snapshot; None records a missing/unreadable file.
+type ArchiveChange = { Path: string; ExpectedSha256: string; ObservedSha256: string option }
+
+/// Watch only explicitly selected files, including archives inside ignored
+/// artifact directories. Events acquire bytes; timestamps grant no authority.
+let internal watchArchives snapshot changed =
+    let watchers = ResizeArray<FileSystemWatcher>()
+    try
+        for archive in snapshot.Archives do
+            let observe () =
+                let actual = try Some(File.ReadAllBytes archive.Path |> hash) with _ -> None
+                if actual |> Option.forall (fun digest -> not (String.Equals(digest, archive.Sha256, StringComparison.OrdinalIgnoreCase))) then
+                    changed { Path = archive.Path; ExpectedSha256 = archive.Sha256; ObservedSha256 = actual }
+            let watcher = new FileSystemWatcher(Path.GetDirectoryName archive.Path, Path.GetFileName archive.Path)
+            watchers.Add watcher
+            watcher.NotifyFilter <- NotifyFilters.FileName ||| NotifyFilters.LastWrite ||| NotifyFilters.Size
+            watcher.Changed.Add(fun _ -> observe ())
+            watcher.Created.Add(fun _ -> observe ())
+            watcher.Deleted.Add(fun _ -> observe ())
+            watcher.Renamed.Add(fun _ -> observe ())
+            watcher.Error.Add(fun _ -> observe ())
+            watcher.EnableRaisingEvents <- true
+            // Close the capture/subscription race using the same byte owner.
+            observe ()
+        { new IDisposable with member _.Dispose() = for watcher in watchers do watcher.Dispose() }
+    with _ ->
+        for watcher in watchers do watcher.Dispose()
+        reraise ()
+
 let capture projectPath =
     try
         let projectPath = normalize projectPath

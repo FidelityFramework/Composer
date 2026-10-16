@@ -204,6 +204,19 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
 
     member _.Current = lock gate (fun () -> current)
     member _.ManifestPath = manifestPath
+    member internal _.IsCurrent(ticket) = lock gate (fun () -> isCurrent ticket)
+
+    /// An observed selected input change withdraws this generation, including
+    /// an in-flight build. Restoring equal bytes cannot revive the old ticket.
+    member internal _.InvalidateInputs(ticket: Ticket, sourceVersion: string, reason: string) =
+        lock gate (fun () ->
+            if not (isCurrent ticket) then false
+            else
+                generation <- generation + 1L
+                consumed <- true
+                current <- None
+                writeStatus { ticket with Generation = generation; SourceVersion = sourceVersion } "failed" None reason
+                true)
 
     /// Call when accepting an edit, before source checking starts. An older
     /// artifact immediately ceases to represent the current source generation.

@@ -87,6 +87,116 @@ let ``explicit archive bytes change sourceVersion while timestamps do not`` () =
     | Ok _ -> failwith "Changed archive retained current input authority"
 
 [<Fact>]
+let ``selected archive byte event withdraws its generation and restoration needs a fresh ticket`` () =
+    let project, archive = archiveFixture "{call_twice=\"libcall_twice.a\"}"
+    let snapshot = Core.ProjectInputs.capture project |> good
+    let original = File.ReadAllBytes archive
+    use native = new Core.IncrementalBuild.Session(Path.Combine(Path.GetDirectoryName project, "event-session"))
+    let ticket = native.Reserve "selected-archive"
+    let bound = native.BindSourceVersion(ticket, Core.ProjectInputs.identity snapshot) |> good
+    let received = TaskCompletionSource<Core.ProjectInputs.ArchiveChange>(TaskCreationOptions.RunContinuationsAsynchronously)
+    use watch = Core.ProjectInputs.watchArchives snapshot (fun change ->
+        if native.InvalidateInputs(bound, Core.ProjectInputs.identity snapshot, "Selected archive input changed; reserve and build a new generation") then
+            received.TrySetResult change |> ignore)
+    File.AppendAllText(archive, "changed-archive-bytes")
+    let change = received.Task.WaitAsync(TimeSpan.FromSeconds 10.) |> await
+    Assert.Equal(archive, change.Path)
+    Assert.Equal((Core.ProjectInputs.archives snapshot).Head.Sha256, change.ExpectedSha256)
+    Assert.NotEqual<string option>(Some change.ExpectedSha256, change.ObservedSha256)
+    File.WriteAllBytes(archive, original)
+    Core.ProjectInputs.validateCurrent snapshot |> good
+    match native.BindSourceVersion(bound, Core.ProjectInputs.identity snapshot) with
+    | Error reason -> Assert.Equal("Cannot bind a superseded or consumed build generation", reason)
+    | Ok _ -> failwith "Archive restoration revived the withdrawn ticket"
+    let fresh = native.Reserve "restored-archive"
+    native.BindSourceVersion(fresh, Core.ProjectInputs.identity snapshot) |> good |> ignore
+
+[<Fact>]
+let ``selected archive observer ignores equal bytes timestamps and unrelated archives`` () =
+    let project, archive = archiveFixture "{call_twice=\"libcall_twice.a\"}"
+    let snapshot = Core.ProjectInputs.capture project |> good
+    let observed = TaskCompletionSource<Core.ProjectInputs.ArchiveChange>(TaskCreationOptions.RunContinuationsAsynchronously)
+    use watch = Core.ProjectInputs.watchArchives snapshot (fun change -> observed.TrySetResult change |> ignore)
+    let bytes = File.ReadAllBytes archive
+    File.SetLastWriteTimeUtc(archive, File.GetLastWriteTimeUtc(archive).AddSeconds(2.))
+    let replacement = Path.Combine(Path.GetDirectoryName project, "same-bytes.a")
+    File.WriteAllBytes(replacement, bytes)
+    File.Move(replacement, archive, true)
+    File.WriteAllText(Path.Combine(Path.GetDirectoryName project, "unselected.a"), "unrelated archive bytes")
+    Assert.False(observed.Task.Wait(TimeSpan.FromMilliseconds 350.), "Same-byte or unrelated event withdrew selected input authority")
+    Core.ProjectInputs.validateCurrent snapshot |> good
+    // A positive event also proves the same live subscription was installed.
+    File.AppendAllText(archive, "selected-change")
+    observed.Task.WaitAsync(TimeSpan.FromSeconds 10.) |> await |> ignore
+
+[<Fact>]
+let ``selected archive deletion produces an exact missing-byte receipt`` () =
+    let project, archive = archiveFixture "{call_twice=\"libcall_twice.a\"}"
+    let snapshot = Core.ProjectInputs.capture project |> good
+    let observed = TaskCompletionSource<Core.ProjectInputs.ArchiveChange>(TaskCreationOptions.RunContinuationsAsynchronously)
+    use watch = Core.ProjectInputs.watchArchives snapshot (fun change -> observed.TrySetResult change |> ignore)
+    File.Delete archive
+    let change = observed.Task.WaitAsync(TimeSpan.FromSeconds 10.) |> await
+    Assert.Equal(archive, change.Path)
+    Assert.True(change.ObservedSha256.IsNone)
+
+[<Fact>]
+let ``initial archive change subscriber can reserve on another thread without holding close gate`` () =
+    let project, archive = archiveFixture "{call_twice=\"libcall_twice.a\"}"
+    let options =
+        { ProjectPath = project; OutputPath = None; ArtifactsDirectory = None
+          TargetTriple = None; NativeLink = Core.Types.Pipeline.NativeLinkOptions.Empty
+          KeepIntermediates = false; PruneIntermediates = false; EmitMLIROnly = false; EmitLLVMOnly = false
+          Verbose = false; ShowTiming = false; TreatWarningsAsErrors = false; Deploy = false }
+    let beforeWatch () = File.AppendAllText(archive, "changed-after-capture")
+    use session = new ProjectSession(options, Path.Combine(Path.GetDirectoryName project, "initial-observation"), ignore, beforeWatch)
+    let completed = TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
+    use subscription = session.InputChanged.Subscribe(fun _ ->
+        let reservation = Task.Run(fun () -> session.Reserve "subscriber-reservation")
+        completed.TrySetResult(reservation.Wait(TimeSpan.FromSeconds 5.)) |> ignore)
+    // The synchronous initial observe must release closeGate before publishing.
+    // A failed build is expected: this is an input/lifetime control, not a native fixture.
+    session.BuildAsync(CancellationToken.None) |> await |> ignore
+    Assert.True(completed.Task.WaitAsync(TimeSpan.FromSeconds 5.) |> await,
+        "Initial archive publication held closeGate while a subscriber reserved on another thread")
+
+[<Fact>]
+let ``project session archive event revokes accepted code and restores only through a new build`` () =
+    let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts"))
+    let fixture = Path.Combine(root, "ffi-cli-integration-20261016/SomeNone/SomeNone.fidproj")
+    let selected = Path.Combine(root, "optional-entry-multislot-20261016/native/libcall_optional_pair.a")
+    let directory = Path.Combine(root, "ffi-archive-events-20261016", "integration-" + Guid.NewGuid().ToString("N"))
+    Directory.CreateDirectory directory |> ignore
+    let archive = Path.Combine(directory, "libcall_optional_pair.a")
+    let original = File.ReadAllBytes selected
+    File.WriteAllBytes(archive, original)
+    let project = Path.Combine(directory, "SomeNone.fidproj")
+    File.WriteAllText(project, File.ReadAllText(fixture).Replace(selected, archive))
+    let options =
+        { ProjectPath = project; OutputPath = None; ArtifactsDirectory = None
+          TargetTriple = None; NativeLink = Core.Types.Pipeline.NativeLinkOptions.Empty
+          KeepIntermediates = false; PruneIntermediates = false; EmitMLIROnly = false; EmitLLVMOnly = false
+          Verbose = false; ShowTiming = false; TreatWarningsAsErrors = false; Deploy = false }
+    use session = new ProjectSession(options, Path.Combine(directory, "session"))
+    let changed = TaskCompletionSource<Core.ProjectInputs.ArchiveChange>(TaskCreationOptions.RunContinuationsAsynchronously)
+    use subscription = session.InputChanged.Subscribe(fun (_, change) -> changed.TrySetResult change |> ignore)
+    let first = session.BuildAsync(CancellationToken.None) |> await |> good
+    Assert.Equal(Some first, session.Current)
+    File.AppendAllText(archive, "archive-event-counterexample")
+    let receipt = changed.Task.WaitAsync(TimeSpan.FromSeconds 10.) |> await
+    Assert.Equal(archive, receipt.Path)
+    Assert.True(session.Current.IsNone, "Selected archive event retained accepted native code")
+    match session.RunCurrentAsync([], CancellationToken.None) |> await with
+    | Error reason -> Assert.Equal("No accepted artifact for the current source generation", reason)
+    | Ok _ -> failwith "Archive-invalidated code was launched"
+    File.WriteAllBytes(archive, original)
+    Assert.True(session.Current.IsNone, "Restoring archive bytes revived old authority")
+    let restored = session.BuildAsync(CancellationToken.None) |> await |> good
+    Assert.True(restored.Generation > first.Generation)
+    Assert.Equal(first.SourceVersion, restored.SourceVersion)
+    Assert.True((original = File.ReadAllBytes selected), "The shared accepted archive was modified")
+
+[<Fact>]
 let ``explicit archive links its selected absolute file without library lookup`` () =
     let project, archive = archiveFixture "{call_twice=\"libcall_twice.a\"}"
     let snapshot = Core.ProjectInputs.capture project |> good
