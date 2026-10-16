@@ -148,7 +148,7 @@ let private memoryPlatform : PlatformContext =
       EndpointReturns=Map.empty; PlatformLibraryPath=None; PlatformLoading = None; PlatformDescription =Some "MemoryAuthority.description"
       PlatformArchitecture=None; PlatformOS=None; PlatformSourcePaths=Set.singleton(Path.GetFullPath "memory-authority.clef")
       Predicates=Map.empty; FreestandingStartup=None; SubstrateKind=None; RuntimeModel=None
-      AvailableMemorySpaces=[]; DefaultMemorySpace=None; ClockFrequencyMhz=None; NsPerWeightUnit=None }
+      AvailableMemorySpaces=[]; DefaultMemorySpace=None; ClockFrequencyMhz=None; NsPerWeightUnit=None ; ProjectMemoryPolicy = None}
 
 let private memoryAuthority (platform: PlatformContext) =
     let representations =

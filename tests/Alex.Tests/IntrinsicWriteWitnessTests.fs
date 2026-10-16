@@ -188,7 +188,7 @@ module private MovedFactoryFixture =
           EndpointReturns = Map.empty; PlatformLibraryPath = None; PlatformLoading = None; PlatformDescription = Some "FactoryAuthority.description"
           PlatformArchitecture = None; PlatformOS = None; PlatformSourcePaths = Set.singleton (Path.GetFullPath "factory-authority.clef")
           Predicates = Map.empty; FreestandingStartup = None; SubstrateKind = None; RuntimeModel = None
-          AvailableMemorySpaces = []; DefaultMemorySpace = None; ClockFrequencyMhz = None; NsPerWeightUnit = None }
+          AvailableMemorySpaces = []; DefaultMemorySpace = None; ClockFrequencyMhz = None; NsPerWeightUnit = None; ProjectMemoryPolicy = None }
     let source = """module MovedFactory
 let write (s: string) =
     let _ = Sys.write 1 s.Bytes s.Length

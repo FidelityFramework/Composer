@@ -18,7 +18,7 @@ let private platform : PlatformContext =
       PlatformLibraryPath = None; PlatformLoading = None; PlatformDescription = None; PlatformArchitecture = None; PlatformOS = None
       PlatformSourcePaths = Set.empty; Predicates = Map.empty; FreestandingStartup = None
       SubstrateKind = None; RuntimeModel = None; AvailableMemorySpaces = []; DefaultMemorySpace = None
-      ClockFrequencyMhz = None; NsPerWeightUnit = None }
+      ClockFrequencyMhz = None; NsPerWeightUnit = None ; ProjectMemoryPolicy = None}
 
 /// Real source instance, guard and lifetime proofs precede the component test.
 /// The component supplies actual SSA operands; no new source authority is forged.

@@ -70,7 +70,7 @@ let private componentPlatform: PlatformContext =
       PlatformLoading = None; PlatformDescription = None; PlatformArchitecture = None; PlatformOS = None
       PlatformSourcePaths = Set.empty; Predicates = Map.empty; FreestandingStartup = None
       SubstrateKind = None; RuntimeModel = None; AvailableMemorySpaces = []
-      DefaultMemorySpace = None; ClockFrequencyMhz = None; NsPerWeightUnit = None }
+      DefaultMemorySpace = None; ClockFrequencyMhz = None; NsPerWeightUnit = None ; ProjectMemoryPolicy = None}
 
 /// The source graph as built, before its source projection is prepared.
 let private unprepared () =

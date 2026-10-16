@@ -209,7 +209,7 @@ let description = {
           PlatformLibraryPath=None; PlatformLoading = None; PlatformDescription =Some "PublishedAuthority.description"; PlatformArchitecture=None; PlatformOS=None
           PlatformSourcePaths=Set.singleton (System.IO.Path.GetFullPath "published-authority.clef"); Predicates=Map.empty; FreestandingStartup=None; SubstrateKind=None
           RuntimeModel=Some RuntimeModel.Libc; AvailableMemorySpaces=[]; DefaultMemorySpace=None
-          ClockFrequencyMhz=None; NsPerWeightUnit=None }
+          ClockFrequencyMhz=None; NsPerWeightUnit=None ; ProjectMemoryPolicy = None}
     let parse source path =
         match Clef.Compiler.NativeService.parseStringWithDefaults source path with
         | Clef.Compiler.NativeService.ParseSuccess input -> input
@@ -269,7 +269,7 @@ let private checkComplete (programSpaces: bool) (registerBits: int) (source: str
           PlatformLibraryPath=None; PlatformLoading = None; PlatformDescription =Some "PublishedAuthority.description"; PlatformArchitecture=None; PlatformOS=None
           PlatformSourcePaths=Set.singleton (System.IO.Path.GetFullPath "published-authority.clef"); Predicates=Map.empty; FreestandingStartup=None; SubstrateKind=None
           RuntimeModel=Some RuntimeModel.Libc; AvailableMemorySpaces=[]; DefaultMemorySpace=None
-          ClockFrequencyMhz=None; NsPerWeightUnit=None }
+          ClockFrequencyMhz=None; NsPerWeightUnit=None ; ProjectMemoryPolicy = None}
     let parse source path =
         match Clef.Compiler.NativeService.parseStringWithDefaults source path with
         | Clef.Compiler.NativeService.ParseSuccess input -> input

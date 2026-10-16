@@ -134,6 +134,15 @@ type ClosedCallbackCall =
         OptionalConversion: (int * string) option
     }
 
+/// The exact admitted source relation accompanies its existing receiving row
+/// through final image observation; it supplies no independent lifetime policy.
+type private ResultRetirementPlan = {
+    Account: CallableAggregateResultRetirement
+    Helper: string
+    Call: ClosedCallbackCall
+    CaseOrdinal: int
+}
+
 type ClosedCallbackPlan =
     private
         {
@@ -154,10 +163,11 @@ type ClosedCallbackPlan =
             Registrations: BoundaryCallbackRegistration list
             Calls: ClosedCallbackCall list
             Memory: MemRefOp list
+            Retirements: ResultRetirementPlan list
         }
 
-/// Typed token correspondence only; this does not certify allocator success,
-/// release, or absence of leaks after the standard target lowering.
+/// Complete typed token correspondence, including an admitted Result release.
+/// Allocator success is not established by this finite instruction inventory.
 let closedCallbackMemory (plan: ClosedCallbackPlan) = plan.Memory
 
 let internal closedCallbackCalls (plans: ClosedCallbackPlan list) =
@@ -186,11 +196,20 @@ type ClosedCallbackEvidence =
         Calls: ClosedCallbackCall array
     }
 
+type private OptionalResultTransport = {
+    Returned: MLIROp
+    HelperCall: MLIROp
+    Release: MemRefOp
+    Account: CallableAggregateResultRetirement
+    Helper: string
+}
+
 /// A Result row owns the callee/caller bridge. A shared static construction or
 /// an allocation opcode cannot authorize transport between function activations.
 let private optionalTokenOrigin (input: BackEndInput) (construction: NodeId) (occurrence: NodeId)
         (owner: NodeId) (body: MLIROp list) (receiving: MLIROp) (actual: Val)
-        (closedCode: (int * Val * string * MLIRType) option) =
+        (closedCode: (int * Val * string * MLIRType) option)
+        (expectedRetirement: CallableAggregateResultRetirement option) =
     let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
     let bytes = TMemRefStatic(1, TInt(IntWidth 8))
     require ((Integrity.check graph).IsEmpty)
@@ -199,7 +218,9 @@ let private optionalTokenOrigin (input: BackEndInput) (construction: NodeId) (oc
                   |> need "Optional result token lacks its actual source dependency account."
     let results = account.Values |> List.filter (fun row -> row.Operation = CallableAggregateOperation.Result)
     match results with
-    | [] -> owner, body, None // Existing case-specific direct SSA checks remain below.
+    | [] ->
+        require expectedRetirement.IsNone "A direct optional conversion invents a Result retirement."
+        owner, body, None // Existing case-specific direct SSA checks remain below.
     | [result] ->
         require (List.contains construction result.FormationInputs)
             "Optional result token lost its exact source Result construction."
@@ -208,6 +229,23 @@ let private optionalTokenOrigin (input: BackEndInput) (construction: NodeId) (oc
             |> only "Optional result token lost its exact ordered source participant."
             |> _.Node
         let application = result.Occurrence
+        let retirement =
+            match result.ResultRetirement with
+            | Some(Ok retirement) -> retirement
+            | Some(Error reason) -> invalidOp ("Optional result retirement remains source-pending: " + reason)
+            | None -> invalidOp "Optional result retirement lacks its source-owned allocation and retirement relation."
+        let receiver =
+            match receiving with
+            | MLIROp.OptionalEntryCall(site, _, _, _) -> site
+            | _ -> invalidOp "Optional result retirement lacks its exact typed receiving call."
+        require (expectedRetirement = Some retirement && account.MemoryPolicy = Some retirement.Policy
+                 && retirement.Application = application && retirement.Caller = owner
+                 && retirement.Construction = construction && retirement.Actual = occurrence
+                 && retirement.Receiver = receiver
+                 && List.tryHead retirement.Uses = Some application && List.tryLast retirement.Uses = Some receiver
+                 && List.contains occurrence retirement.Uses
+                 && (retirement.Uses |> Set.ofList |> Set.count) = retirement.Uses.Length)
+            "Optional result retirement changed its current per-use source account or policy support."
         let helper = participant ParticipantRole.Callee application
         let returnBody = participant ParticipantRole.CalleeBody helper
         let callee = participant ParticipantRole.Path application
@@ -277,7 +315,13 @@ let private optionalTokenOrigin (input: BackEndInput) (construction: NodeId) (oc
                                         && (body |> List.skip (call + 1) |> List.take bridge.Length) = bridge
                  | _ -> false)
             "Optional result token has an intervening operation or repeated receiving use."
-        helper, helperBody, Some(returned, call)
+        let release = MemRefOp.Dealloc(actual.SSA, actual.Type)
+        let releasePositions = body |> List.indexed |> List.choose (fun (position, operation) ->
+            if operation = MLIROp.MemRefOp release then Some position else None)
+        require (match receivingPositions, releasePositions with [receiver], [release] -> release = receiver + 1 | _ -> false)
+            "Optional result retirement lost its unique caller cleanup after the exact receiver."
+        helper, helperBody,
+        Some {Returned = returned; HelperCall = call; Release = release; Account = retirement; Helper = helperSymbol}
     | _ -> invalidOp "Environment artifact correspondence: Optional result token lacks its unique source Result relation."
 
 let private prepareClosedCallbackPlans (input: BackEndInput) =
@@ -414,7 +458,7 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                 |> only "Optional callback token lacks its unique original typed call use."
             let memoryOwner, memoryBody, transport =
                 optionalTokenOrigin input model.Construction argument.Actual owner body operation actual
-                    (Some(invocation.Parameter, code, symbol, signature))
+                    (Some(invocation.Parameter, code, symbol, signature)) model.ResultRetirement
             require (transport.IsSome || code = {SSA = originalCode; Type = signature})
                 "Optional callback token changed its original closed code."
             let token = Names.resultOf Alex.Target.TargetPlatform.CPU graph [memoryOwner] model.Construction
@@ -436,11 +480,12 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
             memory |> List.iter expectedMemory.Add
             match transport with
             | None -> optionalTokenScopes.Add([token; tag; view; index], constants, operation, body)
-            | Some(returned, call) ->
+            | Some transport ->
+                expectedMemory.Add transport.Release
                 let protectedValues = [token; tag; view; index; actual.SSA]
-                optionalTokenScopes.Add(protectedValues, constants @ [returned], operation, memoryBody)
-                optionalTokenScopes.Add(protectedValues, [call], operation, body)
-            code.SSA
+                optionalTokenScopes.Add(protectedValues, constants @ [transport.Returned], operation, memoryBody)
+                optionalTokenScopes.Add(protectedValues, [transport.HelperCall; MLIROp.MemRefOp transport.Release], operation, body)
+            code.SSA, transport
 
         let recordToken (projection: CallableAggregateValue) =
             let construction =
@@ -563,7 +608,7 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
             | Some _ -> originalCode
             | None -> invalidOp "Closed callback receiving operand is absent from the current source revision."
 
-        let calls =
+        let callsAndRetirements =
             boundary.Calls
             |> Map.toList
             |> List.choose (fun (site, call) ->
@@ -583,9 +628,9 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                             (argument.Abi = BoundaryScalar.Entry invocation.Identity)
                             "Closed callback receiving operand changed its source contract."
 
-                        let conversion, code =
+                        let conversion, code, transport =
                             match argument.OptionalEntry with
-                            | None -> None, receivingCode argument.Actual
+                            | None -> None, receivingCode argument.Actual, None
                             | Some _ ->
                                 let selected, claim, model =
                                     BoundaryAbi.optionalEntryConversionAt graph call invocation.Parameter argument
@@ -594,8 +639,8 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                                          && model.Invocation = invocation.Identity && model.Call = site
                                          && model.Parameter = invocation.Parameter && invocation.Import = call.Import)
                                     "Optional callback changed its retained source formation."
-                                let code = optionalToken call argument model
-                                Some(selected.CaseOrdinal, claim.Id), code
+                                let code, transport = optionalToken call argument model
+                                Some(selected.CaseOrdinal, claim.Id), code, transport
 
                         let candidates =
                             definitions
@@ -644,10 +689,12 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                                         | _ -> None
                                     | _ -> None))
 
-                        Some(
-                            candidates
-                            |> only "Closed callback lacks one exact typed receiving call operand."
-                        ))
+                        let observed = candidates |> only "Closed callback lacks one exact typed receiving call operand."
+                        Some(observed, transport |> Option.map (fun transport ->
+                            {Account = transport.Account; Helper = transport.Helper; Call = observed; CaseOrdinal = 1})))
+
+        let calls = callsAndRetirements |> List.map fst
+        let retirements = callsAndRetirements |> List.choose snd
 
         require (not calls.IsEmpty) "Closed callback has no source-accounted receiving call."
 
@@ -689,6 +736,7 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
             Registrations = registrations
             Calls = calls
             Memory = expectedMemory |> Seq.distinct |> Seq.toList
+            Retirements = retirements
         }, List.ofSeq optionalTokenScopes)
 
 /// Match complete receiving calls once, then retain each source ordinal's
@@ -846,6 +894,7 @@ type OptionalAbsencePlan = private {
     ReceiverParameters: MLIRType list
     ReceiverResults: MLIRType list
     Memory: MemRefOp list
+    Retirements: ResultRetirementPlan list
 }
 
 type OptionalAbsenceEvidence = {
@@ -905,7 +954,8 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                      | Some(Ok(ValueRepresentation.Union([(_, []); (_, [ValueRepresentation.CallableComponent(_, ValueRepresentation.Record([], Some([], 0, 1)))])], Some(1, 1, 1)))) -> true
                      | _ -> false)
                     "Optional absence token requires its exact published one-byte tag and zero-byte native payload."
-                let memoryOwner, memoryBody, transport = optionalTokenOrigin input model.Construction operand.Actual owner body operation actual None
+                let memoryOwner, memoryBody, transport =
+                    optionalTokenOrigin input model.Construction operand.Actual owner body operation actual None model.ResultRetirement
                 let token = Names.resultOf Alex.Target.TargetPlatform.CPU graph [memoryOwner] model.Construction
                 let tag, view, index = Names.value model.Construction 1, Names.value model.Construction 2, Names.value model.Construction 3
                 let bytes = TMemRefStatic(1, TInt(IntWidth 8))
@@ -921,16 +971,19 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                 for expected in (memory |> List.map MLIROp.MemRefOp) @ constants do
                     require ((memoryBody |> List.filter ((=) expected)).Length = 1)
                         "Optional absence token changed its exact allocation, tag, view, offset, extent or aligned store."
+                let memory = memory @ (transport |> Option.map (fun transport -> transport.Release) |> Option.toList)
                 let scopes =
                     match transport with
                     | None -> [[token; tag; view; index], constants, operation, body]
-                    | Some(returned, call) ->
+                    | Some transport ->
                         let protectedValues = [token; tag; view; index; actual.SSA]
-                        [protectedValues, constants @ [returned], operation, memoryBody
-                         protectedValues, [call], operation, body]
+                        [protectedValues, constants @ [transport.Returned], operation, memoryBody
+                         protectedValues, [transport.HelperCall; MLIROp.MemRefOp transport.Release], operation, body]
                 Some({ Account = absence; Call = receiving
                        ReceiverParameters = BoundaryAbi.parametersIn boundary imported
-                       ReceiverResults = BoundaryAbi.results imported; Memory = memory },
+                       ReceiverResults = BoundaryAbi.results imported; Memory = memory
+                       Retirements = transport |> Option.map (fun transport ->
+                           {Account = transport.Account; Helper = transport.Helper; Call = receiving; CaseOrdinal = 0}) |> Option.toList },
                      scopes)
             | _ -> None))
     prepared
@@ -954,6 +1007,7 @@ let prepareOptionalEntries (input: BackEndInput) =
         let allowedCalls = scopes |> List.choose (fun (_, (held, _, call, _)) -> if held = protectedValues then Some call else None)
         let scoped = function
             | operation when List.contains operation constants || List.contains operation allowedCalls -> true
+            | MLIROp.MemRefOp(MemRefOp.Dealloc _) -> false
             | MLIROp.MemRefOp operation -> List.contains operation memory
             | MLIROp.FuncOp(FuncConstant(result, _, _)) -> safe result
             | MLIROp.ArithOp(ArithOp.ConstI(result, _, _))
@@ -976,6 +1030,89 @@ let prepareOptionalEntries (input: BackEndInput) =
 let prepareClosedCallbacks input = prepareOptionalEntries input |> fst
 let prepareOptionalAbsences input = prepareOptionalEntries input |> snd
 
+// Observe the selected backend's realization of an already authorized lifetime.
+// Neither malloc nor free creates source permission to transport or retire it.
+let private verifyResultRetirements (image: EnvironmentLLVM.Image)
+        (observed: Map<ClosedCallbackCall, EnvironmentLLVM.Instruction>) (plans: ResultRetirementPlan list) =
+    let plans = plans |> List.distinct
+    let calls = image.Functions |> List.collect (fun fn ->
+        fn.Instructions |> List.filter (fun row -> row.Opcode = 45) |> List.map (fun row -> fn.Symbol, row))
+    let signature arguments result (row: EnvironmentLLVM.Instruction) =
+        row.CallSignature |> Option.exists (fun abi ->
+            abi.CallingConvention = 0u && not abi.Variadic
+            && (abi.Parameters |> List.map (fun ty -> ty.Kind, ty.IntegerBits)) = arguments
+            && (abi.Result.Kind, abi.Result.IntegerBits) = result)
+    let admitted = plans |> List.map (fun plan ->
+        let helper = image.Functions |> List.filter (fun fn -> fn.Symbol = plan.Helper)
+                     |> only "Result retirement lost its exact lowered helper definition."
+        require (helper.ParameterCount = 0 && helper.Blocks = 1 && helper.CallingConvention = 0u && not helper.Variadic
+                 && helper.Instructions.Length = 8)
+            "Result retirement changed its complete helper allocation and return inventory."
+        let allocation = helper.Instructions |> List.filter (fun row -> row.Opcode = 45)
+                         |> only "Result retirement requires one helper allocation."
+        require (allocation.Callee = Some "malloc" && allocation.CallTarget = Some(EnvironmentLLVM.Global "malloc")
+                 && allocation.Operands = [EnvironmentLLVM.Integer(64, 1L)]
+                 && signature [8, Some 64] (12, None) allocation)
+            "Result retirement changed its exact one-byte helper allocation."
+        let returned = helper.Instructions |> List.filter (fun row -> row.Opcode = 1)
+                       |> only "Result retirement lost its unique helper return."
+        let descriptor = returned.Operands |> only "Result retirement changed its returned descriptor."
+        let pointer = EnvironmentLLVM.Computed allocation.Index
+        require (EnvironmentLLVM.field [0] descriptor = Some pointer
+                 && EnvironmentLLVM.field [1] descriptor = Some pointer
+                 && EnvironmentLLVM.field [2] descriptor = Some(EnvironmentLLVM.Integer(64, 0L))
+                 && EnvironmentLLVM.field [3; 0] descriptor = Some(EnvironmentLLVM.Integer(64, 1L))
+                 && EnvironmentLLVM.field [4; 0] descriptor = Some(EnvironmentLLVM.Integer(64, 1L))
+                 && (helper.Instructions |> List.filter (fun row -> row.Opcode = 54)).Length = 5)
+            "Result retirement changed its returned allocation descriptor fields."
+        let store = helper.Instructions |> List.filter (fun row -> row.Opcode = 28)
+                    |> only "Result retirement lost its unique helper tag store."
+        require (store.Operands = [EnvironmentLLVM.Integer(8, int64 plan.CaseOrdinal); pointer]
+                 && store.Alignment = 1 && allocation.Index < store.Index && store.Index < returned.Index)
+            "Result retirement changed its exact helper tag or allocation order."
+        let callerSymbol, call = calls |> List.filter (fun (_, row) -> row.CallTarget = Some(EnvironmentLLVM.Global plan.Helper))
+                                 |> only "Result retirement requires one static helper callsite."
+        require (not (List.contains plan.Helper image.GlobalReferences)
+                 && callerSymbol = plan.Call.Caller && call.Callee = Some plan.Helper && call.Operands.IsEmpty
+                 && signature [] (helper.Result.Kind, helper.Result.IntegerBits) call)
+            "Result retirement changed its exact caller and helper call."
+        require (image.Functions |> List.forall (fun fn -> fn.Instructions |> List.forall (fun row ->
+            not (row.Operands |> List.exists (containsOperand (EnvironmentLLVM.Global plan.Helper)))
+            && (row.CallTarget |> Option.forall (fun target ->
+                not (containsOperand (EnvironmentLLVM.Global plan.Helper) target)
+                || (fn.Symbol = callerSymbol && row = call))))))
+            "Result retirement has an unaccounted lowered helper-address use."
+        let caller = image.Functions |> List.filter (fun fn -> fn.Symbol = callerSymbol)
+                     |> only "Result retirement lost its lowered caller."
+        let release = caller.Instructions |> List.filter (fun row -> row.CallTarget = Some(EnvironmentLLVM.Global "free"))
+                      |> only "Result retirement lost its unique caller free."
+        let returnedInstance = EnvironmentLLVM.Computed call.Index
+        require (release.Callee = Some "free"
+                 && release.Operands = [EnvironmentLLVM.Extract(returnedInstance, [0])]
+                 && signature [12, None] (0, None) release)
+            "Result retirement frees a different returned instance or descriptor field."
+        let receiver = observed[plan.Call]
+        require (call.Block = receiver.Block && receiver.Block = release.Block
+                 && call.Index < receiver.Index && receiver.Index < release.Index)
+            "Result retirement does not free its instance after the exact receiving call."
+        let uses = caller.Instructions |> List.filter (fun row ->
+            row.Operands @ Option.toList row.CallTarget |> List.exists (containsOperand returnedInstance))
+        require (uses.Length = 2 && List.contains release uses
+                 && (uses |> List.filter (fun row -> row.Opcode = 53)).Length = 1)
+            "Result retirement has an extra lowered returned-instance use or escape."
+        (callerSymbol, release), (helper.Symbol, allocation))
+    if not plans.IsEmpty then
+        let protectedBodies = plans |> List.collect (fun plan -> [plan.Helper; plan.Call.Caller]) |> Set.ofList
+        let protectedCalls = calls |> List.filter (fun (owner, _) -> Set.contains owner protectedBodies)
+        let releases = protectedCalls |> List.filter (fun (_, row) -> row.Callee = Some "free" || row.CallTarget = Some(EnvironmentLLVM.Global "free"))
+        let expectedReleases = admitted |> List.map fst
+        require (releases.Length = expectedReleases.Length && (releases |> List.forall (fun row -> List.contains row expectedReleases)))
+            "Result retirement has a missing, duplicate or unaccounted lowered free."
+        let allocations = protectedCalls |> List.filter (fun (_, row) -> row.Callee = Some "malloc" || row.CallTarget = Some(EnvironmentLLVM.Global "malloc"))
+        let expectedAllocations = admitted |> List.map snd |> List.distinct
+        require (allocations.Length = expectedAllocations.Length && (allocations |> List.forall (fun row -> List.contains row expectedAllocations)))
+            "Result retirement has a missing, duplicate or unaccounted lowered allocation."
+
 let verifyOptionalEntriesImage (image: EnvironmentLLVM.Image)
         (callbacks: ClosedCallbackPlan list) (absences: OptionalAbsencePlan list) =
     let rows =
@@ -984,6 +1121,8 @@ let verifyOptionalEntriesImage (image: EnvironmentLLVM.Image)
         @ (absences |> List.map (fun plan ->
             plan.Call, plan.ReceiverParameters, plan.ReceiverResults, EnvironmentLLVM.NullPointer))
     let observed = receivingCalls image rows
+    verifyResultRetirements image observed
+        ((callbacks |> List.collect _.Retirements) @ (absences |> List.collect _.Retirements))
     let absent = absences |> List.map (fun plan ->
         let actual = observed[plan.Call]
         { Absence = NodeId.value plan.Account.Quote; Invocation = NodeId.value plan.Account.Invocation

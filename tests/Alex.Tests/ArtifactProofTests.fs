@@ -1064,12 +1064,33 @@ let private witnessedOptionalNone = lazy (
 
 let private returnedOptionalFixtures =
     [false; true] |> List.map (fun present -> present, lazy (
-        let helper (source: string) =
-            let selected = if present then "Some (FnPtr.ofFunction callback)" else "None"
-            source.Replace("[<EntryPoint>]", "let choose () : option<FnPtr<int -> int>> = " + selected + "\n[<EntryPoint>]")
-        publishedOptionalProgramWith helper true false present
-            (Some "    let selected = choose ()\n    receive selected\n    0")
-        |> witnessOptional)) |> Map.ofList
+        // The loader owns policy. Use an actual selected project, retaining the
+        // accepted descriptors/authority; a record literal cannot grant Ready.
+        let shape = if present then "Some" else "None"
+        let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts/optional-entry-retirement-20261016"))
+        let template = Path.Combine(root, "native", shape, shape + ".fidproj")
+        let originalMain = Path.GetFullPath(Path.Combine(root, "../optional-entry-forwarding-20261016/native", shape, "Main.clef"))
+        let directory = Path.Combine(root, "target", shape)
+        Directory.CreateDirectory directory |> ignore
+        let main = Path.Combine(directory, "Main.clef")
+        let source = File.ReadAllText originalMain
+        let source =
+            if present then
+                let start = source.IndexOf("let callback () =", System.StringComparison.Ordinal)
+                let finish = source.IndexOf("let choose ()", System.StringComparison.Ordinal)
+                Assert.True(start >= 0 && finish > start)
+                source.Substring(0, start) + "let callback () = ()\n\n" + source.Substring finish
+            else source
+        File.WriteAllText(main, source)
+        let project = Path.Combine(directory, shape + ".fidproj")
+        let templateText = File.ReadAllText template
+        Assert.Contains(originalMain, templateText)
+        File.WriteAllText(project, templateText.Replace(originalMain, main))
+        let checkedProject = Clef.Compiler.Project.ProjectChecker.checkProject project |> good
+        Assert.False(Clef.Compiler.NativeService.hasErrors checkedProject.CheckResult, sprintf "%A" checkedProject.CheckResult.Diagnostics)
+        let revision = Fixtures.publish checkedProject.CheckResult.Graph
+        Assert.Empty(Fidelity.PSG.Integrity.check revision)
+        witnessOptional revision)) |> Map.ofList
 
 [<Theory>]
 [<InlineData(false)>]
@@ -1087,7 +1108,17 @@ let ``optional result retains its source lifetime exact helper join and complete
                  @ (absences |> List.collect BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceMemory) |> List.distinct
     let actual = input.Operations |> OperationStructure.flatten |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
     Assert.Equal<MemRefOp list>(List.sort actual, List.sort memory)
-    Assert.Equal(3, memory.Length)
+    Assert.Equal(4, memory.Length)
+    let instance, instanceType = memory |> List.choose (function MemRefOp.Dealloc(instance, ty) -> Some(instance, ty) | _ -> None) |> Assert.Single
+    let operations = input.Operations |> OperationStructure.flatten
+    let receiver, token =
+        operations |> List.choose (function
+            | (OptionalEntryCall(_, [token], _, _) as operation) -> Some(operation, token)
+            | _ -> None) |> Assert.Single
+    Assert.Equal(token.SSA, instance)
+    Assert.Equal(token.Type, instanceType)
+    Assert.Equal((operations |> List.findIndex ((=) receiver)) + 1,
+                 operations |> List.findIndex ((=) (MLIROp.MemRefOp(MemRefOp.Dealloc(instance, instanceType)))))
     BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source
         (BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls callbacks)
         (BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls absences) |> good
@@ -1138,7 +1169,7 @@ let ``optional result retains its source lifetime exact helper join and complete
 [<InlineData("retarget", "requires one static helper callsite.")>]
 [<InlineData("twice", "requires one static helper callsite.")>]
 [<InlineData("intervening", "has an intervening operation or repeated receiving use.")>]
-[<InlineData("dealloc", "token has an extra or unsupported typed use, redefinition or escape.")>]
+[<InlineData("dealloc", "lost its unique caller cleanup after the exact receiver.")>]
 [<InlineData("helper-dealloc", "token has an extra or unsupported typed use, redefinition or escape.")>]
 [<InlineData("store", "token has an extra or unsupported typed use, redefinition or escape.")>]
 [<InlineData("onward-return", "token has an extra or unsupported typed use, redefinition or escape.")>]
@@ -1214,12 +1245,13 @@ let ``optional result refuses missing lifetime substituted activation and extra 
         | OptionalEntryCall(site, arguments, slots, results) when defect = "original-ssa" ->
             let original = Alex.Traversal.Values.resultOf Alex.Target.CPU revision [caller] selected.Construction
             [OptionalEntryCall(site, arguments |> List.map (fun value -> {value with SSA = original}), slots, results)]
+        | MLIROp.MemRefOp(MemRefOp.Dealloc(instance, _)) when defect = "store" && instance = callerResult.SSA ->
+            [operation; MLIROp.MemRefOp(MemRefOp.StoreAligned(V(-902, 0), callerResult.SSA, [V(-902, 1)], TInt(IntWidth 8), callerResult.Type, 1))]
         | OptionalEntryCall _ ->
             let extra =
                 match defect with
                 | "intervening" -> [MLIROp.ArithOp(ArithOp.ConstI(V(-902, 0), 0L, TInt(IntWidth 8)))]
                 | "dealloc" -> [MLIROp.MemRefOp(MemRefOp.Dealloc(callerResult.SSA, callerResult.Type))]
-                | "store" -> [MLIROp.MemRefOp(MemRefOp.StoreAligned(V(-902, 0), callerResult.SSA, [V(-902, 1)], TInt(IntWidth 8), callerResult.Type, 1))]
                 | "twice" -> [MLIROp.FuncOp(FuncCall([{callerResult with SSA = V(-903, 0)}], symbol, []))]
                 | _ -> []
             if defect = "intervening" then extra @ [operation] else [operation] @ extra
@@ -1229,7 +1261,7 @@ let ``optional result refuses missing lifetime substituted activation and extra 
     let operations = input.Operations |> List.collect transform
     if defect = "helper-dealloc" then
         operations |> OperationStructure.flatten |> List.filter (function MLIROp.MemRefOp(MemRefOp.Dealloc _) -> true | _ -> false)
-        |> Assert.Single |> ignore
+        |> List.length |> fun count -> Assert.Equal(2, count)
     let definitions =
         catalog.Units |> List.map (fun unit ->
             let definitions = unit.Definitions |> List.map (fun definition ->
@@ -1250,6 +1282,116 @@ let ``optional result refuses missing lifetime substituted activation and extra 
     match BackEnd.LLVM.ArtifactProof.prepare changedInput with
     | Error _ -> ()
     | Ok _ -> failwith "A refused optional result acquired a native artifact plan."
+
+[<Theory>]
+[<InlineData("missing")>]
+[<InlineData("wrong-instance")>]
+[<InlineData("early")>]
+let ``optional result retirement refuses a missing wrong or early caller cleanup`` defect =
+    let input, _ = returnedOptionalFixtures[false].Value
+    let release = input.Operations |> OperationStructure.flatten |> List.choose (function
+        | MLIROp.MemRefOp(MemRefOp.Dealloc(instance, ty)) -> Some(instance, ty)
+        | _ -> None) |> Assert.Single
+    let original = MLIROp.MemRefOp(MemRefOp.Dealloc release)
+    let rec transform operation =
+        let body operations = operations |> List.collect transform
+        match operation with
+        | MLIROp.FuncOp(FuncDef(name, parameters, results, operations, visibility)) ->
+            [MLIROp.FuncOp(FuncDef(name, parameters, results, body operations, visibility))]
+        | MLIROp.NoUnwindFunction(FuncDef(name, parameters, results, operations, visibility)) ->
+            [MLIROp.NoUnwindFunction(FuncDef(name, parameters, results, body operations, visibility))]
+        | operation when operation = original ->
+            if defect = "wrong-instance" then [MLIROp.MemRefOp(MemRefOp.Dealloc(V(-905, 0), snd release))] else []
+        | OptionalEntryCall _ when defect = "early" -> [original; operation]
+        | _ -> [operation]
+    let catalog = input.Catalog.Value
+    let units = catalog.Units |> List.map (fun unit ->
+        let definitions = unit.Definitions |> List.map (fun definition ->
+            {definition with Operation = transform definition.Operation |> List.exactlyOne})
+        {unit with Definitions = definitions})
+    let changed = {input with Operations = input.Operations |> List.collect transform; Catalog = Some {catalog with Units = units}}
+    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changed |> ignore)
+    let reason = if defect = "early" then "has an intervening operation or repeated receiving use."
+                 else "lost its unique caller cleanup after the exact receiver."
+    Assert.True(error.Message.Contains(reason, StringComparison.Ordinal), error.Message)
+    match BackEnd.LLVM.ArtifactProof.prepare changed with
+    | Error _ -> ()
+    | Ok _ -> failwith "A missing, substituted or early cleanup acquired artifact authority."
+
+[<Theory>]
+[<InlineData("valid")>]
+[<InlineData("missing")>]
+[<InlineData("wrong-instance")>]
+[<InlineData("wrong-field")>]
+[<InlineData("early")>]
+[<InlineData("double")>]
+[<InlineData("extra-malloc")>]
+let ``optional result retirement observes exact lowered allocation instance free and order`` defect =
+    let input, _ = returnedOptionalFixtures[false].Value
+    let revision = Alex.Correspondence.graph input.Catalog.Value.Scope
+    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input
+    let _, _, receiving = BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls absences |> Assert.Single
+    let selected = revision.Emission.Boundary.Calls.Values |> Seq.collect (fun call ->
+        call.Arguments |> List.filter (fun operand -> operand.OptionalEntry.IsSome)) |> Assert.Single
+    let account = revision.Codata.CallableAggregateDependencies[selected.Actual]
+    let result = account.Values |> List.filter (fun row -> row.Operation = Fidelity.PSG.CallableAggregateOperation.Result) |> Assert.Single
+    let helper = result.Participants |> List.filter (fun part -> part.Role = Fidelity.PSG.ParticipantRole.Callee) |> Assert.Single |> _.Node
+    let helperSymbol = Alex.CodeGeneration.CallableSymbols.tryBinding revision helper |> Option.get
+    let ty kind bits : BackEnd.LLVM.EnvironmentLLVM.MemoryType = {Kind = kind; IntegerBits = bits; Spelling = string kind}
+    let pointer, integer, voidType, descriptor = ty 12 None, ty 8 (Some 64), ty 0 None, ty 10 None
+    let abi parameters result : BackEnd.LLVM.EnvironmentLLVM.CallSignature =
+        {Parameters = parameters; Result = result; CallingConvention = 0u; Variadic = false}
+    let instruction index opcode operands callee signature : BackEnd.LLVM.EnvironmentLLVM.Instruction =
+        {Index = index; Block = 0; Opcode = opcode; Bits = 0; Alignment = (if opcode = 28 then 1 else 0)
+         Operands = operands; Callee = callee; CallTarget = callee |> Option.map BackEnd.LLVM.EnvironmentLLVM.Global
+         BranchCondition = None; PhiIncoming = []; MemoryType = None; AddressSpace = None; InBounds = None
+         Comparison = None; CallSignature = signature}
+    let call index name operands signature = instruction index 45 operands (Some name) (Some signature)
+    let malloc = call 0 "malloc" [BackEnd.LLVM.EnvironmentLLVM.Integer(64, 1L)] (abi [integer] pointer)
+    let allocated = BackEnd.LLVM.EnvironmentLLVM.Computed malloc.Index
+    let fields = [[0], allocated; [1], allocated; [2], BackEnd.LLVM.EnvironmentLLVM.Integer(64, 0L)
+                  [3; 0], BackEnd.LLVM.EnvironmentLLVM.Integer(64, 1L); [4; 0], BackEnd.LLVM.EnvironmentLLVM.Integer(64, 1L)]
+    let returned = fields |> List.fold (fun previous (indices, value) -> BackEnd.LLVM.EnvironmentLLVM.Insert(previous, value, indices)) BackEnd.LLVM.EnvironmentLLVM.Unknown
+    let helperBody = [malloc]
+                     @ (fields |> List.mapi (fun i (_, value) -> instruction (i + 1) 54 [value] None None))
+                     @ [instruction 6 28 [BackEnd.LLVM.EnvironmentLLVM.Integer(8, 0L); allocated] None None
+                        instruction 7 1 [returned] None None]
+    let helperCall = call 0 helperSymbol [] (abi [] descriptor)
+    let receiver = call 1 receiving.Receiver [BackEnd.LLVM.EnvironmentLLVM.NullPointer] (abi [pointer] (ty 8 (Some 32)))
+    let instance = BackEnd.LLVM.EnvironmentLLVM.Computed helperCall.Index
+    let field = BackEnd.LLVM.EnvironmentLLVM.Extract(instance, [0])
+    let release = call 3 "free" [field] (abi [pointer] voidType)
+    let callerBody =
+        match defect with
+        | "missing" -> [helperCall; receiver]
+        | "wrong-instance" -> [helperCall; receiver; instruction 2 53 [instance] None None
+                               {release with Operands = [BackEnd.LLVM.EnvironmentLLVM.NullPointer]}]
+        | "wrong-field" -> [helperCall; receiver; instruction 2 53 [instance] None None
+                            {release with Operands = [BackEnd.LLVM.EnvironmentLLVM.Extract(instance, [1])]}]
+        | "early" -> [helperCall; {release with Index = 1}; {receiver with Index = 2}]
+        | "double" -> [helperCall; receiver; instruction 2 53 [instance] None None; release; {release with Index = 4}]
+        | "extra-malloc" -> [helperCall; receiver; instruction 2 53 [instance] None None; release; {malloc with Index = 4}]
+        | _ -> [helperCall; receiver; instruction 2 53 [instance] None None; release]
+    let fn symbol result instructions : BackEnd.LLVM.EnvironmentLLVM.Function =
+        {Symbol = symbol; ParameterCount = 0; Blocks = 1; Instructions = instructions; ControlFlow = []
+         Parameters = []; Result = result; CallingConvention = 0u; Variadic = false}
+    let image : BackEnd.LLVM.EnvironmentLLVM.Image =
+        {Sha256 = "retirement-component-image"; DataLayout = "e-p:64:64"; GlobalReferences = []; ByteGlobals = []; PointerGlobals = []
+         StructureLayouts = []; RequestedResourceLayouts = []
+         // Unrelated function memory is outside this protected two-body profile.
+         Functions = [fn helperSymbol descriptor helperBody; fn receiving.Caller voidType callerBody
+                      fn "unrelated-memory" pointer [malloc; instruction 1 1 [allocated] None None]]}
+    if defect = "valid" then
+        let _, evidence = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences
+        Assert.Single evidence |> ignore
+    else
+        let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences |> ignore)
+        let reason = match defect with
+                     | "wrong-instance" | "wrong-field" -> "frees a different returned instance or descriptor field."
+                     | "early" -> "does not free its instance after the exact receiving call."
+                     | "extra-malloc" -> "has a missing, duplicate or unaccounted lowered allocation."
+                     | _ -> "lost its unique caller free."
+        Assert.Contains(reason, error.Message)
 
 let private mixedOptionalFixtures =
     [false, false; true, false; false, true]

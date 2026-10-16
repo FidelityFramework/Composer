@@ -62,7 +62,7 @@ module KernelAuthority =
           PlatformArchitecture=Some "xdna2"; PlatformOS=None
           PlatformSourcePaths=Set.singleton(System.IO.Path.GetFullPath "kernel-authority.clef")
           Predicates=Map.empty;FreestandingStartup=None;SubstrateKind=Some SubstrateKind.NPU;RuntimeModel=Some RuntimeModel.XDNA
-          AvailableMemorySpaces=[];DefaultMemorySpace=None;ClockFrequencyMhz=None;NsPerWeightUnit=None }
+          AvailableMemorySpaces=[];DefaultMemorySpace=None;ClockFrequencyMhz=None;NsPerWeightUnit=None ; ProjectMemoryPolicy = None}
     let sourceTemplate = """module KernelComputation
 type Shape = { Elements: int; Grain: int }
 type ElementKernel = { Compute: int -> int -> int; Shape: Shape }

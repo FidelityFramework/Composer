@@ -19,7 +19,7 @@ let private platform : PlatformContext =
       PlatformLibraryPath = None; PlatformLoading = None; PlatformDescription = None; PlatformArchitecture = None; PlatformOS = None
       PlatformSourcePaths = Set.empty; Predicates = Map.empty; FreestandingStartup = None
       SubstrateKind = None; RuntimeModel = None; AvailableMemorySpaces = []; DefaultMemorySpace = None
-      ClockFrequencyMhz = None; NsPerWeightUnit = None }
+      ClockFrequencyMhz = None; NsPerWeightUnit = None ; ProjectMemoryPolicy = None}
 
 /// Source settlement proves one schema, two caller-owned instances and all
 /// force/lifetime obligations. Only already witnessed SSA values are supplied.

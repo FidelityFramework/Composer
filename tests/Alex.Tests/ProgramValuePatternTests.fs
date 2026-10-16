@@ -36,7 +36,7 @@ let private fixture () =
         PlatformLoading = None; PlatformDescription = Some "ProgramValuePattern.description"; PlatformArchitecture = None; PlatformOS = None
         PlatformSourcePaths = Set.singleton file; Predicates = Map.empty; FreestandingStartup = None
         SubstrateKind = None; RuntimeModel = None; AvailableMemorySpaces = []
-        DefaultMemorySpace = None; ClockFrequencyMhz = None; NsPerWeightUnit = None }
+        DefaultMemorySpace = None; ClockFrequencyMhz = None; NsPerWeightUnit = None ; ProjectMemoryPolicy = None}
     let source = """module ProgramValuePattern
  type WidthDeclaration = { Name: string; Bits: int }
  type Representation = { Name: string; Capability: string; Family: string; Bits: int; MinMagnitude: string; MaxMagnitude: string; Boundary: string }
@@ -150,7 +150,7 @@ let private programCallables () =
           PlatformLibraryPath = None; PlatformLoading = None; PlatformDescription = Some "ProgramCallablePattern.description"
           PlatformArchitecture = None; PlatformOS = None; PlatformSourcePaths = Set.singleton file
           Predicates = Map.empty; FreestandingStartup = None; SubstrateKind = None; RuntimeModel = None
-          AvailableMemorySpaces = []; DefaultMemorySpace = None; ClockFrequencyMhz = None; NsPerWeightUnit = None }
+          AvailableMemorySpaces = []; DefaultMemorySpace = None; ClockFrequencyMhz = None; NsPerWeightUnit = None; ProjectMemoryPolicy = None }
     let source = """module ProgramCallablePattern
 type WidthDeclaration = { Name: string; Bits: int }
 type Representation = { Name: string; Capability: string; Family: string; Bits: int; MinMagnitude: string; MaxMagnitude: string; Boundary: string }

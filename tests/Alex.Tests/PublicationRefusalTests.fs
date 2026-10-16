@@ -33,7 +33,7 @@ let private platform : PlatformContext =
       PlatformLibraryPath = None; PlatformLoading = None; PlatformDescription = None; PlatformArchitecture = None; PlatformOS = None
       PlatformSourcePaths = Set.empty; Predicates = Map.empty; FreestandingStartup = None
       SubstrateKind = None; RuntimeModel = None; AvailableMemorySpaces = []; DefaultMemorySpace = None
-      ClockFrequencyMhz = None; NsPerWeightUnit = None }
+      ClockFrequencyMhz = None; NsPerWeightUnit = None ; ProjectMemoryPolicy = None}
 
 /// The compiler service accepts the graph as built. It publishes the graph, and it
 /// prepares the graph again through the steps that Fixtures.refusePublication applies

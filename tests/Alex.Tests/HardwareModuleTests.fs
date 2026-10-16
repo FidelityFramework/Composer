@@ -45,7 +45,7 @@ let private platform : PlatformContext =
       PlatformLibraryPath=None; PlatformLoading = None; PlatformDescription =Some "HardwareAuthority.description"; PlatformArchitecture=None; PlatformOS=None
       PlatformSourcePaths=Set.singleton(System.IO.Path.GetFullPath "hardware-authority.clef")
       Predicates=Map.empty; FreestandingStartup=None; SubstrateKind=Some SubstrateKind.FPGA; RuntimeModel=None
-      AvailableMemorySpaces=[]; DefaultMemorySpace=None; ClockFrequencyMhz=Some 100; NsPerWeightUnit=Some 1.6 }
+      AvailableMemorySpaces=[]; DefaultMemorySpace=None; ClockFrequencyMhz=Some 100; NsPerWeightUnit=Some 1.6 ; ProjectMemoryPolicy = None}
 
 let private checkProgram declaration source =
     let parse text path =

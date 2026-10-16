@@ -42,7 +42,7 @@ let description: PlatformDescription = {
           PlatformLibraryPath=None; PlatformLoading = None; PlatformDescription =Some "MatchAuthority.description"; PlatformArchitecture=None; PlatformOS=None
           PlatformSourcePaths=Set.singleton (System.IO.Path.GetFullPath "match-authority.clef"); Predicates=Map.empty; FreestandingStartup=None; SubstrateKind=None
           RuntimeModel=Some RuntimeModel.Libc; AvailableMemorySpaces=[]; DefaultMemorySpace=None
-          ClockFrequencyMhz=None; NsPerWeightUnit=None }
+          ClockFrequencyMhz=None; NsPerWeightUnit=None ; ProjectMemoryPolicy = None}
     let parameterType, literal, expected =
         match category with
         | "bool" -> "bool", "true", "arith.constant true"
