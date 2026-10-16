@@ -555,7 +555,17 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                 |> only "Closed callback record token changed its typed source wrapper call use."
             require
                 (match graph.Nodes.TryFind sourceCall with
-                 | Some { Kind = SemanticKind.Application(callee, [actual]) } when actual = construction ->
+                 | Some { Kind = SemanticKind.Application(callee, [actual]) } when
+                     actual = construction ||
+                     (match graph.Nodes.TryFind actual, graph.SourceReadings.BindingUses.TryFind actual with
+                      | Some { Kind = SemanticKind.VarRef(_, Some binding) }, Some useRow when
+                          binding = useRow.Binding && useRow.Class = SourceBindingClass.ImmutableValue ->
+                          graph.Nodes.TryFind binding
+                          |> Option.exists (fun binding ->
+                              match binding.Kind with
+                              | SemanticKind.Binding(_, false, false, _) -> binding.Children = [construction]
+                              | _ -> false)
+                      | _ -> false) ->
                      graph.SourceReadings.BindingUses.TryFind callee
                      |> Option.exists (fun useRow ->
                          graph.Nodes.TryFind useRow.Binding
