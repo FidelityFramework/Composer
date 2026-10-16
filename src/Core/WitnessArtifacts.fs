@@ -435,7 +435,7 @@ let private consumedClaims (catalog: Catalog) =
                                           HypothesisVersion = Some hypothesis.Version
                                           HypothesisSource = Some hypothesis.Source
                                           Participants = support |> List.mapi (fun ordinal node ->
-                                              { Node = node; Role = if ordinal = 0 then ParticipantRole.Site else ParticipantRole.Construction
+                                              { Node = node; Role = if ordinal = 0 then ParticipantRole.Site else ParticipantRole.Source
                                                 Ordinal = ordinal; Group = model.Call })
                                           AbiIdentity = None; DestinationIdentity = None
                                           // Current per-use source and target checks confer no durable reuse authority.

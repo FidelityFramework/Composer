@@ -1072,6 +1072,9 @@ let ``optional Some consumed proof retains the exact source law support and exte
     Assert.Equal(Fidelity.PSG.ResourceProof.smtLib projection.Premises, claim.Premises)
     Assert.Equal(Fidelity.PSG.ResourceProof.smtLib projection.Conclusion, claim.Proposition)
     Assert.Equal<Fidelity.PSG.NodeId list>(List.exactlyOne revision.ObligationSources[account.Obligation], claim.Participants |> List.map _.Node)
+    Assert.Equal<Fidelity.PSG.ParticipantRole list>(
+        Fidelity.PSG.ParticipantRole.Site :: List.replicate (claim.Participants.Length - 1) Fidelity.PSG.ParticipantRole.Source,
+        claim.Participants |> List.map _.Role)
     Assert.Equal(Some revision.Emission.Boundary.CallbackInvocations[model.Invocation].Contract.Hypothesis.Identity, claim.HypothesisIdentity)
     Assert.False claim.Reusable
     let current = Core.WitnessArtifacts.finalizeConsumedProofs catalog |> good
@@ -1278,6 +1281,26 @@ let ``optional Some observer binds the direct retained symbol and conversion anc
     let row = Assert.Single actual.Calls
     Assert.True(row.OptionalConversion.IsSome)
     Assert.Equal(4, row.Position)
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``optional Some final observed census refuses stripped conversion metadata`` strip =
+    let _, source = witnessedOptionalSome.Value
+    let plans, image, _, _ = optionalCallbackImage ()
+    let typed = BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls plans
+    let fresh = BackEnd.LLVM.EnvironmentArtifacts.verifyClosedCallbackImage image plans |> Array.toList
+    let observed =
+        if strip then fresh |> List.map (fun callback ->
+            {callback with Calls = callback.Calls |> Array.map (fun row -> {row with OptionalConversion = None})})
+        else fresh
+    // The full artifact path first requires fresh=previous. This isolates the
+    // same subsequent census as a second defense; no native artifact is made.
+    match BackEnd.LLVM.ArtifactProof.validateOptionalEntryObservedClaims source typed fresh observed with
+    | Error reason when strip -> Assert.Contains("remains target-pending", reason)
+    | Ok () when not strip -> ()
+    | Error reason -> failwith reason
+    | Ok () -> failwith "Stripped observed conversion metadata retained target discharge."
 
 [<Theory>]
 [<InlineData(39)>]

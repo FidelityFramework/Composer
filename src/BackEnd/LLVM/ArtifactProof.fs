@@ -123,6 +123,48 @@ let internal validateOptionalEntryConversionClaims (input: BackEndInput) (source
         Ok ()
     with error -> Error error.Message
 
+/// The final census remains separate from, and follows, mandatory equality
+/// with the fresh observation. Source-only UNSAT cannot fill an absent row.
+let internal validateOptionalEntryObservedClaims (source: SourceProofReceipt)
+        (typedRows: (NodeId * NodeId * string * EnvironmentArtifacts.ClosedCallbackCall) list)
+        (freshCallbacks: EnvironmentArtifacts.ClosedCallbackEvidence list)
+        (observedRows: EnvironmentArtifacts.ClosedCallbackEvidence list) =
+    try
+        let requiredOptional = source.Obligations |> List.filter (fun info ->
+            match info.Body with ObligationBody.OptionalEntryArgumentConversion _ -> true | _ -> false)
+        for info in requiredOptional do
+            let formation, invocation, symbol, expected =
+                typedRows |> List.filter (fun (_, _, _, row) -> row.OptionalConversion |> Option.exists (fun (_, anchor) -> anchor = info.Id))
+                |> only "Optional entry target requirement lost its unique typed call row"
+            let matches = observedRows |> List.collect (fun callback ->
+                callback.Calls |> Array.toList |> List.choose (fun row ->
+                    if row.OptionalConversion |> Option.exists (fun (_, anchor) -> anchor = info.Id) then Some(callback, row) else None))
+            let callback, actual = matches |> only (sprintf "Optional entry conversion '%s' remains target-pending: its exact observed callback row is absent or duplicated" info.Id)
+            let freshCallback, freshPosition =
+                freshCallbacks |> List.collect (fun callback ->
+                    callback.Calls |> Array.toList |> List.choose (fun row ->
+                        if row.OptionalConversion |> Option.exists (fun (_, anchor) -> anchor = info.Id) then
+                            Some(callback, row.Position)
+                        else None))
+                |> only "Optional entry conversion lost its unique fresh native position"
+            require (callback.Formation = NodeId.value formation && callback.Invocation = NodeId.value invocation
+                     && callback.Symbol = symbol && actual.Site = expected.Site && actual.Caller = expected.Caller
+                     && actual.Receiver = expected.Receiver && actual.Parameter = expected.Parameter
+                     && actual.Arity = expected.Arity && actual.OptionalConversion = expected.OptionalConversion
+                     && actual.Position = freshPosition && callback.BitcodeSha256 = freshCallback.BitcodeSha256
+                     && not (String.IsNullOrWhiteSpace callback.BitcodeSha256))
+                "Optional entry observed conversion changed its exact claim, call, ordinal, case or retained code"
+            require (observedRows |> List.forall (fun callback -> callback.Calls |> Array.forall (fun row ->
+                row.Site <> expected.Site || row.Parameter <> expected.Parameter || row.OptionalConversion.IsSome)))
+                "A plain observed callback row occupies an optional conversion call site"
+        for callback in observedRows do
+            for row in callback.Calls do
+                row.OptionalConversion |> Option.iter (fun (_, anchor) ->
+                    require ((requiredOptional |> List.filter (fun info -> info.Id = anchor)).Length = 1)
+                        "Observed optional callback row has no unique current source-plan claim")
+        Ok ()
+    with error -> Error error.Message
+
 /// Inventory checks read published aliases/formals and exact typed operations.
 /// They do not follow source syntax to discover a replacement source meaning.
 let prepare (input: BackEndInput) : Result<Plan,string> =
@@ -1079,42 +1121,9 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                     require (actual = previous) "Closed callback linker input changed after its checked observation"
                     Array.toList actual
                 | _ -> invalidOp "Closed callback lacks current linker-input observation"
-            // Start from source obligations even if an observer or row producer
-            // were to omit every optional row. Source-only UNSAT is insufficient.
-            let requiredOptional = plan.Source.Obligations |> List.filter (fun info ->
-                match info.Body with ObligationBody.OptionalEntryArgumentConversion _ -> true | _ -> false)
             let typedRows = EnvironmentArtifacts.closedCallbackCalls plan.ClosedCallbacks
             let observedRows = callbackLowered |> Option.map (snd >> Array.toList) |> Option.defaultValue []
-            for info in requiredOptional do
-                let formation, invocation, symbol, expected =
-                    typedRows |> List.filter (fun (_, _, _, row) -> row.OptionalConversion |> Option.exists (fun (_, anchor) -> anchor = info.Id))
-                    |> only "Optional entry target requirement lost its unique typed call row"
-                let matches = observedRows |> List.collect (fun callback ->
-                    callback.Calls |> Array.toList |> List.choose (fun row ->
-                        if row.OptionalConversion |> Option.exists (fun (_, anchor) -> anchor = info.Id) then Some(callback, row) else None))
-                let callback, actual = matches |> only (sprintf "Optional entry conversion '%s' remains target-pending: its exact observed callback row is absent or duplicated" info.Id)
-                let freshCallback, freshPosition =
-                    freshCallbacks |> List.collect (fun callback ->
-                        callback.Calls |> Array.toList |> List.choose (fun row ->
-                            if row.OptionalConversion |> Option.exists (fun (_, anchor) -> anchor = info.Id) then
-                                Some(callback, row.Position)
-                            else None))
-                    |> only "Optional entry conversion lost its unique fresh native position"
-                require (callback.Formation = NodeId.value formation && callback.Invocation = NodeId.value invocation
-                         && callback.Symbol = symbol && actual.Site = expected.Site && actual.Caller = expected.Caller
-                         && actual.Receiver = expected.Receiver && actual.Parameter = expected.Parameter
-                         && actual.Arity = expected.Arity && actual.OptionalConversion = expected.OptionalConversion
-                         && actual.Position = freshPosition && callback.BitcodeSha256 = freshCallback.BitcodeSha256
-                         && not (String.IsNullOrWhiteSpace callback.BitcodeSha256))
-                    "Optional entry observed conversion changed its exact claim, call, ordinal, case or retained code"
-                require (observedRows |> List.forall (fun callback -> callback.Calls |> Array.forall (fun row ->
-                    row.Site <> expected.Site || row.Parameter <> expected.Parameter || row.OptionalConversion.IsSome)))
-                    "A plain observed callback row occupies an optional conversion call site"
-            for callback in observedRows do
-                for row in callback.Calls do
-                    row.OptionalConversion |> Option.iter (fun (_, anchor) ->
-                        require ((requiredOptional |> List.filter (fun info -> info.Id = anchor)).Length = 1)
-                            "Observed optional callback row has no unique current source-plan claim")
+            validateOptionalEntryObservedClaims plan.Source typedRows freshCallbacks observedRows |> need
             match plan.Resources,resourceLowered with
             | [],None -> ()
             | (_::_ as resources),Some(path,previous) ->
