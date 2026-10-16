@@ -2342,11 +2342,26 @@ type WritableBufferResultPlan =
             ObservedBits: int
         }
 
+/// Scalar correspondence for the finite fd prefix. Its carrier and adaptation
+/// come from the existing source numeric/boundary account.
+type WritableBufferScalarEvidence =
+    {
+        Ordinal: int
+        Source: NodeId
+        LogicalBits: int
+        AbiBits: int
+        Value: int64
+        Adaptation: Meet option
+    }
+
 type WritableBufferPlan =
     private
         {
             Use: BoundaryWritableBufferUse
             Declaration: BoundaryWritableBufferDeclaration
+            Import: BoundaryImport
+            Call: BoundaryCall
+            Fd: WritableBufferScalarEvidence option
             Allocation: MemoryArrayAllocationWitness
             Function: string
             Symbol: string
@@ -2408,9 +2423,20 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
             numeric.Values.TryFind id
             |> Option.exists (fun row -> row.Range = ValueRange.Bounded(value, value))
 
+        let fdOrdinal =
+            match BoundaryAdmission.writableSignature imported with
+            | Some(identity, bufferOrdinal, countOrdinal) when
+                identity = use'.Declaration && bufferOrdinal = use'.Parameter && countOrdinal = use'.CountParameter ->
+                if bufferOrdinal = 1 && countOrdinal = 2 then Some 0 else None
+            | _ -> invalidOp "Writable artifact differs from its declared finite native signature or buffer/count ordinals."
+
         require
-            (use'.Parameter = 0
-             && use'.CountParameter = 1
+            (use'.Parameter = declaration.Parameter
+             && use'.CountParameter = declaration.CountParameter
+             && declaration.Descriptor = imported.Identity
+             && declaration.Declaration = imported.Binding
+             && call.Result = imported.Result
+             && (call.Arguments |> List.map (fun operand -> operand.Formal, operand.Abi)) = imported.Parameters
              && point use'.Count 3I
              && point use'.Capacity 4I
              && point zero 0I
@@ -2423,9 +2449,9 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
              && call.Entry.IsNone
              && call.Resource.IsNone
              && (call.Result.IsNone || call.Result = Some(BoundaryScalar.Integer(64, true)))
-             && call.Arguments.Length = 2
-             && call.Arguments[0].Actual = use'.Buffer
-             && call.Arguments[1].Actual = use'.Count)
+             && call.Arguments.Length = imported.Parameters.Length
+             && call.Arguments[use'.Parameter].Actual = use'.Buffer
+             && call.Arguments[use'.CountParameter].Actual = use'.Count)
             "Writable artifact requires the exact four-byte zero allocation and three-byte direct borrow."
 
         let owner =
@@ -2600,7 +2626,7 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
             typedCalls |> only "Writable artifact lost its unique typed native call."
 
         let countValue =
-            match call.Arguments[1].Adaptation, Alex.Traversal.TransferTypes.meetFor graph site use'.Count with
+            match call.Arguments[use'.CountParameter].Adaptation, Alex.Traversal.TransferTypes.meetFor graph site use'.Count with
             | None, None -> scalar use'.Count
             | Some expected, Some(actual, destination) when expected = actual ->
                 require
@@ -2621,16 +2647,60 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
                 destination
             | _ -> invalidOp "Writable count adaptation differs from its original source account."
 
+        let fd, fdValue =
+            match fdOrdinal with
+            | None -> None, None
+            | Some ordinal ->
+                let operand = call.Arguments[ordinal]
+                let value = numeric.Values.TryFind operand.Actual |> need "Writable fd lacks its current source scalar account."
+                let logicalBits =
+                    match value.Slot with
+                    | SettledSlot.Integer(bits, _) -> bits
+                    | _ -> invalidOp "Writable fd requires its current integer carrier."
+                require
+                    (value.Range = ValueRange.Bounded(0I, 0I)
+                     && operand.Abi = BoundaryScalar.Integer(32, true))
+                    "Writable fd differs from its exact source zero and declared signed32 ABI."
+                let source = scalar operand.Actual
+                let sourceType = TInt(IntWidth logicalBits)
+                let abiType = TInt(IntWidth 32)
+                exact (MLIROp.ArithOp(ArithOp.ConstI(source, 0L, sourceType)))
+                    "Writable fd lost its exact source zero literal."
+                let actual =
+                    match operand.Adaptation, Alex.Traversal.TransferTypes.meetFor graph site operand.Actual with
+                    | None, None when logicalBits = 32 -> source
+                    | Some expected, Some(current, destination) when expected = current ->
+                        require
+                            (current.Consumer = site && current.Operand = operand.Actual
+                             && current.From = logicalBits && current.To = 32)
+                            "Writable fd adaptation differs from its current source carrier or native width."
+                        let operation =
+                            match current.Adapt with
+                            | MeetKind.ExtendUnsigned when current.From < current.To -> ArithOp.ExtUI(destination, source, sourceType, abiType)
+                            | MeetKind.ExtendSigned when current.From < current.To -> ArithOp.ExtSI(destination, source, sourceType, abiType)
+                            | MeetKind.Truncate when current.From > current.To -> ArithOp.TruncI(destination, source, sourceType, abiType)
+                            | _ -> invalidOp "Writable fd has an unsupported current scalar adaptation."
+                        exact (MLIROp.ArithOp operation) "Writable fd lost its exact source-selected scalar adaptation."
+                        destination
+                    | _ -> invalidOp "Writable fd adaptation differs from its original source account."
+                Some {
+                    Ordinal = ordinal
+                    Source = operand.Actual
+                    LogicalBits = logicalBits
+                    AbiBits = 32
+                    Value = 0L
+                    Adaptation = operand.Adaptation
+                }, Some { SSA = actual; Type = abiType }
+
+        let expectedArguments =
+            call.Arguments
+            |> List.mapi (fun ordinal _ ->
+                if ordinal = use'.Parameter then { SSA = buffer; Type = arrayType }
+                elif ordinal = use'.CountParameter then { SSA = countValue; Type = TInt(IntWidth 64) }
+                else fdValue |> need "Writable argument vector contains an unaccounted scalar position.")
         require
-            (site = use'.Call
-             && args.Length = 2
-             && args[0] = { SSA = buffer; Type = arrayType }
-             && args[1] =
-                 {
-                     SSA = countValue
-                     Type = TInt(IntWidth 64)
-                 })
-            "Writable artifact changed its typed ordered buffer/count operands."
+            (site = use'.Call && args = expectedArguments)
+            "Writable artifact changed its typed ordered native argument vector."
 
         let comparison, compared =
             flat
@@ -2764,7 +2834,7 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
                     |> only "Writable result lost its exact current same-call source account."
                 let hypothesis = account.Application.Hypothesis |> need "Writable result lacks its separate behavior hypothesis."
                 require
-                    (hypothesis.Lower = ForeignResultBound.Constant -1I && hypothesis.Upper = ForeignResultBound.Argument 1
+                    (hypothesis.Lower = ForeignResultBound.Constant -1I && hypothesis.Upper = ForeignResultBound.Argument use'.CountParameter
                      && List.contains hypothesis boundary.ResultHypotheses
                      && (account.Application.Arguments |> List.map (fun row -> row.Index, row.Node)) = (call.Arguments |> List.map _.Actual |> List.indexed)
                      && List.map fst account.Claims = [ ForeignResultProofRole.LogicalCoverage; ForeignResultProofRole.AbiNarrowing ]
@@ -2838,6 +2908,9 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
             {
                 Use = use'
                 Declaration = declaration
+                Import = imported
+                Call = call
+                Fd = fd
                 Allocation = allocation
                 Function = name
                 Symbol = imported.Symbol
@@ -2899,6 +2972,9 @@ type WritableBufferEvidence =
         Comparison: int
         CountCoverage: string
         StorageCoverage: string
+        BufferParameter: int
+        CountParameter: int
+        Fd: WritableBufferScalarEvidence option
         Result: WritableBufferResultEvidence option
         Hypothesis: BAREWire.Descriptors.ExternalExecutionHypothesis
         ClosedPointers: bool
@@ -3125,7 +3201,12 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
         require
             (nativeCall.CallSignature
              |> Option.exists (fun signature ->
-                 signature.Parameters |> List.map (fun ty -> ty.Kind, ty.IntegerBits) = [ 12, None; 8, Some 64 ]
+                 signature.Parameters |> List.map (fun ty -> ty.Kind, ty.IntegerBits) =
+                     (plan.Import.Parameters |> List.map (fun (_, scalar) ->
+                         match scalar with
+                         | BoundaryScalar.WritableBytes _ -> 12, None
+                         | BoundaryScalar.Integer(bits, _) -> 8, Some bits
+                         | _ -> invalidOp "Writable native signature contains an unaccounted ABI position."))
                  && (match plan.Result with
                      | None -> signature.Result.Kind = 0
                      | Some _ -> signature.Result.Kind = 8 && signature.Result.IntegerBits = Some 64)
@@ -3134,16 +3215,18 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
             "Writable linker input changed its exact native byte-pointer/count/result signature."
 
         require
-            (nativeCall.Operands.Length = 2
-             && nativeCall.Operands[1] = EnvironmentLLVM.Integer(64, 3L))
+            (nativeCall.Operands.Length = plan.Call.Arguments.Length
+             && nativeCall.Operands[plan.Use.CountParameter] = EnvironmentLLVM.Integer(64, 3L))
             "Writable linker input changed its exact requested native count."
 
+        let bufferOperand = nativeCall.Operands[plan.Use.Parameter]
+
         let addressChain =
-            if nativeCall.Operands.Head = computed allocation then
+            if bufferOperand = computed allocation then
                 []
             else
                 let pointer =
-                    match nativeCall.Operands.Head with
+                    match bufferOperand with
                     | EnvironmentLLVM.Computed id -> instructions[id]
                     | _ -> invalidOp "Writable native pointer is not its original allocated byte address."
 
@@ -3176,6 +3259,18 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                     "Writable native pointer changed its actual allocation or descriptor offset."
 
                 baseAddress :: offset @ [ pointer ]
+
+        let expectedArguments =
+            plan.Call.Arguments
+            |> List.mapi (fun ordinal _ ->
+                if ordinal = plan.Use.Parameter then bufferOperand
+                elif ordinal = plan.Use.CountParameter then EnvironmentLLVM.Integer(64, 3L)
+                else
+                    let fd = plan.Fd |> need "Writable native vector contains an unaccounted scalar position."
+                    require (ordinal = fd.Ordinal) "Writable native vector changed its declared fd ordinal."
+                    EnvironmentLLVM.Integer(fd.AbiBits, fd.Value))
+        require (nativeCall.Operands = expectedArguments)
+            "Writable linker input changed its exact ordered native argument vector or fd scalar."
 
         let readAddress =
             rows
@@ -3589,6 +3684,9 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                 Comparison = comparison.Index
                 CountCoverage = (coverage (ObligationBody.IntegerRepresentationCoverage(3I, 3I, 0I, 4I))).Id
                 StorageCoverage = (coverage (ObligationBody.IntegerRepresentationCoverage(0I, 255I, 0I, 255I))).Id
+                BufferParameter = plan.Use.Parameter
+                CountParameter = plan.Use.CountParameter
+                Fd = plan.Fd
                 Result = resultEvidence
                 Hypothesis = plan.Declaration.Contract.Hypothesis
                 ClosedPointers = true

@@ -149,7 +149,7 @@ let private dynamicSnapshotInput = lazy (snapshotInputFor "module DynamicSnapsho
 
 // Same explicit local descriptor vocabulary as the source foreign-reference
 // controls. The actual generated custom archive is a separate integration gate.
-let private writableFixtureInputFor hasResult =
+let private writableFixtureInputFor hasResult withFd =
   let source =
      """module WritableBoundaryFixture
 type Signedness = Signed | Unsigned
@@ -195,6 +195,16 @@ let main _ =
               .Replace("    fill buffer 3\n    if buffer[0] = 102 then 0 else 1",
                        "    let result = fill buffer 3\n    if result < 0 then 11 elif result = 0 then 12 else if buffer[0] = 102 then 0 else 13")
 
+  let source =
+      if not withFd then source
+      else
+          source
+              .Replace("let fill (buffer:int array)", "let fill (fd:int) (buffer:int array)")
+              .Replace("Parameters=[| { Name=\"buffer\"", "Parameters=[| { Name=\"fd\"; Type=Integer(Signed,32); PassBy=Value }\n                  { Name=\"buffer\"")
+              .Replace("Parameter=0; CountParameter=1", "Parameter=1; CountParameter=2")
+              .Replace("Upper=Argument 1", "Upper=Argument 2")
+              .Replace("fill buffer 3", "fill 0 buffer 3")
+
   let checkedSource =
       MemoryWitnessTests.checkMemoryWriteProgram source "writable-artifact.clef"
 
@@ -227,8 +237,9 @@ let main _ =
               }
   }
 
-let writableFixtureInput = lazy (writableFixtureInputFor false)
-let writableResultFixtureInput = lazy (writableFixtureInputFor true)
+let writableFixtureInput = lazy (writableFixtureInputFor false false)
+let writableResultFixtureInput = lazy (writableFixtureInputFor true false)
+let posixWritableFixtureInput = lazy (writableFixtureInputFor true true)
 
 [<Fact>]
 let ``runtime snapshot artifact retains complete source and typed memory accounts`` () =
@@ -666,7 +677,7 @@ let ``actual lowered operand substitutions retract environment proof`` defect =
         | Ok _ -> failwith "A well-typed substituted linker input retained source authority"
     finally Directory.Delete(directory, true)
 
-let private lowerWritableFixture input =
+let private lowerWritableFixture family input =
   let plan = Snapshot.prepareWritableBuffer input |> Option.get
   BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
 
@@ -674,7 +685,8 @@ let private lowerWritableFixture input =
       Path.GetFullPath(
           Path.Combine(
               __SOURCE_DIRECTORY__,
-              "../../artifacts/writable-buffer-observer",
+              "../../artifacts",
+              family,
               Guid.NewGuid().ToString("N")
           )
       )
@@ -719,8 +731,10 @@ let private lowerWritableFixture input =
   let evidence = Snapshot.verifyWritableBufferBitcode bitcode plan |> good
   plan, directory, File.ReadAllText llvm, evidence
 
-let private writableLowered = lazy (writableFixtureInput.Value |> snd |> lowerWritableFixture)
-let private writableResultLowered = lazy (writableResultFixtureInput.Value |> snd |> lowerWritableFixture)
+let private writableLowered = lazy (writableFixtureInput.Value |> snd |> lowerWritableFixture "writable-buffer-observer")
+let private writableResultLowered = lazy (writableResultFixtureInput.Value |> snd |> lowerWritableFixture "writable-buffer-observer")
+let private posixWritableLowered =
+    lazy (posixWritableFixtureInput.Value |> snd |> lowerWritableFixture "ffi-resource-owned/posix-buffer-prep/observer/inline")
 
 [<Fact>]
 let ``finite writable artifact observes original allocation call and fresh byte read`` () =
@@ -761,6 +775,112 @@ let ``finite writable result retains separate current claims and ordinary result
     Assert.Equal("fixture.fill.result", encoded |> J.field "Hypothesis" |> J.field "Identity" |> J.asText)
     Assert.Equal<string list>(result.Coverage, encoded |> J.field "Coverage" |> J.asArray |> List.map J.asText)
     BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+
+[<Fact>]
+let ``finite POSIX writable artifact retains source ordinals scalar carrier and result claims`` () =
+    let revision, input = posixWritableFixtureInput.Value
+    let plan = Snapshot.prepareWritableBuffer input |> Option.get
+    let useRow = revision.Emission.Boundary.WritableBufferUses.Values |> Assert.Single
+    let call = revision.Emission.Boundary.Calls[useRow.Call]
+    Assert.Equal(1, useRow.Parameter)
+    Assert.Equal(2, useRow.CountParameter)
+    Assert.Equal(3, call.Arguments.Length)
+    Assert.Equal(BoundaryScalar.Integer(32, true), call.Arguments[0].Abi)
+    let claims = Snapshot.writableBufferClaims plan |> Map.toList |> List.map snd
+    // Two allocation layout/capacity claims plus the four foreign claims.
+    // The fd scalar uses its current ordinary owner; it adds no claim collector.
+    Assert.Equal(2, claims |> List.filter (fun info -> match info.Body with ObligationBody.ContinuationLayout _ | ObligationBody.CapacityFits _ -> true | _ -> false) |> List.length)
+    Assert.Equal(4, claims |> List.filter (fun info -> match info.Body with ObligationBody.IntegerRepresentationCoverage _ | ObligationBody.ForeignResultCoverage _ -> true | _ -> false) |> List.length)
+    let account = revision.Emission.Numeric.ForeignResultUses |> Assert.Single
+    Assert.Equal(ForeignResultBound.Argument useRow.CountParameter, account.Application.Hypothesis.Value.Upper)
+    BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+
+[<Fact>]
+let ``finite POSIX writable artifact observes complete native fd buffer count vector`` () =
+    let _, _, _, observed = posixWritableLowered.Value
+    let fd = observed.Fd |> Option.get
+    Assert.Equal(1, observed.BufferParameter)
+    Assert.Equal(2, observed.CountParameter)
+    Assert.Equal(0, fd.Ordinal)
+    Assert.Equal(32, fd.AbiBits)
+    Assert.Equal(0L, fd.Value)
+    Assert.True observed.ClosedPointers
+    Assert.Equal(2, observed.Result.Value.Coverage.Length)
+    let encoded = BackEnd.LLVM.ArtifactProof.encodeWritableBufferEvidence observed
+    Assert.Equal(1L, encoded |> J.field "BufferParameter" |> J.asInt64)
+    Assert.Equal(2L, encoded |> J.field "CountParameter" |> J.asInt64)
+    Assert.Equal(32L, encoded |> J.field "Fd" |> J.field "AbiBits" |> J.asInt64)
+    Assert.Equal(0L, encoded |> J.field "Fd" |> J.field "Value" |> J.asInt64)
+
+[<Theory>]
+[<InlineData("source-meet", "Writable fd adaptation differs from its original source account")>]
+[<InlineData("wrong-upper", "Writable result differs from its exact current hypothesis, ordered actuals or claim roles")>]
+let ``finite POSIX writable artifact refuses changed current scalar meet and count relation`` (defect, reason) =
+    let revision, original = posixWritableFixtureInput.Value
+    let useRow = revision.Emission.Boundary.WritableBufferUses.Values |> Assert.Single
+    let call = revision.Emission.Boundary.Calls[useRow.Call]
+    let fd = call.Arguments[0]
+    let changed =
+        if defect = "source-meet" then
+            let expected = fd.Adaptation |> Option.get
+            let meets = revision.Codata.Meets[call.Site]
+            Assert.Contains(expected, meets)
+            let altered = meets |> List.map (fun meet -> if meet = expected then { meet with From = meet.From + 1 } else meet)
+            Assert.NotEqual<Meet list>(meets, altered)
+            { revision with Codata = { revision.Codata with Meets = revision.Codata.Meets.Add(call.Site, altered) } }
+        else
+            let numeric = revision.Emission.Numeric
+            let account = numeric.ForeignResultUses |> Assert.Single
+            let hypothesis = account.Application.Hypothesis.Value
+            Assert.Equal(ForeignResultBound.Argument useRow.CountParameter, hypothesis.Upper)
+            let application = { account.Application with Hypothesis = Some { hypothesis with Upper = ForeignResultBound.Argument 0 } }
+            let account = { account with Application = application }
+            { revision with Emission = { revision.Emission with Numeric = { numeric with ForeignResultUses = [ account ] } } }
+    let catalog = original.Catalog.Value
+    // Exercise this reader directly: retain the typed operations while replacing
+    // the current graph facts it must compare them against.
+    let input = { original with Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness changed } }
+    let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer input |> ignore)
+    Assert.Contains(reason, refusal.Message)
+
+[<Theory>]
+[<InlineData("fd-value", "ordered native argument vector or fd scalar")>]
+[<InlineData("fd-type", "exact native byte-pointer/count/result signature")>]
+[<InlineData("order", "exact native byte-pointer/count/result signature")>]
+[<InlineData("missing", "exact native byte-pointer/count/result signature")>]
+[<InlineData("extra", "exact native byte-pointer/count/result signature")>]
+let ``finite POSIX writable artifact refuses changed native scalar type and ordered vector`` (defect, reason) =
+    let plan, directory, original, _ = posixWritableLowered.Value
+    let regex expression = System.Text.RegularExpressions.Regex(expression)
+    let call = (regex @"(?m)^  %\d+ = call i64 @fixture_fill\(i32 0, ptr (%\d+), i64 3\)").Match(original)
+    let declaration = "declare i64 @fixture_fill(i32, ptr, i64)"
+    Assert.True(call.Success, "The actual finite fd profile must expose its checked native i32 zero operand.")
+    Assert.Contains(declaration, original)
+    let changed =
+        match defect with
+        | "fd-value" -> original.Replace(call.Value, call.Value.Replace("i32 0,", "i32 1,"))
+        | "fd-type" -> original.Replace("@fixture_fill(i32", "@fixture_fill(i64")
+        | "order" ->
+            original
+                .Replace(call.Value, call.Value.Replace("i32 0, ptr " + call.Groups[1].Value, "ptr " + call.Groups[1].Value + ", i32 0"))
+                .Replace(declaration, "declare i64 @fixture_fill(ptr, i32, i64)")
+        | "missing" ->
+            original.Replace(call.Value, call.Value.Replace("i32 0, ", ""))
+                .Replace(declaration, "declare i64 @fixture_fill(ptr, i64)")
+        | "extra" ->
+            original.Replace(call.Value, call.Value.Replace("i64 3)", "i64 3, i32 0)"))
+                .Replace(declaration, "declare i64 @fixture_fill(i32, ptr, i64, i32)")
+        | other -> failwithf "Unknown POSIX writable observer control %s" other
+    Assert.NotEqual<string>(original, changed)
+    let changed = System.Text.RegularExpressions.Regex.Replace(changed, @"%(\d+)\b", "%fixture_$1")
+    let changed = System.Text.RegularExpressions.Regex.Replace(changed, @"(?m)^(\d+):", "fixture_$1:")
+    let path = Path.Combine(directory, "changed-" + defect + ".ll")
+    let bitcode = Path.ChangeExtension(path, ".bc")
+    File.WriteAllText(path, changed)
+    run "opt" [ "-mtriple=x86_64-unknown-linux-gnu"; "-passes=no-op-module"; path; "-o"; bitcode ] |> ignore
+    match Snapshot.verifyWritableBufferBitcode bitcode plan with
+    | Error refusal -> Assert.Contains(reason, refusal)
+    | Ok _ -> failwith "Changed actual POSIX writable vector retained its original source authority."
 
 [<Theory>]
 [<InlineData("missing")>]

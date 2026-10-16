@@ -836,6 +836,13 @@ let encodeWritableBufferEvidence (buffer: EnvironmentArtifacts.WritableBufferEvi
               "LoopHeader",J.integer buffer.LoopHeader;"LoopExit",J.integer buffer.LoopExit
               "NativeCall",J.integer buffer.NativeCall;"Read",J.integer buffer.Read;"Comparison",J.integer buffer.Comparison
               "CountCoverage",J.text buffer.CountCoverage;"StorageCoverage",J.text buffer.StorageCoverage
+              "BufferParameter",J.integer buffer.BufferParameter;"CountParameter",J.integer buffer.CountParameter
+              "Fd",J.optional (fun (fd:EnvironmentArtifacts.WritableBufferScalarEvidence) ->
+                  J.object ["Ordinal",J.integer fd.Ordinal;"Source",J.integer(NodeId.value fd.Source)
+                            "LogicalBits",J.integer fd.LogicalBits;"AbiBits",J.integer fd.AbiBits;"Value",J.int64 fd.Value
+                            "Adaptation",J.optional (fun (meet:Meet) ->
+                                J.object ["Consumer",J.integer(NodeId.value meet.Consumer);"Operand",J.integer(NodeId.value meet.Operand)
+                                          "From",J.integer meet.From;"To",J.integer meet.To;"Kind",J.text(string meet.Adapt)]) fd.Adaptation]) buffer.Fd
               "Result",J.optional (fun (result:EnvironmentArtifacts.WritableBufferResultEvidence) ->
                   J.object ["Hypothesis",J.object ["Identity",J.text result.Hypothesis.Identity;"Version",J.text result.Hypothesis.Version;"Source",J.text result.Hypothesis.Source]
                             "Coverage",J.list J.text result.Coverage

@@ -322,10 +322,14 @@ let private writableRenderer (context: BackEndContext) (source: BackEndInput) op
     if source.PointerBits <> Ok 64 || context.TargetPointerBits <> Some 64 then
         refuse "the first writable profile requires the source-declared and selected 64-bit pointer dimension"
     let signature (imported: BoundaryImport) =
-        match imported.Parameters, imported.Result with
-        | [_, BoundaryScalar.WritableBytes identity; _, BoundaryScalar.Integer(64, false)], result
-            when result.IsNone || result = Some(BoundaryScalar.Integer(64, true)) -> identity
-        | _ -> refuse "the first writable profile requires byte buffer/count and a void or signed-64 result"
+        BoundaryAdmission.writableSignature imported
+        |> Option.defaultWith (fun () -> refuse "the writable profile requires byte buffer/count or signed-32 scalar/buffer/count with its declared result")
+    let nativeParameters (imported: BoundaryImport) =
+        imported.Parameters |> List.map (function
+            | _, BoundaryScalar.WritableBytes _ -> "!llvm.ptr"
+            | _, BoundaryScalar.Integer(bits, _) -> sprintf "i%d" bits
+            | _ -> refuse "the admitted writable signature contains an unrealized native parameter")
+        |> String.concat ", "
     let currentImport identity =
         boundary.Imports.TryFind identity |> Option.defaultWith (fun () -> refuse "the exact source import is absent")
     match operation with
@@ -335,24 +339,31 @@ let private writableRenderer (context: BackEndContext) (source: BackEndInput) op
             refuse "the writable declaration differs from its original neutral signature"
         signature imported |> ignore
         let resultType = if imported.Result.IsNone then "()" else "i64"
-        sprintf "llvm.func @%s(!llvm.ptr, i64) -> %s" (symbolName imported.Symbol) resultType
+        sprintf "llvm.func @%s(%s) -> %s" (symbolName imported.Symbol) (nativeParameters imported) resultType
     | WritableBufferCall(site, arguments, result) ->
         let call = boundary.Calls.TryFind site |> Option.defaultWith (fun () -> refuse "the exact source call is absent")
         let imported = currentImport call.Import
-        let declaration = signature imported
-        let borrow = boundary.WritableBufferUses.TryFind(site, 0) |> Option.defaultWith (fun () -> refuse "the exact source buffer use is absent")
+        let declaration, bufferOrdinal, countOrdinal = signature imported
+        let borrow = boundary.WritableBufferUses.TryFind(site, bufferOrdinal) |> Option.defaultWith (fun () -> refuse "the exact source buffer use is absent")
         if call.Site <> site || call.Entry.IsSome || call.Resource.IsSome || call.Result <> imported.Result
            || (call.Result.IsNone && call.ResultAdaptation.IsSome)
            || (result |> Option.toList |> List.map (fun (value: Val) -> value.Type)) <> BoundaryAbi.results imported
-           || borrow.Call <> site || borrow.Declaration <> declaration || borrow.Parameter <> 0 || borrow.CountParameter <> 1
+           || borrow.Call <> site || borrow.Declaration <> declaration || borrow.Parameter <> bufferOrdinal || borrow.CountParameter <> countOrdinal
+           || (call.Arguments |> List.map (fun argument -> argument.Formal, argument.Abi)) <> imported.Parameters
            || arguments.Length <> call.Arguments.Length || List.map (fun (value: Val) -> value.Type) arguments <> BoundaryAbi.parametersIn boundary imported then
             refuse "the direct invocation differs from its original ordered byte buffer/count account"
-        match call.Arguments, arguments with
-        | [buffer; count], [bufferValue; countValue] when
+        match List.tryItem bufferOrdinal call.Arguments, List.tryItem countOrdinal call.Arguments,
+              List.tryItem bufferOrdinal arguments with
+        | Some buffer, Some count, Some bufferValue when
             buffer.Actual = borrow.Buffer && count.Actual = borrow.Count && buffer.Adaptation.IsNone ->
             let prefix = sprintf "%%__clef_writable_%d" (NodeId.value site)
             let resultPrefix = result |> Option.map (fun value -> ssaToString value.SSA + " = ") |> Option.defaultValue ""
             let resultType = if result.IsNone then "()" else "i64"
+            let nativeArguments =
+                arguments
+                |> List.mapi (fun ordinal value ->
+                    if ordinal = bufferOrdinal then prefix + "_pointer" else ssaToString value.SSA)
+                |> String.concat ", "
             String.concat "\n" [
                 sprintf "%s_base, %s_offset, %s_size, %s_stride = memref.extract_strided_metadata %s : memref<?xi8> -> memref<i8>, index, index, index"
                     prefix prefix prefix prefix (ssaToString bufferValue.SSA)
@@ -360,8 +371,8 @@ let private writableRenderer (context: BackEndContext) (source: BackEndInput) op
                 sprintf "%s_address = arith.addi %s_base_address, %s_offset : index" prefix prefix prefix
                 sprintf "%s_bits = arith.index_castui %s_address : index to i64" prefix prefix
                 sprintf "%s_pointer = llvm.inttoptr %s_bits : i64 to !llvm.ptr" prefix prefix
-                sprintf "%sllvm.call @%s(%s_pointer, %s) : (!llvm.ptr, i64) -> %s"
-                    resultPrefix (symbolName imported.Symbol) prefix (ssaToString countValue.SSA) resultType ]
+                sprintf "%sllvm.call @%s(%s) : (%s) -> %s"
+                    resultPrefix (symbolName imported.Symbol) nativeArguments (nativeParameters imported) resultType ]
         | _ -> refuse "the buffer/count actuals differ from their exact current source incidence"
     | _ -> refuse "an unsupported operation requested writable boundary realization"
 

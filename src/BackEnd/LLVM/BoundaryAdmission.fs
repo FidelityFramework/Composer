@@ -6,6 +6,16 @@ open Fidelity.PSG
 open Alex.Dialects.Core.Types
 open Core.Types.Pipeline
 
+/// The selected backend's finite writable ABI profiles. Source ordinals and
+/// adaptation authority remain in the current declaration and call accounts.
+let internal writableSignature (imported: BoundaryImport) =
+    match imported.Parameters, imported.Result with
+    | [_, BoundaryScalar.WritableBytes identity; _, BoundaryScalar.Integer(64, false)], result
+        when result.IsNone || result = Some(BoundaryScalar.Integer(64, true)) -> Some(identity, 0, 1)
+    | [_, BoundaryScalar.Integer(32, true); _, BoundaryScalar.WritableBytes identity; _, BoundaryScalar.Integer(64, false)],
+        Some(BoundaryScalar.Integer(64, true)) -> Some(identity, 1, 2)
+    | _ -> None
+
 /// Read the current source loading account; runtime availability and ABI
 /// compatibility alone grant no native entry residence.
 let internal validateLoading (boundary: BoundaryEmissionProjection) (context: BackEndContext) =
@@ -229,29 +239,32 @@ let validate (input: BackEndInput) (context: BackEndContext) =
         | Some current when current.Imports.TryFind imported.Identity <> Some imported ->
             fail "the import differs from its exact current source declaration"
         | Some current ->
-            match imported.Parameters, imported.Result with
-            | [bufferFormal, BoundaryScalar.WritableBytes identity; countFormal, BoundaryScalar.Integer(64, false)], result
-                when result.IsNone || result = Some(BoundaryScalar.Integer(64, true)) ->
+            match writableSignature imported with
+            | Some(identity, bufferOrdinal, countOrdinal) ->
+                let bufferFormal = imported.Parameters[bufferOrdinal] |> fst
+                let countFormal = imported.Parameters[countOrdinal] |> fst
                 match current.WritableBufferDeclarations.TryFind identity with
                 | Some declaration when declaration.Declaration = imported.Binding
-                                        && declaration.Parameter = 0 && declaration.CountParameter = 1
+                                        && declaration.Parameter = bufferOrdinal && declaration.CountParameter = countOrdinal
                                         && declaration.BufferFormal = bufferFormal && declaration.CountFormal = countFormal ->
                     let calls = current.Calls |> Map.toList |> List.filter (fun (_, call) -> call.Import = imported.Identity)
                     if calls.IsEmpty then fail "the writable import has no exact direct source invocation"
                     elif calls |> List.exists (fun (site, call) ->
-                        match current.WritableBufferUses.TryFind(site, 0), call.Arguments with
-                        | Some borrow, [buffer; count] ->
-                            borrow.Call <> site || borrow.Declaration <> identity || borrow.Parameter <> 0 || borrow.CountParameter <> 1
+                        match current.WritableBufferUses.TryFind(site, bufferOrdinal),
+                              List.tryItem bufferOrdinal call.Arguments, List.tryItem countOrdinal call.Arguments with
+                        | Some borrow, Some buffer, Some count ->
+                            borrow.Call <> site || borrow.Declaration <> identity || borrow.Parameter <> bufferOrdinal || borrow.CountParameter <> countOrdinal
                             || borrow.Buffer <> buffer.Actual || borrow.Count <> count.Actual
                             || buffer.Abi <> BoundaryScalar.WritableBytes identity || buffer.Adaptation.IsSome
                             || count.Abi <> BoundaryScalar.Integer(64, false)
-                            || call.Entry.IsSome || call.Resource.IsSome || call.Result <> result
-                            || (result.IsNone && call.ResultAdaptation.IsSome)
+                            || (call.Arguments |> List.map (fun argument -> argument.Formal, argument.Abi)) <> imported.Parameters
+                            || call.Entry.IsSome || call.Resource.IsSome || call.Result <> imported.Result
+                            || (imported.Result.IsNone && call.ResultAdaptation.IsSome)
                         | _ -> true) then
                         fail "an invocation lost its exact direct buffer/count use or declared result"
                     else None
                 | _ -> fail "the import differs from its exact source writable declaration and native ordinals"
-            | _ -> fail "the first writable realization requires one byte buffer, unsigned-64 count and a void or signed-64 result"
+            | _ -> fail "the writable realization requires byte buffer/count or signed-32 scalar/buffer/count with its declared result"
 
     if loading.IsError then loading
     elif signatureFailure.IsSome then Error signatureFailure.Value
