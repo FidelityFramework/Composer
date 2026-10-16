@@ -230,7 +230,8 @@ let validate (input: BackEndInput) (context: BackEndContext) =
             fail "the import differs from its exact current source declaration"
         | Some current ->
             match imported.Parameters, imported.Result with
-            | [bufferFormal, BoundaryScalar.WritableBytes identity; countFormal, BoundaryScalar.Integer(64, false)], None ->
+            | [bufferFormal, BoundaryScalar.WritableBytes identity; countFormal, BoundaryScalar.Integer(64, false)], result
+                when result.IsNone || result = Some(BoundaryScalar.Integer(64, true)) ->
                 match current.WritableBufferDeclarations.TryFind identity with
                 | Some declaration when declaration.Declaration = imported.Binding
                                         && declaration.Parameter = 0 && declaration.CountParameter = 1
@@ -244,12 +245,13 @@ let validate (input: BackEndInput) (context: BackEndContext) =
                             || borrow.Buffer <> buffer.Actual || borrow.Count <> count.Actual
                             || buffer.Abi <> BoundaryScalar.WritableBytes identity || buffer.Adaptation.IsSome
                             || count.Abi <> BoundaryScalar.Integer(64, false)
-                            || call.Entry.IsSome || call.Resource.IsSome || call.Result.IsSome || call.ResultAdaptation.IsSome
+                            || call.Entry.IsSome || call.Resource.IsSome || call.Result <> result
+                            || (result.IsNone && call.ResultAdaptation.IsSome)
                         | _ -> true) then
-                        fail "an invocation lost its exact direct buffer/count use or void result"
+                        fail "an invocation lost its exact direct buffer/count use or declared result"
                     else None
                 | _ -> fail "the import differs from its exact source writable declaration and native ordinals"
-            | _ -> fail "the first writable realization requires one byte buffer, unsigned-64 count and void result"
+            | _ -> fail "the first writable realization requires one byte buffer, unsigned-64 count and a void or signed-64 result"
 
     if loading.IsError then loading
     elif signatureFailure.IsSome then Error signatureFailure.Value

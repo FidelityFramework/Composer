@@ -2331,6 +2331,17 @@ let verifySnapshotBitcode path = function
 
 /// A finite, source-issued writable borrow. The foreign implementation remains
 /// an external hypothesis; this plan checks addresses, counts and fresh reads.
+/// Current same-call scalar coverage and the two source-selected adaptations.
+/// This profile does not infer an enclosure from its observed branches.
+type WritableBufferResultPlan =
+    private
+        {
+            Hypothesis: ForeignResultHypothesis
+            Claims: Map<string, ObligationInfo>
+            LogicalBits: int
+            ObservedBits: int
+        }
+
 type WritableBufferPlan =
     private
         {
@@ -2348,6 +2359,7 @@ type WritableBufferPlan =
             FillIndex: NodeId
             Fill: NodeId
             CounterBits: int
+            Result: WritableBufferResultPlan option
         }
 
 let writableBufferMemory (plan: WritableBufferPlan) = plan.Memory
@@ -2410,11 +2422,11 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
              && alias use'.Buffer = allocation.Construction.Owner
              && call.Entry.IsNone
              && call.Resource.IsNone
-             && call.Result.IsNone
+             && (call.Result.IsNone || call.Result = Some(BoundaryScalar.Integer(64, true)))
              && call.Arguments.Length = 2
              && call.Arguments[0].Actual = use'.Buffer
              && call.Arguments[1].Actual = use'.Count)
-            "Writable artifact requires the exact four-byte zero allocation and three-byte direct void borrow."
+            "Writable artifact requires the exact four-byte zero allocation and three-byte direct borrow."
 
         let owner =
             match allocation.Residence with
@@ -2581,10 +2593,10 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
         let typedCalls =
             flat
             |> List.choose (function
-                | WritableBufferCall(site, args) -> Some(site, args)
+                | WritableBufferCall(site, args, result) -> Some(site, args, result)
                 | _ -> None)
 
-        let site, args =
+        let site, args, typedResult =
             typedCalls |> only "Writable artifact lost its unique typed native call."
 
         let countValue =
@@ -2639,31 +2651,147 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
 
         require (expectedByte = 102L) "Writable artifact requires the original byte-102 observation profile."
 
-        let returned =
-            body
+        let yielded operations value =
+            match List.tryLast operations with
+            | Some(MLIROp.SCFOp(SCFOp.Yield [ (actual, TInt(IntWidth 8)) ])) -> actual = value
+            | _ -> false
+
+        let constantYield expected = function
+            | [ MLIROp.ArithOp(ArithOp.ConstI(value, actual, TInt(IntWidth 8)))
+                MLIROp.SCFOp(SCFOp.Yield [ (returned, TInt(IntWidth 8)) ]) ] ->
+                actual = expected && returned = value
+            | _ -> false
+
+        let branch condition operations reason =
+            operations
             |> List.choose (function
-                | MLIROp.SCFOp(SCFOp.If(condition,
-                                        [ MLIROp.ArithOp(ArithOp.ConstI(yes, 0L, TInt(IntWidth 8)))
-                                          MLIROp.SCFOp(SCFOp.Yield [ (yes', TInt(IntWidth 8)) ]) ],
-                                        Some [ MLIROp.ArithOp(ArithOp.ConstI(no, 1L, TInt(IntWidth 8)))
-                                               MLIROp.SCFOp(SCFOp.Yield [ (no', TInt(IntWidth 8)) ]) ],
-                                        Some(result, TInt(IntWidth 8)))) when
-                    condition = comparison && yes = yes' && no = no'
-                    ->
-                    Some result
+                | MLIROp.SCFOp(SCFOp.If(actual, yes, Some no, Some(result, TInt(IntWidth 8)))) when actual = condition ->
+                    Some(yes, no, result)
                 | _ -> None)
-            |> only "Writable artifact lost its original observed-byte success/failure branch."
+            |> only reason
+
+        let byteYes, byteNo, byteResult =
+            branch comparison flat "Writable artifact lost its original observed-byte success/failure branch."
+
+        require
+            (constantYield 0L byteYes && constantYield (if call.Result.IsSome then 13L else 1L) byteNo)
+            "Writable artifact changed its observed-byte source alternatives."
+
+        let returned, resultProfile =
+            match call.Result, typedResult with
+            | None, None -> byteResult, None
+            | Some(BoundaryScalar.Integer(64, true)), Some raw when raw.Type = TInt(IntWidth 64) ->
+                let adaptation =
+                    call.ResultAdaptation
+                    |> need "Writable result lost its current source-selected logical adaptation."
+
+                require
+                    (adaptation.Consumer = site && adaptation.Operand = site
+                     && adaptation.From = 64 && adaptation.To = 32 && adaptation.Adapt = MeetKind.Truncate)
+                    "Writable result changed its current source-selected logical adaptation."
+
+                let logical =
+                    match Alex.Traversal.TransferTypes.meetFor graph site site with
+                    | Some(actual, destination) when actual = adaptation -> destination
+                    | _ -> invalidOp "Writable result lost its current logical adaptation destination."
+                exact
+                    (MLIROp.ArithOp(ArithOp.TruncI(logical, raw.SSA, TInt(IntWidth 64), TInt(IntWidth 32))))
+                    "Writable result lost its exact typed raw-to-logical adaptation."
+
+                let isZero value ty =
+                    flat
+                    |> List.exists (function
+                        | MLIROp.ArithOp(ArithOp.ConstI(actual, 0L, actualType)) -> actual = value && actualType = ty
+                        | MLIROp.ArithOp(ArithOp.ExtUI(actual, source, TInt(IntWidth 8), actualType)) when actual = value && actualType = ty ->
+                            List.contains (MLIROp.ArithOp(ArithOp.ConstI(source, 0L, TInt(IntWidth 8)))) flat
+                        | _ -> false)
+
+                let negative =
+                    flat
+                    |> List.choose (function
+                        | MLIROp.ArithOp(ArithOp.CmpI(result, ICmpPred.Slt, left, right, TInt(IntWidth 32)))
+                            when left = logical && isZero right (TInt(IntWidth 32)) -> Some result
+                        | _ -> None)
+                    |> only "Writable result lost its exact typed negative comparison."
+
+                let observed =
+                    flat
+                    |> List.choose (function
+                        | MLIROp.ArithOp(ArithOp.TruncI(result, source, TInt(IntWidth 32), TInt(IntWidth 8)))
+                            when source = logical -> Some result
+                        | _ -> None)
+                    |> only "Writable result lost its exact typed zero-arm adaptation."
+
+                let zeroAdaptation =
+                    graph.Codata.Meets.Values
+                    |> Seq.collect id
+                    |> Seq.choose (fun meet ->
+                        match Alex.Traversal.TransferTypes.meetFor graph meet.Consumer meet.Operand with
+                        | Some(actual, destination) when
+                            actual = meet && meet.From = 32 && meet.To = 8
+                            && meet.Adapt = MeetKind.Truncate && destination = observed -> Some meet
+                        | _ -> None)
+                    |> Seq.toList
+                    |> only "Writable result zero-arm adaptation lacks its current source-selected meet."
+                require (zeroAdaptation.Consumer <> site)
+                    "Writable result zero-arm adaptation must retain its own source consumer."
+
+                let zero =
+                    flat
+                    |> List.choose (function
+                        | MLIROp.ArithOp(ArithOp.CmpI(result, ICmpPred.Eq, left, right, TInt(IntWidth 8)))
+                            when left = observed && isZero right (TInt(IntWidth 8)) -> Some result
+                        | _ -> None)
+                    |> only "Writable result lost its exact typed zero comparison."
+
+                let errorBody, remaining, returned =
+                    branch negative body "Writable result lost its original negative branch."
+                let eofBody, positiveBody, remainingResult =
+                    branch zero remaining "Writable result lost its original zero branch."
+                let _, _, positiveResult =
+                    branch comparison positiveBody "Writable result lost its positive-arm byte branch."
+
+                require
+                    (constantYield 11L errorBody && constantYield 12L eofBody
+                     && yielded remaining remainingResult && yielded positiveBody positiveResult
+                     && positiveResult = byteResult
+                     && (OperationStructure.flatten positiveBody |> List.contains (MLIROp.MemRefOp(MemRefOp.Load(Names.value read.Site 1, buffer, [ Names.value read.Site 0 ], byteType, arrayType)))))
+                    "Writable result changed its original error/zero/positive continuation."
+
+                let account =
+                    numeric.ForeignResultUses
+                    |> List.filter (fun row -> row.Application.Call = site && row.Application.Declaration = imported.Binding)
+                    |> only "Writable result lost its exact current same-call source account."
+                let hypothesis = account.Application.Hypothesis |> need "Writable result lacks its separate behavior hypothesis."
+                require
+                    (hypothesis.Lower = ForeignResultBound.Constant -1I && hypothesis.Upper = ForeignResultBound.Argument 1
+                     && List.contains hypothesis boundary.ResultHypotheses
+                     && (account.Application.Arguments |> List.map (fun row -> row.Index, row.Node)) = (call.Arguments |> List.map _.Actual |> List.indexed)
+                     && List.map fst account.Claims = [ ForeignResultProofRole.LogicalCoverage; ForeignResultProofRole.AbiNarrowing ]
+                     && (List.map snd account.Claims |> Set.ofList).Count = 2)
+                    "Writable result differs from its exact current hypothesis, ordered actuals or claim roles."
+
+                let proof = catalog.Proof |> need "Writable result lacks its current proof inventory."
+                let claims =
+                    account.Claims
+                    |> List.map (fun (role, citizen) ->
+                        let info = graph.CurrentClaims.TryFind citizen |> need "Writable result lost its exact current claim citizen."
+                        require
+                            (use'.Participants.Contains citizen && List.contains info proof.Obligations
+                             && (match info.Body with
+                                 | ObligationBody.ForeignResultCoverage model ->
+                                     model.Application = account.Application && model.Role = role
+                                     && model.ResultRange = ValueRange.Bounded(-1I, 3I)
+                                     && model.AbiRange = ValueRange.Bounded(-(1I <<< 63), (1I <<< 63) - 1I)
+                                 | _ -> false))
+                            "Writable result coverage is absent or stale."
+                        info.Id, info)
+                    |> Map.ofList
+                returned, Some { Hypothesis = hypothesis; Claims = claims; LogicalBits = 32; ObservedBits = 8 }
+            | _ -> invalidOp "Writable result differs from its exact typed native result signature."
 
         exact
-            (MLIROp.FuncOp(
-                Return
-                    [
-                        {
-                            SSA = returned
-                            Type = TInt(IntWidth 8)
-                        }
-                    ]
-            ))
+            (MLIROp.FuncOp(Return [ { SSA = returned; Type = TInt(IntWidth 8) } ]))
             "Writable artifact return differs from its original observed-byte branch."
 
         let proof =
@@ -2715,14 +2843,36 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
                 Symbol = imported.Symbol
                 Memory = expected
                 Sites = Set.ofSeq memory.Operations.Keys
-                Claims = (sourceClaims @ coverageClaims |> List.map (fun row -> row.Id, row) |> Map.ofList)
+                Claims =
+                    (sourceClaims @ coverageClaims
+                     @ (resultProfile |> Option.map (fun row -> row.Claims.Values |> Seq.toList) |> Option.defaultValue [])
+                     |> List.map (fun row -> row.Id, row) |> Map.ofList)
                 Read = read.Site
                 ReadIndex = 0L
                 ExpectedByte = expectedByte
                 FillIndex = init.Index
                 Fill = fill.Site
                 CounterBits = 8
+                Result = resultProfile
             }
+
+type WritableBufferResultEvidence =
+    {
+        Hypothesis: ForeignResultHypothesis
+        Coverage: string list
+        LogicalBits: int
+        ObservedBits: int
+        LogicalAdaptation: int
+        ZeroAdaptation: int
+        NegativeComparison: int
+        ZeroComparison: int
+        NegativeBranch: int
+        ZeroBranch: int
+        PositiveEntry: int
+        ByteResult: int
+        ZeroResult: int
+        Result: int
+    }
 
 type WritableBufferEvidence =
     {
@@ -2749,6 +2899,7 @@ type WritableBufferEvidence =
         Comparison: int
         CountCoverage: string
         StorageCoverage: string
+        Result: WritableBufferResultEvidence option
         Hypothesis: BAREWire.Descriptors.ExternalExecutionHypothesis
         ClosedPointers: bool
         CheckerSha256: string
@@ -2975,10 +3126,12 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
             (nativeCall.CallSignature
              |> Option.exists (fun signature ->
                  signature.Parameters |> List.map (fun ty -> ty.Kind, ty.IntegerBits) = [ 12, None; 8, Some 64 ]
-                 && signature.Result.Kind = 0
+                 && (match plan.Result with
+                     | None -> signature.Result.Kind = 0
+                     | Some _ -> signature.Result.Kind = 8 && signature.Result.IntegerBits = Some 64)
                  && signature.CallingConvention = 0u
                  && not signature.Variadic))
-            "Writable linker input changed its exact native byte-pointer/count/void signature."
+            "Writable linker input changed its exact native byte-pointer/count/result signature."
 
         require
             (nativeCall.Operands.Length = 2
@@ -3073,22 +3226,134 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
 
         let expectedResult: EnvironmentLLVM.PhiIncoming list =
             [
-                {
-                    Value = integer 0L
-                    Predecessor = yes
-                }
-                { Value = integer 1L; Predecessor = no }
+                { Value = integer 0L; Predecessor = yes }
+                { Value = integer (if plan.Result.IsSome then 13L else 1L); Predecessor = no }
             ]
 
-        let result =
+        let byteResult =
             rows
             |> List.filter (fun row -> row.Bits = 8 && Set.ofList row.PhiIncoming = Set.ofList expectedResult)
             |> only "Writable result lost its exact observed-byte success/failure alternatives."
 
         require
-            (blocks[yes].Successors = [ result.Block ]
-             && blocks[no].Successors = [ result.Block ]
-             && (rows |> List.filter (fun row -> row.Opcode = 1) |> List.map _.Operands) = [ [ computed result ] ])
+            (blocks[yes].Successors = [ byteResult.Block ] && blocks[no].Successors = [ byteResult.Block ])
+            "Writable observed-byte alternatives lost their exact result merge."
+
+        let result, resultEvidence =
+            match plan.Result with
+            | None -> byteResult, None
+            | Some profile ->
+                let truncation bits source reason =
+                    rows
+                    |> List.filter (fun row -> row.Opcode = 30 && row.Bits = bits && row.Operands = [ source ])
+                    |> only reason
+
+                let logical =
+                    truncation profile.LogicalBits (computed nativeCall)
+                        "Writable result lost its exact raw-to-logical adaptation."
+                // The typed account above retains both adaptations. The current
+                // backend may fold trunc(trunc(raw64,32),8) into trunc(raw64,8).
+                let observed =
+                    rows
+                    |> List.filter (fun row ->
+                        row.Opcode = 30 && row.Bits = profile.ObservedBits
+                        && (row.Operands = [ computed logical ] || row.Operands = [ computed nativeCall ]))
+                    |> only "Writable result lost its source-selected zero-arm adaptation."
+
+                let compare predicate value bits reason =
+                    rows
+                    |> List.filter (fun row -> row.Opcode = 42 && row.Comparison = Some predicate
+                                              && row.Operands = [ value; EnvironmentLLVM.Integer(bits, 0L) ])
+                    |> only reason
+
+                let rawConsumers =
+                    rows
+                    |> List.filter (fun row ->
+                        row.Operands @ List.map (fun (incoming: EnvironmentLLVM.PhiIncoming) -> incoming.Value) row.PhiIncoming
+                        |> List.exists (containsOperand (computed nativeCall)))
+                    |> List.map _.Index |> Set.ofList
+                let expectedRawConsumers =
+                    [ logical.Index; if observed.Operands = [ computed nativeCall ] then observed.Index ] |> Set.ofList
+                require (rawConsumers = expectedRawConsumers)
+                    "Writable raw result escaped its exact source-selected adaptation inventory."
+
+                let negative = compare 40 (computed logical) profile.LogicalBits "Writable result changed its exact negative comparison."
+                let zero = compare 32 (computed observed) profile.ObservedBits "Writable result changed its exact zero comparison."
+
+                let conditional (comparison: EnvironmentLLVM.Instruction) reason =
+                    let block = blocks[comparison.Block]
+                    let branch = instructions[block.Terminator]
+                    require (branch.Opcode = 2 && branch.BranchCondition = Some(computed comparison)
+                             && block.Successors.Length = 2) reason
+                    block, branch
+
+                let negativeBlock, negativeBranch = conditional negative "Writable result lost its actual negative branch."
+                let zeroBlock, zeroBranch = conditional zero "Writable result lost its actual zero branch."
+                require
+                    (negative.Block = nativeCall.Block && dominates nativeCall logical && dominates logical negative
+                     && zero.Block = negativeBlock.Successors[1] && observed.Block = zero.Block
+                     && dominates observed zero
+                     && dominators[read.Block].Contains negativeBlock.Successors[1]
+                     && dominators[read.Block].Contains zeroBlock.Successors[1])
+                    "Writable fresh byte read is not confined to the original positive result arm."
+
+                let merge value constant reason =
+                    rows
+                    |> List.filter (fun row -> row.Opcode = 44 && row.Bits = 8 && row.PhiIncoming.Length = 2
+                                              && (row.PhiIncoming |> List.map _.Value |> Set.ofList) = Set.ofList [ value; integer constant ])
+                    |> only reason
+
+                let zeroResult = merge (computed byteResult) 12L "Writable result changed its exact zero/positive alternatives."
+                let result = merge (computed zeroResult) 11L "Writable result changed its exact negative/remaining alternatives."
+
+                let connects source predecessor target =
+                    let rec loop current seen =
+                        require (not(Set.contains current seen)) "Writable result continuation contains a cycle."
+                        if current = predecessor then
+                            require (blocks[current].Successors = [ target ]) "Writable result alternative bypasses its exact merge."
+                        else
+                            let successor = blocks[current].Successors |> only "Writable result alternative changed its ordinary continuation."
+                            require (successor <> target) "Writable result alternative changed its original predecessor."
+                            require
+                                (rows |> List.filter (fun row -> row.Block = successor) |> List.forall (fun row -> row.Opcode = 2))
+                                "Writable result forwarding block contains an unaccounted instruction."
+                            loop successor (Set.add current seen)
+                    loop source Set.empty
+
+                let incoming value (merge: EnvironmentLLVM.Instruction) =
+                    merge.PhiIncoming |> List.filter (fun row -> row.Value = value)
+                    |> only "Writable result lost its exact incoming value." |> _.Predecessor
+
+                connects zeroBlock.Successors[0] (incoming (integer 12L) zeroResult) zeroResult.Block
+                connects byteResult.Block (incoming (computed byteResult) zeroResult) zeroResult.Block
+                connects negativeBlock.Successors[0] (incoming (integer 11L) result) result.Block
+                connects zeroResult.Block (incoming (computed zeroResult) result) result.Block
+
+                let returnRow = rows |> List.filter (fun row -> row.Opcode = 1) |> only "Writable result lost its unique return."
+                // The source activation returns the complete nested branch result.
+                let returnPredecessors = predecessors returnRow.Block
+                require (returnPredecessors = [ result.Block ] && blocks[result.Block].Successors = [ returnRow.Block ])
+                    "Writable result bypasses its complete ordinary branch result."
+                result,
+                Some {
+                    Hypothesis = profile.Hypothesis
+                    Coverage = profile.Claims.Keys |> Seq.toList
+                    LogicalBits = profile.LogicalBits
+                    ObservedBits = profile.ObservedBits
+                    LogicalAdaptation = logical.Index
+                    ZeroAdaptation = observed.Index
+                    NegativeComparison = negative.Index
+                    ZeroComparison = zero.Index
+                    NegativeBranch = negativeBranch.Index
+                    ZeroBranch = zeroBranch.Index
+                    PositiveEntry = zeroBlock.Successors[1]
+                    ByteResult = byteResult.Index
+                    ZeroResult = zeroResult.Index
+                    Result = result.Index
+                }
+
+        require
+            ((rows |> List.filter (fun row -> row.Opcode = 1) |> List.map _.Operands) = [ [ computed result ] ])
             "Writable result does not return its original observed-byte branch."
 
         let expectedMemory = allocations @ loads @ [ initialization; fill; update; read ]
@@ -3227,17 +3492,18 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                 Map.ofList
                     [
                         1, 1
-                        2, 15
+                        2, (if plan.Result.IsSome then 23 else 15)
                         8, 1
                         26, 2
                         27, 3
                         28, 3
                         29, 1
+                        if plan.Result.IsSome then 30, 2
                         31, 1
                         39, 1
                         40, 1
-                        42, 4
-                        44, 3
+                        42, (if plan.Result.IsSome then 6 else 4)
+                        44, (if plan.Result.IsSome then 5 else 3)
                         45, 4
                     ])
             "Writable complete instruction inventory changed."
@@ -3323,6 +3589,7 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                 Comparison = comparison.Index
                 CountCoverage = (coverage (ObligationBody.IntegerRepresentationCoverage(3I, 3I, 0I, 4I))).Id
                 StorageCoverage = (coverage (ObligationBody.IntegerRepresentationCoverage(0I, 255I, 0I, 255I))).Id
+                Result = resultEvidence
                 Hypothesis = plan.Declaration.Contract.Hypothesis
                 ClosedPointers = true
                 CheckerSha256 = hash typeof<WritableBufferEvidence>.Assembly.Location

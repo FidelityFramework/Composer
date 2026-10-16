@@ -149,10 +149,9 @@ let private dynamicSnapshotInput = lazy (snapshotInputFor "module DynamicSnapsho
 
 // Same explicit local descriptor vocabulary as the source foreign-reference
 // controls. The actual generated custom archive is a separate integration gate.
-let writableFixtureInput =
-    lazy
-        (let source =
-            """module WritableBoundaryFixture
+let private writableFixtureInputFor hasResult =
+  let source =
+     """module WritableBoundaryFixture
 type Signedness = Signed | Unsigned
 type TypeRef = Integer of Signedness * int | Pointer of int | Void
 type PassBy = Value | Reference
@@ -179,37 +178,57 @@ let main _ =
     if buffer[0] = 102 then 0 else 1
 """
 
-         let checkedSource =
-             MemoryWitnessTests.checkMemoryWriteProgram source "writable-artifact.clef"
+  let source =
+      if not hasResult then source
+      else
+          source
+              .Replace("(count:int):unit", "(count:int):int")
+              .Replace("ReturnType=Void", "ReturnType=Integer(Signed,64)")
+              .Replace("[<EntryPoint>]", """type ResultBound = Constant of int | Argument of int
+ type ResultRole = | ReturnValue
+ type ResultRangeDescriptor = { Binding:string; Role:ResultRole; Hypothesis:ExternalExecutionHypothesis; Lower:ResultBound; Upper:ResultBound }
+ let fillResultRange : Expr<ResultRangeDescriptor> = <@ {
+     Binding="WritableBoundaryFixture.fill"; Role=ReturnValue
+     Hypothesis={Identity="fixture.fill.result";Version="1";Source="source-owned inline result contract"}
+     Lower=Constant (-1); Upper=Argument 1 } @>
+ [<EntryPoint>]""".Replace("\n ", "\n"))
+              .Replace("    fill buffer 3\n    if buffer[0] = 102 then 0 else 1",
+                       "    let result = fill buffer 3\n    if result < 0 then 11 elif result = 0 then 12 else if buffer[0] = 102 then 0 else 13")
 
-         let errors =
-             checkedSource.Diagnostics
-             |> List.filter (fun diagnostic ->
-                 Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity diagnostic =
-                     Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
+  let checkedSource =
+      MemoryWitnessTests.checkMemoryWriteProgram source "writable-artifact.clef"
 
-         Assert.Empty errors
-         let revision = Fixtures.publish checkedSource.Graph
-         let sourceReceipt = Core.ProofDispatch.dischargeSource revision None |> good
+  let errors =
+      checkedSource.Diagnostics
+      |> List.filter (fun diagnostic ->
+          Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity diagnostic =
+              Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
 
-         let selected =
-             Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None Set.empty (Some sourceReceipt) None
-             |> Result.mapError (fun refusal -> refusal.Reason)
-             |> good
+  Assert.Empty errors
+  let revision = Fixtures.publish checkedSource.Graph
+  let sourceReceipt = Core.ProofDispatch.dischargeSource revision None |> good
 
-         let original = selected.Outcome.Input
-         let catalog = original.Catalog.Value
-         let proof = catalog.Proof.Value
-         let mlir = Core.ProofDispatch.dischargeMlir proof None |> good
+  let selected =
+      Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None Set.empty (Some sourceReceipt) None
+      |> Result.mapError (fun refusal -> refusal.Reason)
+      |> good
 
-         revision,
-         { original with
-             Catalog =
-                 Some
-                     { catalog with
-                         Proof = Some { proof with Mlir = Some mlir }
-                     }
-         })
+  let original = selected.Outcome.Input
+  let catalog = original.Catalog.Value
+  let proof = catalog.Proof.Value
+  let mlir = Core.ProofDispatch.dischargeMlir proof None |> good
+
+  revision,
+  { original with
+      Catalog =
+          Some
+              { catalog with
+                  Proof = Some { proof with Mlir = Some mlir }
+              }
+  }
+
+let writableFixtureInput = lazy (writableFixtureInputFor false)
+let writableResultFixtureInput = lazy (writableFixtureInputFor true)
 
 [<Fact>]
 let ``runtime snapshot artifact retains complete source and typed memory accounts`` () =
@@ -240,9 +259,12 @@ let private altered (input: BackEndInput) change =
         | other -> change other
     let operations = List.map rewrite input.Operations
     let definitions = catalog.Units |> List.collect _.Definitions |> List.map (fun row -> { row with Operation = rewrite row.Operation })
-    let text = Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value operations
-    let catalog = Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions operations (Available text) input.WritableStorage |> good
-    { input with Operations = operations; Text = Available text; Catalog = Some catalog }
+    let text =
+        match input.Text with
+        | NeedsTargetRealization -> NeedsTargetRealization
+        | Available _ -> Available(Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value operations)
+    let catalog = Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions operations text input.WritableStorage |> good
+    { input with Operations = operations; Text = text; Catalog = Some catalog }
 
 [<Theory>]
 [<InlineData("allocation", "memory inventory is incomplete")>]
@@ -644,60 +666,61 @@ let ``actual lowered operand substitutions retract environment proof`` defect =
         | Ok _ -> failwith "A well-typed substituted linker input retained source authority"
     finally Directory.Delete(directory, true)
 
-let private writableLowered =
-    lazy
-        (let _, input = writableFixtureInput.Value
-         let plan = Snapshot.prepareWritableBuffer input |> Option.get
-         BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+let private lowerWritableFixture input =
+  let plan = Snapshot.prepareWritableBuffer input |> Option.get
+  BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
 
-         let directory =
-             Path.GetFullPath(
-                 Path.Combine(
-                     __SOURCE_DIRECTORY__,
-                     "../../artifacts/writable-buffer-observer",
-                     Guid.NewGuid().ToString("N")
-                 )
-             )
+  let directory =
+      Path.GetFullPath(
+          Path.Combine(
+              __SOURCE_DIRECTORY__,
+              "../../artifacts/writable-buffer-observer",
+              Guid.NewGuid().ToString("N")
+          )
+      )
 
-         Directory.CreateDirectory directory |> ignore
+  Directory.CreateDirectory directory |> ignore
 
-         let context: BackEndContext =
-             {
-                 NativeTools = Composer.Hosting.ManagedTools.create ()
-                 Timing = Core.Timing.silent ()
-                 OutputPath = Path.Combine(directory, "unused")
-                 IntermediatesDir = Some directory
-                 TargetTripleOverride = Some "x86_64-unknown-linux-gnu"
-                 TargetPointerBits = Some 64
-                 TargetCpu = None
-                 PlatformOS = Some "linux"
-                 RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc
-                 DeploymentMode = Core.Types.Dialects.Console
-                 EmitIntermediateOnly = true
-                 ExternLibraries = Set.singleton "c"
-                 NativeLink = NativeLinkOptions.Empty
-                 EmbeddedTarget = None
-                 XtensaTarget = None
-                 Deploy = false
-             }
+  let context: BackEndContext =
+      {
+          NativeTools = Composer.Hosting.ManagedTools.create ()
+          Timing = Core.Timing.silent ()
+          OutputPath = Path.Combine(directory, "unused")
+          IntermediatesDir = Some directory
+          TargetTripleOverride = Some "x86_64-unknown-linux-gnu"
+          TargetPointerBits = Some 64
+          TargetCpu = None
+          PlatformOS = Some "linux"
+          RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc
+          DeploymentMode = Core.Types.Dialects.Console
+          EmitIntermediateOnly = true
+          ExternLibraries = Set.singleton "c"
+          NativeLink = NativeLinkOptions.Empty
+          EmbeddedTarget = None
+          XtensaTarget = None
+          Deploy = false
+      }
 
-         BackEnd.LLVM.Pipeline.backend.Compile input context |> good |> ignore
-         let llvm = Directory.GetFiles(directory, "*.ll") |> Assert.Single
-         let bitcode = Path.Combine(directory, "actual.bc")
+  BackEnd.LLVM.Pipeline.backend.Compile input context |> good |> ignore
+  let llvm = Directory.GetFiles(directory, "*.ll") |> Assert.Single
+  let bitcode = Path.Combine(directory, "actual.bc")
 
-         run
-             "opt"
-             [
-                 "-mtriple=x86_64-unknown-linux-gnu"
-                 "-passes=no-op-module"
-                 llvm
-                 "-o"
-                 bitcode
-             ]
-         |> ignore
+  run
+      "opt"
+      [
+          "-mtriple=x86_64-unknown-linux-gnu"
+          "-passes=no-op-module"
+          llvm
+          "-o"
+          bitcode
+      ]
+  |> ignore
 
-         let evidence = Snapshot.verifyWritableBufferBitcode bitcode plan |> good
-         plan, directory, File.ReadAllText llvm, evidence)
+  let evidence = Snapshot.verifyWritableBufferBitcode bitcode plan |> good
+  plan, directory, File.ReadAllText llvm, evidence
+
+let private writableLowered = lazy (writableFixtureInput.Value |> snd |> lowerWritableFixture)
+let private writableResultLowered = lazy (writableResultFixtureInput.Value |> snd |> lowerWritableFixture)
 
 [<Fact>]
 let ``finite writable artifact observes original allocation call and fresh byte read`` () =
@@ -713,6 +736,65 @@ let ``finite writable artifact observes original allocation call and fresh byte 
     Assert.NotEmpty observed.CountCoverage
     Assert.NotEmpty observed.StorageCoverage
 
+[<Fact>]
+let ``finite writable result retains separate current claims and ordinary result branches`` () =
+    let _, input = writableResultFixtureInput.Value
+    let plan, _, _, observed = writableResultLowered.Value
+    let result = observed.Result |> Option.get
+    Assert.Equal(6, (Snapshot.writableBufferClaims plan).Count)
+    Assert.Equal(2, result.Coverage.Length)
+    Assert.Equal("fixture.fill.result", result.Hypothesis.Identity)
+    Assert.NotEqual<string>(observed.Hypothesis.Identity, result.Hypothesis.Identity)
+    Assert.Equal(32, result.LogicalBits)
+    Assert.Equal(8, result.ObservedBits)
+    Assert.True(observed.NativeCall < result.LogicalAdaptation)
+    Assert.True(result.LogicalAdaptation < result.NegativeComparison)
+    Assert.True(result.ZeroAdaptation < result.ZeroComparison)
+    Assert.True(result.ZeroBranch < observed.Read)
+    Assert.True observed.ClosedPointers
+    let receipt = BackEnd.LLVM.ArtifactProof.encodeWritableBufferEvidence observed
+    let encoded = receipt |> J.field "Result"
+    Assert.Equal(result.LogicalAdaptation, encoded |> J.field "LogicalAdaptation" |> J.asInt64 |> int)
+    Assert.Equal(result.ZeroAdaptation, encoded |> J.field "ZeroAdaptation" |> J.asInt64 |> int)
+    Assert.Equal(result.NegativeBranch, encoded |> J.field "NegativeBranch" |> J.asInt64 |> int)
+    Assert.Equal(result.ZeroBranch, encoded |> J.field "ZeroBranch" |> J.asInt64 |> int)
+    Assert.Equal("fixture.fill.result", encoded |> J.field "Hypothesis" |> J.field "Identity" |> J.asText)
+    Assert.Equal<string list>(result.Coverage, encoded |> J.field "Coverage" |> J.asArray |> List.map J.asText)
+    BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+
+[<Theory>]
+[<InlineData("missing")>]
+[<InlineData("result-type")>]
+let ``finite writable result refuses missing or changed typed native result`` defect =
+    let _, original = writableResultFixtureInput.Value
+    let mutable reached = false
+    let refusal = Assert.ThrowsAny<Exception>(fun () ->
+        altered original (function
+            | WritableBufferCall(site, arguments, Some result) ->
+                reached <- true
+                WritableBufferCall(site, arguments,
+                    if defect = "missing" then None else Some { result with Type = TInt(IntWidth 32) })
+            | other -> other)
+        |> Snapshot.prepareWritableBuffer |> ignore)
+    Assert.True reached
+    Assert.Contains("writable invocation inventory", refusal.Message)
+
+[<Theory>]
+[<InlineData("LogicalCoverage")>]
+[<InlineData("AbiNarrowing")>]
+let ``finite writable result refuses withdrawal of its exact current result proof`` role =
+    let revision, original = writableResultFixtureInput.Value
+    let account = revision.Emission.Numeric.ForeignResultUses |> Assert.Single
+    let citizen = account.Claims |> List.find (fun (actual, _) -> string actual = role) |> snd
+    let info = revision.CurrentClaims[citizen]
+    let catalog = original.Catalog.Value
+    let proof = catalog.Proof.Value
+    let changed = { proof with Obligations = proof.Obligations |> List.filter (fun held -> held <> info) }
+    Assert.Equal(proof.Obligations.Length - 1, changed.Obligations.Length)
+    let input = { original with Catalog = Some { catalog with Proof = Some changed } }
+    let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer input |> ignore)
+    Assert.Contains("Writable result coverage is absent or stale", refusal.Message)
+
 [<Theory>]
 [<InlineData("count", "requested native count")>]
 [<InlineData("pointer", "actual allocation or descriptor offset")>]
@@ -721,8 +803,21 @@ let ``finite writable artifact observes original allocation call and fresh byte 
 [<InlineData("comparison", "exact observed source byte")>]
 [<InlineData("extra-memory", "original fresh byte read")>]
 [<InlineData("loop-bypass", "initialization exit bypasses its complete loop")>]
-let ``finite writable artifact refuses changed actual byte storage call and read`` (defect, reason) =
-    let plan, directory, original, _ = writableLowered.Value
+[<InlineData("result-logical", "raw-to-logical adaptation")>]
+[<InlineData("result-raw-consumer", "raw result escaped its exact source-selected adaptation inventory")>]
+[<InlineData("result-zero-adaptation", "zero-arm adaptation")>]
+[<InlineData("result-negative", "negative comparison")>]
+[<InlineData("result-zero", "zero comparison")>]
+[<InlineData("result-positive-read", "confined to the original positive result arm")>]
+[<InlineData("result-error-code", "negative/remaining alternatives")>]
+[<InlineData("result-eof-code", "zero/positive alternatives")>]
+[<InlineData("result-positive-code", "observed-byte success/failure alternatives")>]
+[<InlineData("result-return", "return its original observed-byte branch")>]
+[<InlineData("result-extra-memory", "original fresh byte read")>]
+let ``finite writable artifact refuses changed actual byte storage call and read`` (defect: string, reason) =
+    let plan, directory, original, _ =
+        if defect.StartsWith("result-", StringComparison.Ordinal) then writableResultLowered.Value
+        else writableLowered.Value
 
     let regex pattern =
         System.Text.RegularExpressions.Regex(pattern)
@@ -742,7 +837,7 @@ let ``finite writable artifact refuses changed actual byte storage call and read
             .Match(original)
             .Groups[1].Value
 
-    let call = (regex @"(?m)^  call void @fixture_fill\([^\r\n]*\)").Match(original)
+    let call = (regex @"(?m)^  (?:%\d+ = )?call (?:void|i64) @fixture_fill\([^\r\n]*\)").Match(original)
 
     let fresh =
         (regex (
@@ -767,6 +862,22 @@ let ``finite writable artifact refuses changed actual byte storage call and read
         | "comparison" -> (regex @"icmp eq i8 (%\d+), 102").Replace(original, "icmp eq i8 $1, 101", 1)
         | "extra-memory" ->
             original.Replace(fresh.Value, fresh.Value + "\n  %extra_read = load i8, ptr " + allocation + ", align 1")
+        | "result-raw-consumer" ->
+            let raw = (regex @"(%\d+) = call i64 @fixture_fill").Match(original).Groups[1].Value
+            Assert.NotEmpty raw
+            original.Replace(call.Value, call.Value + "\n  %extra_result = icmp eq i64 " + raw + ", 0")
+        | "result-logical" -> (regex @"trunc i64 (%\d+) to i32").Replace(original, "trunc i64 0 to i32", 1)
+        | "result-zero-adaptation" -> (regex @"trunc i64 (%\d+) to i8").Replace(original, "trunc i64 0 to i8", 1)
+        | "result-negative" -> (regex @"icmp slt i32").Replace(original, "icmp sgt i32", 1)
+        | "result-zero" -> (regex @"icmp eq i8 (%\d+), 0").Replace(original, "icmp ne i8 $1, 0", 1)
+        | "result-positive-read" ->
+            (regex @"(icmp eq i8 %\d+, 0\r?\n  br i1 %\d+, label %)(\d+)(, label %)(\d+)")
+                .Replace(original, "$1$4$3$2", 1)
+        | "result-error-code" -> original.Replace("[ 11,", "[ 10,")
+        | "result-eof-code" -> original.Replace("[ 12,", "[ 10,")
+        | "result-positive-code" -> original.Replace("[ 13,", "[ 10,")
+        | "result-return" -> (regex @"ret i8 %\d+").Replace(original, "ret i8 0", 1)
+        | "result-extra-memory" -> original.Replace(fresh.Value, fresh.Value + "\n  %extra_read = load i8, ptr " + allocation + ", align 1")
         | "loop-bypass" ->
             let loop =
                 (regex @"icmp ult i8 %\d+, 4\r?\n  br i1 %\d+, label %(\d+), label %(\d+)").Match(original)

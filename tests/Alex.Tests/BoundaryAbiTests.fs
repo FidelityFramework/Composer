@@ -107,14 +107,14 @@ let ``writable typed arguments and call census remain bound to the original cata
                 [MLIROp.FuncOp(FuncDef(name, parameters, results, rewrite body, visibility))]
             | MLIROp.NoUnwindFunction(FuncDef(name, parameters, results, body, visibility)) ->
                 [MLIROp.NoUnwindFunction(FuncDef(name, parameters, results, rewrite body, visibility))]
-            | WritableBufferCall(site, arguments) as operation ->
+            | WritableBufferCall(site, arguments, result) as operation ->
                 match defect with
                 | "missing" -> []
                 | "duplicate" -> [operation; operation]
                 | _ ->
                     let ordinal = if defect = "buffer" then 0 else 1
-                    [WritableBufferCall(site, arguments |> List.mapi (fun index value ->
-                        if index = ordinal then { value with SSA = V(999999, ordinal) } else value))]
+                    [WritableBufferCall(site, (arguments |> List.mapi (fun index value ->
+                        if index = ordinal then { value with SSA = V(999999, ordinal) } else value)), result)]
             | operation -> [operation])
     let operations = rewrite original.Operations
     Assert.NotEqual<MLIROp list>(original.Operations, operations)

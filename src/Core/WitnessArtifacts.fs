@@ -523,14 +523,16 @@ let validate scope operations text writable (catalog: Catalog) =
                 let allResources = all |> List.choose (function MLIROp.ResourceImport declaration -> Some declaration | _ -> None)
                 let calls = all |> List.choose (function ResourceCall(site, _, _) -> Some site | _ -> None)
                 let expectedCalls = publication.Calls |> Map.toList |> List.choose (fun (site, call) -> if call.Resource.IsSome then Some site else None) |> Set.ofList
-                let writableCalls = all |> List.choose (function WritableBufferCall(site, arguments) -> Some(site, arguments) | _ -> None)
+                let writableCalls = all |> List.choose (function WritableBufferCall(site, arguments, result) -> Some(site, arguments, result) | _ -> None)
                 let writableSites = publication.WritableBufferUses.Keys |> Seq.map fst |> Set.ofSeq
-                let writableAgrees (site, arguments) =
+                let writableAgrees (site, arguments, result) =
                     match publication.Calls.TryFind site with
-                    | Some call when call.Site = site && call.Entry.IsNone && call.Resource.IsNone && call.Result.IsNone ->
+                    | Some call when call.Site = site && call.Entry.IsNone && call.Resource.IsNone ->
                         match publication.Imports.TryFind call.Import with
                         | Some imported ->
                             BoundaryAbi.parametersIn publication imported = List.map (fun (value: Val) -> value.Type) arguments
+                            && call.Result = imported.Result
+                            && BoundaryAbi.results imported = (result |> Option.toList |> List.map (fun (value: Val) -> value.Type))
                             && call.Arguments.Length = arguments.Length
                             && (call.Arguments |> List.mapi (fun ordinal argument -> ordinal, argument)
                                 |> List.forall (fun (ordinal, argument) ->
@@ -548,7 +550,7 @@ let validate scope operations text writable (catalog: Catalog) =
                     | ResourceAlias(site, _) -> Some(site, BoundaryResourceAccessKind.ImmutableAlias)
                     | _ -> None)
                 let expectedAccesses = publication.ResourceAccesses |> Map.toList |> List.map (fun (site, row) -> site, row.Kind) |> Set.ofList
-                if (writableCalls |> List.map fst |> Set.ofList) <> writableSites
+                if (writableCalls |> List.map (fun (site, _, _) -> site) |> Set.ofList) <> writableSites
                    || writableCalls.Length <> writableSites.Count || not (List.forall writableAgrees writableCalls) then
                     Some "writable invocation inventory differs from its exact source-issued per-use account"
                 elif Set.ofList calls <> expectedCalls || calls.Length <> expectedCalls.Count

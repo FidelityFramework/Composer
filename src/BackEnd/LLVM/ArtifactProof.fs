@@ -823,6 +823,32 @@ let encodeOmissionEvidence (value: OmissionEvidence) =
             J.object [ "Kind", J.text "BindingInitializer" ]
     J.object [ "Site", J.integer value.Site; "Origin", origin; "Actual", J.integer value.Actual ]
 
+/// The receipt preserves the same finite observation rechecked by the artifact stage.
+let encodeWritableBufferEvidence (buffer: EnvironmentArtifacts.WritableBufferEvidence) =
+    J.object ["CallSite",J.integer buffer.CallSite;"Declaration",J.integer buffer.Declaration
+              "AllocationSite",J.integer buffer.AllocationSite;"ReadSite",J.integer buffer.ReadSite
+              "Function",J.text buffer.Function;"Symbol",J.text buffer.Symbol
+              "BitcodeSha256",J.text buffer.BitcodeSha256;"DataLayout",J.text buffer.DataLayout
+              "Capacity",J.integer(int buffer.Capacity);"Count",J.integer(int buffer.Count)
+              "ReadIndex",J.integer(int buffer.ReadIndex);"ComparedByte",J.integer(int buffer.ComparedByte)
+              "Allocation",J.integer buffer.Allocation;"IndexCell",J.integer buffer.IndexCell
+              "Initialization",J.integer buffer.Initialization;"Fill",J.integer buffer.Fill
+              "LoopHeader",J.integer buffer.LoopHeader;"LoopExit",J.integer buffer.LoopExit
+              "NativeCall",J.integer buffer.NativeCall;"Read",J.integer buffer.Read;"Comparison",J.integer buffer.Comparison
+              "CountCoverage",J.text buffer.CountCoverage;"StorageCoverage",J.text buffer.StorageCoverage
+              "Result",J.optional (fun (result:EnvironmentArtifacts.WritableBufferResultEvidence) ->
+                  J.object ["Hypothesis",J.object ["Identity",J.text result.Hypothesis.Identity;"Version",J.text result.Hypothesis.Version;"Source",J.text result.Hypothesis.Source]
+                            "Coverage",J.list J.text result.Coverage
+                            "LogicalBits",J.integer result.LogicalBits;"ObservedBits",J.integer result.ObservedBits
+                            "LogicalAdaptation",J.integer result.LogicalAdaptation;"ZeroAdaptation",J.integer result.ZeroAdaptation
+                            "NegativeComparison",J.integer result.NegativeComparison;"ZeroComparison",J.integer result.ZeroComparison
+                            "NegativeBranch",J.integer result.NegativeBranch;"ZeroBranch",J.integer result.ZeroBranch
+                            "PositiveEntry",J.integer result.PositiveEntry;"ByteResult",J.integer result.ByteResult
+                            "ZeroResult",J.integer result.ZeroResult;"Result",J.integer result.Result]) buffer.Result
+              "Hypothesis",J.object ["Identity",J.text buffer.Hypothesis.Identity;"Version",J.text buffer.Hypothesis.Version;"Source",J.text buffer.Hypothesis.Source]
+              "ClosedPointers",J.boolean buffer.ClosedPointers
+              "CheckerSha256",J.text buffer.CheckerSha256;"ObserverLibrarySha256",J.text buffer.ObserverLibrarySha256]
+
 let encodeReceipt (value: ArtifactReceipt) =
     let rocq (value: CheckedRocq) =
         J.object [ "Tool", Core.ProofEvidenceJson.tool value.Tool; "SourcePath", J.text value.SourcePath
@@ -908,21 +934,7 @@ let encodeReceipt (value: ArtifactReceipt) =
                "LoweredEnvironments", J.array lowered value.LoweredEnvironments
                "RuntimeSnapshots", J.array snapshot value.RuntimeSnapshots; "LoweredSnapshots", J.array loweredSnapshot value.LoweredSnapshots
                "NativeEntries", J.array nativeEntry value.NativeEntries
-               "WritableBuffers", J.array (fun (buffer: EnvironmentArtifacts.WritableBufferEvidence) ->
-                   J.object ["CallSite",J.integer buffer.CallSite;"Declaration",J.integer buffer.Declaration
-                             "AllocationSite",J.integer buffer.AllocationSite;"ReadSite",J.integer buffer.ReadSite
-                             "Function",J.text buffer.Function;"Symbol",J.text buffer.Symbol
-                             "BitcodeSha256",J.text buffer.BitcodeSha256;"DataLayout",J.text buffer.DataLayout
-                             "Capacity",J.integer(int buffer.Capacity);"Count",J.integer(int buffer.Count)
-                             "ReadIndex",J.integer(int buffer.ReadIndex);"ComparedByte",J.integer(int buffer.ComparedByte)
-                             "Allocation",J.integer buffer.Allocation;"IndexCell",J.integer buffer.IndexCell
-                             "Initialization",J.integer buffer.Initialization;"Fill",J.integer buffer.Fill
-                             "LoopHeader",J.integer buffer.LoopHeader;"LoopExit",J.integer buffer.LoopExit
-                             "NativeCall",J.integer buffer.NativeCall;"Read",J.integer buffer.Read;"Comparison",J.integer buffer.Comparison
-                             "CountCoverage",J.text buffer.CountCoverage;"StorageCoverage",J.text buffer.StorageCoverage
-                             "Hypothesis",J.object ["Identity",J.text buffer.Hypothesis.Identity;"Version",J.text buffer.Hypothesis.Version;"Source",J.text buffer.Hypothesis.Source]
-                             "ClosedPointers",J.boolean buffer.ClosedPointers
-                             "CheckerSha256",J.text buffer.CheckerSha256;"ObserverLibrarySha256",J.text buffer.ObserverLibrarySha256]) value.WritableBuffers
+               "WritableBuffers", J.array encodeWritableBufferEvidence value.WritableBuffers
                "Resources", J.array (fun (resource: EnvironmentArtifacts.ResourceEvidence) ->
                    J.object ["Acquisition",J.integer resource.Acquisition;"Declaration",J.integer resource.Declaration
                              "Function",J.text resource.Function;"Symbol",J.text resource.Symbol
@@ -1076,7 +1088,7 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
             if plan.Snapshot |> Option.bind EnvironmentArtifacts.snapshotDynamicFacts |> Option.isSome then
                 {receipt with Scope="Linux AMD64 ELF dynamic zero-created source and independent same-activation byte snapshot; observed selected-count, initialization/copy/write control correspondence and conditional Rocq bounds, with complete selected-section byte accounting; no execution-equivalence theorem"}
             elif plan.WritableBuffer.IsSome then
-                {receipt with Scope="Linux AMD64 ELF finite four-byte caller allocation and three-byte writable call; current source/typed receipts and structural allocation, zero-initialization, native address/count and fresh guarded read correspondence; no foreign-output, termination or instruction-equivalence theorem"}
+                {receipt with Scope="Linux AMD64 ELF finite four-byte caller allocation and three-byte writable call; current source/typed receipts and structural allocation, zero-initialization, native address/count, declared signed result adaptations and ordinary branch paths where present, and fresh guarded read correspondence; no foreign-output, termination or instruction-equivalence theorem"}
             else receipt
         File.WriteAllText(Path.Combine(directory,"artifact-receipt.json"), receipt |> encodeReceipt |> J.pretty)
         Ok receipt
