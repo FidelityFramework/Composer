@@ -186,6 +186,100 @@ type ClosedCallbackEvidence =
         Calls: ClosedCallbackCall array
     }
 
+/// A Result row owns the callee/caller bridge. A shared static construction or
+/// an allocation opcode cannot authorize transport between function activations.
+let private optionalTokenOrigin (input: BackEndInput) (construction: NodeId) (occurrence: NodeId)
+        (owner: NodeId) (body: MLIROp list) (receiving: MLIROp) (actual: Val)
+        (closedCode: (int * Val * string * MLIRType) option) =
+    let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
+    let bytes = TMemRefStatic(1, TInt(IntWidth 8))
+    require ((Integrity.check graph).IsEmpty)
+        "Optional result token lacks a complete current source account."
+    let account = graph.Codata.CallableAggregateDependencies.TryFind occurrence
+                  |> need "Optional result token lacks its actual source dependency account."
+    let results = account.Values |> List.filter (fun row -> row.Operation = CallableAggregateOperation.Result)
+    match results with
+    | [] -> owner, body, None // Existing case-specific direct SSA checks remain below.
+    | [result] ->
+        require (List.contains construction result.FormationInputs)
+            "Optional result token lost its exact source Result construction."
+        let participant role group =
+            result.Participants |> List.filter (fun part -> part.Role = role && part.Ordinal = 0 && part.Group = group)
+            |> only "Optional result token lost its exact ordered source participant."
+            |> _.Node
+        let application = result.Occurrence
+        let helper = participant ParticipantRole.Callee application
+        let returnBody = participant ParticipantRole.CalleeBody helper
+        let callee = participant ParticipantRole.Path application
+        let argument = participant ParticipantRole.CalleeArgument application
+        let formal = participant ParticipantRole.CalleeParameter application
+        require (result.Aggregate = application && participant ParticipantRole.Site application = application
+                 && participant ParticipantRole.CallableImplementation application = helper
+                 && participant ParticipantRole.AggregateConstructor application = construction
+                 && result.FormationInputs = [callee; argument; helper; formal; returnBody; construction] @ Option.toList result.Value
+                 && (result.Tag |> Option.exists (fun tag -> tag.Constructor = construction))
+                 && (match graph.Nodes.TryFind construction with Some {Kind = SemanticKind.DUConstruct _} -> true | _ -> false)
+                 && graph.Codata.Escapes.TryFind construction = Some EscapeKind.EscapesViaReturn)
+            "Optional result token requires its exact returned DU construction and EscapesViaReturn fact."
+        let representation = graph.Emission.Numeric.OccurrenceRepresentations.TryFind construction
+        require (representation = graph.Emission.Numeric.OccurrenceRepresentations.TryFind application
+                 && representation = graph.Emission.Numeric.OccurrenceRepresentations.TryFind occurrence
+                 && (match representation with
+                     | Some(Ok(ValueRepresentation.Union([(_, []); (_, [ValueRepresentation.CallableComponent(_, ValueRepresentation.Record([], Some([], 0, 1)))])], Some(1, 1, 1)))) -> true
+                     | _ -> false))
+            "Optional result token requires all three complete one-byte source representations."
+        let helperName = account.Symbols |> List.filter (fst >> (=) helper)
+                         |> only "Optional result token lacks its source-account helper symbol." |> snd
+        require (graph.Emission.Callable.Symbols.TryFind helper = Some helperName)
+            "Optional result token changed its source-account helper symbol."
+        let helperSymbol = Alex.CodeGeneration.CallableSymbols.tryBinding graph helper
+                           |> need "Optional result token lacks its rendered source-account helper symbol."
+        let helperBody =
+            input.Catalog.Value.Units |> List.collect _.Definitions |> List.choose (fun definition ->
+                match definition.Operation with
+                | MLIROp.FuncOp(FuncDef(symbol, parameters, results, operations, _)) when
+                    definition.Occurrence.Focus.Id = helper && symbol = helperSymbol
+                    && parameters.IsEmpty && results = [bytes] -> Some(OperationStructure.flatten operations)
+                | _ -> None)
+            |> only "Optional result token lacks its exact nullary typed helper definition."
+        let token = { SSA = Names.resultOf Alex.Target.TargetPlatform.CPU graph [helper] construction; Type = bytes }
+        let returned = MLIROp.FuncOp(Return [token])
+        require (List.tryLast helperBody = Some returned
+                 && (helperBody |> List.filter (function MLIROp.FuncOp(Return _) -> true | _ -> false)) = [returned]
+                 && (match graph.Nodes.TryFind helper with
+                     | Some {Kind = SemanticKind.Lambda(_, sourceBody, _, _, _)} -> sourceBody = returnBody
+                     | _ -> false))
+            "Optional result token lost its exact terminal helper Return."
+        require (actual = { SSA = Names.value application 0; Type = bytes })
+            "Optional result token changed its exact caller result SSA."
+        let calls = input.Operations |> OperationStructure.flatten |> List.choose (function
+            | (MLIROp.FuncOp(FuncCall(results, symbol, arguments)) as operation) when symbol = helperSymbol ->
+                Some(operation, results, arguments)
+            | _ -> None)
+        let call, results, arguments = calls |> only "Optional result token requires one static helper callsite."
+        require (results = [actual] && arguments.IsEmpty)
+            "Optional result token changed its exact helper call result or arguments."
+        let bridge =
+            match closedCode, receiving with
+            | None, _ -> []
+            | Some(ordinal, code, symbol, signature), MLIROp.OptionalEntryCall(site, _, _, _) ->
+                require (code = {SSA = Names.aggregateComponent site result.Slot ordinal 14; Type = signature})
+                    "Optional result callback changed its exact caller-local closed code."
+                let constant = MLIROp.FuncOp(FuncConstant(code.SSA, symbol, signature))
+                require ((body |> List.filter ((=) constant)).Length = 1)
+                    "Optional result callback lost its exact caller-local closed code constant."
+                [constant]
+            | _ -> invalidOp "Optional result callback lacks its original typed receiving call."
+        let callPositions = body |> List.indexed |> List.choose (fun (position, operation) -> if operation = call then Some position else None)
+        let receivingPositions = body |> List.indexed |> List.choose (fun (position, operation) -> if operation = receiving then Some position else None)
+        require (match callPositions, receivingPositions with
+                 | [call], [receiving] -> receiving = call + bridge.Length + 1
+                                        && (body |> List.skip (call + 1) |> List.take bridge.Length) = bridge
+                 | _ -> false)
+            "Optional result token has an intervening operation or repeated receiving use."
+        helper, helperBody, Some(returned, call)
+    | _ -> invalidOp "Environment artifact correspondence: Optional result token lacks its unique source Result relation."
+
 let private prepareClosedCallbackPlans (input: BackEndInput) =
     let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
     let boundary = graph.Emission.Boundary
@@ -306,22 +400,27 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                      | Some(Ok(ValueRepresentation.Union([(_, []); (_, [payload])], Some(1, 1, 1)))) -> payload = nativePayload
                      | _ -> false))
                 "Optional callback token requires its exact published one-byte tag and zero-byte native payload."
-            let owner, body, operation, actual =
+            let owner, body, operation, actual, code =
                 definitions |> List.collect (fun (owner, _, _, _, body) ->
                     body |> List.choose (function
                         | (MLIROp.OptionalEntryCall(site, arguments, slots, _) as operation) when site = call.Site ->
                             match List.tryItem invocation.Parameter arguments,
                                   slots |> List.filter (fun slot -> slot.Ordinal = invocation.Parameter) with
-                            | Some actual, [slot] when slot.Claim = argument.OptionalEntry.Value.Obligation
-                                                       && slot.CaseOrdinal = 1 && slot.Code = Some {SSA = originalCode; Type = signature} ->
-                                Some(owner, body, operation, actual)
+                            | Some actual, [{Code = Some code} as slot] when slot.Claim = argument.OptionalEntry.Value.Obligation
+                                                                           && slot.CaseOrdinal = 1 && code.Type = signature ->
+                                Some(owner, body, operation, actual, code)
                             | _ -> None
                         | _ -> None))
                 |> only "Optional callback token lacks its unique original typed call use."
-            let token = Names.resultOf Alex.Target.TargetPlatform.CPU graph [owner] model.Construction
+            let memoryOwner, memoryBody, transport =
+                optionalTokenOrigin input model.Construction argument.Actual owner body operation actual
+                    (Some(invocation.Parameter, code, symbol, signature))
+            require (transport.IsSome || code = {SSA = originalCode; Type = signature})
+                "Optional callback token changed its original closed code."
+            let token = Names.resultOf Alex.Target.TargetPlatform.CPU graph [memoryOwner] model.Construction
             let tag, view, index = Names.value model.Construction 1, Names.value model.Construction 2, Names.value model.Construction 3
             let bytes = TMemRefStatic(1, TInt(IntWidth 8))
-            require (actual = {SSA = token; Type = bytes}
+            require ((transport.IsSome || actual = {SSA = token; Type = bytes})
                      && actual.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph argument.Actual)
                 "Optional callback token changed its original construction SSA or source argument type."
             let memory =
@@ -332,10 +431,16 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                 [MLIROp.ArithOp(ArithOp.ConstI(tag, 1L, TInt(IntWidth 8)))
                  MLIROp.ArithOp(ArithOp.ConstI(index, 0L, TIndex))]
             for expected in (memory |> List.map MLIROp.MemRefOp) @ constants do
-                require ((body |> List.filter ((=) expected)).Length = 1)
+                require ((memoryBody |> List.filter ((=) expected)).Length = 1)
                     "Optional callback token changed its exact allocation, tag, view, offset, extent or aligned store."
             memory |> List.iter expectedMemory.Add
-            optionalTokenScopes.Add([token; tag; view; index], constants, operation, body)
+            match transport with
+            | None -> optionalTokenScopes.Add([token; tag; view; index], constants, operation, body)
+            | Some(returned, call) ->
+                let protectedValues = [token; tag; view; index; actual.SSA]
+                optionalTokenScopes.Add(protectedValues, constants @ [returned], operation, memoryBody)
+                optionalTokenScopes.Add(protectedValues, [call], operation, body)
+            code.SSA
 
         let recordToken (projection: CallableAggregateValue) =
             let construction =
@@ -489,8 +594,8 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                                          && model.Invocation = invocation.Identity && model.Call = site
                                          && model.Parameter = invocation.Parameter && invocation.Import = call.Import)
                                     "Optional callback changed its retained source formation."
-                                optionalToken call argument model
-                                Some(selected.CaseOrdinal, claim.Id), originalCode
+                                let code = optionalToken call argument model
+                                Some(selected.CaseOrdinal, claim.Id), code
 
                         let candidates =
                             definitions
@@ -800,10 +905,11 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                      | Some(Ok(ValueRepresentation.Union([(_, []); (_, [ValueRepresentation.CallableComponent(_, ValueRepresentation.Record([], Some([], 0, 1)))])], Some(1, 1, 1)))) -> true
                      | _ -> false)
                     "Optional absence token requires its exact published one-byte tag and zero-byte native payload."
-                let token = Names.resultOf Alex.Target.TargetPlatform.CPU graph [owner] model.Construction
+                let memoryOwner, memoryBody, transport = optionalTokenOrigin input model.Construction operand.Actual owner body operation actual None
+                let token = Names.resultOf Alex.Target.TargetPlatform.CPU graph [memoryOwner] model.Construction
                 let tag, view, index = Names.value model.Construction 1, Names.value model.Construction 2, Names.value model.Construction 3
                 let bytes = TMemRefStatic(1, TInt(IntWidth 8))
-                require (actual = {SSA = token; Type = bytes})
+                require (transport.IsSome || actual = {SSA = token; Type = bytes})
                     "Optional absence token changed its original construction SSA or source argument type."
                 let memory =
                     [MemRefOp.AllocStatic(token, bytes, None)
@@ -813,12 +919,19 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                     [MLIROp.ArithOp(ArithOp.ConstI(tag, 0L, TInt(IntWidth 8)))
                      MLIROp.ArithOp(ArithOp.ConstI(index, 0L, TIndex))]
                 for expected in (memory |> List.map MLIROp.MemRefOp) @ constants do
-                    require ((body |> List.filter ((=) expected)).Length = 1)
+                    require ((memoryBody |> List.filter ((=) expected)).Length = 1)
                         "Optional absence token changed its exact allocation, tag, view, offset, extent or aligned store."
+                let scopes =
+                    match transport with
+                    | None -> [[token; tag; view; index], constants, operation, body]
+                    | Some(returned, call) ->
+                        let protectedValues = [token; tag; view; index; actual.SSA]
+                        [protectedValues, constants @ [returned], operation, memoryBody
+                         protectedValues, [call], operation, body]
                 Some({ Account = absence; Call = receiving
                        ReceiverParameters = BoundaryAbi.parametersIn boundary imported
                        ReceiverResults = BoundaryAbi.results imported; Memory = memory },
-                     [token; tag; view; index], constants, operation, body)
+                     scopes)
             | _ -> None))
     prepared
 
@@ -828,14 +941,13 @@ let prepareOptionalEntries (input: BackEndInput) =
     let callbacks = prepareClosedCallbackPlans input
     let absences = prepareOptionalAbsencePlans input
     let callbackPlans = callbacks |> List.map fst
-    let absencePlans = absences |> List.map (fun (plan, _, _, _, _) -> plan)
+    let absencePlans = absences |> List.map fst
     let memory =
         (callbackPlans |> List.collect _.Memory) @ (absencePlans |> List.collect _.Memory)
         |> List.distinct
     let scopes =
         (callbacks |> List.collect (fun (_, scopes) -> scopes |> List.map (fun scope -> "Optional callback", scope)))
-        @ (absences |> List.map (fun (_, protectedValues, constants, operation, body) ->
-            "Optional absence", (protectedValues, constants, operation, body)))
+        @ (absences |> List.collect (fun (_, scopes) -> scopes |> List.map (fun scope -> "Optional absence", scope)))
     for label, (protectedValues, constants, _, body) in scopes do
         let safe value = not (List.contains value protectedValues)
         let values rows = rows |> List.forall (fun (value: Val) -> safe value.SSA)

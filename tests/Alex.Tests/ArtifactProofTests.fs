@@ -1062,6 +1062,195 @@ let private witnessedOptionalNone = lazy (
     let revision, _, _, _, _ = publishedOptionalFixtureWith true false false
     witnessOptional revision)
 
+let private returnedOptionalFixtures =
+    [false; true] |> List.map (fun present -> present, lazy (
+        let helper (source: string) =
+            let selected = if present then "Some (FnPtr.ofFunction callback)" else "None"
+            source.Replace("[<EntryPoint>]", "let choose () : option<FnPtr<int -> int>> = " + selected + "\n[<EntryPoint>]")
+        publishedOptionalProgramWith helper true false present
+            (Some "    let selected = choose ()\n    receive selected\n    0")
+        |> witnessOptional)) |> Map.ofList
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``optional result retains its source lifetime exact helper join and complete memory`` present =
+    let input, source = returnedOptionalFixtures[present].Value
+    let revision = Alex.Correspondence.graph input.Catalog.Value.Scope
+    let selected = revision.Emission.Boundary.Calls.Values |> Seq.collect (fun call ->
+        call.Arguments |> List.choose _.OptionalEntry) |> Assert.Single
+    Assert.Equal(Some Fidelity.PSG.EscapeKind.EscapesViaReturn, revision.Codata.Escapes.TryFind selected.Construction)
+    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input
+    Assert.Equal((if present then 1 else 0), callbacks.Length)
+    Assert.Equal((if present then 0 else 1), absences.Length)
+    let memory = (callbacks |> List.collect BackEnd.LLVM.EnvironmentArtifacts.closedCallbackMemory)
+                 @ (absences |> List.collect BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceMemory) |> List.distinct
+    let actual = input.Operations |> OperationStructure.flatten |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
+    Assert.Equal<MemRefOp list>(List.sort actual, List.sort memory)
+    Assert.Equal(3, memory.Length)
+    BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source
+        (BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls callbacks)
+        (BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls absences) |> good
+    BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+
+    if present then
+        let code = input.Operations |> OperationStructure.flatten |> List.choose (function
+            | OptionalEntryCall(_, _, [slot], _) -> slot.Code
+            | _ -> None) |> Assert.Single
+        for wrongSlot in [true; false] do
+            let rec alter operation =
+                match operation with
+                | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) ->
+                    MLIROp.FuncOp(FuncDef(name, parameters, results, List.map alter body, visibility))
+                | MLIROp.NoUnwindFunction(FuncDef(name, parameters, results, body, visibility)) ->
+                    MLIROp.NoUnwindFunction(FuncDef(name, parameters, results, List.map alter body, visibility))
+                | OptionalEntryCall(site, arguments, slots, results) when wrongSlot ->
+                    OptionalEntryCall(site, arguments, slots |> List.map (fun slot -> {slot with Code = Some {code with SSA = V(-904, 0)}}), results)
+                | MLIROp.FuncOp(FuncConstant(ssa, symbol, signature)) when not wrongSlot && ssa = code.SSA ->
+                    MLIROp.FuncOp(FuncConstant(ssa, symbol + "_lookalike", signature))
+                | operation -> operation
+            let catalog = input.Catalog.Value
+            let units = catalog.Units |> List.map (fun unit ->
+                let definitions = unit.Definitions |> List.map (fun definition -> {definition with Operation = alter definition.Operation})
+                {unit with Definitions = definitions})
+            let changed =
+                {input with
+                    Operations = List.map alter input.Operations
+                    Catalog = Some {catalog with Units = units}}
+            let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changed |> ignore)
+            Assert.Contains((if wrongSlot then "changed its exact caller-local closed code." else "lost its exact caller-local closed code constant."), error.Message)
+            match BackEnd.LLVM.ArtifactProof.prepare changed with
+            | Error _ -> ()
+            | Ok _ -> failwith "A substituted caller-local callback code acquired an artifact plan."
+
+[<Theory>]
+[<InlineData("missing-escape", "requires its exact returned DU construction and EscapesViaReturn fact.")>]
+[<InlineData("stack-escape", "requires its exact returned DU construction and EscapesViaReturn fact.")>]
+[<InlineData("closure-escape", "requires its exact returned DU construction and EscapesViaReturn fact.")>]
+[<InlineData("static-escape", "requires its exact returned DU construction and EscapesViaReturn fact.")>]
+[<InlineData("byref-escape", "requires its exact returned DU construction and EscapesViaReturn fact.")>]
+[<InlineData("union-case", "Emission.Callable.Aggregates.I6: The ordered dependency incidence or its published source/claim evidence is stale.")>]
+[<InlineData("no-result", "differs from its row in Codata.CallableAggregateDependencies.")>]
+[<InlineData("missing-account", "differs from its row in Codata.CallableAggregateDependencies.")>]
+[<InlineData("representation", "has no row in Emission.Numeric.OccurrenceRepresentations.")>]
+[<InlineData("original-ssa", "changed its exact caller result SSA.")>]
+[<InlineData("helper-return", "lost its exact terminal helper Return.")>]
+[<InlineData("retarget", "requires one static helper callsite.")>]
+[<InlineData("twice", "requires one static helper callsite.")>]
+[<InlineData("intervening", "has an intervening operation or repeated receiving use.")>]
+[<InlineData("dealloc", "token has an extra or unsupported typed use, redefinition or escape.")>]
+[<InlineData("helper-dealloc", "token has an extra or unsupported typed use, redefinition or escape.")>]
+[<InlineData("store", "token has an extra or unsupported typed use, redefinition or escape.")>]
+[<InlineData("onward-return", "token has an extra or unsupported typed use, redefinition or escape.")>]
+let ``optional result refuses missing lifetime substituted activation and extra token uses`` defect (reason: string) =
+    let input, _ = returnedOptionalFixtures[false].Value
+    let catalog = input.Catalog.Value
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let operand, selected = revision.Emission.Boundary.Calls.Values |> Seq.collect (fun call ->
+        call.Arguments |> List.choose (fun operand -> operand.OptionalEntry |> Option.map (fun selected -> operand, selected))) |> Assert.Single
+    let result = revision.Codata.CallableAggregateDependencies[operand.Actual]
+    let resultRow = result.Values |> List.filter (fun row -> row.Operation = Fidelity.PSG.CallableAggregateOperation.Result) |> Assert.Single
+    let helper = resultRow.Participants |> List.filter (fun part -> part.Role = Fidelity.PSG.ParticipantRole.Callee) |> Assert.Single |> _.Node
+    let heldSymbol = result.Symbols |> List.filter (fst >> (=) helper) |> Assert.Single |> snd
+    Assert.Equal(Some heldSymbol, revision.Emission.Callable.Symbols.TryFind helper)
+    let symbol = Alex.CodeGeneration.CallableSymbols.tryBinding revision helper |> Option.get
+    let callerResult =
+        input.Operations |> OperationStructure.flatten
+        |> List.choose (function
+            | MLIROp.FuncOp(FuncCall([value], name, [])) when name = symbol -> Some value
+            | _ -> None)
+        |> Assert.Single
+    let caller =
+        catalog.Units |> List.collect _.Definitions
+        |> List.choose (fun definition ->
+            match definition.Operation with
+            | MLIROp.FuncOp(FuncDef(_, _, _, operations, _)) when operations |> OperationStructure.flatten |> List.exists (function OptionalEntryCall _ -> true | _ -> false) ->
+                Some definition.Occurrence.Focus.Id
+            | _ -> None)
+        |> Assert.Single
+    let changed =
+        let escapes = revision.Codata.Escapes
+        match defect with
+        | "missing-escape" -> {revision with Codata = {revision.Codata with Escapes = escapes.Remove selected.Construction}}
+        | "stack-escape" -> {revision with Codata = {revision.Codata with Escapes = escapes.Add(selected.Construction, Fidelity.PSG.EscapeKind.StackScoped)}}
+        | "closure-escape" -> {revision with Codata = {revision.Codata with Escapes = escapes.Add(selected.Construction, Fidelity.PSG.EscapeKind.EscapesViaClosure helper)}}
+        | "static-escape" -> {revision with Codata = {revision.Codata with Escapes = escapes.Add(selected.Construction, Fidelity.PSG.EscapeKind.StaticLifetime)}}
+        | "byref-escape" -> {revision with Codata = {revision.Codata with Escapes = escapes.Add(selected.Construction, Fidelity.PSG.EscapeKind.EscapesViaByRef)}}
+        | "union-case" ->
+            let node = revision.Nodes[selected.Construction]
+            let kind = match node.Kind with
+                       | Fidelity.PSG.SemanticKind.DUConstruct(name, ordinal, payload, _) -> Fidelity.PSG.SemanticKind.UnionCase(name, ordinal, payload)
+                       | _ -> failwith "Fixture lost its actual DUConstruct"
+            {revision with Nodes = revision.Nodes.Add(node.Id, {node with Kind = kind})}
+        | "no-result" ->
+            let dependencies = revision.Codata.CallableAggregateDependencies |> Map.map (fun _ account ->
+                {account with Values = account.Values |> List.filter (fun row -> row.Operation <> Fidelity.PSG.CallableAggregateOperation.Result)})
+            {revision with Codata = {revision.Codata with CallableAggregateDependencies = dependencies}}
+        | "missing-account" ->
+            {revision with Codata = {revision.Codata with CallableAggregateDependencies = Map.empty}}
+        | "representation" ->
+            let numeric = revision.Emission.Numeric
+            {revision with Emission = {revision.Emission with Numeric = {numeric with OccurrenceRepresentations = numeric.OccurrenceRepresentations.Remove resultRow.Occurrence}}}
+        | _ -> revision
+    let rec transform operation =
+        let body operations = List.collect transform operations
+        match operation with
+        | MLIROp.FuncOp(FuncDef(name, arguments, results, operations, visibility)) ->
+            let operations =
+                if name = symbol && defect = "onward-return" then operations
+                elif name = symbol && defect = "helper-return" then operations |> List.map (function
+                    | MLIROp.FuncOp(Return _) -> MLIROp.FuncOp(Return [{callerResult with SSA = V(-903, 0)}])
+                    | operation -> operation)
+                elif name = symbol && defect = "helper-dealloc" then operations |> List.collect (function
+                    | MLIROp.FuncOp(Return [value]) as returned ->
+                        [MLIROp.MemRefOp(MemRefOp.Dealloc(value.SSA, value.Type)); returned]
+                    | operation -> [operation])
+                else body operations
+            [MLIROp.FuncOp(FuncDef(name, arguments, results, operations, visibility))]
+        | MLIROp.NoUnwindFunction(FuncDef(name, arguments, results, operations, visibility)) ->
+            [MLIROp.NoUnwindFunction(FuncDef(name, arguments, results, (if name = symbol && defect = "onward-return" then operations else body operations), visibility))]
+        | MLIROp.FuncOp(FuncCall(_, name, _)) when name = symbol && defect = "retarget" ->
+            [MLIROp.FuncOp(FuncCall([callerResult], name + "_lookalike", []))]
+        | OptionalEntryCall(site, arguments, slots, results) when defect = "original-ssa" ->
+            let original = Alex.Traversal.Values.resultOf Alex.Target.CPU revision [caller] selected.Construction
+            [OptionalEntryCall(site, arguments |> List.map (fun value -> {value with SSA = original}), slots, results)]
+        | OptionalEntryCall _ ->
+            let extra =
+                match defect with
+                | "intervening" -> [MLIROp.ArithOp(ArithOp.ConstI(V(-902, 0), 0L, TInt(IntWidth 8)))]
+                | "dealloc" -> [MLIROp.MemRefOp(MemRefOp.Dealloc(callerResult.SSA, callerResult.Type))]
+                | "store" -> [MLIROp.MemRefOp(MemRefOp.StoreAligned(V(-902, 0), callerResult.SSA, [V(-902, 1)], TInt(IntWidth 8), callerResult.Type, 1))]
+                | "twice" -> [MLIROp.FuncOp(FuncCall([{callerResult with SSA = V(-903, 0)}], symbol, []))]
+                | _ -> []
+            if defect = "intervening" then extra @ [operation] else [operation] @ extra
+        | MLIROp.FuncOp(Return _) when defect = "onward-return" && operation <> MLIROp.FuncOp(Return [callerResult]) ->
+            [MLIROp.FuncOp(Return [callerResult])]
+        | _ -> [operation]
+    let operations = input.Operations |> List.collect transform
+    if defect = "helper-dealloc" then
+        operations |> OperationStructure.flatten |> List.filter (function MLIROp.MemRefOp(MemRefOp.Dealloc _) -> true | _ -> false)
+        |> Assert.Single |> ignore
+    let definitions =
+        catalog.Units |> List.map (fun unit ->
+            let definitions = unit.Definitions |> List.map (fun definition ->
+                {definition with Operation = transform definition.Operation |> List.exactlyOne})
+            {unit with Definitions = definitions})
+    let changedInput =
+        {input with
+            Operations = operations
+            Catalog = Some {catalog with Scope = Alex.Correspondence.beginWholeGraphWitness changed; Units = definitions}}
+    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changedInput |> ignore)
+    if List.contains defect ["union-case"; "no-result"; "missing-account"; "representation"] then
+        // These source-copy/incidence controls refuse in the public currentness
+        // reader before the new Result guard; they are defense in depth.
+        Assert.StartsWith("Optional native-entry absence conversion has stale published source facts:", error.Message)
+    Assert.True(error.Message.Contains(reason, System.StringComparison.Ordinal), error.Message)
+    // A finite source plan remains target-pending: this refusal creates no
+    // artifact/observed receipt and never discharges the native receiving use.
+    match BackEnd.LLVM.ArtifactProof.prepare changedInput with
+    | Error _ -> ()
+    | Ok _ -> failwith "A refused optional result acquired a native artifact plan."
+
 let private mixedOptionalFixtures =
     [false, false; true, false; false, true]
     |> List.map (fun ((reverse, aliases) as shape) ->
