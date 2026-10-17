@@ -104,6 +104,11 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
             ForeignExtents = [||]
             Theorems = [||]
             Assumptions = [||]
+            TrustedUtf8Validators =
+                if conditional then
+                    [|{Site=2;Snapshot=3;Copy=4;Allocation=5;Outcome=6;Validator="RFC3629-v1"}|]
+                else [||]
+            CheckedTexts = [||]
             WritableEnvironments = [||]
             WritableRegions = [||]
             LoweredEnvironments = [||]
@@ -170,6 +175,14 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
 
     for expected, actual in List.zip premises rows do
         Assert.Equal(Core.ProofEvidenceJson.stage expected |> J.pretty, actual |> J.pretty)
+
+    let validators = encoded |> J.field "TrustedUtf8Validators" |> J.asArray
+    if conditional then
+        let validator = Assert.Single validators
+        Assert.Equal("RFC3629-v1", validator |> J.field "Validator" |> J.asText)
+        for field, value in ["Site",2;"Snapshot",3;"Copy",4;"Allocation",5;"Outcome",6] do
+            Assert.Equal(J.integer value |> J.pretty, validator |> J.field field |> J.pretty)
+    else Assert.Empty validators
 
     Assert.Equal(
         "unsat",
@@ -402,6 +415,7 @@ let private entryStorageInput () =
     let catalog: Core.Types.WitnessArtifacts.Catalog =
         {
             Scope = Alex.Correspondence.beginWholeGraphWitness revision
+            Emissions = []
             Activation = Core.Types.WitnessArtifacts.CheckedProgramStartup
             Units = []
             Regions = []
@@ -743,6 +757,7 @@ let private loadingInput boundary catalogPresent =
     let catalog: Core.Types.WitnessArtifacts.Catalog =
         {
             Scope = Alex.Correspondence.beginWholeGraphWitness revision
+            Emissions = []
             Activation = Core.Types.WitnessArtifacts.CheckedProgramStartup
             Units = []
             Regions = []
@@ -852,6 +867,111 @@ let private checkProgram body =
     checkedSource.Graph,witness checkedSource.Graph
 
 let private scalar=lazy(checkProgram "    7\n")
+
+let private checkedText = lazy (
+    checkProgram
+        "    let bytes = [| 65; 0; 66 |]\n    let result = String.tryFromBytes bytes\n    match result with\n    | ValueSome text -> String.length text\n    | ValueNone -> 0\n")
+
+[<Fact>]
+let ``checked text preserves its native outcome and defers its exact snapshot validator`` () =
+    let _, input = checkedText.Value
+    let revision = Alex.Correspondence.graph input.Catalog.Value.Scope
+    Assert.Empty(Fidelity.PSG.Integrity.check revision)
+    let validation =
+        revision.Emission.Memory.Operations.Values
+        |> Seq.choose (function Fidelity.PSG.MemoryWitnessOperation.Utf8Validation value -> Some value | _ -> None)
+        |> Assert.Single
+    let operations = OperationStructure.flatten input.Operations
+    Assert.Single(operations |> List.filter (function Utf8Validate(site,_,_) -> site=validation.Site | _ -> false)) |> ignore
+    Assert.Single(operations |> List.filter (function Utf8SnapshotRetire(site,_) -> site=validation.Construction.Retirement | _ -> false)) |> ignore
+    Assert.Equal(NeedsTargetRealization,input.Text)
+    let text=BackEnd.LLVM.Lowering.renderTargetModule (context "unused") input input.Operations |> good
+    Assert.Contains("scf.for",text)
+    Assert.Contains("memref.dim",text)
+    let typ=revision.Emission.Numeric.SourceTypes[validation.Construction.Owner]
+    match revision.Emission.Numeric.Layouts[typ] with
+    | Fidelity.PSG.SettledLayout.Union(cases,Some offset,Some size,Some alignment) ->
+        Assert.Equal(2,cases.Length)
+        Assert.True(offset>0 && size>offset && alignment>0)
+        for site in [validation.Construction.Success;validation.Construction.Failure] do
+            let emission = input.Catalog.Value.Emissions |> List.filter (fun row -> row.Occurrence.Focus.Id=site) |> Assert.Single
+            let result =
+                match emission.Result with
+                | Alex.Traversal.TransferTypes.TRValue value -> value
+                | other -> failwithf "Checked native case lost its actual witnessed result: %A" other
+            let expected=MemRefOp(Alloca(result.SSA,TMemRefStatic(size,TInt(IntWidth 8)),Some alignment))
+            Assert.Contains(expected,emission.InlineOps)
+            Assert.True(List.contains expected operations,"Each native case must consume its exact source-issued stack size and alignment")
+    | other -> failwithf "Native checked-text outcome lacks its held union layout: %A" other
+
+[<Theory>]
+[<InlineData("validator", "exact current validator and retirement operations")>]
+[<InlineData("retirement", "exact current validator and retirement operations")>]
+[<InlineData("snapshot", "exact private snapshot and validator contract")>]
+[<InlineData("decision", "exact validation outcome")>]
+[<InlineData("success-storage", "exact source-authorized checked native-case storage")>]
+[<InlineData("failure-storage", "exact source-authorized checked native-case storage")>]
+let ``checked text refuses withdrawn or rebound published construction evidence`` defect expected =
+    let _, input = checkedText.Value
+    let revision=Alex.Correspondence.graph input.Catalog.Value.Scope
+    let operations=revision.Emission.Memory.Operations
+    let validation=
+        operations.Values |> Seq.choose (function Fidelity.PSG.MemoryWitnessOperation.Utf8Validation value -> Some value | _ -> None)
+        |> Assert.Single
+    let construction=validation.Construction
+    let altered=
+        match defect with
+        | "validator" -> operations.Remove validation.Site
+        | "retirement" -> operations.Remove construction.Retirement
+        | "success-storage" -> operations.Remove construction.Success
+        | "failure-storage" -> operations.Remove construction.Failure
+        | other ->
+            let construction=
+                if other="snapshot" then {construction with Snapshot=construction.Input}
+                else {construction with Decision=construction.Owner}
+            operations.Add(validation.Site,Fidelity.PSG.MemoryWitnessOperation.Utf8Validation {validation with Construction=construction})
+    let changed={revision with Emission={revision.Emission with Memory={revision.Emission.Memory with Operations=altered}}}
+    let failures=Fidelity.PSG.Integrity.check changed
+    Assert.NotEmpty failures
+    Assert.Contains(expected,Fidelity.PSG.Integrity.describe failures)
+
+[<Theory>]
+[<InlineData("missing", "Checked text requires one exact current witness occurrence receipt.")>]
+[<InlineData("duplicate", "Checked text requires one exact current witness occurrence receipt.")>]
+[<InlineData("run", "Checked text witness occurrence receipt has a stale or different scope/path.")>]
+[<InlineData("path", "Checked text witness occurrence receipt has a stale or different scope/path.")>]
+[<InlineData("result", "Checked text witness occurrence has no assigned value result.")>]
+[<InlineData("type", "Checked text outcome occurrence has a different assigned type.")>]
+let ``checked text requires its exact current physical occurrence result`` defect expected =
+    let _, input = checkedText.Value
+    let catalog = input.Catalog.Value
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let validation =
+        revision.Emission.Memory.Operations.Values
+        |> Seq.choose (function Fidelity.PSG.MemoryWitnessOperation.Utf8Validation row -> Some row | _ -> None)
+        |> Assert.Single
+    let site = validation.Construction.Success
+    let receipt = catalog.Emissions |> List.filter (fun row -> row.Occurrence.Focus.Id=site) |> Assert.Single
+    let altered =
+        match defect with
+        | "run" -> {receipt with Occurrence={receipt.Occurrence with Scope=Alex.Correspondence.beginWholeGraphWitness revision}}
+        | "path" -> {receipt with Occurrence={receipt.Occurrence with Path=[]}}
+        | "result" -> {receipt with Result=Alex.Traversal.TransferTypes.TRVoid}
+        | "type" ->
+            match receipt.Result with
+            | Alex.Traversal.TransferTypes.TRValue value ->
+                {receipt with Result=Alex.Traversal.TransferTypes.TRValue {value with Type=TIndex}}
+            | other -> failwithf "Checked constructor has no actual value: %A" other
+        | _ -> receipt
+    let remaining = catalog.Emissions |> List.filter (fun row -> row.Occurrence.Focus.Id<>site)
+    let rows =
+        match defect with
+        | "missing" -> remaining
+        | "duplicate" -> receipt::receipt::remaining
+        | _ -> altered::remaining
+    let changed = {input with Catalog=Some {catalog with Emissions=rows}}
+    let error = Assert.Throws<InvalidOperationException>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText changed |> ignore)
+    Assert.Contains(expected,error.Message)
 
 /// The source owner's exact receiving declarations and Some/None construction
 /// are checked through Composer's existing platform fixture, then published.
@@ -2866,6 +2986,7 @@ let private consumptionFixture prefix version transform =
     let catalog: Core.Types.WitnessArtifacts.Catalog =
         {
             Scope = scope
+            Emissions = []
             Activation = Core.Types.WitnessArtifacts.TargetModuleActivation
             Units = []
             Regions =

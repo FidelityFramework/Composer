@@ -10,6 +10,7 @@ open Alex.Dialects.Core.Types
 type SemanticScope = Alex.Correspondence.SemanticScope
 type Occurrence = Alex.Correspondence.Occurrence
 type EmittedDefinition = Alex.Correspondence.EmittedDefinition
+type WitnessEmission = Alex.Correspondence.WitnessEmission<Alex.Traversal.TransferTypes.TransferResult>
 
 /// Actual external-tool evidence for one stage of this compile invocation.
 /// These records describe solver-dependent checks, not Rocq certificates.
@@ -153,6 +154,9 @@ type RegionUnit =
 [<NoEquality; NoComparison>]
 type Catalog = {
     Scope: SemanticScope
+    /// Actual successful fresh witness occurrences. Retained operations do not
+    /// manufacture fresh result evidence for another checked graph or run.
+    Emissions: WitnessEmission list
     Activation: ActivationOwnership
     /// Complete aggregate inventory, including shared proof obligations.
     Units: Unit list

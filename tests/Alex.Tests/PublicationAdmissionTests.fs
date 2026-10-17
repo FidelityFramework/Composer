@@ -24,7 +24,7 @@ let private entry (revision: Fidelity.PSG.Revision) = revision.DeclarationRoots 
 let private accepted graph =
     let revision = publish graph
     match Transfer.transferWithCorrespondence revision (entry revision) (coeffects revision 64) with
-    | Result.Ok (operations, _, _) -> operations
+    | Result.Ok (operations, _, _, _) -> operations
     | Result.Error refusal -> failwith refusal.Reason
 
 let private refused original changed =

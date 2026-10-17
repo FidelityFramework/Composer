@@ -88,6 +88,7 @@ let private fixtureOver (change: Fidelity.PSG.Revision -> Fidelity.PSG.Revision)
     let graph = publish source |> change
     let position = Zipper.create graph (psg root) |> require "Missing fixture root" |> Zipper.down 0 |> require "Missing child"
     let accumulator = MLIRAccumulator.empty ()
+    accumulator.WitnessScope <- Some (beginWholeGraphWitness graph)
     let rootScope = ref (ScopeContext.root ())
     let visited = ref Set.empty
     let context: WitnessContext =
@@ -121,7 +122,7 @@ let ``selective region catalog requires exact current contract operations and oc
     let scope, rows, catalog = recorded ctx operations
     let region : Alex.Traversal.SelectiveTraversal.RegionOutput =
         { Region = ctx.Graph.Codata.WitnessSegmentation.Value.Regions.Head
-          Operations = operations; Definitions = rows; Reused = false }
+          Operations = operations; Definitions = rows; Emissions = []; Reused = false }
     let current = Catalog.withRegions [region] operations (text operations) [] catalog |> good
     Assert.Single current.Regions |> ignore
     let changedContract = { region with Region = { region.Region with Fingerprint = "stale" } }

@@ -87,6 +87,7 @@ let private witnessWith
             { Scope = witnessed.Scope; Source = sourceProof; Obligations = witnessed.Proof.Obligations
               Operations = witnessed.Proof.Operations; Text = witnessed.Proof.Text; Mlir = None }
         Core.WitnessArtifacts.createWithProof proof witnessed.Scope activation witnessed.Definitions witnessed.Operations witnessed.Text witnessed.WritableStorage
+        |> Result.bind (Core.WitnessArtifacts.withEmissions witnessed.Emissions)
         |> Result.bind (fun catalog ->
             if List.isEmpty regions then Ok catalog
             else Core.WitnessArtifacts.withRegions regions witnessed.Operations witnessed.Text witnessed.WritableStorage catalog)

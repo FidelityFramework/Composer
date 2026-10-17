@@ -471,6 +471,98 @@ let private writableRenderer (context: BackEndContext) (source: BackEndInput) op
         | _ -> refuse "the buffer/count actuals differ from their exact current source incidence"
     | _ -> refuse "an unsupported operation requested writable boundary realization"
 
+/// RFC3629-v1 is a trusted operational primitive over one private byte snapshot.
+/// Its finite state scan grants no range, allocation or memory-access authority.
+let private utf8Renderer (source: BackEndInput) operation =
+    let revision = source.Catalog |> Option.map (fun catalog -> Alex.Correspondence.graph catalog.Scope)
+                   |> Option.defaultWith (fun () -> invalidOp "Checked text lacks its current source catalog")
+    let refuse reason = invalidOp ("LLVM checked text: " + reason)
+    if not (OperationStructure.flatten source.Operations |> List.contains operation) then
+        refuse "intent differs from its original witnessed operation"
+    match operation with
+    | Utf8SnapshotRetire(site, snapshot) ->
+        match revision.Emission.Memory.Operations.TryFind site with
+        | Some(MemoryWitnessOperation.SnapshotRetirement witness)
+            when witness.Site = site && witness.Construction.Retirement = site
+                 && snapshot.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt revision witness.Construction.Snapshot ->
+            match witness.Allocation.Residence with
+            | MemoryResidence.Stack _ ->
+                sprintf "// checked-text snapshot %s retired logically at source %d; stack scope owns physical reclamation"
+                    (ssaToString snapshot.SSA) (NodeId.value site)
+            | _ -> refuse "retirement has no admitted source storage residence"
+        | _ -> refuse "retirement lacks its exact current source witness"
+    | Utf8Validate(site, snapshot, result) ->
+        let witness =
+            match revision.Emission.Memory.Operations.TryFind site with
+            | Some(MemoryWitnessOperation.Utf8Validation witness)
+                when witness.Site = site && witness.Construction.Validation = site
+                     && witness.Construction.Validator = "RFC3629-v1"
+                     && witness.Copy.Source = witness.Construction.Input && witness.Copy.Count = witness.Construction.Length
+                     && snapshot.Type = Alex.CodeGeneration.TypeMapping.representationType witness.SourceCarrier
+                     && result.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt revision site -> witness
+            | _ -> refuse "validation lacks its exact current source snapshot, named validator or boolean carrier"
+        if revision.Emission.Memory.ArrayCopies.TryFind witness.Copy.Site <> Some witness.Copy
+           || revision.Emission.Memory.Operations.TryFind witness.Allocation.Site <> Some(MemoryWitnessOperation.ArrayAllocation witness.Allocation) then
+            refuse "validation has no current independent snapshot copy and allocation"
+        let prefix = sprintf "%%__clef_utf8_%d_" (NodeId.value site)
+        let name role = prefix + role
+        let state value = name ("s" + string value)
+        let byte value = name ("b" + string value)
+        let bufferType = typeToString source.PointerBits snapshot.Type
+        let constants =
+            [ for value in 0..8 -> sprintf "%s = arith.constant %d : i8" (state value) value ]
+        let byteConstants =
+            [ 127; 128; 143; 159; 160; 191; 194; 223; 224; 225; 236; 237; 238; 239; 240; 241; 243; 244; 144 ]
+            |> List.map (fun value -> sprintf "%s = arith.constant %d : i8" (byte value) value)
+        let range role lower upper =
+            [ sprintf "%s = arith.cmpi uge, %s, %s : i8" (name (role + "_lo")) (name "byte") (byte lower)
+              sprintf "%s = arith.cmpi ule, %s, %s : i8" (name (role + "_hi")) (name "byte") (byte upper)
+              sprintf "%s = arith.andi %s, %s : i1" (name role) (name (role + "_lo")) (name (role + "_hi")) ]
+        let ranges =
+            [ "continuation",128,191; "lead2",194,223; "lead3a",225,236; "lead3b",238,239
+              "lead4",241,243; "afterE0",160,191; "afterED",128,159
+              "afterF0",144,191; "afterF4",128,143 ]
+            |> List.collect (fun (role, lower, upper) -> range role lower upper)
+        let leadSelections =
+            [ "lead2",1; "lead3a",2; "lead3b",2; "lead4",3; "isE0",4; "isED",5; "isF0",6; "isF4",7; "ascii",0 ]
+            |> List.mapi (fun index (condition, next) ->
+                sprintf "%s = arith.select %s, %s, %s : i8" (name ("leadChoice" + string index)) (name condition)
+                    (state next) (if index = 0 then state 8 else name ("leadChoice" + string (index - 1))))
+        let continuations =
+            [ 1,"continuation",0; 2,"continuation",1; 3,"continuation",2
+              4,"afterE0",1; 5,"afterED",1; 6,"afterF0",2; 7,"afterF4",2 ]
+            |> List.collect (fun (previous, condition, next) ->
+                [ sprintf "%s = arith.select %s, %s, %s : i8" (name ("next" + string previous)) (name condition) (state next) (state 8)
+                  sprintf "%s = arith.cmpi eq, %s, %s : i8" (name ("was" + string previous)) (name "state") (state previous)
+                  sprintf "%s = arith.select %s, %s, %s : i8" (name ("fold" + string previous)) (name ("was" + string previous))
+                      (name ("next" + string previous)) (if previous = 1 then name "fromStart" else name ("fold" + string (previous - 1))) ])
+        let body =
+            [ sprintf "%s = memref.load %s[%s] : %s" (name "byte") (ssaToString snapshot.SSA) (name "index") bufferType
+              sprintf "%s = arith.cmpi ule, %s, %s : i8" (name "ascii") (name "byte") (byte 127) ]
+            @ ranges
+            @ ([ "isE0",224; "isED",237; "isF0",240; "isF4",244 ] |> List.map (fun (role, value) ->
+                sprintf "%s = arith.cmpi eq, %s, %s : i8" (name role) (name "byte") (byte value)))
+            @ leadSelections
+            @ [ sprintf "%s = arith.cmpi eq, %s, %s : i8" (name "was0") (name "state") (state 0)
+                sprintf "%s = arith.select %s, %s, %s : i8" (name "fromStart") (name "was0") (name "leadChoice8") (state 8) ]
+            @ continuations
+            @ [ sprintf "scf.yield %s : i8" (name "fold7") ]
+        let resultOperation =
+            match result.Type with
+            | TInt(IntWidth 1) -> sprintf "%s = arith.andi %s, %s : i1" (ssaToString result.SSA) (name "valid") (name "valid")
+            | _ -> refuse "validation has no admitted settled boolean carrier"
+        constants @ byteConstants
+        @ [ sprintf "%s = arith.constant 0 : index" (name "zero")
+            sprintf "%s = arith.constant 1 : index" (name "one")
+            sprintf "%s = memref.dim %s, %s : %s" (name "length") (ssaToString snapshot.SSA) (name "zero") bufferType
+            sprintf "%s = scf.for %s = %s to %s step %s iter_args(%s = %s) -> (i8) {\n%s\n    }"
+                (name "final") (name "index") (name "zero") (name "length") (name "one") (name "state") (state 0)
+                (body |> List.map (fun line -> "      " + line) |> String.concat "\n")
+            sprintf "%s = arith.cmpi eq, %s, %s : i8" (name "valid") (name "final") (state 0)
+            resultOperation ]
+        |> String.concat "\n    "
+    | _ -> refuse "unsupported intent"
+
 /// Target-only composition. The caller supplies source validation before any
 /// unresolved access is realized; portable container grammar remains in Alex.
 let private renderOperations pointer moduleName mmioOperation resourceOperation operations =
@@ -482,6 +574,7 @@ let private renderOperations pointer moduleName mmioOperation resourceOperation 
             | ResourceImport _ | ResourceCall _ | ResourceOptionTag _ | ResourceOptionPayload _ | ResourceAlias _ -> resourceOperation operation
             | WritableBufferCall _ -> resourceOperation operation
             | OptionalEntryCall _ -> resourceOperation operation
+            | Utf8Validate _ | Utf8SnapshotRetire _ -> resourceOperation operation
             | MLIROp.FuncOp(BoundaryFuncDecl _) -> resourceOperation operation
             | MLIROp.MmioLoad(site, result, address, bits) ->
                 mmioOperation site bits true operation
@@ -554,6 +647,7 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
             | _ -> invalidOp "LLVM MMIO intent lacks its exact current source access account"
         let boundaryOperation operation =
             match operation with
+            | Utf8Validate _ | Utf8SnapshotRetire _ -> utf8Renderer source operation
             | OptionalEntryCall _ -> optionalEntryRenderer context source operation
             | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) when
                 revision.Emission.Boundary.Calls.Values |> Seq.exists (fun call ->

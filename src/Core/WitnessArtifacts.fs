@@ -789,7 +789,7 @@ let private createCore proof scope activation definitions operations text writab
           Startup = startup scope activation
           HasOpaqueTargetContent = operations |> List.exists (function MLIROp.RawMLIR _ -> true | _ -> false)
           ContentHash = contentHash text }
-    let catalog = { Scope = scope; Activation = activation; Units = [unit]; Regions = []; Proof = proof }
+    let catalog = { Scope = scope; Emissions = []; Activation = activation; Units = [unit]; Regions = []; Proof = proof }
     validate scope operations text writable catalog |> Result.map (fun () -> catalog)
 
 let create scope activation definitions operations text writable =
@@ -797,6 +797,14 @@ let create scope activation definitions operations text writable =
 
 let createWithProof proof scope activation definitions operations text writable =
     createCore (Some proof) scope activation definitions operations text writable
+
+/// Preserve fresh witness results at their actual checked occurrences. A
+/// consumer requiring these rows must still check its typed operation incidence.
+let withEmissions emissions (catalog: Catalog) =
+    emissions
+    |> List.fold (fun state (emission: WitnessEmission) ->
+        state |> Result.bind (fun () -> validateOccurrence catalog.Scope emission.Occurrence)) (Ok ())
+    |> Result.map (fun () -> { catalog with Emissions = emissions })
 
 /// Attach the exact source-authored partition after the complete aggregate has
 /// passed its existing ABI, storage, symbol, occurrence and proof checks.
