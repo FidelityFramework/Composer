@@ -1205,33 +1205,32 @@ let ``guarded writable prefix refuses an unowned physical pointer exposure`` () 
         Assert.Contains("Writable prefix pointer escaped its exact source stack scope and access inventory.", reason)
     | Ok _ -> failwith "Unowned prefix address exposure retained current artifact authority"
 
-[<Fact>]
-let ``guarded writable prefix refuses a changed physical copy bound`` () =
-    let plan, directory, text, observed = writablePrefixLowered[1024].Value
+[<Theory>]
+[<InlineData(1)>]
+[<InlineData(3)>]
+[<InlineData(1024)>]
+let ``guarded writable prefix refuses a changed physical copy bound`` count =
+    let plan, directory, text, _ = writablePrefixLowered[count].Value
 
     let regex pattern =
         System.Text.RegularExpressions.Regex.Matches(text, pattern)
         |> Seq.cast<System.Text.RegularExpressions.Match>
         |> Assert.Single
 
-    let native =
+    let allocation = regex @"(?m)^\s*%\w+ = alloca i8, i64 (?<count>%\w+), align 1\s*$"
+    let extent =
         regex (
-            @"(?m)^\s*(?<value>%\w+) = call i64 @"
-            + System.Text.RegularExpressions.Regex.Escape observed.Symbol
-            + @"\("
-        )
-
-    let logical =
-        regex (
-            @"(?m)^\s*(?<value>%\w+) = trunc i64 "
-            + System.Text.RegularExpressions.Regex.Escape native.Groups["value"].Value
-            + @" to i32\s*$"
+            @"(?m)^\s*"
+            + System.Text.RegularExpressions.Regex.Escape allocation.Groups["count"].Value
+            + @" = zext i(?<bits>\d+) (?<value>%\w+) to i64\s*$"
         )
 
     let guard =
         regex (
-            @"icmp ult i32 %\w+, "
-            + System.Text.RegularExpressions.Regex.Escape logical.Groups["value"].Value
+            @"icmp ult i"
+            + extent.Groups["bits"].Value
+            + @" %\w+, "
+            + System.Text.RegularExpressions.Regex.Escape extent.Groups["value"].Value
             + @"\b"
         )
 
