@@ -535,6 +535,44 @@ let internal withConsumedClaims (catalog: Catalog) =
 
 /// Tool pins arrive at backend admission, after the existing fresh MLIR check.
 /// This derives a key account; it grants no discharge or persistent authority.
+let internal validateMemoryClaimSupport (revision: Revision) (commonMembers: Set<NodeId>) citizen
+        (info: ObligationInfo) (groups: NodeId list list) =
+    let returned =
+        revision.Emission.Memory.Operations.Values |> Seq.choose(function
+            | MemoryWitnessOperation.Utf8Validation row -> row.Construction.Returned
+            | _ -> None) |> Seq.toList
+    let uniqueCurrent =
+        (returned |> List.groupBy _.Capacity |> List.forall(fun (_,rows) -> rows.Length=1)) &&
+        (returned |> List.forall(fun life -> revision.CurrentClaims.ContainsKey life.Capacity))
+    let ground =
+        match info.Body with
+        | ObligationBody.ContinuationLayout _ | ObligationBody.CapacityFits _
+        | ObligationBody.IntegerRepresentationCoverage _ -> true
+        | _ -> false
+    let supported =
+        if not uniqueCurrent || not ground || groups.IsEmpty || (groups |> List.exists List.isEmpty) then false
+        else
+            match returned |> List.filter(fun life -> life.Capacity=citizen) with
+            | [] -> groups |> List.forall(fun nodes -> commonMembers.Contains nodes.Head)
+            | [life] ->
+                let applications = groups |> List.filter(fun nodes -> nodes.Head=life.Application)
+                let identities =
+                    [life.Application;life.Callee;life.Declaration;life.Implementation;life.Argument;life.Formal
+                     life.Body;life.Caller;life.Actual;life.Elimination;life.SomeUse;life.NoneUse
+                     life.SomeBackingRetirement;life.SomeCarrierRetirement;life.NoneCarrierRetirement
+                     life.Platform;life.Space] @ life.Uses |> Set.ofList
+                let external = groups |> List.filter(fun nodes -> nodes.Head<>life.Application)
+                let withinLifetime = external |> List.forall(List.forall identities.Contains)
+                (match info.Body with ObligationBody.CapacityFits(maximum,_) -> maximum=life.MaximumLiveBytes | _ -> false) &&
+                commonMembers.Contains life.Application && withinLifetime &&
+                (match applications with
+                 | [nodes] -> [life.Platform;life.Space;life.SomeBackingRetirement;life.SomeCarrierRetirement;life.NoneCarrierRetirement]
+                              |> List.forall(fun node -> List.contains node nodes)
+                 | _ -> false)
+            | _ -> false
+    if supported then Ok ()
+    else Error "Witness checked-text consumption: memory claim lost its exact current ground body or ordered source support"
+
 let internal finalizeConsumedProofsWithMemoryClaims (required: ObligationInfo list)
         (consumed: ObligationInfo list) (catalog: Catalog) =
     let memoryClaims () =
@@ -552,15 +590,8 @@ let internal finalizeConsumedProofsWithMemoryClaims (required: ObligationInfo li
                     let current = revision.CurrentClaims |> Map.toList |> List.filter (fun (_, held) -> held.Id = info.Id)
                     match current with
                     | [citizen, held] when held = info && List.contains info revision.Obligations ->
-                        let ground =
-                            match info.Body with
-                            | ObligationBody.ContinuationLayout _ | ObligationBody.CapacityFits _
-                            | ObligationBody.IntegerRepresentationCoverage _ -> true
-                            | _ -> false
                         match revision.ObligationSources.TryFind citizen with
-                        | Some groups when
-                            ground && not groups.IsEmpty && (groups |> List.forall (fun nodes ->
-                                not nodes.IsEmpty && common.Head.Region.Members.Contains nodes.Head)) ->
+                        | Some groups when validateMemoryClaimSupport revision common.Head.Region.Members citizen info groups |> Result.isOk ->
                             let participants = groups |> List.collect (fun nodes ->
                                 nodes |> List.mapi (fun ordinal node ->
                                     { Node = node; Role = if ordinal = 0 then ParticipantRole.Site else ParticipantRole.Source

@@ -239,6 +239,12 @@ let internal validateOptionalEntryObservedClaims (source: SourceProofReceipt)
         Ok ()
     with error -> Error error.Message
 
+let internal validateMemoryExtentCensus (operationSites: Set<NodeId>) (extentSites: Set<NodeId>)
+        (usedCounts: Set<NodeId>) (memorySites: Set<NodeId>) checkedText =
+    require (operationSites=Set.union usedCounts memorySites &&
+             (if checkedText then Set.isSubset extentSites memorySites else extentSites=usedCounts))
+        "Unsupported required artifact family: memory extents outside bounded writes"
+
 /// Inventory checks read published aliases/formals and exact typed operations.
 /// They do not follow source syntax to discover a replacement source meaning.
 let prepare (input: BackEndInput) : Result<Plan,string> =
@@ -288,6 +294,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 | MemoryWitnessOperation.StringView _ -> Some "constructed string snapshot and byte view"
                 | MemoryWitnessOperation.Utf8Validation _ -> Some "checked-text validator snapshot correspondence"
                 | MemoryWitnessOperation.SnapshotRetirement _ -> Some "checked-text snapshot retirement correspondence"
+                | MemoryWitnessOperation.CheckedResultRetirement _ -> Some "returned checked-text exact caller retirement correspondence"
                 | MemoryWitnessOperation.ConstructedValue _ -> Some "source-owned native constructed-value allocation correspondence"
             if not (memorySites.Contains site) then
                 unsupported |> Option.iter (fun family -> invalidOp (sprintf "Unsupported required artifact memory operation at %d: %s" (NodeId.value site) family))
@@ -412,10 +419,8 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let usedViews = boundary.IntrinsicWrites.Values |> Seq.map _.Buffer |> Set.ofSeq
         require (usedViews=Set.ofSeq boundary.ByteViews.Keys) "Unsupported required artifact family: byte views used outside bounded writes"
         let usedCounts = boundary.IntrinsicWrites.Values |> Seq.map _.Count |> Set.ofSeq
-        require (Set.ofSeq memory.Operations.Keys=Set.union usedCounts memorySites
-                 && (if checkedText.IsSome then Set.isSubset (Set.ofSeq boundary.StringExtents.Keys) memorySites
-                     else Set.ofSeq boundary.StringExtents.Keys=usedCounts))
-            "Unsupported required artifact family: memory extents outside bounded writes"
+        validateMemoryExtentCensus (Set.ofSeq memory.Operations.Keys) (Set.ofSeq boundary.StringExtents.Keys)
+            usedCounts memorySites checkedText.IsSome
         // An empty source claim inventory cannot authorize residual legacy
         // memory operations. Account for every typed memory instruction, even
         // when the graph has no pool, before permitting artifact extraction.
@@ -1215,6 +1220,27 @@ let encodeReceipt (value: ArtifactReceipt) =
                              "PayloadStore",J.optional J.integer checkedText.PayloadStore;"PayloadRead",J.optional J.integer checkedText.PayloadRead
                              "OutcomeAllocations",J.list J.integer checkedText.OutcomeAllocations
                              "TagStores",J.list J.integer checkedText.TagStores;"TagReads",J.list J.integer checkedText.TagReads
+                             "Returned",J.optional (fun (returned:EnvironmentArtifacts.CheckedTextReturnedEvidence) ->
+                                 J.object ["SourceApplication",J.integer returned.SourceApplication
+                                           "SourceActual",J.integer returned.SourceActual
+                                           "SourceImplementation",J.integer returned.SourceImplementation
+                                           "SourceCaller",J.integer returned.SourceCaller
+                                           "SourceSomeUse",J.integer returned.SourceSomeUse
+                                           "SourceNoneUse",J.integer returned.SourceNoneUse
+                                           "SourceSomeBackingRetirement",J.integer returned.SourceSomeBackingRetirement
+                                           "SourceSomeCarrierRetirement",J.integer returned.SourceSomeCarrierRetirement
+                                           "SourceNoneCarrierRetirement",J.integer returned.SourceNoneCarrierRetirement
+                                           "Caller",J.text returned.Caller;"Call",J.integer returned.Call
+                                           "HelperReturn",J.integer returned.HelperReturn
+                                           "SnapshotPhysicalBytes",J.int64 returned.SnapshotPhysicalBytes
+                                           "CarrierPhysicalBytes",J.list J.int64 returned.CarrierPhysicalBytes
+                                           "LogicalMaximumLiveBytes",J.int64 returned.LogicalMaximumLiveBytes
+                                           "DeclaredCapacity",J.int64 returned.DeclaredCapacity
+                                           "MaximumPhysicalRequestedBytes",J.int64 returned.MaximumPhysicalRequestedBytes
+                                           "HelperFailureFree",J.integer returned.HelperFailureFree
+                                           "SomeBackingFree",J.integer returned.SomeBackingFree
+                                           "SomeCarrierFree",J.integer returned.SomeCarrierFree
+                                           "NoneCarrierFree",J.integer returned.NoneCarrierFree]) checkedText.Returned
                              "ClosedPointers",J.boolean checkedText.ClosedPointers
                              "CheckerSha256",J.text checkedText.CheckerSha256;"ObserverLibrarySha256",J.text checkedText.ObserverLibrarySha256]) value.CheckedTexts
                "WritableEnvironments", J.array environment value.WritableEnvironments
@@ -1419,7 +1445,9 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                            "Rocq kernel, selected executable and installed Stdlib; foreign extents are byte-accounted, not source-proved"
                            "Current graph-object publication identity; no accepted-source-revision or deeply frozen checker-cell claim"|]}
         let receipt =
-            if plan.CheckedText.IsSome then
+            if plan.CheckedText |> Option.exists EnvironmentArtifacts.checkedTextReturned then
+                {receipt with Scope="Linux AMD64 ELF returned checked byte snapshots and native value-option outcomes; current source/typed/pre-inlining linker-input call, descriptor, allocation, copy, scan-bound, scalar-before-release and complete branch retirement correspondence, named trusted RFC3629 validator and conditional allocator runtime, and complete selected-section byte accounting; no allocation-success or instruction-equivalence theorem or durable reuse"}
+            elif plan.CheckedText.IsSome then
                 {receipt with Scope="Linux AMD64 ELF local checked byte snapshots and native value-option outcomes; current source/typed/linker-input allocation, copy, independent scan-bound and tag/payload correspondence, named trusted RFC3629 validator, and complete selected-section byte accounting; no instruction-equivalence theorem or durable reuse"}
             elif not plan.OptionalAbsences.IsEmpty then
                 {receipt with Scope="Linux AMD64 ELF optional native entries; exact per-use source and MLIR receipts, independent absence promises and direct native-null receiving operands, with current linker-input correspondence and complete selected-section byte accounting; no foreign functionhood or durable reuse"}
@@ -1434,7 +1462,10 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                 let assumptions =
                     Array.append receipt.Assumptions
                         [|"RFC3629-v1 finite runtime byte-state validation is a trusted operational primitive over the exact private snapshot; it supplies no bounds, memory, solver certificate or Tier 3 completeness theorem"
-                          "Checked native outcomes consume source-issued local stack allocation and complete use/lifetime accounts; selected-backend allocation and lowering semantics remain trusted, with no escaping-value or heap permission"|]
+                          if plan.CheckedText |> Option.exists EnvironmentArtifacts.checkedTextReturned then
+                              "memref.alloc/dealloc, as realized by the selected lowering and libc malloc/free runtime, return a region valid for the requested positive size and alignment, or the run falls outside the guarantee; out-of-memory behaviour and allocation success are not modelled; logical source capacity does not include physical alignment over-allocation"
+                          else
+                              "Checked native outcomes consume source-issued local stack allocation and complete use/lifetime accounts; selected-backend allocation and lowering semantics remain trusted, with no escaping-value or heap permission"|]
                 {receipt with Assumptions=assumptions}
         File.WriteAllText(Path.Combine(directory,"artifact-receipt.json"), receipt |> encodeReceipt |> J.pretty)
         Ok receipt

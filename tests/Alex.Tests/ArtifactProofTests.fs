@@ -1049,10 +1049,9 @@ let ``checked text requires its exact current physical occurrence result`` defec
     let error = Assert.Throws<InvalidOperationException>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText changed |> ignore)
     Assert.Contains(expected,error.Message)
 
-let private withOneByteCheckedText value action =
-    let _,input = checkProgram (sprintf "    let bytes = [| %d |]\n    let result = String.tryFromBytes bytes\n    match result with\n    | ValueSome text -> 7\n    | ValueNone -> 17\n" value)
+let private withCheckedTextLowering name input action =
     let plan = BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText input |> Option.defaultWith(fun () -> failwith "Missing checked-text plan")
-    let directory=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../artifacts/ffi-utf8-20261016/single-byte-tests",Guid.NewGuid().ToString("N")))
+    let directory=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../artifacts/ffi-utf8-20261016",name,Guid.NewGuid().ToString("N")))
     Directory.CreateDirectory directory |> ignore
     try
         let mlir,llvm = Path.Combine(directory,"input.mlir"),Path.Combine(directory,"input.ll")
@@ -1070,6 +1069,326 @@ let private withOneByteCheckedText value action =
         let text=File.ReadAllText llvm
         action plan text assemble
     finally Directory.Delete(directory,true)
+
+let private withOneByteCheckedText value action =
+    let _,input = checkProgram (sprintf "    let bytes = [| %d |]\n    let result = String.tryFromBytes bytes\n    match result with\n    | ValueSome text -> 7\n    | ValueNone -> 17\n" value)
+    withCheckedTextLowering "single-byte-tests" input action
+
+// Permission is read from an actual project by its existing source owner. The
+// fixture never constructs the private path/hash/policy permission tuple.
+let private withReturnedCheckedText bytes action =
+    let directory=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../artifacts/ffi-utf8-20261016/returned-consumer/tests",Guid.NewGuid().ToString("N")))
+    Directory.CreateDirectory directory |> ignore
+    let platform="""module CheckedAuthority
+type WidthDeclaration = { Name: string; Bits: int }
+type Representation = { Name: string; Capability: string; Family: string; Bits: int; MinMagnitude: string; MaxMagnitude: string; Boundary: string }
+type TargetCore = { Arch: string; Os: string; Runtime: string; Triple: string; Widths: WidthDeclaration array; Representations: Representation array }
+type MemorySpace = { Name: string; Kind: string; Capacity: int; Alignment: int; Granularity: int; Growth: string; Access: string; Base: int option }
+type ProgramLifetimeSpaces = { Immutable: string; Mutable: string option }
+type PlatformDescription = { Id: string; Core: TargetCore option; Spaces: MemorySpace array; ProgramLifetime: ProgramLifetimeSpaces option }
+let rodata = { Name="rodata"; Kind="rodata"; Capacity=4096; Alignment=16; Granularity=16; Growth="fixed"; Access="r"; Base=None }
+let stack = { Name="stack"; Kind="stack"; Capacity=4096; Alignment=16; Granularity=16; Growth="down"; Access="rw"; Base=None }
+let heap = { Name="checked-heap"; Kind="heap"; Capacity=4096; Alignment=16; Granularity=16; Growth="dynamic"; Access="rw"; Base=None }
+let description = { Id="checked-return-test"
+                    Core=Some { Arch="x86_64"; Os="linux"; Runtime="libc"; Triple="x86_64-unknown-linux-gnu"; Widths=[| { Name="Pointer"; Bits=64 }; { Name="Register"; Bits=64 } |]; Representations=[| { Name="octet"; Capability="native"; Family="uint"; Bits=8; MinMagnitude="0"; MaxMagnitude="255"; Boundary="wrap" }; { Name="signed32"; Capability="native"; Family="int"; Bits=32; MinMagnitude="-2147483648"; MaxMagnitude="2147483647"; Boundary="wrap" }; { Name="signed64"; Capability="native"; Family="int"; Bits=64; MinMagnitude="-9223372036854775808"; MaxMagnitude="9223372036854775807"; Boundary="wrap" }; { Name="unsigned32"; Capability="native"; Family="uint"; Bits=32; MinMagnitude="0"; MaxMagnitude="4294967295"; Boundary="wrap" }; { Name="unsigned64"; Capability="native"; Family="uint"; Bits=64; MinMagnitude="0"; MaxMagnitude="18446744073709551615"; Boundary="wrap" } |] }
+                    Spaces=[| rodata; stack; heap |]; ProgramLifetime=Some { Immutable="rodata"; Mutable=None } }
+"""
+    let project="""[package]
+name="ReturnedCheckedText"
+version="0.1.0"
+[compilation]
+target="cpu"
+memory_model="standard"
+[build]
+output_kind="console"
+sources=["Platform.clef", "Main.clef"]
+[platform]
+description="CheckedAuthority.description"
+runtime_model="libc"
+os="linux"
+arch="x86_64"
+[link]
+libraries=["c"]
+"""
+    try
+        File.WriteAllText(Path.Combine(directory,"Platform.clef"),platform)
+        File.WriteAllText(Path.Combine(directory,"Main.clef"),sprintf "module ReturnedCheckedText\nlet checked () = String.tryFromBytes [| %s |]\n[<EntryPoint>]\nlet main _ =\n    match checked () with\n    | ValueSome text -> String.length text\n    | ValueNone -> 17\n" bytes)
+        let path=Path.Combine(directory,"ReturnedCheckedText.fidproj")
+        File.WriteAllText(path,project)
+        let checkedProject=Clef.Compiler.Project.ProjectChecker.checkProject path |> good
+        Assert.False(Clef.Compiler.NativeService.hasErrors checkedProject.CheckResult,sprintf "%A" checkedProject.CheckResult.Diagnostics)
+        let input=witness checkedProject.CheckResult.Graph
+        withCheckedTextLowering "returned-consumer/lowering" input (fun plan text assemble -> action input plan text assemble)
+    finally Directory.Delete(directory,true)
+
+let private returnedMemoryConsumption = lazy (
+    withReturnedCheckedText "65; 0; 66" (fun original _ _ _ ->
+        let source=original.Catalog.Value.Proof.Value.Source.Value
+        let selected=Core.Witnessing.witnessSelective source.Revision Core.Types.Dialects.CPU None Set.empty (Some source) None
+                     |> Result.mapError _.Reason |> good
+        let input=selected.Outcome.Input
+        let catalog=input.Catalog.Value
+        let proof=catalog.Proof.Value
+        let mlir=Core.ProofDispatch.dischargeMlir proof None |> good
+        {input with Catalog=Some {catalog with Proof=Some {proof with Mlir=Some mlir}}}))
+
+[<Fact>]
+let ``returned checked text selective compilation retains all current memory claims and external support`` () =
+    let input=returnedMemoryConsumption.Value
+    let catalog=input.Catalog.Value
+    let revision=Alex.Correspondence.graph catalog.Scope
+    let life=revision.Emission.Memory.Operations.Values |> Seq.choose(function
+        | Fidelity.PSG.MemoryWitnessOperation.Utf8Validation row -> row.Construction.Returned
+        | _ -> None) |> Assert.Single
+    let info=revision.CurrentClaims[life.Capacity]
+    let groups=revision.ObligationSources[life.Capacity]
+    let common=catalog.Regions |> List.filter(fun row -> row.Region.Flavor=Fidelity.PSG.WitnessRegionKind.Common) |> Assert.Single
+    Assert.Contains(groups,fun nodes -> not(common.Region.Members.Contains nodes.Head))
+    Assert.Single(groups |> List.filter(fun nodes -> nodes.Head=life.Application)) |> ignore
+    let required,consumed=BackEnd.LLVM.ArtifactProof.checkedTextConsumption input |> good
+    Assert.Equal(11,required.Length)
+    let directory=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../artifacts/ffi-utf8-20261016/returned-consumer/selective",Guid.NewGuid().ToString("N")))
+    Directory.CreateDirectory directory |> ignore
+    let output=Path.Combine(directory,"returned")
+    let ctx={(context output) with IntermediatesDir=Some(Path.Combine(directory,"regions"));ExternLibraries=Set.singleton "c"}
+    let compiled=BackEnd.LLVM.IncrementalRegions.compile None input ctx |> good
+    match compiled.Artifact with
+    | NativeBinary path -> Assert.Equal(output,path);Assert.True(File.Exists path)
+    | other -> failwithf "Returned fixture did not compile to a verified artifact: %A" other
+    let object=compiled.Objects |> List.filter(fun row -> row.Identity=common.Region.Identity) |> Assert.Single
+    Assert.Equal(11,object.Proofs.Length)
+    let finalized=Core.WitnessArtifacts.finalizeConsumedProofsWithMemoryClaims required consumed catalog |> good
+    Assert.Equal<Core.Types.WitnessArtifacts.ProofConsumption list>(finalized[common.Region.Identity],object.Proofs)
+    let combined=object.Proofs |> List.filter(fun row -> row.Claim.Identity=info.Id) |> Assert.Single
+    Assert.False(combined.Claim.Reusable)
+    Assert.Matches("^[A-Fa-f0-9]{64}$",combined.Validity)
+    let expected=groups |> List.collect(fun nodes -> nodes |> List.mapi(fun ordinal node ->
+        node,(if ordinal=0 then Fidelity.PSG.ParticipantRole.Site else Fidelity.PSG.ParticipantRole.Source),ordinal,nodes.Head))
+    let actual=combined.Claim.Participants |> List.map(fun row -> row.Node,row.Role,row.Ordinal,row.Group)
+    Assert.Equal<(Fidelity.PSG.NodeId*Fidelity.PSG.ParticipantRole*int*Fidelity.PSG.NodeId) list>(expected,actual)
+    let evidence=Directory.GetDirectories(directory,"returned.proof-*") |> Assert.Single
+    Assert.True(File.Exists(Path.Combine(evidence,"MemoryMap.vo")))
+    let receipt=J.parse(File.ReadAllText(Path.Combine(evidence,"artifact-receipt.json")))
+    for stage in ["SourceEvidence";"MlirEvidence"] do
+        let outcomes=receipt |> J.field stage |> J.field "Outcomes" |> J.asArray
+        for claim in required do
+            let outcome=outcomes |> List.filter(fun row -> (row |> J.field "Anchor" |> J.asText)=claim.Id) |> Assert.Single
+            Assert.Equal("unsat",outcome |> J.field "Verdict" |> J.asText)
+    printfn "RETURNED_SELECTIVE_EVIDENCE %s %s %s" directory compiled.ManifestPath info.Id
+
+[<Theory>]
+[<InlineData("local-static")>]
+[<InlineData("missing-application")>]
+[<InlineData("unrelated-support")>]
+[<InlineData("outside-common")>]
+[<InlineData("different-capacity")>]
+let ``returned checked text consumption refuses source support outside its exact published lifetime`` defect =
+    let input=returnedMemoryConsumption.Value
+    let catalog=input.Catalog.Value
+    let revision=Alex.Correspondence.graph catalog.Scope
+    let construction =
+        revision.Emission.Memory.Operations.Values
+        |> Seq.choose(function
+            | Fidelity.PSG.MemoryWitnessOperation.Utf8Validation row -> Some row.Construction
+            | _ -> None)
+        |> Assert.Single
+    let life=construction.Returned.Value
+    let common=catalog.Regions |> List.filter(fun row -> row.Region.Flavor=Fidelity.PSG.WitnessRegionKind.Common) |> Assert.Single
+    let info=revision.CurrentClaims[life.Capacity]
+    let groups=revision.ObligationSources[life.Capacity]
+    let required,_=BackEnd.LLVM.ArtifactProof.checkedTextConsumption input |> good
+    let otherCitizen,other =
+        revision.CurrentClaims
+        |> Map.toList
+        |> List.filter(fun (citizen,claim) ->
+            citizen<>life.Capacity && List.contains claim required &&
+            (match claim.Body with Fidelity.PSG.ObligationBody.CapacityFits _ -> true | _ -> false))
+        |> List.head
+    let revision,members,citizen,claim,support=
+        match defect with
+        | "local-static" -> revision,common.Region.Members,otherCitizen,other,revision.ObligationSources[otherCitizen]@[[life.Space]]
+        | "missing-application" -> revision,common.Region.Members,life.Capacity,info,(groups |> List.filter(fun nodes -> nodes.Head<>life.Application))
+        | "unrelated-support" ->
+            Assert.True(common.Region.Members.Contains construction.Input)
+            Assert.DoesNotContain<Fidelity.PSG.NodeId>(construction.Input,List.concat groups)
+            revision,common.Region.Members,life.Capacity,info,groups@[[construction.Input]]
+        | "outside-common" -> revision,common.Region.Members.Remove life.Application,life.Capacity,info,groups
+        | _ ->
+            let wrong={other with Body=info.Body}
+            {revision with CurrentClaims=revision.CurrentClaims.Add(otherCitizen,wrong)},common.Region.Members,otherCitizen,wrong,groups
+    // Pure support gate over the one shared current capture. No fabricated
+    // graph discharge, target permission or native artifact is introduced.
+    match Core.WitnessArtifacts.validateMemoryClaimSupport revision members citizen claim support with
+    | Error reason -> Assert.Equal("Witness checked-text consumption: memory claim lost its exact current ground body or ordered source support",reason)
+    | Ok () -> failwithf "Returned support tamper accepted: %s" defect
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``returned checked text artifact admission separates claims and exact memory extents`` unsupported =
+    withReturnedCheckedText "65; 0; 66" (fun input checkedText _ _ ->
+        BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+        if unsupported then
+            let revision=Alex.Correspondence.graph input.Catalog.Value.Scope
+            let memory=revision.Emission.Memory
+            let extent=memory.Operations.Values |> Seq.choose(function
+                | Fidelity.PSG.MemoryWitnessOperation.BufferExtent row -> Some row
+                | _ -> None) |> Assert.Single
+            let lifetime=memory.Operations.Values |> Seq.choose(function
+                | Fidelity.PSG.MemoryWitnessOperation.Utf8Validation row -> row.Construction.Returned
+                | _ -> None) |> Assert.Single
+            let sites=BackEnd.LLVM.EnvironmentArtifacts.checkedTextSites checkedText
+            Assert.False(sites.Contains lifetime.NoneUse)
+            // Controlled census input only: never publish this extra row or
+            // manufacture a proof/current revision for the altered map.
+            let extra=Fidelity.PSG.MemoryWitnessOperation.BufferExtent {extent with Site=lifetime.NoneUse}
+            let operations=memory.Operations.Add(lifetime.NoneUse,extra)
+            let error=Assert.Throws<InvalidOperationException>(fun () ->
+                BackEnd.LLVM.ArtifactProof.validateMemoryExtentCensus (Set.ofSeq operations.Keys)
+                    (Set.ofSeq revision.Emission.Boundary.StringExtents.Keys) Set.empty sites true)
+            Assert.Equal("Unsupported required artifact family: memory extents outside bounded writes",error.Message))
+
+[<Theory>]
+[<InlineData("65; 0; 66")>]
+[<InlineData("0")>]
+[<InlineData("128")>]
+let ``returned checked text composes exact helper descriptors and ordered caller retirement`` bytes =
+    withReturnedCheckedText bytes (fun _ plan text assemble ->
+        let evidence=BackEnd.LLVM.EnvironmentArtifacts.verifyCheckedTextBitcode (assemble "normal" text) plan |> good
+        let returned=evidence.Returned |> Option.defaultWith(fun () -> failwith "Missing returned descriptor and cleanup evidence")
+        Assert.NotEqual<string>(evidence.Function,returned.Caller)
+        Assert.Equal(2,returned.CarrierPhysicalBytes.Length)
+        Assert.True(returned.MaximumPhysicalRequestedBytes<=returned.DeclaredCapacity)
+        Assert.Equal(evidence.Count+int64 evidence.OutcomeBytes,returned.LogicalMaximumLiveBytes))
+
+[<Theory>]
+[<InlineData("missing")>]
+[<InlineData("different-descriptor")>]
+let ``returned checked text refuses withdrawn or rebound caller carrier cleanup`` defect =
+    withReturnedCheckedText "65; 0; 66" (fun input _ _ _ ->
+        let catalog=input.Catalog.Value
+        let revision=Alex.Correspondence.graph catalog.Scope
+        let construction=
+            revision.Emission.Memory.Operations.Values
+            |> Seq.choose(function Fidelity.PSG.MemoryWitnessOperation.Utf8Validation row -> Some row.Construction | _ -> None)
+            |> Assert.Single
+        let lifetime=construction.Returned.Value
+        let cleanup=catalog.Emissions |> List.filter(fun row -> row.Occurrence.Focus.Id=lifetime.SomeCarrierRetirement) |> Assert.Single
+        let backing=revision.Emission.Memory.Operations[lifetime.SomeUse]
+        let value=
+            match backing with
+            | Fidelity.PSG.MemoryWitnessOperation.BufferExtent row -> row.Source
+            | _ -> failwith "Returned scalar source is not its exact payload length"
+        let backingValue=
+            let row=catalog.Emissions |> List.filter(fun row -> row.Occurrence.Focus.Id=value) |> Assert.Single
+            match row.Result with
+            | Alex.Traversal.TransferTypes.TRValue value -> value
+            | _ -> failwith "Missing exact payload descriptor"
+        let changed=
+            if defect="missing" then {cleanup with InlineOps=[];TopLevelOps=[]}
+            else
+                let rebound=function
+                    | MLIROp.MemRefOp(MemRefOp.Dealloc _) -> MLIROp.MemRefOp(MemRefOp.Dealloc(backingValue.SSA,backingValue.Type))
+                    | operation -> operation
+                {cleanup with InlineOps=List.map rebound cleanup.InlineOps;TopLevelOps=List.map rebound cleanup.TopLevelOps}
+        let emissions=catalog.Emissions |> List.map(fun row -> if row.Occurrence.Focus.Id=lifetime.SomeCarrierRetirement then changed else row)
+        let altered={input with Catalog=Some {catalog with Emissions=emissions}}
+        let error=Assert.Throws<InvalidOperationException>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText altered |> ignore)
+        Assert.Contains("Checked text returned cleanup lost its exact assigned descriptor.",error.Message))
+
+[<Theory>]
+[<InlineData("helper-free", "returned helper lost its unique failure snapshot free")>]
+[<InlineData("backing-free", "returned caller changed its complete free inventory")>]
+[<InlineData("early-carrier", "cleanup does not follow scalar extraction")>]
+[<InlineData("late-scalar", "cleanup does not follow scalar extraction")>]
+[<InlineData("aligned-carrier", "lost its exact allocated carrier frees")>]
+[<InlineData("none-backing", "returned helper lost its unique snapshot descriptor store")>]
+[<InlineData("none-early-free", "carrier use does not precede its arm retirement")>]
+let ``returned checked text refuses compiled descriptor and retirement mutations`` defect expected =
+    withReturnedCheckedText "65; 0; 66" (fun _ plan text assemble ->
+        let normal=BackEnd.LLVM.EnvironmentArtifacts.verifyCheckedTextBitcode (assemble "normal" text) plan |> good
+        let returned=normal.Returned.Value
+        let matches pattern text=System.Text.RegularExpressions.Regex.Matches(text,pattern) |> Seq.cast<System.Text.RegularExpressions.Match> |> Seq.toList
+        let body symbol=
+            matches ("(?m)^define [^\\n]*@"+System.Text.RegularExpressions.Regex.Escape(symbol)+"\\([^\\n]*\\) \\{(?<body>[\\s\\S]*?)^}") text |> Assert.Single
+            |> fun found -> found.Groups["body"]
+        let helper,caller=body normal.Function,body returned.Caller
+        // Numbered LLVM locals cannot move across one another. Name the
+        // actual caller values and labels before changing instruction order.
+        let callerText=
+            if defect="early-carrier" || defect="late-scalar" || defect="none-early-free" then
+                System.Text.RegularExpressions.Regex.Replace(caller.Value,@"%([0-9]+)","%retirement_source_$1")
+                |> fun text -> System.Text.RegularExpressions.Regex.Replace(text,@"(?m)^([0-9]+):","retirement_source_$1:")
+            else caller.Value
+        if callerText<>caller.Value then
+            BackEnd.LLVM.EnvironmentArtifacts.verifyCheckedTextBitcode
+                (assemble "renamed-control" (text.Replace(caller.Value,callerText))) plan |> good |> ignore
+        let freePattern="(?m)^  call void @free\\(ptr (?<pointer>%[A-Za-z0-9._]+)\\)\\r?\\n"
+        let helperFree=matches freePattern helper.Value |> Assert.Single
+        let callerFrees=matches freePattern callerText
+        Assert.Equal(3,callerFrees.Length)
+        let roles=["backing",returned.SomeBackingFree;"some-carrier",returned.SomeCarrierFree;"none-carrier",returned.NoneCarrierFree] |> List.sortBy snd
+        let frees=List.zip (List.map fst roles) callerFrees |> Map.ofList
+        let definition operand source=
+            matches ("(?m)^  "+System.Text.RegularExpressions.Regex.Escape(operand)+" = [^\\n]*\\r?\\n") source |> Assert.Single
+        let field aggregate index name=
+            sprintf "  %s = extractvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s, %s\n" name aggregate index
+        let operand (row:System.Text.RegularExpressions.Match)=row.Groups["pointer"].Value
+        let aggregate (row:System.Text.RegularExpressions.Match)=
+            matches @" (?<aggregate>%[A-Za-z0-9._]+), 0\r?\n$" row.Value |> Assert.Single |> fun found -> found.Groups["aggregate"].Value
+        let carrier=frees["some-carrier"]
+        let backing=frees["backing"]
+        let carrierDefinition=definition (operand carrier) callerText
+        let backingDefinition=definition (operand backing) callerText
+        let payload=aggregate backingDefinition
+        let payloadDefinition=definition payload callerText
+        let scalar=matches ("(?m)^  %[A-Za-z0-9._]+ = extractvalue [^\\n]* "+System.Text.RegularExpressions.Regex.Escape(payload)+", 3, 0\\r?\\n") callerText |> Assert.Single
+        let replace (source:string) (row:System.Text.RegularExpressions.Match) replacement=source.Remove(row.Index,row.Length).Insert(row.Index,replacement)
+        let changedHelper,changedCaller=
+            match defect with
+            | "helper-free" -> replace helper.Value helperFree "",callerText
+            | "backing-free" -> helper.Value,replace callerText backing ""
+            | "early-carrier" ->
+                let moved=carrierDefinition.Value+carrier.Value
+                let removed=callerText |> fun source -> replace source carrier "" |> fun source -> replace source carrierDefinition ""
+                helper.Value,removed.Insert(payloadDefinition.Index,moved)
+            | "late-scalar" ->
+                let removed=replace callerText scalar ""
+                let insertion=backing.Index+backing.Length-scalar.Length
+                helper.Value,removed.Insert(insertion,scalar.Value)
+            | "none-early-free" ->
+                let tagRead=matches @"(?m)^  (?<value>%[A-Za-z0-9._]+) = load i8, ptr %[A-Za-z0-9._]+, align 1\r?\n" callerText |> List.last
+                let noneTest=matches ("(?m)^  %[A-Za-z0-9._]+ = icmp eq i8 "+System.Text.RegularExpressions.Regex.Escape(tagRead.Groups["value"].Value)+", 0\\r?\\n") callerText |> Assert.Single
+                // This path already failed the Some test. Keep its None
+                // guard true while moving the actual tag read past retirement.
+                let constantTest=noneTest.Value.Replace("i8 "+tagRead.Groups["value"].Value+", 0","i8 0, 0")
+                let safe=replace callerText noneTest constantTest
+                BackEnd.LLVM.EnvironmentArtifacts.verifyCheckedTextBitcode
+                    (assemble "none-constant-control" (text.Replace(caller.Value,safe))) plan |> good |> ignore
+                let removed=replace safe tagRead ""
+                let none=matches freePattern removed |> List.filter(fun row -> operand row=operand frees["none-carrier"]) |> Assert.Single
+                helper.Value,removed.Insert(none.Index+none.Length,tagRead.Value)
+            | "aligned-carrier" ->
+                helper.Value,replace callerText carrierDefinition (System.Text.RegularExpressions.Regex.Replace(carrierDefinition.Value,", 0(\\r?\\n)$",", 1$1"))
+            | "none-backing" ->
+                // Transport the already retired snapshot through the None
+                // descriptor, rather than recalling a callee SSA in the caller.
+                let stored=matches @"(?m)^  store \{ ptr, ptr, i64, \[1 x i64\], \[1 x i64\] } (?<snapshot>%[A-Za-z0-9._]+), ptr %[A-Za-z0-9._]+, align 1\r?\n" helper.Value |> Assert.Single
+                let noneTag=matches @"(?m)^  store i8 0, ptr (?<pointer>%[A-Za-z0-9._]+), align 1\r?\n" helper.Value |> List.filter(fun row -> row.Index>helperFree.Index) |> Assert.Single
+                let prefix="%retirement_mutant_"+Guid.NewGuid().ToString("N")
+                let helperAddress=prefix+"_helper"
+                let addedHelper=sprintf "  %s = getelementptr i8, ptr %s, i32 8\n  store { ptr, ptr, i64, [1 x i64], [1 x i64] } %s, ptr %s, align 1\n" helperAddress (operand noneTag) stored.Groups["snapshot"].Value helperAddress
+                let none=frees["none-carrier"]
+                let call=definition (operand none) callerText |> aggregate
+                let aligned,address,descriptor,allocated=prefix+"_aligned",prefix+"_address",prefix+"_descriptor",prefix+"_allocated"
+                let addedCaller=field call "1" aligned+sprintf "  %s = getelementptr i8, ptr %s, i32 8\n  %s = load { ptr, ptr, i64, [1 x i64], [1 x i64] }, ptr %s, align 1\n" address aligned descriptor address+field descriptor "0" allocated+sprintf "  call void @free(ptr %s)\n" allocated
+                helper.Value.Insert(noneTag.Index+noneTag.Length,addedHelper),callerText.Insert(none.Index,addedCaller)
+            | _ -> failwith "Unknown retirement mutation"
+        let changed=text.Replace(helper.Value,changedHelper).Replace(caller.Value,changedCaller)
+        Assert.NotEqual<string>(text,changed)
+        match BackEnd.LLVM.EnvironmentArtifacts.verifyCheckedTextBitcode (assemble defect changed) plan with
+        | Error reason -> Assert.Contains(expected,reason)
+        | Ok _ -> failwithf "Compiled retirement mutation was accepted: %s" defect)
 
 [<Theory>]
 [<InlineData(65)>]
