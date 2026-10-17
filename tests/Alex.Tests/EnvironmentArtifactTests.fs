@@ -418,6 +418,37 @@ let private run executable arguments =
     Assert.True(child.ExitCode = 0, sprintf "%s exited %d: %s" executable child.ExitCode stderr)
     stdout
 
+let private observeByteInitializer declaration =
+    let directory=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../artifacts/ffi-utf8-20261016/byte-initializer-tests",Guid.NewGuid().ToString("N")))
+    Directory.CreateDirectory directory |> ignore
+    try
+        let source,bitcode=Path.Combine(directory,"input.ll"),Path.Combine(directory,"input.bc")
+        File.WriteAllText(source,declaration+"\ndefine i32 @main() { ret i32 0 }\n")
+        Composer.Hosting.ManagedTools.withOwner(fun owner ->
+            let result=Composer.Hosting.Tool.runSynchronously owner
+                           (Composer.Hosting.ToolRequest.create "opt" ["-mtriple=x86_64-unknown-linux-gnu";"-passes=no-op-module";source;"-o";bitcode]) |> good
+            Assert.Equal(0,result.ExitCode))
+        BackEnd.LLVM.EnvironmentLLVM.observe bitcode |> good
+    finally Directory.Delete(directory,true)
+
+[<Theory>]
+[<InlineData(1)>]
+[<InlineData(4)>]
+let ``byte global observer reads exact actual aggregate zero initializer`` length =
+    let image=observeByteInitializer (sprintf "@zero = private constant [%d x i8] zeroinitializer, align 1" length)
+    let row=image.ByteGlobals |> List.filter(fun row -> row.Symbol="zero") |> Assert.Single
+    Assert.True(row.Constant)
+    Assert.Equal(1,row.Alignment)
+    Assert.Equal<byte list>(List.replicate length 0uy,row.Bytes)
+
+[<Theory>]
+[<InlineData("@zero = private constant [1 x i16] zeroinitializer, align 2")>]
+[<InlineData("@zero = external constant [1 x i8]")>]
+[<InlineData("@zero = private constant [1 x i8] undef, align 1")>]
+let ``byte global observer never defaults a nonbyte missing or unknown initializer`` declaration =
+    let image=observeByteInitializer declaration
+    Assert.DoesNotContain(image.ByteGlobals,fun row -> row.Symbol="zero")
+
 // Only intermediate LLVM is produced here. Native publication/execution belongs
 // to the controller's current-artifact session gate.
 let private lowerSnapshot input family =

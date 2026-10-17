@@ -103,6 +103,8 @@ module private C =
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMGetAsString(nativeint value, unativeint& length)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern uint64 LLVMGetArrayLength2(nativeint valueType)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern int LLVMGetICmpPredicate(nativeint instruction)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMGetFirstGlobalAlias(nativeint llvmModule)
@@ -265,19 +267,30 @@ let internal observeResourceCarriers (requested: Lowering.ResourceCarrier list) 
             let references = chain (C.LLVMGetFirstGlobal llvmModule) C.LLVMGetNextGlobal |> List.collect (fun value -> globalReferences 0 (C.LLVMGetInitializer value))
             let byteGlobals = chain (C.LLVMGetFirstGlobal llvmModule) C.LLVMGetNextGlobal |> List.choose (fun value ->
                 let initializer = C.LLVMGetInitializer value
-                if initializer = 0n || C.LLVMIsAConstantDataSequential initializer = 0n then None else
+                if initializer = 0n then None else
                 let initializerType = C.LLVMTypeOf initializer
                 if C.LLVMGetTypeKind initializerType <> 11 then None else
                 let element = C.LLVMGetElementType initializerType
                 if C.LLVMGetTypeKind element <> 8 || C.LLVMGetIntTypeWidth element <> 8u then None else
-                let mutable length = 0un
-                let data = C.LLVMGetAsString(initializer, &length)
-                if data = 0n then None else
-                if length > 1048576un then invalidOp "LLVM byte initializer exceeds bounded observation."
-                let bytes = Array.zeroCreate<byte> (int length)
-                Marshal.Copy(data, bytes, 0, bytes.Length)
-                Some { Symbol = name value; Bytes = List.ofArray bytes; Alignment = int(C.LLVMGetAlignment value)
-                       Constant = C.LLVMIsGlobalConstant value <> 0 })
+                let bytes =
+                    if C.LLVMIsAConstantDataSequential initializer <> 0n then
+                        let mutable length = 0un
+                        let data = C.LLVMGetAsString(initializer, &length)
+                        if data = 0n then None else
+                        if length > 1048576un then invalidOp "LLVM byte initializer exceeds bounded observation."
+                        let bytes = Array.zeroCreate<byte> (int length)
+                        Marshal.Copy(data, bytes, 0, bytes.Length)
+                        Some(List.ofArray bytes)
+                    elif C.LLVMIsNull initializer <> 0 && C.LLVMIsGlobalConstant value <> 0 then
+                        // LLVM canonicalizes an actual all-zero constant array
+                        // as ConstantAggregateZero rather than a byte string.
+                        let length = C.LLVMGetArrayLength2 initializerType
+                        if length > 1048576UL then invalidOp "LLVM byte initializer exceeds bounded observation."
+                        Some(List.replicate (int length) 0uy)
+                    else None
+                bytes |> Option.map(fun bytes ->
+                    { Symbol = name value; Bytes = bytes; Alignment = int(C.LLVMGetAlignment value)
+                      Constant = C.LLVMIsGlobalConstant value <> 0 }))
             let pointerGlobals = chain (C.LLVMGetFirstGlobal llvmModule) C.LLVMGetNextGlobal |> List.choose (fun value ->
                 let ty = C.LLVMGlobalGetValueType value
                 if C.LLVMGetTypeKind ty <> 12 then None else

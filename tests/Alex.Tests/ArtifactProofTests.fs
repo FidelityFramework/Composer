@@ -1049,6 +1049,56 @@ let ``checked text requires its exact current physical occurrence result`` defec
     let error = Assert.Throws<InvalidOperationException>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText changed |> ignore)
     Assert.Contains(expected,error.Message)
 
+let private withOneByteCheckedText value action =
+    let _,input = checkProgram (sprintf "    let bytes = [| %d |]\n    let result = String.tryFromBytes bytes\n    match result with\n    | ValueSome text -> 7\n    | ValueNone -> 17\n" value)
+    let plan = BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText input |> Option.defaultWith(fun () -> failwith "Missing checked-text plan")
+    let directory=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../artifacts/ffi-utf8-20261016/single-byte-tests",Guid.NewGuid().ToString("N")))
+    Directory.CreateDirectory directory |> ignore
+    try
+        let mlir,llvm = Path.Combine(directory,"input.mlir"),Path.Combine(directory,"input.ll")
+        BackEnd.LLVM.Lowering.renderTargetModule (context "unused") input input.Operations |> good
+        |> fun text -> File.WriteAllText(mlir,text)
+        BackEnd.LLVM.Lowering.lowerToLLVM mlir llvm "x86_64-unknown-linux-gnu" (Some 64) |> good
+        let assemble (name: string) (text: string) =
+            let source,bitcode=Path.Combine(directory,name+".ll"),Path.Combine(directory,name+".bc")
+            File.WriteAllText(source,text)
+            Composer.Hosting.ManagedTools.withOwner(fun owner ->
+                let result=Composer.Hosting.Tool.runSynchronously owner
+                               (Composer.Hosting.ToolRequest.create "opt" ["-mtriple=x86_64-unknown-linux-gnu";"-passes=no-op-module";source;"-o";bitcode]) |> good
+                Assert.Equal(0,result.ExitCode))
+            bitcode
+        let text=File.ReadAllText llvm
+        action plan text assemble
+    finally Directory.Delete(directory,true)
+
+[<Theory>]
+[<InlineData(65)>]
+[<InlineData(0)>]
+[<InlineData(128)>]
+let ``one byte checked text distinguishes private snapshot allocation from cursor`` value =
+    withOneByteCheckedText value (fun plan text assemble ->
+        let evidence=BackEnd.LLVM.EnvironmentArtifacts.verifyCheckedTextBitcode (assemble "normal" text) plan |> good
+        Assert.True(evidence.Allocation.IsSome && evidence.IndexCell.IsSome)
+        Assert.NotEqual(evidence.Allocation,evidence.IndexCell))
+
+[<Fact>]
+let ``one byte checked text refuses copying into its cursor instead of its snapshot`` () =
+    withOneByteCheckedText 128 (fun plan text assemble ->
+        let matches pattern=System.Text.RegularExpressions.Regex.Matches(text,pattern) |> Seq.cast<System.Text.RegularExpressions.Match> |> Seq.toList
+        let allocations=matches @"(?m)^\s*(%[A-Za-z0-9._]+) = alloca i8, i64 1, align 1$"
+        let cursor=(matches @"(?m)^\s*store i8 0, ptr (%[A-Za-z0-9._]+), align 1$")
+                   |> List.filter(fun row -> allocations |> List.exists(fun allocation -> allocation.Groups[1].Value=row.Groups[1].Value)) |> Assert.Single
+        let cell=cursor.Groups[1].Value
+        let allocation=allocations |> List.filter(fun row -> row.Groups[1].Value<>cell) |> Assert.Single
+        let snapshot=allocation.Groups[1].Value
+        let destinations=(matches (@"(?m)^(\s*(%[A-Za-z0-9._]+) = getelementptr inbounds nuw i8, ptr )"+System.Text.RegularExpressions.Regex.Escape(snapshot) + @"(, i64 %[A-Za-z0-9._]+)$"))
+                         |> List.filter(fun row -> System.Text.RegularExpressions.Regex.IsMatch(text,@"(?m)^\s*store i8 %[A-Za-z0-9._]+, ptr "+System.Text.RegularExpressions.Regex.Escape(row.Groups[2].Value) + @", align 1$"))
+        let destination=destinations |> Assert.Single
+        let changed=text.Remove(destination.Index,destination.Length).Insert(destination.Index,destination.Groups[1].Value+cell+destination.Groups[3].Value)
+        match BackEnd.LLVM.EnvironmentArtifacts.verifyCheckedTextBitcode (assemble "cursor-destination" changed) plan with
+        | Error reason -> Assert.Equal("Checked text lowered correspondence: Environment artifact correspondence: Checked text copy lost its matching private destination byte address.",reason)
+        | Ok _ -> failwith "A copy into the cursor was accepted as the private snapshot")
+
 /// The source owner's exact receiving declarations and Some/None construction
 /// are checked through Composer's existing platform fixture, then published.
 /// No optional native operation or source fact is manufactured here.

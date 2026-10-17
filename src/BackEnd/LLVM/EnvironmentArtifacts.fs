@@ -2177,16 +2177,6 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
         require (allocations.Length=(if plan.Count=0L then 3 else 4)) "Checked text linker input changed its complete stack-allocation inventory."
         require (rows |> List.forall(fun row -> row.Callee<>Some "malloc" && row.Callee<>Some "free"))
             "Checked text linker input acquired unowned heap allocation or release."
-        let allocation = allocations |> List.filter(fun row -> isByte row && row.Operands=[integer 64 plan.Count] && row.Alignment=1)
-                         |> only "Checked text linker input lost its exact private snapshot allocation."
-        require (allocation.AddressSpace=Some 0u) "Checked text private snapshot changed its source address space."
-        let outcomes = allocations |> List.filter(fun row -> row.Alignment=plan.OutcomeAlignment)
-        require
-            (outcomes.Length=2 &&
-             (outcomes |> List.forall(fun row ->
-                 isByte row && row.Operands=[integer 64 (int64 plan.OutcomeBytes)] &&
-                 row.AddressSpace=Some 0u)))
-            "Checked text linker input changed its source-authorized outcome size, alignment or address space."
         let branchFor (comparison:EnvironmentLLVM.Instruction) reason =
             rows |> List.filter(fun row -> row.Opcode=2 && row.BranchCondition=Some(computed comparison.Index) && row.Block=comparison.Block)
             |> only reason
@@ -2216,9 +2206,10 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                     "Checked text loop body has an unaccounted incoming edge."
             requireAcyclic predecessors "Checked text loop body contains an internal cycle." region
             exit
-        let copyExit,copyMemory,copyPointerUses,copyDestinations,cellIndex,copyReadIndex,copyWriteIndex =
-            if plan.Count=0L then
-                allocation.Block,[],[EnvironmentLLVM.Global plan.Source.Symbol,[]],[],None,None,None
+        // Snapshot and cursor can both be one byte. Establish the cursor's
+        // existing initialization/read/guard/update role before disambiguating.
+        let copyCursor =
+            if plan.Count=0L then None
             else
                 let initial =
                     rows |> List.filter(fun row ->
@@ -2249,6 +2240,30 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                         if row.Opcode=31 && row.Bits=64 && row.Operands.Length=1 then cellRead row.Operands[0] else None
                     | _ -> None
                 let index = indexRead sourceAddress.Operands[1] |> need "Checked text source byte address lost its current copy cursor."
+                let increment = rows |> List.filter(fun row -> row.Opcode=8 && row.Bits=plan.CounterBits && row.Operands=[computed index.Index;integer plan.CounterBits 1L])
+                                |> only "Checked text copy lost its exact unit cursor increment."
+                let update = rows |> List.filter(fun row -> row.Opcode=28 && row.Operands=[computed increment.Index;computed cell.Index])
+                             |> only "Checked text copy lost its exact cursor update."
+                require (update.Bits=plan.CounterBits && update.Alignment=1 && dominates initial copyBound && dominates increment update)
+                    "Checked text copy changed its initialization/read/write/progress order."
+                Some(initial,cell,cellLoads,copyBound,copyGuard,sourceAddress,indexRead,index,increment,update)
+        let cursorCell = copyCursor |> Option.map(fun (_,cell,_,_,_,_,_,_,_,_) -> cell.Index)
+        let allocation = allocations |> List.filter(fun row -> isByte row && row.Operands=[integer 64 plan.Count] && row.Alignment=1 && Some row.Index<>cursorCell)
+                         |> only "Checked text linker input lost its exact private snapshot allocation."
+        require (allocation.AddressSpace=Some 0u) "Checked text private snapshot changed its source address space."
+        let outcomes = allocations |> List.filter(fun row -> row.Alignment=plan.OutcomeAlignment)
+        require
+            (outcomes.Length=2 &&
+             (outcomes |> List.forall(fun row ->
+                 isByte row && row.Operands=[integer 64 (int64 plan.OutcomeBytes)] &&
+                 row.AddressSpace=Some 0u)))
+            "Checked text linker input changed its source-authorized outcome size, alignment or address space."
+        let copyExit,copyMemory,copyPointerUses,copyDestinations,cellIndex,copyReadIndex,copyWriteIndex =
+            if plan.Count=0L then
+                allocation.Block,[],[EnvironmentLLVM.Global plan.Source.Symbol,[]],[],None,None,None
+            else
+                let initial,cell,cellLoads,copyBound,copyGuard,sourceAddress,indexRead,index,increment,update =
+                    copyCursor |> need "Checked text nonempty copy has no exact cursor role."
                 let destinationAddress =
                     rows |> List.filter(fun row ->
                         row.Opcode=29 && row.Operands.Length=2 && row.Operands[0]=computed allocation.Index && indexRead row.Operands[1]=Some index)
@@ -2261,12 +2276,7 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                              |> only "Checked text copy lost its exact source-byte store."
                 require (read.Bits=8 && copied.Bits=8 && read.Alignment=1 && copied.Alignment=1)
                     "Checked text copy changed byte width or alignment."
-                let increment = rows |> List.filter(fun row -> row.Opcode=8 && row.Bits=plan.CounterBits && row.Operands=[computed index.Index;integer plan.CounterBits 1L])
-                                |> only "Checked text copy lost its exact unit cursor increment."
-                let update = rows |> List.filter(fun row -> row.Opcode=28 && row.Operands=[computed increment.Index;computed cell.Index])
-                             |> only "Checked text copy lost its exact cursor update."
-                require (update.Bits=plan.CounterBits && update.Alignment=1 && dominates allocation initial && dominates initial copyBound &&
-                         dominates copyBound read && dominates read copied && dominates copied update && dominates increment update)
+                require (dominates allocation initial && dominates copyBound read && dominates read copied && dominates copied update)
                     "Checked text copy changed its initialization/read/write/progress order."
                 let exit = closedLoop copyGuard update [read;copied]
                 let memory = cellLoads @ [initial;update;read;copied]
