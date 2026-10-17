@@ -591,6 +591,17 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             Unmaterialized=unmaterialized;Writes=writes;Environment=environment;Snapshot=snapshot;NativeEntry=nativeEntry;ClosedCallbacks=closedCallbacks;OptionalAbsences=optionalAbsences;Resources=resources;WritableBuffer=writableBuffer;CheckedText=checkedText}
     with error -> Error("Artifact claim admission: " + error.Message)
 
+/// The profile owns the complete source/typed claim selection. The solver fold
+/// independently records consumption; Core retains their exact current census.
+let internal checkedTextConsumption input =
+    prepare input |> Result.map (fun plan ->
+        match plan.CheckedText with
+        | None -> [], []
+        | Some profile ->
+            let required = EnvironmentArtifacts.checkedTextClaims profile |> Map.toList |> List.map snd
+            let anchors = required |> List.map _.Id |> Set.ofList
+            required, plan.SolverClaims |> List.filter (fun info -> anchors.Contains info.Id))
+
 /// Addresses are ELF virtual addresses. A PIE loader's load bias and execution
 /// permissions remain explicit environmental assumptions, not guessed bases.
 type ObservedSection = { Name:string; Address:bigint; Offset:int; Bytes:byte list; Flags:uint64 }

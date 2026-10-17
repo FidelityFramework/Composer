@@ -131,7 +131,8 @@ let private implementation (prior: State option) (input: BackEndInput) (context:
         let catalog = input.Catalog |> Option.defaultWith (fun () -> failwith "Selective object build requires a current catalog")
         require (not catalog.Regions.IsEmpty) "Selective object build requires Baker's complete current region catalog"
         let revision = Alex.Correspondence.graph catalog.Scope
-        let proofConsumptions = Core.WitnessArtifacts.finalizeConsumedProofs catalog |> need
+        let requiredMemory, consumedMemory = ArtifactProof.checkedTextConsumption input |> need
+        let proofConsumptions = Core.WitnessArtifacts.finalizeConsumedProofsWithMemoryClaims requiredMemory consumedMemory catalog |> need
         let toolIdentities = tools ()
         let implementationIdentities =
             [typeof<BackEndInput>.Assembly; typeof<Alex.Generation.Request>.Assembly; typeof<Revision>.Assembly]

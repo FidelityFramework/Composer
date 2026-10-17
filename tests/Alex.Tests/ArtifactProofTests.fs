@@ -872,6 +872,82 @@ let private checkedText = lazy (
     checkProgram
         "    let bytes = [| 65; 0; 66 |]\n    let result = String.tryFromBytes bytes\n    match result with\n    | ValueSome text -> String.length text\n    | ValueNone -> 0\n")
 
+let private checkedTextConsumption = lazy (
+    let _, witnessed = checkedText.Value
+    let revision = Alex.Correspondence.graph witnessed.Catalog.Value.Scope
+    let source = witnessed.Catalog.Value.Proof.Value.Source.Value
+    let selected = Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None Set.empty (Some source) None
+                   |> Result.mapError _.Reason |> good
+    let input = selected.Outcome.Input
+    let catalog = input.Catalog.Value
+    let proof = catalog.Proof.Value
+    let mlir = Core.ProofDispatch.dischargeMlir proof None |> good
+    { input with Catalog = Some { catalog with Proof = Some { proof with Mlir = Some mlir } } })
+
+[<Fact>]
+let ``checked text retains every admitted memory claim in current region validity`` () =
+    let input = checkedTextConsumption.Value
+    let required, consumed = BackEnd.LLVM.ArtifactProof.checkedTextConsumption input |> good
+    let expected = BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText input |> Option.get
+                   |> BackEnd.LLVM.EnvironmentArtifacts.checkedTextClaims
+    Assert.Equal(10, expected.Count)
+    Assert.Equal<Fidelity.PSG.ObligationInfo list>(expected.Values |> Seq.toList, required)
+    let catalog = input.Catalog.Value
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let proofs = Core.WitnessArtifacts.finalizeConsumedProofsWithMemoryClaims required consumed catalog |> good
+    let rows = proofs.Values |> Seq.collect id |> Seq.toList
+    Assert.Equal<string list>(required |> List.map _.Id |> List.sort, rows |> List.map _.Claim.Identity |> List.sort)
+    for row in rows do
+        Assert.False(row.Claim.Reusable)
+        Assert.Equal("true", row.Claim.Premises)
+        Assert.Equal(Alex.Traversal.SMTTransfer.transfer [expected[row.Claim.Identity]], row.Claim.Proposition)
+        let citizen = revision.CurrentClaims |> Map.toList |> List.filter (fun (_, info) -> info = expected[row.Claim.Identity]) |> Assert.Single |> fst
+        Assert.Equal<Fidelity.PSG.NodeId list>(
+            revision.ObligationSources[citizen] |> List.collect id, row.Claim.Participants |> List.map _.Node)
+        Assert.Equal(64, row.Validity.Length)
+    Assert.Equal<Map<string, Core.Types.WitnessArtifacts.ProofConsumption list>>(
+        proofs, Core.WitnessArtifacts.finalizeConsumedProofsWithMemoryClaims required consumed catalog |> good)
+
+[<Theory>]
+[<InlineData("missing", "admitted memory claims differ from the complete consumed solver census")>]
+[<InlineData("stale", "memory claim differs from its unique current required citizen")>]
+[<InlineData("support", "memory claim lost its exact current ground body or ordered source support")>]
+[<InlineData("stored", "stored region claim account is missing, changed or extra")>]
+[<InlineData("outcome", "PSG discharge evidence differs from the exact required queries and outcomes")>]
+let ``checked text refuses missing or stale memory consumption attribution`` defect expected =
+    let input = checkedTextConsumption.Value
+    let required, consumed = BackEnd.LLVM.ArtifactProof.checkedTextConsumption input |> good
+    let catalog = input.Catalog.Value
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let first = List.head required
+    let current = revision.CurrentClaims |> Map.toList |> List.filter (fun (_, info) -> info = first) |> Assert.Single |> fst
+    let required, consumed, catalog =
+        match defect with
+        | "missing" -> required, List.tail consumed, catalog
+        | "stale" ->
+            let replace info = if info = first then { info with Source = info.Source + "-stale" } else info
+            List.map replace required, List.map replace consumed, catalog
+        | "support" ->
+            let changed = { revision with ObligationSources = revision.ObligationSources.Remove current }
+            let scope = Alex.Correspondence.WholeCheckedGraph(Alex.Correspondence.witnessRun catalog.Scope, changed)
+            required, consumed, { catalog with Scope = scope }
+        | "stored" ->
+            let retained = Core.WitnessArtifacts.finalizeConsumedProofsWithMemoryClaims required consumed catalog |> good
+            let regions = catalog.Regions |> List.map (fun region ->
+                { region with ConsumedClaims = retained[region.Region.Identity] |> List.map _.Claim })
+            required, consumed, { catalog with Regions = regions }
+        | _ ->
+            let proof = catalog.Proof.Value
+            let source = proof.Source.Value
+            let outcomes = source.Evidence.Outcomes |> List.map (fun outcome ->
+                if outcome.Anchor = first.Id then { outcome with Verdict = "sat" } else outcome)
+            let source = Core.Types.WitnessArtifacts.SourceProofReceipt(
+                source.Revision, source.Obligations, source.Query, { source.Evidence with Outcomes = outcomes }, source.Premises)
+            required, consumed, { catalog with Proof = Some { proof with Source = Some source } }
+    match Core.WitnessArtifacts.finalizeConsumedProofsWithMemoryClaims required consumed catalog with
+    | Error reason -> Assert.Contains(expected, reason)
+    | Ok _ -> failwith "Incomplete or stale checked-text memory attribution was accepted"
+
 [<Fact>]
 let ``checked text preserves its native outcome and defers its exact snapshot validator`` () =
     let _, input = checkedText.Value

@@ -535,7 +535,46 @@ let internal withConsumedClaims (catalog: Catalog) =
 
 /// Tool pins arrive at backend admission, after the existing fresh MLIR check.
 /// This derives a key account; it grants no discharge or persistent authority.
-let finalizeConsumedProofs (catalog: Catalog) =
+let internal finalizeConsumedProofsWithMemoryClaims (required: ObligationInfo list)
+        (consumed: ObligationInfo list) (catalog: Catalog) =
+    let memoryClaims () =
+        let fail reason = Error ("Witness checked-text consumption: " + reason)
+        let ordered = List.sortBy (fun (info: ObligationInfo) -> info.Id)
+        let revision = graph catalog.Scope
+        let common = catalog.Regions |> List.filter (fun row -> row.Region.Flavor = WitnessRegionKind.Common)
+        if required.Length <> (required |> List.map _.Id |> Set.ofList).Count || ordered required <> ordered consumed then
+            fail "admitted memory claims differ from the complete consumed solver census"
+        elif not required.IsEmpty && common.Length <> 1 then
+            fail "memory consumption requires exactly one current Common region"
+        else
+            required |> List.fold (fun state info ->
+                state |> Result.bind (fun rows ->
+                    let current = revision.CurrentClaims |> Map.toList |> List.filter (fun (_, held) -> held.Id = info.Id)
+                    match current with
+                    | [citizen, held] when held = info && List.contains info revision.Obligations ->
+                        let ground =
+                            match info.Body with
+                            | ObligationBody.ContinuationLayout _ | ObligationBody.CapacityFits _
+                            | ObligationBody.IntegerRepresentationCoverage _ -> true
+                            | _ -> false
+                        match revision.ObligationSources.TryFind citizen with
+                        | Some groups when
+                            ground && not groups.IsEmpty && (groups |> List.forall (fun nodes ->
+                                not nodes.IsEmpty && common.Head.Region.Members.Contains nodes.Head)) ->
+                            let participants = groups |> List.collect (fun nodes ->
+                                nodes |> List.mapi (fun ordinal node ->
+                                    { Node = node; Role = if ordinal = 0 then ParticipantRole.Site else ParticipantRole.Source
+                                      Ordinal = ordinal; Group = nodes.Head }))
+                            // These three source-issued arithmetic families are unconditional.
+                            // Proposition retains the canonical typed verification projection,
+                            // not a bare SMT term or a separately dispatched proof query.
+                            Ok ({ Identity = info.Id; Premises = "true"
+                                  Proposition = Alex.Traversal.SMTTransfer.transfer [info]
+                                  HypothesisIdentity = None; HypothesisVersion = None; HypothesisSource = None
+                                  Participants = participants; AbiIdentity = None; DestinationIdentity = None
+                                  Reusable = false } :: rows)
+                        | _ -> fail "memory claim lost its exact current ground body or ordered source support"
+                    | _ -> fail "memory claim differs from its unique current required citizen")) (Ok [])
     consumedClaims catalog
     |> Result.bind (fun expected ->
         if
@@ -543,44 +582,55 @@ let finalizeConsumedProofs (catalog: Catalog) =
             |> List.exists (fun region -> region.ConsumedClaims <> expected[region.Region.Identity])
         then
             Error "Witness foreign consumption: stored region claim account is missing, changed or extra"
-        elif expected |> Map.exists (fun _ claims -> not claims.IsEmpty) then
-            match catalog.Proof with
-            | Some proof ->
-                validateProof catalog.Scope proof
-                |> Result.bind (fun () ->
-                    match proof.Source, proof.Mlir with
-                    | Some source, Some mlir when not source.Evidence.Tools.IsEmpty && not mlir.Evidence.Tools.IsEmpty ->
-                        let tool (value: ProofTool) =
-                            J.object
-                                [
-                                    "executable", J.text value.Executable
-                                    "sha256", J.text value.Sha256
-                                    "version", J.text value.Version
-                                    "arguments", J.list J.text value.Arguments
-                                ]
-
-                        let pins =
-                            J.object
-                                [
-                                    "source", J.list tool source.Evidence.Tools
-                                    "mlir", J.list tool mlir.Evidence.Tools
-                                ]
-
-                        expected
-                        |> Map.map (fun _ claims ->
-                            claims
-                            |> List.map (fun claim ->
-                                let validity =
-                                    J.object [ "claim", encodeClaim claim; "tools", pins ] |> J.serialize |> hash
-
-                                { Claim = claim; Validity = validity }))
-                        |> Ok
-                    | _ ->
-                        Error
-                            "Witness foreign consumption: current source and MLIR checker pins are required before object reuse")
-            | None -> Error "Witness foreign consumption: current proof receipts are required before object reuse"
         else
-            expected |> Map.map (fun _ _ -> []) |> Ok)
+            memoryClaims () |> Result.bind (fun memory ->
+                let expected = expected |> Map.map (fun identity claims ->
+                    let region = catalog.Regions |> List.find (fun row -> row.Region.Identity = identity)
+                    (if region.Region.Flavor = WitnessRegionKind.Common then claims @ memory else claims)
+                    |> List.sortBy _.Identity)
+                if expected |> Map.exists (fun _ claims -> claims.Length <> (claims |> List.map _.Identity |> Set.ofList).Count) then
+                    Error "Witness checked-text consumption: duplicate retained claim identities"
+                elif expected |> Map.exists (fun _ claims -> not claims.IsEmpty) then
+                    match catalog.Proof with
+                    | Some proof ->
+                        validateProof catalog.Scope proof
+                        |> Result.bind (fun () ->
+                            match proof.Source, proof.Mlir with
+                            | Some source, Some mlir when not source.Evidence.Tools.IsEmpty && not mlir.Evidence.Tools.IsEmpty ->
+                                let tool (value: ProofTool) =
+                                    J.object
+                                        [
+                                            "executable", J.text value.Executable
+                                            "sha256", J.text value.Sha256
+                                            "version", J.text value.Version
+                                            "arguments", J.list J.text value.Arguments
+                                        ]
+
+                                let pins =
+                                    J.object
+                                        [
+                                            "source", J.list tool source.Evidence.Tools
+                                            "mlir", J.list tool mlir.Evidence.Tools
+                                        ]
+
+                                expected
+                                |> Map.map (fun _ claims ->
+                                    claims
+                                    |> List.map (fun claim ->
+                                        let validity =
+                                            J.object [ "claim", encodeClaim claim; "tools", pins ] |> J.serialize |> hash
+
+                                        { Claim = claim; Validity = validity }))
+                                |> Ok
+                            | _ ->
+                                Error
+                                    "Witness foreign consumption: current source and MLIR checker pins are required before object reuse")
+                    | None -> Error "Witness foreign consumption: current proof receipts are required before object reuse"
+                else
+                    expected |> Map.map (fun _ _ -> []) |> Ok))
+
+let finalizeConsumedProofs (catalog: Catalog) =
+    finalizeConsumedProofsWithMemoryClaims [] [] catalog
 
 let private validateRegions scope operations definitions (catalog: Catalog) =
     let regions = catalog.Regions
