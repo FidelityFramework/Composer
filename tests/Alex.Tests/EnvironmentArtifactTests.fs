@@ -977,6 +977,59 @@ let ``writable checked text refuses changed scan and incomplete snapshot copy`` 
     | Ok _ -> failwith "Changed runtime checked-text scan retained its original source authority"
 
 [<Theory>]
+[<InlineData("construction", "Checked text snapshot construction lost its exact current guard requirement.")>]
+[<InlineData("source", "Checked text source read lost its exact current bound requirement.")>]
+[<InlineData("destination", "Checked text destination write lost its exact current bound requirement.")>]
+[<InlineData("none", "Checked text None case lost its exact current tag assertion.")>]
+let ``writable checked text refuses changed current guard requirement`` (role, reason) =
+    let plan, directory, original, observed = writableCheckedTextLowered.Value
+    let matches pattern text =
+        System.Text.RegularExpressions.Regex.Matches(text, pattern)
+        |> Seq.cast<System.Text.RegularExpressions.Match>
+        |> Seq.toList
+    let exactlyOne pattern text = matches pattern text |> Assert.Single
+    let escaped value = System.Text.RegularExpressions.Regex.Escape value
+    let definition =
+        matches @"(?ms)^define [^\r\n]*\{.*?^\}" original
+        |> List.filter (fun row -> (row.Value.Split('\n')[0]).Contains("@" + observed.Function + "("))
+        |> Assert.Single
+    let body = definition.Value
+    let scan = exactlyOne @"(?m)^\s*%\w+ = icmp slt i64 (?<cursor>%\w+), %\w+[ \t]*$" body
+    let scanAddress = exactlyOne (@"(?m)^\s*%\w+ = getelementptr inbounds(?: nuw)? i8, ptr (?<base>%\w+), i64 " + escaped scan.Groups["cursor"].Value + @"[ \t]*$") body
+    let snapshot = scanAddress.Groups["base"].Value
+    let allocations = matches @"(?m)^\s*(?<result>%\w+) = alloca i8, i64 %\w+, align 1[ \t]*$" body
+    Assert.Equal(2, allocations.Length)
+    let prefix = allocations |> List.filter(fun row -> row.Groups["result"].Value<>snapshot) |> Assert.Single
+    let none = exactlyOne @"(?m)^\s*%\w+ = phi i64 \[ 14, %(?<block>\w+) \], \[ %\w+, %\w+ \][ \t]*$" body
+    let block =
+        matches @"(?ms)^(?<label>\w+):[^\r\n]*\r?\n(?<body>.*?)(?=^\w+:|^\}|\z)" body
+        |> List.filter(fun row ->
+            match role with
+            | "construction" -> row.Value.Contains(snapshot + " = alloca i8,")
+            | "source" | "destination" ->
+                let pointer = if role="source" then prefix.Groups["result"].Value else snapshot
+                let addresses = matches (@"(?m)^\s*(?<address>%\w+) = getelementptr inbounds(?: nuw)? i8, ptr " + escaped pointer + @", i64 %\w+[ \t]*$") row.Value
+                addresses |> List.exists(fun address ->
+                    let pointer = escaped address.Groups["address"].Value
+                    let access = if role="source" then @"load i8, ptr " + pointer else @"store i8 %\w+, ptr " + pointer
+                    System.Text.RegularExpressions.Regex.IsMatch(row.Value,access + @", align 1"))
+            | "none" -> row.Groups["label"].Value=none.Groups["block"].Value
+            | _ -> false)
+        |> Assert.Single
+    let call = exactlyOne @"(?m)^[ \t]*call void @__clef_requirement_\w+\(i1 (?<operand>%\w+)\)[ \t]*$" block.Value
+    let operand = call.Groups["operand"]
+    let position = definition.Index + block.Index + operand.Index
+    let changed = original.Remove(position,operand.Length).Insert(position,"true")
+    Assert.NotEqual<string>(original,changed)
+    let path = Path.Combine(directory,"checked-prefix-requirement-" + role + ".ll")
+    let bitcode = Path.ChangeExtension(path,".bc")
+    File.WriteAllText(path,changed)
+    run "opt" ["-mtriple=x86_64-unknown-linux-gnu";"-passes=no-op-module";path;"-o";bitcode] |> ignore
+    match Snapshot.verifyWritableBufferBitcode bitcode plan with
+    | Error refusal -> Assert.Contains(reason,refusal)
+    | Ok _ -> failwith "Changed runtime checked-text requirement retained source correspondence"
+
+[<Theory>]
 [<InlineData(1)>]
 [<InlineData(3)>]
 [<InlineData(1024)>]

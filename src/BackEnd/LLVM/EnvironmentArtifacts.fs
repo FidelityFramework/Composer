@@ -2424,6 +2424,9 @@ type private CheckedTextPrelude = {
     SourceExtent: EnvironmentLLVM.Operand
     Memory: EnvironmentLLVM.Instruction list
     PointerUses: (EnvironmentLLVM.Operand * int list) list
+    ConstructionRequirement: EnvironmentLLVM.Instruction
+    AccessRequirements: EnvironmentLLVM.Instruction list
+    NoneRequirement: EnvironmentLLVM.Instruction
 }
 
 type private CheckedTextPhysicalDraft = {
@@ -2434,6 +2437,32 @@ type private CheckedTextPhysicalDraft = {
     Backedges: (int * int) list
     Adaptations: EnvironmentLLVM.Instruction list
 }
+
+let private currentGuardPredicate
+    (rows: EnvironmentLLVM.Instruction list)
+    (incoming: EnvironmentLLVM.PhiIncoming list)
+    successors
+    reason =
+    let predicate =
+        rows |> List.filter(fun row ->
+            row.Bits=1 && row.PhiIncoming.Length=incoming.Length &&
+            Set.ofList row.PhiIncoming=Set.ofList incoming)
+        |> only (reason+" Guard phi.")
+    require (incoming |> List.forall(fun edge -> successors edge.Predecessor=[predicate.Block]))
+        (reason+" Guard predecessor edges.")
+    predicate
+
+let private currentGuardRequirement
+    (helpers: EnvironmentLLVM.Instruction list)
+    (predicate: EnvironmentLLVM.Instruction)
+    (effect: EnvironmentLLVM.Instruction)
+    dominates
+    reason =
+    let requirement =
+        helpers |> List.filter(fun row -> row.Operands=[EnvironmentLLVM.Computed predicate.Index])
+        |> only (reason+" Call operand.")
+    require (dominates predicate requirement && dominates requirement effect) (reason+" Call dominance.")
+    requirement
 
 let private verifyCheckedTextCore path (prelude:CheckedTextPrelude option) (plan:CheckedTextPlan) : Result<CheckedTextPhysicalDraft,string> =
     try
@@ -2493,6 +2522,16 @@ let private verifyCheckedTextCore path (prelude:CheckedTextPrelude option) (plan
             row.CallSignature |> Option.exists(fun abi ->
                 abi.CallingConvention=0u && not abi.Variadic &&
                 (abi.Parameters |> List.map _.Spelling)=arguments && abi.Result.Spelling=result)
+        for prefix in Option.toList prelude do
+            let requirements=prefix.ConstructionRequirement::prefix.NoneRequirement::prefix.AccessRequirements
+            require
+                (prefix.AccessRequirements.Length=2 &&
+                 (requirements |> List.map _.Index |> Set.ofList).Count=4 &&
+                 requirements |> List.forall(fun row ->
+                     instructions.TryFind row.Index=Some row && row.Opcode=45 &&
+                     row.Callee.IsSome && row.CallTarget=Option.map EnvironmentLLVM.Global row.Callee &&
+                     signature ["i1"] "void" row))
+                "Checked text prelude lost its exact current requirement-role inventory."
         let heapAllocations = rows |> List.filter(fun row -> row.Callee=Some "malloc" || row.CallTarget=Some(EnvironmentLLVM.Global "malloc"))
         if not returned then
             require (rows |> List.forall(fun row -> row.Callee<>Some "malloc" && row.Callee<>Some "free"))
@@ -2648,6 +2687,48 @@ let private verifyCheckedTextCore path (prelude:CheckedTextPrelude option) (plan
         if not returned then
           for allocation in Option.toList allocation do
             require (allocation.AddressSpace=Some 0u) "Checked text private snapshot changed its source address space."
+        let copiedExtent (extent:EnvironmentLLVM.Operand) predicate left reason =
+            if plan.CounterBits=64 then extent
+            else
+                rows |> List.filter(fun row ->
+                    row.Opcode=30 && row.Bits=plan.CounterBits && row.Operands=[extent] &&
+                    (rows |> List.exists(fun comparison ->
+                        comparison.Opcode=42 && comparison.Comparison=Some predicate &&
+                        comparison.Operands=[left;computed row.Index])))
+                |> only (reason+" Extent adaptation.") |> fun row -> computed row.Index
+        for prefix in Option.toList prelude do
+            let reason="Checked text snapshot construction lost its exact current guard requirement."
+            let allocation=allocation |> need reason
+            let sourceExtent=copiedExtent prefix.SourceExtent 37 countOperand reason
+            let lower =
+                rows |> List.filter(fun row ->
+                    row.Opcode=42 && row.Comparison=Some 35 &&
+                    row.Operands=[countOperand;integer plan.CounterBits 0L] && dominates row allocation)
+                |> only reason
+            let lowerBranch=branchFor lower reason
+            let lowerBlock=blocks[lowerBranch.Block]
+            require (lowerBlock.Successors.Length=2) reason
+            let offsetBranch=instructions[blocks[lowerBlock.Successors[0]].Terminator]
+            let offsetBlock=blocks[offsetBranch.Block]
+            require (offsetBranch.Opcode=2 && offsetBranch.BranchCondition=Some(integer 1 -1L) &&
+                     offsetBlock.Successors.Length=2) reason
+            let upper =
+                rows |> List.filter(fun row ->
+                    row.Opcode=42 && row.Comparison=Some 37 && row.Block=offsetBlock.Successors[0] &&
+                    row.Operands=[countOperand;sourceExtent] && dominates lower row)
+                |> only reason
+            let window =
+                currentGuardPredicate rows
+                    [{Value=integer 1 0L;Predecessor=offsetBlock.Successors[1]}
+                     {Value=computed upper.Index;Predecessor=offsetBlock.Successors[0]}]
+                    (fun block -> blocks[block].Successors) reason
+            let continuation=blocks[window.Block].Successors |> only reason
+            let predicate =
+                currentGuardPredicate rows
+                    [{Value=integer 1 0L;Predecessor=lowerBlock.Successors[1]}
+                     {Value=computed window.Index;Predecessor=continuation}]
+                    (fun block -> blocks[block].Successors) reason
+            currentGuardRequirement [prefix.ConstructionRequirement] predicate allocation dominates reason |> ignore
         let outcomes = if returned then heapAllocations |> List.filter(fun row -> allocation |> Option.forall(fun snapshot -> row.Index<>snapshot.Index)) else allocations |> List.filter(fun row -> row.Alignment=plan.OutcomeAlignment)
         require (outcomes.Length=2 && (returned || outcomes |> List.forall(fun row ->
             isByte row && row.Operands=[integer 64 (int64 plan.OutcomeBytes)] && row.AddressSpace=Some 0u)))
@@ -2673,6 +2754,45 @@ let private verifyCheckedTextCore path (prelude:CheckedTextPrelude option) (plan
                     "Checked text copy changed byte width or alignment."
                 require (dominates allocation initial && dominates copyBound read && dominates read copied && dominates copied update)
                     "Checked text copy changed its initialization/read/write/progress order."
+                for prefix in Option.toList prelude do
+                    let guardedAccess (access:EnvironmentLLVM.Instruction) extent reason =
+                        let upperExtent=copiedExtent extent 36 (computed index.Index) reason
+                        let lower =
+                            rows |> List.filter(fun row ->
+                                row.Opcode=42 && row.Comparison=Some 35 &&
+                                row.Operands=[computed index.Index;integer plan.CounterBits 0L] &&
+                                dominates index row && dominates row access)
+                            |> List.filter(fun row ->
+                                let block=blocks[row.Block]
+                                block.Successors.Length=2 &&
+                                instructions[block.Terminator].BranchCondition=Some(computed row.Index) &&
+                                (rows |> List.exists(fun upper ->
+                                    upper.Opcode=42 && upper.Comparison=Some 36 &&
+                                    upper.Block=block.Successors[0] &&
+                                    upper.Operands=[computed index.Index;upperExtent])))
+                            |> only (reason+" Lower comparison.")
+                        let lowerBranch=branchFor lower reason
+                        let lowerBlock=blocks[lowerBranch.Block]
+                        require (lowerBlock.Successors.Length=2) reason
+                        let upper =
+                            rows |> List.filter(fun row ->
+                                row.Opcode=42 && row.Comparison=Some 36 && row.Block=lowerBlock.Successors[0] &&
+                                row.Operands=[computed index.Index;upperExtent])
+                            |> only (reason+" Upper comparison.")
+                        let predicate =
+                            currentGuardPredicate rows
+                                [{Value=integer 1 0L;Predecessor=lowerBlock.Successors[1]}
+                                 {Value=computed upper.Index;Predecessor=lowerBlock.Successors[0]}]
+                                (fun block -> blocks[block].Successors) reason
+                        currentGuardRequirement prefix.AccessRequirements predicate access dominates reason
+                    let readRequirement =
+                        guardedAccess read prefix.SourceExtent
+                            "Checked text source read lost its exact current bound requirement."
+                    let writeRequirement =
+                        guardedAccess copied extentOperand
+                            "Checked text destination write lost its exact current bound requirement."
+                    require (readRequirement.Index<>writeRequirement.Index)
+                        "Checked text source and destination share a bound requirement."
                 let exit = closedLoop copyGuard update [read;copied]
                 let memory = cellLoads @ [initial;update;read;copied]
                 let uses =
@@ -2834,6 +2954,31 @@ let private verifyCheckedTextCore path (prelude:CheckedTextPrelude option) (plan
                 (row.PhiIncoming |> List.exists(fun incoming -> incoming.Value=someResult && incoming.Predecessor=someBlock)) &&
                 (row.PhiIncoming |> List.exists(fun incoming -> incoming.Value=integer plan.ResultBits plan.NoneConstant)))
             |> only "Checked text native result lost its exact source case-arm result correspondence."
+        for prefix in Option.toList prelude do
+            let reason="Checked text None case lost its exact current tag assertion."
+            let noneTest =
+                rows |> List.filter(fun row ->
+                    row.Opcode=42 && row.Comparison=Some 32 && row.Operands.Length=2 &&
+                    row.Operands[1]=integer 8 0L &&
+                    (tagReads |> List.exists(fun read -> row.Operands[0]=computed read.Index)))
+                |> only reason
+            let noneBranch=branchFor noneTest reason
+            let noneBlock=blocks[noneBranch.Block]
+            require (noneBlock.Successors.Length=2 &&
+                     blocks[someBranch.Block].Successors[1]=noneBlock.Index) reason
+            let predicate =
+                currentGuardPredicate rows
+                    [{Value=integer 1 -1L;Predecessor=noneBlock.Successors[0]}
+                     {Value=integer 1 0L;Predecessor=noneBlock.Successors[1]}]
+                    (fun block -> blocks[block].Successors) reason
+            let continuation=instructions[blocks[prefix.NoneRequirement.Block].Terminator]
+            let assertion=currentGuardRequirement [prefix.NoneRequirement] predicate continuation dominates reason
+            let noneIncoming =
+                returnedScalar.PhiIncoming |> List.filter(fun incoming ->
+                    incoming.Value=integer plan.ResultBits plan.NoneConstant)
+            require
+                (noneIncoming=[{Value=integer plan.ResultBits plan.NoneConstant;Predecessor=assertion.Block}] &&
+                 blocks[assertion.Block].Successors=[returnedScalar.Block]) reason
         if prelude.IsNone then
             require (rows |> List.filter(fun row -> row.Opcode=1 && row.Operands=[computed returnedScalar.Index]) |> List.length=1)
                 "Checked text native case-arm value escaped its exact scalar return."
@@ -6965,20 +7110,12 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                     ]
 
                 let predicate =
-                    rows
-                    |> List.filter (fun row -> row.Bits = 1 && Set.ofList row.PhiIncoming = Set.ofList incoming)
-                    |> only "Writable prefix access changed its exact guard conjunction."
+                    currentGuardPredicate rows incoming (fun block -> blocks[block].Successors)
+                        "Writable prefix access changed its exact guard conjunction."
 
                 let requirement =
-                    helpers
-                    |> List.filter (fun row -> row.Operands = [ computed predicate ])
-                    |> only "Writable prefix access lost its exact requirement call."
-
-                require
-                    (dominates requirement access
-                     && blocks[lowerBlock.Successors[0]].Successors = [ predicate.Block ]
-                     && blocks[lowerBlock.Successors[1]].Successors = [ predicate.Block ])
-                    "Writable prefix access bypasses its source requirement."
+                    currentGuardRequirement helpers predicate access dominates
+                        "Writable prefix access lost its exact requirement call."
 
                 requirement, lowerCasts @ upperCasts
 
@@ -7134,7 +7271,10 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
             let checkedDraft =
                 prefix.CheckedText |> Option.map(fun conversion ->
                     let context={Function=fn;SourcePointer=computed destination;SourceExtent=computed dynamicCount
-                                 Memory=sourcePrefixMemory;PointerUses=pointerUses |> List.map(fun (row,uses) -> computed row,uses)}
+                                 Memory=sourcePrefixMemory;PointerUses=pointerUses |> List.map(fun (row,uses) -> computed row,uses)
+                                 ConstructionRequirement=helper "__clef_requirement_4"
+                                 AccessRequirements=helpers |> List.filter(fun row -> row.Callee=Some "__clef_requirement_5")
+                                 NoneRequirement=helper "__clef_requirement_6"}
                     let draft=verifyCheckedTextCore path (Some context) conversion |> Result.defaultWith invalidOp
                     require (draft.Evidence.BitcodeSha256=image.Sha256 && not draft.Evidence.ClosedPointers && draft.ScalarResult.Bits=resultBits)
                         "Writable checked prefix changed its exact observed module or scalar result."
