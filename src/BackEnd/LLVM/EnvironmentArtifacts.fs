@@ -1530,7 +1530,9 @@ type SnapshotSourceObject =
 /// The checked conversion's published memory rows close the selected finite
 /// lifetime, including a returned result only when its caller is accounted for.
 type CheckedTextPlan = private {
-    Source: SnapshotSourceObject
+    Source: SnapshotSourceObject option
+    SourceCopy: MemoryArrayCopyWitness option
+    SourceValue: Val
     Owner: NodeId
     Validator: NodeId
     Snapshot: NodeId
@@ -1539,13 +1541,16 @@ type CheckedTextPlan = private {
     Failure: NodeId
     Function: string
     Returned: (MemoryCheckedResultLifetime * string * int64) option
-    Count: int64
+    Count: int64 option
+    CountCarrier: ScalarCarrier
+    CountValue: Val
     OutcomeBytes: int
     OutcomeAlignment: int
     CounterBits: int
     SomeConstant: int64 option
     NoneConstant: int64
     ResultBits: int
+    ScalarResult: Val
     Memory: MemRefOp list
     EmptyBuffers: MLIROp list
     Globals: MLIROp list
@@ -1553,7 +1558,8 @@ type CheckedTextPlan = private {
     Claims: Map<string, ObligationInfo>
 }
 
-let checkedTextSources plan = if plan.Count=0L && plan.Source.Bytes.IsEmpty then [] else [plan.Source]
+let checkedTextSources plan =
+    plan.Source |> Option.filter(fun source -> not (plan.Count=Some 0L && source.Bytes.IsEmpty)) |> Option.toList
 let checkedTextMemory plan = plan.Memory
 let checkedTextEmptyBuffers plan = plan.EmptyBuffers
 let checkedTextGlobals plan = plan.Globals
@@ -1608,19 +1614,52 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
     let point = function
         | ValueRange.Bounded(lower,upper) when lower=upper -> lower
         | _ -> invalidOp "Checked text requires a settled singleton byte count."
-    let count = point copy.CountCarrier.Range
+    let minimumCount,maximumCount =
+        match copy.CountCarrier.Range with
+        | ValueRange.Bounded(lower,upper) when lower>=0I && lower<=upper && upper<=255I -> lower,upper
+        | _ -> invalidOp "Checked text requires a bounded byte count within its selected cursor profile."
+    let count = if minimumCount=maximumCount then Some minimumCount else None
     require
-        (count>=0I && count<=255I &&
-         (match allocation,empty with
-          | Some allocation,_ -> point allocation.CountCarrier.Range=count && allocation.MinimumCount=count && allocation.MaximumCount=count && alias allocation.Count=alias copy.Count
-          | _,Some empty -> count=0I && alias empty.Count=alias copy.Count && point numeric.Values[empty.Count].Range=0I
+        ((match allocation,empty with
+          | Some allocation,_ -> allocation.CountCarrier.Range=copy.CountCarrier.Range && allocation.MinimumCount=minimumCount && allocation.MaximumCount=maximumCount && alias allocation.Count=alias copy.Count
+          | _,Some empty -> count=Some 0I && alias empty.Count=alias copy.Count && point numeric.Values[empty.Count].Range=0I
           | _ -> false) && view.Extent=copy.CountCarrier &&
          point numeric.Values[copy.SourceOffset].Range=0I && point numeric.Values[copy.DestinationOffset].Range=0I)
         "Checked text changed its exact allocation/copy count or zero-based window."
-    let literal =
-        match memory.Operations.TryFind(alias copy.Source) with
-        | Some(MemoryWitnessOperation.ArrayLiteral row) -> row
-        | _ -> invalidOp "Checked text requires its current immutable byte-array source."
+    let sourceSite = alias copy.Source
+    let literal,sourceCopy =
+        match memory.Operations.TryFind sourceSite with
+        | Some(MemoryWitnessOperation.ArrayLiteral row) -> Some row,None
+        | _ ->
+            let copiedSite =
+                match graph.Nodes.TryFind sourceSite with
+                | Some node ->
+                    match node.Kind,node.Children with
+                    | SemanticKind.EagerExpr copied,[child] when copied=child -> copied
+                    | _ -> sourceSite
+                | None -> sourceSite
+            let prefix = memory.ArrayCopies.TryFind copiedSite
+                         |> need "Checked text requires its current literal or exact copied-prefix source."
+            let prefixAllocation =
+                match prefix.Allocation |> Option.bind memory.Operations.TryFind with
+                | Some(MemoryWitnessOperation.ArrayAllocation row) -> row
+                | _ -> invalidOp "Checked text copied prefix lacks its exact current allocation."
+            require
+                (prefix.Site=copiedSite && prefix.Site<>copy.Site &&
+                 prefixAllocation.Construction.Owner=prefix.Site &&
+                 prefixAllocation.Count=prefix.CountOperand.Reference &&
+                 prefixAllocation.Construction.Count=prefix.CountOperand &&
+                 prefixAllocation.CountCarrier.Range=copy.CountCarrier.Range &&
+                 prefixAllocation.ElementBytes=1 && prefixAllocation.Alignment=1 &&
+                 (match prefixAllocation.Element with SettledSlot.Integer(8,_) -> true | _ -> false) &&
+                 point numeric.Values[prefix.SourceOffset].Range=0I &&
+                 point numeric.Values[prefix.DestinationOffset].Range=0I && minimumCount>0I &&
+                 (match memory.Operations.TryFind copy.Count with
+                  | Some(MemoryWitnessOperation.ArrayExtent row) ->
+                      row.Site=copy.Count && row.Source=copy.Source && row.Result=copy.CountCarrier
+                  | _ -> false))
+                "Checked text copied prefix changed its exact allocation, extent or byte window."
+            None,Some prefix
     let returned = construction.Returned
     let allocationScope,outcomeResidence =
         match allocation,empty,returned with
@@ -1629,21 +1668,32 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
             | MemoryResidence.Stack(scope,_) -> scope,allocation.Residence
             | _ -> invalidOp "Checked text local snapshot lacks its source stack residence."
         | Some allocation,_,Some lifetime when
-            allocation.Residence=MemoryResidence.Heap(lifetime.Application,lifetime.Space) && count>0I -> lifetime.Implementation,allocation.Residence
-        | _,Some _,Some lifetime when count=0I -> lifetime.Implementation,MemoryResidence.Heap(lifetime.Application,lifetime.Space)
+            allocation.Residence=MemoryResidence.Heap(lifetime.Application,lifetime.Space) && literal.IsSome && minimumCount>0I -> lifetime.Implementation,allocation.Residence
+        | _,Some _,Some lifetime when count=Some 0I -> lifetime.Implementation,MemoryResidence.Heap(lifetime.Application,lifetime.Space)
         | _ -> invalidOp "Checked text snapshot lacks its source-authorized stack or exact returned heap residence."
+    for prefix in Option.toList sourceCopy do
+        let prefixAllocation =
+            match prefix.Allocation |> Option.bind memory.Operations.TryFind with
+            | Some(MemoryWitnessOperation.ArrayAllocation row) -> row
+            | _ -> invalidOp "Checked text copied prefix lost its exact current allocation."
+        require (returned.IsNone && prefixAllocation.Residence=outcomeResidence)
+            "Checked text copied prefix lacks the same exact source stack residence."
     require
-        ((match literal.Residence with MemoryResidence.ImmutableProgram _ -> true | _ -> false) &&
-         literal.Length=int count && literal.Elements.Length=int count && literal.ElementBytes=1 && literal.Alignment=1 &&
-         (match allocation with
+        ((match allocation with
           | Some allocation -> allocation.ElementBytes=1 && allocation.Alignment=1 && (match allocation.Element with SettledSlot.Integer(8,_) -> true | _ -> false)
-          | None -> true) &&
-         (match literal.Element with SettledSlot.Integer(8,_) -> true | _ -> false))
-        "Checked text changed its immutable source or exact octet layout."
-    let bytes = literal.Initializers |> need "Checked text source lacks its complete initializers." |> List.map(function
-        | NativeLiteral.Int(value,_) when value>=0L && value<=255L -> byte value
-        | _ -> invalidOp "Checked text source initializer is not an exact byte.")
-    require (bytes.Length=literal.Length) "Checked text source initializer extent changed."
+          | None -> true)) "Checked text changed its exact snapshot octet layout."
+    let bytes = literal |> Option.map(fun literal ->
+        require
+            ((match literal.Residence with MemoryResidence.ImmutableProgram _ -> true | _ -> false) &&
+             count=Some(bigint literal.Length) && literal.Elements.Length=literal.Length &&
+             literal.ElementBytes=1 && literal.Alignment=1 &&
+             (match literal.Element with SettledSlot.Integer(8,_) -> true | _ -> false))
+            "Checked text changed its immutable source or exact octet layout."
+        let bytes = literal.Initializers |> need "Checked text source lacks its complete initializers." |> List.map(function
+            | NativeLiteral.Int(value,_) when value>=0L && value<=255L -> byte value
+            | _ -> invalidOp "Checked text source initializer is not an exact byte.")
+        require (bytes.Length=literal.Length) "Checked text source initializer extent changed."
+        bytes)
     let constructed site =
         match memory.Operations.TryFind site with
         | Some(MemoryWitnessOperation.ConstructedValue row) when
@@ -1683,7 +1733,6 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
         |> List.collect(List.collect(Catalog.flatten >> Seq.toList))
     let byteType = TInt(IntWidth 8)
     let dynamicType = TMemRef byteType
-    let sourceType = TMemRefStatic(literal.Length,byteType)
     let outcomeType = TMemRefStatic(total,byteType)
     // Opaque results belong to the successful current occurrence, not a name.
     let receipt site =
@@ -1729,24 +1778,35 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
             | MLIROp.IndexOp(IndexOp.IndexCastU(result,input,fromType,TIndex)) -> unsigned && result=target && input=source.SSA && fromType=source.Type
             | MLIROp.IndexOp(IndexOp.IndexCastS(result,input,fromType,TIndex)) -> not unsigned && result=target && input=source.SSA && fromType=source.Type
             | _ -> false)
-    let sourceValue = assigned literal.Site
+    let sourceValue = assigned sourceSite
     require (sourceValue.Type=dynamicType && assigned copy.Source=sourceValue)
         "Checked text source alias lost its exact assigned byte-array value."
-    let sourceGlobal =
-        catalog.Emissions |> List.collect(fun row -> row.TopLevelOps)
-        |> List.collect(Catalog.flatten >> Seq.toList)
-        |> List.filter(function MLIROp.GlobalArray(_,ty,row) -> ty=sourceType && row=literal | _ -> false)
-        |> List.distinct |> only "Checked text source lacks its current emitted global declaration."
-    let symbol = match sourceGlobal with MLIROp.GlobalArray(symbol,_,_) -> symbol | _ -> invalidOp "Checked text source declaration changed."
     let expected = ResizeArray<MemRefOp>()
-    let globalAccess,globalValue =
-        memAt literal.Site (function
-            | MemRefOp.GetGlobal(result,name,ty) as row when name=symbol && ty=sourceType -> Some(row,result)
-            | _ -> None) "Checked text source lost its exact owned global access."
-    expected.Add globalAccess
-    expected.Add(memAt literal.Site (function
-        | MemRefOp.Cast(result,input,fromType,toType) as row when result=sourceValue.SSA && input=globalValue && fromType=sourceType && toType=dynamicType -> Some row
-        | _ -> None) "Checked text source lost its assigned dynamic byte-array descriptor.")
+    let sourceObject,sourceGlobals =
+        match literal,bytes with
+        | Some literal,Some bytes ->
+            let sourceType = TMemRefStatic(literal.Length,byteType)
+            let sourceGlobal =
+                catalog.Emissions |> List.collect(fun row -> row.TopLevelOps)
+                |> List.collect(Catalog.flatten >> Seq.toList)
+                |> List.filter(function MLIROp.GlobalArray(_,ty,row) -> ty=sourceType && row=literal | _ -> false)
+                |> List.distinct |> only "Checked text source lacks its current emitted global declaration."
+            let symbol = match sourceGlobal with MLIROp.GlobalArray(symbol,_,_) -> symbol | _ -> invalidOp "Checked text source declaration changed."
+            let globalAccess,globalValue =
+                memAt literal.Site (function
+                    | MemRefOp.GetGlobal(result,name,ty) as row when name=symbol && ty=sourceType -> Some(row,result)
+                    | _ -> None) "Checked text source lost its exact owned global access."
+            expected.Add globalAccess
+            expected.Add(memAt literal.Site (function
+                | MemRefOp.Cast(result,input,fromType,toType) as row when result=sourceValue.SSA && input=globalValue && fromType=sourceType && toType=dynamicType -> Some row
+                | _ -> None) "Checked text source lost its assigned dynamic byte-array descriptor.")
+            Some {Site=literal.Site;Symbol=symbol;Bytes=bytes;Alignment=literal.Alignment},[sourceGlobal]
+        | None,None ->
+            let prefix=sourceCopy |> need "Checked text runtime source lost its exact current copy."
+            require (assigned prefix.Site=sourceValue)
+                "Checked text runtime source lost its exact assigned copied-prefix descriptor."
+            None,[]
+        | _ -> invalidOp "Checked text source initializer account is inconsistent."
     let destination = assigned storageSite
     let countValue = assigned copy.Count
     require (destination.Type=dynamicType && countValue.Type=Alex.CodeGeneration.TypeMapping.scalarCarrierType copy.CountCarrier)
@@ -1770,9 +1830,10 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
                 "Checked text empty snapshot lost its unique current neutral descriptor intent."
             operation)
         |> Option.toList
-    let sites = ResizeArray<NodeId>([literal.Site;storageSite;view.Site;validation.Site;retirement.Site;success.Site;failure.Site])
+    let sites = ResizeArray<NodeId>([copy.Site;storageSite;view.Site;validation.Site;retirement.Site;success.Site;failure.Site])
+    literal |> Option.iter(fun row -> sites.Add row.Site)
     let counterBits =
-        if count=0I then
+        if count=Some 0I then
             require (copy.Read.IsNone && copy.Write.IsNone && copy.Loop.IsNone)
                 "Checked text empty copy acquired a source access or cursor loop."
             0
@@ -1783,7 +1844,7 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
                 (memory.Operations.TryFind read.Site=Some(MemoryWitnessOperation.ArrayAccess read) &&
                  memory.Operations.TryFind write.Site=Some(MemoryWitnessOperation.ArrayAccess write) &&
                  read.Value.IsNone && write.Value=Some read.Site && read.Adaptation.IsNone && write.Adaptation.IsNone &&
-                 alias read.Buffer=literal.Site && alias write.Buffer=allocation.Site &&
+                 alias read.Buffer=sourceSite && alias write.Buffer=allocation.Site &&
                  assigned read.Buffer=sourceValue && assigned write.Buffer=destination)
                 "Checked text changed its exact source read and destination initialization write."
             let cells = graph.SourceReadings.BindingUses |> Map.toList |> List.filter(fun (site,row) ->
@@ -1791,7 +1852,7 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
             let cell = cells |> List.map(snd >> _.Binding) |> List.distinct |> only "Checked text copy lacks one exact source-owned cursor."
             let cellType = Alex.CodeGeneration.TypeMapping.scalarCarrierType numeric.Values[cell]
             let bits = match cellType with TInt(IntWidth bits) when bits>0 && bits<=64 -> bits | _ -> invalidOp "Checked text cursor is not a settled integer."
-            require (count<(1I <<< bits)) "Checked text cursor could wrap before completing the copy."
+            require (maximumCount<(1I <<< bits)) "Checked text cursor could wrap before completing the copy."
             let cellMemory = TMemRefStatic(1,cellType)
             let cellAllocation,cellValue =
                 memAt cell (function
@@ -1892,7 +1953,7 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
         expected.Add dimension
     for KeyValue(site,operation) in memory.Operations do
         match operation with
-        | MemoryWitnessOperation.ArrayExtent row when alias row.Source=literal.Site || alias row.Source=storageSite -> addExtent site row.Source
+        | MemoryWitnessOperation.ArrayExtent row when alias row.Source=sourceSite || alias row.Source=storageSite -> addExtent site row.Source
         | MemoryWitnessOperation.BufferExtent row when row.Extent.ExtentSource=view.Site -> addExtent site row.Source
         | _ -> ()
     let outcomeMemory site tag payload =
@@ -2242,15 +2303,16 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
             | _ -> false)
         |> only "Checked text object lacks its exact current source capacity claim."
     let objectClaims =
-        [layout literal.Site (List.init literal.Length (fun index->index,1,1)) literal.Length 1;capacity literal.Site (int64 count)
-         layout success.Site [0,total,alignment] total alignment;capacity success.Site (int64 total)
+        (literal |> Option.map(fun literal ->
+            [layout literal.Site (List.init literal.Length (fun index->index,1,1)) literal.Length 1;capacity literal.Site (int64 maximumCount)]) |> Option.defaultValue []) @
+        [layout success.Site [0,total,alignment] total alignment;capacity success.Site (int64 total)
          layout failure.Site [0,total,alignment] total alignment;capacity failure.Site (int64 total)] @
-        (allocation |> Option.map(fun allocation -> [layout allocation.Site [0,1,1] 1 1;capacity allocation.Site (int64 count)]) |> Option.defaultValue [])
+        (allocation |> Option.map(fun allocation -> [layout allocation.Site [0,1,1] 1 1;capacity allocation.Site (int64 maximumCount)]) |> Option.defaultValue [])
     require (objectClaims |> List.map _.Id |> Set.ofList |> Set.count=objectClaims.Length) "Checked text source layout/capacity claims are duplicated."
     let indexAndAddress =
         allocation |> Option.map(fun allocation -> sourceClaims allocation.Site (function
             | ObligationBody.IntegerRepresentationCoverage(lower,upper,minimum,maximum) ->
-                (lower=0I || lower=count) && upper=count && minimum=0I && maximum>=count
+                (lower=0I || lower=minimumCount) && upper=maximumCount && minimum=0I && maximum>=maximumCount
             | _ -> false)) |> Option.defaultValue []
     require (indexAndAddress.Length=(if allocation.IsSome then 2 else 0)) "Checked text lacks its exact current allocation index/address claims."
     let claims = objectClaims @ indexAndAddress
@@ -2263,7 +2325,7 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
             require
                 ((match combined.Body with
                   | ObligationBody.CapacityFits(actual,limit) ->
-                      actual=lifetime.MaximumLiveBytes && actual=int64 count+int64 total && actual<=limit
+                      actual=lifetime.MaximumLiveBytes && actual=int64 maximumCount+int64 total && actual<=limit
                   | _ -> false) &&
                  catalog.Proof |> Option.exists(fun proof -> List.contains combined proof.Obligations))
                 "Checked text returned lifetime changed its combined logical live-byte budget."
@@ -2275,20 +2337,28 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
     for operation in actual do
         let index = remaining.IndexOf operation
         if index<0 then unaccounted.Add operation else remaining.RemoveAt index
-    require (unaccounted.Count=0 && remaining.Count=0)
+    // Runtime-prefix memory belongs to the writable profile. This profile
+    // accounts for its own exact occurrence-owned operations; ArtifactProof
+    // checks completeness of their joint function inventory.
+    require
+        ((if sourceCopy.IsSome then unaccounted |> Seq.forall(fun operation -> not (expected.Contains operation)) else unaccounted.Count=0) &&
+         remaining.Count=0)
         (sprintf "Checked text typed memory inventory differs: unaccounted=%A missing=%A" (List.ofSeq unaccounted) (List.ofSeq remaining))
-    require (input.Operations |> List.collect(Catalog.flatten >> Seq.toList) |> List.filter((=) sourceGlobal) |> List.length=1)
-        "Checked text changed its exact immutable source global."
-    Some {Source={Site=literal.Site;Symbol=symbol;Bytes=bytes;Alignment=literal.Alignment}
+    for sourceGlobal in sourceGlobals do
+        require (input.Operations |> List.collect(Catalog.flatten >> Seq.toList) |> List.filter((=) sourceGlobal) |> List.length=1)
+            "Checked text changed its exact immutable source global."
+    Some {Source=sourceObject;SourceCopy=sourceCopy;SourceValue=sourceValue
           Owner=construction.Owner;Validator=validation.Site;Snapshot=copy.Site;Retirement=retirement.Site
           Success=success.Site;Failure=failure.Site;Function=functionName
           Returned=Option.map2 (fun (lifetime:MemoryCheckedResultLifetime) (name,_,_,_) ->
               match graph.CurrentClaims[lifetime.Capacity].Body with
               | ObligationBody.CapacityFits(_,limit) -> lifetime,name,limit
               | _ -> invalidOp "Checked text returned capacity lost its current claim kind.") returned caller
-          Count=int64 count;OutcomeBytes=total;OutcomeAlignment=alignment
+          Count=Option.map int64 count;CountCarrier=copy.CountCarrier;CountValue=countValue
+          OutcomeBytes=total;OutcomeAlignment=alignment
           CounterBits=counterBits;SomeConstant=someConstant;NoneConstant=noneConstant;ResultBits=resultBits
-          Memory=List.ofSeq expected;EmptyBuffers=emptyBuffers;Globals=[sourceGlobal];Sites=Set.ofSeq sites;Claims=claims |> List.map(fun row->row.Id,row) |> Map.ofList}
+          ScalarResult=assigned someTest
+          Memory=List.ofSeq expected;EmptyBuffers=emptyBuffers;Globals=sourceGlobals;Sites=Set.ofSeq sites;Claims=claims |> List.map(fun row->row.Id,row) |> Map.ofList}
 
 type CheckedTextReturnedEvidence = {
     SourceApplication: int
@@ -2317,7 +2387,7 @@ type CheckedTextReturnedEvidence = {
 type CheckedTextLoweredEvidence = {
     BitcodeSha256: string
     DataLayout: string
-    SourceBytesSha256: string
+    SourceBytesSha256: string option
     Function: string
     SourceOwner: int
     SourceValidator: int
@@ -2325,7 +2395,9 @@ type CheckedTextLoweredEvidence = {
     SourceRetirement: int
     SourceSuccess: int
     SourceFailure: int
-    Count: int64
+    Count: int64 option
+    /// Function-local observation identity of the actual runtime extent.
+    RuntimeExtent: int option
     OutcomeBytes: int
     OutcomeAlignment: int
     Allocation: int option
@@ -2344,22 +2416,46 @@ type CheckedTextLoweredEvidence = {
     ObserverLibrarySha256: string
 }
 
-let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLoweredEvidence,string> =
+// Physical roles already checked by the owning writable/source-copy verifier;
+// the checked conversion contributes a disjoint inventory, not a second plan.
+type private CheckedTextPrelude = {
+    Function: EnvironmentLLVM.Function
+    SourcePointer: EnvironmentLLVM.Operand
+    SourceExtent: EnvironmentLLVM.Operand
+    Memory: EnvironmentLLVM.Instruction list
+    PointerUses: (EnvironmentLLVM.Operand * int list) list
+}
+
+type private CheckedTextPhysicalDraft = {
+    Evidence: CheckedTextLoweredEvidence
+    ScalarResult: EnvironmentLLVM.Instruction
+    Memory: EnvironmentLLVM.Instruction list
+    PointerUses: (EnvironmentLLVM.Operand * int list) list
+    Backedges: (int * int) list
+    Adaptations: EnvironmentLLVM.Instruction list
+}
+
+let private verifyCheckedTextCore path (prelude:CheckedTextPrelude option) (plan:CheckedTextPlan) : Result<CheckedTextPhysicalDraft,string> =
     try
         let image = EnvironmentLLVM.observe path |> Result.defaultWith invalidOp
-        let sources = image.ByteGlobals |> List.filter(fun row -> row.Symbol=plan.Source.Symbol)
+        require (prelude.IsSome=plan.SourceCopy.IsSome && prelude.IsSome=plan.Source.IsNone)
+            "Checked text changed its literal or composed copied-prefix source profile."
         let sourceBytes =
-            match sources with
-            | [source] ->
-                require (source.Constant && source.Bytes=plan.Source.Bytes && source.Alignment=plan.Source.Alignment)
-                    "Checked text linker input changed source bytes, mutability or alignment."
-                source.Bytes
-            | [] when plan.Count=0L && plan.Source.Bytes.IsEmpty -> []
-            | _ -> (only "Checked text linker input lost its exact source byte global." sources).Bytes
+            plan.Source |> Option.map(fun expectedSource ->
+                let sources = image.ByteGlobals |> List.filter(fun row -> row.Symbol=expectedSource.Symbol)
+                match sources with
+                | [source] ->
+                    require (source.Constant && source.Bytes=expectedSource.Bytes && source.Alignment=expectedSource.Alignment)
+                        "Checked text linker input changed source bytes, mutability or alignment."
+                    source.Bytes
+                | [] when plan.Count=Some 0L && expectedSource.Bytes.IsEmpty -> []
+                | _ -> (only "Checked text linker input lost its exact source byte global." sources).Bytes)
         let fn = image.Functions |> List.filter(fun row -> row.Symbol=plan.Function)
                  |> only "Checked text linker input lost its exact owning activation."
         require (fn.ParameterCount=0 && fn.CallingConvention=0u && not fn.Variadic)
             "Checked text linker input changed its closed owning activation."
+        for prefix in Option.toList prelude do
+            require (prefix.Function=fn) "Checked text copied prefix changed its exact observed owning activation."
         let rows = fn.Instructions
         let instructions = rows |> List.map(fun row -> row.Index,row) |> Map.ofList
         let blocks = fn.ControlFlow |> List.map(fun row -> row.Index,row) |> Map.ofList
@@ -2373,11 +2469,26 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
         let isDescriptor (row:EnvironmentLLVM.Instruction) =
             row.MemoryType |> Option.exists(fun ty ->
                 ty.Kind=10 && ty.Spelling="{ ptr, ptr, i64, [1 x i64], [1 x i64] }")
-        let allocations = rows |> List.filter(fun row -> row.Opcode=26)
+        let preludeMemory=prelude |> Option.map _.Memory |> Option.defaultValue []
+        let preludeIds=preludeMemory |> List.map _.Index |> Set.ofList
+        require (preludeIds.Count=preludeMemory.Length && (preludeMemory |> List.forall(fun row ->
+            (row.Opcode=26 || row.Opcode=27 || row.Opcode=28) && instructions.TryFind row.Index=Some row)))
+            "Checked text prelude memory partition is duplicated or not its exact current observation."
+        for prefix in Option.toList prelude do
+            let sourceAllocation=preludeMemory |> List.filter(fun row -> computed row.Index=prefix.SourcePointer)
+                                 |> only "Checked text prelude lost its exact copied source allocation."
+            require (sourceAllocation.Opcode=26 && isByte sourceAllocation && sourceAllocation.Alignment=1 &&
+                     sourceAllocation.AddressSpace=Some 0u && sourceAllocation.Operands=[prefix.SourceExtent] &&
+                     (match prefix.SourceExtent with EnvironmentLLVM.Computed index -> instructions[index].Bits=64 | _ -> false))
+                "Checked text prelude changed its exact copied allocation or runtime extent."
+        let allocations = rows |> List.filter(fun row -> row.Opcode=26 && not(preludeIds.Contains row.Index))
         let returned = plan.Returned.IsSome
+        require (prelude.IsNone || not returned) "Checked text runtime prefix cannot borrow a returned-helper realization."
+        let zeroCount=plan.Count=Some 0L
+        let staticCount ()=plan.Count |> need "Checked text static or returned profile lacks its exact source count."
         let empty = checkedTextEmpty plan
-        require (not empty || returned && plan.Count=0L) "Checked text no-backing descriptor is outside its exact returned empty profile."
-        require (allocations.Length=(if empty then 0 elif returned then 1 elif plan.Count=0L then 3 else 4)) "Checked text linker input changed its complete stack-allocation inventory."
+        require (not empty || returned && zeroCount) "Checked text no-backing descriptor is outside its exact returned empty profile."
+        require (allocations.Length=(if empty then 0 elif returned then 1 elif zeroCount then 3 else 4)) "Checked text linker input changed its complete stack-allocation inventory."
         let signature arguments result (row:EnvironmentLLVM.Instruction) =
             row.CallSignature |> Option.exists(fun abi ->
                 abi.CallingConvention=0u && not abi.Variadic &&
@@ -2398,7 +2509,7 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
         let alignments =
             heapAllocations |> List.map(fun allocation ->
                 let snapshot = snapshotHeap |> Option.exists(fun row -> row.Index=allocation.Index)
-                let bytes,alignment = if snapshot then plan.Count,1 else int64 plan.OutcomeBytes,plan.OutcomeAlignment
+                let bytes,alignment = if snapshot then staticCount(),1 else int64 plan.OutcomeBytes,plan.OutcomeAlignment
                 require (allocation.Callee=Some "malloc" && allocation.CallTarget=Some(EnvironmentLLVM.Global "malloc") &&
                          allocation.Operands=[integer 64 (bytes+int64 alignment)] && signature ["i64"] "ptr" allocation)
                     "Checked text returned allocation changed its exact physical request or allocator ABI."
@@ -2418,10 +2529,39 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
         let branchFor (comparison:EnvironmentLLVM.Instruction) reason =
             rows |> List.filter(fun row -> row.Opcode=2 && row.BranchCondition=Some(computed comparison.Index) && row.Block=comparison.Block)
             |> only reason
+        let sourcePointer =
+            match plan.Source,prelude with
+            | Some source,None -> EnvironmentLLVM.Global source.Symbol
+            | None,Some prefix -> prefix.SourcePointer
+            | _ -> invalidOp "Checked text has no exact literal or checked-prefix source pointer."
+        let countOperand,extentOperand =
+            match prelude with
+            | None -> integer plan.CounterBits (staticCount()),integer 64 (staticCount())
+            | Some prefix ->
+                require (match plan.CountCarrier.Slot with SettledSlot.Integer(bits,_) -> bits=plan.CounterBits | _ -> false)
+                    "Checked text runtime count changed its source-selected cursor carrier."
+                if plan.CounterBits=64 then prefix.SourceExtent,prefix.SourceExtent
+                else
+                    require (plan.CounterBits>0 && plan.CounterBits<64)
+                        "Checked text runtime count is outside its current extent adaptation profile."
+                    let pairs =
+                        rows
+                        |> List.filter(fun row -> row.Opcode=30 && row.Bits=plan.CounterBits && row.Operands=[prefix.SourceExtent])
+                        |> List.collect(fun count ->
+                            rows
+                            |> List.filter(fun extent ->
+                                extent.Opcode=31 && extent.Bits=64 && extent.Operands=[computed count.Index] &&
+                                (allocations |> List.exists(fun allocation -> isByte allocation && allocation.Operands=[computed extent.Index] && allocation.Alignment=1)))
+                            |> List.map(fun extent -> count,extent))
+                    let count,extent=pairs |> only "Checked text runtime snapshot lost its exact source extent/count adaptation."
+                    require (dominates count extent) "Checked text runtime extent precedes its current count adaptation."
+                    computed count.Index,computed extent.Index
         let closedLoop (guard:EnvironmentLLVM.Instruction) (advance:EnvironmentLLVM.Instruction) required =
             let header=blocks[guard.Block]
             require (header.Successors.Length=2 && header.Terminator=guard.Index) "Checked text loop lost its controlling two-way branch."
             let exit=header.Successors[1]
+            require (predecessors exit=[header.Index] && dominators[exit].Contains header.Index)
+                "Checked text loop exit has an unaccounted incoming edge."
             let step (pending:int list,seen:Set<int>) =
                 match pending with
                 | [] -> None
@@ -2447,12 +2587,18 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
         // Snapshot and cursor can both be one byte. Establish the cursor's
         // existing initialization/read/guard/update role before disambiguating.
         let copyCursor =
-            if plan.Count=0L then None
+            if zeroCount then None
             else
-                let initial =
+                let candidates =
                     rows |> List.filter(fun row ->
                         row.Opcode=28 && row.Operands.Length=2 && row.Operands[0]=integer plan.CounterBits 0L &&
                         (allocations |> List.exists(fun allocation -> row.Operands[1]=computed allocation.Index && allocation.Operands=[integer 64 1L] && allocation.Alignment=1)))
+                let initial =
+                    candidates |> List.filter(fun initial ->
+                        let reads=rows |> List.filter(fun row -> row.Opcode=27 && row.Operands=[initial.Operands[1]])
+                        rows |> List.exists(fun row ->
+                            row.Opcode=42 && row.Comparison=Some 36 && row.Operands.Length=2 &&
+                            row.Operands[1]=countOperand && (reads |> List.exists(fun read -> row.Operands[0]=computed read.Index))))
                     |> only "Checked text linker input lost its exact zero cursor initialization."
                 let cell = allocations |> List.filter(fun row -> initial.Operands[1]=computed row.Index)
                            |> only "Checked text cursor initialization names no exact stack cell."
@@ -2466,12 +2612,19 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                 let copyBound =
                     rows |> List.filter(fun row ->
                         row.Opcode=42 && row.Comparison=Some 36 && row.Operands.Length=2 &&
-                        (cellRead row.Operands[0]).IsSome && row.Operands[1]=integer plan.CounterBits plan.Count &&
+                        (cellRead row.Operands[0]).IsSome && row.Operands[1]=countOperand &&
                         (cellLoads |> List.forall(fun load -> dominators[load.Block].Contains row.Block)))
                     |> only "Checked text copy guard no longer bounds its exact source count."
                 let copyGuard = branchFor copyBound "Checked text copy comparison lost its exact controlling branch."
-                let sourceAddress = rows |> List.filter(fun row -> row.Opcode=29 && row.Operands.Length=2 && row.Operands[0]=EnvironmentLLVM.Global plan.Source.Symbol)
-                                    |> only "Checked text copy lost its exact source byte address."
+                let sourceAddress =
+                    rows |> List.filter(fun row ->
+                        row.Opcode=29 && row.Operands.Length=2 && row.Operands[0]=sourcePointer &&
+                        (match row.Operands[1] with
+                         | EnvironmentLLVM.Computed index ->
+                             let cast=instructions[index]
+                             cast.Opcode=31 && cast.Bits=64 && cast.Operands.Length=1 && (cellRead cast.Operands.Head).IsSome
+                         | _ -> false))
+                    |> only "Checked text copy lost its exact source byte address."
                 let indexRead = function
                     | EnvironmentLLVM.Computed index ->
                         let row=instructions[index]
@@ -2490,7 +2643,7 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
             if empty then None else
             match snapshotHeap with
             | Some row -> Some row
-            | None -> allocations |> List.filter(fun row -> isByte row && row.Operands=[integer 64 plan.Count] && row.Alignment=1 && Some row.Index<>cursorCell)
+            | None -> allocations |> List.filter(fun row -> isByte row && row.Operands=[extentOperand] && row.Alignment=1 && Some row.Index<>cursorCell)
                       |> only "Checked text linker input lost its exact private snapshot allocation." |> Some
         if not returned then
           for allocation in Option.toList allocation do
@@ -2500,8 +2653,8 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
             isByte row && row.Operands=[integer 64 (int64 plan.OutcomeBytes)] && row.AddressSpace=Some 0u)))
             "Checked text linker input changed its source-authorized outcome size, alignment or address space."
         let copyExit,copyMemory,copyPointerUses,copyDestinations,cellIndex,copyReadIndex,copyWriteIndex =
-            if plan.Count=0L then
-                (allocation |> Option.map _.Block),[],[EnvironmentLLVM.Global plan.Source.Symbol,[]],[],None,None,None
+            if zeroCount then
+                (allocation |> Option.map _.Block),[],[sourcePointer,[]],[],None,None,None
             else
                 let allocation=allocation |> need "Checked text nonempty copy lacks its physical allocation."
                 let initial,cell,cellLoads,copyBound,copyGuard,sourceAddress,indexRead,index,increment,update =
@@ -2526,7 +2679,7 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                     [ computed cell.Index,([initial.Index;update.Index] @ (cellLoads |> List.map(fun row -> row.Index)))
                       computed sourceAddress.Index,[read.Index]
                       computed destinationAddress.Index,[copied.Index]
-                      EnvironmentLLVM.Global plan.Source.Symbol,[sourceAddress.Index] ]
+                      sourcePointer,[sourceAddress.Index] ]
                 Some exit,memory,uses,[destinationAddress.Index],Some cell.Index,Some read.Index,Some copied.Index
         let scanIndex =
             rows |> List.filter(fun row ->
@@ -2546,7 +2699,7 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
             "Checked text validator starts before its complete private snapshot copy."
         let scanBound =
             rows |> List.filter(fun row ->
-                row.Opcode=42 && row.Comparison=Some 40 && row.Operands=[computed scanIndex.Index;integer 64 plan.Count])
+                row.Opcode=42 && row.Comparison=Some 40 && row.Operands=[computed scanIndex.Index;extentOperand])
             |> only "Checked text validator guard no longer bounds its exact snapshot extent."
         let scanGuard = branchFor scanBound "Checked text validator span comparison lost its exact controlling branch."
         require (scanBound.Block=scanIndex.Block) "Checked text validator uses a guard outside its current scan header."
@@ -2578,8 +2731,8 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
         require (someAllocation.Index<>noneAllocation.Index && someTag.Alignment=1 && noneTag.Alignment=1 &&
                  blocks[decision.Block].Successors=[someTag.Block;noneTag.Block] && dominates someAllocation someTag && dominates noneAllocation noneTag)
             "Checked text native tags/instances changed their exact validator-controlled cases."
-        let descriptor (allocation:EnvironmentLLVM.Instruction) count value =
-            [ [0],computed allocation.Index;[1],aligned allocation;[2],integer 64 0L;[3;0],integer 64 count;[4;0],integer 64 1L ]
+        let descriptor (allocation:EnvironmentLLVM.Instruction) extent value =
+            [ [0],computed allocation.Index;[1],aligned allocation;[2],integer 64 0L;[3;0],extent;[4;0],integer 64 1L ]
             |> List.forall(fun (path,expected) -> EnvironmentLLVM.field path value=Some expected)
         let emptyDescriptor = EnvironmentLLVM.Aggregate [EnvironmentLLVM.NullPointer;EnvironmentLLVM.NullPointer;integer 64 0L;EnvironmentLLVM.Aggregate[integer 64 0L];EnvironmentLLVM.Aggregate[integer 64 1L]]
         let payloadAddress = rows |> List.filter(fun row -> row.Opcode=29 && row.Operands=[aligned someAllocation;integer 32 8L])
@@ -2587,15 +2740,15 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
         let payloadStore =
             rows |> List.filter(fun row ->
                 row.Opcode=28 && row.Operands.Length=2 && row.Operands[1]=computed payloadAddress.Index &&
-                (if empty then row.Operands[0]=emptyDescriptor else descriptor allocation.Value plan.Count row.Operands[0]))
+                (if empty then row.Operands[0]=emptyDescriptor else descriptor allocation.Value extentOperand row.Operands[0]))
             |> only "Checked text Some payload is not its exact copied snapshot descriptor."
         require (isByte payloadAddress && isDescriptor payloadStore && payloadStore.Alignment=1 && payloadStore.Block=someTag.Block && dominates someTag payloadStore)
             "Checked text descriptor store changed its case or physical layout."
         let result =
             rows |> List.filter(fun row ->
                 row.Opcode=44 && row.PhiIncoming.Length=2 &&
-                (row.PhiIncoming |> List.exists(fun incoming -> incoming.Predecessor=someTag.Block && descriptor someAllocation (int64 plan.OutcomeBytes) incoming.Value)) &&
-                (row.PhiIncoming |> List.exists(fun incoming -> incoming.Predecessor=noneTag.Block && descriptor noneAllocation (int64 plan.OutcomeBytes) incoming.Value)))
+                (row.PhiIncoming |> List.exists(fun incoming -> incoming.Predecessor=someTag.Block && descriptor someAllocation (integer 64 (int64 plan.OutcomeBytes)) incoming.Value)) &&
+                (row.PhiIncoming |> List.exists(fun incoming -> incoming.Predecessor=noneTag.Block && descriptor noneAllocation (integer 64 (int64 plan.OutcomeBytes)) incoming.Value)))
             |> only "Checked text native result lost its exact per-case descriptor merge."
         let helperRows,helperResult = rows,result
         let helperReturn,helperFailureFree,consumer,consumerResult =
@@ -2681,8 +2834,9 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                 (row.PhiIncoming |> List.exists(fun incoming -> incoming.Value=someResult && incoming.Predecessor=someBlock)) &&
                 (row.PhiIncoming |> List.exists(fun incoming -> incoming.Value=integer plan.ResultBits plan.NoneConstant)))
             |> only "Checked text native result lost its exact source case-arm result correspondence."
-        require (rows |> List.filter(fun row -> row.Opcode=1 && row.Operands=[computed returnedScalar.Index]) |> List.length=1)
-            "Checked text native case-arm value escaped its exact scalar return."
+        if prelude.IsNone then
+            require (rows |> List.filter(fun row -> row.Opcode=1 && row.Operands=[computed returnedScalar.Index]) |> List.length=1)
+                "Checked text native case-arm value escaped its exact scalar return."
         let returnedEvidence,callerFrees =
             match plan.Returned with
             | None -> None,[]
@@ -2739,8 +2893,12 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
         let expectedMemory =
             (if returned then [] else allocations @ copyMemory @ [scanRead;someTag;noneTag;payloadStore]) @ Option.toList payloadRead @ tagReads
         let observedMemory = rows |> List.filter(fun row -> row.Opcode=26 || row.Opcode=27 || row.Opcode=28)
-        require (observedMemory.Length=expectedMemory.Length &&
-                 (observedMemory |> List.map _.Index |> Set.ofList)=(expectedMemory |> List.map _.Index |> Set.ofList))
+        let checkedMemoryIds=expectedMemory |> List.map _.Index |> Set.ofList
+        require (checkedMemoryIds.Count=expectedMemory.Length && (Set.intersect checkedMemoryIds preludeIds |> Set.isEmpty))
+            "Checked text and prelude memory roles overlap or duplicate a physical operation."
+        let completeMemory=preludeMemory@expectedMemory
+        require (observedMemory.Length=completeMemory.Length &&
+                 (observedMemory |> List.map _.Index |> Set.ofList)=(completeMemory |> List.map _.Index |> Set.ofList))
             "Checked text linker input contains an omitted or unaccounted memory operation."
         let descriptorInserts (inventory:EnvironmentLLVM.Instruction list) root =
             inventory |> List.filter(fun row -> row.Opcode=54 && row.Operands |> List.exists(containsOperand root))
@@ -2748,10 +2906,20 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
         let someDescriptor,noneDescriptor = descriptorInserts helperRows (computed someAllocation.Index),descriptorInserts helperRows (computed noneAllocation.Index)
         require (snapshotDescriptor.Length=(if empty then 0 else 5) && someDescriptor.Length=5 && noneDescriptor.Length=5)
             "Checked text native descriptor construction inventory changed."
+        let mutable pointerUses=[]
         let closed inventory root allowed =
+            pointerUses <- pointerUses@[root,allowed]
+            let shared = prelude |> Option.map(fun prefix ->
+                let matches=prefix.PointerUses |> List.filter(fun (held,_) -> held=root)
+                require (matches.Length<=1 && (matches.IsEmpty || root=prefix.SourcePointer))
+                    "Checked text and prelude share an unowned pointer role."
+                matches |> List.collect snd) |> Option.defaultValue []
+            let all=shared@allowed
+            require (prelude.IsNone || all.Length=(all |> Set.ofList).Count)
+                "Checked text and prelude duplicate a shared pointer consumer."
             for row:EnvironmentLLVM.Instruction in inventory do
                 if row.Operands @ (row.PhiIncoming |> List.map _.Value) @ Option.toList row.CallTarget |> List.exists(containsOperand root) then
-                    require (List.contains row.Index allowed) "Checked text pointer escaped its exact source-owned memory/use inventory."
+                    require (List.contains row.Index all) "Checked text pointer escaped its exact source-owned memory/use inventory."
         let indices (items:EnvironmentLLVM.Instruction list) = items |> List.map(fun row -> row.Index)
         if empty then
             // Constants have no instruction identity. Close the complete
@@ -2813,15 +2981,69 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
         let library = System.Diagnostics.Process.GetCurrentProcess().Modules |> Seq.cast<System.Diagnostics.ProcessModule>
                       |> Seq.filter(fun row -> row.ModuleName.StartsWith("libLLVM",System.StringComparison.Ordinal)) |> Seq.toList
                       |> only "Checked text observer lacks its unique actual LLVM library identity."
-        Ok {BitcodeSha256=image.Sha256;DataLayout=image.DataLayout;SourceBytesSha256=System.Security.Cryptography.SHA256.HashData(Array.ofList sourceBytes) |> System.Convert.ToHexString
-            Function=fn.Symbol;SourceOwner=NodeId.value plan.Owner;SourceValidator=NodeId.value plan.Validator;SourceSnapshot=NodeId.value plan.Snapshot
-            SourceRetirement=NodeId.value plan.Retirement;SourceSuccess=NodeId.value plan.Success;SourceFailure=NodeId.value plan.Failure
-            Count=plan.Count;OutcomeBytes=plan.OutcomeBytes;OutcomeAlignment=plan.OutcomeAlignment;Allocation=allocation |> Option.map _.Index;IndexCell=cellIndex
-            CopyRead=copyReadIndex;CopyWrite=copyWriteIndex;ValidatorRead=Some scanRead.Index;OutcomeAllocations=outcomes |> List.map _.Index
-            TagStores=[someTag.Index;noneTag.Index];PayloadStore=Some payloadStore.Index;TagReads=tagReads |> List.map _.Index;PayloadRead=payloadRead |> Option.map _.Index
-            Returned=returnedEvidence
-            ClosedPointers=true;CheckerSha256=hash typeof<CheckedTextLoweredEvidence>.Assembly.Location;ObserverLibrarySha256=hash library.FileName}
+        let evidence =
+            {
+                BitcodeSha256 = image.Sha256
+                DataLayout = image.DataLayout
+                SourceBytesSha256 =
+                    sourceBytes |> Option.map(fun bytes ->
+                        System.Security.Cryptography.SHA256.HashData(Array.ofList bytes) |> System.Convert.ToHexString)
+                Function = fn.Symbol
+                SourceOwner = NodeId.value plan.Owner
+                SourceValidator = NodeId.value plan.Validator
+                SourceSnapshot = NodeId.value plan.Snapshot
+                SourceRetirement = NodeId.value plan.Retirement
+                SourceSuccess = NodeId.value plan.Success
+                SourceFailure = NodeId.value plan.Failure
+                Count = plan.Count
+                RuntimeExtent =
+                    match prelude,extentOperand with
+                    | Some _,EnvironmentLLVM.Computed index -> Some index
+                    | _ -> None
+                OutcomeBytes = plan.OutcomeBytes
+                OutcomeAlignment = plan.OutcomeAlignment
+                Allocation = allocation |> Option.map _.Index
+                IndexCell = cellIndex
+                CopyRead = copyReadIndex
+                CopyWrite = copyWriteIndex
+                ValidatorRead = Some scanRead.Index
+                OutcomeAllocations = outcomes |> List.map _.Index
+                TagStores = [someTag.Index;noneTag.Index]
+                PayloadStore = Some payloadStore.Index
+                TagReads = tagReads |> List.map _.Index
+                PayloadRead = payloadRead |> Option.map _.Index
+                Returned = returnedEvidence
+                ClosedPointers = prelude.IsNone
+                CheckerSha256 = hash typeof<CheckedTextLoweredEvidence>.Assembly.Location
+                ObserverLibrarySha256 = hash library.FileName
+            }
+        let backedges =
+            [scanStep.Block,scanGuard.Block] @
+            (copyCursor |> Option.map(fun (_,_,_,_,guard,_,_,_,_,advance) -> advance.Block,guard.Block) |> Option.toList)
+        let adaptations =
+            match prelude,copyCursor with
+            | Some prefix,Some(_,_,_,_,_,sourceAddress,_,current,_,_) ->
+                let cast value =
+                    match value with
+                    | EnvironmentLLVM.Computed index -> instructions[index]
+                    | _ -> invalidOp "Checked text runtime adaptation lost its exact instruction."
+                let bound predicate left right =
+                    rows |> List.filter(fun row ->
+                        row.Opcode=30 && row.Bits=plan.CounterBits && row.Operands=[right] &&
+                        (rows |> List.exists(fun comparison -> comparison.Opcode=42 && comparison.Comparison=Some predicate && comparison.Operands=[left;computed row.Index])))
+                    |> only "Checked text runtime bound lost its exact extent adaptation."
+                let destinationAddress=copyDestinations |> only "Checked text runtime copy lost its unique destination address."
+                [cast countOperand;cast extentOperand;cast sourceAddress.Operands[1];cast instructions[destinationAddress].Operands[1]
+                 bound 37 countOperand prefix.SourceExtent
+                 bound 36 (computed current.Index) prefix.SourceExtent
+                 bound 36 (computed current.Index) extentOperand]
+            | None,_ -> []
+            | _ -> invalidOp "Checked text runtime adaptations lack their complete source copy."
+        Ok {Evidence=evidence;ScalarResult=returnedScalar;Memory=expectedMemory;PointerUses=pointerUses;Backedges=backedges;Adaptations=adaptations}
     with error -> Error("Checked text lowered correspondence: "+error.Message)
+
+let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLoweredEvidence,string> =
+    verifyCheckedTextCore path None plan |> Result.map _.Evidence
 
 type SnapshotIdentity =
     {
@@ -4223,6 +4445,7 @@ type private WritableSnapshotHandoff =
 
 type private WritablePrefixSnapshotPlan =
     {
+        CheckedText: CheckedTextPlan option
         Copy: MemoryArrayCopyWitness
         Allocation: MemoryArrayAllocationWitness
         Read: MemoryArrayAccessWitness
@@ -4259,27 +4482,35 @@ let private validateWritableMemoryInventory
                 Set.union held sites)
             Set.empty
 
-    require (claimed = required) "Writable source memory inventory contains an unclaimed or extra operation/copy."
+    require (claimed = required)
+        (sprintf "Writable source memory inventory contains an unclaimed or extra operation/copy. Missing=%A Extra=%A"
+            (Set.difference required claimed) (Set.difference claimed required))
 
     require
         (parts |> List.collect snd |> List.sort = List.sort actual)
         "Writable typed memory multiset contains an omitted, duplicated or unaccounted operation."
 
-let private prepareWritablePrefixSnapshot (input: BackEndInput) (handoff: WritableSnapshotHandoff) =
+let private prepareWritablePrefixSnapshot (input: BackEndInput) (handoff: WritableSnapshotHandoff) (checkedText: CheckedTextPlan option) =
     let catalog =
         input.Catalog |> need "Writable prefix lacks its current source catalog."
 
     let graph = Alex.Correspondence.graph catalog.Scope
     let memory, numeric = graph.Emission.Memory, graph.Emission.Numeric
 
-    let copy =
-        memory.ArrayCopies.Values
-        |> Seq.toList
-        |> only "Writable prefix requires one exact source copy."
-
     let alias id =
         graph.Emission.Callable.AliasTargets.TryFind id
         |> need "Writable prefix lost its published alias."
+
+    let copy =
+        memory.ArrayCopies.Values
+        |> Seq.filter (fun row -> alias row.Source = handoff.BufferOrigin)
+        |> Seq.toList
+        |> only "Writable prefix requires one exact boundary-source copy."
+
+    for checkedPlan in Option.toList checkedText do
+        require
+            (checkedPlan.Source.IsNone && checkedPlan.SourceCopy = Some copy)
+            "Writable checked text lost its exact copied-prefix source account."
 
     let scalar id =
         Names.resultOf Alex.Target.CPU graph [ handoff.Scope ] id
@@ -4540,20 +4771,30 @@ let private prepareWritablePrefixSnapshot (input: BackEndInput) (handoff: Writab
         memory.Operations.Values
         |> Seq.choose (function
             | MemoryWitnessOperation.ArrayExtent row when
-                isCopyResult row.Source && not (copy.Participants.Contains row.Site)
+                (match checkedText with
+                 | None -> isCopyResult row.Source && not (copy.Participants.Contains row.Site)
+                 | Some checkedPlan -> row.Site = checkedPlan.CountCarrier.Site && row.Result = checkedPlan.CountCarrier)
                 ->
                 Some row
             | _ -> None)
         |> Seq.toList
         |> only "Writable prefix lost its exact caller Length projection."
 
-    require
-        (TInt(IntWidth(integerBits length.Site)) = handoff.ResultType)
-        "Writable prefix Length changed its current scalar result carrier."
-
-    require
-        (List.tryLast handoff.PositiveRegion = Some(MLIROp.SCFOp(SCFOp.Yield[scalar length.Site, handoff.ResultType])))
-        "Writable prefix escaped through its source return instead of yielding Length."
+    match checkedText with
+    | None ->
+        require
+            (TInt(IntWidth(integerBits length.Site)) = handoff.ResultType)
+            "Writable prefix Length changed its current scalar result carrier."
+        require
+            (List.tryLast handoff.PositiveRegion = Some(MLIROp.SCFOp(SCFOp.Yield[scalar length.Site, handoff.ResultType])))
+            "Writable prefix escaped through its source return instead of yielding Length."
+    | Some checkedPlan ->
+        require
+            (checkedPlan.SourceValue = { SSA = destination; Type = bytes }
+             && checkedPlan.CountValue = { SSA = scalar length.Site; Type = TInt(IntWidth(integerBits length.Site)) }
+             && checkedPlan.ScalarResult.Type = handoff.ResultType
+             && List.tryLast handoff.PositiveRegion = Some(MLIROp.SCFOp(SCFOp.Yield[checkedPlan.ScalarResult.SSA, handoff.ResultType])))
+            "Writable prefix escaped its exact current checked-text continuation."
 
     let accessSites =
         Set.ofList[read.Site
@@ -4579,7 +4820,7 @@ let private prepareWritablePrefixSnapshot (input: BackEndInput) (handoff: Writab
                 site = read.Bounds.Length
                 || site = write.Bounds.Length
                 || site = constructionLength
-                || site = length.Site
+                || (checkedText.IsNone && site = length.Site)
                 ->
                 let buffer =
                     if site = length.Site || alias row.Source = allocation.Site then
@@ -4660,6 +4901,7 @@ let private prepareWritablePrefixSnapshot (input: BackEndInput) (handoff: Writab
     let sites = Set.ofList (copy.Site :: allocation.Site :: (accesses |> List.map fst))
 
     {
+        CheckedText = checkedText
         Copy = copy
         Allocation = allocation
         Read = read
@@ -4727,6 +4969,10 @@ type WritableBufferPlan =
 let writableBufferMemory (plan: WritableBufferPlan) = plan.Memory
 let writableBufferSites (plan: WritableBufferPlan) = plan.Sites
 let writableBufferClaims (plan: WritableBufferPlan) = plan.Claims
+let writableBufferCheckedText (plan: WritableBufferPlan) =
+    match plan.Caller with
+    | WritableProbe _ -> None
+    | WritablePrefix prefix -> prefix.CheckedText
 
 let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
     let catalog =
@@ -4744,6 +4990,8 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
             boundary.WritableBufferUses.Values
             |> Seq.toList
             |> only "Writable artifact requires one exact direct borrow."
+
+        let checkedText = prepareCheckedText input
 
         let declaration = boundary.WritableBufferDeclarations[use'.Declaration]
         let call = boundary.Calls[use'.Call]
@@ -5522,6 +5770,7 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
                                     Capacity = capacity
                                     ResultType = resultType
                                 }
+                                checkedText
                         )
                     | _ -> invalidOp "Writable caller must match exactly one complete probe or prefix family."
 
@@ -5592,10 +5841,19 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
             | WritableProbe _ -> Set.empty, [], []
             | WritablePrefix prefix -> prefix.Sites, prefix.Memory, prefix.Claims.Values |> Seq.toList
 
+        require
+            (checkedText.IsNone || (match caller with WritablePrefix _ -> true | _ -> false))
+            "Writable checked text requires its exact guarded prefix continuation."
+
+        let checkedSites, checkedMemory =
+            match checkedText with
+            | None -> Set.empty, []
+            | Some checkedPlan -> checkedPlan.Sites, checkedPlan.Memory
+
         let requiredSites =
             Set.union (Set.ofSeq memory.Operations.Keys) (Set.ofSeq memory.ArrayCopies.Keys)
 
-        validateWritableMemoryInventory requiredSites [ boundarySites, expected; prefixSites, prefixMemory ] actual
+        validateWritableMemoryInventory requiredSites [ boundarySites, expected; prefixSites, prefixMemory; checkedSites, checkedMemory ] actual
 
         Some
             {
@@ -5608,7 +5866,7 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
                 Function = name
                 Symbol = imported.Symbol
                 Memory = expected @ prefixMemory
-                Sites = requiredSites
+                Sites = Set.union boundarySites prefixSites
                 Claims =
                     (sourceClaims
                      @ coverageClaims
@@ -5703,6 +5961,7 @@ type WritableBufferEvidence =
         CountParameter: int
         Fd: WritableBufferScalarEvidence option
         Result: WritableBufferResultEvidence option
+        CheckedText: CheckedTextLoweredEvidence option
         Hypothesis: BAREWire.Descriptors.ExternalExecutionHypothesis
         ClosedPointers: bool
         CheckerSha256: string
@@ -5717,6 +5976,8 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
             match plan.Caller with
             | WritablePrefix prefix -> Some prefix
             | WritableProbe _ -> None
+
+        let checkedText=prefix |> Option.bind _.CheckedText
 
         let capacity = int64 plan.Allocation.MinimumCount
 
@@ -5785,7 +6046,7 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
         let allocations = rows |> List.filter (fun row -> row.Opcode = 26)
 
         require
-            (allocations.Length = (if prefix.IsSome then 4 else 2))
+            (allocations.Length = (if checkedText.IsSome then 8 elif prefix.IsSome then 4 else 2))
             "Writable linker input changed its complete byte/index allocation inventory."
 
         let allocation =
@@ -6065,7 +6326,11 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
             |> List.filter (fun row -> row.Opcode = 45 && row.Index <> nativeCall.Index)
 
         require
-            ((helpers |> List.map _.Callee |> List.sort) = (if prefix.IsSome then
+            ((helpers |> List.map _.Callee |> List.sort) = (if checkedText.IsSome then
+                                                                [Some "__clef_requirement_0";Some "__clef_requirement_1";Some "__clef_requirement_2"
+                                                                 Some "__clef_requirement_3";Some "__clef_requirement_3";Some "__clef_requirement_4"
+                                                                 Some "__clef_requirement_5";Some "__clef_requirement_5";Some "__clef_requirement_6"]
+                                                            elif prefix.IsSome then
                                                                 [
                                                                     Some "__clef_requirement_0"
                                                                     Some "__clef_requirement_1"
@@ -6150,7 +6415,7 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
              && blocks[lowerBlock.Successors[1]].Successors = [ fillPredicate.Block ])
             "Writable initialization store bypasses its exact original requirement."
 
-        let finish caller resultEvidence =
+        let finish caller resultEvidence checkedEvidence =
             let hash file =
                 System.IO.File.ReadAllBytes file
                 |> System.Security.Cryptography.SHA256.HashData
@@ -6203,6 +6468,7 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                     CountParameter = plan.Use.CountParameter
                     Fd = plan.Fd
                     Result = resultEvidence
+                    CheckedText = checkedEvidence
                     Hypothesis = plan.Declaration.Contract.Hypothesis
                     ClosedPointers = true
                     CheckerSha256 = hash typeof<WritableBufferEvidence>.Assembly.Location
@@ -6386,6 +6652,20 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                     && row.AddressSpace = Some 0u
                     && row.MemoryType
                        |> Option.exists (fun ty -> ty.Kind = 8 && ty.IntegerBits = Some bits))
+                |> List.filter(fun candidate ->
+                    let reads=rows |> List.filter(fun row -> row.Opcode=27 && row.Operands=[computed candidate])
+                    let indexFromCell = function
+                        | EnvironmentLLVM.Computed id when reads |> List.exists(fun read -> read.Index=id) -> true
+                        | EnvironmentLLVM.Computed id ->
+                            let cast=instructions[id]
+                            cast.Opcode=31 && cast.Bits=64 &&
+                            (reads |> List.exists(fun read -> cast.Operands=[computed read]))
+                        | _ -> false
+                    rows |> List.exists(fun row ->
+                        row.Opcode=29 && row.Operands.Length=2 && row.Operands.Head=computed destination &&
+                        indexFromCell row.Operands[1] &&
+                        (rows |> List.exists(fun store ->
+                            store.Opcode=28 && store.Operands.Length=2 && store.Operands[1]=computed row))))
                 |> only "Writable prefix lost its distinct source-selected copy index cell."
 
             let copyInitial =
@@ -6544,12 +6824,13 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                 Set.ofList[update.Block, header.Index
                            copyUpdate.Block, copyHeader.Index]
 
-            requireAcyclic
-                (fun target ->
-                    predecessors target
-                    |> List.filter (fun source -> not (backedges.Contains(source, target))))
-                "Writable prefix control has a cycle outside its two published loops."
-                blockSet
+            if prefix.CheckedText.IsNone then
+                requireAcyclic
+                    (fun target ->
+                        predecessors target
+                        |> List.filter (fun source -> not (backedges.Contains(source, target))))
+                    "Writable prefix control has a cycle outside its two published loops."
+                    blockSet
 
             let numericOperand site ordinal =
                 let operation =
@@ -6714,17 +6995,24 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                     row.Opcode = 30
                     && row.Bits = bits
                     && row.Operands = [ computed dynamicCount ]
-                    && row.Block <> copyExit)
+                    && copyRegion.Contains row.Block)
                 |> only "Writable prefix destination bounds lost its exact descriptor extent."
 
             let writeRequirement, writeCasts =
                 guardedAccess copy prefix.Write.Bounds.Lower prefix.Write.Bounds.Upper (computed lengthCast)
 
             let length =
+                let lengthBits =
+                    match prefix.CheckedText with
+                    | None -> resultBits
+                    | Some conversion ->
+                        match conversion.CountCarrier.Slot with
+                        | SettledSlot.Integer(bits,_) -> bits
+                        | _ -> invalidOp "Writable checked prefix lost its exact count carrier."
                 rows
                 |> List.filter (fun row ->
                     row.Opcode = 30
-                    && row.Bits = resultBits
+                    && row.Bits = lengthBits
                     && row.Operands = [ computed dynamicCount ]
                     && row.Block = copyExit)
                 |> only "Writable prefix lost its exact nonescaping scalar Length projection."
@@ -6809,6 +7097,65 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                     |> List.exists (fun incoming -> incoming.Value = EnvironmentLLVM.Integer(1, 0L)))
                 "Writable prefix construction changed its ordered source count/offset conjunction."
 
+            let sourcePrefixMemory =
+                [allocation;cell;destination;copyCell] @ loads @ copyLoads @
+                [initialization;fill;update;copyInitial;copyUpdate;read;copy]
+
+            let nativeUses =
+                if addressChain.IsEmpty then
+                    [ nativeCall.Index ]
+                else
+                    [ addressChain.Head.Index ]
+
+            let pointerUses =
+                [
+                    allocation, [ fillAddress.Index; readAddress.Index ] @ nativeUses
+                    cell,
+                    [ initialization.Index; update.Index ]
+                    @ List.map (fun (row: EnvironmentLLVM.Instruction) -> row.Index) loads
+                    destination, [ copyAddress.Index ]
+                    copyCell,
+                    [ copyInitial.Index; copyUpdate.Index ]
+                    @ List.map (fun (row: EnvironmentLLVM.Instruction) -> row.Index) copyLoads
+                    fillAddress, [ fill.Index ]
+                    readAddress, [ read.Index ]
+                    copyAddress, [ copy.Index ]
+                ]
+                @ (addressChain
+                   |> List.mapi (fun index row ->
+                       row,
+                       [
+                           if index + 1 < addressChain.Length then
+                               addressChain[index + 1].Index
+                           else
+                               nativeCall.Index
+                       ]))
+
+            let checkedDraft =
+                prefix.CheckedText |> Option.map(fun conversion ->
+                    let context={Function=fn;SourcePointer=computed destination;SourceExtent=computed dynamicCount
+                                 Memory=sourcePrefixMemory;PointerUses=pointerUses |> List.map(fun (row,uses) -> computed row,uses)}
+                    let draft=verifyCheckedTextCore path (Some context) conversion |> Result.defaultWith invalidOp
+                    require (draft.Evidence.BitcodeSha256=image.Sha256 && not draft.Evidence.ClosedPointers && draft.ScalarResult.Bits=resultBits)
+                        "Writable checked prefix changed its exact observed module or scalar result."
+                    let extent=draft.Evidence.RuntimeExtent |> Option.bind instructions.TryFind
+                               |> need "Writable checked prefix lost its exact runtime snapshot extent."
+                    let snapshot=draft.Evidence.Allocation |> Option.bind instructions.TryFind
+                                 |> need "Writable checked prefix lost its exact private snapshot allocation."
+                    require (extent.Opcode=31 && extent.Bits=64 && extent.Operands=[computed length] &&
+                             snapshot.Operands=[computed extent] && dominators[snapshot.Block].Contains copyExit)
+                        "Writable checked prefix snapshot does not follow its exact completed source copy/count."
+                    require (draft.Backedges.Length=2 && (draft.Backedges |> Set.ofList).Count=2)
+                        "Writable checked prefix lost its two exact copy/validator backedges."
+                    let allBackedges=backedges |> Set.union(Set.ofList draft.Backedges)
+                    require (allBackedges.Count=4) "Writable checked prefix reuses a source loop backedge."
+                    requireAcyclic
+                        (fun target -> predecessors target |> List.filter(fun source -> not(allBackedges.Contains(source,target))))
+                        "Writable checked prefix control contains a cycle outside its four source-owned loops." blockSet
+                    draft)
+
+            let positiveResult=checkedDraft |> Option.map _.ScalarResult |> Option.defaultValue length
+
             let merge value constant =
                 rows
                 |> List.filter (fun row ->
@@ -6821,7 +7168,7 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                                    EnvironmentLLVM.Integer(resultBits, constant)])
                 |> only "Writable prefix changed its scalar branch alternatives."
 
-            let zeroResult = merge (computed length) 12L
+            let zeroResult = merge (computed positiveResult) 12L
             let result = merge (computed zeroResult) 11L
 
             let incoming value (row: EnvironmentLLVM.Instruction) =
@@ -6853,10 +7200,21 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
 
                 List.unfold walk (source, Set.empty) |> ignore
 
-            require
-                (incoming (computed length) zeroResult = copyExit
-                 && blocks[copyExit].Successors = [ zeroResult.Block ])
-                "Writable prefix Length bypasses its complete copy exit."
+            match checkedDraft with
+            | None ->
+                require
+                    (incoming (computed length) zeroResult = copyExit
+                     && blocks[copyExit].Successors = [ zeroResult.Block ])
+                    "Writable prefix Length bypasses its complete copy exit."
+            | Some draft ->
+                let predecessor=incoming (computed draft.ScalarResult) zeroResult
+                require (dominators[draft.ScalarResult.Block].Contains copyExit)
+                    "Writable checked prefix result bypasses its complete original prefix copy."
+                let continuation=blocks[draft.ScalarResult.Block].Successors
+                                 |> only "Writable checked prefix scalar has more than its source continuation."
+                forwards continuation predecessor
+                require (blocks[predecessor].Successors=[zeroResult.Block])
+                    "Writable checked prefix scalar bypasses its exact positive/zero merge."
 
             forwards zeroBlock.Successors[0] (incoming (EnvironmentLLVM.Integer(resultBits, 12L)) zeroResult)
 
@@ -6890,11 +7248,18 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                  && blocks[result.Block].Successors = [ returned.Block ])
                 "Writable prefix descriptor escaped instead of returning its complete scalar Length branch."
 
+            if checkedDraft.IsSome then
+                for value,consumer in [positiveResult,zeroResult;zeroResult,result;result,returned] do
+                    let uses=rows |> List.filter(fun row ->
+                        row.Operands @ (row.PhiIncoming |> List.map _.Value) @ Option.toList row.CallTarget
+                        |> List.exists(containsOperand(computed value)))
+                    require (uses=[consumer]) "Writable checked prefix scalar escaped its exact source branch/return chain."
+
             let expectedMemory =
-                allocations
-                @ loads
-                @ copyLoads
-                @ [ initialization; fill; update; copyInitial; copyUpdate; read; copy ]
+                sourcePrefixMemory @ (checkedDraft |> Option.map _.Memory |> Option.defaultValue [])
+
+            require ((expectedMemory |> List.map _.Index |> Set.ofList).Count=expectedMemory.Length)
+                "Writable checked prefix owners overlap a physical memory operation."
 
             let actualMemory =
                 rows |> List.filter (fun row -> List.contains row.Opcode [ 26; 27; 28 ])
@@ -6905,45 +7270,25 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                      .ofList (List.map (fun (row: EnvironmentLLVM.Instruction) -> row.Index) expectedMemory))
                 "Writable prefix physical memory inventory contains an omitted, duplicated or unclaimed operation."
 
-            let nativeUses =
-                if addressChain.IsEmpty then
-                    [ nativeCall.Index ]
-                else
-                    [ addressChain.Head.Index ]
-
-            let pointerUses =
-                [
-                    allocation, [ fillAddress.Index; readAddress.Index ] @ nativeUses
-                    cell,
-                    [ initialization.Index; update.Index ]
-                    @ List.map (fun (row: EnvironmentLLVM.Instruction) -> row.Index) loads
-                    destination, [ copyAddress.Index ]
-                    copyCell,
-                    [ copyInitial.Index; copyUpdate.Index ]
-                    @ List.map (fun (row: EnvironmentLLVM.Instruction) -> row.Index) copyLoads
-                    fillAddress, [ fill.Index ]
-                    readAddress, [ read.Index ]
-                    copyAddress, [ copy.Index ]
-                ]
-                @ (addressChain
-                   |> List.mapi (fun index row ->
-                       row,
-                       [
-                           if index + 1 < addressChain.Length then
-                               addressChain[index + 1].Index
-                           else
-                               nativeCall.Index
-                       ]))
-
             for pointer, uses in pointerUses do
+                let shared =
+                    checkedDraft |> Option.map(fun draft ->
+                        let matches=draft.PointerUses |> List.filter(fun (root,_) -> root=computed pointer)
+                        require (matches.Length<=1 && (matches.IsEmpty || pointer=destination))
+                            "Writable checked prefix owners overlap an unshared source pointer."
+                        matches |> List.collect snd) |> Option.defaultValue []
+                let completeUses=uses@shared
+                require (checkedDraft.IsNone || (completeUses |> Set.ofList).Count=completeUses.Length)
+                    "Writable checked prefix duplicates a shared pointer consumer."
                 for row in rows do
                     if
                         row.Operands
                         @ List.map (fun (incoming: EnvironmentLLVM.PhiIncoming) -> incoming.Value) row.PhiIncoming
+                        @ Option.toList row.CallTarget
                         |> List.exists (containsOperand (computed pointer))
                     then
                         require
-                            (List.contains row.Index uses)
+                            (List.contains row.Index completeUses)
                             "Writable prefix pointer escaped its exact source stack scope and access inventory."
 
             let inventory = rows |> List.countBy _.Opcode |> Map.ofList
@@ -6981,7 +7326,8 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                 |> Set.count
 
             let truncations =
-                distinctCasts 30 ([ logical; observed; countValue; lengthCast; length ] @ boundCasts)
+                distinctCasts 30 ([ logical; observed; countValue; lengthCast; length ] @ boundCasts @
+                                 (checkedDraft |> Option.map _.Adaptations |> Option.defaultValue []))
 
             let addressCasts =
                 [
@@ -6991,23 +7337,18 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                 ]
                 |> List.choose id
 
-            let extensions = distinctCasts 31 (dynamicCount :: (addressCasts @ boundCasts))
+            let extensions = distinctCasts 31 (dynamicCount :: (addressCasts @ boundCasts @
+                                              (checkedDraft |> Option.map _.Adaptations |> Option.defaultValue [])))
+
+            let expectedInventory =
+                if checkedDraft.IsSome then
+                    Map.ofList[1,1;2,68;8,4;23,9;26,8;27,12;28,12;29,8;30,truncations;31,extensions
+                               39,1;40,1;42,54;44,16;45,10;46,24;53,4;54,15]
+                else Map.ofList[1,1;2,34;8,2;26,4;27,5;28,6;29,3;30,truncations;31,extensions
+                                39,1;40,1;42,12;44,7;45,6]
 
             require
-                (inventory = Map.ofList[1, 1
-                                        2, 34
-                                        8, 2
-                                        26, 4
-                                        27, 5
-                                        28, 6
-                                        29, 3
-                                        30, truncations
-                                        31, extensions
-                                        39, 1
-                                        40, 1
-                                        42, 12
-                                        44, 7
-                                        45, 6])
+                (inventory = expectedInventory)
                 "Writable prefix complete instruction inventory changed."
 
             let evidence =
@@ -7056,7 +7397,8 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                     ByteResult = None
                     ZeroResult = zeroResult.Index
                     Result = result.Index
-                }
+                },
+            (checkedDraft |> Option.map(fun draft -> {draft.Evidence with ClosedPointers=true}))
 
         let verifyProbe readSite readIndex expectedByte =
             let readAddress =
@@ -7356,6 +7698,7 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                         Comparison = comparison.Index
                     })
                 resultEvidence
+                None
 
         require
             (dominators[nativeCall.Block].Contains exit)
@@ -7364,8 +7707,8 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
         match plan.Caller with
         | WritableProbe(readSite, readIndex, expectedByte) -> verifyProbe readSite readIndex expectedByte
         | WritablePrefix prefix ->
-            let caller, resultEvidence = verifyPrefixSnapshot prefix
-            finish (PrefixEvidence caller) resultEvidence
+            let caller, resultEvidence, checkedEvidence = verifyPrefixSnapshot prefix
+            finish (PrefixEvidence caller) resultEvidence checkedEvidence
     with error ->
         Error("Writable buffer lowered correspondence: " + error.Message)
 

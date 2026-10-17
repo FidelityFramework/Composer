@@ -266,9 +266,13 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let writableBuffer = EnvironmentArtifacts.prepareWritableBuffer input
         let environment = EnvironmentArtifacts.prepare input
         let snapshot = EnvironmentArtifacts.prepareSnapshot input
-        let checkedText = EnvironmentArtifacts.prepareCheckedText input
+        let checkedText =
+            match writableBuffer with
+            | Some writable -> EnvironmentArtifacts.writableBufferCheckedText writable
+            | None -> EnvironmentArtifacts.prepareCheckedText input
         require (checkedText.IsNone || (snapshot.IsNone && environment.IsNone && nativeEntry.IsNone
-                 && closedCallbacks.IsEmpty && optionalAbsences.IsEmpty && resources.IsEmpty && writableBuffer.IsNone
+                 && closedCallbacks.IsEmpty && optionalAbsences.IsEmpty && resources.IsEmpty
+                 && (writableBuffer.IsNone || (writableBuffer |> Option.bind EnvironmentArtifacts.writableBufferCheckedText) = checkedText)
                  && boundary.IntrinsicWrites.IsEmpty))
             "Unsupported artifact family: checked text mixed with another memory profile"
         let snapshotSites = snapshot |> Option.map EnvironmentArtifacts.snapshotSites |> Option.defaultValue Set.empty
@@ -1306,11 +1310,12 @@ let encodeReceipt (value: ArtifactReceipt) =
                              "Outcome",J.integer validator.Outcome; "Validator",J.text validator.Validator]) value.TrustedUtf8Validators
                "CheckedTexts", J.array (fun (checkedText:EnvironmentArtifacts.CheckedTextLoweredEvidence) ->
                    J.object ["BitcodeSha256",J.text checkedText.BitcodeSha256;"DataLayout",J.text checkedText.DataLayout
-                             "SourceBytesSha256",J.text checkedText.SourceBytesSha256;"Function",J.text checkedText.Function
+                             "SourceBytesSha256",J.optional J.text checkedText.SourceBytesSha256;"Function",J.text checkedText.Function
                              "SourceOwner",J.integer checkedText.SourceOwner;"SourceValidator",J.integer checkedText.SourceValidator
                              "SourceSnapshot",J.integer checkedText.SourceSnapshot;"SourceRetirement",J.integer checkedText.SourceRetirement
                              "SourceSuccess",J.integer checkedText.SourceSuccess;"SourceFailure",J.integer checkedText.SourceFailure
-                             "Count",J.int64 checkedText.Count;"OutcomeBytes",J.integer checkedText.OutcomeBytes
+                             "Count",J.optional J.int64 checkedText.Count;"RuntimeExtent",J.optional J.integer checkedText.RuntimeExtent
+                             "OutcomeBytes",J.integer checkedText.OutcomeBytes
                              "OutcomeAlignment",J.integer checkedText.OutcomeAlignment;"Allocation",J.optional J.integer checkedText.Allocation
                              "IndexCell",J.optional J.integer checkedText.IndexCell;"CopyRead",J.optional J.integer checkedText.CopyRead
                              "CopyWrite",J.optional J.integer checkedText.CopyWrite;"ValidatorRead",J.optional J.integer checkedText.ValidatorRead
@@ -1433,16 +1438,24 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                 let actual = EnvironmentArtifacts.verifyResourceBitcode path resources |> need
                 require (actual = previous) "Resource linker input changed after its checked observation"
             | _ -> invalidOp "Resource conversion/release lacks current linker-input observation"
-            match plan.WritableBuffer,writableLowered with
-            | None,None -> ()
-            | Some buffer,Some(path,previous) ->
-                let actual = EnvironmentArtifacts.verifyWritableBufferBitcode path buffer |> need
-                require (actual = previous) "Writable buffer linker input changed after its checked observation"
-            | _ -> invalidOp "Writable buffer lacks its current linker-input observation"
+            let currentWritable =
+                match plan.WritableBuffer,writableLowered with
+                | None,None -> None
+                | Some buffer,Some(path,previous) ->
+                    let actual = EnvironmentArtifacts.verifyWritableBufferBitcode path buffer |> need
+                    require (actual = previous) "Writable buffer linker input changed after its checked observation"
+                    Some actual
+                | _ -> invalidOp "Writable buffer lacks its current linker-input observation"
             match plan.CheckedText,checkedTextLowered with
             | None,None -> ()
             | Some checkedText,Some(path,previous) ->
-                let actual=EnvironmentArtifacts.verifyCheckedTextBitcode path checkedText |> need
+                let actual =
+                    match plan.WritableBuffer |> Option.bind EnvironmentArtifacts.writableBufferCheckedText with
+                    | Some associated when associated=checkedText ->
+                        currentWritable |> Option.bind _.CheckedText
+                        |> Option.defaultWith (fun () -> invalidOp "Writable checked text lacks its current joint linker-input observation")
+                    | Some _ -> invalidOp "Writable checked text changed its associated source plan"
+                    | None -> EnvironmentArtifacts.verifyCheckedTextBitcode path checkedText |> need
                 require (actual=previous) "Checked-text linker input changed after its checked observation"
             | _ -> invalidOp "Checked text lacks its current linker-input observation"
         checkLowered ()
@@ -1614,7 +1627,14 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
                 plan.WritableBuffer |> Option.iter (fun buffer ->
                     writableLowered <- Some(path,EnvironmentArtifacts.verifyWritableBufferBitcode path buffer |> need))
                 plan.CheckedText |> Option.iter (fun checkedText ->
-                    checkedTextLowered <- Some(path,EnvironmentArtifacts.verifyCheckedTextBitcode path checkedText |> need))
+                    let actual =
+                        match plan.WritableBuffer |> Option.bind EnvironmentArtifacts.writableBufferCheckedText with
+                        | Some associated when associated=checkedText ->
+                            writableLowered |> Option.bind (snd >> _.CheckedText)
+                            |> Option.defaultWith (fun () -> invalidOp "Writable checked text lacks its joint linker-input observation")
+                        | Some _ -> invalidOp "Writable checked text changed its associated source plan"
+                        | None -> EnvironmentArtifacts.verifyCheckedTextBitcode path checkedText |> need
+                    checkedTextLowered <- Some(path,actual))
                 Ok ()
             with error -> Error error.Message
         try

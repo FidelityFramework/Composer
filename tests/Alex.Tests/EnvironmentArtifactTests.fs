@@ -251,6 +251,13 @@ let private writablePrefixFixtureInput count =
                    "if result < 0 then 11\n    elif result = 0 then 12\n    else\n        let prefix = eager (Array.sub buffer 0 result)\n        prefix.Length")
   writableFixtureInputForSource prefix true true "0" 1024 count
 
+let private writableCheckedTextFixtureInput =
+  lazy
+    (let checkedPrefix (source: string) =
+       source.Replace("if result < 0 then 11 elif result = 0 then 12 else if buffer[0] = 102 then 0 else 13",
+                      "if result < 0 then 11\n    elif result = 0 then 12\n    else\n        let prefix = eager (Array.sub buffer 0 result)\n        match String.tryFromBytes prefix with\n        | ValueSome text -> text.Length\n        | ValueNone -> 14")
+     writableFixtureInputForSource checkedPrefix true true "0" 1024 3)
+
 let writableFixtureInput = lazy (writableFixtureInputFor false false "0")
 let writableResultFixtureInput = lazy (writableFixtureInputFor true false "0")
 let posixWritableFixtureInput = lazy (writableFixtureInputFor true true "0")
@@ -870,6 +877,104 @@ let private writablePrefixLowered =
             (fixture.Value
              |> snd
              |> lowerWritableFixture (sprintf "ffi-utf8-20261016/writable-singleton/prefix-%d" count)))
+
+let private writableCheckedTextLowered =
+    lazy
+        (writableCheckedTextFixtureInput.Value
+         |> snd
+         |> lowerWritableFixture "ffi-utf8-20261016/read-prefix-text/observer")
+
+[<Fact>]
+let ``writable checked text retains current runtime prefix snapshot and proof accounts`` () =
+    let revision, input = writableCheckedTextFixtureInput.Value
+    let plan, _, _, observed = writableCheckedTextLowered.Value
+    let checkedPlan = Snapshot.writableBufferCheckedText plan |> Option.get
+    let checkedEvidence = observed.CheckedText |> Option.get
+    let validation =
+        revision.Emission.Memory.Operations.Values
+        |> Seq.choose (function MemoryWitnessOperation.Utf8Validation row -> Some row | _ -> None)
+        |> Assert.Single
+    let snapshot = revision.Emission.Memory.ArrayCopies[validation.Construction.Snapshot]
+    let prefix =
+        revision.Emission.Memory.ArrayCopies.Values
+        |> Seq.filter (fun copy -> copy.Site <> snapshot.Site)
+        |> Assert.Single
+    let source = revision.Emission.Callable.AliasTargets[snapshot.Source]
+    match revision.Nodes[source].Kind, revision.Nodes[source].Children with
+    | SemanticKind.EagerExpr copied, [ child ] when copied = child -> Assert.Equal(prefix.Site, copied)
+    | _ -> failwith "Checked text lost its exact eager copied-prefix source"
+    Assert.Equal(ValueRange.Bounded(0I, 3I), prefix.CountCarrier.Range)
+    Assert.Equal(ValueRange.Bounded(1I, 3I), snapshot.CountCarrier.Range)
+    Assert.NotEqual(prefix.Allocation, snapshot.Allocation)
+    Assert.Empty(Snapshot.checkedTextSources checkedPlan)
+    Assert.True checkedEvidence.Count.IsNone
+    Assert.True checkedEvidence.RuntimeExtent.IsSome
+    Assert.True checkedEvidence.ClosedPointers
+    Assert.True observed.ClosedPointers
+    let prefixClaims = Snapshot.writableBufferClaims plan |> Map.keys |> Set.ofSeq
+    let checkedClaims = Snapshot.checkedTextClaims checkedPlan |> Map.keys |> Set.ofSeq
+    Assert.NotEmpty prefixClaims
+    Assert.NotEmpty checkedClaims
+    Assert.Empty(Set.intersect prefixClaims checkedClaims)
+    BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+
+[<Theory>]
+[<InlineData("bound", "Checked text validator guard no longer bounds its exact snapshot extent.")>]
+[<InlineData("source-pointer", "Checked text validator byte address is not its exact private snapshot/current scan cursor.")>]
+[<InlineData("copy-completion", "Checked text loop exit has an unaccounted incoming edge.")>]
+let ``writable checked text refuses changed scan and incomplete snapshot copy`` (defect, reason) =
+    let plan, directory, original, _ = writableCheckedTextLowered.Value
+    let exactlyOne pattern =
+        System.Text.RegularExpressions.Regex.Matches(original, pattern)
+        |> Seq.cast<System.Text.RegularExpressions.Match>
+        |> Assert.Single
+    let guard =
+        exactlyOne @"(?m)^(?<start>[ \t]*%\w+ = icmp )slt(?<tail> i64 (?<index>%\w+), %\w+)[ \t]*$"
+    let changed =
+        if defect = "copy-completion" then
+            let escaped value = System.Text.RegularExpressions.Regex.Escape value
+            let address =
+                exactlyOne
+                    (@"(?m)^\s*%\w+ = getelementptr inbounds(?: nuw)? i8, ptr (?<base>%\w+), i64 "
+                     + escaped guard.Groups["index"].Value + @"[ \t]*$")
+            let allocation = exactlyOne (@"(?m)^\s*" + escaped address.Groups["base"].Value + @" = alloca i8, i64 (?<extent>%\w+), align 1[ \t]*$")
+            let extent = exactlyOne (@"(?m)^\s*" + escaped allocation.Groups["extent"].Value + @" = zext i8 (?<count>%\w+) to i64[ \t]*$")
+            let bound = exactlyOne (@"(?m)^\s*(?<condition>%\w+) = icmp ult i8 (?<cursor>%\w+), " + escaped extent.Groups["count"].Value + @"[ \t]*$")
+            let branch = exactlyOne (@"(?m)^\s*br i1 " + escaped bound.Groups["condition"].Value + @", label %\w+, label %(?<exit>\w+)[ \t]*$")
+            let load = exactlyOne (@"(?m)^\s*" + escaped bound.Groups["cursor"].Value + @" = load i8, ptr (?<cell>%\w+), align 1[ \t]*$")
+            let initial = exactlyOne (@"(?m)^(?<store>[ \t]*store i8 0, ptr " + escaped load.Groups["cell"].Value + @", align 1\r?\n)(?<indent>[ \t]*)br label %(?<header>\w+)[ \t]*$")
+            let changedInitial =
+                initial.Groups["store"].Value + initial.Groups["indent"].Value
+                + "br i1 true, label %" + branch.Groups["exit"].Value + ", label %" + initial.Groups["header"].Value
+            original.Remove(initial.Index, initial.Length).Insert(initial.Index, changedInitial)
+        elif defect = "bound" then
+            original.Remove(guard.Index, guard.Length)
+                .Insert(guard.Index, guard.Groups["start"].Value + "sle" + guard.Groups["tail"].Value)
+        else
+            let address =
+                exactlyOne
+                    (@"(?m)^(?<start>[ \t]*%\w+ = getelementptr inbounds(?: nuw)? i8, ptr )(?<base>%\w+)(?<tail>, i64 "
+                     + System.Text.RegularExpressions.Regex.Escape guard.Groups["index"].Value + @")[ \t]*$")
+            let allocations =
+                System.Text.RegularExpressions.Regex.Matches(original, @"(?m)^[ \t]*(?<result>%\w+) = alloca i8, i64 %\w+, align 1[ \t]*$")
+                |> Seq.cast<System.Text.RegularExpressions.Match>
+                |> Seq.toList
+            Assert.Equal(2, allocations.Length)
+            Assert.Contains(allocations, fun allocation -> allocation.Groups["result"].Value = address.Groups["base"].Value)
+            let prefix =
+                allocations
+                |> List.filter (fun allocation -> allocation.Groups["result"].Value <> address.Groups["base"].Value)
+                |> Assert.Single
+            original.Remove(address.Index, address.Length)
+                .Insert(address.Index, address.Groups["start"].Value + prefix.Groups["result"].Value + address.Groups["tail"].Value)
+    Assert.NotEqual<string>(original, changed)
+    let path = Path.Combine(directory, "checked-prefix-" + defect + ".ll")
+    let bitcode = Path.ChangeExtension(path, ".bc")
+    File.WriteAllText(path, changed)
+    run "opt" ["-mtriple=x86_64-unknown-linux-gnu"; "-passes=no-op-module"; path; "-o"; bitcode] |> ignore
+    match Snapshot.verifyWritableBufferBitcode bitcode plan with
+    | Error refusal -> Assert.Contains(reason, refusal)
+    | Ok _ -> failwith "Changed runtime checked-text scan retained its original source authority"
 
 [<Theory>]
 [<InlineData(1)>]

@@ -1207,7 +1207,7 @@ let ``returned empty checked text compiles with canonical no backing and refuses
         printfn "RETURNED_EMPTY_CAPTURE %s" capture
         let normal=BackEnd.LLVM.EnvironmentArtifacts.verifyCheckedTextBitcode bitcode plan |> good
         let returned=normal.Returned.Value
-        Assert.Equal(0L,normal.Count)
+        Assert.Equal(Some 0L,normal.Count)
         Assert.True(normal.Allocation.IsNone)
         Assert.Equal(0L,returned.SnapshotPhysicalBytes)
         Assert.True(returned.HelperFailureFree.IsNone && returned.SomeBackingFree.IsNone)
@@ -1404,7 +1404,7 @@ let ``returned checked text composes exact helper descriptors and ordered caller
         Assert.NotEqual<string>(evidence.Function,returned.Caller)
         Assert.Equal(2,returned.CarrierPhysicalBytes.Length)
         Assert.True(returned.MaximumPhysicalRequestedBytes<=returned.DeclaredCapacity)
-        Assert.Equal(evidence.Count+int64 evidence.OutcomeBytes,returned.LogicalMaximumLiveBytes))
+        Assert.Equal(Option.get evidence.Count+int64 evidence.OutcomeBytes,returned.LogicalMaximumLiveBytes))
 
 [<Theory>]
 [<InlineData("missing")>]
