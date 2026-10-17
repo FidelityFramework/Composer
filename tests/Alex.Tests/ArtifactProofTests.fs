@@ -1333,6 +1333,40 @@ let ``returned checked text consumption refuses source support outside its exact
     | Error reason -> Assert.Equal("Witness checked-text consumption: memory claim lost its exact current ground body or ordered source support",reason)
     | Ok () -> failwithf "Returned support tamper accepted: %s" defect
 
+[<Fact>]
+let ``returned capacity support retains current identities but never its own citizen`` () =
+    let input=returnedMemoryConsumption.Value
+    let catalog=input.Catalog.Value
+    let revision=Alex.Correspondence.graph catalog.Scope
+    let validation=revision.Emission.Memory.Operations.Values |> Seq.choose(function
+        | Fidelity.PSG.MemoryWitnessOperation.Utf8Validation row -> Some row
+        | _ -> None) |> Assert.Single
+    let life=validation.Construction.Returned.Value
+    let common=catalog.Regions |> List.filter(fun row -> row.Region.Flavor=Fidelity.PSG.WitnessRegionKind.Common) |> Assert.Single
+    let info=revision.CurrentClaims[life.Capacity]
+    let groups=revision.ObligationSources[life.Capacity]
+    let check current support=
+        Core.WitnessArtifacts.validateMemoryClaimSupport current common.Region.Members life.Capacity info support
+    check revision groups |> good |> ignore
+    Assert.DoesNotContain<Fidelity.PSG.NodeId>(life.Capacity,List.concat groups)
+    Assert.NotEmpty life.Uses
+    // Existing published aliases remain valid support after the union.
+    let aliases=life.Uses |> List.filter((<>) life.Application)
+    Assert.NotEmpty aliases
+    check revision (groups@[aliases]) |> good |> ignore
+    let reject current support=
+        match check current support with
+        | Error reason -> Assert.Equal("Witness checked-text consumption: memory claim lost its exact current ground body or ordered source support",reason)
+        | Ok () -> failwith "Returned capacity accepted its own citizen or lost required current support"
+    let changedLife={life with Uses=life.Uses@[life.Capacity]}
+    let changedValidation={validation with Construction={validation.Construction with Returned=Some changedLife}}
+    let changed={revision with Emission={revision.Emission with Memory={revision.Emission.Memory with Operations=revision.Emission.Memory.Operations.Add(validation.Site,Fidelity.PSG.MemoryWitnessOperation.Utf8Validation changedValidation)}}}
+    // Pure receipt-reader controls: no forged graph is published/discharged.
+    reject changed (groups@[[life.Capacity]])
+    reject changed (groups |> List.map(fun nodes -> if nodes.Head=life.Application then nodes@[life.Capacity] else nodes))
+    for required in [life.Platform;life.Space;life.SomeBackingRetirement;life.SomeCarrierRetirement;life.NoneCarrierRetirement] do
+        reject revision (groups |> List.map(List.filter((<>) required)))
+
 [<Theory>]
 [<InlineData(false)>]
 [<InlineData(true)>]

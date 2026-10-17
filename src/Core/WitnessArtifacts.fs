@@ -560,7 +560,7 @@ let internal validateMemoryClaimSupport (revision: Revision) (commonMembers: Set
                     [life.Application;life.Callee;life.Declaration;life.Implementation;life.Argument;life.Formal
                      life.Body;life.Caller;life.Actual;life.Elimination;life.SomeUse;life.NoneUse
                      life.SomeBackingRetirement;life.SomeCarrierRetirement;life.NoneCarrierRetirement
-                     life.Platform;life.Space] @ life.Uses |> Set.ofList
+                     life.Platform;life.Space] @ life.Uses |> Set.ofList |> Set.remove life.Capacity
                 let external = groups |> List.filter(fun nodes -> nodes.Head<>life.Application)
                 let withinLifetime = external |> List.forall(List.forall identities.Contains)
                 (match info.Body with ObligationBody.CapacityFits(maximum,_) -> maximum=life.MaximumLiveBytes | _ -> false) &&
