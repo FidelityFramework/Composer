@@ -149,7 +149,7 @@ let private dynamicSnapshotInput = lazy (snapshotInputFor "module DynamicSnapsho
 
 // Same explicit local descriptor vocabulary as the source foreign-reference
 // controls. The actual generated custom archive is a separate integration gate.
-let private writableFixtureInputFor hasResult withFd (fdLiteral: string) =
+let private writableFixtureInputForSource transform hasResult withFd (fdLiteral: string) capacity count =
   let source =
      """module WritableBoundaryFixture
 type Signedness = Signed | Unsigned
@@ -205,8 +205,11 @@ let main _ =
               .Replace("Upper=Argument 1", "Upper=Argument 2")
               .Replace("fill buffer 3", "fill " + fdLiteral + " buffer 3")
 
+  let source = source.Replace("Array.zeroCreate 4", sprintf "Array.zeroCreate %d" capacity)
+                     .Replace(" buffer 3", sprintf " buffer %d" count)
+
   let checkedSource =
-      MemoryWitnessTests.checkMemoryWriteProgram source "writable-artifact.clef"
+      MemoryWitnessTests.checkMemoryWriteProgram (transform source) "writable-artifact.clef"
 
   let errors =
       checkedSource.Diagnostics
@@ -236,6 +239,17 @@ let main _ =
                   Proof = Some { proof with Mlir = Some mlir }
               }
   }
+
+let private writableFixtureInputForCounts hasResult withFd fdLiteral capacity count =
+  writableFixtureInputForSource id hasResult withFd fdLiteral capacity count
+
+let private writableFixtureInputFor hasResult withFd fdLiteral = writableFixtureInputForCounts hasResult withFd fdLiteral 4 3
+
+let private writablePrefixFixtureInput count =
+  let prefix (source: string) =
+    source.Replace("if result < 0 then 11 elif result = 0 then 12 else if buffer[0] = 102 then 0 else 13",
+                   "if result < 0 then 11\n    elif result = 0 then 12\n    else\n        let prefix = eager (Array.sub buffer 0 result)\n        prefix.Length")
+  writableFixtureInputForSource prefix true true "0" 1024 count
 
 let writableFixtureInput = lazy (writableFixtureInputFor false false "0")
 let writableResultFixtureInput = lazy (writableFixtureInputFor true false "0")
@@ -841,16 +855,752 @@ let private posixWritableLowered =
 let private negativePosixWritableLowered =
     lazy (negativePosixWritableFixtureInput.Value |> snd |> lowerWritableFixture "ffi-resource-owned/libc-read-error-20261016/observer")
 
+let private singletonWritableFixture = lazy (writableFixtureInputForCounts true true "0" 1024 1024)
+let private singletonWritableLowered = lazy (singletonWritableFixture.Value |> snd |> lowerWritableFixture "ffi-utf8-20261016/writable-singleton/observer")
+
+let private writablePrefixFixtures =
+    [ 1; 3; 1024 ]
+    |> List.map (fun count -> count, lazy (writablePrefixFixtureInput count))
+    |> Map.ofList
+
+let private writablePrefixLowered =
+    writablePrefixFixtures
+    |> Map.map (fun count fixture ->
+        lazy
+            (fixture.Value
+             |> snd
+             |> lowerWritableFixture (sprintf "ffi-utf8-20261016/writable-singleton/prefix-%d" count)))
+
+[<Theory>]
+[<InlineData(1)>]
+[<InlineData(3)>]
+[<InlineData(1024)>]
+let ``guarded writable prefix observes current copy count capacity and exclusive receipt`` count =
+    let revision, input = writablePrefixFixtures[count].Value
+    let plan, _, _, observed = writablePrefixLowered[count].Value
+
+    let prefix =
+        match observed.Caller with
+        | Snapshot.PrefixEvidence row -> row
+        | _ -> failwith "Prefix was classified as probe"
+
+    let copy = revision.Emission.Memory.ArrayCopies.Values |> Assert.Single
+    let result = observed.Result.Value
+    Assert.Equal(1024L, observed.Capacity)
+    Assert.Equal(int64 count, observed.Count)
+    Assert.Equal(ValueRange.Bounded(0I, bigint count), revision.Emission.Numeric.Values[copy.Count].Range)
+
+    Assert.Equal(
+        ValueRange.Bounded(1I, bigint count),
+        revision.Emission.Numeric.Values[copy.CountOperand.Reference].Range
+    )
+
+    Assert.NotEqual(copy.Count, copy.CountOperand.Reference)
+    let countBits = match revision.Emission.Numeric.Values[copy.Count].Slot with SettledSlot.Integer(bits,_) -> bits | _ -> failwith "Missing current count carrier"
+    Assert.Equal(countBits, prefix.CountBits)
+    let countAdaptation = Alex.Traversal.TransferTypes.meetFor revision copy.Count copy.Count
+    Assert.Equal(countAdaptation.IsSome, prefix.CountAdaptation.IsSome)
+    Assert.Equal(4, prefix.Coverage.Length)
+    let refined = revision.Emission.Numeric.Values[copy.CountOperand.Reference].Obligations |> List.exactlyOne
+    Assert.Equal(revision.CurrentClaims[refined].Id, prefix.RefinedCoverage)
+    Assert.Equal(10, (Snapshot.writableBufferClaims plan).Count)
+    Assert.True observed.ClosedPointers
+    Assert.True(result.ZeroBranch < prefix.Allocation)
+    Assert.True(prefix.Allocation < prefix.Copy && prefix.Read < prefix.Copy)
+    Assert.NotEqual(prefix.LoopHeader, prefix.LoopExit)
+    Assert.True(result.ByteResult.IsNone)
+    let encoded = BackEnd.LLVM.ArtifactProof.encodeWritableBufferEvidence observed
+    Assert.Equal("Prefix", encoded |> J.field "Profile" |> J.asText)
+    Assert.Equal(prefix.RefinedCoverage, encoded |> J.field "Prefix" |> J.field "RefinedCoverage" |> J.asText)
+    Assert.Equal(prefix.CountBits, encoded |> J.field "Prefix" |> J.field "CountBits" |> J.asInt64 |> int)
+    Assert.Equal(prefix.CountValue, encoded |> J.field "Prefix" |> J.field "CountValue" |> J.asInt64 |> int)
+    Assert.Equal(J.optional J.integer None, encoded |> J.field "Result" |> J.field "ByteResult")
+
+    Assert.ThrowsAny<Exception>(fun () -> encoded |> J.field "ReadSite" |> ignore)
+    |> ignore
+
+    Assert.Equal(prefix.CopySite, encoded |> J.field "Prefix" |> J.field "CopySite" |> J.asInt64 |> int)
+
+    Assert.Equal<string list>(
+        prefix.Coverage,
+        encoded
+        |> J.field "Prefix"
+        |> J.field "Coverage"
+        |> J.asArray
+        |> List.map J.asText
+    )
+
+    BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+
+[<Fact>]
+let ``guarded writable prefix refuses changed refined count scope and withdrawn support`` () =
+    let revision, original = writablePrefixFixtures[1024].Value
+    let copy = revision.Emission.Memory.ArrayCopies.Values |> Assert.Single
+    let catalog = original.Catalog.Value
+
+    let refuses expected changed =
+        let input =
+            { original with
+                Catalog =
+                    Some
+                        { catalog with
+                            Scope = Alex.Correspondence.beginWholeGraphWitness changed
+                        }
+            }
+
+        let refusal =
+            Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer input |> ignore)
+
+        Assert.Contains(expected, refusal.Message)
+
+    let changedCopy =
+        { copy with
+            CountOperand =
+                { copy.CountOperand with
+                    Reference = copy.Count
+                }
+        }
+
+    refuses
+        "Writable prefix changed its exact outer/refined count, scope or source copy account."
+        { revision with
+            Emission =
+                { revision.Emission with
+                    Memory =
+                        { revision.Emission.Memory with
+                            ArrayCopies = revision.Emission.Memory.ArrayCopies.Add(copy.Site, changedCopy)
+                        }
+                }
+        }
+
+    let allocation =
+        match revision.Emission.Memory.Operations[copy.Allocation.Value] with
+        | MemoryWitnessOperation.ArrayAllocation row -> row
+        | _ -> failwith "Missing prefix allocation"
+
+    let wrongResidence =
+        match allocation.Residence with
+        | MemoryResidence.Stack(_, space) -> MemoryResidence.Stack(copy.Site, space)
+        | _ -> failwith "Expected stack allocation"
+
+    let changedAllocation =
+        MemoryWitnessOperation.ArrayAllocation
+            { allocation with
+                Residence = wrongResidence
+            }
+
+    refuses
+        "Writable prefix changed its exact outer/refined count, scope or source copy account."
+        { revision with
+            Emission =
+                { revision.Emission with
+                    Memory =
+                        { revision.Emission.Memory with
+                            Operations = revision.Emission.Memory.Operations.Add(allocation.Site, changedAllocation)
+                        }
+                }
+        }
+
+    let claim =
+        revision.CurrentClaims
+        |> Map.toList
+        |> List.find (fun (citizen, _) ->
+            revision.ObligationSources.TryFind citizen
+            |> Option.exists (
+                List.exists (function
+                    | first :: _ -> first = allocation.Site
+                    | _ -> false)
+            ))
+        |> fst
+
+    refuses
+        "Writable prefix lost its exact current layout/capacity/index/address citizens."
+        { revision with
+            CurrentClaims = revision.CurrentClaims.Remove claim
+        }
+
+    let refined =
+        revision.Emission.Numeric.Values[copy.CountOperand.Reference].Obligations
+        |> List.exactlyOne
+
+    let storageCitizens =
+        revision.CurrentClaims
+        |> Map.toList
+        |> List.filter (fun (citizen, _) ->
+            revision.ObligationSources.TryFind citizen
+            |> Option.exists (
+                List.exists (function
+                    | first :: _ -> first = allocation.Site
+                    | _ -> false)
+            ))
+
+    Assert.Equal(4, storageCitizens.Length)
+
+    let changedSupport =
+        { revision with
+            ObligationSources = revision.ObligationSources.Remove refined
+        }
+
+    for citizen, info in storageCitizens do
+        Assert.Equal(info, changedSupport.CurrentClaims[citizen])
+
+    refuses "Writable prefix refined count lost its exact current numeric citizen or source support." changedSupport
+
+[<Fact>]
+let ``writable memory census refuses overlap unclaimed and duplicate physical operations`` () =
+    let revision, _ = writablePrefixFixtures[1024].Value
+    let copy = revision.Emission.Memory.ArrayCopies.Values |> Assert.Single
+    let one, two = copy.Site, copy.Allocation.Value
+
+    let method =
+        typeof<Snapshot.WritableBufferEvidence>.Assembly
+            .GetType("BackEnd.LLVM.EnvironmentArtifacts")
+            .GetMethod(
+                "validateWritableMemoryInventory",
+                System.Reflection.BindingFlags.Static
+                ||| System.Reflection.BindingFlags.NonPublic
+            )
+
+    Assert.NotNull method
+
+    let invoke required parts actual =
+        method.Invoke(null, [| box required; box parts; box actual |]) |> ignore
+
+    let empty: MemRefOp list = []
+    invoke (Set.ofList [ one; two ]) [ Set.singleton one, empty; Set.singleton two, empty ] empty
+
+    let refuses expected required parts actual =
+        let refusal =
+            Assert.Throws<System.Reflection.TargetInvocationException>(fun () -> invoke required parts actual)
+
+        Assert.Contains(expected, refusal.InnerException.Message)
+
+    refuses
+        "Writable owners claimed the same source memory site twice."
+        (Set.singleton one)
+        [ Set.singleton one, empty; Set.singleton one, empty ]
+        empty
+
+    refuses
+        "Writable source memory inventory contains an unclaimed or extra operation/copy."
+        (Set.ofList [ one; two ])
+        [ Set.singleton one, empty ]
+        empty
+
+    let operation = MemRefOp.Alloca(V(-1, 0), TMemRefStatic(1, TInt(IntWidth 8)), None)
+    invoke (Set.singleton one) [ Set.singleton one, [ operation ] ] [ operation ]
+
+    refuses
+        "Writable typed memory multiset contains an omitted, duplicated or unaccounted operation."
+        (Set.singleton one)
+        [ Set.singleton one, [ operation; operation ] ]
+        [ operation ]
+
+[<Fact>]
+let ``guarded writable prefix refuses another zero extension source and hybrid probe`` () =
+    let revision, original = writablePrefixFixtures[1024].Value
+
+    let equality =
+        revision.Emission.Numeric.Operations.Values
+        |> Seq.find (fun row ->
+            row.Kind = NumericOperationKind.Equal
+            && row.Operands.Length = 2
+            && (row.Operands[1].Adaptation
+                |> Option.exists (fun meet -> meet.Adapt = MeetKind.ExtendUnsigned)))
+
+    let _, destination =
+        Alex.Traversal.TransferTypes.meetFor revision equality.Site equality.Operands[1].Actual
+        |> Option.get
+
+    let mutable reached = 0
+
+    let rec change operation =
+        match operation with
+        | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) ->
+            MLIROp.FuncOp(
+                FuncDef(
+                    name,
+                    parameters,
+                    results,
+                    MLIROp.ArithOp(ArithOp.ConstI(V(2147483000, 0), 0L, TInt(IntWidth 8))) :: body,
+                    visibility
+                )
+            )
+        | MLIROp.SCFOp(SCFOp.If(condition, yes, no, result)) ->
+            MLIROp.SCFOp(SCFOp.If(condition, List.map change yes, Option.map (List.map change) no, result))
+        | MLIROp.ArithOp(ArithOp.ExtUI(actual, _, from, target)) when actual = destination ->
+            reached <- reached + 1
+            MLIROp.ArithOp(ArithOp.ExtUI(actual, V(2147483000, 0), from, target))
+        | other -> other
+
+    let changed = altered original change
+    Assert.True(reached > 0, "The exact current zero-operand extension must be changed")
+
+    let refusal =
+        Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer changed |> ignore)
+
+    Assert.Contains("Writable comparison lost its exact source-selected operand adaptation.", refusal.Message)
+
+    let hybrid (source: string) =
+        source.Replace(
+            "if result < 0 then 11 elif result = 0 then 12 else if buffer[0] = 102 then 0 else 13",
+            "if result < 0 then 11\n    elif result = 0 then 12\n    else\n        let prefix = eager (Array.sub buffer 0 result)\n        if buffer[0] = 102 then prefix.Length else 13"
+        )
+
+    let _, input = writableFixtureInputForSource hybrid true true "0" 1024 3
+
+    let refusal =
+        Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer input |> ignore)
+
+    Assert.Contains("Writable prefix escaped through its source return instead of yielding Length.", refusal.Message)
+
+[<Fact>]
+let ``guarded writable prefix refuses an unowned physical pointer exposure`` () =
+    let plan, directory, text, _ = writablePrefixLowered[1024].Value
+
+    let renamed =
+        System.Text.RegularExpressions.Regex.Replace(text, @"%(\d+)\b", "%escape_$1")
+        |> fun source -> System.Text.RegularExpressions.Regex.Replace(source, @"(?m)^(\d+):", "escape_$1:")
+
+    let assemble label (source: string) =
+        let path = Path.Combine(directory, label + ".ll")
+        let bitcode = Path.ChangeExtension(path, ".bc")
+        File.WriteAllText(path, source)
+
+        run
+            "opt"
+            [
+                "-mtriple=x86_64-unknown-linux-gnu"
+                "-passes=no-op-module"
+                path
+                "-o"
+                bitcode
+            ]
+        |> ignore
+
+        bitcode
+
+    Snapshot.verifyWritableBufferBitcode (assemble "prefix-renamed-positive" renamed) plan
+    |> good
+    |> ignore
+
+    let allocation =
+        System.Text.RegularExpressions.Regex.Matches(
+            renamed,
+            @"(?m)^\s*(?<destination>%\w+) = alloca i8, i64 %\w+, align 1"
+        )
+        |> Seq.cast<System.Text.RegularExpressions.Match>
+        |> Assert.Single
+
+    let exposure =
+        "\n  %unowned_prefix_address = ptrtoint ptr "
+        + allocation.Groups["destination"].Value
+        + " to i64"
+
+    let escaped = renamed.Replace(allocation.Value, allocation.Value + exposure)
+    Assert.NotEqual<string>(renamed, escaped)
+
+    match Snapshot.verifyWritableBufferBitcode (assemble "prefix-unowned-pointer" escaped) plan with
+    | Error reason ->
+        Assert.Contains("Writable prefix pointer escaped its exact source stack scope and access inventory.", reason)
+    | Ok _ -> failwith "Unowned prefix address exposure retained current artifact authority"
+
+[<Fact>]
+let ``guarded writable prefix refuses a changed physical copy bound`` () =
+    let plan, directory, text, observed = writablePrefixLowered[1024].Value
+
+    let regex pattern =
+        System.Text.RegularExpressions.Regex.Matches(text, pattern)
+        |> Seq.cast<System.Text.RegularExpressions.Match>
+        |> Assert.Single
+
+    let native =
+        regex (
+            @"(?m)^\s*(?<value>%\w+) = call i64 @"
+            + System.Text.RegularExpressions.Regex.Escape observed.Symbol
+            + @"\("
+        )
+
+    let logical =
+        regex (
+            @"(?m)^\s*(?<value>%\w+) = trunc i64 "
+            + System.Text.RegularExpressions.Regex.Escape native.Groups["value"].Value
+            + @" to i32\s*$"
+        )
+
+    let guard =
+        regex (
+            @"icmp ult i32 %\w+, "
+            + System.Text.RegularExpressions.Regex.Escape logical.Groups["value"].Value
+            + @"\b"
+        )
+
+    let changed =
+        text
+            .Remove(guard.Index, guard.Length)
+            .Insert(guard.Index, System.Text.RegularExpressions.Regex.Replace(guard.Value, @", %\w+$", ", 0"))
+
+    Assert.NotEqual<string>(text, changed)
+    let path = Path.Combine(directory, "prefix-changed-copy-bound.ll")
+    let bitcode = Path.ChangeExtension(path, ".bc")
+    File.WriteAllText(path, changed)
+
+    run
+        "opt"
+        [
+            "-mtriple=x86_64-unknown-linux-gnu"
+            "-passes=no-op-module"
+            path
+            "-o"
+            bitcode
+        ]
+    |> ignore
+
+    match Snapshot.verifyWritableBufferBitcode bitcode plan with
+    | Error reason -> Assert.Contains("Writable prefix lost its exact result-bounded copy guard.", reason)
+    | Ok _ -> failwith "Changed physical copy bound retained current artifact authority"
+
+[<Fact>]
+let ``guarded writable prefix refuses native call before complete zero initialization`` () =
+    let plan, directory, text, observed = writablePrefixLowered[1024].Value
+
+    let regex (pattern: string) (source: string) =
+        System.Text.RegularExpressions.Regex.Matches(source, pattern)
+        |> Seq.cast<System.Text.RegularExpressions.Match>
+        |> Assert.Single
+
+    let renamed =
+        System.Text.RegularExpressions.Regex.Replace(text, @"%(\d+)\b", "%initorder_$1")
+        |> fun source -> System.Text.RegularExpressions.Regex.Replace(source, @"(?m)^(\d+):", "initorder_$1:")
+
+    let assemble label (source: string) =
+        let path = Path.Combine(directory, label + ".ll")
+        let bitcode = Path.ChangeExtension(path, ".bc")
+        File.WriteAllText(path, source)
+
+        run
+            "opt"
+            [
+                "-mtriple=x86_64-unknown-linux-gnu"
+                "-passes=no-op-module"
+                path
+                "-o"
+                bitcode
+            ]
+        |> ignore
+
+        bitcode
+
+    Snapshot.verifyWritableBufferBitcode (assemble "prefix-initorder-renamed-positive" renamed) plan
+    |> good
+    |> ignore
+
+    let functionText =
+        regex
+            ("(?ms)(?<header>^define [^\n]* @"
+             + System.Text.RegularExpressions.Regex.Escape observed.Function
+             + @"\([^\n]*\) \{\n)(?<body>.*?)(?<ending>^\})")
+            renamed
+
+    let body = "initorder_entry:\n" + functionText.Groups["body"].Value
+
+    let labels =
+        System.Text.RegularExpressions.Regex.Matches(body, @"(?m)^(?<name>[A-Za-z_][\w.]*):[^\r\n]*\r?\n")
+        |> Seq.cast<System.Text.RegularExpressions.Match>
+        |> Seq.toList
+
+    let blocks =
+        labels
+        |> List.mapi (fun index label ->
+            let start = label.Index + label.Length
+
+            let finish =
+                if index + 1 = labels.Length then
+                    body.Length
+                else
+                    labels[index + 1].Index
+
+            label.Groups["name"].Value, body.Substring(start, finish - start))
+
+    let blockContaining (token: string) =
+        blocks
+        |> List.filter (fun (_, content) -> content.Contains(token, StringComparison.Ordinal))
+        |> Assert.Single
+
+    let entry, entryBody = blocks.Head
+
+    let cell =
+        regex @"(?m)^\s*(?<cell>%\w+) = alloca i32, i64 1, align 4\s*$" entryBody
+        |> fun found -> found.Groups["cell"].Value
+
+    let initial =
+        regex
+            ("(?m)^[ \t]*store i32 0, ptr "
+             + System.Text.RegularExpressions.Regex.Escape cell
+             + @", align 4[ \t]*\r?\n")
+            entryBody
+
+    let branchTarget content =
+        System.Text.RegularExpressions.Regex.Match(content, @"(?m)^[ \t]*br label %(?<target>\w+)[ \t]*\r?$")
+
+    let header = (branchTarget entryBody).Groups["target"].Value
+    Assert.NotEmpty header
+    let native, _ = blockContaining ("call i64 @" + observed.Symbol + "(")
+
+    let requirement, requirementBody =
+        blockContaining "call void @__clef_requirement_2("
+
+    let helper =
+        regex @"(?m)^[ \t]*call void @__clef_requirement_2\([^\r\n]*\r?\n" requirementBody
+
+    let continuation = requirementBody.Substring(helper.Index + helper.Length)
+    let destination = "initorder_after_fill"
+    Assert.DoesNotContain(blocks, fun (name, _) -> name = destination)
+
+    let changedEntry =
+        entryBody.Remove(initial.Index, initial.Length)
+        |> fun content ->
+            System.Text.RegularExpressions.Regex.Replace(
+                content,
+                @"(?m)^[ \t]*br label %"
+                + System.Text.RegularExpressions.Regex.Escape header
+                + @"[ \t]*\r?$",
+                "  br label %" + native
+            )
+
+    let headerBody = blocks |> List.find (fun (name, _) -> name = header) |> snd
+
+    let changedHeader =
+        System.Text.RegularExpressions.Regex.Replace(
+            headerBody,
+            @"(?m)(br i1 [^\r\n]*, label %)"
+            + System.Text.RegularExpressions.Regex.Escape native
+            + @"[ \t]*\r?$",
+            System.Text.RegularExpressions.MatchEvaluator(fun found -> found.Groups[1].Value + destination)
+        )
+
+    Assert.NotEqual<string>(entryBody, changedEntry)
+    Assert.NotEqual<string>(headerBody, changedHeader)
+
+    let changedRequirement =
+        requirementBody.Substring(0, helper.Index + helper.Length)
+        + initial.Value
+        + "  br label %"
+        + header
+        + "\n"
+
+    // Splitting destination setup adds one br. Coalesce only the existing
+    // init predicate's unconditional edge into its requirement/body block,
+    // retaining its phi, helper, accesses and exact backedge unchanged.
+    let initHelper, initHelperBody = blockContaining "call void @__clef_requirement_1("
+
+    let predicate, predicateBody =
+        blocks
+        |> List.filter (fun (_, content) ->
+            let branch = branchTarget content
+            branch.Success && branch.Groups["target"].Value = initHelper)
+        |> Assert.Single
+
+    let changedPredicate =
+        System.Text.RegularExpressions.Regex.Replace(
+            predicateBody,
+            @"(?m)^[ \t]*br label %"
+            + System.Text.RegularExpressions.Regex.Escape initHelper
+            + @"[ \t]*\r?\n",
+            System.Text.RegularExpressions.MatchEvaluator(fun _ -> initHelperBody)
+        )
+
+    Assert.NotEqual<string>(predicateBody, changedPredicate)
+
+    let replacements =
+        Map.ofList
+            [
+                entry, changedEntry
+                header, changedHeader
+                requirement, changedRequirement
+                predicate, changedPredicate
+            ]
+
+    let changedBody =
+        blocks
+        |> List.collect (fun (name, content) ->
+            if name = initHelper then
+                []
+            else
+                [ name, replacements.TryFind name |> Option.defaultValue content ]
+                @ (if name = requirement then
+                       [ destination, continuation ]
+                   else
+                       []))
+        |> List.map (fun (name, content) -> name + ":\n" + content)
+        |> String.concat ""
+
+    let changedFunction =
+        functionText.Groups["header"].Value
+        + changedBody
+        + functionText.Groups["ending"].Value
+
+    let changed =
+        renamed.Remove(functionText.Index, functionText.Length).Insert(functionText.Index, changedFunction)
+
+    Assert.NotEqual<string>(renamed, changed)
+
+    match Snapshot.verifyWritableBufferBitcode (assemble "prefix-native-before-initialization" changed) plan with
+    | Error reason -> Assert.Contains("Writable native call precedes complete source zero initialization.", reason)
+    | Ok _ -> failwith "Native call before complete zero initialization retained current artifact authority"
+
+[<Fact>]
+let ``guarded writable prefix refuses changed numeric comparison target width`` () =
+    let plan, directory, text, _ = writablePrefixLowered[3].Value
+
+    let flags =
+        System.Reflection.BindingFlags.Public
+        ||| System.Reflection.BindingFlags.NonPublic
+
+    let field name (record: obj) =
+        let fields =
+            Microsoft.FSharp.Reflection.FSharpType.GetRecordFields(record.GetType(), flags)
+
+        let index = fields |> Array.findIndex (fun field -> field.Name = name)
+        Microsoft.FSharp.Reflection.FSharpValue.GetRecordFields(record, flags)[index]
+
+    let replace name replacement (record: obj) =
+        let fields =
+            Microsoft.FSharp.Reflection.FSharpType.GetRecordFields(record.GetType(), flags)
+
+        let values = Microsoft.FSharp.Reflection.FSharpValue.GetRecordFields(record, flags)
+
+        let changed =
+            values
+            |> Array.mapi (fun index value -> if fields[index].Name = name then replacement else value)
+
+        Assert.Contains(fields, fun field -> field.Name = name)
+        Microsoft.FSharp.Reflection.FSharpValue.MakeRecord(record.GetType(), changed, flags)
+
+    let caller = field "Caller" (box plan)
+
+    let case, values =
+        Microsoft.FSharp.Reflection.FSharpValue.GetUnionFields(caller, caller.GetType(), flags)
+
+    Assert.Equal("WritablePrefix", case.Name)
+    let prefix = Assert.Single values
+    let numeric = field "Numeric" prefix |> unbox<NumericWitnessProjection>
+    let read = field "Read" prefix |> unbox<MemoryArrayAccessWitness>
+    let operation = numeric.Operations[read.Bounds.Upper]
+
+    let carrier =
+        operation.OperationCarrier
+        |> Option.defaultWith (fun () -> failwith "Missing current comparison carrier")
+
+    let bits, format =
+        match carrier with
+        | SettledSlot.Integer(bits, format) -> bits, format
+        | _ -> failwith "Missing current integer comparison carrier"
+
+    Assert.Equal(32, bits)
+    let changedCarrier = SettledSlot.Integer(64, format)
+
+    let changedOperation =
+        { operation with
+            OperationCarrier = Some changedCarrier
+        }
+
+    let changedNumeric =
+        { numeric with
+            Operations = numeric.Operations.Add(operation.Site, changedOperation)
+        }
+
+    let changedPrefix = replace "Numeric" (box changedNumeric) prefix
+
+    let changedCaller =
+        Microsoft.FSharp.Reflection.FSharpValue.MakeUnion(case, [| changedPrefix |], flags)
+
+    let changedPlan =
+        replace "Caller" changedCaller (box plan) |> unbox<Snapshot.WritableBufferPlan>
+
+    let path = Path.Combine(directory, "prefix-operation-width.ll")
+    let bitcode = Path.ChangeExtension(path, ".bc")
+    File.WriteAllText(path, text)
+
+    run
+        "opt"
+        [
+            "-mtriple=x86_64-unknown-linux-gnu"
+            "-passes=no-op-module"
+            path
+            "-o"
+            bitcode
+        ]
+    |> ignore
+
+    Snapshot.verifyWritableBufferBitcode bitcode plan |> good |> ignore
+
+    match Snapshot.verifyWritableBufferBitcode bitcode changedPlan with
+    | Error reason -> Assert.Contains("Writable prefix bound changed its current operand adaptation.", reason)
+    | Ok _ -> failwith "Changed numeric comparison width retained current artifact authority"
+
+[<Theory>]
+[<InlineData(4, 2)>]
+[<InlineData(1024, 1024)>]
+let ``finite writable singleton observes current capacity count and selected loop carrier`` (capacity, count) =
+    let revision, input, (_, _, _, observed) =
+        if capacity = 1024 then
+            let revision, input = singletonWritableFixture.Value
+            revision, input, singletonWritableLowered.Value
+        else
+            let revision, input = writableFixtureInputForCounts true true "0" capacity count
+            revision, input, lowerWritableFixture "ffi-utf8-20261016/writable-singleton/observer" input
+    let useRow = revision.Emission.Boundary.WritableBufferUses.Values |> Assert.Single
+    Assert.Equal(ValueRange.Bounded(bigint count, bigint count), revision.Emission.Numeric.Values[useRow.Count].Range)
+    Assert.Equal(int64 capacity, observed.Capacity)
+    Assert.Equal(int64 count, observed.Count)
+    Assert.True observed.ClosedPointers
+    Assert.Equal(6, (Snapshot.prepareWritableBuffer input |> Option.get |> Snapshot.writableBufferClaims).Count)
+    if capacity = 1024 then
+        let allocation = match revision.Emission.Memory.Operations[useRow.Allocation] with MemoryWitnessOperation.ArrayAllocation row -> row | _ -> failwith "Missing allocation"
+        let init = allocation.Construction.Initialization.Value
+        Assert.Equal(SettledSlot.Integer(32, Some "unsigned32"), revision.Emission.Numeric.Values[init.Index].Slot)
+        Assert.Contains(revision.Codata.Meets[init.Index], fun meet -> meet.Consumer = init.Index && meet.Operand = init.Initial && meet.From = 8 && meet.To = 32 && meet.Adapt = MeetKind.ExtendUnsigned)
+
+[<Fact>]
+let ``finite writable singleton refuses changed source initialization and physical counter storage`` () =
+    let revision, original = singletonWritableFixture.Value
+    let plan, directory, text, _ = singletonWritableLowered.Value
+    let useRow = revision.Emission.Boundary.WritableBufferUses.Values |> Assert.Single
+    let allocation = match revision.Emission.Memory.Operations[useRow.Allocation] with MemoryWitnessOperation.ArrayAllocation row -> row | _ -> failwith "Missing allocation"
+    let init = allocation.Construction.Initialization.Value
+    let catalog = original.Catalog.Value
+    let changed = {revision with Codata = {revision.Codata with Meets = revision.Codata.Meets.Remove init.Index}}
+    let input = {original with Catalog = Some {catalog with Scope = Alex.Correspondence.beginWholeGraphWitness changed}}
+    let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer input |> ignore)
+    Assert.Contains("Writable initialization counter adaptation differs from its current source account.", refusal.Message)
+    let renamed = System.Text.RegularExpressions.Regex.Replace(text, @"%(\d+)\b", "%singleton_$1")
+                  |> fun source -> System.Text.RegularExpressions.Regex.Replace(source, @"(?m)^(\d+):", "singleton_$1:")
+    let assemble label (source: string) =
+        let path = Path.Combine(directory, label + ".ll")
+        let bitcode = Path.ChangeExtension(path, ".bc")
+        File.WriteAllText(path, source)
+        run "opt" ["-mtriple=x86_64-unknown-linux-gnu"; "-passes=no-op-module"; path; "-o"; bitcode] |> ignore
+        bitcode
+    Snapshot.verifyWritableBufferBitcode (assemble "renamed-positive" renamed) plan |> good |> ignore
+    let expected = "alloca i32, i64 1, align 4"
+    Assert.Equal(1, System.Text.RegularExpressions.Regex.Matches(renamed, System.Text.RegularExpressions.Regex.Escape expected).Count)
+    let changed = renamed.Replace(expected, "alloca i64, i64 1, align 4")
+    match Snapshot.verifyWritableBufferBitcode (assemble "wrong-counter-storage" changed) plan with
+    | Error reason -> Assert.Contains("Writable linker input lost its distinct initialization index cell.", reason)
+    | Ok _ -> failwith "Wrong physical counter allocation retained current selected carrier authority"
+
 [<Fact>]
 let ``finite writable artifact observes original allocation call and fresh byte read`` () =
     let _, _, _, observed = writableLowered.Value
+    let probe = match observed.Caller with Snapshot.ProbeEvidence row -> row | _ -> failwith "Probe was classified as prefix"
     Assert.Equal(4L, observed.Capacity)
     Assert.Equal(3L, observed.Count)
-    Assert.Equal(0L, observed.ReadIndex)
-    Assert.Equal(102L, observed.ComparedByte)
+    Assert.Equal(0L, probe.ReadIndex)
+    Assert.Equal(102L, probe.ComparedByte)
     Assert.Equal("fixture.fill.borrow", observed.Hypothesis.Identity)
     Assert.Equal("1", observed.Hypothesis.Version)
-    Assert.True(observed.NativeCall < observed.Read)
+    Assert.True(observed.NativeCall < probe.Read)
     Assert.True observed.ClosedPointers
     Assert.NotEmpty observed.CountCoverage
     Assert.NotEmpty observed.StorageCoverage
@@ -860,6 +1610,7 @@ let ``finite writable result retains separate current claims and ordinary result
     let _, input = writableResultFixtureInput.Value
     let plan, _, _, observed = writableResultLowered.Value
     let result = observed.Result |> Option.get
+    let probe = match observed.Caller with Snapshot.ProbeEvidence row -> row | _ -> failwith "Probe was classified as prefix"
     Assert.Equal(6, (Snapshot.writableBufferClaims plan).Count)
     Assert.Equal(2, result.Coverage.Length)
     Assert.Equal("fixture.fill.result", result.Hypothesis.Identity)
@@ -868,13 +1619,13 @@ let ``finite writable result retains separate current claims and ordinary result
     Assert.Equal(8, result.ObservedBits)
     Assert.True(observed.NativeCall < result.LogicalAdaptation)
     Assert.True(result.LogicalAdaptation < result.NegativeComparison)
-    Assert.True(result.ZeroAdaptation < result.ZeroComparison)
-    Assert.True(result.ZeroBranch < observed.Read)
+    Assert.True(result.ZeroAdaptation.Value < result.ZeroComparison)
+    Assert.True(result.ZeroBranch < probe.Read)
     Assert.True observed.ClosedPointers
     let receipt = BackEnd.LLVM.ArtifactProof.encodeWritableBufferEvidence observed
     let encoded = receipt |> J.field "Result"
     Assert.Equal(result.LogicalAdaptation, encoded |> J.field "LogicalAdaptation" |> J.asInt64 |> int)
-    Assert.Equal(result.ZeroAdaptation, encoded |> J.field "ZeroAdaptation" |> J.asInt64 |> int)
+    Assert.Equal(result.ZeroAdaptation.Value, encoded |> J.field "ZeroAdaptation" |> J.asInt64 |> int)
     Assert.Equal(result.NegativeBranch, encoded |> J.field "NegativeBranch" |> J.asInt64 |> int)
     Assert.Equal(result.ZeroBranch, encoded |> J.field "ZeroBranch" |> J.asInt64 |> int)
     Assert.Equal("fixture.fill.result", encoded |> J.field "Hypothesis" |> J.field "Identity" |> J.asText)

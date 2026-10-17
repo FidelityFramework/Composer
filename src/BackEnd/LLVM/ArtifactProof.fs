@@ -420,7 +420,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let usedViews = boundary.IntrinsicWrites.Values |> Seq.map _.Buffer |> Set.ofSeq
         require (usedViews=Set.ofSeq boundary.ByteViews.Keys) "Unsupported required artifact family: byte views used outside bounded writes"
         let usedCounts = boundary.IntrinsicWrites.Values |> Seq.map _.Count |> Set.ofSeq
-        validateMemoryExtentCensus (Set.ofSeq memory.Operations.Keys) (Set.ofSeq boundary.StringExtents.Keys)
+        validateMemoryExtentCensus (Set.union (Set.ofSeq memory.Operations.Keys) (Set.ofSeq memory.ArrayCopies.Keys)) (Set.ofSeq boundary.StringExtents.Keys)
             usedCounts memorySites checkedText.IsSome
         // An empty source claim inventory cannot authorize residual legacy
         // memory operations. Account for every typed memory instruction, even
@@ -1095,36 +1095,129 @@ let encodeOmissionEvidence (value: OmissionEvidence) =
 
 /// The receipt preserves the same finite observation rechecked by the artifact stage.
 let encodeWritableBufferEvidence (buffer: EnvironmentArtifacts.WritableBufferEvidence) =
-    J.object ["CallSite",J.integer buffer.CallSite;"Declaration",J.integer buffer.Declaration
-              "AllocationSite",J.integer buffer.AllocationSite;"ReadSite",J.integer buffer.ReadSite
-              "Function",J.text buffer.Function;"Symbol",J.text buffer.Symbol
-              "BitcodeSha256",J.text buffer.BitcodeSha256;"DataLayout",J.text buffer.DataLayout
-              "Capacity",J.integer(int buffer.Capacity);"Count",J.integer(int buffer.Count)
-              "ReadIndex",J.integer(int buffer.ReadIndex);"ComparedByte",J.integer(int buffer.ComparedByte)
-              "Allocation",J.integer buffer.Allocation;"IndexCell",J.integer buffer.IndexCell
-              "Initialization",J.integer buffer.Initialization;"Fill",J.integer buffer.Fill
-              "LoopHeader",J.integer buffer.LoopHeader;"LoopExit",J.integer buffer.LoopExit
-              "NativeCall",J.integer buffer.NativeCall;"Read",J.integer buffer.Read;"Comparison",J.integer buffer.Comparison
-              "CountCoverage",J.text buffer.CountCoverage;"StorageCoverage",J.text buffer.StorageCoverage
-              "BufferParameter",J.integer buffer.BufferParameter;"CountParameter",J.integer buffer.CountParameter
-              "Fd",J.optional (fun (fd:EnvironmentArtifacts.WritableBufferScalarEvidence) ->
-                  J.object ["Ordinal",J.integer fd.Ordinal;"Source",J.integer(NodeId.value fd.Source)
-                            "LogicalBits",J.integer fd.LogicalBits;"AbiBits",J.integer fd.AbiBits;"Value",J.int64 fd.Value
-                            "Adaptation",J.optional (fun (meet:Meet) ->
-                                J.object ["Consumer",J.integer(NodeId.value meet.Consumer);"Operand",J.integer(NodeId.value meet.Operand)
-                                          "From",J.integer meet.From;"To",J.integer meet.To;"Kind",J.text(string meet.Adapt)]) fd.Adaptation]) buffer.Fd
-              "Result",J.optional (fun (result:EnvironmentArtifacts.WritableBufferResultEvidence) ->
-                  J.object ["Hypothesis",J.object ["Identity",J.text result.Hypothesis.Identity;"Version",J.text result.Hypothesis.Version;"Source",J.text result.Hypothesis.Source]
-                            "Coverage",J.list J.text result.Coverage
-                            "LogicalBits",J.integer result.LogicalBits;"ObservedBits",J.integer result.ObservedBits
-                            "LogicalAdaptation",J.integer result.LogicalAdaptation;"ZeroAdaptation",J.integer result.ZeroAdaptation
-                            "NegativeComparison",J.integer result.NegativeComparison;"ZeroComparison",J.integer result.ZeroComparison
-                            "NegativeBranch",J.integer result.NegativeBranch;"ZeroBranch",J.integer result.ZeroBranch
-                            "PositiveEntry",J.integer result.PositiveEntry;"ByteResult",J.integer result.ByteResult
-                            "ZeroResult",J.integer result.ZeroResult;"Result",J.integer result.Result]) buffer.Result
-              "Hypothesis",J.object ["Identity",J.text buffer.Hypothesis.Identity;"Version",J.text buffer.Hypothesis.Version;"Source",J.text buffer.Hypothesis.Source]
-              "ClosedPointers",J.boolean buffer.ClosedPointers
-              "CheckerSha256",J.text buffer.CheckerSha256;"ObserverLibrarySha256",J.text buffer.ObserverLibrarySha256]
+    let caller =
+        match buffer.Caller with
+        | EnvironmentArtifacts.ProbeEvidence probe ->
+            [
+                "Profile", J.text "Probe"
+                "ReadSite", J.integer probe.ReadSite
+                "ReadIndex", J.int64 probe.ReadIndex
+                "ComparedByte", J.int64 probe.ComparedByte
+                "Read", J.integer probe.Read
+                "Comparison", J.integer probe.Comparison
+            ]
+        | EnvironmentArtifacts.PrefixEvidence prefix ->
+            [
+                "Profile", J.text "Prefix"
+                "Prefix",
+                J.object
+                    [
+                        "CopySite", J.integer prefix.CopySite
+                        "AllocationSite", J.integer prefix.AllocationSite
+                        "LengthSite", J.integer prefix.LengthSite
+                        "Allocation", J.integer prefix.Allocation
+                        "IndexCell", J.integer prefix.IndexCell
+                        "Initialization", J.integer prefix.Initialization
+                        "LoopHeader", J.integer prefix.LoopHeader
+                        "LoopExit", J.integer prefix.LoopExit
+                        "Read", J.integer prefix.Read
+                        "Copy", J.integer prefix.Copy
+                        "Increment", J.integer prefix.Increment
+                        "Length", J.integer prefix.Length
+                        "Coverage", J.list J.text prefix.Coverage
+                        "RefinedCoverage", J.text prefix.RefinedCoverage
+                        "CountValue", J.integer prefix.CountValue
+                        "CountBits", J.integer prefix.CountBits
+                        "CountAdaptation", J.optional J.integer prefix.CountAdaptation
+                    ]
+            ]
+
+    J.object (
+        caller
+        @ [
+            "CallSite", J.integer buffer.CallSite
+            "Declaration", J.integer buffer.Declaration
+            "AllocationSite", J.integer buffer.AllocationSite
+            "Function", J.text buffer.Function
+            "Symbol", J.text buffer.Symbol
+            "BitcodeSha256", J.text buffer.BitcodeSha256
+            "DataLayout", J.text buffer.DataLayout
+            "Capacity", J.integer (int buffer.Capacity)
+            "Count", J.integer (int buffer.Count)
+            "Allocation", J.integer buffer.Allocation
+            "IndexCell", J.integer buffer.IndexCell
+            "Initialization", J.integer buffer.Initialization
+            "Fill", J.integer buffer.Fill
+            "LoopHeader", J.integer buffer.LoopHeader
+            "LoopExit", J.integer buffer.LoopExit
+            "NativeCall", J.integer buffer.NativeCall
+            "CountCoverage", J.text buffer.CountCoverage
+            "StorageCoverage", J.text buffer.StorageCoverage
+            "BufferParameter", J.integer buffer.BufferParameter
+            "CountParameter", J.integer buffer.CountParameter
+            "Fd",
+            J.optional
+                (fun (fd: EnvironmentArtifacts.WritableBufferScalarEvidence) ->
+                    J.object
+                        [
+                            "Ordinal", J.integer fd.Ordinal
+                            "Source", J.integer (NodeId.value fd.Source)
+                            "LogicalBits", J.integer fd.LogicalBits
+                            "AbiBits", J.integer fd.AbiBits
+                            "Value", J.int64 fd.Value
+                            "Adaptation",
+                            J.optional
+                                (fun (meet: Meet) ->
+                                    J.object
+                                        [
+                                            "Consumer", J.integer (NodeId.value meet.Consumer)
+                                            "Operand", J.integer (NodeId.value meet.Operand)
+                                            "From", J.integer meet.From
+                                            "To", J.integer meet.To
+                                            "Kind", J.text (string meet.Adapt)
+                                        ])
+                                fd.Adaptation
+                        ])
+                buffer.Fd
+            "Result",
+            J.optional
+                (fun (result: EnvironmentArtifacts.WritableBufferResultEvidence) ->
+                    J.object
+                        [
+                            "Hypothesis",
+                            J.object
+                                [
+                                    "Identity", J.text result.Hypothesis.Identity
+                                    "Version", J.text result.Hypothesis.Version
+                                    "Source", J.text result.Hypothesis.Source
+                                ]
+                            "Coverage", J.list J.text result.Coverage
+                            "LogicalBits", J.integer result.LogicalBits
+                            "ObservedBits", J.integer result.ObservedBits
+                            "LogicalAdaptation", J.integer result.LogicalAdaptation
+                            "ZeroAdaptation", J.optional J.integer result.ZeroAdaptation
+                            "NegativeComparison", J.integer result.NegativeComparison
+                            "ZeroComparison", J.integer result.ZeroComparison
+                            "NegativeBranch", J.integer result.NegativeBranch
+                            "ZeroBranch", J.integer result.ZeroBranch
+                            "PositiveEntry", J.integer result.PositiveEntry
+                            "ByteResult", J.optional J.integer result.ByteResult
+                            "ZeroResult", J.integer result.ZeroResult
+                            "Result", J.integer result.Result
+                        ])
+                buffer.Result
+            "Hypothesis",
+            J.object
+                [
+                    "Identity", J.text buffer.Hypothesis.Identity
+                    "Version", J.text buffer.Hypothesis.Version
+                    "Source", J.text buffer.Hypothesis.Source
+                ]
+            "ClosedPointers", J.boolean buffer.ClosedPointers
+            "CheckerSha256", J.text buffer.CheckerSha256
+            "ObserverLibrarySha256", J.text buffer.ObserverLibrarySha256
+        ]
+    )
 
 let encodeReceipt (value: ArtifactReceipt) =
     let rocq (value: CheckedRocq) =
