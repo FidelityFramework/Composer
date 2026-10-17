@@ -102,6 +102,8 @@ module private LLVM =
     [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
     extern int LLVMGetLinkage(nativeint globalValue)
     [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetFirstUse(nativeint value)
+    [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
     extern nativeint LLVMTypeOf(nativeint value)
     [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
     extern nativeint LLVMArrayType2(nativeint elementType, uint64 count)
@@ -163,7 +165,7 @@ let realizeBitcodeWithOwnedObjects owner (path: string) (plans: RegionPlan list)
                     match entry.Residence with
                     | MemoryResidence.ImmutableProgram _ -> ()
                     | _ -> failwithf "Immutable source object '%s' has no immutable program residence" name
-                    if entry.Length <= 0 || entry.ElementBytes <= 0 || entry.Initializers.Value.Length <> entry.Length then
+                    if entry.Length < 0 || entry.ElementBytes <= 0 || entry.Initializers.Value.Length <> entry.Length then
                         failwithf "Immutable source object '%s' has inconsistent source extent" name
                     name, int64 entry.Length * int64 entry.ElementBytes, Some entry.Alignment))
             if retained |> List.map (fun (name, _, _) -> name) |> List.distinct |> List.length <> retained.Length then
@@ -171,8 +173,8 @@ let realizeBitcodeWithOwnedObjects owner (path: string) (plans: RegionPlan list)
             if not retained.IsEmpty then
                 if LLVM.LLVMGetNamedGlobal(llvmModule,"llvm.used")<>0n then
                     failwith "Immutable retention requires a joint inventory for an existing llvm.used list"
-                let globals = retained |> List.map (fun (name, size, alignment) ->
-                    if size <= 0 then failwithf "Immutable source object '%s' has no positive extent" name
+                let globals = retained |> List.choose (fun (name, size, alignment) ->
+                    if size < 0 || (size = 0 && alignment.IsNone) then failwithf "Immutable source object '%s' has no positive extent" name
                     let globalValue = LLVM.LLVMGetNamedGlobal(llvmModule, name)
                     if globalValue = 0n || LLVM.LLVMIsDeclaration globalValue <> 0 then
                         failwithf "Admitted immutable object '%s' is absent from target bitcode" name
@@ -185,24 +187,31 @@ let realizeBitcodeWithOwnedObjects owner (path: string) (plans: RegionPlan list)
                             failwithf "Target ABI alignment exceeds immutable source storage '%s'" name)
                     if not (List.contains (LLVM.LLVMGetLinkage globalValue) [8;9]) then
                         failwithf "Immutable object '%s' has unexpected nonlocal linkage" name
-                    globalValue, alignment)
+                    if size = 0 then
+                        // A zero logical extent is not a physical backing
+                        // commitment. Address observation still needs a contract.
+                        if LLVM.LLVMGetFirstUse globalValue <> 0n then
+                            failwithf "Zero-extent immutable object '%s' has target uses without backing authority" name
+                        None
+                    else Some(globalValue, alignment))
                 // LLVM private linkage suppresses the symbol table entry.
                 // Internal + llvm.used keeps exact local artifact identity;
                 // it neither exports these objects nor changes readonly bytes.
-                globals |> List.iter (fun (globalValue, alignment) ->
-                    LLVM.LLVMSetLinkage(globalValue,8)
-                    LLVM.LLVMSetVisibility(globalValue,0)
-                    LLVM.LLVMSetUnnamedAddress(globalValue,0)
-                    alignment |> Option.iter (uint32 >> fun value -> LLVM.LLVMSetAlignment(globalValue, value)))
-                let values = globals |> List.map fst |> List.toArray
-                let pointerType = LLVM.LLVMTypeOf values[0]
-                if values |> Array.exists (fun value -> LLVM.LLVMTypeOf value <> pointerType) then
-                    failwith "Immutable retention requires one target pointer address space"
-                let count = uint64 values.Length
-                let used=LLVM.LLVMAddGlobal(llvmModule,LLVM.LLVMArrayType2(pointerType,count),"llvm.used")
-                LLVM.LLVMSetInitializer(used,LLVM.LLVMConstArray2(pointerType,values,count))
-                LLVM.LLVMSetLinkage(used,7)
-                LLVM.LLVMSetSection(used,"llvm.metadata")
+                if not globals.IsEmpty then
+                    globals |> List.iter (fun (globalValue, alignment) ->
+                        LLVM.LLVMSetLinkage(globalValue,8)
+                        LLVM.LLVMSetVisibility(globalValue,0)
+                        LLVM.LLVMSetUnnamedAddress(globalValue,0)
+                        alignment |> Option.iter (uint32 >> fun value -> LLVM.LLVMSetAlignment(globalValue, value)))
+                    let values = globals |> List.map fst |> List.toArray
+                    let pointerType = LLVM.LLVMTypeOf values[0]
+                    if values |> Array.exists (fun value -> LLVM.LLVMTypeOf value <> pointerType) then
+                        failwith "Immutable retention requires one target pointer address space"
+                    let count = uint64 values.Length
+                    let used=LLVM.LLVMAddGlobal(llvmModule,LLVM.LLVMArrayType2(pointerType,count),"llvm.used")
+                    LLVM.LLVMSetInitializer(used,LLVM.LLVMConstArray2(pointerType,values,count))
+                    LLVM.LLVMSetLinkage(used,7)
+                    LLVM.LLVMSetSection(used,"llvm.metadata")
             if error <> 0n then LLVM.LLVMDisposeMessage error; error <- 0n
             if LLVM.LLVMVerifyModule(llvmModule, 2, &error) <> 0 then failwith (Marshal.PtrToStringUTF8 error)
             if LLVM.LLVMWriteBitcodeToFile(llvmModule, path) <> 0 then failwith "LLVM cannot save committed target bitcode"

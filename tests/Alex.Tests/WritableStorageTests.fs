@@ -169,3 +169,77 @@ let ``truncated linked artifact supplies no storage evidence`` () =
         let bytes = File.ReadAllBytes binary
         File.WriteAllBytes(binary, bytes[0..47])
         Assert.True((verifyNative binary (plan target globals |> succeed)).IsError))
+
+/// Exercise the immutable realization seam without executing adversarial IR.
+/// The target object and the supplied source inventory vary independently.
+let private withImmutableObject length (text: string) change action =
+    let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts/ffi-utf8-20261016/zero-storage-tests", Guid.NewGuid().ToString("N")))
+    Directory.CreateDirectory directory |> ignore
+    try
+        let source, bitcode = Path.Combine(directory,"input.ll"), Path.Combine(directory,"input.bc")
+        File.WriteAllText(source,text)
+        let site = Fidelity.PSG.NodeId 101
+        let row: Fidelity.PSG.MemoryArrayLiteralWitness =
+            { Site=site; Elements=List.init length (fun _ -> Fidelity.PSG.NodeId 102,None)
+              Element=Fidelity.PSG.SettledSlot.Bool; Length=length
+              Residence=Fidelity.PSG.MemoryResidence.ImmutableProgram(Fidelity.PSG.NodeId 1)
+              Initializers=Some(List.replicate length (Fidelity.PSG.NativeLiteral.Bool true))
+              Alignment=1; ElementBytes=1; Participants=Set.ofList [site;Fidelity.PSG.NodeId 1] }
+        Composer.Hosting.ManagedTools.withOwner(fun owner ->
+            let tool = Composer.Hosting.Tool.runSynchronously owner
+                           (Composer.Hosting.ToolRequest.create "opt" ["-mtriple=x86_64-unknown-linux-gnu";"-passes=no-op-module";source;"-o";bitcode]) |> succeed
+            Assert.Equal(0,tool.ExitCode)
+            let result=realizeBitcodeWithOwnedObjects owner bitcode [] None ["owned_empty",change row]
+            let image () =
+                let observed=Composer.Hosting.Tool.runSynchronously owner
+                               (Composer.Hosting.ToolRequest.create "opt" ["-S";bitcode;"-o";"-"]) |> succeed
+                Assert.Equal(0,observed.ExitCode)
+                observed.StandardOutput
+            action result image)
+    finally Directory.Delete(directory,true)
+
+let private emptyImmutable = "@owned_empty = private constant [0 x i1] zeroinitializer, align 1\ndefine i32 @main() { ret i32 0 }\n"
+
+[<Fact>]
+let ``zero immutable extent remains zero and contributes no physical retention`` () =
+    withImmutableObject 0 emptyImmutable id (fun result image ->
+        result |> succeed
+        let text=image()
+        Assert.Contains("[0 x i1]",text)
+        Assert.DoesNotContain("@llvm.used",text))
+
+[<Fact>]
+let ``zero immutable extent preserves the existing joint retention inventory refusal`` () =
+    let text=emptyImmutable+"@unrelated = private global i8 0\n@llvm.used = appending global [1 x ptr] [ptr @unrelated], section \"llvm.metadata\"\n"
+    withImmutableObject 0 text id (fun result _ ->
+        match result with
+        | Error reason -> Assert.Contains("Immutable retention requires a joint inventory for an existing llvm.used list",reason)
+        | Ok () -> failwith "The zero-object path silently admitted an unrelated prior retention inventory")
+
+[<Fact>]
+let ``positive immutable extent retains its actual source object`` () =
+    withImmutableObject 1 "@owned_empty = private constant [1 x i1] [i1 true], align 1\ndefine i32 @main() { ret i32 0 }\n" id (fun result image ->
+        result |> succeed
+        Assert.Contains("@llvm.used",image()))
+
+[<Fact>]
+let ``zero immutable extent refuses a physical object with different extent`` () =
+    withImmutableObject 0 "@owned_empty = private constant [1 x i1] [i1 true], align 1\ndefine i32 @main() { ret i32 0 }\n" id (fun result _ ->
+        match result with
+        | Error reason -> Assert.Contains("Target immutable extent differs from source inventory 'owned_empty'",reason)
+        | Ok () -> failwith "A physical byte was invented for a zero source extent")
+
+[<Fact>]
+let ``zero immutable extent refuses inconsistent source initializer incidence`` () =
+    withImmutableObject 0 emptyImmutable (fun row -> {row with Length=1}) (fun result _ ->
+        match result with
+        | Error reason -> Assert.Contains("Immutable source object 'owned_empty' has inconsistent source extent",reason)
+        | Ok () -> failwith "A zero source initializer acquired a nonzero extent")
+
+[<Fact>]
+let ``zero immutable extent refuses target address observation without backing authority`` () =
+    let text=emptyImmutable+"define ptr @observe() { ret ptr @owned_empty }\n"
+    withImmutableObject 0 text id (fun result _ ->
+        match result with
+        | Error reason -> Assert.Contains("Zero-extent immutable object 'owned_empty' has target uses without backing authority",reason)
+        | Ok () -> failwith "An observed zero object address silently acquired backing authority")
