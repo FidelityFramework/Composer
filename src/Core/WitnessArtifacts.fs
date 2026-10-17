@@ -566,8 +566,11 @@ let internal validateMemoryClaimSupport (revision: Revision) (commonMembers: Set
                 (match info.Body with ObligationBody.CapacityFits(maximum,_) -> maximum=life.MaximumLiveBytes | _ -> false) &&
                 commonMembers.Contains life.Application && withinLifetime &&
                 (match applications with
-                 | [nodes] -> [life.Platform;life.Space;life.SomeBackingRetirement;life.SomeCarrierRetirement;life.NoneCarrierRetirement]
-                              |> List.forall(fun node -> List.contains node nodes)
+                 | [nodes] ->
+                     let applicationWithinLifetime = nodes |> List.forall identities.Contains
+                     applicationWithinLifetime &&
+                     ([life.Platform;life.Space;life.SomeBackingRetirement;life.SomeCarrierRetirement;life.NoneCarrierRetirement]
+                      |> List.forall(fun node -> List.contains node nodes))
                  | _ -> false)
             | _ -> false
     if supported then Ok ()

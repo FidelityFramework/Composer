@@ -1180,6 +1180,7 @@ let ``returned checked text selective compilation retains all current memory cla
 [<InlineData("local-static")>]
 [<InlineData("missing-application")>]
 [<InlineData("unrelated-support")>]
+[<InlineData("application-unrelated-support")>]
 [<InlineData("outside-common")>]
 [<InlineData("different-capacity")>]
 let ``returned checked text consumption refuses source support outside its exact published lifetime`` defect =
@@ -1208,10 +1209,13 @@ let ``returned checked text consumption refuses source support outside its exact
         match defect with
         | "local-static" -> revision,common.Region.Members,otherCitizen,other,revision.ObligationSources[otherCitizen]@[[life.Space]]
         | "missing-application" -> revision,common.Region.Members,life.Capacity,info,(groups |> List.filter(fun nodes -> nodes.Head<>life.Application))
-        | "unrelated-support" ->
+        | "unrelated-support" | "application-unrelated-support" ->
             Assert.True(common.Region.Members.Contains construction.Input)
             Assert.DoesNotContain<Fidelity.PSG.NodeId>(construction.Input,List.concat groups)
-            revision,common.Region.Members,life.Capacity,info,groups@[[construction.Input]]
+            let support =
+                if defect="unrelated-support" then groups@[[construction.Input]]
+                else groups |> List.map(fun nodes -> if nodes.Head=life.Application then nodes@[construction.Input] else nodes)
+            revision,common.Region.Members,life.Capacity,info,support
         | "outside-common" -> revision,common.Region.Members.Remove life.Application,life.Capacity,info,groups
         | _ ->
             let wrong={other with Body=info.Body}
