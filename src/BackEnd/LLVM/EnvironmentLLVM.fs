@@ -181,6 +181,8 @@ module private C =
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMIsAConstantStruct(nativeint value)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetAggregateElement(nativeint value, uint32 index)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMIsAConstantExpr(nativeint value)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMIsAInsertValueInst(nativeint value)
@@ -362,6 +364,14 @@ let internal observeResourceCarriers (requested: Lowering.ResourceCarrier list) 
                     | None when C.LLVMGetTypeKind(C.LLVMTypeOf value) = 12 && C.LLVMIsNull value <> 0 -> NullPointer
                     | None when C.LLVMIsAGlobalValue value <> 0n -> Global(name value)
                     | None when C.LLVMIsAConstantStruct value <> 0n -> Aggregate [for i in 0 .. C.LLVMGetNumOperands value - 1 -> at i]
+                    | None when C.LLVMGetTypeKind(C.LLVMTypeOf value)=11 && not(instructionIds.ContainsKey value) ->
+                        let count=C.LLVMGetArrayLength2(C.LLVMTypeOf value)
+                        if count>1024UL then invalidOp "LLVM constant array exceeds bounded operand observation."
+                        Aggregate [
+                            for index in 0 .. int count-1 do
+                                let element=C.LLVMGetAggregateElement(value,uint32 index)
+                                yield if element=0n then Unknown else operand (depth+1) element
+                        ]
                     | None when C.LLVMIsAConstantExpr value <> 0n && C.LLVMGetConstOpcode value = 40 ->
                         match at 0 with Integer(_, address) -> Address address | _ -> Unknown
                     | None when C.LLVMIsAConstantExpr value <> 0n ->

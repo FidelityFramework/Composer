@@ -1547,6 +1547,7 @@ type CheckedTextPlan = private {
     NoneConstant: int64
     ResultBits: int
     Memory: MemRefOp list
+    EmptyBuffers: MLIROp list
     Globals: MLIROp list
     Sites: Set<NodeId>
     Claims: Map<string, ObligationInfo>
@@ -1554,10 +1555,12 @@ type CheckedTextPlan = private {
 
 let checkedTextSources plan = if plan.Count=0L && plan.Source.Bytes.IsEmpty then [] else [plan.Source]
 let checkedTextMemory plan = plan.Memory
+let checkedTextEmptyBuffers plan = plan.EmptyBuffers
 let checkedTextGlobals plan = plan.Globals
 let checkedTextSites plan = plan.Sites
 let checkedTextClaims plan = plan.Claims
 let checkedTextReturned plan = plan.Returned.IsSome
+let checkedTextEmpty plan = not plan.EmptyBuffers.IsEmpty
 
 let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
     let catalog = input.Catalog |> need "Checked text has no current source catalog."
@@ -1573,10 +1576,19 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
     let validation = validators |> only "Checked text requires one exact source validator."
     let construction = validation.Construction
     let copy = memory.ArrayCopies.TryFind construction.Snapshot |> need "Checked text lacks its exact source snapshot copy."
-    let allocation =
-        match memory.Operations.TryFind validation.Allocation.Site with
-        | Some(MemoryWitnessOperation.ArrayAllocation row) -> row
-        | _ -> invalidOp "Checked text lacks its exact source snapshot allocation."
+    let allocation,empty =
+        match validation.Storage with
+        | MemoryCheckedSnapshotStorage.Allocated allocation ->
+            require (memory.Operations.TryFind allocation.Site=Some(MemoryWitnessOperation.ArrayAllocation allocation))
+                "Checked text lacks its exact source snapshot allocation."
+            Some allocation,None
+        | MemoryCheckedSnapshotStorage.Empty empty ->
+            require (memory.Operations.TryFind empty.Site=Some(MemoryWitnessOperation.EmptySnapshot empty) &&
+                     empty.Snapshot=construction.Snapshot && empty.Owner=construction.Owner && empty.Count=copy.CountOperand.Reference &&
+                     numeric.SourceTypes.TryFind empty.Site=Some empty.SourceType)
+                "Checked text lacks its exact source empty snapshot."
+            None,Some empty
+    let storageSite = match allocation,empty with Some row,_ -> row.Site | _,Some row -> row.Site | _ -> invalidOp "Checked text storage is absent."
     let view =
         match memory.Operations.TryFind construction.Text with
         | Some(MemoryWitnessOperation.StringView row) -> row
@@ -1586,9 +1598,9 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
         | Some(MemoryWitnessOperation.SnapshotRetirement row) -> row
         | _ -> invalidOp "Checked text lacks its exact source snapshot retirement."
     require
-        (validation.Site=construction.Validation && validation.Copy=copy && validation.Allocation=allocation &&
+        (validation.Site=construction.Validation && validation.Copy=copy &&
          copy.Site=construction.Snapshot && copy.Source=construction.Input && copy.Count=construction.Length &&
-         copy.Allocation=Some allocation.Site && retirement.Construction=construction && retirement.Allocation=allocation &&
+         copy.Allocation=Some storageSite && retirement.Construction=construction && retirement.Storage=validation.Storage &&
          view.Owner=construction.Owner && view.Checked=Some construction && view.Snapshot=copy.Site &&
          view.Direction=MemoryStringViewDirection.FromBytes && construction.Validator="RFC3629-v1")
         "Checked text changed its exact source copy, validator, view or retirement incidence."
@@ -1598,9 +1610,11 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
         | _ -> invalidOp "Checked text requires a settled singleton byte count."
     let count = point copy.CountCarrier.Range
     require
-        (count>=0I && count<=255I && point allocation.CountCarrier.Range=count &&
-         allocation.MinimumCount=count && allocation.MaximumCount=count && view.Extent=copy.CountCarrier &&
-         alias allocation.Count=alias copy.Count &&
+        (count>=0I && count<=255I &&
+         (match allocation,empty with
+          | Some allocation,_ -> point allocation.CountCarrier.Range=count && allocation.MinimumCount=count && allocation.MaximumCount=count && alias allocation.Count=alias copy.Count
+          | _,Some empty -> count=0I && alias empty.Count=alias copy.Count && point numeric.Values[empty.Count].Range=0I
+          | _ -> false) && view.Extent=copy.CountCarrier &&
          point numeric.Values[copy.SourceOffset].Range=0I && point numeric.Values[copy.DestinationOffset].Range=0I)
         "Checked text changed its exact allocation/copy count or zero-based window."
     let literal =
@@ -1608,17 +1622,23 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
         | Some(MemoryWitnessOperation.ArrayLiteral row) -> row
         | _ -> invalidOp "Checked text requires its current immutable byte-array source."
     let returned = construction.Returned
-    let allocationScope =
-        match allocation.Residence,returned with
-        | MemoryResidence.Stack(scope,_),None -> scope
-        | MemoryResidence.Heap(application,space),Some lifetime when
-            application=lifetime.Application && space=lifetime.Space && count>0I -> lifetime.Implementation
+    let allocationScope,outcomeResidence =
+        match allocation,empty,returned with
+        | Some allocation,_,None ->
+            match allocation.Residence with
+            | MemoryResidence.Stack(scope,_) -> scope,allocation.Residence
+            | _ -> invalidOp "Checked text local snapshot lacks its source stack residence."
+        | Some allocation,_,Some lifetime when
+            allocation.Residence=MemoryResidence.Heap(lifetime.Application,lifetime.Space) && count>0I -> lifetime.Implementation,allocation.Residence
+        | _,Some _,Some lifetime when count=0I -> lifetime.Implementation,MemoryResidence.Heap(lifetime.Application,lifetime.Space)
         | _ -> invalidOp "Checked text snapshot lacks its source-authorized stack or exact returned heap residence."
     require
         ((match literal.Residence with MemoryResidence.ImmutableProgram _ -> true | _ -> false) &&
          literal.Length=int count && literal.Elements.Length=int count && literal.ElementBytes=1 && literal.Alignment=1 &&
-         allocation.ElementBytes=1 && allocation.Alignment=1 &&
-         (match literal.Element,allocation.Element with SettledSlot.Integer(8,_),SettledSlot.Integer(8,_) -> true | _ -> false))
+         (match allocation with
+          | Some allocation -> allocation.ElementBytes=1 && allocation.Alignment=1 && (match allocation.Element with SettledSlot.Integer(8,_) -> true | _ -> false)
+          | None -> true) &&
+         (match literal.Element with SettledSlot.Integer(8,_) -> true | _ -> false))
         "Checked text changed its immutable source or exact octet layout."
     let bytes = literal.Initializers |> need "Checked text source lacks its complete initializers." |> List.map(function
         | NativeLiteral.Int(value,_) when value>=0L && value<=255L -> byte value
@@ -1627,7 +1647,7 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
     let constructed site =
         match memory.Operations.TryFind site with
         | Some(MemoryWitnessOperation.ConstructedValue row) when
-            row.Site=site && row.Owner=construction.Owner && row.Residence=allocation.Residence &&
+            row.Site=site && row.Owner=construction.Owner && row.Residence=outcomeResidence &&
             numeric.SourceTypes.TryFind site=Some row.SourceType && row.Uses.Contains construction.Decision -> row
         | _ -> invalidOp "Checked text outcome lacks its exact source-authorized constructed-value residence and use closure."
     let success, failure = constructed construction.Success, constructed construction.Failure
@@ -1727,25 +1747,37 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
     expected.Add(memAt literal.Site (function
         | MemRefOp.Cast(result,input,fromType,toType) as row when result=sourceValue.SSA && input=globalValue && fromType=sourceType && toType=dynamicType -> Some row
         | _ -> None) "Checked text source lost its assigned dynamic byte-array descriptor.")
-    let destination = assigned allocation.Site
-    let countValue = assigned allocation.Count
-    require (destination.Type=dynamicType && countValue.Type=Alex.CodeGeneration.TypeMapping.scalarCarrierType allocation.CountCarrier && assigned copy.Count=countValue)
+    let destination = assigned storageSite
+    let countValue = assigned copy.Count
+    require (destination.Type=dynamicType && countValue.Type=Alex.CodeGeneration.TypeMapping.scalarCarrierType copy.CountCarrier)
         "Checked text snapshot lost its exact assigned count or descriptor."
-    let snapshotMemory,snapshotCount =
+    for allocation in Option.toList allocation do
+      require (assigned allocation.Count=countValue) "Checked text allocation changed its assigned source count."
+      let snapshotMemory,snapshotCount =
         memAt allocation.Site (function
             | MemRefOp.AllocaDynamic(result,count,element,align) as row when returned.IsNone && result=destination.SSA && element=byteType && align=allocation.Alignment -> Some(row,count)
             | MemRefOp.Alloc(result,count,element,Some align) as row when returned.IsSome && result=destination.SSA && element=byteType && align=allocation.Alignment -> Some(row,count)
             | _ -> None) "Checked text snapshot lost its source-authorized allocation."
-    require (indexCast allocation.Site countValue snapshotCount allocation.IndexUnsigned)
+      require (indexCast allocation.Site countValue snapshotCount allocation.IndexUnsigned)
         "Checked text allocation lost its exact assigned count transport."
-    expected.Add snapshotMemory
-    let sites = ResizeArray<NodeId>([literal.Site;allocation.Site;view.Site;validation.Site;retirement.Site;success.Site;failure.Site])
+      expected.Add snapshotMemory
+    let emptyBuffers =
+        empty
+        |> Option.map(fun empty ->
+            let operation=MLIROp.EmptyBuffer(empty.Site,destination)
+            require ((emitted empty.Site |> List.filter((=) operation))=[operation] &&
+                     (flat |> List.filter(function MLIROp.EmptyBuffer _ -> true | _ -> false))=[operation])
+                "Checked text empty snapshot lost its unique current neutral descriptor intent."
+            operation)
+        |> Option.toList
+    let sites = ResizeArray<NodeId>([literal.Site;storageSite;view.Site;validation.Site;retirement.Site;success.Site;failure.Site])
     let counterBits =
         if count=0I then
             require (copy.Read.IsNone && copy.Write.IsNone && copy.Loop.IsNone)
                 "Checked text empty copy acquired a source access or cursor loop."
             0
         else
+            let allocation=allocation |> need "Checked text nonempty copy lacks its allocated storage."
             let read,write = copy.Read |> need "Checked text snapshot has no exact source read.",copy.Write |> need "Checked text snapshot has no exact destination write."
             require
                 (memory.Operations.TryFind read.Site=Some(MemoryWitnessOperation.ArrayAccess read) &&
@@ -1860,7 +1892,7 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
         expected.Add dimension
     for KeyValue(site,operation) in memory.Operations do
         match operation with
-        | MemoryWitnessOperation.ArrayExtent row when alias row.Source=literal.Site || alias row.Source=allocation.Site -> addExtent site row.Source
+        | MemoryWitnessOperation.ArrayExtent row when alias row.Source=literal.Site || alias row.Source=storageSite -> addExtent site row.Source
         | MemoryWitnessOperation.BufferExtent row when row.Extent.ExtentSource=view.Site -> addExtent site row.Source
         | _ -> ()
     let outcomeMemory site tag payload =
@@ -1901,19 +1933,22 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
             | _ -> None) |> only "Checked text lacks its exact assigned source outcome decision."
     let branchMemory branch = branch |> List.collect(Catalog.flatten >> Seq.toList) |> List.choose(function MLIROp.MemRefOp row -> Some row | _ -> None)
     let failedRetirement =
-        match returned with
-        | None -> []
-        | Some _ ->
+        match returned,empty with
+        | Some _,None ->
             [memAt retirement.Site (function
                 | MemRefOp.Dealloc(value,ty) as row when value=destination.SSA && ty=destination.Type -> Some row
                 | _ -> None) "Checked text failed returned snapshot lost its exact heap release."]
+        | _ -> []
     require (branchMemory decisionThen=successMemory && branchMemory decisionElse=failedRetirement@failureMemory)
         "Checked text branch receipt does not dominate its exact per-case memory."
     for site,branch in [success.Site,decisionThen;failure.Site,decisionElse] do
         require (List.contains (MLIROp.SCFOp(SCFOp.Yield[(assigned site).SSA,outcomeType])) branch)
             "Checked text case receipt escaped its exact source-owned branch yield."
     require
-        ((if returned.IsSome then failedRetirement.Length=1 else
+        ((if empty.IsSome then
+            failedRetirement.IsEmpty && (emitted retirement.Site).IsEmpty &&
+            (flat |> List.forall(function MLIROp.Utf8SnapshotRetire _ -> false | _ -> true))
+          elif returned.IsSome then failedRetirement.Length=1 else
             (match decisionElse with MLIROp.Utf8SnapshotRetire(site,value)::_ -> site=retirement.Site && value=destination | _ -> false) &&
             flat |> List.filter((=) (MLIROp.Utf8SnapshotRetire(retirement.Site,destination))) |> List.length=1) &&
          flat |> List.filter((=) (MLIROp.Utf8Validate(validation.Site,destination,validatorValue))) |> List.length=1)
@@ -2118,14 +2153,19 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
         match memory.Operations.TryFind site with
         | Some(MemoryWitnessOperation.CheckedResultRetirement row) when
             row.Site=site && row.Target=target && row.Value=value && row.Construction=construction ->
-            let physical = assigned row.Value
-            let operation =
-                memAt site (function
-                    | MemRefOp.Dealloc(actual,ty) as operation when actual=physical.SSA && ty=physical.Type -> Some operation
-                    | _ -> None) "Checked text returned cleanup lost its exact assigned descriptor."
             sites.Add site
-            expected.Add operation
-            operation
+            if target=MemoryCheckedRetirementTarget.EmptyBacking then
+                require (empty.IsSome && (emitted site).IsEmpty)
+                    "Checked text empty backing discard acquired a physical release."
+                []
+            else
+                let physical = assigned row.Value
+                let operation =
+                    memAt site (function
+                        | MemRefOp.Dealloc(actual,ty) as operation when actual=physical.SSA && ty=physical.Type -> Some operation
+                        | _ -> None) "Checked text returned cleanup lost its exact assigned descriptor."
+                expected.Add operation
+                [operation]
         | _ -> invalidOp "Checked text returned cleanup lacks its exact current source witness."
     let someCleanup,noneCleanup =
         match returned with
@@ -2134,9 +2174,9 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
             require (someConstant.IsNone && projections.Length=1 && lengths.Length=1)
                 "Checked text returned Some arm requires its exact scalar length consumer."
             let backing = lengths.Head.Source
-            [cleanup lifetime.SomeBackingRetirement MemoryCheckedRetirementTarget.Backing backing
-             cleanup lifetime.SomeCarrierRetirement MemoryCheckedRetirementTarget.Carrier lifetime.Actual],
-            [cleanup lifetime.NoneCarrierRetirement MemoryCheckedRetirementTarget.Carrier lifetime.Actual]
+            (cleanup lifetime.SomeBackingRetirement (if empty.IsSome then MemoryCheckedRetirementTarget.EmptyBacking else MemoryCheckedRetirementTarget.Backing) backing @
+             cleanup lifetime.SomeCarrierRetirement MemoryCheckedRetirementTarget.Carrier lifetime.Actual),
+            cleanup lifetime.NoneCarrierRetirement MemoryCheckedRetirementTarget.Carrier lifetime.Actual
     payloadMemory.AddRange someCleanup
     require (branchMemory someBranch=List.ofSeq payloadMemory)
         "Checked text payload receipt does not dominate its exact source Some branch memory."
@@ -2203,16 +2243,16 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
         |> only "Checked text object lacks its exact current source capacity claim."
     let objectClaims =
         [layout literal.Site (List.init literal.Length (fun index->index,1,1)) literal.Length 1;capacity literal.Site (int64 count)
-         layout allocation.Site [0,1,1] 1 1;capacity allocation.Site (int64 count)
          layout success.Site [0,total,alignment] total alignment;capacity success.Site (int64 total)
-         layout failure.Site [0,total,alignment] total alignment;capacity failure.Site (int64 total)]
-    require (objectClaims |> List.map _.Id |> Set.ofList |> Set.count=8) "Checked text source layout/capacity claims are duplicated."
+         layout failure.Site [0,total,alignment] total alignment;capacity failure.Site (int64 total)] @
+        (allocation |> Option.map(fun allocation -> [layout allocation.Site [0,1,1] 1 1;capacity allocation.Site (int64 count)]) |> Option.defaultValue [])
+    require (objectClaims |> List.map _.Id |> Set.ofList |> Set.count=objectClaims.Length) "Checked text source layout/capacity claims are duplicated."
     let indexAndAddress =
-        sourceClaims allocation.Site (function
+        allocation |> Option.map(fun allocation -> sourceClaims allocation.Site (function
             | ObligationBody.IntegerRepresentationCoverage(lower,upper,minimum,maximum) ->
                 (lower=0I || lower=count) && upper=count && minimum=0I && maximum>=count
-            | _ -> false)
-    require (indexAndAddress.Length=2) "Checked text lacks its exact current allocation index/address claims."
+            | _ -> false)) |> Option.defaultValue []
+    require (indexAndAddress.Length=(if allocation.IsSome then 2 else 0)) "Checked text lacks its exact current allocation index/address claims."
     let claims = objectClaims @ indexAndAddress
     let claims =
         match returned with
@@ -2248,7 +2288,7 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
               | _ -> invalidOp "Checked text returned capacity lost its current claim kind.") returned caller
           Count=int64 count;OutcomeBytes=total;OutcomeAlignment=alignment
           CounterBits=counterBits;SomeConstant=someConstant;NoneConstant=noneConstant;ResultBits=resultBits
-          Memory=List.ofSeq expected;Globals=[sourceGlobal];Sites=Set.ofSeq sites;Claims=claims |> List.map(fun row->row.Id,row) |> Map.ofList}
+          Memory=List.ofSeq expected;EmptyBuffers=emptyBuffers;Globals=[sourceGlobal];Sites=Set.ofSeq sites;Claims=claims |> List.map(fun row->row.Id,row) |> Map.ofList}
 
 type CheckedTextReturnedEvidence = {
     SourceApplication: int
@@ -2268,8 +2308,8 @@ type CheckedTextReturnedEvidence = {
     LogicalMaximumLiveBytes: int64
     DeclaredCapacity: int64
     MaximumPhysicalRequestedBytes: int64
-    HelperFailureFree: int
-    SomeBackingFree: int
+    HelperFailureFree: int option
+    SomeBackingFree: int option
     SomeCarrierFree: int
     NoneCarrierFree: int
 }
@@ -2335,7 +2375,9 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                 ty.Kind=10 && ty.Spelling="{ ptr, ptr, i64, [1 x i64], [1 x i64] }")
         let allocations = rows |> List.filter(fun row -> row.Opcode=26)
         let returned = plan.Returned.IsSome
-        require (allocations.Length=(if returned then 1 elif plan.Count=0L then 3 else 4)) "Checked text linker input changed its complete stack-allocation inventory."
+        let empty = checkedTextEmpty plan
+        require (not empty || returned && plan.Count=0L) "Checked text no-backing descriptor is outside its exact returned empty profile."
+        require (allocations.Length=(if empty then 0 elif returned then 1 elif plan.Count=0L then 3 else 4)) "Checked text linker input changed its complete stack-allocation inventory."
         let signature arguments result (row:EnvironmentLLVM.Instruction) =
             row.CallSignature |> Option.exists(fun abi ->
                 abi.CallingConvention=0u && not abi.Variadic &&
@@ -2345,13 +2387,14 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
             require (rows |> List.forall(fun row -> row.Callee<>Some "malloc" && row.Callee<>Some "free"))
                 "Checked text linker input acquired unowned heap allocation or release."
         let snapshotHeap =
-            if not returned then None else
+            if not returned || empty then None else
             require (heapAllocations.Length=3) "Checked text returned helper changed its exact heap-allocation inventory."
             let stored = rows |> List.filter(fun row -> row.Opcode=28 && isDescriptor row)
                          |> only "Checked text returned helper lost its unique snapshot descriptor store."
             let root = EnvironmentLLVM.field [0] stored.Operands.Head
             heapAllocations |> List.filter(fun row -> root=Some(computed row.Index))
             |> only "Checked text returned snapshot lost its allocated-pointer identity." |> Some
+        if empty then require (heapAllocations.Length=2) "Checked text empty returned helper acquired snapshot allocation."
         let alignments =
             heapAllocations |> List.map(fun allocation ->
                 let snapshot = snapshotHeap |> Option.exists(fun row -> row.Index=allocation.Index)
@@ -2444,20 +2487,23 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                 Some(initial,cell,cellLoads,copyBound,copyGuard,sourceAddress,indexRead,index,increment,update)
         let cursorCell = copyCursor |> Option.map(fun (_,cell,_,_,_,_,_,_,_,_) -> cell.Index)
         let allocation =
+            if empty then None else
             match snapshotHeap with
-            | Some row -> row
+            | Some row -> Some row
             | None -> allocations |> List.filter(fun row -> isByte row && row.Operands=[integer 64 plan.Count] && row.Alignment=1 && Some row.Index<>cursorCell)
-                      |> only "Checked text linker input lost its exact private snapshot allocation."
+                      |> only "Checked text linker input lost its exact private snapshot allocation." |> Some
         if not returned then
+          for allocation in Option.toList allocation do
             require (allocation.AddressSpace=Some 0u) "Checked text private snapshot changed its source address space."
-        let outcomes = if returned then heapAllocations |> List.filter(fun row -> row.Index<>allocation.Index) else allocations |> List.filter(fun row -> row.Alignment=plan.OutcomeAlignment)
+        let outcomes = if returned then heapAllocations |> List.filter(fun row -> allocation |> Option.forall(fun snapshot -> row.Index<>snapshot.Index)) else allocations |> List.filter(fun row -> row.Alignment=plan.OutcomeAlignment)
         require (outcomes.Length=2 && (returned || outcomes |> List.forall(fun row ->
             isByte row && row.Operands=[integer 64 (int64 plan.OutcomeBytes)] && row.AddressSpace=Some 0u)))
             "Checked text linker input changed its source-authorized outcome size, alignment or address space."
         let copyExit,copyMemory,copyPointerUses,copyDestinations,cellIndex,copyReadIndex,copyWriteIndex =
             if plan.Count=0L then
-                allocation.Block,[],[EnvironmentLLVM.Global plan.Source.Symbol,[]],[],None,None,None
+                (allocation |> Option.map _.Block),[],[EnvironmentLLVM.Global plan.Source.Symbol,[]],[],None,None,None
             else
+                let allocation=allocation |> need "Checked text nonempty copy lacks its physical allocation."
                 let initial,cell,cellLoads,copyBound,copyGuard,sourceAddress,indexRead,index,increment,update =
                     copyCursor |> need "Checked text nonempty copy has no exact cursor role."
                 let destinationAddress =
@@ -2481,7 +2527,7 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                       computed sourceAddress.Index,[read.Index]
                       computed destinationAddress.Index,[copied.Index]
                       EnvironmentLLVM.Global plan.Source.Symbol,[sourceAddress.Index] ]
-                exit,memory,uses,[destinationAddress.Index],Some cell.Index,Some read.Index,Some copied.Index
+                Some exit,memory,uses,[destinationAddress.Index],Some cell.Index,Some read.Index,Some copied.Index
         let scanIndex =
             rows |> List.filter(fun row ->
                 row.Opcode=44 && row.Bits=64 && row.PhiIncoming.Length=2 &&
@@ -2491,8 +2537,12 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                        |> only "Checked text validator lost its exact unit scan increment."
         let scanSeed = scanIndex.PhiIncoming |> List.filter(fun incoming -> incoming.Value=integer 64 0L)
                        |> only "Checked text validator lost its exact zero scan entry."
-        require (scanIndex.PhiIncoming |> List.exists(fun incoming -> incoming.Value=computed scanStep.Index && incoming.Predecessor=scanStep.Block) &&
-                 scanSeed.Predecessor=copyExit && dominators[scanIndex.Block].Contains copyExit)
+        let entry =
+            match copyExit with
+            | Some exit -> scanSeed.Predecessor=exit && dominators[scanIndex.Block].Contains exit
+            | None -> empty && dominators[scanIndex.Block].Contains scanSeed.Predecessor &&
+                      (predecessors scanIndex.Block |> List.filter((<>) scanStep.Block))=[scanSeed.Predecessor]
+        require (scanIndex.PhiIncoming |> List.exists(fun incoming -> incoming.Value=computed scanStep.Index && incoming.Predecessor=scanStep.Block) && entry)
             "Checked text validator starts before its complete private snapshot copy."
         let scanBound =
             rows |> List.filter(fun row ->
@@ -2500,7 +2550,8 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
             |> only "Checked text validator guard no longer bounds its exact snapshot extent."
         let scanGuard = branchFor scanBound "Checked text validator span comparison lost its exact controlling branch."
         require (scanBound.Block=scanIndex.Block) "Checked text validator uses a guard outside its current scan header."
-        let scanAddress = rows |> List.filter(fun row -> row.Opcode=29 && row.Operands=[aligned allocation;computed scanIndex.Index])
+        let snapshotPointer = allocation |> Option.map aligned |> Option.defaultValue EnvironmentLLVM.NullPointer
+        let scanAddress = rows |> List.filter(fun row -> row.Opcode=29 && row.Operands=[snapshotPointer;computed scanIndex.Index])
                           |> only "Checked text validator byte address is not its exact private snapshot/current scan cursor."
         let scanRead = rows |> List.filter(fun row -> row.Opcode=27 && row.Operands=[computed scanAddress.Index])
                        |> only "Checked text validator lost its exact single-byte scan read."
@@ -2530,12 +2581,13 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
         let descriptor (allocation:EnvironmentLLVM.Instruction) count value =
             [ [0],computed allocation.Index;[1],aligned allocation;[2],integer 64 0L;[3;0],integer 64 count;[4;0],integer 64 1L ]
             |> List.forall(fun (path,expected) -> EnvironmentLLVM.field path value=Some expected)
+        let emptyDescriptor = EnvironmentLLVM.Aggregate [EnvironmentLLVM.NullPointer;EnvironmentLLVM.NullPointer;integer 64 0L;EnvironmentLLVM.Aggregate[integer 64 0L];EnvironmentLLVM.Aggregate[integer 64 1L]]
         let payloadAddress = rows |> List.filter(fun row -> row.Opcode=29 && row.Operands=[aligned someAllocation;integer 32 8L])
                              |> only "Checked text Some payload lost its exact native union offset."
         let payloadStore =
             rows |> List.filter(fun row ->
                 row.Opcode=28 && row.Operands.Length=2 && row.Operands[1]=computed payloadAddress.Index &&
-                descriptor allocation plan.Count row.Operands[0])
+                (if empty then row.Operands[0]=emptyDescriptor else descriptor allocation.Value plan.Count row.Operands[0]))
             |> only "Checked text Some payload is not its exact copied snapshot descriptor."
         require (isByte payloadAddress && isDescriptor payloadStore && payloadStore.Alignment=1 && payloadStore.Block=someTag.Block && dominates someTag payloadStore)
             "Checked text descriptor store changed its case or physical layout."
@@ -2554,12 +2606,18 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                                |> only "Checked text returned helper lost its unique descriptor return."
                 require (returned.Operands=[computed result.Index])
                     "Checked text helper returns a different descriptor."
-                let free = rows |> List.filter(fun row -> row.Callee=Some "free" || row.CallTarget=Some(EnvironmentLLVM.Global "free"))
-                           |> only "Checked text returned helper lost its unique failure snapshot free."
-                require (free.Callee=Some "free" && free.CallTarget=Some(EnvironmentLLVM.Global "free") &&
-                         free.Operands=[computed allocation.Index] && signature ["ptr"] "void" free &&
-                         free.Block=noneTag.Block && dominates free noneAllocation)
-                    "Checked text helper failure does not free its exact allocated snapshot before the None carrier."
+                let frees = rows |> List.filter(fun row -> row.Callee=Some "free" || row.CallTarget=Some(EnvironmentLLVM.Global "free"))
+                let free =
+                    if empty then
+                        require frees.IsEmpty "Checked text empty returned helper acquired a backing release."
+                        None
+                    else
+                        let free=frees |> only "Checked text returned helper lost its unique failure snapshot free."
+                        require (free.Callee=Some "free" && free.CallTarget=Some(EnvironmentLLVM.Global "free") &&
+                                 free.Operands=[computed allocation.Value.Index] && signature ["ptr"] "void" free &&
+                                 free.Block=noneTag.Block && dominates free noneAllocation)
+                            "Checked text helper failure does not free its exact allocated snapshot before the None carrier."
+                        Some free
                 let calls = image.Functions |> List.collect(fun owner -> owner.Instructions |> List.filter(fun row ->
                     row.Callee=Some fn.Symbol || row.CallTarget=Some(EnvironmentLLVM.Global fn.Symbol)) |> List.map(fun row -> owner,row))
                 let owner,call = calls |> only "Checked text returned helper requires one exact lowered application."
@@ -2573,7 +2631,7 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                     (row.CallTarget |> Option.forall(fun target ->
                         not(containsOperand (EnvironmentLLVM.Global fn.Symbol) target) || owner.Symbol=caller && row=call)))))
                     "Checked text returned helper address escaped its exact direct application."
-                Some returned,Some free,owner,call
+                Some returned,free,owner,call
         // Instruction ordinals are function-local. The caller receives only the
         // returned descriptor, never any recalled helper SSA.
         let rows = consumer.Instructions
@@ -2632,11 +2690,13 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                 let read=payloadRead |> need "Checked text returned Some arm lost its payload descriptor."
                 let scalar=lengthExtract |> need "Checked text returned Some arm lost its scalar extraction."
                 let frees = rows |> List.filter(fun row -> row.Callee=Some "free" || row.CallTarget=Some(EnvironmentLLVM.Global "free"))
-                require (frees.Length=3 && frees |> List.forall(fun row ->
+                require (frees.Length=(if empty then 2 else 3) && frees |> List.forall(fun row ->
                     row.Callee=Some "free" && row.CallTarget=Some(EnvironmentLLVM.Global "free") && signature ["ptr"] "void" row))
                     "Checked text returned caller changed its complete free inventory or ABI."
-                let backing = frees |> List.filter(fun row -> row.Operands=[EnvironmentLLVM.Extract(computed read.Index,[0])])
-                              |> only "Checked text returned caller lost its exact allocated backing free."
+                let backing =
+                    if empty then None else
+                    frees |> List.filter(fun row -> row.Operands=[EnvironmentLLVM.Extract(computed read.Index,[0])])
+                    |> only "Checked text returned caller lost its exact allocated backing free." |> Some
                 let carriers = frees |> List.filter(fun row -> row.Operands=[EnvironmentLLVM.Extract(computed result.Index,[0])])
                 require (carriers.Length=2) "Checked text returned caller lost its exact allocated carrier frees."
                 let someCarrier = carriers |> List.filter(fun row -> row.Block=someBlock)
@@ -2645,7 +2705,9 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                                   |> only "Checked text returned caller lost its None carrier free."
                 let noneResult = returnedScalar.PhiIncoming |> List.filter(fun incoming -> incoming.Value=integer plan.ResultBits plan.NoneConstant)
                                  |> only "Checked text returned None scalar lost its exact source arm."
-                require (backing.Block=someBlock && dominates scalar backing && dominates backing someCarrier &&
+                require ((match backing with
+                          | Some backing -> backing.Block=someBlock && dominates scalar backing && dominates backing someCarrier
+                          | None -> empty && dominates scalar someCarrier) &&
                          someCarrier.Index<blocks[someBlock].Terminator && noneCarrier.Block=noneResult.Predecessor &&
                          noneCarrier.Index<blocks[noneCarrier.Block].Terminator && noneCarrier.Block<>someBlock &&
                          rows |> List.forall(fun row -> row.Callee<>Some "malloc" && row.CallTarget<>Some(EnvironmentLLVM.Global "malloc")))
@@ -2659,7 +2721,7 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                     elif dominators[operation.Block].Contains noneBlock then dominates operation noneCarrier
                     else dominates operation someCarrier && dominates operation noneCarrier))
                     "Checked text returned carrier use does not precede its arm retirement."
-                let _,snapshotBytes,_=alignments[allocation.Index]
+                let snapshotBytes=allocation |> Option.map(fun allocation -> let _,bytes,_=alignments[allocation.Index] in bytes) |> Option.defaultValue 0L
                 let carrierBytes=outcomes |> List.map(fun row -> let _,bytes,_=alignments[row.Index] in bytes)
                 let maximum=carrierBytes |> List.map((+) snapshotBytes) |> List.max
                 require (maximum<=capacity) "Checked text physical allocator requests exceed the declared capacity."
@@ -2672,7 +2734,7 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                       Caller=consumer.Symbol;Call=result.Index;HelperReturn=helperReturn.Value.Index
                       SnapshotPhysicalBytes=snapshotBytes;CarrierPhysicalBytes=carrierBytes
                       LogicalMaximumLiveBytes=lifetime.MaximumLiveBytes;DeclaredCapacity=capacity;MaximumPhysicalRequestedBytes=maximum
-                      HelperFailureFree=helperFailureFree.Value.Index;SomeBackingFree=backing.Index
+                      HelperFailureFree=helperFailureFree |> Option.map _.Index;SomeBackingFree=backing |> Option.map _.Index
                       SomeCarrierFree=someCarrier.Index;NoneCarrierFree=noneCarrier.Index},frees
         let expectedMemory =
             (if returned then [] else allocations @ copyMemory @ [scanRead;someTag;noneTag;payloadStore]) @ Option.toList payloadRead @ tagReads
@@ -2682,23 +2744,37 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
             "Checked text linker input contains an omitted or unaccounted memory operation."
         let descriptorInserts (inventory:EnvironmentLLVM.Instruction list) root =
             inventory |> List.filter(fun row -> row.Opcode=54 && row.Operands |> List.exists(containsOperand root))
-        let snapshotDescriptor = descriptorInserts helperRows (computed allocation.Index)
+        let snapshotDescriptor = allocation |> Option.map(fun allocation -> descriptorInserts helperRows (computed allocation.Index)) |> Option.defaultValue []
         let someDescriptor,noneDescriptor = descriptorInserts helperRows (computed someAllocation.Index),descriptorInserts helperRows (computed noneAllocation.Index)
-        require (snapshotDescriptor.Length=5 && someDescriptor.Length=5 && noneDescriptor.Length=5)
+        require (snapshotDescriptor.Length=(if empty then 0 else 5) && someDescriptor.Length=5 && noneDescriptor.Length=5)
             "Checked text native descriptor construction inventory changed."
         let closed inventory root allowed =
             for row:EnvironmentLLVM.Instruction in inventory do
                 if row.Operands @ (row.PhiIncoming |> List.map _.Value) @ Option.toList row.CallTarget |> List.exists(containsOperand root) then
                     require (List.contains row.Index allowed) "Checked text pointer escaped its exact source-owned memory/use inventory."
         let indices (items:EnvironmentLLVM.Instruction list) = items |> List.map(fun row -> row.Index)
+        if empty then
+            // Constants have no instruction identity. Close the complete
+            // aggregate and its actual null fields, not a fabricated pointer.
+            let operands (row:EnvironmentLLVM.Instruction) = row.Operands @ (row.PhiIncoming |> List.map _.Value) @ Option.toList row.CallTarget
+            require (helperRows |> List.collect operands |> List.filter((=) emptyDescriptor) |> List.length=1)
+                "Checked text empty snapshot lost its unique canonical descriptor construction."
+            for row in helperRows do
+                if operands row |> List.exists(containsOperand EnvironmentLLVM.NullPointer) then
+                    require ((row.Index=payloadStore.Index && row.Operands=[emptyDescriptor;computed payloadAddress.Index]) ||
+                             (row.Index=scanAddress.Index && row.Operands=[EnvironmentLLVM.NullPointer;computed scanIndex.Index]))
+                        "Checked text empty descriptor acquired an unrelated null operand or escape."
+            require (rows |> List.forall(fun row -> operands row |> List.forall(containsOperand EnvironmentLLVM.NullPointer >> not)))
+                "Checked text empty descriptor acquired a caller null operand or foreign absence."
         for root,uses in copyPointerUses do closed helperRows root uses
         let ownedAllocation (allocation:EnvironmentLLVM.Instruction) descriptor direct =
             if returned then
                 let pointer,_,chain=alignments[allocation.Index]
                 let address,adjusted,remainder,subtraction,alignedPointer=chain[1],chain[2],chain[3],chain[4],chain[5]
                 let alignedDescriptor=descriptorInserts helperRows pointer
-                let failure=if allocation.Index=snapshotHeap.Value.Index then [helperFailureFree.Value.Index] else []
-                let aggregateUse=if allocation.Index=snapshotHeap.Value.Index then [payloadStore.Index] else [helperResult.Index]
+                let snapshot=snapshotHeap |> Option.exists(fun row -> row.Index=allocation.Index)
+                let failure=if snapshot then helperFailureFree |> Option.map _.Index |> Option.toList else []
+                let aggregateUse=if snapshot then [payloadStore.Index] else [helperResult.Index]
                 closed helperRows (computed allocation.Index) ([address.Index] @ indices descriptor @ failure @ aggregateUse)
                 closed helperRows (computed address.Index) [adjusted.Index]
                 closed helperRows (computed adjusted.Index) [remainder.Index;subtraction.Index]
@@ -2706,7 +2782,8 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
                 closed helperRows (computed subtraction.Index) [alignedPointer.Index]
                 closed helperRows pointer (direct @ indices alignedDescriptor @ aggregateUse)
             else closed helperRows (computed allocation.Index) (direct @ indices descriptor)
-        ownedAllocation allocation snapshotDescriptor (copyDestinations @ [scanAddress.Index;payloadStore.Index])
+        for allocation in Option.toList allocation do
+            ownedAllocation allocation snapshotDescriptor (copyDestinations @ [scanAddress.Index;payloadStore.Index])
         ownedAllocation someAllocation someDescriptor [someTag.Index;payloadAddress.Index;helperResult.Index]
         ownedAllocation noneAllocation noneDescriptor [noneTag.Index;helperResult.Index]
         closed helperRows (computed scanAddress.Index) [scanRead.Index]
@@ -2719,7 +2796,7 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
             closed helperRows (computed helperResult.Index) [helperReturn.Value.Index]
             let observed=image.Functions |> List.collect(fun owner -> owner.Instructions |> List.choose(fun row ->
                 if row.Callee=Some "malloc" || row.Callee=Some "free" || row.CallTarget=Some(EnvironmentLLVM.Global "malloc") || row.CallTarget=Some(EnvironmentLLVM.Global "free") then Some(owner.Symbol,row.Index) else None)) |> Set.ofList
-            let expected=([for row in heapAllocations -> fn.Symbol,row.Index] @ [fn.Symbol,helperFailureFree.Value.Index] @ [for row in callerFrees -> consumer.Symbol,row.Index]) |> Set.ofList
+            let expected=([for row in heapAllocations -> fn.Symbol,row.Index] @ [for row in Option.toList helperFailureFree -> fn.Symbol,row.Index] @ [for row in callerFrees -> consumer.Symbol,row.Index]) |> Set.ofList
             require (observed=expected) "Checked text returned image changed its complete malloc/free census."
         let projectionUses = projection |> Option.toList |> indices
         closed rows (computed result.Index) (projectionUses @ indices resultExtracts @ indices tagReads @ indices callerFrees)
@@ -2727,7 +2804,7 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
         match projection,payloadRead,lengthExtract with
         | Some address,Some read,Some length ->
             let extracts=rows |> List.filter(fun row -> row.Opcode=53 && row.Operands=[computed read.Index])
-            require (extracts.Length=(if returned then 2 else 1)) "Checked text payload descriptor field-read inventory changed."
+            require (extracts.Length=(if returned && not empty then 2 else 1)) "Checked text payload descriptor field-read inventory changed."
             closed rows (computed address.Index) [read.Index]
             closed rows (computed read.Index) (indices extracts @ [returnedScalar.Index] @ indices callerFrees)
         | None,None,None -> ()
@@ -2739,7 +2816,7 @@ let verifyCheckedTextBitcode path (plan:CheckedTextPlan) : Result<CheckedTextLow
         Ok {BitcodeSha256=image.Sha256;DataLayout=image.DataLayout;SourceBytesSha256=System.Security.Cryptography.SHA256.HashData(Array.ofList sourceBytes) |> System.Convert.ToHexString
             Function=fn.Symbol;SourceOwner=NodeId.value plan.Owner;SourceValidator=NodeId.value plan.Validator;SourceSnapshot=NodeId.value plan.Snapshot
             SourceRetirement=NodeId.value plan.Retirement;SourceSuccess=NodeId.value plan.Success;SourceFailure=NodeId.value plan.Failure
-            Count=plan.Count;OutcomeBytes=plan.OutcomeBytes;OutcomeAlignment=plan.OutcomeAlignment;Allocation=Some allocation.Index;IndexCell=cellIndex
+            Count=plan.Count;OutcomeBytes=plan.OutcomeBytes;OutcomeAlignment=plan.OutcomeAlignment;Allocation=allocation |> Option.map _.Index;IndexCell=cellIndex
             CopyRead=copyReadIndex;CopyWrite=copyWriteIndex;ValidatorRead=Some scanRead.Index;OutcomeAllocations=outcomes |> List.map _.Index
             TagStores=[someTag.Index;noneTag.Index];PayloadStore=Some payloadStore.Index;TagReads=tagReads |> List.map _.Index;PayloadRead=payloadRead |> Option.map _.Index
             Returned=returnedEvidence

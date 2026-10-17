@@ -485,8 +485,13 @@ let private utf8Renderer (source: BackEndInput) operation =
         | Some(MemoryWitnessOperation.SnapshotRetirement witness)
             when witness.Site = site && witness.Construction.Retirement = site
                  && snapshot.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt revision witness.Construction.Snapshot ->
-            match witness.Allocation.Residence with
-            | MemoryResidence.Stack _ ->
+            match witness.Storage with
+            | MemoryCheckedSnapshotStorage.Empty empty when
+                empty.Snapshot=witness.Construction.Snapshot && empty.Owner=witness.Construction.Owner &&
+                revision.Emission.Memory.Operations.TryFind empty.Site=Some(MemoryWitnessOperation.EmptySnapshot empty) ->
+                sprintf "// checked-text empty snapshot %s discarded at source %d; no backing exists"
+                    (ssaToString snapshot.SSA) (NodeId.value site)
+            | MemoryCheckedSnapshotStorage.Allocated {Residence=MemoryResidence.Stack _} ->
                 sprintf "// checked-text snapshot %s retired logically at source %d; stack scope owns physical reclamation"
                     (ssaToString snapshot.SSA) (NodeId.value site)
             | _ -> refuse "retirement has no admitted source storage residence"
@@ -501,9 +506,17 @@ let private utf8Renderer (source: BackEndInput) operation =
                      && snapshot.Type = Alex.CodeGeneration.TypeMapping.representationType witness.SourceCarrier
                      && result.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt revision site -> witness
             | _ -> refuse "validation lacks its exact current source snapshot, named validator or boolean carrier"
-        if revision.Emission.Memory.ArrayCopies.TryFind witness.Copy.Site <> Some witness.Copy
-           || revision.Emission.Memory.Operations.TryFind witness.Allocation.Site <> Some(MemoryWitnessOperation.ArrayAllocation witness.Allocation) then
-            refuse "validation has no current independent snapshot copy and allocation"
+        let currentStorage =
+            match witness.Storage with
+            | MemoryCheckedSnapshotStorage.Allocated allocation ->
+                revision.Emission.Memory.Operations.TryFind allocation.Site=Some(MemoryWitnessOperation.ArrayAllocation allocation)
+            | MemoryCheckedSnapshotStorage.Empty empty ->
+                empty.Snapshot=witness.Construction.Snapshot && empty.Owner=witness.Construction.Owner &&
+                empty.Count=witness.Copy.CountOperand.Reference && witness.Copy.Allocation=Some empty.Site &&
+                witness.Copy.CountCarrier.Range=ValueRange.Bounded(0I,0I) &&
+                revision.Emission.Memory.Operations.TryFind empty.Site=Some(MemoryWitnessOperation.EmptySnapshot empty)
+        if revision.Emission.Memory.ArrayCopies.TryFind witness.Copy.Site <> Some witness.Copy || not currentStorage then
+            refuse "validation has no current independent snapshot copy and storage"
         let prefix = sprintf "%%__clef_utf8_%d_" (NodeId.value site)
         let name role = prefix + role
         let state value = name ("s" + string value)
@@ -563,6 +576,49 @@ let private utf8Renderer (source: BackEndInput) operation =
         |> String.concat "\n    "
     | _ -> refuse "unsupported intent"
 
+/// A source-owned empty snapshot has no backing. Only this selected backend
+/// realizes its defined descriptor; it is never a foreign absence value.
+let internal emptyBufferRenderer (context:BackEndContext) (source:BackEndInput) operation =
+    let refuse reason = invalidOp ("LLVM empty checked snapshot: " + reason)
+    let triple=context.TargetTripleOverride |> Option.defaultWith(fun () -> refuse "selected target is absent")
+    if (TargetProfiles.libcAmd64 context triple).IsNone || source.PointerBits<>Ok 64 then
+        refuse "only the selected Linux AMD64 libc target admits the descriptor"
+    let catalog=source.Catalog |> Option.defaultWith(fun () -> refuse "current source catalog is absent")
+    let revision=Alex.Correspondence.graph catalog.Scope
+    if not(OperationStructure.flatten source.Operations |> List.contains operation) then
+        refuse "intent differs from its original witnessed operation"
+    match operation with
+    | EmptyBuffer(site,result) ->
+        match revision.Emission.Memory.Operations.TryFind site with
+        | Some(MemoryWitnessOperation.EmptySnapshot empty) when
+            empty.Site=site && result.Type=TMemRef(TInt(IntWidth 8)) &&
+            result.Type=Alex.CodeGeneration.TypeMapping.valueTypeAt revision site &&
+            revision.Emission.Numeric.SourceTypes.TryFind site=Some empty.SourceType &&
+            (revision.Emission.Numeric.Values.TryFind empty.Count |> Option.exists(fun value -> value.Site=empty.Count && value.Range=ValueRange.Bounded(0I,0I))) &&
+            (revision.Emission.Memory.Operations.Values |> Seq.exists(function
+                | MemoryWitnessOperation.Utf8Validation validation ->
+                    validation.Storage=MemoryCheckedSnapshotStorage.Empty empty &&
+                    validation.Construction.Snapshot=empty.Snapshot && validation.Construction.Owner=empty.Owner &&
+                    validation.Copy.CountOperand.Reference=empty.Count && validation.Copy.Allocation=Some empty.Site &&
+                    (match revision.Emission.Memory.Operations.TryFind validation.Construction.Text with
+                     | Some(MemoryWitnessOperation.StringView view) ->
+                         view.Site=validation.Construction.Text && view.Checked=Some validation.Construction &&
+                         view.Snapshot=empty.Snapshot && view.Owner=empty.Owner &&
+                         view.Direction=MemoryStringViewDirection.FromBytes && view.Declaration=empty.Declaration &&
+                         view.Element=SettledSlot.Integer(8,Some view.Representation.Name) &&
+                         revision.Emission.Numeric.Elements.TryFind empty.Site=Some view.Element
+                     | _ -> false)
+                | _ -> false)) ->
+            let prefix=sprintf "%%__clef_empty_%d" (NodeId.value site)
+            let descriptor="!llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>"
+            String.concat "\n    " [
+                sprintf "%s_zero = llvm.mlir.zero : %s" prefix descriptor
+                sprintf "%s_one = arith.constant 1 : i64" prefix
+                sprintf "%s_complete = llvm.insertvalue %s_one, %s_zero[4, 0] : %s" prefix prefix prefix descriptor
+                sprintf "%s = builtin.unrealized_conversion_cast %s_complete : %s to memref<?xi8>" (ssaToString result.SSA) prefix descriptor ]
+        | _ -> refuse "intent lacks its exact current zero-count source storage witness"
+    | _ -> refuse "unsupported intent"
+
 /// Target-only composition. The caller supplies source validation before any
 /// unresolved access is realized; portable container grammar remains in Alex.
 let private renderOperations pointer moduleName mmioOperation resourceOperation operations =
@@ -574,7 +630,7 @@ let private renderOperations pointer moduleName mmioOperation resourceOperation 
             | ResourceImport _ | ResourceCall _ | ResourceOptionTag _ | ResourceOptionPayload _ | ResourceAlias _ -> resourceOperation operation
             | WritableBufferCall _ -> resourceOperation operation
             | OptionalEntryCall _ -> resourceOperation operation
-            | Utf8Validate _ | Utf8SnapshotRetire _ -> resourceOperation operation
+            | Utf8Validate _ | Utf8SnapshotRetire _ | EmptyBuffer _ -> resourceOperation operation
             | MLIROp.FuncOp(BoundaryFuncDecl _) -> resourceOperation operation
             | MLIROp.MmioLoad(site, result, address, bits) ->
                 mmioOperation site bits true operation
@@ -648,6 +704,7 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
         let boundaryOperation operation =
             match operation with
             | Utf8Validate _ | Utf8SnapshotRetire _ -> utf8Renderer source operation
+            | EmptyBuffer _ -> emptyBufferRenderer context source operation
             | OptionalEntryCall _ -> optionalEntryRenderer context source operation
             | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) when
                 revision.Emission.Boundary.Calls.Values |> Seq.exists (fun call ->

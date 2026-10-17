@@ -106,7 +106,7 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
             Assumptions = [||]
             TrustedUtf8Validators =
                 if conditional then
-                    [|{Site=2;Snapshot=3;Copy=4;Allocation=5;Outcome=6;Validator="RFC3629-v1"}|]
+                    [|{Site=2;Snapshot=3;Copy=4;Allocation=Some 5;Outcome=6;Validator="RFC3629-v1"}|]
                 else [||]
             CheckedTexts = [||]
             WritableEnvironments = [||]
@@ -1077,6 +1077,10 @@ let private withOneByteCheckedText value action =
 // Permission is read from an actual project by its existing source owner. The
 // fixture never constructs the private path/hash/policy permission tuple.
 let private withReturnedCheckedText bytes action =
+    let runtime=Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location)
+    for assembly in [typeof<Fidelity.PSG.Revision>.Assembly;typeof<PlatformContext>.Assembly;typeof<MLIROp>.Assembly;typeof<BackEndInput>.Assembly] do
+        Assert.Equal(Path.Combine(runtime,assembly.GetName().Name+".dll"),assembly.Location)
+        printfn "RETURNED_LOADED %s %s" (File.ReadAllBytes assembly.Location |> SHA256.HashData |> Convert.ToHexString) assembly.Location
     let directory=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../artifacts/ffi-utf8-20261016/returned-consumer/tests",Guid.NewGuid().ToString("N")))
     Directory.CreateDirectory directory |> ignore
     let platform="""module CheckedAuthority
@@ -1121,20 +1125,20 @@ libraries=["c"]
         withCheckedTextLowering "returned-consumer/lowering" input (fun plan text assemble -> action input plan text assemble)
     finally Directory.Delete(directory,true)
 
-let private returnedMemoryConsumption = lazy (
-    withReturnedCheckedText "65; 0; 66" (fun original _ _ _ ->
-        let source=original.Catalog.Value.Proof.Value.Source.Value
-        let selected=Core.Witnessing.witnessSelective source.Revision Core.Types.Dialects.CPU None Set.empty (Some source) None
-                     |> Result.mapError _.Reason |> good
-        let input=selected.Outcome.Input
-        let catalog=input.Catalog.Value
-        let proof=catalog.Proof.Value
-        let mlir=Core.ProofDispatch.dischargeMlir proof None |> good
-        {input with Catalog=Some {catalog with Proof=Some {proof with Mlir=Some mlir}}}))
+let private returnedConsumptionInput (original:BackEndInput) =
+    let source=original.Catalog.Value.Proof.Value.Source.Value
+    let selected=Core.Witnessing.witnessSelective source.Revision Core.Types.Dialects.CPU None Set.empty (Some source) None
+                 |> Result.mapError _.Reason |> good
+    let input=selected.Outcome.Input
+    let catalog=input.Catalog.Value
+    let proof=catalog.Proof.Value
+    let mlir=Core.ProofDispatch.dischargeMlir proof None |> good
+    {input with Catalog=Some {catalog with Proof=Some {proof with Mlir=Some mlir}}}
 
-[<Fact>]
-let ``returned checked text selective compilation retains all current memory claims and external support`` () =
-    let input=returnedMemoryConsumption.Value
+let private returnedMemoryConsumption = lazy (
+    withReturnedCheckedText "65; 0; 66" (fun original _ _ _ -> returnedConsumptionInput original))
+
+let private assertReturnedCompilation (input:BackEndInput) (expectedCount:int option) =
     let catalog=input.Catalog.Value
     let revision=Alex.Correspondence.graph catalog.Scope
     let life=revision.Emission.Memory.Operations.Values |> Seq.choose(function
@@ -1146,7 +1150,9 @@ let ``returned checked text selective compilation retains all current memory cla
     Assert.Contains(groups,fun nodes -> not(common.Region.Members.Contains nodes.Head))
     Assert.Single(groups |> List.filter(fun nodes -> nodes.Head=life.Application)) |> ignore
     let required,consumed=BackEnd.LLVM.ArtifactProof.checkedTextConsumption input |> good
-    Assert.Equal(11,required.Length)
+    expectedCount |> Option.iter(fun count -> Assert.Equal(count,required.Length))
+    let plan=BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText input |> Option.get
+    Assert.Equal<Set<string>>(BackEnd.LLVM.EnvironmentArtifacts.checkedTextClaims plan |> Map.keys |> Set.ofSeq, required |> List.map _.Id |> Set.ofList)
     let directory=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../artifacts/ffi-utf8-20261016/returned-consumer/selective",Guid.NewGuid().ToString("N")))
     Directory.CreateDirectory directory |> ignore
     let output=Path.Combine(directory,"returned")
@@ -1156,7 +1162,7 @@ let ``returned checked text selective compilation retains all current memory cla
     | NativeBinary path -> Assert.Equal(output,path);Assert.True(File.Exists path)
     | other -> failwithf "Returned fixture did not compile to a verified artifact: %A" other
     let object=compiled.Objects |> List.filter(fun row -> row.Identity=common.Region.Identity) |> Assert.Single
-    Assert.Equal(11,object.Proofs.Length)
+    Assert.Equal(required.Length,object.Proofs.Length)
     let finalized=Core.WitnessArtifacts.finalizeConsumedProofsWithMemoryClaims required consumed catalog |> good
     Assert.Equal<Core.Types.WitnessArtifacts.ProofConsumption list>(finalized[common.Region.Identity],object.Proofs)
     let combined=object.Proofs |> List.filter(fun row -> row.Claim.Identity=info.Id) |> Assert.Single
@@ -1175,6 +1181,107 @@ let ``returned checked text selective compilation retains all current memory cla
             let outcome=outcomes |> List.filter(fun row -> (row |> J.field "Anchor" |> J.asText)=claim.Id) |> Assert.Single
             Assert.Equal("unsat",outcome |> J.field "Verdict" |> J.asText)
     printfn "RETURNED_SELECTIVE_EVIDENCE %s %s %s" directory compiled.ManifestPath info.Id
+    receipt
+
+[<Fact>]
+let ``returned checked text selective compilation retains all current memory claims and external support`` () =
+    assertReturnedCompilation returnedMemoryConsumption.Value (Some 11) |> ignore
+
+[<Fact>]
+let ``returned empty checked text compiles with canonical no backing and refuses physical escapes`` () =
+    withReturnedCheckedText "" (fun original plan text assemble ->
+        Assert.True(BackEnd.LLVM.EnvironmentArtifacts.checkedTextEmpty plan)
+        let bitcode=assemble "empty-normal" text
+        let revision=Alex.Correspondence.graph original.Catalog.Value.Scope
+        let validation=revision.Emission.Memory.Operations.Values |> Seq.choose(function
+            | Fidelity.PSG.MemoryWitnessOperation.Utf8Validation row -> Some row
+            | _ -> None) |> Assert.Single
+        let capture=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../artifacts/ffi-utf8-20261016/returned-consumer/empty-return-followup/current-evidence"))
+        Directory.CreateDirectory capture |> ignore
+        File.WriteAllText(Path.Combine(capture,"input.ll"),text)
+        File.Copy(bitcode,Path.Combine(capture,"input.bc"),true)
+        let project=validation.Construction.Returned.Value.Policy.ProjectPath
+        for file in [Path.GetFileName project;"Main.clef";"Platform.clef"] do
+            File.Copy(Path.Combine(Path.GetDirectoryName project,file),Path.Combine(capture,file),true)
+        File.WriteAllText(Path.Combine(capture,"captured-source-project-path.txt"),project)
+        printfn "RETURNED_EMPTY_CAPTURE %s" capture
+        let normal=BackEnd.LLVM.EnvironmentArtifacts.verifyCheckedTextBitcode bitcode plan |> good
+        let returned=normal.Returned.Value
+        Assert.Equal(0L,normal.Count)
+        Assert.True(normal.Allocation.IsNone)
+        Assert.Equal(0L,returned.SnapshotPhysicalBytes)
+        Assert.True(returned.HelperFailureFree.IsNone && returned.SomeBackingFree.IsNone)
+        Assert.Equal(48L,returned.LogicalMaximumLiveBytes)
+        Assert.Equal<int64 list>([56L;56L],returned.CarrierPhysicalBytes)
+        let literal=revision.Emission.Memory.Operations.Values |> Seq.choose(function
+            | Fidelity.PSG.MemoryWitnessOperation.ArrayLiteral row -> Some row
+            | _ -> None) |> Assert.Single
+        let sourceAnchors=[literal.Site;validation.Construction.Success;validation.Construction.Failure]
+                          |> List.collect(fun site -> revision.Nodes[site].ObligationAnchors) |> Set.ofList
+        let sourceClaims=revision.CurrentClaims.Values |> Seq.filter(fun claim ->
+            sourceAnchors.Contains claim.Id && match claim.Body with
+                                               | Fidelity.PSG.ObligationBody.CapacityFits _ | Fidelity.PSG.ObligationBody.ContinuationLayout _ -> true
+                                               | _ -> false) |> Seq.map _.Id |> Set.ofSeq
+        let sourceClaims=sourceClaims.Add(revision.CurrentClaims[validation.Construction.Returned.Value.Capacity].Id)
+        Assert.Equal<Set<string>>(sourceClaims,BackEnd.LLVM.EnvironmentArtifacts.checkedTextClaims plan |> Map.keys |> Set.ofSeq)
+        printfn "RETURNED_EMPTY_REQUIRED_CLAIMS %A" sourceClaims
+        let empty=
+            match validation.Storage with
+            | Fidelity.PSG.MemoryCheckedSnapshotStorage.Empty row -> row
+            | _ -> failwith "Missing current empty storage"
+        let operation=BackEnd.LLVM.EnvironmentArtifacts.checkedTextEmptyBuffers plan |> Assert.Single
+        let count=revision.Emission.Numeric.Values[empty.Count]
+        let otherDeclaration=revision.Emission.Numeric.Values.Values |> Seq.choose _.Declaration
+                             |> Seq.filter((<>) empty.Declaration) |> Seq.head
+        let controlledInput changed=
+            let catalog=original.Catalog.Value
+            {original with Catalog=Some {catalog with Scope=Alex.Correspondence.beginWholeGraphWitness changed}}
+        let target=context "unused"
+        let expected=BackEnd.LLVM.Lowering.emptyBufferRenderer target original operation
+        // Pure renderer controls over the captured published fields, not a
+        // discharged/re-published forged graph or native-admission result.
+        let differentCount={revision with Emission={revision.Emission with Numeric={revision.Emission.Numeric with Values=revision.Emission.Numeric.Values.Add(empty.Count,{count with Declaration=Some otherDeclaration})}}}
+        Assert.Equal(expected,BackEnd.LLVM.Lowering.emptyBufferRenderer target (controlledInput differentCount) operation)
+        printfn "RETURNED_EMPTY_RENDER_CONTROL count-declaration-different ADMITTED"
+        let view=
+            match revision.Emission.Memory.Operations[validation.Construction.Text] with
+            | Fidelity.PSG.MemoryWitnessOperation.StringView row -> row
+            | _ -> failwith "Missing current checked view"
+        let differentView={revision with Emission={revision.Emission with Memory={revision.Emission.Memory with Operations=revision.Emission.Memory.Operations.Add(view.Site,Fidelity.PSG.MemoryWitnessOperation.StringView {view with Declaration=otherDeclaration})}}}
+        let error=Assert.Throws<InvalidOperationException>(fun () -> BackEnd.LLVM.Lowering.emptyBufferRenderer target (controlledInput differentView) operation |> ignore)
+        Assert.Equal("LLVM empty checked snapshot: intent lacks its exact current zero-count source storage witness",error.Message)
+        printfn "RETURNED_EMPTY_RENDER_CONTROL view-declaration-different REFUSED %s" error.Message
+        let input=returnedConsumptionInput original
+        let receipt=assertReturnedCompilation input None
+        let assumptions=receipt |> J.field "Assumptions" |> J.asArray |> List.map J.asText
+        Assert.Contains("Canonical empty descriptor: null data fields with zero extent; never dereferenced, freed, compared or foreign-transported; not an absence value.",assumptions)
+        let matches (pattern:string) (source:string)=System.Text.RegularExpressions.Regex.Matches(source,pattern) |> Seq.cast<System.Text.RegularExpressions.Match> |> Seq.toList
+        let helper=matches ("(?m)^define [^\\n]*@"+System.Text.RegularExpressions.Regex.Escape(normal.Function)+"\\([^\\n]*\\) \\{(?<body>[\\s\\S]*?)^}") text |> Assert.Single |> fun row -> row.Groups["body"]
+        let renamed=System.Text.RegularExpressions.Regex.Replace(helper.Value,@"%([0-9]+)","%empty_source_$1") |> fun body -> System.Text.RegularExpressions.Regex.Replace(body,@"(?m)^([0-9]+):","empty_source_$1:")
+        let renamedText=text.Replace(helper.Value,renamed)
+        BackEnd.LLVM.EnvironmentArtifacts.verifyCheckedTextBitcode (assemble "empty-renamed" renamedText) plan |> good |> ignore
+        let returnLine=matches @"(?m)^  ret [^\n]*\r?\n" renamed |> Assert.Single
+        let insert instruction=renamedText.Replace(returnLine.Value,instruction+returnLine.Value)
+        let stride=matches @"\[1 x i64\] \[i64 1\]" renamedText |> Assert.Single
+        let bound=matches @"icmp slt i64 (?<index>%[A-Za-z0-9._]+), 0" renamedText |> Assert.Single
+        let seed=matches @"(?m)^  %[A-Za-z0-9._]+ = phi i64[^\n]*\[ 0, %[A-Za-z0-9._]+ \][^\n]*" renamedText |> Assert.Single
+        let mutants=[
+            "unrelated-null",insert "  %empty_unrelated = icmp eq ptr null, null\n","empty descriptor acquired an unrelated null operand or escape"
+            "backing-free",insert "  call void @free(ptr null)\n","empty returned helper acquired a backing release"
+            "stride",renamedText.Remove(stride.Index,stride.Length).Insert(stride.Index,"[1 x i64] [i64 2]"),"Some payload is not its exact copied snapshot descriptor"
+            "scan-bound",renamedText.Remove(bound.Index,bound.Length).Insert(bound.Index,bound.Value.Replace("icmp slt","icmp sle")),"validator guard no longer bounds its exact snapshot extent"
+            "zero-seed",renamedText.Remove(seed.Index,seed.Length).Insert(seed.Index,seed.Value.Replace("[ 0,","[ 1,")),"validator lost its exact zero-based scan cursor" ]
+        for defect,changed,reason in mutants do
+            let result=BackEnd.LLVM.EnvironmentArtifacts.verifyCheckedTextBitcode (assemble ("empty-"+defect) changed) plan
+            match result with
+            | Error error -> Assert.Contains(reason,error);printfn "RETURNED_EMPTY_REFUSAL %s %s" defect error
+            | Ok _ -> failwithf "Returned empty physical mutation accepted: %s" defect
+        let catalog=original.Catalog.Value
+        let empty=BackEnd.LLVM.EnvironmentArtifacts.checkedTextEmptyBuffers plan |> Assert.Single
+        let emissions=catalog.Emissions |> List.map(fun row -> {row with InlineOps=row.InlineOps |> List.filter((<>) empty);TopLevelOps=row.TopLevelOps |> List.filter((<>) empty)})
+        let changed={original with Catalog=Some {catalog with Emissions=emissions}}
+        let error=Assert.Throws<InvalidOperationException>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText changed |> ignore)
+        Assert.EndsWith("Checked text empty snapshot lost its unique current neutral descriptor intent.",error.Message))
 
 [<Theory>]
 [<InlineData("local-static")>]
@@ -1331,7 +1438,7 @@ let ``returned checked text refuses compiled descriptor and retirement mutations
         let helperFree=matches freePattern helper.Value |> Assert.Single
         let callerFrees=matches freePattern callerText
         Assert.Equal(3,callerFrees.Length)
-        let roles=["backing",returned.SomeBackingFree;"some-carrier",returned.SomeCarrierFree;"none-carrier",returned.NoneCarrierFree] |> List.sortBy snd
+        let roles=["backing",returned.SomeBackingFree.Value;"some-carrier",returned.SomeCarrierFree;"none-carrier",returned.NoneCarrierFree] |> List.sortBy snd
         let frees=List.zip (List.map fst roles) callerFrees |> Map.ofList
         let definition operand source=
             matches ("(?m)^  "+System.Text.RegularExpressions.Regex.Escape(operand)+" = [^\\n]*\\r?\\n") source |> Assert.Single

@@ -290,6 +290,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 | MemoryWitnessOperation.ArrayAccess _ -> Some "guarded array access"
                 | MemoryWitnessOperation.ArrayLiteral _ -> Some "array residence and initialization"
                 | MemoryWitnessOperation.ArrayAllocation _ -> Some "array allocation and initialization"
+                | MemoryWitnessOperation.EmptySnapshot _ -> Some "checked-text empty snapshot correspondence"
                 | MemoryWitnessOperation.Address _ -> Some "actual-place address"
                 | MemoryWitnessOperation.StringView _ -> Some "constructed string snapshot and byte view"
                 | MemoryWitnessOperation.Utf8Validation _ -> Some "checked-text validator snapshot correspondence"
@@ -439,6 +440,9 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             require (index>=0) (sprintf "Unsupported required artifact typed memory operation: %A" operation)
             remaining.RemoveAt index
         require (remaining.Count=0) "Artifact memory instruction inventory omits a source-owned pool view or write extent"
+        let emptyBuffers=all |> List.filter(function MLIROp.EmptyBuffer _ -> true | _ -> false)
+        require (emptyBuffers=(checkedText |> Option.map EnvironmentArtifacts.checkedTextEmptyBuffers |> Option.defaultValue []))
+            "Unsupported required artifact empty descriptor outside its exact checked-text plan"
         for operation in all do
             match operation with
             | MLIROp.MmioLoad _ | MLIROp.MmioStore _ | MLIROp.GlobalString _
@@ -1040,7 +1044,7 @@ type RuntimeSnapshotEvidence = {
 /// A named runtime primitive is part of the trusted base, not a solver theorem.
 /// The containing receipt binds these occurrences to the producer and artifact.
 type TrustedUtf8ValidatorEvidence = {
-    Site: int; Snapshot: int; Copy: int; Allocation: int; Outcome: int
+    Site: int; Snapshot: int; Copy: int; Allocation: int option; Outcome: int
     Validator: string
 }
 type ArtifactReceipt = {
@@ -1205,7 +1209,7 @@ let encodeReceipt (value: ArtifactReceipt) =
                "Assumptions", J.array J.text value.Assumptions
                "TrustedUtf8Validators", J.array (fun (validator: TrustedUtf8ValidatorEvidence) ->
                    J.object ["Site",J.integer validator.Site; "Snapshot",J.integer validator.Snapshot
-                             "Copy",J.integer validator.Copy; "Allocation",J.integer validator.Allocation
+                             "Copy",J.integer validator.Copy; "Allocation",J.optional J.integer validator.Allocation
                              "Outcome",J.integer validator.Outcome; "Validator",J.text validator.Validator]) value.TrustedUtf8Validators
                "CheckedTexts", J.array (fun (checkedText:EnvironmentArtifacts.CheckedTextLoweredEvidence) ->
                    J.object ["BitcodeSha256",J.text checkedText.BitcodeSha256;"DataLayout",J.text checkedText.DataLayout
@@ -1237,8 +1241,8 @@ let encodeReceipt (value: ArtifactReceipt) =
                                            "LogicalMaximumLiveBytes",J.int64 returned.LogicalMaximumLiveBytes
                                            "DeclaredCapacity",J.int64 returned.DeclaredCapacity
                                            "MaximumPhysicalRequestedBytes",J.int64 returned.MaximumPhysicalRequestedBytes
-                                           "HelperFailureFree",J.integer returned.HelperFailureFree
-                                           "SomeBackingFree",J.integer returned.SomeBackingFree
+                                           "HelperFailureFree",J.optional J.integer returned.HelperFailureFree
+                                           "SomeBackingFree",J.optional J.integer returned.SomeBackingFree
                                            "SomeCarrierFree",J.integer returned.SomeCarrierFree
                                            "NoneCarrierFree",J.integer returned.NoneCarrierFree]) checkedText.Returned
                              "ClosedPointers",J.boolean checkedText.ClosedPointers
@@ -1420,7 +1424,8 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                         match revision.Emission.Memory.Operations.TryFind site with
                         | Some(MemoryWitnessOperation.Utf8Validation witness) ->
                             Some {Site=NodeId.value site;Snapshot=NodeId.value witness.Construction.Snapshot
-                                  Copy=NodeId.value witness.Copy.Site;Allocation=NodeId.value witness.Allocation.Site
+                                  Copy=NodeId.value witness.Copy.Site
+                                  Allocation=(match witness.Storage with MemoryCheckedSnapshotStorage.Allocated row -> Some(NodeId.value row.Site) | MemoryCheckedSnapshotStorage.Empty _ -> None)
                                   Outcome=NodeId.value witness.Construction.Decision;Validator=witness.Construction.Validator}
                         | _ -> invalidOp "Artifact trusted-validator receipt lacks its current source witness"
                     | _ -> None) |> Seq.toArray
@@ -1466,6 +1471,10 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                               "memref.alloc/dealloc, as realized by the selected lowering and libc malloc/free runtime, return a region valid for the requested positive size and alignment, or the run falls outside the guarantee; out-of-memory behaviour and allocation success are not modelled; logical source capacity does not include physical alignment over-allocation"
                           else
                               "Checked native outcomes consume source-issued local stack allocation and complete use/lifetime accounts; selected-backend allocation and lowering semantics remain trusted, with no escaping-value or heap permission"|]
+                    |> fun assumptions ->
+                        if plan.CheckedText |> Option.exists EnvironmentArtifacts.checkedTextEmpty then
+                            Array.append assumptions [|"Canonical empty descriptor: null data fields with zero extent; never dereferenced, freed, compared or foreign-transported; not an absence value."|]
+                        else assumptions
                 {receipt with Assumptions=assumptions}
         File.WriteAllText(Path.Combine(directory,"artifact-receipt.json"), receipt |> encodeReceipt |> J.pretty)
         Ok receipt
