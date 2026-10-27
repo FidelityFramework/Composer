@@ -347,7 +347,7 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                 call.Arguments |> List.mapi (fun ordinal operand -> ordinal, operand)
                 |> List.choose (fun (ordinal, operand) ->
                     match operand.OptionalEntry with
-                    | Some selected when selected.Formation = Some formation ->
+                    | Some (BoundaryOptionalEntryChoice.Direct selected) when selected.Formation = Some formation ->
                         let _, _, model =
                             BoundaryAbi.optionalEntryConversionAt graph call ordinal operand
                             |> Result.defaultWith invalidOp
@@ -450,7 +450,7 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                         | (MLIROp.OptionalEntryCall(site, arguments, slots, _) as operation) when site = call.Site ->
                             match List.tryItem invocation.Parameter arguments,
                                   slots |> List.filter (fun slot -> slot.Ordinal = invocation.Parameter) with
-                            | Some actual, [{Code = Some code} as slot] when slot.Claim = argument.OptionalEntry.Value.Obligation
+                            | Some actual, [{Code = Some code} as slot] when (match argument.OptionalEntry with Some (BoundaryOptionalEntryChoice.Direct selected) -> slot.Claim = selected.Obligation | _ -> false)
                                                                            && slot.CaseOrdinal = 1 && code.Type = signature ->
                                 Some(owner, body, operation, actual, code)
                             | _ -> None
@@ -684,7 +684,7 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                                     | MLIROp.OptionalEntryCall(actualSite, arguments, slots, results) when
                                         actualSite = site && conversion.IsSome
                                         && arguments.Length = call.Arguments.Length ->
-                                        let selected = argument.OptionalEntry.Value
+                                        let selected = match argument.OptionalEntry with Some (BoundaryOptionalEntryChoice.Direct entry) -> entry | _ -> invalidOp "Conditional optional-entry artifact has no admitted direct conversion."
                                         let expected = slots |> List.filter (fun slot -> slot.Ordinal = invocation.Parameter)
                                         match expected with
                                         | [slot] when slot.Claim = selected.Obligation && slot.CaseOrdinal = selected.CaseOrdinal
@@ -933,7 +933,7 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
         call.Arguments |> List.mapi (fun ordinal operand -> ordinal, operand)
         |> List.choose (fun (ordinal, operand) ->
             match operand.OptionalEntry with
-            | Some selected when selected.CaseOrdinal = 0 ->
+            | Some (BoundaryOptionalEntryChoice.Direct selected) when selected.CaseOrdinal = 0 ->
                 let selected, claim, model, absence =
                     BoundaryAbi.optionalEntryAbsenceConversionAt graph call ordinal operand |> Result.defaultWith invalidOp
                 let imported = boundary.Imports.TryFind call.Import |> need "Optional absence lacks its current receiving import."

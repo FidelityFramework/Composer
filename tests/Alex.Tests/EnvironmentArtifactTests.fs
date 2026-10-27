@@ -272,7 +272,7 @@ let private entryArgumentInput optional =
     { call.Arguments.Head with
         Abi = BoundaryScalar.Entry(NodeId 90001)
         Adaptation = None
-        OptionalEntry = optional }
+        OptionalEntry = optional |> Option.map BoundaryOptionalEntryChoice.Direct }
   let boundary =
     { revision.Emission.Boundary with
         Calls = Map.ofList [site,
@@ -333,6 +333,29 @@ let ``optional native entry consumers refuse Some and None before plain entry em
   | Ok _ -> failwith "Optional entry acquired native storage realization."
   Assert.Equal<MLIROp list>(operations, input.Operations)
   Assert.Equal(text, input.Text)
+
+[<Fact>]
+let ``conditional optional native entry refuses without assigned tag projection`` () =
+  let present: BoundaryOptionalEntry =
+    { Construction = NodeId 90002; CaseOrdinal = 1; Payload = Some(NodeId 90003); Formation = Some(NodeId 90004)
+      Transport = Set.singleton(NodeId 90002); Obligation = NodeId 90005 }
+  let absent = {present with Construction = NodeId 90006; CaseOrdinal = 0; Payload = None; Formation = None; Obligation = NodeId 90007}
+  let original = entryArgumentInput (Some present)
+  let catalog = original.Catalog.Value
+  let graph = Alex.Correspondence.graph catalog.Scope
+  let boundary = graph.Emission.Boundary
+  let call = boundary.Calls.Values |> Seq.exactlyOne
+  let operand = {call.Arguments.Head with OptionalEntry = Some (BoundaryOptionalEntryChoice.Conditional(NodeId 90008, present, absent))}
+  let changed = {graph with Emission={graph.Emission with Boundary={boundary with Calls=boundary.Calls.Add(call.Site, {call with Arguments=[operand]})}}}
+  let input = {original with Catalog=Some {catalog with Scope=Alex.Correspondence.beginWholeGraphWitness changed}}
+  let reason = "Conditional optional-entry conversion requires source-authored assigned tag projection and both arm conversions."
+  let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareClosedCallbacks input |> ignore)
+  Assert.Equal(reason, refusal.Message)
+  match BackEnd.LLVM.BoundaryAdmission.validate input (entryConsumerContext ()) with
+  | Error actual -> Assert.Equal(reason, actual)
+  | Ok () -> failwith "An unassigned conditional entry acquired native ABI admission."
+  Assert.Equal<MLIROp list>(original.Operations, input.Operations)
+  Assert.Equal(original.Text, input.Text)
 
 [<Fact>]
 let ``runtime snapshot artifact retains complete source and typed memory accounts`` () =

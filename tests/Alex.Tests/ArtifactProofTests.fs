@@ -14,6 +14,9 @@ open Core.Types.Pipeline
 open BackEnd.LLVM.ArtifactProof
 
 let private good = function Ok value -> value | Error reason -> failwith reason
+let private directOptional = function
+    | Fidelity.PSG.BoundaryOptionalEntryChoice.Direct entry -> entry
+    | Fidelity.PSG.BoundaryOptionalEntryChoice.Conditional _ -> failwith "Expected a direct optional-entry account."
 let private temporary name =
     let directory=Path.Combine(Path.GetTempPath(),"composer-artifact-"+name+"-"+Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory directory |> ignore
@@ -1626,7 +1629,7 @@ let private publishedOptionalFixtureWith absence alias present =
     let revision = publishedOptionalProgram absence alias present None
     let call, operand, account =
         revision.Emission.Boundary.Calls.Values
-        |> Seq.collect (fun call -> call.Arguments |> List.choose (fun operand -> operand.OptionalEntry |> Option.map (fun account -> call, operand, account)))
+        |> Seq.collect (fun call -> call.Arguments |> List.choose (fun operand -> operand.OptionalEntry |> Option.map (fun account -> call, operand, directOptional account)))
         |> Assert.Single
     Assert.Equal((if present then 1 else 0), account.CaseOrdinal)
     let selection = revision.CurrentClaims[account.Obligation]
@@ -1809,7 +1812,7 @@ let ``optional result retains its source lifetime exact helper join and complete
     let input, source = returnedOptionalFixtures[present].Value
     let revision = Alex.Correspondence.graph input.Catalog.Value.Scope
     let selected = revision.Emission.Boundary.Calls.Values |> Seq.collect (fun call ->
-        call.Arguments |> List.choose _.OptionalEntry) |> Assert.Single
+        call.Arguments |> List.choose _.OptionalEntry) |> Assert.Single |> directOptional
     Assert.Equal(Some Fidelity.PSG.EscapeKind.EscapesViaReturn, revision.Codata.Escapes.TryFind selected.Construction)
     let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input
     Assert.Equal((if present then 1 else 0), callbacks.Length)
@@ -1888,7 +1891,7 @@ let ``optional result refuses missing lifetime substituted activation and extra 
     let catalog = input.Catalog.Value
     let revision = Alex.Correspondence.graph catalog.Scope
     let operand, selected = revision.Emission.Boundary.Calls.Values |> Seq.collect (fun call ->
-        call.Arguments |> List.choose (fun operand -> operand.OptionalEntry |> Option.map (fun selected -> operand, selected))) |> Assert.Single
+        call.Arguments |> List.choose (fun operand -> operand.OptionalEntry |> Option.map (fun selected -> operand, directOptional selected))) |> Assert.Single
     let result = revision.Codata.CallableAggregateDependencies[operand.Actual]
     let resultRow = result.Values |> List.filter (fun row -> row.Operation = Fidelity.PSG.CallableAggregateOperation.Result) |> Assert.Single
     let helper = resultRow.Participants |> List.filter (fun part -> part.Role = Fidelity.PSG.ParticipantRole.Callee) |> Assert.Single |> _.Node
@@ -2150,7 +2153,7 @@ let ``optional entry parser refuses source code presence or case inconsistent wi
         if flipCase then {selected with CaseOrdinal = if present then 0 else 1}
         elif present then {selected with Payload = None; Formation = None}
         else {selected with Payload = Some(Fidelity.PSG.NodeId(-1)); Formation = Some(Fidelity.PSG.NodeId(-1))}
-    let changedOperand = {operand with OptionalEntry = Some selected}
+    let changedOperand = {operand with OptionalEntry = Some (Fidelity.PSG.BoundaryOptionalEntryChoice.Direct selected)}
     let changedCall = {call with Arguments = call.Arguments |> List.map (fun value -> if value = operand then changedOperand else value)}
     let boundary = {revision.Emission.Boundary with Calls = revision.Emission.Boundary.Calls.Add(call.Site, changedCall)}
     let revision = {revision with Emission = {revision.Emission with Boundary = boundary}}
@@ -2199,7 +2202,7 @@ let ``optional Some aggregate commitment retains its original published construc
 let ``optional Some aggregate commitment refuses an unaccounted or wrong case native union`` wrongCase =
     let revision, call, operand, account, _ = pendingCensusFixture true
     let changedOperand =
-        {operand with OptionalEntry = if wrongCase then Some {account with CaseOrdinal = 0} else None}
+        {operand with OptionalEntry = if wrongCase then Some (Fidelity.PSG.BoundaryOptionalEntryChoice.Direct {account with CaseOrdinal = 0}) else None}
     let changedCall = {call with Arguments = call.Arguments |> List.map (fun current -> if current = operand then changedOperand else current)}
     let boundary = {revision.Emission.Boundary with Calls = revision.Emission.Boundary.Calls.Add(call.Site, changedCall)}
     let revision = {revision with Emission = {revision.Emission with Boundary = boundary}}
@@ -2803,7 +2806,7 @@ let ``mixed optional source plans share one complete token and receiving invento
     Assert.Equal(1, expected |> List.map (fst >> _.Caller) |> Set.ofList |> Set.count)
     Assert.Equal(1, expected |> List.map (fst >> _.Receiver) |> Set.ofList |> Set.count)
     let revision = Alex.Correspondence.graph input.Catalog.Value.Scope
-    let constructions = revision.Emission.Boundary.Calls.Values |> Seq.collect (fun call -> call.Arguments |> List.choose _.OptionalEntry) |> Seq.map _.Construction |> Set.ofSeq
+    let constructions = revision.Emission.Boundary.Calls.Values |> Seq.collect (fun call -> call.Arguments |> List.choose _.OptionalEntry) |> Seq.map (directOptional >> _.Construction) |> Set.ofSeq
     Assert.Equal(2, constructions.Count)
     BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
     let memory = (callbacks |> List.collect BackEnd.LLVM.EnvironmentArtifacts.closedCallbackMemory)

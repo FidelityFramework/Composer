@@ -355,8 +355,9 @@ let internal optionalEntryRenderer (context: BackEndContext) (source: BackEndInp
             refuse "the first optional entry profile does not mix optional and plain callback operands"
         let expectedSlots =
             call.Arguments |> List.mapi (fun ordinal operand ->
-                operand.OptionalEntry |> Option.map (fun _ ->
-                    match operand.OptionalEntry.Value.CaseOrdinal with
+                operand.OptionalEntry |> Option.map (fun choice ->
+                    let selected = match choice with BoundaryOptionalEntryChoice.Direct entry -> entry | BoundaryOptionalEntryChoice.Conditional _ -> refuse "conditional optional entry requires source-authored assigned tag projection and both arm conversions"
+                    match selected.CaseOrdinal with
                     | 0 ->
                         let selected, _, model, _ = BoundaryAbi.optionalEntryAbsenceConversionAt revision call ordinal operand |> Result.defaultWith refuse
                         ordinal, selected, Choice2Of2 model
