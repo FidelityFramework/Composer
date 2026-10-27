@@ -184,6 +184,6 @@ let ``only witnessed formation accounts for uninitialized cache declarations`` i
                 | _ -> None) |> Assert.Single
         let computed = layout.Slots |> List.find (fun slot -> slot.Source = layout.Computed)
         Assert.Contains(output.InlineOps, function
-            | MLIROp.ArithOp(ArithOp.ConstI(actual, bytes, TIndex)) -> actual = offset && bytes = int64 computed.Field.Offset.Value
+            | MLIROp.ArithOp(ArithOp.ConstI(actual, bytes, TIndex)) -> actual = offset && bytes = bigint computed.Field.Offset.Value
             | _ -> false)
         Assert.Empty graph.Nodes[layout.Cached].Children

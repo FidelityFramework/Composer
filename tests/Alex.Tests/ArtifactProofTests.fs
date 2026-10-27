@@ -361,7 +361,7 @@ let private entryStorageInput () =
                     [
                         MLIROp.MemRefOp(GetGlobal(address.SSA, "entrySlot", container))
                         MLIROp.NativeEntrySlotLoad(storage.Identity, id 1, address, loaded)
-                        MLIROp.ArithOp(ConstI(V(32, 0), 5L, TInt(IntWidth 64)))
+                        MLIROp.ArithOp(ConstI(V(32, 0), 5I, TInt(IntWidth 64)))
                         MLIROp.FuncOp(
                             FuncCallIndirect(
                                 [
@@ -1963,7 +1963,7 @@ let ``optional result refuses missing lifetime substituted activation and extra 
         | OptionalEntryCall _ ->
             let extra =
                 match defect with
-                | "intervening" -> [MLIROp.ArithOp(ArithOp.ConstI(V(-902, 0), 0L, TInt(IntWidth 8)))]
+                | "intervening" -> [MLIROp.ArithOp(ArithOp.ConstI(V(-902, 0), 0I, TInt(IntWidth 8)))]
                 | "dealloc" -> [MLIROp.MemRefOp(MemRefOp.Dealloc(callerResult.SSA, callerResult.Type))]
                 | "twice" -> [MLIROp.FuncOp(FuncCall([{callerResult with SSA = V(-903, 0)}], symbol, []))]
                 | _ -> []
@@ -2194,7 +2194,7 @@ let ``optional Some aggregate commitment retains its original published construc
         | Ok(Fidelity.PSG.ValueRepresentation.Union(_, Some(_, bytes, _))) -> bytes
         | _ -> failwith "Some lost its published union layout."
     Assert.Contains(MemRefOp(MemRefOp.AllocStatic(actual.SSA, TMemRefStatic(bytes, TInt(IntWidth 8)), None)), all)
-    Assert.Contains(ArithOp(ArithOp.ConstI(V(constructionId, 1), 1L, TInt(IntWidth 8))), all)
+    Assert.Contains(ArithOp(ArithOp.ConstI(V(constructionId, 1), 1I, TInt(IntWidth 8))), all)
 
 [<Theory>]
 [<InlineData(false)>]
@@ -2294,8 +2294,8 @@ let ``optional Some tag token account refuses changed allocation tag or extra us
                 body |> List.map (function
                     | MLIROp.MemRefOp(MemRefOp.AllocStatic((V(node, _) as value), _, alignment)) when node = construction && defect = "allocation" ->
                         MLIROp.MemRefOp(MemRefOp.AllocStatic(value, TMemRefStatic(2, TInt(IntWidth 8)), alignment))
-                    | MLIROp.ArithOp(ArithOp.ConstI(V(node, 1), 1L, ty)) when node = construction && defect = "tag" ->
-                        MLIROp.ArithOp(ArithOp.ConstI(V(node, 1), 0L, ty))
+                    | MLIROp.ArithOp(ArithOp.ConstI(V(node, 1), value, ty)) when value = 1I && node = construction && defect = "tag" ->
+                        MLIROp.ArithOp(ArithOp.ConstI(V(node, 1), 0I, ty))
                     | operation -> operation)
             let body = body |> List.collect (function
                 | (MLIROp.MemRefOp(MemRefOp.StoreAligned(V(node, 1), _, _, _, _, _)) as operation)
@@ -2564,8 +2564,8 @@ let ``optional None tag token account refuses a changed tag duplicate store or e
         | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) ->
             let tokens = body |> List.choose (function OptionalEntryCall(_, [actual], _, _) -> Some actual | _ -> None)
             let body = body |> List.collect (function
-                | MLIROp.ArithOp(ArithOp.ConstI(V(node, 1), 0L, ty)) when node = construction && defect = "tag" ->
-                    [MLIROp.ArithOp(ArithOp.ConstI(V(node, 1), 1L, ty))]
+                | MLIROp.ArithOp(ArithOp.ConstI(V(node, 1), value, ty)) when value = 0I && node = construction && defect = "tag" ->
+                    [MLIROp.ArithOp(ArithOp.ConstI(V(node, 1), 1I, ty))]
                 | (MLIROp.MemRefOp(MemRefOp.StoreAligned(V(node, 1), _, _, _, _, _)) as operation)
                     when node = construction && defect = "duplicate" -> [operation; operation]
                 | MLIROp.OptionalEntryCall(site, arguments, _, results) when site = model.Call && defect = "native-token" ->
@@ -3958,7 +3958,7 @@ let ``write operand dimension and conversion tampering fails production artifact
         | MLIROp.IndexOp(IndexOp.IndexCastU((V(id,_) as result),_,TIndex,ty))
         | MLIROp.IndexOp(IndexOp.IndexCastS((V(id,_) as result),_,TIndex,ty)) when defect="conversion" && counts.Contains(NodeId id) ->
             changed<-true
-            MLIROp.ArithOp(ArithOp.ConstI(result,1L,ty))
+            MLIROp.ArithOp(ArithOp.ConstI(result,1I,ty))
         | _ -> operation
     let operations=List.map change original.Operations
     Assert.True changed

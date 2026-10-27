@@ -8,6 +8,7 @@ open System.Threading.Tasks
 
 let cases = [|
     "width_mismatch", "Mmio.write16 (Mmio.reg8 0x40080D03) 1", "expected 'Mmio16', got 'Mmio8'"
+    "parameter_handle", "let readRegister register = Mmio.read8 register\n    let _ = readRegister (Mmio.reg8 0x40080D03)\n    ()", "MMIO handle provenance is pending"
     "misaligned", "let _ = Mmio.read32 (Mmio.reg32 0x40080819)\n    ()", "misaligned"
     "null", "let _ = Mmio.read8 (Mmio.reg8 0)\n    ()", "null"
     "address_overflow", "let _ = Mmio.read8 (Mmio.reg8 4294967296)\n    ()", "outside the platform address space"
@@ -68,7 +69,7 @@ let main args =
     let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../.."))
     let compiler = if args.Length > 0 then Path.GetFullPath args.[0] else Path.Combine(root,"src/bin/Debug/net10.0/Composer")
     let platform = Path.GetFullPath(Path.Combine(root,"../Fidelity.Platform/Profiles/EK_RA6M5_HelloBlinky/Fidelity.Platform.fidproj"))
-    let work = Path.Combine(Path.GetTempPath(),"composer-mmio-fsharp-" + Guid.NewGuid().ToString("N"))
+    let work = Path.Combine(root,"artifacts","mmio-" + Guid.NewGuid().ToString("N"))
     let results = Array.zeroCreate cases.Length
     Parallel.For(0, cases.Length, ParallelOptions(MaxDegreeOfParallelism = 2), fun i -> results.[i] <- check compiler platform work cases.[i]) |> ignore
     J.object [ "runner", J.text "F# / .NET"; "work", J.text work

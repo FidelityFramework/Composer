@@ -292,6 +292,121 @@ let ``backend entry rejects missing catalog changed text and changed content`` (
     let changed = [definition "replacement" []]
     WitnessedInput.validate { input with Operations = changed; Text = text changed } |> refused "definition correspondence"
 
+[<Fact>]
+let ``typed constant content preserves decimal text and invalidates stale correspondence`` () =
+    // Typed catalog/text control only: this fixture does not claim integer source admission.
+    let operations value = [definition "body" [MLIROp.ArithOp(ArithOp.ConstI(Arg 7, value, TInt(IntWidth 64)))]]
+    let original = operations 42I
+    let portable = text original
+    let rendered = match portable with Available value -> value | _ -> failwith "Expected portable constant text"
+    let line = rendered.Split('\n') |> Array.filter (fun line -> line.Contains("arith.constant")) |> Assert.Single
+    Assert.Equal("%arg7 = arith.constant 42 : i64", line.Trim())
+    let _, _, catalog = recorded (fixture ()) original
+    let input: BackEndInput =
+        { Operations = original; PointerBits = Ok 64; ModuleName = Some "catalog"
+          Text = portable; WritableStorage = []; Catalog = Some catalog }
+    WitnessedInput.validate input |> good
+    let changed = operations 43I
+    WitnessedInput.validate { input with Operations = changed; Text = text changed }
+    |> refused "definition correspondence"
+    let _, _, current = recorded (fixture ()) changed
+    let rebound = { input with Operations = changed; Text = text changed; Catalog = Some current }
+    WitnessedInput.validate rebound |> good
+    Assert.NotEqual(catalog.Units.Head.ContentHash, current.Units.Head.ContentHash)
+    WitnessedInput.validate { rebound with Text = portable } |> refused "portable text differs"
+
+[<Theory>]
+[<InlineData(32, "2147483648", "-2147483648", false)>]
+[<InlineData(32, "4294967292", "-4", false)>]
+[<InlineData(32, "4294967295", "-1", false)>]
+[<InlineData(32, "-2147483648", "-2147483648", false)>]
+[<InlineData(32, "-4", "-4", false)>]
+[<InlineData(64, "9223372036854775808", "-9223372036854775808", false)>]
+[<InlineData(64, "18446744073709551612", "-4", false)>]
+[<InlineData(64, "18446744073709551615", "-1", false)>]
+[<InlineData(64, "-9223372036854775808", "-9223372036854775808", false)>]
+[<InlineData(64, "-4", "-4", false)>]
+[<InlineData(64, "18446744073709551615", "-1", true)>]
+let ``target index spelling preserves exact source and native declared bits`` width (decimal: string) expected integer =
+    let value = bigint.Parse(decimal, Globalization.CultureInfo.InvariantCulture)
+    let ty = if integer then TInt(IntWidth 64) else TIndex
+    let result = { SSA = V(0, 0); Type = ty }
+    // Every index leaf is nested in a real function frame, including the high-64 controls.
+    let operations = [FuncOp(FuncDef("constant", [], [ty],
+                                [ArithOp(ConstI(result.SSA, value, ty)); FuncOp(Return [result])], FuncVisibility.Public))]
+    let portable = Alex.Dialects.Core.Serialize.moduleToString (Ok width) "constant" operations
+    let sourceBefore = operations
+    Assert.Contains("arith.constant " + decimal + " : ", portable)
+    let target = BackEnd.LLVM.Lowering.renderRealizedModule (Ok width) (Some "constant") operations |> good
+    Assert.Equal<MLIROp list>(sourceBefore, operations)
+    Assert.Equal(portable, Alex.Dialects.Core.Serialize.moduleToString (Ok width) "constant" operations)
+    let directory = System.IO.Path.GetFullPath(System.IO.Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts", "target-index-" + Guid.NewGuid().ToString("N")))
+    System.IO.Directory.CreateDirectory directory |> ignore
+    let mlir, llvm = System.IO.Path.Combine(directory, "input.mlir"), System.IO.Path.Combine(directory, "output.ll")
+    System.IO.File.WriteAllText(mlir, target)
+    let triple = if width = 32 then "thumbv8m.main-none-eabi" else "x86_64-unknown-linux-gnu"
+    BackEnd.LLVM.Lowering.lowerToLLVM mlir llvm triple (Some width) |> good
+    Assert.Contains(sprintf "ret i%d %s" (if integer then 64 else width) expected, System.IO.File.ReadAllText llvm)
+
+[<Theory>]
+[<InlineData(32, "4294967296", "declared signed/unsigned range")>]
+[<InlineData(32, "-2147483649", "declared signed/unsigned range")>]
+[<InlineData(64, "18446744073709551616", "declared signed/unsigned range")>]
+[<InlineData(64, "-9223372036854775809", "declared signed/unsigned range")>]
+[<InlineData(128, "9223372036854775808", "no physical signed 64-bit index representative")>]
+[<InlineData(0, "0", "settled positive pointer width")>]
+[<InlineData(-1, "0", "settled positive pointer width")>]
+let ``target index spelling refuses range or physical width before tools`` width (decimal: string) reason =
+    let operation = ArithOp(ConstI(Arg 7, bigint.Parse(decimal, Globalization.CultureInfo.InvariantCulture), TIndex))
+    let result = BackEnd.LLVM.Lowering.renderRealizedModule (Ok width) None [operation]
+    result |> refused reason
+    result |> refused (sprintf "%%arg7 at width %d" width)
+
+[<Fact>]
+let ``target index spelling refuses unsettled width before tools`` () =
+    BackEnd.LLVM.Lowering.renderRealizedModule (Result.Error "missing source width") None [ArithOp(ConstI(Arg 7, 0I, TIndex))]
+    |> refused "%arg7 at width unsettled: requires a settled positive pointer width: missing source width"
+
+let private indexCatalogInput operations =
+    let _, _, catalog = recorded (fixture ()) operations
+    { Operations = operations; PointerBits = Ok 64; ModuleName = Some "catalog"
+      Text = text operations; WritableStorage = []; Catalog = Some catalog }
+
+[<Fact>]
+let ``target index spelling demands matching width only at an index leaf`` () =
+    let operations = [definition "body" [ArithOp(ConstI(Arg 7, 42I, TIndex))]]
+    let input = indexCatalogInput operations
+    for targetWidth in [Some 32; None] do
+        BackEnd.LLVM.Lowering.renderTargetModule { unrealizedBackendContext with TargetPointerBits = targetWidth } input operations
+        |> refused "%arg7 at width 64: target pointer width"
+    BackEnd.LLVM.Lowering.renderTargetModule { unrealizedBackendContext with TargetPointerBits = Some 64 } input operations |> good |> ignore
+    let portableOperations = [definition "body" []]
+    let portableInput = indexCatalogInput portableOperations
+    for targetWidth in [Some 32; None] do
+        let rendered = BackEnd.LLVM.Lowering.renderTargetModule { unrealizedBackendContext with TargetPointerBits = targetWidth } portableInput portableOperations |> good
+        Assert.Equal(portableInput.Text, Available rendered)
+
+[<Fact>]
+let ``target index spelling preserves catalog and validates source before rendering`` () =
+    let operations value = [definition "body" [ArithOp(ConstI(Arg 7, value, TIndex))]]
+    let input = indexCatalogInput (operations ((1I <<< 64) - 4I))
+    let catalog = input.Catalog.Value
+    let contentHash = catalog.Units.Head.ContentHash
+    let before = input.Text
+    let context = { unrealizedBackendContext with TargetPointerBits = Some 64 }
+    let target = BackEnd.LLVM.Lowering.renderTargetModule context input input.Operations |> good
+    Assert.Contains("arith.constant -4 : index", target)
+    Assert.Equal(before, text input.Operations)
+    Assert.Equal(contentHash, input.Catalog.Value.Units.Head.ContentHash)
+    Assert.Same(catalog, input.Catalog.Value)
+    WitnessedInput.validate input |> good
+    let changed = operations 43I
+    let mismatched = { context with TargetPointerBits = Some 32 }
+    BackEnd.LLVM.Lowering.renderTargetModule mismatched { input with Operations = changed; Text = text changed } changed
+    |> refused "definition correspondence"
+    BackEnd.LLVM.Lowering.renderTargetModule mismatched { input with Text = Available "stale portable text" } input.Operations
+    |> refused "portable text differs"
+
 [<Theory>]
 [<InlineData("another-contract-version")>]
 [<InlineData("absent-node")>]

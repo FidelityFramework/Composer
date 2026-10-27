@@ -270,8 +270,8 @@ let ``source scalar boundary traverses the complete witness registry`` () =
                 | _ -> None))
         |> Assert.Single
     Assert.Equal(2, actualValues.Length)
-    let constant value =
-        body |> List.choose (function MLIROp.ArithOp(ArithOp.ConstI(ssa, actual, ty)) when actual = value -> Some(ssa, ty) | _ -> None)
+    let constant (value: int64) =
+        body |> List.choose (function MLIROp.ArithOp(ArithOp.ConstI(ssa, actual, ty)) when actual = bigint value -> Some(ssa, ty) | _ -> None)
         |> Assert.Single
     let negative, negativeType = constant -11L
     Assert.Equal(TInt(IntWidth 8), negativeType)

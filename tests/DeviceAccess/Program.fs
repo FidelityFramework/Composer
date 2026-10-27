@@ -100,8 +100,11 @@ let cases = [|
 [<EntryPoint>]
 let main args =
     let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
-    let compiler = Path.Combine(root, "src/bin/Debug/net10.0/Composer")
-    let work = Path.Combine(Path.GetTempPath(), "composer-device-access-" + Guid.NewGuid().ToString("N"))
+    let compiler =
+        match Environment.GetEnvironmentVariable "COMPOSER_DEVICE_ACCESS_COMPILER" with
+        | null | "" -> Path.Combine(root, "src/bin/Debug/net10.0/Composer")
+        | path -> Path.GetFullPath path
+    let work = Path.Combine(root, "artifacts", "device-access-" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory work |> ignore
     let results = ResizeArray<_>()
     for name, guest, source, expected in cases do

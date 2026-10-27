@@ -13,6 +13,13 @@ let private require condition reason = if not condition then invalidOp ("Environ
 let private only reason = function [value] -> value | _ -> invalidOp ("Environment artifact correspondence: " + reason)
 let private need reason = Option.defaultWith (fun () -> invalidOp ("Environment artifact correspondence: " + reason))
 
+// Compare the source integer with the signed observation at its declared width.
+let private integerMatches bits (expected: bigint) = function
+    | EnvironmentLLVM.Integer(width, observed) when width = bits ->
+        let signed = bigint observed
+        expected = signed || (observed < 0L && expected = signed + (1I <<< bits))
+    | _ -> false
+
 // Finite observation helpers shared by the closed array profiles. These inspect
 // actual LLVM incidence, never source syntax or a replacement memory plan.
 let private requireAcyclic incoming reason region =
@@ -95,7 +102,7 @@ type Object = {
 }
 
 type OrderedRead = { Binding: NodeId; Use: NodeId; Phase: int; Function: string; Position: int }
-type Call = { Site: NodeId; Function: string; Position: int; Callee: string; Object: string; Extent: int; Scalar: int64; Bits: int }
+type Call = { Site: NodeId; Function: string; Position: int; Callee: string; Object: string; Extent: int; Scalar: bigint; Bits: int }
 type Plan = private {
     Layout: EnvironmentLayout
     Objects: Object list
@@ -472,8 +479,8 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                  MemRefOp.ReinterpretCast(view, token, 0, 1, bytes, bytes)
                  MemRefOp.StoreAligned(tag, view, [index], TInt(IntWidth 8), bytes, 1)]
             let constants =
-                [MLIROp.ArithOp(ArithOp.ConstI(tag, 1L, TInt(IntWidth 8)))
-                 MLIROp.ArithOp(ArithOp.ConstI(index, 0L, TIndex))]
+                [MLIROp.ArithOp(ArithOp.ConstI(tag, 1I, TInt(IntWidth 8)))
+                 MLIROp.ArithOp(ArithOp.ConstI(index, 0I, TIndex))]
             for expected in (memory |> List.map MLIROp.MemRefOp) @ constants do
                 require ((memoryBody |> List.filter ((=) expected)).Length = 1)
                     "Optional callback token changed its exact allocation, tag, view, offset, extent or aligned store."
@@ -976,8 +983,8 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                      MemRefOp.ReinterpretCast(view, token, 0, 1, bytes, bytes)
                      MemRefOp.StoreAligned(tag, view, [index], TInt(IntWidth 8), bytes, 1)]
                 let constants =
-                    [MLIROp.ArithOp(ArithOp.ConstI(tag, 0L, TInt(IntWidth 8)))
-                     MLIROp.ArithOp(ArithOp.ConstI(index, 0L, TIndex))]
+                    [MLIROp.ArithOp(ArithOp.ConstI(tag, 0I, TInt(IntWidth 8)))
+                     MLIROp.ArithOp(ArithOp.ConstI(index, 0I, TIndex))]
                 for expected in (memory |> List.map MLIROp.MemRefOp) @ constants do
                     require ((memoryBody |> List.filter ((=) expected)).Length = 1)
                         "Optional absence token changed its exact allocation, tag, view, offset, extent or aligned store."
@@ -1295,9 +1302,9 @@ let prepare (input: BackEndInput) : Plan option =
     let expect body operation = require (body |> List.filter ((=) operation) |> List.length = 1) (sprintf "Missing or duplicated field operand/operation: %A" operation)
     let expectMemory body operation = expect body (MLIROp.MemRefOp operation); expectedMemory.Add operation
     let initializerNames = Names.continuationValue constructor 1
-    expect factoryBody (MLIROp.ArithOp(ArithOp.ConstI(initializerNames 0, 0L, TIndex)))
+    expect factoryBody (MLIROp.ArithOp(ArithOp.ConstI(initializerNames 0, 0I, TIndex)))
     expectMemory factoryBody (MemRefOp.View(initializerNames 1, Arg destinationFormal, initializerNames 0, envType, fieldType))
-    expect factoryBody (MLIROp.ArithOp(ArithOp.ConstI(initializerNames 2, 0L, TIndex)))
+    expect factoryBody (MLIROp.ArithOp(ArithOp.ConstI(initializerNames 2, 0I, TIndex)))
     let store = MemRefOp.StoreAligned(Arg sourceFormal, initializerNames 1, [initializerNames 2], scalarType, fieldType, 1)
     expectMemory factoryBody store
     let storePosition = factoryBody |> List.findIndex ((=) (MLIROp.MemRefOp store))
@@ -1315,9 +1322,9 @@ let prepare (input: BackEndInput) : Plan option =
         require ((environment = layout.Formal || publication.Callable.AliasTargets.TryFind environment = Some layout.Formal) && field = slot.Source)
             "Read names a foreign environment or field."
         let s = Names.value site
-        expect implementationBody (MLIROp.ArithOp(ArithOp.ConstI(s 2, 0L, TIndex)))
+        expect implementationBody (MLIROp.ArithOp(ArithOp.ConstI(s 2, 0I, TIndex)))
         expectMemory implementationBody (MemRefOp.View(s 3, Arg environmentFormal, s 2, envType, fieldType))
-        expect implementationBody (MLIROp.ArithOp(ArithOp.ConstI(s 4, 0L, TIndex)))
+        expect implementationBody (MLIROp.ArithOp(ArithOp.ConstI(s 4, 0I, TIndex)))
         expectMemory implementationBody (MemRefOp.LoadAligned(s 0, s 3, [s 4], scalarType, fieldType, 1))
     let orderRows = publication.Storage.ProgramInitializationOrders |> Map.toList
     let observedReads = ResizeArray<OrderedRead>()
@@ -1337,9 +1344,9 @@ let prepare (input: BackEndInput) : Plan option =
         let value = body |> List.choose (function MLIROp.ArithOp(ArithOp.ConstI(result, value, ty)) when result = scalarName owner scalar && ty = scalarType -> Some value | _ -> None) |> only "This bounded lowering observer requires the source call's concrete scalar constant."
         let literal = publication.Callable.AliasTargets.TryFind scalar |> need "Scalar actual lacks its source endpoint."
         require (match nodes[literal].Kind with
-                 | SemanticKind.Literal(NativeLiteral.Int(expected, _)) -> slot.Field.Slot <> SettledSlot.Bool && value = expected
-                 | SemanticKind.Literal(NativeLiteral.UInt(expected, _)) -> slot.Field.Slot <> SettledSlot.Bool && uint64 value = expected
-                 | SemanticKind.Literal(NativeLiteral.Bool expected) -> slot.Field.Slot = SettledSlot.Bool && value = (if expected then 1L else 0L)
+                 | SemanticKind.Literal(NativeLiteral.Int(expected, _)) -> slot.Field.Slot <> SettledSlot.Bool && value = bigint expected
+                 | SemanticKind.Literal(NativeLiteral.UInt(expected, _)) -> slot.Field.Slot <> SettledSlot.Bool && value = bigint expected
+                 | SemanticKind.Literal(NativeLiteral.Bool expected) -> slot.Field.Slot = SettledSlot.Bool && value = (if expected then 1I else 0I)
                  | _ -> false) "Call constant differs from its exact source literal; nonliteral scalar ingress requires further correspondence."
         position, value
     for object in objects do
@@ -1418,7 +1425,7 @@ let prepare (input: BackEndInput) : Plan option =
            Calls = List.ofSeq callFacts; Reads = List.ofSeq observedReads; ScalarBits = bits
            FactoryPointer = 1; FactoryScalar = 5; ImplementationPointer = 1 }
 
-type LoweredCall = { Site: int; Function: string; Instruction: int; Callee: string; Allocation: string; Scalar: int64 }
+type LoweredCall = { Site: int; Function: string; Instruction: int; Callee: string; Allocation: string; Scalar: bigint }
 type LoweredEvidence = {
     BitcodeSha256: string
     DataLayout: string
@@ -1463,7 +1470,6 @@ let verifyBitcode path (plan: Plan) : Result<LoweredEvidence, string> =
             require (EnvironmentLLVM.field [1; ordinal] result = Some(EnvironmentLLVM.Parameter ordinal) ||
                      (ordinal >= 3 && EnvironmentLLVM.field [1; ordinal; 0] result = Some(EnvironmentLLVM.Parameter ordinal)))
                 "Lowered factory replaced a component of its actual environment descriptor."
-        let signed bits value = if bits = 64 then value else (value <<< (64 - bits)) >>> (64 - bits)
         let observedCalls = ResizeArray<LoweredCall>()
         let allowedCallLocations = ResizeArray<string * int>()
         for functionName, expectedCalls in plan.Calls |> List.groupBy _.Function do
@@ -1475,8 +1481,10 @@ let verifyBitcode path (plan: Plan) : Result<LoweredEvidence, string> =
             for expected, actual in List.zip expectedCalls calls do
                 let operands = [EnvironmentLLVM.Address 3735928559L; EnvironmentLLVM.Global expected.Object
                                 EnvironmentLLVM.Integer(64, 0L); EnvironmentLLVM.Integer(64, int64 expected.Extent)
-                                EnvironmentLLVM.Integer(64, 1L); EnvironmentLLVM.Integer(expected.Bits, signed expected.Bits expected.Scalar)]
-                require (actual.Callee = Some expected.Callee && actual.Operands = operands)
+                                EnvironmentLLVM.Integer(64, 1L)]
+                require (actual.Callee = Some expected.Callee && actual.Operands.Length = operands.Length + 1 &&
+                         List.take operands.Length actual.Operands = operands &&
+                         integerMatches expected.Bits expected.Scalar (List.last actual.Operands))
                     "Lowered invocation changed its allocation, descriptor component or scalar actual."
                 observedCalls.Add { Site = NodeId.value expected.Site; Function = functionName; Instruction = actual.Index
                                     Callee = expected.Callee; Allocation = expected.Object; Scalar = expected.Scalar }
@@ -1768,9 +1776,9 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
             "Checked text returned lifetime changed its helper, caller or scalar-use incidence."
     let memAt site choose reason =
         emitted site |> List.choose(function MLIROp.MemRefOp row -> choose row | _ -> None) |> only reason
-    let constAt site value number ty =
+    let constAt site value (number: int64) ty =
         emitted site |> List.exists(function
-            | MLIROp.ArithOp(ArithOp.ConstI(result,actual,actualType)) -> result=value && actual=number && actualType=ty
+            | MLIROp.ArithOp(ArithOp.ConstI(result,actual,actualType)) -> result=value && actual=bigint number && actualType=ty
             | MLIROp.IndexOp(IndexOp.IndexConst(result,actual)) -> result=value && actual=number && ty=TIndex
             | _ -> false)
     let indexCast site (source:Val) target unsigned =
@@ -3844,8 +3852,9 @@ let private prepareDynamicSnapshot (input: BackEndInput) =
              when (match result with V(node,_) -> node=countSite | _ -> false) && a = a' && b = b' && ty = TInt(IntWidth 8) && ty' = ty && otherTy = ty && otherTy' = ty && resultTy = ty -> Some(result, yes, no)
         | _ -> None) |> only "Dynamic snapshot count lost its exact original Boolean selection."
     let count, yes, no = choices
-    require (bigint(min yes no) = lower && bigint(max yes no) = upper && yes <> no)
+    require (min yes no = lower && max yes no = upper && yes <> no)
         "Dynamic snapshot selected count differs from its complete source domain."
+    let yes, no = if yes = lower then int64 lower, int64 upper else int64 upper, int64 lower
     let binding id = graph.SourceReadings.BindingUses.TryFind id |> Option.bind (fun row ->
         if row.Class = SourceBindingClass.MutableCell && not row.IsProgramSlotIntent then Some row.Binding else None)
     let copyGuard = numeric.Operations.Values |> Seq.filter (fun row ->
@@ -4366,13 +4375,13 @@ let private verifyDynamicSnapshotBitcode path (plan: DynamicSnapshotPlan) =
         require (branch.BranchCondition = Some(EnvironmentLLVM.Parameter 0) && entry.Successors.Length = 2)
             "Dynamic snapshot lost its exact formal-controlled count selection."
         let yes, no = entry.Successors[0], entry.Successors[1]
-        let expectedIncoming: EnvironmentLLVM.PhiIncoming list =
-            [{Value=EnvironmentLLVM.Integer(8,plan.TrueCount);Predecessor=yes}
-             {Value=EnvironmentLLVM.Integer(8,plan.FalseCount);Predecessor=no}]
+        let expectedIncoming = [yes, bigint plan.TrueCount; no, bigint plan.FalseCount]
         let count =
             rows |> List.filter (fun row ->
                 row.Bits = 8 && row.PhiIncoming.Length = 2
-                && Set.ofList row.PhiIncoming = Set.ofList expectedIncoming)
+                && (expectedIncoming |> List.forall (fun (predecessor, expected) ->
+                    row.PhiIncoming |> List.exists (fun incoming ->
+                        incoming.Predecessor = predecessor && integerMatches 8 expected incoming.Value))))
             |> only "Dynamic snapshot changed its selected true/false count correspondence."
         require (blocks[yes].Successors = [count.Block] && blocks[no].Successors = [count.Block])
             "Dynamic snapshot count predecessor no longer belongs to its formal branch."
@@ -5520,7 +5529,7 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
                 let abiType = TInt(IntWidth 32)
 
                 exact
-                    (MLIROp.ArithOp(ArithOp.ConstI(source, literal, sourceType)))
+                    (MLIROp.ArithOp(ArithOp.ConstI(source, bigint literal, sourceType)))
                     "Writable fd lost its exact source literal."
 
                 let actual =
@@ -5598,19 +5607,19 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
                         | _ -> None)
                     |> only "Writable artifact lost its source observation constant."
 
-                require (expectedByte = 102L) "Writable artifact requires the original byte-102 observation profile."
-                comparison, expectedByte)
+                require (expectedByte = 102I) "Writable artifact requires the original byte-102 observation profile."
+                comparison, 102L)
 
         let yielded operations value =
             match List.tryLast operations with
             | Some(MLIROp.SCFOp(SCFOp.Yield [ (actual, ty) ])) -> actual = value && ty = resultType
             | _ -> false
 
-        let constantYield consumer expected operations =
+        let constantYield consumer (expected: int64) operations =
             let value, source, ty =
                 operations
                 |> List.choose (function
-                    | MLIROp.ArithOp(ArithOp.ConstI((V(node, _) as source), value, ty)) when value = expected ->
+                    | MLIROp.ArithOp(ArithOp.ConstI((V(node, _) as source), value, ty)) when value = bigint expected ->
                         Some(value, (NodeId node, source), ty)
                     | _ -> None)
                 |> only "Writable branch lost its exact source constant."
@@ -5618,7 +5627,7 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
             let site, source = source
 
             require
-                (point site (bigint value) && ty = TInt(IntWidth(integerBits site)))
+                (point site value && ty = TInt(IntWidth(integerBits site)))
                 "Writable branch constant differs from its current source carrier."
 
             let adapted, adapters =
@@ -5785,7 +5794,7 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
                     let zeroOperand = operation.Operands[1].Actual
 
                     exact
-                        (MLIROp.ArithOp(ArithOp.ConstI(scalar zeroOperand, 0L, TInt(IntWidth(integerBits zeroOperand)))))
+                        (MLIROp.ArithOp(ArithOp.ConstI(scalar zeroOperand, 0I, TInt(IntWidth(integerBits zeroOperand)))))
                         "Writable comparison lost its exact source zero literal."
 
                     let left, right = operand 0, operand 1

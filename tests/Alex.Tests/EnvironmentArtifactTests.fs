@@ -20,6 +20,7 @@ let private projectPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, ".
 
 let private witnessed project =
     let checkedProject = Clef.Compiler.Project.ProjectChecker.checkProject project |> good
+    Assert.False(Clef.Compiler.NativeService.hasErrors checkedProject.CheckResult, sprintf "Source fixture checking failed: %A" checkedProject.CheckResult.Diagnostics)
     let native = checkedProject.CheckResult.Graph
     let revision = Fixtures.publish native
     let source = Core.ProofDispatch.dischargeSource revision None |> good
@@ -377,12 +378,16 @@ let ``scalar program environments have production artifact correspondence`` () =
         failwithf "%s\nLayouts: %A\nInstances: %A\nReservations: %A" reason graph.Codata.EnvironmentLayouts graph.Emission.Callable.ProgramInstances
             graph.Emission.Storage.EnvironmentReservations
 
-let private altered (input: BackEndInput) change =
+let private alteredCore includeEmissions (input: BackEndInput) change =
     let catalog = input.Catalog.Value
     let rec rewrite operation =
         match operation with
         | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) ->
             change (MLIROp.FuncOp(FuncDef(name, parameters, results, List.map rewrite body, visibility)))
+        | MLIROp.SCFOp(SCFOp.While(before, after)) ->
+            change (MLIROp.SCFOp(SCFOp.While(List.map rewrite before, List.map rewrite after)))
+        | MLIROp.SCFOp(SCFOp.If(condition, yes, no, result)) ->
+            change (MLIROp.SCFOp(SCFOp.If(condition, List.map rewrite yes, Option.map (List.map rewrite) no, result)))
         | other -> change other
     let operations = List.map rewrite input.Operations
     let definitions = catalog.Units |> List.collect _.Definitions |> List.map (fun row -> { row with Operation = rewrite row.Operation })
@@ -391,7 +396,63 @@ let private altered (input: BackEndInput) change =
         | NeedsTargetRealization -> NeedsTargetRealization
         | Available _ -> Available(Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value operations)
     let catalog = Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions operations text input.WritableStorage |> good
+    let catalog =
+        if not includeEmissions then catalog
+        else
+            input.Catalog.Value.Emissions
+            |> List.map (fun row -> { row with InlineOps = List.map rewrite row.InlineOps; TopLevelOps = List.map rewrite row.TopLevelOps })
+            |> fun rows -> Core.WitnessArtifacts.withEmissions rows catalog |> good
     { input with Operations = operations; Text = text; Catalog = Some catalog }
+
+let private altered input change = alteredCore false input change
+
+[<Theory>]
+[<InlineData(false, 0L)>]
+[<InlineData(true, 0L)>]
+[<InlineData(false, 1L)>]
+[<InlineData(true, 1L)>]
+let ``checked text constant index correspondence reads current occurrence receipts`` useIndex (number: int64) =
+    let revision, original = writableCheckedTextFixtureInput.Value
+    let validation =
+        revision.Emission.Memory.Operations.Values
+        |> Seq.choose (function MemoryWitnessOperation.Utf8Validation row -> Some row | _ -> None)
+        |> Assert.Single
+    let copy = revision.Emission.Memory.ArrayCopies[validation.Construction.Snapshot]
+    let cell =
+        revision.SourceReadings.BindingUses |> Map.toList
+        |> List.filter (fun (site, row) -> copy.Participants.Contains site && row.Class = SourceBindingClass.MutableCell && not row.IsProgramSlotIntent)
+        |> List.map (snd >> _.Binding) |> List.distinct |> Assert.Single
+    let receipt = original.Catalog.Value.Emissions |> List.filter (fun row -> row.Occurrence.Focus.Id = cell) |> Assert.Single
+    let index =
+        receipt.InlineOps |> List.choose (function
+            | MLIROp.MemRefOp(MemRefOp.Store(_, _, [index], _, _)) -> Some index
+            | _ -> None) |> Assert.Single
+    let mutable reached = 0
+    let changed = alteredCore true original (function
+        | MLIROp.IndexOp(IndexOp.IndexConst(result, 0L)) when result = index ->
+            reached <- reached + 1
+            if useIndex then MLIROp.IndexOp(IndexOp.IndexConst(result, number))
+            else MLIROp.ArithOp(ArithOp.ConstI(result, bigint number, TIndex))
+        | operation -> operation)
+    Assert.True(reached >= 3, sprintf "Module, catalog definition and current occurrence must all be rewritten; reached %d" reached)
+    if number = 0L then
+        Assert.True((Snapshot.prepareWritableBuffer changed).IsSome)
+    else
+        let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer changed |> ignore)
+        Assert.Contains("Checked text cursor initialization changed its zero cell index.", refusal.Message)
+
+[<Fact>]
+let ``writable byte probe refuses a congruent out of range payload`` () =
+    let _, original = writableFixtureInput.Value
+    let mutable reached = false
+    let changed = altered original (function
+        | MLIROp.ArithOp(ArithOp.ConstI(result, value, (TInt(IntWidth 8) as ty))) when value = 102I ->
+            reached <- true
+            MLIROp.ArithOp(ArithOp.ConstI(result, 358I, ty))
+        | operation -> operation)
+    Assert.True reached
+    let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer changed |> ignore)
+    Assert.Contains("Writable artifact requires the original byte-102 observation profile.", refusal.Message)
 
 [<Theory>]
 [<InlineData("allocation", "memory inventory is incomplete")>]
@@ -403,7 +464,7 @@ let ``runtime snapshot artifact refuses incomplete or changed typed memory`` (de
       let changed = altered input (function
         | MLIROp.MemRefOp(MemRefOp.AllocaDynamic _) when defect = "allocation" ->
             reached <- true
-            MLIROp.ArithOp(ArithOp.ConstI(Alex.Traversal.Values.undefined, 0L, TInt(IntWidth 8)))
+            MLIROp.ArithOp(ArithOp.ConstI(Alex.Traversal.Values.undefined, 0I, TInt(IntWidth 8)))
         | MLIROp.GlobalArray(symbol, shape, literal) when defect = "global" ->
             reached <- true
             let values = literal.Initializers.Value |> List.map (function
@@ -420,10 +481,20 @@ let ``runtime snapshot artifact refuses incomplete or changed typed memory`` (de
 [<InlineData("store")>]
 [<InlineData("offset")>]
 [<InlineData("startup")>]
+[<InlineData("scalar")>]
 let ``same carrier substitutions do not retain environment artifact authority`` defect =
     let _, original = sample.Value
     let symbols = original.WritableStorage |> List.map fst
     Assert.True(symbols.Length >= 2)
+    let scalarInput =
+        if defect <> "scalar" then None
+        else
+            let call = Snapshot.prepare original |> Option.get |> Snapshot.calls |> List.head
+            original.Operations |> List.collect (Core.WitnessArtifacts.flatten >> Seq.toList)
+            |> List.choose (function
+                | MLIROp.FuncOp(FuncCall(_, callee, arguments)) when callee = call.Callee -> Some ((List.last arguments).SSA)
+                | _ -> None)
+            |> List.head |> Some
     let mutable changed = false
     let input = altered original (fun operation ->
         match operation with
@@ -440,9 +511,12 @@ let ``same carrier substitutions do not retain environment artifact authority`` 
         | MLIROp.MemRefOp(MemRefOp.StoreAligned(Arg _, target, indices, ty, storage, alignment)) when defect = "store" ->
             changed <- true
             MLIROp.MemRefOp(MemRefOp.StoreAligned(V(-1, 0), target, indices, ty, storage, alignment))
-        | MLIROp.ArithOp(ArithOp.ConstI((V(_, lane) as result), 0L, TIndex)) when defect = "offset" && lane = 4016 ->
+        | MLIROp.ArithOp(ArithOp.ConstI((V(_, lane) as result), value, TIndex)) when value = 0I && defect = "offset" && lane = 4016 ->
             changed <- true
-            MLIROp.ArithOp(ArithOp.ConstI(result, 1L, TIndex))
+            MLIROp.ArithOp(ArithOp.ConstI(result, 1I, TIndex))
+        | MLIROp.ArithOp(ArithOp.ConstI(result, value, (TInt _ as ty))) when scalarInput = Some result ->
+            changed <- true
+            MLIROp.ArithOp(ArithOp.ConstI(result, value + 1I, ty))
         | other -> other)
     Assert.True(changed, "The mutation did not reach the current source-owned environment")
     match BackEnd.LLVM.ArtifactProof.prepare input with
@@ -515,6 +589,21 @@ let private lowerSnapshot input family =
 
 let private snapshotLowered = lazy (lowerSnapshot snapshotInput.Value "snapshot-artifact")
 let private dynamicSnapshotLowered = lazy (lowerSnapshot dynamicSnapshotInput.Value "dynamic-snapshot-artifact")
+
+[<Fact>]
+let ``dynamic snapshot compares high octet counts at their declared native width`` () =
+    let input = snapshotInputFor "module DynamicHighSnapshotWrite\nlet emit flag =\n    let n = if flag then 128 else 200\n    let input = Array.zeroCreate n\n    let text = String.fromBytes input\n    Sys.write 1 text.Bytes text.Length\n[<EntryPoint>]\nlet main _ =\n    let first = emit true\n    let second = emit false\n    if first < 0 then 1 else if second < 0 then 1 else 0\n"
+    let _, _, directory, _, evidence = lowerSnapshot input "dynamic-high-snapshot-artifact"
+    match evidence with
+    | Snapshot.DynamicSnapshotEvidence actual ->
+        Assert.Equal(128L, actual.TrueCount)
+        Assert.Equal(200L, actual.FalseCount)
+        Assert.Equal(128I, actual.Minimum)
+        Assert.Equal(200I, actual.Maximum)
+    | _ -> failwith "Expected the dynamic snapshot profile"
+    let observed = BackEnd.LLVM.EnvironmentLLVM.observe (Path.Combine(directory, "actual.bc")) |> good
+    let incoming = observed.Functions |> List.collect (fun fn -> fn.Instructions |> List.collect _.PhiIncoming)
+    Assert.Contains(incoming, fun row -> row.Value = BackEnd.LLVM.EnvironmentLLVM.Integer(8, -56L))
 
 [<Fact>]
 let ``dynamic zero snapshot retains actual selected counts and independent storage`` () =
@@ -750,6 +839,157 @@ let private linked = lazy (
     let output, proof = compile input directory
     graph, input, output, proof)
 
+let private exactScalarFixture kind seed directory =
+    Directory.CreateDirectory directory |> ignore
+    let source =
+        if kind = "signed" then
+            let sample = File.ReadAllText(Path.Combine(Path.GetDirectoryName projectPath, "ProgramClosures.clef"))
+            let replaceOnce (before: string) (after: string) (text: string) =
+                Assert.Equal(2, text.Split([| before |], StringSplitOptions.None).Length)
+                text.Replace(before, after)
+            sample
+            |> replaceOnce "let first = make 3<m> " ("let first = make (" + seed + "<m>) ")
+            |> replaceOnce "if first 1<m> = 4<m>" "if first 5<m> = 1<m>"
+            |> replaceOnce "if alias 3<m> = 6<m>" "if alias 7<m> = 3<m>"
+            |> replaceOnce "if first 5<m> = 8<m>" "if first 9<m> = 5<m>"
+        else
+            let ty, zero, second, expression, condition =
+                match kind with
+                | "unsigned" -> "int", "0", "2", "offset + value", "first 0 = " + seed
+                | "narrow" -> "int", "0", "1073741824", "offset + value", "first 0 = " + seed
+                | "bool" -> "bool", "false", "false", "if offset then value else false", "first true"
+                | _ -> failwith "Unknown scalar fixture"
+            "module ProgramClosures\nlet make (offset: " + ty + ") (unused: " + ty + ") =\n"
+            + "    Console.writeln \"formed\"\n    fun (value: " + ty + ") -> " + expression + "\n"
+            + "let first = make (" + seed + ") (Console.writeln \"unused\"; " + zero + ")\n"
+            + "let second = make " + second + " " + zero + "\nlet alias = first\nlet unused = make " + zero + " " + zero + "\n"
+            + "[<EntryPoint>]\nlet main _ =\n    if " + condition + " then Console.writeln \"first\" else Console.writeln \"bad\"\n"
+            + "    if second " + zero + " = " + second + " then Console.writeln \"second\" else Console.writeln \"bad\"\n"
+            + "    if alias " + zero + " = (" + seed + ") then Console.writeln \"alias\" else Console.writeln \"bad\"\n    0\n"
+    let project = Path.Combine(directory, "ProgramClosures.fidproj")
+    File.WriteAllText(project, File.ReadAllText projectPath)
+    File.WriteAllText(Path.Combine(directory, "ProgramClosures.clef"), source)
+    let revision, input = witnessed project
+    let expected = if kind = "bool" then 1I else System.Numerics.BigInteger.Parse(seed, Globalization.CultureInfo.InvariantCulture)
+    let layout = revision.Codata.EnvironmentLayouts.Values |> Assert.Single
+    let slot = layout.Slots |> Assert.Single
+    let bits =
+        match slot.Field.Slot with
+        | SettledSlot.Integer(bits, _) when kind <> "bool" -> bits
+        | SettledSlot.Bool when kind = "bool" -> 1
+        | other -> failwithf "Expected the source-owned copied scalar slot, got %A" other
+    match kind with
+    | "unsigned" -> Assert.Equal(64, bits)
+    | "narrow" -> Assert.Equal(32, bits)
+    | "bool" -> Assert.Equal(1, bits)
+    | "signed" -> () // Slot/call width consistency, not independent native width evidence.
+    | _ -> failwith "Unknown scalar fixture"
+    let literalKind =
+        revision.Nodes.Values
+        |> Seq.exists (fun node ->
+            match kind, node.Kind with
+            | "unsigned", SemanticKind.Literal(NativeLiteral.UInt(value, _)) -> bigint value = expected
+            | ("signed" | "narrow"), SemanticKind.Literal(NativeLiteral.Int(value, _)) -> bigint value = expected
+            | "bool", SemanticKind.Literal(NativeLiteral.Bool true) -> true
+            | _ -> false)
+    Assert.True(literalKind, "The checked source must retain the intended literal kind and exact value")
+    if kind = "signed" then
+        let negative =
+            revision.Nodes.Values |> Seq.choose (fun node ->
+                match node.Kind with
+                | SemanticKind.Literal(NativeLiteral.Int(value, _)) when value < 0L -> Some(bigint value)
+                | _ -> None) |> Assert.Single
+        Assert.Equal(expected, negative)
+    let calls =
+        try Snapshot.prepare input |> Option.get |> Snapshot.calls
+        with _ ->
+            printfn "CONSTI_PREPARE_SLOT %A" slot
+            input.Operations |> List.collect (Core.WitnessArtifacts.flatten >> Seq.toList)
+            |> List.iter (function
+                | MLIROp.FuncOp(FuncCall(results, callee, arguments)) ->
+                    printfn "CONSTI_PREPARE_CALL results=%A callee=%s arguments=%A" results callee arguments
+                | _ -> ())
+            reraise()
+    let matches = calls |> List.filter (fun call -> call.Scalar = expected)
+    let selected = if kind = "signed" then matches |> Assert.Single else matches |> List.head
+    Assert.Equal(bits, selected.Bits)
+    let siblings =
+        calls |> List.filter (fun call -> call.Callee = selected.Callee && call.Site <> selected.Site)
+        |> List.map _.Scalar |> List.sort
+    if kind = "signed" then Assert.Equal<bigint list>([4I; 99I], siblings)
+    printfn "CONSTI_SOURCE kind=%s value=%s declaredBits=%d selectedSite=%A selectedPosition=%d matchingCalls=%d callCount=%d siblingScalars=%A" kind (expected.ToString(Globalization.CultureInfo.InvariantCulture)) bits selected.Site selected.Position matches.Length calls.Length siblings
+    input
+
+let private exactScalarLowered =
+    [ "unsigned", "18446744073709551612"; "signed", "-4"; "bool", "true" ]
+    |> List.map (fun (kind, seed) ->
+        kind, lazy (
+            let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts/consti-scalar", kind))
+            let input = exactScalarFixture kind seed directory
+            let _, proof = compile input directory
+            input, Snapshot.prepare input |> Option.get, directory, proof))
+    |> Map.ofList
+
+[<Theory>]
+[<InlineData("unsigned")>]
+[<InlineData("signed")>]
+[<InlineData("bool")>]
+let ``source scalar correspondence retains exact signed and unsigned native representatives`` kind =
+    let _, plan, _, proof = exactScalarLowered[kind].Value
+    let expected = match kind with "unsigned" -> 18446744073709551612I | "signed" -> -4I | _ -> 1I
+    Assert.Contains(Snapshot.calls plan, fun call -> call.Scalar = expected)
+    let actual = Snapshot.verifyBitcode (Path.Combine(proof, "link-input.bc")) plan |> good
+    Assert.Contains(actual.Calls, fun call -> call.Scalar = expected)
+
+[<Fact>]
+let ``source scalar correspondence refuses a different declared native width`` () =
+    let _, _, directory, proof = exactScalarLowered["signed"].Value
+    let input = exactScalarFixture "narrow" "-4" (Path.Combine(directory, "different-width"))
+    let plan = Snapshot.prepare input |> Option.get
+    match Snapshot.verifyBitcode (Path.Combine(proof, "link-input.bc")) plan with
+    | Error reason -> Assert.Contains("Lowered initialization store changed its value, pointer, width or alignment.", reason)
+    | Ok _ -> failwith "Native width mismatch retained source correspondence"
+
+[<Theory>]
+[<InlineData("actual")>]
+[<InlineData("expected")>]
+let ``high scalar correspondence refuses a changed actual or source value`` defect =
+    let _, plan, directory, proof = exactScalarLowered["unsigned"].Value
+    let original = Path.Combine(proof, "link-input.bc")
+    let checkedPath, checkedPlan =
+        if defect = "expected" then
+            let changed = exactScalarFixture "unsigned" "18446744073709551613" (Path.Combine(directory, "changed-source"))
+            original, Snapshot.prepare changed |> Option.get
+        else
+            let source, bitcode = Path.Combine(directory, "changed-actual.ll"), Path.Combine(directory, "changed-actual.bc")
+            run "llvm-dis" [original; "-o"; source] |> ignore
+            let before = File.ReadAllText source
+            let after = before.Replace("i64 -4)", "i64 -3)")
+            Assert.NotEqual<string>(before, after)
+            File.WriteAllText(source, after)
+            run "opt" ["-passes=no-op-module"; source; "-o"; bitcode] |> ignore
+            bitcode, plan
+    match Snapshot.verifyBitcode checkedPath checkedPlan with
+    | Error reason -> Assert.Contains("Lowered invocation changed its allocation, descriptor component or scalar actual.", reason)
+    | Ok _ -> failwith "Changed scalar retained its source correspondence"
+
+[<Fact>]
+let ``high scalar receipt remains an exact number and old int64 readers refuse it`` () =
+    let _, _, _, proof = exactScalarLowered["unsigned"].Value
+    let receipt = J.parse(File.ReadAllText(Path.Combine(proof, "artifact-receipt.json")))
+    let scalars =
+        receipt |> J.field "LoweredEnvironments" |> J.asArray
+        |> List.collect (fun row -> row |> J.field "Calls" |> J.asArray)
+        |> List.map (J.field "Scalar")
+    let high = scalars |> List.filter (fun value -> J.serialize value = "18446744073709551612")
+    Assert.NotEmpty high
+    for value in high do
+        match value with JsonValue.NumberLiteral _ -> () | _ -> failwith "Exact scalar must remain a JSON number token"
+        let refusal = Assert.ThrowsAny<Exception>(fun () -> J.asInt64 value |> ignore)
+        Assert.Equal("Expected an exact JSON int64.", refusal.Message)
+    for value in [0L; 42L; -4L; Int64.MinValue; Int64.MaxValue] do
+        Assert.Equal(J.serialize (J.int64 value), J.serialize (J.bigint (bigint value)))
+
 [<Fact>]
 let ``fresh scalar environments execute with current LLVM ELF and Rocq evidence`` () =
     let graph, input, program, evidence = linked.Value
@@ -800,7 +1040,7 @@ let ``actual lowered operand substitutions retract environment proof`` defect =
             elif not applied && (defect = "allocation" || defect = "scalar") && line.Contains(" call ") && line.Contains("ptr @" + objects.Head.Symbol) then
                 applied <- true
                 if defect = "allocation" then line.Replace("ptr @" + objects.Head.Symbol, "ptr @" + objects[1].Symbol)
-                else line.Replace(sprintf "i%d %d)" expected.Bits expected.Scalar, sprintf "i%d %d)" expected.Bits (expected.Scalar + 1L))
+                else line.Replace(sprintf "i%d %s)" expected.Bits (expected.Scalar.ToString(Globalization.CultureInfo.InvariantCulture)), sprintf "i%d %s)" expected.Bits ((expected.Scalar + 1I).ToString(Globalization.CultureInfo.InvariantCulture)))
             elif not applied && defect = "store-pointer" && line.TrimStart().StartsWith("store i", StringComparison.Ordinal) then
                 applied <- true
                 line.Replace("ptr %1", "ptr %0")
@@ -1303,7 +1543,7 @@ let ``guarded writable prefix refuses another zero extension source and hybrid p
                     name,
                     parameters,
                     results,
-                    MLIROp.ArithOp(ArithOp.ConstI(V(2147483000, 0), 0L, TInt(IntWidth 8))) :: body,
+                    MLIROp.ArithOp(ArithOp.ConstI(V(2147483000, 0), 0I, TInt(IntWidth 8))) :: body,
                     visibility
                 )
             )
@@ -1920,9 +2160,9 @@ let ``finite POSIX writable artifact refuses changed typed negative fd literal``
     Assert.Equal(ValueRange.Bounded(-1I, -1I), revision.Emission.Numeric.Values[fd.Actual].Range)
     let mutable reached = 0
     let input = altered original (function
-        | MLIROp.ArithOp(ArithOp.ConstI(destination, -1L, nativeType)) ->
+        | MLIROp.ArithOp(ArithOp.ConstI(destination, value, nativeType)) when value = -1I ->
             reached <- reached + 1
-            MLIROp.ArithOp(ArithOp.ConstI(destination, 0L, nativeType))
+            MLIROp.ArithOp(ArithOp.ConstI(destination, 0I, nativeType))
         | other -> other)
     // altered rewrites both the emitted module and its catalog definition.
     Assert.Equal(2, reached)

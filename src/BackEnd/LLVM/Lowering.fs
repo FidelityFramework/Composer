@@ -622,12 +622,29 @@ let internal emptyBufferRenderer (context:BackEndContext) (source:BackEndInput) 
 
 /// Target-only composition. The caller supplies source validation before any
 /// unresolved access is realized; portable container grammar remains in Alex.
-let private renderOperations pointer moduleName mmioOperation resourceOperation operations =
+let private renderOperations pointer moduleName indexWidthAgreement mmioOperation resourceOperation operations =
     let rec render operation =
         match containerFrame pointer operation with
         | Some parts -> renderParts parts
         | None ->
             match operation with
+            | MLIROp.ArithOp(ConstI(result, value, TIndex)) ->
+                let refuse width reason =
+                    invalidOp (sprintf "LLVM index constant %s at width %s: %s" (ssaToString result) width reason)
+                let width =
+                    match pointer with
+                    | Ok width when width > 0 -> width
+                    | Ok width -> refuse (string width) "requires a settled positive pointer width"
+                    | Error reason -> refuse "unsettled" ("requires a settled positive pointer width: " + reason)
+                indexWidthAgreement result width
+                if value < -(1I <<< (width - 1)) || value >= (1I <<< width) then
+                    refuse (string width) "value lies outside the declared signed/unsigned range"
+                let physical =
+                    if value >= bigint System.Int64.MinValue && value <= bigint System.Int64.MaxValue then value
+                    elif width = 64 && value >= (1I <<< 63) then value - (1I <<< 64)
+                    else refuse (string width) "no physical signed 64-bit index representative exists"
+                sprintf "%s = arith.constant %s : index" (ssaToString result)
+                    (physical.ToString(System.Globalization.CultureInfo.InvariantCulture))
             | ResourceImport _ | ResourceCall _ | ResourceOptionTag _ | ResourceOptionPayload _ | ResourceAlias _ -> resourceOperation operation
             | WritableBufferCall _ -> resourceOperation operation
             | OptionalEntryCall _ -> resourceOperation operation
@@ -670,7 +687,7 @@ let private renderOperations pointer moduleName mmioOperation resourceOperation 
 /// no source, proof or execution authority and cannot realize source MMIO.
 let internal renderRealizedModule pointer moduleName operations =
     try
-        renderOperations pointer moduleName
+        renderOperations pointer moduleName (fun _ _ -> ())
             (fun _ _ _ _ -> invalidOp "Unresolved MMIO intent requires its current source access account")
             (fun operation ->
                 match operation with
@@ -717,7 +734,11 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
                 writableRenderer context source operation
             | MLIROp.FuncOp(BoundaryFuncDecl _) -> opToString source.PointerBits operation
             | _ -> resourceRenderer context source operation
-        renderOperations source.PointerBits source.ModuleName mmioOperation boundaryOperation operations |> Ok
+        let indexWidthAgreement result width =
+            if context.TargetPointerBits <> Some width then
+                invalidOp (sprintf "LLVM index constant %s at width %d: target pointer width %A differs from the source-declared pointer width"
+                    (ssaToString result) width context.TargetPointerBits)
+        renderOperations source.PointerBits source.ModuleName indexWidthAgreement mmioOperation boundaryOperation operations |> Ok
     with error -> Error("LLVM target realization: " + error.Message)
 
 /// Target storage consumes the source-owned entry slot and typed intrinsic

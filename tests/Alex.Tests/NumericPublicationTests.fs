@@ -191,6 +191,7 @@ let ``driver commits an arbitrary witness only at its exact published scalar car
     let _, graph, facts, literal, _ = sample.Value
     let position = Zipper.create graph (psg literal.Id) |> require "Missing numeric occurrence"
     let accumulator = MLIRAccumulator.empty ()
+    accumulator.WitnessScope <- Some (Alex.Correspondence.beginWholeGraphWitness graph)
     let scope = ref (ScopeContext.root ())
     let visited = ref Set.empty
     let ctx: WitnessContext =
@@ -202,7 +203,7 @@ let ``driver commits an arbitrary witness only at its exact published scalar car
     let ty = scalarCarrierType (Published.mapScalarCarrier facts.Values[literal.Id])
     Assert.Equal(ty, mapTypeAt (psg literal.Id) ctx)
     let exact _ _ =
-        { InlineOps = [MLIROp.ArithOp(ArithOp.ConstI(supplied, -7L, ty))]
+        { InlineOps = [MLIROp.ArithOp(ArithOp.ConstI(supplied, -7I, ty))]
           TopLevelOps = []; Result = TRValue { SSA = supplied; Type = ty } }
     visitAllNodes exact ctx position.Focus visited
     Assert.Empty accumulator.Errors

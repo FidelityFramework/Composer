@@ -8,6 +8,11 @@ let text value = if isNull value then JsonValue.Null else JsonValue.String value
 let integer (value: int) = JsonValue.ofInt64 (int64 value)
 let int64 value = JsonValue.ofInt64 value
 let uint64 value = JsonValue.ofUInt64 value
+let bigint (value: bigint) =
+    value.ToString(System.Globalization.CultureInfo.InvariantCulture)
+    |> JsonNumberLiteral.tryCreate
+    |> Result.map JsonValue.NumberLiteral
+    |> Result.defaultWith invalidOp
 let boolean value = JsonValue.Bool value
 let number value = JsonValue.Number value
 let object fields = JsonValue.Object fields

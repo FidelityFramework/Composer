@@ -1246,7 +1246,7 @@ let encodeReceipt (value: ArtifactReceipt) =
                    "Alignment", J.integer value.Alignment; "Space", J.text value.Space; "ReservationAnchor", J.text value.ReservationAnchor ]
     let call (value: EnvironmentArtifacts.LoweredCall) =
         J.object [ "Site", J.integer value.Site; "Function", J.text value.Function; "Instruction", J.integer value.Instruction
-                   "Callee", J.text value.Callee; "Allocation", J.text value.Allocation; "Scalar", J.int64 value.Scalar ]
+                   "Callee", J.text value.Callee; "Allocation", J.text value.Allocation; "Scalar", J.bigint value.Scalar ]
     let lowered (value: EnvironmentArtifacts.LoweredEvidence) =
         J.object [ "BitcodeSha256", J.text value.BitcodeSha256; "DataLayout", J.text value.DataLayout
                    "Calls", J.array call value.Calls; "FactoryStore", J.integer value.FactoryStore

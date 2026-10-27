@@ -116,9 +116,9 @@ let ``native runtime preserves exact diagnostic bytes and never reports a satisf
     let boolean, result = V(1, 0), V(2, 0)
     let operations =
         [MLIROp.FuncOp(FuncDef("main", [], [TInt(IntWidth 32)],
-            [MLIROp.ArithOp(ConstI(boolean, (if satisfied then 1L else 0L), TInt(IntWidth 1)))
+            [MLIROp.ArithOp(ConstI(boolean, (if satisfied then 1I else 0I), TInt(IntWidth 1)))
              MLIROp.Assert(boolean, message)
-             MLIROp.ArithOp(ConstI(result, 43L, TInt(IntWidth 32)))
+             MLIROp.ArithOp(ConstI(result, 43I, TInt(IntWidth 32)))
              MLIROp.FuncOp(Return [{ SSA = result; Type = TInt(IntWidth 32) }])], FuncVisibility.Public))]
     let realized = realize (selectRuntime context triple) (input operations) |> succeed
     let directory = Path.Combine(Path.GetTempPath(), "composer requirement " + Guid.NewGuid().ToString("N"))
