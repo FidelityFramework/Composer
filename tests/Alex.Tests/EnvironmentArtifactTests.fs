@@ -2287,9 +2287,9 @@ let ``finite writable result refuses withdrawal of its exact current result proo
 [<InlineData("loop-bypass", "initialization exit bypasses its complete loop")>]
 [<InlineData("result-logical", "raw-to-logical adaptation")>]
 [<InlineData("result-raw-consumer", "raw result escaped its exact source-selected adaptation inventory")>]
-[<InlineData("result-zero-adaptation", "zero-arm adaptation")>]
+[<InlineData("result-zero-adaptation", "zero-arm adaptation or comparison")>]
 [<InlineData("result-negative", "negative comparison")>]
-[<InlineData("result-zero", "zero comparison")>]
+[<InlineData("result-zero", "zero-arm adaptation or comparison")>]
 [<InlineData("result-positive-read", "confined to the original positive result arm")>]
 [<InlineData("result-error-code", "negative/remaining alternatives")>]
 [<InlineData("result-eof-code", "zero/positive alternatives")>]
@@ -2335,6 +2335,27 @@ let ``finite writable artifact refuses changed actual byte storage call and read
     Assert.True call.Success
     Assert.True fresh.Success
 
+    // Both zero-arm controls must mutate the same result-derived value and its
+    // controlling branch; an unrelated byte comparison is not this evidence.
+    let rewriteResultZeroArm changeComparison =
+        let resultCall = (regex @"(%\d+) = call i64 @fixture_fill\b").Match(call.Value)
+        Assert.True resultCall.Success
+        let raw = resultCall.Groups[1].Value
+        let pattern =
+            @"(?m)^  (?<adapted>%\d+) = trunc i64 "
+            + System.Text.RegularExpressions.Regex.Escape raw
+            + @" to i8\r?\n  (?<comparison>%\d+) = icmp eq i8 \k<adapted>, 0\r?\n  br i1 \k<comparison>, label %\d+, label %\d+"
+        let arm = (regex pattern).Matches(original) |> Seq.cast<System.Text.RegularExpressions.Match> |> Assert.Single
+        let before, after =
+            if changeComparison then
+                let adapted = arm.Groups["adapted"].Value
+                "icmp eq i8 " + adapted + ", 0", "icmp ne i8 " + adapted + ", 0"
+            else
+                "trunc i64 " + raw + " to i8", "trunc i64 0 to i8"
+        let changedArm = arm.Value.Replace(before, after)
+        Assert.NotEqual<string>(arm.Value, changedArm)
+        original.Remove(arm.Index, arm.Length).Insert(arm.Index, changedArm)
+
     let changed =
         match defect with
         | "count" -> original.Replace(call.Value, call.Value.Replace("i64 3)", "i64 2)"))
@@ -2349,9 +2370,9 @@ let ``finite writable artifact refuses changed actual byte storage call and read
             Assert.NotEmpty raw
             original.Replace(call.Value, call.Value + "\n  %extra_result = icmp eq i64 " + raw + ", 0")
         | "result-logical" -> (regex @"trunc i64 (%\d+) to i32").Replace(original, "trunc i64 0 to i32", 1)
-        | "result-zero-adaptation" -> (regex @"trunc i64 (%\d+) to i8").Replace(original, "trunc i64 0 to i8", 1)
+        | "result-zero-adaptation" -> rewriteResultZeroArm false
         | "result-negative" -> (regex @"icmp slt i32").Replace(original, "icmp sgt i32", 1)
-        | "result-zero" -> (regex @"icmp eq i8 (%\d+), 0").Replace(original, "icmp ne i8 $1, 0", 1)
+        | "result-zero" -> rewriteResultZeroArm true
         | "result-positive-read" ->
             (regex @"(icmp eq i8 %\d+, 0\r?\n  br i1 %\d+, label %)(\d+)(, label %)(\d+)")
                 .Replace(original, "$1$4$3$2", 1)
