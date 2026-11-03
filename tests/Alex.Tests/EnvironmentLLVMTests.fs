@@ -196,6 +196,9 @@ let ``diamond readback retains exact control memory facts and stable local ident
     Assert.Equal<int list>([0 .. 9], functionValue.Instructions |> List.map _.Index)
     Assert.Equal<int list>([0; 0; 0; 0; 1; 1; 2; 2; 3; 3], functionValue.Instructions |> List.map _.Block)
     let instructions = functionValue.Instructions
+    Assert.Equal(2, instructions[3].Opcode)
+    Assert.Equal(2, instructions[5].Opcode)
+    Assert.Equal(2, instructions[7].Opcode)
     Assert.Equal(Some(LLVM.Parameter 0), instructions[3].BranchCondition)
     Assert.True(instructions |> List.filter (fun row -> row.Index <> 3) |> List.forall (fun row -> row.BranchCondition.IsNone))
     let incoming: LLVM.PhiIncoming list =

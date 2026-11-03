@@ -386,7 +386,11 @@ let internal observeResourceCarriers (requested: Lowering.ResourceCarrier list) 
                         Insert(at 0, at 1, [for index in 0 .. count - 1 -> Marshal.ReadInt32(indices, index * 4)])
                     | None -> instructionIds.TryFind value |> Option.map Computed |> Option.defaultValue Unknown
                 let rows = instructions |> List.mapi (fun index instruction ->
-                    let opcode = C.LLVMGetInstructionOpcode instruction
+                    let rawOpcode = C.LLVMGetInstructionOpcode instruction
+                    // LLVM 23 splits the former branch opcode into unconditional
+                    // and conditional variants. Keep the observer's existing
+                    // branch kind stable for all correspondence consumers.
+                    let opcode = if rawOpcode = 70 || rawOpcode = 71 then 2 else rawOpcode
                     observeStructure (C.LLVMTypeOf instruction)
                     let signature =
                         if opcode <> 45 then None else
@@ -403,7 +407,7 @@ let internal observeResourceCarriers (requested: Lowering.ResourceCarrier list) 
                       Alignment = (if opcode = 26 || opcode = 27 || opcode = 28 then int(C.LLVMGetAlignment instruction) else 0)
                       Operands = operands; Callee = if opcode = 45 then Some(name (C.LLVMGetCalledValue instruction)) else None
                       CallTarget = if opcode = 45 then Some(operand 0 (C.LLVMGetCalledValue instruction)) else None
-                      BranchCondition = if opcode = 2 && C.LLVMIsConditional instruction <> 0 then Some(operand 0 (C.LLVMGetCondition instruction)) else None
+                      BranchCondition = if rawOpcode = 71 || (rawOpcode = 2 && C.LLVMIsConditional instruction <> 0) then Some(operand 0 (C.LLVMGetCondition instruction)) else None
                       PhiIncoming = if opcode = 44 then
                                         [for ordinal in 0 .. int(C.LLVMCountIncoming instruction) - 1 ->
                                             { Value = operand 0 (C.LLVMGetIncomingValue(instruction, uint32 ordinal))
