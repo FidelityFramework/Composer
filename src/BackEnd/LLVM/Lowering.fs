@@ -41,8 +41,16 @@ let lowerToLLVMWithOwner owner (mlirPath: string) (llvmPath: string) (triple: st
         let indexPass name = sprintf "%s{index-bitwidth=%d}" name width
         // Target realization uses stock dialect conversions. Callable and FFI
         // semantics must already be settled in the PSG and witnessed faithfully.
+        // memref is converted before expand-strided-metadata. That pass's rewrite
+        // driver also runs folders, and it folded the witnessed memref.load of a
+        // one-byte constant global to its byte (#38), erasing a checked-text
+        // literal's published source read; the earlier conversion preserved the
+        // LLVM load in the checked-text diagnostic. Any
+        // subview the partial conversion cannot lower stays behind for the
+        // expansion, the second conversion lowers the expansion's output, and
+        // reconcile-unrealized-casts closes the cast chains the two leave.
         let passes =
-            [ "expand-strided-metadata"; indexPass "finalize-memref-to-llvm"
+            [ indexPass "finalize-memref-to-llvm"; "expand-strided-metadata"; indexPass "finalize-memref-to-llvm"
               "convert-scf-to-cf"; "convert-cf-to-llvm"
               indexPass "convert-index-to-llvm"; indexPass "convert-func-to-llvm"
               indexPass "convert-arith-to-llvm"

@@ -1548,6 +1548,60 @@ let ``one byte checked text distinguishes private snapshot allocation from curso
         Assert.True(evidence.Allocation.IsSome && evidence.IndexCell.IsSome)
         Assert.NotEqual(evidence.Allocation,evidence.IndexCell))
 
+// Regex helpers for the mutation theory below: one unique row, or stop.
+let private regexEscape (value: string) = System.Text.RegularExpressions.Regex.Escape value
+let private oneRow (text: string) pattern =
+    System.Text.RegularExpressions.Regex.Matches(text, pattern, System.Text.RegularExpressions.RegexOptions.Multiline)
+    |> Seq.cast<System.Text.RegularExpressions.Match> |> Seq.toList |> Assert.Single
+
+// Locate the copy in the lowered text from the published source symbol by data
+// flow: address on @symbol -> load -> store -> destination base, and address
+// index -> zext -> cursor load -> cell. No allocation shape is assumed. Each
+// step must be unique or the test stops here, before any verdict.
+let private checkedTextCopyRows plan (text: string) =
+    let symbol = (BackEnd.LLVM.EnvironmentArtifacts.checkedTextSources plan |> List.exactlyOne).Symbol
+    let sourceAddress = oneRow text (@"^\s*(%[A-Za-z0-9._]+) = getelementptr(?: inbounds)?(?: nuw)? i8, ptr @" + regexEscape symbol + @", i64 (%[A-Za-z0-9._]+)$")
+    let read = oneRow text (@"^\s*(%[A-Za-z0-9._]+) = load i8, ptr " + regexEscape (sourceAddress.Groups[1].Value) + @", align 1$")
+    let copied = oneRow text (@"^\s*store i8 " + regexEscape (read.Groups[1].Value) + @", ptr (%[A-Za-z0-9._]+), align 1$")
+    let destination = oneRow text (@"^\s*" + regexEscape (copied.Groups[1].Value) + @" = getelementptr(?: inbounds)?(?: nuw)? i8, ptr (%[A-Za-z0-9._]+), i64 %[A-Za-z0-9._]+$")
+    let cursor = oneRow text (@"^\s*" + regexEscape (sourceAddress.Groups[2].Value) + @" = zext i8 (%[A-Za-z0-9._]+) to i64$")
+    let cell = oneRow text (@"^\s*" + regexEscape (cursor.Groups[1].Value) + @" = load i8, ptr (%[A-Za-z0-9._]+), align 1$")
+    symbol, sourceAddress, copied, destination.Groups[1].Value, cursor.Groups[1].Value, cell.Groups[1].Value
+
+// Three mutations of the accepted lowering. The unmutated artifact is verified
+// first, the mutation must change the text, the mutant must still assemble, and
+// the unchanged verifier must refuse it with the specific message.
+[<Theory>]
+[<InlineData("wrong-byte", "Checked text linker input changed source bytes, mutability or alignment.")>]
+[<InlineData("wrong-source", "Checked text copy lost its exact source byte address.")>]
+[<InlineData("update-before-store", "Checked text copy changed its initialization/read/write/progress order.")>]
+let ``one byte checked text refuses a wrong source byte, a wrong source object and a reordered copy`` defect expected =
+    withOneByteCheckedText 128 (fun plan text assemble ->
+        BackEnd.LLVM.EnvironmentArtifacts.verifyCheckedTextBitcode (assemble "normal" text) plan |> good |> ignore
+        let symbol, sourceAddress, copied, snapshot, cursor, cell = checkedTextCopyRows plan text
+        let replaceRow (row: System.Text.RegularExpressions.Match) (replacement: string) =
+            text.Remove(row.Index, row.Length).Insert(row.Index, replacement)
+        let changed =
+            match defect with
+            | "wrong-byte" ->
+                // The declared global carries another byte; the plan's bytes are unchanged.
+                let declaration = oneRow text (@"^@" + regexEscape symbol + @" = private constant \[1 x i8\] c""[^""]*""")
+                replaceRow declaration ("@" + symbol + @" = private constant [1 x i8] c""\7F""")
+            | "wrong-source" ->
+                // The copy reads through the snapshot instead of the source object.
+                replaceRow sourceAddress (sourceAddress.Value.Replace("@" + symbol, snapshot))
+            | _ ->
+                // The cursor update is moved above the snapshot store.
+                let increment = oneRow text (@"^\s*(%[A-Za-z0-9._]+) = add i8 " + regexEscape cursor + @", 1$")
+                let update = oneRow text (@"^\s*store i8 " + regexEscape (increment.Groups[1].Value) + @", ptr " + regexEscape cell + @", align 1$")
+                Assert.True(copied.Index < increment.Index && increment.Index < update.Index)
+                let block = text.Substring(increment.Index, update.Index + update.Length - increment.Index) + "\n"
+                text.Remove(increment.Index, block.Length).Insert(copied.Index, block)
+        Assert.NotEqual<string>(text, changed)
+        match BackEnd.LLVM.EnvironmentArtifacts.verifyCheckedTextBitcode (assemble defect changed) plan with
+        | Error reason -> Assert.Equal("Checked text lowered correspondence: Environment artifact correspondence: " + expected, reason)
+        | Ok _ -> failwithf "%s was accepted" defect)
+
 [<Fact>]
 let ``one byte checked text refuses copying into its cursor instead of its snapshot`` () =
     withOneByteCheckedText 128 (fun plan text assemble ->
