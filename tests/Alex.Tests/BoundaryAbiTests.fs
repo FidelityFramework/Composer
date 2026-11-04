@@ -168,7 +168,27 @@ let ``target lowering cannot reinterpret the witnessed pointer dimension`` () =
         | Error message -> Assert.Contains("witnessed pointer dimension disagrees", message)
         | Ok () -> failwith "Target selection replaced the witnessed pointer dimension"
 
-let private run program arguments =
+let private isCCompiler (program: string) =
+    let name = Path.GetFileName(program).ToLowerInvariant()
+    System.Text.RegularExpressions.Regex.IsMatch(name, @"(^|-)(clang\+\+|clang|gcc|g\+\+|cc|c\+\+)(-[0-9]+(\.[0-9]+)*)?$")
+
+let private isIndependentCCompilation (arguments: string list) =
+    let arguments =
+        match arguments with
+        | target :: rest when target.StartsWith("--target=", StringComparison.Ordinal) && target.Length > 9 -> rest
+        | _ -> arguments
+    let fileWithExtension extensions (path: string) =
+        not (path.StartsWith("-") || path.StartsWith("@"))
+        && List.contains (Path.GetExtension(path).ToLowerInvariant()) extensions
+    match arguments with
+    | ["-c"; source; "-o"; output] ->
+        fileWithExtension [".c"; ".cc"; ".cpp"; ".cxx"] source
+        && fileWithExtension [".o"] output
+    | _ -> false
+
+let private run program (arguments: string list) =
+    if isCCompiler program && not (isIndependentCCompilation arguments) then
+        failwith "C compiler drivers may only compile an independent C or C++ source to an object"
     let start = ProcessStartInfo(program, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
     for argument in arguments do start.ArgumentList.Add argument
     use child = new Process(StartInfo = start)
@@ -179,6 +199,43 @@ let private run program arguments =
         failwith $"{program} timed out"
     let output, errors = stdout.GetAwaiter().GetResult(), stderr.GetAwaiter().GetResult()
     Assert.True(child.ExitCode = 0, $"{program} exited {child.ExitCode}: {output}\n{errors}")
+
+[<Theory>]
+[<InlineData("clang", "generated.ll")>]
+[<InlineData("clang", "generated.bc")>]
+[<InlineData("clang", "generated.o")>]
+[<InlineData("clang++", "generated.ll")>]
+[<InlineData("/usr/bin/clang-18", "generated.ll")>]
+[<InlineData("/no/such/path/clang++-18", "generated.o")>]
+[<InlineData("cc", "generated.o")>]
+[<InlineData("gcc-12", "generated.o")>]
+[<InlineData("x86_64-linux-gnu-g++-12", "generated.o")>]
+let ``C compiler drivers cannot link generated code in this fixture`` program input =
+    let error = Assert.Throws<Exception>(fun () -> run program [input; "-o"; "generated-output"])
+    Assert.Equal("C compiler drivers may only compile an independent C or C++ source to an object", error.Message)
+
+[<Theory>]
+[<InlineData("generated.ll")>]
+[<InlineData("generated.bc")>]
+[<InlineData("-")>]
+[<InlineData("@arguments.rsp")>]
+let ``C compiler drivers cannot disguise generated input as a C compilation`` input =
+    let error = Assert.Throws<Exception>(fun () -> run "clang" ["-c"; input; "-o"; "output.o"])
+    Assert.Equal("C compiler drivers may only compile an independent C or C++ source to an object", error.Message)
+
+[<Fact>]
+let ``C compilation cannot include additional link inputs or response files`` () =
+    for arguments in
+        [["-c"; "foreign.c"; "-o"; "foreign.o"; "generated.bc"]
+         ["-c"; "foreign.c"; "-o"; "foreign.o"; "@arguments.rsp"]
+         ["-c"; "foreign.c"; "-o"; "executable"]] do
+        let error = Assert.Throws<Exception>(fun () -> run "clang" arguments)
+        Assert.Equal("C compiler drivers may only compile an independent C or C++ source to an object", error.Message)
+
+[<Fact>]
+let ``independent C and C++ object compilation is admitted`` () =
+    Assert.True(isIndependentCCompilation ["-c"; "foreign.c"; "-o"; "foreign.o"])
+    Assert.True(isIndependentCCompilation ["--target=x86_64-unknown-linux-gnu"; "-c"; "foreign.cpp"; "-o"; "foreign.o"])
 
 [<Fact>]
 let ``admitted signed and unsigned 32 and 64 bit carriers interoperate with C in both directions`` () =
@@ -199,6 +256,8 @@ let ``admitted signed and unsigned 32 and 64 bit carriers interoperate with C in
     Directory.CreateDirectory directory |> ignore
     try
         let mlir, llvm, c, executable = Path.Combine(directory, "input.mlir"), Path.Combine(directory, "output.ll"), Path.Combine(directory, "foreign.c"), Path.Combine(directory, "check")
+        let foreignObject = Path.Combine(directory, "foreign.o")
+        let foreignArchive = Path.Combine(directory, "libboundary_fixture.a")
         File.WriteAllText(mlir, Alex.Tests.Fixtures.requirePortableText witnessed.Text)
         BackEnd.LLVM.Lowering.lowerToLLVM mlir llvm context.TargetTripleOverride.Value (Some 64) |> good
         File.WriteAllText(c, """
@@ -219,7 +278,15 @@ int main(void) {
   return 0;
 }
         """)
-        run "clang" ["--target=" + context.TargetTripleOverride.Value; llvm; c; "-o"; executable]
+        // Compile the independent C side only. Composer's generated LLVM takes
+        // its normal opt-to-LLD route, including the explicit archive input.
+        run "clang" ["--target=" + context.TargetTripleOverride.Value; "-c"; c; "-o"; foreignObject]
+        run "llvm-ar" ["rcs"; foreignArchive; foreignObject]
+        let libraries = Set.ofList ["boundary_fixture"; "c"]
+        let archives = BackEnd.LLVM.Codegen.resolveArchives (Set.toList libraries) (Map.ofList ["boundary_fixture", foreignArchive]) |> good
+        let linkOptions = { NativeLinkOptions.Empty with Archives = archives }
+        BackEnd.LLVM.Codegen.compileToNative llvm executable context.TargetTripleOverride.Value
+            context.DeploymentMode libraries linkOptions None |> good |> ignore
         run executable []
     finally
         Directory.Delete(directory, true)
