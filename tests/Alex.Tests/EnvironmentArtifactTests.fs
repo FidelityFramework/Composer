@@ -148,6 +148,34 @@ let private snapshotInput = lazy (snapshotInputFor "module RuntimeSnapshotArtifa
 
 let private dynamicSnapshotInput = lazy (snapshotInputFor "module DynamicSnapshotWrite\nlet emit flag =\n    let n = if flag then 2 else 3\n    let input = Array.zeroCreate n\n    let text = String.fromBytes input\n    let result = Sys.write 1 text.Bytes text.Length\n    result\n[<EntryPoint>]\nlet main _ =\n    let first = emit true\n    let second = emit false\n    if first < 0 then 1 else if second < 0 then 1 else 0\n")
 
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``snapshot census admits only its exact validated copy`` dynamic =
+    let input = if dynamic then dynamicSnapshotInput.Value else snapshotInput.Value
+    let catalog = input.Catalog.Value
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let memory, boundary = revision.Emission.Memory, revision.Emission.Boundary
+    let copySite, copy = memory.ArrayCopies |> Map.toList |> List.exactlyOne
+    let sites = Snapshot.prepareSnapshot input |> Option.get |> Snapshot.snapshotSites
+    Assert.True(sites.Contains copySite)
+    let operations = Set.union (Set.ofSeq memory.Operations.Keys) (Set.ofSeq memory.ArrayCopies.Keys)
+    let counts = boundary.IntrinsicWrites.Values |> Seq.map _.Count |> Set.ofSeq
+    let extents = Set.ofSeq boundary.StringExtents.Keys
+    BackEnd.LLVM.ArtifactProof.validateMemoryExtentCensus operations extents counts sites false
+    // Probe an extra copy key only in the census input, without publishing a fabricated revision.
+    let extraCopy = NodeId -1
+    Assert.False(operations.Contains extraCopy)
+    let extra = Assert.Throws<InvalidOperationException>(fun () ->
+        BackEnd.LLVM.ArtifactProof.validateMemoryExtentCensus (Set.add extraCopy operations) extents counts sites false)
+    Assert.Contains("memory extents outside bounded writes", extra.Message)
+    // Replace only the selected source offset; the snapshot owner must reject the changed copy.
+    let changedMemory = { memory with ArrayCopies = memory.ArrayCopies.Add(copySite, { copy with SourceOffset = copy.Count }) }
+    let changedRevision = { revision with Emission = { revision.Emission with Memory = changedMemory } }
+    let changed = { input with Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness changedRevision } }
+    let changedCopy = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareSnapshot changed |> ignore)
+    Assert.Contains("zero-based", changedCopy.Message)
+
 // Same explicit local descriptor vocabulary as the source foreign-reference
 // controls. The actual generated custom archive is a separate integration gate.
 let private writableFixtureInputForSource transform hasResult withFd (fdLiteral: string) capacity count =

@@ -3583,7 +3583,7 @@ let private prepareStaticSnapshot (input: BackEndInput) : StaticSnapshotPlan opt
         expected.Add(MemRefOp.Store(value, target, indices, element, cellShape))
 
         let supported =
-            ResizeArray<NodeId>([ literal.Site; allocation.Site; snapshot.Site; read.Site; write.Site ])
+            ResizeArray<NodeId>([ literal.Site; allocation.Site; snapshot.Site; snapshot.Snapshot; read.Site; write.Site ])
 
         for KeyValue(site, operation) in memory.Operations do
             match operation with
@@ -3908,7 +3908,7 @@ let private prepareDynamicSnapshot (input: BackEndInput) =
         | _ when allowed.Contains site -> None
         | _ -> invalidOp "Dynamic snapshot contains an unrelated source memory operation.")
     let expected = arrayMemory @ indexMemory @ List.map snd accesses
-    let sites = Set.union allowed (accesses |> List.map fst |> Set.ofList)
+    let sites = Set.union allowed (accesses |> List.map fst |> Set.ofList) |> Set.add snapshot.Snapshot
     let actual = flat |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
     require (List.sort actual = List.sort expected) "Dynamic snapshot typed memory inventory changed."
     let loops = body |> List.indexed |> List.choose (fun (position, operation) -> match operation with MLIROp.SCFOp(SCFOp.While _) -> Some position | _ -> None)
