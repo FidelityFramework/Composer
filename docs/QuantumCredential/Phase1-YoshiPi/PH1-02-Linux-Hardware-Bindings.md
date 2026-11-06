@@ -494,4 +494,4 @@ With these bindings, the YoshiPi demo can:
 - [03_MLIR_Dialect_Strategy](./03_MLIR_Dialect_Strategy.md) - Compilation path and parallel execution
 - [05_PostQuantum_Architecture](./05_PostQuantum_Architecture.md) - PQC algorithms
 - [Architecture_Canonical](../Architecture_Canonical.md) - Platform binding pattern
-- Farscape docs (`~/repos/Farscape/docs/`) - Quotation-based binding architecture
+- [Farscape wiki](https://forge.spkez.dev/FidelityFramework/Farscape/wiki) - Quotation-based binding architecture

@@ -21,6 +21,10 @@ These are owner requirements for all work in this repository.
   repositories or retain a plugin until its callers are migrated.
 - Target-specific MLIR/LLVM transformations belong to the backend. They realize
   settled source contracts; they do not recover missing source semantics.
+- Compile and link Composer-generated LLVM through the canonical backend and
+  direct LLD path, including in native tests. Never use Clang as the driver for
+  generated LLVM IR or bitcode. Clang may compile independent C/C++ fixtures or
+  libraries to objects for static archives; that is not Alex's responsibility.
 - A failing gate never authorizes violating these boundaries. Expose the failure,
   repair the owning PSG contract and witness, and retain a discriminating test.
   Do not weaken an oracle to preserve an obsolete implementation.
