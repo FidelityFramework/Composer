@@ -127,7 +127,8 @@ let ``constructed string comparison retracts when admitted snapshot authority di
     Assert.Equal(graph.Edges.Length-1,changed.Edges.Length)
     match Clef.Compiler.PSGSaturation.SemanticGraph.BoundaryEmission.project changed with
     | Error failures ->
-        Assert.Contains(failures,fun failure -> failure.Reason.Contains("local string comparison"))
+        let failure = Assert.Single failures
+        Assert.Equal("BoundaryEmission: A local string borrow lost its exact source-published guarded read, snapshot copy or lifetime correspondence.", failure.Reason)
     | Ok _ -> failwith "A constructed comparison survived removal of its admitted snapshot authority."
     Publication.tryRead graph |> Result.defaultWith failwith |> ignore
 
