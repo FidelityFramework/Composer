@@ -884,16 +884,19 @@ let private exactScalarFixture kind seed directory =
             let ty, zero, second, expression, condition =
                 match kind with
                 | "unsigned" -> "int", "0", "2", "offset + value", "first 0 = " + seed
+                // One immutable local literal feeds every invocation: a legitimately shared constant.
+                | "shared" -> "int", "0", "2", "offset + value", "first shared = " + seed
                 | "narrow" -> "int", "0", "1073741824", "offset + value", "first 0 = " + seed
                 | "bool" -> "bool", "false", "false", "if offset then value else false", "first true"
                 | _ -> failwith "Unknown scalar fixture"
+            let argument, binding = if kind = "shared" then "shared", "    let shared = " + zero + "\n" else zero, ""
             "module ProgramClosures\nlet make (offset: " + ty + ") (unused: " + ty + ") =\n"
             + "    Console.writeln \"formed\"\n    fun (value: " + ty + ") -> " + expression + "\n"
             + "let first = make (" + seed + ") (Console.writeln \"unused\"; " + zero + ")\n"
             + "let second = make " + second + " " + zero + "\nlet alias = first\nlet unused = make " + zero + " " + zero + "\n"
-            + "[<EntryPoint>]\nlet main _ =\n    if " + condition + " then Console.writeln \"first\" else Console.writeln \"bad\"\n"
-            + "    if second " + zero + " = " + second + " then Console.writeln \"second\" else Console.writeln \"bad\"\n"
-            + "    if alias " + zero + " = (" + seed + ") then Console.writeln \"alias\" else Console.writeln \"bad\"\n    0\n"
+            + "[<EntryPoint>]\nlet main _ =\n" + binding + "    if " + condition + " then Console.writeln \"first\" else Console.writeln \"bad\"\n"
+            + "    if second " + argument + " = " + second + " then Console.writeln \"second\" else Console.writeln \"bad\"\n"
+            + "    if alias " + argument + " = (" + seed + ") then Console.writeln \"alias\" else Console.writeln \"bad\"\n    0\n"
     let project = Path.Combine(directory, "ProgramClosures.fidproj")
     File.WriteAllText(project, File.ReadAllText projectPath)
     File.WriteAllText(Path.Combine(directory, "ProgramClosures.clef"), source)
@@ -907,7 +910,7 @@ let private exactScalarFixture kind seed directory =
         | SettledSlot.Bool when kind = "bool" -> 1
         | other -> failwithf "Expected the source-owned copied scalar slot, got %A" other
     match kind with
-    | "unsigned" -> Assert.Equal(64, bits)
+    | "unsigned" | "shared" -> Assert.Equal(64, bits)
     | "narrow" -> Assert.Equal(32, bits)
     | "bool" -> Assert.Equal(1, bits)
     | "signed" -> () // Slot/call width consistency, not independent native width evidence.
@@ -916,7 +919,7 @@ let private exactScalarFixture kind seed directory =
         revision.Nodes.Values
         |> Seq.exists (fun node ->
             match kind, node.Kind with
-            | "unsigned", SemanticKind.Literal(NativeLiteral.UInt(value, _)) -> bigint value = expected
+            | ("unsigned" | "shared"), SemanticKind.Literal(NativeLiteral.UInt(value, _)) -> bigint value = expected
             | ("signed" | "narrow"), SemanticKind.Literal(NativeLiteral.Int(value, _)) -> bigint value = expected
             | "bool", SemanticKind.Literal(NativeLiteral.Bool true) -> true
             | _ -> false)
@@ -949,10 +952,10 @@ let private exactScalarFixture kind seed directory =
     input
 
 let private exactScalarLowered =
-    [ "unsigned", "18446744073709551612"; "signed", "-4"; "bool", "true" ]
+    [ "unsigned", "18446744073709551612"; "signed", "-4"; "bool", "true"; "narrow", "-4"; "shared", "18446744073709551612" ]
     |> List.map (fun (kind, seed) ->
         kind, lazy (
-            let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts/consti-scalar", kind))
+            let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts/consti-scalar", kind, Guid.NewGuid().ToString("N")))
             let input = exactScalarFixture kind seed directory
             let _, proof = compile input directory
             input, Snapshot.prepare input |> Option.get, directory, proof))
@@ -962,12 +965,133 @@ let private exactScalarLowered =
 [<InlineData("unsigned")>]
 [<InlineData("signed")>]
 [<InlineData("bool")>]
+[<InlineData("narrow")>]
+[<InlineData("shared")>]
 let ``source scalar correspondence retains exact signed and unsigned native representatives`` kind =
     let _, plan, _, proof = exactScalarLowered[kind].Value
-    let expected = match kind with "unsigned" -> 18446744073709551612I | "signed" -> -4I | _ -> 1I
+    let expected = match kind with "unsigned" | "shared" -> 18446744073709551612I | "signed" | "narrow" -> -4I | _ -> 1I
     Assert.Contains(Snapshot.calls plan, fun call -> call.Scalar = expected)
     let actual = Snapshot.verifyBitcode (Path.Combine(proof, "link-input.bc")) plan |> good
     Assert.Contains(actual.Calls, fun call -> call.Scalar = expected)
+
+/// A literal bound once by an immutable local alias feeds every invocation in the entry
+/// body: one producer, three verified consumers. The admitted family keeps shared use;
+/// it refuses a second producer or any other mention of the constant.
+[<Fact>]
+let ``shared literal actual keeps one producer across its verified calls`` () =
+    let input, plan, _, _ = exactScalarLowered["shared"].Value
+    let revision = Alex.Correspondence.graph input.Catalog.Value.Scope
+    let layout = revision.Codata.EnvironmentLayouts.Values |> Assert.Single
+    let implementationSymbol = Alex.CodeGeneration.CallableSymbols.tryBinding revision layout.Implementation |> Option.get
+    let invocations = Snapshot.calls plan |> List.filter (fun call -> call.Callee = implementationSymbol)
+    Assert.Equal(3, invocations.Length)
+    Assert.All(invocations, fun call -> Assert.Equal(0I, call.Scalar); Assert.Equal(8, call.Bits))
+    let literal =
+        revision.Emission.Callable.Calls.Values
+        |> Seq.filter (fun call -> call.Implementation = layout.Implementation)
+        |> Seq.map (fun call -> List.zip call.Parameters call.Arguments |> List.pick (fun ((_, _, formal), actual) -> if formal <> layout.Formal then Some(revision.Emission.Callable.AliasTargets[actual]) else None))
+        |> Seq.distinct |> Assert.Single
+    Assert.Equal(SemanticKind.Literal(NativeLiteral.Int(0L, NTUKind.NTUint(NTUWidth.Resolved WidthDimension.Register))), revision.Nodes[literal].Kind)
+    let constant = Alex.Traversal.Values.value literal (Alex.Traversal.Values.Family - 1)
+    let entry = invocations |> List.map _.Function |> List.distinct |> Assert.Single
+    let body =
+        input.Catalog.Value.Units |> List.collect _.Definitions |> List.pick (fun row ->
+            match row.Operation with
+            | MLIROp.FuncOp(FuncDef(name, _, _, body, _)) when name = entry -> Some body
+            | _ -> None)
+    Assert.Equal(1, body |> List.filter (function MLIROp.ArithOp(ArithOp.ConstI(result, _, _)) -> result = constant | _ -> false) |> List.length)
+    Assert.Equal(3, body |> List.filter (function MLIROp.FuncOp(FuncCall(_, _, arguments)) -> arguments |> List.exists (fun argument -> argument.SSA = constant) | _ -> false) |> List.length)
+
+/// The shared fixture's one constant has exactly three verified consumers, the
+/// implementation calls in the entry body. Each control adds one typed mention of that
+/// constant to the module operations and to the catalog definition: a fourth consumer the
+/// verifier never checks, or a second definition of the same value at another width. The
+/// per-call observer still finds its unique carrier-typed constant, so only the inventory
+/// over every position that mentions the constant can refuse. The exact-duplicate control
+/// marks the boundary: an identical second `arith.constant` is refused by the per-call
+/// unique-constant requirement before the inventory runs.
+[<Theory>]
+[<InlineData("shared-extra-consumer", "Scalar constant is defined or used outside its exact extension or call.")>]
+[<InlineData("shared-second-producer", "Scalar constant is defined or used outside its exact extension or call.")>]
+[<InlineData("shared-duplicate-producer", "This bounded lowering observer requires the source call's concrete scalar constant.")>]
+let ``shared literal correspondence refuses another producer or consumer of its constant`` (defect: string, reason: string) =
+    let original, plan, _, _ = exactScalarLowered["shared"].Value
+    let revision = Alex.Correspondence.graph original.Catalog.Value.Scope
+    let layout = revision.Codata.EnvironmentLayouts.Values |> Assert.Single
+    let implementationSymbol = Alex.CodeGeneration.CallableSymbols.tryBinding revision layout.Implementation |> Option.get
+    let invocations = Snapshot.calls plan |> List.filter (fun call -> call.Callee = implementationSymbol)
+    Assert.Equal(3, invocations.Length)
+    let entry = invocations |> List.map _.Function |> List.distinct |> Assert.Single
+    let literal =
+        revision.Emission.Callable.Calls.Values
+        |> Seq.filter (fun call -> call.Implementation = layout.Implementation)
+        |> Seq.map (fun call -> List.zip call.Parameters call.Arguments |> List.pick (fun ((_, _, formal), actual) -> if formal <> layout.Formal then Some(revision.Emission.Callable.AliasTargets[actual]) else None))
+        |> Seq.distinct |> Assert.Single
+    let constant = Alex.Traversal.Values.value literal (Alex.Traversal.Values.Family - 1)
+    let narrowType, wideType = TInt(IntWidth 8), TInt(IntWidth 64)
+    let producer = MLIROp.ArithOp(ArithOp.ConstI(constant, 0I, narrowType))
+    let consumes = function
+        | MLIROp.FuncOp(FuncCall(_, callee, arguments)) -> callee = implementationSymbol && arguments |> List.exists (fun argument -> argument.SSA = constant)
+        | _ -> false
+    let mutable reached = 0
+    // `altered` rewrites the module operations and the catalog definitions through the
+    // catalog constructor, which admits typed operations nested in a body; both copies of
+    // the entry definition must change.
+    let inEntry edit =
+        altered original (fun operation ->
+            match operation with
+            | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) when name = entry ->
+                Assert.Equal(1, body |> List.filter ((=) producer) |> List.length)
+                Assert.Equal(3, body |> List.filter consumes |> List.length)
+                reached <- reached + 1
+                MLIROp.FuncOp(FuncDef(name, parameters, results, edit body, visibility))
+            | operation -> operation)
+    let after predicate operation (body: MLIROp list) = List.insertAt (List.findIndexBack predicate body + 1) operation body
+    let changed =
+        match defect with
+        | "shared-extra-consumer" ->
+            // A fourth well-typed reader of the shared constant, after its last verified call.
+            inEntry (after consumes (MLIROp.ArithOp(ArithOp.ExtUI(Alex.Traversal.Values.value literal 302, constant, narrowType, wideType))))
+        | "shared-second-producer" ->
+            // The same value defined again under the same name at the field width, right after
+            // its producer: invisible to the per-call carrier-typed constant count.
+            inEntry (after ((=) producer) (MLIROp.ArithOp(ArithOp.ConstI(constant, 0I, wideType))))
+        | "shared-duplicate-producer" ->
+            // An identical second constant: counted, and refused, by the per-call requirement.
+            inEntry (after ((=) producer) producer)
+        | other -> failwithf "Unknown shared constant mutation: %s" other
+    Assert.Equal(2, reached)
+    let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepare changed |> ignore)
+    Assert.Contains(reason, refusal.Message)
+
+/// `EnvironmentArtifacts` pins constants and meet values by walking the typed operation
+/// value for every SSA it mentions and refusing any container it does not understand.
+/// This enumerates the current portable operation vocabulary by reflection and checks that
+/// every reachable field type is one the walk understands: SSA names, text, numbers,
+/// enumerations, unions, records, tuples, sequences and key/value pairs. A new container
+/// kind fails here before it could hide an SSA from the walk.
+[<Fact>]
+let ``scalar correspondence walk covers the complete portable operation vocabulary`` () =
+    let visited = System.Collections.Generic.HashSet<Type>()
+    let unknown = ResizeArray<string>()
+    let sequences = [ typedefof<list<_>>; typedefof<option<_>>; typedefof<Set<_>>; typedefof<Map<_, _>>; typedefof<System.Collections.Generic.KeyValuePair<_, _>>; typedefof<seq<_>> ]
+    let rec visit (ty: Type) (path: string) =
+        if visited.Add ty then
+            if ty = typeof<SSA> || ty = typeof<string> || ty.IsPrimitive || ty.IsEnum || ty = typeof<bigint> || ty = typeof<decimal> then ()
+            elif ty.IsArray then visit (ty.GetElementType()) (path + "[]")
+            elif ty.IsGenericType && List.contains (ty.GetGenericTypeDefinition()) sequences then
+                for argument in ty.GetGenericArguments() do visit argument (path + "<" + argument.Name + ">")
+            elif FSharp.Reflection.FSharpType.IsUnion ty then
+                for case in FSharp.Reflection.FSharpType.GetUnionCases ty do
+                    for field in case.GetFields() do visit field.PropertyType (path + "." + case.Name + "." + field.Name)
+            elif FSharp.Reflection.FSharpType.IsRecord ty then
+                for field in FSharp.Reflection.FSharpType.GetRecordFields ty do visit field.PropertyType (path + "." + field.Name)
+            elif FSharp.Reflection.FSharpType.IsTuple ty then
+                for element in FSharp.Reflection.FSharpType.GetTupleElements ty do visit element (path + "*")
+            else unknown.Add(sprintf "%s at %s" ty.FullName path)
+    visit typeof<MLIROp> "MLIROp"
+    Assert.True(visited.Count > 50, sprintf "The vocabulary walk reached only %d types" visited.Count)
+    Assert.Empty unknown
 
 [<Fact>]
 let ``source scalar correspondence refuses a different declared native width`` () =
@@ -1000,6 +1124,224 @@ let ``high scalar correspondence refuses a changed actual or source value`` defe
     match Snapshot.verifyBitcode checkedPath checkedPlan with
     | Error reason -> Assert.Contains("Lowered invocation changed its allocation, descriptor component or scalar actual.", reason)
     | Ok _ -> failwith "Changed scalar retained its source correspondence"
+
+/// The unsigned fixture holds its literal 2 narrower (i8) than the copied scalar
+/// formal (i64): CCS publishes one widening meet for that call and operand, and
+/// Alex transcribes it as the extension the call reads. Each control changes one
+/// published or emitted fact of that meet; the verifier must name the refusal.
+[<Theory>]
+[<InlineData("meet-missing", "Scalar actual carrier differs from its formal width without a published meet.")>]
+[<InlineData("meet-consumer", "Published scalar meet names a different consumer or operand.")>]
+[<InlineData("meet-width", "Published scalar meet does not widen the scalar actual to its exact formal width.")>]
+[<InlineData("meet-from", "Published scalar meet does not start at the actual's published carrier.")>]
+[<InlineData("meet-truncate", "Published scalar meet is not an integer extension.")>]
+[<InlineData("meet-signed", "Call lost its exact source-published scalar extension.")>]
+[<InlineData("extension-source", "Call lost its exact source-published scalar extension.")>]
+[<InlineData("extension-width", "Call lost its exact source-published scalar extension.")>]
+[<InlineData("extension-after-call", "Scalar extension does not precede its call.")>]
+[<InlineData("constant-width", "This bounded lowering observer requires the source call's concrete scalar constant.")>]
+[<InlineData("negative-unsigned", "Scalar extension does not preserve the exact source literal.")>]
+[<InlineData("no-meet-direct", "Scalar actual carrier differs from its formal width without a published meet.")>]
+[<InlineData("implementation-formal-width", "Implementation formals differ from their source-published carriers.")>]
+[<InlineData("duplicate-producer", "Scalar extension value is defined or used outside its exact call.")>]
+[<InlineData("extra-consumer", "Scalar extension value is defined or used outside its exact call.")>]
+[<InlineData("constant-after-extension", "Scalar constant does not precede its extension or call.")>]
+[<InlineData("raw-use-body", "Checked body holds opaque MLIR text; only typed portable operations are admitted.")>]
+[<InlineData("raw-use-nested", "Checked body holds opaque MLIR text; only typed portable operations are admitted.")>]
+let ``source scalar meet correspondence refuses a changed published meet or extension`` (defect: string, reason: string) =
+    let original, plan, _, _ = exactScalarLowered["unsigned"].Value
+    let catalog = original.Catalog.Value
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let call = Snapshot.calls plan |> List.filter (fun call -> call.Scalar = 2I) |> Assert.Single
+    let site = call.Site
+    let meet = revision.Codata.Meets[site] |> Assert.Single
+    Assert.Equal(MeetKind.ExtendUnsigned, meet.Adapt)
+    Assert.Equal((8, 64), (meet.From, meet.To))
+    let operand = meet.Operand
+    let adapted = Alex.Traversal.Values.meetValue site 0
+    let constant = Alex.Traversal.Values.value operand (Alex.Traversal.Values.Family - 1)
+    let narrowType, wideType = TInt(IntWidth 8), TInt(IntWidth 64)
+    let extension = MLIROp.ArithOp(ArithOp.ExtUI(adapted, constant, narrowType, wideType))
+    let callOf (results: Val list) = results |> List.exists (fun result -> result.SSA = Alex.Traversal.Values.value site 0)
+    // The implementation lambda's own scalar formal: published as physical component 1
+    // with an i8 carrier, which is what LambdaWitness emits its second parameter from.
+    let layout = revision.Codata.EnvironmentLayouts.Values |> Assert.Single
+    let implementationSymbol = Alex.CodeGeneration.CallableSymbols.tryBinding revision layout.Implementation |> Option.get
+    let scalarFormal, implementationBody =
+        match revision.Nodes[layout.Implementation].Kind with
+        | SemanticKind.Lambda(parameters, body, _, _, _) ->
+            parameters |> List.map (fun (_, _, id) -> id) |> List.filter ((<>) layout.Formal) |> Assert.Single, body
+        | other -> failwithf "Expected the implementation lambda, got %A" other
+    Assert.Equal<int list>([1], revision.Emission.Callable.Arguments[layout.Implementation][scalarFormal])
+    Assert.Equal(narrowType, Alex.CodeGeneration.TypeMapping.valueTypeAt revision scalarFormal)
+    let implementationActuals =
+        revision.Emission.Callable.Calls.Values
+        |> Seq.filter (fun call -> call.Implementation = layout.Implementation)
+        |> Seq.map (fun call ->
+            List.zip call.Parameters call.Arguments
+            |> List.pick (fun ((_, _, formal), actual) -> if formal = scalarFormal then Some(Alex.Traversal.Values.value actual (Alex.Traversal.Values.Family - 1)) else None))
+        |> Set.ofSeq
+    Assert.Equal(3, implementationActuals.Count)
+    let implementationExtension = Alex.Traversal.Values.meetValue implementationBody 0
+    let withScope revision (input: BackEndInput) =
+        { input with Catalog = Some { input.Catalog.Value with Scope = Alex.Correspondence.beginWholeGraphWitness revision } }
+    let withMeets meets = withScope { revision with Codata = { revision.Codata with Meets = meets } } original
+    let withMeet changed = withMeets (revision.Codata.Meets.Add(site, [changed]))
+    let mutable reached = 0
+    let counting change operation =
+        let next = change operation
+        if next <> operation then reached <- reached + 1
+        next
+    let rewritten change = altered original (counting change)
+    // Opaque text nested in a function body is refused by the catalog constructor
+    // (`Core.WitnessArtifacts.createWithProof`: "nested definition has no module-unit
+    // ownership"), which `altered` goes through. A direct record copy of the catalog
+    // bypasses that constructor, so these controls rewrite the module operations and
+    // the catalog definitions themselves; the verifier must refuse without that barrier.
+    let rewrittenDirectly change =
+        let change = counting change
+        let rec rewrite operation =
+            match operation with
+            | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) ->
+                change (MLIROp.FuncOp(FuncDef(name, parameters, results, List.map rewrite body, visibility)))
+            | MLIROp.SCFOp(SCFOp.If(condition, yes, no, result)) ->
+                change (MLIROp.SCFOp(SCFOp.If(condition, List.map rewrite yes, Option.map (List.map rewrite) no, result)))
+            | other -> change other
+        let units = catalog.Units |> List.map (fun unit ->
+            { unit with Definitions = unit.Definitions |> List.map (fun row -> { row with Operation = rewrite row.Operation })
+                        Operations = List.map rewrite unit.Operations })
+        { original with Operations = List.map rewrite original.Operations; Catalog = Some { catalog with Units = units } }
+    let changed =
+        match defect with
+        | "meet-missing" -> withMeets (revision.Codata.Meets.Remove site)
+        | "meet-consumer" -> withMeet { meet with Consumer = NodeId(-1) }
+        | "meet-width" -> withMeet { meet with To = 32 }
+        | "meet-from" -> withMeet { meet with From = 16 }
+        | "meet-truncate" -> withMeet { meet with Adapt = MeetKind.Truncate }
+        | "meet-signed" -> withMeet { meet with Adapt = MeetKind.ExtendSigned }
+        | "extension-source" ->
+            rewritten (fun operation ->
+                if operation = extension then MLIROp.ArithOp(ArithOp.ExtUI(adapted, Alex.Traversal.Values.value operand 0, TInt(IntWidth 8), TInt(IntWidth 64)))
+                else operation)
+        | "extension-width" ->
+            rewritten (fun operation ->
+                if operation = extension then MLIROp.ArithOp(ArithOp.ExtUI(adapted, constant, TInt(IntWidth 16), TInt(IntWidth 64)))
+                else operation)
+        | "extension-after-call" ->
+            rewritten (function
+                | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) when List.contains extension body ->
+                    let without = body |> List.filter ((<>) extension)
+                    let position = without |> List.findIndex (function
+                        | MLIROp.FuncOp(FuncCall(results, _, _)) -> results |> List.exists (fun result -> result.SSA = Alex.Traversal.Values.value site 0)
+                        | _ -> false)
+                    MLIROp.FuncOp(FuncDef(name, parameters, results, List.insertAt (position + 1) extension without, visibility))
+                | operation -> operation)
+        | "constant-width" ->
+            rewritten (function
+                | MLIROp.ArithOp(ArithOp.ConstI(result, value, TInt(IntWidth 8))) when result = constant -> MLIROp.ArithOp(ArithOp.ConstI(result, value, TInt(IntWidth 64)))
+                | operation -> operation)
+        | "negative-unsigned" ->
+            // The published literal and its constant both become -2 while the meet still
+            // extends unsigned: the exact number would not survive that extension.
+            let node = revision.Nodes[operand]
+            let kind =
+                match node.Kind with
+                | SemanticKind.Literal(NativeLiteral.Int(2L, native)) -> SemanticKind.Literal(NativeLiteral.Int(-2L, native))
+                | other -> failwithf "Expected the literal 2 at the meet operand, got %A" other
+            rewritten (function
+                | MLIROp.ArithOp(ArithOp.ConstI(result, value, ty)) when result = constant && value = 2I -> MLIROp.ArithOp(ArithOp.ConstI(result, -2I, ty))
+                | operation -> operation)
+            |> withScope { revision with Nodes = revision.Nodes.Add(operand, { node with Kind = kind }) }
+        | "no-meet-direct" ->
+            // Coherent emission without the meet: the literal's constant and the call read
+            // i64 directly, while the source still publishes the literal's carrier as i8.
+            rewritten (function
+                | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) when List.contains extension body ->
+                    MLIROp.FuncOp(FuncDef(name, parameters, results, body |> List.filter ((<>) extension), visibility))
+                | MLIROp.FuncOp(FuncCall(results, callee, arguments)) when callOf results ->
+                    MLIROp.FuncOp(FuncCall(results, callee, arguments |> List.map (fun argument -> if argument.SSA = adapted then { SSA = constant; Type = wideType } else argument)))
+                | MLIROp.ArithOp(ArithOp.ConstI(result, value, ty)) when result = constant && ty = narrowType -> MLIROp.ArithOp(ArithOp.ConstI(result, value, wideType))
+                | operation -> operation)
+            |> withScope { revision with Codata = { revision.Codata with Meets = revision.Codata.Meets.Remove site } }
+        | "implementation-formal-width" ->
+            // The implementation's second formal, every invocation and every function type
+            // agree on i64, and the body reads the formal directly; the source still
+            // publishes the formal's carrier as i8.
+            let rec retype ty =
+                match ty with
+                | TFunc(parameters, results) -> TFunc(parameters |> List.map (fun parameter -> if parameter = narrowType then wideType else retype parameter), List.map retype results)
+                | other -> other
+            let revalue (value: Val) = { value with Type = retype value.Type }
+            rewritten (function
+                | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) when name = implementationSymbol ->
+                    let widened = body |> List.choose (function
+                        | MLIROp.ArithOp(ArithOp.ExtUI(result, Arg 1, _, _)) when result = implementationExtension -> None
+                        | MLIROp.ArithOp(ArithOp.AddI(result, left, right, ty)) when right = implementationExtension -> Some(MLIROp.ArithOp(ArithOp.AddI(result, left, Arg 1, ty)))
+                        | operation -> Some operation)
+                    MLIROp.FuncOp(FuncDef(name, parameters |> List.map (fun (ssa, ty) -> ssa, (if ssa = Arg 1 then wideType else ty)), List.map retype results, widened, visibility))
+                | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) ->
+                    MLIROp.FuncOp(FuncDef(name, parameters, List.map retype results, body, visibility))
+                | MLIROp.FuncOp(FuncCall(results, callee, arguments)) ->
+                    MLIROp.FuncOp(FuncCall(List.map revalue results, callee, arguments |> List.map (fun argument -> if implementationActuals.Contains argument.SSA then { argument with Type = wideType } else revalue argument)))
+                | MLIROp.FuncOp(FuncConstant(ssa, symbol, ty)) -> MLIROp.FuncOp(FuncConstant(ssa, symbol, retype ty))
+                | MLIROp.FuncOp(Return values) -> MLIROp.FuncOp(Return(List.map revalue values))
+                | MLIROp.ArithOp(ArithOp.ConstI(result, value, ty)) when implementationActuals.Contains result && ty = narrowType -> MLIROp.ArithOp(ArithOp.ConstI(result, value, wideType))
+                | operation -> operation)
+        | "duplicate-producer" ->
+            // A second operation also defines the meet value, before the exact extension.
+            rewritten (function
+                | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) when List.contains extension body ->
+                    let position = body |> List.findIndex ((=) extension)
+                    MLIROp.FuncOp(FuncDef(name, parameters, results, List.insertAt position (MLIROp.ArithOp(ArithOp.ConstI(adapted, 2I, wideType))) body, visibility))
+                | operation -> operation)
+        | "extra-consumer" ->
+            // The meet value is also read after the call, by a well-typed truncation.
+            rewritten (function
+                | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) when List.contains extension body ->
+                    let position = body |> List.findIndex (function MLIROp.FuncOp(FuncCall(results, _, _)) -> callOf results | _ -> false)
+                    let extra = MLIROp.ArithOp(ArithOp.TruncI(Alex.Traversal.Values.value site 300, adapted, wideType, narrowType))
+                    MLIROp.FuncOp(FuncDef(name, parameters, results, List.insertAt (position + 1) extra body, visibility))
+                | operation -> operation)
+        | "constant-after-extension" ->
+            rewritten (function
+                | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) when List.contains extension body ->
+                    let literal = body |> List.find (function MLIROp.ArithOp(ArithOp.ConstI(result, _, _)) -> result = constant | _ -> false)
+                    let without = body |> List.filter ((<>) literal)
+                    let position = without |> List.findIndex ((=) extension)
+                    MLIROp.FuncOp(FuncDef(name, parameters, results, List.insertAt (position + 1) literal without, visibility))
+                | operation -> operation)
+        | "raw-use-body" ->
+            // Opaque text reads the meet value after the call: invisible to a typed walk
+            // unless the walk refuses opaque text in a checked body.
+            let raw = MLIROp.RawMLIR(sprintf "%s = arith.trunci %s : i64 to i8" (Alex.Dialects.Core.Serialize.ssaToString (Alex.Traversal.Values.value site 300)) (Alex.Dialects.Core.Serialize.ssaToString adapted))
+            rewrittenDirectly (function
+                | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) when List.contains extension body ->
+                    let position = body |> List.findIndex (function MLIROp.FuncOp(FuncCall(results, _, _)) -> callOf results | _ -> false)
+                    MLIROp.FuncOp(FuncDef(name, parameters, results, List.insertAt (position + 1) raw body, visibility))
+                | operation -> operation)
+        | "raw-use-nested" ->
+            // The same opaque text hidden inside an scf.if region of the entry body, where the
+            // implementation calls read their constants.
+            let entrySymbol = Alex.CodeGeneration.CallableSymbols.tryBinding revision revision.Emission.Storage.Startup.Value.SourceLambda |> Option.get
+            let shared = implementationActuals |> Seq.head
+            let raw = MLIROp.RawMLIR(sprintf "%s = arith.extui %s : i8 to i64" (Alex.Dialects.Core.Serialize.ssaToString (Alex.Traversal.Values.value site 301)) (Alex.Dialects.Core.Serialize.ssaToString shared))
+            rewrittenDirectly (function
+                | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) when name = entrySymbol ->
+                    let mutable nested = false
+                    let body = body |> List.map (function
+                        | MLIROp.SCFOp(SCFOp.If(condition, yes, no, result)) when not nested ->
+                            nested <- true
+                            MLIROp.SCFOp(SCFOp.If(condition, List.insertAt 0 raw yes, no, result))
+                        | operation -> operation)
+                    Assert.True(nested, "The entry body must hold an scf.if region to hide the text in")
+                    MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility))
+                | operation -> operation)
+        | other -> failwithf "Unknown scalar meet mutation: %s" other
+    let publishedOnly = Set.ofList [ "meet-missing"; "meet-consumer"; "meet-width"; "meet-from"; "meet-truncate"; "meet-signed" ]
+    if not (publishedOnly.Contains defect) then
+        Assert.True(reached >= 2, sprintf "Module and catalog definition must both be rewritten; reached %d" reached)
+    let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepare changed |> ignore)
+    Assert.Contains(reason, refusal.Message)
 
 [<Fact>]
 let ``high scalar receipt remains an exact number and old int64 readers refuse it`` () =

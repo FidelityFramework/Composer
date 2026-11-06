@@ -20,10 +20,9 @@ type Fixture = {
 /// They establish its physical-signature/environment checks while final Codata
 /// is being constructed. They are not a fully prepared source publication:
 /// declaration, residence and native execution admission are separate gates.
-let fixture captured =
+let private fixtureWithEnvironmentType captured environmentType =
     let builder = NodeBuilder()
     let sourceType = NativeType.TFun(Types.boolType, Types.boolType)
-    let environmentType = Types.mkArrayType Types.uint8Type
     let formal = builder.Create(SemanticKind.PatternBinding "environment", environmentType, dummyRange)
     let argument = builder.Create(SemanticKind.PatternBinding "argument", Types.boolType, dummyRange)
     let capture = builder.Create(SemanticKind.Literal(NativeLiteral.Bool true), Types.boolType, dummyRange)
@@ -65,13 +64,25 @@ let fixture captured =
     // The source projection must be usable while final Codata is being built.
     let unpublished = { raw with Codata = lazy (failwith "Premature Codata force") }
     let carriers, residuals = Carriers.settle inputs unpublished
-    Assert.Empty residuals
     let graph =
         { raw with Codata = lazy { raw.Codata.Value with
                                       CallableCarriers = carriers; KnownCallables = inputs.Known
                                       EnvironmentLayouts = inputs.Layouts; EnvironmentOrigins = inputs.Origins } }
     ({ Graph = graph; Inputs = inputs; Owner = owner.Id; Alias = alias.Id; Other = other.Id
-       Implementation = implementation.Id; Formal = formal.Id } : Fixture)
+       Implementation = implementation.Id; Formal = formal.Id } : Fixture), residuals
+
+let fixture captured =
+    let value, residuals = fixtureWithEnvironmentType captured Types.internalStorageType
+    Assert.Empty residuals
+    value
+
+[<Fact>]
+let ``source carrier refuses an array-typed environment`` () =
+    let value, residuals = fixtureWithEnvironmentType true (Types.mkArrayType Types.uint8Type)
+    Assert.False(value.Graph.Codata.Value.CallableCarriers.ContainsKey value.Alias)
+    Assert.Contains(residuals, fun residual ->
+        residual.Occurrence = value.Alias
+        && residual.Reason = "Callable environment is not the settled nonempty environment at this occurrence and its first formal.")
 
 [<Fact>]
 let ``source carrier keeps declared physical formals and distinct actual occurrences`` () =
@@ -97,7 +108,7 @@ let ``source carrier rejects changed signature and environment participants`` de
         match defect, implementation.Kind with
         | "environment-last", SemanticKind.Lambda(parameters, body, captures, enclosing, context) ->
             let parameters = List.rev parameters
-            let ty = NativeType.TFun(Types.boolType, NativeType.TFun(Types.mkArrayType Types.uint8Type, Types.boolType))
+            let ty = NativeType.TFun(Types.boolType, NativeType.TFun(Types.internalStorageType, Types.boolType))
             let changed = { implementation with Kind = SemanticKind.Lambda(parameters, body, captures, enclosing, context); Type = ty }
             { fixture.Graph with Nodes = fixture.Graph.Nodes.Add(implementation.Id, changed) }, fixture.Inputs
         | "foreign-origin", _ -> fixture.Graph, { fixture.Inputs with Origins = fixture.Inputs.Origins.Add(fixture.Alias, fixture.Implementation) }

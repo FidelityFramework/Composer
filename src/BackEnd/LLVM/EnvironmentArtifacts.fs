@@ -13,6 +13,39 @@ let private require condition reason = if not condition then invalidOp ("Environ
 let private only reason = function [value] -> value | _ -> invalidOp ("Environment artifact correspondence: " + reason)
 let private need reason = Option.defaultWith (fun () -> invalidOp ("Environment artifact correspondence: " + reason))
 
+// Every SSA name an operation mentions, as a result or an operand, read from the typed
+// operation value itself (nested regions included); no operation text is parsed. It pins
+// a value to its exact producer and consumer positions within one emitted body. The walk
+// fails closed: opaque MLIR text (`RawMLIR`) can name any SSA invisibly and is refused in
+// a checked body, and a value of a kind the walk does not understand is refused rather
+// than skipped. Leaves are SSA names, text, numbers and enumerations; containers are
+// unions, records, tuples, sequences and key/value pairs.
+let rec private mentions (value: obj) : SSA list =
+    match value with
+    | null -> []
+    | :? SSA as ssa -> [ssa]
+    | :? MLIROp as operation when (match operation with MLIROp.RawMLIR _ -> true | _ -> false) ->
+        invalidOp "Environment artifact correspondence: Checked body holds opaque MLIR text; only typed portable operations are admitted."
+    | :? string -> []
+    | :? System.Collections.IEnumerable as items -> [ for item in items -> mentions item ] |> List.concat
+    | _ ->
+        let ty = value.GetType()
+        if ty.IsPrimitive || ty.IsEnum || ty = typeof<bigint> || ty = typeof<decimal> then []
+        elif FSharp.Reflection.FSharpType.IsUnion ty then FSharp.Reflection.FSharpValue.GetUnionFields(value, ty) |> snd |> Array.toList |> List.collect mentions
+        elif FSharp.Reflection.FSharpType.IsRecord ty then FSharp.Reflection.FSharpValue.GetRecordFields value |> Array.toList |> List.collect mentions
+        elif FSharp.Reflection.FSharpType.IsTuple ty then FSharp.Reflection.FSharpValue.GetTupleFields value |> Array.toList |> List.collect mentions
+        elif ty.IsGenericType && ty.GetGenericTypeDefinition() = typedefof<System.Collections.Generic.KeyValuePair<_, _>> then
+            [ ty.GetProperty("Key").GetValue value; ty.GetProperty("Value").GetValue value ] |> List.collect mentions
+        else invalidOp (sprintf "Environment artifact correspondence: Checked body holds a value of type %s outside the typed operation vocabulary." ty.FullName)
+
+/// The positions in `body` of every operation that mentions `name`.
+let private positionsMentioning (body: MLIROp list) name =
+    body |> List.indexed |> List.filter (fun (_, operation) -> List.contains name (mentions operation)) |> List.map fst
+
+/// Every operation of an inspected body, nested regions included, must be typed portable
+/// vocabulary; the walk refuses opaque text and unknown containers.
+let private requireTyped (body: MLIROp list) = for operation in body do mentions operation |> ignore
+
 // Compare the source integer with the signed observation at its declared width.
 let private integerMatches bits (expected: bigint) = function
     | EnvironmentLLVM.Integer(width, observed) when width = bits ->
@@ -1209,12 +1242,31 @@ let prepare (input: BackEndInput) : Plan option =
     let symbol id = Alex.CodeGeneration.CallableSymbols.tryBinding graph id |> need "Source callable lacks its published symbol."
     let implementationSymbol = symbol layout.Implementation
     let _, implementationOwner, implementationParameters, _, implementationBody = definition implementationSymbol
+    requireTyped implementationBody
     let formal owner id =
         publication.Callable.Arguments.TryFind owner |> Option.bind (Map.tryFind id)
         |> need "Source formal lacks physical components." |> only "Unsupported multi-component source formal."
     let environmentFormal = formal implementationOwner layout.Formal
     require (environmentFormal = 0 && (implementationParameters |> List.tryHead |> Option.exists (fun (_, ty) -> ty = envType)))
         "Implementation environment is not its exact leading formal."
+    // The invocation scalar is the implementation lambda's other source formal. Its
+    // physical component (Callable.Arguments) and carrier (the occurrence representation
+    // LambdaWitness emits the parameter from) are published; the emitted parameter list
+    // must realize them, it is never the authority for them.
+    let scalarFormal =
+        match nodes[layout.Implementation].Kind with
+        | SemanticKind.Lambda(parameters, _, _, _, _) ->
+            parameters |> List.map (fun (_, _, id) -> id) |> List.filter ((<>) layout.Formal)
+            |> only "Only one scalar invocation formal beside the environment is admitted."
+        | _ -> invalidOp "Environment artifact correspondence: Implementation is not its source lambda."
+    require (formal implementationOwner scalarFormal = 1) "Implementation scalar formal is not its exact second physical component."
+    let implementationScalarType = Alex.CodeGeneration.TypeMapping.valueTypeAt graph scalarFormal
+    let implementationScalarBits =
+        match implementationScalarType with
+        | TInt(IntWidth width) when width > 0 && width <= 64 -> width
+        | _ -> invalidOp "Environment artifact correspondence: The invocation scalar formal exceeds the bounded integer/Boolean observer."
+    require ((implementationParameters |> List.map snd) = [envType; implementationScalarType])
+        "Implementation formals differ from their source-published carriers."
     let reservations = publication.Storage.EnvironmentReservations
     let objects = input.WritableStorage |> List.map (fun (name, entry) ->
         let allocation = match entry.Identity with ProgramStorageIdentity.Allocation id -> id | _ -> invalidOp "Environment artifact correspondence: Binding-slot storage requires a separate correspondence."
@@ -1285,6 +1337,7 @@ let prepare (input: BackEndInput) : Plan option =
     let constructor = objects |> List.map _.Constructor |> List.distinct |> only "Factory constructors differ."
     let factorySymbol = symbol factory
     let _, factoryOwner, factoryParameters, _, factoryBody = definition factorySymbol
+    requireTyped factoryBody
     let destination = graph.Codata.EnvironmentDestinations[constructor]
     let destinationFormal = formal factoryOwner destination
     let source =
@@ -1332,16 +1385,68 @@ let prepare (input: BackEndInput) : Plan option =
     let callFacts = ResizeArray<Call>()
     let startupSymbol = startup.Symbol
     let _, startupOwner, _, _, startupBody = definition startupSymbol
+    requireTyped startupBody
     let scalarName owner id = Names.resultOf Alex.Target.TargetPlatform.CPU graph [owner] id
-    let exactCall site target owner body environment scalar =
+    // Each verified call's scalar constant, keyed by its body and name: one literal may feed
+    // several verified calls through an immutable local alias, which is checked after all
+    // calls are known.
+    let constantUses = ResizeArray<(string * SSA) * (MLIROp list * int * int)>()
+    // A scalar actual reaches its formal at the formal's width. Its published carrier
+    // (the occurrence representation Alex emits the constant at) either already has that
+    // width, or CCS publishes one meet for this call and operand (Codata.Meets) that Alex
+    // transcribes (PSGCombinators.adaptOperand). Both are read here, never inferred: a
+    // missing, foreign, narrowing or lossy meet, a constant at another width, or any other
+    // producer or consumer of the constant and the meet value is a refusal.
+    let exactCall symbol site target owner body environment scalar formalBits =
+        let formalType = TInt(IntWidth formalBits)
         let matching = body |> List.indexed |> List.choose (fun (position, operation) ->
             match operation with
             | MLIROp.FuncOp(FuncCall(results, callee, arguments)) when results |> List.exists (fun result -> result.SSA = Names.value site 0) -> Some(position, callee, arguments)
             | _ -> None)
         let position, callee, arguments = matching |> only "Source call has no unique physical occurrence."
-        require (callee = target && arguments = [{ SSA = environment; Type = envType }; { SSA = scalarName owner scalar; Type = scalarType }])
+        let constant = scalarName owner scalar
+        let carrier = Alex.CodeGeneration.TypeMapping.valueTypeAt graph scalar
+        let published = Alex.Traversal.TransferTypes.meetFor graph site scalar
+        let actual, consumer =
+            match published with
+            | None ->
+                require (carrier = formalType) "Scalar actual carrier differs from its formal width without a published meet."
+                constant, position
+            | Some(meet, adapted) ->
+                require (meet.Consumer = site && meet.Operand = scalar) "Published scalar meet names a different consumer or operand."
+                require (meet.To = formalBits && meet.From > 0 && meet.From < meet.To) "Published scalar meet does not widen the scalar actual to its exact formal width."
+                require (carrier = TInt(IntWidth meet.From)) "Published scalar meet does not start at the actual's published carrier."
+                let extension =
+                    match meet.Adapt with
+                    | MeetKind.ExtendUnsigned -> ArithOp.ExtUI(adapted, constant, carrier, formalType)
+                    | MeetKind.ExtendSigned -> ArithOp.ExtSI(adapted, constant, carrier, formalType)
+                    | _ -> invalidOp "Environment artifact correspondence: Published scalar meet is not an integer extension."
+                let extensionPosition =
+                    body |> List.indexed |> List.filter (fun (_, operation) -> operation = MLIROp.ArithOp extension) |> List.map fst
+                    |> only "Call lost its exact source-published scalar extension."
+                require (extensionPosition < position) "Scalar extension does not precede its call."
+                require (positionsMentioning body adapted = [extensionPosition; position])
+                    "Scalar extension value is defined or used outside its exact call."
+                adapted, extensionPosition
+        require (callee = target && arguments = [{ SSA = environment; Type = envType }; { SSA = actual; Type = formalType }])
             "Call substituted its environment instance or copied scalar operand."
-        let value = body |> List.choose (function MLIROp.ArithOp(ArithOp.ConstI(result, value, ty)) when result = scalarName owner scalar && ty = scalarType -> Some value | _ -> None) |> only "This bounded lowering observer requires the source call's concrete scalar constant."
+        let constantPosition, value =
+            body |> List.indexed |> List.choose (function
+                | index, MLIROp.ArithOp(ArithOp.ConstI(result, value, ty)) when result = constant && ty = carrier -> Some(index, value)
+                | _ -> None)
+            |> only "This bounded lowering observer requires the source call's concrete scalar constant."
+        require (constantPosition < consumer) "Scalar constant does not precede its extension or call."
+        constantUses.Add((symbol, constant), (body, constantPosition, consumer))
+        match published with
+        | Some(meet, _) ->
+            let bound exponent = System.Numerics.BigInteger.Pow(2I, exponent)
+            let preserved =
+                match meet.Adapt with
+                | MeetKind.ExtendUnsigned -> value >= 0I && value < bound meet.From
+                | MeetKind.ExtendSigned -> value >= -(bound (meet.From - 1)) && value < bound (meet.From - 1)
+                | _ -> false
+            require preserved "Scalar extension does not preserve the exact source literal."
+        | None -> ()
         let literal = publication.Callable.AliasTargets.TryFind scalar |> need "Scalar actual lacks its source endpoint."
         require (match nodes[literal].Kind with
                  | SemanticKind.Literal(NativeLiteral.Int(expected, _)) -> slot.Field.Slot <> SettledSlot.Bool && value = bigint expected
@@ -1354,7 +1459,7 @@ let prepare (input: BackEndInput) : Plan option =
         expectMemory startupBody operation
         let call = publication.Callable.Calls.TryFind object.Call |> need "Factory invocation lacks its source call projection."
         let scalar = List.zip call.Parameters call.Arguments |> List.choose (fun ((_, _, parameter), actual) -> if parameter = source then Some actual else None) |> only "Factory source call does not retain its copied scalar actual."
-        let position, value = exactCall object.Call factorySymbol startupOwner startupBody (Names.value object.Allocation 0) scalar
+        let position, value = exactCall startupSymbol object.Call factorySymbol startupOwner startupBody (Names.value object.Allocation 0) scalar bits
         initializationPositions.Add(object.Ordinal, position)
         callFacts.Add { Site = object.Call; Function = startupSymbol; Position = position; Callee = factorySymbol; Object = object.Symbol; Extent = layout.Bytes; Scalar = value; Bits = bits }
     for bindingKey, orderAccount in orderRows do
@@ -1402,15 +1507,25 @@ let prepare (input: BackEndInput) : Plan option =
     let programReads = observedReads |> Seq.filter (fun row -> row.Phase = startup.Initializers.Length) |> Seq.toList
     for read in programReads do
         let _, owner, _, _, body = definition read.Function
+        requireTyped body
         let actualCalls = publication.Callable.Calls.Values |> Seq.filter (fun call ->
             call.Implementation = layout.Implementation &&
             (call.Arguments |> List.exists (fun argument -> match nodes[argument].Kind with SemanticKind.EnvironmentReference source -> source = read.Use | _ -> false))) |> Seq.toList
         let call = actualCalls |> only "Environment read requires one exact source invocation."
-        let scalar = List.zip call.Parameters call.Arguments |> List.filter (fun ((_, _, formal), _) -> formal <> layout.Formal) |> List.map snd |> only "Only one scalar invocation argument is currently supported."
-        let position, value = exactCall call.Site implementationSymbol owner body (Names.value read.Use 0) scalar
+        let scalar = List.zip call.Parameters call.Arguments |> List.filter (fun ((_, _, formal), _) -> formal = scalarFormal) |> List.map snd |> only "Only one scalar invocation argument is currently supported."
+        let position, value = exactCall read.Function call.Site implementationSymbol owner body (Names.value read.Use 0) scalar implementationScalarBits
         let instance = publication.Callable.ProgramInstances[read.Binding]
         let object = objects |> List.find (fun object -> instance.Allocation = Some object.Allocation)
-        callFacts.Add { Site = call.Site; Function = read.Function; Position = position; Callee = implementationSymbol; Object = object.Symbol; Extent = layout.Bytes; Scalar = value; Bits = bits }
+        callFacts.Add { Site = call.Site; Function = read.Function; Position = position; Callee = implementationSymbol; Object = object.Symbol; Extent = layout.Bytes; Scalar = value; Bits = implementationScalarBits }
+    // A shared literal constant still has exactly one producer, placed before every verified
+    // consumer, and no other mention in its body.
+    for (_, constant), uses in constantUses |> Seq.groupBy fst do
+        let uses = uses |> Seq.map snd |> List.ofSeq
+        let body, _, _ = uses.Head
+        let producer = uses |> List.map (fun (_, producer, _) -> producer) |> List.distinct |> only "Scalar constant has more than one producer."
+        let consumers = uses |> List.map (fun (_, _, consumer) -> consumer) |> List.sort
+        require (positionsMentioning body constant = producer :: consumers)
+            "Scalar constant is defined or used outside its exact extension or call."
     let allowedCalls = callFacts |> Seq.map _.Site |> Set.ofSeq
     let environmentCalls = publication.Callable.Calls.Values |> Seq.filter (fun call -> call.Implementation = layout.Implementation || call.Implementation = factory) |> Seq.map _.Site |> Set.ofSeq
     require (allowedCalls = environmentCalls) "A callable environment has an unpaired or escaping invocation."

@@ -118,7 +118,32 @@ let ``actual registry witnesses source string extents through callable forms`` f
     let memory = Publication.tryMemory graph |> Result.defaultWith failwith
     let extents = memory.Operations.Values |> Seq.choose (function MemoryWitnessOperation.BufferExtent extent -> Some extent | _ -> None) |> Seq.toList
     Assert.NotEmpty extents
-    Assert.Contains(extents,fun extent -> extent.Extent.StaticOrigins.IsEmpty)
+    let expectedOrigins =
+        if form = "curried" then Map.empty
+        else
+            let yes, no =
+                graph.Nodes.Values |> Seq.choose (fun node ->
+                    match node.Kind with
+                    | SemanticKind.IfThenElse(_, yes, Some no) when Types.isStringType node.Type -> Some(yes, no)
+                    | _ -> None) |> Assert.Single
+            Assert.Equal(SemanticKind.Literal(NativeLiteral.String "a\000b"), graph.Nodes[yes].Kind)
+            Assert.Equal(SemanticKind.Literal(NativeLiteral.String "longer"), graph.Nodes[no].Kind)
+            Map.ofList [yes, 3I; no, 6I]
+    Assert.Contains(extents, fun extent -> extent.Extent.StaticOrigins = expectedOrigins)
+    for extent in extents do
+        Assert.Equal(extent.Source, extent.Extent.Source)
+        let descriptor = extent.Extent.ExtentSource
+        if form = "curried" then
+            // Pin today's fallback without excluding future complete lineage.
+            Assert.Equal(extent.Source, descriptor)
+            match graph.Nodes[descriptor].Kind with
+            | SemanticKind.VarRef _ -> ()
+            | other -> failwithf "Expected a curried descriptor reference, got %A" other
+        else
+            Assert.DoesNotContain(descriptor, expectedOrigins.Keys)
+            match graph.Nodes[descriptor].Kind, graph.Nodes[extent.Source].Kind with
+            | SemanticKind.PatternBinding _, SemanticKind.VarRef(_, Some target) -> Assert.Equal(descriptor, target)
+            | other -> failwithf "Expected a formal descriptor and its reference, got %A" other
     let revision = Fixtures.publish graph
     let proof = Core.ProofDispatch.dischargeSource revision None |> Result.defaultWith failwith
     let witnessed,_ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some proof) |> Result.defaultWith failwith

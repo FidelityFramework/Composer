@@ -2,7 +2,13 @@ module Alex.Tests.CallableAggregateSourceTests
 
 open Xunit
 open Alex.Dialects.Core.Types
+open Alex.CodeGeneration.TypeMapping
+open Alex.Traversal.TransferTypes
 open Alex.Tests.Fixtures
+
+module SourceGraph = Clef.Compiler.PSGSaturation.SemanticGraph.Types
+module SourcePlacement = Clef.Compiler.PSGSaturation.SemanticGraph.Placement
+module SourceRange = Clef.Compiler.PSGSaturation.SemanticGraph.RangeAnalysis
 
 // Inspect the emitted operation tree, including both selection arms. No
 // source graph owner is rerun to obtain these witness results.
@@ -50,7 +56,35 @@ let input () : Result<bool -> bool, bool> = Ok first
 [<EntryPoint>]
 let main _ = if Result.defaultValue fallback (input ()) true then 0 else 1
 """
-    let revision = checkScalarProgram source "stored-callable-witness.clef" |> publish
+    let graph = checkScalarProgram source "stored-callable-witness.clef"
+    if not record then
+        let tag =
+            graph.Nodes.Values
+            |> Seq.filter (fun node ->
+                node.IsReachable &&
+                match node.Kind with SourceGraph.SemanticKind.DUGetTag _ -> true | _ -> false)
+            |> Seq.exactlyOne
+        let unionType =
+            match tag.Kind with
+            | SourceGraph.SemanticKind.DUGetTag(_, ty) -> ty
+            | other -> failwithf "Expected a DU tag read, got %A" other
+        let tagBits =
+            SourcePlacement.tryUnionTagBits graph unionType
+            |> Option.defaultWith (fun () -> failwith "The union discriminant was not settled")
+        let targetBits = SourceRange.heldWidth graph tag.Id |> Option.get
+        Assert.True(targetBits > tagBits, "This source must exercise a tag widening")
+        let meet =
+            graph.Codata.Value.Meets[tag.Id]
+            |> List.filter (fun value -> value.Operand = tag.Id)
+            |> List.exactlyOne
+        Assert.Equal(tagBits, meet.From)
+        Assert.Equal(targetBits, meet.To)
+        Assert.Equal(SourceGraph.MeetKind.ExtendUnsigned, meet.Adapt)
+        let refreshed = Clef.Compiler.PSGSaturation.SemanticGraph.Meets.renewUnionTagReads graph.Platform graph
+        Assert.Same(graph, refreshed)
+        let unsettled = { graph with Layouts = lazy Map.empty }
+        Assert.True(SourcePlacement.tryUnionTagBits unsettled unionType |> Option.isNone)
+    let revision = publish graph
     Assert.Empty(Fidelity.PSG.Integrity.check revision)
     let rows = revision.Emission.Callable.AggregateValues.Values |> Seq.collect id |> Seq.toList
     Assert.NotEmpty rows
@@ -59,10 +93,50 @@ let main _ = if Result.defaultValue fallback (input ()) true then 0 else 1
     for row in rows do Assert.Equal(0, row.Bytes)
     let witnessed =
         match Alex.Generation.generate {Revision = revision; Target = Alex.Target.CPU; LinkedLibraries = Set.empty} with
-        | Ok witnessed -> witnessed
-        | Error refusal -> failwithf "Aggregate source witnessing refused: %s" refusal.Reason
+        | Result.Ok witnessed -> witnessed
+        | Result.Error refusal -> failwithf "Aggregate source witnessing refused: %s" refusal.Reason
     mlirOpt ["--verify-each"] (Alex.Tests.Fixtures.requirePortableText witnessed.Text) |> ignore
     let emitted = operations witnessed.Operations
+    if not record then
+        let tag =
+            revision.Nodes.Values
+            |> Seq.filter (fun node ->
+                node.IsReachable &&
+                match node.Kind with Fidelity.PSG.SemanticKind.DUGetTag _ -> true | _ -> false)
+            |> Seq.exactlyOne
+        let meet, result = Alex.Traversal.TransferTypes.meetFor revision tag.Id tag.Id |> Option.get
+        Assert.Equal(8, meet.From)
+        Assert.Equal(32, meet.To)
+        Assert.Contains(emitted, fun operation ->
+            match operation with
+            | MLIROp.ArithOp(ArithOp.ExtUI(actual, _, TInt(IntWidth 8), TInt(IntWidth 32))) -> actual = result
+            | _ -> false)
+        let sourceId =
+            match tag.Kind with
+            | Fidelity.PSG.SemanticKind.DUGetTag(sourceId, _) -> sourceId
+            | other -> failwithf "Expected a DU tag read, got %A" other
+        let carrier = valueTypeAt revision sourceId
+        let witnessTag graph =
+            try
+                let position = Alex.Traversal.PSGZipper.create graph tag.Id |> Option.get
+                let pattern = Alex.Patterns.DUPatterns.pBuildDUGetTag tag.Id (Arg 0) carrier
+                match matchAt pattern position 64 (MLIRAccumulator.empty ()) with
+                | Result.Ok _ -> Result.Ok ()
+                | Result.Error reason -> Result.Error reason
+            with error -> Result.Error error.Message
+        let withoutMeet =
+            { revision with Codata = { revision.Codata with Meets = revision.Codata.Meets.Remove tag.Id } }
+        match witnessTag withoutMeet with
+        | Result.Error reason -> Assert.Contains("source-published carrier", reason)
+        | Result.Ok () -> failwith "The tag witness accepted a missing widening meet."
+        let changed =
+            revision.Codata.Meets[tag.Id]
+            |> List.map (fun item -> if item.Operand = tag.Id then { item with From = item.From + 1 } else item)
+        let wrongFrom =
+            { revision with Codata = { revision.Codata with Meets = revision.Codata.Meets.Add(tag.Id, changed) } }
+        match witnessTag wrongFrom with
+        | Result.Error reason -> Assert.Contains("adaptOperand", reason)
+        | Result.Ok () -> failwith "The tag witness accepted a meet with the wrong source width."
     let construction =
         rows |> List.filter (fun row -> row.Operation = Fidelity.PSG.CallableAggregateOperation.Construct)
         |> Assert.Single
