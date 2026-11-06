@@ -230,6 +230,11 @@ let ``declaration scope is witnessed once independently of runtime reachability`
               Assert.NotEqual(declarationScope, node.Id)
               { InlineOps = []; TopLevelOps = []; Result = TRVoid } }
     let accumulator = MLIRAccumulator.empty ()
+    let missingScope = MLIRAccumulator.empty ()
+    runAllNanopasses [scopeWitness] graph (Fixtures.coeffects graph 64) missingScope (ref (ScopeContext.root ())) (ref Set.empty)
+    let firstError = missingScope.Errors |> List.rev |> List.head
+    Assert.Equal("Witness result capture requires the existing witness run scope", firstError.Message)
+    accumulator.WitnessScope <- Some (Alex.Correspondence.beginWholeGraphWitness graph)
     let root = ref (ScopeContext.root ())
     let visited = ref Set.empty
     runAllNanopasses [scopeWitness] graph (Fixtures.coeffects graph 64) accumulator root visited
