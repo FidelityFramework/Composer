@@ -255,8 +255,15 @@ let ``validated lazy code is globally observed once while formations remain loca
             Assert.Empty refusal.Witnessed
     else
         let graph = settleDemand original |> publish
+        accumulator.WitnessScope <- Some (Alex.Correspondence.beginWholeGraphWitness graph)
         let ownerContext = graph.SourceReadings.Contexts.TryFind owner |> require "Missing formation contexts" |> Assert.Single
         let position = Zipper.createAt graph owner ownerContext |> require "Missing declared formation occurrence"
+        let missingScope = MLIRAccumulator.empty ()
+        let missingContext = context graph position missingScope
+        Alex.Traversal.NanopassArchitecture.visitAllNodes observer missingContext position.Focus missingContext.TraversalVisited
+        let firstError = missingScope.Errors |> List.rev |> List.head
+        Assert.Equal("Witness result capture requires the existing witness run scope", firstError.Message)
+        observations.Clear()
         Assert.Contains(thunk, graph.Emission.Storage.DefinitionOnlyThunks)
         let thunkOrdinal = position.Focus.Children |> List.findIndex ((=) thunk)
         let children = graph.SourceReadings.Children.TryFind owner |> require "Missing formation child dispositions"
@@ -271,7 +278,7 @@ let ``validated lazy code is globally observed once while formations remain loca
         for _ in [1; 2] do
             let ctx = { context graph position accumulator with GlobalVisited = globalVisited }
             Alex.Traversal.NanopassArchitecture.visitAllNodes observer ctx position.Focus ctx.TraversalVisited
+        Assert.Empty accumulator.Errors
         Assert.Equal(2, observations |> Seq.filter ((=) owner) |> Seq.length)
         Assert.Equal(1, observations |> Seq.filter ((=) thunk) |> Seq.length)
-        Assert.Empty accumulator.Errors
         Assert.Empty accumulator.AllOps
