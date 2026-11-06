@@ -279,7 +279,7 @@ let compileToNative llvmPath outputPath targetTriple deploymentMode externLibrar
     compileToNativeWithStorage llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu []
 
 /// A region's target object and the exact realized bitcode that produced it.
-/// Keeping both permits a fresh combined-module proof without repeating llc.
+/// Keeping both permits a fresh combined-module proof without repeating code generation.
 type ObjectFiles = { ObjectPath: string; BitcodePath: string }
 
 let compileToObjectWithImmutable owner (llvmPath: string) (objectPath: string) targetTriple cpu storage pool immutable =
@@ -290,9 +290,12 @@ let compileToObjectWithImmutable owner (llvmPath: string) (objectPath: string) t
             let bitcode = Path.ChangeExtension(llvmPath, ".bc")
             run owner "opt" ["-mtriple=" + targetTriple; "-passes=no-op-module"; llvmPath; "-o"; bitcode]
             |> Result.bind (fun () -> StorageCommitment.realizeBitcodeWithOwnedObjects owner bitcode plans pool immutable)
+            // LLD's LTO step is the only code generator on every route (ledger
+            // BACKEND-ROUTE): a relocatable link of the realized bitcode yields the
+            // region object with the same relocation model the hosted link uses.
             |> Result.bind (fun () ->
-                run owner "llc" (["-filetype=obj"; "-O=0"; "-relocation-model=pic"; "-mtriple=" + targetTriple]
-                           @ (cpu |> Option.map (fun value -> ["-mcpu=" + value]) |> Option.defaultValue [])
+                run owner "ld.lld" (["-r"; "--lto-O0"; "--lto-CGO0"]
+                           @ (cpu |> Option.map (fun value -> ["--plugin-opt=mcpu=" + value]) |> Option.defaultValue [])
                            @ [bitcode; "-o"; objectPath]))
             |> Result.map (fun () -> { ObjectPath = objectPath; BitcodePath = bitcode })
     with error -> Error ("Region object generation failed: " + error.Message)

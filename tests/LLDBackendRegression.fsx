@@ -36,7 +36,7 @@ let invoke program =
 let build name target mode (text: string) options =
     let source, output = Path.Combine(directory, name + ".ll"), Path.Combine(directory, name)
     File.WriteAllText(source, text)
-    compileToNative source output target mode Set.empty options, output
+    compileToNative source output target mode Set.empty options None, output
 let succeed = function Ok () -> () | Error message -> failwith message
 let reject (result, _) = match result with Error _ -> () | Ok () -> failwith "Expected link refusal"
 let host = "x86_64-unknown-linux-gnu"

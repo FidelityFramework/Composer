@@ -73,7 +73,7 @@ let internal canReuse key (proofs: ProofConsumption list) (previous: ObjectRecei
 
 let private tools () =
     let paths = Environment.GetEnvironmentVariable("PATH") |> Option.ofObj |> Option.defaultValue "" |> _.Split(Path.PathSeparator)
-    ["mlir-opt"; "mlir-translate"; "opt"; "llc"; "llvm-link"; "ld.lld"]
+    ["mlir-opt"; "mlir-translate"; "opt"; "llvm-link"; "ld.lld"]
     |> List.map (fun name ->
         let executable = paths |> Array.map (fun directory -> Path.Combine(directory, name)) |> Array.tryFind File.Exists
                          |> Option.defaultWith (fun () -> failwith ("Required region tool missing: " + name))
@@ -215,7 +215,7 @@ let private implementation (prior: State option) (input: BackEndInput) (context:
                    "combinedBitcode", J.text combined; "combinedBitcodeSha256", J.text combinedHash
                    "linkedObjects", J.list object objects; "retired", J.list J.text retired
                    "artifact", J.text outputPath; "artifactSha256", J.text (fileHash outputPath)
-                   "assumption", J.text "Exact region bitcode-to-object llc invocation and content identities; LLVM lowering/code generation trusted as in the full backend; no instruction equivalence theorem" ]
+                   "assumption", J.text "Exact region bitcode-to-object ld.lld -r invocation and content identities; LLVM lowering/code generation trusted as in the full backend; no instruction equivalence theorem" ]
         |> J.pretty |> fun json -> File.WriteAllText(manifest, json)
         Ok { Artifact = artifact; State = { Objects = objects |> List.map (fun row -> row.Identity, row) |> Map.ofList }
              Objects = objects; Compiled = objects |> List.filter (fun row -> not row.Reused) |> List.map _.Identity

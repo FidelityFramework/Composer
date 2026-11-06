@@ -318,7 +318,7 @@ module private CallableTransport =
     let fixture captured =
         let builder = NodeBuilder()
         let ty = NativeType.TFun(Types.boolType, Types.boolType)
-        let envTy = Types.mkArrayType Types.uint8Type
+        let envTy = Types.internalStorageType
         let formal = builder.Create(SemanticKind.PatternBinding "environment", envTy, dummyRange)
         let argument = builder.Create(SemanticKind.PatternBinding "value", Types.boolType, dummyRange)
         let result = builder.Create(SemanticKind.VarRef("value", Some argument.Id), Types.boolType, dummyRange)
@@ -436,7 +436,7 @@ module private MutableClosure =
         let raw = builder.BuildWithPlatform([], platform)
         let carriers, residuals = Carriers.settle { Layouts = Map.empty; Origins = Map.empty; Known = Map.empty; Contracts = Map.empty } raw
         Assert.Empty residuals
-        let storage = Storage.settle Carriers.sourceType Carriers.valueShape carriers Map.empty raw
+        let storage = Storage.settle Carriers.sourceType Carriers.valueShape Clef.Compiler.PSGSaturation.SemanticGraph.RangeAnalysis.selectedConvention carriers Map.empty raw
         Assert.Empty storage.Residuals
         let codata =
             { raw.Codata.Value with
