@@ -85,4 +85,3 @@ deps/
 !/build/
 !/build/WitnessArchitecture.targets
 **/helpers
-docs/QC_Demo/scripts/deliberate_sample.py

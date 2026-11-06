@@ -3,15 +3,15 @@
 ## Language Coverage Checkpoints
 
 When continuing language/compiler work, read the latest entries in
-`docs/Language_Coverage_Waypoints.md` and their referenced contracts alongside
+[Language_Coverage_Waypoints](https://forge.spkez.dev/FidelityFramework/Composer/wiki/Language_Coverage_Waypoints) and their referenced contracts alongside
 the roadmap. Keep that record current at each completed checkpoint: concrete
 scope, validation results, companion repository revisions, and the next unsettled
 contract. Distinguish pending implementation from tested behavior so later
 sessions can resume from the recorded state.
 
 The Clef specification governs language semantics. Current implementation
-summaries are [Architecture_Canonical.md](docs/Architecture_Canonical.md),
-[Alex_Architecture_Overview.md](docs/Alex_Architecture_Overview.md), and the
+summaries are [Architecture_Canonical.md](https://forge.spkez.dev/FidelityFramework/Composer/wiki/Architecture_Canonical),
+[Alex_Architecture_Overview.md](https://forge.spkez.dev/FidelityFramework/Composer/wiki/Alex_Architecture_Overview), and the
 [Baker contract](../clef/docs/fidelity/Baker_Saturation_Architecture.md). Historical
 FCS overlay, parallel-witness and SSA-preassignment sketches are not instructions
 for current work. M-01 admission/evidence transport remains planned.
@@ -65,7 +65,7 @@ Apply the architectural constraints before presenting alternatives:
 
 The compiler bootstrap is implemented in F#. That implementation language is not
 Clef's execution model. In the planned
-[workbench](docs/Interactive_Compiler_Workbench.md), FSI may inspect and exercise
+[workbench](https://forge.spkez.dev/FidelityFramework/Composer/wiki/Interactive_Compiler_Workbench), FSI may inspect and exercise
 compiler functions; accepted Clef behavior still traverses the real compiler and
 native gates. A hot patch requires saved-source rebuild and fresh-session replay
 before acceptance. Ordinary build/test fallback remains available.
@@ -115,7 +115,7 @@ witness traversals or reentrant compilation: target selection and registration
 still include process-global mutable state.
 
 Flat/thin MLIR retains admitted structured operations, regions and block
-arguments. [M-01](docs/PRDs/M-01-DialectAdmission.md) governs expression family ×
+arguments. [M-01](https://forge.spkez.dev/FidelityFramework/Composer/wiki/PRDs-M-01-DialectAdmission) governs expression family ×
 platform/backend profile × witness form; it is not a blanket five-dialect support
 claim. The current post-witness middle-end pass collects declarations. General
 fact/proof transport and reconciliation of existing target paths remain planned.
@@ -143,13 +143,13 @@ fact/proof transport and reconciliation of existing target paths remain planned.
 |---|---|
 | [Clef specification](../clef-lang-spec/README.md) | Language and representation authority. |
 | [Baker architecture](../clef/docs/fidelity/Baker_Saturation_Architecture.md) | Ingredients/Recipes, graph construction and saturation boundary. |
-| [Closure settlement contract](docs/Closure_Settlement_Contract.md) | Capture, invocation, residence and separate callable operand obligations across Baker and Alex. |
-| [CCS architecture](docs/CCS_Architecture.md) | Compiler service and graph facts. |
-| [Alex overview](docs/Alex_Architecture_Overview.md) | Context, traversal, physical expression and current evidence limits. |
-| [Thin Middle End](docs/Thin_Middle_End_Design.md) | Semantic/witness/backend boundary. |
-| [M-01](docs/PRDs/M-01-DialectAdmission.md) | Planned admission and information-transport work. |
-| [LLVM backend](docs/LLVM_Backend.md) | Direct LLVM/LLD ELF path and runtime inputs. |
-| [Workbench](docs/Interactive_Compiler_Workbench.md) | Planned resident host and native REPL bridge. |
+| [Closure settlement contract](https://forge.spkez.dev/FidelityFramework/Composer/wiki/Closure_Settlement_Contract) | Capture, invocation, residence and separate callable operand obligations across Baker and Alex. |
+| [CCS architecture](https://forge.spkez.dev/FidelityFramework/Composer/wiki/CCS_Architecture) | Compiler service and graph facts. |
+| [Alex overview](https://forge.spkez.dev/FidelityFramework/Composer/wiki/Alex_Architecture_Overview) | Context, traversal, physical expression and current evidence limits. |
+| [Thin Middle End](https://forge.spkez.dev/FidelityFramework/Composer/wiki/Thin_Middle_End_Design) | Semantic/witness/backend boundary. |
+| [M-01](https://forge.spkez.dev/FidelityFramework/Composer/wiki/PRDs-M-01-DialectAdmission) | Planned admission and information-transport work. |
+| [LLVM backend](https://forge.spkez.dev/FidelityFramework/Composer/wiki/LLVM_Backend) | Direct LLVM/LLD ELF path and runtime inputs. |
+| [Workbench](https://forge.spkez.dev/FidelityFramework/Composer/wiki/Interactive_Compiler_Workbench) | Planned resident host and native REPL bridge. |
 
 | Current file | Purpose |
 |---|---|
@@ -215,7 +215,7 @@ application writes to shared files are not isolated. From the repository root,
 run `dotnet build tests/Infrastructure/ProcessHost/ProcessHost.fsproj` before
 running `dotnet fsi tests/regression/ParallelRunnerTests.fsx` for the .NET-only
 scheduler/process-isolation gates.
-Follow the [regression check policy](docs/Regression_Check_Policy.md): each step
+Follow the [regression check policy](https://forge.spkez.dev/FidelityFramework/Composer/wiki/Regression_Check_Policy): each step
 runs focused source/graph, proof, editor, Alex and native checks as appropriate
 to the changed semantics. Add neighboring controls when shared contracts or
 unexpected results warrant them. Run the full relevant suites at major
