@@ -2928,6 +2928,37 @@ module CallableCellCorrespondence =
                      refusal (fun () -> Snapshot.prepareCallableCells changed))
 
     [<Fact>]
+    let ``program callable cell refuses an order account that omits a published use`` () =
+        // A consistently reconstructed account: the omitted read's use and phase rows, its
+        // constraint nodes and its phase in the proof formula are all withdrawn together,
+        // so only the exact-use correspondence can notice the omission.
+        let revision, input, plan = cell ()
+        let storage = revision.Emission.Callable.MutableStorage[plan.Binding]
+        let order = revision.Emission.Storage.ProgramInitializationOrders[plan.Binding]
+        let omitted = storage.Reads |> Set.minElement
+        let participants =
+            order.Participants |> List.filter (fun p ->
+                not ((p.Role = ParticipantRole.InitializationUse || p.Role = ParticipantRole.InitializationPhase) && p.Group = omitted))
+        let proof = revision.CurrentClaims[order.Claim]
+        let phases = participants |> List.filter (fun p -> p.Role = ParticipantRole.InitializationPhase) |> List.map (fun p -> p.Ordinal)
+        let reduced =
+            match proof.Body with
+            | ObligationBody.ProgramInitializationOrder(initializer, count, _) -> { proof with Body = ObligationBody.ProgramInitializationOrder(initializer, count, phases) }
+            | _ -> failwith "The cell's order claim is not an initialization-order formula."
+        let changed =
+            { revision with
+                CurrentClaims = revision.CurrentClaims.Add(order.Claim, reduced)
+                Obligations = revision.Obligations |> List.map (fun info -> if info = proof then reduced else info)
+                ObligationSources = revision.ObligationSources.Add(order.Claim, [participants |> List.map (fun p -> p.Node)])
+                Emission =
+                    { revision.Emission with
+                        Storage =
+                            { revision.Emission.Storage with
+                                ProgramInitializationOrders = revision.Emission.Storage.ProgramInitializationOrders.Add(plan.Binding, { order with Participants = participants }) } } }
+        Assert.Equal("Callable cell artifact correspondence: The cell's order account does not name exactly its published reads and write destinations.",
+                     refusal (fun () -> Snapshot.prepareCallableCells (withRevision input changed)))
+
+    [<Fact>]
     let ``writable storage outside every correspondence stays unclaimed`` () =
         let revision, _, plan = cell ()
         let scalar = { plan.Entry with Shape = ProgramStorageShape.Scalar SettledSlot.Bool }

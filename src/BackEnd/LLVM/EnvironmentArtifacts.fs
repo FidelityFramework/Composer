@@ -1301,9 +1301,14 @@ let prepareCallableCells (input: BackEndInput) : CallableCellPlan list =
             "The cell's order proof has missing, duplicated or stale constraints."
         let uses = role ParticipantRole.InitializationUse
         let phases = role ParticipantRole.InitializationPhase
-        check (uses |> List.forall (fun u ->
-                   u.Group = u.Node && (storage.Reads.Contains u.Node || storage.Writes |> List.exists (fun w -> w.Destination = u.Node))))
-            "An ordered use is not a published read or write of the cell."
+        // The order account names exactly the cell's published uses: every read and every
+        // write destination, each once. A use left out of the account is never ordered.
+        let publishedUses = Set.union storage.Reads (storage.Writes |> List.map (fun w -> w.Destination) |> Set.ofList)
+        let orderedUses = uses |> List.map (fun u -> u.Node)
+        check (uses |> List.forall (fun u -> u.Group = u.Node)
+               && orderedUses.Length = (List.distinct orderedUses).Length
+               && Set.ofList orderedUses = publishedUses)
+            "The cell's order account does not name exactly its published reads and write destinations."
         check ((phases |> List.map (fun p -> p.Group) |> List.sort) = (uses |> List.map (fun u -> u.Node) |> List.sort)
                && phases |> List.forall (fun p -> initialization.Ordinal < p.Ordinal && p.Ordinal <= startup.Initializers.Length))
             "A cell use is not ordered after its initialization."
