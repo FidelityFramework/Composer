@@ -1192,15 +1192,156 @@ let verifyOptionalEntriesBitcode path callbacks absences =
 let verifyClosedCallbackBitcode path plans = verifyOptionalEntriesBitcode path plans [] |> Result.map fst
 let verifyOptionalAbsenceBitcode path plans = verifyOptionalEntriesBitcode path [] plans |> Result.map snd
 
-/// Absence of writable source objects does not admit stack/cell environments.
-/// Their operations remain outside the enclosing artifact inventory.
-let prepare (input: BackEndInput) : Plan option =
-    if input.WritableStorage.IsEmpty || (input.WritableStorage |> List.forall (fun (_, entry) -> match entry.Shape with ProgramStorageShape.NativeEntry _ -> true | _ -> false)) then None else
+/// The correspondence that owns one writable program storage entry. Each entry has
+/// exactly one owner, decided by its published identity and shape alone; an entry no
+/// correspondence claims stays an explicit admission failure (ledger R-FINAL).
+type WritableOwner =
+    | NativeEntryStorage
+    | ProgramCallableCell
+    | ClosedEnvironment
+    | Unclaimed
+
+let writableOwner (graph: Revision) (entry: ProgramStorageEntry) =
+    match entry.Identity, entry.Shape with
+    | _, ProgramStorageShape.NativeEntry _ -> NativeEntryStorage
+    | ProgramStorageIdentity.BindingSlot _, ProgramStorageShape.CallableCell _ -> ProgramCallableCell
+    | ProgramStorageIdentity.Allocation allocation, ProgramStorageShape.Bytes
+        when (match graph.Nodes.TryFind allocation with
+              | Some node -> (match node.Kind with SemanticKind.EnvironmentAllocate _ -> true | _ -> false)
+              | None -> false) -> ClosedEnvironment
+    | _ -> Unclaimed
+
+/// One program-long mutable callable cell (Farscape #109) and the typed memory
+/// operations its source-published writes and reads account for.
+type CallableCellPlan = { Binding: NodeId; Symbol: string; Entry: ProgramStorageEntry; Memory: MemRefOp list; Claims: Map<string, ObligationInfo> }
+
+let callableCellSymbol (binding: NodeId) = sprintf "__clef_callable_cell_%d" (NodeId.value binding)
+let callableCellMemory (plan: CallableCellPlan) = plan.Memory
+let callableCellEntries (plans: CallableCellPlan list) = plans |> List.map (fun plan -> plan.Symbol, plan.Entry)
+let callableCellClaims (plans: CallableCellPlan list) = plans |> List.collect (fun plan -> plan.Claims |> Map.toList) |> Map.ofList
+
+/// Correspondence for each program-long callable cell, keyed to its own inventory
+/// entry: Baker's residence, the published storage protocol, the index-word extent,
+/// the startup initializer and every published write and read. It checks their
+/// realization; it does not discover a replacement plan.
+let prepareCallableCells (input: BackEndInput) : CallableCellPlan list =
+    let cells = input.WritableStorage |> List.filter (fun (_, entry) ->
+        match entry.Shape with ProgramStorageShape.CallableCell _ -> true | _ -> false)
+    if cells.IsEmpty then [] else
+    let fail reason = invalidOp ("Callable cell artifact correspondence: " + reason)
+    let check condition reason = if not condition then fail reason
     let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
+    let publication = graph.Emission
+    let startup = publication.Storage.Startup |> Option.defaultWith (fun () -> fail "The cell has no settled program startup.")
+    let all = input.Operations |> List.collect (Catalog.flatten >> Seq.toList)
+    let startupBody =
+        input.Operations |> List.choose (function
+            | MLIROp.FuncOp(FuncDef(symbol, _, _, body, _)) when symbol = startup.Symbol -> Some body
+            | _ -> None)
+        |> function [body] -> body | _ -> fail "The program startup definition is missing or duplicated."
+    let cellType = TMemRefStatic(1, TIndex)
+    let value = Names.value
+    let writeOps (cellRef: SSA) (constants: NodeId) (write: MutableCallableWrite) symbol =
+        let tag = value constants 3
+        check ((all |> List.filter ((=) (MLIROp.IndexOp(IndexOp.IndexConst(tag, int64 write.Alternative))))).Length = 1)
+            "A cell write stores a discriminator other than its published alternative."
+        [ MemRefOp.GetGlobal(cellRef, symbol, cellType)
+          MemRefOp.Store(tag, cellRef, [value constants 2], TIndex, cellType) ]
+    cells |> List.map (fun (symbol, entry) ->
+        let binding = match entry.Identity with ProgramStorageIdentity.BindingSlot binding -> binding | _ -> fail "The cell is not a binding slot."
+        check (graph.Codata.Escapes.TryFind binding = Some EscapeKind.StaticLifetime)
+            "The cell lacks its published program-long residence."
+        check (publication.Storage.ProgramStorage.Entries.TryFind entry.Identity = Some entry)
+            "The cell lost its exact source inventory entry."
+        check (symbol = callableCellSymbol binding) "The cell symbol no longer names its source binding."
+        let storage =
+            match publication.Callable.MutableStorage.TryFind binding with
+            | Some storage when storage.Binding = binding && storage.SourceType = entry.SourceType
+                                && entry.Shape = ProgramStorageShape.CallableCell storage.EnvironmentBytes -> storage
+            | _ -> fail "The cell entry differs from its published storage protocol."
+        check storage.EnvironmentBytes.IsNone "A retained-environment cell requires its environment correspondence."
+        check (match graph.Platform.Pointer with
+               | Ok bits -> bits > 0 && bits % 8 = 0 && entry.Bytes = bits / 8 && entry.Alignment = bits / 8
+               | Error _ -> false)
+            "The cell extent or alignment differs from its index word."
+        check (all |> List.exists (function
+                   | MLIROp.GlobalMemref(name, ty, Some authority) -> name = symbol && ty = cellType && authority = entry
+                   | _ -> false))
+            "The cell global differs from its index-word declaration."
+        check (startup.ValueBindings.Contains binding
+               && (startup.Initializers |> List.filter (fun row -> row.Binding = binding)).Length = 1)
+            "The cell has no exact startup initializer."
+        let initializer = writeOps (value binding 0) binding storage.Initializer symbol
+        check (initializer |> List.forall (fun operation -> startupBody |> List.contains (MLIROp.MemRefOp operation)))
+            "The cell initializer is not written by its startup definition."
+        // Typed-order account: the startup writes the cell before it enters the source program.
+        let entrySymbol =
+            Alex.CodeGeneration.CallableSymbols.tryBinding graph startup.SourceLambda
+            |> Option.defaultWith (fun () -> fail "The program startup has no published source entry symbol.")
+        let entryCall = startupBody |> List.tryFindIndex (function MLIROp.FuncOp(FuncCall(_, callee, _)) -> callee = entrySymbol | _ -> false)
+        let initializerStore = startupBody |> List.tryFindIndex ((=) (MLIROp.MemRefOp(List.last initializer)))
+        check (match initializerStore, entryCall with Some store, Some call -> store < call | _ -> false)
+            "The cell initializer is not written before the startup enters the source program."
+        // The cell's initialization order: every published use of the cell is ordered
+        // after its startup initializer, under the current order proof for this binding.
+        let order =
+            publication.Storage.ProgramInitializationOrders.TryFind binding
+            |> Option.defaultWith (fun () -> fail "The cell has no initialization order account.")
+        let participants = order.Participants
+        let role r = participants |> List.filter (fun (p: Participant) -> p.Role = r)
+        let single r = match role r with [p] -> p.Node | _ -> fail "The cell's order relation disagrees with its startup identities."
+        let initialization = startup.Initializers |> List.find (fun row -> row.Binding = binding)
+        check (order.Binding = binding
+               && single ParticipantRole.InitializationBinding = binding
+               && single ParticipantRole.InitializationValue = initialization.Initializer
+               && single ParticipantRole.InitializationSpine = startup.Spine
+               && single ParticipantRole.InitializationEntry = startup.EntryLambda)
+            "The cell's order relation disagrees with its startup identities."
+        check (graph.ObligationSources.TryFind order.Claim = Some [participants |> List.map (fun p -> p.Node)])
+            "The cell's order proof has missing, duplicated or stale constraints."
+        let uses = role ParticipantRole.InitializationUse
+        let phases = role ParticipantRole.InitializationPhase
+        check (uses |> List.forall (fun u ->
+                   u.Group = u.Node && (storage.Reads.Contains u.Node || storage.Writes |> List.exists (fun w -> w.Destination = u.Node))))
+            "An ordered use is not a published read or write of the cell."
+        check ((phases |> List.map (fun p -> p.Group) |> List.sort) = (uses |> List.map (fun u -> u.Node) |> List.sort)
+               && phases |> List.forall (fun p -> initialization.Ordinal < p.Ordinal && p.Ordinal <= startup.Initializers.Length))
+            "A cell use is not ordered after its initialization."
+        let proof =
+            match graph.CurrentClaims.TryFind order.Claim with
+            | Some info when List.contains info graph.Obligations -> info
+            | _ -> fail "The cell's order proof is not a current claim."
+        check (proof.Body = ObligationBody.ProgramInitializationOrder(initialization.Ordinal, startup.Initializers.Length, phases |> List.map (fun p -> p.Ordinal)))
+            "The cell's order formula does not retain its source phases."
+        let writes = storage.Writes |> List.collect (fun write -> writeOps (value write.Site 5) write.Site write symbol)
+        let reads = storage.Reads |> Set.toList |> List.collect (fun read ->
+            [ MemRefOp.GetGlobal(value read 5, symbol, cellType)
+              MemRefOp.Load(value read 1, value read 5, [value read 0], TIndex, cellType) ])
+        { Binding = binding; Symbol = symbol; Entry = entry; Memory = initializer @ writes @ reads; Claims = Map.ofList [ proof.Id, proof ] })
+
+/// Absence of writable source objects does not admit stack/cell environments.
+/// Their operations remain outside the enclosing artifact inventory. This
+/// correspondence owns only the closed environment allocations (`writableOwner`);
+/// other writable entries are claimed by their own correspondences.
+let prepare (input: BackEndInput) : Plan option =
+    if input.WritableStorage.IsEmpty then None else
+    let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
+    let owned = input.WritableStorage |> List.filter (fun (_, entry) -> writableOwner graph entry = ClosedEnvironment)
+    if owned.IsEmpty then None else
     let publication = graph.Emission
     let startup = publication.Storage.Startup |> need "Writable environment lacks its settled startup."
     require (publication.Storage.ProgramStorage.Unresolved.IsEmpty) "Writable source inventory is unresolved."
-    let layout = graph.Codata.EnvironmentLayouts.Values |> Seq.toList |> only "Only one closed scalar environment schema is currently admitted."
+    let ownedLayouts =
+        owned |> List.map (fun (_, entry) ->
+            match entry.Identity with
+            | ProgramStorageIdentity.Allocation allocation ->
+                match graph.Nodes[allocation].Kind with
+                | SemanticKind.EnvironmentAllocate owner ->
+                    graph.Codata.EnvironmentLayouts.TryFind owner |> need "An environment allocation lacks its published layout."
+                | _ -> invalidOp "Environment artifact correspondence: Only explicit program environment allocations are admitted."
+            | _ -> invalidOp "Environment artifact correspondence: Binding-slot storage requires a separate correspondence.")
+        |> List.distinct
+    let layout = ownedLayouts |> only "Only one closed scalar environment schema is currently admitted."
     let slot = layout.Slots |> only "Only one copied scalar field is currently admitted; retained references and larger schemas require their own correspondence."
     let scalarType =
         match slot.Holds, slot.Field.Slot with
@@ -1268,7 +1409,7 @@ let prepare (input: BackEndInput) : Plan option =
     require ((implementationParameters |> List.map snd) = [envType; implementationScalarType])
         "Implementation formals differ from their source-published carriers."
     let reservations = publication.Storage.EnvironmentReservations
-    let objects = input.WritableStorage |> List.map (fun (name, entry) ->
+    let objects = owned |> List.map (fun (name, entry) ->
         let allocation = match entry.Identity with ProgramStorageIdentity.Allocation id -> id | _ -> invalidOp "Environment artifact correspondence: Binding-slot storage requires a separate correspondence."
         require (publication.Storage.ProgramStorage.Entries.TryFind entry.Identity = Some entry && entry.Shape = ProgramStorageShape.Bytes)
             "Writable object lost its exact source inventory entry."
@@ -1330,7 +1471,8 @@ let prepare (input: BackEndInput) : Plan option =
         { Allocation = allocation; Binding = binding; Initializer = initializer; Ordinal = initialization.Ordinal; Symbol = name; Entry = entry
           Call = call; Constructor = constructor; Factory = factory; Destination = destination; Reservation = reservation })
     let admittedClaims = objects |> List.map (fun row -> publication.Storage.EnvironmentResidences[row.Allocation].ReservationClaim) |> Set.ofList
-    require (objects.Length = publication.Storage.ProgramStorage.Entries.Count &&
+    let ownedEntries = publication.Storage.ProgramStorage.Entries.Values |> Seq.filter (fun entry -> writableOwner graph entry = ClosedEnvironment) |> Seq.length
+    require (objects.Length = ownedEntries &&
              admittedClaims = Set.ofSeq reservations.Keys && objects.Length = publication.Storage.EnvironmentResidences.Count)
         "Source writable/reservation inventories have an unpaired object."
     let factory = objects |> List.map _.Factory |> List.distinct |> only "Only one scalar-copy factory is currently admitted."

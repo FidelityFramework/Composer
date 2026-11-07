@@ -34,6 +34,7 @@ type private Claim =
     | Storage of int | View of int | Sentinel of int | Layout
     | Borrow of WriteOrigin list
     | Environment of ObligationInfo
+    | CallableCell of ObligationInfo
     | Snapshot of ObligationInfo
 
 type Plan = private {
@@ -265,12 +266,13 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let resources = EnvironmentArtifacts.prepareResources input
         let writableBuffer = EnvironmentArtifacts.prepareWritableBuffer input
         let environment = EnvironmentArtifacts.prepare input
+        let callableCells = EnvironmentArtifacts.prepareCallableCells input
         let snapshot = EnvironmentArtifacts.prepareSnapshot input
         let checkedText =
             match writableBuffer with
             | Some writable -> EnvironmentArtifacts.writableBufferCheckedText writable
             | None -> EnvironmentArtifacts.prepareCheckedText input
-        require (checkedText.IsNone || (snapshot.IsNone && environment.IsNone && nativeEntry.IsNone
+        require (checkedText.IsNone || (snapshot.IsNone && environment.IsNone && nativeEntry.IsNone && callableCells.IsEmpty
                  && closedCallbacks.IsEmpty && optionalAbsences.IsEmpty && resources.IsEmpty
                  && (writableBuffer.IsNone || (writableBuffer |> Option.bind EnvironmentArtifacts.writableBufferCheckedText) = checkedText)
                  && boundary.IntrinsicWrites.IsEmpty))
@@ -281,10 +283,21 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
              writableBuffer |> Option.map EnvironmentArtifacts.writableBufferSites |> Option.defaultValue Set.empty
              checkedText |> Option.map EnvironmentArtifacts.checkedTextSites |> Option.defaultValue Set.empty]
             |> Set.unionMany
-        require (writableBuffer.IsNone || (snapshot.IsNone && environment.IsNone && nativeEntry.IsNone && closedCallbacks.IsEmpty && optionalAbsences.IsEmpty && resources.IsEmpty))
+        require (writableBuffer.IsNone || (snapshot.IsNone && environment.IsNone && nativeEntry.IsNone && callableCells.IsEmpty && closedCallbacks.IsEmpty && optionalAbsences.IsEmpty && resources.IsEmpty))
             "Unsupported artifact family: writable borrow mixed with another memory profile"
-        require (input.WritableStorage.IsEmpty || environment.IsSome || nativeEntry.IsSome) "Unsupported artifact family: writable program storage"
-        require (storage.Lazies.IsEmpty && storage.Sequences.IsEmpty && (storage.ProgramStorage.Entries.IsEmpty || environment.IsSome || nativeEntry.IsSome))
+        // Each writable entry is admitted by exactly the correspondence that owns it
+        // (EnvironmentArtifacts.writableOwner); an unclaimed entry, or an owner whose
+        // correspondence produced no plan, refuses the artifact.
+        let cellEntries = EnvironmentArtifacts.callableCellEntries callableCells
+        let writableAdmitted (symbol, entry) =
+            match EnvironmentArtifacts.writableOwner graph entry with
+            | EnvironmentArtifacts.NativeEntryStorage -> nativeEntry.IsSome
+            | EnvironmentArtifacts.ClosedEnvironment -> environment.IsSome
+            | EnvironmentArtifacts.ProgramCallableCell -> List.contains (symbol, entry) cellEntries
+            | EnvironmentArtifacts.Unclaimed -> false
+        let writableClaimed = input.WritableStorage |> List.forall writableAdmitted
+        require writableClaimed "Unsupported artifact family: writable program storage"
+        require (storage.Lazies.IsEmpty && storage.Sequences.IsEmpty && (storage.ProgramStorage.Entries.IsEmpty || (writableClaimed && not input.WritableStorage.IsEmpty)))
             "Unsupported artifact family: lazy, sequence or program allocation"
         for KeyValue(site, operation) in memory.Operations do
             let unsupported=
@@ -432,6 +445,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         for dimension in expectedDimensions.Values do expectedMemory.Add dimension
         environment |> Option.iter (EnvironmentArtifacts.memory >> List.iter expectedMemory.Add)
         nativeEntry |> Option.iter (EnvironmentArtifacts.nativeEntryMemory >> List.iter expectedMemory.Add)
+        callableCells |> List.collect EnvironmentArtifacts.callableCellMemory |> List.iter expectedMemory.Add
         snapshot |> Option.iter (EnvironmentArtifacts.snapshotMemory >> List.iter expectedMemory.Add)
         writableBuffer |> Option.iter (EnvironmentArtifacts.writableBufferMemory >> List.iter expectedMemory.Add)
         checkedText |> Option.iter (EnvironmentArtifacts.checkedTextMemory >> List.iter expectedMemory.Add)
@@ -455,7 +469,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             | MLIROp.GlobalArray _ when snapshot |> Option.exists (fun plan -> EnvironmentArtifacts.snapshotGlobal plan=Some operation) -> ()
             | MLIROp.GlobalArray _ when checkedText |> Option.exists (fun plan -> EnvironmentArtifacts.checkedTextGlobals plan |> List.contains operation) -> ()
             | MLIROp.GlobalArray _ -> invalidOp "Unsupported required artifact immutable array declaration"
-            | MLIROp.GlobalMemref(symbol, _, Some authority) when (environment.IsSome || nativeEntry.IsSome) && List.contains (symbol, authority) input.WritableStorage -> ()
+            | MLIROp.GlobalMemref(symbol, _, Some authority) when writableClaimed && List.contains (symbol, authority) input.WritableStorage -> ()
             | MLIROp.GlobalMemref _ -> invalidOp "Unsupported required artifact writable declaration"
             | _ -> ()
         // A literal proof reads the storage rows of the literals it names. The
@@ -531,6 +545,8 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 let origins=writes |> List.filter (fun origin -> origin.Anchor=info.Id)
                 require (not origins.IsEmpty) "Required borrow claim has no physical bounded write"
                 add(Borrow origins)
+            | ObligationBody.ProgramInitializationOrder _ when (EnvironmentArtifacts.callableCellClaims callableCells).TryFind info.Id = Some info ->
+                add(CallableCell info)
             | ObligationBody.ProgramInitializationOrder _
             | ObligationBody.EnvironmentStorageReservation _
             | ObligationBody.ContinuationLayout _ ->
@@ -587,7 +603,10 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             for index in 0..entries.Length-1 do
                 for expected in [Storage index;View index;Sentinel index] do
                     require (claims |> List.exists (fun (_,claim) -> claim=expected)) "Static pool entry lacks storage/view/sentinel claim coverage"
-        | None -> require ((claims |> List.forall (function _, Environment _ | _, Snapshot _ -> true | _ -> false)) && writes.IsEmpty) "Required artifact claim has no admitted pool"
+        | None -> require ((claims |> List.forall (function _, Environment _ | _, CallableCell _ | _, Snapshot _ -> true | _ -> false)) && writes.IsEmpty) "Required artifact claim has no admitted pool"
+        for info in (EnvironmentArtifacts.callableCellClaims callableCells).Values do
+            require (claims |> List.filter (fun (actual,claim) -> actual=info && claim=CallableCell info) |> List.length = 1)
+                "Callable cell lacks exactly one consumed current order claim"
         snapshot |> Option.iter (fun snapshot ->
             require (all |> List.filter (function MLIROp.GlobalArray _ -> true | _ -> false) = (EnvironmentArtifacts.snapshotGlobal snapshot |> Option.toList))
                 "Runtime snapshot immutable global inventory is incomplete or duplicated"
@@ -835,7 +854,7 @@ let private render (plan:Plan) (image:ObservedImage) (commitments: BAREWire.Plat
                     sprintf "(0 <= %s /\\ %s = %s /\\ %s = %d /\\ %s < %d /\\ pool_address <= pool_address + %d /\\ pool_address + %d + %s <= pool_address + pool_size)"
                         (decimal origin.Count) (decimal origin.Count) (decimal origin.Extent) (decimal origin.Extent) entry.Length (decimal origin.Count) entry.StorageLength entry.Offset entry.Offset (decimal origin.Count))
                 numeric name (String.concat " /\\ " clauses)
-            | Environment _ | Snapshot _ -> ()
+            | Environment _ | CallableCell _ | Snapshot _ -> ()
     | None,Some _ when plan.Snapshot.IsSome || plan.CheckedText.IsSome -> ()
     | None,None when plan.CheckedText.IsSome ->
         line "(* The checked empty input has no ELF storage commitment; its source claims and exact typed/lowered zero-read account remain required. *)"

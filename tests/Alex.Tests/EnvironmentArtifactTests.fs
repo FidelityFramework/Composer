@@ -2860,3 +2860,75 @@ let main _ =
         Assert.Equal(3, objects.Length)
         Assert.Equal(3, objects |> List.map (fun object -> (object |> J.field "Address" |> J.asInt64)) |> List.distinct |> List.length)
     finally Directory.Delete(directory, true)
+
+// Farscape #109: a program-long mutable callable cell is admitted by its own
+// correspondence, keyed to its inventory entry, not by the closed scalar-copy
+// environment profile. The positive control is the committed native fixture.
+module CallableCellCorrespondence =
+    let private functionSnapshotsPath =
+        Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../NativeCallbacks/FunctionSnapshots.fidproj"))
+
+    let private snapshots = lazy (witnessed functionSnapshotsPath)
+
+    let private withRevision (input: BackEndInput) revision =
+        { input with Catalog = input.Catalog |> Option.map (fun catalog -> { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness revision }) }
+
+    let private refusal (action: unit -> 'a) =
+        let error = Assert.Throws<InvalidOperationException>(fun () -> action () |> ignore)
+        error.Message
+
+    let private cell () =
+        let revision, input = snapshots.Force()
+        let plan = Snapshot.prepareCallableCells input |> List.exactlyOne
+        revision, input, plan
+
+    [<Fact>]
+    let ``program callable cell is admitted by its own storage correspondence`` () =
+        let revision, input, plan = cell ()
+        let storage = revision.Emission.Callable.MutableStorage[plan.Binding]
+        Assert.Equal(Snapshot.callableCellSymbol plan.Binding, plan.Symbol)
+        Assert.Equal(Snapshot.ProgramCallableCell, Snapshot.writableOwner revision plan.Entry)
+        Assert.Equal(2 * (1 + storage.Writes.Length + storage.Reads.Count), plan.Memory.Length)
+        Assert.True((Snapshot.prepare input).IsNone, "The closed scalar-copy environment correspondence must not claim a callable cell.")
+        BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+
+    [<Fact>]
+    let ``program callable cell refuses without its program-long residence`` () =
+        let revision, input, plan = cell ()
+        let changed = { revision with Codata = { revision.Codata with Escapes = revision.Codata.Escapes.Add(plan.Binding, EscapeKind.StackScoped) } }
+        Assert.Equal("Callable cell artifact correspondence: The cell lacks its published program-long residence.",
+                     refusal (fun () -> Snapshot.prepareCallableCells (withRevision input changed)))
+
+    [<Fact>]
+    let ``program callable cell refuses without its exact startup initializer`` () =
+        let revision, input, plan = cell ()
+        let storage = revision.Emission.Storage
+        let startup = storage.Startup.Value
+        let changed =
+            { revision with
+                Emission =
+                    { revision.Emission with
+                        Storage = { storage with Startup = Some { startup with Initializers = startup.Initializers |> List.filter (fun row -> row.Binding <> plan.Binding) } } } }
+        Assert.Equal("Callable cell artifact correspondence: The cell has no exact startup initializer.",
+                     refusal (fun () -> Snapshot.prepareCallableCells (withRevision input changed)))
+
+    [<Fact>]
+    let ``program callable cell refuses a write of another alternative`` () =
+        let revision, input, plan = cell ()
+        let write = revision.Emission.Callable.MutableStorage[plan.Binding].Writes |> List.head
+        let tag = Alex.Traversal.Values.value write.Site 3
+        let rec swap operation =
+            match operation with
+            | MLIROp.IndexOp(IndexOp.IndexConst(ssa, value)) when ssa = tag -> MLIROp.IndexOp(IndexOp.IndexConst(ssa, value + 1L))
+            | MLIROp.FuncOp(FuncDef(symbol, parameters, results, body, visibility)) -> MLIROp.FuncOp(FuncDef(symbol, parameters, results, List.map swapNested body, visibility))
+            | other -> other
+        and swapNested operation = swap operation
+        let changed = { input with Operations = input.Operations |> List.map swap }
+        Assert.Equal("Callable cell artifact correspondence: A cell write stores a discriminator other than its published alternative.",
+                     refusal (fun () -> Snapshot.prepareCallableCells changed))
+
+    [<Fact>]
+    let ``writable storage outside every correspondence stays unclaimed`` () =
+        let revision, _, plan = cell ()
+        let scalar = { plan.Entry with Shape = ProgramStorageShape.Scalar SettledSlot.Bool }
+        Assert.Equal(Snapshot.Unclaimed, Snapshot.writableOwner revision scalar)
