@@ -2932,3 +2932,44 @@ module CallableCellCorrespondence =
         let revision, _, plan = cell ()
         let scalar = { plan.Entry with Shape = ProgramStorageShape.Scalar SettledSlot.Bool }
         Assert.Equal(Snapshot.Unclaimed, Snapshot.writableOwner revision scalar)
+
+    // Alex witness of the program-long cell (Farscape #109, step 3 controls): the
+    // published rows produce the global, the startup write, every write and every read.
+    [<Fact>]
+    let ``program callable cell is witnessed as a global with its startup write, writes and reads`` () =
+        let revision, input, plan = cell ()
+        let storage = revision.Emission.Callable.MutableStorage[plan.Binding]
+        let cellType = TMemRefStatic(1, TIndex)
+        let value = Alex.Traversal.Values.value
+        let all = input.Operations |> List.collect (Core.WitnessArtifacts.flatten >> Seq.toList)
+        let count operation = all |> List.filter ((=) operation) |> List.length
+        Assert.Equal(1, all |> List.filter (function
+                            | MLIROp.GlobalMemref(name, ty, Some authority) -> name = plan.Symbol && ty = cellType && authority = plan.Entry
+                            | _ -> false) |> List.length)
+        Assert.Equal(ProgramStorageShape.CallableCell None, plan.Entry.Shape)
+        let written (cellRef: SSA) (constants: NodeId) (write: MutableCallableWrite) =
+            Assert.Equal(1, count (MLIROp.MemRefOp(MemRefOp.GetGlobal(cellRef, plan.Symbol, cellType))))
+            Assert.Equal(1, count (MLIROp.IndexOp(IndexOp.IndexConst(value constants 3, int64 write.Alternative))))
+            Assert.Equal(1, count (MLIROp.MemRefOp(MemRefOp.Store(value constants 3, cellRef, [value constants 2], TIndex, cellType))))
+        written (value plan.Binding 0) plan.Binding storage.Initializer
+        for write in storage.Writes do written (value write.Site 5) write.Site write
+        Assert.NotEmpty storage.Reads
+        for read in storage.Reads do
+            Assert.Equal(1, count (MLIROp.MemRefOp(MemRefOp.GetGlobal(value read 5, plan.Symbol, cellType))))
+            Assert.Equal(1, count (MLIROp.MemRefOp(MemRefOp.Load(value read 1, value read 5, [value read 0], TIndex, cellType))))
+
+    [<Fact>]
+    let ``program callable cell without its published residence is refused before any witness`` () =
+        let revision, _, plan = cell ()
+        let changed = { revision with Codata = { revision.Codata with Escapes = revision.Codata.Escapes.Remove plan.Binding } }
+        let refused =
+            match Core.ProofDispatch.dischargeSource changed None with
+            | Error reason -> reason
+            | Ok source ->
+                match Fixtures.witness changed Core.Types.Dialects.CPU None Set.empty (Some source) with
+                | Error reason -> reason
+                | Ok _ -> "witnessed"
+        // PSG integrity owns this refusal: a CallableCell entry requires its binding's
+        // program-long lifetime, so Alex never receives the revision.
+        Assert.StartsWith("The revision is not well formed.", refused)
+        Assert.Contains("The callable cell lacks exactly one published Codata.MutableCallableStorage row for its binding with the same source type and environment bytes, or a program-long lifetime.", refused)
