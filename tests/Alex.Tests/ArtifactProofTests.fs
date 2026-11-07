@@ -945,7 +945,7 @@ let ``checked text refuses missing or stale memory consumption attribution`` def
             let outcomes = source.Evidence.Outcomes |> List.map (fun outcome ->
                 if outcome.Anchor = first.Id then { outcome with Verdict = "sat" } else outcome)
             let source = Core.Types.WitnessArtifacts.SourceProofReceipt(
-                source.Revision, source.Obligations, source.Query, { source.Evidence with Outcomes = outcomes }, source.Premises)
+                source.Revision, source.Obligations, source.Query, { source.Evidence with Outcomes = outcomes }, source.Premises, source.NonVacuity)
             required, consumed, { catalog with Proof = Some { proof with Source = Some source } }
     match Core.WitnessArtifacts.finalizeConsumedProofsWithMemoryClaims required consumed catalog with
     | Error reason -> Assert.Contains(expected, reason)
@@ -3137,14 +3137,9 @@ let private conditionalRevision model =
     let projection = Fidelity.PSG.ForeignResultCoverage.ofModel model |> good
 
     let query =
-        [ "(set-logic QF_LIA)" ]
-        @ Fidelity.PSG.ForeignResultCoverage.declarations projection
-        @ [
-            sprintf "(declare-fun %s () Bool)" obligation.Id
-            sprintf "(assert (= %s %s))" obligation.Id (Fidelity.PSG.ForeignResultCoverage.smtLib projection.Conclusion)
-            sprintf "(assert (not %s))" obligation.Id
-            "(check-sat)"
-        ]
+        [ "(set-logic QF_LIA)"; sprintf "(declare-fun %s () Bool)" obligation.Id ]
+        @ Fidelity.PSG.ForeignResultCoverage.refutation obligation.Id projection
+        @ [ "(check-sat)" ]
         |> String.concat "\n"
 
     { original with
@@ -3222,10 +3217,11 @@ let ``conditional foreign proof records satisfiable premises separately`` shape 
 // Projection-only finite models exercise the dispatcher and receipt boundary;
 // these fixtures do not claim source incidence or foreign execution authority.
 let private snapshotBorrowObligation minimum maximum : Fidelity.PSG.ObligationInfo =
+    let capacity = max 0I maximum
     { Id = "snapshot_borrow_claim"; Kind = "snapshot-borrow-bound"; Logic = "QF_LIA"
       Statement = "Stipulated same-activation snapshot count domain"; Source = "snapshot-projection.clef:1:1"; Refs = []
       Body = Fidelity.PSG.ObligationBody.SnapshotBorrowBound(Fidelity.PSG.NodeId 101, Fidelity.PSG.NodeId 102,
-                  Fidelity.PSG.NodeId 103, Fidelity.PSG.NodeId 104, minimum, maximum) }
+                  Fidelity.PSG.NodeId 103, Fidelity.PSG.NodeId 104, minimum, maximum, 1I, capacity) }
 
 [<Theory>]
 [<InlineData("0", "8")>]
@@ -3236,15 +3232,15 @@ let ``snapshot borrow projection retains one symbolic count and exact bigint bou
     let obligation = snapshotBorrowObligation minimum maximum
     let operations = Alex.Traversal.SMTTransfer.operations [obligation] |> OperationStructure.flatten
     let counts = operations |> List.choose (function MLIROp.SMTOp(SMTDeclareFun(_, name, SMTInt)) -> Some name | _ -> None)
-    Assert.Equal("snapshot_count", Assert.Single counts)
+    Assert.Equal<string list>(["snapshot_allocation_capacity"; "snapshot_copy_extent"; "snapshot_count"], counts)
     let constants = operations |> List.choose (function MLIROp.SMTOp(SMTBigIntConstant(_, value)) -> Some value | _ -> None)
     Assert.Contains(minimum, constants)
     Assert.Contains(maximum, constants)
-    Assert.All(constants, fun value -> Assert.True(value = 0I || value = minimum || value = maximum))
+    Assert.All(constants, fun value -> Assert.True(value = 0I || value = 1I || value = minimum || value = maximum))
     let changedIds =
         { obligation with
             Body = Fidelity.PSG.ObligationBody.SnapshotBorrowBound(
-                Fidelity.PSG.NodeId 201, Fidelity.PSG.NodeId 202, Fidelity.PSG.NodeId 203, Fidelity.PSG.NodeId 204, minimum, maximum) }
+                Fidelity.PSG.NodeId 201, Fidelity.PSG.NodeId 202, Fidelity.PSG.NodeId 203, Fidelity.PSG.NodeId 204, minimum, maximum, 1I, max 0I maximum) }
     Assert.Equal(Alex.Traversal.SMTTransfer.transfer [obligation], Alex.Traversal.SMTTransfer.transfer [changedIds])
     let queries = Core.WitnessArtifacts.conditionalPremises [obligation] |> good
     let held, query = Assert.Single queries
@@ -3258,7 +3254,7 @@ let ``snapshot borrow projection refuses negative or empty count domains`` (mini
     let minimum, maximum = bigint.Parse minimum, bigint.Parse maximum
     let obligation = snapshotBorrowObligation minimum maximum
     let reason =
-        match Fidelity.PSG.SnapshotBorrowProof.ofBounds minimum maximum with
+        match Fidelity.PSG.SnapshotBorrowProof.ofBounds (Fidelity.PSG.NodeId 101) (Fidelity.PSG.NodeId 102) (Fidelity.PSG.NodeId 103) (Fidelity.PSG.NodeId 104) minimum maximum 1I (max 0I maximum) with
         | Error reason -> reason
         | Ok _ -> failwith "An invalid snapshot count domain was projected"
     let error = Assert.Throws<ArgumentException>(fun () -> Alex.Traversal.SMTTransfer.operations [obligation] |> ignore)
@@ -3553,17 +3549,9 @@ let private consumptionFixture prefix version transform =
 
                let projection = Fidelity.PSG.ForeignResultCoverage.ofModel model |> good
 
-               [ "(reset)"; "(set-logic QF_LIA)" ]
-               @ Fidelity.PSG.ForeignResultCoverage.declarations projection
-               @ [
-                   sprintf "(declare-fun %s () Bool)" info.Id
-                   sprintf
-                       "(assert (= %s %s))"
-                       info.Id
-                       (Fidelity.PSG.ForeignResultCoverage.smtLib projection.Conclusion)
-                   sprintf "(assert (not %s))" info.Id
-                   "(check-sat)"
-               ])
+               [ "(reset)"; "(set-logic QF_LIA)"; sprintf "(declare-fun %s () Bool)" info.Id ]
+               @ Fidelity.PSG.ForeignResultCoverage.refutation info.Id projection
+               @ [ "(check-sat)" ])
            |> String.concat "\n")
 
     let account: Fidelity.PSG.ForeignResultUse =
@@ -3694,6 +3682,11 @@ let ``foreign consumed proof changes only its region reuse key`` change =
                         Tools = pins source.Evidence.Tools
                     },
                     source.Premises
+                    |> List.map (fun evidence ->
+                        { evidence with
+                            Tools = pins evidence.Tools
+                        }),
+                    source.NonVacuity
                     |> List.map (fun evidence ->
                         { evidence with
                             Tools = pins evidence.Tools
@@ -4176,3 +4169,504 @@ let ``runtime snapshot refuses changed immutable ELF source account`` defect exp
     match verifyImmutableSourceObject source image with
     | Error reason -> Assert.Contains(expected,reason)
     | Ok () -> failwith "Changed source ELF account acquired runtime snapshot authority"
+
+let private snapshotBorrowRevisionWithProjection (count: Fidelity.PSG.NodeId) (snapshot: Fidelity.PSG.NodeId) (copy: Fidelity.PSG.NodeId) (allocation: Fidelity.PSG.NodeId) minimum maximum elementBytes allocationCapacity (customProjection: Fidelity.PSG.ResourceProof.Projection option) =
+    let obligation: Fidelity.PSG.ObligationInfo =
+        { Id = "snapshot_borrow_claim"; Kind = "snapshot-borrow-bound"; Logic = "QF_LIA"
+          Statement = "source-checked snapshot/copy/allocation count correspondence; SMT establishes the finite nonnegative count domain"
+          Source = "snapshot-projection.clef:1:1"; Refs = []
+          Body = Fidelity.PSG.ObligationBody.SnapshotBorrowBound(count, snapshot, copy, allocation, minimum, maximum, elementBytes, allocationCapacity) }
+    let projection =
+        match customProjection with
+        | Some proj -> proj
+        | None -> Fidelity.PSG.SnapshotBorrowProof.ofBounds count snapshot copy allocation minimum maximum elementBytes allocationCapacity |> good
+    let query =
+        [ "(set-logic QF_LIA)"; sprintf "(declare-fun %s () Bool)" obligation.Id ]
+        @ Fidelity.PSG.ResourceProof.refutation obligation.Id projection
+        @ [ "(check-sat)" ]
+        |> String.concat "\n"
+    { Fidelity.PSG.Revision.empty "snapshot-projection" with
+        Obligations = [obligation]; ObligationQuery = query }
+
+let private snapshotBorrowRevision (count: Fidelity.PSG.NodeId) (snapshot: Fidelity.PSG.NodeId) (copy: Fidelity.PSG.NodeId) (allocation: Fidelity.PSG.NodeId) minimum maximum elementBytes allocationCapacity =
+    snapshotBorrowRevisionWithProjection count snapshot copy allocation minimum maximum elementBytes allocationCapacity None
+
+[<Fact>]
+let ``snapshot borrow obligation passes for valid snapshot and fails when copy extent exceeds allocation capacity`` () =
+    let validRevision =
+        snapshotBorrowRevision (Fidelity.PSG.NodeId 101) (Fidelity.PSG.NodeId 102) (Fidelity.PSG.NodeId 103) (Fidelity.PSG.NodeId 104) 2I 3I 1I 3I
+    let receipt = Core.ProofDispatch.dischargeSource validRevision None |> good
+    let premise = Assert.Single receipt.Premises
+    Assert.Equal("psg-premises", premise.Stage)
+    Assert.Equal("sat", (Assert.Single premise.Outcomes).Verdict)
+    Assert.Equal(2, receipt.NonVacuity.Length)
+    for nonVacuity in receipt.NonVacuity do
+        Assert.Equal("psg-nonvacuity", nonVacuity.Stage)
+        Assert.Equal("sat", (Assert.Single nonVacuity.Outcomes).Verdict)
+    Assert.Equal("psg", receipt.Evidence.Stage)
+    Assert.Equal("unsat", (Assert.Single receipt.Evidence.Outcomes).Verdict)
+    let proof: Core.Types.WitnessArtifacts.ProofEnvelope =
+        { Scope = Alex.Correspondence.beginWholeGraphWitness validRevision; Source = Some receipt
+          Obligations = validRevision.Obligations
+          Operations = Alex.Traversal.SMTTransfer.operations validRevision.Obligations
+          Text = Alex.Traversal.SMTTransfer.transfer validRevision.Obligations; Mlir = None }
+    let lowered = Core.ProofDispatch.dischargeMlir proof None |> good
+    Assert.Equal("unsat", (Assert.Single lowered.Evidence.Outcomes).Verdict)
+
+    // Fixture whose copy extent (up to 5 bytes) exceeds allocation capacity (3 bytes):
+    let exceedingRevision =
+        snapshotBorrowRevision (Fidelity.PSG.NodeId 101) (Fidelity.PSG.NodeId 102) (Fidelity.PSG.NodeId 103) (Fidelity.PSG.NodeId 104) 2I 5I 1I 3I
+    match Core.ProofDispatch.dischargeSource exceedingRevision None with
+    | Ok _ -> failwith "A snapshot borrow whose copy extent exceeds allocation capacity was discharged"
+    | Error reason ->
+        Assert.Equal(
+            "psg proof stage ('snapshot_borrow_claim' (snapshot-projection.clef:1:1)): Required obligation 'snapshot_borrow_claim' (snapshot-projection.clef:1:1) was not discharged: sat",
+            reason)
+
+    // End-to-end oversized-copy fixture from Clef source where the allocation witness's capacity (2 bytes) disagrees with the copy extent ([2..3] bytes):
+    let dynamicSource = "module DynamicSnapshotWrite\nlet emit flag =\n    let n = if flag then 2 else 3\n    let input = Array.zeroCreate n\n    let text = String.fromBytes input\n    let result = Sys.write 1 text.Bytes text.Length\n    result\n[<EntryPoint>]\nlet main _ =\n    let first = emit true\n    let second = emit false\n    if first < 0 then 1 else if second < 0 then 1 else 0\n"
+    let checkedSource = MemoryWitnessTests.checkMemoryWriteProgram dynamicSource "oversized-snapshot.clef"
+    let graph = checkedSource.Graph
+    let domain =
+        graph.Edges
+        |> List.choose (fun edge ->
+            match edge.Role with
+            | Clef.Compiler.PSGSaturation.SemanticGraph.Types.EdgeRole.BoundaryDomain domain -> Some domain
+            | _ -> None)
+        |> Assert.Single
+    let allocation = Assert.Single domain.StringBorrowAllocations
+    let undersizedAllocation =
+        { allocation with
+            MinimumCount = 2I
+            MaximumCount = 2I }
+    let memoryDomain =
+        graph.Edges
+        |> List.choose (fun edge ->
+            match edge.Role with
+            | Clef.Compiler.PSGSaturation.SemanticGraph.Types.EdgeRole.MemoryDomain value -> Some value
+            | _ -> None)
+        |> Assert.Single
+    let revisedMemoryDomain =
+        { memoryDomain with
+            Operations =
+                memoryDomain.Operations
+                |> List.map (fun (site, op) ->
+                    if site = allocation.Site then
+                        site, Clef.Compiler.PSGSaturation.SemanticGraph.Types.MemoryWitnessOperation.ArrayAllocation undersizedAllocation
+                    else
+                        site, op) }
+    let edgesWithUndersizedAllocation =
+        graph.Edges
+        |> List.map (fun edge ->
+            match edge.Role with
+            | Clef.Compiler.PSGSaturation.SemanticGraph.Types.EdgeRole.MemoryDomain _ ->
+                { edge with
+                    Role = Clef.Compiler.PSGSaturation.SemanticGraph.Types.EdgeRole.MemoryDomain revisedMemoryDomain }
+            | Clef.Compiler.PSGSaturation.SemanticGraph.Types.EdgeRole.MemoryOperation(
+                Clef.Compiler.PSGSaturation.SemanticGraph.Types.MemoryWitnessOperation.ArrayAllocation fact)
+                when fact.Site = allocation.Site ->
+                { edge with
+                    Role =
+                        Clef.Compiler.PSGSaturation.SemanticGraph.Types.EdgeRole.MemoryOperation(
+                            Clef.Compiler.PSGSaturation.SemanticGraph.Types.MemoryWitnessOperation.ArrayAllocation undersizedAllocation) }
+            | _ -> edge)
+    let oversizedGraph =
+        { graph with Edges = edgesWithUndersizedAllocation }
+        |> Clef.Compiler.Nanopass.BoundarySettlement.normalize
+        |> Fixtures.prepareSource
+    let oversizedRevision = Fixtures.publish oversizedGraph
+    Assert.Empty(Fidelity.PSG.Integrity.check oversizedRevision)
+    match Core.ProofDispatch.dischargeSource oversizedRevision None with
+    | Ok _ -> failwith "An end-to-end oversized copy fixture whose copy extent exceeds independent allocation capacity was discharged"
+    | Error reason ->
+        Assert.Contains("was not discharged: sat", reason)
+
+[<Fact>]
+let ``per-clause non-vacuity guard and relevance check refuse tautological clause and ignored participant variables with exact reasons`` () =
+    let baseProjection =
+        Fidelity.PSG.SnapshotBorrowProof.ofBounds (Fidelity.PSG.NodeId 101) (Fidelity.PSG.NodeId 102) (Fidelity.PSG.NodeId 103) (Fidelity.PSG.NodeId 104) 2I 3I 1I 3I
+        |> good
+    let countVar = Fidelity.PSG.ResourceProof.Expr.Variable "snapshot_count"
+    let copyExtentVar = Fidelity.PSG.ResourceProof.Expr.Variable "snapshot_copy_extent"
+    let capacityVar = Fidelity.PSG.ResourceProof.Expr.Variable "snapshot_allocation_capacity"
+    let zero = Fidelity.PSG.ResourceProof.Expr.Integer 0I
+
+    // 1. Injected negative fixture: a tautological clause next to a real one
+    let tautologicalClauseProjection =
+        { baseProjection with
+            Conclusion =
+                Fidelity.PSG.ResourceProof.Expr.And
+                    [ Fidelity.PSG.ResourceProof.Expr.LessOrEqual(zero, countVar)
+                      Fidelity.PSG.ResourceProof.Expr.LessOrEqual(countVar, countVar)
+                      Fidelity.PSG.ResourceProof.Expr.LessOrEqual(copyExtentVar, capacityVar) ] }
+    let tautologicalRevision =
+        snapshotBorrowRevisionWithProjection (Fidelity.PSG.NodeId 101) (Fidelity.PSG.NodeId 102) (Fidelity.PSG.NodeId 103) (Fidelity.PSG.NodeId 104) 2I 3I 1I 3I (Some tautologicalClauseProjection)
+    match Core.ProofDispatch.dischargeSourceWithOverride (fun ob -> if ob.Id = "snapshot_borrow_claim" then Some tautologicalClauseProjection else None) tautologicalRevision None with
+    | Ok _ -> failwith "An injected tautological clause next to a real one was discharged without failing the per-clause non-vacuity guard"
+    | Error reason ->
+        Assert.Equal(
+            "psg-nonvacuity proof stage ('snapshot_borrow_claim' (snapshot-projection.clef:1:1)): obligation snapshot_borrow_claim (snapshot-borrow-bound) clause 1 is valid without premises: (<= snapshot_count snapshot_count)",
+            reason)
+
+    // 2. Injected negative fixture: a conclusion (or projection) that ignores its published participant variables
+    let ignoredParticipantsProjection =
+        { baseProjection with
+            Conclusion = Fidelity.PSG.ResourceProof.Expr.LessOrEqual(zero, countVar) }
+    let ignoredParticipantsRevision =
+        snapshotBorrowRevisionWithProjection (Fidelity.PSG.NodeId 101) (Fidelity.PSG.NodeId 102) (Fidelity.PSG.NodeId 103) (Fidelity.PSG.NodeId 104) 2I 3I 1I 3I (Some ignoredParticipantsProjection)
+    match Core.ProofDispatch.dischargeSourceWithOverride (fun ob -> if ob.Id = "snapshot_borrow_claim" then Some ignoredParticipantsProjection else None) ignoredParticipantsRevision None with
+    | Ok _ -> failwith "An injected conclusion ignoring participant variables was discharged without failing the relevance check"
+    | Error reason ->
+        Assert.Equal(
+            "psg-nonvacuity proof stage ('snapshot_borrow_claim' (snapshot-projection.clef:1:1)): obligation snapshot_borrow_claim (snapshot-borrow-bound) conclusion ignores participant variables: snapshot_allocation_capacity, snapshot_copy_extent",
+            reason)
+
+    // 3. Positive fixture: an honest obligation that uses a helper variable in a premise passes
+    let snapshotBorrowBody =
+        Fidelity.PSG.ObligationBody.SnapshotBorrowBound(
+            Fidelity.PSG.NodeId 101,
+            Fidelity.PSG.NodeId 102,
+            Fidelity.PSG.NodeId 103,
+            Fidelity.PSG.NodeId 104,
+            2I, 3I, 1I, 3I)
+    Assert.Equal<(string * string) list>(
+        [ "count", "snapshot_count"
+          "snapshot", "snapshot_copy_extent"
+          "copy", "snapshot_copy_extent"
+          "allocation", "snapshot_allocation_capacity"
+          "minimum", "snapshot_count"
+          "maximum", "snapshot_count" ],
+        Fidelity.PSG.ObligationBody.participantRoles snapshotBorrowBody)
+    let helperVar = Fidelity.PSG.ResourceProof.Expr.Variable "snapshot_helper"
+    let helperProjection =
+        { baseProjection with
+            Declarations = baseProjection.Declarations @ [ "snapshot_helper", Fidelity.PSG.ResourceProof.Sort.Integer ]
+            Premises =
+                Fidelity.PSG.ResourceProof.Expr.And
+                    [ baseProjection.Premises
+                      Fidelity.PSG.ResourceProof.Expr.Equal(helperVar, countVar)
+                      Fidelity.PSG.ResourceProof.Expr.LessOrEqual(zero, helperVar) ] }
+    Assert.Contains("snapshot_helper", Fidelity.PSG.ResourceProof.freeVariables helperProjection.Premises)
+    Assert.DoesNotContain("snapshot_helper", Fidelity.PSG.ResourceProof.freeVariables helperProjection.Conclusion)
+    let helperRevision =
+        snapshotBorrowRevisionWithProjection (Fidelity.PSG.NodeId 101) (Fidelity.PSG.NodeId 102) (Fidelity.PSG.NodeId 103) (Fidelity.PSG.NodeId 104) 2I 3I 1I 3I (Some helperProjection)
+    let helperReceipt =
+        Core.ProofDispatch.dischargeSourceWithOverride (fun ob -> if ob.Id = "snapshot_borrow_claim" then Some helperProjection else None) helperRevision None
+        |> good
+    Assert.Equal(2, helperReceipt.NonVacuity.Length)
+    for nv in helperReceipt.NonVacuity do
+        Assert.Equal("psg-nonvacuity", nv.Stage)
+        Assert.Equal("sat", (Assert.Single nv.Outcomes).Verdict)
+    Assert.Equal<string list>(
+        [ "snapshot_allocation_capacity"; "snapshot_copy_extent"; "snapshot_count" ],
+        Fidelity.PSG.ResourceProof.participantVariables helperProjection)
+    Assert.Empty(Fidelity.PSG.ResourceProof.missingParticipantVariables helperProjection)
+    let droppedFromPremisesAndConclusionProjection =
+        { baseProjection with
+            Premises = Fidelity.PSG.ResourceProof.Expr.LessOrEqual(zero, countVar)
+            Conclusion = Fidelity.PSG.ResourceProof.Expr.LessOrEqual(zero, countVar) }
+    Assert.Equal<string list>(
+        [ "snapshot_allocation_capacity"; "snapshot_copy_extent" ],
+        Fidelity.PSG.ResourceProof.missingParticipantVariables droppedFromPremisesAndConclusionProjection)
+
+    // 4. Conversion correspondence and structural unit-alignment settlement
+    let makeConversionRevision id (model: Fidelity.PSG.ResourceConversionModel) (projection: Fidelity.PSG.ResourceProof.Projection) =
+        let obligation: Fidelity.PSG.ObligationInfo =
+            { Id = id; Kind = "resource-conversion"; Logic = "QF_LIA"
+              Statement = "finite resource conversion correspondence"
+              Source = "resource-conversion.clef:1:1"; Refs = []
+              Body = Fidelity.PSG.ObligationBody.ResourceConversion model }
+        let query =
+            [ "(set-logic QF_LIA)"; sprintf "(declare-fun %s () Bool)" obligation.Id ]
+            @ Fidelity.PSG.ResourceProof.refutation obligation.Id projection
+            @ [ "(check-sat)" ]
+            |> String.concat "\n"
+        { Fidelity.PSG.Revision.empty "resource-conversion" with
+            Obligations = [obligation]; ObligationQuery = query }
+
+    let validConversionModel : Fidelity.PSG.ResourceConversionModel =
+        { Declaration = Fidelity.PSG.NodeId 10
+          Acquisition = Fidelity.PSG.NodeId 11
+          Import = Fidelity.PSG.NodeId 12
+          OptionType = Fidelity.PSG.TypeIdentity.Error "test_option"
+          HandleType = Fidelity.PSG.TypeIdentity.Error "test_handle"
+          Core = Fidelity.PSG.NodeId 13
+          PointerBits = 64
+          SelectedPointerBits = 64
+          HandleBytes = 8
+          HandleAlignment = 8
+          OptionBytes = 16
+          OptionAlignment = 8
+          PayloadOffset = 8
+          TagBits = 32
+          TagBytes = 4
+          CaseCount = 2
+          NoneCase = 0
+          SomeCase = 1
+          Arms =
+              [ { NativeNonNull = false; CaseOrdinal = 0; PayloadOrigin = None }
+                { NativeNonNull = true; CaseOrdinal = 1; PayloadOrigin = Some(Fidelity.PSG.NodeId 11) } ] }
+    let unitAlignedConversionModel =
+        { validConversionModel with
+            HandleAlignment = 1
+            OptionAlignment = 1
+            PayloadOffset = 4
+            OptionBytes = 12 }
+    let unitAlignedConversionProjection =
+        Fidelity.PSG.ResourceProof.ofConversion unitAlignedConversionModel |> good
+    Assert.Empty(Fidelity.PSG.ResourceProof.missingParticipantVariables unitAlignedConversionProjection)
+    let unitAlignedRevision =
+        makeConversionRevision "resource_unit_alignment" unitAlignedConversionModel unitAlignedConversionProjection
+    let unitAlignedReceipt =
+        Core.ProofDispatch.dischargeSource unitAlignedRevision None |> good
+    Assert.Equal(7, unitAlignedReceipt.NonVacuity.Length)
+    Assert.DoesNotContain(
+        Fidelity.PSG.ResourceProof.anchoredNonVacuityQueries "resource_unit_alignment" unitAlignedConversionProjection,
+        fun (_, text, _) -> text.Contains "(mod resource_payload_offset")
+    for nv in unitAlignedReceipt.NonVacuity do
+        Assert.Equal("psg-nonvacuity", nv.Stage)
+        Assert.Equal("sat", (Assert.Single nv.Outcomes).Verdict)
+    Assert.Equal("unsat", (Assert.Single unitAlignedReceipt.Evidence.Outcomes).Verdict)
+
+    let vacuousUnitAlignmentProjection =
+        { unitAlignedConversionProjection with
+            Conclusion =
+                Fidelity.PSG.ResourceProof.Expr.And(
+                    Fidelity.PSG.ResourceProof.conjuncts unitAlignedConversionProjection.Conclusion
+                    @ [ Fidelity.PSG.ResourceProof.Expr.Equal(
+                            Fidelity.PSG.ResourceProof.Expr.Modulo(
+                                Fidelity.PSG.ResourceProof.Expr.Variable "resource_payload_offset",
+                                Fidelity.PSG.ResourceProof.Expr.Integer 1I),
+                            Fidelity.PSG.ResourceProof.Expr.Integer 0I) ]) }
+    let vacuousUnitRevision =
+        makeConversionRevision "resource_unit_alignment" unitAlignedConversionModel vacuousUnitAlignmentProjection
+    match Core.ProofDispatch.dischargeSourceWithOverride (fun ob -> if ob.Id = "resource_unit_alignment" then Some vacuousUnitAlignmentProjection else None) vacuousUnitRevision None with
+    | Ok _ -> failwith "Unit-alignment tautological clause (= (mod resource_payload_offset 1) 0) was discharged at build time"
+    | Error reason ->
+        Assert.Equal(
+            "psg-nonvacuity proof stage ('resource_unit_alignment' (resource-conversion.clef:1:1)): obligation resource_unit_alignment (resource-conversion) clause 7 is valid without premises: (= (mod resource_payload_offset 1) 0)",
+            reason)
+
+    let misalignedConversionModel =
+        { validConversionModel with
+            PayloadOffset = 4 }
+    let misalignedConversionProjection =
+        Fidelity.PSG.ResourceProof.ofConversion misalignedConversionModel |> good
+    Assert.Empty(Fidelity.PSG.ResourceProof.missingParticipantVariables misalignedConversionProjection)
+    let misalignedConversionRevision =
+        makeConversionRevision "resource_misaligned_claim" misalignedConversionModel misalignedConversionProjection
+    match Core.ProofDispatch.dischargeSource misalignedConversionRevision None with
+    | Ok _ -> failwith "A conversion model with misaligned PayloadOffset (4 mod 8 <> 0) was discharged at build time"
+    | Error reason ->
+        Assert.Contains("psg proof stage ('resource_misaligned_claim' (resource-conversion.clef:1:1)): Required obligation 'resource_misaligned_claim' (resource-conversion.clef:1:1) was not discharged: sat", reason)
+
+    let validConversionProjection =
+        Fidelity.PSG.ResourceProof.ofConversion validConversionModel |> good
+    Assert.Empty(Fidelity.PSG.ResourceProof.missingParticipantVariables validConversionProjection)
+    let validConversionRevision =
+        makeConversionRevision "resource_aligned_8" validConversionModel validConversionProjection
+    let validConversionReceipt =
+        Core.ProofDispatch.dischargeSource validConversionRevision None |> good
+    Assert.Equal(8, validConversionReceipt.NonVacuity.Length)
+    let _, clause7Text, _ =
+        (Fidelity.PSG.ResourceProof.anchoredNonVacuityQueries "resource_aligned_8" validConversionProjection)[7]
+    Assert.Equal("(= (mod resource_payload_offset 8) 0)", clause7Text)
+    for nv in validConversionReceipt.NonVacuity do
+        Assert.Equal("psg-nonvacuity", nv.Stage)
+        Assert.Equal("sat", (Assert.Single nv.Outcomes).Verdict)
+    Assert.Equal("unsat", (Assert.Single validConversionReceipt.Evidence.Outcomes).Verdict)
+
+    let mismatchedConversionModel =
+        { validConversionModel with
+            Arms =
+                [ { NativeNonNull = false; CaseOrdinal = 0; PayloadOrigin = None }
+                  { NativeNonNull = true; CaseOrdinal = 0; PayloadOrigin = Some(Fidelity.PSG.NodeId 11) } ] }
+    let mismatchedConversionProjection =
+        Fidelity.PSG.ResourceProof.ofConversion mismatchedConversionModel |> good
+    let mismatchedConversionRevision =
+        makeConversionRevision "resource_conversion_claim" mismatchedConversionModel mismatchedConversionProjection
+    match Core.ProofDispatch.dischargeSource mismatchedConversionRevision None with
+    | Ok _ -> failwith "A conversion model whose arm table disagrees with SomeCase was discharged at build time"
+    | Error reason ->
+        Assert.Contains("psg proof stage ('resource_conversion_claim' (resource-conversion.clef:1:1)): Required obligation 'resource_conversion_claim' (resource-conversion.clef:1:1) was not discharged: sat", reason)
+
+    // 4b. Resource cleanup with a Release point: excludes Release sites from origin variables and discharges non-vacuously at build time;
+    // restoring the release origin variable is caught by the relevance check's own message.
+    let makeCleanupModel (convModel: Fidelity.PSG.ResourceConversionModel) : Fidelity.PSG.ResourceCleanupModel =
+        { Acquisition = Fidelity.PSG.NodeId 11
+          Declaration = Fidelity.PSG.NodeId 10
+          Release = Fidelity.PSG.NodeId 14
+          Conversion = Fidelity.PSG.NodeId 15
+          ConversionModel = convModel
+          Entry = 0
+          Points =
+              [ { Label = 0; Site = Fidelity.PSG.NodeId 19; Context = []; Port = Fidelity.PSG.EvaluationPort.Entry; Event = None }
+                { Label = 1; Site = Fidelity.PSG.NodeId 19; Context = []; Port = Fidelity.PSG.EvaluationPort.OperandEntry 0; Event = None }
+                { Label = 2; Site = Fidelity.PSG.NodeId 11; Context = [0]; Port = Fidelity.PSG.EvaluationPort.Entry; Event = None }
+                { Label = 3; Site = Fidelity.PSG.NodeId 11; Context = [0]; Port = Fidelity.PSG.EvaluationPort.Exit; Event = Some Fidelity.PSG.ResourceFlowEvent.Acquisition }
+                { Label = 4; Site = Fidelity.PSG.NodeId 19; Context = []; Port = Fidelity.PSG.EvaluationPort.OperandExit 0; Event = None }
+                { Label = 5; Site = Fidelity.PSG.NodeId 19; Context = []; Port = Fidelity.PSG.EvaluationPort.OperandEntry 1; Event = None }
+                { Label = 6; Site = Fidelity.PSG.NodeId 20; Context = [1]; Port = Fidelity.PSG.EvaluationPort.Entry; Event = None }
+                { Label = 7; Site = Fidelity.PSG.NodeId 20; Context = [1]; Port = Fidelity.PSG.EvaluationPort.Exit; Event = Some(Fidelity.PSG.ResourceFlowEvent.Release(Fidelity.PSG.NodeId 11, Fidelity.PSG.NodeId 14)) }
+                { Label = 8; Site = Fidelity.PSG.NodeId 19; Context = []; Port = Fidelity.PSG.EvaluationPort.OperandExit 1; Event = None }
+                { Label = 9; Site = Fidelity.PSG.NodeId 19; Context = []; Port = Fidelity.PSG.EvaluationPort.Exit; Event = None } ]
+          Relations =
+              [ { Role = Fidelity.PSG.ResourceEvaluationRole.Root; Ordinal = 0; Sources = [Fidelity.PSG.NodeId 19]; Target = Fidelity.PSG.NodeId 19 }
+                { Role = Fidelity.PSG.ResourceEvaluationRole.Operand Fidelity.PSG.EvaluationAccess.Value; Ordinal = 0; Sources = [Fidelity.PSG.NodeId 19; Fidelity.PSG.NodeId 11]; Target = Fidelity.PSG.NodeId 19 }
+                { Role = Fidelity.PSG.ResourceEvaluationRole.Flow(Fidelity.PSG.EvaluationPort.Entry, Fidelity.PSG.EvaluationPort.OperandEntry 0, Fidelity.PSG.EvaluationTransfer.Continue); Ordinal = 0; Sources = [Fidelity.PSG.NodeId 19]; Target = Fidelity.PSG.NodeId 19 }
+                { Role = Fidelity.PSG.ResourceEvaluationRole.Flow(Fidelity.PSG.EvaluationPort.Entry, Fidelity.PSG.EvaluationPort.Exit, Fidelity.PSG.EvaluationTransfer.Continue); Ordinal = 0; Sources = [Fidelity.PSG.NodeId 11]; Target = Fidelity.PSG.NodeId 11 }
+                { Role = Fidelity.PSG.ResourceEvaluationRole.Flow(Fidelity.PSG.EvaluationPort.OperandExit 0, Fidelity.PSG.EvaluationPort.Exit, Fidelity.PSG.EvaluationTransfer.WhenCase 0); Ordinal = 1; Sources = [Fidelity.PSG.NodeId 19]; Target = Fidelity.PSG.NodeId 19 }
+                { Role = Fidelity.PSG.ResourceEvaluationRole.Flow(Fidelity.PSG.EvaluationPort.OperandExit 0, Fidelity.PSG.EvaluationPort.OperandEntry 1, Fidelity.PSG.EvaluationTransfer.WhenCase 1); Ordinal = 2; Sources = [Fidelity.PSG.NodeId 19]; Target = Fidelity.PSG.NodeId 19 }
+                { Role = Fidelity.PSG.ResourceEvaluationRole.Operand Fidelity.PSG.EvaluationAccess.Value; Ordinal = 1; Sources = [Fidelity.PSG.NodeId 19; Fidelity.PSG.NodeId 20]; Target = Fidelity.PSG.NodeId 19 }
+                { Role = Fidelity.PSG.ResourceEvaluationRole.Flow(Fidelity.PSG.EvaluationPort.Entry, Fidelity.PSG.EvaluationPort.Exit, Fidelity.PSG.EvaluationTransfer.Continue); Ordinal = 0; Sources = [Fidelity.PSG.NodeId 20]; Target = Fidelity.PSG.NodeId 20 }
+                { Role = Fidelity.PSG.ResourceEvaluationRole.Flow(Fidelity.PSG.EvaluationPort.OperandExit 1, Fidelity.PSG.EvaluationPort.Exit, Fidelity.PSG.EvaluationTransfer.Continue); Ordinal = 3; Sources = [Fidelity.PSG.NodeId 19]; Target = Fidelity.PSG.NodeId 19 } ]
+          Edges =
+              [ { From = 0; To = 1; Relation = 2; Connection = Fidelity.PSG.ResourceFlowConnection.Local; Transfer = Fidelity.PSG.EvaluationTransfer.Continue }
+                { From = 1; To = 2; Relation = 1; Connection = Fidelity.PSG.ResourceFlowConnection.OperandEntry; Transfer = Fidelity.PSG.EvaluationTransfer.Continue }
+                { From = 2; To = 3; Relation = 3; Connection = Fidelity.PSG.ResourceFlowConnection.Local; Transfer = Fidelity.PSG.EvaluationTransfer.Continue }
+                { From = 3; To = 4; Relation = 1; Connection = Fidelity.PSG.ResourceFlowConnection.OperandExit; Transfer = Fidelity.PSG.EvaluationTransfer.Continue }
+                { From = 4; To = 9; Relation = 4; Connection = Fidelity.PSG.ResourceFlowConnection.Local; Transfer = Fidelity.PSG.EvaluationTransfer.WhenCase 0 }
+                { From = 4; To = 5; Relation = 5; Connection = Fidelity.PSG.ResourceFlowConnection.Local; Transfer = Fidelity.PSG.EvaluationTransfer.WhenCase 1 }
+                { From = 5; To = 6; Relation = 6; Connection = Fidelity.PSG.ResourceFlowConnection.OperandEntry; Transfer = Fidelity.PSG.EvaluationTransfer.Continue }
+                { From = 6; To = 7; Relation = 7; Connection = Fidelity.PSG.ResourceFlowConnection.Local; Transfer = Fidelity.PSG.EvaluationTransfer.Continue }
+                { From = 7; To = 8; Relation = 6; Connection = Fidelity.PSG.ResourceFlowConnection.OperandExit; Transfer = Fidelity.PSG.EvaluationTransfer.Continue }
+                { From = 8; To = 9; Relation = 8; Connection = Fidelity.PSG.ResourceFlowConnection.Local; Transfer = Fidelity.PSG.EvaluationTransfer.Continue } ]
+          Cases =
+              [ { Site = Fidelity.PSG.NodeId 19
+                  Subject = Fidelity.PSG.NodeId 11
+                  Domain = [0; 1]
+                  Arms =
+                      [ { Ordinal = Some 0; Body = Fidelity.PSG.NodeId 21; BooleanResult = None }
+                        { Ordinal = Some 1; Body = Fidelity.PSG.NodeId 20; BooleanResult = None } ] } ]
+          LiteralGuards = []
+          Exits = [9] }
+    let makeCleanupRevision id (model: Fidelity.PSG.ResourceCleanupModel) (projection: Fidelity.PSG.ResourceProof.Projection) =
+        let obligation: Fidelity.PSG.ObligationInfo =
+            { Id = id; Kind = "resource-cleanup"; Logic = "QF_LIA"
+              Statement = "finite resource cleanup lineage and release safety"
+              Source = "resource-cleanup.clef:1:1"; Refs = []
+              Body = Fidelity.PSG.ObligationBody.ResourceCleanup model }
+        let query =
+            [ "(set-logic QF_LIA)"; sprintf "(declare-fun %s () Bool)" obligation.Id ]
+            @ Fidelity.PSG.ResourceProof.refutation obligation.Id projection
+            @ [ "(check-sat)" ]
+            |> String.concat "\n"
+        { Fidelity.PSG.Revision.empty "resource-cleanup" with
+            Obligations = [obligation]; ObligationQuery = query }
+    let cleanupUnitModel = makeCleanupModel unitAlignedConversionModel
+    let cleanupUnitProjection = Fidelity.PSG.ResourceProof.ofCleanup cleanupUnitModel |> good
+    let cleanupUnitRevision = makeCleanupRevision "resource_cleanup_claim" cleanupUnitModel cleanupUnitProjection
+    let cleanupUnitReceipt = Core.ProofDispatch.dischargeSource cleanupUnitRevision None |> good
+    Assert.Empty(Fidelity.PSG.ResourceProof.missingParticipantVariables cleanupUnitProjection)
+    Assert.DoesNotContain("resource_origin_20", Fidelity.PSG.ResourceProof.participantVariables cleanupUnitProjection)
+    Assert.Equal(2, cleanupUnitReceipt.Premises.Length)
+    for p in cleanupUnitReceipt.Premises do
+        Assert.Equal("psg-premises", p.Stage)
+        Assert.Equal("sat", (Assert.Single p.Outcomes).Verdict)
+    Assert.Equal(28, cleanupUnitReceipt.NonVacuity.Length)
+    for nv in cleanupUnitReceipt.NonVacuity do
+        Assert.Equal("psg-nonvacuity", nv.Stage)
+        Assert.Equal("sat", (Assert.Single nv.Outcomes).Verdict)
+    Assert.Equal("unsat", (Assert.Single cleanupUnitReceipt.Evidence.Outcomes).Verdict)
+
+    let restoredReleaseOriginProjection =
+        { cleanupUnitProjection with
+            Declarations = cleanupUnitProjection.Declarations @ [ "resource_origin_20", Fidelity.PSG.ResourceProof.Sort.Integer ]
+            ParticipantRoles = cleanupUnitProjection.ParticipantRoles @ [ "origin_20", "resource_origin_20" ]
+            Conclusion =
+                Fidelity.PSG.ResourceProof.Expr.And(
+                    Fidelity.PSG.ResourceProof.conjuncts cleanupUnitProjection.Conclusion
+                    @ [ Fidelity.PSG.ResourceProof.Expr.Implies(
+                            Fidelity.PSG.ResourceProof.Expr.Variable "resource_nonnull",
+                            Fidelity.PSG.ResourceProof.Expr.Equal(
+                                Fidelity.PSG.ResourceProof.Expr.Variable "resource_origin_20",
+                                Fidelity.PSG.ResourceProof.Expr.Integer 11I)) ]) }
+    let restoredReleaseOriginRevision = makeCleanupRevision "resource_cleanup_claim" cleanupUnitModel restoredReleaseOriginProjection
+    match Core.ProofDispatch.dischargeSourceWithOverride (fun ob -> if ob.Id = "resource_cleanup_claim" then Some restoredReleaseOriginProjection else None) restoredReleaseOriginRevision None with
+    | Ok _ -> failwith "Cleanup projection with restored unconstrained release origin variable was discharged at build time"
+    | Error reason ->
+        Assert.Equal(
+            "psg-nonvacuity proof stage ('resource_cleanup_claim' (resource-cleanup.clef:1:1)): obligation resource_cleanup_claim (resource-cleanup) conclusion ignores participant variables: resource_origin_20",
+            reason)
+
+    // Also verify that WitnessArtifacts.validateProof refuses a SourceProofReceipt missing non-vacuity evidence:
+    let validRevision =
+        snapshotBorrowRevision (Fidelity.PSG.NodeId 101) (Fidelity.PSG.NodeId 102) (Fidelity.PSG.NodeId 103) (Fidelity.PSG.NodeId 104) 2I 3I 1I 3I
+    let receipt = Core.ProofDispatch.dischargeSource validRevision None |> good
+    let missingNonVacuity =
+        Core.Types.WitnessArtifacts.SourceProofReceipt(
+            validRevision, receipt.Obligations, receipt.Query, receipt.Evidence, receipt.Premises, [receipt.NonVacuity.Head])
+    let scope = Alex.Correspondence.beginWholeGraphWitness validRevision
+    let envelope: Core.Types.WitnessArtifacts.ProofEnvelope =
+        { Scope = scope; Source = Some missingNonVacuity; Obligations = validRevision.Obligations
+          Operations = Alex.Traversal.SMTTransfer.operations validRevision.Obligations
+          Text = Alex.Traversal.SMTTransfer.transfer validRevision.Obligations; Mlir = None }
+    Assert.Equal(
+        Error "Witness proof envelope: PSG conditional discharge lacks exact non-vacuity evidence",
+        Core.WitnessArtifacts.validateProof scope envelope)
+
+    // 5. Foreign-result totality and coverage over symbolic hypotheses: per-clause guard over all Conclusion clauses at build time
+    let codexConstModel =
+        conditionalModel
+            (Fidelity.PSG.ForeignResultBound.Constant 0I)
+            (Fidelity.PSG.ForeignResultBound.Constant 1I)
+            []
+            (Fidelity.PSG.ValueRange.Bounded(0I, 10I))
+            (Fidelity.PSG.ValueRange.Bounded(0I, 10I))
+            (Fidelity.PSG.ValueRange.Bounded(0I, 10I))
+    let codexConstRevision = conditionalRevision codexConstModel
+    let codexConstReceipt = Core.ProofDispatch.dischargeSource codexConstRevision None |> good
+    Assert.Single codexConstReceipt.Premises |> ignore
+    Assert.Equal("sat", (Assert.Single (Assert.Single codexConstReceipt.Premises).Outcomes).Verdict)
+    Assert.Equal(7, codexConstReceipt.NonVacuity.Length)
+    for nv in codexConstReceipt.NonVacuity do
+        Assert.Equal("psg-nonvacuity", nv.Stage)
+        Assert.Equal("sat", (Assert.Single nv.Outcomes).Verdict)
+    Assert.Equal("unsat", (Assert.Single codexConstReceipt.Evidence.Outcomes).Verdict)
+    let codexConstScope = Alex.Correspondence.beginWholeGraphWitness codexConstRevision
+    let codexConstEnvelope: Core.Types.WitnessArtifacts.ProofEnvelope =
+        { Scope = codexConstScope
+          Source = Some codexConstReceipt
+          Obligations = codexConstRevision.Obligations
+          Operations = Alex.Traversal.SMTTransfer.operations codexConstRevision.Obligations
+          Text = Alex.Traversal.SMTTransfer.transfer codexConstRevision.Obligations
+          Mlir = None }
+    let codexConstLowered = Core.ProofDispatch.dischargeMlir codexConstEnvelope None |> good
+    Assert.Equal("unsat", (Assert.Single codexConstLowered.Evidence.Outcomes).Verdict)
+    let missingTotalityNonVacuity =
+        Core.Types.WitnessArtifacts.SourceProofReceipt(
+            codexConstRevision,
+            codexConstReceipt.Obligations,
+            codexConstReceipt.Query,
+            codexConstReceipt.Evidence,
+            codexConstReceipt.Premises,
+            codexConstReceipt.NonVacuity |> List.skip 3)
+    Assert.Equal(
+        Error "Witness proof envelope: PSG conditional discharge lacks exact non-vacuity evidence",
+        Core.WitnessArtifacts.validateProof codexConstScope { codexConstEnvelope with Source = Some missingTotalityNonVacuity; Mlir = Some codexConstLowered })
+
+    let narrowDestModel =
+        conditionalModel
+            (Fidelity.PSG.ForeignResultBound.Constant 0I)
+            (Fidelity.PSG.ForeignResultBound.Constant 10I)
+            []
+            (Fidelity.PSG.ValueRange.Bounded(0I, 10I))
+            (Fidelity.PSG.ValueRange.Bounded(0I, 5I))
+            (Fidelity.PSG.ValueRange.Bounded(0I, 10I))
+    match Core.ProofDispatch.dischargeSource (conditionalRevision narrowDestModel) None with
+    | Ok _ -> failwith "A foreign result coverage model exceeding destination bounds was discharged at build time"
+    | Error reason ->
+        Assert.Contains("psg proof stage ('foreign_read_result' (conditional-proof.clef:7:3)): Required obligation 'foreign_read_result' (conditional-proof.clef:7:3) was not discharged: sat", reason)
+
+    let partialTupleModel =
+        conditionalModel
+            (Fidelity.PSG.ForeignResultBound.Constant 1I)
+            (Fidelity.PSG.ForeignResultBound.Argument 0)
+            [ 0, Fidelity.PSG.ValueRange.Bounded(0I, 2I) ]
+            (Fidelity.PSG.ValueRange.Bounded(1I, 2I))
+            (Fidelity.PSG.ValueRange.Bounded(1I, 2I))
+            (Fidelity.PSG.ValueRange.Bounded(0I, 10I))
+    match Core.ProofDispatch.dischargeSource (conditionalRevision partialTupleModel) None with
+    | Ok _ -> failwith "A foreign result coverage model with partial-tuple totality failure was discharged at build time"
+    | Error reason ->
+        Assert.Contains("psg proof stage ('foreign_read_result' (conditional-proof.clef:7:3)): Required obligation 'foreign_read_result' (conditional-proof.clef:7:3) was not discharged: sat", reason)

@@ -84,7 +84,7 @@ let private writeEvidence artifacts name (evidence: ProofStageEvidence) =
 let private validateQuery (obligations: ObligationInfo list) (query: string) =
     Core.WitnessArtifacts.validateQuery obligations query
 
-let private outcomes expected (obligations: ObligationInfo list) (stdout: string) =
+let private outcomes expected stage (clauseInfo: (int * string) option) (obligations: ObligationInfo list) (stdout: string) =
     let verdicts = stdout.Split([|'\r'; '\n'|], StringSplitOptions.RemoveEmptyEntries) |> Array.map _.Trim() |> Array.toList
     if verdicts.Length <> obligations.Length then
         Error (sprintf "Proof solver returned %d outcomes for %d obligations (%s): %s" verdicts.Length obligations.Length (anchors obligations) stdout)
@@ -93,17 +93,23 @@ let private outcomes expected (obligations: ObligationInfo list) (stdout: string
         |> List.tryPick (fun (ob, verdict) ->
             if verdict = expected then None
             elif expected = "sat" && verdict = "unsat" then
-                let kind =
-                    match ob.Body with
-                    | ObligationBody.ForeignResultCoverage _ -> "Foreign result"
-                    | _ -> "Resource alternative"
-                Some(sprintf "%s premises for '%s' (%s) are vacuous (unsatisfiable)" kind ob.Id ob.Source)
+                match stage, clauseInfo with
+                | "psg-nonvacuity", Some (clauseIndex, clauseText) ->
+                    Some(sprintf "obligation %s (%s) clause %d is valid without premises: %s" ob.Id ob.Kind clauseIndex clauseText)
+                | "psg-nonvacuity", None ->
+                    Some(sprintf "Conditional conclusion for '%s' (%s) is vacuous (valid without premises)" ob.Id ob.Source)
+                | _ ->
+                    let kind =
+                        match ob.Body with
+                        | ObligationBody.ForeignResultCoverage _ -> "Foreign result"
+                        | _ -> "Resource alternative"
+                    Some(sprintf "%s premises for '%s' (%s) are vacuous (unsatisfiable)" kind ob.Id ob.Source)
             else Some (sprintf "Required obligation '%s' (%s) was not discharged: %s" ob.Id ob.Source verdict))
         |> function
            | Some reason -> Error reason
            | None -> Ok (List.zip obligations verdicts |> List.map (fun (ob, verdict) -> { Anchor = ob.Id; Source = ob.Source; Verdict = verdict }))
 
-let private solve expected owner invocation stage inputHash tools obligations query artifacts prefix =
+let private solveWithClause expected clauseInfo owner invocation stage inputHash tools obligations query artifacts prefix =
     validateQuery obligations query
     |> Result.bind (fun () ->
         let check =
@@ -115,7 +121,7 @@ let private solve expected owner invocation stage inputHash tools obligations qu
                     |> Result.bind (fun (stdout, stderr) ->
                         write artifacts (prefix + ".stdout") stdout
                         write artifacts (prefix + ".stderr") stderr
-                        outcomes expected obligations stdout |> Result.map (fun results -> results, stdout, stderr, tools @ [solver])))
+                        outcomes expected stage clauseInfo obligations stdout |> Result.map (fun results -> results, stdout, stderr, tools @ [solver])))
         check
         |> Result.mapError (fun reason -> sprintf "%s proof stage (%s): %s" stage (anchors obligations) reason)
         |> Result.map (fun (results, stdout, stderr, checkedTools) ->
@@ -125,10 +131,13 @@ let private solve expected owner invocation stage inputHash tools obligations qu
             writeEvidence artifacts (prefix + ".json") evidence
             evidence))
 
+let private solve expected owner invocation stage inputHash tools obligations query artifacts prefix =
+    solveWithClause expected None owner invocation stage inputHash tools obligations query artifacts prefix
+
 /// Each canonical premise query has its own receipt. Resource claims retain
 /// both native alternatives before any refutation can authorize realization.
-let private dischargePremises owner invocation obligations artifacts =
-    Core.WitnessArtifacts.conditionalPremises obligations
+let private dischargePremisesWithOverride overrideProjection owner invocation obligations artifacts =
+    Core.WitnessArtifacts.conditionalPremisesWithOverride overrideProjection obligations
     |> Result.bind (fun queries ->
         queries
         |> List.mapi (fun index (obligation, query) -> index, obligation, query)
@@ -144,9 +153,33 @@ let private dischargePremises owner invocation obligations artifacts =
             (Ok [])
         |> Result.map List.rev)
 
+/// Each conditional obligation also requires every conjunct of its conclusion
+/// to be falsifiable (SAT(not C_i) without premises) and every participant
+/// variable bound in its premises to occur in its conclusion before refutation.
+let private dischargeNonVacuityWithOverride overrideProjection owner invocation obligations artifacts =
+    Core.WitnessArtifacts.conditionalNonVacuityClausesWithOverride overrideProjection obligations
+    |> Result.bind (fun clauses ->
+        let rec loop index held = function
+            | [] -> Ok (List.rev held)
+            | (obligation: ObligationInfo, clauseIndex: int, clauseText: string, missing: string list, query: string) :: rest ->
+                let prefix = sprintf "06c_psg_nonvacuity_%d" index
+                write artifacts (prefix + ".smt2") query
+                match solveWithClause "sat" (Some (clauseIndex, clauseText)) owner invocation "psg-nonvacuity" (hash query) [] [ obligation ] query artifacts prefix with
+                | Error reason -> Error reason
+                | Ok evidence ->
+                    let nextNeedsRelevance =
+                        match rest with
+                        | (nextOb, _, _, _, _) :: _ when nextOb.Id = obligation.Id -> false
+                        | _ -> true
+                    if nextNeedsRelevance && not missing.IsEmpty then
+                        Error (sprintf "psg-nonvacuity proof stage (%s): obligation %s (%s) conclusion ignores participant variables: %s" (anchors [obligation]) obligation.Id obligation.Kind (String.concat ", " missing))
+                    else
+                        loop (index + 1) (evidence :: held) rest
+        loop 0 [] clauses)
+
 /// Called by core orchestration after publication and before Alex. This dispatches
 /// the design-time query the revision carries; it performs no settlement.
-let dischargeSourceWithOwner owner (revision: Revision) artifacts : Result<SourceProofReceipt, string> =
+let dischargeSourceWithProjectionOverride overrideProjection owner (revision: Revision) artifacts : Result<SourceProofReceipt, string> =
     try
         let obligations = revision.Obligations
         let query = revision.ObligationQuery
@@ -155,32 +188,48 @@ let dischargeSourceWithOwner owner (revision: Revision) artifacts : Result<Sourc
         write artifacts "06b_obligations.smt2" query
         if (obligations |> List.map _.Id |> Set.ofList).Count <> obligations.Length then Error "PSG proof stage has duplicate obligation anchors"
         else
-            dischargePremises owner invocation obligations artifacts
+            dischargePremisesWithOverride overrideProjection owner invocation obligations artifacts
             |> Result.bind (fun premises ->
-                solve "unsat" owner invocation "psg" (hash query) [] obligations query artifacts "06c_psg_discharge"
-                |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence, premises)))
+                dischargeNonVacuityWithOverride overrideProjection owner invocation obligations artifacts
+                |> Result.bind (fun nonVacuity ->
+                    solve "unsat" owner invocation "psg" (hash query) [] obligations query artifacts "06c_psg_discharge"
+                    |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence, premises, nonVacuity))))
     with error -> Error ("PSG proof dispatch failed: " + error.Message)
+
+let dischargeSourceWithOwner owner (revision: Revision) artifacts : Result<SourceProofReceipt, string> =
+    dischargeSourceWithProjectionOverride (fun _ -> None) owner revision artifacts
 
 /// Persist an already-discharged source proof receipt into a lowered
 /// intermediates directory without minting a second invocation or authority.
 let writeSourceArtifacts (receipt: SourceProofReceipt) artifacts : Result<unit, string> =
     Core.WitnessArtifacts.conditionalPremises receipt.Obligations
     |> Result.bind (fun queries ->
-        if queries.Length <> receipt.Premises.Length then
-            Error "Witness proof envelope: PSG conditional discharge lacks exact satisfiable-premise evidence"
-        else
-            write artifacts "06b_obligations.smt2" receipt.Query
-            List.zip queries receipt.Premises
-            |> List.iteri (fun index ((_, query), evidence) ->
-                let prefix = sprintf "06c_psg_premises_%d" index
-                write artifacts (prefix + ".smt2") query
-                write artifacts (prefix + ".stdout") evidence.StandardOutput
-                write artifacts (prefix + ".stderr") evidence.StandardError
-                writeEvidence artifacts (prefix + ".json") evidence)
-            write artifacts "06c_psg_discharge.stdout" receipt.Evidence.StandardOutput
-            write artifacts "06c_psg_discharge.stderr" receipt.Evidence.StandardError
-            writeEvidence artifacts "06c_psg_discharge.json" receipt.Evidence
-            Ok ())
+        Core.WitnessArtifacts.conditionalNonVacuity receipt.Obligations
+        |> Result.bind (fun nonVacuityQueries ->
+            if queries.Length <> receipt.Premises.Length then
+                Error "Witness proof envelope: PSG conditional discharge lacks exact satisfiable-premise evidence"
+            elif nonVacuityQueries.Length <> receipt.NonVacuity.Length then
+                Error "Witness proof envelope: PSG conditional discharge lacks exact non-vacuity evidence"
+            else
+                write artifacts "06b_obligations.smt2" receipt.Query
+                List.zip queries receipt.Premises
+                |> List.iteri (fun index ((_, query), evidence) ->
+                    let prefix = sprintf "06c_psg_premises_%d" index
+                    write artifacts (prefix + ".smt2") query
+                    write artifacts (prefix + ".stdout") evidence.StandardOutput
+                    write artifacts (prefix + ".stderr") evidence.StandardError
+                    writeEvidence artifacts (prefix + ".json") evidence)
+                List.zip nonVacuityQueries receipt.NonVacuity
+                |> List.iteri (fun index ((_, query), evidence) ->
+                    let prefix = sprintf "06c_psg_nonvacuity_%d" index
+                    write artifacts (prefix + ".smt2") query
+                    write artifacts (prefix + ".stdout") evidence.StandardOutput
+                    write artifacts (prefix + ".stderr") evidence.StandardError
+                    writeEvidence artifacts (prefix + ".json") evidence)
+                write artifacts "06c_psg_discharge.stdout" receipt.Evidence.StandardOutput
+                write artifacts "06c_psg_discharge.stderr" receipt.Evidence.StandardError
+                writeEvidence artifacts "06c_psg_discharge.json" receipt.Evidence
+                Ok ()))
 
 /// Verify that a lowered intermediates directory retains the exact source
 /// premise and refutation receipts under the current invocation identity.
@@ -190,43 +239,51 @@ let validateSourceArtifacts (receipt: SourceProofReceipt) artifacts : Result<uni
     | Some directory ->
         Core.WitnessArtifacts.conditionalPremises receipt.Obligations
         |> Result.bind (fun queries ->
-            if queries.Length <> receipt.Premises.Length then
-                Error "Witness proof envelope: PSG conditional discharge lacks exact satisfiable-premise evidence"
-            else
-                let expectedJson evidence = evidence |> Core.ProofEvidenceJson.stage |> Core.JsonEncoding.pretty
-                let checkFile name expected mismatchReason =
-                    let path = Path.Combine(directory, name)
-                    if not (File.Exists path) then
-                        Error (sprintf "PSG proof receipt '%s' is missing from '%s'" name directory)
-                    elif File.ReadAllText path <> expected then
-                        Error mismatchReason
-                    else
-                        Ok ()
-                let checkPremise index ((_, query), (evidence: ProofStageEvidence)) =
-                    let prefix = sprintf "06c_psg_premises_%d" index
-                    let jsonName = prefix + ".json"
-                    let smtName = prefix + ".smt2"
-                    let stdoutName = prefix + ".stdout"
-                    let stderrName = prefix + ".stderr"
-                    let mismatch =
-                        sprintf "PSG premise receipt '%s' in '%s' does not match invocation '%O'" jsonName directory receipt.Evidence.Invocation
-                    if evidence.Invocation <> receipt.Evidence.Invocation then
-                        Error mismatch
-                    else
-                        checkFile smtName query mismatch
-                        |> Result.bind (fun () -> checkFile stdoutName evidence.StandardOutput mismatch)
-                        |> Result.bind (fun () -> checkFile stderrName evidence.StandardError mismatch)
-                        |> Result.bind (fun () -> checkFile jsonName (expectedJson evidence) mismatch)
-                let dischargeMismatch =
-                    sprintf "PSG discharge receipt '06c_psg_discharge.json' in '%s' does not match invocation '%O'" directory receipt.Evidence.Invocation
-                checkFile "06b_obligations.smt2" receipt.Query dischargeMismatch
-                |> Result.bind (fun () ->
-                    List.zip queries receipt.Premises
-                    |> List.mapi (fun index pair -> index, pair)
-                    |> List.fold (fun state (index, pair) -> state |> Result.bind (fun () -> checkPremise index pair)) (Ok ()))
-                |> Result.bind (fun () -> checkFile "06c_psg_discharge.stdout" receipt.Evidence.StandardOutput dischargeMismatch)
-                |> Result.bind (fun () -> checkFile "06c_psg_discharge.stderr" receipt.Evidence.StandardError dischargeMismatch)
-                |> Result.bind (fun () -> checkFile "06c_psg_discharge.json" (expectedJson receipt.Evidence) dischargeMismatch))
+            Core.WitnessArtifacts.conditionalNonVacuity receipt.Obligations
+            |> Result.bind (fun nonVacuityQueries ->
+                if queries.Length <> receipt.Premises.Length then
+                    Error "Witness proof envelope: PSG conditional discharge lacks exact satisfiable-premise evidence"
+                elif nonVacuityQueries.Length <> receipt.NonVacuity.Length then
+                    Error "Witness proof envelope: PSG conditional discharge lacks exact non-vacuity evidence"
+                else
+                    let expectedJson evidence = evidence |> Core.ProofEvidenceJson.stage |> Core.JsonEncoding.pretty
+                    let checkFile name expected mismatchReason =
+                        let path = Path.Combine(directory, name)
+                        if not (File.Exists path) then
+                            Error (sprintf "PSG proof receipt '%s' is missing from '%s'" name directory)
+                        elif File.ReadAllText path <> expected then
+                            Error mismatchReason
+                        else
+                            Ok ()
+                    let checkStage prefixBase index ((_, query), (evidence: ProofStageEvidence)) =
+                        let prefix = sprintf "%s_%d" prefixBase index
+                        let jsonName = prefix + ".json"
+                        let smtName = prefix + ".smt2"
+                        let stdoutName = prefix + ".stdout"
+                        let stderrName = prefix + ".stderr"
+                        let mismatch =
+                            sprintf "PSG premise receipt '%s' in '%s' does not match invocation '%O'" jsonName directory receipt.Evidence.Invocation
+                        if evidence.Invocation <> receipt.Evidence.Invocation then
+                            Error mismatch
+                        else
+                            checkFile smtName query mismatch
+                            |> Result.bind (fun () -> checkFile stdoutName evidence.StandardOutput mismatch)
+                            |> Result.bind (fun () -> checkFile stderrName evidence.StandardError mismatch)
+                            |> Result.bind (fun () -> checkFile jsonName (expectedJson evidence) mismatch)
+                    let dischargeMismatch =
+                        sprintf "PSG discharge receipt '06c_psg_discharge.json' in '%s' does not match invocation '%O'" directory receipt.Evidence.Invocation
+                    checkFile "06b_obligations.smt2" receipt.Query dischargeMismatch
+                    |> Result.bind (fun () ->
+                        List.zip queries receipt.Premises
+                        |> List.mapi (fun index pair -> index, pair)
+                        |> List.fold (fun state (index, pair) -> state |> Result.bind (fun () -> checkStage "06c_psg_premises" index pair)) (Ok ()))
+                    |> Result.bind (fun () ->
+                        List.zip nonVacuityQueries receipt.NonVacuity
+                        |> List.mapi (fun index pair -> index, pair)
+                        |> List.fold (fun state (index, pair) -> state |> Result.bind (fun () -> checkStage "06c_psg_nonvacuity" index pair)) (Ok ()))
+                    |> Result.bind (fun () -> checkFile "06c_psg_discharge.stdout" receipt.Evidence.StandardOutput dischargeMismatch)
+                    |> Result.bind (fun () -> checkFile "06c_psg_discharge.stderr" receipt.Evidence.StandardError dischargeMismatch)
+                    |> Result.bind (fun () -> checkFile "06c_psg_discharge.json" (expectedJson receipt.Evidence) dischargeMismatch)))
 
 /// Called by common backend admission before any target realization. Every
 /// invocation exports and solves the exact witnessed module again; no reuse.
@@ -250,6 +307,9 @@ let dischargeMlirWithOwner owner (proof: ProofEnvelope) artifacts : Result<MlirP
                     solve "unsat" owner source.Evidence.Invocation "mlir" (hash proof.Text) translators proof.Obligations query artifacts "09_mlir_discharge"
                     |> Result.map (fun evidence -> MlirProofReceipt(proof.Scope, source, proof.Operations, proof.Text, query, evidence))))
     with error -> Error ("MLIR proof dispatch failed: " + error.Message)
+
+let dischargeSourceWithOverride overrideProjection revision artifacts =
+    Composer.Hosting.ManagedTools.withOwner (fun owner -> dischargeSourceWithProjectionOverride overrideProjection owner revision artifacts)
 
 let dischargeSource revision artifacts =
     Composer.Hosting.ManagedTools.withOwner (fun owner -> dischargeSourceWithOwner owner revision artifacts)

@@ -76,7 +76,7 @@ let validateSourceReadiness (revision: Revision) =
 /// Canonical premise inventory shared by dispatch and receipt correspondence.
 /// Resource alternatives retain the original claim anchor; their ordered query
 /// hashes distinguish null/non-null coverage without inventing new claims.
-let conditionalPremises (obligations: ObligationInfo list) =
+let conditionalPremisesWithOverride (overrideProjection: ObligationInfo -> ResourceProof.Projection option) (obligations: ObligationInfo list) =
     let queries (obligation: ObligationInfo) =
         let resource projection =
             projection
@@ -84,36 +84,93 @@ let conditionalPremises (obligations: ObligationInfo list) =
                 match ResourceProof.anchoredPremisesQueries obligation.Id projection with
                 | [nullQuery; nonNullQuery] -> Ok [nullQuery; nonNullQuery]
                 | _ -> Error (sprintf "Resource obligation '%s' lacks both native alternative probes" obligation.Id))
-        match obligation.Body with
-        | ObligationBody.ForeignResultCoverage model ->
+        let singleResource kindLabel projection =
+            projection
+            |> Result.bind (fun projection ->
+                match ResourceProof.anchoredPremisesQueries obligation.Id projection with
+                | [query] -> Ok [query]
+                | _ -> Error (sprintf "%s obligation '%s' lacks its satisfiable-domain probe" kindLabel obligation.Id))
+        match overrideProjection obligation, obligation.Body with
+        | None, ObligationBody.ForeignResultCoverage model ->
             ForeignResultCoverage.ofModel model
             |> Result.map (ForeignResultCoverage.anchoredPremisesQuery obligation.Id >> List.singleton)
-        | ObligationBody.SnapshotBorrowBound(_, _, _, _, minimum, maximum) ->
-            SnapshotBorrowProof.ofBounds minimum maximum
+        | Some projection, (ObligationBody.ResourceConversion _ | ObligationBody.ResourceCleanup _) ->
+            Ok projection |> resource
+        | Some projection, _ ->
+            Ok projection |> singleResource "Conditional"
+        | None, ObligationBody.SnapshotBorrowBound(count, snapshot, copy, allocation, minimum, maximum, elementBytes, allocationCapacity) ->
+            SnapshotBorrowProof.ofBounds count snapshot copy allocation minimum maximum elementBytes allocationCapacity
             |> Result.bind (fun projection ->
                 match ResourceProof.anchoredPremisesQueries obligation.Id projection with
                 | [query] -> Ok [query]
                 | _ -> Error (sprintf "Snapshot borrow obligation '%s' lacks its satisfiable-domain probe" obligation.Id))
-        | ObligationBody.ResourceConversion model -> ResourceProof.ofConversion model |> resource
-        | ObligationBody.ResourceCleanup model -> ResourceProof.ofCleanup model |> resource
-        | ObligationBody.OptionalEntryArgumentConversion model ->
+        | None, ObligationBody.ResourceConversion model -> ResourceProof.ofConversion model |> resource
+        | None, ObligationBody.ResourceCleanup model -> ResourceProof.ofCleanup model |> resource
+        | None, ObligationBody.OptionalEntryArgumentConversion model ->
             OptionalEntryArgumentProof.project model
             |> Result.bind (fun projection ->
                 match ResourceProof.anchoredPremisesQueries obligation.Id projection with
                 | [query] -> Ok [query]
                 | _ -> Error (sprintf "Optional entry obligation '%s' lacks its unique feasible Some probe" obligation.Id))
-        | ObligationBody.OptionalEntryAbsenceArgumentConversion model ->
+        | None, ObligationBody.OptionalEntryAbsenceArgumentConversion model ->
             OptionalEntryArgumentProof.projectAbsence model
             |> Result.bind (fun projection ->
                 match ResourceProof.anchoredPremisesQueries obligation.Id projection with
                 | [query] -> Ok [query]
                 | _ -> Error (sprintf "Optional absence obligation '%s' lacks its unique feasible None probe" obligation.Id))
-        | _ -> Ok []
+        | None, _ -> Ok []
         |> Result.map (List.map (fun query -> obligation, query))
     obligations
     |> List.fold (fun state obligation ->
         state |> Result.bind (fun held -> queries obligation |> Result.map (fun rows -> rows :: held))) (Ok [])
     |> Result.map (List.rev >> List.concat)
+
+let conditionalPremises (obligations: ObligationInfo list) =
+    conditionalPremisesWithOverride (fun _ -> None) obligations
+
+/// Canonical per-clause non-vacuity and structural relevance inventory
+/// (SAT(not C_i) without premises for each conjunct C_i, plus participant
+/// variable occurrence in C) shared by dispatch and receipt correspondence.
+let conditionalNonVacuityClausesWithOverride (overrideProjection: ObligationInfo -> ResourceProof.Projection option) (obligations: ObligationInfo list) =
+    let queries (obligation: ObligationInfo) =
+        let resource projection =
+            projection
+            |> Result.map (fun projection ->
+                let missing = ResourceProof.missingParticipantVariables projection
+                ResourceProof.anchoredNonVacuityQueries obligation.Id projection
+                |> List.map (fun (clauseIndex, clauseText, query) -> obligation, clauseIndex, clauseText, missing, query))
+        match overrideProjection obligation, obligation.Body with
+        | None, ObligationBody.ForeignResultCoverage model ->
+            ForeignResultCoverage.ofModel model
+            |> Result.map (fun projection ->
+                let missing = ForeignResultCoverage.missingParticipantVariables projection
+                ForeignResultCoverage.anchoredNonVacuityQueries obligation.Id projection
+                |> List.map (fun (clauseIndex, clauseText, query) -> obligation, clauseIndex, clauseText, missing, query))
+        | Some projection, _ ->
+            Ok projection |> resource
+        | None, ObligationBody.SnapshotBorrowBound(count, snapshot, copy, allocation, minimum, maximum, elementBytes, allocationCapacity) ->
+            SnapshotBorrowProof.ofBounds count snapshot copy allocation minimum maximum elementBytes allocationCapacity |> resource
+        | None, ObligationBody.ResourceConversion model -> ResourceProof.ofConversion model |> resource
+        | None, ObligationBody.ResourceCleanup model -> ResourceProof.ofCleanup model |> resource
+        | None, ObligationBody.OptionalEntryArgumentConversion model -> OptionalEntryArgumentProof.project model |> resource
+        | None, ObligationBody.OptionalEntryAbsenceArgumentConversion model -> OptionalEntryArgumentProof.projectAbsence model |> resource
+        | None, _ -> Ok []
+    obligations
+    |> List.fold (fun state obligation ->
+        state |> Result.bind (fun held -> queries obligation |> Result.map (fun rows -> rows :: held))) (Ok [])
+    |> Result.map (List.rev >> List.concat)
+
+let conditionalNonVacuityClauses (obligations: ObligationInfo list) =
+    conditionalNonVacuityClausesWithOverride (fun _ -> None) obligations
+
+let conditionalNonVacuity (obligations: ObligationInfo list) =
+    conditionalNonVacuityClauses obligations
+    |> Result.bind (fun rows ->
+        match rows |> List.tryFind (fun (_, _, _, missing, _) -> not missing.IsEmpty) with
+        | Some (ob, _, _, missing, _) ->
+            Error (sprintf "obligation %s (%s) conclusion ignores participant variables: %s" ob.Id ob.Kind (String.concat ", " missing))
+        | None ->
+            Ok (rows |> List.map (fun (ob, _, _, _, query) -> ob, query)))
 
 /// Exact current-source and physical-transcription correspondence. This checks
 /// evidence identity; it does not decide an obligation or invoke a solver.
@@ -147,6 +204,29 @@ let private validateDischargedProof scope (proof: ProofEnvelope) =
                         conditional
                         receipt.Premises
 
+            let nonVacuityAgree =
+                match conditionalNonVacuity current with
+                | Error _ -> false
+                | Ok conditional ->
+                    conditional.Length = receipt.NonVacuity.Length
+                    && List.forall2
+                        (fun ((obligation: ObligationInfo), query) (evidence: ProofStageEvidence) ->
+                            evidence.Invocation = receipt.Evidence.Invocation
+                            && evidence.Stage = "psg-nonvacuity"
+                            && evidence.InputSha256 = hash query
+                            && evidence.QuerySha256 = hash query
+                            && evidence.Tools = receipt.Evidence.Tools
+                            && evidence.Outcomes =
+                                [
+                                    {
+                                        Anchor = obligation.Id
+                                        Source = obligation.Source
+                                        Verdict = "sat"
+                                    }
+                                ])
+                        conditional
+                        receipt.NonVacuity
+
             if
                 not (Object.ReferenceEquals(receipt.Revision, graph scope))
                 || receipt.Obligations <> current
@@ -154,6 +234,8 @@ let private validateDischargedProof scope (proof: ProofEnvelope) =
                 Some "PSG discharge belongs to a different graph snapshot or obligation inventory"
             elif not premisesAgree then
                 Some "PSG conditional discharge lacks exact satisfiable-premise evidence"
+            elif not nonVacuityAgree then
+                Some "PSG conditional discharge lacks exact non-vacuity evidence"
             elif
                 receipt.Query <> sourceQuery
                 || receipt.Evidence.InputSha256 <> hash sourceQuery
@@ -949,6 +1031,7 @@ let write path (catalog: Catalog) =
                        "mlirSha256", J.text (hash envelope.Text)
                        "source", envelope.Source |> J.optional (fun value -> Core.ProofEvidenceJson.stage value.Evidence)
                        "premises", envelope.Source |> J.optional (fun value -> J.list Core.ProofEvidenceJson.stage value.Premises)
+                       "nonVacuity", envelope.Source |> J.optional (fun value -> J.list Core.ProofEvidenceJson.stage value.NonVacuity)
                        "mlir", envelope.Mlir |> J.optional (fun value -> Core.ProofEvidenceJson.stage value.Evidence) ])
     let regions = catalog.Regions |> List.map (fun region ->
         J.object [ "identity", J.text region.Region.Identity; "flavor", J.text (string region.Region.Flavor)

@@ -3034,21 +3034,21 @@ module CallableCellCorrespondence =
 
         let fixtures =
             [
-                "snapshot-static", snapshotInput.Value, staticSnapDir, 0
-                "snapshot-dynamic-2-3", dynamicSnapshotInput.Value, dynSnapDir, 1
-                "snapshot-dynamic-128-200", dynamicHighSnapshotInput.Value, dynHighSnapDir, 1
-                "writable-void", snd writableFixtureInput.Value, writableDir, 0
-                "writable-result", snd writableResultFixtureInput.Value, writableResultDir, 2
-                "posix-writable", snd posixWritableFixtureInput.Value, posixWritableDir, 2
-                "negative-posix-writable", snd negativePosixWritableFixtureInput.Value, negPosixWritableDir, 2
-                "singleton-writable", snd singletonWritableFixture.Value, singletonWritableDir, 2
-                "writable-prefix-1", snd writablePrefixFixtures[1].Value, prefix1Dir, 2
-                "writable-prefix-3", snd writablePrefixFixtures[3].Value, prefix3Dir, 2
-                "writable-prefix-1024", snd writablePrefixFixtures[1024].Value, prefix1024Dir, 2
-                "writable-checked-text", snd writableCheckedTextFixtureInput.Value, checkedTextDir, 2
+                "snapshot-static", snapshotInput.Value, staticSnapDir, 0, 0
+                "snapshot-dynamic-2-3", dynamicSnapshotInput.Value, dynSnapDir, 1, 2
+                "snapshot-dynamic-128-200", dynamicHighSnapshotInput.Value, dynHighSnapDir, 1, 2
+                "writable-void", snd writableFixtureInput.Value, writableDir, 0, 0
+                "writable-result", snd writableResultFixtureInput.Value, writableResultDir, 2, 16
+                "posix-writable", snd posixWritableFixtureInput.Value, posixWritableDir, 2, 16
+                "negative-posix-writable", snd negativePosixWritableFixtureInput.Value, negPosixWritableDir, 2, 16
+                "singleton-writable", snd singletonWritableFixture.Value, singletonWritableDir, 2, 16
+                "writable-prefix-1", snd writablePrefixFixtures[1].Value, prefix1Dir, 2, 16
+                "writable-prefix-3", snd writablePrefixFixtures[3].Value, prefix3Dir, 2, 16
+                "writable-prefix-1024", snd writablePrefixFixtures[1024].Value, prefix1024Dir, 2, 16
+                "writable-checked-text", snd writableCheckedTextFixtureInput.Value, checkedTextDir, 2, 16
             ]
 
-        for name, input, directory, expectedConditional in fixtures do
+        for name, input, directory, expectedConditional, expectedNonVacuity in fixtures do
             let catalog = input.Catalog.Value
             let proof = catalog.Proof.Value
             let source = proof.Source.Value
@@ -3056,8 +3056,11 @@ module CallableCellCorrespondence =
             let invocationText = invocation.ToString()
             Core.ProofDispatch.validateSourceArtifacts source (Some directory) |> good
             let conditional = Core.WitnessArtifacts.conditionalPremises source.Obligations |> good
+            let nonVacuity = Core.WitnessArtifacts.conditionalNonVacuity source.Obligations |> good
             Assert.Equal(expectedConditional, conditional.Length)
             Assert.Equal(expectedConditional, source.Premises.Length)
+            Assert.Equal(expectedNonVacuity, nonVacuity.Length)
+            Assert.Equal(expectedNonVacuity, source.NonVacuity.Length)
             let psgDischargeJson = File.ReadAllText(Path.Combine(directory, "06c_psg_discharge.json"))
             let mlirDischargeJson = File.ReadAllText(Path.Combine(directory, "09_mlir_discharge.json"))
             let witnessUnitsJson = File.ReadAllText(Path.Combine(directory, "10_witness_units.json"))
@@ -3081,8 +3084,36 @@ module CallableCellCorrespondence =
                     (obligation.Id, obligation.Source, "unsat"),
                     source.Evidence.Outcomes |> List.map (fun (o: Core.Types.WitnessArtifacts.ProofOutcome) -> o.Anchor, o.Source, o.Verdict))
                 Assert.Contains("\"Anchor\": \"" + obligation.Id + "\"", mlirDischargeJson)
-            printfn "CENSUS_FIXTURE name=%s dir=%s invocation=%s obligations=%d conditional=%d"
-                name directory invocationText source.Obligations.Length conditional.Length
+            for index, ((obligation, query), nonVacuityEvidence) in List.zip nonVacuity source.NonVacuity |> List.indexed do
+                let prefix = sprintf "06c_psg_nonvacuity_%d" index
+                let smt2Path = Path.Combine(directory, prefix + ".smt2")
+                let stdoutPath = Path.Combine(directory, prefix + ".stdout")
+                let stderrPath = Path.Combine(directory, prefix + ".stderr")
+                let jsonPath = Path.Combine(directory, prefix + ".json")
+                let fileSha256 (path: string) =
+                    Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes path))
+                let smt2Hash = fileSha256 smt2Path
+                let stdoutHash = fileSha256 stdoutPath
+                let stderrHash = fileSha256 stderrPath
+                let jsonHash = fileSha256 jsonPath
+                let nonVacuityJson = File.ReadAllText jsonPath
+                Assert.Equal(query, File.ReadAllText smt2Path)
+                Assert.Equal(smt2Hash, nonVacuityEvidence.InputSha256)
+                Assert.Equal(smt2Hash, nonVacuityEvidence.QuerySha256)
+                Assert.Equal(nonVacuityEvidence.StandardOutput, File.ReadAllText stdoutPath)
+                Assert.Equal(nonVacuityEvidence.StandardError, File.ReadAllText stderrPath)
+                Assert.Equal(invocation, nonVacuityEvidence.Invocation)
+                Assert.Equal("psg-nonvacuity", nonVacuityEvidence.Stage)
+                Assert.Equal<(string * string * string) list>(
+                    [ obligation.Id, obligation.Source, "sat" ],
+                    nonVacuityEvidence.Outcomes |> List.map (fun (o: Core.Types.WitnessArtifacts.ProofOutcome) -> o.Anchor, o.Source, o.Verdict))
+                Assert.Contains("\"Invocation\": \"" + invocationText + "\"", nonVacuityJson)
+                Assert.Contains("\"Anchor\": \"" + obligation.Id + "\"", nonVacuityJson)
+                Assert.Contains("\"Verdict\": \"sat\"", nonVacuityJson)
+                printfn "CENSUS_RECEIPT fixture=%s index=%d obligation=%s smt2=%s.smt2 smt2_sha256=%s stdout=%s.stdout stdout_sha256=%s stderr=%s.stderr stderr_sha256=%s json=%s.json json_sha256=%s"
+                    name index obligation.Id prefix smt2Hash prefix stdoutHash prefix stderrHash prefix jsonHash
+            printfn "CENSUS_FIXTURE name=%s dir=%s invocation=%s obligations=%d conditional=%d nonvacuity=%d"
+                name directory invocationText source.Obligations.Length conditional.Length nonVacuity.Length
 
         // Exact-reason negative controls for both SnapshotBorrowBound and ForeignResultCoverage:
         let checkNegativeControls (input: BackEndInput) (loweredDir: string) =
@@ -3095,7 +3126,8 @@ module CallableCellCorrespondence =
                     source.Obligations,
                     source.Query,
                     source.Evidence,
-                    [])
+                    [],
+                    source.NonVacuity)
             let missingEnvelope = { proof with Source = Some missingPremiseSource }
             Assert.Equal(
                 Error "Witness proof envelope: PSG conditional discharge lacks exact satisfiable-premise evidence",
@@ -3104,13 +3136,30 @@ module CallableCellCorrespondence =
                 Error "Witness proof envelope: PSG conditional discharge lacks exact satisfiable-premise evidence",
                 Core.ProofDispatch.writeSourceArtifacts missingPremiseSource None)
 
+            let missingNonVacuitySource =
+                Core.Types.WitnessArtifacts.SourceProofReceipt(
+                    source.Revision,
+                    source.Obligations,
+                    source.Query,
+                    source.Evidence,
+                    source.Premises,
+                    [])
+            let missingNonVacuityEnvelope = { proof with Source = Some missingNonVacuitySource }
+            Assert.Equal(
+                Error "Witness proof envelope: PSG conditional discharge lacks exact non-vacuity evidence",
+                Core.WitnessArtifacts.validateProof catalog.Scope missingNonVacuityEnvelope)
+            Assert.Equal(
+                Error "Witness proof envelope: PSG conditional discharge lacks exact non-vacuity evidence",
+                Core.ProofDispatch.writeSourceArtifacts missingNonVacuitySource None)
+
             let foreignInvocationPremiseSource =
                 Core.Types.WitnessArtifacts.SourceProofReceipt(
                     source.Revision,
                     source.Obligations,
                     source.Query,
                     source.Evidence,
-                    source.Premises |> List.map (fun p -> { p with Invocation = Guid.NewGuid() }))
+                    source.Premises |> List.map (fun p -> { p with Invocation = Guid.NewGuid() }),
+                    source.NonVacuity)
             let foreignInvocationEnvelope = { proof with Source = Some foreignInvocationPremiseSource }
             Assert.Equal(
                 Error "Witness proof envelope: PSG conditional discharge lacks exact satisfiable-premise evidence",

@@ -47,8 +47,11 @@ type SourceProofReceipt
         obligations: ObligationInfo list,
         query: string,
         evidence: ProofStageEvidence,
-        premises: ProofStageEvidence list
+        premises: ProofStageEvidence list,
+        nonVacuity: ProofStageEvidence list
     ) =
+    internal new (revision, obligations, query, evidence, premises) =
+        SourceProofReceipt(revision, obligations, query, evidence, premises, [])
     member _.Revision = revision
     member _.Obligations = obligations
     member _.Query = query
@@ -56,6 +59,9 @@ type SourceProofReceipt
     /// Conditional foreign claims require separately witnessed satisfiable
     /// premises; an unsatisfiable setup cannot discharge any conclusion.
     member _.Premises = premises
+    /// Conditional claims also require separately witnessed non-vacuity
+    /// (SAT(not C) without premises) so a tautological conclusion cannot pass.
+    member _.NonVacuity = nonVacuity
 
 /// Created only after the witnessed MLIR has been exported and checked by cvc5.
 type MlirProofReceipt internal
