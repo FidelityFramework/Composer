@@ -60,9 +60,17 @@
     <ProjectReference Include="../NativeToolFixture/NativeToolFixture.fsproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
   <Target Name="CopyNativeToolFixture" AfterTargets="Build">
+    <MSBuild Projects="../NativeToolFixture/NativeToolFixture.fsproj" Targets="GetTargetPath" Properties="Configuration=$(Configuration);TargetFramework=$(TargetFramework)">
+      <Output TaskParameter="TargetOutputs" ItemName="NativeToolFixtureTarget" />
+    </MSBuild>
+    <Error Condition="'@(NativeToolFixtureTarget)' == ''" Text="Native tool fixture target path was not returned." />
+    <PropertyGroup>
+      <NativeToolFixtureDirectory>@(NativeToolFixtureTarget->'%(RootDir)%(Directory)')</NativeToolFixtureDirectory>
+    </PropertyGroup>
     <ItemGroup>
-      <NativeToolFixtureFiles Include="../NativeToolFixture/bin/$(Configuration)/net10.0/*.dll;../NativeToolFixture/bin/$(Configuration)/net10.0/*.json" />
+      <NativeToolFixtureFiles Include="$(NativeToolFixtureDirectory)*.dll;$(NativeToolFixtureDirectory)*.json" />
     </ItemGroup>
+    <Error Condition="'@(NativeToolFixtureFiles)' == ''" Text="Native tool fixture output files were not found." />
     <Copy SourceFiles="@(NativeToolFixtureFiles)" DestinationFolder="$(TargetDir)native-tool-fixture/" SkipUnchangedFiles="true" />
   </Target>
 </Project>

@@ -11,6 +11,18 @@ open Core.CompilationOrchestrator
 
 let private good result = Result.defaultWith failwith result
 let private await (work: System.Threading.Tasks.Task<_>) = work.GetAwaiter().GetResult()
+let private expectDiagnosticRefusal (result: Result<'a, string>) =
+    match result with
+    | Error reason when reason.Contains("deliberate proof tool refusal after diagnostic handoff", StringComparison.Ordinal) -> ()
+    | Error reason -> failwithf "Unexpected diagnostic proof refusal: %s" reason
+    | Ok _ -> failwith "The deliberately refused proof tool unexpectedly succeeded"
+let private awaitHandoff (entered: Task<BuildCapture>) (build: Task<Result<'a, string>>) =
+    let first = Task.WhenAny(entered :> Task, build :> Task).WaitAsync(TimeSpan.FromSeconds 30.) |> await
+    if obj.ReferenceEquals(first, build) then
+        match await build with
+        | Error reason -> failwithf "Build refused before diagnostic handoff: %s" reason
+        | Ok _ -> failwith "Build completed before diagnostic handoff"
+    await entered
 let private objects (accepted: Core.IncrementalBuild.Accepted) =
     let document = J.parse(File.ReadAllText accepted.ObjectManifest)
     (document |> J.field "linkedObjects" |> J.asArray)
@@ -28,7 +40,14 @@ let private fixtureFor realComparisons =
     Directory.CreateDirectory directory |> ignore
     let template = Path.GetFullPath(__SOURCE_DIRECTORY__ + "/../../samples/console/FidelityHelloWorld/04a_ProgramClosures/ProgramClosures.fidproj")
     let projectPath = Path.Combine(directory, "IncrementalFixture.fidproj")
-    File.WriteAllText(projectPath, File.ReadAllText(template).Replace("ProgramClosures", "IncrementalFixture"))
+    let platform = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj"))
+    let project =
+        File.ReadAllLines template
+        |> Array.map (fun line ->
+            if line.TrimStart().StartsWith("platform =", StringComparison.Ordinal) then
+                sprintf "platform = { path = \"%s\" }" (platform.Replace('\\', '/'))
+            else line.Replace("ProgramClosures", "IncrementalFixture"))
+    File.WriteAllLines(projectPath, project)
     let sourcePath = Path.Combine(directory, "IncrementalFixture.clef")
     let text value =
         if realComparisons then
@@ -456,7 +475,7 @@ let ``diagnostic capture is demanded after reservation and precedes every native
     let ticket = session.Reserve "diagnostic-demand"
     Assert.Empty captures
     let result = session.BuildAsync(ticket, CancellationToken.None) |> await
-    Assert.True(Result.isError result)
+    expectDiagnosticRefusal result
     Assert.True(launches > 0)
     let captured = Assert.Single captures
     let checkedInputs = Core.ProjectInputs.capture options.ProjectPath |> good
@@ -472,6 +491,12 @@ let ``diagnostic capture is demanded after reservation and precedes every native
         | Fidelity.PSG.SemanticKind.Binding("unused", _, _, _) -> failwith "Inactive body entered diagnostic scope."
         | _ -> ()
     Assert.True(root.RetireAsync() |> Async.RunSynchronously |> Result.isOk)
+
+[<Fact>]
+let ``diagnostic refusal control rejects an earlier input refusal`` () =
+    let early = "Project input snapshot refused: missing input"
+    let error = Assert.ThrowsAny<Exception>(fun () -> expectDiagnosticRefusal (Error early : Result<unit, string>))
+    Assert.Contains(early, error.Message)
 
 [<Fact>]
 let ``project close cancels native ownership while accepted diagnostic handoff drains independently`` () =
@@ -498,14 +523,16 @@ let ``project close cancels native ownership while accepted diagnostic handoff d
     let session = new ProjectSession(options, Path.Combine(directory, "capture-drain"), instrument root, capture = capture)
     let build = session.BuildAsync(session.Reserve "capture-before-close", CancellationToken.None)
     try
-        let captured = entered.Task.WaitAsync(TimeSpan.FromSeconds 30.) |> await
+        let captured = awaitHandoff entered.Task build
         let close = session.CloseAsync()
         Assert.True(Volatile.Read(&seals) > 0, "Project native ownership was not sealed immediately")
         Assert.False(close.IsCompleted, "Close discarded an accepted diagnostic handoff")
         Assert.Equal(0, Volatile.Read(&launches))
         release.TrySetResult() |> ignore
         close.WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult()
-        Assert.True(build.WaitAsync(TimeSpan.FromSeconds 10.) |> await |> Result.isError)
+        match build.WaitAsync(TimeSpan.FromSeconds 10.) |> await with
+        | Error reason -> Assert.Equal("Project generation was canceled", reason)
+        | Ok _ -> failwith "Build unexpectedly succeeded after project close"
         Assert.Equal(0, Volatile.Read(&launches))
         Assert.NotEmpty captured.Delivery.Sections.Head.Occurrences
         Assert.True(session.Current.IsNone)
@@ -513,6 +540,31 @@ let ``project close cancels native ownership while accepted diagnostic handoff d
         release.TrySetResult() |> ignore
         session.CloseAsync().GetAwaiter().GetResult()
         root.RetireAsync() |> Async.RunSynchronously |> good
+
+[<Theory>]
+[<InlineData(true)>]
+[<InlineData(false)>]
+let ``missing project dependencies refuse before diagnostic handoff with their exact reason`` missingPlatform =
+    let directory, _, _, options = fixture ()
+    let missing = Path.Combine(directory, if missingPlatform then "missing-platform.fidproj" else "missing-barewire.fidproj").Replace('\\', '/')
+    let lines = File.ReadAllLines options.ProjectPath
+    let changed =
+        lines |> Array.collect (fun line ->
+            if line.TrimStart().StartsWith("platform =", StringComparison.Ordinal) then
+                if missingPlatform then [| sprintf "platform = { path = \"%s\" }" missing |]
+                else [| sprintf "barewire = { path = \"%s\" }" missing; line |]
+            else [| line |])
+    File.WriteAllLines(options.ProjectPath, changed)
+    let entered = TaskCompletionSource<BuildCapture>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let capture value = async { entered.TrySetResult(good value) |> ignore }
+    use session = new ProjectSession(options, Path.Combine(directory, "missing-input"), capture = capture)
+    let build = session.BuildAsync(session.Reserve "missing-input", CancellationToken.None)
+    let error = Assert.Throws<Exception>(fun () -> awaitHandoff entered.Task build |> ignore)
+    let expected =
+        if missingPlatform then sprintf "Platform .fidproj not found: %s" missing
+        else sprintf "Dependency 'barewire' .fidproj not found: %s. Check the path in your .fidproj dependencies." missing
+    Assert.Equal("Build refused before diagnostic handoff: Project input snapshot refused: " + expected, error.Message)
+    Assert.False entered.Task.IsCompleted
 
 [<Fact>]
 let ``failed project construction does not retain its native directory owner`` () =
