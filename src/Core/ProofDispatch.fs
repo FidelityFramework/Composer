@@ -161,6 +161,73 @@ let dischargeSourceWithOwner owner (revision: Revision) artifacts : Result<Sourc
                 |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence, premises)))
     with error -> Error ("PSG proof dispatch failed: " + error.Message)
 
+/// Persist an already-discharged source proof receipt into a lowered
+/// intermediates directory without minting a second invocation or authority.
+let writeSourceArtifacts (receipt: SourceProofReceipt) artifacts : Result<unit, string> =
+    Core.WitnessArtifacts.conditionalPremises receipt.Obligations
+    |> Result.bind (fun queries ->
+        if queries.Length <> receipt.Premises.Length then
+            Error "Witness proof envelope: PSG conditional discharge lacks exact satisfiable-premise evidence"
+        else
+            write artifacts "06b_obligations.smt2" receipt.Query
+            List.zip queries receipt.Premises
+            |> List.iteri (fun index ((_, query), evidence) ->
+                let prefix = sprintf "06c_psg_premises_%d" index
+                write artifacts (prefix + ".smt2") query
+                write artifacts (prefix + ".stdout") evidence.StandardOutput
+                write artifacts (prefix + ".stderr") evidence.StandardError
+                writeEvidence artifacts (prefix + ".json") evidence)
+            write artifacts "06c_psg_discharge.stdout" receipt.Evidence.StandardOutput
+            write artifacts "06c_psg_discharge.stderr" receipt.Evidence.StandardError
+            writeEvidence artifacts "06c_psg_discharge.json" receipt.Evidence
+            Ok ())
+
+/// Verify that a lowered intermediates directory retains the exact source
+/// premise and refutation receipts under the current invocation identity.
+let validateSourceArtifacts (receipt: SourceProofReceipt) artifacts : Result<unit, string> =
+    match artifacts with
+    | None -> Ok ()
+    | Some directory ->
+        Core.WitnessArtifacts.conditionalPremises receipt.Obligations
+        |> Result.bind (fun queries ->
+            if queries.Length <> receipt.Premises.Length then
+                Error "Witness proof envelope: PSG conditional discharge lacks exact satisfiable-premise evidence"
+            else
+                let expectedJson evidence = evidence |> Core.ProofEvidenceJson.stage |> Core.JsonEncoding.pretty
+                let checkFile name expected mismatchReason =
+                    let path = Path.Combine(directory, name)
+                    if not (File.Exists path) then
+                        Error (sprintf "PSG proof receipt '%s' is missing from '%s'" name directory)
+                    elif File.ReadAllText path <> expected then
+                        Error mismatchReason
+                    else
+                        Ok ()
+                let checkPremise index ((_, query), (evidence: ProofStageEvidence)) =
+                    let prefix = sprintf "06c_psg_premises_%d" index
+                    let jsonName = prefix + ".json"
+                    let smtName = prefix + ".smt2"
+                    let stdoutName = prefix + ".stdout"
+                    let stderrName = prefix + ".stderr"
+                    let mismatch =
+                        sprintf "PSG premise receipt '%s' in '%s' does not match invocation '%O'" jsonName directory receipt.Evidence.Invocation
+                    if evidence.Invocation <> receipt.Evidence.Invocation then
+                        Error mismatch
+                    else
+                        checkFile smtName query mismatch
+                        |> Result.bind (fun () -> checkFile stdoutName evidence.StandardOutput mismatch)
+                        |> Result.bind (fun () -> checkFile stderrName evidence.StandardError mismatch)
+                        |> Result.bind (fun () -> checkFile jsonName (expectedJson evidence) mismatch)
+                let dischargeMismatch =
+                    sprintf "PSG discharge receipt '06c_psg_discharge.json' in '%s' does not match invocation '%O'" directory receipt.Evidence.Invocation
+                checkFile "06b_obligations.smt2" receipt.Query dischargeMismatch
+                |> Result.bind (fun () ->
+                    List.zip queries receipt.Premises
+                    |> List.mapi (fun index pair -> index, pair)
+                    |> List.fold (fun state (index, pair) -> state |> Result.bind (fun () -> checkPremise index pair)) (Ok ()))
+                |> Result.bind (fun () -> checkFile "06c_psg_discharge.stdout" receipt.Evidence.StandardOutput dischargeMismatch)
+                |> Result.bind (fun () -> checkFile "06c_psg_discharge.stderr" receipt.Evidence.StandardError dischargeMismatch)
+                |> Result.bind (fun () -> checkFile "06c_psg_discharge.json" (expectedJson receipt.Evidence) dischargeMismatch))
+
 /// Called by common backend admission before any target realization. Every
 /// invocation exports and solves the exact witnessed module again; no reuse.
 let dischargeMlirWithOwner owner (proof: ProofEnvelope) artifacts : Result<MlirProofReceipt, string> =

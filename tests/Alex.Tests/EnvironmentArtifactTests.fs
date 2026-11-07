@@ -59,7 +59,7 @@ let captureWritableFixture (snapshotPath: string) (projectPath: string) (directo
         |> Result.defaultWith (failwithf "%A")
 
     Assert.Empty(Integrity.check revision)
-    let source = Core.ProofDispatch.dischargeSource revision None |> good
+    let source = Core.ProofDispatch.dischargeSource revision (Some directory) |> good
 
     let selected =
         Core.Witnessing.witnessSelective
@@ -617,11 +617,13 @@ let private lowerSnapshot input family =
 
 let private snapshotLowered = lazy (lowerSnapshot snapshotInput.Value "snapshot-artifact")
 let private dynamicSnapshotLowered = lazy (lowerSnapshot dynamicSnapshotInput.Value "dynamic-snapshot-artifact")
+let private dynamicHighSnapshotInput =
+    lazy (snapshotInputFor "module DynamicHighSnapshotWrite\nlet emit flag =\n    let n = if flag then 128 else 200\n    let input = Array.zeroCreate n\n    let text = String.fromBytes input\n    Sys.write 1 text.Bytes text.Length\n[<EntryPoint>]\nlet main _ =\n    let first = emit true\n    let second = emit false\n    if first < 0 then 1 else if second < 0 then 1 else 0\n")
+let private dynamicHighSnapshotLowered = lazy (lowerSnapshot dynamicHighSnapshotInput.Value "dynamic-high-snapshot-artifact")
 
 [<Fact>]
 let ``dynamic snapshot compares high octet counts at their declared native width`` () =
-    let input = snapshotInputFor "module DynamicHighSnapshotWrite\nlet emit flag =\n    let n = if flag then 128 else 200\n    let input = Array.zeroCreate n\n    let text = String.fromBytes input\n    Sys.write 1 text.Bytes text.Length\n[<EntryPoint>]\nlet main _ =\n    let first = emit true\n    let second = emit false\n    if first < 0 then 1 else if second < 0 then 1 else 0\n"
-    let _, _, directory, _, evidence = lowerSnapshot input "dynamic-high-snapshot-artifact"
+    let input, _, directory, _, evidence = dynamicHighSnapshotLowered.Value
     match evidence with
     | Snapshot.DynamicSnapshotEvidence actual ->
         Assert.Equal(128L, actual.TrueCount)
@@ -632,6 +634,16 @@ let ``dynamic snapshot compares high octet counts at their declared native width
     let observed = BackEnd.LLVM.EnvironmentLLVM.observe (Path.Combine(directory, "actual.bc")) |> good
     let incoming = observed.Functions |> List.collect (fun fn -> fn.Instructions |> List.collect _.PhiIncoming)
     Assert.Contains(incoming, fun row -> row.Value = BackEnd.LLVM.EnvironmentLLVM.Integer(8, -56L))
+    let artifactPlan = BackEnd.LLVM.ArtifactProof.prepare input |> good
+    let image: BackEnd.LLVM.ArtifactProof.ObservedImage =
+        { Sha256 = "dynamic-high-render-only"; Sections = []; Loads = []; Pool = None }
+    let renderer = typeof<BackEnd.LLVM.ArtifactProof.Plan>.Assembly.GetType("BackEnd.LLVM.ArtifactProof").GetMethod(
+        "render", System.Reflection.BindingFlags.Static ||| System.Reflection.BindingFlags.NonPublic)
+    Assert.NotNull renderer
+    let proof, _ = renderer.Invoke(null, [| box artifactPlan; box image; box ([]: BAREWire.Platform.WritableCommitment list);
+                                            box (None: Snapshot.LoweredEvidence option); box (Some evidence) |]) :?> (string * string list)
+    Assert.Contains("snapshot_conditional_copy_bounds", proof)
+    BackEnd.LLVM.ArtifactProof.checkWith "rocq" (Path.Combine(directory, "dynamic-conditional-render")) proof |> good |> ignore
 
 [<Fact>]
 let ``dynamic zero snapshot retains actual selected counts and independent storage`` () =
@@ -3004,3 +3016,123 @@ module CallableCellCorrespondence =
         // program-long lifetime, so Alex never receives the revision.
         Assert.StartsWith("The revision is not well formed.", refused)
         Assert.Contains("The callable cell lacks exactly one published Codata.MutableCallableStorage row for its binding with the same source type and environment bytes, or a program-long lifetime.", refused)
+
+    [<Fact>]
+    let ``lowered intermediate directories retain paired source premise and refutation receipts under one invocation`` () =
+        let _, _, staticSnapDir, _, _ = snapshotLowered.Value
+        let _, _, dynSnapDir, _, _ = dynamicSnapshotLowered.Value
+        let _, _, dynHighSnapDir, _, _ = dynamicHighSnapshotLowered.Value
+        let _, writableDir, _, _ = writableLowered.Value
+        let _, writableResultDir, _, _ = writableResultLowered.Value
+        let _, posixWritableDir, _, _ = posixWritableLowered.Value
+        let _, negPosixWritableDir, _, _ = negativePosixWritableLowered.Value
+        let _, singletonWritableDir, _, _ = singletonWritableLowered.Value
+        let _, prefix1Dir, _, _ = writablePrefixLowered[1].Value
+        let _, prefix3Dir, _, _ = writablePrefixLowered[3].Value
+        let _, prefix1024Dir, _, _ = writablePrefixLowered[1024].Value
+        let _, checkedTextDir, _, _ = writableCheckedTextLowered.Value
+
+        let fixtures =
+            [
+                "snapshot-static", snapshotInput.Value, staticSnapDir, 0
+                "snapshot-dynamic-2-3", dynamicSnapshotInput.Value, dynSnapDir, 1
+                "snapshot-dynamic-128-200", dynamicHighSnapshotInput.Value, dynHighSnapDir, 1
+                "writable-void", snd writableFixtureInput.Value, writableDir, 0
+                "writable-result", snd writableResultFixtureInput.Value, writableResultDir, 2
+                "posix-writable", snd posixWritableFixtureInput.Value, posixWritableDir, 2
+                "negative-posix-writable", snd negativePosixWritableFixtureInput.Value, negPosixWritableDir, 2
+                "singleton-writable", snd singletonWritableFixture.Value, singletonWritableDir, 2
+                "writable-prefix-1", snd writablePrefixFixtures[1].Value, prefix1Dir, 2
+                "writable-prefix-3", snd writablePrefixFixtures[3].Value, prefix3Dir, 2
+                "writable-prefix-1024", snd writablePrefixFixtures[1024].Value, prefix1024Dir, 2
+                "writable-checked-text", snd writableCheckedTextFixtureInput.Value, checkedTextDir, 2
+            ]
+
+        for name, input, directory, expectedConditional in fixtures do
+            let catalog = input.Catalog.Value
+            let proof = catalog.Proof.Value
+            let source = proof.Source.Value
+            let invocation = source.Evidence.Invocation
+            let invocationText = invocation.ToString()
+            Core.ProofDispatch.validateSourceArtifacts source (Some directory) |> good
+            let conditional = Core.WitnessArtifacts.conditionalPremises source.Obligations |> good
+            Assert.Equal(expectedConditional, conditional.Length)
+            Assert.Equal(expectedConditional, source.Premises.Length)
+            let psgDischargeJson = File.ReadAllText(Path.Combine(directory, "06c_psg_discharge.json"))
+            let mlirDischargeJson = File.ReadAllText(Path.Combine(directory, "09_mlir_discharge.json"))
+            let witnessUnitsJson = File.ReadAllText(Path.Combine(directory, "10_witness_units.json"))
+            Assert.Contains("\"Invocation\": \"" + invocationText + "\"", psgDischargeJson)
+            Assert.Contains("\"Invocation\": \"" + invocationText + "\"", mlirDischargeJson)
+            Assert.Contains("\"Invocation\": \"" + invocationText + "\"", witnessUnitsJson)
+            Assert.Equal(source.Query, File.ReadAllText(Path.Combine(directory, "06b_obligations.smt2")))
+            for index, ((obligation, query), premiseEvidence) in List.zip conditional source.Premises |> List.indexed do
+                let prefix = sprintf "06c_psg_premises_%d" index
+                let premiseJson = File.ReadAllText(Path.Combine(directory, prefix + ".json"))
+                Assert.Equal(query, File.ReadAllText(Path.Combine(directory, prefix + ".smt2")))
+                Assert.Equal(invocation, premiseEvidence.Invocation)
+                Assert.Equal("psg-premises", premiseEvidence.Stage)
+                Assert.Equal<(string * string * string) list>(
+                    [ obligation.Id, obligation.Source, "sat" ],
+                    premiseEvidence.Outcomes |> List.map (fun (o: Core.Types.WitnessArtifacts.ProofOutcome) -> o.Anchor, o.Source, o.Verdict))
+                Assert.Contains("\"Invocation\": \"" + invocationText + "\"", premiseJson)
+                Assert.Contains("\"Anchor\": \"" + obligation.Id + "\"", premiseJson)
+                Assert.Contains("\"Verdict\": \"sat\"", premiseJson)
+                Assert.Contains(
+                    (obligation.Id, obligation.Source, "unsat"),
+                    source.Evidence.Outcomes |> List.map (fun (o: Core.Types.WitnessArtifacts.ProofOutcome) -> o.Anchor, o.Source, o.Verdict))
+                Assert.Contains("\"Anchor\": \"" + obligation.Id + "\"", mlirDischargeJson)
+            printfn "CENSUS_FIXTURE name=%s dir=%s invocation=%s obligations=%d conditional=%d"
+                name directory invocationText source.Obligations.Length conditional.Length
+
+        // Exact-reason negative controls for both SnapshotBorrowBound and ForeignResultCoverage:
+        let checkNegativeControls (input: BackEndInput) (loweredDir: string) =
+            let catalog = input.Catalog.Value
+            let proof = catalog.Proof.Value
+            let source = proof.Source.Value
+            let missingPremiseSource =
+                Core.Types.WitnessArtifacts.SourceProofReceipt(
+                    source.Revision,
+                    source.Obligations,
+                    source.Query,
+                    source.Evidence,
+                    [])
+            let missingEnvelope = { proof with Source = Some missingPremiseSource }
+            Assert.Equal(
+                Error "Witness proof envelope: PSG conditional discharge lacks exact satisfiable-premise evidence",
+                Core.WitnessArtifacts.validateProof catalog.Scope missingEnvelope)
+            Assert.Equal(
+                Error "Witness proof envelope: PSG conditional discharge lacks exact satisfiable-premise evidence",
+                Core.ProofDispatch.writeSourceArtifacts missingPremiseSource None)
+
+            let foreignInvocationPremiseSource =
+                Core.Types.WitnessArtifacts.SourceProofReceipt(
+                    source.Revision,
+                    source.Obligations,
+                    source.Query,
+                    source.Evidence,
+                    source.Premises |> List.map (fun p -> { p with Invocation = Guid.NewGuid() }))
+            let foreignInvocationEnvelope = { proof with Source = Some foreignInvocationPremiseSource }
+            Assert.Equal(
+                Error "Witness proof envelope: PSG conditional discharge lacks exact satisfiable-premise evidence",
+                Core.WitnessArtifacts.validateProof catalog.Scope foreignInvocationEnvelope)
+
+            let tempDir = Path.Combine(Path.GetTempPath(), "composer-proof-neg-" + Guid.NewGuid().ToString("N"))
+            Directory.CreateDirectory tempDir |> ignore
+            try
+                for file in Directory.GetFiles(loweredDir, "06*") do
+                    File.Copy(file, Path.Combine(tempDir, Path.GetFileName file))
+                let premiseJsonPath = Path.Combine(tempDir, "06c_psg_premises_0.json")
+                let originalJson = File.ReadAllText premiseJsonPath
+                File.WriteAllText(premiseJsonPath, originalJson.Replace(source.Evidence.Invocation.ToString(), Guid.NewGuid().ToString()))
+                Assert.Equal(
+                    Error (sprintf "PSG premise receipt '06c_psg_premises_0.json' in '%s' does not match invocation '%O'" tempDir source.Evidence.Invocation),
+                    Core.ProofDispatch.validateSourceArtifacts source (Some tempDir))
+                File.Delete premiseJsonPath
+                Assert.Equal(
+                    Error (sprintf "PSG proof receipt '06c_psg_premises_0.json' is missing from '%s'" tempDir),
+                    Core.ProofDispatch.validateSourceArtifacts source (Some tempDir))
+            finally
+                if Directory.Exists tempDir then Directory.Delete(tempDir, true)
+
+        checkNegativeControls dynamicSnapshotInput.Value dynSnapDir
+        checkNegativeControls (snd writableResultFixtureInput.Value) writableResultDir

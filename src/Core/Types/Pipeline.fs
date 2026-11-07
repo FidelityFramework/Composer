@@ -179,9 +179,13 @@ module WitnessedInput =
             | Some catalog ->
                 match catalog.Proof with
                 | Some proof when proof.Source.IsSome ->
-                    Core.ProofDispatch.dischargeMlirWithOwner context.NativeTools proof context.IntermediatesDir
-                    |> Result.map (fun receipt ->
-                        { input with Catalog = Some { catalog with Proof = Some { proof with Mlir = Some receipt } } })
+                    Core.ProofDispatch.writeSourceArtifacts proof.Source.Value context.IntermediatesDir
+                    |> Result.bind (fun () ->
+                        Core.ProofDispatch.dischargeMlirWithOwner context.NativeTools proof context.IntermediatesDir)
+                    |> Result.bind (fun receipt ->
+                        Core.ProofDispatch.validateSourceArtifacts proof.Source.Value context.IntermediatesDir
+                        |> Result.map (fun () ->
+                            { input with Catalog = Some { catalog with Proof = Some { proof with Mlir = Some receipt } } }))
                 | _ -> Ok input // No required obligations; validate admitted this case.
             | None -> Error "Backend compilation requires a current source witness artifact catalog")
         |> Result.bind (fun input -> admission input context |> Result.map (fun () -> input))
