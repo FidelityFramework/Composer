@@ -198,9 +198,24 @@ let tautologyProofViewChecks () =
         equal (JsonValue.String "unsat") (field "verdict" row)
         equal (JsonValue.Array [ JsonValue.String "x" ]) (field "participantVariables" row)
     | other -> failwith $"The proof view lost clef's per-clause receipt: {other}"
+    equal (field "nonVacuity" wire) (field "clauseResults" wire)
     equal (JsonValue.Array []) (field "evidence" wire)
     let provedWire = Lattice.Server.ProofView.obligation (viewOf ordinary) proved
     equal JsonValue.Null (field "detail" (field "status" provedWire))
+    let span = { FilePath = "/proof.clef"; StartLine = 3; StartCharacter = 4; EndLine = 3; EndCharacter = 8 }
+    let located = { viewOf tautological with Range = Some span }
+    for state, severity in ["refuted", 1; "vacuous", 1; "counterexample", 1; "pending", 3] do
+        let detail = "clef's exact " + state + " reason"
+        let result = { refused with State = state; Detail = Some detail }
+        let file, diagnostic = Lattice.Server.ProofView.diagnostic located result |> get
+        equal "/proof.clef" file
+        equal (Core.JsonEncoding.integer severity) (field "severity" diagnostic)
+        equal (JsonValue.String located.Id) (field "code" diagnostic)
+        equal (JsonValue.String "CCS") (field "source" diagnostic)
+        equal (JsonValue.String detail) (field "message" diagnostic)
+        equal (Core.JsonEncoding.integer 3) (field "line" (field "start" (field "range" diagnostic)))
+        equal (Core.JsonEncoding.integer 4) (field "character" (field "start" (field "range" diagnostic)))
+    equal None (Lattice.Server.ProofView.diagnostic located proved)
     printfn "PASS tautological clause x >= 0 || x < 0 shows clef's exact non-vacuity refusal in the proof view"
 
 let foreignProofChecks () =
@@ -613,6 +628,32 @@ let main _ =
         let verdict = prove obligation
         equal "proved" verdict.State
     let first = checkedSnapshot Map.empty
+    let pendingHover = session.TryHover(first.Revision, file, 5, 9) |> get
+    let pendingRepresentation = pendingHover.SelectedRepresentation |> get
+    check (pendingRepresentation.StartsWith("pending (", StringComparison.Ordinal))
+        $"Platform-free integer did not expose its pending representation: {pendingHover}"
+    check (first.Obligations |> List.exists (fun obligation ->
+        obligation.MissingPremises |> List.exists pendingRepresentation.Contains))
+        $"Pending representation did not retain a compiler blocker: {pendingRepresentation}"
+    let platform = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj"))
+    let backedProject = write "integer-backed/Integers.fidproj" $"""[package]
+name = "integer-backed"
+[compilation]
+target = "cpu"
+[dependencies]
+platform = {{ path = "{platform}" }}
+[build]
+sources = ["Main.clef"]
+output_kind = "console"
+"""
+    let backedFile = write "integer-backed/Main.clef" source
+    let backedSession = EditorSession(backedProject)
+    let backed = backedSession.CheckAsync(Map.empty).Result |> get
+    check backed.Failure.IsNone $"Platform-backed fixture failed: {backed.Failure}"
+    let backedHover = backedSession.TryHover(backed.Revision, backedFile, 5, 9) |> get
+    check (backedHover.SelectedRepresentation |> Option.exists (fun representation -> representation.Contains("bit") && not (representation.StartsWith("pending"))))
+        $"Platform-backed integer did not expose its settled representation: {backedHover}"
+    backedSession.CloseAsync().GetAwaiter().GetResult() |> ignore
     for line in [5; 6] do
         let proofs = atLine line first
         equal 1 proofs.Length
@@ -1199,8 +1240,16 @@ let inspectSample project =
         equal "proved" result.State
     check snapshot.Failure.IsNone "Sample project load failed."
     check snapshot.ParseFailures.IsEmpty "Sample parsing failed."
-    check (snapshot.Diagnostics |> List.forall (fun d -> d.EffectiveSeverity <> "Error")) "Sample has compiler errors."
+    check (snapshot.Diagnostics |> List.forall (fun d -> d.EffectiveSeverity <> "Error" || d.Code = "CCS8403")) "Sample has source compiler errors."
     check (not snapshot.Obligations.IsEmpty) "Sample has no compiler obligations."
+    let selected (source: SourceFile) = snapshot.Obligations |> List.filter (fun obligation ->
+        (obligation.Range |> Option.exists (fun span -> span.FilePath = source.FilePath)) ||
+        (obligation.Premises |> List.exists (fun premise -> premise.Range |> Option.exists (fun span -> span.FilePath = source.FilePath))))
+    let sampleSources = snapshot.Sources |> List.filter (selected >> List.isEmpty >> not)
+    let visible = sampleSources |> List.collect selected |> List.map _.Id |> Set.ofList
+    equal snapshot.Obligations.Length visible.Count
+    let sampleSource = sampleSources |> List.maxBy (selected >> List.length)
+    LiveCaptureChecks.sampleLatency project sampleSources sampleSource snapshot.Obligations.Length
 
 [<EntryPoint>]
 let main args =

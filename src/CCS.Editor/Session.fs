@@ -187,6 +187,40 @@ module private Projection =
                 })
         let sourceDefinition = sourceDefinition graph
         let capturedReference = capturedReference graph
+        let domains = graph.Edges |> List.choose (fun edge -> match edge.Role with EdgeRole.NumericDomain domain -> Some domain | _ -> None)
+        let carriers = graph.Edges |> List.choose (fun edge -> match edge.Role with EdgeRole.NumericCarrier carrier -> Some carrier | _ -> None)
+        let slot = function
+            | SettledSlot.Integer(bits, representation) ->
+                Some (sprintf "%d-bit%s" bits (representation |> Option.map (sprintf " %s") |> Option.defaultValue ""))
+            | SettledSlot.Real bits -> Some (sprintf "%d-bit real" bits)
+            | _ -> None
+        let representation id anchors =
+            let pending =
+                domains |> List.tryPick (fun domain ->
+                    domain.Unresolved.TryFind id
+                    |> Option.orElseWith (fun () ->
+                        match domain.OccurrenceRepresentations.TryFind id with
+                        | Some (Error reason) -> Some reason
+                        | _ -> None))
+                |> Option.orElseWith (fun () ->
+                    obligations |> List.tryPick (fun obligation ->
+                        if (obligation.Kind = "numeric-carrier-coverage" || obligation.Kind = "numeric-operation-proof")
+                           && not obligation.MissingPremises.IsEmpty
+                           && (List.contains obligation.Id anchors || obligation.Premises |> List.exists (fun premise -> premise.NodeId = NodeId.value id)) then
+                            Some (String.concat ", " obligation.MissingPremises)
+                        else None))
+            let settled =
+                domains |> List.tryPick (fun domain ->
+                    domain.Values |> List.tryPick (fun carrier ->
+                        if carrier.Site = id || carrier.Declaration = Some id then slot carrier.Slot else None)
+                    |> Option.orElseWith (fun () -> domain.Elements.TryFind id |> Option.bind slot)
+                    |> Option.orElseWith (fun () ->
+                        match domain.OccurrenceRepresentations.TryFind id with
+                        | Some (Ok (ValueRepresentation.Scalar value)) -> slot value
+                        | _ -> None))
+                |> Option.orElseWith (fun () -> carriers |> List.tryPick (fun carrier ->
+                    if carrier.Site = id || carrier.Declaration = Some id then slot carrier.Slot else None))
+            pending |> Option.map (sprintf "pending (%s)") |> Option.orElse settled
         let hovers =
             graph.Nodes
             |> Map.toList
@@ -211,7 +245,9 @@ module private Projection =
                         Kind = if capturedReference id |> Option.isSome then "VarRef" else view.Kind
                         Type = view.Type
                         Range = range; Definition = definition |> Option.bind (fun declaration -> declaration.Range); IsReachable = view.IsReachable
-                        ValueRange = view.ValueRange; ObligationIds = anchors
+                        ValueRange = view.ValueRange
+                        SelectedRepresentation = representation id anchors |> Option.orElseWith (fun () -> sourceDefinition value |> Option.bind (fun id -> representation id anchors))
+                        ObligationIds = anchors
                     })
         let snapshot = {
             Revision = revision; ProjectPath = projectPath

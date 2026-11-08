@@ -19,7 +19,9 @@ let hover (value: HoverView) =
     J.object [ "NodeId", J.integer value.NodeId; "Name", J.optional J.text value.Name
                "Kind", J.text value.Kind; "Type", J.text value.Type; "Range", span value.Range
                "Definition", J.optional span value.Definition; "IsReachable", J.boolean value.IsReachable
-               "ValueRange", J.optional J.text value.ValueRange; "ObligationIds", J.list J.text value.ObligationIds ]
+               "ValueRange", J.optional J.text value.ValueRange
+               "SelectedRepresentation", J.optional J.text value.SelectedRepresentation
+               "ObligationIds", J.list J.text value.ObligationIds ]
 
 let diagnostic (value: DiagnosticView) =
     J.object [ "Severity", J.text value.Severity; "EffectiveSeverity", J.text value.EffectiveSeverity

@@ -47,6 +47,7 @@ type HoverView = {
     Definition: SourceSpan option
     IsReachable: bool
     ValueRange: string option
+    SelectedRepresentation: string option
     ObligationIds: string list
 }
 
