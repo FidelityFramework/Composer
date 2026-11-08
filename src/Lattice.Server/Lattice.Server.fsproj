@@ -11,6 +11,6 @@
     <Compile Include="Program.fs" />
     <ProjectReference Include="../CCS.Editor/CCS.Editor.fsproj" />
     <ProjectReference Include="../../../Fidelity.Data/src/Fidelity.Data/Fidelity.Data.fsproj" />
-    <PackageReference Include="StreamJsonRpc" Version="2.25.29" />
+    <PackageReference Include="StreamJsonRpc" Version="2.26.150" />
   </ItemGroup>
 </Project>
