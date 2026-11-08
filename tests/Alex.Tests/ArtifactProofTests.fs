@@ -4589,6 +4589,55 @@ let ``per-clause non-vacuity guard and relevance check refuse tautological claus
             "psg-nonvacuity proof stage ('resource_cleanup_claim' (resource-cleanup.clef:1:1)): obligation resource_cleanup_claim (resource-cleanup) conclusion ignores participant variables: resource_origin_20",
             reason)
 
+    let cleanupAlign8Model = makeCleanupModel validConversionModel
+    let cleanupAlign8Projection = Fidelity.PSG.ResourceProof.ofCleanup cleanupAlign8Model |> good
+    let cleanupAlign8Revision = makeCleanupRevision "resource_cleanup_align8_claim" cleanupAlign8Model cleanupAlign8Projection
+    let cleanupAlign8Receipt = Core.ProofDispatch.dischargeSource cleanupAlign8Revision None |> good
+    Assert.Empty(Fidelity.PSG.ResourceProof.missingParticipantVariables cleanupAlign8Projection)
+    Assert.DoesNotContain("resource_origin_20", Fidelity.PSG.ResourceProof.participantVariables cleanupAlign8Projection)
+    Assert.Equal(2, cleanupAlign8Receipt.Premises.Length)
+    for p in cleanupAlign8Receipt.Premises do
+        Assert.Equal("psg-premises", p.Stage)
+        Assert.Equal("sat", (Assert.Single p.Outcomes).Verdict)
+    Assert.Equal(29, cleanupAlign8Receipt.NonVacuity.Length)
+    for nv in cleanupAlign8Receipt.NonVacuity do
+        Assert.Equal("psg-nonvacuity", nv.Stage)
+        Assert.Equal("sat", (Assert.Single nv.Outcomes).Verdict)
+    Assert.Contains(
+        Fidelity.PSG.ResourceProof.anchoredNonVacuityQueries "resource_cleanup_align8_claim" cleanupAlign8Projection,
+        fun (_, text, _) -> text = "(= (mod resource_payload_offset 8) 0)")
+    Assert.Equal("unsat", (Assert.Single cleanupAlign8Receipt.Evidence.Outcomes).Verdict)
+
+    let restoredAlign8ReleaseOriginProjection =
+        { cleanupAlign8Projection with
+            Declarations = cleanupAlign8Projection.Declarations @ [ "resource_origin_20", Fidelity.PSG.ResourceProof.Sort.Integer ]
+            ParticipantRoles = cleanupAlign8Projection.ParticipantRoles @ [ "origin_20", "resource_origin_20" ]
+            Conclusion =
+                Fidelity.PSG.ResourceProof.Expr.And(
+                    Fidelity.PSG.ResourceProof.conjuncts cleanupAlign8Projection.Conclusion
+                    @ [ Fidelity.PSG.ResourceProof.Expr.Implies(
+                            Fidelity.PSG.ResourceProof.Expr.Variable "resource_nonnull",
+                            Fidelity.PSG.ResourceProof.Expr.Equal(
+                                Fidelity.PSG.ResourceProof.Expr.Variable "resource_origin_20",
+                                Fidelity.PSG.ResourceProof.Expr.Integer 11I)) ]) }
+    let restoredAlign8ReleaseOriginRevision =
+        makeCleanupRevision "resource_cleanup_align8_claim" cleanupAlign8Model restoredAlign8ReleaseOriginProjection
+    match Core.ProofDispatch.dischargeSourceWithOverride (fun ob -> if ob.Id = "resource_cleanup_align8_claim" then Some restoredAlign8ReleaseOriginProjection else None) restoredAlign8ReleaseOriginRevision None with
+    | Ok _ -> failwith "Alignment-8 cleanup projection with restored release origin was discharged at build time"
+    | Error reason ->
+        Assert.Equal(
+            "psg-nonvacuity proof stage ('resource_cleanup_align8_claim' (resource-cleanup.clef:1:1)): obligation resource_cleanup_align8_claim (resource-cleanup) conclusion ignores participant variables: resource_origin_20",
+            reason)
+
+    let misalignedCleanupAlign8Model = makeCleanupModel misalignedConversionModel
+    let misalignedCleanupAlign8Projection = Fidelity.PSG.ResourceProof.ofCleanup misalignedCleanupAlign8Model |> good
+    let misalignedCleanupAlign8Revision =
+        makeCleanupRevision "resource_cleanup_misaligned_claim" misalignedCleanupAlign8Model misalignedCleanupAlign8Projection
+    match Core.ProofDispatch.dischargeSource misalignedCleanupAlign8Revision None with
+    | Ok _ -> failwith "Alignment-8 cleanup with a misaligned payload was discharged at build time"
+    | Error reason ->
+        Assert.Contains("psg proof stage ('resource_cleanup_misaligned_claim' (resource-cleanup.clef:1:1)): Required obligation 'resource_cleanup_misaligned_claim' (resource-cleanup.clef:1:1) was not discharged: sat", reason)
+
     // Also verify that WitnessArtifacts.validateProof refuses a SourceProofReceipt missing non-vacuity evidence:
     let validRevision =
         snapshotBorrowRevision (Fidelity.PSG.NodeId 101) (Fidelity.PSG.NodeId 102) (Fidelity.PSG.NodeId 103) (Fidelity.PSG.NodeId 104) 2I 3I 1I 3I
