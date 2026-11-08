@@ -873,3 +873,17 @@ let ``failed library compile through a session reports every diagnostic with cod
     let start = cli |> List.tryFindIndex ((=) block.Head)
     Assert.True(start.IsSome, sprintf "The CLI did not write the session's first diagnostic line:\n%s" (String.concat "\n" cli))
     Assert.Equal<string list>(block, cli |> List.skip start.Value |> List.truncate block.Length)
+
+    File.WriteAllText(sourcePath, "module TwoErrors\n\nlet count: int = 1\n\nlet total () = count + 1\n")
+    use cleanDiagnostics = new StringWriter()
+    use cleanOutput = new StringWriter()
+    let originalOutput = Console.Out
+    Console.SetError cleanDiagnostics
+    Console.SetOut cleanOutput
+    let cleanExitCode =
+        try compileProject options
+        finally
+            Console.SetError original
+            Console.SetOut originalOutput
+    Assert.Equal(0, cleanExitCode)
+    Assert.Contains("0 errors", ansi.Replace(cleanOutput.ToString(), ""))

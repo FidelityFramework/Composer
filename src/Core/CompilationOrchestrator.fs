@@ -312,6 +312,18 @@ let private compileProjectCore tools (options: CompilationOptions) : int =
                 Core.DeviceAccessEvidence.write (Path.Combine(directory, "device-access.json")) project.CheckResult.Graph)
             if options.Deploy && ctx.TargetPlatform <> Core.Types.Dialects.TargetPlatform.MCU then
                 [], Error (sprintf "backend (%A) has no Composer-managed deployment: --deploy is implemented for MCU images only" ctx.TargetPlatform)
+            elif ctx.DeploymentMode = Core.Types.Dialects.DeploymentMode.Library
+                 && (project.CheckResult.Graph.DeclarationRoots
+                     |> List.forall (fun (_, purpose) -> purpose = Clef.Compiler.PSGSaturation.SemanticGraph.Types.DeclRoot.LibraryExport)) then
+                if options.EmitMLIROnly || options.EmitLLVMOnly || options.Deploy then
+                    [], Error "Library source packages have no standalone physical emission or deployment"
+                else
+                    printfn "Project:  %s" ctx.ProjectName
+                    printfn "Platform: %A" ctx.TargetPlatform
+                    printfn "Mode:     Library (source package check)"
+                    printfn "  0 errors"
+                    printfn ""
+                    [], Ok ()
             else
 
             // Resolve backend from target platform (assembly time — once, not dispatch)
