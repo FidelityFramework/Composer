@@ -14,6 +14,82 @@ let private join (work: Task<'T>) = work.WaitAsync(TimeSpan.FromSeconds 10.).Get
 let private host = Environment.GetEnvironmentVariable "DOTNET_HOST_PATH" |> Option.ofObj |> Option.defaultValue "dotnet"
 
 [<Fact>]
+let ``native tool manifest verifies the installed parity binaries`` () =
+    ManagedTools.withOwner (fun owner ->
+        let names = NativeToolchain.manifest |> List.map _.Name
+        let receipt = NativeToolchain.verify owner None names |> good
+        Assert.Equal(NativeToolchain.identity, receipt.ManifestSha256)
+        Assert.Equal<string list>(names, receipt.Tools |> List.map _.Name)
+        for tool in receipt.Tools do
+            let expected = NativeToolchain.manifest |> List.find (fun item -> item.Name = tool.Name)
+            Assert.Equal(expected.Sha256, tool.Sha256))
+
+[<Fact>]
+let ``native tool manifest gives exact missing version and digest refusals`` () =
+    let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../test-results/scratch/toolchain-" + Guid.NewGuid().ToString("N")))
+    Directory.CreateDirectory root |> ignore
+    let mutable version = "different version"
+    let mutable starts = 0
+    let rec owner: ToolOwner =
+        { Start = fun _ ->
+              starts <- starts + 1
+              Ok (OwnedTool.create (fun () -> async { return Ok { ExitCode = 0; StandardOutput = version; StandardError = "" } }) (fun () -> async { return Ok () }))
+          OpenScope = fun () -> Ok owner
+          Seal = ignore
+          RetireAsync = fun () -> async { return Ok () } }
+    try
+        let verify () = NativeToolchain.verify owner (Some root) ["opt"]
+        Assert.Equal(Error "Toolchain tool missing: opt", verify())
+        Assert.Equal(0, starts)
+        let path = Path.Combine(root, "opt")
+        File.WriteAllText(path, "not the pinned binary")
+        Assert.Equal(Error "Toolchain version mismatch for opt: expected substring 23.1.3, got different version", verify())
+        version <- "LLVM version 23.1.3"
+        let actual = System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes path) |> Convert.ToHexString |> _.ToLowerInvariant()
+        Assert.Equal(Error (sprintf "Toolchain sha256 mismatch for opt: expected %s, got %s" NativeToolchain.manifest.Head.Sha256 actual), verify())
+    finally
+        Directory.Delete(root, true)
+
+[<Fact>]
+let ``bound owner launches verified paths and refuses drivers before any start`` () =
+    let started = ResizeArray<string>()
+    let rec owner: ToolOwner =
+        { Start = fun request ->
+              started.Add request.Executable
+              Ok (OwnedTool.create (fun () -> async { return Ok { ExitCode = 0; StandardOutput = ""; StandardError = "" } }) (fun () -> async { return Ok () }))
+          OpenScope = fun () -> Ok owner
+          Seal = ignore
+          RetireAsync = fun () -> async { return Ok () } }
+    let verifiedOpt: NativeToolchain.VerifiedTool = { Name = "opt"; Path = "/verified/llvm/bin/opt"; Version = "23.1.3"; Sha256 = "pinned" }
+    let receipt: NativeToolchain.Receipt = { ManifestSha256 = NativeToolchain.identity; Tools = [verifiedOpt] }
+    let recorded = ResizeArray<string>()
+    let bound = NativeToolchain.bind receipt (fun tool -> recorded.Add tool.Path) owner
+    let run executable = Tool.runSynchronously bound (ToolRequest.create executable ["--version"])
+    for driver in ["llc"; "llvm-link"; "clang"; "/usr/bin/llc"; "gcc"] do
+        Assert.Equal(Error ("Native tool refused by the LLVM-family route: " + Path.GetFileName driver), run driver)
+    Assert.Equal(Error "Native tool is not verified for this gate: ld.lld", run "ld.lld")
+    Assert.Equal(Error "Native tool /usr/bin/opt is not its verified path /verified/llvm/bin/opt", run "/usr/bin/opt")
+    Assert.Empty started
+    run "opt" |> good |> ignore
+    run "rocq" |> good |> ignore
+    let child = bound.OpenScope() |> good
+    Assert.Equal(Error "Native tool refused by the LLVM-family route: llc", Tool.runSynchronously child (ToolRequest.create "llc" []))
+    Tool.runSynchronously child (ToolRequest.create "opt" []) |> good |> ignore
+    Assert.Equal<string list>(["/verified/llvm/bin/opt"; "rocq"; "/verified/llvm/bin/opt"], List.ofSeq started)
+    Assert.Equal<string list>(["/verified/llvm/bin/opt"; "/verified/llvm/bin/opt"], List.ofSeq recorded)
+
+[<Fact>]
+let ``differential region route pins exactly MLIR lowering opt and the format linker`` () =
+    Assert.Equal<string list>(["mlir-opt"; "mlir-translate"; "opt"; "ld.lld"], BackEnd.LLVM.DifferentialRegions.tools "x86_64-unknown-linux-gnu")
+    Assert.Equal<string list>(["mlir-opt"; "mlir-translate"; "opt"; "wasm-ld"], BackEnd.LLVM.DifferentialRegions.tools "wasm32-unknown-unknown")
+    let manifest = NativeToolchain.manifest |> List.map _.Name |> Set.ofList
+    Assert.True(Set.isSubset (set (BackEnd.LLVM.DifferentialRegions.tools "x86_64-unknown-linux-gnu")) manifest)
+    for name in NativeToolchain.refused do Assert.DoesNotContain(name, manifest)
+    ManagedTools.withOwner (fun owner ->
+        let receipt = BackEnd.LLVM.DifferentialRegions.verifiedTools owner "x86_64-unknown-linux-gnu" |> good
+        Assert.Equal<string list>(["mlir-opt"; "mlir-translate"; "opt"; "ld.lld"], receipt.Tools |> List.map _.Name))
+
+[<Fact>]
 let ``an unstarted demand acquires no native process and sealing refuses launch`` () =
     let mutable starts = 0
     let owner = ManagedTools.createWithLauncher (fun child -> Interlocked.Increment(&starts) |> ignore; child.Start())

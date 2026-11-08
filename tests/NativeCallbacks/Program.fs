@@ -51,6 +51,12 @@ type CaseObservation = {
 }
 
 let run (args: string array) =
+    let toolchain =
+        let overrideDirectory = Environment.GetEnvironmentVariable "COMPOSER_NATIVE_TOOLCHAIN_DIR" |> Option.ofObj
+        Composer.Hosting.ManagedTools.withOwner (fun owner ->
+            let names = Composer.Hosting.NativeToolchain.manifest |> List.map _.Name
+            Composer.Hosting.NativeToolchain.verify owner overrideDirectory names |> Result.defaultWith failwith)
+    let mlirOpt = (toolchain.Tools |> List.find (fun tool -> tool.Name = "mlir-opt")).Path
     let source = __SOURCE_DIRECTORY__
     let root = Path.GetFullPath(Path.Combine(source,"../.."))
     let compiler = if args.Length > 0 then Path.GetFullPath args.[0] else Path.Combine(root,"src/bin/Debug/net10.0/Composer")
@@ -63,7 +69,7 @@ let run (args: string array) =
                     failwithf "Unknown native callback case: %s" name
             cases |> List.filter (fun (name,_,_,_) -> List.contains name requested)
     let platform = Path.GetFullPath(Path.Combine(root,"../Fidelity.Platform/Environments/Linux/x86_64"))
-    let work = Path.Combine(Path.GetTempPath(),"composer-callbacks-fsharp-" + Guid.NewGuid().ToString("N"))
+    let work = Path.Combine(root,"test-results","scratch","composer-callbacks-fsharp-" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory work |> ignore
     printfn "Native callback evidence: %s" work
     let observations = ResizeArray<CaseObservation>()
@@ -92,7 +98,7 @@ let run (args: string array) =
             for operation in operations do
                 if not (mlir.Contains operation) then failwith ("Missing compiler-owned callback operation: " + operation)
             phase <- "MLIR verification"
-            Tests.Process.requireSuccess "mlir-opt" [mlirPath;"--verify-each";"-o";Path.Combine(directory,"verified.mlir")] 60000 (Some (Path.Combine(directory,"verify.log"))) |> ignore
+            Tests.Process.requireSuccess mlirOpt [mlirPath;"--verify-each";"-o";Path.Combine(directory,"verified.mlir")] 60000 (Some (Path.Combine(directory,"verify.log"))) |> ignore
             phase <- "native launch or execution"
             nativeExecution <- "attempted"
             let output = Tests.Process.requireSuccess (Path.Combine(directory,"targets",executable)) [] 10000 (Some (Path.Combine(directory,"run.log")))
@@ -114,6 +120,8 @@ let run (args: string array) =
             use stream = File.OpenRead path
             {| path = path; sha256 = Convert.ToHexString(SHA256.HashData stream) |})
     J.object [ "runner", J.text "F# / .NET"
+               "toolchainManifestSha256", J.text toolchain.ManifestSha256
+               "tools", toolchain.Tools |> J.list (fun tool -> J.object ["name", J.text tool.Name; "path", J.text tool.Path; "version", J.text tool.Version; "sha256", J.text tool.Sha256])
                "compiler", compilerFiles |> J.list (fun file -> J.object [ "path", J.text file.path; "sha256", J.text file.sha256 ])
                "cases", selected |> J.list (fun (name,_,_,_) -> J.text name)
                "outcomes", observations |> Seq.toList |> J.list (fun observation ->

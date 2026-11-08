@@ -114,6 +114,14 @@ module private LLVM =
     [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
     extern void LLVMSetInitializer(nativeint globalValue, nativeint initializer)
     [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetInitializer(nativeint globalValue)
+    [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
+    extern int LLVMGetNumOperands(nativeint value)
+    [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetOperand(nativeint value, uint32 index)
+    [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
+    extern void LLVMDeleteGlobal(nativeint globalValue)
+    [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
     extern int LLVMWriteBitcodeToFile(nativeint llvmModule, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string path)
     [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
     extern void LLVMGetVersion(uint32& major, uint32& minor, uint32& patch)
@@ -156,8 +164,11 @@ let realizeBitcodeWithOwnedObjects owner (path: string) (plans: RegionPlan list)
                     LLVM.LLVMSetLinkage(globalValue, 0)
                     LLVM.LLVMSetVisibility(globalValue, 1)
                     LLVM.LLVMSetUnnamedAddress(globalValue, 0)
-            // Pools and literal arrays share one retention inventory and one
-            // llvm.used list. Neither becomes an exported source declaration.
+            // Source-owned writable and immutable identities share the same
+            // retention inventory with any existing llvm.used contributions.
+            let writable =
+                plans |> List.collect (fun region ->
+                    region.Globals |> List.map (fun (name, _) -> LLVM.LLVMGetNamedGlobal(llvmModule, name)))
             let retained =
                 (pool |> Option.map (fun value -> value.Symbol, int64 value.Size, None) |> Option.toList)
                 @ (immutable |> List.map (fun (name, entry) ->
@@ -170,9 +181,7 @@ let realizeBitcodeWithOwnedObjects owner (path: string) (plans: RegionPlan list)
                     name, int64 entry.Length * int64 entry.ElementBytes, Some entry.Alignment))
             if retained |> List.map (fun (name, _, _) -> name) |> List.distinct |> List.length <> retained.Length then
                 failwith "Immutable source symbols are not unique"
-            if not retained.IsEmpty then
-                if LLVM.LLVMGetNamedGlobal(llvmModule,"llvm.used")<>0n then
-                    failwith "Immutable retention requires a joint inventory for an existing llvm.used list"
+            if not retained.IsEmpty || not writable.IsEmpty then
                 let globals = retained |> List.choose (fun (name, size, alignment) ->
                     if size < 0 || (size = 0 && alignment.IsNone) then failwithf "Immutable source object '%s' has no positive extent" name
                     let globalValue = LLVM.LLVMGetNamedGlobal(llvmModule, name)
@@ -197,16 +206,24 @@ let realizeBitcodeWithOwnedObjects owner (path: string) (plans: RegionPlan list)
                 // LLVM private linkage suppresses the symbol table entry.
                 // Internal + llvm.used keeps exact local artifact identity;
                 // it neither exports these objects nor changes readonly bytes.
-                if not globals.IsEmpty then
-                    globals |> List.iter (fun (globalValue, alignment) ->
+                globals |> List.iter (fun (globalValue, alignment) ->
                         LLVM.LLVMSetLinkage(globalValue,8)
                         LLVM.LLVMSetVisibility(globalValue,0)
                         LLVM.LLVMSetUnnamedAddress(globalValue,0)
                         alignment |> Option.iter (uint32 >> fun value -> LLVM.LLVMSetAlignment(globalValue, value)))
-                    let values = globals |> List.map fst |> List.toArray
+                let existing = LLVM.LLVMGetNamedGlobal(llvmModule, "llvm.used")
+                let prior =
+                    if existing = 0n then []
+                    else
+                        let initializer = LLVM.LLVMGetInitializer existing
+                        if initializer = 0n then failwith "Existing llvm.used has no initializer"
+                        [ for index in 0 .. LLVM.LLVMGetNumOperands initializer - 1 -> LLVM.LLVMGetOperand(initializer, uint32 index) ]
+                let values = (prior @ writable @ (globals |> List.map fst)) |> List.distinct |> List.toArray
+                if values.Length > 0 then
                     let pointerType = LLVM.LLVMTypeOf values[0]
                     if values |> Array.exists (fun value -> LLVM.LLVMTypeOf value <> pointerType) then
-                        failwith "Immutable retention requires one target pointer address space"
+                        failwith "Source retention requires one target pointer address space"
+                    if existing <> 0n then LLVM.LLVMDeleteGlobal existing
                     let count = uint64 values.Length
                     let used=LLVM.LLVMAddGlobal(llvmModule,LLVM.LLVMArrayType2(pointerType,count),"llvm.used")
                     LLVM.LLVMSetInitializer(used,LLVM.LLVMConstArray2(pointerType,values,count))

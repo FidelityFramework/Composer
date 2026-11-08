@@ -51,7 +51,7 @@ module Description =
         Growth = "fixed"; Access = "rw"; Base = Some 536870912; Notes = "fixture"; MapKind = ""; Since = ""; Until = ""
     }
     let vectors: StructDescriptor = {
-        Name = "%s"; Documentation = None
+        Name = "%s"; Documentation = None; MayAlias = false; FlexibleArray = None
         Layout = { Size = %d; Alignment = 4; Fields = [|
             { Name = "vectors"; Offset = 0; Repr = "u32"; Count = %d; Access = "ro"; BitFields = [||]; Documentation = None }
         |] }

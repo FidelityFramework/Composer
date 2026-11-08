@@ -50,6 +50,8 @@ let private flashStore =
 let private vectors: BAREWire.Hardware.StructDescriptor = {
     Name = "XtensaLX7Vectors"
     Documentation = None
+    MayAlias = false
+    FlexibleArray = None
     Layout = { Size = 1024; Alignment = 4
                Fields = [| { Name = "entries"; Offset = 0; Repr = BAREWire.Hardware.Repr.U8; Count = 1024
                              Access = BAREWire.Hardware.AccessKind.ReadOnly

@@ -25,11 +25,11 @@ let private awaitHandoff (entered: Task<BuildCapture>) (build: Task<Result<'a, s
     await entered
 let private objects (accepted: Core.IncrementalBuild.Accepted) =
     let document = J.parse(File.ReadAllText accepted.ObjectManifest)
-    (document |> J.field "linkedObjects" |> J.asArray)
+    (document |> J.field "regions" |> J.asArray)
     |> Seq.map (fun row ->
         let identity = (row |> J.field "Identity" |> J.asText)
-        let path = (row |> J.field "ObjectPath" |> J.asText)
-        let expected = (row |> J.field "ObjectSha256" |> J.asText)
+        let path = (row |> J.field "BitcodePath" |> J.asText)
+        let expected = (row |> J.field "BitcodeSha256" |> J.asText)
         let actual = File.ReadAllBytes path |> System.Security.Cryptography.SHA256.HashData |> Convert.ToHexString
         Assert.True(String.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
         identity, (path, expected))
@@ -311,15 +311,21 @@ let ``explicit archive change during the link attempt refuses`` () =
         }
 
     let result =
-        BackEnd.LLVM.Codegen.linkObjects
+        BackEnd.LLVM.Codegen.linkBitcode
             owner
-            [ "held-object.o" ]
-            (Path.Combine(Path.GetDirectoryName project, "held-output"))
-            "x86_64-unknown-linux-gnu"
-            Core.Types.Dialects.DeploymentMode.Freestanding
-            (Set.singleton "call_twice")
-            options
+            (fun _ -> Ok ())
+            { Bitcode = [ "held-module.bc" ]
+              Output = Path.Combine(Path.GetDirectoryName project, "held-output")
+              Target = "x86_64-unknown-linux-gnu"
+              Mode = Core.Types.Dialects.DeploymentMode.Freestanding
+              Libraries = Set.singleton "call_twice"
+              Options = options
+              Cpu = None
+              Cache = None
+              InputSet = Path.Combine(Path.GetDirectoryName project, "held.link-inputs")
+              StorageScript = Path.Combine(Path.GetDirectoryName project, "held.storage.ld") }
             []
+        |> Result.map ignore
 
     Assert.True attempted
 
@@ -366,15 +372,21 @@ let ``explicit archive link consumes its frozen bytes across source ABA`` () =
         }
 
     let result =
-        BackEnd.LLVM.Codegen.linkObjects
+        BackEnd.LLVM.Codegen.linkBitcode
             owner
-            [ "held-object.o" ]
-            (Path.Combine(Path.GetDirectoryName project, "held-output"))
-            "x86_64-unknown-linux-gnu"
-            Core.Types.Dialects.DeploymentMode.Freestanding
-            (Set.singleton "call_twice")
-            options
+            (fun _ -> Ok ())
+            { Bitcode = [ "held-module.bc" ]
+              Output = Path.Combine(Path.GetDirectoryName project, "held-output")
+              Target = "x86_64-unknown-linux-gnu"
+              Mode = Core.Types.Dialects.DeploymentMode.Freestanding
+              Libraries = Set.singleton "call_twice"
+              Options = options
+              Cpu = None
+              Cache = None
+              InputSet = Path.Combine(Path.GetDirectoryName project, "held.link-inputs")
+              StorageScript = Path.Combine(Path.GetDirectoryName project, "held.storage.ld") }
             []
+        |> Result.map ignore
 
     Assert.True attempted
 

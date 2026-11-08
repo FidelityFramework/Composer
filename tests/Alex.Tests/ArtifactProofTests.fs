@@ -1160,11 +1160,11 @@ let private assertReturnedCompilation (input:BackEndInput) (expectedCount:int op
     Directory.CreateDirectory directory |> ignore
     let output=Path.Combine(directory,"returned")
     let ctx={(context output) with IntermediatesDir=Some(Path.Combine(directory,"regions"));ExternLibraries=Set.singleton "c"}
-    let compiled=BackEnd.LLVM.IncrementalRegions.compile None input ctx |> good
+    let compiled=BackEnd.LLVM.DifferentialRegions.compile None (Path.Combine(directory,"lto-cache")) input ctx |> good
     match compiled.Artifact with
     | NativeBinary path -> Assert.Equal(output,path);Assert.True(File.Exists path)
     | other -> failwithf "Returned fixture did not compile to a verified artifact: %A" other
-    let object=compiled.Objects |> List.filter(fun row -> row.Identity=common.Region.Identity) |> Assert.Single
+    let object=compiled.Regions |> List.filter(fun row -> row.Identity=common.Region.Identity) |> Assert.Single
     Assert.Equal(required.Length,object.Proofs.Length)
     let finalized=Core.WitnessArtifacts.finalizeConsumedProofsWithMemoryClaims required consumed catalog |> good
     Assert.Equal<Core.Types.WitnessArtifacts.ProofConsumption list>(finalized[common.Region.Identity],object.Proofs)
@@ -3637,18 +3637,17 @@ let private consumptionFixture prefix version transform =
 let private consumption =
     lazy (consumptionFixture "foreign_result_component_" "profile-1" id)
 
-let private objectReceipt key proofs : BackEnd.LLVM.IncrementalRegions.ObjectReceipt =
+let private objectReceipt key proofs : BackEnd.LLVM.DifferentialRegions.BitcodeReceipt =
     {
         Identity = "component"
         Key = key
         SourceFingerprint = "fixed-source"
         TargetMlirSha256 = "fixed-target"
-        ObjectPath = "unused"
-        ObjectSha256 = "unused"
         BitcodePath = "unused"
         BitcodeSha256 = "unused"
         Reused = false
         Proofs = proofs
+        Cache = []
     }
 
 [<Theory>]
@@ -3723,21 +3722,21 @@ let ``foreign consumed proof changes only its region reuse key`` change =
 
     for region in original.Regions do
         let oldKey =
-            BackEnd.LLVM.IncrementalRegions.objectKey
+            BackEnd.LLVM.DifferentialRegions.bitcodeKey
                 "fixed-recipe"
                 region
                 "fixed-portable"
                 prior[region.Region.Identity]
 
         let newKey =
-            BackEnd.LLVM.IncrementalRegions.objectKey
+            BackEnd.LLVM.DifferentialRegions.bitcodeKey
                 "fixed-recipe"
                 region
                 "fixed-portable"
                 current[region.Region.Identity]
 
         let retained =
-            BackEnd.LLVM.IncrementalRegions.canReuse
+            BackEnd.LLVM.DifferentialRegions.canReuse
                 newKey
                 current[region.Region.Identity]
                 (objectReceipt oldKey prior[region.Region.Identity])
@@ -3813,22 +3812,22 @@ let ``foreign proof without premise incarnation permits fresh check but no objec
         catalog.Regions |> List.find (fun region -> region.Region.Identity = "common")
 
     let key =
-        BackEnd.LLVM.IncrementalRegions.objectKey "fixed-recipe" common "fixed-portable" proofs["common"]
+        BackEnd.LLVM.DifferentialRegions.bitcodeKey "fixed-recipe" common "fixed-portable" proofs["common"]
 
-    Assert.False(BackEnd.LLVM.IncrementalRegions.canReuse key proofs["common"] (objectReceipt key proofs["common"]))
+    Assert.False(BackEnd.LLVM.DifferentialRegions.canReuse key proofs["common"] (objectReceipt key proofs["common"]))
 
 [<Fact>]
 let ``deferred portable content has no reusable object key even when previous key is absent`` () =
     // Key policy only: no solver, source-admission or execution authority.
     let region = consumption.Value.Regions.Head
     let present = { region with ContentHash = Some "portable-content" }
-    let key = BackEnd.LLVM.IncrementalRegions.objectKey "recipe" present "target-content" []
+    let key = BackEnd.LLVM.DifferentialRegions.bitcodeKey "recipe" present "target-content" []
     Assert.True(key.IsSome)
-    Assert.True(BackEnd.LLVM.IncrementalRegions.canReuse key [] (objectReceipt key []))
+    Assert.True(BackEnd.LLVM.DifferentialRegions.canReuse key [] (objectReceipt key []))
     let deferred = { region with ContentHash = None }
-    let absent = BackEnd.LLVM.IncrementalRegions.objectKey "recipe" deferred "target-content" []
+    let absent = BackEnd.LLVM.DifferentialRegions.bitcodeKey "recipe" deferred "target-content" []
     Assert.True(absent.IsNone)
-    Assert.False(BackEnd.LLVM.IncrementalRegions.canReuse absent [] (objectReceipt absent []))
+    Assert.False(BackEnd.LLVM.DifferentialRegions.canReuse absent [] (objectReceipt absent []))
 
 [<Fact>]
 let ``foreign source role census refuses withdrawn issued consumption`` () =

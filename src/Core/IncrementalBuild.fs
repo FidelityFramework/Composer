@@ -83,7 +83,7 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
     let mutable consumed = false
     let mutable current: Accepted option = None
     let mutable witnesses: Alex.Traversal.SelectiveTraversal.State option = None
-    let mutable objects: BackEnd.LLVM.IncrementalRegions.State option = None
+    let mutable objects: BackEnd.LLVM.DifferentialRegions.State option = None
     let worker, shutdown, lease =
         let worker = new SemaphoreSlim(1, 1)
         try
@@ -284,7 +284,7 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
                                     |> Result.bind (fun () ->
                                         cancellation.ThrowIfCancellationRequested()
                                         let context = { context with ExternLibraries = Set.union context.ExternLibraries witnessed.Outcome.Links }
-                                        BackEnd.LLVM.IncrementalRegions.compile priorObjects witnessed.Outcome.Input context
+                                        BackEnd.LLVM.DifferentialRegions.compile priorObjects (Path.Combine(directory, "lto-cache")) witnessed.Outcome.Input context
                                         |> Result.map (fun native -> witnessed, native)))), cancellation)
                         match built with
                         | Error reason when cancellation.IsCancellationRequested ->

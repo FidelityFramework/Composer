@@ -41,23 +41,48 @@ define i32 @main() {
  %second = load i1, ptr @owned_second
  %not_second = xor i1 %second, true
  %both = and i1 %first, %not_second
- %exit = select i1 %both, i32 0, i32 23
+ %payload = load volatile i8, ptr @runtime_payload
+ %runtime_ok = icmp eq i8 %payload, 0
+ %all_ok = and i1 %both, %runtime_ok
+ %exit = select i1 %all_ok, i32 0, i32 23
  ret i32 %exit
 }
 """
 
-let private withImage held action =
-    let directory = Path.Combine(Path.GetTempPath(), "composer writable " + Guid.NewGuid().ToString("N"))
+let private withSourceImage (sourceText: string) held action =
+    let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../test-results/scratch/writable-" + Guid.NewGuid().ToString("N")))
     Directory.CreateDirectory directory |> ignore
     try
         let source, binary = Path.Combine(directory, "input.ll"), Path.Combine(directory, "program")
-        File.WriteAllText(source, llvm)
+        File.WriteAllText(source, sourceText)
         let result =
             BackEnd.LLVM.Codegen.compileToNativeWithStorage source binary target
                 Core.Types.Dialects.Console Set.empty NativeLinkOptions.Empty None held
         action directory binary result
     finally
         Directory.Delete(directory, true)
+
+let private withImage held action = withSourceImage llvm held action
+
+[<Fact>]
+let ``summary link retains an unused source allocation alongside existing llvm used`` () =
+    let source =
+        llvm.Replace("@runtime_payload =", "@prior_payload = internal global i8 1, section \".data\"\n@llvm.used = appending global [1 x ptr] [ptr @prior_payload], section \"llvm.metadata\"\n@runtime_payload =")
+            .Replace(" store i1 false, ptr @owned_second\n", "")
+            .Replace(" %second = load i1, ptr @owned_second\n", "")
+            .Replace(" %not_second = xor i1 %second, true\n", "")
+            .Replace(" %both = and i1 %first, %not_second\n", " %both = and i1 %first, true\n")
+    withSourceImage source globals (fun _ binary result ->
+        result |> succeed
+        let commitment = verifyNative binary (plan target globals |> succeed) |> succeed |> Assert.Single
+        Assert.Contains(commitment.Objects, fun value -> value.Name = "owned_second")
+        let region = (observeElf binary |> succeed)[".data"]
+        Assert.Contains(region.Objects, fun value -> value.Name = "prior_payload"))
+
+[<Fact>]
+let ``retention refuses a missing source writable allocation`` () =
+    withImage (globals @ ["missing_owned", entry 103]) (fun _ _ result ->
+        Assert.Equal(Error "LLVM storage realization failed: Source writable allocation 'missing_owned' is absent from target bitcode", result))
 
 [<Fact>]
 let ``linked writable commitment preserves two actual identities and counts the complete mapped region`` () =
@@ -219,12 +244,11 @@ let ``zero immutable extent remains zero and contributes no physical retention``
         Assert.DoesNotContain("@llvm.used",text))
 
 [<Fact>]
-let ``zero immutable extent preserves the existing joint retention inventory refusal`` () =
+let ``zero immutable extent preserves an existing retention inventory`` () =
     let text=emptyImmutable+"@unrelated = private global i8 0\n@llvm.used = appending global [1 x ptr] [ptr @unrelated], section \"llvm.metadata\"\n"
-    withImmutableObject 0 text id (fun result _ ->
-        match result with
-        | Error reason -> Assert.Contains("Immutable retention requires a joint inventory for an existing llvm.used list",reason)
-        | Ok () -> failwith "The zero-object path silently admitted an unrelated prior retention inventory")
+    withImmutableObject 0 text id (fun result image ->
+        result |> succeed
+        Assert.Contains("@llvm.used = appending global [1 x ptr] [ptr @unrelated]", image()))
 
 [<Fact>]
 let ``positive immutable extent retains its actual source object`` () =

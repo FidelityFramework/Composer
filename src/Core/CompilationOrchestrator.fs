@@ -400,7 +400,14 @@ let private compileProjectCore tools (options: CompilationOptions) : int =
 /// CLI and project sessions serialize CCS process-global checking state.
 let compileProject options =
     Composer.Hosting.ManagedTools.withOwner (fun tools ->
-        Clef.Compiler.CheckExecution.run defaultConfig (fun () -> compileProjectCore tools options))
+        let names = Composer.Hosting.NativeToolchain.manifest |> List.map _.Name
+        match Composer.Hosting.NativeToolchain.verify tools (Composer.Hosting.NativeToolchain.configuredOverride ()) names with
+        | Error reason ->
+            eprintfn "Error: %s" reason
+            1
+        | Ok receipt ->
+            let bound = Composer.Hosting.NativeToolchain.bind receipt ignore tools
+            Clef.Compiler.CheckExecution.run defaultConfig (fun () -> compileProjectCore bound options))
 
 /// Join both owners even if either close fails. Check diagnostics remain a
 /// separate channel; only failures of physical close are combined here.
@@ -431,7 +438,7 @@ module internal ProjectLifetime =
 
 /// A process-local project host. Every edit still receives fresh Baker checking,
 /// publication, and complete source/MLIR/native proof; only published eligible
-/// Alex regions and their exact native objects can survive between generations.
+/// Alex regions and their exact realized bitcode can survive between generations.
 type ProjectSession internal (options: CompilationOptions, directory: string, reservationAdmitted: string -> unit,
                               tools: Composer.Hosting.ToolOwner, ownsTools: bool,
                               capture: (Result<BuildCapture, string> -> Async<unit>) option,

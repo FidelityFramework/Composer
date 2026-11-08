@@ -5,5 +5,8 @@
     <Compile Include="../Infrastructure/Process.fs" Link="Process.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
-  <ItemGroup><ProjectReference Include="../../../Fidelity.Data/src/Fidelity.Data/Fidelity.Data.fsproj" /></ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../Fidelity.Data/src/Fidelity.Data/Fidelity.Data.fsproj" />
+    <ProjectReference Include="../../src/Composer.Hosting/Composer.Hosting.fsproj" />
+  </ItemGroup>
 </Project>

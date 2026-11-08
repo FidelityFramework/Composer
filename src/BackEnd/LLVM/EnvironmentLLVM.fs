@@ -179,6 +179,8 @@ module private C =
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMIsAGlobalValue(nativeint value)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern int LLVMIsDeclaration(nativeint value)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMIsAConstantStruct(nativeint value)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMGetAggregateElement(nativeint value, uint32 index)
@@ -228,7 +230,49 @@ module private C =
 
 let private hash path = use stream = File.OpenRead path in SHA256.HashData stream |> Convert.ToHexString
 
-let internal observeResourceCarriers (requested: Lowering.ResourceCarrier list) path : Result<Image, string> =
+/// The exact input of one multi-region LLD link: the ordered region bitcode
+/// with digests, and the linker recipe that consumes them. There is no merged
+/// module (ledger COMBINED-MODULE-TOOL); observation reads every member, and the
+/// statement's own SHA-256 is the observed identity a proof receipt names.
+module LinkInputSet =
+    let header = "fidelity-lld-input-set-v1"
+
+    let private field (value: string) =
+        if value.IndexOfAny [| '\t'; '\n'; '\r' |] >= 0 then invalidOp ("Link input set field contains a separator: " + value)
+        value
+
+    let write (path: string) (linker: string) (arguments: string list) (bitcode: string list) =
+        if List.length bitcode < 2 then invalidOp "A link input set states two or more region bitcode modules."
+        let members = bitcode |> List.map Path.GetFullPath
+        if List.distinct members <> members then invalidOp "Region bitcode appears more than once in one link."
+        let lines =
+            [ yield header
+              yield "linker\t" + field linker
+              for argument in arguments -> "argument\t" + field argument
+              for item in members -> "bitcode\t" + hash item + "\t" + field item ]
+        File.WriteAllText(path, String.concat "\n" lines + "\n")
+
+    /// None for an ordinary bitcode file; the members for a stated set.
+    let members (path: string) : Result<(string * string) list option, string> =
+        try
+            let prefix = Text.Encoding.UTF8.GetBytes(header + "\n")
+            let leading =
+                use stream = File.OpenRead path
+                let buffer = Array.zeroCreate<byte> prefix.Length
+                buffer[0 .. stream.Read(buffer, 0, buffer.Length) - 1]
+            if leading <> prefix then Ok None
+            else
+                let rows =
+                    File.ReadAllText(path).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                    |> Array.skip 1 |> Array.toList |> List.map (fun line -> line.Split('\t') |> Array.toList)
+                if rows |> List.exists (function ["linker"; _] | ["argument"; _] | ["bitcode"; _; _] -> false | _ -> true) then
+                    invalidOp "Malformed link input set row."
+                let members = rows |> List.choose (function ["bitcode"; digest; item] -> Some(item, digest) | _ -> None)
+                if members.Length < 2 then invalidOp "A link input set states fewer than two region bitcode modules."
+                Ok(Some members)
+        with error -> Error("Link input set: " + error.Message)
+
+let private observeModule (requested: Lowering.ResourceCarrier list) path : Result<Image * Set<string>, string> =
     try
         let before = hash path
         let context = C.LLVMContextCreate()
@@ -266,7 +310,13 @@ let internal observeResourceCarriers (requested: Lowering.ResourceCarrier list) 
                 elif depth > 32 then invalidOp "Global initializer exceeds bounded operand observation."
                 elif C.LLVMIsAGlobalValue value <> 0n then [name value]
                 else [for index in 0 .. C.LLVMGetNumOperands value - 1 do yield! globalReferences (depth + 1) (C.LLVMGetOperand(value, uint32 index))]
-            let references = chain (C.LLVMGetFirstGlobal llvmModule) C.LLVMGetNextGlobal |> List.collect (fun value -> globalReferences 0 (C.LLVMGetInitializer value))
+            // llvm.used and llvm.compiler.used are linker retention directives in
+            // llvm.metadata; they never place an address in program storage.
+            let retention value = let symbol = name value in symbol = "llvm.used" || symbol = "llvm.compiler.used"
+            let references =
+                chain (C.LLVMGetFirstGlobal llvmModule) C.LLVMGetNextGlobal
+                |> List.filter (retention >> not)
+                |> List.collect (fun value -> globalReferences 0 (C.LLVMGetInitializer value))
             let byteGlobals = chain (C.LLVMGetFirstGlobal llvmModule) C.LLVMGetNextGlobal |> List.choose (fun value ->
                 let initializer = C.LLVMGetInitializer value
                 if initializer = 0n then None else
@@ -428,16 +478,65 @@ let internal observeResourceCarriers (requested: Lowering.ResourceCarrier list) 
                        Parameters = [for ordinal in 0 .. parameters.Count - 1 -> memoryType(C.LLVMTypeOf(C.LLVMGetParam(fn, uint32 ordinal)))]
                        Result = memoryType(C.LLVMGetReturnType signature)
                        CallingConvention = C.LLVMGetFunctionCallConv fn; Variadic = C.LLVMIsFunctionVarArg signature <> 0 })
+            let declared =
+                chain (C.LLVMGetFirstGlobal llvmModule) C.LLVMGetNextGlobal
+                |> List.filter (fun value -> C.LLVMIsDeclaration value <> 0) |> List.map name |> Set.ofList
             if hash path <> before then invalidOp "Bitcode changed during observation."
-            Ok { Sha256 = before; DataLayout = layout; Functions = functions; GlobalReferences = references
+            Ok({ Sha256 = before; DataLayout = layout; Functions = functions; GlobalReferences = references
                  ByteGlobals = byteGlobals; PointerGlobals = pointerGlobals; StructureLayouts = List.ofSeq structureLayouts
-                 RequestedResourceLayouts = requestedLayouts }
+                 RequestedResourceLayouts = requestedLayouts }, declared)
         finally
             if error <> 0n then C.LLVMDisposeMessage error
             if llvmModule <> 0n then C.LLVMDisposeModule llvmModule
             if buffer <> 0n then C.LLVMDisposeMemoryBuffer buffer
             C.LLVMContextDispose context
     with error -> Error("Environment LLVM observation: " + error.Message)
+
+/// The union of a stated region set as LLD receives it. Every definition has
+/// exactly one owning region; a name defined twice (including local names that
+/// a merge would have renamed) is ambiguous and refused, never chosen.
+let private union identity (modules: (Image * Set<string>) list) =
+    let images = List.map fst modules
+    let layout = images.Head.DataLayout
+    if images |> List.exists (fun image -> image.DataLayout <> layout) then invalidOp "Region bitcode modules disagree on the target data layout."
+    let unique what (symbols: string list) =
+        symbols |> List.countBy id |> List.tryFind (snd >> (<) 1)
+        |> Option.iter (fun (symbol, _) -> invalidOp (sprintf "Region bitcode set defines %s '%s' more than once." what symbol))
+    let functions = images |> List.collect _.Functions
+    unique "function" (functions |> List.map _.Symbol)
+    let bytes = images |> List.collect _.ByteGlobals
+    unique "byte global" (bytes |> List.map _.Symbol)
+    let definitions, declarations =
+        modules |> List.collect (fun (image, declared) -> image.PointerGlobals |> List.map (fun row -> declared.Contains row.Symbol, row))
+        |> List.partition (fst >> not)
+    let definitions = List.map snd definitions
+    unique "pointer global" (definitions |> List.map _.Symbol)
+    let defined = definitions |> List.map _.Symbol |> Set.ofList
+    let external =
+        declarations |> List.map snd |> List.filter (fun row -> not (defined.Contains row.Symbol)) |> List.distinct
+    unique "external pointer declaration" (external |> List.map _.Symbol)
+    { Sha256 = identity; DataLayout = layout; Functions = functions
+      GlobalReferences = images |> List.collect _.GlobalReferences
+      ByteGlobals = bytes; PointerGlobals = definitions @ external
+      StructureLayouts = images |> List.collect _.StructureLayouts |> List.distinct
+      RequestedResourceLayouts = images.Head.RequestedResourceLayouts }
+
+let internal observeResourceCarriers (requested: Lowering.ResourceCarrier list) path : Result<Image, string> =
+    match LinkInputSet.members path with
+    | Error reason -> Error("Environment LLVM observation: " + reason)
+    | Ok None -> observeModule requested path |> Result.map fst
+    | Ok(Some members) ->
+        try
+            let identity = hash path
+            let current () =
+                members |> List.iter (fun (item, digest) ->
+                    if not (File.Exists item) || hash item <> digest then invalidOp ("Stated region bitcode is missing or changed: " + item))
+            current ()
+            let modules = members |> List.map (fun (item, _) -> observeModule requested item |> Result.defaultWith invalidOp)
+            current ()
+            if hash path <> identity then invalidOp "Link input set changed during observation."
+            Ok(union identity modules)
+        with error -> Error("Environment LLVM observation: " + error.Message)
 
 let observe path = observeResourceCarriers [] path
 

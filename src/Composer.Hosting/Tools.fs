@@ -259,3 +259,103 @@ module ManagedTools =
             owner.Seal()
             Async.RunSynchronously(owner.RetireAsync(), cancellationToken = CancellationToken.None)
             |> Result.defaultWith invalidOp
+
+/// The LLVM-family gate's pinned executable identities. Resolution and checks
+/// live together so callers can execute the exact paths they verified.
+module NativeToolchain =
+    open System
+    open System.IO
+    open System.Security.Cryptography
+    open System.Text
+
+    type Specification = { Name: string; Version: string; Sha256: string; Directory: string }
+    type VerifiedTool = { Name: string; Path: string; Version: string; Sha256: string }
+    type Receipt = { ManifestSha256: string; Tools: VerifiedTool list }
+
+    let manifest = [
+        { Name = "opt"; Version = "23.1.3"; Sha256 = "8d1896089e1c694d93f81a1d30f13cce2ff4c82dab9fc01e72a54a02f634ef01"; Directory = "llvm-23.1.3" }
+        { Name = "ld.lld"; Version = "23.1.3"; Sha256 = "1bb1fd7c5ad0b108384da843887f4a5f5a7dd1e41ce0ddb5ae139cffb98988ae"; Directory = "llvm-23.1.3" }
+        { Name = "llvm-dis"; Version = "23.1.3"; Sha256 = "52a2775dd1e203a83420ea879111222f3aa6162c100e2039729c73b7d8f662a5"; Directory = "llvm-23.1.3" }
+        { Name = "mlir-opt"; Version = "22.1.8"; Sha256 = "45092a31bf61175e2917ce59e12e71f8e287a73bb6bb241142b362f2c1e03850"; Directory = "mlir-22.1.8" }
+        { Name = "mlir-translate"; Version = "22.1.8"; Sha256 = "d7b45c78ebde8830f3951f5f7845b9c584d33dcafebc93aafdc32ae53168fb65"; Directory = "mlir-22.1.8" }
+    ]
+
+    let private digest bytes = SHA256.HashData(bytes: byte array) |> Convert.ToHexString |> _.ToLowerInvariant()
+
+    /// Hash a stable, newline-terminated representation, independent of paths.
+    let identity =
+        manifest
+        |> List.map (fun tool -> String.concat "\t" [tool.Name; tool.Version; tool.Sha256; tool.Directory])
+        |> String.concat "\n"
+        |> fun text -> Encoding.UTF8.GetBytes(text + "\n") |> digest
+
+    let private candidates overrideDirectory (tool: Specification) =
+        match overrideDirectory with
+        | Some directory -> [Path.Combine(directory, tool.Name)]
+        | None ->
+            let home = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
+            let roots =
+                Path.Combine(home, ".local", "toolchains") ::
+                (["one"; "two"; "three"] |> List.map (fun node -> Path.Combine("/mnt/apps", "gpu-" + node, "toolchains")))
+            let parity = roots |> List.map (fun root -> Path.Combine(root, tool.Directory, "bin", tool.Name))
+            let path = Environment.GetEnvironmentVariable "PATH" |> Option.ofObj |> Option.defaultValue ""
+            parity @ (path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries) |> Array.map (fun directory -> Path.Combine(directory, tool.Name)) |> Array.toList)
+
+    let verify owner overrideDirectory names =
+        let check name =
+            match manifest |> List.tryFind (fun tool -> tool.Name = name) with
+            | None -> Error ("Toolchain manifest has no entry for " + name)
+            | Some tool ->
+                match candidates overrideDirectory tool |> List.tryFind File.Exists with
+                | None -> Error ("Toolchain tool missing: " + name)
+                | Some candidate ->
+                    let path = Path.GetFullPath candidate
+                    let request = { ToolRequest.create path ["--version"] with TimeoutMilliseconds = Some 10000 }
+                    match Tool.runSynchronously owner request with
+                    | Error reason -> Error (sprintf "Toolchain version check failed for %s: %s" name reason)
+                    | Ok output when output.ExitCode <> 0 -> Error (sprintf "Toolchain version check failed for %s: exit %d" name output.ExitCode)
+                    | Ok output when not ((output.StandardOutput + output.StandardError).Contains(tool.Version, StringComparison.Ordinal)) ->
+                        Error (sprintf "Toolchain version mismatch for %s: expected substring %s, got %s" name tool.Version ((output.StandardOutput + output.StandardError).Trim()))
+                    | Ok _ ->
+                        try
+                            use stream = File.OpenRead path
+                            let actual = SHA256.HashData stream |> Convert.ToHexString |> _.ToLowerInvariant()
+                            if actual <> tool.Sha256 then Error (sprintf "Toolchain sha256 mismatch for %s: expected %s, got %s" name tool.Sha256 actual)
+                            else Ok { Name = name; Path = path; Version = tool.Version; Sha256 = actual }
+                        with error -> Error (sprintf "Toolchain sha256 check failed for %s: %s" name error.Message)
+        names
+        |> List.fold (fun state name -> state |> Result.bind (fun tools -> check name |> Result.map (fun tool -> tool :: tools))) (Ok [])
+        |> Result.map (fun tools -> { ManifestSha256 = identity; Tools = List.rev tools })
+
+    /// One controlled tool directory for a gate's negative controls.
+    let overrideVariable = "COMPOSER_NATIVE_TOOLCHAIN_DIR"
+
+    let configuredOverride () =
+        Environment.GetEnvironmentVariable overrideVariable |> Option.ofObj |> Option.filter (String.IsNullOrWhiteSpace >> not)
+
+    /// Generated IR never reaches a compiler driver, a standalone code
+    /// generator or a module merger (ledger BACKEND-ROUTE, COMBINED-MODULE-TOOL).
+    let refused = set ["llc"; "llvm-link"; "clang"; "clang++"; "gcc"; "g++"; "cc"; "c++"]
+
+    let private pinned = (manifest |> List.map _.Name |> Set.ofList) + set ["wasm-ld"; "ld64.lld"; "lld-link"; "lld"]
+
+    /// Route every launch of a pinned tool name to the exact path the receipt
+    /// verified, and refuse unverified copies and refused drivers before any
+    /// process starts. Other executables (proof tools) pass through unchanged.
+    let rec bind (receipt: Receipt) (record: VerifiedTool -> unit) (owner: ToolOwner) : ToolOwner =
+        let admit (request: ToolRequest) =
+            let name = Path.GetFileName request.Executable
+            if refused.Contains name then Error ("Native tool refused by the LLVM-family route: " + name)
+            elif not (pinned.Contains name) then Ok request
+            else
+                match receipt.Tools |> List.tryFind (fun tool -> tool.Name = name) with
+                | None -> Error ("Native tool is not verified for this gate: " + name)
+                | Some tool when Path.IsPathRooted request.Executable && Path.GetFullPath request.Executable <> tool.Path ->
+                    Error (sprintf "Native tool %s is not its verified path %s" request.Executable tool.Path)
+                | Some tool ->
+                    record tool
+                    Ok { request with Executable = tool.Path }
+        { Start = fun request -> admit request |> Result.bind owner.Start
+          OpenScope = fun () -> owner.OpenScope() |> Result.map (bind receipt record)
+          Seal = owner.Seal
+          RetireAsync = owner.RetireAsync }

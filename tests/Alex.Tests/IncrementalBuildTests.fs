@@ -41,10 +41,36 @@ let private request source =
 
 let private objects accepted =
     let document = J.parse(File.ReadAllText accepted.ObjectManifest)
-    (document |> J.field "linkedObjects" |> J.asArray)
+    (document |> J.field "regions" |> J.asArray)
     |> Seq.map (fun row -> (row |> J.field "Identity" |> J.asText),
-                           ((row |> J.field "ObjectPath" |> J.asText), (row |> J.field "ObjectSha256" |> J.asText)))
+                           ((row |> J.field "BitcodePath" |> J.asText), (row |> J.field "BitcodeSha256" |> J.asText)))
     |> Map.ofSeq
+
+/// Each region's LTO cache entries (name, digest, created by this link).
+let private cacheEntries accepted =
+    let document = J.parse(File.ReadAllText accepted.ObjectManifest)
+    (document |> J.field "regions" |> J.asArray)
+    |> Seq.map (fun row ->
+        (row |> J.field "Identity" |> J.asText),
+        (row |> J.field "CacheEntries" |> J.asArray |> List.map (fun entry ->
+            (entry |> J.field "Name" |> J.asText), (entry |> J.field "Sha256" |> J.asText), (entry |> J.field "Created" |> J.asBoolean))))
+    |> Map.ofSeq
+
+/// The exact tools a generation launched, and the cache it linked against.
+let private launched accepted =
+    let document = J.parse(File.ReadAllText accepted.ObjectManifest)
+    document |> J.field "launched" |> J.asArray |> List.map (fun row -> row |> J.field "Name" |> J.asText) |> Set.ofList
+
+let private cacheFiles accepted =
+    let document = J.parse(File.ReadAllText accepted.ObjectManifest)
+    let directory = document |> J.field "cache" |> J.field "Directory" |> J.asText
+    Directory.GetFiles(directory, "llvmcache-*")
+    |> Array.filter (fun path -> Path.GetFileName path <> "llvmcache.timestamp")
+    |> Array.map (fun path -> Path.GetFileName path, (File.ReadAllBytes path |> System.Security.Cryptography.SHA256.HashData |> Convert.ToHexString, File.GetLastWriteTimeUtc path))
+    |> Map.ofArray
+
+let private fst3 (value, _, _) = value
+let private snd3 (_, value, _) = value
 
 let private runJson (value: Core.IncrementalBuild.Run) =
     J.object [ "Generation", J.int64 value.Generation; "SourceVersion", J.text value.SourceVersion
@@ -530,12 +556,27 @@ let ``real source edits retain unaffected witnesses and native objects with fres
     Assert.Contains(secondIdentity, cold.CompiledObjects)
     Assert.Empty cold.Witnesses.Retained
     let coldObjects = objects cold
+    // The route launches only the manifest-verified MLIR, opt and LLD tools;
+    // llc, llvm-link and C drivers are refused before any process starts.
+    Assert.Equal<Set<string>>(set ["ld.lld"; "mlir-opt"; "mlir-translate"; "opt"], launched cold)
+    let coldCache = cacheEntries cold
+    for identity in [firstIdentity; secondIdentity] do
+        let entry = Assert.Single(coldCache[identity])
+        let _, _, created = entry
+        Assert.True(created, identity + " generated its first cache entry")
+    let coldFiles = cacheFiles cold
     let unchanged = build "unchanged" initialSource 1
     for identity in [firstIdentity; secondIdentity] do
         Assert.Contains(identity, unchanged.Witnesses.Retained)
         Assert.Equal(0, unchanged.Witnesses.WitnessedNodes[identity])
         Assert.Contains(identity, unchanged.ReusedObjects)
         Assert.Equal(coldObjects[identity], (objects unchanged)[identity])
+        let name, digest, created = Assert.Single((cacheEntries unchanged)[identity])
+        Assert.False created
+        Assert.Equal(coldFiles[name], (cacheFiles unchanged)[name])
+        let coldName, coldDigest, _ = coldCache[identity].Head
+        Assert.Equal((coldName, coldDigest), (name, digest))
+    let beforeEdit = cacheFiles unchanged
     let edited = build "body-edit" (source "" true "true") 0
     Assert.Contains(firstIdentity, edited.Witnesses.Retained)
     Assert.Contains(firstIdentity, edited.ReusedObjects)
@@ -543,6 +584,20 @@ let ``real source edits retain unaffected witnesses and native objects with fres
     Assert.Contains(secondIdentity, edited.CompiledObjects)
     Assert.Equal(coldObjects[firstIdentity], (objects edited)[firstIdentity])
     Assert.NotEqual(coldObjects[secondIdentity], (objects edited)[secondIdentity])
+    // Differential reuse journey: the unchanged region's cache entry is the
+    // same file, untouched; only the edited region generated a new entry.
+    let editedCache = cacheEntries edited
+    let firstName, firstDigest, firstCreated = Assert.Single(editedCache[firstIdentity])
+    Assert.False firstCreated
+    Assert.Equal(beforeEdit[firstName], (cacheFiles edited)[firstName])
+    Assert.Equal((fst3 coldCache[firstIdentity].Head, snd3 coldCache[firstIdentity].Head), (firstName, firstDigest))
+    let secondName, _, secondCreated = Assert.Single(editedCache[secondIdentity])
+    Assert.True secondCreated
+    Assert.False(beforeEdit.ContainsKey secondName)
+    let createdNow = (cacheFiles edited) |> Map.filter (fun name _ -> not (beforeEdit.ContainsKey name)) |> Map.keys |> Set.ofSeq
+    Assert.Contains(secondName, createdNow)
+    Assert.DoesNotContain(firstName, createdNow)
+    Assert.Equal<Set<string>>(set ["ld.lld"; "mlir-opt"; "mlir-translate"; "opt"], launched edited)
     let inserted = build "inserted-declaration" (source "let unused () = false\n" true "true") 0
     for identity in [firstIdentity; secondIdentity] do
         Assert.Contains(identity, inserted.Witnesses.Retained)
@@ -582,12 +637,12 @@ let ``real source edits retain unaffected witnesses and native objects with fres
     Assert.Equal((objects deleted)[secondIdentity], (objects final)[secondIdentity])
     Assert.Equal(0, (session.RunCurrentAsync([], CancellationToken.None) |> await |> good).ExitCode)
 
-    let objectPath, _ = (objects final)[secondIdentity]
-    File.AppendAllText(objectPath, "deliberate cached object corruption")
+    let bitcodePath, _ = (objects final)[secondIdentity]
+    File.AppendAllText(bitcodePath, "deliberate retained bitcode corruption")
     let corruptTicket = session.Reserve "corrupted-prior-object"
     match session.BuildAsync(corruptTicket, request (source "" false "true"), CancellationToken.None) |> await with
-    | Error reason -> Assert.Contains("Retained object is missing or changed", reason)
-    | Ok _ -> failwith "Corrupted retained object was accepted"
+    | Error reason -> Assert.Contains("Retained bitcode is missing or changed", reason)
+    | Ok _ -> failwith "Corrupted retained bitcode was accepted"
     Assert.True session.Current.IsNone
     Assert.Equal(final.ArtifactSha256, File.ReadAllBytes final.ArtifactPath |> System.Security.Cryptography.SHA256.HashData |> Convert.ToHexString)
 

@@ -162,7 +162,7 @@ let resolve (projectPath: string) (graph: SemanticGraph) : XtensaTarget =
         layouts.Layouts |> List.filter (fun l -> l.Name = image.VectorLayout)
         |> function [one] -> one | _ -> failwith "VectorLayout must name exactly one BAREWire StructDescriptor"
     let vectors: StructDescriptor = {
-        Name = layout.Name; Documentation = None
+        Name = layout.Name; Documentation = None; MayAlias = false; FlexibleArray = None
         Layout = { Size = layout.Size |> required "vector size"
                    Alignment = layout.Alignment |> required "vector natural alignment"
                    Fields = layout.PhysicalFields |> List.map (fun f -> {

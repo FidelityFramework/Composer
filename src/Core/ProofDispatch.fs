@@ -52,7 +52,10 @@ let private run owner executable arguments input =
     | error -> Error (sprintf "Proof tool %s failed: %s" executable error.Message)
 
 let private identify owner name arguments =
-    resolveTool name
+    (if name = "mlir-translate" then
+        Composer.Hosting.NativeToolchain.verify owner (Composer.Hosting.NativeToolchain.configuredOverride ()) [name]
+        |> Result.map (fun receipt -> receipt.Tools.Head.Path)
+     else resolveTool name)
     |> Result.bind (fun executable ->
         let before = fileHash executable
         run owner executable ["--version"] ""

@@ -60,7 +60,7 @@
       <Compile Include="BackEnd/LLVM/Codegen.fs" />
       <Compile Include="BackEnd/LLVM/EnvironmentArtifacts.fs" />
       <Compile Include="BackEnd/LLVM/ArtifactProof.fs" />
-      <Compile Include="BackEnd/LLVM/IncrementalRegions.fs" />
+      <Compile Include="BackEnd/LLVM/DifferentialRegions.fs" />
       <Compile Include="BackEnd/LLVM/Pipeline.fs" />
       <Compile Include="Core/IncrementalBuild.fs" />
       <!-- MCU: in-process BAREWire layout, owned assembly, vendor tools and probe SDK -->

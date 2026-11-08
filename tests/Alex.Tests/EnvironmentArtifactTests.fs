@@ -12,6 +12,70 @@ open Alex.Dialects.Core.Types
 open Core.Types.Pipeline
 
 let private good = function Ok value -> value | Error reason -> failwith reason
+
+[<System.Runtime.InteropServices.UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)>]
+type private NativeAnswer = delegate of unit -> int
+
+[<Fact>]
+let ``LLD backend links hosted shared freestanding and scripted ARM artifacts and refuses invalid inputs`` () =
+    let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../test-results/scratch", "composer lld " + Guid.NewGuid().ToString("N")))
+    Directory.CreateDirectory directory |> ignore
+    try
+        Composer.Hosting.ManagedTools.withOwner (fun owner ->
+            let receipt = Composer.Hosting.NativeToolchain.verify owner None ["opt"; "ld.lld"] |> good
+            let launched = ResizeArray<string>()
+            let bound = Composer.Hosting.NativeToolchain.bind receipt (fun tool -> launched.Add tool.Name) owner
+            let host = "x86_64-unknown-linux-gnu"
+            let build name target (mode: Core.Types.Dialects.DeploymentMode) (text: string) options =
+                let source = Path.Combine(directory, name + ".ll")
+                let output = Path.Combine(directory, name)
+                File.WriteAllText(source, text)
+                let result = BackEnd.LLVM.Codegen.compileToNativeWithOwnedSourceObserver bound (fun _ -> Ok ()) source output target mode Set.empty options None [] None []
+                result, output
+            let invoke program =
+                let info = ProcessStartInfo(program, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
+                use child = Process.Start info
+                let stdout, stderr = child.StandardOutput.ReadToEndAsync(), child.StandardError.ReadToEndAsync()
+                if not (child.WaitForExit 10000) then
+                    child.Kill true
+                    failwith "Executable timed out"
+                child.ExitCode, stdout.Result, stderr.Result
+            let console = "@text = private constant [6 x i8] c\"hello\\00\"\ndeclare i32 @puts(ptr)\ndefine i32 @main(i32 %argc, ptr %argv) { %ignored = call i32 @puts(ptr @text) ret i32 0 }"
+            let standalone = "define void @_start() noreturn { call void asm sideeffect \"syscall\", \"{rax},{rdi},~{rcx},~{r11},~{memory}\"(i64 60, i64 42) unreachable }"
+            let result, program = build "host console" host Core.Types.Dialects.Console console NativeLinkOptions.Empty
+            good result
+            Assert.Equal((0, "hello\n", ""), invoke program)
+            let result, program = build "freestanding" host Core.Types.Dialects.Freestanding standalone NativeLinkOptions.Empty
+            good result
+            Assert.Equal((42, "", ""), invoke program)
+            let result, library = build "library.so" host Core.Types.Dialects.DeploymentMode.Library "define i32 @answer() { ret i32 42 }" NativeLinkOptions.Empty
+            good result
+            let handle = System.Runtime.InteropServices.NativeLibrary.Load library
+            try
+                let address = System.Runtime.InteropServices.NativeLibrary.GetExport(handle, "answer")
+                let answer = System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<NativeAnswer> address
+                Assert.Equal(42, answer.Invoke())
+            finally System.Runtime.InteropServices.NativeLibrary.Free handle
+            let script = Path.Combine(directory, "board layout.ld")
+            File.WriteAllText(script, "ENTRY(_start)\nSECTIONS { . = 0x08000000; .text : { *(.text*) } }\n")
+            let result, arm = build "embedded.elf" "thumbv8m.main-none-eabi" Core.Types.Dialects.Embedded "define void @_start() { ret void }" { NativeLinkOptions.Empty with LinkerScript = Some script }
+            good result
+            let image = File.ReadAllBytes arm
+            Assert.Equal(1uy, image[4])
+            Assert.Equal(40us, BitConverter.ToUInt16(image, 18))
+            let entry = BitConverter.ToUInt32(image, 24)
+            Assert.InRange(entry, 0x08000000u, 0x08000fffu)
+            let reject (result, _) =
+                match result with Error _ -> () | Ok () -> failwith "Expected link refusal"
+            build "unresolved" host Core.Types.Dialects.Console "declare i32 @absent()\ndefine i32 @main() { %v = call i32 @absent() ret i32 %v }" NativeLinkOptions.Empty |> reject
+            build "missing entry" host Core.Types.Dialects.Freestanding "define i32 @different() { ret i32 0 }" NativeLinkOptions.Empty |> reject
+            build "missing runtime" "aarch64-unknown-linux-gnu" Core.Types.Dialects.Console "define i32 @main() { ret i32 0 }" NativeLinkOptions.Empty |> reject
+            build "missing script" host Core.Types.Dialects.Embedded "define void @_start() { ret void }" { NativeLinkOptions.Empty with LinkerScript = Some(Path.Combine(directory, "missing.ld")) } |> reject
+            build "unsupported image" "x86_64-pc-windows-gnu" Core.Types.Dialects.Console "define i32 @main() { ret i32 0 }" NativeLinkOptions.Empty |> reject
+            build "conflicting target" host Core.Types.Dialects.Freestanding "target triple = \"aarch64-unknown-linux-gnu\"\ndefine void @_start() { ret void }" NativeLinkOptions.Empty |> reject
+            Assert.Equal<Set<string>>(set ["opt"; "ld.lld"], Set.ofSeq launched))
+    finally Directory.Delete(directory, true)
+
 let private staticSource plan = Snapshot.snapshotSource plan |> Option.defaultWith(fun () -> failwith "Expected the static source profile")
 let private staticIdentity plan = Snapshot.snapshotIdentity plan |> Option.defaultWith(fun () -> failwith "Expected the static identity profile")
 let private staticEvidence = function Snapshot.StaticSnapshotEvidence value -> value | _ -> failwith "Expected static lowered correspondence"
@@ -577,6 +641,57 @@ let private observeByteInitializer declaration =
         BackEnd.LLVM.EnvironmentLLVM.observe bitcode |> good
     finally Directory.Delete(directory,true)
 
+/// Realize each LLVM text as target bitcode in one scratch directory.
+let private withBitcode (modules: string list) action =
+    let directory=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../test-results/scratch/link-input-set",Guid.NewGuid().ToString("N")))
+    Directory.CreateDirectory directory |> ignore
+    try
+        let bitcode =
+            modules |> List.mapi (fun ordinal text ->
+                let source,bitcode=Path.Combine(directory,sprintf "region-%d.ll" ordinal),Path.Combine(directory,sprintf "region-%d.bc" ordinal)
+                File.WriteAllText(source,"target triple = \"x86_64-unknown-linux-gnu\"\n"+text)
+                run "opt" ["-mtriple=x86_64-unknown-linux-gnu";"-passes=no-op-module";"-module-summary";"-module-hash";source;"-o";bitcode] |> ignore
+                bitcode)
+        action directory bitcode
+    finally Directory.Delete(directory,true)
+
+[<Fact>]
+let ``global reference observer excludes linker retention but keeps an actual initializer escape`` () =
+    let retained = "@env = internal global i8 0\n@llvm.used = appending global [1 x ptr] [ptr @env], section \"llvm.metadata\"\ndefine i32 @main() { ret i32 0 }\n"
+    withBitcode [retained; retained + "@escape = global ptr @env\n"] (fun _ bitcode ->
+        let images = bitcode |> List.map (BackEnd.LLVM.EnvironmentLLVM.observe >> good)
+        Assert.DoesNotContain("env", images[0].GlobalReferences)
+        Assert.Equal<string list>(["env"], images[1].GlobalReferences))
+
+[<Fact>]
+let ``link input set observes every region module without a merged module`` () =
+    let caller = "declare i32 @leaf(i32)\ndefine i32 @main() {\n  %r = call i32 @leaf(i32 41)\n  ret i32 %r\n}\n@shared = external global ptr\n"
+    let leaf = "define i32 @leaf(i32 %x) {\n  %y = add i32 %x, 1\n  ret i32 %y\n}\n@shared = global ptr null\n@bytes = private constant [2 x i8] c\"ok\"\n"
+    withBitcode [caller; leaf] (fun directory bitcode ->
+        let set = Path.Combine(directory, "current.link-inputs")
+        BackEnd.LLVM.EnvironmentLLVM.LinkInputSet.write set "ld.lld" ["--lto-O0"; "{output}"] bitcode
+        let image = BackEnd.LLVM.EnvironmentLLVM.observe set |> good
+        Assert.Equal(File.ReadAllBytes set |> System.Security.Cryptography.SHA256.HashData |> Convert.ToHexString, image.Sha256)
+        Assert.Equal<string list>(["main"; "leaf"], image.Functions |> List.map _.Symbol)
+        Assert.Equal<string list>(["bytes"], image.ByteGlobals |> List.map _.Symbol)
+        // The definition, not the other region's declaration, describes @shared.
+        let shared = image.PointerGlobals |> List.filter (fun row -> row.Symbol = "shared") |> Assert.Single
+        Assert.True shared.NullInitializer
+        File.AppendAllText(bitcode[1], "changed")
+        match BackEnd.LLVM.EnvironmentLLVM.observe set with
+        | Error reason -> Assert.Contains("Stated region bitcode is missing or changed", reason)
+        | Ok _ -> failwith "A changed region module kept its link input observation")
+
+[<Fact>]
+let ``link input set refuses a definition owned by two regions`` () =
+    let leaf = "define internal i32 @leaf(i32 %x) {\n  ret i32 %x\n}\ndefine i32 @entry() {\n  %r = call i32 @leaf(i32 1)\n  ret i32 %r\n}\n"
+    withBitcode [leaf; leaf.Replace("@entry", "@other")] (fun directory bitcode ->
+        let set = Path.Combine(directory, "current.link-inputs")
+        BackEnd.LLVM.EnvironmentLLVM.LinkInputSet.write set "ld.lld" [] bitcode
+        match BackEnd.LLVM.EnvironmentLLVM.observe set with
+        | Error reason -> Assert.Contains("Region bitcode set defines function 'leaf' more than once", reason)
+        | Ok _ -> failwith "An ambiguous local definition received one observed identity")
+
 [<Theory>]
 [<InlineData(1)>]
 [<InlineData(4)>]
@@ -762,24 +877,40 @@ let ``runtime snapshot rendered actual ordinal facts pass Rocq`` () =
                                           box (None:Snapshot.LoweredEvidence option); box (Some evidence) |]) :?> (string * string list)
     BackEnd.LLVM.ArtifactProof.checkWith "rocq" (Path.Combine(directory, "actual-ordinal-render")) proof |> good |> ignore
 
+/// Realize one snapshot module through the single bitcode route.
+let private realizeSnapshot owner source inventory =
+    BackEnd.LLVM.Codegen.realizeBitcode owner source "x86_64-unknown-linux-gnu" [] None inventory
+
 [<Fact>]
 let ``runtime snapshot immutable source retains its exact local object identity`` () =
     let input, plan, directory, llvm, _ = snapshotLowered.Value
     let source = Path.Combine(directory, "retained.ll")
-    let target = Path.Combine(directory, "retained.o")
+    let target = Path.Combine(directory, "retained")
     File.WriteAllText(source, llvm)
     let inventory = BackEnd.LLVM.Codegen.immutableStorage input.Operations
     Assert.Single inventory |> ignore
-    Composer.Hosting.ManagedTools.withOwner (fun owner ->
-        BackEnd.LLVM.Codegen.compileToObjectWithImmutable owner source target "x86_64-unknown-linux-gnu" None [] None inventory)
-    |> good |> ignore
+    let bitcode =
+        Composer.Hosting.ManagedTools.withOwner (fun owner ->
+            realizeSnapshot owner source inventory
+            |> Result.bind (fun bitcode ->
+                BackEnd.LLVM.Codegen.linkBitcode owner (fun _ -> Ok ())
+                    { Bitcode = [bitcode]; Output = target; Target = "x86_64-unknown-linux-gnu"; Mode = Core.Types.Dialects.Console
+                      Libraries = Set.empty; Options = NativeLinkOptions.Empty; Cpu = None; Cache = None
+                      InputSet = Path.Combine(directory, "retained.link-inputs"); StorageScript = Path.Combine(directory, "retained.storage.ld") } []
+                |> Result.map (fun _ -> bitcode)))
+        |> good
+    Assert.Equal(Path.ChangeExtension(source, ".bc"), bitcode)
+    // LLD's ThinLTO code generation keeps the exact local identity in the image.
     let symbols = run "readelf" ["--wide"; "--symbols"; target]
     Assert.Contains((staticSource plan).Symbol, symbols)
     let objectRow = symbols.Split('\n') |> Array.filter (fun row -> row.Contains((staticSource plan).Symbol) && row.Contains(" OBJECT ")) |> Assert.Single
     Assert.Contains("OBJECT  LOCAL  DEFAULT", objectRow)
-    let observed = BackEnd.LLVM.EnvironmentLLVM.observe (Path.ChangeExtension(source, ".bc")) |> good
-    let disassembled = run "llvm-dis" [Path.ChangeExtension(source, ".bc"); "-o"; "-"]
+    let observed = BackEnd.LLVM.EnvironmentLLVM.observe bitcode |> good
+    let disassembled = run "llvm-dis" [bitcode; "-o"; "-"]
     Assert.Contains(" = module: (path:", disassembled)
+    // The cache key needs the module hash; an all-zero hash is never cached.
+    Assert.DoesNotContain("hash: (0, 0, 0, 0, 0)", disassembled)
+    Assert.Matches(" = module: \\(path: \"[^\"]*\", hash: \\([0-9]+, [0-9]+, [0-9]+, [0-9]+, [0-9]+\\)\\)", disassembled)
     let actual = observed.ByteGlobals |> List.filter (fun row -> row.Symbol = (staticSource plan).Symbol) |> Assert.Single
     Assert.Equal<byte list>((staticSource plan).Bytes, actual.Bytes)
     Assert.True actual.Constant
@@ -790,18 +921,29 @@ let ``region bitcode rejects malformed LLVM before emitting a summary`` () =
     let _, _, directory, _, _ = snapshotLowered.Value
     let source = Path.Combine(directory, "invalid-summary.ll")
     File.WriteAllText(source, "this is not LLVM IR\n")
-    let result = Composer.Hosting.ManagedTools.withOwner (fun owner ->
-        BackEnd.LLVM.Codegen.compileToObjectWithImmutable owner source (Path.ChangeExtension(source, ".o")) "x86_64-unknown-linux-gnu" None [] None [])
+    let result = Composer.Hosting.ManagedTools.withOwner (fun owner -> realizeSnapshot owner source [])
     match result with
     | Error reason -> Assert.Contains("expected top-level entity", reason)
     | Ok _ -> failwith "Malformed LLVM acquired a region bitcode receipt."
+    Assert.False(File.Exists(Path.ChangeExtension(source, ".bc")))
+
+[<Fact>]
+let ``runtime snapshot retention joins an existing llvm used inventory`` () =
+    let input, plan, directory, llvm, _ = snapshotLowered.Value
+    let inventory = BackEnd.LLVM.Codegen.immutableStorage input.Operations
+    let symbol = (staticSource plan).Symbol
+    let source = Path.Combine(directory, "retention-existing-used.ll")
+    File.WriteAllText(source, llvm + "\n@llvm.used = appending global [1 x ptr] [ptr @" + symbol + "], section \"llvm.metadata\"\n")
+    let bitcode = Composer.Hosting.ManagedTools.withOwner (fun owner -> realizeSnapshot owner source inventory) |> good
+    let disassembled = run "llvm-dis" [bitcode; "-o"; "-"]
+    let used = disassembled.Split('\n') |> Array.filter (fun row -> row.StartsWith("@llvm.used = ", StringComparison.Ordinal)) |> Assert.Single
+    Assert.Equal(1, System.Text.RegularExpressions.Regex.Matches(used, "@" + System.Text.RegularExpressions.Regex.Escape symbol + "\\b").Count)
 
 [<Theory>]
 [<InlineData("missing", "absent from target bitcode")>]
 [<InlineData("extent", "extent differs")>]
 [<InlineData("writable", "became writable")>]
 [<InlineData("nonlocal", "nonlocal linkage")>]
-[<InlineData("existing-used", "joint inventory")>]
 let ``runtime snapshot retention refuses changed actual immutable declarations`` (defect, reason) =
     let input, plan, directory, llvm, _ = snapshotLowered.Value
     let inventory = BackEnd.LLVM.Codegen.immutableStorage input.Operations
@@ -812,14 +954,11 @@ let ``runtime snapshot retention refuses changed actual immutable declarations``
         | "extent" -> llvm.Replace("[2 x i8] c\"\\C3\\A9\"", "[3 x i8] c\"\\C3\\A9\\00\"")
         | "writable" -> llvm.Replace("@" + symbol + " = private constant", "@" + symbol + " = private global")
         | "nonlocal" -> llvm.Replace("@" + symbol + " = private constant", "@" + symbol + " = constant")
-        | "existing-used" -> llvm + "\n@llvm.used = appending global [1 x ptr] [ptr @" + symbol + "], section \"llvm.metadata\"\n"
         | other -> failwithf "Unknown retention change: %s" other
     Assert.NotEqual<string>(llvm, changed)
     let source = Path.Combine(directory, "retention-" + defect + ".ll")
-    let target = Path.ChangeExtension(source, ".o")
     File.WriteAllText(source, changed)
-    let result = Composer.Hosting.ManagedTools.withOwner (fun owner ->
-        BackEnd.LLVM.Codegen.compileToObjectWithImmutable owner source target "x86_64-unknown-linux-gnu" None [] None inventory)
+    let result = Composer.Hosting.ManagedTools.withOwner (fun owner -> realizeSnapshot owner source inventory)
     match result with
     | Error refusal -> Assert.Contains(reason, refusal)
     | Ok _ -> failwith "Changed immutable declaration acquired source-object retention authority."
