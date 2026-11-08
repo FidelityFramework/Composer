@@ -6,4 +6,4 @@ target = "fpga"
 platform = { path = "Platform.fidproj" }
 [build]
 sources = ["Main.clef"]
-output_kind = "library"
+output_kind = "freestanding"

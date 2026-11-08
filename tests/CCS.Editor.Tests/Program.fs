@@ -366,10 +366,10 @@ let importVisibilityChecks () =
     let project = write "import-scope/Scope.fidproj" """[package]
 name = "import-scope"
 [compilation]
-target = "library"
+target = "cpu"
 [build]
 sources = ["Units.clef", "Main.clef"]
-output_kind = "library"
+output_kind = "console"
 """
     let units = write "import-scope/Units.clef" """module Demo.Units
 [<Measure>] type m
@@ -482,10 +482,10 @@ let integerLiteralChecks () =
     let project = write "integer-proofs/Integers.fidproj" """[package]
 name = "integer-proofs"
 [compilation]
-target = "library"
+target = "cpu"
 [build]
 sources = ["Main.clef"]
-output_kind = "library"
+output_kind = "console"
 """
     let source = """module IntegerProofs
 [<Measure>] type m
@@ -538,10 +538,10 @@ let directCaptureChecks () =
     let project = write "direct-captures/Editor.fidproj" """[package]
 name = "editor-direct-captures"
 [compilation]
-target = "library"
+target = "cpu"
 [build]
 sources = ["Main.clef"]
-output_kind = "library"
+output_kind = "console"
 """
     let source = """module DirectCaptures
 [<Measure>] type m
@@ -593,10 +593,10 @@ let closureEnvironmentChecks () =
     let project = write "closure-environments/Editor.fidproj" """[package]
 name = "editor-closure-environments"
 [compilation]
-target = "library"
+target = "cpu"
 [build]
 sources = ["Main.clef"]
-output_kind = "library"
+output_kind = "console"
 """
     let source = """module ClosureEnvironments
 [<Measure>] type m
@@ -675,10 +675,10 @@ let lazyCaptureChecks () =
     let project = write "lazy-captures/Editor.fidproj" """[package]
 name = "editor-lazy-captures"
 [compilation]
-target = "library"
+target = "cpu"
 [build]
 sources = ["Main.clef"]
-output_kind = "library"
+output_kind = "console"
 """
     let source = """module LazyCaptures
 [<Measure>] type m
@@ -727,10 +727,10 @@ let sequenceApplicationChecks () =
     let project = write "sequence-applications/Editor.fidproj" """[package]
 name = "editor-sequence-applications"
 [compilation]
-target = "library"
+target = "cpu"
 [build]
 sources = ["Main.clef"]
-output_kind = "library"
+output_kind = "console"
 """
     let source = """module SequenceApplications
 [<Measure>] type m
@@ -818,10 +818,10 @@ let loopObligationChecks () =
     let project = write "loop-obligations/Editor.fidproj" """[package]
 name = "editor-loop-obligations"
 [compilation]
-target = "library"
+target = "cpu"
 [build]
 sources = ["Main.clef"]
-output_kind = "library"
+output_kind = "console"
 """
     let source = """module LoopObligations
 let observed = seq {
@@ -885,10 +885,10 @@ let callEffectRangeChecks () =
     let project = write "call-effects/Editor.fidproj" """[package]
 name = "editor-call-effects"
 [compilation]
-target = "library"
+target = "cpu"
 [build]
 sources = ["Main.clef"]
-output_kind = "library"
+output_kind = "console"
 """
     let source = """module CallEffects
 let callChangesState () =
@@ -958,11 +958,11 @@ let checks () =
 name = "editor-check"
 version = "0.1.0"
 [compilation]
-target = "library"
+target = "cpu"
 [build]
 sources = ["Measures.clef", "Use.clef"]
 output = "editor-check"
-output_kind = "library"
+output_kind = "console"
 """
     let measures = write "Measures.clef" """module Measures
 [<Measure>] type m
@@ -1002,14 +1002,29 @@ let main _ = if message = "proof fixture" then 0 else 1
     printfn "PASS ordered project, inferred dimensions and shadowed reference lookup"
 
     check (not first.Obligations.IsEmpty) "Expected compiler-generated string obligations."
-    for obligation in first.Obligations do
+    let queried, pending = first.Obligations |> List.partition (fun obligation -> obligation.SmtLib.IsSome)
+    check (Set.isSubset (set ["storage-reservation"; "view-containment"; "terminator-sentinel"; "dimension-quotient"])
+        (queried |> List.map _.Kind |> Set.ofList)) $"String and dimensional obligations lost their queries: {queried |> List.map _.Kind}"
+    for obligation in queried do
         let query = obligation.SmtLib |> get
         check (query.Contains("(check-sat)")) "Compiler obligation query is missing."
         check (query.Contains(obligation.Id)) "Query lost its compiler anchor."
         equal 64 (obligation.QueryHash |> get).Length
         check (not obligation.Premises.IsEmpty) "Obligation lost its graph dependencies."
-    printfn "PASS compiler-authored obligations and premise projections"
-    proofChecks first.Obligations.Head
+    // This check selects no platform, so no integer width is settled. The compiler
+    // publishes its numeric carrier obligations as pending with their missing premises;
+    // the editor neither invents a query nor dispatches one.
+    check (pending |> List.forall (fun obligation ->
+        obligation.Kind = "numeric-carrier-coverage" || obligation.Kind = "numeric-operation-proof"))
+        $"Only width-dependent numeric obligations may lack a query without a platform: {pending |> List.map _.Kind |> List.distinct}"
+    for obligation in pending do
+        check (not obligation.MissingPremises.IsEmpty) $"Pending obligation {obligation.Id} does not name its missing premises."
+        check obligation.QueryHash.IsNone $"Pending obligation {obligation.Id} carries a query hash without a query."
+        let result = ProofDispatch.checkAsync "cvc5" obligation CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
+        equal "unavailable" result.State
+        equal None result.QueryHash
+    printfn "PASS compiler-authored obligations, pending numeric carriers and premise projections"
+    proofChecks (queried |> List.find (fun obligation -> obligation.Kind = "storage-reservation"))
     foreignProofChecks ()
     LifetimeChecks.run ()
 

@@ -778,10 +778,23 @@ let ``runtime snapshot immutable source retains its exact local object identity`
     let objectRow = symbols.Split('\n') |> Array.filter (fun row -> row.Contains((staticSource plan).Symbol) && row.Contains(" OBJECT ")) |> Assert.Single
     Assert.Contains("OBJECT  LOCAL  DEFAULT", objectRow)
     let observed = BackEnd.LLVM.EnvironmentLLVM.observe (Path.ChangeExtension(source, ".bc")) |> good
+    let disassembled = run "llvm-dis" [Path.ChangeExtension(source, ".bc"); "-o"; "-"]
+    Assert.Contains(" = module: (path:", disassembled)
     let actual = observed.ByteGlobals |> List.filter (fun row -> row.Symbol = (staticSource plan).Symbol) |> Assert.Single
     Assert.Equal<byte list>((staticSource plan).Bytes, actual.Bytes)
     Assert.True actual.Constant
     Assert.Equal((staticSource plan).Alignment, actual.Alignment)
+
+[<Fact>]
+let ``region bitcode rejects malformed LLVM before emitting a summary`` () =
+    let _, _, directory, _, _ = snapshotLowered.Value
+    let source = Path.Combine(directory, "invalid-summary.ll")
+    File.WriteAllText(source, "this is not LLVM IR\n")
+    let result = Composer.Hosting.ManagedTools.withOwner (fun owner ->
+        BackEnd.LLVM.Codegen.compileToObjectWithImmutable owner source (Path.ChangeExtension(source, ".o")) "x86_64-unknown-linux-gnu" None [] None [])
+    match result with
+    | Error reason -> Assert.Contains("expected top-level entity", reason)
+    | Ok _ -> failwith "Malformed LLVM acquired a region bitcode receipt."
 
 [<Theory>]
 [<InlineData("missing", "absent from target bitcode")>]

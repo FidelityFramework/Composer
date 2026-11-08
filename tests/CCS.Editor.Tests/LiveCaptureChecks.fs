@@ -27,7 +27,7 @@ let main _ =
     let file = Path.Combine(root, "Capture.clef")
     let project = Path.Combine(root, "Capture.fidproj")
     File.WriteAllText(file, source)
-    File.WriteAllText(project, "[package]\nname = \"live-capture-check\"\n[compilation]\ntarget = \"library\"\n[build]\nsources = [\"Capture.clef\"]\noutput_kind = \"library\"\n")
+    File.WriteAllText(project, "[package]\nname = \"live-capture-check\"\n[compilation]\ntarget = \"cpu\"\n[build]\nsources = [\"Capture.clef\"]\noutput_kind = \"console\"\n")
     let uri = Uri(file).AbsoluteUri
     let options = ProcessStartInfo("dotnet", UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true)
     options.ArgumentList.Add server

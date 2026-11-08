@@ -40,6 +40,16 @@ let private run owner tool (arguments: string list) =
         if output.ExitCode = 0 then Ok ()
         else Error (sprintf "%s failed (%d): %s%s" tool output.ExitCode output.StandardError output.StandardOutput))
 
+/// Storage realization can rewrite bitcode through LLVM's C API. Generate the
+/// summary after that rewrite, so it describes the exact retained link input.
+let private summarizeBitcode owner path =
+    let summarized = path + ".summary.tmp"
+    try
+        run owner "opt" ["-passes=no-op-module"; "-module-summary"; path; "-o"; summarized]
+        |> Result.map (fun () -> File.Move(summarized, path, true))
+    finally
+        if File.Exists summarized then File.Delete summarized
+
 let private elfTarget (triple: string) =
     not (["windows"; "mingw"; "darwin"; "apple"; "wasm"] |> List.exists triple.Contains)
 
@@ -250,6 +260,7 @@ let compileToNativeWithOwnedSourceObserver owner
             // Keep the bitcode beside retained LLVM IR for inspecting the exact LLD input.
             run owner "opt" ["-mtriple=" + targetTriple; "-passes=no-op-module"; llvmPath; "-o"; bitcodePath]
             |> Result.bind (fun () -> StorageCommitment.realizeBitcodeWithOwnedObjects owner bitcodePath plans pool immutable)
+            |> Result.bind (fun () -> summarizeBitcode owner bitcodePath)
             |> Result.bind (fun () -> observeBitcode bitcodePath)
             |> Result.bind (fun () -> runArchiveLink owner arguments linkOptions.Archives outputPath)
             |> Result.bind (fun () -> StorageCommitment.verifyNative outputPath plans)
@@ -290,6 +301,7 @@ let compileToObjectWithImmutable owner (llvmPath: string) (objectPath: string) t
             let bitcode = Path.ChangeExtension(llvmPath, ".bc")
             run owner "opt" ["-mtriple=" + targetTriple; "-passes=no-op-module"; llvmPath; "-o"; bitcode]
             |> Result.bind (fun () -> StorageCommitment.realizeBitcodeWithOwnedObjects owner bitcode plans pool immutable)
+            |> Result.bind (fun () -> summarizeBitcode owner bitcode)
             // LLD's LTO step is the only code generator on every route (ledger
             // BACKEND-ROUTE): a relocatable link of the realized bitcode yields the
             // region object with the same relocation model the hosted link uses.

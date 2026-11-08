@@ -33,7 +33,7 @@ let description = { Id="encoding-editor"; Core=Some core; Spaces=[|image;stack|]
 """
     write "Platform.clef" platform |> ignore
     write "Platform.fidproj" "[package]\nname=\"EncodingPlatform\"\n[compilation]\ntarget=\"cpu\"\n[platform]\ndescription=\"EncodingPlatform.description\"\nruntime_model=\"libc\"\n[build]\nsources=[\"Platform.clef\"]\noutput_kind=\"library\"\n" |> ignore
-    let project = write "App.fidproj" "[package]\nname=\"EncodingEditor\"\n[compilation]\ntarget=\"cpu\"\n[dependencies]\nplatform={path=\"Platform.fidproj\"}\n[build]\nsources=[\"Main.clef\"]\noutput_kind=\"library\"\n"
+    let project = write "App.fidproj" "[package]\nname=\"EncodingEditor\"\n[compilation]\ntarget=\"cpu\"\n[dependencies]\nplatform={path=\"Platform.fidproj\"}\n[build]\nsources=[\"Main.clef\"]\noutput_kind=\"console\"\n"
     let source = "module EncodingInput\n[<EntryPoint>]\nlet main _ =\n    let bytes: int array = [| 65 |]\n    let text = String.fromBytes bytes\n    String.length text\n"
     let file = write "Main.clef" source
     let session = EditorSession(project)
@@ -57,7 +57,10 @@ let description = { Id="encoding-editor"; Core=Some core; Spaces=[|image;stack|]
     require (errors repaired |> List.isEmpty) $"Unsaved repair did not clear encoding error: {repaired.Diagnostics}"
     require (first.Revision < failed.Revision && failed.Revision < repaired.Revision) "Encoding edit and repair lost revision identity"
     require (File.ReadAllText file = source && EditorViewJson.snapshot first = retained) "Encoding edit mutated disk or an earlier snapshot"
-    let logicalProject = write "SourceOnly.fidproj" "[package]\nname=\"LogicalEncoding\"\n[compilation]\ntarget=\"library\"\n[build]\nsources=[\"Main.clef\"]\noutput_kind=\"library\"\n"
+    // Source-only intent is a target-neutral library: it retains the same
+    // String.fromBytes body as an export, since library output admits no EntryPoint (CCS8417).
+    write "Logical.clef" (source.Replace("[<EntryPoint>]\n", "")) |> ignore
+    let logicalProject = write "SourceOnly.fidproj" "[package]\nname=\"LogicalEncoding\"\n[compilation]\ntarget=\"library\"\n[build]\nsources=[\"Logical.clef\"]\noutput_kind=\"library\"\n"
     let logical = EditorSession(logicalProject).CheckAsync(Map.empty).Result |> current
     require (errors logical |> List.isEmpty) $"Source-only intent acquired target errors: {logical.Diagnostics}"
     require (logical.Obligations |> List.forall (fun obligation -> obligation.Kind <> "string-byte-storage")) "Source-only checking invented physical byte-storage proof"

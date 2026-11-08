@@ -77,6 +77,16 @@ let ``linked writable commitment preserves two actual identities and counts the 
         let region = (observeElf binary |> succeed)[".data"]
         Assert.Contains(region.Objects, fun value -> value.Name = "runtime_payload" && value.Length = 64L)
         Assert.True(File.Exists(Path.Combine(directory, "input.storage.json")))
+        let disassembler = ProcessStartInfo("llvm-dis", UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
+        disassembler.ArgumentList.Add(Path.Combine(directory, "input.bc"))
+        disassembler.ArgumentList.Add("-o")
+        disassembler.ArgumentList.Add("-")
+        use disassembly = Process.Start(disassembler)
+        let ir = disassembly.StandardOutput.ReadToEnd()
+        let errors = disassembly.StandardError.ReadToEnd()
+        disassembly.WaitForExit()
+        Assert.True(disassembly.ExitCode = 0, errors)
+        Assert.Contains(" = module: (path:", ir)
         use child = Process.Start(ProcessStartInfo(binary, UseShellExecute = false))
         if not (child.WaitForExit 10000) then
             child.Kill(true)
