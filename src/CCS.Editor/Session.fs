@@ -183,6 +183,7 @@ module private Projection =
                     MissingPremises = missing
                     PremisesSmtLib = premisesQuery obligation
                     Role = role; TrustedBase = trusted
+                    Obligation = obligation
                 })
         let sourceDefinition = sourceDefinition graph
         let capturedReference = capturedReference graph

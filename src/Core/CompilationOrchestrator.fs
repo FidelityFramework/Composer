@@ -92,6 +92,20 @@ let private requireCleanDiagnostics (warnaserror: bool) (project: ProjectCheckRe
         else
             Ok project
 
+/// A session caller has no terminal. Its refusal starts with the CLI's summary
+/// reason and then carries every line the CLI writes to stderr for the same
+/// input: each diagnostic's located code and message, its recorded source span,
+/// and the count summary (Composer #126).
+let private requireReportedDiagnostics (warnaserror: bool) (project: ProjectCheckResult) : Result<ProjectCheckResult, string> =
+    requireCleanDiagnostics warnaserror project
+    |> Result.mapError (fun summary ->
+        let projectDir = Some project.Options.ProjectDirectory
+        let parseLines, parseErrors = CLI.Output.renderParseErrors projectDir project.ParseErrors
+        let lines =
+            if parseErrors > 0 then parseLines
+            else fst (CLI.Output.renderDiagnostics warnaserror projectDir project.CheckResult.Diagnostics)
+        String.concat "\n" (summary :: lines))
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Phase 2: MiddleEnd (Alex + PSGElaboration)
 // ═══════════════════════════════════════════════════════════════════════════
@@ -436,9 +450,13 @@ module internal ProjectLifetime =
         | _ -> raise (System.AggregateException("Project source and native close failed.", failures))
     }
 
-/// A process-local project host. Every edit still receives fresh Baker checking,
-/// publication, and complete source/MLIR/native proof; only published eligible
-/// Alex regions and their exact realized bitcode can survive between generations.
+/// A process-local project host. Every edit still receives fresh Baker checking
+/// and publication. Published eligible Alex regions and their exact realized
+/// bitcode survive between generations. Source proof verdicts survive per Baker
+/// region in `proof-cache/` under this directory, also across sessions and
+/// process restarts: a verdict is reused only while its owning regions' support
+/// fingerprints, exact query and solver identity are unchanged (Composer #122).
+/// MLIR and native artifact proof run fresh for every generation.
 type ProjectSession internal (options: CompilationOptions, directory: string, reservationAdmitted: string -> unit,
                               tools: Composer.Hosting.ToolOwner, ownsTools: bool,
                               capture: (Result<BuildCapture, string> -> Async<unit>) option,
@@ -446,10 +464,13 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
     let directory = Path.GetFullPath directory
     let projectPath = Path.GetFullPath options.ProjectPath
     let session = new Core.IncrementalBuild.Session(directory, tools)
+    // Opened after the native session holds this directory's lease: one writer.
+    let proofCache = Core.ProofReuse.Cache.Open(Path.Combine(directory, "proof-cache"))
+    let mutable proofReuse: Core.ProofReuse.Report option = None
     let snapshots = System.Collections.Concurrent.ConcurrentDictionary<string, Core.ProjectInputs.Snapshot>()
     let reservations = System.Collections.Concurrent.ConcurrentDictionary<Core.IncrementalBuild.Ticket, ProjectReservation>()
     let workspace = ProjectLifetime.initializeWorkspace session (fun () -> new ProjectWorkspace<_>(projectPath, fun project ->
-        requireCleanDiagnostics options.TreatWarningsAsErrors project
+        requireReportedDiagnostics options.TreatWarningsAsErrors project
         |> Result.bind (requireCompatibleTarget options)
         |> Result.bind (fun project ->
             ProjectChecker.publish project |> Result.map (fun revision ->
@@ -499,6 +520,9 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
     member _.Current = session.Current
     member _.ManifestPath = session.ManifestPath
     member _.InputChanged = inputChanged.Publish
+    /// How the latest generation's source proof used the per-region verdict cache.
+    member _.ProofReuse = proofReuse
+    member _.ProofCacheDirectory = proofCache.Directory
     member _.DrainDiagnostics() : Fidelity.FSharp.Incremental.Hosting.HostDiagnostic list = workspace.DrainDiagnostics()
 
     /// Reserve before applying an editor change. This immediately withdraws the
@@ -609,10 +633,12 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                             do! handoff |> observed
                         cancellation.ThrowIfCancellationRequested()
                         let! discharged = System.Threading.Tasks.Task.Run((fun () ->
-                            Core.ProofDispatch.dischargeSourceWithOwner tools revision (Some proofDirectory)), cancellation)
+                            Core.ProofDispatch.dischargeSourceReusing proofCache (fun _ -> None) tools revision (Some proofDirectory)), cancellation)
                         match discharged with
                         | Error reason -> return session.Reject(bound, reason)
-                        | Ok sourceProof ->
+                        | Ok(sourceProof, reuse) ->
+                            File.WriteAllText(Path.Combine(proofDirectory, "proof-reuse.json"), Core.JsonEncoding.pretty (Core.ProofReuse.reportJson reuse))
+                            proofReuse <- Some reuse
                             let libraries = Set.ofList project.Options.LinkedLibraries
                             let request: Core.IncrementalBuild.Request =
                                 { Revision = revision; SourceProof = sourceProof; Target = context.TargetPlatform; Libraries = libraries

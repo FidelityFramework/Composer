@@ -27,18 +27,20 @@ CCS parser failures currently have file-associated messages but no structured di
 
 After the capability is negotiated, `clef/proofs` accepts `{ "textDocument": { "uri": "file:///…", "version": 1 } }`. The document must be open at that version. The response contains that same document identity, a session-local `checkGeneration`, the compiler assembly SHA-256 `compilerIdentity`, and `obligations` associated with the document through their source or premise ranges.
 
-Each obligation carries its compiler `id`, `kind`, `logic`, `statement`, `source`, `refs`, rendered graph `premises`, optional `location`, and `missingPremises`. A ready obligation has exact compiler-generated `smtLib` and its SHA-256 `queryHash`. When source premises are unavailable, both fields are JSON `null`, `missingPremises` retains the compiler's reasons, and no solver process starts. Clients must accept the nullable fields and preserve the obligation in the proof view.
+Each obligation carries its compiler `id`, `kind`, `logic`, `statement`, `source`, `refs`, rendered graph `premises`, optional `location`, and `missingPremises`. A ready obligation has exact compiler-generated `smtLib` and its SHA-256 `queryHash`. When clef cannot construct the query, both fields are JSON `null` and `missingPremises` retains clef's reasons. Clients must accept the nullable fields and preserve the obligation in the proof view.
 
-Its `status` contains `phase: "source"`, `state`, `detail`, and the configured solver executable. Ready queries execute in cvc5 with a two-second query limit and five-second wall limit, with at most two dispatches in parallel. Unavailable queries have no cache entry.
+Every verdict comes from clef's design-time discharge, `ObligationDischarge.designTimeReceipts` ([Composer #128](https://forge.spkez.dev/FidelityFramework/Composer/issues/128), [clef #134](https://forge.spkez.dev/FidelityFramework/clef/issues/134)). The server runs no solver of its own and words no verdict. clef runs each obligation through the same stages as the compiler run: SAT(not C_i) for every conclusion clause, participant relevance, SAT(H) for every premise query, then UNSAT(H and not C). The editor's budget is two seconds per solver query and five seconds per obligation, with at most two ready obligations in parallel. clef resolves cvc5 from `PATH`, then from its pinned toolchain paths. `--solver` is retired: the server reports that it was given and does not use it.
 
-| State | Meaning |
+Each obligation also carries clef's receipt unchanged: `participants`, `ignoredParticipants`, and the `premiseChecks`, `nonVacuity` and `evidence` stage receipts (`stage`, `obligationId`, `clauseIndex`, `clause`, `participantVariables`, `verdict`, `query`). Its `status` contains `phase: "source"`, `state`, `detail`, `solver` and `verdict`. `detail` is clef's reason verbatim and is `null` only for a proved obligation. `verdict` is clef's typed verdict: `case` and its fields (`clauseIndex` and `clause`, `variables`, `blockers` or `stage`). `state` only classifies that verdict for display:
+
+| State | clef verdict |
 | --- | --- |
-| `unavailable` | Required source premises are missing; there is no solver query or verdict |
-| `proved` | cvc5 returned `unsat` for the negated obligation under its encoded premises |
-| `counterexample` | cvc5 returned `sat`; the encoded premises admit a violation |
-| `unknown` | cvc5 could not decide the query or exceeded its execution limit |
-| `error` | Dispatch failed, including a missing solver or rejected query |
-| `not-dispatched` | Compiler errors prevent dispatch for this snapshot |
+| `proved` | `Proved`: every clause is falsifiable, the premises are satisfiable, and the negated claim is unsat under them |
+| `refuted` | `Refuted`: the evidence query returned `sat`, so a counterexample exists |
+| `vacuous` | `VacuousPremises`, `ValidWithoutPremises` (a clause holds without any premise) or `IgnoresParticipants` |
+| `pending` | `Pending`: source premises are unavailable, and `blockers` name what is missing |
+| `unknown` | `Undecided`: the solver failed, gave an unexpected answer or exceeded the budget at the named stage |
+| `not-dispatched` | Compiler errors prevent dispatch for this snapshot; there is no receipt |
 
 The client also accepts `running` for a future progress response; this server currently returns completed batches. `clef/proofsChanged` invalidates displayed evidence when checking starts and requests a refresh when it completes. Superseded requests return LSP `ContentModified` (`-32801`); they cannot update the new snapshot. Client cancellation remains cancellation, not a verdict.
 
@@ -52,4 +54,4 @@ Run the CCS session and real cvc5 checks from Composer:
 dotnet run --project tests/CCS.Editor.Tests/CCS.Editor.Tests.fsproj
 ```
 
-From `lattice-vscode/client`, `node test/server-scheduling.cjs` checks shared dispatch, caller cancellation and edit invalidation against the built server with a gated solver stub; its verdicts are scheduling fixtures. It uses the admitted `04d_IncrementalScalarRegions` source and separately requires the current `HelloDimensionsProof` cohort to remain `not-dispatched` with its compiler settlement errors. That demonstration still needs captured-callable, dynamic string/input, real-arithmetic and memory/spatial premises; a passing transport test does not admit it. A controlled pending-check fixture also checks cancellation before compiler completion and survival of another caller, including an empty inventory. Run `npm run test:ccs-host` for the separate actual-cvc5 Extension Development Host gate; its source-admission result remains distinct. The [integration design](../../docs/Lattice_Integration.md) records the broader gates, including the missing shared native session and located parser diagnostics.
+From `lattice-vscode/client`, `node test/server-scheduling.cjs` checks shared dispatch, caller cancellation and edit invalidation against the built server. It substitutes a gated solver stub through `--solver`, which clef's design-time discharge does not consult, so its gated-dispatch cases need a gate on the clef run before they exercise scheduling again. It uses the admitted `04d_IncrementalScalarRegions` source and separately requires the current `HelloDimensionsProof` cohort to remain `not-dispatched` with its compiler settlement errors. That demonstration still needs captured-callable, dynamic string/input, real-arithmetic and memory/spatial premises; a passing transport test does not admit it. A controlled pending-check fixture also checks cancellation before compiler completion and survival of another caller, including an empty inventory. Run `npm run test:ccs-host` for the separate actual-cvc5 Extension Development Host gate; its source-admission result remains distinct. The [integration design](../../docs/Lattice_Integration.md) records the broader gates, including the missing shared native session and located parser diagnostics.

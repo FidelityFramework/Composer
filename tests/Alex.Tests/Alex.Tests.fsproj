@@ -31,6 +31,7 @@
     <Compile Include="IncrementalBuildTests.fs" />
     <Compile Include="NativeToolOwnerTests.fs" />
     <Compile Include="ProjectSessionTests.fs" />
+    <Compile Include="ProofReuseTests.fs" />
     <Compile Include="RequirementTests.fs" />
     <Compile Include="EagerWitnessTests.fs" />
     <Compile Include="RawConstantMatchTests.fs" />

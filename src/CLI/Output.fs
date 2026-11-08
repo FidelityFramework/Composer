@@ -77,10 +77,6 @@ let private relativizePath (projectDir: string option) (filePath: string) =
 
 open Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics
 
-/// Format and emit a single diagnostic to stderr.
-/// Colored: location, severity label, diagnostic code.
-/// Plain: message body.
-/// Dim: [unreachable] tag.
 /// The interim warnings `--warnaserror` does not promote (Dimensional_Range_Design.md, CS-12
 /// ruling 5, step 5a): CCS8019, the width-spelling alias, while the corpus still carries the
 /// spellings and the suffixes. This set is the promotion switch: step three of the ruling deletes
@@ -91,7 +87,18 @@ let private interimWarnings : Set<string> = set [ "CCS8019" ]
 let private promoted (warnaserror: bool) (diag: Diagnostic) : bool =
     warnaserror && not (Set.contains diag.Code interimWarnings)
 
-let emitDiagnostic (warnaserror: bool) (projectDir: string option) (diag: Diagnostic) =
+/// The span the compiler recorded for one diagnostic, absolute and unrelativized,
+/// in the parser's own "file(line,col)" position spelling. No span is invented
+/// for a diagnostic the compiler did not locate.
+let private spanLine (diag: Diagnostic) =
+    let range = diag.Range
+    if String.IsNullOrWhiteSpace range.File || range.Start.Line < 1 then None
+    else Some (sprintf "    span: %s(%d,%d)-(%d,%d)" range.File range.Start.Line range.Start.Column range.End.Line range.End.Column)
+
+/// One diagnostic as the CLI prints it: its located code and message line, then
+/// its recorded source span. `paint` and `shade` colour the structural markers;
+/// a refusal handed to a session caller uses the same lines without colour.
+let private renderDiagnostic (paint: Color -> string -> string) (shade: string -> string) (warnaserror: bool) (projectDir: string option) (diag: Diagnostic) =
     let effectiveSev = Diagnostic.effectiveSeverity diag
 
     // When warnaserror is set, elevate reachable warnings to errors in display
@@ -108,60 +115,95 @@ let emitDiagnostic (warnaserror: bool) (projectDir: string option) (diag: Diagno
         | NativeDiagnosticSeverity.Info    -> "info", infoColor
 
     let path = relativizePath projectDir diag.Range.File
-    let location = c sevColor (sprintf "%s:%d" path diag.Range.Start.Line)
+    let location = paint sevColor (sprintf "%s:%d" path diag.Range.Start.Line)
 
     let reachTag =
         match diag.Reachability with
-        | Unreachable -> " " + dim "[unreachable]"
+        | Unreachable -> " " + shade "[unreachable]"
         | _ -> ""
 
-    eprintfn "%s: %s %s: %s%s" location (c sevColor sevLabel) (c sevColor diag.Code) diag.Message reachTag
+    sprintf "%s: %s %s: %s%s" location (paint sevColor sevLabel) (paint sevColor diag.Code) diag.Message reachTag
+    :: Option.toList (spanLine diag)
+
+let private plainPaint (_: Color) (text: string) = text
+
+/// Every diagnostic in effective-severity order (errors, warnings, then info) and
+/// the counts the gate acts on. When warnaserror is set, reachable warnings are
+/// elevated to errors in both display and counts.
+let private renderAll (paint: Color -> string -> string) (shade: string -> string) (warnaserror: bool) (projectDir: string option) (diagnostics: Diagnostic list) =
+    let errors = diagnostics |> List.filter (fun d -> Diagnostic.effectiveSeverity d = NativeDiagnosticSeverity.Error)
+    let warnings = diagnostics |> List.filter (fun d -> Diagnostic.effectiveSeverity d = NativeDiagnosticSeverity.Warning)
+    let infos = diagnostics |> List.filter (fun d -> Diagnostic.effectiveSeverity d = NativeDiagnosticSeverity.Info)
+    let lines = errors @ warnings @ infos |> List.collect (renderDiagnostic paint shade warnaserror projectDir)
+
+    // Counts reflect elevation; an interim warning stays a warning under --warnaserror
+    let counts =
+        if warnaserror then
+            let elevated, interim = warnings |> List.partition (promoted warnaserror)
+            (List.length errors + List.length elevated, List.length interim, List.length infos)
+        else
+            (List.length errors, List.length warnings, List.length infos)
+    lines, counts
+
+/// The parse errors of a project: one error line per message, in the diagnostic line format,
+/// so a file that failed to parse is reported and counted like any other error. The parser's messages
+/// carry their own position text; they carry no CCS code yet, because the lexer and parser family
+/// takes its CCS codes with the step-4 mapping table (Dimensional_Vetting_Plan.md D3), and no code is
+/// minted here in the meantime.
+let private renderParse (paint: Color -> string -> string) (projectDir: string option) (parseErrors: Map<string, string list>) =
+    parseErrors
+    |> Map.toList
+    |> List.collect (fun (file, messages) ->
+        // The message is already located ("file(line,col): text", NativeService.parseString);
+        // print it with the project-relative path so the line reads like every other diagnostic.
+        let path = relativizePath projectDir file
+        // The message reads "CCS0NNN: file(line,col): text"; print it as "error CCS0NNN: ..."
+        messages |> List.map (fun message -> sprintf "%s %s" (paint errorColor "error") (message.Replace(file, path))))
+
+let private renderSummary (paint: Color -> string -> string) (errors: int) (warnings: int) (infos: int) =
+    if errors > 0 || warnings > 0 || infos > 0 then
+        let plural n = if n > 1 then "s" else ""
+        let parts =
+            [ if errors > 0 then paint errorColor (sprintf "%d error%s" errors (plural errors))
+              if warnings > 0 then paint warningColor (sprintf "%d warning%s" warnings (plural warnings))
+              if infos > 0 then paint infoColor (sprintf "%d info" infos) ]
+        [ ""; sprintf "  %s" (String.Join("  ", parts)) ]
+    else []
+
+/// Format and emit a single diagnostic to stderr.
+/// Colored: location, severity label, diagnostic code.
+/// Plain: message body and recorded span.
+/// Dim: [unreachable] tag.
+let emitDiagnostic (warnaserror: bool) (projectDir: string option) (diag: Diagnostic) =
+    renderDiagnostic c dim warnaserror projectDir diag |> List.iter (eprintfn "%s")
 
 /// Emit all diagnostics grouped by effective severity.
 /// When warnaserror is set, reachable warnings are elevated to errors in both display and counts.
 /// Returns (errors, warnings, infos) counts reflecting the elevation.
 let emitAllDiagnostics (warnaserror: bool) (projectDir: string option) (diagnostics: Diagnostic list) =
-    let errors = diagnostics |> List.filter (fun d -> Diagnostic.effectiveSeverity d = NativeDiagnosticSeverity.Error)
-    let warnings = diagnostics |> List.filter (fun d -> Diagnostic.effectiveSeverity d = NativeDiagnosticSeverity.Warning)
-    let infos = diagnostics |> List.filter (fun d -> Diagnostic.effectiveSeverity d = NativeDiagnosticSeverity.Info)
+    let lines, counts = renderAll c dim warnaserror projectDir diagnostics
+    lines |> List.iter (eprintfn "%s")
+    counts
 
-    // Emit in severity order: errors first, then warnings (elevated if warnaserror), then info
-    for d in errors do emitDiagnostic warnaserror projectDir d
-    for d in warnings do emitDiagnostic warnaserror projectDir d
-    for d in infos do emitDiagnostic warnaserror projectDir d
-
-    // Return counts reflecting elevation; an interim warning stays a warning under --warnaserror
-    if warnaserror then
-        let elevated, interim = warnings |> List.partition (promoted warnaserror)
-        (List.length errors + List.length elevated, List.length interim, List.length infos)
-    else
-        (List.length errors, List.length warnings, List.length infos)
-
-/// Emit the parse errors of a project: one error line per message, in the diagnostic line format,
-/// so a file that failed to parse is reported and counted like any other error. The parser's messages
-/// carry their own position text; they carry no CCS code yet, because the lexer and parser family
-/// takes its CCS codes with the step-4 mapping table (Dimensional_Vetting_Plan.md D3), and no code is
-/// minted here in the meantime. Returns the number of error lines emitted.
+/// Emit the parse errors of a project. Returns the number of error lines emitted.
 let emitParseErrors (projectDir: string option) (parseErrors: Map<string, string list>) : int =
-    parseErrors
-    |> Map.toList
-    |> List.sumBy (fun (file, messages) ->
-        // The message is already located ("file(line,col): text", NativeService.parseString);
-        // print it with the project-relative path so the line reads like every other diagnostic.
-        let path = relativizePath projectDir file
-        messages
-        |> List.iter (fun message ->
-            // The message reads "CCS0NNN: file(line,col): text"; print it as "error CCS0NNN: ..."
-            eprintfn "%s %s" (c errorColor "error") (message.Replace(file, path)))
-        List.length messages)
+    let lines = renderParse c projectDir parseErrors
+    lines |> List.iter (eprintfn "%s")
+    List.length lines
 
 /// Emit a summary line after diagnostics.
 let emitSummary (errors: int) (warnings: int) (infos: int) =
-    if errors > 0 || warnings > 0 || infos > 0 then
-        let plural n = if n > 1 then "s" else ""
-        let parts =
-            [ if errors > 0 then c errorColor (sprintf "%d error%s" errors (plural errors))
-              if warnings > 0 then c warningColor (sprintf "%d warning%s" warnings (plural warnings))
-              if infos > 0 then c infoColor (sprintf "%d info" infos) ]
-        eprintfn ""
-        eprintfn "  %s" (String.Join("  ", parts))
+    renderSummary c errors warnings infos |> List.iter (eprintfn "%s")
+
+/// The exact lines `emitParseErrors` and `emitSummary` write, without colour,
+/// with the parse error count. A session refusal carries these to its caller.
+let renderParseErrors (projectDir: string option) (parseErrors: Map<string, string list>) =
+    let lines = renderParse plainPaint projectDir parseErrors
+    let count = List.length lines
+    lines @ renderSummary plainPaint count 0 0, count
+
+/// The exact lines `emitAllDiagnostics` and `emitSummary` write, without colour,
+/// with the (errors, warnings, infos) counts the diagnostic gate acts on.
+let renderDiagnostics (warnaserror: bool) (projectDir: string option) (diagnostics: Diagnostic list) =
+    let lines, (errors, warnings, infos) = renderAll plainPaint id warnaserror projectDir diagnostics
+    lines @ renderSummary plainPaint errors warnings infos, (errors, warnings, infos)

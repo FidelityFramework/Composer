@@ -6,12 +6,11 @@
   <ItemGroup>
     <Compile Include="Model.fs" />
     <Compile Include="Session.fs" />
-    <Compile Include="ProofDispatch.fs" />
+    <Compile Include="ProofReceipts.fs" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="CCS.Editor.Tests" />
     <PackageReference Include="FSharp.Core" Version="10.1.401" />
-    <ProjectReference Include="../Composer.Hosting/Composer.Hosting.fsproj" />
     <ProjectReference Include="$(ClefCompilerServiceProject)" />
   </ItemGroup>
 </Project>

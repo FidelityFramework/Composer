@@ -112,9 +112,57 @@ module private Wire =
     let error code message = LocalRpcException(message, ErrorCode = code)
     let changed () = error -32801 "The checked project changed; request current results."
 
+/// The clefProofs v1 rendering of one obligation and its design-time result.
+/// Every verdict field is clef's receipt verbatim (Composer #128): the typed
+/// verdict, its reason, per-clause non-vacuity, premise and evidence stages and
+/// participants. Only `state` classifies that verdict for display.
+module internal ProofView =
+    module Discharge = Clef.Compiler.Nanopass.ObligationDischarge
+
+    let stage (row: Discharge.ProofStageReceipt) =
+        J.object [ "stage", J.text row.Stage; "obligationId", J.text row.ObligationId
+                   "clauseIndex", J.optional J.integer row.ClauseIndex; "clause", J.optional J.text row.Clause
+                   "participantVariables", J.list J.text row.ParticipantVariables
+                   "verdict", J.text row.Verdict; "query", J.text row.Query ]
+
+    let verdict (value: Discharge.DesignTimeVerdict) =
+        match value with
+        | Discharge.DesignTimeVerdict.Proved -> J.object [ "case", J.text "Proved" ]
+        | Discharge.DesignTimeVerdict.Refuted -> J.object [ "case", J.text "Refuted" ]
+        | Discharge.DesignTimeVerdict.VacuousPremises -> J.object [ "case", J.text "VacuousPremises" ]
+        | Discharge.DesignTimeVerdict.ValidWithoutPremises(clauseIndex, clause) ->
+            J.object [ "case", J.text "ValidWithoutPremises"; "clauseIndex", J.integer clauseIndex; "clause", J.text clause ]
+        | Discharge.DesignTimeVerdict.IgnoresParticipants variables ->
+            J.object [ "case", J.text "IgnoresParticipants"; "variables", J.list J.text variables ]
+        | Discharge.DesignTimeVerdict.Pending blockers ->
+            J.object [ "case", J.text "Pending"; "blockers", J.list J.text blockers ]
+        | Discharge.DesignTimeVerdict.Undecided stageName ->
+            J.object [ "case", J.text "Undecided"; "stage", J.text stageName ]
+        | Discharge.DesignTimeVerdict.SolverUnavailable -> J.object [ "case", J.text "SolverUnavailable" ]
+
+    let obligation (obligation: ObligationView) (result: ProofResult) =
+        let receipt = result.Receipt
+        let stages select = receipt |> Option.map (select >> J.list stage) |> Option.defaultValue (J.list stage [])
+        J.object [
+            "id", J.text obligation.Id; "kind", J.text obligation.Kind; "logic", J.text obligation.Logic
+            "statement", J.text obligation.Statement; "source", J.text obligation.Source; "refs", J.list J.text obligation.Refs
+            "premises", obligation.Premises |> J.list (fun p -> J.text (sprintf "%s: %s (%s, node %d)" (p.Name |> Option.defaultValue p.Kind) p.Type p.Kind p.NodeId))
+            "location", J.optional Wire.location obligation.Range; "smtLib", J.optional J.text obligation.SmtLib
+            "queryHash", J.optional J.text obligation.QueryHash; "missingPremises", J.list J.text obligation.MissingPremises
+            "premisesSmtLib", J.optional J.text obligation.PremisesSmtLib
+            "role", J.optional J.text obligation.Role; "trustedBase", JsonValue.Array obligation.TrustedBase
+            "participants", J.list J.text (receipt |> Option.map _.Participants |> Option.defaultValue [])
+            "ignoredParticipants", J.list J.text (receipt |> Option.map _.IgnoredParticipants |> Option.defaultValue [])
+            "premiseChecks", stages _.Premises
+            "nonVacuity", stages _.NonVacuity
+            "evidence", stages _.Evidence
+            "status", J.object [ "phase", J.text "source"; "state", J.text result.State
+                                 "detail", J.optional J.text result.Detail; "solver", J.text result.Solver
+                                 "verdict", J.optional verdict (receipt |> Option.map _.Verdict) ] ]
+
 /// Standard LSP transport over the compiler-owned editing session. No inference
 /// or obligation construction is performed by this adapter.
-type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
+type Server(rpc: JsonRpc, configuredProject: string) =
     let gate = obj()
     let lifecycleGate = obj()
     let dispatchSlots = new SemaphoreSlim(2)
@@ -469,12 +517,13 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
                 | None ->
                     let work = proofOwnership.Own(fun () -> task {
                         if obligation.SmtLib.IsNone then
-                            return! ProofDispatch.checkAsync solver obligation token
+                            return! ProofReceipts.checkAsync obligation token
                         elif not snapshot.ParseFailures.IsEmpty || snapshot.Diagnostics |> List.exists (fun d -> d.EffectiveSeverity = "Error") then
-                            return { State = "not-dispatched"; Detail = "Resolve compiler errors before dispatching this snapshot."; Solver = solver; QueryHash = obligation.QueryHash }
+                            return { State = "not-dispatched"; Detail = Some "Resolve compiler errors before dispatching this snapshot."
+                                     Solver = ProofReceipts.solver (); QueryHash = obligation.QueryHash; Receipt = None }
                         else
                             do! dispatchSlots.WaitAsync(token)
-                            try return! ProofDispatch.checkAsync solver obligation token
+                            try return! ProofReceipts.checkAsync obligation token
                             finally dispatchSlots.Release() |> ignore
                     })
                     cacheKey |> Option.iter (fun key -> proofCache <- Map.add key work proofCache)
@@ -482,15 +531,7 @@ type Server(rpc: JsonRpc, configuredProject: string, solver: string) =
             // A caller may stop waiting without cancelling another document's
             // identical query. An edit still cancels all work for this generation.
             let! result = work.WaitAsync(linked.Token)
-            return J.object [
-                "id", J.text obligation.Id; "kind", J.text obligation.Kind; "logic", J.text obligation.Logic
-                "statement", J.text obligation.Statement; "source", J.text obligation.Source; "refs", J.list J.text obligation.Refs
-                "premises", obligation.Premises |> J.list (fun p -> J.text (sprintf "%s: %s (%s, node %d)" (p.Name |> Option.defaultValue p.Kind) p.Type p.Kind p.NodeId))
-                "location", J.optional Wire.location obligation.Range; "smtLib", J.optional J.text obligation.SmtLib
-                "queryHash", J.optional J.text obligation.QueryHash; "missingPremises", J.list J.text obligation.MissingPremises
-                "premisesSmtLib", J.optional J.text obligation.PremisesSmtLib
-                "role", J.optional J.text obligation.Role; "trustedBase", JsonValue.Array obligation.TrustedBase
-                "status", J.object ["phase", J.text "source"; "state", J.text result.State; "detail", J.text result.Detail; "solver", J.text result.Solver] ]
+            return ProofView.obligation obligation result
         }
         try
             linked.Token.ThrowIfCancellationRequested()

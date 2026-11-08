@@ -802,3 +802,74 @@ let ``project repeated failed disposal reports original error without writing re
         Assert.ThrowsAny<IOException>(fun () -> new ProjectSession(options, sessionDirectory) |> ignore) |> ignore
     finally
         try dispose () with _ -> ()
+
+/// Composer #126: a failed library check through a session (the daemon's
+/// Composer tools) returns every diagnostic with its code, message and source
+/// span, the same lines `composer compile` writes to stderr for that input.
+let private twoErrorLibrary () =
+    let root = Environment.GetEnvironmentVariable("COMPOSER_INCREMENTAL_EVIDENCE") |> Option.ofObj |> Option.defaultValue (Path.GetTempPath())
+    let directory = Path.Combine(root, "two-error-library-" + Guid.NewGuid().ToString("N"))
+    Directory.CreateDirectory directory |> ignore
+    let platform = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj"))
+    let projectPath = Path.Combine(directory, "TwoErrors.fidproj")
+    File.WriteAllText(projectPath,
+        "[package]\nname = \"TwoErrors\"\nversion = \"0.1.0\"\n[compilation]\ntarget = \"cpu\"\n[dependencies]\n"
+        + sprintf "platform = { path = \"%s\" }\n" (platform.Replace('\\', '/'))
+        + "[build]\nsources = [\"TwoErrors.clef\"]\noutput = \"two_errors\"\noutput_kind = \"library\"\n")
+    let sourcePath = Path.Combine(directory, "TwoErrors.clef")
+    File.WriteAllText(sourcePath, "module TwoErrors\n\nlet count: int = \"not a number\"\n\nlet total () = missingName + 1\n")
+    let options =
+        { ProjectPath = projectPath; OutputPath = None; ArtifactsDirectory = Some(Path.Combine(directory, "cli"))
+          TargetTriple = None; NativeLink = Core.Types.Pipeline.NativeLinkOptions.Empty
+          KeepIntermediates = false; PruneIntermediates = false; EmitMLIROnly = false; EmitLLVMOnly = false
+          Verbose = false; ShowTiming = false; TreatWarningsAsErrors = false; Deploy = false }
+    directory, sourcePath, options
+
+let private lines (text: string) = text.Replace("\r\n", "\n").Split('\n') |> Array.toList
+
+[<Fact>]
+let ``failed library compile through a session reports every diagnostic with code, message and span exactly as the CLI`` () =
+    let directory, sourcePath, options = twoErrorLibrary ()
+    // The CLI reference for the same input: diagnostics are written to stderr.
+    // Tests in this assembly run serially, so the redirected writer is ours alone.
+    let captured = new StringWriter()
+    let original = Console.Error
+    Console.SetError captured
+    let exitCode =
+        try compileProject options
+        finally Console.SetError original
+    Assert.Equal(1, exitCode)
+    let ansi = System.Text.RegularExpressions.Regex("\u001b\\[[0-9;]*m")
+    let cli = lines (captured.ToString()) |> List.map (fun line -> ansi.Replace(line, ""))
+
+    use session = new ProjectSession({ options with ArtifactsDirectory = None }, Path.Combine(directory, "session"))
+    let reason =
+        match session.BuildAsync(CancellationToken.None) |> await with
+        | Error reason -> reason
+        | Ok _ -> failwith "A library with two source errors was accepted"
+    let reported = lines reason
+    Assert.Equal("Compilation failed with 2 error(s)", reported.Head)
+    let block = reported.Tail
+
+    // Both errors, each with its code, message and recorded source span.
+    let headers = block |> List.indexed |> List.filter (fun (_, line) -> line.StartsWith("TwoErrors.clef:", StringComparison.Ordinal))
+    Assert.Equal(2, headers.Length)
+    let header = System.Text.RegularExpressions.Regex(@"^TwoErrors\.clef:(\d+): error (CCS\d{4}): (.+)$")
+    let rows =
+        headers |> List.map (fun (index, line) ->
+            let parsed = header.Match line
+            Assert.True(parsed.Success, sprintf "Diagnostic line lacks location, code or message: %s" line)
+            let span = block[index + 1]
+            Assert.StartsWith(sprintf "    span: %s(%s," sourcePath parsed.Groups[1].Value, span)
+            int parsed.Groups[1].Value, parsed.Groups[2].Value, parsed.Groups[3].Value)
+    Assert.Equal<(int * string) list>([ 3, "CCS8003"; 5, "CCS8009" ], rows |> List.map (fun (line, code, _) -> line, code) |> List.sort)
+    Assert.Contains(rows, fun (line, _, message) -> line = 3 && message.StartsWith("Type mismatch", StringComparison.Ordinal))
+    Assert.Contains(rows, fun (line, _, message) -> line = 5 && message.Contains("'missingName' is not defined", StringComparison.Ordinal))
+    // The CLI's count summary, which also counts the platform's unreachable infos.
+    Assert.Equal("", block[block.Length - 2])
+    Assert.StartsWith("  2 errors", block[block.Length - 1])
+
+    // Every reported line is the CLI's own stderr text, contiguous and in order.
+    let start = cli |> List.tryFindIndex ((=) block.Head)
+    Assert.True(start.IsSome, sprintf "The CLI did not write the session's first diagnostic line:\n%s" (String.concat "\n" cli))
+    Assert.Equal<string list>(block, cli |> List.skip start.Value |> List.truncate block.Length)

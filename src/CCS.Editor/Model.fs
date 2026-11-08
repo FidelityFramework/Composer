@@ -52,7 +52,8 @@ type HoverView = {
 
 /// A compiler-authored obligation and its exact design-time query when ready.
 /// Pending obligations retain missing premises and have no query or query hash.
-/// This record contains no solver verdict; presence is not a proof result.
+/// This record contains no solver verdict; presence is not a proof result. Its
+/// verdict comes only from clef's design-time receipt (`ProofReceipts`).
 type ObligationView = {
     Id: string
     NodeId: int
@@ -71,6 +72,9 @@ type ObligationView = {
     Role: string option
     /// Immutable ledger data, never graph-derived assumptions invented here.
     TrustedBase: JsonValue list
+    /// The compiler's own immutable obligation record: the only input clef's
+    /// design-time discharge accepts. It holds data, not checker state.
+    Obligation: Clef.Compiler.PSGSaturation.SemanticGraph.Types.ObligationInfo
 }
 
 /// Only immutable display values leave a check. No compiler union-find cells,

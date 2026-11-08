@@ -59,30 +59,149 @@ let inputFileChecks () =
     check (List.contains commonManifest failed.InputFiles) "Missing referenced manifest must remain observable for repair."
     printfn "PASS exact external manifest/source inputs, diamond dependencies, manifest edit and repair paths"
 
+module Discharge = Clef.Compiler.Nanopass.ObligationDischarge
+module ResourceProof = Fidelity.PSG.ResourceProof
+
+/// The editor view of one compiler obligation, projected as Session.fs does.
+let viewOf (info: ObligationInfo) : ObligationView =
+    let query, missing =
+        match Discharge.trySmtLib [ info ] with
+        | Ok query -> Some query, []
+        | Error rows -> None, rows |> List.collect _.MissingPremises
+    { Id = info.Id; NodeId = 1; Kind = info.Kind; Logic = info.Logic; Statement = info.Statement
+      Source = info.Source; Refs = info.Refs; Range = None; Premises = []
+      SmtLib = query; QueryHash = query |> Option.map (Encoding.UTF8.GetBytes >> SHA256.HashData >> Convert.ToHexStringLower)
+      MissingPremises = missing; PremisesSmtLib = None; Role = None; TrustedBase = []; Obligation = info }
+
+let prove (obligation: ObligationView) =
+    ProofReceipts.checkAsync obligation CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
+
+/// The compiler run's refusal for one obligation: the text every editor detail must equal.
+let compilerReason overrideProjection (info: ObligationInfo) =
+    match Discharge.dischargeWithProjectionOverride overrideProjection [ info ] with
+    | Ok _ -> None
+    | Error reason -> Some reason
+
+/// An editor result is clef's receipt: its detail is the compiler run's reason byte for byte.
+let fromClef overrideProjection (info: ObligationInfo) (result: ProofResult) =
+    let receipt = result.Receipt |> get
+    equal info.Id receipt.ObligationId
+    equal (compilerReason overrideProjection info) result.Detail
+    equal receipt.Reason result.Detail
+    equal (ProofReceipts.state receipt.Verdict) result.State
+
 let proofChecks (obligation: ObligationView) =
-    let run candidate = ProofDispatch.checkAsync "cvc5" candidate CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
-    let query text =
-        { obligation with SmtLib = Some text; QueryHash = Some (Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes text))) }
-    let proved = run obligation
-    equal "proved" proved.State
-    equal obligation.QueryHash proved.QueryHash
-    equal "counterexample" (run (query "(set-logic QF_LIA)\n(assert true)\n(check-sat)")).State
-    equal "unknown" (run (query "(set-logic QF_LIA)\n(set-option :rlimit-per 1)\n(declare-const x Int)\n(assert (> x 0))\n(check-sat)")).State
-    equal "error" (run (query "(this-is-not-smt)")).State
-    let missing = ProofDispatch.checkAsync (Path.Combine(root, "missing-solver")) obligation CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
-    equal "error" missing.State
-    let pending = { obligation with SmtLib = None; QueryHash = None; MissingPremises = ["read scope is unavailable"] }
-    let unavailable = ProofDispatch.checkAsync (Path.Combine(root, "missing-solver")) pending CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
-    equal "unavailable" unavailable.State
-    equal None unavailable.QueryHash
-    check (unavailable.Detail.Contains("read scope is unavailable")) "Pending proof lost the missing source premise."
+    let real = prove obligation
+    equal "proved" real.State
+    equal None real.Detail
+    equal obligation.QueryHash real.QueryHash
+    fromClef (fun _ -> None) obligation.Obligation real
+    let plain id body : ObligationInfo =
+        { Id = id; Kind = "capacity-positive"; Logic = "QF_LIA"; Statement = "declared capacity is positive"
+          Source = "editor.clef:3:5"; Refs = []; Body = body }
+    let check' (info: ObligationInfo) expected =
+        let result = prove (viewOf info)
+        equal expected result.State
+        fromClef (fun _ -> None) info result
+        result
+    check' (plain "editor_capacity_four" (ObligationBody.CapacityPositive 4)) "proved" |> ignore
+    let refuted = check' (plain "editor_capacity_zero" (ObligationBody.CapacityPositive 0)) "refuted"
+    equal (Some "Obligation 'editor_capacity_zero' (editor.clef:3:5) was not discharged: solver returned 'sat'") refuted.Detail
+    let pending = check' (plain "editor_capacity_pending" (ObligationBody.Pending [ "read scope is unavailable" ])) "pending"
+    equal (Some (Discharge.DesignTimeVerdict.Pending [ "read scope is unavailable" ])) (pending.Receipt |> Option.map _.Verdict)
+    // A budget clef could not spend is clef's undecided verdict and wording, never a proof.
+    let exhausted = { Discharge.DesignTimeBudget.PerQuery = TimeSpan.FromSeconds 2.; Discharge.DesignTimeBudget.Total = TimeSpan.Zero }
+    let fresh = viewOf (plain ("editor_budget_" + Guid.NewGuid().ToString("N")) (ObligationBody.CapacityPositive 7919))
+    let undecided = ProofReceipts.checkAsyncWith exhausted (fun _ -> None) fresh CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
+    equal "unknown" undecided.State
+    equal (Some "cvc5 was not run: the design-time budget of 0 ms was exhausted") undecided.Detail
+    let previousSolver = Environment.GetEnvironmentVariable "CLEF_CVC5"
+    try
+        let missingSolver = Path.Combine(root, "missing-cvc5-" + Guid.NewGuid().ToString("N"))
+        Environment.SetEnvironmentVariable("CLEF_CVC5", missingSolver)
+        let unavailable = prove (viewOf (plain ("editor_no_solver_" + Guid.NewGuid().ToString("N")) (ObligationBody.CapacityPositive 4)))
+        equal "unavailable" unavailable.State
+        equal missingSolver unavailable.Solver
+        equal (Some Discharge.DesignTimeVerdict.SolverUnavailable) (unavailable.Receipt |> Option.map _.Verdict)
+        equal (unavailable.Receipt |> Option.bind _.Reason) unavailable.Detail
+        check unavailable.Detail.IsSome "An unavailable solver must retain clef's reason."
+        let wire = Lattice.Server.ProofView.verdict Discharge.DesignTimeVerdict.SolverUnavailable
+        equal (Core.JsonEncoding.object [ "case", Core.JsonEncoding.text "SolverUnavailable" ]) wire
+    finally
+        Environment.SetEnvironmentVariable("CLEF_CVC5", previousSolver)
     use cancelled = new CancellationTokenSource()
     cancelled.Cancel()
     let mutable observed = false
-    try ProofDispatch.checkAsync "cvc5" obligation cancelled.Token |> fun work -> work.GetAwaiter().GetResult() |> ignore
+    try ProofReceipts.checkAsync obligation cancelled.Token |> fun work -> work.GetAwaiter().GetResult() |> ignore
     with :? OperationCanceledException -> observed <- true
     check observed "Caller cancellation must not be reported as a solver verdict."
-    printfn "PASS actual cvc5 proved/counterexample/unknown/error and cancellation boundaries"
+    printfn "PASS clef design-time receipts: proved/refuted/pending/undecided verbatim and cancellation boundaries"
+
+/// Composer #128: a tautological clause, x >= 0 || x < 0, holds without any
+/// premise. The editor's proof view shows clef's exact non-vacuity refusal,
+/// the per-clause receipt and the typed verdict, and no wording of its own.
+let tautologyProofViewChecks () =
+    let x = ResourceProof.Expr.Variable "x"
+    let zero = ResourceProof.Expr.Integer 0I
+    let ten = ResourceProof.Expr.Integer 10I
+    let projection conclusion : ResourceProof.Projection =
+        { Declarations = [ "x", ResourceProof.Sort.Integer ]
+          ParticipantRoles = [ "value", "x" ]
+          Premises = ResourceProof.Expr.And [ ResourceProof.Expr.LessOrEqual(zero, x); ResourceProof.Expr.LessOrEqual(x, ten) ]
+          Conclusion = conclusion
+          Alternatives = [] }
+    let info id statement : ObligationInfo =
+        { Id = id; Kind = "editor-clause-control"; Logic = "QF_LIA"; Statement = statement
+          Source = "tautology.clef:4:5"; Refs = []; Body = ObligationBody.CapacityPositive 1 }
+    let tautological = info "editor_tautology" "x >= 0 || x < 0"
+    let ordinary = info "editor_bounded" "0 <= x && x <= 10"
+    let laws =
+        Map.ofList [
+            tautological.Id, projection (ResourceProof.Expr.Or [ ResourceProof.Expr.LessOrEqual(zero, x); ResourceProof.Expr.LessThan(x, zero) ])
+            ordinary.Id, projection (ResourceProof.Expr.And [ ResourceProof.Expr.LessOrEqual(zero, x); ResourceProof.Expr.LessOrEqual(x, ten) ]) ]
+    let overrideProjection (ob: ObligationInfo) = laws.TryFind ob.Id
+    let run (ob: ObligationInfo) =
+        ProofReceipts.checkAsyncWith ProofReceipts.budget overrideProjection (viewOf ob) CancellationToken.None
+        |> fun work -> work.GetAwaiter().GetResult()
+
+    // Control: the same premises with falsifiable clauses prove.
+    let proved = run ordinary
+    equal "proved" proved.State
+    fromClef overrideProjection ordinary proved
+
+    let refused = run tautological
+    fromClef overrideProjection tautological refused
+    let clause = "(or (<= 0 x) (< x 0))"
+    let reason = sprintf "obligation editor_tautology (editor-clause-control) clause 0 is valid without premises: %s" clause
+    equal "vacuous" refused.State
+    equal (Some reason) refused.Detail
+    let receipt = refused.Receipt |> get
+    equal (Discharge.DesignTimeVerdict.ValidWithoutPremises(0, clause)) receipt.Verdict
+    equal [ Some 0, Some clause, "unsat" ] (receipt.NonVacuity |> List.map (fun row -> row.ClauseIndex, row.Clause, row.Verdict))
+    check (receipt.Premises.IsEmpty && receipt.Evidence.IsEmpty) "A vacuous clause must stop before premise and evidence queries."
+
+    // The proof view the language server returns for this obligation.
+    let field name value = Core.JsonEncoding.field name value
+    let wire = Lattice.Server.ProofView.obligation (viewOf tautological) refused
+    let status = field "status" wire
+    equal (JsonValue.String "vacuous") (field "state" status)
+    equal (JsonValue.String reason) (field "detail" status)
+    let verdict = field "verdict" status
+    equal (JsonValue.String "ValidWithoutPremises") (field "case" verdict)
+    equal (JsonValue.String clause) (field "clause" verdict)
+    equal (Core.JsonEncoding.integer 0) (field "clauseIndex" verdict)
+    match field "nonVacuity" wire with
+    | JsonValue.Array [ row ] ->
+        equal (JsonValue.String "psg-nonvacuity") (field "stage" row)
+        equal (Core.JsonEncoding.integer 0) (field "clauseIndex" row)
+        equal (JsonValue.String clause) (field "clause" row)
+        equal (JsonValue.String "unsat") (field "verdict" row)
+        equal (JsonValue.Array [ JsonValue.String "x" ]) (field "participantVariables" row)
+    | other -> failwith $"The proof view lost clef's per-clause receipt: {other}"
+    equal (JsonValue.Array []) (field "evidence" wire)
+    let provedWire = Lattice.Server.ProofView.obligation (viewOf ordinary) proved
+    equal JsonValue.Null (field "detail" (field "status" provedWire))
+    printfn "PASS tautological clause x >= 0 || x < 0 shows clef's exact non-vacuity refusal in the proof view"
 
 let foreignProofChecks () =
     let id value =
@@ -176,11 +295,14 @@ let foreignProofChecks () =
             PremisesSmtLib = premises
             Role = role
             TrustedBase = trusted
+            Obligation = info
         }
 
-    let run candidate =
-        ProofDispatch.checkAsync "cvc5" candidate CancellationToken.None
-        |> fun work -> work.GetAwaiter().GetResult()
+    // Every foreign verdict is clef's receipt; its detail is the compiler run's reason.
+    let run (candidate: ObligationView) =
+        let result = prove candidate
+        fromClef (fun _ -> None) candidate.Obligation result
+        result
 
     let ready = view model
     equal (Some "logical-coverage") ready.Role
@@ -199,7 +321,9 @@ let foreignProofChecks () =
     equal (JsonValue.String "issued-abi") (field "identity" ready.TrustedBase[1])
     let proved = run ready
     equal "proved" proved.State
-    check (proved.Detail.Contains("under the stated hypotheses")) "Conditional proof lost its trust qualification."
+    equal None proved.Detail
+    check (proved.Receipt |> Option.exists (fun receipt -> not receipt.Premises.IsEmpty && not receipt.NonVacuity.IsEmpty))
+        "A conditional proof lost clef's premise and per-clause receipts."
 
     equal
         "refuted"
@@ -268,45 +392,19 @@ let foreignProofChecks () =
 
     equal 1 missing.TrustedBase.Length
     equal "pending" (run missing).State
-    let mutable calls = 0
-
-    let collect child stdout stderr input token =
-        calls <- calls + 1
-        Composer.Hosting.ProcessLifetime.collectAsync child stdout stderr input token
-
-    let refused =
-        ProofDispatch.checkAsyncWithCollector collect "cvc5" { ready with PremisesSmtLib = None } CancellationToken.None
-        |> fun work -> work.GetAwaiter().GetResult()
-
-    equal "pending" refused.State
-    equal None refused.QueryHash
-    equal 0 calls
-
-    let undecided =
-        { ready with
-            PremisesSmtLib =
-                Some
-                    "(set-logic QF_LIA)\n(set-option :rlimit-per 1)\n(declare-const x Int)\n(assert (> x 0))\n(check-sat)"
-        }
-
-    equal "unknown" (run undecided).State
-
     printfn
-        "PASS compiler foreign metadata, conditional SAT-before-UNSAT, vacuous/refuted/unknown/Pending and missing-premise zero dispatch"
+        "PASS compiler foreign metadata and clef's conditional receipts: proved/refuted/vacuous/pending verbatim"
 
 let proofDispatchChecks () =
-    // Dispatch mechanics use an explicit ready query; source correspondence is
-    // established separately by the compiler-backed editor checks below.
-    let text = "(set-logic QF_LIA)\n(assert false)\n(check-sat)"
-    proofChecks
-        { Id = "editor_dispatch"; NodeId = 1; Kind = "dispatch-test"; Logic = "QF_LIA"
-          Statement = "dispatch test"; Source = "test"; Refs = []; Range = None; Premises = []
-          SmtLib = Some text; QueryHash = Some (Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes text)))
-          MissingPremises = []; PremisesSmtLib = None; Role = None; TrustedBase = [] }
+    // Receipt mechanics use a plain compiler obligation; source correspondence
+    // is established separately by the compiler-backed editor checks below.
+    proofChecks (viewOf { Id = "editor_dispatch"; Kind = "capacity-positive"; Logic = "QF_LIA"
+                          Statement = "dispatch test"; Source = "test"; Refs = []; Body = ObligationBody.CapacityPositive 2 })
+    tautologyProofViewChecks ()
     foreignProofChecks ()
     LifetimeChecks.run ()
 
-let dimensionalSolverChecks (template: ObligationView) =
+let dimensionalSolverChecks () =
     let basis owner name =
         Dimension.ofBase { Name = name; Module = [owner] }
     let m, s = basis "Units" "m", basis "Units" "s"
@@ -315,31 +413,30 @@ let dimensionalSolverChecks (template: ObligationView) =
     let quotient left right = Dimension.mul left (Dimension.inv right)
     let cases = [
         "quotient", DimensionalRule.Quotient, m, s, Some (quotient m s), "proved"
-        "corrupt quotient result", DimensionalRule.Quotient, m, s, Some m, "counterexample"
+        "corrupt quotient result", DimensionalRule.Quotient, m, s, Some m, "refuted"
         "product", DimensionalRule.Product, m, s, Some (Dimension.mul m s), "proved"
         "same dimension", DimensionalRule.SameDimension, m, m, Some m, "proved"
-        "incompatible operands", DimensionalRule.SameDimension, m, s, Some m, "counterexample"
-        "corrupt sum result", DimensionalRule.SameDimension, m, m, Some s, "counterexample"
+        "incompatible operands", DimensionalRule.SameDimension, m, s, Some m, "refuted"
+        "corrupt sum result", DimensionalRule.SameDimension, m, m, Some s, "refuted"
         "comparison", DimensionalRule.Comparison, m, m, None, "proved"
-        "incompatible comparison", DimensionalRule.Comparison, m, s, None, "counterexample"
+        "incompatible comparison", DimensionalRule.Comparison, m, s, None, "refuted"
         "formal measure variables", DimensionalRule.Quotient, u, v, Some (quotient u v), "proved"
-        "exchanged formal variables", DimensionalRule.Quotient, u, v, Some (quotient v u), "counterexample"
-        "module identity", DimensionalRule.Comparison, m, basis "Other" "m", None, "counterexample"
+        "exchanged formal variables", DimensionalRule.Quotient, u, v, Some (quotient v u), "refuted"
+        "module identity", DimensionalRule.Comparison, m, basis "Other" "m", None, "refuted"
         "cancellation", DimensionalRule.Quotient, m, m, Some (quotient m m), "proved"
-        "missing result", DimensionalRule.Quotient, m, s, None, "counterexample"
+        "missing result", DimensionalRule.Quotient, m, s, None, "refuted"
     ]
     for name, rule, left, right, result, expected in cases do
         let obligation: ObligationInfo =
             { Id = "dimensional_regression"; Kind = "dimension-regression"; Logic = "QF_LIA"
               Statement = name; Source = "dimensional solver regression"; Refs = []
               Body = ObligationBody.DimensionalRelation(rule, left, right, result) }
-        let query = Clef.Compiler.Nanopass.ObligationDischarge.smtLib [obligation]
-        let candidate = { template with SmtLib = Some query; QueryHash = Some (Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes query))) }
-        let actual = ProofDispatch.checkAsync "cvc5" candidate CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
+        let actual = prove (viewOf obligation)
+        fromClef (fun _ -> None) obligation actual
         check (actual.State = expected) $"{name}: expected {expected}, got {actual.State}"
     printfn "PASS dimensional cvc5 laws, corrupt results, formal variables and module identity"
 
-let realSolverChecks (template: ObligationView) =
+let realSolverChecks () =
     let rational text =
         match Clef.Compiler.NativeTypedTree.NativeTypes.ExactRational.tryParseDecimal text with
         | Ok value -> value
@@ -348,17 +445,16 @@ let realSolverChecks (template: ObligationView) =
     let roundedTenth = rational "0.1000000000000000055511151231257827021181583404541015625"
     for name, body, expected in [
         "exact decimal point", ObligationBody.RealLiteralRange(tenth, tenth, tenth), "proved"
-        "host rounding cannot replace source range", ObligationBody.RealLiteralRange(tenth, roundedTenth, roundedTenth), "counterexample"
+        "host rounding cannot replace source range", ObligationBody.RealLiteralRange(tenth, roundedTenth, roundedTenth), "refuted"
         "declared bounds cover point", ObligationBody.RealRepresentationCoverage(tenth, tenth, zero, one), "proved"
-        "declared capacity does not imply value fits", ObligationBody.RealRepresentationCoverage(rational "12", rational "12", zero, one), "counterexample"
-        "empty interval", ObligationBody.RealRepresentationCoverage(one, zero, zero, one), "counterexample"
+        "declared capacity does not imply value fits", ObligationBody.RealRepresentationCoverage(rational "12", rational "12", zero, one), "refuted"
+        "empty interval", ObligationBody.RealRepresentationCoverage(one, zero, zero, one), "refuted"
     ] do
         let obligation: ObligationInfo =
             { Id = "real_regression"; Kind = "real-regression"; Logic = "QF_LRA"
               Statement = name; Source = "real solver regression"; Refs = []; Body = body }
-        let query = Clef.Compiler.Nanopass.ObligationDischarge.smtLib [obligation]
-        let candidate = { template with SmtLib = Some query; QueryHash = Some (Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes query))) }
-        let actual = ProofDispatch.checkAsync "cvc5" candidate CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
+        let actual = prove (viewOf obligation)
+        fromClef (fun _ -> None) obligation actual
         check (actual.State = expected) $"{name}: expected {expected}, got {actual.State}"
     printfn "PASS exact source-real QF_LRA ranges and representation coverage, including false claims"
 
@@ -411,7 +507,7 @@ let main argv =
             premise.Range |> Option.exists (fun range -> range.FilePath = units && range.StartLine = 3)))
             "Application evidence lost the resolved speed definition in Units.clef."
         for obligation in dimensionProofs do
-            let result = ProofDispatch.checkAsync "cvc5" obligation CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
+            let result = prove obligation
             equal "proved" result.State
         let speed = session.TryHover(snapshot.Revision, mainFile, line, column) |> get
         equal "float<m> -> float<s> -> float<m / s>" speed.Type
@@ -433,14 +529,14 @@ let main argv =
     let first = session.CheckAsync(Map.empty).Result |> get
     equal [units; mainFile] (first.Sources |> List.map (fun file -> file.FilePath))
     let imported = successful first
-    dimensionalSolverChecks (first.Obligations |> List.find (fun ob -> ob.Kind = "dimension-quotient"))
+    dimensionalSolverChecks ()
     let realProofs = first.Obligations |> List.filter (fun ob -> ob.Kind = "real-literal-range")
     equal 3 realProofs.Length
     for obligation in realProofs do
         equal "QF_LRA" obligation.Logic
-        let actual = ProofDispatch.checkAsync "cvc5" obligation CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
+        let actual = prove obligation
         equal "proved" actual.State
-    realSolverChecks realProofs.Head
+    realSolverChecks ()
     let retained = sprintf "%A" first
     let withoutOpen = source.Replace("open Demo.Units", "// open Demo.Units")
     let pending = session.CheckAsync(Map.ofList [mainFile, withoutOpen])
@@ -514,7 +610,7 @@ let main _ =
     let prove (obligation: ObligationView) =
         equal "QF_LIA" obligation.Logic
         check (not obligation.Premises.IsEmpty) "Integer evidence lost its graph premises."
-        let verdict = ProofDispatch.checkAsync "cvc5" obligation CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
+        let verdict = prove obligation
         equal "proved" verdict.State
     let first = checkedSnapshot Map.empty
     for line in [5; 6] do
@@ -860,7 +956,7 @@ let main _ = ignore observed; 0
                     premise.Kind = kind && premise.Range |> Option.exists (fun span -> span.FilePath = file && span.StartLine = line))
             check (hasPremise "Binding" 2 && hasPremise "Binding" 3 && hasPremise "WhileLoop" 4 && hasPremise "Set" 5 && hasPremise "Set" 7)
                 $"The recurrence lost source premise navigation: {obligation.Premises}"
-            let verdict = ProofDispatch.checkAsync "cvc5" obligation CancellationToken.None |> fun task -> task.GetAwaiter().GetResult()
+            let verdict = prove obligation
             equal "proved" verdict.State
         obligations
     let first = checkedSnapshot source
@@ -1020,9 +1116,10 @@ let main _ = if message = "proof fixture" then 0 else 1
     for obligation in pending do
         check (not obligation.MissingPremises.IsEmpty) $"Pending obligation {obligation.Id} does not name its missing premises."
         check obligation.QueryHash.IsNone $"Pending obligation {obligation.Id} carries a query hash without a query."
-        let result = ProofDispatch.checkAsync "cvc5" obligation CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
-        equal "unavailable" result.State
+        let result = prove obligation
+        equal "pending" result.State
         equal None result.QueryHash
+        fromClef (fun _ -> None) obligation.Obligation result
     printfn "PASS compiler-authored obligations, pending numeric carriers and premise projections"
     proofChecks (queried |> List.find (fun obligation -> obligation.Kind = "storage-reservation"))
     foreignProofChecks ()
@@ -1097,7 +1194,7 @@ let inspectSample project =
             let column = text.IndexOf("velocity", StringComparison.Ordinal)
             if column >= 0 then printfn "Velocity at %s:%d: %A" source.FilePath (line + 1) (session.TryHover(snapshot.Revision, source.FilePath, line, column)))
     for obligation in snapshot.Obligations do
-        let result = ProofDispatch.checkAsync "cvc5" obligation CancellationToken.None |> fun work -> work.GetAwaiter().GetResult()
+        let result = prove obligation
         printfn "Obligation %s: %s (%d premises); solver=%s" obligation.Id obligation.Statement obligation.Premises.Length result.State
         equal "proved" result.State
     check snapshot.Failure.IsNone "Sample project load failed."
@@ -1114,6 +1211,7 @@ let main args =
             | [| "--live-capture"; server; evidence |] -> LiveCaptureChecks.run server evidence
             | [| "--sample"; project |] -> inspectSample project
             | [| "--proof-dispatch" |] -> proofDispatchChecks ()
+            | [| "--tautology" |] -> tautologyProofViewChecks ()
             | [| "--direct-captures" |] -> directCaptureChecks ()
             | [| "--closure-environments" |] -> closureEnvironmentChecks ()
             | [| "--lazy-captures" |] -> lazyCaptureChecks ()
@@ -1123,7 +1221,7 @@ let main args =
             | [| "--program-lifetime" |] -> programLifetimeChecks ()
             | [| "--string-encoding" |] -> StringEncodingChecks.run root
             | [||] -> checks ()
-            | _ -> failwith "Usage: CCS.Editor.Tests [--live-capture Lattice.Server.dll new-evidence-directory | --sample path.fidproj | --proof-dispatch | --direct-captures | --closure-environments | --lazy-captures | --sequence-applications | --loop-obligations | --call-effects | --program-lifetime | --string-encoding]"
+            | _ -> failwith "Usage: CCS.Editor.Tests [--live-capture Lattice.Server.dll new-evidence-directory | --sample path.fidproj | --proof-dispatch | --tautology | --direct-captures | --closure-environments | --lazy-captures | --sequence-applications | --loop-obligations | --call-effects | --program-lifetime | --string-encoding]"
             0
         with error -> eprintfn "%O" error; 1
     finally if Directory.Exists root then Directory.Delete(root, true)

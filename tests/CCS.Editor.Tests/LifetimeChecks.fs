@@ -165,41 +165,8 @@ let faultClassificationChecks () =
     else failures.Add $"retired faulted OCE: faulted={work.IsFaulted}; canceled={work.IsCanceled}; close={closed}"
     check (failures.Count = 0) (String.concat "\n" failures)
 
-let private actualSolverJoinsInput () =
-    use cancellation = new CancellationTokenSource()
-    let entered, release = signal<Process> (), signal<unit> ()
-    let query = "(set-logic QF_LIA)\n(assert false)\n(check-sat)"
-    let obligation: ObligationView =
-        { Id = "editor_input_join"; NodeId = 1; Kind = "dispatch-test"; Logic = "QF_LIA"
-          Statement = "dispatch lifetime test"; Source = "test"; Refs = []; Range = None; Premises = []
-          SmtLib = Some query; QueryHash = Some "editor_input_join"; MissingPremises = []
-          PremisesSmtLib = None; Role = None; TrustedBase = [] }
-    let collect (child: Process) stdout stderr (input: Task option) token = task {
-        // The production writer really ran. Keep its ownership boundary open
-        // independently of the child process and redirected output readers.
-        do! input.Value
-        let heldInput: Task = task { do! release.Task }
-        cancellation.Cancel()
-        let draining = Composer.Hosting.ProcessLifetime.collectAsync child stdout stderr (Some heldInput) token
-        entered.TrySetResult child |> ignore
-        return! draining
-    }
-    let work = ProofDispatch.checkAsyncWithCollector collect "cvc5" obligation cancellation.Token
-    try
-        let child = wait entered.Task
-        join (child.WaitForExitAsync(CancellationToken.None))
-        check child.HasExited "Cancelled solver must actually exit."
-        check (not work.IsCompleted) "Editor returned cancellation before the owned input task joined."
-    finally release.TrySetResult () |> ignore
-    let mutable observed = false
-    try wait work |> ignore
-    with :? OperationCanceledException -> observed <- true
-    check observed "After cleanup, caller cancellation must remain cancellation."
-    printfn "PASS actual editor cvc5 cancellation joins exit and retained input ownership"
-
 let run () =
     cacheInvalidationJoins ()
     replacementAndCancellation ()
     retiredFaultRemainsVisible ()
     faultClassificationChecks ()
-    actualSolverJoinsInput ()

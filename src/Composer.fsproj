@@ -35,6 +35,7 @@
       <Compile Include="Core/Types/WitnessArtifacts.fs" />
       <Compile Include="Core/ProofEvidenceJson.fs" />
       <Compile Include="Core/WitnessArtifacts.fs" />
+      <Compile Include="Core/ProofReuse.fs" />
       <Compile Include="Core/ProofDispatch.fs" />
       <Compile Include="Core/Types/Pipeline.fs" />
 
