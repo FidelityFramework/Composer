@@ -12,7 +12,9 @@ module NativeLibraries =
     let llvmCandidates explicitPath =
         match explicitPath with
         | Some path -> [path]
-        | None when OperatingSystem.IsWindows() -> ["LLVM-C.dll"; "LLVM.dll"]
+        | None when OperatingSystem.IsWindows() ->
+            (HostPlatform.toolchainRoots () |> List.map (fun root -> System.IO.Path.Combine(root, "llvm-23.1.3", "bin", "LLVM-C.dll")))
+            @ ["LLVM-C.dll"; "LLVM.dll"]
         | None -> ["libLLVM.so"]
 
     let private installed = System.Collections.Generic.HashSet<Assembly>()

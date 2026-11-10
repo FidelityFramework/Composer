@@ -47,6 +47,7 @@
     <Compile Include="BoundaryAbiTests.fs" />
     <Compile Include="LLVMIntrinsicWriteTests.fs" />
     <Compile Include="WritableStorageTests.fs" />
+    <Compile Include="LlvmHostStorageTests.fs" />
     <Compile Include="ProgramValuePatternTests.fs" />
     <Compile Include="ProgramSequencePatternTests.fs" />
     <Compile Include="SequenceBoundaryTests.fs" />

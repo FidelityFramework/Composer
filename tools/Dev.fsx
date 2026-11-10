@@ -74,6 +74,10 @@ try
     | ["bootstrap"] -> check true
     | ["check"] -> check false
     | ["proof-tools"] -> run "dotnet" ["fsi"; "../clef/tools/InstallSolver.fsx"]
+    | ["llvm-tools"; archive] -> run "dotnet" ["fsi"; "tools/InstallLlvm.fsx"; "--"; archive]
+    | ["llvm-tests"] ->
+        run "dotnet" ["fsi"; "tests/Infrastructure/LlvmToolingTests.fsx"]
+        run "dotnet" ["test"; "tests/Alex.Tests/Alex.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; "FullyQualifiedName~LlvmHostStorageTests"]
     | ["mlir-tools"; archive] -> run "dotnet" ["fsi"; "tools/InstallMlir.fsx"; "--"; archive]
     | ["mlir-build"; directory] -> run "dotnet" ["fsi"; "tools/MlirBuild.fsx"; "--"; directory]
     | ["mlir-tests"] ->
@@ -104,6 +108,7 @@ try
         run "dotnet" ["src/bin/Debug/net10.0/Composer.dll"; "doctor"; "--host-only"]
     | [] | ["--help"] ->
         printfn "Usage: dotnet fsi tools/Dev.fsx -- bootstrap|check|build|test|smoke|proof-tools|source-tools|source-tests|downstream|ccs-tests|harness"
+        printfn "LLVM: llvm-tools <official-tar.xz> | llvm-tests"
         printfn "MLIR: mlir-build <directory> | mlir-tools <reviewed-zip> | mlir-tests"
         printfn "Run from the Composer root so global.json selects the supported SDK. Bootstrap clones missing siblings only; existing checkouts are never reset or updated."
     | _ -> failwith "Unknown command. Use --help."

@@ -1,3 +1,4 @@
+#load "../../src/Composer.Hosting/HostPlatform.fs"
 #load "../../src/Composer.Hosting/NativeLibraries.fs"
 
 open System

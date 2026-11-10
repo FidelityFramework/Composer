@@ -14,7 +14,7 @@ try
             failwith "This MLIR package is for Windows x64. Linux keeps its separate reviewed manifest."
         if List.isEmpty WindowsNativeToolchain.manifest then failwith "No Windows MLIR package has been admitted."
         let destination = Path.Combine(HostPlatform.toolchainRoots () |> List.head, "mlir-22.1.8")
-        MlirPackage.install (Path.GetFullPath archive) destination WindowsNativeToolchain.manifest
+        MlirPackage.install (Path.GetFullPath archive) destination (WindowsNativeToolchain.manifest |> List.filter (fun tool -> tool.Directory = "mlir-22.1.8"))
         printfn "Verified Windows MLIR tools: %s" destination
     | [] | ["--help"] -> printfn "Usage: dotnet fsi tools/InstallMlir.fsx -- <reviewed-windows-mlir.zip>"
     | _ -> failwith "Expected a reviewed MLIR zip path."

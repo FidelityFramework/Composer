@@ -49,8 +49,9 @@ not proof of compatible bitcode or backend support.
 Host portability does not admit a new target. Linux ELF startup objects,
 loaders, sysroots and ABI checks belong to `BackEnd/LLVM`, selected by the
 project's target. Separate Linux and Windows manifests pin specific binaries.
-The Windows manifest admits MLIR host tools only; LLVM code generation and
-linking still have no reviewed Windows tool entries.
+The Windows manifest admits MLIR and LLVM host tools. LLVM can produce bitcode
+and relocatable objects; executable links still require the declared target's
+startup objects, sysroot and runtime.
 The managed host checks do not claim Windows executable/runtime support.
 
 On Windows, native executable discovery uses `.exe`, PATH uses `;`, and managed
@@ -125,9 +126,9 @@ finds these tools under `%LOCALAPPDATA%/Composer/toolchains/mlir-22.1.8/bin`.
 The tests cover package corruption, missing/changed tools, backend refusal,
 stock SMT export with real cvc5 sat/unsat calibration, and the three source
 proof-reuse cases. The existing project-session test additionally compiles a
-native executable: it now passes MLIR admission but is refused at the missing
-Windows `opt` manifest entry. That test remains unchanged and belongs to the
-next native compilation gate; it is not part of `mlir-tests`.
+native executable: with LLVM installed, it passes tool admission and reaches
+the cross-target Linux console sysroot/startup-object requirement. That test
+remains unchanged; it is not part of `mlir-tests`.
 
 To build tools for review, install Visual Studio C++ Build Tools with its
 CMake/Ninja component and Python 3 (required by upstream LLVM's build). Then:
@@ -147,3 +148,37 @@ source tree or build path can produce different executable hashes. Rebuilt
 binaries must be reviewed and pinned separately; building never updates the
 admission manifest or installs unreviewed outputs. See
 `tools/MLIR-WINDOWS.md` for the reviewed build's provenance and scope.
+
+## Windows LLVM prerequisite
+
+Download the official
+[LLVM 23.1.3 Windows x64 archive](https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.3/clang%2Bllvm-23.1.3-x86_64-pc-windows-msvc.tar.xz).
+Use the full archive, not the Windows installer:
+
+```text
+dotnet fsi tools/Dev.fsx -- llvm-tools C:/downloads/clang+llvm-23.1.3-x86_64-pc-windows-msvc.tar.xz
+dotnet fsi tools/Dev.fsx -- llvm-tests
+```
+
+The installer checks the archive SHA256
+`9ee6a2192fbb30c776415af529927f76ca6b5d1d55699bb1315f9878e610b5b8`,
+extracts only `opt.exe`, `llvm-dis.exe`, `ld.lld.exe`, `lld-link.exe`
+and `LLVM-C.dll`, then checks each file before publishing its staged
+installation under `%LOCALAPPDATA%/Composer/toolchains/llvm-23.1.3/bin`.
+It verifies existing installations and refuses changed files without overwriting
+them. It requires Windows x64 and Windows' `tar`; it does not modify PATH.
+The official binaries require the Microsoft Visual C++ runtime.
+
+Composer prefers the installed C API DLL. An explicit `COMPOSER_LLVM_LIBRARY`
+override remains exact and does not fall back to this installation.
+Storage realization checks the DLL's version against the admitted optimizer.
+The executable hashes are pinned in `NativeToolchain.Windows.fs`; the C API
+hash is pinned by `InstallLlvm.fsx`. Linux pins are unchanged.
+
+`llvm-tests` checks admission, missing overrides, altered executable rejection,
+bitcode roundtrip and ThinLTO summaries, direct LLD generation of a relocatable
+ELF object, and Composer's C API storage realization through a non-ASCII path.
+This establishes host compilation prerequisites without running target code or
+using a Clang driver for Composer IR. The project-session proof test still
+requires a Linux target sysroot/startup objects on Windows; Windows console
+startup, linker recipes, ABI and runtime support remain separate work.

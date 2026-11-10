@@ -29,7 +29,8 @@ try
         equal "route Windows executable spelling" "opt" (HostPlatform.toolName "OPT.EXE")
         require "Windows path equality" (HostPlatform.samePath binary (binary.ToUpperInvariant()))
         require "no Linux mount roots on Windows" (HostPlatform.toolchainRoots () |> List.forall (fun path -> not (path.Contains("/mnt/apps"))))
-        equal "Windows LLVM C API" ["LLVM-C.dll"; "LLVM.dll"] (NativeLibraries.llvmCandidates None)
+        require "Installed Windows LLVM C API is preferred"
+            ((NativeLibraries.llvmCandidates None).Head = Path.Combine(HostPlatform.toolchainRoots () |> List.head, "llvm-23.1.3", "bin", "LLVM-C.dll"))
     let owner = ManagedTools.create()
     try
         let output = Tool.runSynchronously owner (ToolRequest.create "dotnet" ["--version"]) |> Result.defaultWith failwith
@@ -41,9 +42,8 @@ try
         if OperatingSystem.IsWindows() then
             require "exe driver cannot bypass refusal" (Result.isError (bound.Start (ToolRequest.create "CLANG.EXE" [])))
             require "exe tool cannot bypass manifest" (Result.isError (bound.Start (ToolRequest.create "OPT.EXE" [])))
-            match NativeToolchain.verify owner None ["opt"] with
-            | Error error -> require "no Linux hashes on Windows" (error.Contains "manifest has no entry for opt")
-            | Ok _ -> failwith "Windows accepted the Linux native manifest"
+            let optimizer = NativeToolchain.manifest |> List.find (fun tool -> tool.Name = "opt")
+            require "Windows has its own optimizer checksum" (optimizer.Sha256 <> (LinuxNativeToolchain.manifest |> List.find (fun tool -> tool.Name = "opt")).Sha256)
         let fixture = Path.Combine(directory, "argument fixture.fsx")
         File.WriteAllText(fixture, "printfn \"%s\" (fsi.CommandLineArgs |> Array.skip 1 |> String.concat \"|\")\neprintfn \"fixture stderr\"\nexit 23\n")
         let result = Tool.runSynchronously owner (ToolRequest.create "dotnet" ["fsi"; fixture; "--"; "a b"; "quoted \"value\""]) |> Result.defaultWith failwith
