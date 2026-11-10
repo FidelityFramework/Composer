@@ -11,6 +11,7 @@ type DoctorArgs =
     | Verbose
     | Quick
     | Fix_Hints
+    | Host_Only
 with
     interface IArgParserTemplate with
         member this.Usage =
@@ -18,9 +19,10 @@ with
             | Verbose -> "Show detailed information about each component"
             | Quick -> "Perform only essential checks"
             | Fix_Hints -> "Show installation commands for missing components"
+            | Host_Only -> "Report managed host readiness without requiring native backend tools"
 
 /// Runs the doctor command to diagnose toolchain issues
-let doctor (args: ParseResults<DoctorArgs>) =
+let private doctorNative (args: ParseResults<DoctorArgs>) =
     let verbose = args.Contains Verbose
     let quick = args.Contains Quick
     let showHints = args.Contains Fix_Hints || not quick
@@ -52,7 +54,7 @@ let doctor (args: ParseResults<DoctorArgs>) =
     match ToolchainVerification.verifyToolchain verbose with
     | Success () ->
         printfn ""
-        printfn "✓ All checks passed! Composer is ready to compile."
+        printfn "Backend executables found. Target admission, pinned-tool verification and runtime inputs are checked separately."
         
         if verbose then
             printfn ""
@@ -86,19 +88,17 @@ let doctor (args: ParseResults<DoctorArgs>) =
                 | DependencyResolutionError(symbol, message) ->
                     printfn "  - Dependency '%s': %s" symbol message)
         
-        // If on Windows with MSYS2, give specific guidance
-        if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then
-            match Environment.GetEnvironmentVariable("MSYSTEM") with
-            | "MSYS" ->
-                printfn ""
-                printfn "IMPORTANT: You're in the MSYS environment, which is not suitable"
-                printfn "for building native Windows executables. Please use MINGW64 instead:"
-                printfn "  1. Close this terminal"
-                printfn "  2. Open 'MSYS2 MINGW64' from the Start Menu"
-                printfn "  3. Run 'composer doctor' again"
-            | _ -> ()
-        
         1 // Error exit code
+
+let doctor (args: ParseResults<DoctorArgs>) =
+    if args.Contains Host_Only then
+        printfn "Composer managed host is running."
+        printfn "OS: %s" RuntimeInformation.OSDescription
+        printfn "Runtime: %s" RuntimeInformation.FrameworkDescription
+        printfn "Run dotnet fsi tools/Dev.fsx -- test in the source checkout for process and library checks."
+        printfn "Native backend tools and target executable/runtime support are not checked by --host-only."
+        0
+    else doctorNative args
 
 /// Provides a quick check that can be called from other commands
 let quickCheck() : bool =

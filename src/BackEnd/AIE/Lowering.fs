@@ -38,7 +38,7 @@ let private resolveTool (toolchainRoot: string) (envVar: string) (name: string) 
         if File.Exists(envPath) then Ok envPath
         else Error (sprintf "backend (AIE) tool selection %s=%s names no file; it is not replaced by the toolchain or PATH '%s'" envVar envPath name)
     else
-        let inBin = Path.Combine(toolchainRoot, "bin", name)
+        let inBin = Path.Combine(toolchainRoot, "bin", Composer.Hosting.HostPlatform.executableName name)
         if File.Exists(inBin) then Ok inBin
         else Ok name // no selection and no toolchain copy: resolved by PATH
 

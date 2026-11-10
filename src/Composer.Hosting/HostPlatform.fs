@@ -5,12 +5,20 @@ open System.IO
 
 /// Host paths never select a Clef target or its runtime/ABI.
 module HostPlatform =
-    let executableName (name: string) = name
+    let executableName (name: string) =
+        if OperatingSystem.IsWindows() && not (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) then name + ".exe"
+        else name
 
-    let toolName (path: string) = Path.GetFileName path
+    let toolName (path: string) =
+        let name = Path.GetFileName path
+        if OperatingSystem.IsWindows() then
+            let name = if name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) then name.Substring(0, name.Length - 4) else name
+            name.ToLowerInvariant()
+        else name
 
     let samePath left right =
-        String.Equals(Path.GetFullPath left, Path.GetFullPath right, StringComparison.Ordinal)
+        String.Equals(Path.GetFullPath left, Path.GetFullPath right,
+                      if OperatingSystem.IsWindows() then StringComparison.OrdinalIgnoreCase else StringComparison.Ordinal)
 
     let pathDirectories (value: string) =
         if String.IsNullOrEmpty value then []
@@ -22,9 +30,14 @@ module HostPlatform =
         |> List.tryFind File.Exists
 
     let toolchainRoots () =
-        let home = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
-        Path.Combine(home, ".local", "toolchains") ::
-            (["one"; "two"; "three"] |> List.map (fun node -> Path.Combine("/mnt/apps", "gpu-" + node, "toolchains")))
+        if OperatingSystem.IsWindows() then
+            [Path.Combine(Environment.GetFolderPath Environment.SpecialFolder.LocalApplicationData, "Composer", "toolchains")]
+        else
+            let home = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
+            [ yield Path.Combine(home, ".local", "toolchains")
+              if OperatingSystem.IsLinux() then
+                  for node in ["one"; "two"; "three"] do
+                      yield Path.Combine("/mnt/apps", "gpu-" + node, "toolchains") ]
 
     let toolchainCandidates overrideDirectory directory name =
         let name = executableName name

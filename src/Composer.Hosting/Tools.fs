@@ -308,9 +308,13 @@ module NativeToolchain =
                             if actual <> tool.Sha256 then Error (sprintf "Toolchain sha256 mismatch for %s: expected %s, got %s" name tool.Sha256 actual)
                             else Ok { Name = name; Path = path; Version = tool.Version; Sha256 = actual }
                         with error -> Error (sprintf "Toolchain sha256 check failed for %s: %s" name error.Message)
-        names
-        |> List.fold (fun state name -> state |> Result.bind (fun tools -> check name |> Result.map (fun tool -> tool :: tools))) (Ok [])
-        |> Result.map (fun tools -> { ManifestSha256 = identity; Tools = List.rev tools })
+        let admittedNames =
+            if OperatingSystem.IsLinux() && Runtime.InteropServices.RuntimeInformation.OSArchitecture = Runtime.InteropServices.Architecture.X64 then Ok names
+            else Error "Native artifact verification currently has a manifest only for Linux x64. Managed Composer tooling is available; this host needs a separately reviewed native-tool manifest."
+        admittedNames |> Result.bind (fun names ->
+            names
+            |> List.fold (fun state name -> state |> Result.bind (fun tools -> check name |> Result.map (fun tool -> tool :: tools))) (Ok [])
+            |> Result.map (fun tools -> { ManifestSha256 = identity; Tools = List.rev tools }))
 
     /// One controlled tool directory for a gate's negative controls.
     let overrideVariable = "COMPOSER_NATIVE_TOOLCHAIN_DIR"

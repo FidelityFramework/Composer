@@ -29,7 +29,7 @@ let armToolDirectory configured =
     | Some path -> Path.GetFullPath path
     | None ->
         (environment "PATH" |> Option.defaultValue "").Split(Path.PathSeparator)
-        |> Array.tryFind (fun p -> File.Exists(Path.Combine(p, "arm-none-eabi-as")))
+        |> Array.tryFind (fun p -> File.Exists(Path.Combine(p, Composer.Hosting.HostPlatform.executableName "arm-none-eabi-as")))
         |> Option.defaultWith (fun () ->
             failwith "backend (MCU Cortex-M) did not receive an ARM GNU binutils selection: declare embedded.tool_directory, set COMPOSER_ARM_GNU_BIN, or put arm-none-eabi-as on PATH")
 

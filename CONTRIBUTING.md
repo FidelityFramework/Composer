@@ -49,6 +49,24 @@ project's target. The native-tool manifest pins specific Linux binaries;
 Windows needs separately reviewed hashes before running those artifact gates.
 The managed host checks do not claim Windows executable/runtime support.
 
+On Windows, native executable discovery uses `.exe`, PATH uses `;`, and managed
+toolchain installations are searched under `%LOCALAPPDATA%/Composer/toolchains`.
+No Linux `/mnt/apps` roots are searched. The LLVM C API loader tries `LLVM-C.dll`
+then `LLVM.dll`; `COMPOSER_LLVM_LIBRARY` can select a specific compatible library.
+This does not install LLVM or certify its exports/version.
+
+After building, `dotnet src/bin/Debug/net10.0/Composer.dll doctor --host-only`
+reports the running managed host without requiring LLVM or MSYS2. Use `doctor`
+without that flag to inspect native backend executables. Neither result admits
+a Windows output target. The pinned native artifact gate currently supports
+Linux x64 only and reports that explicitly on other hosts.
+
+Known upstream checkout issue: clef currently tracks both `NuGet.config` and
+`nuget.config`. Windows reports a case collision; the lowercase version contains
+the required `vendor/Fidelity.FSharp.Incremental` feed. The tested checkout
+retained that feed and restored successfully. Do not arbitrarily remove either
+file as a bootstrap step; canonicalizing it is a clef-owned follow-up.
+
 The regression runner and native/compiler suites include Linux process-group,
 shell and native-artifact tests. Run those in their supported Linux environment;
 do not interpret the managed `test` command as their replacement.

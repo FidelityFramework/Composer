@@ -31,3 +31,7 @@ Missing/empty PATH; executable paths with spaces; explicit overrides must not fa
 - Initial Windows build selected SDK 11 preview and failed NU1605. Pinning SDK 10 is a prerequisite, not a package downgrade workaround.
 - clef tracks both NuGet.config and nuget.config; Windows cannot represent both. Record and resolve at its owning repository if it blocks bootstrap.
 - SSH port 2222 timed out before authentication. Browser inventory exposes no connected Chrome tab surface; local publication files remain the guaranteed fallback.
+- PR 1 Windows and WSL full managed build/help smoke passed. Both report the pre-existing XtensaImage.fs FS0025 warning; WSL clean parser generation also reports existing grammar conflicts.
+- PR 2 adds Windows suffix/case/install-root policy, LLVM-C.dll selection, guarded native-manifest rejection, MCU/AIE lookup and doctor --host-only. Native resolver tests call a real OS function through the shared resolver, including an explicit missing-library negative control.
+- Considered Partas.Build 0.8.2 from the supplied feed and its execution/hosting docs. Kept the small bootstrap BCL-only to avoid another restore dependency before workspace setup. Child exit status is checked explicitly; this decision does not prescribe the future build CLI framework.
+- Browser control refused the Windows Chrome session because its URL could not be verified. No browser mutation was performed; use prepared publication artifacts.

@@ -196,7 +196,7 @@ let verifyToolchain (verbose: bool) : DiagnosticResult<unit> =
             | Some (env, rootPath, pathDirs) -> 
                 sprintf "Windows (MSYS2 %s at %s)" env rootPath
             | None -> 
-                "Windows (native - consider using MSYS2)"
+                "Windows (native host)"
         elif RuntimeInformation.IsOSPlatform(OSPlatform.Linux) then
             "Linux"
         elif RuntimeInformation.IsOSPlatform(OSPlatform.OSX) then
@@ -207,18 +207,6 @@ let verifyToolchain (verbose: bool) : DiagnosticResult<unit> =
     printfn "Platform: %s" platform
     printfn "Runtime: %s" (RuntimeInformation.FrameworkDescription)
     printfn ""
-    
-    // Check MSYS2 environment first on Windows
-    if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then
-        match ComponentChecking.checkMSYS2Environment() with
-        | Found msg ->
-            printfn "✓ MSYS2 Environment: %s" msg
-        | Missing hint ->
-            printfn "⚠ MSYS2 Environment: %s" hint
-            printfn "  For optimal compatibility, use MSYS2 MINGW64 terminal"
-        | Error msg ->
-            printfn "✗ MSYS2 Environment: %s" msg
-        printfn ""
     
     // Get platform-specific requirements
     let requirements = 
@@ -290,15 +278,13 @@ let verifyToolchain (verbose: bool) : DiagnosticResult<unit> =
         printfn "Please install the missing components before using Composer."
         if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then
             printfn ""
-            printfn "Quick setup for Windows:"
-            printfn "1. Install MSYS2 from https://www.msys2.org/"
-            printfn "2. Open 'MSYS2 MINGW64' terminal"
-            printfn "3. Run: pacman -S mingw-w64-x86_64-gcc mingw-w64-x86_64-llvm"
-            printfn "4. Run: composer doctor"
+            printfn "For managed contributor tooling: dotnet fsi tools/Dev.fsx -- smoke"
+            printfn "For backend checks, install host-native LLVM/LLD tools on PATH."
+            printfn "MSYS2 is optional. Windows target/runtime support is separate from host tooling."
         Failure [InternalError("toolchain", "Missing required toolchain components", None)]
     elif hasWarnings then
         printfn "All required components found!"
-        printfn "Some optional components are missing but compilation should work."
+        printfn "Some optional components are missing. Target and pinned-tool admission are checked separately."
         Success ()
     else
         printfn "All components found!"

@@ -39,6 +39,8 @@ let build () =
 let test () =
     run "dotnet" ["fsi"; "tests/Infrastructure/HostToolingTests.fsx"]
     run "dotnet" ["fsi"; "tests/Infrastructure/StorageResolverTests.fsx"]
+    run "dotnet" ["fsi"; "tests/Infrastructure/NativeLibraryTests.fsx"]
+    run "dotnet" ["fsi"; "tests/Infrastructure/NativeLibraryTests.fsx"; "--"; "--missing"]
 
 try
     match fsi.CommandLineArgs |> Array.skip 1 |> Array.toList with
@@ -50,6 +52,8 @@ try
         build ()
         test ()
         run "dotnet" ["src/bin/Debug/net10.0/Composer.dll"; "--help"]
+        run "dotnet" ["src/bin/Debug/net10.0/Composer.dll"; "--version"]
+        run "dotnet" ["src/bin/Debug/net10.0/Composer.dll"; "doctor"; "--host-only"]
     | [] | ["--help"] ->
         printfn "Usage: dotnet fsi tools/Dev.fsx -- bootstrap|check|build|test|smoke"
         printfn "Run from the Composer root so global.json selects the supported SDK. Bootstrap clones missing siblings only; existing checkouts are never reset or updated."

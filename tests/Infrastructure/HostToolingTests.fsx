@@ -21,6 +21,13 @@ try
     equal "path separator" [directory; "other"] (HostPlatform.pathDirectories (directory + string Path.PathSeparator + "other"))
     equal "explicit LLVM override stays exact" [Path.Combine(directory, "missing-library")]
         (NativeLibraries.llvmCandidates (Some(Path.Combine(directory, "missing-library"))))
+    if OperatingSystem.IsWindows() then
+        equal "Windows executable suffix" "opt.exe" (HostPlatform.executableName "opt")
+        equal "no doubled suffix" "OPT.EXE" (HostPlatform.executableName "OPT.EXE")
+        equal "route Windows executable spelling" "opt" (HostPlatform.toolName "OPT.EXE")
+        require "Windows path equality" (HostPlatform.samePath binary (binary.ToUpperInvariant()))
+        require "no Linux mount roots on Windows" (HostPlatform.toolchainRoots () |> List.forall (fun path -> not (path.Contains("/mnt/apps"))))
+        equal "Windows LLVM C API" ["LLVM-C.dll"; "LLVM.dll"] (NativeLibraries.llvmCandidates None)
     let owner = ManagedTools.create()
     try
         let output = Tool.runSynchronously owner (ToolRequest.create "dotnet" ["--version"]) |> Result.defaultWith failwith
@@ -29,6 +36,18 @@ try
         let bound = NativeToolchain.bind { ManifestSha256 = "test"; Tools = [] } ignore owner
         require "unverified optimizer refused" (Result.isError (bound.Start (ToolRequest.create "opt" [])))
         require "compiler driver refused" (Result.isError (bound.Start (ToolRequest.create "clang" [])))
+        if OperatingSystem.IsWindows() then
+            require "exe driver cannot bypass refusal" (Result.isError (bound.Start (ToolRequest.create "CLANG.EXE" [])))
+            require "exe tool cannot bypass manifest" (Result.isError (bound.Start (ToolRequest.create "OPT.EXE" [])))
+            match NativeToolchain.verify owner None ["opt"] with
+            | Error error -> require "no Linux hashes on Windows" (error.Contains "manifest only for Linux x64")
+            | Ok _ -> failwith "Windows accepted the Linux native manifest"
+        let fixture = Path.Combine(directory, "argument fixture.fsx")
+        File.WriteAllText(fixture, "printfn \"%s\" (fsi.CommandLineArgs |> Array.skip 1 |> String.concat \"|\")\neprintfn \"fixture stderr\"\nexit 23\n")
+        let result = Tool.runSynchronously owner (ToolRequest.create "dotnet" ["fsi"; fixture; "--"; "a b"; "quoted \"value\""]) |> Result.defaultWith failwith
+        equal "child exit code retained" 23 result.ExitCode
+        equal "argument boundaries retained" "a b|quoted \"value\"" (result.StandardOutput.Trim())
+        require "stderr drained" (result.StandardError.Contains "fixture stderr")
     finally
         owner.Seal()
         owner.RetireAsync() |> Async.RunSynchronously |> Result.defaultWith failwith
