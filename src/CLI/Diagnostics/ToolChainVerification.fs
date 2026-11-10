@@ -69,12 +69,8 @@ module CommandDetection =
     
     /// Comprehensive command search with multiple execution strategies
     let checkCommandAvailability (command: string) (args: string) : ComponentStatus =
-        let commandVariants = 
-            if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then
-                [command; command + ".exe"]
-            else
-                [command]
-        
+        let commandVariants = [Composer.Hosting.HostPlatform.executableName command]
+
         let tryExecuteCommand (cmd: string) (arguments: string) : bool * string =
             try
                 let request =
@@ -96,16 +92,11 @@ module CommandDetection =
             | ex -> (false, ex.Message)
         
         let tryFindInPath (cmd: string) : bool =
-            try
-                let pathDirs = 
-                    Environment.GetEnvironmentVariable("PATH").Split(';')
-                    |> Array.filter (not << String.IsNullOrWhiteSpace)
-                
-                pathDirs |> Array.exists (fun dir ->
-                    let fullPath = Path.Combine(dir, cmd)
-                    File.Exists(fullPath))
-            with _ -> false
-        
+            Environment.GetEnvironmentVariable "PATH"
+            |> Composer.Hosting.HostPlatform.pathDirectories
+            |> fun directories -> Composer.Hosting.HostPlatform.tryFindInDirectories directories cmd
+            |> Option.isSome
+
         let rec tryCommands variants =
             match variants with
             | [] -> Error "Command not found"

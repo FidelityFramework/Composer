@@ -268,17 +268,11 @@ module NativeToolchain =
     open System.Security.Cryptography
     open System.Text
 
-    type Specification = { Name: string; Version: string; Sha256: string; Directory: string }
+    type Specification = LinuxNativeToolchain.Specification
     type VerifiedTool = { Name: string; Path: string; Version: string; Sha256: string }
     type Receipt = { ManifestSha256: string; Tools: VerifiedTool list }
 
-    let manifest = [
-        { Name = "opt"; Version = "23.1.3"; Sha256 = "8d1896089e1c694d93f81a1d30f13cce2ff4c82dab9fc01e72a54a02f634ef01"; Directory = "llvm-23.1.3" }
-        { Name = "ld.lld"; Version = "23.1.3"; Sha256 = "1bb1fd7c5ad0b108384da843887f4a5f5a7dd1e41ce0ddb5ae139cffb98988ae"; Directory = "llvm-23.1.3" }
-        { Name = "llvm-dis"; Version = "23.1.3"; Sha256 = "52a2775dd1e203a83420ea879111222f3aa6162c100e2039729c73b7d8f662a5"; Directory = "llvm-23.1.3" }
-        { Name = "mlir-opt"; Version = "22.1.8"; Sha256 = "45092a31bf61175e2917ce59e12e71f8e287a73bb6bb241142b362f2c1e03850"; Directory = "mlir-22.1.8" }
-        { Name = "mlir-translate"; Version = "22.1.8"; Sha256 = "d7b45c78ebde8830f3951f5f7845b9c584d33dcafebc93aafdc32ae53168fb65"; Directory = "mlir-22.1.8" }
-    ]
+    let manifest = LinuxNativeToolchain.manifest
 
     let private digest bytes = SHA256.HashData(bytes: byte array) |> Convert.ToHexString |> _.ToLowerInvariant()
 
@@ -290,16 +284,7 @@ module NativeToolchain =
         |> fun text -> Encoding.UTF8.GetBytes(text + "\n") |> digest
 
     let private candidates overrideDirectory (tool: Specification) =
-        match overrideDirectory with
-        | Some directory -> [Path.Combine(directory, tool.Name)]
-        | None ->
-            let home = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
-            let roots =
-                Path.Combine(home, ".local", "toolchains") ::
-                (["one"; "two"; "three"] |> List.map (fun node -> Path.Combine("/mnt/apps", "gpu-" + node, "toolchains")))
-            let parity = roots |> List.map (fun root -> Path.Combine(root, tool.Directory, "bin", tool.Name))
-            let path = Environment.GetEnvironmentVariable "PATH" |> Option.ofObj |> Option.defaultValue ""
-            parity @ (path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries) |> Array.map (fun directory -> Path.Combine(directory, tool.Name)) |> Array.toList)
+        HostPlatform.toolchainCandidates overrideDirectory tool.Directory tool.Name
 
     let verify owner overrideDirectory names =
         let check name =
@@ -344,13 +329,13 @@ module NativeToolchain =
     /// process starts. Other executables (proof tools) pass through unchanged.
     let rec bind (receipt: Receipt) (record: VerifiedTool -> unit) (owner: ToolOwner) : ToolOwner =
         let admit (request: ToolRequest) =
-            let name = Path.GetFileName request.Executable
+            let name = HostPlatform.toolName request.Executable
             if refused.Contains name then Error ("Native tool refused by the LLVM-family route: " + name)
             elif not (pinned.Contains name) then Ok request
             else
                 match receipt.Tools |> List.tryFind (fun tool -> tool.Name = name) with
                 | None -> Error ("Native tool is not verified for this gate: " + name)
-                | Some tool when Path.IsPathRooted request.Executable && Path.GetFullPath request.Executable <> tool.Path ->
+                | Some tool when Path.IsPathRooted request.Executable && not (HostPlatform.samePath request.Executable tool.Path) ->
                     Error (sprintf "Native tool %s is not its verified path %s" request.Executable tool.Path)
                 | Some tool ->
                     record tool

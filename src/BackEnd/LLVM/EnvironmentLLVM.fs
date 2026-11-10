@@ -61,7 +61,7 @@ type Image = {
 
 module private C =
     [<Literal>]
-    let Library = "libLLVM.so"
+    let Library = Composer.Hosting.NativeLibraries.Llvm
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMContextCreate()
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
@@ -275,6 +275,7 @@ module LinkInputSet =
 let private observeModule (requested: Lowering.ResourceCarrier list) path : Result<Image * Set<string>, string> =
     try
         let before = hash path
+        Composer.Hosting.NativeLibraries.registerLlvm typeof<Image>.Assembly
         let context = C.LLVMContextCreate()
         if context = 0n then invalidOp "Cannot create LLVM observation context."
         let mutable buffer, llvmModule, error = 0n, 0n, 0n

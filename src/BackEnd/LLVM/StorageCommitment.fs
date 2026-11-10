@@ -56,7 +56,7 @@ let plan (triple: string) (globals: (string * ProgramStorageEntry) list) =
 
 module private LLVM =
     [<Literal>]
-    let Library = "libLLVM.so"
+    let Library = Composer.Hosting.NativeLibraries.Llvm
     [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
     extern nativeint LLVMContextCreate()
     [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
@@ -133,6 +133,7 @@ module private LLVM =
 let realizeBitcodeWithOwnedObjects owner (path: string) (plans: RegionPlan list) (pool: StaticStringPool option) (immutable: (string * MemoryArrayLiteralWitness) list) =
     if plans.IsEmpty && pool.IsNone && immutable.IsEmpty then Ok () else
     try
+        Composer.Hosting.NativeLibraries.registerLlvm typeof<RegionPlan>.Assembly
         let mutable major, minor, patch = 0u, 0u, 0u
         LLVM.LLVMGetVersion(&major, &minor, &patch)
         let version = Composer.Hosting.Tool.runSynchronously owner (Composer.Hosting.ToolRequest.create "opt" ["--version"]) |> Result.defaultWith failwith
