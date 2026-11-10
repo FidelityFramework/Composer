@@ -24,7 +24,7 @@ let admit (input: BackEndInput) (context: BackEndContext) =
         match revision.Nodes[startup.EntryLambda].Kind with
         | SemanticKind.Lambda([(_, _, formal)], _, [], _, _) when revision.Emission.Callable.UnitNodes.Contains formal -> ()
         | _ -> invalidOp "Windows source ABI requires a no-argument unit entry; use let main ()"
-        require (startup.Symbol = "main" && startup.Initializers.IsEmpty && startup.ValueBindings.IsEmpty) "Windows source ABI requires scalar startup without module storage"
+        require (startup.Symbol = "main") "Windows source ABI requires the source-owned main startup"
         match input.Operations |> List.collect (Core.WitnessArtifacts.flatten >> Seq.toList)
               |> List.choose (function FuncOp(FuncDef("main", parameters, results, _, _)) -> Some(parameters, results) | _ -> None) with
         | [([(_, TInt(IntWidth 32))], [TInt(IntWidth 64)])] -> ()
@@ -89,14 +89,20 @@ let observe path =
         Ok { InputSha256 = image.Sha256; SourceBitcodeSha256 = snd program; StartupBitcodeSha256 = snd runtime }
     with error -> Error("Windows ABI observation: " + error.Message)
 
-let compile owner observer llvmPath output libraries options cpu =
+let compileOwned owner observer llvmPath output libraries options cpu storage pool =
     try
         let runtimePath = Path.ChangeExtension(llvmPath, ".windows-startup.ll")
         File.WriteAllText(runtimePath, startupLlvm)
-        let inputs = [llvmPath; runtimePath] |> List.map (fun path -> Codegen.realizeBitcode owner path WindowsLink.target [] None [] |> need)
+        let plans = WindowsStorage.plan storage |> need
+        let inputs =
+            [ Codegen.realizeBitcode owner llvmPath WindowsLink.target plans pool [] |> need
+              Codegen.realizeBitcode owner runtimePath WindowsLink.target [] None [] |> need ]
         Codegen.linkBitcode owner observer
             { Bitcode = inputs; Output = output; Target = WindowsLink.target; Mode = Core.Types.Dialects.Console
               Libraries = libraries; Options = options; Cpu = cpu; Cache = None
-              InputSet = Path.ChangeExtension(llvmPath, ".windows-inputs"); StorageScript = Path.ChangeExtension(llvmPath, ".storage.ld") } []
+              InputSet = Path.ChangeExtension(llvmPath, ".windows-inputs"); StorageScript = Path.ChangeExtension(llvmPath, ".storage.ld") } storage
         |> Result.map ignore
     with error -> Error("Windows source link: " + error.Message)
+
+let compile owner observer llvmPath output libraries options cpu =
+    compileOwned owner observer llvmPath output libraries options cpu [] None

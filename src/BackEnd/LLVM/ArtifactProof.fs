@@ -35,6 +35,7 @@ type private Claim =
     | Borrow of WriteOrigin list
     | Environment of ObligationInfo
     | CallableCell of ObligationInfo
+    | ProgramScalar of ObligationInfo
     | Snapshot of ObligationInfo
 
 type Plan = private {
@@ -289,12 +290,14 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         // (EnvironmentArtifacts.writableOwner); an unclaimed entry, or an owner whose
         // correspondence produced no plan, refuses the artifact.
         let cellEntries = EnvironmentArtifacts.callableCellEntries callableCells
+        let scalars = ScalarStorageArtifacts.prepare input
+        let scalarClaims = scalars |> List.collect _.Claims
         let writableAdmitted (symbol, entry) =
             match EnvironmentArtifacts.writableOwner graph entry with
             | EnvironmentArtifacts.NativeEntryStorage -> nativeEntry.IsSome
             | EnvironmentArtifacts.ClosedEnvironment -> environment.IsSome
             | EnvironmentArtifacts.ProgramCallableCell -> List.contains (symbol, entry) cellEntries
-            | EnvironmentArtifacts.Unclaimed -> false
+            | EnvironmentArtifacts.Unclaimed -> scalars |> List.exists (fun plan -> plan.Symbol = symbol && plan.Entry = entry)
         let writableClaimed = input.WritableStorage |> List.forall writableAdmitted
         require writableClaimed "Unsupported artifact family: writable program storage"
         require (storage.Lazies.IsEmpty && storage.Sequences.IsEmpty && (storage.ProgramStorage.Entries.IsEmpty || (writableClaimed && not input.WritableStorage.IsEmpty)))
@@ -437,6 +440,34 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let usedViews = boundary.IntrinsicWrites.Values |> Seq.map _.Buffer |> Set.ofSeq
         require (usedViews=Set.ofSeq boundary.ByteViews.Keys) "Unsupported required artifact family: byte views used outside bounded writes"
         let usedCounts = boundary.IntrinsicWrites.Values |> Seq.map _.Count |> Set.ofSeq
+        let poolCounts = boundary.StringExtents |> Map.toList |> List.filter (fun (site, _) -> not (usedCounts.Contains site) && not (memorySites.Contains site))
+        for site, extent in poolCounts do
+            let pool = pool |> Option.defaultWith (fun () -> invalidOp "Standalone string extent has no source-owned pool")
+            require (not extent.StaticOrigins.IsEmpty) "Standalone string extent lacks a finite source origin domain"
+            for KeyValue(origin, length) in extent.StaticOrigins do
+                let entry = originEntries.TryFind origin |> Option.defaultWith (fun () -> invalidOp "Standalone extent origin is outside the source pool")
+                require (bigint pool.Entries[entry].Length = length) "Standalone extent differs from its source pool entry"
+            let fact = match memory.Operations.TryFind site with
+                       | Some(MemoryWitnessOperation.BufferExtent fact) -> fact
+                       | _ -> invalidOp "Standalone extent lacks its source memory account"
+            let owner, body =
+                functions |> List.filter (fun (_, body) ->
+                    body |> List.exists (function
+                        | MemRefOp(MemRefOp.Dim(result, _, _, _)) -> result = Names.value site 1
+                        | _ -> false))
+                |> only "Standalone extent has no unique typed occurrence"
+            let buffer = bufferName owner fact.Source
+            let dimension = MemRefOp.Dim(Names.value site 1, buffer, Names.value site 0, TMemRef(TInt(IntWidth 8)))
+            require (body |> List.filter ((=) (MemRefOp dimension)) |> List.length = 1) "Standalone extent measures a different descriptor"
+            require (body |> List.filter ((=) (IndexOp(IndexOp.IndexConst(Names.value site 0, 0L)))) |> List.length = 1)
+                "Standalone extent dimension is not zero"
+            let resultType = Alex.CodeGeneration.TypeMapping.scalarCarrierType fact.Result
+            let conversion =
+                if fact.IndexUnsigned then IndexOp.IndexCastU(scalarName owner site, Names.value site 1, TIndex, resultType)
+                else IndexOp.IndexCastS(scalarName owner site, Names.value site 1, TIndex, resultType)
+            require (body |> List.filter ((=) (IndexOp conversion)) |> List.length = 1) "Standalone extent lost its source-settled conversion"
+            expectedDimensions <- expectedDimensions.Add(site, dimension)
+        let usedCounts = Set.union usedCounts (poolCounts |> List.map fst |> Set.ofList)
         validateMemoryExtentCensus (Set.union (Set.ofSeq memory.Operations.Keys) (Set.ofSeq memory.ArrayCopies.Keys)) (Set.ofSeq boundary.StringExtents.Keys)
             usedCounts memorySites checkedText.IsSome
         // An empty source claim inventory cannot authorize residual legacy
@@ -446,6 +477,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         environment |> Option.iter (EnvironmentArtifacts.memory >> List.iter expectedMemory.Add)
         nativeEntry |> Option.iter (EnvironmentArtifacts.nativeEntryMemory >> List.iter expectedMemory.Add)
         callableCells |> List.collect EnvironmentArtifacts.callableCellMemory |> List.iter expectedMemory.Add
+        scalars |> List.collect _.Memory |> List.iter expectedMemory.Add
         snapshot |> Option.iter (EnvironmentArtifacts.snapshotMemory >> List.iter expectedMemory.Add)
         writableBuffer |> Option.iter (EnvironmentArtifacts.writableBufferMemory >> List.iter expectedMemory.Add)
         checkedText |> Option.iter (EnvironmentArtifacts.checkedTextMemory >> List.iter expectedMemory.Add)
@@ -547,6 +579,8 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 add(Borrow origins)
             | ObligationBody.ProgramInitializationOrder _ when (EnvironmentArtifacts.callableCellClaims callableCells).TryFind info.Id = Some info ->
                 add(CallableCell info)
+            | ObligationBody.ProgramInitializationOrder _ when List.contains info scalarClaims ->
+                add(ProgramScalar info)
             | ObligationBody.ProgramInitializationOrder _
             | ObligationBody.EnvironmentStorageReservation _
             | ObligationBody.ContinuationLayout _ ->
@@ -603,7 +637,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             for index in 0..entries.Length-1 do
                 for expected in [Storage index;View index;Sentinel index] do
                     require (claims |> List.exists (fun (_,claim) -> claim=expected)) "Static pool entry lacks storage/view/sentinel claim coverage"
-        | None -> require ((claims |> List.forall (function _, Environment _ | _, CallableCell _ | _, Snapshot _ -> true | _ -> false)) && writes.IsEmpty) "Required artifact claim has no admitted pool"
+        | None -> require ((claims |> List.forall (function _, Environment _ | _, CallableCell _ | _, ProgramScalar _ | _, Snapshot _ -> true | _ -> false)) && writes.IsEmpty) "Required artifact claim has no admitted pool"
         for info in (EnvironmentArtifacts.callableCellClaims callableCells).Values do
             require (claims |> List.filter (fun (actual,claim) -> actual=info && claim=CallableCell info) |> List.length = 1)
                 "Callable cell lacks exactly one consumed current order claim"
@@ -778,6 +812,34 @@ let private render formatName (plan:Plan) (image:ObservedImage) (commitments: BA
     line "Import ListNotations. Open Scope Z_scope."
     let mutable theoremNames=[]
     let prove name proposition proof=lemma name proposition proof;theoremNames<-name::theoremNames
+    let scalarPlans = ScalarStorageArtifacts.prepare plan.Input
+    for ordinal, scalar in List.indexed scalarPlans do
+        let region, placed =
+            commitments |> List.collect (fun region -> region.Objects |> Array.toList |> List.map (fun object -> region, object))
+            |> List.filter (fun (_, object) -> object.Name = scalar.Symbol) |> List.exactlyOne
+        let section = image.Sections |> List.filter (fun section -> section.Name = region.Section) |> List.exactlyOne
+        let prefix = sprintf "scalar_storage_%d" ordinal
+        prove (prefix + "_extent") (sprintf "%d = %d /\\ %d <= %d /\\ %d + %d <= %d + %d"
+            placed.Length scalar.Entry.Bytes region.Address placed.Address placed.Address placed.Length region.Address region.UsedSize) "lia."
+        prove (prefix + "_alignment") (sprintf "Z.modulo %d %d = 0" placed.Address scalar.Entry.Alignment) "vm_compute; reflexivity."
+        prove (prefix + "_permissions") (sprintf "Z.land %d 7 = 3" section.Flags) "vm_compute; reflexivity."
+        prove (prefix + "_capacity") (sprintf "0 <= %d /\\ %d <= %d /\\ %d <= %d"
+            region.UsedSize region.UsedSize region.AllocationSize region.AllocationSize scalar.Entry.Space.Capacity) "lia."
+    for ordinal, (_, entries) in scalarPlans |> List.groupBy (fun scalar -> scalar.Entry.SpaceNode) |> List.indexed do
+        let regions = entries |> List.collect (fun scalar ->
+            commitments |> List.filter (fun region -> region.Objects |> Array.exists (fun object -> object.Name = scalar.Symbol))) |> List.distinct
+        prove (sprintf "scalar_space_%d_aggregate" ordinal)
+            (sprintf "%d <= %d" (regions |> List.sumBy _.AllocationSize) entries.Head.Entry.Space.Capacity) "lia."
+    for ordinal, (_, claim) in List.indexed plan.Claims do
+        match claim with
+        | ProgramScalar info ->
+            match info.Body with
+            | ObligationBody.ProgramInitializationOrder(initializer, count, uses) ->
+                let clauses = sprintf "0 <= %d /\\ %d < %d" initializer initializer count ::
+                              (uses |> List.map (fun useOrdinal -> sprintf "%d < %d /\\ %d <= %d" initializer useOrdinal useOrdinal count))
+                prove (sprintf "claim_%d" ordinal) (String.concat " /\\ " clauses) "lia."
+            | _ -> invalidOp "Unexpected scalar source order claim"
+        | _ -> ()
     for ordinal,section in List.indexed image.Sections do
         let prefix=sprintf "section_%d" ordinal
         line(sprintf "(* %s section %s; source-owned extents and explicitly marked foreign complements follow. *)" formatName (safeComment section.Name))
@@ -854,7 +916,7 @@ let private render formatName (plan:Plan) (image:ObservedImage) (commitments: BA
                     sprintf "(0 <= %s /\\ %s = %s /\\ %s = %d /\\ %s < %d /\\ pool_address <= pool_address + %d /\\ pool_address + %d + %s <= pool_address + pool_size)"
                         (decimal origin.Count) (decimal origin.Count) (decimal origin.Extent) (decimal origin.Extent) entry.Length (decimal origin.Count) entry.StorageLength entry.Offset entry.Offset (decimal origin.Count))
                 numeric name (String.concat " /\\ " clauses)
-            | Environment _ | CallableCell _ | Snapshot _ -> ()
+            | Environment _ | CallableCell _ | ProgramScalar _ | Snapshot _ -> ()
     | None,Some _ when plan.Snapshot.IsSome || plan.CheckedText.IsSome -> ()
     | None,None when plan.CheckedText.IsSome ->
         line "(* The checked empty input has no ELF storage commitment; its source claims and exact typed/lowered zero-read account remain required. *)"
@@ -1480,8 +1542,9 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
                 require (actual=previous) "Checked-text linker input changed after its checked observation"
             | _ -> invalidOp "Checked text lacks its current linker-input observation"
         checkLowered ()
-        let plans = StorageCommitment.plan (if windows.IsSome then WindowsLink.target else "x86_64-unknown-linux-gnu") plan.Input.WritableStorage |> need
-        let commitments = StorageCommitment.verifyNative artifact plans |> need
+        let storageTarget = if windows.IsSome then WindowsLink.target else "x86_64-unknown-linux-gnu"
+        let plans = Codegen.storagePlan storageTarget plan.Input.WritableStorage |> need
+        let commitments = Codegen.verifyStorage storageTarget artifact plans |> need
         let sections = commitments |> List.map _.Section |> Set.ofList
         let sourceSymbol=plan.Pool |> Option.map _.Symbol
                          |> Option.orElseWith (fun () -> plan.Snapshot |> Option.bind EnvironmentArtifacts.snapshotSource |> Option.map _.Symbol)
@@ -1491,12 +1554,20 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
             match pe with
             | None -> observeSections sections artifact sourceSymbol |> need
             | Some pe ->
-                { Sha256 = pe.Sha256; Pool = None
+                let pool = plan.Pool |> Option.map (fun source ->
+                    let ordinal, section = WindowsStorage.pool pe source |> need
+                    { Symbol = source.Symbol; Section = ordinal; Address = bigint section.Rva; Offset = section.Offset; Size = int section.VirtualSize })
+                let permissions (section: PeArtifact.Section) =
+                    let writable = section.Characteristics &&& 0x80000000UL <> 0UL
+                    let executable = section.Characteristics &&& 0x20000000UL <> 0UL
+                    (2UL ||| (if writable then 1UL else 0UL) ||| (if executable then 4UL else 0UL)),
+                    (4UL ||| (if writable then 2UL else 0UL) ||| (if executable then 1UL else 0UL))
+                { Sha256 = pe.Sha256; Pool = pool
                   Sections = pe.Sections |> List.map (fun section ->
-                      { Name = section.Name; Address = bigint section.Rva; Offset = section.Offset; Bytes = section.Bytes; Flags = section.Characteristics })
+                      { Name = section.Name; Address = bigint section.Rva; Offset = section.Offset; Bytes = section.Bytes; Flags = fst (permissions section) })
                   Loads = pe.Sections |> List.map (fun section ->
                       { Address = bigint section.Rva; MemorySize = bigint(max section.VirtualSize (uint64 section.Bytes.Length))
-                        Offset = bigint section.Offset; FileSize = bigint section.Bytes.Length; Flags = section.Characteristics }) }
+                        Offset = bigint section.Offset; FileSize = bigint section.Bytes.Length; Flags = snd (permissions section) }) }
         plan.Snapshot |> Option.bind EnvironmentArtifacts.snapshotSource |> Option.iter (fun source -> verifyImmutableSourceObject source image |> need)
         checkedTextSource plan |> Option.iter (fun source -> verifyImmutableSourceObject source image |> need)
         let proof,theorems=render (if windows.IsSome then "PE" else "ELF") plan image commitments (lowered |> Option.map snd) (snapshotLowered |> Option.map snd)
@@ -1535,7 +1606,8 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
                               ArtifactSha256 = image.Sha256
                               Archives = context.NativeLink.Archives |> List.map (fun archive -> {| Library = archive.Library; Path = archive.Path; Sha256 = archive.Sha256 |}) |> List.toArray
                               LoadingContract = (Alex.Correspondence.graph plan.Input.Catalog.Value.Scope).Emission.Boundary.Loading.Value.Contract |}
-            File.WriteAllText(Path.Combine(directory, "windows-entry.json"), System.Text.Json.JsonSerializer.Serialize metadata))
+            File.WriteAllText(Path.Combine(directory, "windows-entry.json"), System.Text.Json.JsonSerializer.Serialize metadata)
+            File.WriteAllText(Path.Combine(directory, "windows-storage.json"), commitments |> J.list StorageCommitment.encodeCommitment |> J.pretty))
         let checkedProof=checkWithOwner owner executable directory proof |> need
         require (fileHash artifact=image.Sha256) "Linked artifact changed while Rocq checked its model"
         prepare plan.Input |> need |> ignore
@@ -1638,7 +1710,7 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
             | None -> receipt
             | Some(_, _, _, observed) ->
                 { receipt with Stage = "pe-rocq"
-                               Scope = "Windows AMD64 Win32 scalar console entry; current source and MLIR solver receipts, bounded signed-32 exit status, observed separate startup ABI and complete PE section-byte accounting; no instruction-equivalence theorem"
+                               Scope = "Windows AMD64 Win32 scalar console entry, source-owned scalar program slots and static string pool; current source and MLIR solver receipts, typed scalar access and initialization correspondence, exact PE object extents, shared page budgets, pool bytes and complete section-byte accounting; bounded signed-32 exit status and separate startup ABI; no instruction-equivalence theorem"
                                Assumptions = [|
                                    "CCS source semantics, range analysis and obligation encoding; source and MLIR cvc5 verdicts remain solver-dependent"
                                    "Clerical PE/LLVM extraction and compiler/backend realization; no instruction-level equivalence theorem"
@@ -1666,11 +1738,14 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
         let plan=prepare input |> need
         let windowsEntry =
             if not windows then None else
-            require (plan.Pool.IsNone && plan.Input.WritableStorage.IsEmpty && plan.Claims.IsEmpty && plan.Writes.IsEmpty
+            require (plan.Writes.IsEmpty
                      && plan.Environment.IsNone && plan.Snapshot.IsNone && plan.NativeEntry.IsNone
                      && plan.ClosedCallbacks.IsEmpty && plan.OptionalAbsences.IsEmpty && plan.Resources.IsEmpty
                      && plan.WritableBuffer.IsNone && plan.CheckedText.IsNone)
                     "Windows PE source-owned storage and foreign contracts require separate artifact correspondence"
+            require (input.WritableStorage |> List.forall (fun (_, entry) ->
+                match entry.Shape with ProgramStorageShape.Scalar _ -> true | _ -> false))
+                "Windows source storage currently requires scalar binding slots"
             Some(WindowsAbi.admit input context |> need)
         let mutable windowsLowered = None
         let output=Path.GetFullPath context.OutputPath

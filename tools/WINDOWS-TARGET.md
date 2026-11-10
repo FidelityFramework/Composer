@@ -4,6 +4,9 @@ The LLVM backend admits `x86_64-pc-windows-msvc` console executables. The
 `Windows_x86_64_Console` source platform admits scalar `let main ()` programs
 whose current source result range fits a signed 32-bit exit status. Publication
 requires the existing source/MLIR solver gates and a fresh PE/Rocq receipt.
+The matching platform also declares 64-KiB budgets for a readonly string pool
+and writable integer/Boolean program slots. These are application budgets,
+not Windows memory limits.
 
 ## Prerequisites and verification
 
@@ -73,6 +76,26 @@ correctness, loader behavior and Kernel32 behavior remain explicit assumptions.
 Missing proofs, stale linker inputs, malformed PE images and unsupported entry
 contracts refuse publication without replacing an existing output.
 
+Module scalar slots, their startup initialization and subsequent assignments
+are admitted with exact source inventory and typed access correspondence.
+String literals and standalone string lengths retain the same source pool,
+sentinel, view and layout proofs as the ELF path. For example:
+
+```fsharp
+module WindowsStorage
+let mutable state = 37
+let main () =
+    state <- 41
+    if state = 41 && "retained pool".Length = 13 then 37 else 1
+```
+
+Each writable object occupies a dedicated file-backed PE section. The final
+VirtualSize must equal the source extent; every page-rounded allocation counts
+against the shared source space. The pool occupies a separate readonly section
+whose extent and bytes must match the source plan. Loader relocations and import
+fixups cannot overlap either kind of source storage. The proof directory also
+records these commitments in `windows-storage.json`.
+
 ## Compartments
 
 - `ElfLink.fs` owns the existing ELF startup, sysroot and libc recipe.
@@ -84,6 +107,11 @@ contracts refuse publication without replacing an existing output.
   startup calls and composes the two-module source link.
 - `PeArtifact.fs` owns bounded PE headers, sections, imports and loader-directory
   admission plus PE-specific Rocq facts. `ArtifactProof.fs` retains shared gates.
+- `WindowsStorage.fs` owns PE allocation layout, final-section correspondence
+  and aggregate page budgets; `StorageCommitment.fs` retains ELF placement and
+  the shared LLVM C API realization.
+- `ScalarStorageArtifacts.fs` checks source scalar slots, exact store operands,
+  zero-index accesses and startup ordering independently of the object format.
 - `Codegen.fs` retains the common LLVM realization, archive freshness,
   observation, ThinLTO cache and direct LLD route.
 
@@ -107,9 +135,10 @@ rejected; this structural validation does not prove unwind/machine-code equivale
 
 ## Remaining target work
 
-General foreign-call ABI, source-owned writable storage, static string pools,
-immutable arrays, module initialization storage and richer entry contracts need
-their own Windows correspondence. They remain outside the scalar source profile. MinGW, ARM64, DLLs, custom CPU selection,
+General foreign-call ABI, immutable arrays, non-scalar storage, helper calls
+during scalar initialization and richer entry contracts need their own Windows
+correspondence. Zero-fill-only PE sections are not admitted by this profile;
+zero-valued source slots use retained file-backed sections. MinGW, ARM64, DLLs, custom CPU selection,
 CRT startup, command-line arguments, exceptions and TLS are outside this slice.
 
 Host prerequisite audit on Windows: managed smoke, process harness, LLVM/C API,

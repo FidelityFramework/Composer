@@ -163,7 +163,9 @@ let realizeBitcode owner (llvmPath: string) targetTriple plans pool immutable : 
         // Keep the bitcode beside retained LLVM IR for inspecting the exact LLD input.
         let bitcodePath = Path.ChangeExtension(llvmPath, ".bc")
         run owner "opt" ["-mtriple=" + targetTriple; "-passes=no-op-module"; llvmPath; "-o"; bitcodePath]
-        |> Result.bind (fun () -> StorageCommitment.realizeBitcodeWithOwnedObjects owner bitcodePath plans pool immutable)
+        |> Result.bind (fun () ->
+            let section = if targetTriple = WindowsLink.target then Some WindowsStorage.poolSection else None
+            StorageCommitment.realizeBitcodeWithSections section owner bitcodePath plans pool immutable)
         |> Result.bind (fun () -> summarizeBitcode owner bitcodePath)
         |> Result.map (fun () -> bitcodePath)
     with error -> Error ("Bitcode realization failed: " + error.Message)
@@ -192,15 +194,21 @@ type LinkRecipe = { Linker: string; Arguments: string list; Cache: string option
 /// no Composer-managed objects, no `llvm-link`. Observation precedes the link
 /// over the same input the linker receives: the single bitcode, or the stated
 /// region set with its recipe (ledger COMBINED-MODULE-TOOL).
+let storagePlan target storage =
+    if target = WindowsLink.target then WindowsStorage.plan storage else StorageCommitment.plan target storage
+
+let verifyStorage target path plans =
+    if target = WindowsLink.target then WindowsStorage.verifyNative path plans else StorageCommitment.verifyNative path plans
+
 let linkBitcode owner (observe: string -> Result<unit, string>) (request: LinkRequest) storage : Result<LinkRecipe, string> =
     try
         if not (elfTarget request.Target || request.Target = WindowsLink.target) then
             Error (sprintf "Target %s requires a separate LLD link profile; this backend admits ELF and Windows AMD64 MSVC console PE/COFF." request.Target)
         elif request.Bitcode.IsEmpty then Error "The LLVM link requires current bitcode inputs"
         else
-            let plans = StorageCommitment.plan request.Target storage |> Result.defaultWith failwith
+            let plans = storagePlan request.Target storage |> Result.defaultWith failwith
             let options =
-                if request.Options.LinkerScript.IsSome then request.Options else
+                if request.Target = WindowsLink.target || request.Options.LinkerScript.IsSome then request.Options else
                 { request.Options with LinkerScript = StorageCommitment.linkerScript request.StorageScript plans }
             let linker, cache = linkerFor request.Target
             let bitcode = request.Bitcode |> List.map Path.GetFullPath
@@ -230,7 +238,7 @@ let linkBitcode owner (observe: string -> Result<unit, string>) (request: LinkRe
             request.Cache |> Option.iter (Directory.CreateDirectory >> ignore)
             observe observed
             |> Result.bind (fun () -> runArchiveLink owner linker arguments options.Archives output)
-            |> Result.bind (fun () -> StorageCommitment.verifyNative output plans)
+            |> Result.bind (fun () -> verifyStorage request.Target output plans)
             |> Result.map (fun commitments ->
                 if not commitments.IsEmpty then
                     commitments |> Core.JsonEncoding.list StorageCommitment.encodeCommitment |> Core.JsonEncoding.serialize

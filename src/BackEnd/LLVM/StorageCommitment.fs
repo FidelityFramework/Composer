@@ -130,7 +130,7 @@ module private LLVM =
 
 /// Work on the actual target-filled bitcode, using the installed LLVM C API.
 /// No LLVM/MLIR text substitution supplies layout or symbol correspondence.
-let realizeBitcodeWithOwnedObjects owner (path: string) (plans: RegionPlan list) (pool: StaticStringPool option) (immutable: (string * MemoryArrayLiteralWitness) list) =
+let realizeBitcodeWithSections poolSection owner (path: string) (plans: RegionPlan list) (pool: StaticStringPool option) (immutable: (string * MemoryArrayLiteralWitness) list) =
     if plans.IsEmpty && pool.IsNone && immutable.IsEmpty then Ok () else
     try
         Composer.Hosting.NativeLibraries.registerLlvm typeof<RegionPlan>.Assembly
@@ -192,6 +192,11 @@ let realizeBitcodeWithOwnedObjects owner (path: string) (plans: RegionPlan list)
                     let valueType = LLVM.LLVMGlobalGetValueType globalValue
                     if LLVM.LLVMABISizeOfType(targetData, valueType) <> uint64 size then
                         failwithf "Target immutable extent differs from source inventory '%s'" name
+                    match poolSection, pool with
+                    | Some section, Some source when source.Symbol = name ->
+                        LLVM.LLVMSetSection(globalValue, section)
+                        LLVM.LLVMSetAlignment(globalValue, uint32 source.Alignment)
+                    | _ -> ()
                     alignment |> Option.iter (fun required ->
                         if required <= 0 || LLVM.LLVMABIAlignmentOfType(targetData, valueType) > uint32 required then
                             failwithf "Target ABI alignment exceeds immutable source storage '%s'" name)
@@ -241,6 +246,9 @@ let realizeBitcodeWithOwnedObjects owner (path: string) (plans: RegionPlan list)
             if buffer <> 0n then LLVM.LLVMDisposeMemoryBuffer buffer
             LLVM.LLVMContextDispose context
     with error -> Error("LLVM storage realization failed: " + error.Message)
+
+let realizeBitcodeWithOwnedObjects owner path plans pool immutable =
+    realizeBitcodeWithSections None owner path plans pool immutable
 
 let realizeBitcodeWithOwnedPool owner path plans pool =
     realizeBitcodeWithOwnedObjects owner path plans pool []

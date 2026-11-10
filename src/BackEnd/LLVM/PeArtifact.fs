@@ -13,6 +13,7 @@ type Section = {
 type Image = {
     Sha256: string; Machine: uint64; ImageBase: uint64; ImageSize: uint64
     Entry: uint64; Sections: Section list; Imports: string list
+    LoaderWrites: (uint64 * uint64) list
 }
 
 let private require condition message = if not condition then invalidOp message
@@ -130,6 +131,7 @@ let observe (path: string) : Result<Image, string> =
         require (importSize >= 40UL && importSize <= 4096UL && importSize % 20UL = 0UL) "Invalid PE import descriptor extent"
         let _, importAt = mapped importRva importSize
         let imports = ResizeArray<string>()
+        let loaderWrites = ResizeArray<uint64 * uint64>()
         let mutable ended = false
         for ordinal in 0 .. int(importSize / 20UL) - 1 do
             let at = importAt + ordinal * 20
@@ -143,6 +145,7 @@ let observe (path: string) : Result<Image, string> =
                 require (lookup <> 0UL && iat = iatRva && iatSize >= 16UL && iatSize <= 32UL && iatSize % 8UL = 0UL) "Invalid PE import address table"
                 let _, lookupAt = mapped lookup iatSize
                 let iatSection, iatAt = mapped iat iatSize
+                loaderWrites.Add(iat, iatSize)
                 require (iatSection.Characteristics &&& 0x20000000UL = 0UL) "Executable PE import address table"
                 for index in 0 .. int(iatSize / 8UL) - 1 do
                     let value = number (lookupAt + index * 8) 8
@@ -166,10 +169,13 @@ let observe (path: string) : Result<Image, string> =
                 for index in 0 .. (size - 8) / 2 - 1 do
                     let item = number (relocAt + used + 8 + index * 2) 2
                     require (item = 0UL || item >>> 12 = 10UL) "Unsupported PE relocation kind"
-                    if item <> 0UL then mapped (page + (item &&& 4095UL)) 8UL |> ignore
+                    if item <> 0UL then
+                        let address = page + (item &&& 4095UL)
+                        mapped address 8UL |> ignore
+                        loaderWrites.Add(address, 8UL)
                 used <- used + size
         Ok { Sha256 = SHA256.HashData bytes |> Convert.ToHexString; Machine = machine; ImageBase = imageBase
-             ImageSize = imageSize; Entry = entry; Sections = sections; Imports = List.ofSeq imports }
+             ImageSize = imageSize; Entry = entry; Sections = sections; Imports = List.ofSeq imports; LoaderWrites = List.ofSeq loaderWrites }
     with error -> Error("Artifact PE extraction: " + error.Message)
 
 let proof (image: Image) =
