@@ -48,8 +48,9 @@ not proof of compatible bitcode or backend support.
 
 Host portability does not admit a new target. Linux ELF startup objects,
 loaders, sysroots and ABI checks belong to `BackEnd/LLVM`, selected by the
-project's target. The native-tool manifest pins specific Linux binaries;
-Windows needs separately reviewed hashes before running those artifact gates.
+project's target. Separate Linux and Windows manifests pin specific binaries.
+The Windows manifest admits MLIR host tools only; LLVM code generation and
+linking still have no reviewed Windows tool entries.
 The managed host checks do not claim Windows executable/runtime support.
 
 On Windows, native executable discovery uses `.exe`, PATH uses `;`, and managed
@@ -61,8 +62,7 @@ This does not install LLVM or certify its exports/version.
 After building, `dotnet src/bin/Debug/net10.0/Composer.dll doctor --host-only`
 reports the running managed host without requiring LLVM or MSYS2. Use `doctor`
 without that flag to inspect native backend executables. Neither result admits
-a Windows output target. The pinned native artifact gate currently supports
-Linux x64 only and reports that explicitly on other hosts.
+a Windows output target. Unsupported hosts and tools fail manifest admission.
 
 ## Downstream tooling checks
 
@@ -92,8 +92,8 @@ for local changes.
 `downstream` runs focused CCS solver checks, the full Alex/PSG/BAREWire/Data
 suites and Composer process checks. `ccs-tests` runs the broader CCS suite and
 writes TRX results. `source-tests` exercises the three source-verdict cache tests
-using cvc5. The separate project-session proof test also needs the custom
-MLIR toolchain and remains gated by its Linux-only artifact manifest.
+using cvc5. The separate project-session proof test also needs the reviewed
+MLIR toolchain described below. SMT export is part of stock upstream MLIR.
 Source-semantic failures are reported as failures, not skipped.
 `harness` runs portable process fixtures, including timeout, exit-code, argument,
 pipe-drainage and descendant-cleanup checks. Linux sessions and Windows Job
@@ -106,3 +106,44 @@ Tool invocations preserve argument boundaries and use the host PATH separator.
 These checks do not certify an installed Peano/XRT toolchain or add Windows
 target executable/runtime support. Native artifact and generated-executable
 suites still require their declared target tools and runtime inputs.
+
+## Windows MLIR prerequisite
+
+Install the reviewed [Windows x64 MLIR 22.1.8 zip](https://forge.spkez.dev/attachments/8183e223-503a-4777-839a-a462a3e4c9d2) attached to
+[tracking issue 139](https://forge.spkez.dev/FidelityFramework/Composer/issues/139#issuecomment-7254),
+then exercise the real source-proof path:
+
+```text
+dotnet fsi tools/Dev.fsx -- mlir-tools C:/downloads/mlir-22.1.8-windows-x64.zip
+dotnet fsi tools/Dev.fsx -- mlir-tests
+```
+
+The installer checks each executable against `NativeToolchain.Windows.fs`
+before publishing a staged installation. It rejects changed existing tools
+without overwriting them. It does not add persistent PATH entries. Composer
+finds these tools under `%LOCALAPPDATA%/Composer/toolchains/mlir-22.1.8/bin`.
+The tests cover package corruption, missing/changed tools, backend refusal,
+stock SMT export with real cvc5 sat/unsat calibration, and the three source
+proof-reuse cases. The existing project-session test additionally compiles a
+native executable: it now passes MLIR admission but is refused at the missing
+Windows `opt` manifest entry. That test remains unchanged and belongs to the
+next native compilation gate; it is not part of `mlir-tests`.
+
+To build tools for review, install Visual Studio C++ Build Tools with its
+CMake/Ninja component and Python 3 (required by upstream LLVM's build). Then:
+
+```text
+dotnet fsi tools/Dev.fsx -- mlir-build C:/mlir-build
+```
+
+This F# driver downloads the checksum-pinned official source archive, builds
+stock `mlir-opt` and `mlir-translate` with MSVC, and packages the binaries with
+the upstream license. It preserves its source/build directory for diagnosis
+and incremental rebuilds. Use a fresh directory for provenance review;
+an archive checksum does not certify subsequent local source edits.
+DIA debugging support is disabled so ATL headers are not required.
+No plugins, source patches or custom dialects are added. A different compiler,
+source tree or build path can produce different executable hashes. Rebuilt
+binaries must be reviewed and pinned separately; building never updates the
+admission manifest or installs unreviewed outputs. See
+`tools/MLIR-WINDOWS.md` for the reviewed build's provenance and scope.

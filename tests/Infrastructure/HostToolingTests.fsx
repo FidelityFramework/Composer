@@ -1,6 +1,8 @@
 #load "../../src/Composer.Hosting/HostPlatform.fs"
 #load "../../src/Composer.Hosting/NativeLibraries.fs"
+#load "../../src/Composer.Hosting/NativeToolSpecification.fs"
 #load "../../src/Composer.Hosting/NativeToolchain.Linux.fs"
+#load "../../src/Composer.Hosting/NativeToolchain.Windows.fs"
 #load "../../src/Composer.Hosting/Tools.fs"
 
 open System
@@ -40,7 +42,7 @@ try
             require "exe driver cannot bypass refusal" (Result.isError (bound.Start (ToolRequest.create "CLANG.EXE" [])))
             require "exe tool cannot bypass manifest" (Result.isError (bound.Start (ToolRequest.create "OPT.EXE" [])))
             match NativeToolchain.verify owner None ["opt"] with
-            | Error error -> require "no Linux hashes on Windows" (error.Contains "manifest only for Linux x64")
+            | Error error -> require "no Linux hashes on Windows" (error.Contains "manifest has no entry for opt")
             | Ok _ -> failwith "Windows accepted the Linux native manifest"
         let fixture = Path.Combine(directory, "argument fixture.fsx")
         File.WriteAllText(fixture, "printfn \"%s\" (fsi.CommandLineArgs |> Array.skip 1 |> String.concat \"|\")\neprintfn \"fixture stderr\"\nexit 23\n")

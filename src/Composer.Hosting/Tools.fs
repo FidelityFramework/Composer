@@ -268,11 +268,15 @@ module NativeToolchain =
     open System.Security.Cryptography
     open System.Text
 
-    type Specification = LinuxNativeToolchain.Specification
+    type Specification = NativeToolSpecification
     type VerifiedTool = { Name: string; Path: string; Version: string; Sha256: string }
     type Receipt = { ManifestSha256: string; Tools: VerifiedTool list }
 
-    let manifest = LinuxNativeToolchain.manifest
+    let manifest =
+        if Runtime.InteropServices.RuntimeInformation.OSArchitecture <> Runtime.InteropServices.Architecture.X64 then []
+        elif OperatingSystem.IsLinux() then LinuxNativeToolchain.manifest
+        elif OperatingSystem.IsWindows() then WindowsNativeToolchain.manifest
+        else []
 
     let private digest bytes = SHA256.HashData(bytes: byte array) |> Convert.ToHexString |> _.ToLowerInvariant()
 
@@ -309,8 +313,8 @@ module NativeToolchain =
                             else Ok { Name = name; Path = path; Version = tool.Version; Sha256 = actual }
                         with error -> Error (sprintf "Toolchain sha256 check failed for %s: %s" name error.Message)
         let admittedNames =
-            if OperatingSystem.IsLinux() && Runtime.InteropServices.RuntimeInformation.OSArchitecture = Runtime.InteropServices.Architecture.X64 then Ok names
-            else Error "Native artifact verification currently has a manifest only for Linux x64. Managed Composer tooling is available; this host needs a separately reviewed native-tool manifest."
+            if List.isEmpty manifest then Error "No reviewed native-tool manifest exists for this host architecture."
+            else Ok names
         admittedNames |> Result.bind (fun names ->
             names
             |> List.fold (fun state name -> state |> Result.bind (fun tools -> check name |> Result.map (fun tool -> tool :: tools))) (Ok [])
@@ -326,7 +330,7 @@ module NativeToolchain =
     /// generator or a module merger (ledger BACKEND-ROUTE, COMBINED-MODULE-TOOL).
     let refused = set ["llc"; "llvm-link"; "clang"; "clang++"; "gcc"; "g++"; "cc"; "c++"]
 
-    let private pinned = (manifest |> List.map _.Name |> Set.ofList) + set ["wasm-ld"; "ld64.lld"; "lld-link"; "lld"]
+    let private pinned = ((LinuxNativeToolchain.manifest @ WindowsNativeToolchain.manifest) |> List.map _.Name |> Set.ofList) + set ["wasm-ld"; "ld64.lld"; "lld-link"; "lld"]
 
     /// Route every launch of a pinned tool name to the exact path the receipt
     /// verified, and refuse unverified copies and refused drivers before any

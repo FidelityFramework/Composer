@@ -74,6 +74,13 @@ try
     | ["bootstrap"] -> check true
     | ["check"] -> check false
     | ["proof-tools"] -> run "dotnet" ["fsi"; "../clef/tools/InstallSolver.fsx"]
+    | ["mlir-tools"; archive] -> run "dotnet" ["fsi"; "tools/InstallMlir.fsx"; "--"; archive]
+    | ["mlir-build"; directory] -> run "dotnet" ["fsi"; "tools/MlirBuild.fsx"; "--"; directory]
+    | ["mlir-tests"] ->
+        configureSolver ()
+        run "dotnet" ["fsi"; "tests/Infrastructure/MlirPackageTests.fsx"]
+        run "dotnet" ["fsi"; "tests/Infrastructure/MlirToolingTests.fsx"]
+        run "dotnet" ["test"; "tests/Alex.Tests/Alex.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; "FullyQualifiedName~ProofReuse&FullyQualifiedName!~a new project session"]
     | ["harness"] -> harness ()
     | ["source-tools"] ->
         let directory = Path.Combine(workspace, "Fidelity.Platform")
@@ -97,6 +104,7 @@ try
         run "dotnet" ["src/bin/Debug/net10.0/Composer.dll"; "doctor"; "--host-only"]
     | [] | ["--help"] ->
         printfn "Usage: dotnet fsi tools/Dev.fsx -- bootstrap|check|build|test|smoke|proof-tools|source-tools|source-tests|downstream|ccs-tests|harness"
+        printfn "MLIR: mlir-build <directory> | mlir-tools <reviewed-zip> | mlir-tests"
         printfn "Run from the Composer root so global.json selects the supported SDK. Bootstrap clones missing siblings only; existing checkouts are never reset or updated."
     | _ -> failwith "Unknown command. Use --help."
 with error ->

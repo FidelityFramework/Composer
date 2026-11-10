@@ -2,7 +2,7 @@ namespace Composer.Hosting
 
 /// Artifact admission for the reviewed Linux tool binaries, not host discovery.
 module LinuxNativeToolchain =
-    type Specification = { Name: string; Version: string; Sha256: string; Directory: string }
+    type Specification = NativeToolSpecification
 
     let manifest = [
         { Name = "opt"; Version = "23.1.3"; Sha256 = "8d1896089e1c694d93f81a1d30f13cce2ff4c82dab9fc01e72a54a02f634ef01"; Directory = "llvm-23.1.3" }
