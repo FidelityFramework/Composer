@@ -855,7 +855,13 @@ let private witness graph =
     {input with Catalog=Some {catalog with Proof=Some {proof with Mlir=Some mlir}}}
 
 let private sample=lazy (
-    let path=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../samples/console/FidelityHelloWorld/01_HelloWorldDirect/HelloWorld.fidproj"))
+    let sample=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../samples/console/FidelityHelloWorld/01_HelloWorldDirect/HelloWorld.fidproj"))
+    let directory=temporary "portable-hello-source"
+    let platform=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj"))
+    let source=Path.Combine(Path.GetDirectoryName sample,"HelloWorld.fs")
+    File.Copy(source,Path.Combine(directory,"HelloWorld.fs"))
+    let path=Path.Combine(directory,"HelloWorld.fidproj")
+    File.WriteAllText(path,File.ReadAllText(sample).Replace("/home/hhh/repos/Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj",platform.Replace('\\','/')))
     let checkedProject=Clef.Compiler.Project.ProjectChecker.checkProject path |> good
     let graph=checkedProject.CheckResult.Graph
     graph,witness graph)

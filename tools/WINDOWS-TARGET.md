@@ -1,8 +1,9 @@
-# Windows executable foundation
+# Windows console executables
 
-The low-level LLVM backend admits `x86_64-pc-windows-msvc` console executables.
-This is not yet a Windows Clef source-publication profile. Source publication
-still refuses targets without the required artifact proof correspondence.
+The LLVM backend admits `x86_64-pc-windows-msvc` console executables. The
+`Windows_x86_64_Console` source platform admits scalar `let main ()` programs
+whose current source result range fits a signed 32-bit exit status. Publication
+requires the existing source/MLIR solver gates and a fresh PE/Rocq receipt.
 
 ## Prerequisites and verification
 
@@ -18,7 +19,7 @@ The SDK version in the example is not a compiler default. Import archives are
 hashed by `Codegen.resolveArchives`, validated again and snapshotted for linking.
 The compiler does not search an installed SDK, use `LIB`, invoke a compiler
 driver, or silently add CRT libraries. SDK files are not redistributed here.
-The test runs the executable on Windows; elsewhere it checks linking only.
+The tests compile source, check Rocq evidence and link on both hosts; PE execution is checked on Windows.
 Linux LLVM admission now includes `lld-link`, the COFF personality of the same
 checksum-pinned `lld` executable. Fresh `llvm-tools` installations extract its
 official alias. Existing Linux installations from the ELF-only prerequisite can
@@ -30,6 +31,48 @@ exit status, retained multi-module input observation and output-independent
 recipe identity. Missing or changed archives and unsupported target options
 must fail while preserving an existing output.
 
+## Source project
+
+With this project beside the sibling Fidelity.Platform checkout:
+
+```toml
+[package]
+name = "WindowsHello"
+version = "0.1.0"
+[compilation]
+target = "cpu"
+[dependencies]
+platform = { path = "../Fidelity.Platform/Profiles/Windows_x86_64_Console/Fidelity.Platform.fidproj" }
+[build]
+sources = ["Program.clef"]
+output_kind = "console"
+[link]
+libraries = ["kernel32"]
+archives = { kernel32 = "C:/Program Files (x86)/Windows Kits/10/Lib/10.0.26100.0/um/x64/kernel32.lib" }
+```
+
+```fsharp
+module WindowsHello
+let main () = 37
+```
+
+Run `composer compile Program.fidproj -o program.exe`. Select the archive path
+explicitly for the host; WSL can use the SDK archive through `/mnt/c/...`.
+Use matching CCS, PSG schema 49 and Fidelity.Platform changes. Provision cvc5,
+stock MLIR and Rocq as described in the contributor setup.
+
+The existing source-owned physical entry is `i64 main(i32 unit)`. A separate
+startup module passes the unit carrier and converts the proven bounded result
+to the Win32 32-bit status. Command-line arguments are not supplied.
+
+The proof directory retains solver evidence, `MemoryMap.v/.vo`,
+`artifact-receipt.json` (stage `pe-rocq`), both observed bitcode inputs and
+`windows-entry.json` with their hashes and the selected loading/archive contract.
+PE sections are byte-accounted and bounded; machine-code equivalence, compiler
+correctness, loader behavior and Kernel32 behavior remain explicit assumptions.
+Missing proofs, stale linker inputs, malformed PE images and unsupported entry
+contracts refuse publication without replacing an existing output.
+
 ## Compartments
 
 - `ElfLink.fs` owns the existing ELF startup, sysroot and libc recipe.
@@ -37,6 +80,10 @@ must fail while preserving an existing output.
 - `WindowsRuntime.fs` supplies an explicitly selected LLVM module. Callers
   realize it and their program separately, then pass both bitcode inputs through
   `Codegen.linkBitcode`. It is never automatically injected into source output.
+- `WindowsAbi.fs` admits the source unit-entry/range contract, observes the exact
+  startup calls and composes the two-module source link.
+- `PeArtifact.fs` owns bounded PE headers, sections, imports and loader-directory
+  admission plus PE-specific Rocq facts. `ArtifactProof.fs` retains shared gates.
 - `Codegen.fs` retains the common LLVM realization, archive freshness,
   observation, ThinLTO cache and direct LLD route.
 
@@ -51,15 +98,18 @@ References: [Windows x64 ABI](https://learn.microsoft.com/en-us/cpp/build/x64-ca
 [GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle),
 [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile),
 [ExitProcess](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-exitprocess),
-[LLD Windows support](https://lld.llvm.org/windows_support.html).
+[LLD Windows support](https://lld.llvm.org/windows_support.html),
+[PE format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format),
+[x64 unwind metadata](https://learn.microsoft.com/en-us/cpp/build/exception-handling-x64).
+The PE reader admits only version-1 unwind records with no handler, chain or frame
+register, and register-push/small-stack-allocation codes. Other unwind forms are
+rejected; this structural validation does not prove unwind/machine-code equivalence.
 
 ## Remaining target work
 
-Windows source platform and boundary ABI witnesses, source startup selection,
-PE memory/import correspondence and Rocq artifact proof admission must be added
-before general Clef source publication. Source-owned writable storage, static
-string pools and immutable array storage are not admitted through this initial
-Windows whole-program backend entry. MinGW, ARM64, DLLs, custom CPU selection,
+General foreign-call ABI, source-owned writable storage, static string pools,
+immutable arrays, module initialization storage and richer entry contracts need
+their own Windows correspondence. They remain outside the scalar source profile. MinGW, ARM64, DLLs, custom CPU selection,
 CRT startup, command-line arguments, exceptions and TLS are outside this slice.
 
 Host prerequisite audit on Windows: managed smoke, process harness, LLVM/C API,

@@ -8,6 +8,37 @@ open Core.Types.Pipeline
 open BackEnd.LLVM
 
 [<Fact>]
+let ``Windows startup observation refuses changed status and stale bitcode`` () =
+    let archive = Environment.GetEnvironmentVariable "COMPOSER_TEST_KERNEL32"
+    Assert.False(String.IsNullOrWhiteSpace archive)
+    let scratch = Path.Combine(Path.GetTempPath(), "windows ABI " + Guid.NewGuid().ToString("N"))
+    Directory.CreateDirectory scratch |> ignore
+    try
+        ManagedTools.withOwner (fun owner ->
+            let receipt = NativeToolchain.verify owner None ["opt"; "lld-link"] |> Result.defaultWith failwith
+            let bound = NativeToolchain.bind receipt ignore owner
+            let source = Path.Combine(scratch, "source.ll")
+            File.WriteAllText(source, "target triple = \"x86_64-pc-windows-msvc\"\ndefine i64 @main(i32 %unit) { ret i64 37 }\n")
+            let archives = Codegen.resolveArchives ["kernel32"] (Map.ofList ["kernel32", archive]) |> Result.defaultWith failwith
+            let mutable inputSet = ""
+            WindowsAbi.compile bound (fun path -> inputSet <- path; WindowsAbi.observe path |> Result.map ignore)
+                source (Path.Combine(scratch, "program.exe")) (Set.singleton "kernel32") { NativeLinkOptions.Empty with Archives = archives } None
+            |> Result.defaultWith failwith
+            let members = EnvironmentLLVM.LinkInputSet.members inputSet |> Result.defaultWith failwith |> Option.get
+            let original = WindowsAbi.observe inputSet |> Result.defaultWith failwith
+            let runtime = Path.ChangeExtension(source, ".windows-startup.ll")
+            File.WriteAllText(runtime, WindowsAbi.startupLlvm.Replace("@ExitProcess(i32 %exit)", "@ExitProcess(i32 0)"))
+            Codegen.realizeBitcode bound runtime WindowsLink.target [] None [] |> Result.defaultWith failwith |> ignore
+            Assert.True(WindowsAbi.observe inputSet |> Result.isError, "Changed bitcode must invalidate the recorded digests.")
+            let arguments = File.ReadAllLines inputSet |> Array.choose (fun line -> if line.StartsWith("argument\t") then Some(line.Substring 9) else None) |> Array.toList
+            EnvironmentLLVM.LinkInputSet.write inputSet "lld-link" arguments (List.map fst members)
+            match WindowsAbi.observe inputSet with
+            | Error reason -> Assert.Contains("exit operand", reason)
+            | Ok _ -> failwith "Fresh hash accepted a changed startup status operand"
+            Assert.NotEmpty original.InputSha256)
+    finally Directory.Delete(scratch, true)
+
+[<Fact>]
 let ``explicit Windows import archive links PE without CRT or host discovery`` () =
     let archive = Environment.GetEnvironmentVariable "COMPOSER_TEST_KERNEL32"
     Assert.False(String.IsNullOrWhiteSpace archive, "Supply COMPOSER_TEST_KERNEL32 with the x64 SDK kernel32.lib path.")
@@ -24,7 +55,45 @@ let ``explicit Windows import archive links PE without CRT or host discovery`` (
             Codegen.compileToNativeWithOwnedSourceObserver bound (fun _ -> Ok ()) source output "x86_64-pc-windows-msvc" Core.Types.Dialects.Console
                 (Set.singleton "kernel32") { NativeLinkOptions.Empty with Archives = archives } None [] None []
             |> Result.defaultWith failwith
+            let facts = PeArtifact.observe output |> Result.defaultWith failwith
+            Assert.Equal(0x8664UL, facts.Machine)
+            Assert.Equal<string list>(["ExitProcess"], facts.Imports)
+            Assert.NotEmpty facts.Sections
             let bytes = File.ReadAllBytes output
+            let malformed = Path.Combine(scratch, "malformed.exe")
+            let refuseImage label mutate =
+                let altered = Array.copy bytes
+                mutate altered
+                File.WriteAllBytes(malformed, altered)
+                match PeArtifact.observe malformed with
+                | Error _ -> ()
+                | Ok _ -> failwith ("Accepted malformed PE: " + label)
+            let header = BitConverter.ToInt32(bytes, 0x3c)
+            let optional = header + 24
+            let section = optional + int(BitConverter.ToUInt16(bytes, header + 20))
+            refuseImage "machine" (fun b -> b[header + 4] <- 0uy)
+            refuseImage "DLL" (fun b -> b[header + 23] <- b[header + 23] ||| 0x20uy)
+            refuseImage "subsystem" (fun b -> b[optional + 68] <- 2uy)
+            refuseImage "writable executable" (fun b -> b[section + 39] <- b[section + 39] ||| 0x80uy)
+            refuseImage "TLS" (fun b -> b[optional + 112 + 9 * 8] <- 1uy)
+            refuseImage "entry outside code" (fun b -> Array.Clear(b, optional + 16, 4))
+            let exceptionDirectory = optional + 112 + 3 * 8
+            let exceptionRva = BitConverter.ToUInt32(bytes, exceptionDirectory)
+            let exceptionSize = BitConverter.ToUInt32(bytes, exceptionDirectory + 4)
+            Assert.True(exceptionSize > 0u, "Fixture must exercise AMD64 unwind metadata")
+            let offset rva =
+                let s = facts.Sections |> List.find (fun s -> uint64 rva >= s.Rva && uint64 rva < s.Rva + s.VirtualSize)
+                s.Offset + int(uint64 rva - s.Rva)
+            let exceptionAt = offset exceptionRva
+            let unwindAt = offset (BitConverter.ToUInt32(bytes, exceptionAt + 8))
+            refuseImage "partial runtime-function record" (fun b -> BitConverter.GetBytes(1u).CopyTo(b, exceptionDirectory + 4))
+            refuseImage "empty function range" (fun b -> Array.Copy(b, exceptionAt, b, exceptionAt + 4, 4))
+            refuseImage "unmapped unwind" (fun b -> BitConverter.GetBytes(0xfffffffcu).CopyTo(b, exceptionAt + 8))
+            refuseImage "exception handler" (fun b -> b[unwindAt] <- 9uy)
+            refuseImage "unwind version" (fun b -> b[unwindAt] <- 2uy)
+            refuseImage "unsupported unwind operation" (fun b -> b[unwindAt + 5] <- 10uy)
+            File.WriteAllBytes(malformed, bytes[0..100])
+            Assert.True(PeArtifact.observe malformed |> Result.isError)
             Assert.Equal<byte[]>([|77uy; 90uy|], bytes[0..1])
             let pe = BitConverter.ToInt32(bytes, 0x3c)
             Assert.Equal(0x4550u, BitConverter.ToUInt32(bytes, pe))

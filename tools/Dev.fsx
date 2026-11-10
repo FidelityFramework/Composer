@@ -78,6 +78,7 @@ try
     | ["proof-tools"] -> run "dotnet" ["fsi"; "../clef/tools/InstallSolver.fsx"]
     | ["rocq-tools"; archive; extractor] -> run "dotnet" ["fsi"; "tools/InstallRocq.fsx"; "--"; archive; extractor]
     | ["windows-target-tests"; archive] ->
+        configureSolver ()
         Environment.SetEnvironmentVariable("COMPOSER_TEST_KERNEL32", Path.GetFullPath archive)
         run "dotnet" ["test"; "tests/WindowsTarget.Tests/WindowsTarget.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
     | ["rocq-tests"] -> run "dotnet" ["test"; "tests/RocqTooling.Tests/RocqTooling.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]

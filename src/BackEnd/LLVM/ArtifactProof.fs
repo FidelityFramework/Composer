@@ -634,8 +634,8 @@ let internal checkedTextConsumption input =
             let anchors = required |> List.map _.Id |> Set.ofList
             required, plan.SolverClaims |> List.filter (fun info -> anchors.Contains info.Id))
 
-/// Addresses are ELF virtual addresses. A PIE loader's load bias and execution
-/// permissions remain explicit environmental assumptions, not guessed bases.
+/// Addresses use the selected format's coordinate system: ELF virtual addresses
+/// or PE RVAs. Loader bias and permissions remain environmental assumptions.
 type ObservedSection = { Name:string; Address:bigint; Offset:int; Bytes:byte list; Flags:uint64 }
 type ObservedLoad = { Address:bigint; MemorySize:bigint; Offset:bigint; FileSize:bigint; Flags:uint64 }
 type ObservedPool = { Symbol:string; Section:int; Address:bigint; Offset:int; Size:int }
@@ -762,25 +762,25 @@ let private extents sourceRole (image: ObservedImage) (commitments: BAREWire.Pla
         ranges @ next, offset + size) ([], 0)
     ranges @ [if ending < section.Bytes.Length then yield "trusted_foreign", ending, section.Bytes.Length - ending]
 
-let private render (plan:Plan) (image:ObservedImage) (commitments: BAREWire.Platform.WritableCommitment list) (lowered: EnvironmentArtifacts.LoweredEvidence option) (snapshotLowered: EnvironmentArtifacts.SnapshotLoweredEvidence option) =
+let private render formatName (plan:Plan) (image:ObservedImage) (commitments: BAREWire.Platform.WritableCommitment list) (lowered: EnvironmentArtifacts.LoweredEvidence option) (snapshotLowered: EnvironmentArtifacts.SnapshotLoweredEvidence option) =
     let text=StringBuilder()
     let line (value:string)=text.AppendLine(value) |> ignore
     let bytes values=values |> List.map string |> String.concat "; "
     let lemma name proposition proof = line(sprintf "Lemma %s : %s." name proposition);line(sprintf "Proof. %s Qed." proof)
     let decimal (value:bigint)=number value
-    line "(* Current ELF facts and source-linked storage claims."
+    line ("(* Current " + formatName + " facts and source-linked storage claims.")
     line "   Foreign extents are byte-accounted, not source-proved."
-    line "   Trusted: ELF extraction, compiler/backend realization, Rocq/kernel/stdlib,"
-    line "   loader load bias/permissions and the declared syscall environment."
+    line ("   Trusted: " + formatName + " extraction, compiler/backend realization, Rocq/kernel/stdlib,")
+    line "   loader load bias/permissions and the declared external runtime."
     line "   Arithmetic/dimensional solver claims remain solver scope; no instruction equivalence is asserted. *)"
-    line(sprintf "(* invocation %O; ELF SHA256 %s *)" plan.Source.Evidence.Invocation image.Sha256)
+    line(sprintf "(* invocation %O; %s SHA256 %s *)" plan.Source.Evidence.Invocation formatName image.Sha256)
     line "From Stdlib Require Import ZArith Lia List."
     line "Import ListNotations. Open Scope Z_scope."
     let mutable theoremNames=[]
     let prove name proposition proof=lemma name proposition proof;theoremNames<-name::theoremNames
     for ordinal,section in List.indexed image.Sections do
         let prefix=sprintf "section_%d" ordinal
-        line(sprintf "(* ELF section %s; source-owned extents and explicitly marked foreign complements follow. *)" (safeComment section.Name))
+        line(sprintf "(* %s section %s; source-owned extents and explicitly marked foreign complements follow. *)" formatName (safeComment section.Name))
         line(sprintf "Definition %s_address : Z := %s." prefix (decimal section.Address))
         line(sprintf "Definition %s_size : Z := %d." prefix section.Bytes.Length)
         line(sprintf "Definition %s_bytes : list Z := [%s]." prefix (bytes section.Bytes))
@@ -1413,10 +1413,14 @@ let encodeReceipt (value: ArtifactReceipt) =
                                            "OptionalConversion",J.optional (fun (case, anchor) ->
                                                J.object ["CaseOrdinal",J.integer case;"Claim",J.text anchor]) call.OptionalConversion]) callback.Calls]) value.ClosedCallbacks ]
 
-let private verifyWithLowered owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (snapshotLowered: (string * EnvironmentArtifacts.SnapshotLoweredEvidence) option) (nativeLowered: (string * EnvironmentArtifacts.NativeEntryLoweredEvidence array) option) (entryLowered: (string * (EnvironmentArtifacts.ClosedCallbackEvidence array * EnvironmentArtifacts.OptionalAbsenceEvidence array)) option) (resourceLowered: (string * EnvironmentArtifacts.ResourceEvidence array) option) (writableLowered: (string * EnvironmentArtifacts.WritableBufferEvidence) option) (checkedTextLowered: (string * EnvironmentArtifacts.CheckedTextLoweredEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
+let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * string * WindowsAbi.Evidence) option) owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (snapshotLowered: (string * EnvironmentArtifacts.SnapshotLoweredEvidence) option) (nativeLowered: (string * EnvironmentArtifacts.NativeEntryLoweredEvidence array) option) (entryLowered: (string * (EnvironmentArtifacts.ClosedCallbackEvidence array * EnvironmentArtifacts.OptionalAbsenceEvidence array)) option) (resourceLowered: (string * EnvironmentArtifacts.ResourceEvidence array) option) (writableLowered: (string * EnvironmentArtifacts.WritableBufferEvidence) option) (checkedTextLowered: (string * EnvironmentArtifacts.CheckedTextLoweredEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
     try
         prepare plan.Input |> need |> ignore
         let checkLowered () =
+            windows |> Option.iter (fun (context, entry, path, previous) ->
+                Codegen.validateArchives context.NativeLink.Archives |> need
+                require (WindowsAbi.admit plan.Input context |> need = entry) "Windows source entry contract changed"
+                require (WindowsAbi.observe path |> need = previous) "Windows source linker inputs changed")
             match plan.Environment, lowered with
             | Some environment, Some(path, previous) ->
                 let actual = EnvironmentArtifacts.verifyBitcode path environment |> need
@@ -1476,16 +1480,35 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                 require (actual=previous) "Checked-text linker input changed after its checked observation"
             | _ -> invalidOp "Checked text lacks its current linker-input observation"
         checkLowered ()
-        let plans = StorageCommitment.plan "x86_64-unknown-linux-gnu" plan.Input.WritableStorage |> need
+        let plans = StorageCommitment.plan (if windows.IsSome then WindowsLink.target else "x86_64-unknown-linux-gnu") plan.Input.WritableStorage |> need
         let commitments = StorageCommitment.verifyNative artifact plans |> need
         let sections = commitments |> List.map _.Section |> Set.ofList
         let sourceSymbol=plan.Pool |> Option.map _.Symbol
                          |> Option.orElseWith (fun () -> plan.Snapshot |> Option.bind EnvironmentArtifacts.snapshotSource |> Option.map _.Symbol)
                          |> Option.orElseWith (fun () -> checkedTextSource plan |> Option.map _.Symbol)
-        let image=observeSections sections artifact sourceSymbol |> need
+        let pe = windows |> Option.map (fun _ -> PeArtifact.observe artifact |> need)
+        let image =
+            match pe with
+            | None -> observeSections sections artifact sourceSymbol |> need
+            | Some pe ->
+                { Sha256 = pe.Sha256; Pool = None
+                  Sections = pe.Sections |> List.map (fun section ->
+                      { Name = section.Name; Address = bigint section.Rva; Offset = section.Offset; Bytes = section.Bytes; Flags = section.Characteristics })
+                  Loads = pe.Sections |> List.map (fun section ->
+                      { Address = bigint section.Rva; MemorySize = bigint(max section.VirtualSize (uint64 section.Bytes.Length))
+                        Offset = bigint section.Offset; FileSize = bigint section.Bytes.Length; Flags = section.Characteristics }) }
         plan.Snapshot |> Option.bind EnvironmentArtifacts.snapshotSource |> Option.iter (fun source -> verifyImmutableSourceObject source image |> need)
         checkedTextSource plan |> Option.iter (fun source -> verifyImmutableSourceObject source image |> need)
-        let proof,theorems=render plan image commitments (lowered |> Option.map snd) (snapshotLowered |> Option.map snd)
+        let proof,theorems=render (if windows.IsSome then "PE" else "ELF") plan image commitments (lowered |> Option.map snd) (snapshotLowered |> Option.map snd)
+        let proof,theorems =
+            match pe, windows with
+            | Some pe, Some(_, entry, _, _) ->
+                require (pe.Imports = ["ExitProcess"]) "Windows scalar source artifact has unexpected imports"
+                let extra, names = PeArtifact.proof pe
+                let range = sprintf "Lemma windows_exit_range : -2147483648 <= %s /\\ %s <= %s /\\ %s <= 2147483647. Proof. lia. Qed.\nPrint Assumptions windows_exit_range.\n"
+                                (number entry.Minimum) (number entry.Minimum) (number entry.Maximum) (number entry.Maximum)
+                proof + extra + range, theorems @ names @ ["windows_exit_range"]
+            | _ -> proof,theorems
         Directory.CreateDirectory directory |> ignore
         let portableHash =
             let portable = match plan.Input.Text with Available text -> Some text | NeedsTargetRealization -> None
@@ -1502,6 +1525,17 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
         resourceLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
         writableLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
         checkedTextLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
+        windows |> Option.iter (fun (context, entry, path, observed) ->
+            File.Copy(path, Path.Combine(directory, "windows-link-inputs"), true)
+            let members = EnvironmentLLVM.LinkInputSet.members path |> need |> Option.get
+            for ordinal, (memberPath, _) in List.indexed members do
+                File.Copy(memberPath, Path.Combine(directory, sprintf "windows-input-%d.bc" ordinal), true)
+            let metadata = {| EntryAbi = "no-arguments-register64-to-win32-status"; Minimum = number entry.Minimum; Maximum = number entry.Maximum
+                              LinkInputSha256 = observed.InputSha256; SourceBitcodeSha256 = observed.SourceBitcodeSha256; StartupBitcodeSha256 = observed.StartupBitcodeSha256
+                              ArtifactSha256 = image.Sha256
+                              Archives = context.NativeLink.Archives |> List.map (fun archive -> {| Library = archive.Library; Path = archive.Path; Sha256 = archive.Sha256 |}) |> List.toArray
+                              LoadingContract = (Alex.Correspondence.graph plan.Input.Catalog.Value.Scope).Emission.Boundary.Loading.Value.Contract |}
+            File.WriteAllText(Path.Combine(directory, "windows-entry.json"), System.Text.Json.JsonSerializer.Serialize metadata))
         let checkedProof=checkWithOwner owner executable directory proof |> need
         require (fileHash artifact=image.Sha256) "Linked artifact changed while Rocq checked its model"
         prepare plan.Input |> need |> ignore
@@ -1599,6 +1633,19 @@ let private verifyWithLowered owner executable directory (runtimeText:string) ar
                             Array.append assumptions [|"Canonical empty descriptor: null data fields with zero extent; never dereferenced, freed, compared or foreign-transported; not an absence value."|]
                         else assumptions
                 {receipt with Assumptions=assumptions}
+        let receipt =
+            match windows with
+            | None -> receipt
+            | Some(_, _, _, observed) ->
+                { receipt with Stage = "pe-rocq"
+                               Scope = "Windows AMD64 Win32 scalar console entry; current source and MLIR solver receipts, bounded signed-32 exit status, observed separate startup ABI and complete PE section-byte accounting; no instruction-equivalence theorem"
+                               Assumptions = [|
+                                   "CCS source semantics, range analysis and obligation encoding; source and MLIR cvc5 verdicts remain solver-dependent"
+                                   "Clerical PE/LLVM extraction and compiler/backend realization; no instruction-level equivalence theorem"
+                                   "Windows PE loader mapping, relocation, import binding and permissions; the selected Kernel32 process-loading contract and ExitProcess behavior"
+                                   "Rocq kernel, selected executable and installed Stdlib; foreign machine-code bytes are accounted, not source-proved"
+                                   "Current graph-object publication identity; no durable source-revision claim"
+                                   "Exact linker-input statement SHA256: " + observed.InputSha256 |] }
         File.WriteAllText(Path.Combine(directory,"artifact-receipt.json"), receipt |> encodeReceipt |> J.pretty)
         Ok receipt
     with error -> Error("Required artifact stage: "+error.Message)
@@ -1607,15 +1654,25 @@ let checkWith executable directory proof =
     Composer.Hosting.ManagedTools.withOwner (fun owner -> checkWithOwner owner executable directory proof)
 
 let verifyWith executable directory runtimeText artifact plan =
-    Composer.Hosting.ManagedTools.withOwner (fun owner -> verifyWithLowered owner executable directory runtimeText artifact None None None None None None None plan)
+    Composer.Hosting.ManagedTools.withOwner (fun owner -> verifyWithLowered None owner executable directory runtimeText artifact None None None None None None None plan)
 
 /// Link to a same-directory provisional file. The existing output remains
 /// untouched until the exact fresh ELF and generated Rocq object are checked.
 let private publishObservedWith executable (input:BackEndInput) runtimeText (context:BackEndContext) (produce:(string -> Result<unit,string>) -> string -> Result<unit,string>) =
     try
         let target=context.TargetTripleOverride |> Option.bind (TargetProfiles.linuxAmd64Syscalls context)
-        require target.IsSome "Required artifact proof has no admitted profile for the selected target (supported: Linux AMD64 ELF)"
+        let windows = (TargetProfiles.windowsAmd64Console context).IsSome
+        require (target.IsSome || windows) "Required artifact proof has no admitted profile for the selected target (supported: Linux AMD64 ELF and explicit Win32 AMD64 scalar PE)"
         let plan=prepare input |> need
+        let windowsEntry =
+            if not windows then None else
+            require (plan.Pool.IsNone && plan.Input.WritableStorage.IsEmpty && plan.Claims.IsEmpty && plan.Writes.IsEmpty
+                     && plan.Environment.IsNone && plan.Snapshot.IsNone && plan.NativeEntry.IsNone
+                     && plan.ClosedCallbacks.IsEmpty && plan.OptionalAbsences.IsEmpty && plan.Resources.IsEmpty
+                     && plan.WritableBuffer.IsNone && plan.CheckedText.IsNone)
+                    "Windows PE source-owned storage and foreign contracts require separate artifact correspondence"
+            Some(WindowsAbi.admit input context |> need)
+        let mutable windowsLowered = None
         let output=Path.GetFullPath context.OutputPath
         let directory=Path.GetDirectoryName output
         Directory.CreateDirectory directory |> ignore
@@ -1634,6 +1691,7 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
             if observed then Error "Artifact linker-input observation was invoked more than once" else
             try
                 observed <- true
+                windowsEntry |> Option.iter (fun entry -> windowsLowered <- Some(context, entry, path, WindowsAbi.observe path |> need))
                 plan.Environment |> Option.iter (fun environment -> lowered <- Some(path,EnvironmentArtifacts.verifyBitcode path environment |> need))
                 plan.Snapshot |> Option.iter (fun snapshot -> snapshotLowered <- Some(path,EnvironmentArtifacts.verifySnapshotBitcode path snapshot |> need))
                 plan.NativeEntry |> Option.iter (fun entry -> nativeLowered <- Some(path,EnvironmentArtifacts.verifyNativeEntryBitcode path entry |> need))
@@ -1656,7 +1714,8 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
             with error -> Error error.Message
         try
             produce observeBitcode provisional |> need
-            let receipt=verifyWithLowered context.NativeTools executable evidence runtimeText provisional lowered snapshotLowered nativeLowered entryLowered resourceLowered writableLowered checkedTextLowered plan |> need
+            require (not windows || windowsLowered.IsSome) "Windows artifact lacks its current startup/linker-input observation"
+            let receipt=verifyWithLowered windowsLowered context.NativeTools executable evidence runtimeText provisional lowered snapshotLowered nativeLowered entryLowered resourceLowered writableLowered checkedTextLowered plan |> need
             require (fileHash provisional=receipt.ArtifactSha256) "Verified artifact changed before publication"
             File.Move(provisional,output,true)
             Ok(NativeBinary output)

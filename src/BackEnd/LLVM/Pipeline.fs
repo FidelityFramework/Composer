@@ -56,7 +56,11 @@ let private implementation : BackEnd = {
                 ArtifactProof.publishObserved witnessed runtimeText ctx (fun observeBitcode provisional ->
                     let pool=(Alex.Correspondence.graph witnessed.Catalog.Value.Scope).StaticStringPool
                     timePhase ctx.Timing "BackEnd.Link" "Linking provisional native binary" (fun () ->
-                        Codegen.compileToNativeWithOwnedSourceObserver ctx.NativeTools observeBitcode llPath provisional targetTriple ctx.DeploymentMode ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool (Codegen.immutableStorage witnessed.Operations))))
+                        if (TargetProfiles.windowsAmd64Console ctx).IsSome then
+                            WindowsAbi.admit witnessed ctx
+                            |> Result.bind (fun _ -> WindowsAbi.compile ctx.NativeTools observeBitcode llPath provisional ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu)
+                        else
+                            Codegen.compileToNativeWithOwnedSourceObserver ctx.NativeTools observeBitcode llPath provisional targetTriple ctx.DeploymentMode ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool (Codegen.immutableStorage witnessed.Operations))))
 }
 
 /// Current source/witness ownership is validated before target realization.

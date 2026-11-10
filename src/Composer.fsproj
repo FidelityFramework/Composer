@@ -63,6 +63,8 @@
       <Compile Include="BackEnd/LLVM/WindowsRuntime.fs" />
       <Compile Include="BackEnd/LLVM/Codegen.fs" />
       <Compile Include="BackEnd/LLVM/EnvironmentArtifacts.fs" />
+      <Compile Include="BackEnd/LLVM/WindowsAbi.fs" />
+      <Compile Include="BackEnd/LLVM/PeArtifact.fs" />
       <Compile Include="BackEnd/LLVM/ArtifactProof.fs" />
       <Compile Include="BackEnd/LLVM/DifferentialRegions.fs" />
       <Compile Include="BackEnd/LLVM/Pipeline.fs" />

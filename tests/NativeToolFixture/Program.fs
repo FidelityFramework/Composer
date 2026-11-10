@@ -18,6 +18,11 @@ let main arguments =
         for argument in arguments do start.ArgumentList.Add argument
         use child = System.Diagnostics.Process.Start start
         child.WaitForExit()
+        let mutable archive = Unchecked.defaultof<System.Text.Json.JsonElement>
+        if child.ExitCode = 0 && (arguments |> Array.exists (fun argument -> argument.EndsWith(".v", StringComparison.Ordinal)))
+           && config.RootElement.TryGetProperty("tamperArchive", &archive) then
+            use stream = File.Open(archive.GetString(), FileMode.Append, FileAccess.Write)
+            stream.WriteByte 0uy
         child.ExitCode
     else
         let scenario = Path.Combine(AppContext.BaseDirectory, "scenario.txt")
