@@ -58,7 +58,7 @@ let private implementation : BackEnd = {
                     timePhase ctx.Timing "BackEnd.Link" "Linking provisional native binary" (fun () ->
                         if (TargetProfiles.windowsAmd64Console ctx).IsSome then
                             WindowsAbi.admit witnessed ctx
-                            |> Result.bind (fun _ -> WindowsAbi.compileOwned ctx.NativeTools observeBitcode llPath provisional ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool)
+                            |> Result.bind (fun _ -> WindowsAbi.compileOwnedSource ctx.NativeTools observeBitcode llPath provisional ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool (Codegen.immutableStorage witnessed.Operations))
                         else
                             Codegen.compileToNativeWithOwnedSourceObserver ctx.NativeTools observeBitcode llPath provisional targetTriple ctx.DeploymentMode ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool (Codegen.immutableStorage witnessed.Operations))))
 }

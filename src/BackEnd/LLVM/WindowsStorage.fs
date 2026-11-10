@@ -6,6 +6,10 @@ open Fidelity.PSG
 let private require condition message = if not condition then invalidOp message
 let private need = function Ok value -> value | Error reason -> invalidOp (sprintf "%A" reason)
 let poolSection = ".cstr"
+let arraySection ordinal = sprintf ".ca%05d" ordinal
+let immutableSections pool (arrays: (string * MemoryArrayLiteralWitness) list) =
+    (pool |> Option.map (fun (source: StaticStringPool) -> source.Symbol, poolSection) |> Option.toList)
+    @ (arrays |> List.sortBy (snd >> _.Site) |> List.mapi (fun index (name, _) -> name, arraySection index)) |> Map.ofList
 let private unchangedByLoader (image: PeArtifact.Image) (section: PeArtifact.Section) =
     require (image.LoaderWrites |> List.forall (fun (address, size) ->
         address + size <= section.Rva || section.Rva + section.VirtualSize <= address))

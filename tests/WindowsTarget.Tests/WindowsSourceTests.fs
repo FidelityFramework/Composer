@@ -132,19 +132,67 @@ archives={kernel32=%s}
             if OperatingSystem.IsWindows() then
                 let executed = Tool.runSynchronously owner (ToolRequest.create output []) |> Result.defaultWith failwith
                 Assert.Equal(37, executed.ExitCode)
-            let original = File.ReadAllBytes output
             let storageReceipt = Directory.GetFiles(scratch, "artifact-receipt.json", SearchOption.AllDirectories)
                                  |> Array.map File.ReadAllText |> Array.find (fun text -> text.Contains(storageImage.Sha256))
             Assert.Contains("pool_bytes_correspond", storageReceipt)
             Assert.Contains("scalar_storage_0_extent", storageReceipt)
             Assert.Contains("scalar_space_0_aggregate", storageReceipt)
+            let arrayText = "module WindowsSource\nlet values = [| 11; 37; 19 |]\nlet other = [| -500; 2300; 3100 |]\nlet main () =\n    if values.[1] = 37 && other.[0] = -500 && values.Length = 3 && \"retained pool\".Length = 13 then 37 else 1\n"
+            File.WriteAllText(source, arrayText)
+            let checkedArrays = FrontEnd.ProjectLoader.load project |> Result.defaultWith failwith
+            let arrayRevision = Core.Witnessing.publish checkedArrays.CheckResult.Graph |> Result.defaultWith failwith
+            let arrayWitness = Core.Witnessing.witness arrayRevision Core.Types.Dialects.CPU None (Set.singleton "kernel32") None |> Result.mapError _.Reason |> Result.defaultWith failwith
+            let arrayPlan = ArrayStorageArtifacts.prepare arrayWitness.Input
+            Assert.Equal(2, arrayPlan.Arrays.Length)
+            let sections = Codegen.immutableStorage arrayWitness.Input.Operations |> WindowsStorage.immutableSections None
+            let reversed = Codegen.immutableStorage arrayWitness.Input.Operations |> List.rev |> WindowsStorage.immutableSections None
+            Assert.Equal<Map<string,string>>(sections,reversed)
+            Assert.Equal(2, ScalarStorageArtifacts.prepareWithViews arrayPlan.Views arrayWitness.Input |> List.length)
+            let rec alterMemory change operation =
+                let map = List.map (alterMemory change)
+                match operation with
+                | MemRefOp memory -> MemRefOp(change memory)
+                | FuncOp(FuncDef(name,args,results,body,attrs)) -> FuncOp(FuncDef(name,args,results,map body,attrs))
+                | SCFOp(SCFOp.If(condition,yes,no,result)) -> SCFOp(SCFOp.If(condition,map yes,Option.map map no,result))
+                | Block(label,body) -> Block(label,map body)
+                | Region body -> Region(map body)
+                | _ -> operation
+            for target in arrayPlan.Memory do
+                let changed =
+                    match target with
+                    | MemRefOp.GetGlobal(result,name,ty) -> MemRefOp.GetGlobal(result,name + "_wrong",ty)
+                    | MemRefOp.Cast(result,_,sourceTy,targetTy) -> MemRefOp.Cast(result,V(999980,0),sourceTy,targetTy)
+                    | MemRefOp.Load(result,_,indices,ty,slot) -> MemRefOp.Load(result,V(999980,0),indices,ty,slot)
+                    | MemRefOp.Dim(result,_,index,ty) -> MemRefOp.Dim(result,V(999980,0),index,ty)
+                    | _ -> failwith "Unexpected array memory test inventory"
+                let operations = arrayWitness.Input.Operations |> List.map (alterMemory (fun memory -> if memory = target then changed else memory))
+                Assert.ThrowsAny<Exception>(fun () -> ArrayStorageArtifacts.prepare {arrayWitness.Input with Operations = operations} |> ignore) |> ignore
+            let descriptor = ScalarStorageArtifacts.prepareWithViews arrayPlan.Views arrayWitness.Input |> List.head
+            let store = descriptor.Memory |> List.find (function MemRefOp.Store _ -> true | _ -> false)
+            let operations = arrayWitness.Input.Operations |> List.map (alterMemory (fun memory ->
+                if memory <> store then memory else
+                match memory with MemRefOp.Store(_,pointer,indices,ty,slot) -> MemRefOp.Store(V(999981,0),pointer,indices,ty,slot) | _ -> memory))
+            Assert.ThrowsAny<Exception>(fun () -> ScalarStorageArtifacts.prepareWithViews arrayPlan.Views {arrayWitness.Input with Operations = operations} |> ignore) |> ignore
+            let arrayResult = compile Map.empty
+            Assert.True(arrayResult.ExitCode = 0, arrayResult.StandardOutput + arrayResult.StandardError)
+            if OperatingSystem.IsWindows() then
+                let executed = Tool.runSynchronously owner (ToolRequest.create output []) |> Result.defaultWith failwith
+                Assert.Equal(37, executed.ExitCode)
+            let original = File.ReadAllBytes output
+            let arrayImage = PeArtifact.observe output |> Result.defaultWith failwith
+            let arrayReceipt = Directory.GetFiles(scratch, "artifact-receipt.json", SearchOption.AllDirectories)
+                               |> Array.map File.ReadAllText |> Array.find (fun text -> text.Contains(arrayImage.Sha256))
+            Assert.Contains("array_0_bytes", arrayReceipt)
+            Assert.Contains("array_access_0_bounds", arrayReceipt)
+            Assert.Contains("array_space_0_capacity", arrayReceipt)
+            Assert.Contains("pool_bytes_correspond", arrayReceipt)
             for body, expected in ["let main () = 2147483648", "signed 32-bit"; "[<EntryPoint>]\nlet main _ = 37", "no-argument"] do
                 File.WriteAllText(source, "module WindowsSource\n" + body + "\n")
                 let rejected = compile Map.empty
                 Assert.NotEqual(0, rejected.ExitCode)
                 Assert.Contains(expected, rejected.StandardOutput + rejected.StandardError)
                 Assert.Equal<byte[]>(original, File.ReadAllBytes output)
-            File.WriteAllText(source, storageText)
+            File.WriteAllText(source, arrayText)
             let rejected = compile (Map.ofList ["COMPOSER_ROCQ", Path.Combine(scratch, "missing-rocq")])
             Assert.NotEqual(0, rejected.ExitCode)
             Assert.Equal<byte[]>(original, File.ReadAllBytes output)

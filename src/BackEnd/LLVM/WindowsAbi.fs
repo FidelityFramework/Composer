@@ -49,7 +49,7 @@ define void @composer_entry() noreturn {
 }
 """
 
-let observe path =
+let observeWithHelpers (helpers: Set<string>) path =
     try
         let members = EnvironmentLLVM.LinkInputSet.members path |> need
                       |> Option.defaultWith (fun () -> invalidOp "Windows source link requires separate program and startup modules")
@@ -78,10 +78,30 @@ let observe path =
                 require (instruction.CallSignature |> Option.exists (fun signature -> signature.CallingConvention = 0u && not signature.Variadic)) "Windows startup call ABI differs"
         | _ -> invalidOp "Windows startup has additional or missing instructions"
         let defined = image.Functions |> List.map _.Symbol |> Set.ofList
+        require (Set.isSubset helpers defined) "Windows requirement helper is missing"
         for fn in image.Functions do
+            if helpers.Contains fn.Symbol then
+                require (fn.Parameters |> List.map _.IntegerBits = [Some 1] && fn.Result.Kind = 0 && fn.CallingConvention = 0u && not fn.Variadic)
+                    "Windows requirement helper signature differs"
+                let imports = fn.Instructions |> List.choose _.Callee |> List.filter (defined.Contains >> not) |> List.sort
+                require (imports = ["ExitProcess";"GetStdHandle";"WriteFile"]) "Windows requirement helper imports differ"
+                for instruction in fn.Instructions do
+                    let expected =
+                        match instruction.Callee with
+                        | Some "ExitProcess" -> Some(["i32"],"void")
+                        | Some "GetStdHandle" -> Some(["i32"],"ptr")
+                        | Some "WriteFile" -> Some(["ptr";"ptr";"i32";"ptr";"ptr"],"i32")
+                        | _ -> None
+                    expected |> Option.iter (fun (parameters,result) ->
+                        require (instruction.CallSignature |> Option.exists (fun signature ->
+                            signature.CallingConvention = 0u && not signature.Variadic
+                            && (signature.Parameters |> List.map _.Spelling) = parameters && signature.Result.Spelling = result))
+                            "Windows requirement import ABI differs")
             for instruction in fn.Instructions do
                 if instruction.Opcode = 45 then
-                    require (instruction.Callee |> Option.exists (fun callee -> defined.Contains callee || (fn.Symbol = "composer_entry" && callee = "ExitProcess")))
+                    require (instruction.Callee |> Option.exists (fun callee ->
+                        defined.Contains callee || (fn.Symbol = "composer_entry" && callee = "ExitProcess")
+                        || (helpers.Contains fn.Symbol && List.contains callee ["ExitProcess";"GetStdHandle";"WriteFile"])))
                         "Windows scalar source profile contains an unsupported foreign or indirect call"
         let program, runtime = members[0], members[1]
         let runtimeImage = EnvironmentLLVM.observe (fst runtime) |> need
@@ -89,13 +109,15 @@ let observe path =
         Ok { InputSha256 = image.Sha256; SourceBitcodeSha256 = snd program; StartupBitcodeSha256 = snd runtime }
     with error -> Error("Windows ABI observation: " + error.Message)
 
-let compileOwned owner observer llvmPath output libraries options cpu storage pool =
+let observe path = observeWithHelpers Set.empty path
+
+let compileOwnedSource owner observer llvmPath output libraries options cpu storage pool immutable =
     try
         let runtimePath = Path.ChangeExtension(llvmPath, ".windows-startup.ll")
         File.WriteAllText(runtimePath, startupLlvm)
         let plans = WindowsStorage.plan storage |> need
         let inputs =
-            [ Codegen.realizeBitcode owner llvmPath WindowsLink.target plans pool [] |> need
+            [ Codegen.realizeBitcode owner llvmPath WindowsLink.target plans pool immutable |> need
               Codegen.realizeBitcode owner runtimePath WindowsLink.target [] None [] |> need ]
         Codegen.linkBitcode owner observer
             { Bitcode = inputs; Output = output; Target = WindowsLink.target; Mode = Core.Types.Dialects.Console
@@ -103,6 +125,9 @@ let compileOwned owner observer llvmPath output libraries options cpu storage po
               InputSet = Path.ChangeExtension(llvmPath, ".windows-inputs"); StorageScript = Path.ChangeExtension(llvmPath, ".storage.ld") } storage
         |> Result.map ignore
     with error -> Error("Windows source link: " + error.Message)
+
+let compileOwned owner observer llvmPath output libraries options cpu storage pool =
+    compileOwnedSource owner observer llvmPath output libraries options cpu storage pool []
 
 let compile owner observer llvmPath output libraries options cpu =
     compileOwned owner observer llvmPath output libraries options cpu [] None

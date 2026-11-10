@@ -81,3 +81,49 @@ let ``PE pool correspondence refuses altered bytes layout or permissions`` mutat
         | "execute" -> {section with Characteristics = 0x60000040UL}
         | _ -> {section with Rva = 4097UL}
     Assert.True(WindowsStorage.pool {sourceImage with Sections = [changed]} pool |> Result.isError)
+
+let private arrayFixture () =
+    let source: MemoryArrayLiteralWitness =
+        { Site = NodeId 7; Elements = [NodeId 8,None;NodeId 9,None]; Element = SettledSlot.Integer(8,Some "uint8")
+          Length = 2; Residence = MemoryResidence.ImmutableProgram(NodeId 5)
+          Initializers = Some [NativeLiteral.UInt(11UL,NTUKind.NTUuint(NTUWidth.Resolved WidthDimension.Register));NativeLiteral.UInt(37UL,NTUKind.NTUuint(NTUWidth.Resolved WidthDimension.Register))]
+          Alignment = 1; ElementBytes = 1; Participants = Set.empty }
+    let array: ArrayStorageArtifacts.Array =
+        { Symbol = "array"; Source = source; Space = NodeId 5; Capacity = 4096L; Bytes = [11uy;37uy]; Claims = [] }
+    let section = {image.Sections.Head with Name = WindowsStorage.arraySection 0; VirtualSize = 2UL; Bytes = [11uy;37uy] @ List.replicate 510 0uy; Characteristics = 0x40000040UL}
+    array,{image with Sections = [section]}
+
+[<Theory>]
+[<InlineData("bytes")>]
+[<InlineData("extent")>]
+[<InlineData("write")>]
+[<InlineData("execute")>]
+[<InlineData("loader")>]
+[<InlineData("missing")>]
+[<InlineData("unexpected")>]
+let ``PE immutable arrays reject changed source correspondence`` mutation =
+    let array,image = arrayFixture ()
+    WindowsArrayStorage.verify image [array] None |> ignore
+    let section = image.Sections.Head
+    let changed =
+        match mutation with
+        | "bytes" -> {image with Sections = [{section with Bytes = 0uy :: List.tail section.Bytes}]}
+        | "extent" -> {image with Sections = [{section with VirtualSize = 3UL}]}
+        | "write" -> {image with Sections = [{section with Characteristics = 0xc0000040UL}]}
+        | "execute" -> {image with Sections = [{section with Characteristics = 0x60000040UL}]}
+        | "loader" -> {image with LoaderWrites = [section.Rva,8UL]}
+        | "missing" -> {image with Sections = []}
+        | _ -> {image with Sections = image.Sections @ [{section with Name = ".ca99999"}]}
+    Assert.ThrowsAny<System.Exception>(fun () -> WindowsArrayStorage.verify changed [array] None |> ignore) |> ignore
+
+[<Fact>]
+let ``PE immutable arrays share page budgets with the string pool`` () =
+    let array,image = arrayFixture ()
+    let pool: StaticStringPool =
+        { Symbol = "pool"; Bytes = List.replicate 4096 0uy; Alignment = 4096; Size = 4096; UsedSize = 1
+          Entries = []; SpaceName = "rodata"; Capacity = 4096L; SpaceAlignment = 4096; Granularity = 4096; DeclarationNode = array.Space }
+    let section = {image.Sections.Head with Name = WindowsStorage.poolSection; Rva = 8192UL; VirtualSize = 4096UL; Bytes = pool.Bytes}
+    let image = {image with Sections = image.Sections @ [section]}
+    let error = Assert.Throws<System.InvalidOperationException>(fun () -> WindowsArrayStorage.verify image [array] (Some pool) |> ignore)
+    Assert.Contains("shared immutable space capacity",error.Message)
+    WindowsArrayStorage.verify image [{array with Capacity = 8192L}] (Some {pool with Capacity = 8192L}) |> ignore

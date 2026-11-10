@@ -10,10 +10,11 @@ let private require condition message = if not condition then invalidOp ("Scalar
 // Source inventory and slot authority decide residence and representation.
 // This checks the bounded physical access protocol; it does not infer an
 // allocation or claim instruction equivalence from emitted operations.
-let prepare (input: BackEndInput) =
+let prepareWithViews (views: Map<NodeId,MLIRType>) (input: BackEndInput) =
     let entries = input.WritableStorage |> List.filter (fun (_, row) ->
         match row.Identity, row.Shape with
         | ProgramStorageIdentity.BindingSlot _, ProgramStorageShape.Scalar _ -> true
+        | ProgramStorageIdentity.BindingSlot binding, ProgramStorageShape.ValueView _ -> views.ContainsKey binding
         | _ -> false)
     if entries.IsEmpty then [] else
     let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
@@ -64,14 +65,16 @@ let prepare (input: BackEndInput) =
                      |> List.filter ((=) (ArithOp conversion)) |> List.length = 1) "Scalar store lost its exact source conversion"
             destination
     entries |> List.map (fun (symbol, entry) ->
-        let binding, scalar = match entry.Identity, entry.Shape with
-                              | ProgramStorageIdentity.BindingSlot binding, ProgramStorageShape.Scalar scalar -> binding, scalar
-                              | _ -> invalidOp "Not a scalar slot"
+        let binding, element =
+            match entry.Identity, entry.Shape with
+            | ProgramStorageIdentity.BindingSlot binding, ProgramStorageShape.Scalar scalar ->
+                let ty = SettledScalar.tryType scalar |> Option.defaultWith (fun () -> invalidOp "Unsupported scalar representation")
+                require (match ty with TInt(IntWidth bits) -> bits > 0 && bits <= 64 | _ -> false) "Only bounded integer and Boolean scalar slots are admitted"
+                binding, ty
+            | ProgramStorageIdentity.BindingSlot binding, ProgramStorageShape.ValueView _ -> binding, views[binding]
+            | _ -> invalidOp "Not a scalar slot"
         require (storage.SlotAuthorities.Contains binding && storage.ProgramStorage.Entries.TryFind entry.Identity = Some entry)
             "Missing current source slot authority"
-        let element = SettledScalar.tryType scalar |> Option.defaultWith (fun () -> invalidOp "Unsupported scalar representation")
-        require (match element with TInt(IntWidth bits) -> bits > 0 && bits <= 64 | _ -> false)
-            "Only bounded integer and Boolean scalar slots are admitted"
         let slot = TMemRefStatic(1, element)
         require (all |> List.filter ((=) (GlobalMemref(symbol, slot, Some entry))) |> List.length = 1)
             "Missing or duplicate exact source scalar declaration"
@@ -104,6 +107,7 @@ let prepare (input: BackEndInput) =
                 require (isRead && result = Alex.Traversal.Values.value site 2 && actualIndex = index && actualElement = element && actualSlot = slot)
                     "Scalar read differs from its source occurrence"
             | MemRefOp.Store(value, _, [actualIndex], actualElement, actualSlot) ->
+                require (not (views.ContainsKey binding) || site = binding) "Readonly array descriptor cannot be reassigned"
                 require (isWrite && actualIndex = index && actualElement = element && actualSlot = slot)
                     "Scalar write differs from its source occurrence"
                 let operand = if site = binding then initialization.Initializer else
@@ -127,3 +131,5 @@ let prepare (input: BackEndInput) =
                     "Scalar initialization formula differs from current source order"
                 proof) |> Option.toList
         { Symbol = symbol; Entry = entry; Memory = memory; Claims = claims })
+
+let prepare input = prepareWithViews Map.empty input

@@ -19,6 +19,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+      <InternalsVisibleTo Include="WindowsTarget.Tests" />
       <!-- Core Utilities -->
       <Compile Include="Core/Utilities/IntermediateWriter.fs" />
       <Compile Include="Core/Utilities/RemoveIntermediates.fs" />
@@ -52,6 +53,7 @@
 
       <!-- BackEnd - LLVM -->
       <Compile Include="BackEnd/LLVM/TargetProfiles.fs" />
+      <Compile Include="BackEnd/LLVM/WindowsRequirements.fs" />
       <Compile Include="BackEnd/LLVM/RequirementRealization.fs" />
       <Compile Include="BackEnd/LLVM/IntrinsicWriteRealization.fs" />
       <Compile Include="BackEnd/LLVM/BoundaryAdmission.fs" />
@@ -66,6 +68,8 @@
       <Compile Include="BackEnd/LLVM/Codegen.fs" />
       <Compile Include="BackEnd/LLVM/EnvironmentArtifacts.fs" />
       <Compile Include="BackEnd/LLVM/ScalarStorageArtifacts.fs" />
+      <Compile Include="BackEnd/LLVM/ArrayStorageArtifacts.fs" />
+      <Compile Include="BackEnd/LLVM/WindowsArrayStorage.fs" />
       <Compile Include="BackEnd/LLVM/WindowsAbi.fs" />
       <Compile Include="BackEnd/LLVM/ArtifactProof.fs" />
       <Compile Include="BackEnd/LLVM/DifferentialRegions.fs" />

@@ -57,6 +57,7 @@ type Plan = private {
     Resources: EnvironmentArtifacts.ResourcePlan list
     WritableBuffer: EnvironmentArtifacts.WritableBufferPlan option
     CheckedText: EnvironmentArtifacts.CheckedTextPlan option
+    Arrays: ArrayStorageArtifacts.Plan
 }
 
 let private checkedTextSource (plan:Plan) =
@@ -278,9 +279,10 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                  && (writableBuffer.IsNone || (writableBuffer |> Option.bind EnvironmentArtifacts.writableBufferCheckedText) = checkedText)
                  && boundary.IntrinsicWrites.IsEmpty))
             "Unsupported artifact family: checked text mixed with another memory profile"
+        let arrays = if snapshot.IsSome || checkedText.IsSome || writableBuffer.IsSome then ArrayStorageArtifacts.empty else ArrayStorageArtifacts.prepare input
         let snapshotSites = snapshot |> Option.map EnvironmentArtifacts.snapshotSites |> Option.defaultValue Set.empty
         let memorySites =
-            [snapshotSites
+            [snapshotSites; arrays.Sites
              writableBuffer |> Option.map EnvironmentArtifacts.writableBufferSites |> Option.defaultValue Set.empty
              checkedText |> Option.map EnvironmentArtifacts.checkedTextSites |> Option.defaultValue Set.empty]
             |> Set.unionMany
@@ -290,7 +292,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         // (EnvironmentArtifacts.writableOwner); an unclaimed entry, or an owner whose
         // correspondence produced no plan, refuses the artifact.
         let cellEntries = EnvironmentArtifacts.callableCellEntries callableCells
-        let scalars = ScalarStorageArtifacts.prepare input
+        let scalars = ScalarStorageArtifacts.prepareWithViews arrays.Views input
         let scalarClaims = scalars |> List.collect _.Claims
         let writableAdmitted (symbol, entry) =
             match EnvironmentArtifacts.writableOwner graph entry with
@@ -478,6 +480,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         nativeEntry |> Option.iter (EnvironmentArtifacts.nativeEntryMemory >> List.iter expectedMemory.Add)
         callableCells |> List.collect EnvironmentArtifacts.callableCellMemory |> List.iter expectedMemory.Add
         scalars |> List.collect _.Memory |> List.iter expectedMemory.Add
+        arrays.Memory |> List.iter expectedMemory.Add
         snapshot |> Option.iter (EnvironmentArtifacts.snapshotMemory >> List.iter expectedMemory.Add)
         writableBuffer |> Option.iter (EnvironmentArtifacts.writableBufferMemory >> List.iter expectedMemory.Add)
         checkedText |> Option.iter (EnvironmentArtifacts.checkedTextMemory >> List.iter expectedMemory.Add)
@@ -500,6 +503,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 invalidOp (sprintf "Unsupported required artifact memory or opaque target form: %A" operation)
             | MLIROp.GlobalArray _ when snapshot |> Option.exists (fun plan -> EnvironmentArtifacts.snapshotGlobal plan=Some operation) -> ()
             | MLIROp.GlobalArray _ when checkedText |> Option.exists (fun plan -> EnvironmentArtifacts.checkedTextGlobals plan |> List.contains operation) -> ()
+            | MLIROp.GlobalArray(name, _, row) when arrays.Arrays |> List.exists (fun array -> array.Symbol = name && array.Source = row) -> ()
             | MLIROp.GlobalArray _ -> invalidOp "Unsupported required artifact immutable array declaration"
             | MLIROp.GlobalMemref(symbol, _, Some authority) when writableClaimed && List.contains (symbol, authority) input.WritableStorage -> ()
             | MLIROp.GlobalMemref _ -> invalidOp "Unsupported required artifact writable declaration"
@@ -548,6 +552,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 match entry with
                 | Some entry -> (info,claim entry)::claims,solver,named
                 | None -> claims,solver,named
+            if arrays.Arrays |> List.exists (fun array -> List.contains info array.Claims) then claims,info::solver,named else
             if snapshot |> Option.exists (fun plan -> (EnvironmentArtifacts.snapshotClaims plan).TryFind info.Id=Some info) then add(Snapshot info) else
             if writableBuffer |> Option.exists (fun plan -> (EnvironmentArtifacts.writableBufferClaims plan).TryFind info.Id=Some info) then
                 claims,info::solver,named
@@ -653,8 +658,12 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             for info in (EnvironmentArtifacts.checkedTextClaims plan).Values do
                 require (solverClaims |> List.filter ((=) info) |> List.length = 1)
                     "Checked text lacks exactly one consumed current source memory claim")
+        for array in arrays.Arrays do
+            for info in array.Claims do
+                require (solverClaims |> List.filter ((=) info) |> List.length = 1)
+                    "Array storage lacks exactly one consumed current source memory claim"
         Ok {Input=input;Source=source;Mlir=mlir;Pool=pool;Claims=List.rev claims;SolverClaims=List.rev solverClaims
-            Unmaterialized=unmaterialized;Writes=writes;Environment=environment;Snapshot=snapshot;NativeEntry=nativeEntry;ClosedCallbacks=closedCallbacks;OptionalAbsences=optionalAbsences;Resources=resources;WritableBuffer=writableBuffer;CheckedText=checkedText}
+            Unmaterialized=unmaterialized;Writes=writes;Environment=environment;Snapshot=snapshot;NativeEntry=nativeEntry;ClosedCallbacks=closedCallbacks;OptionalAbsences=optionalAbsences;Resources=resources;WritableBuffer=writableBuffer;CheckedText=checkedText;Arrays=arrays}
     with error -> Error("Artifact claim admission: " + error.Message)
 
 /// The profile owns the complete source/typed claim selection. The solver fold
@@ -778,12 +787,14 @@ let verifyImmutableSourceObject (source: EnvironmentArtifacts.SnapshotSourceObje
 
 let private safeComment (text:string) = text.Replace("(*","( *").Replace("*)","* )").Replace("\r"," ").Replace("\n"," ")
 
-let private extents sourceRole (image: ObservedImage) (commitments: BAREWire.Platform.WritableCommitment list) ordinal =
+let private extents sourceRole arrays (image: ObservedImage) (commitments: BAREWire.Platform.WritableCommitment list) ordinal =
     let section = image.Sections[ordinal]
     let owned =
         [ match image.Pool with
           | Some pool when pool.Section = ordinal -> yield sourceRole, int(pool.Address - section.Address), pool.Size
           | _ -> ()
+          for index, (array: ArrayStorageArtifacts.Array) in List.indexed arrays do
+              if section.Name = WindowsStorage.arraySection index then yield "source_immutable_" + array.Symbol, 0, array.Bytes.Length
           for commitment in commitments do
               if commitment.Section = section.Name then
                   for object in commitment.Objects do
@@ -812,7 +823,7 @@ let private render formatName (plan:Plan) (image:ObservedImage) (commitments: BA
     line "Import ListNotations. Open Scope Z_scope."
     let mutable theoremNames=[]
     let prove name proposition proof=lemma name proposition proof;theoremNames<-name::theoremNames
-    let scalarPlans = ScalarStorageArtifacts.prepare plan.Input
+    let scalarPlans = ScalarStorageArtifacts.prepareWithViews plan.Arrays.Views plan.Input
     for ordinal, scalar in List.indexed scalarPlans do
         let region, placed =
             commitments |> List.collect (fun region -> region.Objects |> Array.toList |> List.map (fun object -> region, object))
@@ -846,7 +857,7 @@ let private render formatName (plan:Plan) (image:ObservedImage) (commitments: BA
         line(sprintf "Definition %s_address : Z := %s." prefix (decimal section.Address))
         line(sprintf "Definition %s_size : Z := %d." prefix section.Bytes.Length)
         line(sprintf "Definition %s_bytes : list Z := [%s]." prefix (bytes section.Bytes))
-        let ranges = extents (sourceExtentRole plan) image commitments ordinal
+        let ranges = extents (sourceExtentRole plan) plan.Arrays.Arrays image commitments ordinal
         let names=ranges |> List.mapi (fun index (role,offset,size) ->
             let name=sprintf "%s_extent_%d" prefix index
             line(sprintf "(* %s *)" role)
@@ -1482,7 +1493,8 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
             windows |> Option.iter (fun (context, entry, path, previous) ->
                 Codegen.validateArchives context.NativeLink.Archives |> need
                 require (WindowsAbi.admit plan.Input context |> need = entry) "Windows source entry contract changed"
-                require (WindowsAbi.observe path |> need = previous) "Windows source linker inputs changed")
+                let helpers = RequirementRealization.helpers (RequirementRealization.selectRuntime context WindowsLink.target) plan.Input |> need
+                require (WindowsAbi.observeWithHelpers helpers path |> need = previous) "Windows source linker inputs changed")
             match plan.Environment, lowered with
             | Some environment, Some(path, previous) ->
                 let actual = EnvironmentArtifacts.verifyBitcode path environment |> need
@@ -1574,11 +1586,17 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
         let proof,theorems =
             match pe, windows with
             | Some pe, Some(_, entry, _, _) ->
-                require (pe.Imports = ["ExitProcess"]) "Windows scalar source artifact has unexpected imports"
+                let helpers = RequirementRealization.helpers (RequirementRealization.selectRuntime (let context,_,_,_ = windows.Value in context) WindowsLink.target) plan.Input |> need
+                let expected = if helpers.IsEmpty then ["ExitProcess"] else ["ExitProcess";"GetStdHandle";"WriteFile"]
+                require (List.sort pe.Imports = expected) "Windows source artifact has unexpected imports"
                 let extra, names = PeArtifact.proof pe
                 let range = sprintf "Lemma windows_exit_range : -2147483648 <= %s /\\ %s <= %s /\\ %s <= 2147483647. Proof. lia. Qed.\nPrint Assumptions windows_exit_range.\n"
                                 (number entry.Minimum) (number entry.Minimum) (number entry.Maximum) (number entry.Maximum)
-                proof + extra + range, theorems @ names @ ["windows_exit_range"]
+                let arrayProof,arrayNames = WindowsArrayStorage.proof pe plan.Arrays.Arrays plan.Pool
+                let bounds = plan.Arrays.Bounds |> List.mapi (fun index (lower,upper,length) ->
+                    let name = sprintf "array_access_%d_bounds" index
+                    sprintf "Lemma %s : 0 <= %s /\\ %s <= %s /\\ %s < %d. Proof. lia. Qed.\nPrint Assumptions %s.\n" name (number lower) (number lower) (number upper) (number upper) length name,name)
+                proof + extra + range + arrayProof + (bounds |> List.map fst |> String.concat ""), theorems @ names @ ["windows_exit_range"] @ arrayNames @ (bounds |> List.map snd)
             | _ -> proof,theorems
         Directory.CreateDirectory directory |> ignore
         let portableHash =
@@ -1613,7 +1631,7 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
         prepare plan.Input |> need |> ignore
         checkLowered ()
         let foreign=image.Sections |> List.mapi (fun ordinal section ->
-            let ranges = extents (sourceExtentRole plan) image commitments ordinal |> List.filter (fun (role, _, _) -> role = "trusted_foreign")
+            let ranges = extents (sourceExtentRole plan) plan.Arrays.Arrays image commitments ordinal |> List.filter (fun (role, _, _) -> role = "trusted_foreign")
             ranges |> List.map (fun (role,offset,size) ->
                 {Section=section.Name;Role="trusted-foreign-"+role;Address=number(section.Address+bigint offset);Size=size
                  BytesSha256=section.Bytes |> List.skip offset |> List.take size |> List.toArray |> sha})) |> List.concat
@@ -1710,7 +1728,7 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
             | None -> receipt
             | Some(_, _, _, observed) ->
                 { receipt with Stage = "pe-rocq"
-                               Scope = "Windows AMD64 Win32 scalar console entry, source-owned scalar program slots and static string pool; current source and MLIR solver receipts, typed scalar access and initialization correspondence, exact PE object extents, shared page budgets, pool bytes and complete section-byte accounting; bounded signed-32 exit status and separate startup ABI; no instruction-equivalence theorem"
+                               Scope = "Windows AMD64 Win32 scalar console entry, source-owned scalar and immutable-array descriptor slots, readonly integer arrays and static string pool; current source and MLIR solver receipts, typed access and initialization correspondence, finite index bounds, exact PE object extents, shared page budgets, array and pool bytes and complete section-byte accounting; bounded signed-32 exit status and separate startup ABI; no instruction-equivalence theorem"
                                Assumptions = [|
                                    "CCS source semantics, range analysis and obligation encoding; source and MLIR cvc5 verdicts remain solver-dependent"
                                    "Clerical PE/LLVM extraction and compiler/backend realization; no instruction-level equivalence theorem"
@@ -1736,6 +1754,7 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
         let windows = (TargetProfiles.windowsAmd64Console context).IsSome
         require (target.IsSome || windows) "Required artifact proof has no admitted profile for the selected target (supported: Linux AMD64 ELF and explicit Win32 AMD64 scalar PE)"
         let plan=prepare input |> need
+        require (windows || plan.Arrays.Arrays.IsEmpty) "Immutable array profile currently requires Windows PE observation"
         let windowsEntry =
             if not windows then None else
             require (plan.Writes.IsEmpty
@@ -1744,7 +1763,10 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
                      && plan.WritableBuffer.IsNone && plan.CheckedText.IsNone)
                     "Windows PE source-owned storage and foreign contracts require separate artifact correspondence"
             require (input.WritableStorage |> List.forall (fun (_, entry) ->
-                match entry.Shape with ProgramStorageShape.Scalar _ -> true | _ -> false))
+                match entry.Identity, entry.Shape with
+                | _, ProgramStorageShape.Scalar _ -> true
+                | ProgramStorageIdentity.BindingSlot binding, ProgramStorageShape.ValueView _ -> plan.Arrays.Views.ContainsKey binding
+                | _ -> false))
                 "Windows source storage currently requires scalar binding slots"
             Some(WindowsAbi.admit input context |> need)
         let mutable windowsLowered = None
@@ -1766,7 +1788,9 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
             if observed then Error "Artifact linker-input observation was invoked more than once" else
             try
                 observed <- true
-                windowsEntry |> Option.iter (fun entry -> windowsLowered <- Some(context, entry, path, WindowsAbi.observe path |> need))
+                windowsEntry |> Option.iter (fun entry ->
+                    let helpers = RequirementRealization.helpers (RequirementRealization.selectRuntime context WindowsLink.target) input |> need
+                    windowsLowered <- Some(context, entry, path, WindowsAbi.observeWithHelpers helpers path |> need))
                 plan.Environment |> Option.iter (fun environment -> lowered <- Some(path,EnvironmentArtifacts.verifyBitcode path environment |> need))
                 plan.Snapshot |> Option.iter (fun snapshot -> snapshotLowered <- Some(path,EnvironmentArtifacts.verifySnapshotBitcode path snapshot |> need))
                 plan.NativeEntry |> Option.iter (fun entry -> nativeLowered <- Some(path,EnvironmentArtifacts.verifyNativeEntryBitcode path entry |> need))

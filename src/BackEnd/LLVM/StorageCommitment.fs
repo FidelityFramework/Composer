@@ -130,7 +130,7 @@ module private LLVM =
 
 /// Work on the actual target-filled bitcode, using the installed LLVM C API.
 /// No LLVM/MLIR text substitution supplies layout or symbol correspondence.
-let realizeBitcodeWithSections poolSection owner (path: string) (plans: RegionPlan list) (pool: StaticStringPool option) (immutable: (string * MemoryArrayLiteralWitness) list) =
+let realizeBitcodeWithSectionPolicy (sections: Map<string,string>) owner (path: string) (plans: RegionPlan list) (pool: StaticStringPool option) (immutable: (string * MemoryArrayLiteralWitness) list) =
     if plans.IsEmpty && pool.IsNone && immutable.IsEmpty then Ok () else
     try
         Composer.Hosting.NativeLibraries.registerLlvm typeof<RegionPlan>.Assembly
@@ -192,10 +192,11 @@ let realizeBitcodeWithSections poolSection owner (path: string) (plans: RegionPl
                     let valueType = LLVM.LLVMGlobalGetValueType globalValue
                     if LLVM.LLVMABISizeOfType(targetData, valueType) <> uint64 size then
                         failwithf "Target immutable extent differs from source inventory '%s'" name
-                    match poolSection, pool with
-                    | Some section, Some source when source.Symbol = name ->
+                    match sections.TryFind name with
+                    | Some section ->
                         LLVM.LLVMSetSection(globalValue, section)
-                        LLVM.LLVMSetAlignment(globalValue, uint32 source.Alignment)
+                        pool |> Option.filter (fun source -> source.Symbol = name)
+                             |> Option.iter (fun source -> LLVM.LLVMSetAlignment(globalValue, uint32 source.Alignment))
                     | _ -> ()
                     alignment |> Option.iter (fun required ->
                         if required <= 0 || LLVM.LLVMABIAlignmentOfType(targetData, valueType) > uint32 required then
@@ -246,6 +247,10 @@ let realizeBitcodeWithSections poolSection owner (path: string) (plans: RegionPl
             if buffer <> 0n then LLVM.LLVMDisposeMemoryBuffer buffer
             LLVM.LLVMContextDispose context
     with error -> Error("LLVM storage realization failed: " + error.Message)
+
+let realizeBitcodeWithSections poolSection owner path plans (pool: StaticStringPool option) immutable =
+    let sections = match poolSection, pool with Some section, Some source -> Map.ofList [source.Symbol, section] | _ -> Map.empty
+    realizeBitcodeWithSectionPolicy sections owner path plans pool immutable
 
 let realizeBitcodeWithOwnedObjects owner path plans pool immutable =
     realizeBitcodeWithSections None owner path plans pool immutable

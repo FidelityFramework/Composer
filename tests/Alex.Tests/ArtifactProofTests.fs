@@ -4154,9 +4154,15 @@ let ``no pool still checks actual ELF sections while required array storage refu
         Assert.True(File.Exists(Path.Combine(evidence,"MemoryMap.vo")))
     finally Directory.Delete(directory,true)
     let _,array=checkProgram "    let values = [| 7; 11 |]\n    values.[1]\n"
-    match prepare array with
-    | Error reason -> Assert.Contains("Unsupported required artifact memory operation",reason)
-    | Ok _ -> failwith "Array storage disappeared into an empty string-pool proof"
+    prepare array |> good |> ignore
+    Assert.NotEmpty((BackEnd.LLVM.ArrayStorageArtifacts.prepare array).Arrays)
+    let directory = temporary "array-elf-refusal"
+    try
+        match BackEnd.LLVM.Pipeline.backend.Compile array (context(Path.Combine(directory,"array"))) with
+        | Error reason -> Assert.Contains("requires Windows PE observation",reason)
+        | Ok _ -> failwith "Array storage acquired an unsupported ELF proof"
+        Assert.False(File.Exists(Path.Combine(directory,"array")))
+    finally Directory.Delete(directory,true)
 
 [<Fact>]
 let ``runtime snapshot immutable ELF source keeps exact bytes and readonly residence`` () =

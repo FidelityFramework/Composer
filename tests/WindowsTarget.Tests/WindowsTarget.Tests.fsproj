@@ -8,6 +8,7 @@
   <ItemGroup>
     <Compile Include="WindowsTargetTests.fs" />
     <Compile Include="WindowsStorageTests.fs" />
+    <Compile Include="WindowsRequirementTests.fs" />
     <Compile Include="WindowsSourceTests.fs" />
     <PackageReference Include="FSharp.Core" Version="10.1.401" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />

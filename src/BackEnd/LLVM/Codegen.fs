@@ -164,8 +164,8 @@ let realizeBitcode owner (llvmPath: string) targetTriple plans pool immutable : 
         let bitcodePath = Path.ChangeExtension(llvmPath, ".bc")
         run owner "opt" ["-mtriple=" + targetTriple; "-passes=no-op-module"; llvmPath; "-o"; bitcodePath]
         |> Result.bind (fun () ->
-            let section = if targetTriple = WindowsLink.target then Some WindowsStorage.poolSection else None
-            StorageCommitment.realizeBitcodeWithSections section owner bitcodePath plans pool immutable)
+            let sections = if targetTriple = WindowsLink.target then WindowsStorage.immutableSections pool immutable else Map.empty
+            StorageCommitment.realizeBitcodeWithSectionPolicy sections owner bitcodePath plans pool immutable)
         |> Result.bind (fun () -> summarizeBitcode owner bitcodePath)
         |> Result.map (fun () -> bitcodePath)
     with error -> Error ("Bitcode realization failed: " + error.Message)
