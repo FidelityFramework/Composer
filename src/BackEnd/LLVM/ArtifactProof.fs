@@ -1000,18 +1000,16 @@ let private render (plan:Plan) (image:ObservedImage) (commitments: BAREWire.Plat
     text.ToString(),List.rev theoremNames
 
 let private run owner executable arguments =
-    let request = { Composer.Hosting.ToolRequest.create executable arguments with TimeoutMilliseconds = Some 30000 }
+    let request =
+        { Composer.Hosting.ToolRequest.create executable arguments with
+            Environment = Composer.Hosting.ProofTools.environment executable
+            TimeoutMilliseconds = Some 30000 }
     let output = Composer.Hosting.Tool.runSynchronously owner request |> need
     require (output.ExitCode=0) (sprintf "%s exited %d: %s%s" executable output.ExitCode output.StandardOutput output.StandardError)
     output.StandardOutput,output.StandardError
 
 let private identify owner (executable:string) arguments =
-    let path=
-        if Path.IsPathRooted executable then executable
-        else
-            let paths=Environment.GetEnvironmentVariable "PATH" |> Option.ofObj |> Option.defaultValue ""
-            paths.Split(Path.PathSeparator) |> Array.map (fun directory -> Path.Combine(directory,executable)) |> Array.tryFind File.Exists
-            |> Option.defaultWith (fun () -> invalidOp ("Required proof tool is unavailable: "+executable))
+    let path = Composer.Hosting.ProofTools.resolve executable |> need
     let file=FileInfo path
     let target=file.ResolveLinkTarget true
     let path=if isNull target then file.FullName else target.FullName
