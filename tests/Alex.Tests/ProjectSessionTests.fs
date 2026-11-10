@@ -35,19 +35,15 @@ let private objects (accepted: Core.IncrementalBuild.Accepted) =
         identity, (path, expected))
     |> Map.ofSeq
 let private fixtureFor realComparisons =
-    let root = Environment.GetEnvironmentVariable("COMPOSER_INCREMENTAL_EVIDENCE") |> Option.ofObj |> Option.defaultValue (Path.GetTempPath())
+    let root = Environment.GetEnvironmentVariable("COMPOSER_INCREMENTAL_EVIDENCE") |> Option.ofObj |> Option.defaultValue Fixtures.scratchRoot
     let directory = Path.Combine(root, "project-session-" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory directory |> ignore
     let template = Path.GetFullPath(__SOURCE_DIRECTORY__ + "/../../samples/console/FidelityHelloWorld/04a_ProgramClosures/ProgramClosures.fidproj")
     let projectPath = Path.Combine(directory, "IncrementalFixture.fidproj")
-    let platform = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj"))
     let project =
-        File.ReadAllLines template
-        |> Array.map (fun line ->
-            if line.TrimStart().StartsWith("platform =", StringComparison.Ordinal) then
-                sprintf "platform = { path = \"%s\" }" (platform.Replace('\\', '/'))
-            else line.Replace("ProgramClosures", "IncrementalFixture"))
-    File.WriteAllLines(projectPath, project)
+        File.ReadAllText(template).Replace("ProgramClosures", "IncrementalFixture")
+        |> Fixtures.rewritePlatformProject
+    File.WriteAllText(projectPath, project)
     let sourcePath = Path.Combine(directory, "IncrementalFixture.clef")
     let text value =
         if realComparisons then
@@ -179,18 +175,266 @@ let ``initial archive change subscriber can reserve on another thread without ho
     Assert.True(completed.Task.WaitAsync(TimeSpan.FromSeconds 5.) |> await,
         "Initial archive publication held closeGate while a subscriber reserved on another thread")
 
+let private callOptionalPairLlvmIr =
+    String.concat "\n" [
+        "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\""
+        "target triple = \"x86_64-unknown-linux-gnu\""
+        ""
+        "define i32 @call_optional_pair(ptr %first, ptr %second) nounwind {"
+        "entry:"
+        "  %has_first = icmp ne ptr %first, null"
+        "  br i1 %has_first, label %call_first, label %after_first"
+        ""
+        "call_first:"
+        "  call void %first()"
+        "  br label %after_first"
+        ""
+        "after_first:"
+        "  %sel1 = select i1 %has_first, i32 1, i32 0"
+        "  %has_second = icmp ne ptr %second, null"
+        "  br i1 %has_second, label %call_second, label %after_second"
+        ""
+        "call_second:"
+        "  call void %second()"
+        "  br label %after_second"
+        ""
+        "after_second:"
+        "  %sel2 = select i1 %has_second, i32 2, i32 0"
+        "  %res = or i32 %sel1, %sel2"
+        "  ret i32 %res"
+        "}"
+        ""
+    ]
+
 [<Fact>]
 let ``project session archive event revokes accepted code and restores only through a new build`` () =
-    let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts"))
-    let fixture = Path.Combine(root, "ffi-cli-integration-20261016/SomeNone/SomeNone.fidproj")
-    let selected = Path.Combine(root, "optional-entry-multislot-20261016/native/libcall_optional_pair.a")
-    let directory = Path.Combine(root, "ffi-archive-events-20261016", "integration-" + Guid.NewGuid().ToString("N"))
+    let directory = Path.Combine(Fixtures.scratchRoot, "ffi-archive-events-20261016", "integration-" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory directory |> ignore
+    let emptyToolDir = Path.Combine(directory, "empty-toolchain")
+    Directory.CreateDirectory emptyToolDir |> ignore
+    match
+        Fixtures.buildManifestArchiveWithOverride
+            (Some emptyToolDir)
+            (Path.Combine(directory, "refused-build"))
+            "libcall_optional_pair.a"
+            "optional_pair.o"
+            [ "call_optional_pair" ]
+            callOptionalPairLlvmIr
+    with
+    | Error reason -> Assert.Equal("Toolchain tool missing: opt", reason)
+    | Ok _ -> failwith "Manifest archive builder accepted a missing toolchain binary"
+    let archiveReceipt =
+        Fixtures.buildManifestArchive
+            (Path.Combine(directory, "native-build"))
+            "libcall_optional_pair.a"
+            "optional_pair.o"
+            [ "call_optional_pair" ]
+            callOptionalPairLlvmIr
+    Assert.True(File.Exists archiveReceipt.ReceiptPath)
+    Assert.Equal(Composer.Hosting.NativeToolchain.identity, archiveReceipt.ManifestSha256)
+    Assert.Equal<string list>([ "opt"; "ld.lld" ], archiveReceipt.Tools |> List.map _.Name)
     let archive = Path.Combine(directory, "libcall_optional_pair.a")
-    let original = File.ReadAllBytes selected
+    let original = File.ReadAllBytes archiveReceipt.ArchivePath
+    Assert.Equal(archiveReceipt.ArchiveSha256, System.Security.Cryptography.SHA256.HashData original |> Convert.ToHexString)
     File.WriteAllBytes(archive, original)
+    let writeAuthorityPath = Path.Combine(directory, "write-authority.clef")
+    let loadingAuthorityPath = Path.Combine(directory, "loading-authority.clef")
+    let typesPath = Path.Combine(directory, "Types.clef")
+    let bindingsPath = Path.Combine(directory, "OptionalMultiNative.clef")
+    let mainPath = Path.Combine(directory, "Main.clef")
+    let sourceLabel = archiveReceipt.SourcePath.Replace('\\', '/')
+    File.WriteAllText(writeAuthorityPath, Fixtures.writeAuthoritySource)
+    File.WriteAllText(
+        loadingAuthorityPath,
+        String.concat "\n" [
+            "module OptionalMultiNativeLoading"
+            ""
+            "type ProcessLinkContract ="
+            "  { Identity: string"
+            "    Version: string"
+            "    Source: string"
+            "    Library: string"
+            "    Runtime: string"
+            "    Os: string"
+            "    Arch: string"
+            "    LoadAt: string"
+            "    LiveUntil: string"
+            "    Unloading: string"
+            "    ExportedLibrary: string }"
+            ""
+            "let contract: ProcessLinkContract ="
+            "  { Identity = \"optional-multislot-process-image\""
+            "    Version = \"optional-multislot-fixture-v1\""
+            sprintf "    Source = \"%s\"" sourceLabel
+            "    Library = \"call_optional_pair\""
+            "    Runtime = \"libc\""
+            "    Os = \"linux\""
+            "    Arch = \"x86_64\""
+            "    LoadAt = \"ProcessStartup\""
+            "    LiveUntil = \"ProcessTermination\""
+            "    Unloading = \"Forbidden\""
+            "    ExportedLibrary = \"Forbidden\" }"
+            ""
+        ]
+    )
+    File.WriteAllText(
+        typesPath,
+        "module Fidelity.OptionalMultiNative.Types\n\n// Generated by Farscape — Shared type definitions\n"
+    )
+    File.WriteAllText(
+        bindingsPath,
+        String.concat "\n" [
+            "module Fidelity.OptionalMultiNative"
+            ""
+            "open Fidelity.OptionalMultiNative.Types"
+            "open BAREWire.Descriptors"
+            ""
+            "type Callback_Fidelity_002E_OptionalMultiNative_003A__003A_OptionalCallbackEntry = {"
+            "    Invoke: FnPtr<unit -> unit>"
+            "}"
+            ""
+            "let Callback_Fidelity_002E_OptionalMultiNative_003A__003A_OptionalCallbackEntryDescriptor : Expr<CallbackDescriptor> ="
+            "    <@"
+            "        { Record = \"Callback_Fidelity_002E_OptionalMultiNative_003A__003A_OptionalCallbackEntry\""
+            "          Field = \"Invoke\""
+            "          Signature ="
+            "            { CName = \"Fidelity.OptionalMultiNative::OptionalCallback\""
+            "              Parameters = [||]"
+            "              ReturnType = Void"
+            "              CallingConvention = CDecl"
+            "              OwnershipTransfer = Undeclared } }"
+            "    @>"
+            ""
+            "[<FidelityExtern(\"call_optional_pair\", \"call_optional_pair\")>]"
+            "let call_optional_pair (first: option<FnPtr<unit -> unit>>) (second: option<FnPtr<unit -> unit>>) : int ="
+            "    NativeDefault.zeroed ()"
+            ""
+            "let call_optional_pairDescriptor : Expr<FunctionDescriptor> ="
+            "    <@"
+            "        { CName = \"call_optional_pair\""
+            "          Parameters ="
+            "            [|"
+            "              { Name = \"first\"; Type = Entry \"Fidelity.OptionalMultiNative.call_optional_pairCallback0InvocationContract\"; PassBy = Value }"
+            "              { Name = \"second\"; Type = Entry \"Fidelity.OptionalMultiNative.call_optional_pairCallback1InvocationContract\"; PassBy = Value }"
+            "            |]"
+            "          ReturnType = Integer (Signed, 32)"
+            "          CallingConvention = CDecl"
+            "          OwnershipTransfer = Undeclared }"
+            "    @>"
+            ""
+            "let call_optional_pairCallback0Scope : Expr<ScopedCallbackDescriptor> ="
+            "    <@"
+            "        { BAREWire.Descriptors.ScopedCallbackDescriptor.Binding = \"Fidelity.OptionalMultiNative.call_optional_pair\""
+            "          Parameter = \"first\" }"
+            "    @>"
+            ""
+            "let call_optional_pairCallback0InvocationContract : Expr<CallbackInvocationContract> ="
+            "    <@"
+            "        { Binding = \"Fidelity.OptionalMultiNative.call_optional_pair\""
+            "          Parameter = 0"
+            "          Signature ="
+            "            { Parameters = [||]"
+            "              ReturnType = Void"
+            "              CallingConvention = CDecl }"
+            "          Hypothesis ="
+            "            { Identity = \"fixture.call_optional_pair.first.callback\""
+            "              Version = \"optional-multislot-fixture-v1\""
+            sprintf "              Source = \"%s\" }" sourceLabel
+            "          Scope = \"Fidelity.OptionalMultiNative.call_optional_pairCallback0Scope\" }"
+            "    @>"
+            ""
+            "let call_optional_pairCallback0AbsenceContract : Expr<CallbackAbsenceContract> ="
+            "    <@"
+            "        { BAREWire.Descriptors.CallbackAbsenceContract.Binding = \"Fidelity.OptionalMultiNative.call_optional_pair\""
+            "          Parameter = 0"
+            "          Hypothesis ="
+            "            { Identity = \"fixture.call_optional_pair.first.absence\""
+            "              Version = \"optional-multislot-fixture-v1\""
+            sprintf "              Source = \"%s\" } }" sourceLabel
+            "    @>"
+            ""
+            "let call_optional_pairCallback1Scope : Expr<ScopedCallbackDescriptor> ="
+            "    <@"
+            "        { BAREWire.Descriptors.ScopedCallbackDescriptor.Binding = \"Fidelity.OptionalMultiNative.call_optional_pair\""
+            "          Parameter = \"second\" }"
+            "    @>"
+            ""
+            "let call_optional_pairCallback1InvocationContract : Expr<CallbackInvocationContract> ="
+            "    <@"
+            "        { Binding = \"Fidelity.OptionalMultiNative.call_optional_pair\""
+            "          Parameter = 1"
+            "          Signature ="
+            "            { Parameters = [||]"
+            "              ReturnType = Void"
+            "              CallingConvention = CDecl }"
+            "          Hypothesis ="
+            "            { Identity = \"fixture.call_optional_pair.second.callback\""
+            "              Version = \"optional-multislot-fixture-v1\""
+            sprintf "              Source = \"%s\" }" sourceLabel
+            "          Scope = \"Fidelity.OptionalMultiNative.call_optional_pairCallback1Scope\" }"
+            "    @>"
+            ""
+            "let call_optional_pairCallback1AbsenceContract : Expr<CallbackAbsenceContract> ="
+            "    <@"
+            "        { BAREWire.Descriptors.CallbackAbsenceContract.Binding = \"Fidelity.OptionalMultiNative.call_optional_pair\""
+            "          Parameter = 1"
+            "          Hypothesis ="
+            "            { Identity = \"fixture.call_optional_pair.second.absence\""
+            "              Version = \"optional-multislot-fixture-v1\""
+            sprintf "              Source = \"%s\" } }" sourceLabel
+            "    @>"
+            ""
+        ]
+    )
+    File.WriteAllText(
+        mainPath,
+        String.concat "\n" [
+            "module OptionalSlotsSomeNone"
+            ""
+            "let callback () ="
+            "    let text = \"slot-callback\\n\""
+            "    let _ = Sys.write 1 text.Bytes text.Length"
+            "    ()"
+            ""
+            "[<EntryPoint>]"
+            "let main _ ="
+            "    let present = Some (FnPtr.ofFunction callback)"
+            "    let absent: option<FnPtr<unit -> unit>> = None"
+            "    let result = Fidelity.OptionalMultiNative.call_optional_pair present absent"
+            "    if result = 1 then 0 else 41"
+            ""
+        ]
+    )
     let project = Path.Combine(directory, "SomeNone.fidproj")
-    File.WriteAllText(project, File.ReadAllText(fixture).Replace(selected, archive))
+    let bareWirePath = Fixtures.bareWireBindingMetadataProjectPath.Replace('\\', '/')
+    let archiveNormalized = archive.Replace('\\', '/')
+    File.WriteAllText(
+        project,
+        String.concat "\n" [
+            "[package]"
+            "name = \"OptionalSlotsSomeNone\""
+            "version = \"0.1.0\""
+            "[compilation]"
+            "target = \"cpu\""
+            "memory_model = \"stack_only\""
+            "[build]"
+            "output_kind = \"console\""
+            "output = \"optional-slots-SomeNone\""
+            "sources = [\"write-authority.clef\", \"loading-authority.clef\", \"Types.clef\", \"OptionalMultiNative.clef\", \"Main.clef\"]"
+            "[platform]"
+            "description = \"WriteAuthority.description\""
+            "loading = \"OptionalMultiNativeLoading.contract\""
+            "runtime_model = \"libc\""
+            "os = \"linux\""
+            "arch = \"x86_64\""
+            "[link]"
+            "libraries = [\"c\", \"call_optional_pair\"]"
+            sprintf "archives = { call_optional_pair = \"%s\" }" archiveNormalized
+            "[dependencies]"
+            sprintf "BAREWire = { path = \"%s\" }" bareWirePath
+            ""
+        ]
+    )
     let options =
         { ProjectPath = project; OutputPath = None; ArtifactsDirectory = None
           TargetTriple = None; NativeLink = Core.Types.Pipeline.NativeLinkOptions.Empty
@@ -201,6 +445,9 @@ let ``project session archive event revokes accepted code and restores only thro
     use subscription = session.InputChanged.Subscribe(fun (_, change) -> changed.TrySetResult change |> ignore)
     let first = session.BuildAsync(CancellationToken.None) |> await |> good
     Assert.Equal(Some first, session.Current)
+    let firstRun = session.RunCurrentAsync([], CancellationToken.None) |> await |> good
+    Assert.Equal(0, firstRun.ExitCode)
+    Assert.Equal("slot-callback\n", firstRun.StandardOutput)
     File.AppendAllText(archive, "archive-event-counterexample")
     let receipt = changed.Task.WaitAsync(TimeSpan.FromSeconds 10.) |> await
     Assert.Equal(archive, receipt.Path)
@@ -213,7 +460,10 @@ let ``project session archive event revokes accepted code and restores only thro
     let restored = session.BuildAsync(CancellationToken.None) |> await |> good
     Assert.True(restored.Generation > first.Generation)
     Assert.Equal(first.SourceVersion, restored.SourceVersion)
-    Assert.True((original = File.ReadAllBytes selected), "The shared accepted archive was modified")
+    let restoredRun = session.RunCurrentAsync([], CancellationToken.None) |> await |> good
+    Assert.Equal(0, restoredRun.ExitCode)
+    Assert.Equal("slot-callback\n", restoredRun.StandardOutput)
+    Assert.True((original = File.ReadAllBytes archiveReceipt.ArchivePath), "The shared accepted archive was modified")
 
 [<Fact>]
 let ``explicit archive links its selected absolute file without library lookup`` () =
@@ -807,10 +1057,10 @@ let ``project repeated failed disposal reports original error without writing re
 /// Composer tools) returns every diagnostic with its code, message and source
 /// span, the same lines `composer compile` writes to stderr for that input.
 let private twoErrorLibrary () =
-    let root = Environment.GetEnvironmentVariable("COMPOSER_INCREMENTAL_EVIDENCE") |> Option.ofObj |> Option.defaultValue (Path.GetTempPath())
+    let root = Environment.GetEnvironmentVariable("COMPOSER_INCREMENTAL_EVIDENCE") |> Option.ofObj |> Option.defaultValue Fixtures.scratchRoot
     let directory = Path.Combine(root, "two-error-library-" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory directory |> ignore
-    let platform = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj"))
+    let platform = Fixtures.defaultPlatformProjectPath
     let projectPath = Path.Combine(directory, "TwoErrors.fidproj")
     File.WriteAllText(projectPath,
         "[package]\nname = \"TwoErrors\"\nversion = \"0.1.0\"\n[compilation]\ntarget = \"cpu\"\n[dependencies]\n"
