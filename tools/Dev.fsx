@@ -37,6 +37,7 @@ let build () =
     run "dotnet" ["build"; "src/Composer.fsproj"; "--nologo"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
 
 let test () =
+    run "dotnet" ["fsi"; "tests/Infrastructure/SysrootPackageTests.fsx"]
     run "dotnet" ["fsi"; "tests/Infrastructure/HostToolingTests.fsx"]
     run "dotnet" ["fsi"; "tests/Infrastructure/AieToolPathsTests.fsx"]
     run "dotnet" ["fsi"; "tests/Infrastructure/StorageResolverTests.fsx"]
@@ -78,7 +79,17 @@ try
     | ["llvm-tests"] ->
         run "dotnet" ["fsi"; "tests/Infrastructure/LlvmToolingTests.fsx"]
         run "dotnet" ["test"; "tests/Alex.Tests/Alex.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; "FullyQualifiedName~LlvmHostStorageTests"]
-    | ["mlir-tools"; archive] -> run "dotnet" ["fsi"; "tools/InstallMlir.fsx"; "--"; archive]
+    | ["llvm-library-build"; archive; directory] -> run "dotnet" ["fsi"; "tools/LlvmLibraryBuild.fsx"; "--"; archive; directory]
+    | ["sysroot-export"; directory] -> run "dotnet" ["fsi"; "tools/LinuxSysroot.fsx"; "--"; "export"; directory]
+    | ["target-tests"; directory] ->
+        let directory = Path.GetFullPath directory
+        run "dotnet" ["fsi"; "tools/LinuxSysroot.fsx"; "--"; "verify"; directory]
+        run "dotnet" ["fsi"; "tests/Infrastructure/SysrootPackageTests.fsx"]
+        Environment.SetEnvironmentVariable("COMPOSER_TEST_SYSROOT", directory)
+        run "dotnet" ["test"; "tests/LinuxTarget.Tests/LinuxTarget.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
+    | ["mlir-tools"; archive] ->
+        let installer = if OperatingSystem.IsLinux() then "tools/InstallLinuxMlir.fsx" else "tools/InstallMlir.fsx"
+        run "dotnet" ["fsi"; installer; "--"; archive]
     | ["mlir-build"; directory] -> run "dotnet" ["fsi"; "tools/MlirBuild.fsx"; "--"; directory]
     | ["mlir-tests"] ->
         configureSolver ()
@@ -108,7 +119,8 @@ try
         run "dotnet" ["src/bin/Debug/net10.0/Composer.dll"; "doctor"; "--host-only"]
     | [] | ["--help"] ->
         printfn "Usage: dotnet fsi tools/Dev.fsx -- bootstrap|check|build|test|smoke|proof-tools|source-tools|source-tests|downstream|ccs-tests|harness"
-        printfn "LLVM: llvm-tools <official-tar.xz> | llvm-tests"
+        printfn "LLVM: llvm-tools <official-archive> | llvm-tests | llvm-library-build <source-archive> <directory>"
+        printfn "Linux target: sysroot-export <new-directory> | target-tests <exported-sysroot>"
         printfn "MLIR: mlir-build <directory> | mlir-tools <reviewed-zip> | mlir-tests"
         printfn "Run from the Composer root so global.json selects the supported SDK. Bootstrap clones missing siblings only; existing checkouts are never reset or updated."
     | _ -> failwith "Unknown command. Use --help."

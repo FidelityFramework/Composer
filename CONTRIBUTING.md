@@ -182,3 +182,8 @@ This establishes host compilation prerequisites without running target code or
 using a Clang driver for Composer IR. The project-session proof test still
 requires a Linux target sysroot/startup objects on Windows; Windows console
 startup, linker recipes, ABI and runtime support remain separate work.
+
+For Linux/WSL LLVM installation, a version-matched C API build, and portable
+Linux target sysroot/startup snapshots, see [Linux target prerequisites](tools/LINUX-TARGET.md).
+The contributor driver provides `sysroot-export <directory>` on Linux and
+`target-tests <exported-sysroot>` on either host.
