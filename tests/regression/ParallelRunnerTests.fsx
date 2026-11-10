@@ -100,10 +100,11 @@ let failedCompilesNeverRun () = task {
     match skipped.RunResult with
     | Some (RunSkipped _) -> ()
     | actual -> failwithf "A skipped compile did not retain its skipped run: %A" actual
-    // An existing host executable is only a sentinel. Missing declared input
-    // must fail before any process can start, rather than silently supplying EOF.
+    // Missing input must fail before attempting to launch this local sentinel.
+    let sentinel = Path.Combine(work, "unlaunchable-sentinel")
+    File.WriteAllText(sentinel, "must not execute")
     let missingInput = { sample with StdinFile = Some "required-input.stdin" }
-    let! missing = runBinaryPhaseAsync config (missingInput, CompileSuccess 0L, Option.ofObj Environment.ProcessPath)
+    let! missing = runBinaryPhaseAsync config (missingInput, CompileSuccess 0L, Some sentinel)
     match missing.RunResult with
     | Some (RunFailed (-1, _, message, _)) ->
         check (message.Contains "required-input.stdin") "Missing stdin failed for an unrelated reason."

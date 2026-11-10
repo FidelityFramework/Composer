@@ -42,8 +42,9 @@ let private run readyPath command arguments = task {
             if session <> Environment.ProcessId then
                 failwith "setsid returned an unexpected session identity"
 
-        // On Linux this identifies a session/process group created before any
-        // child is launched. Elsewhere it identifies only this host process.
+        if OperatingSystem.IsWindows() then WindowsJob.joinFromEnvironment ()
+
+        // Published only after the host has joined its process group or job.
         writeAtomic readyPath (string Environment.ProcessId + "\n")
         // Cwd and all three standard handles stay inherited. The outer runner
         // owns drainage and deadlines; this process introduces no extra pipes.

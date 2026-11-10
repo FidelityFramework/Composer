@@ -264,6 +264,7 @@ After the initial Composer build, build the host before loading the standalone
 harness tests. The runner itself builds a private host automatically:
 
 ```bash
+dotnet build tests/NativeToolFixture/NativeToolFixture.fsproj
 dotnet build tests/Infrastructure/ProcessHost/ProcessHost.fsproj
 dotnet fsi tests/regression/RunnerTests.fsx
 dotnet fsi tests/regression/ParallelRunnerTests.fsx

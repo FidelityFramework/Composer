@@ -69,7 +69,7 @@
       <NativeToolFixtureDirectory>@(NativeToolFixtureTarget->'%(RootDir)%(Directory)')</NativeToolFixtureDirectory>
     </PropertyGroup>
     <ItemGroup>
-      <NativeToolFixtureFiles Include="$(NativeToolFixtureDirectory)*.dll;$(NativeToolFixtureDirectory)*.json" />
+      <NativeToolFixtureFiles Include="$(NativeToolFixtureDirectory)*" />
     </ItemGroup>
     <Error Condition="'@(NativeToolFixtureFiles)' == ''" Text="Native tool fixture output files were not found." />
     <Copy SourceFiles="@(NativeToolFixtureFiles)" DestinationFolder="$(TargetDir)native-tool-fixture/" SkipUnchangedFiles="true" />

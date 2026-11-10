@@ -24,9 +24,7 @@ let private anchors (obligations: ObligationInfo list) =
 
 let private resolveTool name =
     let paths = Environment.GetEnvironmentVariable "PATH" |> Option.ofObj |> Option.defaultValue ""
-    paths.Split(Path.PathSeparator)
-    |> Array.map (fun directory -> Path.Combine(directory, name))
-    |> Array.tryFind File.Exists
+    Composer.Hosting.HostPlatform.tryFindInDirectories (Composer.Hosting.HostPlatform.pathDirectories paths) name
     |> function
        | None -> Error (sprintf "Required proof tool '%s' was not found on PATH" name)
        | Some path ->

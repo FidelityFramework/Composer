@@ -4,7 +4,10 @@ Start with **Composer**, the CLI/orchestrator. `clef` is CCS, a library used by
 Composer; Alex witnesses the graph published by CCS. Building the host does not
 require first producing a Clef executable.
 
-Install Git and a stable .NET 10 SDK. From the Composer checkout root, on Linux
+Install Git and a stable .NET 10 SDK. For a per-user SDK installed with
+`dotnet-install`, set `DOTNET_ROOT` to that installation and add it to PATH;
+the managed fixture apphosts need the runtime location too.
+From the Composer checkout root, on Linux
 or Windows:
 
 ```text
@@ -61,12 +64,45 @@ without that flag to inspect native backend executables. Neither result admits
 a Windows output target. The pinned native artifact gate currently supports
 Linux x64 only and reports that explicitly on other hosts.
 
-Known upstream checkout issue: clef currently tracks both `NuGet.config` and
-`nuget.config`. Windows reports a case collision; the lowercase version contains
-the required `vendor/Fidelity.FSharp.Incremental` feed. The tested checkout
-retained that feed and restored successfully. Do not arbitrarily remove either
-file as a bootstrap step; canonicalizing it is a clef-owned follow-up.
+## Downstream tooling checks
 
-The regression runner and native/compiler suites include Linux process-group,
-shell and native-artifact tests. Run those in their supported Linux environment;
-do not interpret the managed `test` command as their replacement.
+Apply the companion clef, Fidelity.PSG and Fidelity.Data portability changes
+before running these checks. clef retains only lowercase `nuget.config`,
+including its vendored incremental-compiler feed; NuGet supplies the package
+root. PSG generated sources use LF checkouts for byte-for-byte drift tests.
+
+```text
+dotnet fsi tools/Dev.fsx -- proof-tools
+dotnet fsi tools/Dev.fsx -- source-tools
+dotnet fsi tools/Dev.fsx -- downstream
+dotnet fsi tools/Dev.fsx -- source-tests
+dotnet fsi tools/Dev.fsx -- harness
+dotnet fsi tools/Dev.fsx -- ccs-tests
+```
+
+`proof-tools` installs the checksum-verified cvc5 1.3.0 host binary under the
+current user's toolchain directory. `downstream` and `ccs-tests` append that
+directory to their own PATH; they do not change the user's environment.
+`source-tools` clones Fidelity.Platform for source/proof checking. New clones
+enable Git long paths locally, since that repository contains long documentation
+paths. For an existing incomplete Windows checkout, set `git config
+core.longpaths true` there and restore the missing tracked files after checking
+for local changes.
+
+`downstream` runs focused CCS solver checks, the full Alex/PSG/BAREWire/Data
+suites and Composer process checks. `ccs-tests` runs the broader CCS suite and
+writes TRX results. `source-tests` exercises the three source-verdict cache tests
+using cvc5. The separate project-session proof test also needs the custom
+MLIR toolchain and remains gated by its Linux-only artifact manifest.
+Source-semantic failures are reported as failures, not skipped.
+`harness` runs portable process fixtures, including timeout, exit-code, argument,
+pipe-drainage and descendant-cleanup checks. Linux sessions and Windows Job
+Objects are isolated in the process host and Windows adapter.
+
+AIE host tool discovery accepts Windows virtual environments under
+`Lib/site-packages` and Linux `lib/python*/site-packages`. Set
+`PEANO_INSTALL_DIR` to an explicit installation if multiple environments exist.
+Tool invocations preserve argument boundaries and use the host PATH separator.
+These checks do not certify an installed Peano/XRT toolchain or add Windows
+target executable/runtime support. Native artifact and generated-executable
+suites still require their declared target tools and runtime inputs.

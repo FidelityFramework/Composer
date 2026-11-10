@@ -83,6 +83,7 @@
       <Compile Include="BackEnd/CIRCT/Pipeline.fs" />
 
       <!-- BackEnd - AIE -->
+      <Compile Include="BackEnd/AIE/ToolPaths.fs" />
       <Compile Include="BackEnd/AIE/Lowering.fs" />
       <Compile Include="BackEnd/AIE/KernelRealization.fs" />
       <Compile Include="BackEnd/AIE/Pipeline.fs" />

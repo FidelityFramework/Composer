@@ -69,18 +69,19 @@ let private revision directory text =
 
 /// A cvc5 that records every invocation's arguments before running the real solver.
 let private recordingSolver directory =
-    let real =
-        (Environment.GetEnvironmentVariable "PATH" |> Option.ofObj |> Option.defaultValue "").Split(Path.PathSeparator)
-        |> Array.map (fun entry -> Path.Combine(entry, "cvc5"))
-        |> Array.tryFind File.Exists
-        |> Option.orElse (Clef.Compiler.Nanopass.ObligationDischarge.solverToolchainPaths |> List.tryFind File.Exists)
-        |> Option.defaultWith (fun () -> failwith "cvc5 is required for proof reuse checks")
+    let real = Clef.Compiler.Nanopass.ObligationDischarge.resolveSolver (Environment.GetEnvironmentVariable "PATH") File.Exists
+    if not (File.Exists real) then failwith "cvc5 is required; run dotnet fsi tools/Dev.fsx -- proof-tools first."
+    let real = Path.GetFullPath real
     let bin = Path.Combine(directory, "solver-bin")
     Directory.CreateDirectory bin |> ignore
     let log = Path.Combine(directory, "solver-invocations.log")
-    let script = Path.Combine(bin, "cvc5")
-    File.WriteAllText(script, sprintf "#!/bin/sh\nprintf '%%s\\n' \"$*\" >> '%s'\nexec '%s' \"$@\"\n" log real)
-    File.SetUnixFileMode(script, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute)
+    let fixture = Path.Combine(AppContext.BaseDirectory, "native-tool-fixture")
+    for file in Directory.GetFiles fixture do File.Copy(file, Path.Combine(bin, Path.GetFileName file))
+    let host = Composer.Hosting.HostPlatform.executableName "NativeToolFixture"
+    let script = Path.Combine(bin, Composer.Hosting.HostPlatform.executableName "cvc5")
+    File.Copy(Path.Combine(fixture, host), script)
+    let config = System.Text.Json.JsonSerializer.Serialize({| solver = real; log = log |})
+    File.WriteAllText(Path.Combine(bin, "solver-recording.json"), config)
     bin, log
 
 /// Proof checks the solver ran (its identity probe, `--version`, is not a check).

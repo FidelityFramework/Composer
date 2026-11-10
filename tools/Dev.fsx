@@ -24,7 +24,7 @@ let check bootstrap =
     for name, project in dependencies do
         let directory = Path.Combine(workspace, name)
         if not (Directory.Exists directory) && bootstrap then
-            run "git" ["clone"; "https://forge.spkez.dev/FidelityFramework/" + name + ".git"; directory]
+            run "git" ["clone"; "-c"; "core.longpaths=true"; "https://forge.spkez.dev/FidelityFramework/" + name + ".git"; directory]
         if not (File.Exists(Path.Combine(directory, project))) then
             failwithf "Missing %s. Run: dotnet fsi tools/Dev.fsx -- bootstrap" (Path.Combine(directory, project))
         printfn "Dependency: %s" name
@@ -38,14 +38,55 @@ let build () =
 
 let test () =
     run "dotnet" ["fsi"; "tests/Infrastructure/HostToolingTests.fsx"]
+    run "dotnet" ["fsi"; "tests/Infrastructure/AieToolPathsTests.fsx"]
     run "dotnet" ["fsi"; "tests/Infrastructure/StorageResolverTests.fsx"]
     run "dotnet" ["fsi"; "tests/Infrastructure/NativeLibraryTests.fsx"]
     run "dotnet" ["fsi"; "tests/Infrastructure/NativeLibraryTests.fsx"; "--"; "--missing"]
+
+let configureSolver () =
+    let solverName = if OperatingSystem.IsWindows() then "cvc5.exe" else "cvc5"
+    let installed =
+        if OperatingSystem.IsWindows() then Path.Combine(Environment.GetFolderPath Environment.SpecialFolder.LocalApplicationData, "Clef", "toolchains", "cvc5-1.3.0", "bin")
+        else Path.Combine(Environment.GetFolderPath Environment.SpecialFolder.UserProfile, ".local", "toolchains", "cvc5-1.3.0", "bin")
+    // Only this driver and its children inherit the added installation directory.
+    if File.Exists(Path.Combine(installed, solverName)) then
+        Environment.SetEnvironmentVariable("PATH", Environment.GetEnvironmentVariable("PATH") + string Path.PathSeparator + installed)
+
+let harness () =
+    for project in ["tests/NativeToolFixture/NativeToolFixture.fsproj"; "tests/Infrastructure/ProcessHost/ProcessHost.fsproj"] do
+        run "dotnet" ["build"; project; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
+    for script in ["RunnerTests.fsx"; "ParallelRunnerTests.fsx"] do
+        run "dotnet" ["fsi"; "tests/regression/" + script]
+
+let downstream () =
+    build ()
+    configureSolver ()
+    run "dotnet" ["fsi"; "../clef/tests/HostTooling/Discovery.fsx"]
+    run "dotnet" ["test"; "../clef/tests/Clef.Compiler.Service.Tests/Clef.Compiler.Service.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; "FullyQualifiedName~SolverEnvironmentCases"]
+    for project in ["../Alex/tests/Alex.Tests/Alex.Tests.fsproj"; "../Fidelity.PSG/tests/Fidelity.PSG.Tests/Fidelity.PSG.Tests.fsproj"] do
+        run "dotnet" ["test"; project; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
+    for project in ["../BAREWire/tests/BAREWire.Tests.fsproj"; "../Fidelity.Data/test/Fidelity.Data.Tests/Fidelity.Data.Tests.fsproj"] do
+        run "dotnet" ["run"; "--project"; project; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
+    run "dotnet" ["test"; "tests/Alex.Tests/Alex.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; "FullyQualifiedName~canceling a process|FullyQualifiedName~canceled process collection|FullyQualifiedName~output failure preserves|FullyQualifiedName~cvc5 deadline"]
 
 try
     match fsi.CommandLineArgs |> Array.skip 1 |> Array.toList with
     | ["bootstrap"] -> check true
     | ["check"] -> check false
+    | ["proof-tools"] -> run "dotnet" ["fsi"; "../clef/tools/InstallSolver.fsx"]
+    | ["harness"] -> harness ()
+    | ["source-tools"] ->
+        let directory = Path.Combine(workspace, "Fidelity.Platform")
+        if not (Directory.Exists directory) then
+            run "git" ["clone"; "-c"; "core.longpaths=true"; "https://forge.spkez.dev/FidelityFramework/Fidelity.Platform.git"; directory]
+        run "git" ["-C"; directory; "rev-parse"; "HEAD"]
+    | ["source-tests"] ->
+        configureSolver ()
+        run "dotnet" ["test"; "tests/Alex.Tests/Alex.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; "FullyQualifiedName~ProofReuse&FullyQualifiedName!~a new project session"]
+    | ["downstream"] -> downstream ()
+    | ["ccs-tests"] ->
+        configureSolver ()
+        run "dotnet" ["test"; "../clef/tests/Clef.Compiler.Service.Tests/Clef.Compiler.Service.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--logger"; "trx"]
     | ["build"] -> build ()
     | ["test"] -> test ()
     | ["smoke"] ->
@@ -55,7 +96,7 @@ try
         run "dotnet" ["src/bin/Debug/net10.0/Composer.dll"; "--version"]
         run "dotnet" ["src/bin/Debug/net10.0/Composer.dll"; "doctor"; "--host-only"]
     | [] | ["--help"] ->
-        printfn "Usage: dotnet fsi tools/Dev.fsx -- bootstrap|check|build|test|smoke"
+        printfn "Usage: dotnet fsi tools/Dev.fsx -- bootstrap|check|build|test|smoke|proof-tools|source-tools|source-tests|downstream|ccs-tests|harness"
         printfn "Run from the Composer root so global.json selects the supported SDK. Bootstrap clones missing siblings only; existing checkouts are never reset or updated."
     | _ -> failwith "Unknown command. Use --help."
 with error ->
