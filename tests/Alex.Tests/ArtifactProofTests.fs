@@ -4052,6 +4052,23 @@ let ``fresh linked artifact tampering cannot retain checked source storage claim
     finally Directory.Delete(directory,true)
 
 [<Fact>]
+let ``Windows backend support does not bypass source artifact proof admission`` () =
+    let _, input = scalar.Value
+    let directory = temporary "windows-proof-gate"
+    try
+        let output = Path.Combine(directory, "program.exe")
+        File.WriteAllText(output, "previous owner output")
+        let selected = { context output with TargetTripleOverride = Some "x86_64-pc-windows-msvc"; PlatformOS = Some "windows" }
+        let mutable produced = false
+        let produce _ = produced <- true; Ok ()
+        match publishWith "rocq" input "" selected produce with
+        | Error reason -> Assert.Contains("no admitted profile", reason)
+        | Ok _ -> failwith "Windows source artifact published without a PE proof profile"
+        Assert.False produced
+        Assert.Equal("previous owner output", File.ReadAllText output)
+    finally Directory.Delete(directory, true)
+
+[<Fact>]
 let ``missing Rocq refuses publication and preserves an existing output`` () =
     let _,input,binary,runtime,_=linked.Value
     let directory=temporary "missing-checker"

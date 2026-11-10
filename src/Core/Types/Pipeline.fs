@@ -93,7 +93,8 @@ type XtensaTarget = {
 /// One explicitly selected archive, shared by input freshness and native linking.
 type NativeArchiveInput = { Library: string; Path: string; Sha256: string }
 
-/// Explicit ELF link inputs. Paths name target files; cross links never search host libraries.
+/// Explicit target link inputs. Format recipes reject inapplicable options;
+/// cross links never search host libraries.
 type NativeLinkOptions = {
     Sysroot: string option
     LibraryPaths: string list

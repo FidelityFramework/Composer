@@ -1,4 +1,4 @@
-/// LLVM IR -> target bitcode -> LLD's LLVM code generation and ELF linking.
+/// LLVM IR -> target bitcode -> LLD code generation and format-specific linking.
 /// Runtime objects are explicit link inputs, independent of any C compiler driver.
 module BackEnd.LLVM.Codegen
 
@@ -130,91 +130,6 @@ let private runArchiveLink owner linker arguments archives outputPath =
     with error ->
         Error("Explicit archive link input refused: " + error.Message)
 
-/// Resolve only the selected target's runtime. Native Linux has a convenience
-/// profile for its installed libc; a cross runtime needs a sysroot or explicit inputs.
-let private linkArguments target mode libraries (options: NativeLinkOptions) inputs output =
-    validateArchives options.Archives |> Result.defaultWith failwith
-    let archiveLibraries = options.Archives |> List.map _.Library |> Set.ofList
-    if not (Set.isSubset archiveLibraries libraries) then
-        failwith "An explicit archive does not name a current declared link library"
-    let root = options.Sysroot |> Option.map Path.GetFullPath
-    let onTarget (path: string) =
-        match root with
-        | Some basePath -> Path.Combine(basePath, path.TrimStart('/'))
-        | None -> path
-    let nativeLinux = RuntimeInformation.IsOSPlatform(OSPlatform.Linux) && hostTriple () = Some target
-    let linux = target.Contains("linux")
-    let multiarch =
-        let i = target.IndexOf("linux", StringComparison.Ordinal)
-        if i < 0 then target else target.Split('-')[0] + "-" + target.Substring(i)
-    let runtimeDirectories =
-        if linux && (nativeLinux || root.IsSome) then
-            ["/usr/lib/" + multiarch; "/lib/" + multiarch; "/usr/lib64"; "/usr/lib"; "/lib64"; "/lib"]
-            |> List.map onTarget |> List.filter Directory.Exists
-        else []
-    let directories = (options.LibraryPaths |> List.map Path.GetFullPath) @ runtimeDirectories |> List.distinct
-    let findFile name = directories |> List.tryPick (fun directory ->
-        let path = Path.Combine(directory, name)
-        if File.Exists path then Some path else None)
-    let needFile name =
-        findFile name |> Option.defaultWith (fun () ->
-            failwithf "Target runtime file %s is missing. Supply --sysroot or explicit --link-start-file/--link-end-file and --link-library-path inputs." name)
-    let startFiles, endFiles, loader =
-        match mode with
-        | Console ->
-            if not linux then failwith "Console startup discovery currently supports Linux ELF; provide another deployment mode for a bare-metal target."
-            if not nativeLinux && root.IsNone && options.StartFiles.IsEmpty then
-                failwith "A cross-target console link requires --sysroot or explicit startup objects; host runtime files are not used."
-            let starts =
-                if options.StartFiles.IsEmpty then [needFile "crt1.o"; needFile "crti.o"]
-                else options.StartFiles |> List.map Path.GetFullPath
-            let ends =
-                if options.StartFiles.IsEmpty && options.EndFiles.IsEmpty then [needFile "crtn.o"]
-                else options.EndFiles |> List.map Path.GetFullPath
-            let loader =
-                match options.DynamicLinker with
-                | Some path -> path
-                | None ->
-                    let arch = target.Split('-')[0]
-                    let name =
-                        if target.Contains("musl") then "ld-musl-" + arch + ".so.1"
-                        else
-                            match arch with
-                            | "x86_64" -> "ld-linux-x86-64.so.2"
-                            | "aarch64" -> "ld-linux-aarch64.so.1"
-                            | "i386" | "i686" -> "ld-linux.so.2"
-                            | "riscv64" -> "ld-linux-riscv64-lp64d.so.1"
-                            | "arm" | "armv7" when target.EndsWith("hf") -> "ld-linux-armhf.so.3"
-                            | "arm" | "armv7" -> "ld-linux.so.3"
-                            | _ -> failwith "Specify --dynamic-linker for this target runtime."
-                    let path = needFile name
-                    match root with
-                    | Some basePath -> "/" + Path.GetRelativePath(basePath, path).Replace('\\', '/')
-                    | None -> path
-            starts, ends, Some loader
-        | _ -> options.StartFiles |> List.map Path.GetFullPath, options.EndFiles |> List.map Path.GetFullPath, None
-    for path in startFiles @ endFiles @ (options.LinkerScript |> Option.toList) do
-        if not (File.Exists path) then failwithf "Target link input does not exist: %s" path
-    let modeArguments =
-        match mode with
-        | Console -> ["--no-pie"; "--export-dynamic"; "--entry=_start"; "--dynamic-linker=" + loader.Value]
-        | Freestanding | Embedded -> ["--static"; "--entry=_start"]
-        | Library -> ["--shared"]
-    let libraries = if mode = Console then Set.add "c" libraries else libraries
-    ["--lto-O0"; "--lto-CGO0"; "--fatal-warnings"; "-o"; Path.GetFullPath output]
-    @ (root |> Option.map (fun path -> "--sysroot=" + path) |> Option.toList)
-    // No host-CPU default: the CPU is the declared core's CpuModel (passed by
-    // the caller), and a core that declares none gets the triple's generic CPU.
-    @ modeArguments
-    @ (options.LinkerScript |> Option.map (fun path -> "--script=" + Path.GetFullPath path) |> Option.toList)
-    @ (directories |> List.map (fun path -> "-L" + path))
-    @ startFiles @ inputs
-    @ (libraries |> Set.toList |> List.map (fun name ->
-        match options.Archives |> List.tryFind (fun input -> input.Library = name) with
-        | Some input -> input.Path
-        | None -> "-l" + name))
-    @ endFiles
-
 /// Project source-owned immutable declarations without inferring storage facts.
 let immutableStorage operations =
     operations |> List.choose (function
@@ -222,8 +137,7 @@ let immutableStorage operations =
         | _ -> None)
 
 /// One LLD flavor per object format, each with its own LTO cache spelling.
-/// The direct backend admits ELF today; another format adds its startup and
-/// library recipe to `linkArguments`, not a second route.
+/// Target recipes live in their format modules; all use the same bitcode route.
 let linkerFor (triple: string) =
     if triple.Contains "wasm" then "wasm-ld", (fun (directory: string) -> ["--thinlto-cache-dir=" + directory])
     elif ["darwin"; "apple"] |> List.exists triple.Contains then "ld64.lld", (fun directory -> ["-cache_path_lto"; directory])
@@ -280,8 +194,8 @@ type LinkRecipe = { Linker: string; Arguments: string list; Cache: string option
 /// region set with its recipe (ledger COMBINED-MODULE-TOOL).
 let linkBitcode owner (observe: string -> Result<unit, string>) (request: LinkRequest) storage : Result<LinkRecipe, string> =
     try
-        if not (elfTarget request.Target) then
-            Error (sprintf "The direct LLVM backend currently emits ELF. Target %s requires a separate LLD PE/COFF, Mach-O or Wasm link profile." request.Target)
+        if not (elfTarget request.Target || request.Target = WindowsLink.target) then
+            Error (sprintf "Target %s requires a separate LLD link profile; this backend admits ELF and Windows AMD64 MSVC console PE/COFF." request.Target)
         elif request.Bitcode.IsEmpty then Error "The LLVM link requires current bitcode inputs"
         else
             let plans = StorageCommitment.plan request.Target storage |> Result.defaultWith failwith
@@ -291,11 +205,22 @@ let linkBitcode owner (observe: string -> Result<unit, string>) (request: LinkRe
             let linker, cache = linkerFor request.Target
             let bitcode = request.Bitcode |> List.map Path.GetFullPath
             let output = Path.GetFullPath request.Output
+            validateArchives options.Archives |> Result.defaultWith failwith
+            let archiveLibraries = options.Archives |> List.map _.Library |> Set.ofList
+            if not (Set.isSubset archiveLibraries request.Libraries) then
+                failwith "An explicit archive does not name a current declared link library"
             let arguments =
-                linkArguments request.Target request.Mode request.Libraries options bitcode output
-                @ (request.Cpu |> Option.map (fun value -> ["--plugin-opt=mcpu=" + value]) |> Option.defaultValue [])
+                (if request.Target = WindowsLink.target then
+                    WindowsLink.arguments request.Mode request.Libraries options request.Cpu bitcode output
+                 else
+                    let nativeLinux = RuntimeInformation.IsOSPlatform(OSPlatform.Linux) && hostTriple () = Some request.Target
+                    ElfLink.arguments nativeLinux request.Target request.Mode request.Libraries options bitcode output
+                    @ (request.Cpu |> Option.map (fun value -> ["--plugin-opt=mcpu=" + value]) |> Option.defaultValue []))
                 @ (request.Cache |> Option.map (Path.GetFullPath >> cache) |> Option.defaultValue [])
-            let recipe = arguments |> List.map (fun argument -> if argument = output then "{output}" else argument)
+            let recipe = arguments |> List.map (fun argument ->
+                if argument = output then "{output}"
+                elif request.Target = WindowsLink.target && argument = "/out:" + output then "/out:{output}"
+                else argument)
             let observed =
                 match bitcode with
                 | [single] -> single
@@ -326,8 +251,10 @@ let compileToNativeWithOwnedSourceObserver owner
     (storage: (string * Fidelity.PSG.ProgramStorageEntry) list)
     (pool: Fidelity.PSG.StaticStringPool option)
     (immutable: (string * Fidelity.PSG.MemoryArrayLiteralWitness) list) : Result<unit, string> =
-    if not (elfTarget targetTriple) then
-        Error (sprintf "The direct LLVM backend currently emits ELF. Target %s requires a separate LLD PE/COFF, Mach-O or Wasm link profile." targetTriple)
+    if not (elfTarget targetTriple || targetTriple = WindowsLink.target) then
+        Error (sprintf "Target %s requires a separate LLD link profile; this backend admits ELF and Windows AMD64 MSVC console PE/COFF." targetTriple)
+    elif targetTriple = WindowsLink.target && (not storage.IsEmpty || pool.IsSome || not immutable.IsEmpty) then
+        Error "Windows PE source-owned storage requires a separate artifact proof correspondence."
     else
     try
         let llvmPath = Path.GetFullPath llvmPath

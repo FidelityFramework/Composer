@@ -58,6 +58,9 @@
       <Compile Include="BackEnd/LLVM/Lowering.fs" />
       <Compile Include="BackEnd/LLVM/StorageCommitment.fs" />
       <Compile Include="BackEnd/LLVM/EnvironmentLLVM.fs" />
+      <Compile Include="BackEnd/LLVM/ElfLink.fs" />
+      <Compile Include="BackEnd/LLVM/WindowsLink.fs" />
+      <Compile Include="BackEnd/LLVM/WindowsRuntime.fs" />
       <Compile Include="BackEnd/LLVM/Codegen.fs" />
       <Compile Include="BackEnd/LLVM/EnvironmentArtifacts.fs" />
       <Compile Include="BackEnd/LLVM/ArtifactProof.fs" />

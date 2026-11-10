@@ -77,6 +77,9 @@ try
     | ["check"] -> check false
     | ["proof-tools"] -> run "dotnet" ["fsi"; "../clef/tools/InstallSolver.fsx"]
     | ["rocq-tools"; archive; extractor] -> run "dotnet" ["fsi"; "tools/InstallRocq.fsx"; "--"; archive; extractor]
+    | ["windows-target-tests"; archive] ->
+        Environment.SetEnvironmentVariable("COMPOSER_TEST_KERNEL32", Path.GetFullPath archive)
+        run "dotnet" ["test"; "tests/WindowsTarget.Tests/WindowsTarget.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
     | ["rocq-tests"] -> run "dotnet" ["test"; "tests/RocqTooling.Tests/RocqTooling.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
     | ["llvm-tools"; archive] -> run "dotnet" ["fsi"; "tools/InstallLlvm.fsx"; "--"; archive]
     | ["llvm-tests"] ->
@@ -123,6 +126,7 @@ try
     | [] | ["--help"] ->
         printfn "Usage: dotnet fsi tools/Dev.fsx -- bootstrap|check|build|test|smoke|proof-tools|source-tools|source-tests|downstream|ccs-tests|harness"
         printfn "LLVM: llvm-tools <official-archive> | llvm-tests | llvm-library-build <source-archive> <directory>"
+        printfn "Windows target: windows-target-tests <x64-kernel32.lib> (see tools/WINDOWS-TARGET.md)"
         printfn "Linux target: sysroot-export <new-directory> | target-tests <exported-sysroot>"
         printfn "Rocq: rocq-tools <official-Windows-installer> <7z-executable> | rocq-tests (see tools/ROCQ.md for WSL)"
         printfn "MLIR: mlir-build <directory> | mlir-tools <reviewed-zip> | mlir-tests"

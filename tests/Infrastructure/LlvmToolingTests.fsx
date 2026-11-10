@@ -14,7 +14,7 @@ let owner = ManagedTools.create ()
 let scratch = Path.Combine(Path.GetTempPath(), "llvm admission " + Guid.NewGuid().ToString("N"))
 Directory.CreateDirectory scratch |> ignore
 try
-    let names = if OperatingSystem.IsWindows() then ["opt"; "llvm-dis"; "ld.lld"; "lld-link"] else ["opt"; "llvm-dis"; "ld.lld"]
+    let names = ["opt"; "llvm-dis"; "ld.lld"; "lld-link"]
     let receipt = NativeToolchain.verify owner None names |> Result.defaultWith failwith
     require "Explicit missing directory must not fall back" (NativeToolchain.verify owner (Some scratch) ["opt"] |> Result.isError)
     let optimizer = receipt.Tools |> List.find (fun tool -> tool.Name = "opt")

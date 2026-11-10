@@ -188,5 +188,9 @@ Linux target sysroot/startup snapshots, see [Linux target prerequisites](tools/L
 
 For the required Rocq artifact-proof tool on Windows and WSL, including setup,
 executable overrides and rejection tests, see [Rocq prerequisites](tools/ROCQ.md).
+For the initial explicit AMD64 PE/COFF backend and Win32 runtime module, see
+[Windows executable foundation](tools/WINDOWS-TARGET.md). General Windows source
+publication still requires its platform/ABI and artifact proof profile.
+
 The contributor driver provides `sysroot-export <directory>` on Linux and
 `target-tests <exported-sysroot>` on either host.
