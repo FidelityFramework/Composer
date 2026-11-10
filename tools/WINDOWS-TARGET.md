@@ -114,6 +114,8 @@ records these commitments in `windows-storage.json`.
   zero-index accesses and startup ordering independently of the object format.
 - `ArrayStorageArtifacts.fs` checks immutable and local mutable integer arrays,
   exact initialization/store operands and source-ordered bounds guards.
+- `LocalScalarArtifacts.fs` checks source-owned local Boolean/integer cells,
+  exact initialization, zero-index reads/writes and activation ownership.
 - `WindowsArrayStorage.fs` checks immutable PE array sections and shared budgets.
   `WindowsStackStorage.fs` checks the actual LLVM local allocation inventory and
   emits bounded layout/capacity and conditional runtime-bounds Rocq claims.
@@ -155,9 +157,14 @@ claim instruction-level equivalence.
 General foreign-call ABI, module-level mutable backing, escaping/heap arrays,
 dynamic allocation, adaptations beyond published integer extension/truncation,
 general records/unions and richer entry contracts need separate correspondence.
-Local scalar/counter storage is also not yet admitted: a source `for` loop may
-introduce such a counter and remains refused. Array accesses in `while` bodies
-can use the existing module scalar storage contract without bypassing that census.
+Local scalar/counter storage uses explicit CCS stack accounts, including counters
+introduced by source `for` loops. Scalars and arrays share the same activation
+budget and complete LLVM allocation census. Addressed/captured cells and local
+allocations inside branch/loop bodies require separate lifetime/placement accounts.
+Ascending, descending and settled runtime-bound loops are covered. Statically
+empty loops currently fail source numeric publication: unreachable body ranges
+have no physical carrier. They need source-owned body pruning before admission;
+the backend does not manufacture carriers for them or bypass that proof gate.
 Zero-fill-only PE sections are not admitted by this profile;
 zero-valued source slots use retained file-backed sections. MinGW, ARM64, DLLs, custom CPU selection,
 CRT startup, command-line arguments, exceptions and TLS are outside this slice.

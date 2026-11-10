@@ -69,6 +69,7 @@
       <Compile Include="BackEnd/LLVM/EnvironmentArtifacts.fs" />
       <Compile Include="BackEnd/LLVM/ScalarStorageArtifacts.fs" />
       <Compile Include="BackEnd/LLVM/ArrayStorageArtifacts.fs" />
+      <Compile Include="BackEnd/LLVM/LocalScalarArtifacts.fs" />
       <Compile Include="BackEnd/LLVM/WindowsArrayStorage.fs" />
       <Compile Include="BackEnd/LLVM/WindowsStackStorage.fs" />
       <Compile Include="BackEnd/LLVM/WindowsAbi.fs" />

@@ -154,6 +154,9 @@ archives={kernel32=%s}
                 | MemRefOp memory -> MemRefOp(change memory)
                 | FuncOp(FuncDef(name,args,results,body,attrs)) -> FuncOp(FuncDef(name,args,results,map body,attrs))
                 | SCFOp(SCFOp.If(condition,yes,no,result)) -> SCFOp(SCFOp.If(condition,map yes,Option.map map no,result))
+                | SCFOp(SCFOp.While(before,after)) -> SCFOp(SCFOp.While(map before,map after))
+                | SCFOp(SCFOp.For(index,lower,upper,step,body)) -> SCFOp(SCFOp.For(index,lower,upper,step,map body))
+                | SCFOp(SCFOp.IndexSwitch(value,cases,fallback,result)) -> SCFOp(SCFOp.IndexSwitch(value,cases |> List.map (fun (tag,body)->tag,map body),map fallback,result))
                 | Block(label,body) -> Block(label,map body)
                 | Region body -> Region(map body)
                 | _ -> operation
@@ -266,6 +269,67 @@ archives={kernel32=%s}
                     let executed = Tool.runSynchronously owner (ToolRequest.create output []) |> Result.defaultWith failwith
                     Assert.Equal(1, executed.ExitCode)
                     Assert.Contains("Array index out of bounds", executed.StandardError)
+            let localText = "module WindowsSource\nlet main () =\n    let mutable total = 0\n    let values = [| 11; 37; 19 |]\n    for index = 0 to 2 do\n        values.[index] <- 300\n        total <- 37\n    if total = 37 && values.[1] = 300 then 37 else 2\n"
+            File.WriteAllText(source, localText)
+            let localChecked = FrontEnd.ProjectLoader.load project |> Result.defaultWith failwith
+            let localRevision = Core.Witnessing.publish localChecked.CheckResult.Graph |> Result.defaultWith failwith
+            let localWitness = Core.Witnessing.witness localRevision Core.Types.Dialects.CPU None (Set.singleton "kernel32") None |> Result.mapError _.Reason |> Result.defaultWith failwith
+            let localCells = LocalScalarArtifacts.prepare localWitness.Input
+            Assert.Equal(2,localCells.Length)
+            for cell in localCells do
+                for target in cell.Memory do
+                    let changed = match target with
+                                  | MemRefOp.Alloca(result,ty,_) -> MemRefOp.Alloca(result,ty,Some 4096)
+                                  | MemRefOp.Store(_,pointer,indices,ty,slot) -> MemRefOp.Store(V(999963,0),pointer,indices,ty,slot)
+                                  | MemRefOp.Load(result,pointer,_,ty,slot) -> MemRefOp.Load(result,pointer,[V(999964,0)],ty,slot)
+                                  | other -> other
+                    let operations = localWitness.Input.Operations |> List.map (alterMemory (fun operation -> if operation=target then changed else operation))
+                    Assert.NotEqual<MLIROp list>(localWitness.Input.Operations,operations)
+                    let error = Assert.ThrowsAny<Exception>(fun () -> LocalScalarArtifacts.prepare {localWitness.Input with Operations=operations} |> ignore)
+                    Assert.Contains("source operation",error.Message)
+            let localResult = compile Map.empty
+            Assert.True(localResult.ExitCode = 0, localResult.StandardOutput + localResult.StandardError)
+            if OperatingSystem.IsWindows() then
+                let executed = Tool.runSynchronously owner (ToolRequest.create output []) |> Result.defaultWith failwith
+                Assert.Equal(37, executed.ExitCode)
+            let localImage = PeArtifact.observe output |> Result.defaultWith failwith
+            let localReceiptPath = Directory.GetFiles(scratch,"artifact-receipt.json",SearchOption.AllDirectories) |> Array.find (fun path -> (File.ReadAllText path).Contains(localImage.Sha256))
+            Assert.Contains("stack_scalar_0_layout",File.ReadAllText localReceiptPath)
+            Assert.Contains("stack_combined_0_capacity",File.ReadAllText localReceiptPath)
+            let localLinked = EnvironmentLLVM.observe (Path.Combine(Path.GetDirectoryName localReceiptPath,"windows-input-0.bc")) |> Result.defaultWith failwith
+            let localArrays = ArrayStorageArtifacts.prepare localWitness.Input
+            WindowsStackStorage.verifyWithLocals localWitness.Input localArrays localCells localLinked
+            let tooSmall = {localArrays with StackArrays=localArrays.StackArrays |> List.map (fun array -> {array with Capacity=16L})}
+            let budgetFailure = Assert.ThrowsAny<Exception>(fun () -> WindowsStackStorage.verifyWithLocals localWitness.Input tooSmall (localCells |> List.map (fun cell -> {cell with Capacity=16L})) localLinked)
+            Assert.Contains("complete activation budget",budgetFailure.Message)
+            for change in [ (fun (row: EnvironmentLLVM.Instruction) -> {row with Alignment=4096})
+                            (fun row -> {row with Operands=[EnvironmentLLVM.Integer(64,2L)]})
+                            (fun row -> {row with Block=1}) ] do
+                let altered = {localLinked with Functions=localLinked.Functions |> List.map (fun fn -> {fn with Instructions=fn.Instructions |> List.map (fun row -> if row.Opcode=26 then change row else row)})}
+                Assert.ThrowsAny<Exception>(fun () -> WindowsStackStorage.verifyWithLocals localWitness.Input localArrays localCells altered) |> ignore
+            let scalarOnly = "module WindowsSource\nlet main () =\n    let mutable flag = false\n    let mutable value = 0\n    flag <- true\n    value <- 300\n    if flag && value = 300 then 37 else 2\n"
+            let dynamicLimit = localText.Replace("let mutable total = 0","let mutable total = 0\n    let mutable limit = 2\n    limit <- 1").Replace("0 to 2","0 to limit")
+            for text in [scalarOnly; dynamicLimit; localText.Replace("0 to 2","2 downto 0")] do
+                File.WriteAllText(source,text)
+                let result = compile Map.empty
+                Assert.True(result.ExitCode=0,text+"\n"+result.StandardOutput+result.StandardError)
+                if OperatingSystem.IsWindows() then
+                    let executed = Tool.runSynchronously owner (ToolRequest.create output []) |> Result.defaultWith failwith
+                    Assert.Equal(37,executed.ExitCode)
+            let beforeEmpty = File.ReadAllBytes output
+            File.WriteAllText(source,localText.Replace("0 to 2","3 to 2"))
+            let emptyLoop = compile Map.empty
+            Assert.NotEqual(0,emptyLoop.ExitCode)
+            Assert.Contains("NumericPublication",emptyLoop.StandardOutput+emptyLoop.StandardError)
+            Assert.Equal<byte[]>(beforeEmpty,File.ReadAllBytes output)
+            for range in ["-1 to 2";"0 to 3"] do
+                File.WriteAllText(source,localText.Replace("0 to 2",range))
+                let result = compile Map.empty
+                Assert.True(result.ExitCode=0,result.StandardOutput+result.StandardError)
+                if OperatingSystem.IsWindows() then
+                    let executed = Tool.runSynchronously owner (ToolRequest.create output []) |> Result.defaultWith failwith
+                    Assert.Equal(1,executed.ExitCode)
+                    Assert.Contains("bounds",executed.StandardOutput+executed.StandardError)
             // Restore the immutable baseline used by the publication refusal checks.
             File.WriteAllText(source, arrayText)
             let restored = compile Map.empty
