@@ -186,6 +186,91 @@ archives={kernel32=%s}
             Assert.Contains("array_access_0_bounds", arrayReceipt)
             Assert.Contains("array_space_0_capacity", arrayReceipt)
             Assert.Contains("pool_bytes_correspond", arrayReceipt)
+            let mutableText = "module WindowsSource\nlet mutable position = 1\nlet main () =\n    let values = [| 11; 37; 19 |]\n    values.[position] <- 300\n    if values.[position] = 300 then\n        position <- -1\n        37\n    else 2\n"
+            File.WriteAllText(source, mutableText)
+            let mutableChecked = FrontEnd.ProjectLoader.load project |> Result.defaultWith failwith
+            let mutableRevision = Core.Witnessing.publish mutableChecked.CheckResult.Graph |> Result.defaultWith failwith
+            let mutableWitness = Core.Witnessing.witness mutableRevision Core.Types.Dialects.CPU None (Set.singleton "kernel32") None |> Result.mapError _.Reason |> Result.defaultWith failwith
+            let mutablePlan = ArrayStorageArtifacts.prepare mutableWitness.Input
+            Assert.Single(mutablePlan.StackArrays) |> ignore
+            Assert.NotEmpty(mutablePlan.DynamicBounds)
+            let rec alterGuard change operation =
+                let map = List.map (alterGuard change)
+                match operation with
+                | Assert _ -> change operation
+                | FuncOp(FuncDef(name,args,results,body,attrs)) -> FuncOp(FuncDef(name,args,results,map body,attrs))
+                | SCFOp(SCFOp.If(condition,yes,no,result)) -> SCFOp(SCFOp.If(condition,map yes,Option.map map no,result))
+                | Block(label,body) -> Block(label,map body)
+                | Region body -> Region(map body)
+                | _ -> operation
+            for change in [ (fun _ -> Region []); (function Assert(_,message) -> Assert(V(999979,0),message) | other -> other) ] do
+                let operations = mutableWitness.Input.Operations |> List.map (alterGuard change)
+                let error = Assert.ThrowsAny<Exception>(fun () -> ArrayStorageArtifacts.prepare {mutableWitness.Input with Operations = operations} |> ignore)
+                Assert.Contains("Missing or duplicate exact source operation",error.Message)
+            let operations = mutableWitness.Input.Operations |> List.map (alterGuard (fun guard -> SCFOp(SCFOp.If(V(999977,0),[guard],None,None))))
+            let misplaced = Assert.ThrowsAny<Exception>(fun () -> ArrayStorageArtifacts.prepare {mutableWitness.Input with Operations = operations} |> ignore)
+            Assert.Contains("same block",misplaced.Message)
+            let rec delayGuards operation =
+                let map body =
+                    let guards, rest = body |> List.map delayGuards |> List.partition (function Assert _ -> true | _ -> false)
+                    rest @ guards
+                match operation with
+                | FuncOp(FuncDef(name,args,results,body,attrs)) -> FuncOp(FuncDef(name,args,results,map body,attrs))
+                | SCFOp(SCFOp.If(condition,yes,no,result)) -> SCFOp(SCFOp.If(condition,map yes,Option.map map no,result))
+                | _ -> operation
+            let operations = mutableWitness.Input.Operations |> List.map delayGuards
+            let delayed = Assert.ThrowsAny<Exception>(fun () -> ArrayStorageArtifacts.prepare {mutableWitness.Input with Operations = operations} |> ignore)
+            Assert.Contains("same block",delayed.Message)
+            for target in mutablePlan.Memory do
+                let changed = match target with
+                              | MemRefOp.Alloca(result,ty,_) -> MemRefOp.Alloca(result,ty,Some 4096)
+                              | MemRefOp.Store(_,pointer,indices,ty,slot) -> MemRefOp.Store(V(999978,0),pointer,indices,ty,slot)
+                              | other -> other
+                if changed <> target then
+                    let operations = mutableWitness.Input.Operations |> List.map (alterMemory (fun memory -> if memory = target then changed else memory))
+                    Assert.ThrowsAny<Exception>(fun () -> ArrayStorageArtifacts.prepare {mutableWitness.Input with Operations = operations} |> ignore) |> ignore
+            let mutableResult = compile Map.empty
+            Assert.True(mutableResult.ExitCode = 0, mutableResult.StandardOutput + mutableResult.StandardError)
+            if OperatingSystem.IsWindows() then
+                let executed = Tool.runSynchronously owner (ToolRequest.create output []) |> Result.defaultWith failwith
+                Assert.Equal(37, executed.ExitCode)
+            let mutableImage = PeArtifact.observe output |> Result.defaultWith failwith
+            let mutableReceiptPath = Directory.GetFiles(scratch, "artifact-receipt.json", SearchOption.AllDirectories)
+                                     |> Array.find (fun path -> (File.ReadAllText path).Contains(mutableImage.Sha256))
+            let mutableReceipt = File.ReadAllText mutableReceiptPath
+            Assert.Contains("stack_array_0_layout", mutableReceipt)
+            Assert.Contains("array_dynamic_0_guard", mutableReceipt)
+            let linked = EnvironmentLLVM.observe (Path.Combine(Path.GetDirectoryName mutableReceiptPath,"windows-input-0.bc")) |> Result.defaultWith failwith
+            WindowsStackStorage.verify mutableWitness.Input mutablePlan linked
+            for change in [ (fun (row: EnvironmentLLVM.Instruction) -> {row with Alignment = 4096})
+                            (fun row -> {row with Operands = [EnvironmentLLVM.Integer(64,4096L)]})
+                            (fun row -> {row with Block = 999}) ] do
+                let functions = linked.Functions |> List.map (fun fn ->
+                    {fn with Instructions = fn.Instructions |> List.map (fun row -> if row.Opcode = 26 then change row else row)})
+                let changed = {linked with Functions = functions}
+                Assert.ThrowsAny<Exception>(fun () -> WindowsStackStorage.verify mutableWitness.Input mutablePlan changed) |> ignore
+            let loopText = mutableText.Replace("values.[position] <- 300","while position < 3 do\n        values.[position] <- 300\n        position <- position + 1").Replace("if values.[position] = 300", "if values.[1] = 300")
+            File.WriteAllText(source,loopText)
+            let loopResult = compile Map.empty
+            Assert.True(loopResult.ExitCode = 0,loopResult.StandardOutput + loopResult.StandardError)
+            if OperatingSystem.IsWindows() then
+                let executed = Tool.runSynchronously owner (ToolRequest.create output []) |> Result.defaultWith failwith
+                Assert.Equal(37,executed.ExitCode)
+            for index, readOnly in [-1,false;3,false;-1,true;3,true] do
+                let text = mutableText.Replace("position = 1",sprintf "position = %d" index)
+                let text = if readOnly then text.Replace("values.[position] <- 300","values.[1] <- 300") else text
+                File.WriteAllText(source, text)
+                let failureResult = compile Map.empty
+                Assert.True(failureResult.ExitCode = 0, failureResult.StandardOutput + failureResult.StandardError)
+                if OperatingSystem.IsWindows() then
+                    let executed = Tool.runSynchronously owner (ToolRequest.create output []) |> Result.defaultWith failwith
+                    Assert.Equal(1, executed.ExitCode)
+                    Assert.Contains("Array index out of bounds", executed.StandardError)
+            // Restore the immutable baseline used by the publication refusal checks.
+            File.WriteAllText(source, arrayText)
+            let restored = compile Map.empty
+            Assert.True(restored.ExitCode = 0, restored.StandardOutput + restored.StandardError)
+            let original = File.ReadAllBytes output
             for body, expected in ["let main () = 2147483648", "signed 32-bit"; "[<EntryPoint>]\nlet main _ = 37", "no-argument"] do
                 File.WriteAllText(source, "module WindowsSource\n" + body + "\n")
                 let rejected = compile Map.empty

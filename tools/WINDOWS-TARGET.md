@@ -112,6 +112,13 @@ records these commitments in `windows-storage.json`.
   the shared LLVM C API realization.
 - `ScalarStorageArtifacts.fs` checks source scalar slots, exact store operands,
   zero-index accesses and startup ordering independently of the object format.
+- `ArrayStorageArtifacts.fs` checks immutable and local mutable integer arrays,
+  exact initialization/store operands and source-ordered bounds guards.
+- `WindowsArrayStorage.fs` checks immutable PE array sections and shared budgets.
+  `WindowsStackStorage.fs` checks the actual LLVM local allocation inventory and
+  emits bounded layout/capacity and conditional runtime-bounds Rocq claims.
+- `WindowsRequirements.fs` owns UTF-8 stderr diagnostics and termination through
+  Win32, including partial writes. A failed bounds requirement exits with status 1.
 - `Codegen.fs` retains the common LLVM realization, archive freshness,
   observation, ThinLTO cache and direct LLD route.
 
@@ -135,9 +142,23 @@ rejected; this structural validation does not prove unwind/machine-code equivale
 
 ## Remaining target work
 
-General foreign-call ABI, immutable arrays, non-scalar storage, helper calls
-during scalar initialization and richer entry contracts need their own Windows
-correspondence. Zero-fill-only PE sections are not admitted by this profile;
+Immutable literal integer arrays and their module descriptor slots are admitted.
+Local mutable literal integer arrays use CCS-published closed stack lifetimes;
+their page-independent source backing budget is 1024 bytes per activation, with
+16-byte allocation rounding. This budget excludes ABI frame overhead and is not
+a proof against recursive stack exhaustion. LLVM allocations must remain static
+and in the owning function's entry block. Runtime indices retain both bounds
+checks before each read or write; negative indices and indices equal to length
+terminate before accessing the backing. Conditional Rocq bounds claims do not
+claim instruction-level equivalence.
+
+General foreign-call ABI, module-level mutable backing, escaping/heap arrays,
+dynamic allocation, adaptations beyond published integer extension/truncation,
+general records/unions and richer entry contracts need separate correspondence.
+Local scalar/counter storage is also not yet admitted: a source `for` loop may
+introduce such a counter and remains refused. Array accesses in `while` bodies
+can use the existing module scalar storage contract without bypassing that census.
+Zero-fill-only PE sections are not admitted by this profile;
 zero-valued source slots use retained file-backed sections. MinGW, ARM64, DLLs, custom CPU selection,
 CRT startup, command-line arguments, exceptions and TLS are outside this slice.
 

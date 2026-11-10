@@ -552,7 +552,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 match entry with
                 | Some entry -> (info,claim entry)::claims,solver,named
                 | None -> claims,solver,named
-            if arrays.Arrays |> List.exists (fun array -> List.contains info array.Claims) then claims,info::solver,named else
+            if ArrayStorageArtifacts.objects arrays |> List.exists (fun array -> List.contains info array.Claims) then claims,info::solver,named else
             if snapshot |> Option.exists (fun plan -> (EnvironmentArtifacts.snapshotClaims plan).TryFind info.Id=Some info) then add(Snapshot info) else
             if writableBuffer |> Option.exists (fun plan -> (EnvironmentArtifacts.writableBufferClaims plan).TryFind info.Id=Some info) then
                 claims,info::solver,named
@@ -658,7 +658,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             for info in (EnvironmentArtifacts.checkedTextClaims plan).Values do
                 require (solverClaims |> List.filter ((=) info) |> List.length = 1)
                     "Checked text lacks exactly one consumed current source memory claim")
-        for array in arrays.Arrays do
+        for array in ArrayStorageArtifacts.objects arrays do
             for info in array.Claims do
                 require (solverClaims |> List.filter ((=) info) |> List.length = 1)
                     "Array storage lacks exactly one consumed current source memory claim"
@@ -1494,6 +1494,7 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
                 Codegen.validateArchives context.NativeLink.Archives |> need
                 require (WindowsAbi.admit plan.Input context |> need = entry) "Windows source entry contract changed"
                 let helpers = RequirementRealization.helpers (RequirementRealization.selectRuntime context WindowsLink.target) plan.Input |> need
+                WindowsStackStorage.observe plan.Input plan.Arrays path
                 require (WindowsAbi.observeWithHelpers helpers path |> need = previous) "Windows source linker inputs changed")
             match plan.Environment, lowered with
             | Some environment, Some(path, previous) ->
@@ -1593,10 +1594,11 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
                 let range = sprintf "Lemma windows_exit_range : -2147483648 <= %s /\\ %s <= %s /\\ %s <= 2147483647. Proof. lia. Qed.\nPrint Assumptions windows_exit_range.\n"
                                 (number entry.Minimum) (number entry.Minimum) (number entry.Maximum) (number entry.Maximum)
                 let arrayProof,arrayNames = WindowsArrayStorage.proof pe plan.Arrays.Arrays plan.Pool
+                let stackProof,stackNames = WindowsStackStorage.proof plan.Arrays
                 let bounds = plan.Arrays.Bounds |> List.mapi (fun index (lower,upper,length) ->
                     let name = sprintf "array_access_%d_bounds" index
                     sprintf "Lemma %s : 0 <= %s /\\ %s <= %s /\\ %s < %d. Proof. lia. Qed.\nPrint Assumptions %s.\n" name (number lower) (number lower) (number upper) (number upper) length name,name)
-                proof + extra + range + arrayProof + (bounds |> List.map fst |> String.concat ""), theorems @ names @ ["windows_exit_range"] @ arrayNames @ (bounds |> List.map snd)
+                proof + extra + range + arrayProof + stackProof + (bounds |> List.map fst |> String.concat ""), theorems @ names @ ["windows_exit_range"] @ arrayNames @ stackNames @ (bounds |> List.map snd)
             | _ -> proof,theorems
         Directory.CreateDirectory directory |> ignore
         let portableHash =
@@ -1728,7 +1730,7 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
             | None -> receipt
             | Some(_, _, _, observed) ->
                 { receipt with Stage = "pe-rocq"
-                               Scope = "Windows AMD64 Win32 scalar console entry, source-owned scalar and immutable-array descriptor slots, readonly integer arrays and static string pool; current source and MLIR solver receipts, typed access and initialization correspondence, finite index bounds, exact PE object extents, shared page budgets, array and pool bytes and complete section-byte accounting; bounded signed-32 exit status and separate startup ABI; no instruction-equivalence theorem"
+                               Scope = "Windows AMD64 Win32 scalar console entry, source-owned scalar and immutable-array descriptor slots, readonly integer arrays, bounded local mutable integer arrays and static string pool; current source and MLIR solver receipts, typed access and initialization correspondence, finite index bounds or conditional runtime bounds guards, LLVM stack allocation inventory and source activation budgets, exact PE object extents, shared page budgets, array and pool bytes and complete section-byte accounting; bounded signed-32 exit status and separate startup ABI; no instruction-equivalence theorem"
                                Assumptions = [|
                                    "CCS source semantics, range analysis and obligation encoding; source and MLIR cvc5 verdicts remain solver-dependent"
                                    "Clerical PE/LLVM extraction and compiler/backend realization; no instruction-level equivalence theorem"
@@ -1754,7 +1756,7 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
         let windows = (TargetProfiles.windowsAmd64Console context).IsSome
         require (target.IsSome || windows) "Required artifact proof has no admitted profile for the selected target (supported: Linux AMD64 ELF and explicit Win32 AMD64 scalar PE)"
         let plan=prepare input |> need
-        require (windows || plan.Arrays.Arrays.IsEmpty) "Immutable array profile currently requires Windows PE observation"
+        require (windows || (ArrayStorageArtifacts.objects plan.Arrays).IsEmpty) "Immutable array profile currently requires Windows PE observation"
         let windowsEntry =
             if not windows then None else
             require (plan.Writes.IsEmpty
@@ -1790,6 +1792,7 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
                 observed <- true
                 windowsEntry |> Option.iter (fun entry ->
                     let helpers = RequirementRealization.helpers (RequirementRealization.selectRuntime context WindowsLink.target) input |> need
+                    WindowsStackStorage.observe input plan.Arrays path
                     windowsLowered <- Some(context, entry, path, WindowsAbi.observeWithHelpers helpers path |> need))
                 plan.Environment |> Option.iter (fun environment -> lowered <- Some(path,EnvironmentArtifacts.verifyBitcode path environment |> need))
                 plan.Snapshot |> Option.iter (fun snapshot -> snapshotLowered <- Some(path,EnvironmentArtifacts.verifySnapshotBitcode path snapshot |> need))
