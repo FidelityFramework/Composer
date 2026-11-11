@@ -17,8 +17,8 @@ dotnet fsi tools/Dev.fsx -- smoke
 
 `bootstrap` clones missing build dependencies as sibling directories and prints
 their revisions. It never pulls, switches or resets existing checkouts. `check`
-checks the layout without cloning; `build` builds the compiler; `test` runs
-managed host checks without LLVM, a shell, or target runtime files. `smoke`
+checks the layout without cloning; `build` builds the compiler; `test` builds
+the compiler and runs managed host checks without LLVM, a shell, or target runtime files. `smoke`
 builds, runs those checks, and launches the actual CLI's help through
 `dotnet Composer.dll`, avoiding platform-dependent apphost names.
 
@@ -79,6 +79,8 @@ dotnet fsi tools/Dev.fsx -- downstream
 dotnet fsi tools/Dev.fsx -- source-tests
 dotnet fsi tools/Dev.fsx -- harness
 dotnet fsi tools/Dev.fsx -- ccs-tests
+dotnet fsi tools/Dev.fsx -- compiler-regressions
+dotnet fsi tools/Dev.fsx -- linux-proof-tests
 ```
 
 `proof-tools` installs the checksum-verified cvc5 1.3.0 host binary under the
@@ -96,9 +98,35 @@ writes TRX results. `source-tests` exercises the three source-verdict cache test
 using cvc5. The separate project-session proof test also needs the reviewed
 MLIR toolchain described below. SMT export is part of stock upstream MLIR.
 Source-semantic failures are reported as failures, not skipped.
-`harness` runs portable process fixtures, including timeout, exit-code, argument,
+`harness` builds Composer and its process fixtures before running timeout, exit-code, argument,
 pipe-drainage and descendant-cleanup checks. Linux sessions and Windows Job
 Objects are isolated in the process host and Windows adapter.
+
+## Regression suite entry points
+
+Use this driver for retained portability tests; it owns builds, solver PATH setup
+and child exit-code propagation. A failed build or test stops the command with a
+nonzero exit. Do not rely on binaries left by an earlier manual build.
+
+| Command | Scope and prerequisites |
+| --- | --- |
+| `test` | Managed host regressions and matching Windows/Linux admission mutations; builds Composer first. |
+| `harness` | Portable process runner regressions; builds Composer and both process fixtures first. |
+| `downstream` | CCS host/solver suites, full Alex/PSG/BAREWire/Data suites and process ownership checks. |
+| `compiler-regressions` | Shared array, requirement, numeric publication, loop, initialization and dispatch regressions, plus Windows source-platform cases; works on both hosts with cvc5. |
+| `ccs-tests` | Full CCS suite, including tests outside the portability selection; failures remain failures. |
+| `source-tests` | Source proof reuse with cvc5. |
+| `mlir-tests` | Package/admission/export controls and source proof reuse with installed MLIR/cvc5. |
+| `llvm-tests` | Native admission, bitcode/linking and LLVM C API storage checks. |
+| `rocq-tests` | Real Rocq success, failure and stale-proof controls. |
+| `windows-target-tests <kernel32.lib>` | Complete Windows PE/ABI/storage/execution suite, including audit mutations; cross-compiles on Linux and executes on Windows. |
+| `target-tests <sysroot>` | Linux target startup/sysroot validation and direct LLD checks on either host. |
+| `linux-proof-tests` | Shared memory witnesses, writable/literal storage, local-cell and initialization proof regressions; requires Linux/WSL and installed proof/native tools. |
+
+Target OS and host OS are separate. Keep Windows and WSL build outputs in
+separate checkouts. Run commands sequentially within each checkout. The focused
+commands state their scope; they do not replace the full CCS suite or hide its
+unrelated failures. Compiler and Linux proof selections write TRX results.
 
 AIE host tool discovery accepts Windows virtual environments under
 `Lib/site-packages` and Linux `lib/python*/site-packages`. Set
@@ -181,7 +209,8 @@ ELF object, and Composer's C API storage realization through a non-ASCII path.
 This establishes host compilation prerequisites without running target code or
 using a Clang driver for Composer IR. The project-session proof test still
 requires a Linux target sysroot/startup objects on Windows; Windows console
-startup, linker recipes, ABI and runtime support remain separate work.
+startup, linker recipes, ABI and runtime validation are covered separately by
+`windows-target-tests` and the [Windows source profile](tools/WINDOWS-TARGET.md).
 
 For Linux/WSL LLVM installation, a version-matched C API build, and portable
 Linux target sysroot/startup snapshots, see [Linux target prerequisites](tools/LINUX-TARGET.md).
@@ -189,8 +218,8 @@ Linux target sysroot/startup snapshots, see [Linux target prerequisites](tools/L
 For the required Rocq artifact-proof tool on Windows and WSL, including setup,
 executable overrides and rejection tests, see [Rocq prerequisites](tools/ROCQ.md).
 For the initial explicit AMD64 PE/COFF backend and Win32 runtime module, see
-[Windows executable foundation](tools/WINDOWS-TARGET.md). General Windows source
-publication still requires its platform/ABI and artifact proof profile.
+[Windows executable and source profile](tools/WINDOWS-TARGET.md), including its
+supported storage forms, required proof gates and remaining scope limits.
 
 The contributor driver provides `sysroot-export <directory>` on Linux and
 `target-tests <exported-sysroot>` on either host.

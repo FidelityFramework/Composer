@@ -20,9 +20,10 @@ the contribution driver itself is F#.
 
 The separately reviewed Windows executable digests are in
 `src/Composer.Hosting/NativeToolchain.Windows.fs`. Linux retains its existing
-manifest and identity. Missing Windows `opt`, `llvm-dis` and linker entries
-are intentional: those belong to the next executable/runtime workstream.
-The binding layer still refuses their unverified names on every host.
+manifest and identity. Windows `opt`, `llvm-dis` and linkers are supplied by
+the separately pinned LLVM installation described in [contributor tooling](../CONTRIBUTING.md#windows-llvm-prerequisite).
+The binding layer refuses unverified native tools on every host. Windows target
+ABI and runtime validation are documented in [the Windows source profile](WINDOWS-TARGET.md).
 
 The zip contains `bin/mlir-opt.exe`, `bin/mlir-translate.exe` and LLVM's
 `LICENSE.TXT`. Installation checks executable contents, not just the archive

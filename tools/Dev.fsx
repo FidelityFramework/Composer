@@ -37,6 +37,7 @@ let build () =
     run "dotnet" ["build"; "src/Composer.fsproj"; "--nologo"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
 
 let test () =
+    build ()
     run "dotnet" ["fsi"; "tests/Infrastructure/ProofToolDiscoveryTests.fsx"]
     run "dotnet" ["fsi"; "tests/Infrastructure/SysrootPackageTests.fsx"]
     let hostSuite =
@@ -59,6 +60,7 @@ let configureSolver () =
         Environment.SetEnvironmentVariable("PATH", Environment.GetEnvironmentVariable("PATH") + string Path.PathSeparator + installed)
 
 let harness () =
+    build ()
     for project in ["tests/NativeToolFixture/NativeToolFixture.fsproj"; "tests/Infrastructure/ProcessHost/ProcessHost.fsproj"] do
         run "dotnet" ["build"; project; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
     for script in ["RunnerTests.fsx"; "ParallelRunnerTests.fsx"] do
@@ -78,6 +80,26 @@ let downstream () =
     for project in ["../BAREWire/tests/BAREWire.Tests.fsproj"; "../Fidelity.Data/test/Fidelity.Data.Tests/Fidelity.Data.Tests.fsproj"] do
         run "dotnet" ["run"; "--project"; project; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
     run "dotnet" ["test"; "tests/Alex.Tests/Alex.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; "FullyQualifiedName~canceling a process|FullyQualifiedName~canceled process collection|FullyQualifiedName~output failure preserves|FullyQualifiedName~cvc5 deadline"]
+
+let compilerRegressions () =
+    configureSolver ()
+    let families =
+        [ "MemoryAccessCases"; "ArrayConstructionCases"; "NumericPublicationCases"
+          "RequirementCases"; "Loop"; "CountedLoopCases"; "BoundaryEmissionCases"
+          "Platform.Windows"; "ProgramInitialization"; "CallableDispatchCases" ]
+    let selection = families |> List.map (fun name -> "FullyQualifiedName~" + name) |> String.concat "|"
+    run "dotnet" ["test"; "../clef/tests/Clef.Compiler.Service.Tests/Clef.Compiler.Service.Tests.fsproj"
+                  "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; selection; "--logger"; "trx"]
+
+let linuxProofTests () =
+    if not (OperatingSystem.IsLinux()) then failwith "linux-proof-tests requires a Linux host (use a separate WSL checkout on Windows)."
+    configureSolver ()
+    let families =
+        [ "MemoryWitnessTests"; "WritableStorageTests"; "LiteralStorageArtifactTests"
+          "LocalFiniteCellProofTests"; "ProgramInitializationOrderProofTests" ]
+    let selection = families |> List.map (fun name -> "FullyQualifiedName~" + name) |> String.concat "|"
+    run "dotnet" ["test"; "tests/Alex.Tests/Alex.Tests.fsproj"
+                  "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; selection; "--logger"; "trx"]
 
 try
     match fsi.CommandLineArgs |> Array.skip 1 |> Array.toList with
@@ -112,6 +134,8 @@ try
         run "dotnet" ["fsi"; "tests/Infrastructure/MlirToolingTests.fsx"]
         run "dotnet" ["test"; "tests/Alex.Tests/Alex.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; "FullyQualifiedName~ProofReuse&FullyQualifiedName!~a new project session"]
     | ["harness"] -> harness ()
+    | ["compiler-regressions"] -> compilerRegressions ()
+    | ["linux-proof-tests"] -> linuxProofTests ()
     | ["source-tools"] ->
         let directory = Path.Combine(workspace, "Fidelity.Platform")
         if not (Directory.Exists directory) then
@@ -127,13 +151,12 @@ try
     | ["build"] -> build ()
     | ["test"] -> test ()
     | ["smoke"] ->
-        build ()
         test ()
         run "dotnet" ["src/bin/Debug/net10.0/Composer.dll"; "--help"]
         run "dotnet" ["src/bin/Debug/net10.0/Composer.dll"; "--version"]
         run "dotnet" ["src/bin/Debug/net10.0/Composer.dll"; "doctor"; "--host-only"]
     | [] | ["--help"] ->
-        printfn "Usage: dotnet fsi tools/Dev.fsx -- bootstrap|check|build|test|smoke|proof-tools|source-tools|source-tests|downstream|ccs-tests|harness"
+        printfn "Usage: dotnet fsi tools/Dev.fsx -- bootstrap|check|build|test|smoke|proof-tools|source-tools|source-tests|downstream|ccs-tests|compiler-regressions|linux-proof-tests|harness"
         printfn "LLVM: llvm-tools <official-archive> | llvm-tests | llvm-library-build <source-archive> <directory>"
         printfn "Windows target: windows-target-tests <x64-kernel32.lib> (see tools/WINDOWS-TARGET.md)"
         printfn "Linux target: sysroot-export <new-directory> | target-tests <exported-sysroot>"
