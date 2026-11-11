@@ -79,7 +79,7 @@ let downstream () =
         run "dotnet" ["test"; project; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
     for project in ["../BAREWire/tests/BAREWire.Tests.fsproj"; "../Fidelity.Data/test/Fidelity.Data.Tests/Fidelity.Data.Tests.fsproj"] do
         run "dotnet" ["run"; "--project"; project; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
-    run "dotnet" ["test"; "tests/Alex.Tests/Alex.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; "FullyQualifiedName~canceling a process|FullyQualifiedName~canceled process collection|FullyQualifiedName~output failure preserves|FullyQualifiedName~cvc5 deadline"]
+    run "dotnet" ["test"; "tests/Alex.Tests/Alex.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; "FullyQualifiedName~canceling a process|FullyQualifiedName~canceled process collection|FullyQualifiedName~output failure preserves|FullyQualifiedName~cvc5 deadline|FullyQualifiedName~host run labels"]
 
 let compilerRegressions () =
     configureSolver ()

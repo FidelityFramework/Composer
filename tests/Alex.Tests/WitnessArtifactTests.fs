@@ -101,6 +101,24 @@ let private fixtureParts () = fixtureOver id
 
 let private fixture () = fixtureParts () |> snd
 
+[<Fact>]
+let ``host run labels are stable without becoming witness identity authority`` () =
+    let graph = (fixture ()).Graph
+    let scope = beginWholeGraphWitness graph
+    let label = Catalog.witnessRunId scope
+    Assert.NotEqual(Guid.Empty, label)
+    Assert.Equal(label, Catalog.witnessRunId scope)
+    let sameRun = WholeCheckedGraph(witnessRun scope, graph)
+    Assert.Equal(label, Catalog.witnessRunId sameRun)
+    Assert.True(sameScope scope sameRun)
+    let next = beginWholeGraphWitness graph
+    Assert.NotEqual(label, Catalog.witnessRunId next)
+    Assert.False(sameScope scope next)
+    let copiedGraph = { graph with Nodes = graph.Nodes }
+    let forged = WholeCheckedGraph(witnessRun scope, copiedGraph)
+    Assert.Equal(label, Catalog.witnessRunId forged)
+    Assert.False(sameScope scope forged)
+
 let private recorded ctx operations =
     EmissionCorrespondence.record ctx operations
     Assert.Empty ctx.Accumulator.Errors

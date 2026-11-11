@@ -320,7 +320,7 @@ let private implementation (prior: State option) (cache: string) (input: BackEnd
         J.object [ "schema", J.integer 2; "recipe", J.text recipe
                    "toolchain", J.object [ "ManifestSha256", J.text toolchain.ManifestSha256; "Tools", J.list tool toolchain.Tools ]
                    "launched", launches |> Seq.sortBy _.Key |> Seq.toList |> J.list (fun pair -> J.object [ "Name", J.text pair.Key; "Path", J.text pair.Value ])
-                   "currentWitness", J.guid (Alex.Correspondence.witnessRun catalog.Scope)
+                   "currentWitness", J.guid (Core.WitnessArtifacts.witnessRunId catalog.Scope)
                    "link", J.object [ "Linker", J.text linkRecipe.Linker; "Arguments", J.list J.text linkRecipe.Arguments
                                       "Observed", J.text linkRecipe.Observed; "ObservedSha256", J.text (fileHash linkRecipe.Observed) ]
                    "cache", J.object [ "Directory", J.text cache; "Identity", J.text cacheId
