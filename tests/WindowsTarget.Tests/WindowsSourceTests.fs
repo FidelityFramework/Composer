@@ -316,12 +316,19 @@ archives={kernel32=%s}
                 if OperatingSystem.IsWindows() then
                     let executed = Tool.runSynchronously owner (ToolRequest.create output []) |> Result.defaultWith failwith
                     Assert.Equal(37,executed.ExitCode)
-            let beforeEmpty = File.ReadAllBytes output
-            File.WriteAllText(source,localText.Replace("0 to 2","3 to 2"))
-            let emptyLoop = compile Map.empty
-            Assert.NotEqual(0,emptyLoop.ExitCode)
-            Assert.Contains("NumericPublication",emptyLoop.StandardOutput+emptyLoop.StandardError)
-            Assert.Equal<byte[]>(beforeEmpty,File.ReadAllBytes output)
+            let emptyAscending = localText.Replace("0 to 2","3 to 2").Replace("total = 37 && values.[1] = 300","total = 0 && values.[1] = 37")
+            let deadBody = "module WindowsSource\nlet main () =\n    let mutable total = 0\n    while (total <- 37; false) do\n        let dead = [| 1; 2 |]\n        total <- dead.[99]\n    if false then\n        let unused = [| 1; 2; 3 |]\n        total <- unused.[99]\n    if total = 37 then 37 else 2\n"
+            let boundEffects = "module WindowsSource\nlet main () =\n    let mutable total = 0\n    for index = (total <- 11; 3) to (total <- 37; 2) do\n        total <- 99\n    if total = 37 then 37 else 2\n"
+            for text in [emptyAscending; emptyAscending.Replace("3 to 2","0 downto 1"); deadBody; boundEffects] do
+                File.WriteAllText(source,text)
+                let loaded = FrontEnd.ProjectLoader.load project |> Result.defaultWith failwith
+                let revision = Core.Witnessing.publish loaded.CheckResult.Graph |> Result.defaultWith failwith
+                Assert.DoesNotContain(revision.Nodes.Values,fun node -> node.IsReachable && match node.Kind with Fidelity.PSG.SemanticKind.WhileLoop _ -> true | _ -> false)
+                let result = compile Map.empty
+                Assert.True(result.ExitCode=0,text+"\n"+result.StandardOutput+result.StandardError)
+                if OperatingSystem.IsWindows() then
+                    let executed = Tool.runSynchronously owner (ToolRequest.create output []) |> Result.defaultWith failwith
+                    Assert.Equal(37,executed.ExitCode)
             for range in ["-1 to 2";"0 to 3"] do
                 File.WriteAllText(source,localText.Replace("0 to 2",range))
                 let result = compile Map.empty

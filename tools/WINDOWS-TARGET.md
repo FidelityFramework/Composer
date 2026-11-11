@@ -161,10 +161,15 @@ Local scalar/counter storage uses explicit CCS stack accounts, including counter
 introduced by source `for` loops. Scalars and arrays share the same activation
 budget and complete LLVM allocation census. Addressed/captured cells and local
 allocations inside branch/loop bodies require separate lifetime/placement accounts.
-Ascending, descending and settled runtime-bound loops are covered. Statically
-empty loops currently fail source numeric publication: unreachable body ranges
-have no physical carrier. They need source-owned body pruning before admission;
-the backend does not manufacture carriers for them or bypass that proof gate.
+Ascending, descending and settled runtime-bound loops are covered. CCS prunes
+statically empty counted loops and constant-selected dead bodies before numeric
+and memory settlement, preserving ordered bound and guard evaluation. Mutable
+or unknown conditions do not gain pruning authority from cached ranges. The
+backend consumes the resulting source graph without manufacturing carriers for
+unreachable values or weakening publication checks.
+Pruning uses literal/immutable constants and the fresh counted-loop initialization
+frontier; arithmetic requiring overflow settlement remains unpruned. Saturation
+artifacts include `01a_dead_body_recipes.json` to retain source rewrite provenance.
 Zero-fill-only PE sections are not admitted by this profile;
 zero-valued source slots use retained file-backed sections. MinGW, ARM64, DLLs, custom CPU selection,
 CRT startup, command-line arguments, exceptions and TLS are outside this slice.
