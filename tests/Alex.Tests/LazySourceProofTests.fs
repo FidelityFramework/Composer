@@ -25,7 +25,7 @@ let private source = String.concat "\n" [
 
 
 let private temporary () =
-    let path = Path.Combine(Path.GetTempPath(), "composer-lazy-source-proof-" + Guid.NewGuid().ToString("N"))
+    let path = Path.Combine(Fixtures.scratchRoot, "composer-lazy-source-proof-" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory path |> ignore
     path
 
@@ -37,7 +37,7 @@ let private withDirectory work =
 let private checkedRevision directory =
     let projectTemplate = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../samples/console/FidelityHelloWorld/04d_IncrementalScalarRegions/IncrementalScalarRegions.fidproj"))
     let project = Path.Combine(directory, "LazyArtifactScalar.fidproj")
-    let projectText = File.ReadAllText(projectTemplate).Replace("IncrementalScalarRegions", "LazyArtifactScalar")
+    let projectText = File.ReadAllText(projectTemplate).Replace("IncrementalScalarRegions", "LazyArtifactScalar") |> Fixtures.rewritePlatformProject
     File.WriteAllText(project, projectText)
     File.WriteAllText(Path.Combine(directory, "LazyArtifactScalar.clef"), source)
     // The real source gate stays ahead of publication and paired proof discharge.

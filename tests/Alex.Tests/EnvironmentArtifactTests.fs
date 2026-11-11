@@ -83,16 +83,33 @@ let private staticEvidence = function Snapshot.StaticSnapshotEvidence value -> v
 let private projectPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../samples/console/FidelityHelloWorld/04a_ProgramClosures/ProgramClosures.fidproj"))
 
 let private witnessed project =
-    let checkedProject = Clef.Compiler.Project.ProjectChecker.checkProject project |> good
-    Assert.False(Clef.Compiler.NativeService.hasErrors checkedProject.CheckResult, sprintf "Source fixture checking failed: %A" checkedProject.CheckResult.Diagnostics)
-    let native = checkedProject.CheckResult.Graph
-    let revision = Fixtures.publish native
-    let source = Core.ProofDispatch.dischargeSource revision None |> good
-    let original, _ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some source) |> good
-    let catalog = original.Catalog.Value
-    let proof = catalog.Proof.Value
-    let mlir = Core.ProofDispatch.dischargeMlir proof None |> good
-    revision, { original with Catalog = Some { catalog with Proof = Some { proof with Mlir = Some mlir } } }
+    let tempCopy =
+        let text = File.ReadAllText project
+        if text.Contains("/home/hhh/repos/Fidelity.Platform", StringComparison.Ordinal) then
+            let dir = Path.Combine(Fixtures.scratchRoot, "composer-env-witnessed-" + Guid.NewGuid().ToString("N"))
+            Directory.CreateDirectory dir |> ignore
+            let sourceDir = Path.GetDirectoryName project
+            for file in Directory.GetFiles(sourceDir, "*.clef") do
+                File.Copy(file, Path.Combine(dir, Path.GetFileName file), true)
+            let rewritten = Path.Combine(dir, Path.GetFileName project)
+            File.WriteAllText(rewritten, Fixtures.rewritePlatformProject text)
+            Some(dir, rewritten)
+        else
+            None
+    try
+        let projectToCheck = tempCopy |> Option.map snd |> Option.defaultValue project
+        let checkedProject = Clef.Compiler.Project.ProjectChecker.checkProject projectToCheck |> good
+        Assert.False(Clef.Compiler.NativeService.hasErrors checkedProject.CheckResult, sprintf "Source fixture checking failed: %A" checkedProject.CheckResult.Diagnostics)
+        let native = checkedProject.CheckResult.Graph
+        let revision = Fixtures.publish native
+        let source = Core.ProofDispatch.dischargeSource revision None |> good
+        let original, _ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some source) |> good
+        let catalog = original.Catalog.Value
+        let proof = catalog.Proof.Value
+        let mlir = Core.ProofDispatch.dischargeMlir proof None |> good
+        revision, { original with Catalog = Some { catalog with Proof = Some { proof with Mlir = Some mlir } } }
+    finally
+        tempCopy |> Option.iter (fun (dir, _) -> if Directory.Exists dir then Directory.Delete(dir, true))
 
 /// Explicit artifact diagnostic, invoked with the frozen source snapshot by the
 /// integration driver. It is not a unit test that depends on an ignored fixture.
@@ -2971,7 +2988,7 @@ let ``finite writable artifact refuses changed actual byte storage call and read
 [<InlineData("bool")>]
 [<InlineData("changed-seed")>]
 let ``additional settled scalar copies keep distinct instances and source constants`` kind =
-    let directory = Path.Combine(Path.GetTempPath(), "composer-environment-scalar-" + Guid.NewGuid().ToString("N"))
+    let directory = Path.Combine(Fixtures.scratchRoot, "composer-environment-scalar-" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory directory |> ignore
     try
         let source =
@@ -2999,7 +3016,7 @@ let main _ =
                     .Replace("alias 3<m> = 6<m>", "alias 3<m> = 11<m>")
                     .Replace("first 5<m> = 8<m>", "first 5<m> = 13<m>")
         let project = Path.Combine(directory, "ProgramClosures.fidproj")
-        File.WriteAllText(project, File.ReadAllText projectPath)
+        File.WriteAllText(project, Fixtures.rewritePlatformProject (File.ReadAllText projectPath))
         File.WriteAllText(Path.Combine(directory, "ProgramClosures.clef"), source)
         let graph, input = witnessed project
         BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore

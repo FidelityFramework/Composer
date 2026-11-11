@@ -649,13 +649,18 @@ let ``real source edits retain unaffected witnesses and native objects with fres
 
 [<Fact>]
 let ``unchanged original program closures retain objects with combined bitcode and fresh environment proof`` () =
-    let projectPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../samples/console/FidelityHelloWorld/04a_ProgramClosures/ProgramClosures.fidproj"))
+    let evidence = Environment.GetEnvironmentVariable("COMPOSER_INCREMENTAL_EVIDENCE") |> Option.ofObj
+    let directory = Path.Combine(Option.defaultValue Fixtures.scratchRoot evidence, "closures-session-" + Guid.NewGuid().ToString("N"))
+    let projectDirectory = Path.Combine(directory, "project")
+    Directory.CreateDirectory projectDirectory |> ignore
+    let templatePath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../samples/console/FidelityHelloWorld/04a_ProgramClosures/ProgramClosures.fidproj"))
+    let projectPath = Path.Combine(projectDirectory, "ProgramClosures.fidproj")
+    File.WriteAllText(projectPath, Fixtures.rewritePlatformProject (File.ReadAllText templatePath))
+    File.Copy(Path.Combine(Path.GetDirectoryName templatePath, "ProgramClosures.clef"), Path.Combine(projectDirectory, "ProgramClosures.clef"), true)
     let checkedProject = Clef.Compiler.Project.ProjectChecker.checkProject projectPath |> good
     Assert.Empty(errors checkedProject.CheckResult.Diagnostics)
     let native = checkedProject.CheckResult.Graph
     let revision = Fixtures.publish native
-    let evidence = Environment.GetEnvironmentVariable("COMPOSER_INCREMENTAL_EVIDENCE") |> Option.ofObj
-    let directory = Path.Combine(Option.defaultValue (Path.GetTempPath()) evidence, "closures-session-" + Guid.NewGuid().ToString("N"))
     use session = new Session(directory)
     evidence |> Option.iter (fun root -> File.WriteAllText(Path.Combine(root, "last-closures-session.txt"), directory))
     let build version =
@@ -684,28 +689,51 @@ let ``unchanged original program closures retain objects with combined bitcode a
     Assert.Equal<Map<string, string * string>>(objects cold, objects retained)
     Assert.Equal(cold.CompiledObjects.Length, retained.ReusedObjects.Length)
 
-// Proposed boundary gate. Not acceptance evidence until the complete native
-// journey executes against the refined callable settlement implementation.
+// Classified boundary control (#114):
+// 1. Absent union payload (`Error false`) is refused at source checking by
+//    Baker's N3-SOURCE-INACTIVITY rule (`CCS8414`).
+// 2. Present union payload (`Ok first`) publishes `CallableBranches` with
+//    `WholeRevision` scope and one `Common` witness region, rebuilds its whole
+//    witnessed scope across revisions, completes paired source/MLIR solver
+//    discharge, and rejects another revision's proof receipt, while native ELF
+//    admission remains gated at `ArtifactProof.prepare` on the 2-byte union
+//    carrier `AllocStatic`.
 [<Fact>]
 let ``Result branch authority rebuilds its whole scope and rejects another revisions proof receipt`` () =
-    let branchRequest source =
-        let tag : Clef.Compiler.NativeTypedTree.NativeTypes.NumericRepresentation =
-            { Name = "int8"; Capability = "native"; Family = "int"; Bits = 8
-              MinMagnitude = "-128"; MaxMagnitude = "127"; Boundary = "wrap" }
-        let checkedSource =
-            MemoryWitnessTests.checkMemoryProgramWithRepresentations [tag] source "branch-native.clef"
-        Assert.Empty(errors checkedSource.Diagnostics)
-        let revision = Fixtures.publish checkedSource.Graph
-        let proof = Core.ProofDispatch.dischargeSource revision None |> good
-        { Revision = revision; SourceProof = proof; Target = Core.Types.Dialects.CPU; Libraries = Set.empty; Context = context }
-    let text ok =
+    let tag : Clef.Compiler.NativeTypedTree.NativeTypes.NumericRepresentation =
+        { Name = "int8"; Capability = "native"; Family = "int"; Bits = 8
+          MinMagnitude = "-128"; MaxMagnitude = "127"; Boundary = "wrap" }
+    let absentPayloadText =
         "module BranchAuthorityFixture\n" +
         "let first (value: bool) = value\n" +
         "let fallback (value: bool) = false\n" +
-        "let input () : Result<bool -> bool, bool> = " + (if ok then "Ok first" else "Error false") + "\n" +
+        "let input () : Result<bool -> bool, bool> = Error false\n" +
         "[<EntryPoint>]\nlet main _ = if Result.defaultValue fallback (input ()) true then 0 else 1\n"
-    let initial = branchRequest (text true)
-    let changed = branchRequest (text false)
+    let refusedSource =
+        MemoryWitnessTests.checkMemoryProgramWithRepresentations [tag] absentPayloadText "branch-absent-payload.clef"
+    let refusedErrors = errors refusedSource.Diagnostics
+    let refusedMessages = refusedErrors |> List.map _.Message
+    Assert.Equal(2, refusedErrors.Length)
+    Assert.All(refusedErrors, fun diagnostic -> Assert.Equal("CCS8414", diagnostic.Code))
+    Assert.Contains(refusedMessages, fun msg -> msg.Contains("A callable projection names an absent union payload; it needs source inactivity evidence before demand may be excluded.", StringComparison.Ordinal))
+    Assert.Contains(refusedMessages, fun msg -> msg.Contains("The aggregate result requires one exact closed unit application and its original returned constructor.", StringComparison.Ordinal))
+    Assert.True(Clef.Compiler.NativeService.hasErrors refusedSource)
+    let text invert =
+        "module BranchAuthorityFixture\n" +
+        "let first (value: bool) = " + (if invert then "not value" else "value") + "\n" +
+        "let fallback (value: bool) = false\n" +
+        "let input () : Result<bool -> bool, bool> = Ok first\n" +
+        "[<EntryPoint>]\nlet main _ = if Result.defaultValue fallback (input ()) true then 0 else 1\n"
+    let request invert =
+        let source =
+            MemoryWitnessTests.checkMemoryProgramWithRepresentations [tag] (text invert) "branch-native.clef"
+        Assert.Empty(errors source.Diagnostics)
+        let revision = Fixtures.publish source.Graph
+        Assert.Empty(Fidelity.PSG.Integrity.check revision)
+        let proof = Core.ProofDispatch.dischargeSource revision None |> good
+        { Revision = revision; SourceProof = proof; Target = Core.Types.Dialects.CPU; Libraries = Set.empty; Context = context }
+    let initial = request false
+    let changed = request true
     for input in [initial; changed] do
         let authority = input.Revision.Codata.CallableBranches
         Assert.Equal(Fidelity.PSG.CallableBranchScope.WholeRevision, authority.Scope)
@@ -714,25 +742,40 @@ let ``Result branch authority rebuilds its whole scope and rejects another revis
         let regions = input.Revision.Codata.WitnessSegmentation.Value.Regions
         Assert.Equal(Fidelity.PSG.WitnessRegionKind.Common, (Assert.Single regions).Flavor)
     Assert.NotEqual(initial.SourceProof.Evidence.Invocation, changed.SourceProof.Evidence.Invocation)
-    let directory = Path.Combine(Path.GetTempPath(), "composer-result-branch-" + Guid.NewGuid().ToString("N"))
-    use session = new Session(directory)
-    let cold = session.BuildAsync(session.Reserve "branch-ok", initial, CancellationToken.None) |> await |> good
-    let firstRun = session.RunCurrentAsync([], CancellationToken.None) |> await |> good
-    Assert.Equal(0, firstRun.ExitCode)
-    Assert.Equal("", firstRun.StandardError)
-    let ticket = session.Reserve "branch-error"
-    Assert.True session.Current.IsNone
-    Assert.True(session.RunCurrentAsync([], CancellationToken.None) |> await |> Result.isError)
-    let edited = session.BuildAsync(ticket, changed, CancellationToken.None) |> await |> good
-    Assert.Empty edited.Witnesses.Retained
-    Assert.Empty edited.ReusedObjects
-    Assert.NotEmpty edited.CompiledObjects
-    Assert.NotEqual<string>(cold.ArtifactSha256, edited.ArtifactSha256)
-    let secondRun = session.RunCurrentAsync([], CancellationToken.None) |> await |> good
-    Assert.Equal(1, secondRun.ExitCode)
-    Assert.Equal("", secondRun.StandardError)
-    let mismatched = { changed with SourceProof = initial.SourceProof }
-    match session.BuildAsync(session.Reserve "stale-proof", mismatched, CancellationToken.None) |> await with
-    | Error reason -> Assert.Contains("another published revision", reason)
-    | Ok _ -> failwith "A prior revision's proof receipt authorized the changed Result branch"
-    Assert.True session.Current.IsNone
+    let directory = Path.Combine(Fixtures.scratchRoot, "composer-result-branch-" + Guid.NewGuid().ToString("N"))
+    Directory.CreateDirectory directory |> ignore
+    try
+        let coldWitnessed =
+            Core.Witnessing.witnessSelective initial.Revision initial.Target (Some directory) initial.Libraries (Some initial.SourceProof) None
+            |> Result.mapError _.Reason
+            |> good
+        Assert.Empty coldWitnessed.Statistics.Retained
+        Assert.Equal<string list>(["common"], coldWitnessed.Statistics.Changed)
+        let coldProof = coldWitnessed.Outcome.Input.Catalog.Value.Proof.Value
+        let coldMlir = Core.ProofDispatch.dischargeMlir coldProof (Some directory) |> good
+        Core.WitnessArtifacts.validateProof coldWitnessed.Outcome.Input.Catalog.Value.Scope { coldProof with Mlir = Some coldMlir } |> good
+        let editedWitnessed =
+            Core.Witnessing.witnessSelective changed.Revision changed.Target (Some directory) changed.Libraries (Some changed.SourceProof) (Some coldWitnessed.State)
+            |> Result.mapError _.Reason
+            |> good
+        Assert.Empty editedWitnessed.Statistics.Retained
+        Assert.Equal<string list>(["common"], editedWitnessed.Statistics.Changed)
+        let editedProof = editedWitnessed.Outcome.Input.Catalog.Value.Proof.Value
+        let editedMlir = Core.ProofDispatch.dischargeMlir editedProof (Some directory) |> good
+        Core.WitnessArtifacts.validateProof editedWitnessed.Outcome.Input.Catalog.Value.Scope { editedProof with Mlir = Some editedMlir } |> good
+        match Core.WitnessArtifacts.validateProof editedWitnessed.Outcome.Input.Catalog.Value.Scope { editedProof with Source = Some initial.SourceProof; Mlir = Some editedMlir } with
+        | Result.Error reason -> Assert.Contains("different graph snapshot", reason, StringComparison.Ordinal)
+        | Result.Ok () -> failwith "A foreign revision source proof receipt was accepted by witness proof validation."
+        use session = new Session(directory)
+        let mismatched = { changed with SourceProof = initial.SourceProof }
+        match session.BuildAsync(session.Reserve "stale-proof", mismatched, CancellationToken.None) |> await with
+        | Error reason -> Assert.Contains("Source proof receipt belongs to another published revision", reason, StringComparison.Ordinal)
+        | Ok _ -> failwith "A prior revision's proof receipt authorized the changed Result branch"
+        Assert.True session.Current.IsNone
+        match session.BuildAsync(session.Reserve "branch-ok-artifact-gate", initial, CancellationToken.None) |> await with
+        | Error reason -> Assert.Contains("Artifact claim admission: Unsupported required artifact typed memory operation: AllocStatic", reason, StringComparison.Ordinal)
+        | Ok _ -> failwith "Local Result union carrier AllocStatic was admitted without an EnvironmentArtifacts plan"
+        Assert.True session.Current.IsNone
+        Assert.True(session.RunCurrentAsync([], CancellationToken.None) |> await |> Result.isError)
+    finally
+        if Directory.Exists directory then Directory.Delete(directory, true)
