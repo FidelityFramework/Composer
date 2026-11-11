@@ -7,6 +7,9 @@ let private require condition message = if not condition then invalidOp message
 let private need = function Ok value -> value | Error reason -> invalidOp (sprintf "%A" reason)
 let poolSection = ".cstr"
 let arraySection ordinal = sprintf ".ca%05d" ordinal
+let allocationSize (section: PeArtifact.Section) =
+    let bytes = max section.VirtualSize (uint64 section.Bytes.Length)
+    int64 ((bytes + 4095UL) / 4096UL * 4096UL)
 let immutableSections pool (arrays: (string * MemoryArrayLiteralWitness) list) =
     (pool |> Option.map (fun (source: StaticStringPool) -> source.Symbol, poolSection) |> Option.toList)
     @ (arrays |> List.sortBy (snd >> _.Site) |> List.mapi (fun index (name, _) -> name, arraySection index)) |> Map.ofList
@@ -68,6 +71,7 @@ let pool (image: PeArtifact.Image) (source: StaticStringPool) =
         let ordinal, section = image.Sections |> List.indexed |> List.filter (fun (_, section) -> section.Name = poolSection) |> List.exactlyOne
         require (section.VirtualSize = uint64 source.Size && section.VirtualSize <= uint64 section.Bytes.Length)
             "Windows pool extent differs from its complete file-backed section"
+        require (allocationSize section <= source.Capacity) "Complete Windows pool allocation exceeds its source space capacity"
         require (section.Characteristics &&& 0xe0000000UL = 0x40000000UL) "Windows pool must be read-only non-executable"
         unchangedByLoader image section
         require (section.Rva % uint64 source.SpaceAlignment = 0UL) "Windows pool space alignment differs"

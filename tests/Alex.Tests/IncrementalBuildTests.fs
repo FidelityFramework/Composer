@@ -368,7 +368,7 @@ let ``close joins a caller cancellation callback after the operation body has co
 
 [<Fact>]
 let ``cvc5 deadline joins actual exit and an independently held input owner`` () =
-    let solver = Clef.Compiler.Nanopass.ObligationDischarge.resolveSolver (Environment.GetEnvironmentVariable "PATH") File.Exists
+    let solver = Clef.Compiler.Utilities.HostTools.findSolver (Environment.GetEnvironmentVariable "PATH")
     let start = ProcessStartInfo(solver, UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true)
     start.ArgumentList.Add "--lang=smt2"
     use child = new Process(StartInfo = start)

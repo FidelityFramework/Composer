@@ -74,8 +74,11 @@ let observeWithHelpers (helpers: Set<string>) path =
             require (narrow.Opcode = 30 && narrow.Bits = 32 && narrow.Operands = [EnvironmentLLVM.Computed call.Index]) "Windows startup status conversion differs"
             require (exit.Opcode = 45 && exit.Callee = Some "ExitProcess" && exit.Operands = [EnvironmentLLVM.Computed narrow.Index]) "Windows startup exit operand differs"
             require (ending.Opcode = 7) "Windows startup must terminate after ExitProcess"
-            for instruction in [call; exit] do
-                require (instruction.CallSignature |> Option.exists (fun signature -> signature.CallingConvention = 0u && not signature.Variadic)) "Windows startup call ABI differs"
+            for instruction, result in [call, "i64"; exit, "void"] do
+                require (instruction.CallSignature |> Option.exists (fun signature ->
+                    signature.CallingConvention = 0u && not signature.Variadic
+                    && (signature.Parameters |> List.map _.Spelling) = ["i32"] && signature.Result.Spelling = result))
+                    "Windows startup call ABI differs"
         | _ -> invalidOp "Windows startup has additional or missing instructions"
         let defined = image.Functions |> List.map _.Symbol |> Set.ofList
         require (Set.isSubset helpers defined) "Windows requirement helper is missing"
@@ -98,6 +101,7 @@ let observeWithHelpers (helpers: Set<string>) path =
                             && (signature.Parameters |> List.map _.Spelling) = parameters && signature.Result.Spelling = result))
                             "Windows requirement import ABI differs")
             for instruction in fn.Instructions do
+                require (instruction.Opcode <> 5 && instruction.Opcode <> 67) "Windows scalar source profile contains an unsupported call form (invoke or callbr)"
                 if instruction.Opcode = 45 then
                     require (instruction.Callee |> Option.exists (fun callee ->
                         defined.Contains callee || (fn.Symbol = "composer_entry" && callee = "ExitProcess")

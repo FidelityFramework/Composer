@@ -39,7 +39,11 @@ let build () =
 let test () =
     run "dotnet" ["fsi"; "tests/Infrastructure/ProofToolDiscoveryTests.fsx"]
     run "dotnet" ["fsi"; "tests/Infrastructure/SysrootPackageTests.fsx"]
-    run "dotnet" ["fsi"; "tests/Infrastructure/HostToolingTests.fsx"]
+    let hostSuite =
+        if OperatingSystem.IsWindows() then "tests/Platform/Windows/Suite.fsx"
+        elif OperatingSystem.IsLinux() then "tests/Platform/Linux/Suite.fsx"
+        else "tests/Infrastructure/HostToolingTests.fsx"
+    run "dotnet" ["fsi"; hostSuite]
     run "dotnet" ["fsi"; "tests/Infrastructure/AieToolPathsTests.fsx"]
     run "dotnet" ["fsi"; "tests/Infrastructure/StorageResolverTests.fsx"]
     run "dotnet" ["fsi"; "tests/Infrastructure/NativeLibraryTests.fsx"]
@@ -64,6 +68,10 @@ let downstream () =
     build ()
     configureSolver ()
     run "dotnet" ["fsi"; "../clef/tests/HostTooling/Discovery.fsx"]
+    if OperatingSystem.IsWindows() then
+        run "dotnet" ["fsi"; "../clef/tests/HostTooling/Windows/Suite.fsx"]
+    elif OperatingSystem.IsLinux() then
+        run "dotnet" ["fsi"; "../clef/tests/HostTooling/Linux/Suite.fsx"]
     run "dotnet" ["test"; "../clef/tests/Clef.Compiler.Service.Tests/Clef.Compiler.Service.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; "FullyQualifiedName~SolverEnvironmentCases"]
     for project in ["../Alex/tests/Alex.Tests/Alex.Tests.fsproj"; "../Fidelity.PSG/tests/Fidelity.PSG.Tests/Fidelity.PSG.Tests.fsproj"] do
         run "dotnet" ["test"; project; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]

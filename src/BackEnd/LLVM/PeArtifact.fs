@@ -55,7 +55,7 @@ let observe (path: string) : Result<Image, string> =
         let table = optional + optionalSize
         bounds table (count * 40)
         require (headers >= uint64(table + count * 40) && headers % fileAlignment = 0UL && headers <= uint64 bytes.Length) "Invalid PE header extent"
-        require (imageSize > headers && imageSize % sectionAlignment = 0UL) "Invalid PE image extent"
+        require (imageSize > headers && imageSize < 2147483648UL && imageSize % sectionAlignment = 0UL) "Invalid PE image extent"
         let sections =
             [ for ordinal in 0 .. count - 1 do
                 let at = table + ordinal * 40
@@ -85,12 +85,14 @@ let observe (path: string) : Result<Image, string> =
         let entrySection, _ = mapped entry 1UL
         require (entrySection.Characteristics &&& 0xa0000000UL = 0x20000000UL) "PE entry is not in non-writable executable storage"
         let directory ordinal = number (optional + 112 + ordinal * 8) 4, number (optional + 116 + ordinal * 8) 4
+        let metadataExtents = ResizeArray<uint64 * uint64>()
         for ordinal in 0 .. 15 do
             let rva, size = directory ordinal
             require ((rva = 0UL) = (size = 0UL)) "Incomplete PE directory extent"
             if size > 0UL then
                 require (List.contains ordinal [1; 3; 5; 12]) "Unsupported PE loader directory (including TLS, delay imports or CLR)"
                 mapped rva size |> ignore
+                if ordinal <> 12 then metadataExtents.Add(rva,size)
         let exceptionRva, exceptionSize = directory 3
         if exceptionSize > 0UL then
             require (exceptionRva % 4UL = 0UL && exceptionSize % 12UL = 0UL) "Invalid PE runtime-function table"
@@ -107,7 +109,9 @@ let observe (path: string) : Result<Image, string> =
                 require (number at 1 = 1UL && number (at + 3) 1 = 0UL) "Unsupported PE unwind version, handler, chain or frame register"
                 let prolog, count = number (at + 1) 1, number (at + 2) 1
                 require (prolog <= last - first) "PE unwind prolog exceeds its function"
-                mapped unwind (4UL + ((count + 1UL) / 2UL) * 4UL) |> ignore
+                let unwindSize = 4UL + ((count + 1UL) / 2UL) * 4UL
+                mapped unwind unwindSize |> ignore
+                metadataExtents.Add(unwind,unwindSize)
                 let mutable previousOffset = prolog + 1UL
                 for slot in 0 .. int count - 1 do
                     let offset, operation = number (at + 4 + slot * 2) 1, number (at + 5 + slot * 2) 1
@@ -126,6 +130,7 @@ let observe (path: string) : Result<Image, string> =
                 require (bytes[offset + length] >= 32uy && bytes[offset + length] < 127uy) "Non-ASCII PE import name"
                 length <- length + 1
             require (length > 0 && length < min remaining 256) "Unterminated PE import name"
+            metadataExtents.Add(rva,uint64 length+1UL)
             Encoding.ASCII.GetString(bytes, offset, length)
         let importRva, importSize = directory 1
         require (importSize >= 40UL && importSize <= 4096UL && importSize % 20UL = 0UL) "Invalid PE import descriptor extent"
@@ -144,6 +149,7 @@ let observe (path: string) : Result<Image, string> =
                 let iatRva, iatSize = directory 12
                 require (lookup <> 0UL && iat = iatRva && iatSize >= 16UL && iatSize <= 32UL && iatSize % 8UL = 0UL) "Invalid PE import address table"
                 let _, lookupAt = mapped lookup iatSize
+                metadataExtents.Add(lookup,iatSize)
                 let iatSection, iatAt = mapped iat iatSize
                 loaderWrites.Add(iat, iatSize)
                 require (iatSection.Characteristics &&& 0x20000000UL = 0UL) "Executable PE import address table"
@@ -154,6 +160,7 @@ let observe (path: string) : Result<Image, string> =
                     else
                         require (value > 0UL && value < 0x80000000UL) "PE ordinal or invalid import"
                         mapped value 2UL |> ignore
+                        metadataExtents.Add(value,2UL)
                         let name = ascii (value + 2UL)
                         require (List.contains name ["ExitProcess"; "GetStdHandle"; "WriteFile"]) "Unsupported PE import"
                         imports.Add name
@@ -174,6 +181,9 @@ let observe (path: string) : Result<Image, string> =
                         mapped address 8UL |> ignore
                         loaderWrites.Add(address, 8UL)
                 used <- used + size
+        for address, size in loaderWrites do
+            require (metadataExtents |> Seq.forall (fun (start,length) -> address+size <= start || start+length <= address))
+                "PE loader write overlaps validated metadata"
         Ok { Sha256 = SHA256.HashData bytes |> Convert.ToHexString; Machine = machine; ImageBase = imageBase
              ImageSize = imageSize; Entry = entry; Sections = sections; Imports = List.ofSeq imports; LoaderWrites = List.ofSeq loaderWrites }
     with error -> Error("Artifact PE extraction: " + error.Message)

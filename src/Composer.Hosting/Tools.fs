@@ -290,6 +290,14 @@ module NativeToolchain =
     let private candidates overrideDirectory (tool: Specification) =
         HostPlatform.toolchainCandidates overrideDirectory tool.Directory tool.Name
 
+    let private checkHash name path expected =
+        try
+            use stream = File.OpenRead path
+            let actual = SHA256.HashData stream |> Convert.ToHexString |> _.ToLowerInvariant()
+            if actual <> expected then Error (sprintf "Toolchain sha256 mismatch for %s: expected %s, got %s" name expected actual)
+            else Ok ()
+        with error -> Error (sprintf "Toolchain sha256 check failed for %s: %s" name error.Message)
+
     let verify owner overrideDirectory names =
         let check name =
             match manifest |> List.tryFind (fun tool -> tool.Name = name) with
@@ -300,18 +308,14 @@ module NativeToolchain =
                 | Some candidate ->
                     let path = Path.GetFullPath candidate
                     let request = { ToolRequest.create path ["--version"] with TimeoutMilliseconds = Some 10000 }
-                    match Tool.runSynchronously owner request with
+                    match checkHash name path tool.Sha256 |> Result.bind (fun () -> Tool.runSynchronously owner request) with
                     | Error reason -> Error (sprintf "Toolchain version check failed for %s: %s" name reason)
                     | Ok output when output.ExitCode <> 0 -> Error (sprintf "Toolchain version check failed for %s: exit %d" name output.ExitCode)
                     | Ok output when not ((output.StandardOutput + output.StandardError).Contains(tool.Version, StringComparison.Ordinal)) ->
                         Error (sprintf "Toolchain version mismatch for %s: expected substring %s, got %s" name tool.Version ((output.StandardOutput + output.StandardError).Trim()))
                     | Ok _ ->
-                        try
-                            use stream = File.OpenRead path
-                            let actual = SHA256.HashData stream |> Convert.ToHexString |> _.ToLowerInvariant()
-                            if actual <> tool.Sha256 then Error (sprintf "Toolchain sha256 mismatch for %s: expected %s, got %s" name tool.Sha256 actual)
-                            else Ok { Name = name; Path = path; Version = tool.Version; Sha256 = actual }
-                        with error -> Error (sprintf "Toolchain sha256 check failed for %s: %s" name error.Message)
+                        checkHash name path tool.Sha256
+                        |> Result.map (fun () -> { Name = name; Path = path; Version = tool.Version; Sha256 = tool.Sha256 })
         let admittedNames =
             if List.isEmpty manifest then Error "No reviewed native-tool manifest exists for this host architecture."
             else Ok names
@@ -338,17 +342,33 @@ module NativeToolchain =
     let rec bind (receipt: Receipt) (record: VerifiedTool -> unit) (owner: ToolOwner) : ToolOwner =
         let admit (request: ToolRequest) =
             let name = HostPlatform.toolName request.Executable
-            if refused.Contains name then Error ("Native tool refused by the LLVM-family route: " + name)
-            elif not (pinned.Contains name) then Ok request
+            if not (HostPlatform.hasCanonicalExecutableSpelling request.Executable) then
+                Error "Windows executable paths must not be quoted or have leading/trailing whitespace or a trailing dot."
+            elif refused.Contains name then Error ("Native tool refused by the LLVM-family route: " + name)
+            elif not (pinned.Contains name) then Ok (request, None)
             else
                 match receipt.Tools |> List.tryFind (fun tool -> tool.Name = name) with
                 | None -> Error ("Native tool is not verified for this gate: " + name)
                 | Some tool when Path.IsPathRooted request.Executable && not (HostPlatform.samePath request.Executable tool.Path) ->
                     Error (sprintf "Native tool %s is not its verified path %s" request.Executable tool.Path)
                 | Some tool ->
-                    record tool
-                    Ok { request with Executable = tool.Path }
-        { Start = fun request -> admit request |> Result.bind owner.Start
+                    checkHash tool.Name tool.Path tool.Sha256
+                    |> Result.map (fun () -> { request with Executable = tool.Path }, Some tool)
+        let start request =
+            admit request |> Result.bind (fun (request, verified) ->
+                owner.Start request |> Result.map (fun child ->
+                    match verified with
+                    | None -> child
+                    | Some tool ->
+                        OwnedTool.create
+                            (fun () -> async {
+                                let! result = child.Await()
+                                return result |> Result.bind (fun output ->
+                                    checkHash tool.Name tool.Path tool.Sha256
+                                    |> Result.map (fun () -> record tool; output))
+                            })
+                            child.Stop))
+        { Start = start
           OpenScope = fun () -> owner.OpenScope() |> Result.map (bind receipt record)
           Seal = owner.Seal
           RetireAsync = owner.RetireAsync }

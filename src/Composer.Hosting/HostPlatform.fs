@@ -5,6 +5,10 @@ open System.IO
 
 /// Host paths never select a Clef target or its runtime/ABI.
 module HostPlatform =
+    let hasCanonicalExecutableSpelling (path: string) =
+        not (OperatingSystem.IsWindows()) ||
+            (path = path.Trim() && not (path.Contains '"') && not (path.EndsWith(".", StringComparison.Ordinal)))
+
     let executableName (name: string) =
         if OperatingSystem.IsWindows() && not (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) then name + ".exe"
         else name

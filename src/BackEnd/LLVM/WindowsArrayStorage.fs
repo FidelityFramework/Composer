@@ -3,12 +3,11 @@ module BackEnd.LLVM.WindowsArrayStorage
 open Fidelity.PSG
 
 let private require condition message = if not condition then invalidOp ("Windows array storage: " + message)
-let private allocated (section: PeArtifact.Section) =
-    let bytes = max section.VirtualSize (uint64 section.Bytes.Length)
-    int64 ((bytes + 4095UL) / 4096UL * 4096UL)
+let private allocated = WindowsStorage.allocationSize
 
 let verify (image: PeArtifact.Image) (arrays: ArrayStorageArtifacts.Array list) (pool: StaticStringPool option) =
     require (arrays.Length <= 16) "Array inventory exceeds the bounded PE section budget"
+    pool |> Option.iter (fun source -> WindowsStorage.pool image source |> Result.defaultWith invalidOp |> ignore)
     let expected = arrays |> List.mapi (fun index _ -> WindowsStorage.arraySection index) |> Set.ofList
     require (image.Sections |> List.filter (fun section -> section.Name.StartsWith(".ca")) |> List.forall (fun section -> expected.Contains section.Name)) "Unexpected immutable array section"
     let observed = arrays |> List.mapi (fun index array ->
@@ -37,6 +36,9 @@ let proof image arrays pool =
     let lemma name body tactic =
         names.Add name
         lines.Add(sprintf "Lemma %s : %s. Proof. %s Qed.\nPrint Assumptions %s." name body tactic name)
+    pool |> Option.iter (fun source ->
+        let _,section = WindowsStorage.pool image source |> Result.defaultWith invalidOp
+        lemma "windows_pool_allocation_capacity" (sprintf "%d <= %d" (allocated section) source.Capacity) "lia.")
     for index,(array,section) in List.indexed observed do
         let prefix = sprintf "array_%d" index
         let render bytes = bytes |> List.map string |> String.concat "; "

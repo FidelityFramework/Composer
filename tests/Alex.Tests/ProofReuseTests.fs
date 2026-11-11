@@ -69,7 +69,7 @@ let private revision directory text =
 
 /// A cvc5 that records every invocation's arguments before running the real solver.
 let private recordingSolver directory =
-    let real = Clef.Compiler.Nanopass.ObligationDischarge.resolveSolver (Environment.GetEnvironmentVariable "PATH") File.Exists
+    let real = Clef.Compiler.Utilities.HostTools.findSolver (Environment.GetEnvironmentVariable "PATH")
     if not (File.Exists real) then failwith "cvc5 is required; run dotnet fsi tools/Dev.fsx -- proof-tools first."
     let real = Path.GetFullPath real
     let bin = Path.Combine(directory, "solver-bin")

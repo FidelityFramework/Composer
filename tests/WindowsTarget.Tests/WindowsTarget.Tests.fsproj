@@ -7,6 +7,9 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="WindowsTargetTests.fs" />
+    <Compile Include="WindowsAbiMutationTests.fs" />
+    <Compile Include="WindowsPeMutationTests.fs" />
+    <Compile Include="WindowsEvaluationTests.fs" />
     <Compile Include="WindowsStorageTests.fs" />
     <Compile Include="WindowsRequirementTests.fs" />
     <Compile Include="WindowsSourceTests.fs" />
