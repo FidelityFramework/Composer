@@ -37,7 +37,7 @@
     <Compile Include="RawConstantMatchTests.fs" />
     <Compile Include="LLVMRequirementTests.fs" />
     <Compile Include="ArtifactProofTests.fs" />
-    <Compile Include="EnvironmentArtifactTests.fs" />
+    <Compile Include="Platform/Linux/EnvironmentArtifactTests.fs" />
     <Compile Include="LazySourceProofTests.fs" />
     <Compile Include="EnvironmentLLVMTests.fs" />
     <Compile Include="EnvironmentReservationProofTests.fs" />

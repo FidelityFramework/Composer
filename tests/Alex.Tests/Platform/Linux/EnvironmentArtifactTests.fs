@@ -11,6 +11,8 @@ open Fidelity.PSG
 open Alex.Dialects.Core.Types
 open Core.Types.Pipeline
 
+let private suiteDirectory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", ".."))
+
 let private good = function Ok value -> value | Error reason -> failwith reason
 
 [<System.Runtime.InteropServices.UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)>]
@@ -18,7 +20,7 @@ type private NativeAnswer = delegate of unit -> int
 
 [<Fact>]
 let ``LLD backend links hosted shared freestanding and scripted ARM artifacts and refuses invalid inputs`` () =
-    let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../test-results/scratch", "composer lld " + Guid.NewGuid().ToString("N")))
+    let directory = Path.GetFullPath(Path.Combine(suiteDirectory, "../../test-results/scratch", "composer lld " + Guid.NewGuid().ToString("N")))
     Directory.CreateDirectory directory |> ignore
     try
         Composer.Hosting.ManagedTools.withOwner (fun owner ->
@@ -80,7 +82,7 @@ let private staticSource plan = Snapshot.snapshotSource plan |> Option.defaultWi
 let private staticIdentity plan = Snapshot.snapshotIdentity plan |> Option.defaultWith(fun () -> failwith "Expected the static identity profile")
 let private staticEvidence = function Snapshot.StaticSnapshotEvidence value -> value | _ -> failwith "Expected static lowered correspondence"
 
-let private projectPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../samples/console/FidelityHelloWorld/04a_ProgramClosures/ProgramClosures.fidproj"))
+let private projectPath = Path.GetFullPath(Path.Combine(suiteDirectory, "../../samples/console/FidelityHelloWorld/04a_ProgramClosures/ProgramClosures.fidproj"))
 
 let private witnessed project =
     let tempCopy =
@@ -240,6 +242,14 @@ let ``snapshot census admits only its exact validated copy`` dynamic =
     let copySite, copy = memory.ArrayCopies |> Map.toList |> List.exactlyOne
     let sites = Snapshot.prepareSnapshot input |> Option.get |> Snapshot.snapshotSites
     Assert.True(sites.Contains copySite)
+    let counters = memory.Operations.Values |> Seq.choose (function MemoryWitnessOperation.LocalScalar row -> Some row | _ -> None) |> Seq.toList
+    Assert.NotEmpty counters
+    for counter in counters do
+        Assert.Contains(counter.Site, sites)
+        let missing = {revision with CurrentClaims=revision.CurrentClaims.Remove counter.Layout}
+        let changed = {input with Catalog=Some {catalog with Scope=Alex.Correspondence.beginWholeGraphWitness missing}}
+        let refusal = Assert.Throws<InvalidOperationException>(fun () -> Snapshot.prepareSnapshot changed |> ignore)
+        Assert.Contains("Missing current local scalar layout", refusal.Message)
     let operations = Set.union (Set.ofSeq memory.Operations.Keys) (Set.ofSeq memory.ArrayCopies.Keys)
     let counts = boundary.IntrinsicWrites.Values |> Seq.map _.Count |> Set.ofSeq
     let extents = Set.ofSeq boundary.StringExtents.Keys
@@ -289,9 +299,9 @@ let main _ =
 """
 
   let source =
-      if not hasResult then source
+      if not hasResult then source.Replace("\r\n", "\n")
       else
-          source
+          source.Replace("\r\n", "\n")
               .Replace("(count:int):unit", "(count:int):int")
               .Replace("ReturnType=Void", "ReturnType=Integer(Signed,64)")
               .Replace("[<EntryPoint>]", """type ResultBound = Constant of int | Argument of int
@@ -455,7 +465,7 @@ let ``conditional optional native entry refuses without assigned tag projection`
   let graph = Alex.Correspondence.graph catalog.Scope
   let boundary = graph.Emission.Boundary
   let call = boundary.Calls.Values |> Seq.exactlyOne
-  let operand = {call.Arguments.Head with OptionalEntry = Some (BoundaryOptionalEntryChoice.Conditional(NodeId 90008, present, absent))}
+  let operand = {call.Arguments.Head with OptionalEntry = Some (BoundaryOptionalEntryChoice.Conditional(NodeId 90008, NodeId 90009, present, absent))}
   let changed = {graph with Emission={graph.Emission with Boundary={boundary with Calls=boundary.Calls.Add(call.Site, {call with Arguments=[operand]})}}}
   let input = {original with Catalog=Some {catalog with Scope=Alex.Correspondence.beginWholeGraphWitness changed}}
   let reason = "Conditional optional-entry conversion requires source-authored assigned tag projection and both arm conversions."
@@ -646,7 +656,7 @@ let private run executable arguments =
     stdout
 
 let private observeByteInitializer declaration =
-    let directory=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../artifacts/ffi-utf8-20261016/byte-initializer-tests",Guid.NewGuid().ToString("N")))
+    let directory=Path.GetFullPath(Path.Combine(suiteDirectory,"../../artifacts/ffi-utf8-20261016/byte-initializer-tests",Guid.NewGuid().ToString("N")))
     Directory.CreateDirectory directory |> ignore
     try
         let source,bitcode=Path.Combine(directory,"input.ll"),Path.Combine(directory,"input.bc")
@@ -660,7 +670,7 @@ let private observeByteInitializer declaration =
 
 /// Realize each LLVM text as target bitcode in one scratch directory.
 let private withBitcode (modules: string list) action =
-    let directory=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../test-results/scratch/link-input-set",Guid.NewGuid().ToString("N")))
+    let directory=Path.GetFullPath(Path.Combine(suiteDirectory,"../../test-results/scratch/link-input-set",Guid.NewGuid().ToString("N")))
     Directory.CreateDirectory directory |> ignore
     try
         let bitcode =
@@ -731,7 +741,7 @@ let ``byte global observer never defaults a nonbyte missing or unknown initializ
 // to the controller's current-artifact session gate.
 let private lowerSnapshot input family =
     let plan = Snapshot.prepareSnapshot input |> Option.get
-    let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts", family, Guid.NewGuid().ToString("N")))
+    let directory = Path.GetFullPath(Path.Combine(suiteDirectory, "../../artifacts", family, Guid.NewGuid().ToString("N")))
     Directory.CreateDirectory directory |> ignore
     let context: BackEndContext =
         { NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent(); OutputPath = Path.Combine(directory, "unused"); IntermediatesDir = Some directory
@@ -769,11 +779,7 @@ let ``dynamic snapshot compares high octet counts at their declared native width
     let artifactPlan = BackEnd.LLVM.ArtifactProof.prepare input |> good
     let image: BackEnd.LLVM.ArtifactProof.ObservedImage =
         { Sha256 = "dynamic-high-render-only"; Sections = []; Loads = []; Pool = None }
-    let renderer = typeof<BackEnd.LLVM.ArtifactProof.Plan>.Assembly.GetType("BackEnd.LLVM.ArtifactProof").GetMethod(
-        "render", System.Reflection.BindingFlags.Static ||| System.Reflection.BindingFlags.NonPublic)
-    Assert.NotNull renderer
-    let proof, _ = renderer.Invoke(null, [| box artifactPlan; box image; box ([]: BAREWire.Platform.WritableCommitment list);
-                                            box (None: Snapshot.LoweredEvidence option); box (Some evidence) |]) :?> (string * string list)
+    let proof, _ = BackEnd.LLVM.ArtifactProof.render "ELF" artifactPlan image [] None (Some evidence)
     Assert.Contains("snapshot_conditional_copy_bounds", proof)
     BackEnd.LLVM.ArtifactProof.checkWith "rocq" (Path.Combine(directory, "dynamic-conditional-render")) proof |> good |> ignore
 
@@ -798,11 +804,7 @@ let ``dynamic zero snapshot retains actual selected counts and independent stora
     // only conditional arithmetic rendering, never linked ELF admission.
     let image:BackEnd.LLVM.ArtifactProof.ObservedImage =
         {Sha256="dynamic-render-only";Sections=[];Loads=[];Pool=None}
-    let renderer = typeof<BackEnd.LLVM.ArtifactProof.Plan>.Assembly.GetType("BackEnd.LLVM.ArtifactProof").GetMethod(
-        "render", System.Reflection.BindingFlags.Static ||| System.Reflection.BindingFlags.NonPublic)
-    Assert.NotNull renderer
-    let proof,_ = renderer.Invoke(null,[|box artifactPlan;box image;box ([]:BAREWire.Platform.WritableCommitment list);
-                                        box (None:Snapshot.LoweredEvidence option);box (Some evidence)|]) :?> (string * string list)
+    let proof, _ = BackEnd.LLVM.ArtifactProof.render "ELF" artifactPlan image [] None (Some evidence)
     Assert.Contains("snapshot_conditional_copy_bounds",proof)
     Assert.DoesNotContain("snapshot_observed_order",proof)
     BackEnd.LLVM.ArtifactProof.checkWith "rocq" (Path.Combine(directory,"dynamic-conditional-render")) proof |> good |> ignore
@@ -887,11 +889,7 @@ let ``runtime snapshot rendered actual ordinal facts pass Rocq`` () =
           Sections = [{ Name = ".rodata"; Address = 4096I; Offset = 0; Bytes = source.Bytes; Flags = 2UL }]
           Loads = [{ Address = 4096I; MemorySize = bigint source.Bytes.Length; Offset = 0I; FileSize = bigint source.Bytes.Length; Flags = 4UL }]
           Pool = Some { Symbol = source.Symbol; Section = 0; Address = 4096I; Offset = 0; Size = source.Bytes.Length } }
-    let renderer = typeof<BackEnd.LLVM.ArtifactProof.Plan>.Assembly.GetType("BackEnd.LLVM.ArtifactProof").GetMethod(
-        "render", System.Reflection.BindingFlags.Static ||| System.Reflection.BindingFlags.NonPublic)
-    Assert.NotNull renderer
-    let proof, _ = renderer.Invoke(null, [| box plan; box image; box ([]:BAREWire.Platform.WritableCommitment list);
-                                          box (None:Snapshot.LoweredEvidence option); box (Some evidence) |]) :?> (string * string list)
+    let proof, _ = BackEnd.LLVM.ArtifactProof.render "ELF" plan image [] None (Some evidence)
     BackEnd.LLVM.ArtifactProof.checkWith "rocq" (Path.Combine(directory, "actual-ordinal-render")) proof |> good |> ignore
 
 /// Realize one snapshot module through the single bitcode route.
@@ -1136,7 +1134,7 @@ let private exactScalarLowered =
     [ "unsigned", "18446744073709551612"; "signed", "-4"; "bool", "true"; "narrow", "-4"; "shared", "18446744073709551612" ]
     |> List.map (fun (kind, seed) ->
         kind, lazy (
-            let directory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts/consti-scalar", kind, Guid.NewGuid().ToString("N")))
+            let directory = Path.GetFullPath(Path.Combine(suiteDirectory, "../../artifacts/consti-scalar", kind, Guid.NewGuid().ToString("N")))
             let input = exactScalarFixture kind seed directory
             let _, proof = compile input directory
             input, Snapshot.prepare input |> Option.get, directory, proof))
@@ -1622,7 +1620,7 @@ let private lowerWritableFixture family input =
   let directory =
       Path.GetFullPath(
           Path.Combine(
-              __SOURCE_DIRECTORY__,
+              suiteDirectory,
               "../../artifacts",
               family,
               Guid.NewGuid().ToString("N")
@@ -3047,7 +3045,7 @@ let main _ =
 // environment profile. The positive control is the committed native fixture.
 module CallableCellCorrespondence =
     let private functionSnapshotsPath =
-        Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../NativeCallbacks/FunctionSnapshots.fidproj"))
+        Path.GetFullPath(Path.Combine(suiteDirectory, "../NativeCallbacks/FunctionSnapshots.fidproj"))
 
     let private snapshots = lazy (witnessed functionSnapshotsPath)
 

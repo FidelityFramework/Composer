@@ -20,6 +20,7 @@
 
   <ItemGroup>
       <InternalsVisibleTo Include="WindowsTarget.Tests" />
+      <InternalsVisibleTo Include="Alex.Tests" />
       <!-- Core Utilities -->
       <Compile Include="Core/Utilities/IntermediateWriter.fs" />
       <Compile Include="Core/Utilities/RemoveIntermediates.fs" />
@@ -66,10 +67,10 @@
       <Compile Include="BackEnd/LLVM/WindowsLink.fs" />
       <Compile Include="BackEnd/LLVM/WindowsRuntime.fs" />
       <Compile Include="BackEnd/LLVM/Codegen.fs" />
+      <Compile Include="BackEnd/LLVM/LocalScalarArtifacts.fs" />
       <Compile Include="BackEnd/LLVM/EnvironmentArtifacts.fs" />
       <Compile Include="BackEnd/LLVM/ScalarStorageArtifacts.fs" />
       <Compile Include="BackEnd/LLVM/ArrayStorageArtifacts.fs" />
-      <Compile Include="BackEnd/LLVM/LocalScalarArtifacts.fs" />
       <Compile Include="BackEnd/LLVM/WindowsArrayStorage.fs" />
       <Compile Include="BackEnd/LLVM/WindowsStackStorage.fs" />
       <Compile Include="BackEnd/LLVM/WindowsAbi.fs" />

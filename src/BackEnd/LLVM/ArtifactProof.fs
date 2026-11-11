@@ -820,7 +820,7 @@ let private extents sourceRole arrays (image: ObservedImage) (commitments: BAREW
         ranges @ next, offset + size) ([], 0)
     ranges @ [if ending < section.Bytes.Length then yield "trusted_foreign", ending, section.Bytes.Length - ending]
 
-let private render formatName (plan:Plan) (image:ObservedImage) (commitments: BAREWire.Platform.WritableCommitment list) (lowered: EnvironmentArtifacts.LoweredEvidence option) (snapshotLowered: EnvironmentArtifacts.SnapshotLoweredEvidence option) =
+let internal render formatName (plan:Plan) (image:ObservedImage) (commitments: BAREWire.Platform.WritableCommitment list) (lowered: EnvironmentArtifacts.LoweredEvidence option) (snapshotLowered: EnvironmentArtifacts.SnapshotLoweredEvidence option) =
     let text=StringBuilder()
     let line (value:string)=text.AppendLine(value) |> ignore
     let bytes values=values |> List.map string |> String.concat "; "

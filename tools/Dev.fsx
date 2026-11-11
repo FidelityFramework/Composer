@@ -85,6 +85,13 @@ let compilerRegressions () =
     configureSolver ()
     let families =
         [ "MemoryAccessCases"; "ArrayConstructionCases"; "NumericPublicationCases"
+          "NumericOperationCases"; "LogicalStringByteRangeCases"; "CapturedStringOriginCases"
+          "EnvironmentFactoryResultsCases"; "StorageWitnessCases"
+          "StringEncodingCases"; "SequenceOwnershipCases"; "SequenceEvaluationCases"; "ClosedCallbackTests"
+          "ForeignReferenceTests"
+          "IntrinsicWriteCases"
+          "CallableApplicationTests"
+          "DirectCaptureCarrierTests"
           "RequirementCases"; "Loop"; "CountedLoopCases"; "BoundaryEmissionCases"
           "Platform.Windows"; "ProgramInitialization"; "CallableDispatchCases" ]
     let selection = families |> List.map (fun name -> "FullyQualifiedName~" + name) |> String.concat "|"
@@ -134,6 +141,17 @@ try
         run "dotnet" ["fsi"; "tests/Infrastructure/MlirToolingTests.fsx"]
         run "dotnet" ["test"; "tests/Alex.Tests/Alex.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; "FullyQualifiedName~ProofReuse&FullyQualifiedName!~a new project session"]
     | ["harness"] -> harness ()
+    | ["linux-boundary-tests"] ->
+        if not (OperatingSystem.IsLinux()) then failwith "linux-boundary-tests executes Linux ELF fixtures; use the WSL checkout. Windows PE coverage is windows-target-tests."
+        configureSolver ()
+        run "dotnet" ["test"; "tests/Alex.Tests/Alex.Tests.fsproj"
+                      "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; "FullyQualifiedName~EnvironmentArtifactTests"; "--logger"; "trx"]
+    | ["alex-analysis"; toolingRoot] ->
+        if not (OperatingSystem.IsLinux()) then failwith "alex-analysis requires Linux/WSL for the external leased analyzer."
+        let script = Path.Combine(Path.GetFullPath toolingRoot, "tools", "Alex.Analyzers", "analyze-alex.sh")
+        if not (File.Exists script) then failwithf "Missing Alex analyzer wrapper: %s" script
+        Environment.SetEnvironmentVariable("ALEX_ANALYZER_PROJECT", Path.Combine(workspace, "Alex", "src", "Alex", "Alex.fsproj"))
+        run "bash" [script]
     | ["compiler-regressions"] -> compilerRegressions ()
     | ["linux-proof-tests"] -> linuxProofTests ()
     | ["source-tools"] ->
@@ -156,7 +174,8 @@ try
         run "dotnet" ["src/bin/Debug/net10.0/Composer.dll"; "--version"]
         run "dotnet" ["src/bin/Debug/net10.0/Composer.dll"; "doctor"; "--host-only"]
     | [] | ["--help"] ->
-        printfn "Usage: dotnet fsi tools/Dev.fsx -- bootstrap|check|build|test|smoke|proof-tools|source-tools|source-tests|downstream|ccs-tests|compiler-regressions|linux-proof-tests|harness"
+        printfn "Usage: dotnet fsi tools/Dev.fsx -- bootstrap|check|build|test|smoke|proof-tools|source-tools|source-tests|downstream|ccs-tests|compiler-regressions|linux-proof-tests|linux-boundary-tests|harness"
+        printfn "Alex combined analyzer (Linux/WSL): alex-analysis <Bozzetto-checkout> (requires its running lease service)"
         printfn "LLVM: llvm-tools <official-archive> | llvm-tests | llvm-library-build <source-archive> <directory>"
         printfn "Windows target: windows-target-tests <x64-kernel32.lib> (see tools/WINDOWS-TARGET.md)"
         printfn "Linux target: sysroot-export <new-directory> | target-tests <exported-sysroot>"

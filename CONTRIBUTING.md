@@ -113,7 +113,7 @@ nonzero exit. Do not rely on binaries left by an earlier manual build.
 | `test` | Managed host regressions and matching Windows/Linux admission mutations; builds Composer first. |
 | `harness` | Portable process runner regressions; builds Composer and both process fixtures first. |
 | `downstream` | CCS host/solver suites, full Alex/PSG/BAREWire/Data suites and process ownership checks. |
-| `compiler-regressions` | Shared array, requirement, numeric publication, loop, initialization and dispatch regressions, plus Windows source-platform cases; works on both hosts with cvc5. |
+| `compiler-regressions` | Shared storage, string-origin, requirement, numeric publication, sequence, loop, initialization and callable-boundary regressions, plus Windows source-platform cases; works on both hosts with cvc5. |
 | `ccs-tests` | Full CCS suite, including tests outside the portability selection; failures remain failures. |
 | `source-tests` | Source proof reuse with cvc5. |
 | `mlir-tests` | Package/admission/export controls and source proof reuse with installed MLIR/cvc5. |
@@ -122,6 +122,8 @@ nonzero exit. Do not rely on binaries left by an earlier manual build.
 | `windows-target-tests <kernel32.lib>` | Complete Windows PE/ABI/storage/execution suite, including audit mutations; cross-compiles on Linux and executes on Windows. |
 | `target-tests <sysroot>` | Linux target startup/sysroot validation and direct LLD checks on either host. |
 | `linux-proof-tests` | Shared memory witnesses, writable/literal storage, local-cell and initialization proof regressions; requires Linux/WSL and installed proof/native tools. |
+| `linux-boundary-tests` | Linux ELF execution, snapshot/writable-buffer/closure artifact proofs and refusal mutations; requires LLVM, MLIR, cvc5 and Rocq. Windows PE coverage is in windows-target-tests. |
+| `alex-analysis <Bozzetto-checkout>` | Linux/WSL: required external Alex combined analyzer, through its full leased wrapper. Requires the Bozzetto lease service; missing tooling or refused leases fail the command. |
 
 Target OS and host OS are separate. Keep Windows and WSL build outputs in
 separate checkouts. Run commands sequentially within each checkout. The focused

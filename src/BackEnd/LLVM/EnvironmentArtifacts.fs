@@ -2129,6 +2129,7 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
                     | MemRefOp.Alloca(result,ty,None) as row when ty=cellMemory -> Some(row,result)
                     | _ -> None) "Checked text cursor lost its owned stack cell."
             expected.Add cellAllocation
+            sites.AddRange(LocalScalarArtifacts.requireOwnedCells graph [cell] [cellAllocation])
             let initial = graph.Nodes[cell].Children |> only "Checked text cursor lacks its exact initializer."
             let initialValue = assigned initial
             require (point numeric.Values[initial].Range=0I && initialValue.Type=cellType)
@@ -4035,7 +4036,7 @@ let private prepareStaticSnapshot (input: BackEndInput) : StaticSnapshotPlan opt
                         Fd = int64 (point numeric.Values[call.Fd].Range)
                     }
                 Memory = List.ofSeq expected
-                Sites = Set.ofSeq supported
+                Sites = Set.union (Set.ofSeq supported) (LocalScalarArtifacts.requireOwnedCells graph [cell] (List.ofSeq expected))
                 Claims = claims
                 Buffers = buffers
                 Global = sourceGlobal
@@ -4155,7 +4156,8 @@ let private prepareDynamicSnapshot (input: BackEndInput) =
         [MemRefOp.Alloca(cellBuffer, cellMemory, None)
          MemRefOp.Store(scalar initial, cellBuffer, [Names.value cell 1], cellType, cellMemory)] @ loads @
         [stores |> only "Dynamic snapshot index update is absent or duplicated."])
-    let allowed = Set.ofList [source.Site; destination.Site; snapshot.Site; fill.Site; read.Site; write.Site]
+    let counters = LocalScalarArtifacts.requireOwnedCells graph [init.Index; copyCell] indexMemory
+    let allowed = Set.union counters (Set.ofList [source.Site; destination.Site; snapshot.Site; fill.Site; read.Site; write.Site])
     let accesses = memory.Operations |> Map.toList |> List.choose (fun (site, operation) ->
         match operation with
         | MemoryWitnessOperation.ArrayAccess row when allowed.Contains site ->
@@ -5314,7 +5316,8 @@ let private prepareWritablePrefixSnapshot (input: BackEndInput) (handoff: Writab
     |> Result.defaultWith (fun reason ->
         invalidOp ("Writable prefix refined count lost its current paired source proof: " + reason))
 
-    let sites = Set.ofList (copy.Site :: allocation.Site :: (accesses |> List.map fst))
+    let sites = Set.union (Set.ofList (copy.Site :: allocation.Site :: (accesses |> List.map fst)))
+                    (LocalScalarArtifacts.requireOwnedCells graph [cell] expected)
 
     {
         CheckedText = checkedText
@@ -5725,7 +5728,8 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
                 | MLIROp.MemRefOp row -> Some row
                 | _ -> None)
 
-        let boundarySites = Set.ofList (allocation.Site :: (accesses |> List.map fst))
+        let boundarySites = Set.union (Set.ofList (allocation.Site :: (accesses |> List.map fst)))
+                                (LocalScalarArtifacts.requireOwnedCells graph [init.Index] expected)
 
         let typedCalls =
             flat

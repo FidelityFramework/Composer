@@ -22,6 +22,19 @@ let claims (graph: Revision) (row: MemoryLocalScalarWitness) =
                     | _ -> invalidOp "Local scalar capacity differs from its source extent"
     [layout;capacity],available
 
+let internal requireOwnedCells (graph: Revision) sites memory =
+    for site in sites do
+        let row =
+            match graph.Emission.Memory.Operations.TryFind site with
+            | Some(MemoryWitnessOperation.LocalScalar row) when row.Site=site -> row
+            | _ -> invalidOp "Local scalar correspondence: Profile counter lacks its current source witness"
+        require (match row.Residence with MemoryResidence.Stack _ -> true | _ -> false)
+            "Profile counter lacks its source stack residence"
+        require (memory |> List.filter ((=) (allocation row)) |> List.length = 1)
+            "Profile counter lacks its unique exact allocation"
+        claims graph row |> ignore
+    Set.ofList sites
+
 let prepare (input: BackEndInput) =
     let catalog = input.Catalog.Value
     let graph = Alex.Correspondence.graph catalog.Scope
