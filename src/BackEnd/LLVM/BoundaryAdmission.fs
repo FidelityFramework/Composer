@@ -72,12 +72,15 @@ let internal validateLoading (boundary: BoundaryEmissionProjection) (context: Ba
                 fail "the external loading assumption has incomplete identity, version, source or selector"
             elif context.DeploymentMode <> Core.Types.Dialects.Console then
                 fail "the selected artifact is not a process executable; exported-library entry loading is unsupported"
-            elif runtime.IsNone then
+            elif runtime.IsNone && (TargetProfiles.windowsAmd64Console context).IsNone then
                 fail "the actual target/runtime is not the admitted Linux AMD64 libc process"
             elif
-                contract.Runtime <> "libc"
-                || contract.Os <> "linux"
-                || contract.Arch <> "x86_64"
+                (if (TargetProfiles.windowsAmd64Console context).IsSome then
+                    contract.Runtime <> "win32" || contract.Os <> "windows" || contract.Arch <> "x86_64"
+                    || contract.Library <> "kernel32" || not boundary.Imports.IsEmpty
+                    || not boundary.Entries.IsEmpty || not boundary.ClosedEntries.IsEmpty
+                    || not boundary.CallbackInvocations.IsEmpty || not calls.IsEmpty
+                 else contract.Runtime <> "libc" || contract.Os <> "linux" || contract.Arch <> "x86_64")
             then
                 fail "the stated library/runtime/OS/architecture differs from the actual Console libc link recipe"
             elif

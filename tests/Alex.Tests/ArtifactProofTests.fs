@@ -855,7 +855,13 @@ let private witness graph =
     {input with Catalog=Some {catalog with Proof=Some {proof with Mlir=Some mlir}}}
 
 let private sample=lazy (
-    let path=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../samples/console/FidelityHelloWorld/01_HelloWorldDirect/HelloWorld.fidproj"))
+    let sample=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../samples/console/FidelityHelloWorld/01_HelloWorldDirect/HelloWorld.fidproj"))
+    let directory=temporary "portable-hello-source"
+    let platform=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj"))
+    let source=Path.Combine(Path.GetDirectoryName sample,"HelloWorld.fs")
+    File.Copy(source,Path.Combine(directory,"HelloWorld.fs"))
+    let path=Path.Combine(directory,"HelloWorld.fidproj")
+    File.WriteAllText(path,File.ReadAllText(sample).Replace("/home/hhh/repos/Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj",platform.Replace('\\','/')))
     let checkedProject=Clef.Compiler.Project.ProjectChecker.checkProject path |> good
     let graph=checkedProject.CheckResult.Graph
     graph,witness graph)
@@ -4261,6 +4267,23 @@ let ``fresh linked artifact tampering cannot retain checked source storage claim
     finally Directory.Delete(directory,true)
 
 [<Fact>]
+let ``Windows backend support does not bypass source artifact proof admission`` () =
+    let _, input = scalar.Value
+    let directory = temporary "windows-proof-gate"
+    try
+        let output = Path.Combine(directory, "program.exe")
+        File.WriteAllText(output, "previous owner output")
+        let selected = { context output with TargetTripleOverride = Some "x86_64-pc-windows-msvc"; PlatformOS = Some "windows" }
+        let mutable produced = false
+        let produce _ = produced <- true; Ok ()
+        match publishWith "rocq" input "" selected produce with
+        | Error reason -> Assert.Contains("no admitted profile", reason)
+        | Ok _ -> failwith "Windows source artifact published without a PE proof profile"
+        Assert.False produced
+        Assert.Equal("previous owner output", File.ReadAllText output)
+    finally Directory.Delete(directory, true)
+
+[<Fact>]
 let ``missing Rocq refuses publication and preserves an existing output`` () =
     let _,input,binary,runtime,_=linked.Value
     let directory=temporary "missing-checker"
@@ -4340,9 +4363,15 @@ let ``no pool still checks actual ELF sections while required array storage refu
         Assert.True(File.Exists(Path.Combine(evidence,"MemoryMap.vo")))
     finally Directory.Delete(directory,true)
     let _,array=checkProgram "    let values = [| 7; 11 |]\n    values.[1]\n"
-    match prepare array with
-    | Error reason -> Assert.Contains("Unsupported required artifact memory operation",reason)
-    | Ok _ -> failwith "Array storage disappeared into an empty string-pool proof"
+    prepare array |> good |> ignore
+    Assert.NotEmpty((BackEnd.LLVM.ArrayStorageArtifacts.prepare array).Arrays)
+    let directory = temporary "array-elf-refusal"
+    try
+        match BackEnd.LLVM.Pipeline.backend.Compile array (context(Path.Combine(directory,"array"))) with
+        | Error reason -> Assert.Contains("requires Windows PE observation",reason)
+        | Ok _ -> failwith "Array storage acquired an unsupported ELF proof"
+        Assert.False(File.Exists(Path.Combine(directory,"array")))
+    finally Directory.Delete(directory,true)
 
 [<Fact>]
 let ``runtime snapshot immutable ELF source keeps exact bytes and readonly residence`` () =

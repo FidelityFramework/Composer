@@ -2,6 +2,7 @@
 #r "../../src/bin/Debug/net10.0/XParsec.dll"
 #r "../../src/bin/Debug/net10.0/Fidelity.Data.dll"
 #load "../../src/Core/JsonEncoding.fs"
+#load "../Infrastructure/WindowsJob.fs"
 
 open System
 open System.IO
@@ -86,6 +87,9 @@ let private runProcessCoreAsync hostAssembly logDirectory stage cmd (args: strin
                     for file in [path; path + ".error"] do
                         if File.Exists file then File.Delete file) }
     try
+        use windowsJob =
+            if OperatingSystem.IsWindows() && Option.isSome hostAssembly then WindowsJob.Job.Create()
+            else null
         use proc = new Process()
         use cancellation = new CancellationTokenSource()
         let executable, arguments =
@@ -103,9 +107,12 @@ let private runProcessCoreAsync hostAssembly logDirectory stage cmd (args: strin
             CreateNoWindow = true)
         for argument in arguments do proc.StartInfo.ArgumentList.Add argument
 
+        if not (isNull windowsJob) then
+            proc.StartInfo.Environment[WindowsJob.environmentVariable] <- windowsJob.Name
         if not (proc.Start()) then failwith ("Cannot start " + cmd)
 
         let terminateJob () =
+            if not (isNull windowsJob) then windowsJob.Terminate()
             // The host establishes a fresh Linux session before starting the
             // command. Its process group survives the leader exiting, so even
             // an orphan that holds our pipes remains owned by this job.
@@ -563,12 +570,12 @@ let createRunDirectory parent =
 
 let rec private canonicalDirectory path =
     let directory = DirectoryInfo(Path.GetFullPath path)
-    match directory.ResolveLinkTarget(true) with
-    | null ->
-        match directory.Parent with
-        | null -> directory.FullName
-        | parent -> Path.Combine(canonicalDirectory parent.FullName, directory.Name)
-    | target -> canonicalDirectory target.FullName
+    match directory.Parent with
+    | null -> directory.FullName
+    | parent ->
+        match directory.ResolveLinkTarget(true) with
+        | null -> Path.Combine(canonicalDirectory parent.FullName, directory.Name)
+        | target -> canonicalDirectory target.FullName
 
 /// Reject a snapshot inside its own source, including through directory links.
 let validateRunDirectory compilerDirectory runDirectory =

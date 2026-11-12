@@ -11,6 +11,12 @@
     <InternalsVisibleTo Include="CCS.Editor.Tests" />
     <PackageReference Include="FSharp.Core" Version="10.1.401" />
     <Compile Include="../Shared/ProcessLifetime.fs" Link="ProcessLifetime.fs" />
+    <Compile Include="HostPlatform.fs" />
+    <Compile Include="ProofTools.fs" />
+    <Compile Include="NativeLibraries.fs" />
+    <Compile Include="NativeToolSpecification.fs" />
+    <Compile Include="NativeToolchain.Linux.fs" />
+    <Compile Include="NativeToolchain.Windows.fs" />
     <Compile Include="Tools.fs" />
   </ItemGroup>
 </Project>

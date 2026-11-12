@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsTestProject>true</IsTestProject>
+    <IsPackable>false</IsPackable>
+    <DisableImplicitFSharpCoreReference>true</DisableImplicitFSharpCoreReference>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="WindowsTargetTests.fs" />
+    <Compile Include="WindowsAbiMutationTests.fs" />
+    <Compile Include="WindowsPeMutationTests.fs" />
+    <Compile Include="WindowsEvaluationTests.fs" />
+    <Compile Include="WindowsStorageTests.fs" />
+    <Compile Include="WindowsRequirementTests.fs" />
+    <Compile Include="WindowsSourceTests.fs" />
+    <PackageReference Include="FSharp.Core" Version="10.1.401" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" PrivateAssets="all" />
+    <ProjectReference Include="../../src/Composer.fsproj" />
+    <ProjectReference Include="../NativeToolFixture/NativeToolFixture.fsproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+  <Target Name="CopyNativeToolFixture" AfterTargets="Build">
+    <MSBuild Projects="../NativeToolFixture/NativeToolFixture.fsproj" Targets="GetTargetPath" Properties="Configuration=$(Configuration);TargetFramework=$(TargetFramework)">
+      <Output TaskParameter="TargetOutputs" ItemName="NativeToolFixtureTarget" />
+    </MSBuild>
+    <PropertyGroup>
+      <NativeToolFixtureDirectory>@(NativeToolFixtureTarget->'%(RootDir)%(Directory)')</NativeToolFixtureDirectory>
+    </PropertyGroup>
+    <ItemGroup>
+      <NativeToolFixtureFiles Include="$(NativeToolFixtureDirectory)*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(NativeToolFixtureFiles)" DestinationFolder="$(TargetDir)native-tool-fixture/" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

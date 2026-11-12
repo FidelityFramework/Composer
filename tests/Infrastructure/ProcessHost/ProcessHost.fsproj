@@ -5,6 +5,7 @@
     <IsPackable>false</IsPackable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../WindowsJob.fs" Link="WindowsJob.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 </Project>

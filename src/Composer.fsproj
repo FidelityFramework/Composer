@@ -19,6 +19,8 @@
   </PropertyGroup>
 
   <ItemGroup>
+      <InternalsVisibleTo Include="WindowsTarget.Tests" />
+      <InternalsVisibleTo Include="Alex.Tests" />
       <!-- Core Utilities -->
       <Compile Include="Core/Utilities/IntermediateWriter.fs" />
       <Compile Include="Core/Utilities/RemoveIntermediates.fs" />
@@ -52,14 +54,26 @@
 
       <!-- BackEnd - LLVM -->
       <Compile Include="BackEnd/LLVM/TargetProfiles.fs" />
+      <Compile Include="BackEnd/LLVM/WindowsRequirements.fs" />
       <Compile Include="BackEnd/LLVM/RequirementRealization.fs" />
       <Compile Include="BackEnd/LLVM/IntrinsicWriteRealization.fs" />
       <Compile Include="BackEnd/LLVM/BoundaryAdmission.fs" />
       <Compile Include="BackEnd/LLVM/Lowering.fs" />
       <Compile Include="BackEnd/LLVM/StorageCommitment.fs" />
+      <Compile Include="BackEnd/LLVM/PeArtifact.fs" />
+      <Compile Include="BackEnd/LLVM/WindowsStorage.fs" />
       <Compile Include="BackEnd/LLVM/EnvironmentLLVM.fs" />
+      <Compile Include="BackEnd/LLVM/ElfLink.fs" />
+      <Compile Include="BackEnd/LLVM/WindowsLink.fs" />
+      <Compile Include="BackEnd/LLVM/WindowsRuntime.fs" />
       <Compile Include="BackEnd/LLVM/Codegen.fs" />
+      <Compile Include="BackEnd/LLVM/LocalScalarArtifacts.fs" />
       <Compile Include="BackEnd/LLVM/EnvironmentArtifacts.fs" />
+      <Compile Include="BackEnd/LLVM/ScalarStorageArtifacts.fs" />
+      <Compile Include="BackEnd/LLVM/ArrayStorageArtifacts.fs" />
+      <Compile Include="BackEnd/LLVM/WindowsArrayStorage.fs" />
+      <Compile Include="BackEnd/LLVM/WindowsStackStorage.fs" />
+      <Compile Include="BackEnd/LLVM/WindowsAbi.fs" />
       <Compile Include="BackEnd/LLVM/ArtifactProof.fs" />
       <Compile Include="BackEnd/LLVM/DifferentialRegions.fs" />
       <Compile Include="BackEnd/LLVM/Pipeline.fs" />
@@ -83,6 +97,7 @@
       <Compile Include="BackEnd/CIRCT/Pipeline.fs" />
 
       <!-- BackEnd - AIE -->
+      <Compile Include="BackEnd/AIE/ToolPaths.fs" />
       <Compile Include="BackEnd/AIE/Lowering.fs" />
       <Compile Include="BackEnd/AIE/KernelRealization.fs" />
       <Compile Include="BackEnd/AIE/Pipeline.fs" />

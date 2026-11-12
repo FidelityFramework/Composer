@@ -37,7 +37,7 @@
     <Compile Include="RawConstantMatchTests.fs" />
     <Compile Include="LLVMRequirementTests.fs" />
     <Compile Include="ArtifactProofTests.fs" />
-    <Compile Include="EnvironmentArtifactTests.fs" />
+    <Compile Include="Platform/Linux/EnvironmentArtifactTests.fs" />
     <Compile Include="LazySourceProofTests.fs" />
     <Compile Include="EnvironmentLLVMTests.fs" />
     <Compile Include="EnvironmentReservationProofTests.fs" />
@@ -47,6 +47,7 @@
     <Compile Include="BoundaryAbiTests.fs" />
     <Compile Include="LLVMIntrinsicWriteTests.fs" />
     <Compile Include="WritableStorageTests.fs" />
+    <Compile Include="LlvmHostStorageTests.fs" />
     <Compile Include="ProgramValuePatternTests.fs" />
     <Compile Include="ProgramSequencePatternTests.fs" />
     <Compile Include="SequenceBoundaryTests.fs" />
@@ -69,7 +70,7 @@
       <NativeToolFixtureDirectory>@(NativeToolFixtureTarget->'%(RootDir)%(Directory)')</NativeToolFixtureDirectory>
     </PropertyGroup>
     <ItemGroup>
-      <NativeToolFixtureFiles Include="$(NativeToolFixtureDirectory)*.dll;$(NativeToolFixtureDirectory)*.json" />
+      <NativeToolFixtureFiles Include="$(NativeToolFixtureDirectory)*" />
     </ItemGroup>
     <Error Condition="'@(NativeToolFixtureFiles)' == ''" Text="Native tool fixture output files were not found." />
     <Copy SourceFiles="@(NativeToolFixtureFiles)" DestinationFolder="$(TargetDir)native-tool-fixture/" SkipUnchangedFiles="true" />

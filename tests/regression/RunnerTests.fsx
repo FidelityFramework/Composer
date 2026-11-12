@@ -9,11 +9,14 @@ open RunnerCore
 let work = Path.Combine(Path.GetTempPath(), "composer-regression-runner-" + Guid.NewGuid().ToString("N"))
 Directory.CreateDirectory work |> ignore
 let check condition message = if not condition then failwith message
-let script name body =
-    let path = Path.Combine(work, name)
-    File.WriteAllText(path, "#!/bin/sh\n" + body + "\n")
-    File.SetUnixFileMode(path, UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute)
-    path
+let fixture name (scenario: string) =
+    let source = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../NativeToolFixture/bin/Debug/net10.0"))
+    let directory = Path.Combine(work, name)
+    Directory.CreateDirectory directory |> ignore
+    for file in Directory.GetFiles source do
+        File.Copy(file, Path.Combine(directory, Path.GetFileName file))
+    File.WriteAllText(Path.Combine(directory, "scenario.txt"), scenario)
+    Path.Combine(directory, if OperatingSystem.IsWindows() then "NativeToolFixture.exe" else "NativeToolFixture")
 
 let sample = {
     Name = "oracle"; ProjectFile = "unused.fidproj"; BinaryName = "unused"
@@ -45,24 +48,24 @@ try
             try loadManifest manifest |> ignore; false
             with ex -> ex.Message.Contains "Manifest compile_timeout"
         check rejected ("Invalid compile deadline was accepted: " + invalid)
-    let slowCompiler = script "slow compiler" "sleep 1.2"
+    let slowCompiler = fixture "slow compiler" "slow-compiler"
     let bounded = { sample with TimeoutSeconds = 1; CompileTimeoutSeconds = 4 }
     let _, compiled, _ = compileSamplePhaseAsync { config with CompilerPath = slowCompiler } None bounded |> fun pending -> pending.GetAwaiter().GetResult()
     match compiled with
     | CompileSuccess _ -> ()
     | result -> failwithf "Compilation used the runtime deadline: %A" result
-    let slowBinary = script "slow native" "sleep 30"
+    let slowBinary = fixture "slow native" "slow"
     let timed = runBinaryPhase config (bounded, CompileSuccess 0L, Some slowBinary)
     match timed.RunResult with
     | Some (RunTimeout 1000) -> ()
     | result -> failwithf "Compile allowance leaked into the native deadline: %A" result
     printfn "PASS manifest compile and runtime deadlines are independent and bounded"
 
-    let succeeds = script "matching output" "printf 'expected\\n'"
+    let succeeds = fixture "matching output" "success"
     let successful = runBinaryPhase config (sample, CompileSuccess 0L, Some succeeds)
     check (didPass (report successful)) "Matching stdout with exit zero must pass."
 
-    let fails = script "matching output but failure" "printf 'expected\\n'; printf 'native failure\\n' >&2; exit 7"
+    let fails = fixture "matching output but failure" "failure"
     let failure = runBinaryPhase config (sample, CompileSuccess 0L, Some fails)
     match failure.RunResult with
     | Some (RunFailed (7, "expected\n", "native failure\n", _)) -> ()
@@ -80,7 +83,7 @@ try
 
     // Both pipes exceed their typical capacity. Neither stream can be read only
     // after waiting for exit, or only after the other stream reaches EOF.
-    let writes = script "large streams" "i=0; while [ \"$i\" -lt 10000 ]; do printf 'stdout0123456789\\n'; printf 'stderr0123456789\\n' >&2; i=$((i+1)); done"
+    let writes = fixture "large streams" "large"
     match runProcess writes [] work None 5000 |> fst with
     | Completed (0, stdout, stderr) ->
         check (stdout = String.replicate 10000 "stdout0123456789\n") "Stdout was truncated."
@@ -89,7 +92,7 @@ try
     printfn "PASS both redirected streams drain concurrently"
 
     let marker = Path.Combine(work, "surviving descendant")
-    let hangs = script "holds both pipes" "(sleep 2; printf 'survived' > \"$1\") &\nprintf 'stdout is open\\n'; printf 'stderr is open\\n' >&2\nwait"
+    let hangs = fixture "holds both pipes" "descendant"
     let timeout, elapsed = runProcess hangs [marker] work None 200
     match timeout with
     | Timeout 200 -> check (elapsed < 2000L) "Timeout did not bound the process run."
@@ -99,14 +102,24 @@ try
     check (not (File.Exists marker)) "The timed-out process left a descendant running."
     printfn "PASS held-open stdout/stderr time out and descendants are terminated"
 
-    let noInput = script "does not read stdin" "sleep 30"
+    let orphanMarker = Path.Combine(work, "orphan")
+    let orphan = fixture "exited parent" "orphan"
+    match runProcess orphan [orphanMarker] work None 1000 |> fst with
+    | Timeout 1000 -> ()
+    | result -> failwithf "Orphan holding inherited pipes escaped the deadline: %A" result
+    check (File.Exists(orphanMarker + ".ready")) "Orphan fixture never started its descendant."
+    Thread.Sleep 2200
+    check (not (File.Exists orphanMarker)) "A descendant survived its exited parent and job cleanup."
+    printfn "PASS descendants remain owned after their parent exits"
+
+    let noInput = fixture "does not read stdin" "slow"
     let inputTimeout, inputElapsed = runProcess noInput [] work (Some (String.replicate 1048576 "x")) 200
     match inputTimeout with
     | Timeout 200 -> check (inputElapsed < 2000L) "Blocked stdin escaped the process deadline."
     | result -> failwithf "Expected timeout for blocked stdin: %A" result
     printfn "PASS blocked stdin shares the timeout"
 
-    let argumentEcho = script "argument boundaries" "printf '%s\\n' \"$#\" \"$1\" \"$2\""
+    let argumentEcho = fixture "argument boundaries" "arguments"
     match runProcess argumentEcho ["path with spaces"; "$(literal)"] work None 2000 |> fst with
     | Completed (0, "2\npath with spaces\n$(literal)\n", "") -> ()
     | result -> failwithf "Process arguments lost their boundaries: %A" result

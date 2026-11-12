@@ -12,6 +12,13 @@ open Alex.Correspondence
 open Alex.Dialects.Core.Types
 open Core.Types.WitnessArtifacts
 
+type private WitnessRunLabel = { Id: Guid }
+let private witnessRunLabels = Runtime.CompilerServices.ConditionalWeakTable<WitnessRun, WitnessRunLabel>()
+
+/// Serialized run labels are host bookkeeping; Alex compares the original run identity.
+let witnessRunId scope =
+    witnessRunLabels.GetValue(witnessRun scope, fun _ -> { Id = Guid.NewGuid() }).Id
+
 /// Structural operation walking is only physical inventory validation; it does
 /// not traverse or reconstruct any source computation.
 let flatten operation = OperationStructure.flatten [operation] :> seq<_>
@@ -1040,6 +1047,6 @@ let write path (catalog: Catalog) =
                    "contentSha256", J.optional J.text region.ContentHash; "reusedWitness", J.boolean region.Reused
                    "consumedClaims", J.list encodeClaim region.ConsumedClaims
                    "definitions", region.Definitions |> List.choose (fun definition -> definitionSymbol definition.Operation) |> J.list J.text ])
-    J.object [ "schema", J.integer 3; "witnessRun", J.guid (witnessRun catalog.Scope); "semanticScope", J.text "whole-checked-graph"
+    J.object [ "schema", J.integer 3; "witnessRun", J.guid (witnessRunId catalog.Scope); "semanticScope", J.text "whole-checked-graph"
                "activation", J.text (string catalog.Activation); "units", J.list id units; "regions", J.list id regions; "proof", proof ]
     |> J.pretty |> fun text -> File.WriteAllText(path, text)

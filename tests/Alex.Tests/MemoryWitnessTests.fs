@@ -16,7 +16,13 @@ module Published = Clef.Compiler.Baker.Ingredients.PublishedFactRows
 // Physical component inputs below do not manufacture semantic authority.
 let private source = lazy (
     let path = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../samples/console/FidelityHelloWorld/01_HelloWorldDirect/HelloWorld.fidproj"))
-    let project = Clef.Compiler.Project.ProjectChecker.checkProject path |> Result.defaultWith failwith
+    let platform = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj")).Replace('\\','/')
+    let configured = Path.Combine(Path.GetDirectoryName path,"memory-" + System.Guid.NewGuid().ToString("N") + ".fidproj")
+    let project =
+        try
+            File.WriteAllText(configured,File.ReadAllText(path).Replace("/home/hhh/repos/Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj",platform))
+            Clef.Compiler.Project.ProjectChecker.checkProject configured |> Result.defaultWith failwith
+        finally File.Delete configured
     let errors = project.CheckResult.Diagnostics |> List.filter (fun diagnostic ->
         Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity diagnostic =
             Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)

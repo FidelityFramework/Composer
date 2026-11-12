@@ -260,16 +260,14 @@ Status: FAILED
 
 ## Testing the Harness
 
-After the initial Composer build, build the host before loading the standalone
-harness tests. The runner itself builds a private host automatically:
+From the Composer root, use the contributor driver. It builds Composer and both
+process fixtures before loading the harness tests:
 
 ```bash
-dotnet build tests/Infrastructure/ProcessHost/ProcessHost.fsproj
-dotnet fsi tests/regression/RunnerTests.fsx
-dotnet fsi tests/regression/ParallelRunnerTests.fsx
+dotnet fsi tools/Dev.fsx -- harness
 ```
 
-These Linux-hosted tests check matching stdout with a failing native exit, launch
+These Windows/Linux host tests check matching stdout with a failing native exit, launch
 failures, concurrent stdout/stderr drainage, timeout and descendant termination,
 blocked input, literal argument boundaries, unmatched sample selection, and the
 real runner's process exit codes. They create temporary process fixtures and do

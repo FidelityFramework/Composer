@@ -259,9 +259,9 @@ let ``retirement keeps directory ownership until a held native build has complet
 
 [<Fact>]
 let ``canceling a process joins its actual exit and both output streams`` () =
-    let start = ProcessStartInfo("/bin/sh", UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
-    start.ArgumentList.Add "-c"
-    start.ArgumentList.Add "printf 'ready\n'; printf 'error-ready\n' >&2; exec sleep 60"
+    let start = ProcessStartInfo("dotnet", UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
+    start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "native-tool-fixture", "NativeToolFixture.dll"))
+    start.ArgumentList.Add "--ready-sleep"
     use child = new Process(StartInfo = start)
     Assert.True(child.Start())
     use cancellation = new CancellationTokenSource()
@@ -283,9 +283,9 @@ let ``canceling a process joins its actual exit and both output streams`` () =
 
 [<Fact>]
 let ``canceled process collection retains each independently held output cleanup`` () =
-    let start = ProcessStartInfo("/bin/sh", UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
-    start.ArgumentList.Add "-c"
-    start.ArgumentList.Add "printf out; printf err >&2"
+    let start = ProcessStartInfo("dotnet", UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
+    start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "native-tool-fixture", "NativeToolFixture.dll"))
+    start.ArgumentList.Add "--streams"
     use child = new Process(StartInfo = start)
     Assert.True(child.Start())
     let releaseOut = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -368,7 +368,8 @@ let ``close joins a caller cancellation callback after the operation body has co
 
 [<Fact>]
 let ``cvc5 deadline joins actual exit and an independently held input owner`` () =
-    let start = ProcessStartInfo("cvc5", UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true)
+    let solver = Clef.Compiler.Utilities.HostTools.findSolver (Environment.GetEnvironmentVariable "PATH")
+    let start = ProcessStartInfo(solver, UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true)
     start.ArgumentList.Add "--lang=smt2"
     use child = new Process(StartInfo = start)
     Assert.True(child.Start())
@@ -397,9 +398,9 @@ let ``cvc5 deadline joins actual exit and an independently held input owner`` ()
 
 [<Fact>]
 let ``output failure preserves its identity after every other input and output owner joins`` () =
-    let start = ProcessStartInfo("/bin/sh", UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
-    start.ArgumentList.Add "-c"
-    start.ArgumentList.Add "printf out; printf err >&2"
+    let start = ProcessStartInfo("dotnet", UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)
+    start.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "native-tool-fixture", "NativeToolFixture.dll"))
+    start.ArgumentList.Add "--streams"
     use child = new Process(StartInfo = start)
     Assert.True(child.Start())
     let expected = IOException "output cleanup failed"

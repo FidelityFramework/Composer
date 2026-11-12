@@ -14,7 +14,7 @@ open Core.Types.Pipeline
 /// Fidelity.Platform/Environments/Linux/x86_64/Environment.clef declares
 /// sysWrite=1, sysExitGroup=231 and negative-return errno; Console.clef declares
 /// STDERR=2. The syscall register convention belongs to this backend profile.
-type LinuxX64Process = private | LinuxX64Process
+type LinuxX64Process = private | LinuxX64Process | WindowsX64Process
 
 let selectRuntime (context: BackEndContext) (triple: string) =
     let processDeployment =
@@ -23,6 +23,7 @@ let selectRuntime (context: BackEndContext) (triple: string) =
         | _ -> false
     if processDeployment && (TargetProfiles.libcAmd64 context triple).IsSome then
         Some LinuxX64Process
+    elif (TargetProfiles.windowsAmd64Console context).IsSome && triple = "x86_64-pc-windows-msvc" then Some WindowsX64Process
     else None
 
 /// UTF8 is encoded byte-for-byte, including NUL, quotes and newlines. A final
@@ -71,7 +72,7 @@ let private helper name dataName (bytes: byte array) =
     let body = body.Replace("$FUNCTION", name).Replace("$DATA", dataName).Replace("$LENGTH", string bytes.Length)
     [MLIROp.RawMLIR globalText; MLIROp.RawMLIR body]
 
-let realize (runtime: LinuxX64Process option) (input: BackEndInput) : Result<BackEndInput, string> =
+let private realizeCore (runtime: LinuxX64Process option) (input: BackEndInput) =
     try
         // Reserve typed symbols, and the literal spelling in opaque backend ops
         // conservatively. This is collision avoidance only, not IR parsing or
@@ -144,7 +145,8 @@ let realize (runtime: LinuxX64Process option) (input: BackEndInput) : Result<Bac
                     | true, name -> name
                     | _ ->
                         let name, dataName = fresh ()
-                        definitions.AddRange(helper name dataName (diagnosticBytes message))
+                        let render = if runtime = Some WindowsX64Process then WindowsRequirements.helper else helper
+                        definitions.AddRange(render name dataName (diagnosticBytes message))
                         diagnostics.Add(message, name)
                         name
                 MLIROp.FuncOp(FuncCall([], name, [{ SSA = condition; Type = TInt(IntWidth 1) }]))
@@ -168,8 +170,12 @@ let realize (runtime: LinuxX64Process option) (input: BackEndInput) : Result<Bac
             // cf.assert) inside an untraversed region. Remaining kinds are leaves.
             | _ -> operation
         let transformed = List.map transform input.Operations
-        if definitions.Count = 0 then Ok input
+        if definitions.Count = 0 then Ok(input, Set.empty)
         else
-            let operations = List.ofSeq definitions @ transformed
-            Ok { input with Operations = operations }
+            let imports = if runtime = Some WindowsX64Process then WindowsRequirements.declarations else []
+            let operations = imports @ List.ofSeq definitions @ transformed
+            Ok({ input with Operations = operations }, diagnostics.Values |> Set.ofSeq)
     with error -> Error ("LLVM requirement realization failed: " + error.Message)
+
+let realize runtime input = realizeCore runtime input |> Result.map fst
+let helpers runtime input = realizeCore runtime input |> Result.map snd
