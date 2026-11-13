@@ -23,7 +23,8 @@ type CacheEntry = { Name: string; Sha256: string; Created: bool }
 type BitcodeReceipt = {
     Identity: string
     Key: string option
-    SourceFingerprint: string
+    CallableInterfaceDigest: string
+    SemanticRealizationDigest: string
     TargetMlirSha256: string
     BitcodePath: string
     BitcodeSha256: string
@@ -70,7 +71,8 @@ let internal bitcodeKey recipe (region: RegionUnit) targetHash (proofs: ProofCon
             [
                 recipe
                 region.Region.Identity
-                region.Region.Fingerprint
+                CallableInterfaceDigest.value region.Region.CallableInterfaceDigest
+                SemanticRealizationDigest.value region.Region.SemanticRealizationDigest
                 contentHash
                 targetHash
                 consumed
@@ -247,7 +249,9 @@ let private implementation (prior: State option) (cache: string) (input: BackEnd
                 let plans = StorageCommitment.plan target storage |> need
                 let bitcode = Codegen.realizeBitcode owner llvm target plans pool (Codegen.immutableStorage operations) |> need
                 defined, false,
-                { Identity = region.Region.Identity; Key = key; SourceFingerprint = region.Region.Fingerprint
+                { Identity = region.Region.Identity; Key = key
+                  CallableInterfaceDigest = CallableInterfaceDigest.value region.Region.CallableInterfaceDigest
+                  SemanticRealizationDigest = SemanticRealizationDigest.value region.Region.SemanticRealizationDigest
                   TargetMlirSha256 = targetHash; BitcodePath = bitcode; BitcodeSha256 = fileHash bitcode
                   Reused = false; Proofs = proofs; Cache = [] })
         let rows = units |> List.map (fun (_, _, row) -> row)
@@ -302,7 +306,9 @@ let private implementation (prior: State option) (cache: string) (input: BackEnd
         let entry (value: CacheEntry) = J.object [ "Name", J.text value.Name; "Sha256", J.text value.Sha256; "Created", J.boolean value.Created ]
         let listing (entries: Map<string, string>) = entries |> Map.toList |> J.list (fun (name, digest) -> J.object [ "Name", J.text name; "Sha256", J.text digest ])
         let region (value: BitcodeReceipt) =
-            J.object [ "Identity", J.text value.Identity; "Key", J.optional J.text value.Key; "SourceFingerprint", J.text value.SourceFingerprint
+            J.object [ "Identity", J.text value.Identity; "Key", J.optional J.text value.Key
+                       "CallableInterfaceDigest", J.text value.CallableInterfaceDigest
+                       "SemanticRealizationDigest", J.text value.SemanticRealizationDigest
                        "TargetMlirSha256", J.text value.TargetMlirSha256
                        "BitcodePath", J.text value.BitcodePath; "BitcodeSha256", J.text value.BitcodeSha256; "Reused", J.boolean value.Reused
                        "CacheEntries", J.list entry value.Cache

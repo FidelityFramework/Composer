@@ -3818,7 +3818,10 @@ let private consumptionFixture prefix version transform =
             Members = members
             Supports = Set.empty
             OwnerSupport = Fidelity.PSG.SupportKey.WholeOwningAnalysisRegion "component"
-            Fingerprint = "fixed-source"
+            CallableInterfaceDigest = Fidelity.PSG.CallableInterfaceDigest "fixed-interface"
+            SemanticRealizationDigest = Fidelity.PSG.SemanticRealizationDigest "fixed-source"
+            CanonicalProofSupportDigest = Fidelity.PSG.CanonicalProofSupportDigest "fixed-proof"
+            ProofSupportCoverage = Fidelity.PSG.ProofSupportCoverage.Unclassified("fixture", Set.empty)
             Dependencies = Set.empty
         }
 
@@ -3856,7 +3859,8 @@ let private objectReceipt key proofs : BackEnd.LLVM.DifferentialRegions.BitcodeR
     {
         Identity = "component"
         Key = key
-        SourceFingerprint = "fixed-source"
+        CallableInterfaceDigest = "fixed-interface"
+        SemanticRealizationDigest = "fixed-source"
         TargetMlirSha256 = "fixed-target"
         BitcodePath = "unused"
         BitcodeSha256 = "unused"

@@ -242,6 +242,29 @@ let ``unchanged regions reuse verified source verdicts across restarts and a sup
         admitted changed receipt3)
 
 [<Fact>]
+let ``line shifts and doc comments preserve canonical proof support digests`` () =
+    let directory = root ()
+    let projectDirectory = Path.Combine(directory, "project")
+    let first = revision projectDirectory original
+    let firstSupports = Core.ProofReuse.supports first
+    Assert.NotEmpty firstSupports
+    let shiftedSource =
+        "module ProofReuseFixture\n\n"
+        + "/// Shifted header doc comment that moves every callable SourceRange.\n"
+        + "\n\n"
+        + "/// Additional doc comment above stable.\n"
+        + "let stable (a: bool) = if a then 1.25 else 2.5\n\n"
+        + "/// Additional doc comment above changeable.\n"
+        + "let changeable (a: bool) (b: bool) = if a then 0.5 else 0.75\n\n"
+        + "[<EntryPoint>]\nlet main _ =\n"
+        + "    let _ = stable true\n"
+        + "    let _ = changeable true false\n"
+        + "    0\n"
+    let shifted = revision projectDirectory shiftedSource
+    let shiftedSupports = Core.ProofReuse.supports shifted
+    Assert.Equal<Map<string, Core.ProofReuse.Support>>(firstSupports, shiftedSupports)
+
+[<Fact>]
 let ``tampered or misfiled proof cache entries are refused, set aside and dispatched fresh`` () =
     let directory = root ()
     let projectDirectory = Path.Combine(directory, "project")

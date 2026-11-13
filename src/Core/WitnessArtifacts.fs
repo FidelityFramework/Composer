@@ -1042,7 +1042,10 @@ let write path (catalog: Catalog) =
                        "mlir", envelope.Mlir |> J.optional (fun value -> Core.ProofEvidenceJson.stage value.Evidence) ])
     let regions = catalog.Regions |> List.map (fun region ->
         J.object [ "identity", J.text region.Region.Identity; "flavor", J.text (string region.Region.Flavor)
-                   "fingerprint", J.text region.Region.Fingerprint; "dependencies", region.Region.Dependencies |> Set.toList |> J.list J.text
+                   "callableInterfaceDigest", J.text (CallableInterfaceDigest.value region.Region.CallableInterfaceDigest)
+                   "semanticRealizationDigest", J.text (SemanticRealizationDigest.value region.Region.SemanticRealizationDigest)
+                   "canonicalProofSupportDigest", J.text (CanonicalProofSupportDigest.value region.Region.CanonicalProofSupportDigest)
+                   "dependencies", region.Region.Dependencies |> Set.toList |> J.list J.text
                    "members", region.Region.Members |> Set.toList |> J.list (NodeId.value >> J.integer)
                    "contentSha256", J.optional J.text region.ContentHash; "reusedWitness", J.boolean region.Reused
                    "consumedClaims", J.list encodeClaim region.ConsumedClaims

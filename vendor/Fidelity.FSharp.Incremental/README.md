@@ -1,8 +1,8 @@
 # Fidelity.FSharp.Incremental package input
 
-These MIT packages are the explicit preview.6 dependency for the compiler
+These MIT packages are the explicit preview.7 dependency for the compiler
 and provider integration. They were packed from implementation commit
-`3b86e2dac96ad55cb965341bfc04395061d09c46` in
+`b0cd1e0871c176560ab3f135d88c003a0c43f55d` in
 [Fidelity.FSharp.Incremental](https://forge.spkez.dev/FidelityFramework/Fidelity.FSharp.Incremental).
 `SHA256SUMS` identifies the exact archives; their nuspecs identify the source.
 The identical archives are retained in each consumer's local feed so restoring

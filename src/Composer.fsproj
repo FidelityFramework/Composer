@@ -141,6 +141,8 @@
     <ProjectReference Include="../../Thuja/src/Thuja/Thuja.fsproj" />
     <PackageReference Include="XParsec" Version="0.3.0" />
     <PackageReference Include="Argu" Version="6.1.1" />
+    <PackageReference Include="Fidelity.FSharp.Incremental" Version="0.1.0-preview.7" />
+    <PackageReference Include="Fidelity.FSharp.Incremental.Hosting" Version="0.1.0-preview.7" />
   </ItemGroup>
 
 </Project>

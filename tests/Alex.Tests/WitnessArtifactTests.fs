@@ -134,7 +134,12 @@ let ``selective region catalog requires exact current contract operations and oc
             { Identity = "common"; Flavor = Fidelity.PSG.WitnessRegionKind.Common
               Root = None; Anchor = None; Path = []; Members = graph.Nodes.Keys |> Set.ofSeq
               OwnerSupport = Fidelity.PSG.SupportKey.WholeOwningAnalysisRegion "fixture-owner"
-              Supports = Set.empty; Fingerprint = "fixture-region"; Dependencies = Set.empty }
+              Supports = Set.empty
+              CallableInterfaceDigest = Fidelity.PSG.CallableInterfaceDigest "fixture-region"
+              SemanticRealizationDigest = Fidelity.PSG.SemanticRealizationDigest "fixture-region"
+              CanonicalProofSupportDigest = Fidelity.PSG.CanonicalProofSupportDigest "fixture-region"
+              ProofSupportCoverage = Fidelity.PSG.ProofSupportCoverage.Unclassified("common", Set.empty)
+              Dependencies = Set.empty }
         { graph with Codata = { graph.Codata with WitnessSegmentation = Some { Version = 1; Regions = [common] } } })
     let operations = [definition "body" []]
     let scope, rows, catalog = recorded ctx operations
@@ -143,7 +148,17 @@ let ``selective region catalog requires exact current contract operations and oc
           Operations = operations; Definitions = rows; Emissions = []; Reused = false }
     let current = Catalog.withRegions [region] operations (text operations) [] catalog |> good
     Assert.Single current.Regions |> ignore
-    let changedContract = { region with Region = { region.Region with Fingerprint = "stale" } }
+    let manifestPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "witness-catalog-" + Guid.NewGuid().ToString("N") + ".json")
+    try
+        Catalog.write manifestPath current
+        let document = Core.JsonEncoding.parse (System.IO.File.ReadAllText manifestPath)
+        let entry = document |> Core.JsonEncoding.field "regions" |> Core.JsonEncoding.asArray |> Assert.Single
+        Assert.Equal("fixture-region", entry |> Core.JsonEncoding.field "callableInterfaceDigest" |> Core.JsonEncoding.asText)
+        Assert.Equal("fixture-region", entry |> Core.JsonEncoding.field "semanticRealizationDigest" |> Core.JsonEncoding.asText)
+        Assert.Equal("fixture-region", entry |> Core.JsonEncoding.field "canonicalProofSupportDigest" |> Core.JsonEncoding.asText)
+    finally
+        if System.IO.File.Exists manifestPath then System.IO.File.Delete manifestPath
+    let changedContract = { region with Region = { region.Region with SemanticRealizationDigest = Fidelity.PSG.SemanticRealizationDigest "stale" } }
     Catalog.withRegions [changedContract] operations (text operations) [] catalog |> refused "current Baker segmentation"
     let changedContent = { current with Regions = [{ current.Regions.Head with ContentHash = Some "stale" }] }
     Catalog.validate scope operations (text operations) [] changedContent |> refused "region operation content changed"

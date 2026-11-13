@@ -604,6 +604,11 @@ let ``real source edits retain unaffected witnesses and native objects with fres
         Assert.Contains(identity, inserted.Witnesses.Retained)
         Assert.Contains(identity, inserted.ReusedObjects)
         Assert.Equal((objects edited)[identity], (objects inserted)[identity])
+    let docShifted = build "doc-comment-shift" (source "/// Header doc comment shifting SourceRange lines.\n/// Second doc comment line.\n\n" true "true") 0
+    for identity in [firstIdentity; secondIdentity] do
+        Assert.Contains(identity, docShifted.Witnesses.Retained)
+        Assert.Contains(identity, docShifted.ReusedObjects)
+        Assert.Equal((objects inserted)[identity], (objects docShifted)[identity])
     let deleted = build "deleted-function" (source "" false "true") 0
     Assert.Contains(firstIdentity, deleted.Witnesses.Retired)
     Assert.Contains(firstIdentity, deleted.RetiredObjects)

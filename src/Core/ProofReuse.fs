@@ -24,7 +24,7 @@ open Fidelity.PSG
 open Core.Types.WitnessArtifacts
 module J = Core.JsonEncoding
 
-let private schema = "composer-source-proof-v1"
+let private schema = "composer-source-proof-v2"
 
 let private sha256 (text: string) = SHA256.HashData(Encoding.UTF8.GetBytes text) |> Convert.ToHexString
 
@@ -48,14 +48,13 @@ let supports (revision: Revision) : Map<string, Support> =
     match revision.Codata.WitnessSegmentation with
     | None -> Map.empty
     | Some segmentation ->
-        let hasComparison (region: WitnessRegion) =
-            revision.Emission.Numeric.Operations.Values
-            |> Seq.exists (fun operation -> region.Members.Contains operation.Site)
         let scalar =
             segmentation.Regions
             |> List.filter (fun region ->
                 region.Flavor = WitnessRegionKind.ScalarCallable
-                && not (hasComparison region))
+                && match region.ProofSupportCoverage with
+                   | ProofSupportCoverage.Local _ -> true
+                   | _ -> false)
         revision.CurrentClaims
         |> Map.toList
         |> List.groupBy (fun (_, info) -> info.Id)
@@ -66,7 +65,7 @@ let supports (revision: Revision) : Map<string, Support> =
                 // nodes its relations constrain are.
                 let constrained = revision.ObligationSources.TryFind node |> Option.defaultValue [] |> List.concat
                 match scalar |> List.filter (fun region -> constrained |> List.forall region.Members.Contains) with
-                | [ owner ] when not constrained.IsEmpty -> Some(id, { Regions = [ owner.Identity, owner.Fingerprint ] })
+                | [ owner ] when not constrained.IsEmpty -> Some(id, { Regions = [ owner.Identity, CanonicalProofSupportDigest.value owner.CanonicalProofSupportDigest ] })
                 | _ -> None
             | _ -> None)
         |> Map.ofList
@@ -117,7 +116,7 @@ let private json (entry: Entry) (seal: string) =
     J.object [
         "schema", J.text schema
         "stage", J.text key.Stage; "anchor", J.text key.Anchor; "source", J.text key.Source
-        "support", key.Support.Regions |> J.list (fun (identity, fingerprint) -> J.object [ "region", J.text identity; "fingerprint", J.text fingerprint ])
+        "support", key.Support.Regions |> J.list (fun (identity, digest) -> J.object [ "region", J.text identity; "canonicalProofSupportDigest", J.text digest ])
         "querySha256", J.text key.QuerySha256
         "solver", J.object [ "executable", J.text key.Executable; "sha256", J.text key.ExecutableSha256
                              "arguments", J.list J.text key.Arguments; "version", J.text entry.SolverVersion ]
@@ -133,7 +132,7 @@ let private parse text =
     if (field "schema" |> J.asText) <> schema then failwith "entry has another schema"
     let key =
         { Stage = field "stage" |> J.asText; Anchor = field "anchor" |> J.asText; Source = field "source" |> J.asText
-          Support = { Regions = field "support" |> J.asArray |> List.map (fun row -> (J.field "region" row |> J.asText), (J.field "fingerprint" row |> J.asText)) }
+          Support = { Regions = field "support" |> J.asArray |> List.map (fun row -> (J.field "region" row |> J.asText), (J.field "canonicalProofSupportDigest" row |> J.asText)) }
           QuerySha256 = field "querySha256" |> J.asText
           Executable = J.field "executable" solver |> J.asText; ExecutableSha256 = J.field "sha256" solver |> J.asText
           Arguments = J.field "arguments" solver |> J.asArray |> List.map J.asText
