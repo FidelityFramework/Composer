@@ -364,6 +364,176 @@ let private optionalTokenOrigin (input: BackEndInput) (construction: NodeId) (oc
         Some {Returned = returned; HelperCall = call; Release = release; Account = retirement; Helper = helperSymbol}
     | _ -> invalidOp "Environment artifact correspondence: Optional result token lacks its unique source Result relation."
 
+type private ConditionalOptionalVerified = {
+    PresentSelected: BoundaryOptionalEntry
+    PresentClaim: ObligationInfo
+    PresentModel: OptionalEntryArgumentConversionModel
+    ExpectedCode: Val
+    SomeMemory: MemRefOp list
+    SomeScope: SSA list * MLIROp list * MLIROp * MLIROp list
+    AbsentSelected: BoundaryOptionalEntry
+    AbsentClaim: ObligationInfo
+    AbsentModel: OptionalEntryAbsenceArgumentConversionModel
+    Absence: BoundaryCallbackAbsence
+    NoneMemory: MemRefOp list
+    NoneScope: SSA list * MLIROp list * MLIROp * MLIROp list
+    CallerSymbol: string
+    Position: int
+    CallResults: Val list
+}
+
+let private validateConditionalOptionalSelection (input: BackEndInput) (graph: Revision)
+        (call: BoundaryCall) (ordinal: int) (operand: BoundaryOperand) : ConditionalOptionalVerified =
+    let (selection, tagProjection, selectedRow, whenTrueIsSome, (presentSelected, presentClaim, presentModel), (absentSelected, absentClaim, absentModel, absence)) =
+        BoundaryAbi.optionalEntryConditionalAt graph call ordinal operand
+        |> Result.defaultWith invalidOp
+    require (presentModel.ResultRetirement.IsNone && absentModel.ResultRetirement.IsNone)
+        "Conditional optional-entry token does not admit Result retirement."
+    let someNode = graph.Nodes[presentModel.Construction]
+    let someRow =
+        match Alex.Patterns.CallableAggregatePatterns.validateOperation graph someNode.Id someNode.Kind with
+        | Ok rows -> rows |> only "Optional callback token requires one current source component."
+        | Error diagnostic -> invalidOp ("Optional callback token: " + diagnostic.Message)
+    let nativePayload = ValueRepresentation.CallableComponent(someRow.Slot, ValueRepresentation.Record([], Some([], 0, 1)))
+    require
+        (someRow.Operation = CallableAggregateOperation.Construct && someRow.Aggregate = presentModel.Construction
+         && someRow.Value = Some presentModel.Payload
+         && (match graph.Emission.Numeric.OccurrenceRepresentations.TryFind presentModel.Construction with
+             | Some(Ok(ValueRepresentation.Union([(_, []); (_, [payload])], Some(1, 1, 1)))) -> payload = nativePayload
+             | _ -> false))
+        "Optional callback token requires its exact published one-byte tag and zero-byte native payload."
+    require
+        (match graph.Emission.Numeric.OccurrenceRepresentations.TryFind absentModel.Construction with
+         | Some(Ok(ValueRepresentation.Union([(_, []); (_, [ValueRepresentation.CallableComponent(_, ValueRepresentation.Record([], Some([], 0, 1)))])], Some(1, 1, 1)))) -> true
+         | _ -> false)
+        "Optional absence token requires its exact published one-byte tag and zero-byte native payload."
+    let _, symbol, signature =
+        Alex.Patterns.FunctionPointerPatterns.closedFunctionAddress graph presentModel.Formation
+        |> Result.defaultWith invalidOp
+    let expectedCode = { SSA = Names.aggregateComponent call.Site selectedRow.Slot ordinal 14; Type = signature }
+    let candidates =
+        input.Catalog.Value.Units
+        |> List.collect _.Definitions
+        |> List.choose (fun definition ->
+            match definition.Operation with
+            | MLIROp.FuncOp(FuncDef(callerSymbol, _, _, rawBody, _)) ->
+                Some(definition.Occurrence.Focus.Id, callerSymbol, OperationStructure.flatten rawBody)
+            | _ -> None)
+        |> List.collect (fun (owner, callerSymbol, flattenedBody) ->
+            flattenedBody
+            |> List.indexed
+            |> List.choose (fun (position, operation) ->
+                match operation with
+                | MLIROp.OptionalEntryCall(site, arguments, slots, callResults) when
+                    site = call.Site && arguments.Length = call.Arguments.Length ->
+                    match slots |> List.filter (fun s -> s.Ordinal = ordinal), List.tryItem ordinal arguments with
+                    | [slot], Some actual ->
+                        Some(owner, callerSymbol, flattenedBody, position, operation, actual, slot, callResults)
+                    | _ -> None
+                | _ -> None))
+    let owner, callerSymbol, flattenedBody, position, operation, actual, slot, callResults =
+        candidates |> only "Conditional optional-entry token lacks its unique original typed call use."
+    let tagVal =
+        match slot.Choice with
+        | OptionalEntrySlotChoice.Conditional(actualSelection, tagVal, whenTrueArm, whenFalseArm) ->
+            let presentArm, absentArm =
+                if whenTrueIsSome then whenTrueArm, whenFalseArm
+                else whenFalseArm, whenTrueArm
+            require
+                (actualSelection = selection
+                 && presentArm = { CaseOrdinal = 1; Claim = presentSelected.Obligation; Code = Some expectedCode }
+                 && absentArm = { CaseOrdinal = 0; Claim = absentSelected.Obligation; Code = None })
+                "Conditional optional-entry slot changed its exact selection, arm claims or caller-local closed code."
+            tagVal
+        | _ -> invalidOp "Environment artifact correspondence: Conditional optional-entry slot lost its conditional choice."
+    let codeConstant = MLIROp.FuncOp(FuncConstant(expectedCode.SSA, symbol, signature))
+    require ((flattenedBody |> List.filter ((=) codeConstant)).Length = 1)
+        "Conditional optional-entry callback lost its exact caller-local closed code constant."
+    let bytes = TMemRefStatic(1, TInt(IntWidth 8))
+    let selectedToken =
+        Names.valuesOf Alex.Target.TargetPlatform.CPU graph [owner] selection
+        |> List.tryHead
+        |> need "Conditional optional-entry token lacks its selection SSA."
+    require (actual = { SSA = selectedToken; Type = bytes }
+             && actual.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph operand.Actual)
+        "Conditional optional-entry token changed its original selection SSA or source argument type."
+    let condSSA, thenOps, elseOps, ifOp =
+        flattenedBody
+        |> List.choose (function
+            | MLIROp.SCFOp(SCFOp.If(condSSA, thenOps, Some elseOps, Some(ifResSSA, ifResTy)) as ifOp)
+                when ifResSSA = selectedToken && ifResTy = bytes ->
+                Some(condSSA, thenOps, elseOps, ifOp)
+            | _ -> None)
+        |> only "Conditional optional-entry token lacks its unique typed selection branch."
+    require ((flattenedBody |> List.filter ((=) (MLIROp.SCFOp ifOp))).Length = 1)
+        "Conditional optional-entry token duplicated its typed selection branch."
+    let someBranchOps, noneBranchOps =
+        if whenTrueIsSome then OperationStructure.flatten thenOps, OperationStructure.flatten elseOps
+        else OperationStructure.flatten elseOps, OperationStructure.flatten thenOps
+    let checkBranch construction tagByte branchOps label =
+        let token = Names.resultOf Alex.Target.TargetPlatform.CPU graph [owner] construction
+        let tag, view, index = Names.value construction 1, Names.value construction 2, Names.value construction 3
+        let memory =
+            [MemRefOp.AllocStatic(token, bytes, None)
+             MemRefOp.ReinterpretCast(view, token, 0, 1, bytes, bytes)
+             MemRefOp.StoreAligned(tag, view, [index], TInt(IntWidth 8), bytes, 1)]
+        let yieldOp = MLIROp.SCFOp(SCFOp.Yield [token, bytes])
+        let constants =
+            [MLIROp.ArithOp(ArithOp.ConstI(tag, tagByte, TInt(IntWidth 8)))
+             MLIROp.ArithOp(ArithOp.ConstI(index, 0I, TIndex))
+             yieldOp]
+        for expected in (memory |> List.map MLIROp.MemRefOp) @ constants do
+            require ((branchOps |> List.filter ((=) expected)).Length = 1
+                     && (flattenedBody |> List.filter ((=) expected)).Length = 1)
+                (label + " token changed its exact allocation, tag, view, offset, extent, aligned store or branch yield.")
+        require (List.tryLast branchOps = Some yieldOp)
+            (label + " token lost its terminal branch yield.")
+        [token; tag; view; index], memory, constants
+    let someProtectedLocal, someBranchMemory, someBranchConstants =
+        checkBranch presentModel.Construction 1I someBranchOps "Optional callback"
+    let noneProtectedLocal, noneBranchMemory, noneBranchConstants =
+        checkBranch absentModel.Construction 0I noneBranchOps "Optional absence"
+    let tagSSAs = Names.valuesOf Alex.Target.TargetPlatform.CPU graph [owner] tagProjection
+    require (tagSSAs.Length >= 3) "Conditional optional-entry tag read lacks its three SSA slots."
+    let castSSA, zeroSSA, rawTagSSA = tagSSAs[0], tagSSAs[1], tagSSAs[2]
+    let tagMemory =
+        [MemRefOp.ReinterpretCast(castSSA, selectedToken, 0, 1, bytes, bytes)
+         MemRefOp.LoadAligned(rawTagSSA, castSSA, [zeroSSA], TInt(IntWidth 8), bytes, 1)]
+    let meetOps, expectedTagSSA, expectedTagTy =
+        match Alex.Traversal.TransferTypes.meetFor graph tagProjection tagProjection with
+        | Some(meet, adapted) ->
+            [Alex.XParsec.PSGCombinators.meetOp meet adapted rawTagSSA], adapted, TInt(IntWidth meet.To)
+        | None -> [], rawTagSSA, TInt(IntWidth 8)
+    require (tagVal = { SSA = expectedTagSSA; Type = expectedTagTy }
+             && expectedTagTy = Alex.CodeGeneration.TypeMapping.valueTypeAt graph tagProjection)
+        "Conditional optional-entry tag read changed its exact adapted SSA or carrier."
+    let tagConstants = MLIROp.ArithOp(ArithOp.ConstI(zeroSSA, 0I, TIndex)) :: meetOps
+    for expected in (tagMemory |> List.map MLIROp.MemRefOp) @ tagConstants do
+        require ((flattenedBody |> List.filter ((=) expected)).Length = 1)
+            "Conditional optional-entry tag read changed its exact cast, zero index, aligned load or width adaptation."
+    let sharedProtected =
+        [selectedToken; castSSA; zeroSSA; rawTagSSA]
+        @ (if expectedTagSSA = rawTagSSA then [] else [expectedTagSSA])
+    let someProtected = someProtectedLocal @ sharedProtected
+    let noneProtected = noneProtectedLocal @ sharedProtected
+    require (not (List.contains condSSA someProtected) && not (List.contains condSSA noneProtected))
+        "Conditional optional-entry predicate depends on a protected token value."
+    { PresentSelected = presentSelected
+      PresentClaim = presentClaim
+      PresentModel = presentModel
+      ExpectedCode = expectedCode
+      SomeMemory = someBranchMemory @ tagMemory
+      SomeScope = (someProtected, someBranchConstants @ [MLIROp.SCFOp ifOp] @ tagConstants, operation, flattenedBody)
+      AbsentSelected = absentSelected
+      AbsentClaim = absentClaim
+      AbsentModel = absentModel
+      Absence = absence
+      NoneMemory = noneBranchMemory @ tagMemory
+      NoneScope = (noneProtected, noneBranchConstants @ [MLIROp.SCFOp ifOp] @ tagConstants, operation, flattenedBody)
+      CallerSymbol = callerSymbol
+      Position = position
+      CallResults = callResults }
+
 let private prepareClosedCallbackPlans (input: BackEndInput) =
     let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
     let boundary = graph.Emission.Boundary
@@ -386,11 +556,7 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
             boundary.Calls.Values |> Seq.collect (fun call ->
                 call.Arguments |> List.mapi (fun ordinal operand -> ordinal, operand)
                 |> List.choose (fun (ordinal, operand) ->
-                    match operand.OptionalEntry with
-                    | Some (BoundaryOptionalEntryChoice.Direct selected) when selected.Formation = Some formation ->
-                        let _, _, model =
-                            BoundaryAbi.optionalEntryConversionAt graph call ordinal operand
-                            |> Result.defaultWith invalidOp
+                    let checkModel (model: OptionalEntryArgumentConversionModel) =
                         let invocation = boundary.CallbackInvocations[model.Invocation]
                         require (model.Formation = formation && model.Call = call.Site && invocation.Identity = model.Invocation
                                  && model.Parameter = ordinal && invocation.Parameter = ordinal
@@ -398,6 +564,17 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                                  && invocation.Extent = BoundaryCallbackExtent.DuringCall)
                             "Optional callback changed its exact per-use invocation, import or ordinal."
                         Some(model.Invocation, (call.Site, ordinal))
+                    match operand.OptionalEntry with
+                    | Some (BoundaryOptionalEntryChoice.Direct selected) when selected.Formation = Some formation ->
+                        let _, _, model =
+                            BoundaryAbi.optionalEntryConversionAt graph call ordinal operand
+                            |> Result.defaultWith invalidOp
+                        checkModel model
+                    | Some (BoundaryOptionalEntryChoice.Conditional _) ->
+                        let _, _, _, _, (selected, _, model), _ =
+                            BoundaryAbi.optionalEntryConditionalAt graph call ordinal operand
+                            |> Result.defaultWith invalidOp
+                        if selected.Formation = Some formation then checkModel model else None
                     | _ -> None)) |> Seq.toList
         let plainUse =
             boundary.Calls.Values |> Seq.exists (fun call ->
@@ -490,8 +667,9 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                         | (MLIROp.OptionalEntryCall(site, arguments, slots, _) as operation) when site = call.Site ->
                             match List.tryItem invocation.Parameter arguments,
                                   slots |> List.filter (fun slot -> slot.Ordinal = invocation.Parameter) with
-                            | Some actual, [{Code = Some code} as slot] when (match argument.OptionalEntry with Some (BoundaryOptionalEntryChoice.Direct selected) -> slot.Claim = selected.Obligation | _ -> false)
-                                                                           && slot.CaseOrdinal = 1 && code.Type = signature ->
+                            | Some actual, [{Choice = OptionalEntrySlotChoice.Direct ({Code = Some code} as arm)}]
+                                when (match argument.OptionalEntry with Some (BoundaryOptionalEntryChoice.Direct selected) -> arm.Claim = selected.Obligation | _ -> false)
+                                     && arm.CaseOrdinal = 1 && code.Type = signature ->
                                 Some(owner, body, operation, actual, code)
                             | _ -> None
                         | _ -> None))
@@ -678,70 +856,96 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                             (argument.Abi = BoundaryScalar.Entry invocation.Identity)
                             "Closed callback receiving operand changed its source contract."
 
-                        let conversion, code, transport =
-                            match argument.OptionalEntry with
-                            | None -> None, receivingCode argument.Actual, None
-                            | Some _ ->
-                                let selected, claim, model =
-                                    BoundaryAbi.optionalEntryConversionAt graph call invocation.Parameter argument
-                                    |> Result.defaultWith invalidOp
-                                require (model.Formation = formation && selected.Formation = Some formation
-                                         && model.Invocation = invocation.Identity && model.Call = site
-                                         && model.Parameter = invocation.Parameter && invocation.Import = call.Import)
-                                    "Optional callback changed its retained source formation."
-                                let code, transport = optionalToken call argument model
-                                Some(selected.CaseOrdinal, claim.Id), code, transport
+                        match argument.OptionalEntry with
+                        | Some (BoundaryOptionalEntryChoice.Conditional _) ->
+                            let verified = validateConditionalOptionalSelection input graph call invocation.Parameter argument
+                            require
+                                (verified.PresentModel.Formation = formation
+                                 && verified.PresentSelected.Formation = Some formation
+                                 && verified.PresentModel.Invocation = invocation.Identity
+                                 && verified.PresentModel.Call = site
+                                 && verified.PresentModel.Parameter = invocation.Parameter
+                                 && invocation.Import = call.Import
+                                 && invocation.Extent = BoundaryCallbackExtent.DuringCall
+                                 && List.map (fun (value: Val) -> value.Type) verified.CallResults = BoundaryAbi.results imported)
+                                "Optional callback changed its retained source formation or during-call signature."
+                            verified.SomeMemory |> List.iter expectedMemory.Add
+                            optionalTokenScopes.Add verified.SomeScope
+                            Some(
+                                { Site = site
+                                  Caller = verified.CallerSymbol
+                                  Receiver = imported.Symbol
+                                  Position = verified.Position
+                                  Parameter = invocation.Parameter
+                                  Arity = call.Arguments.Length
+                                  OptionalConversion = Some(1, verified.PresentClaim.Id) },
+                                None)
+                        | _ ->
+                            let conversion, code, transport =
+                                match argument.OptionalEntry with
+                                | None -> None, receivingCode argument.Actual, None
+                                | Some _ ->
+                                    let selected, claim, model =
+                                        BoundaryAbi.optionalEntryConversionAt graph call invocation.Parameter argument
+                                        |> Result.defaultWith invalidOp
+                                    require (model.Formation = formation && selected.Formation = Some formation
+                                             && model.Invocation = invocation.Identity && model.Call = site
+                                             && model.Parameter = invocation.Parameter && invocation.Import = call.Import)
+                                        "Optional callback changed its retained source formation."
+                                    let code, transport = optionalToken call argument model
+                                    Some(selected.CaseOrdinal, claim.Id), code, transport
 
-                        let candidates =
-                            definitions
-                            |> List.collect (fun (_, caller, _, _, body) ->
-                                body
-                                |> List.indexed
-                                |> List.choose (fun (position, operation) ->
-                                    match operation with
-                                    | MLIROp.FuncOp(FuncCall(results, receiver, arguments)) when
-                                        conversion.IsNone && receiver = imported.Symbol && arguments.Length = call.Arguments.Length
-                                        ->
-                                        match List.tryItem invocation.Parameter arguments with
-                                        | Some actual when actual.SSA = code && actual.Type = signature ->
-                                            require
-                                                (match invocation.Extent, results with
-                                                 | BoundaryCallbackExtent.DuringCall, _ -> true
-                                                 | BoundaryCallbackExtent.ProcessExit _, [result] -> result.Type = TInt(IntWidth 32)
-                                                 | _ -> false)
-                                                "Process-exit callback registration changed its signed32 result carrier."
-                                            Some
-                                                {
-                                                    Site = site
-                                                    Caller = caller
-                                                    Receiver = receiver
-                                                    Position = position
-                                                    Parameter = invocation.Parameter
-                                                    Arity = arguments.Length
-                                                    OptionalConversion = None
-                                                }
-                                        | _ -> None
-                                    | MLIROp.OptionalEntryCall(actualSite, arguments, slots, results) when
-                                        actualSite = site && conversion.IsSome
-                                        && arguments.Length = call.Arguments.Length ->
-                                        let selected = match argument.OptionalEntry with Some (BoundaryOptionalEntryChoice.Direct entry) -> entry | _ -> invalidOp "Conditional optional-entry artifact has no admitted direct conversion."
-                                        let expected = slots |> List.filter (fun slot -> slot.Ordinal = invocation.Parameter)
-                                        match expected with
-                                        | [slot] when slot.Claim = selected.Obligation && slot.CaseOrdinal = selected.CaseOrdinal
-                                                      && slot.Code = Some {SSA = code; Type = signature}
-                                                      && arguments[invocation.Parameter].Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph argument.Actual ->
-                                            require (invocation.Extent = BoundaryCallbackExtent.DuringCall
-                                                     && List.map (fun (value: Val) -> value.Type) results = BoundaryAbi.results imported)
-                                                "Optional callbacks require their exact during-call signature and result carriers."
-                                            Some { Site = site; Caller = caller; Receiver = imported.Symbol
-                                                   Position = position; Parameter = invocation.Parameter; Arity = arguments.Length
-                                                   OptionalConversion = conversion }
-                                        | _ -> None
-                                    | _ -> None))
+                            let candidates =
+                                definitions
+                                |> List.collect (fun (_, caller, _, _, body) ->
+                                    body
+                                    |> List.indexed
+                                    |> List.choose (fun (position, operation) ->
+                                        match operation with
+                                        | MLIROp.FuncOp(FuncCall(results, receiver, arguments)) when
+                                            conversion.IsNone && receiver = imported.Symbol && arguments.Length = call.Arguments.Length
+                                            ->
+                                            match List.tryItem invocation.Parameter arguments with
+                                            | Some actual when actual.SSA = code && actual.Type = signature ->
+                                                require
+                                                    (match invocation.Extent, results with
+                                                     | BoundaryCallbackExtent.DuringCall, _ -> true
+                                                     | BoundaryCallbackExtent.ProcessExit _, [result] -> result.Type = TInt(IntWidth 32)
+                                                     | _ -> false)
+                                                    "Process-exit callback registration changed its signed32 result carrier."
+                                                Some
+                                                    {
+                                                        Site = site
+                                                        Caller = caller
+                                                        Receiver = receiver
+                                                        Position = position
+                                                        Parameter = invocation.Parameter
+                                                        Arity = arguments.Length
+                                                        OptionalConversion = None
+                                                    }
+                                            | _ -> None
+                                        | MLIROp.OptionalEntryCall(actualSite, arguments, slots, results) when
+                                            actualSite = site && conversion.IsSome
+                                            && arguments.Length = call.Arguments.Length ->
+                                            let selected = match argument.OptionalEntry with Some (BoundaryOptionalEntryChoice.Direct entry) -> entry | _ -> invalidOp "Conditional optional-entry artifact has no admitted direct conversion."
+                                            let expected = slots |> List.filter (fun slot -> slot.Ordinal = invocation.Parameter)
+                                            match expected with
+                                            | [{Choice = OptionalEntrySlotChoice.Direct arm}] when
+                                                arm.Claim = selected.Obligation && arm.CaseOrdinal = selected.CaseOrdinal
+                                                && arm.Code = Some {SSA = code; Type = signature}
+                                                && arguments[invocation.Parameter].Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph argument.Actual ->
+                                                require (invocation.Extent = BoundaryCallbackExtent.DuringCall
+                                                         && List.map (fun (value: Val) -> value.Type) results = BoundaryAbi.results imported)
+                                                    "Optional callbacks require their exact during-call signature and result carriers."
+                                                Some { Site = site; Caller = caller; Receiver = imported.Symbol
+                                                       Position = position; Parameter = invocation.Parameter; Arity = arguments.Length
+                                                       OptionalConversion = conversion }
+                                            | _ -> None
+                                        | _ -> None))
 
-                        let observed = candidates |> only "Closed callback lacks one exact typed receiving call operand."
-                        Some(observed, transport |> Option.map (fun transport ->
-                            {Account = transport.Account; Helper = transport.Helper; Call = observed; CaseOrdinal = 1})))
+                            let observed = candidates |> only "Closed callback lacks one exact typed receiving call operand."
+                            Some(observed, transport |> Option.map (fun transport ->
+                                {Account = transport.Account; Helper = transport.Helper; Call = observed; CaseOrdinal = 1})))
 
         let calls = callsAndRetirements |> List.map fst
         let retirements = callsAndRetirements |> List.choose snd
@@ -847,7 +1051,9 @@ let internal receivingCalls (image: EnvironmentLLVM.Image)
     |> Map.ofList
 
 let private closedCallbackEvidence (image: EnvironmentLLVM.Image)
-        (observed: Map<ClosedCallbackCall, EnvironmentLLVM.Instruction>) (plans: ClosedCallbackPlan list) =
+        (observed: Map<ClosedCallbackCall, EnvironmentLLVM.Instruction>)
+        (codeUses: Map<ClosedCallbackCall, EnvironmentLLVM.Instruction>)
+        (plans: ClosedCallbackPlan list) =
     let functionAt symbol =
         image.Functions
         |> List.filter (fun row -> row.Symbol = symbol)
@@ -874,7 +1080,7 @@ let private closedCallbackEvidence (image: EnvironmentLLVM.Image)
                     else None))
         let expected =
             shared |> List.collect (fun plan -> plan.Calls)
-            |> List.map (fun call -> call.Caller, observed[call].Index) |> List.distinct
+            |> List.map (fun call -> call.Caller, codeUses[call].Index) |> List.distinct
         require (List.sort uses = List.sort expected)
             "Closed callback code address has an unaccounted lowered use.")
 
@@ -973,6 +1179,32 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
         call.Arguments |> List.mapi (fun ordinal operand -> ordinal, operand)
         |> List.choose (fun (ordinal, operand) ->
             match operand.OptionalEntry with
+            | Some (BoundaryOptionalEntryChoice.Conditional _) ->
+                let verified = validateConditionalOptionalSelection input graph call ordinal operand
+                let absence = verified.Absence
+                let imported = boundary.Imports.TryFind call.Import |> need "Optional absence lacks its current receiving import."
+                let invocation = boundary.CallbackInvocations.TryFind absence.Invocation |> need "Optional absence lacks its real receiving descriptor."
+                require (call.Entry.IsNone && call.Resource.IsNone && call.Result = imported.Result
+                         && imported.CallingConvention = "CDecl" && invocation.Extent = BoundaryCallbackExtent.DuringCall
+                         && invocation.Import = absence.Import && invocation.Parameter = ordinal
+                         && (call.Arguments |> List.map (fun argument -> argument.Formal, argument.Abi)) = imported.Parameters
+                         && (verified.CallResults |> List.map _.Type) = BoundaryAbi.results imported)
+                    "Optional absence changed its exact direct during-call receiving signature."
+                let receiving =
+                    { Site = call.Site
+                      Caller = verified.CallerSymbol
+                      Receiver = imported.Symbol
+                      Position = verified.Position
+                      Parameter = ordinal
+                      Arity = call.Arguments.Length
+                      OptionalConversion = Some(0, verified.AbsentClaim.Id) }
+                Some({ Account = absence
+                       Call = receiving
+                       ReceiverParameters = BoundaryAbi.parametersIn boundary imported
+                       ReceiverResults = BoundaryAbi.results imported
+                       Memory = verified.NoneMemory
+                       Retirements = [] },
+                     [verified.NoneScope])
             | Some (BoundaryOptionalEntryChoice.Direct selected) when selected.CaseOrdinal = 0 ->
                 let selected, claim, model, absence =
                     BoundaryAbi.optionalEntryAbsenceConversionAt graph call ordinal operand |> Result.defaultWith invalidOp
@@ -988,10 +1220,11 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                         match operation with
                         | MLIROp.OptionalEntryCall(site, arguments, slots, results) when site = call.Site ->
                             match slots |> List.filter (fun slot -> slot.Ordinal = ordinal), List.tryItem ordinal arguments with
-                            | [slot], Some actual when slot.Claim = selected.Obligation && slot.CaseOrdinal = 0 && slot.Code.IsNone
-                                                       && arguments.Length = call.Arguments.Length
-                                                       && actual.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph operand.Actual
-                                                       && (results |> List.map _.Type) = BoundaryAbi.results imported ->
+                            | [{Choice = OptionalEntrySlotChoice.Direct arm}], Some actual
+                                when arm.Claim = selected.Obligation && arm.CaseOrdinal = 0 && arm.Code.IsNone
+                                     && arguments.Length = call.Arguments.Length
+                                     && actual.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph operand.Actual
+                                     && (results |> List.map _.Type) = BoundaryAbi.results imported ->
                                 Some(owner, body, operation, actual,
                                      { Site = call.Site; Caller = caller; Receiver = imported.Symbol
                                        Position = position; Parameter = ordinal; Arity = arguments.Length
@@ -1051,6 +1284,12 @@ let prepareOptionalEntries (input: BackEndInput) =
     let scopes =
         (callbacks |> List.collect (fun (_, scopes) -> scopes |> List.map (fun scope -> "Optional callback", scope)))
         @ (absences |> List.collect (fun (_, scopes) -> scopes |> List.map (fun scope -> "Optional absence", scope)))
+    let slotValues (slots: OptionalEntrySlot list) =
+        slots |> List.collect (fun slot ->
+            match slot.Choice with
+            | OptionalEntrySlotChoice.Direct arm -> Option.toList arm.Code
+            | OptionalEntrySlotChoice.Conditional(_, tag, whenTrue, whenFalse) ->
+                tag :: Option.toList whenTrue.Code @ Option.toList whenFalse.Code)
     for label, (protectedValues, constants, _, body) in scopes do
         let safe value = not (List.contains value protectedValues)
         let values rows = rows |> List.forall (fun (value: Val) -> safe value.SSA)
@@ -1060,14 +1299,10 @@ let prepareOptionalEntries (input: BackEndInput) =
             | MLIROp.MemRefOp(MemRefOp.Dealloc _) -> false
             | MLIROp.MemRefOp operation -> List.contains operation memory
             | MLIROp.FuncOp(FuncConstant(result, _, _)) -> safe result
-            | MLIROp.ArithOp(ArithOp.ConstI(result, _, _))
-            | MLIROp.ArithOp(ArithOp.ConstF(result, _, _)) -> safe result
-            | MLIROp.ArithOp(ArithOp.ExtUI(result, operand, TInt _, TInt _))
-            | MLIROp.ArithOp(ArithOp.ExtSI(result, operand, TInt _, TInt _))
-            | MLIROp.ArithOp(ArithOp.TruncI(result, operand, TInt _, TInt _)) -> safe result && safe operand
-            | MLIROp.ArithOp(ArithOp.CmpI(result, _, left, right, TInt _)) -> List.forall safe [result; left; right]
+            | MLIROp.ArithOp arithOp -> mentions arithOp |> List.forall safe
+            | MLIROp.IndexOp indexOp -> mentions indexOp |> List.forall safe
             | MLIROp.FuncOp(FuncCall(results, _, arguments)) -> values (results @ arguments)
-            | MLIROp.OptionalEntryCall(_, arguments, slots, results) -> values (arguments @ results @ (slots |> List.choose _.Code))
+            | MLIROp.OptionalEntryCall(_, arguments, slots, results) -> values (arguments @ results @ slotValues slots)
             | MLIROp.FuncOp(Return arguments) -> values arguments
             | MLIROp.SCFOp(SCFOp.If(condition, _, _, result)) -> safe condition && (result |> Option.forall (fst >> safe))
             | MLIROp.SCFOp(SCFOp.Yield arguments) -> arguments |> List.forall (fst >> safe)
@@ -1163,23 +1398,394 @@ let private verifyResultRetirements (image: EnvironmentLLVM.Image)
         require (allocations.Length = expectedAllocations.Length && (allocations |> List.forall (fun row -> List.contains row expectedAllocations)))
             "Result retirement has a missing, duplicate or unaccounted lowered allocation."
 
+type private OptionalSlotExpectation =
+    | DirectSlot of ClosedCallbackCall * EnvironmentLLVM.Operand
+    | ConditionalSlot of presentCall: ClosedCallbackCall * absentCall: ClosedCallbackCall * symbol: string
+
+let private verifyConditionalSelect (fn: EnvironmentLLVM.Function) (callRow: EnvironmentLLVM.Instruction)
+        (parameter: int) (symbol: string) : EnvironmentLLVM.Instruction =
+    let selectIdx =
+        match List.tryItem parameter callRow.Operands with
+        | Some(EnvironmentLLVM.Computed idx) -> idx
+        | _ -> invalidOp "Environment artifact correspondence: Conditional optional-entry operand is not a lowered select instruction."
+    let selectRow =
+        fn.Instructions
+        |> List.tryFind (fun row -> row.Index = selectIdx)
+        |> need "Conditional optional-entry lost its lowered select instruction."
+    require
+        (selectRow.Opcode = 46 && selectRow.Index < callRow.Index
+         && selectRow.Operands = [EnvironmentLLVM.Computed(match selectRow.Operands with EnvironmentLLVM.Computed idx :: _ -> idx | _ -> -1)
+                                  EnvironmentLLVM.Global symbol
+                                  EnvironmentLLVM.NullPointer])
+        "Conditional optional-entry lowered select changed its condition, retained code symbol or null arm."
+    let selectUses =
+        fn.Instructions
+        |> List.filter (fun row -> row.Operands |> List.exists (containsOperand (EnvironmentLLVM.Computed selectIdx)))
+        |> List.map _.Index
+    require (selectUses = [callRow.Index])
+        "Conditional optional-entry lowered select result has an unaccounted use."
+    let icmpIdx =
+        match selectRow.Operands with
+        | EnvironmentLLVM.Computed idx :: _ -> idx
+        | _ -> invalidOp "Environment artifact correspondence: Conditional optional-entry select lacks its lowered tag comparison."
+    let icmpRow =
+        fn.Instructions
+        |> List.tryFind (fun row -> row.Index = icmpIdx)
+        |> need "Conditional optional-entry lost its lowered tag comparison."
+    require
+        (icmpRow.Opcode = 42 && icmpRow.Bits = 1 && icmpRow.Comparison = Some 32 && icmpRow.Index < selectRow.Index)
+        "Conditional optional-entry lowered tag comparison is not an i1 equality check against tag 1."
+    let tagOperand, cmpBits =
+        match icmpRow.Operands with
+        | [tagOp; EnvironmentLLVM.Integer(bits, 1L)]
+        | [EnvironmentLLVM.Integer(bits, 1L); tagOp] -> tagOp, bits
+        | _ -> invalidOp "Environment artifact correspondence: Conditional optional-entry lowered tag comparison does not compare against constant 1."
+    let loadIdx =
+        match tagOperand with
+        | EnvironmentLLVM.Computed idx when cmpBits = 8 -> idx
+        | EnvironmentLLVM.Computed zextIdx when cmpBits = 32 || cmpBits = 64 ->
+            let zextRow =
+                fn.Instructions
+                |> List.tryFind (fun row -> row.Index = zextIdx)
+                |> need "Conditional optional-entry lost its lowered tag zero-extension."
+            require
+                (zextRow.Opcode = 31 && zextRow.Bits = cmpBits && zextRow.Index < icmpRow.Index)
+                "Conditional optional-entry lowered tag adaptation is not an unsigned extension from i8."
+            match zextRow.Operands with
+            | [EnvironmentLLVM.Computed idx] -> idx
+            | _ -> invalidOp "Environment artifact correspondence: Conditional optional-entry tag extension lacks its lowered i8 load."
+        | _ -> invalidOp "Environment artifact correspondence: Conditional optional-entry lowered tag comparison operand is not a tag load."
+    let loadRow =
+        fn.Instructions
+        |> List.tryFind (fun row -> row.Index = loadIdx)
+        |> need "Conditional optional-entry lost its lowered i8 tag load."
+    require
+        (loadRow.Opcode = 27 && loadRow.Bits = 8 && loadRow.Alignment = 1 && loadRow.Index < icmpRow.Index)
+        "Conditional optional-entry lowered tag load changed its byte width or alignment."
+    let instructions = fn.Instructions |> List.map (fun row -> row.Index, row) |> Map.ofList
+    let blocks = fn.ControlFlow |> List.map (fun row -> row.Index, row) |> Map.ofList
+    require
+        (not fn.ControlFlow.IsEmpty
+         && blocks.ContainsKey loadRow.Block
+         && blocks.ContainsKey icmpRow.Block
+         && blocks.ContainsKey selectRow.Block
+         && blocks.ContainsKey callRow.Block)
+        "Conditional optional-entry lowered function lacks complete control-flow observation."
+    let _, _, dominators = observedDominators fn
+    let dominates (before: EnvironmentLLVM.Instruction) (after: EnvironmentLLVM.Instruction) =
+        dominators[after.Block].Contains before.Block
+        && (before.Block <> after.Block || before.Index < after.Index)
+    require (dominates loadRow icmpRow && dominates icmpRow selectRow && dominates selectRow callRow)
+        "Conditional optional-entry lowered tag load does not dominate its comparison, select and receiving call."
+    let loadedPtr =
+        match loadRow.Operands with
+        | [ operand ] -> operand
+        | _ -> invalidOp "Environment artifact correspondence: Conditional optional-entry lowered tag load lacks its single pointer operand."
+    let rec unwrapZeroGep (beforeRow: EnvironmentLLVM.Instruction) seen operand =
+        match operand with
+        | EnvironmentLLVM.Computed idx when not (Set.contains idx seen) ->
+            match instructions.TryFind idx with
+            | Some gep when gep.Opcode = 29 ->
+                match gep.Operands with
+                | basePtr :: (_ :: _ as indices)
+                    when indices |> List.forall (function EnvironmentLLVM.Integer(_, 0L) -> true | _ -> false)
+                         && dominates gep beforeRow ->
+                    unwrapZeroGep beforeRow (Set.add idx seen) basePtr
+                | _ ->
+                    invalidOp "Environment artifact correspondence: Conditional optional-entry lowered tag load reads an offset or foreign pointer."
+            | _ -> operand
+        | _ -> operand
+    let tagSource = unwrapZeroGep loadRow Set.empty loadedPtr
+    let phiRow, phiArms =
+        match tagSource with
+        | EnvironmentLLVM.Extract(EnvironmentLLVM.Computed phiIdx, [ 1 ]) ->
+            let phiRow =
+                instructions.TryFind phiIdx
+                |> need "Conditional optional-entry lost its lowered tag phi."
+            require (phiRow.Opcode = 44 && dominates phiRow loadRow && phiRow.PhiIncoming.Length = 2)
+                "Conditional optional-entry lowered tag load is not bound to a two-branch conditional phi."
+            let arms =
+                phiRow.PhiIncoming
+                |> List.map (fun incoming ->
+                    match EnvironmentLLVM.field [ 0 ] incoming.Value,
+                          EnvironmentLLVM.field [ 1 ] incoming.Value,
+                          EnvironmentLLVM.field [ 2 ] incoming.Value,
+                          EnvironmentLLVM.field [ 3; 0 ] incoming.Value,
+                          EnvironmentLLVM.field [ 4; 0 ] incoming.Value with
+                    | Some(EnvironmentLLVM.Computed alloc0),
+                      Some(EnvironmentLLVM.Computed alloc1),
+                      Some(EnvironmentLLVM.Integer(_, 0L)),
+                      Some(EnvironmentLLVM.Integer(_, 1L)),
+                      Some(EnvironmentLLVM.Integer(_, 1L)) when alloc0 = alloc1 ->
+                        incoming.Predecessor, alloc0
+                    | _ ->
+                        invalidOp "Environment artifact correspondence: Conditional optional-entry lowered tag descriptor phi lost its one-byte static extent or zero offset.")
+            phiRow, arms
+        | EnvironmentLLVM.Computed phiIdx ->
+            let phiRow =
+                instructions.TryFind phiIdx
+                |> need "Conditional optional-entry lost its lowered tag phi."
+            if phiRow.Opcode <> 44 then
+                invalidOp "Environment artifact correspondence: Conditional optional-entry lowered tag load is not bound to conditional token phi storage."
+            require (dominates phiRow loadRow && phiRow.PhiIncoming.Length = 2)
+                "Conditional optional-entry lowered tag load is not bound to a two-branch conditional phi."
+            let arms =
+                phiRow.PhiIncoming
+                |> List.map (fun incoming ->
+                    match unwrapZeroGep phiRow Set.empty incoming.Value with
+                    | EnvironmentLLVM.Computed allocIdx -> incoming.Predecessor, allocIdx
+                    | _ ->
+                        invalidOp "Environment artifact correspondence: Conditional optional-entry lowered tag phi arm lacks its lowered allocation.")
+            phiRow, arms
+        | _ ->
+            invalidOp "Environment artifact correspondence: Conditional optional-entry lowered tag load is not bound to conditional token phi storage."
+    let (pred0, alloc0), (pred1, alloc1) =
+        match phiArms with
+        | [ first; second ] -> first, second
+        | _ -> invalidOp "Environment artifact correspondence: Conditional optional-entry lowered tag phi requires two incoming arms."
+    require (pred0 <> pred1 && alloc0 <> alloc1 && blocks.ContainsKey pred0 && blocks.ContainsKey pred1)
+        "Conditional optional-entry lowered tag phi does not join two distinct branch allocations."
+    let rowOperands (row: EnvironmentLLVM.Instruction) =
+        row.Operands
+        @ (row.PhiIncoming |> List.map _.Value)
+        @ Option.toList row.CallTarget
+        @ Option.toList row.BranchCondition
+    let mentionsAny (ids: Set<int>) (row: EnvironmentLLVM.Instruction) =
+        rowOperands row
+        |> List.exists (fun op -> ids |> Set.exists (fun id -> containsOperand (EnvironmentLLVM.Computed id) op))
+    let isZeroOffsetGep (beforeRow: EnvironmentLLVM.Instruction) (ids: Set<int>) (row: EnvironmentLLVM.Instruction) =
+        row.Opcode = 29
+        && match row.Operands with
+           | basePtr :: (_ :: _ as indices) ->
+               (ids |> Set.exists (fun id -> containsOperand (EnvironmentLLVM.Computed id) basePtr))
+               && (indices |> List.forall (function EnvironmentLLVM.Integer(_, 0L) -> true | _ -> false))
+               && dominates row beforeRow
+           | _ -> false
+    let expandClosedForwarders seed canAdd =
+        let rec loop known =
+            let next =
+                fn.Instructions
+                |> List.fold (fun (acc: Set<int>) row ->
+                    if acc.Contains row.Index || not (canAdd acc row) then acc
+                    else acc.Add row.Index)
+                    known
+            if next = known then known else loop next
+        loop seed
+    let verifyBranchTagStore predBlock otherPredBlock allocIdx =
+        let allocRow =
+            instructions.TryFind allocIdx
+            |> need "Conditional optional-entry branch lost its lowered token allocation."
+        let oneByteOperand =
+            match allocRow.Operands with
+            | [ EnvironmentLLVM.Integer(bits, 1L) ] when bits = 32 || bits = 64 -> true
+            | _ -> false
+        let isTagAlloc =
+            (allocRow.Opcode = 45
+             && allocRow.Callee = Some "malloc"
+             && allocRow.CallTarget = Some(EnvironmentLLVM.Global "malloc")
+             && oneByteOperand
+             && (allocRow.CallSignature |> Option.exists (fun abi ->
+                 abi.Parameters.Length = 1 && abi.Result.Kind = 12)))
+            || (allocRow.Opcode = 26
+                && allocRow.Alignment = 1
+                && oneByteOperand
+                && (allocRow.MemoryType |> Option.exists (fun ty -> ty.Kind = 8 && ty.IntegerBits = Some 8)))
+        require isTagAlloc
+            "Conditional optional-entry branch allocation is not a one-byte token allocation."
+        let predTerminator = instructions[blocks[predBlock].Terminator]
+        require
+            (dominators[predBlock].Contains allocRow.Block
+             && (allocRow.Block <> predBlock || allocRow.Index < predTerminator.Index)
+             && not (dominators[otherPredBlock].Contains allocRow.Block))
+            "Conditional optional-entry branch allocation is not confined to its incoming branch."
+        let allocAliases =
+            expandClosedForwarders (Set.singleton allocIdx) (fun known row ->
+                row.Index <> phiRow.Index
+                && ((row.Opcode = 54 && mentionsAny known row)
+                    || isZeroOffsetGep predTerminator known row))
+        let stores =
+            fn.Instructions
+            |> List.filter (fun row ->
+                row.Opcode = 28
+                && (row.Operands |> List.tryItem 1
+                    |> Option.exists (fun target ->
+                        allocAliases |> Set.exists (fun id -> containsOperand (EnvironmentLLVM.Computed id) target))))
+        let storeRow =
+            stores
+            |> only "Conditional optional-entry branch lacks a unique tag store for its token allocation."
+        let tagByte =
+            match storeRow.Operands with
+            | [ EnvironmentLLVM.Integer(8, tag); ptrOp ]
+                when storeRow.Bits = 8 && storeRow.Alignment = 1
+                     && (tag = 0L || tag = 1L)
+                     && unwrapZeroGep storeRow Set.empty ptrOp = EnvironmentLLVM.Computed allocIdx ->
+                tag
+            | _ ->
+                invalidOp "Environment artifact correspondence: Conditional optional-entry branch store changed its byte width, alignment, tag constant or token slot."
+        require
+            (dominates allocRow storeRow
+             && dominators[predBlock].Contains storeRow.Block
+             && (storeRow.Block <> predBlock || storeRow.Index < predTerminator.Index)
+             && not (dominators[otherPredBlock].Contains storeRow.Block))
+            "Conditional optional-entry branch tag store is not ordered on its incoming branch before the merge."
+        let unaccountedAllocUses =
+            fn.Instructions
+            |> List.filter (fun row ->
+                mentionsAny allocAliases row
+                && not (allocAliases.Contains row.Index)
+                && row.Index <> phiRow.Index
+                && row.Index <> storeRow.Index)
+        require unaccountedAllocUses.IsEmpty
+            "Conditional optional-entry branch token allocation has an unaccounted write, conversion or escape."
+        tagByte
+    let tag0 = verifyBranchTagStore pred0 pred1 alloc0
+    let tag1 = verifyBranchTagStore pred1 pred0 alloc1
+    require (Set.ofList [ tag0; tag1 ] = set [ 0L; 1L ])
+        "Conditional optional-entry branch tag stores do not witness distinct Some (1) and None (0) cases."
+    let phiAliases =
+        expandClosedForwarders (Set.singleton phiRow.Index) (fun known row ->
+            (row.Opcode = 53
+             && match row.Operands with [ EnvironmentLLVM.Computed src ] -> known.Contains src | _ -> false)
+            || isZeroOffsetGep loadRow known row)
+    let unaccountedPhiUses =
+        fn.Instructions
+        |> List.filter (fun row ->
+            mentionsAny phiAliases row
+            && not (phiAliases.Contains row.Index)
+            && row.Index <> loadRow.Index)
+    require unaccountedPhiUses.IsEmpty
+        "Conditional optional-entry lowered tag phi has an unaccounted write, conversion or escape."
+    selectRow
+
 let verifyOptionalEntriesImage (image: EnvironmentLLVM.Image)
         (callbacks: ClosedCallbackPlan list) (absences: OptionalAbsencePlan list) =
-    let rows =
-        (callbacks |> List.collect (fun plan -> plan.Calls |> List.map (fun call ->
-            call, plan.ReceiverParameters, plan.ReceiverResults, EnvironmentLLVM.Global plan.Symbol)))
-        @ (absences |> List.map (fun plan ->
-            plan.Call, plan.ReceiverParameters, plan.ReceiverResults, EnvironmentLLVM.NullPointer))
-    let observed = receivingCalls image rows
-    verifyResultRetirements image observed
-        ((callbacks |> List.collect _.Retirements) @ (absences |> List.collect _.Retirements))
-    let absent = absences |> List.map (fun plan ->
-        let actual = observed[plan.Call]
-        { Absence = NodeId.value plan.Account.Quote; Invocation = NodeId.value plan.Account.Invocation
-          Import = NodeId.value plan.Account.Import; Formal = NodeId.value plan.Account.Formal
-          Hypothesis = plan.Account.Contract.Hypothesis; BitcodeSha256 = image.Sha256; DataLayout = image.DataLayout
-          Call = {plan.Call with Position = actual.Index} }) |> List.toArray
-    closedCallbackEvidence image observed callbacks, absent
+    let callbackEntries =
+        callbacks |> List.collect (fun plan ->
+            plan.Calls |> List.map (fun call ->
+                (call.Site, call.Caller, call.Receiver, call.Position, call.Parameter),
+                (plan, call)))
+    let absenceBySlot =
+        absences
+        |> List.map (fun plan ->
+            (plan.Call.Site, plan.Call.Caller, plan.Call.Receiver, plan.Call.Position, plan.Call.Parameter),
+            plan)
+    let conditionalKeys =
+        Set.intersect
+            (callbackEntries |> List.map fst |> Set.ofList)
+            (absenceBySlot |> List.map fst |> Set.ofList)
+    if conditionalKeys.IsEmpty then
+        let rows =
+            (callbacks |> List.collect (fun plan -> plan.Calls |> List.map (fun call ->
+                call, plan.ReceiverParameters, plan.ReceiverResults, EnvironmentLLVM.Global plan.Symbol)))
+            @ (absences |> List.map (fun plan ->
+                plan.Call, plan.ReceiverParameters, plan.ReceiverResults, EnvironmentLLVM.NullPointer))
+        let observed = receivingCalls image rows
+        verifyResultRetirements image observed
+            ((callbacks |> List.collect _.Retirements) @ (absences |> List.collect _.Retirements))
+        let absent = absences |> List.map (fun plan ->
+            let actual = observed[plan.Call]
+            { Absence = NodeId.value plan.Account.Quote; Invocation = NodeId.value plan.Account.Invocation
+              Import = NodeId.value plan.Account.Import; Formal = NodeId.value plan.Account.Formal
+              Hypothesis = plan.Account.Contract.Hypothesis; BitcodeSha256 = image.Sha256; DataLayout = image.DataLayout
+              Call = {plan.Call with Position = actual.Index} }) |> List.toArray
+        closedCallbackEvidence image observed observed callbacks, absent
+    else
+        let exact expected (actual: EnvironmentLLVM.MemoryType) =
+            match expected with
+            | TFunc _ -> actual.Kind = 12
+            | TInt(IntWidth bits) when bits = 32 || bits = 64 -> actual.Kind = 8 && actual.IntegerBits = Some bits
+            | _ -> false
+        let conditionalRows =
+            conditionalKeys |> Set.toList |> List.map (fun key ->
+                let cbPlan, cbCall =
+                    callbackEntries |> List.filter (fst >> (=) key) |> List.map snd
+                    |> only "Conditional optional-entry slot has duplicate callback plans."
+                let absPlan =
+                    absenceBySlot |> List.filter (fst >> (=) key) |> List.map snd
+                    |> only "Conditional optional-entry slot has duplicate absence plans."
+                require
+                    (cbCall.OptionalConversion.IsSome && absPlan.Call.OptionalConversion.IsSome
+                     && cbCall.Arity = absPlan.Call.Arity
+                     && cbPlan.ReceiverParameters = absPlan.ReceiverParameters
+                     && cbPlan.ReceiverResults = absPlan.ReceiverResults)
+                    "Conditional optional-entry paired plans disagree on arity or receiver signature."
+                cbCall, cbPlan.ReceiverParameters, cbPlan.ReceiverResults, ConditionalSlot(cbCall, absPlan.Call, cbPlan.Symbol))
+        let directCallbackRows =
+            callbackEntries
+            |> List.filter (fun (key, _) -> not (conditionalKeys.Contains key))
+            |> List.map (fun (_, (plan, call)) ->
+                call, plan.ReceiverParameters, plan.ReceiverResults, DirectSlot(call, EnvironmentLLVM.Global plan.Symbol))
+        let directAbsenceRows =
+            absenceBySlot
+            |> List.filter (fun (key, _) -> not (conditionalKeys.Contains key))
+            |> List.map (fun (_, plan) ->
+                plan.Call, plan.ReceiverParameters, plan.ReceiverResults, DirectSlot(plan.Call, EnvironmentLLVM.NullPointer))
+        let slotRows = conditionalRows @ directCallbackRows @ directAbsenceRows
+        let groups = slotRows |> List.groupBy (fun (call, _, _, _) -> call.Caller, call.Receiver)
+        let receivers = groups |> List.map (fst >> snd) |> Set.ofList
+        let actualGroups =
+            image.Functions |> List.collect (fun fn ->
+                fn.Instructions |> List.choose (fun row ->
+                    match row.Opcode, row.Callee with
+                    | 45, Some receiver when receivers.Contains receiver -> Some((fn.Symbol, receiver), row)
+                    | _ -> None))
+            |> List.groupBy fst |> List.map (fun (key, rows) -> key, List.map snd rows) |> Map.ofList
+        require (Set.ofList (List.map fst groups) = Set.ofSeq actualGroups.Keys)
+            "Native entry complete receiving-call caller inventory changed."
+        let observedPairs, codeUsePairs =
+            groups |> List.collect (fun ((caller, receiver), slots) ->
+                let fn = image.Functions |> List.filter (fun fn -> fn.Symbol = caller) |> only "Native entry lost its exact lowered caller."
+                let first, parameters, results, _ = List.head slots
+                require (slots |> List.forall (fun (call, actualParameters, actualResults, _) ->
+                    call.Arity = first.Arity && actualParameters = parameters && actualResults = results))
+                    "Native entry typed receiving-call signatures disagree."
+                let expected = slots |> List.groupBy (fun (call, _, _, _) -> call.Site, call.Position) |> List.sortBy (fst >> snd)
+                require ((expected |> List.map (fst >> snd) |> Set.ofList).Count = expected.Length)
+                    "Native entry typed receiving-call positions are duplicated."
+                let actual = Map.find (caller, receiver) actualGroups |> List.sortBy _.Index
+                require (actual.Length = expected.Length) "Native entry complete receiving-call inventory changed."
+                List.zip expected actual |> List.collect (fun ((_, slots), row) ->
+                    let source, _, _, _ = List.head slots
+                    require ((slots |> List.map (fun (call, _, _, _) -> call.Parameter) |> Set.ofList).Count = slots.Length)
+                        "Native entry typed receiving-call ordinals are duplicated."
+                    require (slots |> List.forall (fun (call, _, _, _) -> call.Parameter >= 0 && call.Parameter < call.Arity))
+                        "Native entry typed receiving-call ordinal is out of range."
+                    require (row.CallTarget = Some(EnvironmentLLVM.Global receiver) && row.Operands.Length = source.Arity)
+                        "Native entry changed its exact direct receiving target or arity."
+                    require (match row.CallSignature with
+                             | Some signature -> signature.CallingConvention = 0u && not signature.Variadic
+                                                 && signature.Parameters.Length = parameters.Length
+                                                 && List.forall2 exact parameters signature.Parameters
+                                                 && (match results with
+                                                     | [] -> signature.Result.Kind = 0
+                                                     | [result] -> exact result signature.Result
+                                                     | _ -> false)
+                             | None -> false)
+                        "Native entry lowered receiving call changed its complete CDecl signature."
+                    slots |> List.collect (fun (call, _, _, expectation) ->
+                        match expectation with
+                        | DirectSlot(directCall, operand) ->
+                            require (List.tryItem directCall.Parameter row.Operands = Some operand)
+                                (match operand with
+                                 | EnvironmentLLVM.NullPointer -> "Optional absence native operand is not direct null at its exact receiving ordinal."
+                                 | _ -> "Closed callback lowered receiving operand changed its original code identity or ordinal.")
+                            [(directCall, row), Some(directCall, row)]
+                        | ConditionalSlot(presentCall, absentCall, symbol) ->
+                            let selectRow = verifyConditionalSelect fn row call.Parameter symbol
+                            [(presentCall, row), Some(presentCall, selectRow)
+                             (absentCall, row), None])))
+            |> List.unzip
+        let observed = Map.ofList observedPairs
+        let codeUses = codeUsePairs |> List.choose id |> Map.ofList
+        verifyResultRetirements image observed
+            ((callbacks |> List.collect _.Retirements) @ (absences |> List.collect _.Retirements))
+        let absent = absences |> List.map (fun plan ->
+            let actual = observed[plan.Call]
+            { Absence = NodeId.value plan.Account.Quote; Invocation = NodeId.value plan.Account.Invocation
+              Import = NodeId.value plan.Account.Import; Formal = NodeId.value plan.Account.Formal
+              Hypothesis = plan.Account.Contract.Hypothesis; BitcodeSha256 = image.Sha256; DataLayout = image.DataLayout
+              Call = {plan.Call with Position = actual.Index} }) |> List.toArray
+        closedCallbackEvidence image observed codeUses callbacks, absent
 
 let verifyClosedCallbackImage image plans = verifyOptionalEntriesImage image plans [] |> fst
 let verifyOptionalAbsenceImage image plans = verifyOptionalEntriesImage image [] plans |> snd

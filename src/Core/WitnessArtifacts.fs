@@ -522,9 +522,17 @@ let private consumedClaims (catalog: Catalog) =
                              && Set.isSubset (Set.ofList support) call.Participants ->
                         match List.tryItem model.Parameter call.Arguments with
                         | Some operand ->
-                            BoundaryAbi.optionalEntryConversionAt revision call model.Parameter operand
-                            |> Result.bind (fun (_, selected, _) ->
-                                if selected <> info then fail "optional entry consumption changed its current claim"
+                            let currentConversion =
+                                match operand.OptionalEntry with
+                                | Some (BoundaryOptionalEntryChoice.Conditional _) ->
+                                    BoundaryAbi.optionalEntryConditionalAt revision call model.Parameter operand
+                                    |> Result.map (fun (_, _, _, _, (_, selected, actualModel), _) -> selected, actualModel)
+                                | _ ->
+                                    BoundaryAbi.optionalEntryConversionAt revision call model.Parameter operand
+                                    |> Result.map (fun (_, selected, actualModel) -> selected, actualModel)
+                            currentConversion
+                            |> Result.bind (fun (selected, actualModel) ->
+                                if selected <> info || actualModel <> model then fail "optional entry consumption changed its current claim"
                                 else
                                     OptionalEntryArgumentProof.project model
                                     |> Result.map (fun projection ->
@@ -555,9 +563,17 @@ let private consumedClaims (catalog: Catalog) =
                                                    && Set.isSubset (Set.ofList support) call.Participants ->
                         match List.tryItem model.Parameter call.Arguments with
                         | Some operand ->
-                            BoundaryAbi.optionalEntryAbsenceConversionAt revision call model.Parameter operand
-                            |> Result.bind (fun (_, selected, _, absence) ->
-                                if selected <> info then fail "optional absence consumption changed its current claim"
+                            let currentAbsence =
+                                match operand.OptionalEntry with
+                                | Some (BoundaryOptionalEntryChoice.Conditional _) ->
+                                    BoundaryAbi.optionalEntryConditionalAt revision call model.Parameter operand
+                                    |> Result.map (fun (_, _, _, _, _, (_, selected, actualModel, absence)) -> selected, actualModel, absence)
+                                | _ ->
+                                    BoundaryAbi.optionalEntryAbsenceConversionAt revision call model.Parameter operand
+                                    |> Result.map (fun (_, selected, actualModel, absence) -> selected, actualModel, absence)
+                            currentAbsence
+                            |> Result.bind (fun (selected, actualModel, absence) ->
+                                if selected <> info || actualModel <> model then fail "optional absence consumption changed its current claim"
                                 else OptionalEntryArgumentProof.projectAbsence model |> Result.map (fun projection ->
                                     let hypothesis = absence.Contract.Hypothesis
                                     { Identity = info.Id

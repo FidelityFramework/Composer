@@ -19,7 +19,7 @@ let internal validateEntryArguments (revision: Revision) =
                 | None -> Ok()
                 | Some (BoundaryOptionalEntryChoice.Direct selected) when selected.CaseOrdinal = 0 -> BoundaryAbi.optionalEntryAbsenceConversionAt revision call ordinal operand |> Result.map ignore
                 | Some (BoundaryOptionalEntryChoice.Direct _) -> BoundaryAbi.optionalEntryConversionAt revision call ordinal operand |> Result.map ignore
-                | Some (BoundaryOptionalEntryChoice.Conditional _) -> Error "Conditional optional-entry conversion requires source-authored assigned tag projection and both arm conversions.")) state) (Ok())
+                | Some (BoundaryOptionalEntryChoice.Conditional _) -> BoundaryAbi.optionalEntryConditionalAt revision call ordinal operand |> Result.map ignore)) state) (Ok())
 
 /// The selected backend's finite writable ABI profiles. Source ordinals and
 /// adaptation authority remain in the current declaration and call accounts.

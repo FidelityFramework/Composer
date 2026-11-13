@@ -111,14 +111,25 @@ let internal validateOptionalEntryConversionClaims (input: BackEndInput) (source
                      | [evidence, outcome] -> outcome.Verdict = "sat" && outcome.Source = info.Source
                                               && evidence.Invocation = source.Evidence.Invocation
                      | _ -> false) "Optional entry source-plan unique same-anchor SAT premise is absent"
-        let candidatesAt site ordinal claim case =
+        let candidatesAt conditional site ordinal claim case =
             definitions |> List.collect (fun (caller, body) ->
                 body |> List.indexed |> List.choose (fun (position, operation) ->
                     match operation with
                     | OptionalEntryCall(actualSite, arguments, slots, _) when actualSite = site ->
                         match slots |> List.filter (fun slot -> slot.Ordinal = ordinal) with
-                        | [slot] when slot.Claim = claim && slot.CaseOrdinal = case
-                                      && slot.Code.IsSome = (case = 1) -> Some(caller, position, arguments.Length)
+                        | [slot] ->
+                            match conditional, slot.Choice with
+                            | false, OptionalEntrySlotChoice.Direct arm when
+                                arm.Claim = claim && arm.CaseOrdinal = case && arm.Code.IsSome = (case = 1) ->
+                                Some(caller, position, arguments.Length)
+                            | true, OptionalEntrySlotChoice.Conditional(_, _, whenTrue, whenFalse) ->
+                                let matching =
+                                    [whenTrue; whenFalse]
+                                    |> List.filter (fun arm ->
+                                        arm.Claim = claim && arm.CaseOrdinal = case && arm.Code.IsSome = (case = 1))
+                                if matching.Length = 1 then Some(caller, position, arguments.Length)
+                                else None
+                            | _ -> None
                         | _ -> None
                     | _ -> None))
         for info in required |> List.filter (fun info -> match info.Body with ObligationBody.OptionalEntryArgumentConversion _ -> true | _ -> false) do
@@ -126,7 +137,15 @@ let internal validateOptionalEntryConversionClaims (input: BackEndInput) (source
             let model = match info.Body with ObligationBody.OptionalEntryArgumentConversion model -> model | _ -> invalidOp "Not an optional plan"
             let call = revision.Emission.Boundary.Calls.TryFind model.Call |> Option.defaultWith (fun () -> invalidOp (at "the original call is absent"))
             let operand = List.tryItem model.Parameter call.Arguments |> Option.defaultWith (fun () -> invalidOp (at "the original receiver ordinal is absent"))
-            let selected, claim, actualModel = BoundaryAbi.optionalEntryConversionAt revision call model.Parameter operand |> need
+            let isConditional, selected, claim, actualModel, pairedAbsenceClaim =
+                match operand.OptionalEntry with
+                | Some (BoundaryOptionalEntryChoice.Conditional _) ->
+                    let _, _, _, _, (presentSelected, presentClaim, presentModel), (_, absentClaim, _, _) =
+                        BoundaryAbi.optionalEntryConditionalAt revision call model.Parameter operand |> need
+                    true, presentSelected, presentClaim, presentModel, Some absentClaim
+                | _ ->
+                    let selected, claim, actualModel = BoundaryAbi.optionalEntryConversionAt revision call model.Parameter operand |> need
+                    false, selected, claim, actualModel, None
             require (claim = info && actualModel = model) (at "the current per-use source plan changed")
             sourceOutcomes info
             let formation, invocation, symbol, row =
@@ -134,7 +153,7 @@ let internal validateOptionalEntryConversionClaims (input: BackEndInput) (source
                 |> only (at "there is not exactly one claim-bound Some callback row")
             let imported = revision.Emission.Boundary.Imports[call.Import]
             let _, expectedSymbol, _ = Alex.Patterns.FunctionPointerPatterns.closedFunctionAddress revision model.Formation |> need
-            let candidates = candidatesAt model.Call model.Parameter selected.Obligation model.SourceCase
+            let candidates = candidatesAt isConditional model.Call model.Parameter selected.Obligation model.SourceCase
             let caller, position, arity = candidates |> only (at "the exact typed intent is absent or duplicated")
             require (formation = model.Formation && invocation = model.Invocation && symbol = expectedSymbol
                      && row.Site = model.Call && row.Caller = caller && row.Receiver = imported.Symbol
@@ -144,26 +163,58 @@ let internal validateOptionalEntryConversionClaims (input: BackEndInput) (source
             require (rows |> List.forall (fun (_, _, _, row) ->
                 row.Site <> model.Call || row.Parameter <> model.Parameter || row.OptionalConversion.IsSome))
                 (at "a plain callback row occupies the optional call site")
-            require (absenceRows |> List.forall (fun (_, _, row) ->
-                row.Site <> model.Call || row.Parameter <> model.Parameter)) (at "an absence row occupies a Some conversion")
+            match pairedAbsenceClaim with
+            | None ->
+                require (absenceRows |> List.forall (fun (_, _, row) ->
+                    row.Site <> model.Call || row.Parameter <> model.Parameter)) (at "an absence row occupies a Some conversion")
+            | Some absentClaim ->
+                let paired =
+                    absenceRows |> List.filter (fun (_, _, other) ->
+                        other.Site = model.Call && other.Parameter = model.Parameter)
+                    |> only (at "conditional Some conversion lacks its paired absence row")
+                let _, _, absentRow = paired
+                require (absentRow.Caller = row.Caller && absentRow.Receiver = row.Receiver
+                         && absentRow.Position = row.Position && absentRow.Arity = row.Arity
+                         && absentRow.OptionalConversion = Some(0, absentClaim.Id))
+                    (at "conditional Some conversion disagrees with its paired absence row")
         for info in required |> List.filter (fun info -> match info.Body with ObligationBody.OptionalEntryAbsenceArgumentConversion _ -> true | _ -> false) do
             let at reason = sprintf "Optional absence conversion '%s' remains target-pending: %s" info.Id reason
             let model = match info.Body with ObligationBody.OptionalEntryAbsenceArgumentConversion model -> model | _ -> invalidOp "Not an absence plan"
             let call = revision.Emission.Boundary.Calls.TryFind model.Call |> Option.defaultWith (fun () -> invalidOp (at "the original call is absent"))
             let operand = List.tryItem model.Parameter call.Arguments |> Option.defaultWith (fun () -> invalidOp (at "the original receiver ordinal is absent"))
-            let selected, claim, actualModel, account = BoundaryAbi.optionalEntryAbsenceConversionAt revision call model.Parameter operand |> need
+            let isConditional, selected, claim, actualModel, account, pairedPresentClaim =
+                match operand.OptionalEntry with
+                | Some (BoundaryOptionalEntryChoice.Conditional _) ->
+                    let _, _, _, _, (_, presentClaim, _), (absentSelected, absentClaim, absentModel, absence) =
+                        BoundaryAbi.optionalEntryConditionalAt revision call model.Parameter operand |> need
+                    true, absentSelected, absentClaim, absentModel, absence, Some presentClaim
+                | _ ->
+                    let selected, claim, actualModel, account = BoundaryAbi.optionalEntryAbsenceConversionAt revision call model.Parameter operand |> need
+                    false, selected, claim, actualModel, account, None
             require (claim = info && actualModel = model) (at "the current per-use source plan changed")
             sourceOutcomes info
             let absence, invocation, row = absenceRows |> List.filter (fun (_, _, row) -> row.OptionalConversion = Some(0, info.Id))
                                            |> only (at "there is not exactly one claim-bound absence row")
-            let caller, position, arity = candidatesAt model.Call model.Parameter selected.Obligation 0 |> only (at "the exact typed intent is absent or duplicated")
+            let caller, position, arity = candidatesAt isConditional model.Call model.Parameter selected.Obligation 0 |> only (at "the exact typed intent is absent or duplicated")
             require (absence = model.Absence && invocation = account.Invocation
                      && row.Site = model.Call && row.Caller = caller && row.Receiver = revision.Emission.Boundary.Imports[call.Import].Symbol
                      && row.Position = position && row.Parameter = model.Parameter && row.Arity = arity
                      && arity = call.Arguments.Length && row.OptionalConversion = Some(0, info.Id))
                 (at "the absence row changed its exact account, call, position, ordinal, arity or case")
-            require (rows |> List.forall (fun (_, _, _, row) -> row.Site <> model.Call || row.Parameter <> model.Parameter))
-                (at "a callback row occupies an absence conversion")
+            match pairedPresentClaim with
+            | None ->
+                require (rows |> List.forall (fun (_, _, _, row) -> row.Site <> model.Call || row.Parameter <> model.Parameter))
+                    (at "a callback row occupies an absence conversion")
+            | Some presentClaim ->
+                let paired =
+                    optionalRows |> List.filter (fun (_, _, _, other) ->
+                        other.Site = model.Call && other.Parameter = model.Parameter)
+                    |> only (at "conditional absence conversion lacks its paired Some callback row")
+                let _, _, _, presentRow = paired
+                require (presentRow.Caller = row.Caller && presentRow.Receiver = row.Receiver
+                         && presentRow.Position = row.Position && presentRow.Arity = row.Arity
+                         && presentRow.OptionalConversion = Some(1, presentClaim.Id))
+                    (at "conditional absence conversion disagrees with its paired Some callback row")
         for _, _, _, row in optionalRows do
             let _, anchor = row.OptionalConversion.Value
             require ((required |> List.filter (fun info -> info.Id = anchor && match info.Body with ObligationBody.OptionalEntryArgumentConversion _ -> true | _ -> false)).Length = 1)
@@ -187,6 +238,22 @@ let internal validateOptionalEntryObservedClaims (source: SourceProofReceipt)
     try
         let requiredOptional = source.Obligations |> List.filter (fun info ->
             match info.Body with ObligationBody.OptionalEntryArgumentConversion _ -> true | _ -> false)
+        let conditionalPairs =
+            requiredOptional
+            |> List.choose (fun info ->
+                match info.Body with
+                | ObligationBody.OptionalEntryArgumentConversion model ->
+                    match source.Revision.Emission.Boundary.Calls.TryFind model.Call
+                          |> Option.bind (fun call ->
+                              List.tryItem model.Parameter call.Arguments
+                              |> Option.map (fun operand -> call, operand)) with
+                    | Some(call, ({ OptionalEntry = Some(BoundaryOptionalEntryChoice.Conditional _) } as operand)) ->
+                        let _, _, _, _, (_, presentClaim, _), (_, absentClaim, _, _) =
+                            BoundaryAbi.optionalEntryConditionalAt source.Revision call model.Parameter operand |> need
+                        Some((model.Call, model.Parameter), (presentClaim.Id, absentClaim.Id))
+                    | _ -> None
+                | _ -> None)
+            |> Map.ofList
         for info in requiredOptional do
             let formation, invocation, symbol, expected =
                 typedRows |> List.filter (fun (_, _, _, row) -> row.OptionalConversion |> Option.exists (fun (_, anchor) -> anchor = info.Id))
@@ -212,6 +279,16 @@ let internal validateOptionalEntryObservedClaims (source: SourceProofReceipt)
             require (observedRows |> List.forall (fun callback -> callback.Calls |> Array.forall (fun row ->
                 row.Site <> expected.Site || row.Parameter <> expected.Parameter || row.OptionalConversion.IsSome)))
                 "A plain observed callback row occupies an optional conversion call site"
+            conditionalPairs.TryFind(expected.Site, expected.Parameter) |> Option.iter (fun (presentId, absentId) ->
+                let paired =
+                    observedAbsences |> List.filter (fun absence ->
+                        absence.Call.Site = expected.Site && absence.Call.Parameter = expected.Parameter)
+                    |> only "Observed conditional Some conversion lacks its paired absence row"
+                require (presentId = info.Id
+                         && paired.Call.Caller = actual.Caller && paired.Call.Receiver = actual.Receiver
+                         && paired.Call.Position = actual.Position && paired.Call.Arity = actual.Arity
+                         && paired.Call.OptionalConversion = Some(0, absentId))
+                    "Observed conditional Some conversion disagrees with its paired absence row")
         for callback in observedRows do
             for row in callback.Calls do
                 row.OptionalConversion |> Option.iter (fun (_, anchor) ->
@@ -230,16 +307,29 @@ let internal validateOptionalEntryObservedClaims (source: SourceProofReceipt)
                      && actual.Call = {expected with Position = fresh.Call.Position}
                      && actual = fresh && not (String.IsNullOrWhiteSpace actual.BitcodeSha256))
                 "Optional absence observed conversion changed its exact account, claim, call, ordinal or case"
-            require (observedRows |> List.forall (fun callback -> callback.Calls |> Array.forall (fun row ->
-                row.Site <> expected.Site || row.Parameter <> expected.Parameter)))
-                "An observed callback row occupies an absence conversion call site"
+            match conditionalPairs.TryFind(expected.Site, expected.Parameter) with
+            | None ->
+                require (observedRows |> List.forall (fun callback -> callback.Calls |> Array.forall (fun row ->
+                    row.Site <> expected.Site || row.Parameter <> expected.Parameter)))
+                    "An observed callback row occupies an absence conversion call site"
+            | Some(presentId, absentId) ->
+                let paired =
+                    observedRows |> List.collect (fun callback -> callback.Calls |> Array.toList)
+                    |> List.filter (fun row -> row.Site = expected.Site && row.Parameter = expected.Parameter)
+                    |> only "Observed conditional absence conversion lacks its paired callback row"
+                require (absentId = info.Id
+                         && paired.Caller = actual.Call.Caller && paired.Receiver = actual.Call.Receiver
+                         && paired.Position = actual.Call.Position && paired.Arity = actual.Call.Arity
+                         && paired.OptionalConversion = Some(1, presentId))
+                    "Observed conditional absence conversion disagrees with its paired callback row"
         for actual in observedAbsences do
             require (match actual.Call.OptionalConversion with
                      | Some(0, anchor) -> (requiredAbsence |> List.filter (fun info -> info.Id = anchor)).Length = 1
                      | _ -> false) "Observed absence row has no unique current absence source-plan claim"
         for _, _, _, row in typedRows do
-            require (observedAbsences |> List.forall (fun absence -> absence.Call.Site <> row.Site || absence.Call.Parameter <> row.Parameter))
-                "An observed absence row occupies a Some conversion call site"
+            if not (conditionalPairs.ContainsKey(row.Site, row.Parameter)) then
+                require (observedAbsences |> List.forall (fun absence -> absence.Call.Site <> row.Site || absence.Call.Parameter <> row.Parameter))
+                    "An observed absence row occupies a Some conversion call site"
         Ok ()
     with error -> Error error.Message
 
@@ -490,8 +580,10 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         snapshot |> Option.iter (EnvironmentArtifacts.snapshotMemory >> List.iter expectedMemory.Add)
         writableBuffer |> Option.iter (EnvironmentArtifacts.writableBufferMemory >> List.iter expectedMemory.Add)
         checkedText |> Option.iter (EnvironmentArtifacts.checkedTextMemory >> List.iter expectedMemory.Add)
-        closedCallbacks |> List.collect EnvironmentArtifacts.closedCallbackMemory |> List.distinct |> List.iter expectedMemory.Add
-        optionalAbsences |> List.collect EnvironmentArtifacts.optionalAbsenceMemory |> List.distinct |> List.iter expectedMemory.Add
+        ((closedCallbacks |> List.collect EnvironmentArtifacts.closedCallbackMemory)
+         @ (optionalAbsences |> List.collect EnvironmentArtifacts.optionalAbsenceMemory))
+        |> List.distinct
+        |> List.iter expectedMemory.Add
         let actualMemory=all |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
         let remaining=ResizeArray<MemRefOp>(expectedMemory)
         for operation in actualMemory do
@@ -1718,7 +1810,17 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
             elif plan.CheckedText.IsSome then
                 {receipt with Scope="Linux AMD64 ELF local checked byte snapshots and native value-option outcomes; current source/typed/linker-input allocation, copy, independent scan-bound and tag/payload correspondence, named trusted RFC3629 validator, and complete selected-section byte accounting; no instruction-equivalence theorem or durable reuse"}
             elif not plan.OptionalAbsences.IsEmpty then
-                {receipt with Scope="Linux AMD64 ELF optional native entries; exact per-use source and MLIR receipts, independent absence promises and direct native-null receiving operands, with current linker-input correspondence and complete selected-section byte accounting; no foreign functionhood or durable reuse"}
+                let conditionalOptional =
+                    let presentSites =
+                        EnvironmentArtifacts.closedCallbackCalls plan.ClosedCallbacks
+                        |> List.map (fun (_, _, _, call) -> call.Site, call.Parameter)
+                        |> Set.ofList
+                    EnvironmentArtifacts.optionalAbsenceCalls plan.OptionalAbsences
+                    |> List.exists (fun (_, _, call) -> presentSites.Contains(call.Site, call.Parameter))
+                if conditionalOptional then
+                    {receipt with Scope="Linux AMD64 ELF conditional optional native entries; exact per-use source and MLIR receipts, paired closed-callback and independent absence promises, and tag-selected code-or-null receiving operands, with current linker-input correspondence and complete selected-section byte accounting; no foreign functionhood or durable reuse"}
+                else
+                    {receipt with Scope="Linux AMD64 ELF optional native entries; exact per-use source and MLIR receipts, independent absence promises and direct native-null receiving operands, with current linker-input correspondence and complete selected-section byte accounting; no foreign functionhood or durable reuse"}
             elif plan.Snapshot |> Option.bind EnvironmentArtifacts.snapshotDynamicFacts |> Option.isSome then
                 {receipt with Scope="Linux AMD64 ELF dynamic zero-created source and independent same-activation byte snapshot; observed selected-count, initialization/copy/write control correspondence and conditional Rocq bounds, with complete selected-section byte accounting; no execution-equivalence theorem"}
             elif plan.WritableBuffer.IsSome then

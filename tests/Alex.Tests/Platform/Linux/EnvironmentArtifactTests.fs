@@ -468,7 +468,8 @@ let ``conditional optional native entry refuses without assigned tag projection`
   let operand = {call.Arguments.Head with OptionalEntry = Some (BoundaryOptionalEntryChoice.Conditional(NodeId 90008, NodeId 90009, present, absent))}
   let changed = {graph with Emission={graph.Emission with Boundary={boundary with Calls=boundary.Calls.Add(call.Site, {call with Arguments=[operand]})}}}
   let input = {original with Catalog=Some {catalog with Scope=Alex.Correspondence.beginWholeGraphWitness changed}}
-  let reason = "Conditional optional-entry conversion requires source-authored assigned tag projection and both arm conversions."
+  let (NodeId siteId) = call.Site
+  let reason = sprintf "Conditional optional-entry conversion at boundary call %d operand 0 requires source-authored assigned tag projection and both arm conversions." siteId
   let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareClosedCallbacks input |> ignore)
   Assert.Equal(reason, refusal.Message)
   match BackEnd.LLVM.BoundaryAdmission.validate input (entryConsumerContext ()) with

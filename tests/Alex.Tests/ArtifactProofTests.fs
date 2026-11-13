@@ -2108,7 +2108,7 @@ let ``optional result retains its source lifetime exact helper join and complete
 
     if present then
         let code = input.Operations |> OperationStructure.flatten |> List.choose (function
-            | OptionalEntryCall(_, _, [slot], _) -> slot.Code
+            | OptionalEntryCall(_, _, [{Choice = OptionalEntrySlotChoice.Direct arm}], _) -> arm.Code
             | _ -> None) |> Assert.Single
         for wrongSlot in [true; false] do
             let rec alter operation =
@@ -2118,7 +2118,15 @@ let ``optional result retains its source lifetime exact helper join and complete
                 | MLIROp.NoUnwindFunction(FuncDef(name, parameters, results, body, visibility)) ->
                     MLIROp.NoUnwindFunction(FuncDef(name, parameters, results, List.map alter body, visibility))
                 | OptionalEntryCall(site, arguments, slots, results) when wrongSlot ->
-                    OptionalEntryCall(site, arguments, slots |> List.map (fun slot -> {slot with Code = Some {code with SSA = V(-904, 0)}}), results)
+                    OptionalEntryCall(
+                        site,
+                        arguments,
+                        slots |> List.map (fun slot ->
+                            match slot.Choice with
+                            | OptionalEntrySlotChoice.Direct arm ->
+                                { slot with Choice = OptionalEntrySlotChoice.Direct { arm with Code = Some { code with SSA = V(-904, 0) } } }
+                            | _ -> slot),
+                        results)
                 | MLIROp.FuncOp(FuncConstant(ssa, symbol, signature)) when not wrongSlot && ssa = code.SSA ->
                     MLIROp.FuncOp(FuncConstant(ssa, symbol + "_lookalike", signature))
                 | operation -> operation
@@ -2650,7 +2658,8 @@ let ``optional Some renderer retains the source Option and materializes only its
             | _ -> None) |> Assert.Single
     let arguments, slots = operation
     let slot = Assert.Single slots
-    Assert.NotEqual(arguments[slot.Ordinal].Type, slot.Code.Value.Type)
+    let directArm = match slot.Choice with OptionalEntrySlotChoice.Direct arm -> arm | other -> failwithf "Expected direct choice: %A" other
+    Assert.NotEqual(arguments[slot.Ordinal].Type, directArm.Code.Value.Type)
     let text = BackEnd.LLVM.Lowering.renderTargetModule (optionalTargetContext ()) input input.Operations |> good
     Assert.Contains("builtin.unrealized_conversion_cast", text)
     Assert.Contains("llvm.call @consume_callback", text)
@@ -2666,7 +2675,11 @@ let ``optional Some renderer refuses a shifted ordinal or flipped case intent`` 
         input.Operations |> OperationStructure.flatten |> List.choose (function
             | OptionalEntryCall(site, arguments, slots, results) ->
                 Some(OptionalEntryCall(site, arguments, slots |> List.map (fun slot ->
-                    if case then {slot with CaseOrdinal = 0} else {slot with Ordinal = slot.Ordinal + 1}), results))
+                    if case then
+                        match slot.Choice with
+                        | OptionalEntrySlotChoice.Direct arm -> { slot with Choice = OptionalEntrySlotChoice.Direct { arm with CaseOrdinal = 0 } }
+                        | _ -> slot
+                    else { slot with Ordinal = slot.Ordinal + 1 }), results))
             | _ -> None)
     match BackEnd.LLVM.Lowering.renderTargetModule (optionalTargetContext ()) input changed with
     | Error reason -> Assert.Contains("intent differs from its original witnessed operation", reason)
@@ -2680,7 +2693,11 @@ let ``optional Some renderer checks code presence against the current case and b
     let operations = input.Operations |> OperationStructure.flatten |> List.choose (function
         | OptionalEntryCall(site, arguments, slots, results) ->
             Some(OptionalEntryCall(site, arguments, slots |> List.map (fun slot ->
-                if flipCase then {slot with CaseOrdinal = 0} else {slot with Code = None}), results))
+                match slot.Choice with
+                | OptionalEntrySlotChoice.Direct arm ->
+                    let changedArm = if flipCase then { arm with CaseOrdinal = 0 } else { arm with Code = None }
+                    { slot with Choice = OptionalEntrySlotChoice.Direct changedArm }
+                | _ -> slot), results))
         | _ -> None)
     let operation = Assert.Single operations
     // Isolate the production leaf guard. Full target admission also compares
@@ -2785,8 +2802,9 @@ let ``optional None source plan retains neutral Option intent and independent co
         input.Operations |> OperationStructure.flatten |> List.choose (function
             | OptionalEntryCall(_, [actual], [slot], _) -> Some(actual, slot)
             | _ -> None) |> Assert.Single
-    Assert.Equal(0, slot.CaseOrdinal)
-    Assert.True(slot.Code.IsNone)
+    let directArm = match slot.Choice with OptionalEntrySlotChoice.Direct arm -> arm | other -> failwithf "Expected direct choice: %A" other
+    Assert.Equal(0, directArm.CaseOrdinal)
+    Assert.True(directArm.Code.IsNone)
     Assert.Equal(NeedsTargetRealization, input.Text)
     Assert.Equal(Alex.CodeGeneration.TypeMapping.valueTypeAt revision model.Actual, actual.Type)
     let text = BackEnd.LLVM.Lowering.renderTargetModule (optionalTargetContext ()) input input.Operations |> good
@@ -2856,12 +2874,16 @@ let ``optional None tag token account refuses a changed tag duplicate store or e
 let ``optional None renderer refuses code or a flipped case on its absence body`` flipCase =
     let input, _ = witnessedOptionalNone.Value
     let some, _ = witnessedOptionalSome.Value
-    let code = some.Operations |> OperationStructure.flatten |> List.choose (function OptionalEntryCall(_, _, [slot], _) -> slot.Code | _ -> None) |> Assert.Single
+    let code = some.Operations |> OperationStructure.flatten |> List.choose (function OptionalEntryCall(_, _, [{Choice = OptionalEntrySlotChoice.Direct arm}], _) -> arm.Code | _ -> None) |> Assert.Single
     let operation =
         input.Operations |> OperationStructure.flatten |> List.choose (function
             | OptionalEntryCall(site, arguments, slots, results) ->
                 Some(OptionalEntryCall(site, arguments, slots |> List.map (fun slot ->
-                    if flipCase then {slot with CaseOrdinal = 1} else {slot with Code = Some code}), results))
+                    match slot.Choice with
+                    | OptionalEntrySlotChoice.Direct arm ->
+                        let changedArm = if flipCase then { arm with CaseOrdinal = 1 } else { arm with Code = Some code }
+                        { slot with Choice = OptionalEntrySlotChoice.Direct changedArm }
+                    | _ -> slot), results))
             | _ -> None) |> Assert.Single
     let changed = {input with Operations = [operation]}
     let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.Lowering.optionalEntryRenderer (optionalTargetContext ()) changed operation |> ignore)
@@ -3270,7 +3292,7 @@ let ``mixed optional shared token inventory refuses duplicate store escape or cr
     let tag, view, index = V(construction, 1), V(construction, 2), V(construction, 3)
     let rewrite = function
         | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) ->
-            let tokens = body |> List.choose (function OptionalEntryCall(_, arguments, [slot], _) when slot.CaseOrdinal = 0 -> Some arguments[slot.Ordinal] | _ -> None)
+            let tokens = body |> List.choose (function OptionalEntryCall(_, arguments, [{Ordinal = ord; Choice = OptionalEntrySlotChoice.Direct {CaseOrdinal = 0}}], _) -> Some arguments[ord] | _ -> None)
             let body = body |> List.collect (function
                 | (MLIROp.MemRefOp(MemRefOp.StoreAligned(actual, _, _, _, _, _)) as operation) when actual = tag && defect = "duplicate" -> [operation; operation]
                 | operation -> [operation])
@@ -4960,3 +4982,996 @@ let ``per-clause non-vacuity guard and relevance check refuse tautological claus
     | Ok _ -> failwith "A foreign result coverage model with partial-tuple totality failure was discharged at build time"
     | Error reason ->
         Assert.Contains("psg proof stage ('foreign_read_result' (conditional-proof.clef:7:3)): Required obligation 'foreign_read_result' (conditional-proof.clef:7:3) was not discharged: sat", reason)
+
+let private witnessedConditionalOptionalFixtures =
+    [ false; true ]
+    |> List.map (fun reverse ->
+        reverse,
+        lazy (
+            let armExpr =
+                if reverse then
+                    "if present then None else Some (FnPtr.ofFunction callback)"
+                else
+                    "if present then Some (FnPtr.ofFunction callback) else None"
+            let body =
+                "    let run (present: bool) =\n"
+                + "        receive (" + armExpr + ")\n"
+                + "    run true\n"
+                + "    run false\n"
+                + "    0"
+            publishedOptionalProgram true false true (Some body) |> witnessOptional))
+    |> Map.ofList
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``conditional optional callback witnesses paired arms realizes llvm select and prepares paired artifact plans`` reverse =
+    let input, source = witnessedConditionalOptionalFixtures[reverse].Value
+    Assert.Equal(NeedsTargetRealization, input.Text)
+    let catalog = input.Catalog.Value
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let _, _, choice =
+        revision.Emission.Boundary.Calls.Values
+        |> Seq.collect (fun call -> call.Arguments |> List.choose (fun operand -> operand.OptionalEntry |> Option.map (fun account -> call, operand, account)))
+        |> Assert.Single
+    let selection, presentSourceArm, absentSourceArm =
+        match choice with
+        | Fidelity.PSG.BoundaryOptionalEntryChoice.Conditional(sel, _, whenTrueArm, whenFalseArm) ->
+            if not reverse then sel, whenTrueArm, whenFalseArm else sel, whenFalseArm, whenTrueArm
+        | Fidelity.PSG.BoundaryOptionalEntryChoice.Direct _ -> failwith "Expected a conditional optional-entry account."
+    Assert.Equal(1, presentSourceArm.CaseOrdinal)
+    Assert.Equal(0, absentSourceArm.CaseOrdinal)
+    let presentIdentity = revision.CurrentClaims[presentSourceArm.Obligation].Id
+    let absentIdentity = revision.CurrentClaims[absentSourceArm.Obligation].Id
+    let consumed = Core.WitnessArtifacts.finalizeConsumedProofs catalog |> good |> Map.toList |> List.collect snd
+    let presentConsumed = consumed |> List.filter (fun row -> row.Claim.Identity = presentIdentity) |> Assert.Single
+    let absentConsumed = consumed |> List.filter (fun row -> row.Claim.Identity = absentIdentity) |> Assert.Single
+    Assert.False presentConsumed.Claim.Reusable
+    Assert.False absentConsumed.Claim.Reusable
+    Assert.Equal(Some "receiving-test", presentConsumed.Claim.HypothesisIdentity)
+    Assert.Equal(Some "receiving-absence", absentConsumed.Claim.HypothesisIdentity)
+    let slot =
+        input.Operations
+        |> OperationStructure.flatten
+        |> List.choose (function OptionalEntryCall(_, _, [slot], _) -> Some slot | _ -> None)
+        |> Assert.Single
+    match slot.Choice with
+    | OptionalEntrySlotChoice.Conditional(actualSelection, _, whenTrue, whenFalse) ->
+        Assert.Equal(selection, actualSelection)
+        let presentArm, absentArm = if not reverse then whenTrue, whenFalse else whenFalse, whenTrue
+        Assert.Equal(1, presentArm.CaseOrdinal)
+        Assert.Equal(0, absentArm.CaseOrdinal)
+        Assert.True presentArm.Code.IsSome
+        Assert.True absentArm.Code.IsNone
+    | OptionalEntrySlotChoice.Direct _ -> failwith "Expected conditional witnessed slot."
+    let targetText = BackEnd.LLVM.Lowering.renderTargetModule (optionalTargetContext ()) input input.Operations |> good
+    Assert.Contains("builtin.unrealized_conversion_cast", targetText)
+    Assert.Contains("llvm.mlir.zero : !llvm.ptr", targetText)
+    Assert.Contains("arith.constant 1 :", targetText)
+    Assert.Contains("arith.cmpi eq,", targetText)
+    Assert.Contains("llvm.select", targetText)
+    Assert.Contains("llvm.call @consume_callback", targetText)
+    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input
+    Assert.Single callbacks |> ignore
+    Assert.Single absences |> ignore
+    let memory =
+        (callbacks |> List.collect BackEnd.LLVM.EnvironmentArtifacts.closedCallbackMemory)
+        @ (absences |> List.collect BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceMemory)
+        |> List.distinct
+    let actualMemory =
+        input.Operations
+        |> OperationStructure.flatten
+        |> List.choose (function MLIROp.MemRefOp op -> Some op | _ -> None)
+    Assert.Equal(8, memory.Length)
+    Assert.Equal<MemRefOp list>(List.sort actualMemory, List.sort memory)
+    BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims
+        input
+        source
+        (BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls callbacks)
+        (BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls absences)
+    |> good
+    BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+
+[<Theory>]
+[<InlineData("present-case", "the optional slot changed its exact case, citizen, Option operand or canonical closed code")>]
+[<InlineData("absent-case", "the optional slot changed its exact case, citizen, Option operand or canonical closed code")>]
+[<InlineData("present-no-code", "the optional slot code presence differs from its exact case and source-plan body")>]
+[<InlineData("absent-with-code", "the optional slot code presence differs from its exact case and source-plan body")>]
+[<InlineData("flipped-direction", "the optional slot changed its exact case, citizen, Option operand or canonical closed code")>]
+[<InlineData("altered-selection", "the conditional optional slot changed its exact selection or tag carrier")>]
+let ``conditional optional renderer fault injection refuses altered arm case code or direction`` defect expectedReason =
+    let input, _ = witnessedConditionalOptionalFixtures[false].Value
+    let operation =
+        input.Operations
+        |> OperationStructure.flatten
+        |> List.choose (function
+            | OptionalEntryCall(site, arguments, slots, results) ->
+                let slots =
+                    slots
+                    |> List.map (fun slot ->
+                        match slot.Choice with
+                        | OptionalEntrySlotChoice.Conditional(actualSelection, tag, whenTrue, whenFalse) ->
+                            let altered =
+                                match defect with
+                                | "present-case" ->
+                                    OptionalEntrySlotChoice.Conditional(actualSelection, tag, { whenTrue with CaseOrdinal = 0 }, whenFalse)
+                                | "absent-case" ->
+                                    OptionalEntrySlotChoice.Conditional(actualSelection, tag, whenTrue, { whenFalse with CaseOrdinal = 1 })
+                                | "present-no-code" ->
+                                    OptionalEntrySlotChoice.Conditional(actualSelection, tag, { whenTrue with Code = None }, whenFalse)
+                                | "absent-with-code" ->
+                                    OptionalEntrySlotChoice.Conditional(actualSelection, tag, whenTrue, { whenFalse with Code = whenTrue.Code })
+                                | "flipped-direction" ->
+                                    OptionalEntrySlotChoice.Conditional(actualSelection, tag, whenFalse, whenTrue)
+                                | "altered-selection" ->
+                                    OptionalEntrySlotChoice.Conditional(Fidelity.PSG.NodeId 999999, tag, whenTrue, whenFalse)
+                                | _ -> failwith "Unknown conditional renderer negative control"
+                            { slot with Choice = altered }
+                        | _ -> slot)
+                Some(OptionalEntryCall(site, arguments, slots, results))
+            | _ -> None)
+        |> Assert.Single
+    let changed = { input with Operations = [ operation ] }
+    let error =
+        Assert.ThrowsAny<Exception>(fun () ->
+            BackEnd.LLVM.Lowering.optionalEntryRenderer (optionalTargetContext ()) changed operation |> ignore)
+    Assert.Contains(expectedReason, error.Message)
+
+[<Theory>]
+[<InlineData("flip-some-tag", "Optional callback token changed its exact allocation, tag, view, offset, extent, aligned store or branch yield.")>]
+[<InlineData("flip-none-tag", "Optional absence token changed its exact allocation, tag, view, offset, extent, aligned store or branch yield.")>]
+[<InlineData("duplicate-tag-load", "Conditional optional-entry tag read changed its exact cast, zero index, aligned load or width adaptation.")>]
+[<InlineData("escape-selected", "token has an extra or unsupported typed use, redefinition or escape.")>]
+[<InlineData("wrong-code-symbol", "Conditional optional-entry callback lost its exact caller-local closed code constant.")>]
+let ``conditional optional preparation fault injection refuses altered branch tag duplicate read or escaped token`` defect expectedReason =
+    let input, _ = witnessedConditionalOptionalFixtures[false].Value
+    let catalog = input.Catalog.Value
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let tagProjection, someArm, noneArm =
+        revision.Emission.Boundary.Calls.Values
+        |> Seq.collect (fun call ->
+            call.Arguments
+            |> List.choose (fun op ->
+                match op.OptionalEntry with
+                | Some (Fidelity.PSG.BoundaryOptionalEntryChoice.Conditional(_, tagProj, wt, wf)) -> Some(tagProj, wt, wf)
+                | _ -> None))
+        |> Assert.Single
+    let (Fidelity.PSG.NodeId someConstruction) = someArm.Construction
+    let (Fidelity.PSG.NodeId noneConstruction) = noneArm.Construction
+    let (Fidelity.PSG.NodeId tagNode) = tagProjection
+    let appendEscape body =
+        let selectedToken =
+            body
+            |> List.choose (function OptionalEntryCall(_, [actual], _, _) -> Some actual | _ -> None)
+        if defect = "escape-selected" && not selectedToken.IsEmpty then
+            body @ [ MLIROp.FuncOp(FuncCall([], "unaccounted-conditional-token-use", selectedToken)) ]
+        else
+            body
+    let rec rewriteOp operation =
+        match operation with
+        | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) ->
+            [ MLIROp.FuncOp(FuncDef(name, parameters, results, body |> List.collect rewriteBody |> appendEscape, visibility)) ]
+        | MLIROp.NoUnwindFunction(FuncDef(name, parameters, results, body, visibility)) ->
+            [ MLIROp.NoUnwindFunction(FuncDef(name, parameters, results, body |> List.collect rewriteBody |> appendEscape, visibility)) ]
+        | other -> [ other ]
+    and rewriteBody operation =
+        match operation with
+        | MLIROp.SCFOp(SCFOp.If(pred, thenOps, Some elseOps, resTy)) ->
+            let alterBranch targetNode newVal ops =
+                ops
+                |> List.map (function
+                    | MLIROp.ArithOp(ArithOp.ConstI(V(node, 1), _, ty)) when node = targetNode ->
+                        MLIROp.ArithOp(ArithOp.ConstI(V(node, 1), newVal, ty))
+                    | op -> op)
+            let thenOps = if defect = "flip-some-tag" then alterBranch someConstruction 0I thenOps else thenOps
+            let elseOps = if defect = "flip-none-tag" then alterBranch noneConstruction 1I elseOps else elseOps
+            [ MLIROp.SCFOp(SCFOp.If(pred, thenOps, Some elseOps, resTy)) ]
+        | MLIROp.MemRefOp(MemRefOp.LoadAligned(V(node, _), _, _, _, _, _)) as loadOp
+            when node = tagNode && defect = "duplicate-tag-load" ->
+            [ loadOp; loadOp ]
+        | MLIROp.FuncOp(FuncConstant(ssa, symbol, sigTy)) when defect = "wrong-code-symbol" ->
+            [ MLIROp.FuncOp(FuncConstant(ssa, symbol + "_lookalike", sigTy)) ]
+        | other -> rewriteOp other
+    let units =
+        catalog.Units
+        |> List.map (fun u ->
+            { u with
+                Definitions =
+                    u.Definitions
+                    |> List.map (fun d -> { d with Operation = rewriteOp d.Operation |> List.exactlyOne }) })
+    let changed =
+        { input with
+            Operations = input.Operations |> List.collect rewriteOp
+            Catalog = Some { catalog with Units = units } }
+    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changed |> ignore)
+    Assert.Contains(expectedReason, error.Message)
+    match BackEnd.LLVM.ArtifactProof.prepare changed with
+    | Error _ -> ()
+    | Ok _ -> failwithf "Conditional negative control '%s' acquired an artifact plan." defect
+
+let private conditionalOptionalComponentImage () =
+    let input, source = witnessedConditionalOptionalFixtures[false].Value
+    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input
+    let _, _, symbol, call = BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls callbacks |> Assert.Single
+    let byteTy: BackEnd.LLVM.EnvironmentLLVM.MemoryType = { Kind = 8; IntegerBits = Some 8; Spelling = "i8" }
+    let int64Ty: BackEnd.LLVM.EnvironmentLLVM.MemoryType = { Kind = 8; IntegerBits = Some 64; Spelling = "i64" }
+    let boolTy: BackEnd.LLVM.EnvironmentLLVM.MemoryType = { Kind = 8; IntegerBits = Some 1; Spelling = "i1" }
+    let ptrTy: BackEnd.LLVM.EnvironmentLLVM.MemoryType = { Kind = 12; IntegerBits = None; Spelling = "ptr" }
+    let voidTy: BackEnd.LLVM.EnvironmentLLVM.MemoryType = { Kind = 0; IntegerBits = None; Spelling = "void" }
+    let mallocSig: BackEnd.LLVM.EnvironmentLLVM.CallSignature =
+        { Parameters = [ int64Ty ]; Result = ptrTy; CallingConvention = 0u; Variadic = false }
+    let mkInstBlock block index opcode bits alignment operands callee callTarget comparison callSig : BackEnd.LLVM.EnvironmentLLVM.Instruction =
+        { Index = index
+          Block = block
+          Opcode = opcode
+          Bits = bits
+          Alignment = alignment
+          Operands = operands
+          Callee = callee
+          CallTarget = callTarget
+          BranchCondition = None
+          PhiIncoming = []
+          MemoryType = if opcode = 26 || opcode = 27 || opcode = 28 then Some byteTy else None
+          AddressSpace = if opcode = 26 || opcode = 27 || opcode = 28 then Some 0u else None
+          InBounds = None
+          Comparison = comparison
+          CallSignature = callSig }
+    let mkInst index opcode bits alignment operands callee callTarget comparison callSig =
+        mkInstBlock 3 index opcode bits alignment operands callee callTarget comparison callSig
+    let mkMemrefDescriptor ptrOp =
+        BackEnd.LLVM.EnvironmentLLVM.Insert(
+            BackEnd.LLVM.EnvironmentLLVM.Insert(
+                BackEnd.LLVM.EnvironmentLLVM.Insert(
+                    BackEnd.LLVM.EnvironmentLLVM.Insert(
+                        BackEnd.LLVM.EnvironmentLLVM.Insert(BackEnd.LLVM.EnvironmentLLVM.Unknown, ptrOp, [ 0 ]),
+                        ptrOp,
+                        [ 1 ]),
+                    BackEnd.LLVM.EnvironmentLLVM.Integer(64, 0L),
+                    [ 2 ]),
+                BackEnd.LLVM.EnvironmentLLVM.Integer(64, 1L),
+                [ 3; 0 ]),
+            BackEnd.LLVM.EnvironmentLLVM.Integer(64, 1L),
+            [ 4; 0 ])
+    let br0 =
+        { mkInstBlock 0 0 2 0 0 [] None None None None with
+            BranchCondition = Some(BackEnd.LLVM.EnvironmentLLVM.Parameter 0) }
+    let mallocSome =
+        mkInstBlock 1 1 45 0 0 [ BackEnd.LLVM.EnvironmentLLVM.Integer(64, 1L) ] (Some "malloc") (Some(BackEnd.LLVM.EnvironmentLLVM.Global "malloc")) None (Some mallocSig)
+    let storeSome =
+        mkInstBlock 1 2 28 8 1 [ BackEnd.LLVM.EnvironmentLLVM.Integer(8, 1L); BackEnd.LLVM.EnvironmentLLVM.Computed 1 ] None None None None
+    let br1 = mkInstBlock 1 3 2 0 0 [] None None None None
+    let mallocNone =
+        mkInstBlock 2 4 45 0 0 [ BackEnd.LLVM.EnvironmentLLVM.Integer(64, 1L) ] (Some "malloc") (Some(BackEnd.LLVM.EnvironmentLLVM.Global "malloc")) None (Some mallocSig)
+    let storeNone =
+        mkInstBlock 2 5 28 8 1 [ BackEnd.LLVM.EnvironmentLLVM.Integer(8, 0L); BackEnd.LLVM.EnvironmentLLVM.Computed 4 ] None None None None
+    let br2 = mkInstBlock 2 6 2 0 0 [] None None None None
+    let phiInst =
+        { mkInst 7 44 0 0 [] None None None None with
+            PhiIncoming =
+                [ { Value = mkMemrefDescriptor (BackEnd.LLVM.EnvironmentLLVM.Computed 1); Predecessor = 1 }
+                  { Value = mkMemrefDescriptor (BackEnd.LLVM.EnvironmentLLVM.Computed 4); Predecessor = 2 } ] }
+    let loadInst = mkInst 9 27 8 1 [ BackEnd.LLVM.EnvironmentLLVM.Extract(BackEnd.LLVM.EnvironmentLLVM.Computed 7, [ 1 ]) ] None None None None
+    let zextInst = mkInst 10 31 64 0 [ BackEnd.LLVM.EnvironmentLLVM.Computed 9 ] None None None None
+    let icmpInst =
+        mkInst
+            11
+            42
+            1
+            0
+            [ BackEnd.LLVM.EnvironmentLLVM.Computed 10; BackEnd.LLVM.EnvironmentLLVM.Integer(64, 1L) ]
+            None
+            None
+            (Some 32)
+            None
+    let selectInst =
+        mkInst
+            12
+            46
+            0
+            0
+            [ BackEnd.LLVM.EnvironmentLLVM.Computed 11
+              BackEnd.LLVM.EnvironmentLLVM.Global symbol
+              BackEnd.LLVM.EnvironmentLLVM.NullPointer ]
+            None
+            None
+            None
+            None
+    let callSig: BackEnd.LLVM.EnvironmentLLVM.CallSignature =
+        { Parameters = [ ptrTy ]; Result = voidTy; CallingConvention = 0u; Variadic = false }
+    let recvInst =
+        mkInst
+            13
+            45
+            0
+            0
+            [ BackEnd.LLVM.EnvironmentLLVM.Computed 12 ]
+            (Some call.Receiver)
+            (Some(BackEnd.LLVM.EnvironmentLLVM.Global call.Receiver))
+            None
+            (Some callSig)
+    let retInst = mkInst 14 1 0 0 [] None None None None
+    let prefixInsts = [ br0; mallocSome; storeSome; br1; mallocNone; storeNone; br2; phiInst ]
+    let mkFn name (parameters: BackEnd.LLVM.EnvironmentLLVM.MemoryType list) result (instructions: BackEnd.LLVM.EnvironmentLLVM.Instruction list) : BackEnd.LLVM.EnvironmentLLVM.Function =
+        let controlFlow =
+            instructions
+            |> List.groupBy _.Block
+            |> List.sortBy fst
+            |> List.map (fun (blockId, blockRows) ->
+                let ordered = blockRows |> List.sortBy _.Index
+                let successors =
+                    match blockId with
+                    | 0 -> [ 1; 2 ]
+                    | 1 | 2 -> [ 3 ]
+                    | _ -> []
+                { Index = blockId
+                  Instructions = ordered |> List.map _.Index
+                  Terminator = (List.last ordered).Index
+                  Successors = successors } : BackEnd.LLVM.EnvironmentLLVM.Block)
+        { Symbol = name
+          ParameterCount = parameters.Length
+          Parameters = parameters
+          Result = result
+          CallingConvention = 0u
+          Variadic = false
+          Blocks = max 1 controlFlow.Length
+          Instructions = instructions
+          ControlFlow = controlFlow }
+    let imageWith callerInsts : BackEnd.LLVM.EnvironmentLLVM.Image =
+        { Sha256 = "conditional-optional-component-image"
+          DataLayout = "e-m:e-p:64:64-i64:64-n8:16:32:64-S128"
+          Functions = [ mkFn symbol [ int64Ty ] int64Ty []; mkFn call.Caller [ boolTy ] voidTy callerInsts ]
+          GlobalReferences = []
+          ByteGlobals = []
+          PointerGlobals = []
+          StructureLayouts = []
+          RequestedResourceLayouts = [] }
+    input, source, callbacks, absences, symbol, call, boolTy, ptrTy, voidTy, mkInst, prefixInsts, loadInst, zextInst, icmpInst, selectInst, recvInst, retInst, imageWith
+
+[<Fact>]
+let ``conditional optional census fault injection refuses unpaired or mismatched conversion and observed rows`` () =
+    let input, source, callbacks, absences, _, _, _, _, _, _, prefixInsts, loadInst, zextInst, icmpInst, selectInst, recvInst, retInst, imageWith =
+        conditionalOptionalComponentImage ()
+    let cbRows = BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls callbacks
+    let absRows = BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls absences
+    match BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source cbRows [] with
+    | Error reason -> Assert.Contains("remains target-pending", reason)
+    | Ok () -> failwith "Conditional optional conversion census accepted missing absence row."
+    match BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source [] absRows with
+    | Error reason -> Assert.Contains("remains target-pending", reason)
+    | Ok () -> failwith "Conditional optional conversion census accepted missing callback row."
+    let cbObserved, absObserved =
+        BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage
+            (imageWith (prefixInsts @ [ loadInst; zextInst; icmpInst; selectInst; recvInst; retInst ]))
+            callbacks
+            absences
+    let cbObsList = Array.toList cbObserved
+    let absObsList = Array.toList absObserved
+    BackEnd.LLVM.ArtifactProof.validateOptionalEntryObservedClaims
+        source
+        cbRows
+        cbObsList
+        cbObsList
+        absRows
+        absObsList
+        absObsList
+    |> good
+    match
+        BackEnd.LLVM.ArtifactProof.validateOptionalEntryObservedClaims
+            source
+            cbRows
+            cbObsList
+            []
+            absRows
+            absObsList
+            absObsList
+    with
+    | Error reason -> Assert.Contains("remains target-pending", reason)
+    | Ok () -> failwith "Conditional optional observed census accepted missing callback evidence."
+    match
+        BackEnd.LLVM.ArtifactProof.validateOptionalEntryObservedClaims
+            source
+            cbRows
+            cbObsList
+            cbObsList
+            absRows
+            absObsList
+            []
+    with
+    | Error reason -> Assert.Contains("Observed conditional Some conversion lacks its paired absence row", reason)
+    | Ok () -> failwith "Conditional optional observed census accepted missing absence evidence."
+    let shiftedAbs =
+        absObsList
+        |> List.map (fun ev -> { ev with Call = { ev.Call with Position = ev.Call.Position + 1 } })
+    match
+        BackEnd.LLVM.ArtifactProof.validateOptionalEntryObservedClaims
+            source
+            cbRows
+            cbObsList
+            cbObsList
+            absRows
+            shiftedAbs
+            shiftedAbs
+    with
+    | Error reason -> Assert.Contains("Observed conditional Some conversion disagrees with its paired absence row", reason)
+    | Ok () -> failwith "Conditional optional observed census accepted split call positions."
+
+[<Theory>]
+[<InlineData("valid", "")>]
+[<InlineData("valid-folded-icmp", "")>]
+[<InlineData("direct-global", "Conditional optional-entry operand is not a lowered select instruction.")>]
+[<InlineData("direct-null", "Conditional optional-entry operand is not a lowered select instruction.")>]
+[<InlineData("swapped-select-arms", "Conditional optional-entry lowered select changed its condition, retained code symbol or null arm.")>]
+[<InlineData("wrong-icmp-predicate", "Conditional optional-entry lowered tag comparison is not an i1 equality check against tag 1.")>]
+[<InlineData("wrong-icmp-constant", "Conditional optional-entry lowered tag comparison does not compare against constant 1.")>]
+[<InlineData("wrong-load-width", "Conditional optional-entry lowered tag load changed its byte width or alignment.")>]
+[<InlineData("wrong-zext-opcode", "Conditional optional-entry lowered tag adaptation is not an unsigned extension from i8.")>]
+[<InlineData("missing-tag-store", "Conditional optional-entry branch lacks a unique tag store for its token allocation.")>]
+[<InlineData("duplicate-branch-tag", "Conditional optional-entry branch tag stores do not witness distinct Some (1) and None (0) cases.")>]
+[<InlineData("redirected-load-slot", "Conditional optional-entry lowered tag load is not bound to conditional token phi storage.")>]
+[<InlineData("redirected-load-offset", "Conditional optional-entry lowered tag load reads an offset or foreign pointer.")>]
+[<InlineData("memset-tag-overwrite", "Conditional optional-entry branch token allocation has an unaccounted write, conversion or escape.")>]
+[<InlineData("store-tag-pointer-escape", "Conditional optional-entry branch token allocation has an unaccounted write, conversion or escape.")>]
+[<InlineData("ptrtoint-tag-escape", "Conditional optional-entry lowered tag phi has an unaccounted write, conversion or escape.")>]
+[<InlineData("extra-select-use", "Conditional optional-entry lowered select result has an unaccounted use.")>]
+[<InlineData("extra-code-use", "Closed callback code address has an unaccounted lowered use.")>]
+let ``conditional optional bitcode observer verifies lowered select and refuses lowered fault injections`` defect expectedReason =
+    let _, _, callbacks, absences, symbol, call, _, ptrTy, voidTy, mkInst, prefixInsts, loadInst, zextInst, icmpInst, selectInst, recvInst, retInst, imageWith =
+        conditionalOptionalComponentImage ()
+    let callerInsts =
+        match defect with
+        | "valid" -> prefixInsts @ [ loadInst; zextInst; icmpInst; selectInst; recvInst; retInst ]
+        | "valid-folded-icmp" ->
+            let directIcmp =
+                { icmpInst with
+                    Operands = [ BackEnd.LLVM.EnvironmentLLVM.Computed 9; BackEnd.LLVM.EnvironmentLLVM.Integer(8, 1L) ] }
+            prefixInsts @ [ loadInst; directIcmp; selectInst; recvInst; retInst ]
+        | "direct-global" ->
+            prefixInsts @ [ loadInst; zextInst; icmpInst; selectInst; { recvInst with Operands = [ BackEnd.LLVM.EnvironmentLLVM.Global symbol ] }; retInst ]
+        | "direct-null" ->
+            prefixInsts @ [ loadInst; zextInst; icmpInst; selectInst; { recvInst with Operands = [ BackEnd.LLVM.EnvironmentLLVM.NullPointer ] }; retInst ]
+        | "swapped-select-arms" ->
+            let swapped =
+                { selectInst with
+                    Operands =
+                        [ BackEnd.LLVM.EnvironmentLLVM.Computed 11
+                          BackEnd.LLVM.EnvironmentLLVM.NullPointer
+                          BackEnd.LLVM.EnvironmentLLVM.Global symbol ] }
+            prefixInsts @ [ loadInst; zextInst; icmpInst; swapped; recvInst; retInst ]
+        | "wrong-icmp-predicate" ->
+            prefixInsts @ [ loadInst; zextInst; { icmpInst with Comparison = Some 33 }; selectInst; recvInst; retInst ]
+        | "wrong-icmp-constant" ->
+            let wrongConst =
+                { icmpInst with
+                    Operands = [ BackEnd.LLVM.EnvironmentLLVM.Computed 10; BackEnd.LLVM.EnvironmentLLVM.Integer(64, 0L) ] }
+            prefixInsts @ [ loadInst; zextInst; wrongConst; selectInst; recvInst; retInst ]
+        | "wrong-load-width" ->
+            prefixInsts @ [ { loadInst with Bits = 32 }; zextInst; icmpInst; selectInst; recvInst; retInst ]
+        | "wrong-zext-opcode" ->
+            prefixInsts @ [ loadInst; { zextInst with Opcode = 32 }; icmpInst; selectInst; recvInst; retInst ]
+        | "missing-tag-store" ->
+            let withoutStore = prefixInsts |> List.filter (fun row -> row.Index <> 2)
+            withoutStore @ [ loadInst; zextInst; icmpInst; selectInst; recvInst; retInst ]
+        | "duplicate-branch-tag" ->
+            let overwrittenPrefix =
+                prefixInsts
+                |> List.map (fun row ->
+                    if row.Index = 2 then
+                        { row with Operands = [ BackEnd.LLVM.EnvironmentLLVM.Integer(8, 0L); BackEnd.LLVM.EnvironmentLLVM.Computed 1 ] }
+                    else
+                        row)
+            overwrittenPrefix @ [ loadInst; zextInst; icmpInst; selectInst; recvInst; retInst ]
+        | "redirected-load-slot" ->
+            let unrelatedAlloca = mkInst 8 26 0 1 [ BackEnd.LLVM.EnvironmentLLVM.Integer(64, 1L) ] None None None None
+            let redirectedLoad = { loadInst with Operands = [ BackEnd.LLVM.EnvironmentLLVM.Computed 8 ] }
+            prefixInsts @ [ unrelatedAlloca; redirectedLoad; zextInst; icmpInst; selectInst; recvInst; retInst ]
+        | "redirected-load-offset" ->
+            let offsetGep =
+                mkInst
+                    8
+                    29
+                    0
+                    0
+                    [ BackEnd.LLVM.EnvironmentLLVM.Extract(BackEnd.LLVM.EnvironmentLLVM.Computed 7, [ 1 ])
+                      BackEnd.LLVM.EnvironmentLLVM.Integer(64, 1L) ]
+                    None
+                    None
+                    None
+                    None
+            let redirectedLoad = { loadInst with Operands = [ BackEnd.LLVM.EnvironmentLLVM.Computed 8 ] }
+            prefixInsts @ [ offsetGep; redirectedLoad; zextInst; icmpInst; selectInst; recvInst; retInst ]
+        | "memset-tag-overwrite" ->
+            let prefixWithLateBr =
+                prefixInsts |> List.map (fun row -> if row.Index = 3 then { row with Index = 20 } else row)
+            let memsetCall =
+                { mkInst
+                    8
+                    45
+                    0
+                    0
+                    [ BackEnd.LLVM.EnvironmentLLVM.Computed 1
+                      BackEnd.LLVM.EnvironmentLLVM.Integer(8, 0L)
+                      BackEnd.LLVM.EnvironmentLLVM.Integer(64, 1L)
+                      BackEnd.LLVM.EnvironmentLLVM.Integer(1, 0L) ]
+                    (Some "llvm.memset.p0.i64")
+                    (Some(BackEnd.LLVM.EnvironmentLLVM.Global "llvm.memset.p0.i64"))
+                    None
+                    None with
+                    Block = 1 }
+            prefixWithLateBr @ [ memsetCall; loadInst; zextInst; icmpInst; selectInst; recvInst; retInst ]
+        | "store-tag-pointer-escape" ->
+            let prefixWithLateBr =
+                prefixInsts |> List.map (fun row -> if row.Index = 3 then { row with Index = 20 } else row)
+            let escapeStore =
+                { mkInst
+                    8
+                    28
+                    64
+                    8
+                    [ BackEnd.LLVM.EnvironmentLLVM.Computed 1; BackEnd.LLVM.EnvironmentLLVM.Global "escape_slot" ]
+                    None
+                    None
+                    None
+                    None with
+                    Block = 1 }
+            prefixWithLateBr @ [ escapeStore; loadInst; zextInst; icmpInst; selectInst; recvInst; retInst ]
+        | "ptrtoint-tag-escape" ->
+            let escapeCast =
+                mkInst
+                    8
+                    39
+                    64
+                    0
+                    [ BackEnd.LLVM.EnvironmentLLVM.Extract(BackEnd.LLVM.EnvironmentLLVM.Computed 7, [ 1 ]) ]
+                    None
+                    None
+                    None
+                    None
+            prefixInsts @ [ escapeCast; loadInst; zextInst; icmpInst; selectInst; recvInst; retInst ]
+        | "extra-select-use" ->
+            let extra =
+                mkInst
+                    15
+                    42
+                    1
+                    0
+                    [ BackEnd.LLVM.EnvironmentLLVM.Computed 12; BackEnd.LLVM.EnvironmentLLVM.NullPointer ]
+                    None
+                    None
+                    (Some 32)
+                    None
+            prefixInsts @ [ loadInst; zextInst; icmpInst; selectInst; recvInst; extra; retInst ]
+        | "extra-code-use" ->
+            let extraSig: BackEnd.LLVM.EnvironmentLLVM.CallSignature =
+                { Parameters = [ ptrTy ]; Result = voidTy; CallingConvention = 0u; Variadic = false }
+            let extra =
+                mkInst
+                    15
+                    45
+                    0
+                    0
+                    [ BackEnd.LLVM.EnvironmentLLVM.Global symbol ]
+                    (Some "unaccounted_sink")
+                    (Some(BackEnd.LLVM.EnvironmentLLVM.Global "unaccounted_sink"))
+                    None
+                    (Some extraSig)
+            prefixInsts @ [ loadInst; zextInst; icmpInst; selectInst; recvInst; extra; retInst ]
+        | _ -> failwith "Unknown conditional bitcode observer control"
+    let image = imageWith callerInsts
+    if defect.StartsWith("valid", StringComparison.Ordinal) then
+        let cbEv, absEv = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences
+        let cbSingle = Assert.Single cbEv
+        let absSingle = Assert.Single absEv
+        let expectedPos = (callerInsts |> List.find (fun row -> row.Opcode = 45 && row.Callee = Some call.Receiver)).Index
+        Assert.Equal(expectedPos, (Assert.Single cbSingle.Calls).Position)
+        Assert.Equal(expectedPos, absSingle.Call.Position)
+    else
+        let error =
+            Assert.ThrowsAny<Exception>(fun () ->
+                BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences |> ignore)
+        Assert.Contains(expectedReason, error.Message)
+
+[<Fact>]
+let ``conditional optional callback compiles links proves ELF receipt and executes forward reversed and single-eval predicates`` () =
+    let directory = temporary "conditional-optional-e2e"
+    try
+        let runtimeObservationLlvmIr =
+            String.concat "\n" [
+                "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\""
+                "target triple = \"x86_64-unknown-linux-gnu\""
+                ""
+                "@predicate_evals = internal global i64 0, align 8"
+                "@callback_invocations = internal global i64 0, align 8"
+                ""
+                "define i64 @step_predicate(i64 %flag) nounwind {"
+                "entry:"
+                "  %prev = load i64, ptr @predicate_evals, align 8"
+                "  %next = add nsw i64 %prev, 1"
+                "  store i64 %next, ptr @predicate_evals, align 8"
+                "  ret i64 %flag"
+                "}"
+                ""
+                "define i64 @read_predicate_evals() nounwind {"
+                "entry:"
+                "  %cur = load i64, ptr @predicate_evals, align 8"
+                "  ret i64 %cur"
+                "}"
+                ""
+                "define i64 @read_callback_invocations() nounwind {"
+                "entry:"
+                "  %cur = load i64, ptr @callback_invocations, align 8"
+                "  ret i64 %cur"
+                "}"
+                ""
+                "define i32 @call_optional(ptr %callback) nounwind {"
+                "entry:"
+                "  %has_callback = icmp ne ptr %callback, null"
+                "  br i1 %has_callback, label %invoke, label %done"
+                ""
+                "invoke:"
+                "  %prev = load i64, ptr @callback_invocations, align 8"
+                "  %next = add nsw i64 %prev, 1"
+                "  store i64 %next, ptr @callback_invocations, align 8"
+                "  call void %callback()"
+                "  br label %done"
+                ""
+                "done:"
+                "  %res = select i1 %has_callback, i32 1, i32 0"
+                "  ret i32 %res"
+                "}"
+                ""
+                "define i32 @call_optional_reverse(ptr %callback) nounwind {"
+                "entry:"
+                "  %has_callback = icmp ne ptr %callback, null"
+                "  br i1 %has_callback, label %invoke, label %done"
+                ""
+                "invoke:"
+                "  %prev = load i64, ptr @callback_invocations, align 8"
+                "  %next = add nsw i64 %prev, 1"
+                "  store i64 %next, ptr @callback_invocations, align 8"
+                "  %ignored = call i64 %callback(i64 0)"
+                "  br label %done"
+                ""
+                "done:"
+                "  %res = select i1 %has_callback, i32 1, i32 0"
+                "  ret i32 %res"
+                "}"
+                ""
+            ]
+        let archiveReceipt =
+            Fixtures.buildManifestArchive
+                (Path.Combine(directory, "native"))
+                "libcall_optional.a"
+                "optional.o"
+                [ "call_optional"; "call_optional_reverse"; "step_predicate"; "read_predicate_evals"; "read_callback_invocations" ]
+                runtimeObservationLlvmIr
+        let sourceLabel = archiveReceipt.SourcePath.Replace('\\', '/')
+        let writeAuthorityPath = Path.Combine(directory, "write-authority.clef")
+        let loadingAuthorityPath = Path.Combine(directory, "loading-authority.clef")
+        let typesPath = Path.Combine(directory, "Types.clef")
+        let bindingsPath = Path.Combine(directory, "OptionalNative.clef")
+        let mainPath = Path.Combine(directory, "Main.clef")
+        File.WriteAllText(writeAuthorityPath, Fixtures.writeAuthoritySource)
+        File.WriteAllText(
+            loadingAuthorityPath,
+            String.concat "\n" [
+                "module OptionalNativeLoading"
+                ""
+                "type ProcessLinkContract ="
+                "  { Identity: string"
+                "    Version: string"
+                "    Source: string"
+                "    Library: string"
+                "    Runtime: string"
+                "    Os: string"
+                "    Arch: string"
+                "    LoadAt: string"
+                "    LiveUntil: string"
+                "    Unloading: string"
+                "    ExportedLibrary: string }"
+                ""
+                "let contract: ProcessLinkContract ="
+                "  { Identity = \"optional-callback-conditional-image\""
+                "    Version = \"optional-conditional-fixture-v1\""
+                sprintf "    Source = \"%s\"" sourceLabel
+                "    Library = \"call_optional\""
+                "    Runtime = \"libc\""
+                "    Os = \"linux\""
+                "    Arch = \"x86_64\""
+                "    LoadAt = \"ProcessStartup\""
+                "    LiveUntil = \"ProcessTermination\""
+                "    Unloading = \"Forbidden\""
+                "    ExportedLibrary = \"Forbidden\" }"
+                ""
+            ])
+        File.WriteAllText(
+            typesPath,
+            "module Fidelity.OptionalNative.Types\n\n// Generated by Farscape - Shared type definitions\n")
+        File.WriteAllText(
+            bindingsPath,
+            String.concat "\n" [
+                "module Fidelity.OptionalNative"
+                ""
+                "open Fidelity.OptionalNative.Types"
+                "open BAREWire.Descriptors"
+                ""
+                "type Callback_Fidelity_002E_OptionalNative_003A__003A_OptionalCallbackEntry = {"
+                "    Invoke: FnPtr<unit -> unit>"
+                "}"
+                ""
+                "let Callback_Fidelity_002E_OptionalNative_003A__003A_OptionalCallbackEntryDescriptor : Expr<CallbackDescriptor> ="
+                "    <@"
+                "        { Record = \"Callback_Fidelity_002E_OptionalNative_003A__003A_OptionalCallbackEntry\""
+                "          Field = \"Invoke\""
+                "          Signature ="
+                "            { CName = \"Fidelity.OptionalNative::OptionalCallback\""
+                "              Parameters = [||]"
+                "              ReturnType = Void"
+                "              CallingConvention = CDecl"
+                "              OwnershipTransfer = Undeclared } }"
+                "    @>"
+                ""
+                "[<FidelityExtern(\"call_optional\", \"step_predicate\")>]"
+                "let step_predicate (flag: int) : int ="
+                "    NativeDefault.zeroed ()"
+                ""
+                "let step_predicateDescriptor : Expr<FunctionDescriptor> ="
+                "    <@"
+                "        { CName = \"step_predicate\""
+                "          Parameters ="
+                "            [|"
+                "              { Name = \"flag\"; Type = Integer (Signed, 64); PassBy = Value }"
+                "            |]"
+                "          ReturnType = Integer (Signed, 64)"
+                "          CallingConvention = CDecl"
+                "          OwnershipTransfer = Undeclared }"
+                "    @>"
+                ""
+                "[<FidelityExtern(\"call_optional\", \"read_predicate_evals\")>]"
+                "let read_predicate_evals () : int ="
+                "    NativeDefault.zeroed ()"
+                ""
+                "let read_predicate_evalsDescriptor : Expr<FunctionDescriptor> ="
+                "    <@"
+                "        { CName = \"read_predicate_evals\""
+                "          Parameters = [||]"
+                "          ReturnType = Integer (Signed, 64)"
+                "          CallingConvention = CDecl"
+                "          OwnershipTransfer = Undeclared }"
+                "    @>"
+                ""
+                "[<FidelityExtern(\"call_optional\", \"read_callback_invocations\")>]"
+                "let read_callback_invocations () : int ="
+                "    NativeDefault.zeroed ()"
+                ""
+                "let read_callback_invocationsDescriptor : Expr<FunctionDescriptor> ="
+                "    <@"
+                "        { CName = \"read_callback_invocations\""
+                "          Parameters = [||]"
+                "          ReturnType = Integer (Signed, 64)"
+                "          CallingConvention = CDecl"
+                "          OwnershipTransfer = Undeclared }"
+                "    @>"
+                ""
+                "[<FidelityExtern(\"call_optional\", \"call_optional\")>]"
+                "let call_optional (callback: option<FnPtr<unit -> unit>>) : int ="
+                "    NativeDefault.zeroed ()"
+                ""
+                "let call_optionalDescriptor : Expr<FunctionDescriptor> ="
+                "    <@"
+                "        { CName = \"call_optional\""
+                "          Parameters ="
+                "            [|"
+                "              { Name = \"callback\"; Type = Entry \"Fidelity.OptionalNative.call_optionalCallback0InvocationContract\"; PassBy = Value }"
+                "            |]"
+                "          ReturnType = Integer (Signed, 32)"
+                "          CallingConvention = CDecl"
+                "          OwnershipTransfer = Undeclared }"
+                "    @>"
+                ""
+                "let call_optionalCallback0Scope : Expr<ScopedCallbackDescriptor> ="
+                "    <@"
+                "        { BAREWire.Descriptors.ScopedCallbackDescriptor.Binding = \"Fidelity.OptionalNative.call_optional\""
+                "          Parameter = \"callback\" }"
+                "    @>"
+                ""
+                "let call_optionalCallback0InvocationContract : Expr<CallbackInvocationContract> ="
+                "    <@"
+                "        { Binding = \"Fidelity.OptionalNative.call_optional\""
+                "          Parameter = 0"
+                "          Signature ="
+                "            { Parameters = [||]"
+                "              ReturnType = Void"
+                "              CallingConvention = CDecl }"
+                "          Hypothesis ="
+                "            { Identity = \"fixture.call_optional.callback\""
+                "              Version = \"optional-conditional-fixture-v1\""
+                sprintf "              Source = \"%s\" }" sourceLabel
+                "          Scope = \"Fidelity.OptionalNative.call_optionalCallback0Scope\" }"
+                "    @>"
+                ""
+                "let call_optionalCallback0AbsenceContract : Expr<CallbackAbsenceContract> ="
+                "    <@"
+                "        { BAREWire.Descriptors.CallbackAbsenceContract.Binding = \"Fidelity.OptionalNative.call_optional\""
+                "          Parameter = 0"
+                "          Hypothesis ="
+                "            { Identity = \"fixture.call_optional.absence\""
+                "              Version = \"optional-conditional-fixture-v1\""
+                sprintf "              Source = \"%s\" } }" sourceLabel
+                "    @>"
+                ""
+                "type Callback_Fidelity_002E_OptionalNative_003A__003A_OptionalReverseCallbackEntry = {"
+                "    Invoke: FnPtr<int -> int>"
+                "}"
+                ""
+                "let Callback_Fidelity_002E_OptionalNative_003A__003A_OptionalReverseCallbackEntryDescriptor : Expr<CallbackDescriptor> ="
+                "    <@"
+                "        { Record = \"Callback_Fidelity_002E_OptionalNative_003A__003A_OptionalReverseCallbackEntry\""
+                "          Field = \"Invoke\""
+                "          Signature ="
+                "            { CName = \"Fidelity.OptionalNative::OptionalReverseCallback\""
+                "              Parameters = [| { Name = \"arg0\"; Type = Integer (Signed, 64); PassBy = Value } |]"
+                "              ReturnType = Integer (Signed, 64)"
+                "              CallingConvention = CDecl"
+                "              OwnershipTransfer = Undeclared } }"
+                "    @>"
+                ""
+                "[<FidelityExtern(\"call_optional\", \"call_optional_reverse\")>]"
+                "let call_optional_reverse (callback: option<FnPtr<int -> int>>) : int ="
+                "    NativeDefault.zeroed ()"
+                ""
+                "let call_optional_reverseDescriptor : Expr<FunctionDescriptor> ="
+                "    <@"
+                "        { CName = \"call_optional_reverse\""
+                "          Parameters ="
+                "            [|"
+                "              { Name = \"callback\"; Type = Entry \"Fidelity.OptionalNative.call_optional_reverseCallback0InvocationContract\"; PassBy = Value }"
+                "            |]"
+                "          ReturnType = Integer (Signed, 32)"
+                "          CallingConvention = CDecl"
+                "          OwnershipTransfer = Undeclared }"
+                "    @>"
+                ""
+                "let call_optional_reverseCallback0Scope : Expr<ScopedCallbackDescriptor> ="
+                "    <@"
+                "        { BAREWire.Descriptors.ScopedCallbackDescriptor.Binding = \"Fidelity.OptionalNative.call_optional_reverse\""
+                "          Parameter = \"callback\" }"
+                "    @>"
+                ""
+                "let call_optional_reverseCallback0InvocationContract : Expr<CallbackInvocationContract> ="
+                "    <@"
+                "        { Binding = \"Fidelity.OptionalNative.call_optional_reverse\""
+                "          Parameter = 0"
+                "          Signature ="
+                "            { Parameters = [| { Name = \"arg0\"; Type = Integer (Signed, 64); PassBy = Value } |]"
+                "              ReturnType = Integer (Signed, 64)"
+                "              CallingConvention = CDecl }"
+                "          Hypothesis ="
+                "            { Identity = \"fixture.call_optional_reverse.callback\""
+                "              Version = \"optional-conditional-fixture-v1\""
+                sprintf "              Source = \"%s\" }" sourceLabel
+                "          Scope = \"Fidelity.OptionalNative.call_optional_reverseCallback0Scope\" }"
+                "    @>"
+                ""
+                "let call_optional_reverseCallback0AbsenceContract : Expr<CallbackAbsenceContract> ="
+                "    <@"
+                "        { BAREWire.Descriptors.CallbackAbsenceContract.Binding = \"Fidelity.OptionalNative.call_optional_reverse\""
+                "          Parameter = 0"
+                "          Hypothesis ="
+                "            { Identity = \"fixture.call_optional_reverse.absence\""
+                "              Version = \"optional-conditional-fixture-v1\""
+                sprintf "              Source = \"%s\" } }" sourceLabel
+                "    @>"
+                ""
+            ])
+        File.WriteAllText(
+            mainPath,
+            String.concat "\n" [
+                "module ConditionalOptionalRuntime"
+                ""
+                "let callbackForward () = ()"
+                "let callbackReverse (_x: int) = 7"
+                ""
+                "let runForward (present: bool) : int ="
+                "    Fidelity.OptionalNative.call_optional ("
+                "        if present then"
+                "            Some (FnPtr.ofFunction callbackForward)"
+                "        else"
+                "            None)"
+                ""
+                "let runReverse (present: bool) : int ="
+                "    Fidelity.OptionalNative.call_optional_reverse ("
+                "        if present then"
+                "            None"
+                "        else"
+                "            Some (FnPtr.ofFunction callbackReverse))"
+                ""
+                "[<EntryPoint>]"
+                "let main _ ="
+                "    let f1 = runForward (Fidelity.OptionalNative.step_predicate 1 > 0)"
+                "    let e1 = Fidelity.OptionalNative.read_predicate_evals ()"
+                "    let c1 = Fidelity.OptionalNative.read_callback_invocations ()"
+                "    let f0 = runForward (Fidelity.OptionalNative.step_predicate 0 > 0)"
+                "    let e2 = Fidelity.OptionalNative.read_predicate_evals ()"
+                "    let c2 = Fidelity.OptionalNative.read_callback_invocations ()"
+                "    let r1 = runReverse (Fidelity.OptionalNative.step_predicate 1 > 0)"
+                "    let e3 = Fidelity.OptionalNative.read_predicate_evals ()"
+                "    let c3 = Fidelity.OptionalNative.read_callback_invocations ()"
+                "    let r0 = runReverse (Fidelity.OptionalNative.step_predicate 0 > 0)"
+                "    let e4 = Fidelity.OptionalNative.read_predicate_evals ()"
+                "    let c4 = Fidelity.OptionalNative.read_callback_invocations ()"
+                "    if f1 <> 1 then 51"
+                "    elif e1 <> 1 || c1 <> 1 then 52"
+                "    elif f0 <> 0 then 53"
+                "    elif e2 <> 2 || c2 <> 1 then 54"
+                "    elif r1 <> 0 then 55"
+                "    elif e3 <> 3 || c3 <> 1 then 56"
+                "    elif r0 <> 1 then 57"
+                "    elif e4 <> 4 || c4 <> 2 then 58"
+                "    else 0"
+                ""
+            ])
+        let projectPath = Path.Combine(directory, "ConditionalOptionalRuntime.fidproj")
+        let bareWirePath = Fixtures.bareWireBindingMetadataProjectPath.Replace('\\', '/')
+        let archiveNormalized = archiveReceipt.ArchivePath.Replace('\\', '/')
+        File.WriteAllText(
+            projectPath,
+            String.concat "\n" [
+                "[package]"
+                "name = \"ConditionalOptionalRuntime\""
+                "version = \"0.1.0\""
+                "[compilation]"
+                "target = \"cpu\""
+                "memory_model = \"standard\""
+                "[build]"
+                "output_kind = \"console\""
+                "output = \"conditional-optional-runtime\""
+                "sources = [\"write-authority.clef\", \"loading-authority.clef\", \"Types.clef\", \"OptionalNative.clef\", \"Main.clef\"]"
+                "[platform]"
+                "description = \"WriteAuthority.description\""
+                "loading = \"OptionalNativeLoading.contract\""
+                "runtime_model = \"libc\""
+                "os = \"linux\""
+                "arch = \"x86_64\""
+                "[link]"
+                "libraries = [\"c\", \"call_optional\"]"
+                sprintf "archives = { call_optional = \"%s\" }" archiveNormalized
+                "[dependencies]"
+                sprintf "BAREWire = { path = \"%s\" }" bareWirePath
+                ""
+            ])
+        let checkedProject = Clef.Compiler.Project.ProjectChecker.checkProject projectPath |> good
+        Assert.False(Clef.Compiler.NativeService.hasErrors checkedProject.CheckResult, sprintf "%A" checkedProject.CheckResult.Diagnostics)
+        let revision = Fixtures.publish checkedProject.CheckResult.Graph
+        Assert.Empty(Fidelity.PSG.Integrity.check revision)
+        let input, _ = witnessOptional revision
+        let outputPath = Path.Combine(directory, "conditional-optional-runtime")
+        let archives =
+            BackEnd.LLVM.Codegen.resolveArchives
+                [ "c"; "call_optional" ]
+                (Map.ofList [ "call_optional", archiveReceipt.ArchivePath ])
+            |> good
+        let compileCtx =
+            { context outputPath with
+                ExternLibraries = Set.ofList [ "c"; "call_optional" ]
+                NativeLink = { NativeLinkOptions.Empty with Archives = archives } }
+        match BackEnd.LLVM.Pipeline.backend.Compile input compileCtx with
+        | Ok(NativeBinary binaryPath) -> Assert.Equal(outputPath, binaryPath)
+        | other -> failwithf "Expected NativeBinary artifact, got: %A" other
+        let evidenceDir = Directory.GetDirectories(directory, "conditional-optional-runtime.proof-*") |> Assert.Single
+        let receipt = J.parse (File.ReadAllText(Path.Combine(evidenceDir, "artifact-receipt.json")))
+        Assert.Contains("conditional optional native entries", receipt |> J.field "Scope" |> J.asText)
+        Assert.Equal(2, receipt |> J.field "ClosedCallbacks" |> J.asArray |> List.length)
+        Assert.Equal(2, receipt |> J.field "OptionalAbsences" |> J.asArray |> List.length)
+        Assert.True(File.Exists(Path.Combine(evidenceDir, "MemoryMap.vo")))
+        let startInfo =
+            System.Diagnostics.ProcessStartInfo(
+                outputPath,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true)
+        use proc = new System.Diagnostics.Process(StartInfo = startInfo)
+        Assert.True(proc.Start(), "Failed to start compiled conditional optional binary")
+        Assert.True(proc.WaitForExit(15000), "Compiled conditional optional binary timed out")
+        Assert.Equal(0, proc.ExitCode)
+    finally
+        if Directory.Exists directory then Directory.Delete(directory, true)
