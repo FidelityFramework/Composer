@@ -1220,6 +1220,37 @@ let callableCellMemory (plan: CallableCellPlan) = plan.Memory
 let callableCellEntries (plans: CallableCellPlan list) = plans |> List.map (fun plan -> plan.Symbol, plan.Entry)
 let callableCellClaims (plans: CallableCellPlan list) = plans |> List.collect (fun plan -> plan.Claims |> Map.toList) |> Map.ofList
 
+/// Account for the portable operations of source-published local callable cells.
+let prepareStackCallableCellMemory (input: BackEndInput) : MemRefOp list =
+    let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
+    let all = input.Operations |> List.collect (Catalog.flatten >> Seq.toList)
+    let fail reason = invalidOp ("Callable cell artifact correspondence: " + reason)
+    let check condition reason = if not condition then fail reason
+    let value = Names.value
+    let cellType = TMemRefStatic(1, TIndex)
+    graph.Emission.Callable.MutableStorage
+    |> Map.toList
+    |> List.collect (fun (binding, storage) ->
+        if graph.Codata.Escapes.TryFind binding <> Some EscapeKind.StackScoped then [] else
+        check (storage.Binding = binding && storage.Captures.IsEmpty && storage.Borrows.IsEmpty && storage.EnvironmentBytes.IsNone)
+            "The stack cell differs from its published storage protocol."
+        let cell = value binding 0
+        let checkZero index =
+            check ((all |> List.filter ((=) (MLIROp.IndexOp(IndexOp.IndexConst(index, 0L))))).Length = 1)
+                "The stack cell access has no exact zero index."
+        let writeOps constants (write: MutableCallableWrite) =
+            checkZero (value constants 2)
+            check (List.tryItem write.Alternative storage.Alternatives = Some write.Value
+                   && (all |> List.filter ((=) (MLIROp.IndexOp(IndexOp.IndexConst(value constants 3, int64 write.Alternative))))).Length = 1)
+                "A cell write stores a discriminator other than its published alternative."
+            MemRefOp.Store(value constants 3, cell, [value constants 2], TIndex, cellType)
+        [ MemRefOp.Alloca(cell, cellType, None)
+          writeOps binding storage.Initializer
+          yield! storage.Writes |> List.map (fun write -> writeOps write.Site write)
+          yield! storage.Reads |> Set.toList |> List.map (fun read ->
+              checkZero (value read 0)
+              MemRefOp.Load(value read 1, cell, [value read 0], TIndex, cellType)) ])
+
 /// Correspondence for each program-long callable cell, keyed to its own inventory
 /// entry: Baker's residence, the published storage protocol, the index-word extent,
 /// the startup initializer and every published write and read. It checks their

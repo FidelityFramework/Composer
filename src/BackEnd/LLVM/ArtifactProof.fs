@@ -483,6 +483,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         environment |> Option.iter (EnvironmentArtifacts.memory >> List.iter expectedMemory.Add)
         nativeEntry |> Option.iter (EnvironmentArtifacts.nativeEntryMemory >> List.iter expectedMemory.Add)
         callableCells |> List.collect EnvironmentArtifacts.callableCellMemory |> List.iter expectedMemory.Add
+        EnvironmentArtifacts.prepareStackCallableCellMemory input |> List.iter expectedMemory.Add
         scalars |> List.collect _.Memory |> List.iter expectedMemory.Add
         arrays.Memory |> List.iter expectedMemory.Add
         locals |> List.collect _.Memory |> List.iter expectedMemory.Add

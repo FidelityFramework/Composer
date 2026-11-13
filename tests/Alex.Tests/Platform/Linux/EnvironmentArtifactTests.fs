@@ -3061,6 +3061,51 @@ module CallableCellCorrespondence =
         let plan = Snapshot.prepareCallableCells input |> List.exactlyOne
         revision, input, plan
 
+    let private stackCell () =
+        let directory = Path.Combine(Fixtures.scratchRoot, "callable-stack-" + Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory directory |> ignore
+        try
+            let source = File.ReadAllText(Path.ChangeExtension(functionSnapshotsPath, ".clef"))
+            let source = source.Replace("    if invoke saved 7 3 = 10", "    let mutable selectedBoolean = fun () -> false\n    let savedBoolean = selectedBoolean\n    selectedBoolean <- fun () -> true\n    if savedBoolean () = false && selectedBoolean () = true && invoke saved 7 3 = 10")
+            File.WriteAllText(Path.Combine(directory, "FunctionSnapshots.clef"), source)
+            let project = Path.Combine(directory, "FunctionSnapshots.fidproj")
+            let platform = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(functionSnapshotsPath), "../../../Fidelity.Platform/Environments/Linux/x86_64/Fidelity.Platform.CompilerSurface.fidproj"))
+            let projectText = File.ReadAllText(functionSnapshotsPath).Replace("../../../Fidelity.Platform/Environments/Linux/x86_64/Fidelity.Platform.CompilerSurface.fidproj", platform)
+            File.WriteAllText(project, projectText |> Fixtures.rewritePlatformProject)
+            let revision, input = witnessed project
+            let binding, storage =
+                revision.Emission.Callable.MutableStorage |> Map.toList
+                |> List.find (fun (binding, _) -> revision.Codata.Escapes.TryFind binding = Some EscapeKind.StackScoped)
+            revision, input, binding, storage
+        finally Directory.Delete(directory, true)
+
+    [<Fact>]
+    let ``stack callable cell operations enter artifact proof`` () =
+        let _, input, binding, storage = stackCell ()
+        let value = Alex.Traversal.Values.value
+        let cellType = TMemRefStatic(1, TIndex)
+        let cell = value binding 0
+        let memory = Snapshot.prepareStackCallableCellMemory input
+        Assert.Contains(MemRefOp.Alloca(cell, cellType, None), memory)
+        let store site = MemRefOp.Store(value site 3, cell, [value site 2], TIndex, cellType)
+        Assert.Contains(store binding, memory)
+        Assert.NotEmpty storage.Writes
+        for write in storage.Writes do Assert.Contains(store write.Site, memory)
+        Assert.NotEmpty storage.Reads
+        for read in storage.Reads do Assert.Contains(MemRefOp.Load(value read 1, cell, [value read 0], TIndex, cellType), memory)
+        BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+
+    [<Fact>]
+    let ``stack callable cell refuses a different write alternative`` () =
+        let revision, input, binding, storage = stackCell ()
+        let write = storage.Writes |> List.head
+        let altered = { write with Alternative = storage.Alternatives.Length }
+        let changedStorage = { storage with Writes = altered :: List.tail storage.Writes }
+        let callable = revision.Emission.Callable
+        let changed = { revision with Emission = { revision.Emission with Callable = { callable with MutableStorage = callable.MutableStorage.Add(binding, changedStorage) } } }
+        Assert.Equal("Callable cell artifact correspondence: A cell write stores a discriminator other than its published alternative.",
+                     refusal (fun () -> Snapshot.prepareStackCallableCellMemory (withRevision input changed)))
+
     [<Fact>]
     let ``program callable cell is admitted by its own storage correspondence`` () =
         let revision, input, plan = cell ()
