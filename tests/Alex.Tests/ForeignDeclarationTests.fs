@@ -76,6 +76,7 @@ let private recalledBoundary (call: BoundaryCall) wrongType =
             | Some meet, _ -> meet.From
             | None, BoundaryScalar.Integer(bits, _) -> bits
             | None, BoundaryScalar.Boolean -> 1
+            | None, _ -> invalidArg "call" "This scalar fixture requires an integer or boolean boundary scalar."
         let ty = TInt(IntWidth(if wrongType && ordinal = 0 then bits + 1 else bits))
         MLIRAccumulator.bindNode (psg operand.Actual) (Arg ordinal) ty accumulator
         Arg ordinal, ty)

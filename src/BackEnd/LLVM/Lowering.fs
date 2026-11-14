@@ -902,6 +902,8 @@ let realizeEntryStorage (context: BackEndContext) (input: BackEndInput) =
                 | BoundaryScalar.Entry _ -> refuse "an imported-entry slot with a nested callback carrier requires its own physical correspondence"
                 | BoundaryScalar.ResourceHandle _ -> refuse "a resource signature requires its exact direct conversion and cleanup account; imported-entry storage is not admitted"
                 | BoundaryScalar.WritableBytes _ -> refuse "a writable borrow requires its exact direct call; imported-entry storage is not admitted"
+                | BoundaryScalar.ReadOnlyBytes _ -> refuse "a read-only buffer requires its exact direct call; imported-entry storage is not admitted"
+                | BoundaryScalar.BorrowedBytes _ -> refuse "a borrowed result view requires its exact direct call; imported-entry storage is not admitted"
 
             let nativeSlots =
                 declarations

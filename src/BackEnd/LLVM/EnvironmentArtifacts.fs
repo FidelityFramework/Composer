@@ -969,7 +969,8 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
              | BoundaryCallbackExtent.DuringCall -> registrations.IsEmpty
              | BoundaryCallbackExtent.ProcessExit _ ->
                  not registrations.IsEmpty
-                 && (calls |> List.forall (fun call -> registrations |> List.exists (fun row -> row.Call = call.Site))))
+                 && (calls |> List.forall (fun call -> registrations |> List.exists (fun row -> row.Call = call.Site)))
+             | BoundaryCallbackExtent.Retained _ -> false)
             "Closed callback registration inventory disagrees with its published extent."
 
         {
@@ -1115,10 +1116,20 @@ let private closedCallbackEvidence (image: EnvironmentLLVM.Image)
                     require
                         (match plan.Extent with
                          | BoundaryCallbackExtent.DuringCall -> true
-                         | BoundaryCallbackExtent.ProcessExit _ -> row.Bits = 32)
+                         | BoundaryCallbackExtent.ProcessExit _ -> row.Bits = 32
+                         | BoundaryCallbackExtent.Retained _ -> false)
                         "Process-exit callback lowered registration changed its signed32 result carrier."
 
                     { source with Position = row.Index })
+
+        let extentName, exitBinding, successStatus =
+            match plan.Extent with
+            | BoundaryCallbackExtent.DuringCall -> "during_call", None, None
+            | BoundaryCallbackExtent.ProcessExit(binding, status) ->
+                "process_exit", binding |> Option.map NodeId.value, Some status
+            | BoundaryCallbackExtent.Retained _ ->
+                require false "Retained closed callback extent is not yet admitted in LLVM artifact proof"
+                "retained", None, None
 
         {
             Formation = NodeId.value plan.Formation
@@ -1134,9 +1145,9 @@ let private closedCallbackEvidence (image: EnvironmentLLVM.Image)
             Parameters = parameters
             Result = result
             Hypothesis = plan.Hypothesis
-            Extent = match plan.Extent with BoundaryCallbackExtent.DuringCall -> "during_call" | BoundaryCallbackExtent.ProcessExit _ -> "process_exit"
-            ExitBinding = match plan.Extent with BoundaryCallbackExtent.DuringCall -> None | BoundaryCallbackExtent.ProcessExit(binding, _) -> binding |> Option.map NodeId.value
-            SuccessStatus = match plan.Extent with BoundaryCallbackExtent.DuringCall -> None | BoundaryCallbackExtent.ProcessExit(_, status) -> Some status
+            Extent = extentName
+            ExitBinding = exitBinding
+            SuccessStatus = successStatus
             Registrations = List.toArray plan.Registrations
             Calls = List.toArray calls
         })
@@ -1826,12 +1837,47 @@ let callableCellMemory (plan: CallableCellPlan) = plan.Memory
 let callableCellEntries (plans: CallableCellPlan list) = plans |> List.map (fun plan -> plan.Symbol, plan.Entry)
 let callableCellClaims (plans: CallableCellPlan list) = plans |> List.collect (fun plan -> plan.Claims |> Map.toList) |> Map.ofList
 
+let private containsOperation target operation = Catalog.flatten operation |> Seq.contains target
+
+let rec private dominatesInSeq (operations: MLIROp list) earlier later =
+    match operations with
+    | [] -> false
+    | operation :: rest when operation = earlier ->
+        rest |> List.exists (containsOperation later)
+    | operation :: rest ->
+        let nestedDominates =
+            if containsOperation earlier operation && containsOperation later operation then
+                match operation with
+                | MLIROp.SCFOp(SCFOp.If(_, yes, no, _)) ->
+                    dominatesInSeq yes earlier later
+                    || (match no with Some ops -> dominatesInSeq ops earlier later | None -> false)
+                | MLIROp.SCFOp(SCFOp.IndexSwitch(_, cases, fallback, _)) ->
+                    (cases |> List.exists (fun (_, body) -> dominatesInSeq body earlier later))
+                    || dominatesInSeq fallback earlier later
+                | MLIROp.SCFOp(SCFOp.While(condition, body)) ->
+                    dominatesInSeq condition earlier later
+                    || (List.contains earlier condition && (body |> List.exists (containsOperation later)))
+                    || dominatesInSeq body earlier later
+                | MLIROp.SCFOp(SCFOp.For(_, _, _, _, body))
+                | MLIROp.Block(_, body)
+                | MLIROp.Region body ->
+                    dominatesInSeq body earlier later
+                | _ -> false
+            else false
+        nestedDominates || dominatesInSeq rest earlier later
+
 /// Account for the portable operations of source-published local callable cells.
 let prepareStackCallableCellMemory (input: BackEndInput) : MemRefOp list =
     let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
     let all = input.Operations |> List.collect (Catalog.flatten >> Seq.toList)
     let fail reason = invalidOp ("Callable cell artifact correspondence: " + reason)
     let check condition reason = if not condition then fail reason
+    let functions =
+        all
+        |> List.choose (function
+            | MLIROp.FuncOp(FuncDef(name, _, _, body, _))
+            | MLIROp.NoUnwindFunction(FuncDef(name, _, _, body, _)) -> Some(name, body)
+            | _ -> None)
     let value = Names.value
     let cellType = TMemRefStatic(1, TIndex)
     graph.Emission.Callable.MutableStorage
@@ -1844,18 +1890,45 @@ let prepareStackCallableCellMemory (input: BackEndInput) : MemRefOp list =
         let checkZero index =
             check ((all |> List.filter ((=) (MLIROp.IndexOp(IndexOp.IndexConst(index, 0L))))).Length = 1)
                 "The stack cell access has no exact zero index."
+        let exactSingle op reason =
+            check ((all |> List.filter ((=) op)).Length = 1) reason
+        let ownerBody, allocaMem =
+            let allocaMem = MemRefOp.Alloca(cell, cellType, None)
+            let allocaOp = MLIROp.MemRefOp allocaMem
+            exactSingle allocaOp "The stack cell allocation is missing or duplicated."
+            let owners = functions |> List.filter (fun (_, body) -> body |> List.exists (containsOperation allocaOp))
+            match owners with
+            | [(_, body)] -> body, allocaMem
+            | _ -> fail "The stack cell allocation lacks a unique owning function."
         let writeOps constants (write: MutableCallableWrite) =
             checkZero (value constants 2)
             check (List.tryItem write.Alternative storage.Alternatives = Some write.Value
                    && (all |> List.filter ((=) (MLIROp.IndexOp(IndexOp.IndexConst(value constants 3, int64 write.Alternative))))).Length = 1)
                 "A cell write stores a discriminator other than its published alternative."
             MemRefOp.Store(value constants 3, cell, [value constants 2], TIndex, cellType)
-        [ MemRefOp.Alloca(cell, cellType, None)
-          writeOps binding storage.Initializer
-          yield! storage.Writes |> List.map (fun write -> writeOps write.Site write)
-          yield! storage.Reads |> Set.toList |> List.map (fun read ->
-              checkZero (value read 0)
-              MemRefOp.Load(value read 1, cell, [value read 0], TIndex, cellType)) ])
+        let initMem = writeOps binding storage.Initializer
+        let initOp = MLIROp.MemRefOp initMem
+        exactSingle initOp "The stack cell initializer store is missing or duplicated."
+        check (dominatesInSeq ownerBody (MLIROp.MemRefOp allocaMem) initOp)
+            "A stack cell initializer precedes or is unreachable from its allocation."
+        let writeMems =
+            storage.Writes |> List.map (fun write ->
+                let mem = writeOps write.Site write
+                let op = MLIROp.MemRefOp mem
+                exactSingle op "The stack cell write is missing or duplicated."
+                check (dominatesInSeq ownerBody initOp op)
+                    "A stack cell write precedes or is unreachable from its initializer."
+                mem)
+        let readMems =
+            storage.Reads |> Set.toList |> List.map (fun read ->
+                checkZero (value read 0)
+                let mem = MemRefOp.Load(value read 1, cell, [value read 0], TIndex, cellType)
+                let op = MLIROp.MemRefOp mem
+                exactSingle op "The stack cell read is missing or duplicated."
+                check (dominatesInSeq ownerBody initOp op)
+                    "A stack cell read precedes or is unreachable from its initializer."
+                mem)
+        allocaMem :: initMem :: (writeMems @ readMems))
 
 /// Correspondence for each program-long callable cell, keyed to its own inventory
 /// entry: Baker's residence, the published storage protocol, the index-word extent,
@@ -2323,6 +2396,604 @@ let prepare (input: BackEndInput) : Plan option =
            Factory = factorySymbol; Implementation = implementationSymbol; Startup = startupSymbol; Entry = entrySymbol
            Calls = List.ofSeq callFacts; Reads = List.ofSeq observedReads; ScalarBits = bits
            FactoryPointer = 1; FactoryScalar = 5; ImplementationPointer = 1 }
+
+type StackEnvironmentPlan = {
+    Layouts: EnvironmentLayout list
+    Memory: MemRefOp list
+    Claims: Map<string, ObligationInfo>
+}
+
+let stackEnvironmentMemory (plan: StackEnvironmentPlan) = plan.Memory
+let stackEnvironmentClaims (plan: StackEnvironmentPlan) = plan.Claims
+
+/// Correspondence for stack-scoped closure and continuation environments whose
+/// allocations, constructors, views, reads, writes and borrows remain local to
+/// emitted MLIR functions rather than writable program globals.
+let prepareStackEnvironments (input: BackEndInput) (closedEnvironment: Plan option) : StackEnvironmentPlan option =
+    let graph = Alex.Correspondence.graph input.Catalog.Value.Scope
+    let publication = graph.Emission
+    let nodes = graph.Nodes
+    let closedOwners =
+        match closedEnvironment with
+        | Some plan -> Set.singleton plan.Layout.Owner
+        | None -> Set.empty
+    let allocations =
+        nodes.Values |> Seq.choose (fun node ->
+            match node.Kind with
+            | SemanticKind.EnvironmentAllocate owner when node.IsReachable && not (closedOwners.Contains owner) -> Some(node.Id, owner)
+            | _ -> None) |> Seq.toList
+    let creations =
+        nodes.Values |> Seq.choose (fun node ->
+            match node.Kind with
+            | SemanticKind.EnvironmentCreate(owner, initializers) when node.IsReachable && not (closedOwners.Contains owner) ->
+                Some(node.Id, owner, initializers)
+            | _ -> None) |> Seq.toList
+    let accesses =
+        nodes.Values |> Seq.choose (fun node ->
+            match node.Kind with
+            | SemanticKind.EnvironmentRead(env, slotId) when node.IsReachable -> Some(node.Id, env, slotId, false, None)
+            | SemanticKind.EnvironmentBorrow(env, slotId) when node.IsReachable -> Some(node.Id, env, slotId, true, None)
+            | SemanticKind.EnvironmentWrite(env, slotId, valueId) when node.IsReachable -> Some(node.Id, env, slotId, false, Some valueId)
+            | _ -> None)
+        |> Seq.filter (fun (_, env, _, _, _) ->
+            match graph.Codata.EnvironmentOrigins.TryFind env with
+            | Some owner -> not (closedOwners.Contains owner)
+            | None -> true)
+        |> Seq.toList
+    if allocations.IsEmpty && creations.IsEmpty && accesses.IsEmpty then None else
+    let all = input.Operations |> List.collect (Catalog.flatten >> Seq.toList)
+    let definitions = input.Catalog.Value.Units |> List.collect _.Definitions |> List.choose (fun row ->
+        match row.Operation with
+        | MLIROp.FuncOp(FuncDef(symbol, parameters, results, body, _))
+        | MLIROp.NoUnwindFunction(FuncDef(symbol, parameters, results, body, _)) ->
+            Some(symbol, row.Occurrence.Focus.Id, parameters, results, body)
+        | _ -> None)
+    let expectedMemory = ResizeArray<MemRefOp>()
+    let proofClaims = ResizeArray<ObligationInfo>()
+    let refuse reason =
+        require false reason
+        Unchecked.defaultof<_>
+    let pointerBytes =
+        match input.PointerBits with
+        | Ok bits when bits > 0 && bits % 8 = 0 -> bits / 8
+        | _ -> refuse "Stack environment requires a byte-aligned target pointer width."
+    let settledPlacement (layout: EnvironmentLayout) (field: SettledField) =
+        let offset = field.Offset |> need "Stack environment slot lacks settled offset."
+        let size = field.Size |> need "Stack environment slot lacks settled size."
+        let alignment = field.Align |> need "Stack environment slot lacks settled alignment."
+        require (offset >= 0 && offset <= layout.Bytes && size > 0 && alignment > 0 && offset % alignment = 0 && size <= layout.Bytes - offset)
+            "Stack environment slot placement exceeds or misaligns within its frame."
+        offset, size, alignment
+    let verifiedLayouts = System.Collections.Generic.Dictionary<NodeId, EnvironmentLayout>()
+    let info id =
+        match graph.CurrentClaims.TryFind id with
+        | Some claim when List.contains claim graph.Obligations -> claim
+        | _ -> refuse "Required stack environment claim is absent."
+    let validateLayout owner =
+        match verifiedLayouts.TryGetValue owner with
+        | true, cached -> cached
+        | false, _ ->
+            let layout = graph.Codata.EnvironmentLayouts.TryFind owner |> need "Stack environment lacks its settled layout."
+            require (layout.Bytes >= 0 && layout.Alignment > 0 && (layout.Bytes > 0 || layout.Alignment = 1))
+                "Stack environment has invalid byte extent or alignment."
+            let layoutProof = layout.Obligations |> only "Stack environment requires one exact layout proof."
+            let layoutInfo = info layoutProof
+            let slotTriples = layout.Slots |> List.map (fun slot -> settledPlacement layout slot.Field)
+            require (layoutInfo.Body = ObligationBody.ContinuationLayout(slotTriples, layout.Bytes, layout.Alignment))
+                "Stack environment layout proof differs from its settled slot geometry."
+            let layoutSources =
+                graph.ObligationSources.TryFind layoutProof
+                |> need "Stack environment layout proof has no constraints."
+                |> only "Stack environment layout proof has duplicate constraints."
+            require (([layout.Owner; layout.Implementation; layout.Formal] @ (layout.Slots |> List.map _.Source))
+                     |> List.forall (fun id -> List.contains id layoutSources))
+                "Stack environment layout proof omits an environment participant."
+            verifiedLayouts[owner] <- layout
+            proofClaims.Add layoutInfo
+            layout
+    let slotPlacement (layout: EnvironmentLayout) (slot: ContinuationSlot) =
+        let offset, size, alignment = settledPlacement layout slot.Field
+        let fieldType, expectedSize =
+            match slot.Holds with
+            | CaptureSlotKind.Scalar settled ->
+                require (slot.Field.Slot = settled) "Stack environment scalar slot disagrees with its settled field."
+                match settled with
+                | SettledSlot.Integer(bits, _) when bits > 0 -> TInt(IntWidth bits), (bits + 7) / 8
+                | SettledSlot.Bool -> TInt(IntWidth 1), 1
+                | SettledSlot.Char | SettledSlot.Unit -> TInt(IntWidth 32), 4
+                | SettledSlot.Real 32 -> TFloat F32, 4
+                | SettledSlot.Real 64 -> TFloat F64, 8
+                | SettledSlot.Pointer 1 -> TIndex, pointerBytes
+                | _ -> refuse "Stack environment scalar slot has unsupported settled representation."
+            | CaptureSlotKind.CellView _ ->
+                require (slot.Field.Slot = SettledSlot.Pointer 5) "Stack environment cell capture requires a complete descriptor field."
+                TMemRefStatic(1, Alex.CodeGeneration.TypeMapping.valueTypeAt graph slot.Source), 5 * pointerBytes
+            | CaptureSlotKind.InlineValue _ ->
+                match Alex.CodeGeneration.TypeMapping.settledLayoutAt graph slot.Source with
+                | Some(SettledLayout.Union(_, _, Some bytes, Some align))
+                    when bytes > 0 && align > 0 && not slot.IsCapture
+                         && slot.Field.Slot = SettledSlot.InlineBytes(bytes, align)
+                         && slot.Field.Size = Some bytes && slot.Field.Align = Some align ->
+                    TMemRefStatic(bytes, TInt(IntWidth 8)), bytes
+                | _ -> refuse "Stack environment aggregate slot lacks its settled union layout."
+            | CaptureSlotKind.ValueView _ ->
+                require (slot.Field.Slot = SettledSlot.Pointer 5) "Stack environment value capture requires a complete descriptor field."
+                let descriptorType =
+                    match graph.Codata.SequenceOrigins.TryFind slot.Source with
+                    | Some seqOwner ->
+                        let frame = graph.Codata.ContinuationFrames.TryFind seqOwner |> need "Stack environment sequence capture lacks its continuation frame."
+                        TMemRefStatic(frame.Bytes, TInt(IntWidth 8))
+                    | None ->
+                        let ty = Alex.CodeGeneration.TypeMapping.valueTypeAt graph slot.Source
+                        match ty with
+                        | TMemRef _ | TMemRefStatic _ -> ty
+                        | TStruct(_, Some structBytes) ->
+                            require (structBytes.Size = 5 * pointerBytes && structBytes.Align = alignment && structBytes.Align >= pointerBytes && structBytes.Align % pointerBytes = 0)
+                                "Stack environment struct value capture disagrees with its descriptor width."
+                            ty
+                        | _ -> refuse "Stack environment value capture lacks a settled descriptor carrier."
+                descriptorType, 5 * pointerBytes
+            | CaptureSlotKind.EnvironmentView nestedOwner ->
+                require (slot.Field.Slot = SettledSlot.Pointer 5) "Stack environment nested capture requires a complete descriptor field."
+                let nested = graph.Codata.EnvironmentLayouts.TryFind nestedOwner |> need "Stack environment nested capture lacks its settled layout."
+                require (nested.Bytes >= 0 && nested.Alignment > 0) "Stack environment nested capture has invalid extent or alignment."
+                TMemRefStatic(nested.Bytes, TInt(IntWidth 8)), 5 * pointerBytes
+            | _ -> refuse "Stack environment slot has unsupported capture kind."
+        require (size = expectedSize) "Stack environment slot width differs from its settled field size."
+        offset, fieldType
+    let exactSingle op reason =
+        require ((all |> List.filter ((=) op)).Length = 1) reason
+    let ownerOf op reason =
+        definitions
+        |> List.filter (fun (_, _, _, _, body) -> body |> List.exists (containsOperation op))
+        |> only reason
+    let rec chaseNodeTarget (destinationLayout: EnvironmentLayout option) sourceNodeId remaining =
+        require (remaining > 0) "Stack environment reference alias chain exceeded bound."
+        let next =
+            match publication.Callable.AliasTargets.TryFind sourceNodeId with
+            | Some candidate when candidate <> sourceNodeId -> Some candidate
+            | _ ->
+                match nodes.TryFind sourceNodeId with
+                | Some { Kind = SemanticKind.VarRef(_, Some refTarget) } when refTarget <> sourceNodeId -> Some refTarget
+                | Some { Kind = SemanticKind.EnvironmentCreate(createOwner, _) }
+                    when (match destinationLayout with Some layout -> createOwner = layout.Owner | None -> false) ->
+                    match graph.Codata.EnvironmentDestinations.TryFind sourceNodeId with
+                    | Some dest when dest <> sourceNodeId -> Some dest
+                    | _ -> None
+                | _ -> None
+        match next with
+        | Some target -> chaseNodeTarget destinationLayout target (remaining - 1)
+        | None -> sourceNodeId
+    let chaseFrameTarget (layout: EnvironmentLayout) sourceNodeId remaining =
+        chaseNodeTarget (Some layout) sourceNodeId remaining
+    let resolveFrameSSA (layout: EnvironmentLayout) ownerFuncId parameters body sourceNodeId envType remaining =
+        let target = chaseFrameTarget layout sourceNodeId remaining
+        match publication.Callable.Arguments.TryFind ownerFuncId |> Option.bind (Map.tryFind target) with
+        | Some [formalIndex] ->
+            require (List.tryItem formalIndex parameters = Some(Arg formalIndex, envType))
+                "Stack environment formal carrier differs from its settled layout."
+            Arg formalIndex, None
+        | Some _ -> refuse "Unsupported multi-component stack environment formal."
+        | None ->
+            match nodes.TryFind target with
+            | Some { Kind = SemanticKind.EnvironmentAllocate allocOwner } when allocOwner = layout.Owner ->
+                let allocaOp = MLIROp.MemRefOp(MemRefOp.Alloca(Names.value target 0, envType, Some layout.Alignment))
+                exactSingle allocaOp "Stack environment local allocation is missing or duplicated."
+                require (body |> List.exists (containsOperation allocaOp)) "Stack environment local allocation escapes its owning definition."
+                Names.value target 0, Some allocaOp
+            | Some { Kind = SemanticKind.EnvironmentCreate(createOwner, _) } when createOwner = layout.Owner ->
+                let allocaOp = MLIROp.MemRefOp(MemRefOp.Alloca(Names.value target 0, envType, Some layout.Alignment))
+                exactSingle allocaOp "Stack environment inline allocation is missing or duplicated."
+                require (body |> List.exists (containsOperation allocaOp)) "Stack environment inline allocation escapes its owning definition."
+                Names.value target 0, Some allocaOp
+            | _ -> refuse "Stack environment operand lacks a source-settled frame or formal."
+    let emissionsByNode =
+        input.Catalog.Value.Emissions
+        |> List.groupBy (fun row -> row.Occurrence.Focus.Id)
+        |> Map.ofList
+    let rec lastValueNode id remaining =
+        require (remaining > 0) "Stack environment store operand nesting exceeded bound."
+        match nodes.TryFind id with
+        | Some { Kind = SemanticKind.Sequential ids } ->
+            match List.tryLast ids with
+            | Some last -> lastValueNode last (remaining - 1)
+            | None -> id
+        | Some { Kind = SemanticKind.TypeAnnotation(inner, _) } -> lastValueNode inner (remaining - 1)
+        | Some _ -> id
+        | None -> refuse "Stack environment store operand is not in the graph."
+    let floatType = function
+        | 32 -> TFloat F32
+        | 64 -> TFloat F64
+        | _ -> refuse "Stack environment store adaptation uses an unsupported float width."
+    let resolveStoredSource ownerFuncId parameters body bodyFlat consumerId sourceId (slot: ContinuationSlot) fieldType isCreate =
+        let resolveFormalArg () =
+            match publication.Callable.Arguments.TryFind ownerFuncId |> Option.bind (Map.tryFind sourceId) with
+            | Some [formalIndex] ->
+                let argSSA, argType = List.tryItem formalIndex parameters |> need "Stack environment formal store operand is absent."
+                require (argSSA = Arg formalIndex) "Stack environment formal store operand disagrees with its block argument."
+                argSSA, argType
+            | _ -> refuse "Stack environment formal store operand lacks a unique block argument."
+        let rawSSA, recalled =
+            match emissionsByNode.TryFind sourceId with
+            | Some rows ->
+                let emission = rows |> only "Stack environment store operand lacks a unique witnessed emission."
+                match Alex.Correspondence.validateOccurrence input.Catalog.Value.Scope emission.Occurrence with
+                | Ok () -> ()
+                | Error err -> refuse err
+                match slot.Holds, emission.Result with
+                | CaptureSlotKind.EnvironmentView nestedOwner, Alex.Traversal.TransferTypes.TRCallable callable ->
+                    match Alex.Traversal.CallableOperands.exactCarrier callable |> Option.bind _.Environment, Alex.Traversal.CallableOperands.environment callable with
+                    | Some contract, Some env when contract.Owner = nestedOwner -> env.SSA, env.Type
+                    | _ -> refuse "Stack environment capture lacks its actual instance."
+                | CaptureSlotKind.EnvironmentView nestedOwner, Alex.Traversal.TransferTypes.TRValue value ->
+                    require (not isCreate) "Stack environment constructor nested capture requires a callable instance."
+                    require (graph.Codata.EnvironmentOrigins.TryFind sourceId = Some nestedOwner
+                             && publication.Callable.ValueShapes.TryFind sourceId = Some(CallableValueShape.Data sourceId)
+                             && value.Type = fieldType)
+                        "Stack environment descriptor disagrees with its settled field."
+                    value.SSA, value.Type
+                | CaptureSlotKind.EnvironmentView _, _ ->
+                    refuse "Stack environment nested capture lacks a supported callable or descriptor value."
+                | CaptureSlotKind.ValueView(TypeIdentity.Sequence _ | TypeIdentity.Enumerator _), Alex.Traversal.TransferTypes.TRSequence sequence ->
+                    require (graph.Codata.SequenceOrigins.TryFind sourceId |> Option.exists (fun seqOwner ->
+                                 graph.Emission.Storage.Sequences.TryFind sourceId |> Option.exists (fun contract -> contract.Flow.Owners = Set.singleton seqOwner)))
+                        "Stack environment sequence capture lacks its exact source-proved origin."
+                    let env = Alex.Traversal.SequenceOperands.environment sequence
+                    env.SSA, env.Type
+                | CaptureSlotKind.ValueView(TypeIdentity.Sequence _ | TypeIdentity.Enumerator _), Alex.Traversal.TransferTypes.TRValue value ->
+                    require (not isCreate) "Stack environment constructor sequence capture requires an actual sequence operand."
+                    require (publication.Callable.ValueShapes.TryFind sourceId = Some(CallableValueShape.Data sourceId)
+                             && publication.Callable.ValueShapes.TryFind slot.Source = Some(CallableValueShape.Data slot.Source)
+                             && graph.Codata.SequenceOrigins.TryFind sourceId = graph.Codata.SequenceOrigins.TryFind slot.Source
+                             && graph.Codata.SequenceOrigins.ContainsKey sourceId)
+                        "Stack environment sequence store lacks its exact source-proved origin."
+                    value.SSA, value.Type
+                | CaptureSlotKind.ValueView(TypeIdentity.Sequence _ | TypeIdentity.Enumerator _), _ ->
+                    refuse "Stack environment sequence capture lacks a supported sequence or descriptor value."
+                | _, Alex.Traversal.TransferTypes.TRValue value -> value.SSA, value.Type
+                | _, (Alex.Traversal.TransferTypes.TRVoid | Alex.Traversal.TransferTypes.TRSkip)
+                    when (match nodes.TryFind sourceId with Some { Kind = SemanticKind.PatternBinding _ } -> true | _ -> false) ->
+                    resolveFormalArg ()
+                | _ -> refuse "Stack environment store operand has no supported witnessed value."
+            | None ->
+                match nodes.TryFind sourceId with
+                | Some { Kind = SemanticKind.PatternBinding _ } -> resolveFormalArg ()
+                | _ -> refuse "Stack environment store operand lacks a witnessed emission."
+        let rawType, cellAllocaOpOpt =
+            match slot.Holds, recalled, fieldType with
+            | CaptureSlotKind.CellView _, TMemRef elem, TMemRefStatic(1, payload) when elem = payload ->
+                require isCreate "Stack environment cell write cannot override a dynamic view with a local allocation."
+                let cellTarget = chaseNodeTarget None sourceId 16
+                match nodes.TryFind cellTarget with
+                | Some { Kind = SemanticKind.Binding(_, true, _, _) } when cellTarget = slot.Source && rawSSA = Names.value cellTarget 0 -> ()
+                | _ -> refuse "Stack environment cell capture lacks its mutable binding origin."
+                let cellAllocaOp =
+                    bodyFlat |> List.choose (function
+                        | MLIROp.MemRefOp(MemRefOp.Alloca(res, ty, alignOpt)) as op when res = rawSSA && ty = fieldType ->
+                            Option.iter (fun align -> require (align > 0) "Stack environment cell allocation has invalid alignment.") alignOpt
+                            Some op
+                        | _ -> None)
+                    |> only "Stack environment cell allocation is missing or duplicated."
+                exactSingle cellAllocaOp "Stack environment cell allocation is duplicated across functions."
+                fieldType, Some cellAllocaOp
+            | CaptureSlotKind.CellView _, TMemRefStatic(1, elem), TMemRefStatic(1, payload) when isCreate && elem = payload ->
+                let cellTarget = chaseNodeTarget None sourceId 16
+                let borrowOp =
+                    match nodes.TryFind cellTarget with
+                    | Some ({ Kind = SemanticKind.EnvironmentBorrow(parentEnv, parentSlotId) } as borrowNode)
+                        when borrowNode.IsReachable && rawSSA = Names.value cellTarget 0 ->
+                        let parentOwner = graph.Codata.EnvironmentOrigins.TryFind parentEnv |> need "Stack environment borrowed cell capture lacks its parent origin."
+                        let parentLayout = validateLayout parentOwner
+                        let parentSlot = parentLayout.Slots |> List.tryFind (fun s -> s.Source = parentSlotId) |> need "Stack environment borrowed cell capture names an absent parent slot."
+                        require (parentSlot.Source = slot.Source) "Stack environment borrowed cell capture disagrees with its parent slot."
+                        let borrowS = Names.value cellTarget
+                        match parentSlot.Holds with
+                        | CaptureSlotKind.CellView _ ->
+                            let viewType = TMemRefStatic(1, fieldType)
+                            let op = MLIROp.MemRefOp(MemRefOp.LoadAligned(rawSSA, borrowS 3, [borrowS 4], fieldType, viewType, 1))
+                            bodyFlat |> List.filter ((=) op) |> only "Stack environment borrowed cell capture load is missing or duplicated in constructor."
+                        | CaptureSlotKind.Scalar _ ->
+                            let parentEnvType = TMemRefStatic(parentLayout.Bytes, TInt(IntWidth 8))
+                            bodyFlat |> List.choose (function
+                                | MLIROp.MemRefOp(MemRefOp.View(res, _, off, envTy, destTy)) as op
+                                    when res = rawSSA && off = borrowS 1 && envTy = parentEnvType && destTy = fieldType -> Some op
+                                | _ -> None)
+                            |> only "Stack environment borrowed cell capture view is missing or duplicated in constructor."
+                        | _ -> refuse "Stack environment borrowed cell capture disagrees with its parent slot."
+                    | _ -> refuse "Stack environment cell capture lacks its mutable binding or borrowed cell origin."
+                recalled, Some borrowOp
+            | _ -> recalled, None
+        let adaptedMeet =
+            match Alex.Traversal.TransferTypes.meetFor graph consumerId sourceId with
+            | Some found -> Some found
+            | None -> Alex.Traversal.TransferTypes.meetFor graph consumerId (lastValueNode sourceId 32)
+        match adaptedMeet with
+        | None -> rawSSA, rawType, None, cellAllocaOpOpt
+        | Some(meet, adaptedSSA) ->
+            let adaptOp, adaptedType =
+                match rawType, meet.Adapt with
+                | TInt(IntWidth from), MeetKind.ExtendUnsigned when from = meet.From ->
+                    MLIROp.ArithOp(ArithOp.ExtUI(adaptedSSA, rawSSA, TInt(IntWidth meet.From), TInt(IntWidth meet.To))), TInt(IntWidth meet.To)
+                | TInt(IntWidth from), MeetKind.ExtendSigned when from = meet.From ->
+                    MLIROp.ArithOp(ArithOp.ExtSI(adaptedSSA, rawSSA, TInt(IntWidth meet.From), TInt(IntWidth meet.To))), TInt(IntWidth meet.To)
+                | TInt(IntWidth from), MeetKind.Truncate when from = meet.From ->
+                    MLIROp.ArithOp(ArithOp.TruncI(adaptedSSA, rawSSA, TInt(IntWidth meet.From), TInt(IntWidth meet.To))), TInt(IntWidth meet.To)
+                | _, MeetKind.ExtendFloat when rawType = floatType meet.From ->
+                    MLIROp.ArithOp(ArithOp.ExtF(adaptedSSA, rawSSA, floatType meet.From, floatType meet.To)), floatType meet.To
+                | _, MeetKind.TruncateFloat when rawType = floatType meet.From ->
+                    MLIROp.ArithOp(ArithOp.TruncF(adaptedSSA, rawSSA, floatType meet.From, floatType meet.To)), floatType meet.To
+                | _ -> refuse "Stack environment store adaptation disagrees with its settled operand carrier."
+            bodyFlat |> List.filter ((=) adaptOp) |> only "Stack environment store adaptation is missing or duplicated." |> ignore
+            exactSingle adaptOp "Stack environment store adaptation is duplicated across functions."
+            adaptedSSA, adaptedType, Some adaptOp, cellAllocaOpOpt
+    let resolveExpectedStore body bodyFlat castTargetSSA adaptedSSA storedType fieldType adaptOpOpt cellAllocaOpOpt allowCast =
+        let castMemOpt =
+            match storedType, fieldType with
+            | TMemRefStatic(_, element), TMemRef expectedElement when allowCast && element = expectedElement ->
+                let castMem = MemRefOp.Cast(castTargetSSA, adaptedSSA, storedType, fieldType)
+                let castOp = MLIROp.MemRefOp castMem
+                bodyFlat |> List.filter ((=) castOp) |> only "Stack environment field store cast is missing or duplicated." |> ignore
+                exactSingle castOp "Stack environment field store cast is duplicated across functions."
+                Some castMem
+            | _ when storedType = fieldType -> None
+            | _ -> refuse "Stack environment field store operand lacks its settled carrier."
+        let expectedStoredSSA =
+            match castMemOpt with
+            | Some _ -> castTargetSSA
+            | None -> adaptedSSA
+        let verifyDominance storeOp =
+            cellAllocaOpOpt |> Option.iter (fun cellAllocaOp ->
+                require (dominatesInSeq body cellAllocaOp storeOp) "Stack environment cell allocation must precede its constructor store.")
+            match adaptOpOpt, castMemOpt with
+            | Some adaptOp, Some castMem ->
+                let castOp = MLIROp.MemRefOp castMem
+                require (dominatesInSeq body adaptOp castOp) "Stack environment store adaptation must precede its cast."
+                require (dominatesInSeq body castOp storeOp) "Stack environment field cast must precede its store."
+            | Some adaptOp, None ->
+                require (dominatesInSeq body adaptOp storeOp) "Stack environment store adaptation must precede its store."
+            | None, Some castMem ->
+                require (dominatesInSeq body (MLIROp.MemRefOp castMem) storeOp) "Stack environment field cast must precede its store."
+            | None, None -> ()
+            castMemOpt |> Option.iter expectedMemory.Add
+        expectedStoredSSA, verifyDominance
+    for nodeId, owner in allocations do
+        let layout = validateLayout owner
+        require (graph.Codata.Escapes.TryFind nodeId = Some EscapeKind.StackScoped)
+            "Stack environment allocation requires stack residence."
+        let envType = TMemRefStatic(layout.Bytes, TInt(IntWidth 8))
+        let alloca = MemRefOp.Alloca(Names.value nodeId 0, envType, Some layout.Alignment)
+        let allocaOp = MLIROp.MemRefOp alloca
+        exactSingle allocaOp "Stack environment allocation is missing or duplicated."
+        ownerOf allocaOp "Stack environment allocation lacks a unique owning definition." |> ignore
+        expectedMemory.Add alloca
+    let constructorStores = System.Collections.Generic.Dictionary<NodeId * NodeId * SSA * NodeId, MLIROp list>()
+    for nodeId, owner, initializers in creations do
+        let layout = validateLayout owner
+        let envType = TMemRefStatic(layout.Bytes, TInt(IntWidth 8))
+        let supplied = initializers |> List.map fst
+        let expected = layout.Slots |> List.map _.Source
+        require (Set.ofList supplied = Set.ofList expected && supplied.Length = expected.Length && (Set.ofList expected).Count = expected.Length)
+            "Stack environment constructor does not initialize its exact settled slot set."
+        let destination = graph.Codata.EnvironmentDestinations.TryFind nodeId
+        let selfAlloca =
+            match destination with
+            | Some _ -> None
+            | None ->
+                require (graph.Codata.Escapes.TryFind nodeId = Some EscapeKind.StackScoped)
+                    "Stack environment inline constructor requires stack residence."
+                let alloca = MemRefOp.Alloca(Names.value nodeId 0, envType, Some layout.Alignment)
+                let allocaOp = MLIROp.MemRefOp alloca
+                exactSingle allocaOp "Stack environment constructor allocation is missing or duplicated."
+                expectedMemory.Add alloca
+                Some(Names.value nodeId 0, allocaOp)
+        if not initializers.IsEmpty then
+            let firstSlotId = fst initializers.Head
+            let firstSlot = layout.Slots |> List.tryFind (fun s -> s.Source = firstSlotId) |> need "Stack environment constructor names an absent slot."
+            let firstOffset, _ = slotPlacement layout firstSlot
+            let firstAnchor = MLIROp.ArithOp(ArithOp.ConstI(Names.continuationValue nodeId 1 0, bigint firstOffset, TIndex))
+            exactSingle firstAnchor "Stack environment constructor offset constant is missing or duplicated."
+            let _, ownerFuncId, parameters, _, body = ownerOf firstAnchor "Stack environment constructor lacks a unique owning definition."
+            let bodyFlat = body |> List.collect (Catalog.flatten >> Seq.toList)
+            let frameSSA, precedingAlloca =
+                match selfAlloca, destination with
+                | Some(ssa, op), None ->
+                    require (body |> List.exists (containsOperation op)) "Stack environment constructor allocation escapes its definition."
+                    ssa, Some op
+                | None, Some dest -> resolveFrameSSA layout ownerFuncId parameters body dest envType 16
+                | _ -> refuse "Stack environment constructor residence mismatch."
+            initializers |> List.iteri (fun ordinal (slotId, sourceId) ->
+                let slot = layout.Slots |> List.tryFind (fun s -> s.Source = slotId) |> need "Stack environment constructor names an absent slot."
+                let offset, fieldType = slotPlacement layout slot
+                let viewType = TMemRefStatic(1, fieldType)
+                let s = Names.continuationValue nodeId (ordinal + 1)
+                let offsetOp = MLIROp.ArithOp(ArithOp.ConstI(s 0, bigint offset, TIndex))
+                let viewMem = MemRefOp.View(s 1, frameSSA, s 0, envType, viewType)
+                let viewOp = MLIROp.MemRefOp viewMem
+                let zeroOp = MLIROp.ArithOp(ArithOp.ConstI(s 2, 0I, TIndex))
+                exactSingle offsetOp "Stack environment constructor field offset constant is missing or duplicated."
+                exactSingle viewOp "Stack environment constructor field view is missing or duplicated."
+                exactSingle zeroOp "Stack environment constructor field zero constant is missing or duplicated."
+                require (dominatesInSeq body offsetOp viewOp) "Stack environment constructor field offset must precede its view."
+                precedingAlloca |> Option.iter (fun allocOp ->
+                    require (dominatesInSeq body allocOp viewOp) "Stack environment constructor field view must follow its allocation.")
+                let adaptedSSA, storedType, adaptOpOpt, cellAllocaOpOpt = resolveStoredSource ownerFuncId parameters body bodyFlat nodeId sourceId slot fieldType true
+                let expectedStoredSSA, verifyStoreAncestors = resolveExpectedStore body bodyFlat (s 3) adaptedSSA storedType fieldType adaptOpOpt cellAllocaOpOpt true
+                let storeMem =
+                    bodyFlat |> List.choose (function
+                        | MLIROp.MemRefOp(MemRefOp.StoreAligned(stored, target, [zero], ty, vty, 1) as mem)
+                            when stored = expectedStoredSSA && target = s 1 && zero = s 2 && ty = fieldType && vty = viewType -> Some mem
+                        | _ -> None)
+                    |> only "Stack environment constructor field store is missing or duplicated."
+                let storeOp = MLIROp.MemRefOp storeMem
+                exactSingle storeOp "Stack environment constructor field store is duplicated across functions."
+                require (dominatesInSeq body viewOp storeOp && dominatesInSeq body zeroOp storeOp)
+                    "Stack environment constructor field store must follow its view and zero index."
+                verifyStoreAncestors storeOp
+                let key = owner, ownerFuncId, frameSSA, slotId
+                let existingStores = match constructorStores.TryGetValue key with true, xs -> xs | false, _ -> []
+                constructorStores[key] <- storeOp :: existingStores
+                expectedMemory.Add viewMem
+                expectedMemory.Add storeMem)
+        else
+            match selfAlloca, destination with
+            | Some(_, op), None ->
+                ownerOf op "Stack environment empty constructor allocation lacks a unique owning definition." |> ignore
+            | None, Some dest ->
+                require (graph.Codata.EnvironmentOrigins.TryFind dest = Some layout.Owner)
+                    "Stack environment constructor destination lacks its settled layout identity."
+                let destRoot = chaseFrameTarget layout dest 16
+                let formalOwners =
+                    definitions |> List.filter (fun (_, funcId, _, _, _) ->
+                        match publication.Callable.Arguments.TryFind funcId with
+                        | Some argMap -> argMap.ContainsKey destRoot
+                        | None -> false)
+                match formalOwners with
+                | [(_, ownerFuncId, parameters, _, body)] ->
+                    resolveFrameSSA layout ownerFuncId parameters body dest envType 16 |> ignore
+                | [] ->
+                    match nodes.TryFind destRoot with
+                    | Some { Kind = SemanticKind.EnvironmentAllocate allocOwner } when allocOwner = layout.Owner ->
+                        let allocaOp = MLIROp.MemRefOp(MemRefOp.Alloca(Names.value destRoot 0, envType, Some layout.Alignment))
+                        exactSingle allocaOp "Stack environment destination allocation is missing or duplicated."
+                        let _, ownerFuncId, parameters, _, body = ownerOf allocaOp "Stack environment destination allocation lacks a unique owning definition."
+                        resolveFrameSSA layout ownerFuncId parameters body dest envType 16 |> ignore
+                    | _ -> refuse "Stack environment constructor destination lacks a source-settled frame or formal."
+                | _ -> refuse "Stack environment destination formal has duplicate owning definitions."
+            | _ -> refuse "Stack environment constructor residence mismatch."
+    for nodeId, env, slotId, isBorrow, writeValueOpt in accesses do
+        let owner = graph.Codata.EnvironmentOrigins.TryFind env |> need "Stack environment access lacks its origin owner."
+        let layout = validateLayout owner
+        let slot = layout.Slots |> List.tryFind (fun s -> s.Source = slotId) |> need "Stack environment access names an absent slot."
+        let offset, fieldType = slotPlacement layout slot
+        let envType = TMemRefStatic(layout.Bytes, TInt(IntWidth 8))
+        let viewType = TMemRefStatic(1, fieldType)
+        let s = Names.value nodeId
+        let isScalarBorrow = isBorrow && (match slot.Holds with CaptureSlotKind.Scalar _ -> true | _ -> false)
+        let offsetConstSSA = if isScalarBorrow then s 1 else s 2
+        let offsetOp = MLIROp.ArithOp(ArithOp.ConstI(offsetConstSSA, bigint offset, TIndex))
+        exactSingle offsetOp "Stack environment access offset constant is missing or duplicated."
+        let _, ownerFuncId, parameters, _, body = ownerOf offsetOp "Stack environment access lacks a unique owning definition."
+        let bodyFlat = body |> List.collect (Catalog.flatten >> Seq.toList)
+        let frameSSA, precedingAlloca = resolveFrameSSA layout ownerFuncId parameters body env envType 16
+        let checkAfterConstructor accessOp =
+            match constructorStores.TryGetValue((owner, ownerFuncId, frameSSA, slotId)) with
+            | true, ctorStores ->
+                for ctorStoreOp in ctorStores do
+                    require (dominatesInSeq body ctorStoreOp accessOp)
+                        "Stack environment access precedes or is unreachable from its constructor store."
+            | false, _ -> ()
+        let checkView resultSSA destTy =
+            let viewMem = MemRefOp.View(resultSSA, frameSSA, offsetConstSSA, envType, destTy)
+            let viewOp = MLIROp.MemRefOp viewMem
+            exactSingle viewOp "Stack environment access field view is missing or duplicated."
+            require (dominatesInSeq body offsetOp viewOp) "Stack environment access offset constant must precede its view."
+            precedingAlloca |> Option.iter (fun allocOp ->
+                require (dominatesInSeq body allocOp viewOp) "Stack environment access view must follow its allocation.")
+            expectedMemory.Add viewMem
+            viewOp
+        let checkZero zeroSSA =
+            let zeroOp = MLIROp.ArithOp(ArithOp.ConstI(zeroSSA, 0I, TIndex))
+            exactSingle zeroOp "Stack environment access zero index is missing or duplicated."
+            zeroOp
+        match isBorrow, writeValueOpt, slot.Holds with
+        | false, None, CaptureSlotKind.InlineValue _ ->
+            checkView (s 0) fieldType |> checkAfterConstructor
+        | false, None, CaptureSlotKind.CellView _ ->
+            let payloadType = match fieldType with TMemRefStatic(1, payload) -> payload | _ -> refuse "CellView must wrap a single-element descriptor."
+            let viewOp = checkView (s 3) viewType
+            let z4 = checkZero (s 4)
+            let loadDescMem = MemRefOp.LoadAligned(s 1, s 3, [s 4], fieldType, viewType, 1)
+            let loadDescOp = MLIROp.MemRefOp loadDescMem
+            exactSingle loadDescOp "Stack environment cell descriptor load is missing or duplicated."
+            require (dominatesInSeq body viewOp loadDescOp && dominatesInSeq body z4 loadDescOp)
+                "Stack environment cell descriptor load must follow its view and zero index."
+            let z5 = checkZero (s 5)
+            let loadValMem = MemRefOp.Load(s 0, s 1, [s 5], payloadType, fieldType)
+            let loadValOp = MLIROp.MemRefOp loadValMem
+            exactSingle loadValOp "Stack environment cell value load is missing or duplicated."
+            require (dominatesInSeq body loadDescOp loadValOp && dominatesInSeq body z5 loadValOp)
+                "Stack environment cell value load must follow its descriptor load and zero index."
+            checkAfterConstructor loadDescOp
+            checkAfterConstructor loadValOp
+            expectedMemory.Add loadDescMem
+            expectedMemory.Add loadValMem
+        | false, None, _ ->
+            let viewOp = checkView (s 3) viewType
+            let z4 = checkZero (s 4)
+            let loadMem = MemRefOp.LoadAligned(s 0, s 3, [s 4], fieldType, viewType, 1)
+            let loadOp = MLIROp.MemRefOp loadMem
+            exactSingle loadOp "Stack environment field load is missing or duplicated."
+            require (dominatesInSeq body viewOp loadOp && dominatesInSeq body z4 loadOp)
+                "Stack environment field load must follow its view and zero index."
+            checkAfterConstructor loadOp
+            expectedMemory.Add loadMem
+        | true, None, CaptureSlotKind.CellView _ ->
+            let viewOp = checkView (s 3) viewType
+            let z4 = checkZero (s 4)
+            let loadMem = MemRefOp.LoadAligned(s 0, s 3, [s 4], fieldType, viewType, 1)
+            let loadOp = MLIROp.MemRefOp loadMem
+            exactSingle loadOp "Stack environment cell borrow load is missing or duplicated."
+            require (dominatesInSeq body viewOp loadOp && dominatesInSeq body z4 loadOp)
+                "Stack environment cell borrow load must follow its view and zero index."
+            checkAfterConstructor loadOp
+            expectedMemory.Add loadMem
+        | true, None, CaptureSlotKind.Scalar _ ->
+            checkView (s 0) viewType |> checkAfterConstructor
+        | true, None, _ ->
+            refuse "Stack environment borrow requires a scalar or cell slot."
+        | false, Some valueId, CaptureSlotKind.CellView _ ->
+            let payloadType = match fieldType with TMemRefStatic(1, payload) -> payload | _ -> refuse "CellView must wrap a single-element descriptor."
+            let viewOp = checkView (s 3) viewType
+            let z4 = checkZero (s 4)
+            let loadDescMem = MemRefOp.LoadAligned(s 1, s 3, [s 4], fieldType, viewType, 1)
+            let loadDescOp = MLIROp.MemRefOp loadDescMem
+            exactSingle loadDescOp "Stack environment cell write descriptor load is missing or duplicated."
+            require (dominatesInSeq body viewOp loadDescOp && dominatesInSeq body z4 loadDescOp)
+                "Stack environment cell write descriptor load must follow its view and zero index."
+            let z5 = checkZero (s 5)
+            let adaptedSSA, storedType, adaptOpOpt, _ = resolveStoredSource ownerFuncId parameters body bodyFlat nodeId valueId slot fieldType false
+            require (storedType = payloadType) "Stack environment cell write operand lacks its settled payload carrier."
+            let storeValMem =
+                bodyFlat |> List.choose (function
+                    | MLIROp.MemRefOp(MemRefOp.Store(stored, target, [zero], ty, vty) as mem)
+                        when stored = adaptedSSA && target = s 1 && zero = s 5 && ty = payloadType && vty = fieldType -> Some mem
+                    | _ -> None)
+                |> only "Stack environment cell value store is missing or duplicated."
+            let storeValOp = MLIROp.MemRefOp storeValMem
+            exactSingle storeValOp "Stack environment cell value store is duplicated across functions."
+            require (dominatesInSeq body loadDescOp storeValOp && dominatesInSeq body z5 storeValOp)
+                "Stack environment cell value store must follow its descriptor load and zero index."
+            adaptOpOpt |> Option.iter (fun adaptOp ->
+                require (dominatesInSeq body adaptOp storeValOp) "Stack environment cell write adaptation must precede its store.")
+            checkAfterConstructor loadDescOp
+            checkAfterConstructor storeValOp
+            expectedMemory.Add loadDescMem
+            expectedMemory.Add storeValMem
+        | false, Some valueId, _ ->
+            require (match slot.Holds with CaptureSlotKind.InlineValue _ -> false | _ -> true)
+                "Stack environment aggregate field write is not directly supported."
+            let viewOp = checkView (s 3) viewType
+            let z4 = checkZero (s 4)
+            let adaptedSSA, storedType, adaptOpOpt, cellAllocaOpOpt = resolveStoredSource ownerFuncId parameters body bodyFlat nodeId valueId slot fieldType false
+            let allowCast = match slot.Holds with CaptureSlotKind.ValueView _ -> true | _ -> false
+            let expectedStoredSSA, verifyStoreAncestors = resolveExpectedStore body bodyFlat (s 6) adaptedSSA storedType fieldType adaptOpOpt cellAllocaOpOpt allowCast
+            let storeMem =
+                bodyFlat |> List.choose (function
+                    | MLIROp.MemRefOp(MemRefOp.StoreAligned(stored, target, [zero], ty, vty, 1) as mem)
+                        when stored = expectedStoredSSA && target = s 3 && zero = s 4 && ty = fieldType && vty = viewType -> Some mem
+                    | _ -> None)
+                |> only "Stack environment field store is missing or duplicated."
+            let storeOp = MLIROp.MemRefOp storeMem
+            exactSingle storeOp "Stack environment field store is duplicated across functions."
+            require (dominatesInSeq body viewOp storeOp && dominatesInSeq body z4 storeOp)
+                "Stack environment field store must follow its view and zero index."
+            verifyStoreAncestors storeOp
+            checkAfterConstructor storeOp
+            expectedMemory.Add storeMem
+        | true, Some _, _ -> refuse "Invalid combined borrow/write operation."
+    let claims = proofClaims |> Seq.map (fun claim -> claim.Id, claim) |> Map.ofSeq
+    require (claims.Count = proofClaims.Count) "Stack environment proof anchors are duplicated."
+    Some { Layouts = verifiedLayouts.Values |> Seq.toList; Memory = List.ofSeq expectedMemory; Claims = claims }
 
 type LoweredCall = { Site: int; Function: string; Instruction: int; Callee: string; Allocation: string; Scalar: bigint }
 type LoweredEvidence = {

@@ -3108,6 +3108,119 @@ module CallableCellCorrespondence =
                      refusal (fun () -> Snapshot.prepareStackCallableCellMemory (withRevision input changed)))
 
     [<Fact>]
+    let ``stack callable cell refuses a read before its initializer`` () =
+        let _, input, binding, storage = stackCell ()
+        let value = Alex.Traversal.Values.value
+        let cellType = TMemRefStatic(1, TIndex)
+        let cell = value binding 0
+        let initOp = MLIROp.MemRefOp(MemRefOp.Store(value binding 3, cell, [value binding 2], TIndex, cellType))
+        let readSite = storage.Reads |> Set.minElement
+        let readOp = MLIROp.MemRefOp(MemRefOp.Load(value readSite 1, cell, [value readSite 0], TIndex, cellType))
+        let rec moveBeforeInit operations =
+            let mapped = List.map rewriteOp operations
+            if List.contains initOp mapped && List.contains readOp mapped then
+                mapped |> List.collect (fun op ->
+                    if op = readOp then []
+                    elif op = initOp then [readOp; initOp]
+                    else [op])
+            else mapped
+        and rewriteOp = function
+            | MLIROp.FuncOp(FuncDef(name, ps, rs, body, vis)) -> MLIROp.FuncOp(FuncDef(name, ps, rs, moveBeforeInit body, vis))
+            | MLIROp.NoUnwindFunction(FuncDef(name, ps, rs, body, vis)) -> MLIROp.NoUnwindFunction(FuncDef(name, ps, rs, moveBeforeInit body, vis))
+            | MLIROp.SCFOp(SCFOp.If(c, yes, no, r)) -> MLIROp.SCFOp(SCFOp.If(c, moveBeforeInit yes, Option.map moveBeforeInit no, r))
+            | MLIROp.SCFOp(SCFOp.IndexSwitch(s, cases, d, r)) -> MLIROp.SCFOp(SCFOp.IndexSwitch(s, List.map (fun (k, b) -> k, moveBeforeInit b) cases, moveBeforeInit d, r))
+            | MLIROp.SCFOp(SCFOp.While(c, b)) -> MLIROp.SCFOp(SCFOp.While(moveBeforeInit c, moveBeforeInit b))
+            | MLIROp.SCFOp(SCFOp.For(i, l, u, s, b)) -> MLIROp.SCFOp(SCFOp.For(i, l, u, s, moveBeforeInit b))
+            | other -> other
+        let reordered = { input with Operations = List.map rewriteOp input.Operations }
+        Assert.Equal("Callable cell artifact correspondence: A stack cell read precedes or is unreachable from its initializer.",
+                     refusal (fun () -> Snapshot.prepareStackCallableCellMemory reordered))
+
+    [<Fact>]
+    let ``stack callable cell refuses a write before its initializer`` () =
+        let _, input, binding, storage = stackCell ()
+        let value = Alex.Traversal.Values.value
+        let cellType = TMemRefStatic(1, TIndex)
+        let cell = value binding 0
+        let initOp = MLIROp.MemRefOp(MemRefOp.Store(value binding 3, cell, [value binding 2], TIndex, cellType))
+        let write = storage.Writes |> List.head
+        let writeOp = MLIROp.MemRefOp(MemRefOp.Store(value write.Site 3, cell, [value write.Site 2], TIndex, cellType))
+        let rec moveBeforeInit operations =
+            let mapped = List.map rewriteOp operations
+            if List.contains initOp mapped && List.contains writeOp mapped then
+                mapped |> List.collect (fun op ->
+                    if op = writeOp then []
+                    elif op = initOp then [writeOp; initOp]
+                    else [op])
+            else mapped
+        and rewriteOp = function
+            | MLIROp.FuncOp(FuncDef(name, ps, rs, body, vis)) -> MLIROp.FuncOp(FuncDef(name, ps, rs, moveBeforeInit body, vis))
+            | MLIROp.NoUnwindFunction(FuncDef(name, ps, rs, body, vis)) -> MLIROp.NoUnwindFunction(FuncDef(name, ps, rs, moveBeforeInit body, vis))
+            | MLIROp.SCFOp(SCFOp.If(c, yes, no, r)) -> MLIROp.SCFOp(SCFOp.If(c, moveBeforeInit yes, Option.map moveBeforeInit no, r))
+            | MLIROp.SCFOp(SCFOp.IndexSwitch(s, cases, d, r)) -> MLIROp.SCFOp(SCFOp.IndexSwitch(s, List.map (fun (k, b) -> k, moveBeforeInit b) cases, moveBeforeInit d, r))
+            | MLIROp.SCFOp(SCFOp.While(c, b)) -> MLIROp.SCFOp(SCFOp.While(moveBeforeInit c, moveBeforeInit b))
+            | MLIROp.SCFOp(SCFOp.For(i, l, u, s, b)) -> MLIROp.SCFOp(SCFOp.For(i, l, u, s, moveBeforeInit b))
+            | other -> other
+        let reordered = { input with Operations = List.map rewriteOp input.Operations }
+        Assert.Equal("Callable cell artifact correspondence: A stack cell write precedes or is unreachable from its initializer.",
+                     refusal (fun () -> Snapshot.prepareStackCallableCellMemory reordered))
+
+    [<Fact>]
+    let ``stack callable cell refuses conditional initialization that does not dominate subsequent access`` () =
+        let _, input, binding, _ = stackCell ()
+        let value = Alex.Traversal.Values.value
+        let cellType = TMemRefStatic(1, TIndex)
+        let cell = value binding 0
+        let initOp = MLIROp.MemRefOp(MemRefOp.Store(value binding 3, cell, [value binding 2], TIndex, cellType))
+        let rec wrapInit operations =
+            operations |> List.map (fun op ->
+                if op = initOp then MLIROp.SCFOp(SCFOp.If(value binding 3, [initOp], None, None))
+                else rewriteOp op)
+        and rewriteOp = function
+            | MLIROp.FuncOp(FuncDef(name, ps, rs, body, vis)) -> MLIROp.FuncOp(FuncDef(name, ps, rs, wrapInit body, vis))
+            | MLIROp.NoUnwindFunction(FuncDef(name, ps, rs, body, vis)) -> MLIROp.NoUnwindFunction(FuncDef(name, ps, rs, wrapInit body, vis))
+            | MLIROp.SCFOp(SCFOp.If(c, yes, no, r)) -> MLIROp.SCFOp(SCFOp.If(c, wrapInit yes, Option.map wrapInit no, r))
+            | MLIROp.SCFOp(SCFOp.IndexSwitch(s, cases, d, r)) -> MLIROp.SCFOp(SCFOp.IndexSwitch(s, List.map (fun (k, b) -> k, wrapInit b) cases, wrapInit d, r))
+            | MLIROp.SCFOp(SCFOp.While(c, b)) -> MLIROp.SCFOp(SCFOp.While(wrapInit c, wrapInit b))
+            | MLIROp.SCFOp(SCFOp.For(i, l, u, s, b)) -> MLIROp.SCFOp(SCFOp.For(i, l, u, s, wrapInit b))
+            | other -> other
+        let wrapped = { input with Operations = List.map rewriteOp input.Operations }
+        Assert.Equal("Callable cell artifact correspondence: A stack cell write precedes or is unreachable from its initializer.",
+                     refusal (fun () -> Snapshot.prepareStackCallableCellMemory wrapped))
+
+    [<Fact>]
+    let ``stack callable cell refuses conditional initialization that does not dominate subsequent read`` () =
+        let _, input, binding, storage = stackCell ()
+        let value = Alex.Traversal.Values.value
+        let cellType = TMemRefStatic(1, TIndex)
+        let cell = value binding 0
+        let initOp = MLIROp.MemRefOp(MemRefOp.Store(value binding 3, cell, [value binding 2], TIndex, cellType))
+        let writeOps =
+            storage.Writes
+            |> List.map (fun write -> MLIROp.MemRefOp(MemRefOp.Store(value write.Site 3, cell, [value write.Site 2], TIndex, cellType)))
+            |> Set.ofList
+        let rec wrapInitAndWrites operations =
+            let mapped = List.map rewriteOp operations
+            if List.contains initOp mapped then
+                let branchOps = initOp :: (mapped |> List.filter writeOps.Contains)
+                mapped |> List.collect (fun op ->
+                    if op = initOp then [MLIROp.SCFOp(SCFOp.If(value binding 3, branchOps, None, None))]
+                    elif writeOps.Contains op then []
+                    else [op])
+            else mapped
+        and rewriteOp = function
+            | MLIROp.FuncOp(FuncDef(name, ps, rs, body, vis)) -> MLIROp.FuncOp(FuncDef(name, ps, rs, wrapInitAndWrites body, vis))
+            | MLIROp.NoUnwindFunction(FuncDef(name, ps, rs, body, vis)) -> MLIROp.NoUnwindFunction(FuncDef(name, ps, rs, wrapInitAndWrites body, vis))
+            | MLIROp.SCFOp(SCFOp.If(c, yes, no, r)) -> MLIROp.SCFOp(SCFOp.If(c, wrapInitAndWrites yes, Option.map wrapInitAndWrites no, r))
+            | MLIROp.SCFOp(SCFOp.IndexSwitch(s, cases, d, r)) -> MLIROp.SCFOp(SCFOp.IndexSwitch(s, List.map (fun (k, b) -> k, wrapInitAndWrites b) cases, wrapInitAndWrites d, r))
+            | MLIROp.SCFOp(SCFOp.While(c, b)) -> MLIROp.SCFOp(SCFOp.While(wrapInitAndWrites c, wrapInitAndWrites b))
+            | MLIROp.SCFOp(SCFOp.For(i, l, u, s, b)) -> MLIROp.SCFOp(SCFOp.For(i, l, u, s, wrapInitAndWrites b))
+            | other -> other
+        let wrapped = { input with Operations = List.map rewriteOp input.Operations }
+        Assert.Equal("Callable cell artifact correspondence: A stack cell read precedes or is unreachable from its initializer.",
+                     refusal (fun () -> Snapshot.prepareStackCallableCellMemory wrapped))
+
+    [<Fact>]
     let ``program callable cell is admitted by its own storage correspondence`` () =
         let revision, input, plan = cell ()
         let storage = revision.Emission.Callable.MutableStorage[plan.Binding]
@@ -3398,3 +3511,805 @@ module CallableCellCorrespondence =
 
         checkNegativeControls dynamicSnapshotInput.Value dynSnapDir
         checkNegativeControls (snd writableResultFixtureInput.Value) writableResultDir
+
+module StackClosureEnvironmentCorrespondence =
+    let private callableArgumentComponentsPath =
+        Path.GetFullPath(Path.Combine(suiteDirectory, "../NativeCallbacks/CallableArgumentComponents.fidproj"))
+
+    let private callEffectsPath =
+        Path.GetFullPath(Path.Combine(suiteDirectory, "../NativeCallbacks/CallEffects.fidproj"))
+
+    let private cacSnapshot = lazy (witnessed callableArgumentComponentsPath)
+    let private callEffectsSnapshot = lazy (witnessed callEffectsPath)
+    let private witnessInlineCompilerSurface (name: string) (outputName: string) (source: string) =
+        let directory = Path.Combine(Fixtures.scratchRoot, outputName + "-" + Guid.NewGuid().ToString("N"))
+        Directory.CreateDirectory directory |> ignore
+        try
+            File.WriteAllText(Path.Combine(directory, name + ".clef"), source)
+            let project = Path.Combine(directory, name + ".fidproj")
+            let platform =
+                Path.GetFullPath(
+                    Path.Combine(
+                        Path.GetDirectoryName(callableArgumentComponentsPath),
+                        "../../../Fidelity.Platform/Environments/Linux/x86_64/Fidelity.Platform.CompilerSurface.fidproj"))
+                    .Replace('\\', '/')
+            let projectText =
+                File.ReadAllText(callableArgumentComponentsPath)
+                    .Replace("CallableArgumentComponents", name)
+                    .Replace("callable-argument-components", outputName)
+                    .Replace("../../../Fidelity.Platform/Environments/Linux/x86_64/Fidelity.Platform.CompilerSurface.fidproj", platform)
+            File.WriteAllText(project, projectText)
+            let checkedProject = Clef.Compiler.Project.ProjectChecker.checkProject project |> good
+            let relevant = checkedProject.CheckResult.Diagnostics |> List.filter (fun diagnostic -> diagnostic.Range.File.Contains name)
+            Assert.False(Clef.Compiler.NativeService.hasErrors checkedProject.CheckResult, sprintf "Source fixture checking failed: %A" relevant)
+            let revision = Fixtures.publish checkedProject.CheckResult.Graph
+            let sourceProof = Core.ProofDispatch.dischargeSource revision None |> good
+            let original, _ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> good
+            let catalog = original.Catalog.Value
+            let proof = catalog.Proof.Value
+            let mlir = Core.ProofDispatch.dischargeMlir proof None |> good
+            revision, { original with Catalog = Some { catalog with Proof = Some { proof with Mlir = Some mlir } } }
+        finally
+            if Directory.Exists directory then Directory.Delete(directory, true)
+
+    let private nestedEnvironmentSnapshot =
+        lazy (
+            witnessInlineCompilerSurface
+                "NestedEnvironmentCapture"
+                "nested-env-capture"
+                "module NestedEnvironmentCapture\nlet make (offset: int) =\n    let first value = value + offset\n    let second value = first value + 1\n    second 8\n[<EntryPoint>]\nlet main _ =\n    if make 7 + make 11 = 36 then 0 else 91\n")
+
+    let private capturedValueViewSnapshot =
+        lazy (
+            witnessInlineCompilerSurface
+                "CapturedValueView"
+                "captured-value-view"
+                "module CapturedValueView\nlet keep (text: string) (value: int) = value + 1\nlet apply (unused: bool) (callback: int -> int) (used: int) = callback used\nlet make (flag: bool) =\n    let text = if flag then \"hello\" else \"world!\"\n    ((fun (value: int) -> keep text value): int -> int)\n[<EntryPoint>]\nlet main _ =\n    let first = make false\n    let second = make true\n    let a = apply false first 7\n    let b = apply true second 8\n    if a + b = 17 then 0 else 1\n")
+
+    let private withRevision (input: BackEndInput) revision =
+        { input with Catalog = input.Catalog |> Option.map (fun catalog -> { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness revision }) }
+
+    let private refusal (action: unit -> 'a) =
+        let error = Assert.Throws<InvalidOperationException>(fun () -> action () |> ignore)
+        error.Message
+
+    [<Fact>]
+    let ``stack closure environment views enter artifact proof for CallableArgumentComponents`` () =
+        let _, input = cacSnapshot.Force()
+        Assert.True((Snapshot.prepare input).IsNone)
+        let plan = Snapshot.prepareStackEnvironments input None |> Option.get
+        let memory = Snapshot.stackEnvironmentMemory plan
+        Assert.True(memory |> List.exists (function MemRefOp.View _ -> true | _ -> false))
+        Assert.True(memory |> List.exists (function MemRefOp.Alloca _ -> true | _ -> false))
+        Assert.True(memory |> List.exists (function MemRefOp.StoreAligned _ -> true | _ -> false))
+        Assert.True(memory |> List.exists (function MemRefOp.LoadAligned _ -> true | _ -> false))
+        BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+
+    [<Fact>]
+    let ``stack closure cell-view operations enter artifact proof for CallEffects`` () =
+        let _, input = callEffectsSnapshot.Force()
+        Assert.True((Snapshot.prepare input).IsNone)
+        let plan = Snapshot.prepareStackEnvironments input None |> Option.get
+        let memory = Snapshot.stackEnvironmentMemory plan
+        Assert.True(memory |> List.exists (function MemRefOp.View _ -> true | _ -> false))
+        Assert.True(memory |> List.exists (function MemRefOp.LoadAligned _ -> true | _ -> false))
+        Assert.True(memory |> List.exists (function MemRefOp.StoreAligned _ -> true | _ -> false))
+        BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+
+    let private rewriteOperations (input: BackEndInput) (mapOp: MLIROp -> MLIROp) =
+        let rec rewrite operations = List.map rewriteOne operations
+        and rewriteOne operation =
+            let updated =
+                match operation with
+                | MLIROp.FuncOp(FuncDef(name, ps, rs, body, vis)) -> MLIROp.FuncOp(FuncDef(name, ps, rs, rewrite body, vis))
+                | MLIROp.NoUnwindFunction(FuncDef(name, ps, rs, body, vis)) -> MLIROp.NoUnwindFunction(FuncDef(name, ps, rs, rewrite body, vis))
+                | MLIROp.SCFOp(SCFOp.If(c, yes, no, r)) -> MLIROp.SCFOp(SCFOp.If(c, rewrite yes, Option.map rewrite no, r))
+                | MLIROp.SCFOp(SCFOp.IndexSwitch(s, cases, d, r)) -> MLIROp.SCFOp(SCFOp.IndexSwitch(s, List.map (fun (k, b) -> k, rewrite b) cases, rewrite d, r))
+                | MLIROp.SCFOp(SCFOp.While(c, b)) -> MLIROp.SCFOp(SCFOp.While(rewrite c, rewrite b))
+                | MLIROp.SCFOp(SCFOp.For(i, l, u, s, b)) -> MLIROp.SCFOp(SCFOp.For(i, l, u, s, rewrite b))
+                | other -> other
+            mapOp updated
+        let operations = rewrite input.Operations
+        let text =
+            match input.Text with
+            | NeedsTargetRealization -> NeedsTargetRealization
+            | Available _ -> Available(Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value operations)
+        let catalog = input.Catalog.Value
+        let definitions = catalog.Units |> List.collect _.Definitions |> List.map (fun row -> { row with Operation = rewriteOne row.Operation })
+        let updatedCatalog =
+            Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions operations text input.WritableStorage
+            |> Result.bind (Core.WitnessArtifacts.withEmissions catalog.Emissions)
+            |> good
+        { input with Operations = operations; Text = text; Catalog = Some updatedCatalog }
+
+    let private firstReachableReadNode (revision: Revision) =
+        revision.Nodes.Values
+        |> Seq.pick (fun node ->
+            match node.Kind with
+            | SemanticKind.EnvironmentRead _ when node.IsReachable -> Some node.Id
+            | _ -> None)
+
+    [<Fact>]
+    let ``stack closure environment refuses a changed read offset constant`` () =
+        let revision, input = cacSnapshot.Force()
+        let offsetSSA = Alex.Traversal.Values.value (firstReachableReadNode revision) 2
+        let altered =
+            rewriteOperations input (function
+                | MLIROp.ArithOp(ArithOp.ConstI(ssa, _, TIndex)) when ssa = offsetSSA ->
+                    MLIROp.ArithOp(ArithOp.ConstI(ssa, 1I, TIndex))
+                | other -> other)
+        Assert.Equal("Environment artifact correspondence: Stack environment access offset constant is missing or duplicated.",
+                     refusal (fun () -> Snapshot.prepareStackEnvironments altered None))
+        let error =
+            match BackEnd.LLVM.ArtifactProof.prepare altered with
+            | Error message -> message
+            | Ok _ -> failwith "Expected ArtifactProof.prepare refusal"
+        Assert.Equal("Artifact claim admission: Environment artifact correspondence: Stack environment access offset constant is missing or duplicated.", error)
+
+    [<Fact>]
+    let ``stack closure environment refuses a changed layout extent proof`` () =
+        let revision, input = cacSnapshot.Force()
+        let plan = Snapshot.prepareStackEnvironments input None |> Option.get
+        let layout = plan.Layouts |> List.head
+        let claimId = layout.Obligations |> List.exactlyOne
+        let original = revision.CurrentClaims[claimId]
+        let alteredBody =
+            match original.Body with
+            | ObligationBody.ContinuationLayout(slots, bytes, align) ->
+                ObligationBody.ContinuationLayout(slots, bytes + 8, align)
+            | _ -> failwith "Unexpected stack environment layout obligation body"
+        let alteredClaim = { original with Body = alteredBody }
+        let changed =
+            { revision with
+                CurrentClaims = revision.CurrentClaims.Add(claimId, alteredClaim)
+                Obligations = revision.Obligations |> List.map (fun info -> if info = original then alteredClaim else info) }
+        let changedInput = withRevision input changed
+        Assert.Equal("Environment artifact correspondence: Stack environment layout proof differs from its settled slot geometry.",
+                     refusal (fun () -> Snapshot.prepareStackEnvironments changedInput None))
+        let error =
+            match BackEnd.LLVM.ArtifactProof.prepare changedInput with
+            | Error message -> message
+            | Ok _ -> failwith "Expected ArtifactProof.prepare refusal"
+        Assert.Equal("Artifact claim admission: Witness artifact catalog: current whole-graph witness run requires exactly one whole-module unit", error)
+
+    [<Fact>]
+    let ``stack closure environment refuses an altered view frame carrier`` () =
+        let revision, input = cacSnapshot.Force()
+        let viewSSA = Alex.Traversal.Values.value (firstReachableReadNode revision) 3
+        let altered =
+            rewriteOperations input (function
+                | MLIROp.MemRefOp(MemRefOp.View(res, src, off, _, destTy)) when res = viewSSA ->
+                    MLIROp.MemRefOp(MemRefOp.View(res, src, off, TMemRefStatic(2, TInt(IntWidth 8)), destTy))
+                | other -> other)
+        Assert.Equal("Environment artifact correspondence: Stack environment access field view is missing or duplicated.",
+                     refusal (fun () -> Snapshot.prepareStackEnvironments altered None))
+        let error =
+            match BackEnd.LLVM.ArtifactProof.prepare altered with
+            | Error message -> message
+            | Ok _ -> failwith "Expected ArtifactProof.prepare refusal"
+        Assert.Equal("Artifact claim admission: Environment artifact correspondence: Stack environment access field view is missing or duplicated.", error)
+
+    [<Fact>]
+    let ``stack closure environment constructor refuses an altered stored operand`` () =
+        let revision, input = cacSnapshot.Force()
+        let createNode =
+            revision.Nodes.Values
+            |> Seq.pick (fun node ->
+                match node.Kind with
+                | SemanticKind.EnvironmentCreate(_, _ :: _) when node.IsReachable -> Some node.Id
+                | _ -> None)
+        let targetSSA = Alex.Traversal.Values.continuationValue createNode 1 1
+        let bogusSSA = Alex.Traversal.Values.value createNode 99
+        let altered =
+            rewriteOperations input (function
+                | MLIROp.MemRefOp(MemRefOp.StoreAligned(_, target, idx, ty, vty, align)) when target = targetSSA ->
+                    MLIROp.MemRefOp(MemRefOp.StoreAligned(bogusSSA, target, idx, ty, vty, align))
+                | other -> other)
+        Assert.Equal("Environment artifact correspondence: Stack environment constructor field store is missing or duplicated.",
+                     refusal (fun () -> Snapshot.prepareStackEnvironments altered None))
+        let error =
+            match BackEnd.LLVM.ArtifactProof.prepare altered with
+            | Error message -> message
+            | Ok _ -> failwith "Expected ArtifactProof.prepare refusal"
+        Assert.Equal("Artifact claim admission: Environment artifact correspondence: Stack environment constructor field store is missing or duplicated.", error)
+
+    [<Fact>]
+    let ``stack closure cell environment write refuses an altered stored operand`` () =
+        let revision, input = callEffectsSnapshot.Force()
+        let writeNode =
+            revision.Nodes.Values
+            |> Seq.pick (fun node ->
+                match node.Kind with
+                | SemanticKind.EnvironmentWrite _ when node.IsReachable -> Some node.Id
+                | _ -> None)
+        let targetSSA = Alex.Traversal.Values.value writeNode 1
+        let bogusSSA = Alex.Traversal.Values.value writeNode 99
+        let altered =
+            rewriteOperations input (function
+                | MLIROp.MemRefOp(MemRefOp.Store(_, target, idx, ty, vty)) when target = targetSSA ->
+                    MLIROp.MemRefOp(MemRefOp.Store(bogusSSA, target, idx, ty, vty))
+                | other -> other)
+        Assert.Equal("Environment artifact correspondence: Stack environment cell value store is missing or duplicated.",
+                     refusal (fun () -> Snapshot.prepareStackEnvironments altered None))
+        let error =
+            match BackEnd.LLVM.ArtifactProof.prepare altered with
+            | Error message -> message
+            | Ok _ -> failwith "Expected ArtifactProof.prepare refusal"
+        Assert.Equal("Artifact claim admission: Environment artifact correspondence: Stack environment cell value store is missing or duplicated.", error)
+
+    [<Fact>]
+    let ``stack closure environment refuses constructor TRValue for nested EnvironmentView capture`` () =
+        let revision, input = nestedEnvironmentSnapshot.Force()
+        let _, sourceId =
+            revision.Nodes.Values
+            |> Seq.pick (fun node ->
+                match node.Kind with
+                | SemanticKind.EnvironmentCreate(owner, initializers) when node.IsReachable ->
+                    let layout = revision.Codata.EnvironmentLayouts[owner]
+                    initializers |> List.tryPick (fun (sId, srcId) ->
+                        let slot = layout.Slots |> List.find (fun s -> s.Source = sId)
+                        match slot.Holds with
+                        | CaptureSlotKind.EnvironmentView _ -> Some(node.Id, srcId)
+                        | _ -> None)
+                | _ -> None)
+        let catalog = input.Catalog.Value
+        let forgedValue : Alex.Dialects.Core.Types.Val = { SSA = Alex.Traversal.Values.value sourceId 0; Type = TMemRefStatic(8, TInt(IntWidth 8)) }
+        let updatedEmissions =
+            catalog.Emissions
+            |> List.filter (fun row -> row.Occurrence.Focus.Id <> sourceId)
+            |> fun rest ->
+                let original = catalog.Emissions |> List.find (fun row -> row.Occurrence.Focus.Id = sourceId)
+                { original with Result = Alex.Traversal.TransferTypes.TRValue forgedValue } :: rest
+        let updatedCatalog = Core.WitnessArtifacts.withEmissions updatedEmissions catalog |> good
+        let altered = { input with Catalog = Some updatedCatalog }
+        Assert.Equal("Environment artifact correspondence: Stack environment constructor nested capture requires a callable instance.",
+                     refusal (fun () -> Snapshot.prepareStackEnvironments altered None))
+
+    [<Fact>]
+    let ``stack closure environment refuses a slot whose settled field width differs from its kind`` () =
+        let revision, input = callEffectsSnapshot.Force()
+        let plan = Snapshot.prepareStackEnvironments input None |> Option.get
+        let layout, targetSlot, origSz =
+            plan.Layouts |> List.pick (fun candidate ->
+                candidate.Slots |> List.tryPick (fun slot ->
+                    match slot.Field.Size with
+                    | Some sz when sz > 1 -> Some(candidate, slot, sz)
+                    | _ -> None))
+        let newSz = if origSz > 8 then origSz - 8 else origSz - 1
+        let updatedSlots =
+            layout.Slots |> List.map (fun slot ->
+                if slot.Source = targetSlot.Source then
+                    { slot with Field = { slot.Field with Size = Some newSz } }
+                else slot)
+        let updatedLayout = { layout with Slots = updatedSlots }
+        let claimId = layout.Obligations |> List.exactlyOne
+        let originalClaim = revision.CurrentClaims[claimId]
+        let updatedBody =
+            match originalClaim.Body with
+            | ObligationBody.ContinuationLayout(triples, bytes, align) ->
+                let targetIdx = layout.Slots |> List.findIndex (fun s -> s.Source = targetSlot.Source)
+                let bumped =
+                    triples |> List.mapi (fun idx (off, sz, al) ->
+                        if idx = targetIdx then (off, newSz, al) else (off, sz, al))
+                ObligationBody.ContinuationLayout(bumped, bytes, align)
+            | _ -> failwith "Unexpected stack environment layout obligation body"
+        let updatedClaim = { originalClaim with Body = updatedBody }
+        let changed =
+            { revision with
+                Codata = { revision.Codata with EnvironmentLayouts = revision.Codata.EnvironmentLayouts.Add(layout.Owner, updatedLayout) }
+                CurrentClaims = revision.CurrentClaims.Add(claimId, updatedClaim)
+                Obligations = revision.Obligations |> List.map (fun info -> if info = originalClaim then updatedClaim else info) }
+        Assert.Equal("Environment artifact correspondence: Stack environment slot width differs from its settled field size.",
+                     refusal (fun () -> Snapshot.prepareStackEnvironments (withRevision input changed) None))
+
+    let private rebaseCatalog changed operations text writable (catalog: Core.Types.WitnessArtifacts.Catalog) =
+        let scope = Alex.Correspondence.beginWholeGraphWitness changed
+        let rebaseOccurrence (occurrence: Alex.Correspondence.Occurrence) =
+            let focus = changed.Nodes.TryFind occurrence.Focus.Id |> Option.defaultValue occurrence.Focus
+            { occurrence with Scope = scope; Focus = focus }
+        let definitions =
+            operations |> List.choose (fun op ->
+                catalog.Units |> List.collect _.Definitions |> List.tryPick (fun row ->
+                    match row.Operation, op with
+                    | MLIROp.FuncOp(FuncDef(a, _, _, _, _)), MLIROp.FuncOp(FuncDef(b, _, _, _, _)) when a = b ->
+                        Some { row with Operation = op; Occurrence = rebaseOccurrence row.Occurrence }
+                    | MLIROp.NoUnwindFunction(FuncDef(a, _, _, _, _)), MLIROp.NoUnwindFunction(FuncDef(b, _, _, _, _)) when a = b ->
+                        Some { row with Operation = op; Occurrence = rebaseOccurrence row.Occurrence }
+                    | a, b when a = b ->
+                        Some { row with Operation = op; Occurrence = rebaseOccurrence row.Occurrence }
+                    | _ -> None))
+        let emissions =
+            catalog.Emissions |> List.map (fun row ->
+                { row with Occurrence = rebaseOccurrence row.Occurrence })
+        Core.WitnessArtifacts.create scope catalog.Activation definitions operations text writable
+        |> Result.bind (Core.WitnessArtifacts.withEmissions emissions)
+        |> good
+
+    [<Fact>]
+    let ``stack closure environment constructor refuses an altered cast source operand`` () =
+        let revision, input = capturedValueViewSnapshot.Force()
+        Assert.True((Snapshot.prepare input).IsNone)
+        Assert.True((Snapshot.prepareStackEnvironments input None).IsSome)
+        BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+        let createNode, ordinal, valueId =
+            revision.Nodes.Values
+            |> Seq.pick (fun node ->
+                match node.Kind with
+                | SemanticKind.EnvironmentCreate(owner, initializers) when node.IsReachable ->
+                    let layout = revision.Codata.EnvironmentLayouts[owner]
+                    initializers |> List.indexed |> List.tryPick (fun (idx, (sId, vId)) ->
+                        let slot = layout.Slots |> List.find (fun s -> s.Source = sId)
+                        match slot.Holds with
+                        | CaptureSlotKind.ValueView _ -> Some(node.Id, idx, vId)
+                        | _ -> None)
+                | _ -> None)
+        let viewSSA = Alex.Traversal.Values.continuationValue createNode (ordinal + 1) 1
+        let castSSA = Alex.Traversal.Values.continuationValue createNode (ordinal + 1) 3
+        let bogusSSA = Alex.Traversal.Values.value createNode 99
+        let staticType = TMemRefStatic(5, TInt(IntWidth 8))
+        let fieldType = TMemRef(TInt(IntWidth 8))
+        let rec rewriteOps ops =
+            ops |> List.collect (function
+                | MLIROp.MemRefOp(MemRefOp.StoreAligned(_, target, idx, ty, vty, align))
+                    when target = viewSSA && ty = fieldType ->
+                    [ MLIROp.MemRefOp(MemRefOp.Cast(castSSA, bogusSSA, staticType, fieldType))
+                      MLIROp.MemRefOp(MemRefOp.StoreAligned(castSSA, target, idx, ty, vty, align)) ]
+                | MLIROp.FuncOp(FuncDef(n, p, r, body, v)) -> [ MLIROp.FuncOp(FuncDef(n, p, r, rewriteOps body, v)) ]
+                | MLIROp.NoUnwindFunction(FuncDef(n, p, r, body, v)) -> [ MLIROp.NoUnwindFunction(FuncDef(n, p, r, rewriteOps body, v)) ]
+                | MLIROp.Block(label, body) -> [ MLIROp.Block(label, rewriteOps body) ]
+                | MLIROp.Region body -> [ MLIROp.Region(rewriteOps body) ]
+                | MLIROp.SCFOp(SCFOp.If(cond, yes, no, res)) -> [ MLIROp.SCFOp(SCFOp.If(cond, rewriteOps yes, Option.map rewriteOps no, res)) ]
+                | MLIROp.SCFOp(SCFOp.While(before, after)) -> [ MLIROp.SCFOp(SCFOp.While(rewriteOps before, rewriteOps after)) ]
+                | MLIROp.SCFOp(SCFOp.For(i, lo, hi, step, body)) -> [ MLIROp.SCFOp(SCFOp.For(i, lo, hi, step, rewriteOps body)) ]
+                | other -> [ other ])
+        let newOperations = rewriteOps input.Operations
+        Assert.NotEqual<MLIROp list>(input.Operations, newOperations)
+        let text = Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value newOperations |> Available
+        let catalog = input.Catalog.Value
+        let emissions =
+            catalog.Emissions |> List.map (fun row ->
+                if row.Occurrence.Focus.Id = valueId then
+                    match row.Result with
+                    | Alex.Traversal.TransferTypes.TRValue value ->
+                        { row with Result = Alex.Traversal.TransferTypes.TRValue { value with Type = staticType } }
+                    | _ -> failwith "Expected TRValue for ValueView capture initializer"
+                else row)
+        let definitions =
+            catalog.Units |> List.collect _.Definitions |> List.map (fun row ->
+                { row with Operation = rewriteOps [ row.Operation ] |> List.exactlyOne })
+        let updatedCatalog =
+            Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions newOperations text input.WritableStorage
+            |> Result.bind (Core.WitnessArtifacts.withEmissions emissions)
+            |> good
+        let altered = { input with Operations = newOperations; Text = text; Catalog = Some updatedCatalog }
+        Assert.Equal("Environment artifact correspondence: Stack environment field store cast is missing or duplicated.",
+                     refusal (fun () -> Snapshot.prepareStackEnvironments altered None))
+        let error =
+            match BackEnd.LLVM.ArtifactProof.prepare altered with
+            | Error message -> message
+            | Ok _ -> failwith "Expected ArtifactProof.prepare refusal"
+        Assert.Equal("Artifact claim admission: Environment artifact correspondence: Stack environment field store cast is missing or duplicated.", error)
+
+    [<Fact>]
+    let ``stack closure environment refuses a same-function access before its constructor store`` () =
+        let revision, input = cacSnapshot.Force()
+        let createNode, owner, slotId =
+            revision.Nodes.Values
+            |> Seq.pick (fun node ->
+                match node.Kind with
+                | SemanticKind.EnvironmentCreate(owner, (sId, _) :: _) when node.IsReachable -> Some(node.Id, owner, sId)
+                | _ -> None)
+        let readNode =
+            revision.Nodes.Values
+            |> Seq.pick (fun node ->
+                match node.Kind with
+                | SemanticKind.EnvironmentRead(env, sId) when node.IsReachable && sId = slotId && revision.Codata.EnvironmentOrigins.TryFind env = Some owner -> Some node
+                | _ -> None)
+        let ctorAnchor = Alex.Traversal.Values.continuationValue createNode 1 0
+        let readS = Alex.Traversal.Values.value readNode.Id
+        let extracted = ResizeArray<MLIROp>()
+        let rec stripRead = function
+            | MLIROp.ArithOp(ArithOp.ConstI(ssa, _, TIndex)) as op when ssa = readS 2 || ssa = readS 4 ->
+                extracted.Add op; None
+            | MLIROp.MemRefOp(MemRefOp.View(ssa, _, _, _, _)) as op when ssa = readS 3 ->
+                extracted.Add op; None
+            | MLIROp.MemRefOp(MemRefOp.LoadAligned(ssa, _, _, _, _, _)) as op when ssa = readS 0 ->
+                extracted.Add op; None
+            | MLIROp.FuncOp(FuncDef(n, p, r, body, v)) -> Some(MLIROp.FuncOp(FuncDef(n, p, r, List.choose stripRead body, v)))
+            | MLIROp.NoUnwindFunction(FuncDef(n, p, r, body, v)) -> Some(MLIROp.NoUnwindFunction(FuncDef(n, p, r, List.choose stripRead body, v)))
+            | other -> Some other
+        let stripped = List.choose stripRead input.Operations
+        let rec chaseTarget nodeId remaining =
+            if remaining <= 0 then nodeId
+            else
+                match revision.Emission.Callable.AliasTargets.TryFind nodeId with
+                | Some candidate when candidate <> nodeId -> chaseTarget candidate (remaining - 1)
+                | _ ->
+                    match revision.Nodes.TryFind nodeId with
+                    | Some { Kind = SemanticKind.VarRef(_, Some refTarget) } when refTarget <> nodeId -> chaseTarget refTarget (remaining - 1)
+                    | _ -> nodeId
+        let ctorFrameSSA =
+            match revision.Codata.EnvironmentDestinations.TryFind createNode with
+            | Some dest ->
+                let destRoot = chaseTarget dest 16
+                match revision.Nodes.TryFind destRoot with
+                | Some { Kind = SemanticKind.EnvironmentAllocate _ } -> Alex.Traversal.Values.value destRoot 0
+                | _ ->
+                    let ownerFuncId =
+                        input.Catalog.Value.Units |> List.collect _.Definitions
+                        |> List.pick (fun row ->
+                            if Core.WitnessArtifacts.flatten row.Operation |> Seq.exists (function MLIROp.ArithOp(ArithOp.ConstI(ssa, _, TIndex)) -> ssa = ctorAnchor | _ -> false) then
+                                Some row.Occurrence.Focus.Id
+                            else None)
+                    match revision.Emission.Callable.Arguments.TryFind ownerFuncId |> Option.bind (Map.tryFind destRoot) with
+                    | Some [ formalIndex ] -> Arg formalIndex
+                    | _ -> failwith "Expected unique formal index or local allocation for EnvironmentDestination"
+            | None -> Alex.Traversal.Values.value createNode 0
+        let movedOps =
+            extracted |> Seq.toList |> List.map (function
+                | MLIROp.MemRefOp(MemRefOp.View(res, _, off, envTy, destTy)) ->
+                    MLIROp.MemRefOp(MemRefOp.View(res, ctorFrameSSA, off, envTy, destTy))
+                | other -> other)
+        let rec insertBeforeCtorAnchor ops =
+            ops |> List.collect (function
+                | MLIROp.ArithOp(ArithOp.ConstI(ssa, _, TIndex)) as op when ssa = ctorAnchor ->
+                    movedOps @ [op]
+                | MLIROp.FuncOp(FuncDef(n, p, r, body, v)) -> [MLIROp.FuncOp(FuncDef(n, p, r, insertBeforeCtorAnchor body, v))]
+                | MLIROp.NoUnwindFunction(FuncDef(n, p, r, body, v)) -> [MLIROp.NoUnwindFunction(FuncDef(n, p, r, insertBeforeCtorAnchor body, v))]
+                | other -> [other])
+        let newOperations = insertBeforeCtorAnchor stripped
+        let envSource =
+            match revision.Codata.EnvironmentDestinations.TryFind createNode with
+            | Some dest -> dest
+            | None -> createNode
+        let updatedReadNode = { readNode with Kind = SemanticKind.EnvironmentRead(envSource, slotId) }
+        let changed = { revision with Nodes = revision.Nodes.Add(readNode.Id, updatedReadNode) }
+        let text = Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value newOperations |> Available
+        let updatedCatalog = rebaseCatalog changed newOperations text input.WritableStorage input.Catalog.Value
+        let altered = { input with Operations = newOperations; Text = text; Catalog = Some updatedCatalog }
+        Assert.Equal("Environment artifact correspondence: Stack environment access precedes or is unreachable from its constructor store.",
+                     refusal (fun () -> Snapshot.prepareStackEnvironments altered None))
+
+    [<Fact>]
+    let ``stack closure scalar environment write refuses an altered StoreAligned operand`` () =
+        let revision, input = cacSnapshot.Force()
+        let readNode =
+            revision.Nodes.Values
+            |> Seq.pick (fun node ->
+                match node.Kind with
+                | SemanticKind.EnvironmentRead _ when node.IsReachable -> Some node
+                | _ -> None)
+        let env, slotId = match readNode.Kind with SemanticKind.EnvironmentRead(e, s) -> e, s | _ -> failwith "Expected EnvironmentRead"
+        let readS = Alex.Traversal.Values.value readNode.Id
+        let fieldType =
+            input.Operations |> List.collect (Core.WitnessArtifacts.flatten >> Seq.toList)
+            |> List.pick (function
+                | MLIROp.MemRefOp(MemRefOp.LoadAligned(res, _, _, ty, _, _)) when res = readS 0 -> Some ty
+                | _ -> None)
+        let sourceId =
+            input.Catalog.Value.Emissions
+            |> List.pick (fun row ->
+                match row.Result with
+                | Alex.Traversal.TransferTypes.TRValue value
+                    when value.Type = fieldType
+                         && (Alex.Traversal.TransferTypes.meetFor revision readNode.Id row.Occurrence.Focus.Id).IsNone ->
+                    Some row.Occurrence.Focus.Id
+                | _ -> None)
+        let bogusSSA = Alex.Traversal.Values.value readNode.Id 99
+        let rewritten =
+            rewriteOperations input (function
+                | MLIROp.MemRefOp(MemRefOp.LoadAligned(res, target, idx, ty, vty, align)) when res = readS 0 ->
+                    MLIROp.MemRefOp(MemRefOp.StoreAligned(bogusSSA, target, idx, ty, vty, align))
+                | other -> other)
+        let updatedReadNode = { readNode with Kind = SemanticKind.EnvironmentWrite(env, slotId, sourceId) }
+        let changed = { revision with Nodes = revision.Nodes.Add(readNode.Id, updatedReadNode) }
+        let updatedCatalog = rebaseCatalog changed rewritten.Operations rewritten.Text input.WritableStorage rewritten.Catalog.Value
+        let altered = { rewritten with Catalog = Some updatedCatalog }
+        Assert.Equal("Environment artifact correspondence: Stack environment field store is missing or duplicated.",
+                     refusal (fun () -> Snapshot.prepareStackEnvironments altered None))
+
+    [<Fact>]
+    let ``stack closure environment accepts independent frame instances of the same owner in one function`` () =
+        let revision, input = cacSnapshot.Force()
+        let createNode, owner, initializers =
+            revision.Nodes.Values
+            |> Seq.pick (fun node ->
+                match node.Kind with
+                | SemanticKind.EnvironmentCreate(o, ((_, _) :: _ as inits)) when node.IsReachable ->
+                    Some(node.Id, o, inits)
+                | _ -> None)
+        let layout = revision.Codata.EnvironmentLayouts[owner]
+        let slotId = fst initializers.Head
+        let readNode =
+            revision.Nodes.Values
+            |> Seq.pick (fun node ->
+                match node.Kind with
+                | SemanticKind.EnvironmentRead(env, sId) when node.IsReachable && sId = slotId && revision.Codata.EnvironmentOrigins.TryFind env = Some owner -> Some node
+                | _ -> None)
+        let firstAnchor = Alex.Traversal.Values.continuationValue createNode 1 0
+        let readS = Alex.Traversal.Values.value readNode.Id
+        let extracted = ResizeArray<MLIROp>()
+        let rec stripRead = function
+            | MLIROp.ArithOp(ArithOp.ConstI(ssa, _, TIndex)) as op when ssa = readS 2 || ssa = readS 4 ->
+                extracted.Add op; None
+            | MLIROp.MemRefOp(MemRefOp.View(ssa, _, _, _, _)) as op when ssa = readS 3 ->
+                extracted.Add op; None
+            | MLIROp.MemRefOp(MemRefOp.LoadAligned(ssa, _, _, _, _, _)) as op when ssa = readS 0 ->
+                extracted.Add op; None
+            | MLIROp.FuncOp(FuncDef(n, p, r, body, v)) -> Some(MLIROp.FuncOp(FuncDef(n, p, r, List.choose stripRead body, v)))
+            | MLIROp.NoUnwindFunction(FuncDef(n, p, r, body, v)) -> Some(MLIROp.NoUnwindFunction(FuncDef(n, p, r, List.choose stripRead body, v)))
+            | other -> Some other
+        let stripped = List.choose stripRead input.Operations
+        let rec chaseTarget nodeId remaining =
+            if remaining <= 0 then nodeId
+            else
+                match revision.Emission.Callable.AliasTargets.TryFind nodeId with
+                | Some candidate when candidate <> nodeId -> chaseTarget candidate (remaining - 1)
+                | _ ->
+                    match revision.Nodes.TryFind nodeId with
+                    | Some { Kind = SemanticKind.VarRef(_, Some refTarget) } when refTarget <> nodeId -> chaseTarget refTarget (remaining - 1)
+                    | _ -> nodeId
+        let frame1SSA =
+            match revision.Codata.EnvironmentDestinations.TryFind createNode with
+            | Some dest ->
+                let destRoot = chaseTarget dest 16
+                match revision.Nodes.TryFind destRoot with
+                | Some { Kind = SemanticKind.EnvironmentAllocate _ } -> Alex.Traversal.Values.value destRoot 0
+                | _ ->
+                    let ownerFuncId =
+                        input.Catalog.Value.Units |> List.collect _.Definitions
+                        |> List.pick (fun row ->
+                            if Core.WitnessArtifacts.flatten row.Operation |> Seq.exists (function MLIROp.ArithOp(ArithOp.ConstI(ssa, _, TIndex)) -> ssa = firstAnchor | _ -> false) then
+                                Some row.Occurrence.Focus.Id
+                            else None)
+                    match revision.Emission.Callable.Arguments.TryFind ownerFuncId |> Option.bind (Map.tryFind destRoot) with
+                    | Some [ formalIndex ] -> Arg formalIndex
+                    | _ -> failwith "Expected unique formal index or local allocation for EnvironmentDestination"
+            | None -> Alex.Traversal.Values.value createNode 0
+        let movedReadOps =
+            extracted |> Seq.toList |> List.map (function
+                | MLIROp.MemRefOp(MemRefOp.View(res, _, off, envTy, destTy)) ->
+                    MLIROp.MemRefOp(MemRefOp.View(res, frame1SSA, off, envTy, destTy))
+                | other -> other)
+        let secondCreateId = NodeId 990001
+        let secondReadId = NodeId 990002
+        let frame2SSA = Alex.Traversal.Values.value secondCreateId 0
+        let secondReadS = Alex.Traversal.Values.value secondReadId
+        let envType = TMemRefStatic(layout.Bytes, TInt(IntWidth 8))
+        let condSSA = Alex.Traversal.Values.value secondCreateId 98
+        let secondReadOps =
+            extracted |> Seq.toList |> List.map (function
+                | MLIROp.ArithOp(ArithOp.ConstI(ssa, v, TIndex)) when ssa = readS 2 ->
+                    MLIROp.ArithOp(ArithOp.ConstI(secondReadS 2, v, TIndex))
+                | MLIROp.ArithOp(ArithOp.ConstI(ssa, v, TIndex)) when ssa = readS 4 ->
+                    MLIROp.ArithOp(ArithOp.ConstI(secondReadS 4, v, TIndex))
+                | MLIROp.MemRefOp(MemRefOp.View(ssa, _, _, envTy, destTy)) when ssa = readS 3 ->
+                    MLIROp.MemRefOp(MemRefOp.View(secondReadS 3, frame2SSA, secondReadS 2, envTy, destTy))
+                | MLIROp.MemRefOp(MemRefOp.LoadAligned(ssa, _, _, ty, vty, align)) when ssa = readS 0 ->
+                    MLIROp.MemRefOp(MemRefOp.LoadAligned(secondReadS 0, secondReadS 3, [secondReadS 4], ty, vty, align))
+                | other -> other)
+        let secondCreateOps =
+            [ yield MLIROp.MemRefOp(MemRefOp.Alloca(frame2SSA, envType, Some layout.Alignment))
+              for idx, _ in List.indexed initializers do
+                  let firstS = Alex.Traversal.Values.continuationValue createNode (idx + 1)
+                  let secondS = Alex.Traversal.Values.continuationValue secondCreateId (idx + 1)
+                  let storedSSA, fieldType, viewType =
+                      input.Operations |> List.collect (Core.WitnessArtifacts.flatten >> Seq.toList)
+                      |> List.pick (function
+                          | MLIROp.MemRefOp(MemRefOp.StoreAligned(stored, target, [zero], ty, vty, 1))
+                              when target = firstS 1 && zero = firstS 2 -> Some(stored, ty, vty)
+                          | _ -> None)
+                  let off =
+                      input.Operations |> List.collect (Core.WitnessArtifacts.flatten >> Seq.toList)
+                      |> List.pick (function
+                          | MLIROp.ArithOp(ArithOp.ConstI(ssa, offsetVal, TIndex)) when ssa = firstS 0 -> Some offsetVal
+                          | _ -> None)
+                  yield MLIROp.ArithOp(ArithOp.ConstI(secondS 0, off, TIndex))
+                  yield MLIROp.MemRefOp(MemRefOp.View(secondS 1, frame2SSA, secondS 0, envType, viewType))
+                  yield MLIROp.ArithOp(ArithOp.ConstI(secondS 2, 0I, TIndex))
+                  yield MLIROp.MemRefOp(MemRefOp.StoreAligned(storedSSA, secondS 1, [secondS 2], fieldType, viewType, 1))
+              yield! secondReadOps ]
+        let lastFirstStoreTarget = Alex.Traversal.Values.continuationValue createNode initializers.Length 1
+        let hasFirstAnchor ops = ops |> List.exists (function MLIROp.ArithOp(ArithOp.ConstI(ssa, _, TIndex)) -> ssa = firstAnchor | _ -> false)
+        let rec insertAfterFirstCtor ops =
+            if hasFirstAnchor ops then
+                ops |> List.collect (function
+                    | MLIROp.MemRefOp(MemRefOp.StoreAligned(_, target, _, _, _, _)) as op when target = lastFirstStoreTarget ->
+                        [ op ] @ movedReadOps @ [ MLIROp.ArithOp(ArithOp.ConstI(condSSA, 1I, TInt(IntWidth 1))); MLIROp.SCFOp(SCFOp.If(condSSA, secondCreateOps, None, None)) ]
+                    | other -> [ other ])
+            else
+                ops |> List.map (function
+                    | MLIROp.FuncOp(FuncDef(n, p, r, body, v)) -> MLIROp.FuncOp(FuncDef(n, p, r, insertAfterFirstCtor body, v))
+                    | MLIROp.NoUnwindFunction(FuncDef(n, p, r, body, v)) -> MLIROp.NoUnwindFunction(FuncDef(n, p, r, insertAfterFirstCtor body, v))
+                    | other -> other)
+        let newOperations = insertAfterFirstCtor stripped
+        let envSource =
+            match revision.Codata.EnvironmentDestinations.TryFind createNode with
+            | Some dest -> dest
+            | None -> createNode
+        let firstReadUpdated = { readNode with Kind = SemanticKind.EnvironmentRead(envSource, slotId) }
+        let secondCreateNode = { revision.Nodes[createNode] with Id = secondCreateId; Kind = SemanticKind.EnvironmentCreate(owner, initializers) }
+        let secondReadNode = { readNode with Id = secondReadId; Kind = SemanticKind.EnvironmentRead(secondCreateId, slotId) }
+        let changed =
+            { revision with
+                Nodes = revision.Nodes.Add(readNode.Id, firstReadUpdated).Add(secondCreateId, secondCreateNode).Add(secondReadId, secondReadNode)
+                Codata =
+                    { revision.Codata with
+                        Escapes = revision.Codata.Escapes.Add(secondCreateId, EscapeKind.StackScoped)
+                        EnvironmentOrigins = revision.Codata.EnvironmentOrigins.Add(secondCreateId, owner) } }
+        let text = Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value newOperations |> Available
+        let updatedCatalog = rebaseCatalog changed newOperations text input.WritableStorage input.Catalog.Value
+        let altered = { input with Operations = newOperations; Text = text; Catalog = Some updatedCatalog }
+        Assert.True((Snapshot.prepareStackEnvironments altered None).IsSome)
+
+    [<Fact>]
+    let ``stack closure environment refuses constructor TRValue for Sequence capture`` () =
+        let revision, input = capturedValueViewSnapshot.Force()
+        let owner, slotId, element =
+            revision.Nodes.Values
+            |> Seq.pick (fun node ->
+                match node.Kind with
+                | SemanticKind.EnvironmentCreate(o, initializers) when node.IsReachable ->
+                    let layout = revision.Codata.EnvironmentLayouts[o]
+                    initializers |> List.tryPick (fun (sId, _) ->
+                        let slot = layout.Slots |> List.find (fun s -> s.Source = sId)
+                        match slot.Holds with
+                        | CaptureSlotKind.ValueView el -> Some(o, sId, el)
+                        | _ -> None)
+                | _ -> None)
+        let layout = revision.Codata.EnvironmentLayouts[owner]
+        let updatedSlots =
+            layout.Slots |> List.map (fun slot ->
+                if slot.Source = slotId then { slot with Holds = CaptureSlotKind.ValueView(TypeIdentity.Sequence element) }
+                else slot)
+        let changed =
+            { revision with
+                Codata = { revision.Codata with EnvironmentLayouts = revision.Codata.EnvironmentLayouts.Add(owner, { layout with Slots = updatedSlots }) } }
+        let updatedCatalog = rebaseCatalog changed input.Operations input.Text input.WritableStorage input.Catalog.Value
+        let altered = { input with Catalog = Some updatedCatalog }
+        Assert.Equal("Environment artifact correspondence: Stack environment constructor sequence capture requires an actual sequence operand.",
+                     refusal (fun () -> Snapshot.prepareStackEnvironments altered None))
+
+    [<Fact>]
+    let ``stack closure environment refuses a TStruct value capture with mismatched alignment`` () =
+        let revision, input = capturedValueViewSnapshot.Force()
+        let slotSource =
+            revision.Nodes.Values
+            |> Seq.pick (fun node ->
+                match node.Kind with
+                | SemanticKind.EnvironmentCreate(o, initializers) when node.IsReachable ->
+                    let layout = revision.Codata.EnvironmentLayouts[o]
+                    initializers |> List.tryPick (fun (sId, _) ->
+                        let slot = layout.Slots |> List.find (fun s -> s.Source = sId)
+                        match slot.Holds with
+                        | CaptureSlotKind.ValueView _ -> Some slot.Source
+                        | _ -> None)
+                | _ -> None)
+        let pointerBytes = match input.PointerBits with Ok bits -> bits / 8 | _ -> 8
+        let bogusStruct = Ok(ValueRepresentation.Record([ "p", ValueRepresentation.Scalar(SettledSlot.Integer(32, None)) ], Some([ 0 ], 5 * pointerBytes, 4)))
+        let numeric = revision.Emission.Numeric
+        let changed =
+            { revision with
+                Emission =
+                    { revision.Emission with
+                        Numeric = { numeric with OccurrenceRepresentations = numeric.OccurrenceRepresentations.Add(slotSource, bogusStruct) } } }
+        Assert.Equal("Environment artifact correspondence: Stack environment struct value capture disagrees with its descriptor width.",
+                     refusal (fun () -> Snapshot.prepareStackEnvironments (withRevision input changed) None))
+
+    [<Fact>]
+    let ``stack closure cell environment write refuses a local TMemRef allocation operand`` () =
+        let revision, input = callEffectsSnapshot.Force()
+        let valueId =
+            revision.Nodes.Values
+            |> Seq.pick (fun node ->
+                match node.Kind with
+                | SemanticKind.EnvironmentWrite(env, slotId, vId) when node.IsReachable ->
+                    let layout = revision.Codata.EnvironmentLayouts[revision.Codata.EnvironmentOrigins[env]]
+                    let slot = layout.Slots |> List.find (fun s -> s.Source = slotId)
+                    match slot.Holds with
+                    | CaptureSlotKind.CellView _ -> Some vId
+                    | _ -> None
+                | _ -> None)
+        let catalog = input.Catalog.Value
+        let emissions =
+            catalog.Emissions |> List.map (fun row ->
+                if row.Occurrence.Focus.Id = valueId then
+                    match row.Result with
+                    | Alex.Traversal.TransferTypes.TRValue value ->
+                        { row with Result = Alex.Traversal.TransferTypes.TRValue { value with Type = TMemRef value.Type } }
+                    | _ -> failwith "Expected TRValue for EnvironmentWrite operand"
+                else row)
+        let updatedCatalog = Core.WitnessArtifacts.withEmissions emissions catalog |> good
+        let altered = { input with Catalog = Some updatedCatalog }
+        Assert.Equal("Environment artifact correspondence: Stack environment cell write cannot override a dynamic view with a local allocation.",
+                     refusal (fun () -> Snapshot.prepareStackEnvironments altered None))
+
+    [<Fact>]
+    let ``stack closure cell environment constructor refuses cell allocation placed after constructor store`` () =
+        let revision, input = callEffectsSnapshot.Force()
+        let createNode, ordinal, sourceId =
+            revision.Nodes.Values
+            |> Seq.pick (fun node ->
+                match node.Kind with
+                | SemanticKind.EnvironmentCreate(owner, initializers) when node.IsReachable ->
+                    let layout = revision.Codata.EnvironmentLayouts[owner]
+                    initializers |> List.indexed |> List.tryPick (fun (idx, (sId, srcId)) ->
+                        let slot = layout.Slots |> List.find (fun s -> s.Source = sId)
+                        match slot.Holds with
+                        | CaptureSlotKind.CellView _ -> Some(node.Id, idx, srcId)
+                        | _ -> None)
+                | _ -> None)
+        let rec chase id remaining =
+            if remaining <= 0 then id
+            else
+                match revision.Emission.Callable.AliasTargets.TryFind id with
+                | Some candidate when candidate <> id -> chase candidate (remaining - 1)
+                | _ ->
+                    match revision.Nodes.TryFind id with
+                    | Some { Kind = SemanticKind.VarRef(_, Some refTarget) } when refTarget <> id -> chase refTarget (remaining - 1)
+                    | _ -> id
+        let cellSSA = Alex.Traversal.Values.value (chase sourceId 16) 0
+        let viewSSA = Alex.Traversal.Values.continuationValue createNode (ordinal + 1) 1
+        let extracted = ResizeArray<MLIROp>()
+        let rec extractAlloca = function
+            | MLIROp.MemRefOp(MemRefOp.Alloca(res, _, _)) as op when res = cellSSA ->
+                extracted.Add op; None
+            | MLIROp.FuncOp(FuncDef(n, p, r, body, v)) -> Some(MLIROp.FuncOp(FuncDef(n, p, r, List.choose extractAlloca body, v)))
+            | MLIROp.NoUnwindFunction(FuncDef(n, p, r, body, v)) -> Some(MLIROp.NoUnwindFunction(FuncDef(n, p, r, List.choose extractAlloca body, v)))
+            | MLIROp.Block(l, body) -> Some(MLIROp.Block(l, List.choose extractAlloca body))
+            | MLIROp.Region body -> Some(MLIROp.Region(List.choose extractAlloca body))
+            | MLIROp.SCFOp(SCFOp.If(c, y, n, res)) -> Some(MLIROp.SCFOp(SCFOp.If(c, List.choose extractAlloca y, Option.map (List.choose extractAlloca) n, res)))
+            | MLIROp.SCFOp(SCFOp.While(b, a)) -> Some(MLIROp.SCFOp(SCFOp.While(List.choose extractAlloca b, List.choose extractAlloca a)))
+            | MLIROp.SCFOp(SCFOp.For(i, lo, hi, s, b)) -> Some(MLIROp.SCFOp(SCFOp.For(i, lo, hi, s, List.choose extractAlloca b)))
+            | other -> Some other
+        let stripped = List.choose extractAlloca input.Operations
+        let movedAlloca = extracted |> Seq.toList
+        Assert.NotEmpty(movedAlloca)
+        let rec insertAfterStore ops =
+            ops |> List.collect (function
+                | MLIROp.MemRefOp(MemRefOp.StoreAligned(_, target, _, _, _, _)) as op when target = viewSSA ->
+                    [ op ] @ movedAlloca
+                | MLIROp.FuncOp(FuncDef(n, p, r, body, v)) -> [ MLIROp.FuncOp(FuncDef(n, p, r, insertAfterStore body, v)) ]
+                | MLIROp.NoUnwindFunction(FuncDef(n, p, r, body, v)) -> [ MLIROp.NoUnwindFunction(FuncDef(n, p, r, insertAfterStore body, v)) ]
+                | MLIROp.Block(l, body) -> [ MLIROp.Block(l, insertAfterStore body) ]
+                | MLIROp.Region body -> [ MLIROp.Region(insertAfterStore body) ]
+                | MLIROp.SCFOp(SCFOp.If(c, y, n, res)) -> [ MLIROp.SCFOp(SCFOp.If(c, insertAfterStore y, Option.map insertAfterStore n, res)) ]
+                | MLIROp.SCFOp(SCFOp.While(b, a)) -> [ MLIROp.SCFOp(SCFOp.While(insertAfterStore b, insertAfterStore a)) ]
+                | MLIROp.SCFOp(SCFOp.For(i, lo, hi, s, b)) -> [ MLIROp.SCFOp(SCFOp.For(i, lo, hi, s, insertAfterStore b)) ]
+                | other -> [ other ])
+        let newOperations = insertAfterStore stripped
+        Assert.NotEqual<MLIROp list>(input.Operations, newOperations)
+        let text = Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value newOperations |> Available
+        let updatedCatalog = rebaseCatalog revision newOperations text input.WritableStorage input.Catalog.Value
+        let altered = { input with Operations = newOperations; Text = text; Catalog = Some updatedCatalog }
+        Assert.Equal("Environment artifact correspondence: Stack environment cell allocation must precede its constructor store.",
+                     refusal (fun () -> Snapshot.prepareStackEnvironments altered None))
+
+    [<Fact>]
+    let ``stack closure cell environment constructor refuses TMemRefStatic capture without borrowed cell origin`` () =
+        let revision, input = callEffectsSnapshot.Force()
+        let sourceId =
+            revision.Nodes.Values
+            |> Seq.pick (fun node ->
+                match node.Kind with
+                | SemanticKind.EnvironmentCreate(owner, initializers) when node.IsReachable ->
+                    let layout = revision.Codata.EnvironmentLayouts[owner]
+                    initializers |> List.tryPick (fun (sId, srcId) ->
+                        let slot = layout.Slots |> List.find (fun s -> s.Source = sId)
+                        match slot.Holds with
+                        | CaptureSlotKind.CellView _ -> Some srcId
+                        | _ -> None)
+                | _ -> None)
+        let catalog = input.Catalog.Value
+        let emissions =
+            catalog.Emissions |> List.map (fun row ->
+                if row.Occurrence.Focus.Id = sourceId then
+                    match row.Result with
+                    | Alex.Traversal.TransferTypes.TRValue ({ Type = TMemRef elem } as value) ->
+                        { row with Result = Alex.Traversal.TransferTypes.TRValue { value with Type = TMemRefStatic(1, elem) } }
+                    | _ -> failwith "Expected TRValue TMemRef for CellView constructor capture"
+                else row)
+        let updatedCatalog = Core.WitnessArtifacts.withEmissions emissions catalog |> good
+        let altered = { input with Catalog = Some updatedCatalog }
+        Assert.Equal("Environment artifact correspondence: Stack environment cell capture lacks its mutable binding or borrowed cell origin.",
+                     refusal (fun () -> Snapshot.prepareStackEnvironments altered None))

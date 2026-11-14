@@ -50,6 +50,7 @@ type Plan = private {
     Unmaterialized: (NodeId * OrdinaryOmission list * ObligationInfo list) list
     Writes: WriteOrigin list
     Environment: EnvironmentArtifacts.Plan option
+    StackEnvironments: EnvironmentArtifacts.StackEnvironmentPlan option
     Snapshot: EnvironmentArtifacts.SnapshotPlan option
     NativeEntry: EnvironmentArtifacts.NativeEntryPlan option
     ClosedCallbacks: EnvironmentArtifacts.ClosedCallbackPlan list
@@ -359,13 +360,14 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let resources = EnvironmentArtifacts.prepareResources input
         let writableBuffer = EnvironmentArtifacts.prepareWritableBuffer input
         let environment = EnvironmentArtifacts.prepare input
+        let stackEnvironments = EnvironmentArtifacts.prepareStackEnvironments input environment
         let callableCells = EnvironmentArtifacts.prepareCallableCells input
         let snapshot = EnvironmentArtifacts.prepareSnapshot input
         let checkedText =
             match writableBuffer with
             | Some writable -> EnvironmentArtifacts.writableBufferCheckedText writable
             | None -> EnvironmentArtifacts.prepareCheckedText input
-        require (checkedText.IsNone || (snapshot.IsNone && environment.IsNone && nativeEntry.IsNone && callableCells.IsEmpty
+        require (checkedText.IsNone || (snapshot.IsNone && environment.IsNone && stackEnvironments.IsNone && nativeEntry.IsNone && callableCells.IsEmpty
                  && closedCallbacks.IsEmpty && optionalAbsences.IsEmpty && resources.IsEmpty
                  && (writableBuffer.IsNone || (writableBuffer |> Option.bind EnvironmentArtifacts.writableBufferCheckedText) = checkedText)
                  && boundary.IntrinsicWrites.IsEmpty))
@@ -571,6 +573,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         // when the graph has no pool, before permitting artifact extraction.
         for dimension in expectedDimensions.Values do expectedMemory.Add dimension
         environment |> Option.iter (EnvironmentArtifacts.memory >> List.iter expectedMemory.Add)
+        stackEnvironments |> Option.iter (EnvironmentArtifacts.stackEnvironmentMemory >> List.iter expectedMemory.Add)
         nativeEntry |> Option.iter (EnvironmentArtifacts.nativeEntryMemory >> List.iter expectedMemory.Add)
         callableCells |> List.collect EnvironmentArtifacts.callableCellMemory |> List.iter expectedMemory.Add
         EnvironmentArtifacts.prepareStackCallableCellMemory input |> List.iter expectedMemory.Add
@@ -658,6 +661,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 | None -> claims,solver,named
             if ArrayStorageArtifacts.objects arrays |> List.exists (fun array -> List.contains info array.Claims) then claims,info::solver,named else
             if locals |> List.exists (fun cell -> List.contains info cell.Claims) then claims,info::solver,named else
+            if stackEnvironments |> Option.exists (fun plan -> (EnvironmentArtifacts.stackEnvironmentClaims plan).TryFind info.Id = Some info) then claims,info::solver,named else
             if List.contains info localSupportClaims then claims,info::solver,named else
             if snapshot |> Option.exists (fun plan -> (EnvironmentArtifacts.snapshotClaims plan).TryFind info.Id=Some info) then add(Snapshot info) else
             if writableBuffer |> Option.exists (fun plan -> (EnvironmentArtifacts.writableBufferClaims plan).TryFind info.Id=Some info) then
@@ -721,7 +725,13 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 require (EnvironmentArtifacts.optionalAbsenceCalls optionalAbsences |> List.exists (fun (_, _, row) ->
                     row.OptionalConversion = Some(0, info.Id)))
                     "Optional absence source-plan anchor has no exact current typed absence row"
-                claims,info::solver,named) ([],[],[])
+                claims,info::solver,named
+            | ObligationBody.ZeroCopyBufferExtent _
+            | ObligationBody.BufferRetentionDomination _
+            | ObligationBody.UncountedPathTermination _
+            | ObligationBody.BorrowedResultViewScope _
+            | ObligationBody.BufferAbsenceArgumentConversion _ ->
+                invalidOp (sprintf "Unsupported required Schema 53 boundary artifact obligation '%s' (%s)" info.Id info.Source)) ([],[],[])
         // Every literal whose row states no materialization is accounted with its
         // premise and the literal proofs that name it, whether or not another
         // occurrence of the same text is materialized.
@@ -768,8 +778,12 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             for info in ownedClaims do
                 require (solverClaims |> List.filter ((=) info) |> List.length = 1)
                     "Array storage lacks exactly one consumed current source memory claim"
+        stackEnvironments |> Option.iter (fun stackEnv ->
+            for info in (EnvironmentArtifacts.stackEnvironmentClaims stackEnv).Values do
+                require (solverClaims |> List.filter ((=) info) |> List.length = 1)
+                    "Stack environment lacks exactly one consumed current source layout claim")
         Ok {Input=input;Source=source;Mlir=mlir;Pool=pool;Claims=List.rev claims;SolverClaims=List.rev solverClaims
-            Unmaterialized=unmaterialized;Writes=writes;Environment=environment;Snapshot=snapshot;NativeEntry=nativeEntry;ClosedCallbacks=closedCallbacks;OptionalAbsences=optionalAbsences;Resources=resources;WritableBuffer=writableBuffer;CheckedText=checkedText;Arrays=arrays;Locals=locals}
+            Unmaterialized=unmaterialized;Writes=writes;Environment=environment;StackEnvironments=stackEnvironments;Snapshot=snapshot;NativeEntry=nativeEntry;ClosedCallbacks=closedCallbacks;OptionalAbsences=optionalAbsences;Resources=resources;WritableBuffer=writableBuffer;CheckedText=checkedText;Arrays=arrays;Locals=locals}
     with error -> Error("Artifact claim admission: " + error.Message)
 
 /// The profile owns the complete source/typed claim selection. The solver fold
@@ -1743,8 +1757,21 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
             ranges |> List.map (fun (role,offset,size) ->
                 {Section=section.Name;Role="trusted-foreign-"+role;Address=number(section.Address+bigint offset);Size=size
                  BytesSha256=section.Bytes |> List.skip offset |> List.take size |> List.toArray |> sha})) |> List.concat
+        let baseScope =
+            if not plan.Resources.IsEmpty then "Linux AMD64 ELF owned nullable resources; current source conversion/cleanup solver receipts and typed/linked pointer, null-branch and explicit-release correspondence; external resource behavior remains a versioned hypothesis, with complete selected-section byte accounting"
+            elif not plan.ClosedCallbacks.IsEmpty then "Linux AMD64 ELF closed CDecl callbacks; structural source/typed/linker-input code identity, full signature and receiving-operand correspondence, with complete selected-section byte accounting; foreign activation and effects remain hypotheses"
+            elif plan.NativeEntry.IsSome then "Linux AMD64 ELF immutable module imported-entry slots; structural source/typed/linked-LLVM initializer and reload correspondence, exact writable symbol/extent/capacity and complete selected-section byte accounting; foreign address and behavior remain trusted"
+            elif plan.Snapshot.IsSome then "Linux AMD64 ELF immutable byte source, same-activation stack snapshot and bounded write; structural LLVM correspondence and finite Rocq bounds; complete selected-section accounting"
+            elif plan.Environment.IsSome then "Linux AMD64 ELF static strings and closed scalar-copy program environments; current source/portable/LLVM/ELF correspondence and complete selected-section accounting"
+            elif plan.StackEnvironments.IsSome then "Linux AMD64 ELF stack closure and cell environments; current source/portable MLIR correspondence, proof-anchor conservation and complete selected-section byte accounting"
+            else "Linux AMD64 ELF static string pool and complete bounded-write origin correspondence; whole selected-section bytes accounted"
+        let scope =
+            if plan.StackEnvironments.IsSome
+               && (not plan.Resources.IsEmpty || not plan.ClosedCallbacks.IsEmpty || plan.NativeEntry.IsSome || plan.Snapshot.IsSome || plan.Environment.IsSome) then
+                baseScope + "; with stack closure and cell environments (current source/portable MLIR correspondence and proof-anchor conservation)"
+            else baseScope
         let receipt=
-            {Invocation=plan.Source.Evidence.Invocation;Stage="elf-rocq";Scope=(if not plan.Resources.IsEmpty then "Linux AMD64 ELF owned nullable resources; current source conversion/cleanup solver receipts and typed/linked pointer, null-branch and explicit-release correspondence; external resource behavior remains a versioned hypothesis, with complete selected-section byte accounting" elif not plan.ClosedCallbacks.IsEmpty then "Linux AMD64 ELF closed CDecl callbacks; structural source/typed/linker-input code identity, full signature and receiving-operand correspondence, with complete selected-section byte accounting; foreign activation and effects remain hypotheses" elif plan.NativeEntry.IsSome then "Linux AMD64 ELF immutable module imported-entry slots; structural source/typed/linked-LLVM initializer and reload correspondence, exact writable symbol/extent/capacity and complete selected-section byte accounting; foreign address and behavior remain trusted" elif plan.Snapshot.IsSome then "Linux AMD64 ELF immutable byte source, same-activation stack snapshot and bounded write; structural LLVM correspondence and finite Rocq bounds; complete selected-section accounting" elif plan.Environment.IsSome then "Linux AMD64 ELF static strings and closed scalar-copy program environments; current source/portable/LLVM/ELF correspondence and complete selected-section accounting" else "Linux AMD64 ELF static string pool and complete bounded-write origin correspondence; whole selected-section bytes accounted")
+            {Invocation=plan.Source.Evidence.Invocation;Stage="elf-rocq";Scope=scope
              ArtifactSha256=image.Sha256;PortableMlirSha256=portableHash;RuntimeMlirSha256=textHash runtimeText
              SourceQuerySha256=plan.Source.Evidence.QuerySha256;MlirInputSha256=plan.Mlir.Evidence.InputSha256;MlirQuerySha256=plan.Mlir.Evidence.QuerySha256
              SourceEvidence=plan.Source.Evidence;SourcePremises=plan.Source.Premises;MlirEvidence=plan.Mlir.Evidence
@@ -1879,7 +1906,7 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
             require (plan.Writes.IsEmpty
                      && plan.Environment.IsNone && plan.Snapshot.IsNone && plan.NativeEntry.IsNone
                      && plan.ClosedCallbacks.IsEmpty && plan.OptionalAbsences.IsEmpty && plan.Resources.IsEmpty
-                     && plan.WritableBuffer.IsNone && plan.CheckedText.IsNone)
+                     && plan.WritableBuffer.IsNone && plan.CheckedText.IsNone && plan.StackEnvironments.IsNone)
                     "Windows PE source-owned storage and foreign contracts require separate artifact correspondence"
             require (input.WritableStorage |> List.forall (fun (_, entry) ->
                 match entry.Identity, entry.Shape with
