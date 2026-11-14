@@ -232,6 +232,8 @@ type ClosedCallbackEvidence =
         Extent: string
         ExitBinding: int option
         SuccessStatus: int option
+        Owner: int option
+        Releases: string array
         Registrations: BoundaryCallbackRegistration array
         Calls: ClosedCallbackCall array
     }
@@ -416,7 +418,8 @@ let private validateConditionalOptionalSelection (input: BackEndInput) (graph: R
         |> List.collect _.Definitions
         |> List.choose (fun definition ->
             match definition.Operation with
-            | MLIROp.FuncOp(FuncDef(callerSymbol, _, _, rawBody, _)) ->
+            | MLIROp.FuncOp(FuncDef(callerSymbol, _, _, rawBody, _))
+            | MLIROp.NoUnwindFunction(FuncDef(callerSymbol, _, _, rawBody, _)) ->
                 Some(definition.Occurrence.Focus.Id, callerSymbol, OperationStructure.flatten rawBody)
             | _ -> None)
         |> List.collect (fun (owner, callerSymbol, flattenedBody) ->
@@ -424,7 +427,8 @@ let private validateConditionalOptionalSelection (input: BackEndInput) (graph: R
             |> List.indexed
             |> List.choose (fun (position, operation) ->
                 match operation with
-                | MLIROp.OptionalEntryCall(site, arguments, slots, callResults) when
+                | (MLIROp.OptionalEntryCall(site, arguments, slots, callResults)
+                  | MLIROp.BoundaryBufferCall(site, arguments, slots, _, callResults)) when
                     site = call.Site && arguments.Length = call.Arguments.Length ->
                     match slots |> List.filter (fun s -> s.Ordinal = ordinal), List.tryItem ordinal arguments with
                     | [slot], Some actual ->
@@ -545,7 +549,8 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
         |> List.collect _.Definitions
         |> List.choose (fun row ->
             match row.Operation with
-            | MLIROp.FuncOp(FuncDef(symbol, parameters, results, body, _)) ->
+            | MLIROp.FuncOp(FuncDef(symbol, parameters, results, body, _))
+            | MLIROp.NoUnwindFunction(FuncDef(symbol, parameters, results, body, _)) ->
                 Some(row.Occurrence.Focus.Id, symbol, parameters, results, body |> List.collect (Catalog.flatten >> Seq.toList))
             | _ -> None)
 
@@ -604,7 +609,9 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
             boundary.Imports.TryFind invocation.Import
             |> need "Closed callback lacks its exact receiving import."
 
-        let signature = BoundaryAbi.signatureType invocation.Signature
+        let signature =
+            BoundaryAbi.tryCallbackSignatureTypeAt graph invocation.Identity
+            |> Result.defaultWith (fun reason -> invalidOp ("Environment artifact correspondence: " + reason))
 
         let parameters, results =
             match signature with
@@ -664,7 +671,8 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
             let owner, body, operation, actual, code =
                 definitions |> List.collect (fun (owner, _, _, _, body) ->
                     body |> List.choose (function
-                        | (MLIROp.OptionalEntryCall(site, arguments, slots, _) as operation) when site = call.Site ->
+                        | ((MLIROp.OptionalEntryCall(site, arguments, slots, _)
+                           | MLIROp.BoundaryBufferCall(site, arguments, slots, _, _)) as operation) when site = call.Site ->
                             match List.tryItem invocation.Parameter arguments,
                                   slots |> List.filter (fun slot -> slot.Ordinal = invocation.Parameter) with
                             | Some actual, [{Choice = OptionalEntrySlotChoice.Direct ({Code = Some code} as arm)}]
@@ -790,24 +798,25 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                          |> Option.exists (fun binding -> binding.Children = [wrapperOwner]))
                  | _ -> false)
                 "Closed callback record token lacks its exact source wrapper call."
-            // A bounded token profile, not a general alias/escape analysis. No
-            // operation outside this finite scalar/call vocabulary is admitted.
-            let scoped token allowed operation =
-                match operation with
-                | operation when List.contains operation allowed -> true
-                | MLIROp.FuncOp(FuncConstant(result, _, _)) -> result <> token
-                | MLIROp.ArithOp(ArithOp.ConstI(result, _, _)) -> result <> token
-                | MLIROp.ArithOp(ArithOp.ConstF(result, _, _)) -> result <> token
-                | MLIROp.ArithOp(ArithOp.ExtUI(result, operand, TInt _, TInt _)) ->
-                    result <> token && operand <> token
-                | MLIROp.FuncOp(FuncCall(results, _, arguments)) ->
-                    results @ arguments |> List.forall (fun value -> value.SSA <> token)
-                | MLIROp.FuncOp(Return values) -> values |> List.forall (fun value -> value.SSA <> token)
-                | _ -> false
+            // A bounded token reference check over typed portable operations.
+            // Structured containers strip child bodies (which appear separately in
+            // callerBody/wrapperBody) while checking container header operands.
+            requireTyped callerBody
+            requireTyped wrapperBody
+            let shallowMentions = function
+                | MLIROp.SCFOp(SCFOp.If(cond, _, _, res)) -> mentions (MLIROp.SCFOp(SCFOp.If(cond, [], None, res)))
+                | MLIROp.SCFOp(SCFOp.While _) -> mentions (MLIROp.SCFOp(SCFOp.While([], [])))
+                | MLIROp.SCFOp(SCFOp.For(iv, lo, hi, step, _)) -> mentions (MLIROp.SCFOp(SCFOp.For(iv, lo, hi, step, [])))
+                | MLIROp.SCFOp(SCFOp.IndexSwitch(arg, _, _, res)) -> mentions (MLIROp.SCFOp(SCFOp.IndexSwitch(arg, [], [], res)))
+                | MLIROp.Block(label, _) -> mentions (MLIROp.Block(label, []))
+                | MLIROp.Region _ -> []
+                | operation -> mentions operation
+            let referencing target (body: MLIROp list) =
+                body |> List.filter (fun operation -> List.contains target (shallowMentions operation))
             require
                 ((callerBody |> List.filter ((=) actualCall) |> List.length) = 1 &&
-                 (callerBody |> List.forall (scoped token [MLIROp.MemRefOp allocation; actualCall])) &&
-                 (wrapperBody |> List.forall (scoped (Arg 0) [])))
+                 referencing token callerBody = [MLIROp.MemRefOp allocation; actualCall] &&
+                 (referencing (Arg 0) wrapperBody).IsEmpty)
                 "Closed callback record token has an extra or unsupported typed use or escape."
             expectedMemory.Add allocation
 
@@ -867,7 +876,7 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                                  && verified.PresentModel.Parameter = invocation.Parameter
                                  && invocation.Import = call.Import
                                  && invocation.Extent = BoundaryCallbackExtent.DuringCall
-                                 && List.map (fun (value: Val) -> value.Type) verified.CallResults = BoundaryAbi.results imported)
+                                 && List.map (fun (value: Val) -> value.Type) verified.CallResults = BoundaryAbi.resultsIn boundary imported)
                                 "Optional callback changed its retained source formation or during-call signature."
                             verified.SomeMemory |> List.iter expectedMemory.Add
                             optionalTokenScopes.Add verified.SomeScope
@@ -911,6 +920,7 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                                                     (match invocation.Extent, results with
                                                      | BoundaryCallbackExtent.DuringCall, _ -> true
                                                      | BoundaryCallbackExtent.ProcessExit _, [result] -> result.Type = TInt(IntWidth 32)
+                                                     | BoundaryCallbackExtent.Retained _, _ -> true
                                                      | _ -> false)
                                                     "Process-exit callback registration changed its signed32 result carrier."
                                                 Some
@@ -924,7 +934,31 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                                                         OptionalConversion = None
                                                     }
                                             | _ -> None
-                                        | MLIROp.OptionalEntryCall(actualSite, arguments, slots, results) when
+                                        | MLIROp.BoundaryBufferCall(actualSite, arguments, _, _, results) when
+                                            conversion.IsNone && actualSite = site && arguments.Length = call.Arguments.Length
+                                            ->
+                                            match List.tryItem invocation.Parameter arguments with
+                                            | Some actual when actual.SSA = code && actual.Type = signature ->
+                                                require
+                                                    (match invocation.Extent, results with
+                                                     | BoundaryCallbackExtent.DuringCall, _ -> true
+                                                     | BoundaryCallbackExtent.ProcessExit _, [result] -> result.Type = TInt(IntWidth 32)
+                                                     | BoundaryCallbackExtent.Retained _, _ -> true
+                                                     | _ -> false)
+                                                    "Process-exit callback registration changed its signed32 result carrier."
+                                                Some
+                                                    {
+                                                        Site = site
+                                                        Caller = caller
+                                                        Receiver = imported.Symbol
+                                                        Position = position
+                                                        Parameter = invocation.Parameter
+                                                        Arity = arguments.Length
+                                                        OptionalConversion = None
+                                                    }
+                                            | _ -> None
+                                        | (MLIROp.OptionalEntryCall(actualSite, arguments, slots, results)
+                                          | MLIROp.BoundaryBufferCall(actualSite, arguments, slots, _, results)) when
                                             actualSite = site && conversion.IsSome
                                             && arguments.Length = call.Arguments.Length ->
                                             let selected = match argument.OptionalEntry with Some (BoundaryOptionalEntryChoice.Direct entry) -> entry | _ -> invalidOp "Conditional optional-entry artifact has no admitted direct conversion."
@@ -935,7 +969,7 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                                                 && arm.Code = Some {SSA = code; Type = signature}
                                                 && arguments[invocation.Parameter].Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph argument.Actual ->
                                                 require (invocation.Extent = BoundaryCallbackExtent.DuringCall
-                                                         && List.map (fun (value: Val) -> value.Type) results = BoundaryAbi.results imported)
+                                                         && List.map (fun (value: Val) -> value.Type) results = BoundaryAbi.resultsIn boundary imported)
                                                     "Optional callbacks require their exact during-call signature and result carriers."
                                                 Some { Site = site; Caller = caller; Receiver = imported.Symbol
                                                        Position = position; Parameter = invocation.Parameter; Arity = arguments.Length
@@ -970,7 +1004,12 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
              | BoundaryCallbackExtent.ProcessExit _ ->
                  not registrations.IsEmpty
                  && (calls |> List.forall (fun call -> registrations |> List.exists (fun row -> row.Call = call.Site)))
-             | BoundaryCallbackExtent.Retained _ -> false)
+             | BoundaryCallbackExtent.Retained(ownerOrdinal, _) ->
+                 not registrations.IsEmpty
+                 && (calls |> List.forall (fun call -> registrations |> List.exists (fun row -> row.Call = call.Site)))
+                 && (match List.tryItem ownerOrdinal imported.Parameters with
+                     | Some(_, BoundaryScalar.ResourceHandle(decl, _)) -> boundary.ResourceDeclarations.ContainsKey decl
+                     | _ -> false))
             "Closed callback registration inventory disagrees with its published extent."
 
         {
@@ -985,7 +1024,7 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
             Parameters = parameters
             Results = results
             ReceiverParameters = BoundaryAbi.parametersIn boundary imported
-            ReceiverResults = BoundaryAbi.results imported
+            ReceiverResults = BoundaryAbi.resultsIn boundary imported
             Hypothesis = invocation.Contract.Hypothesis
             Extent = invocation.Extent
             Registrations = registrations
@@ -1000,7 +1039,7 @@ let internal receivingCalls (image: EnvironmentLLVM.Image)
         (rows: (ClosedCallbackCall * MLIRType list * MLIRType list * EnvironmentLLVM.Operand) list) =
     let exact expected (actual: EnvironmentLLVM.MemoryType) =
         match expected with
-        | TFunc _ -> actual.Kind = 12
+        | TFunc _ | TOpaqueHandle _ | TResourceOption _ -> actual.Kind = 12
         | TInt(IntWidth bits) when bits = 32 || bits = 64 -> actual.Kind = 8 && actual.IntegerBits = Some bits
         | _ -> false
     let groups = rows |> List.groupBy (fun ((call: ClosedCallbackCall), _, _, _) -> call.Caller, call.Receiver)
@@ -1063,10 +1102,14 @@ let private closedCallbackEvidence (image: EnvironmentLLVM.Image)
     let integer =
         function
         | TInt(IntWidth bits) when bits = 32 || bits = 64 -> bits
+        | TOpaqueHandle _ | TResourceOption _ -> 64
         | _ -> invalidOp "Closed callback has an unsupported native carrier."
 
-    let exact bits (actual: EnvironmentLLVM.MemoryType) =
-        actual.Kind = 8 && actual.IntegerBits = Some bits
+    let exact expected (actual: EnvironmentLLVM.MemoryType) =
+        match expected with
+        | TInt(IntWidth bits) when bits = 32 || bits = 64 -> actual.Kind = 8 && actual.IntegerBits = Some bits
+        | TOpaqueHandle _ | TResourceOption _ -> actual.Kind = 12
+        | _ -> false
 
     // Invocation groups share one code address. Count every native use once
     // against the complete formation inventory, retaining separate activations.
@@ -1101,10 +1144,11 @@ let private closedCallbackEvidence (image: EnvironmentLLVM.Image)
              && not implementation.Variadic
              && implementation.ParameterCount = parameters.Length
              && implementation.Parameters.Length = parameters.Length
-             && List.forall2 exact parameters implementation.Parameters
-             && (match result with
-                 | Some bits -> exact bits implementation.Result
-                 | None -> implementation.Result.Kind = 0))
+             && List.forall2 exact plan.Parameters implementation.Parameters
+             && (match plan.Results with
+                 | [ result ] -> exact result implementation.Result
+                 | [] -> implementation.Result.Kind = 0
+                 | _ -> false))
             "Closed callback lowered definition changed its exact CDecl signature."
 
         require (not (List.contains plan.Symbol image.GlobalReferences)) "Closed callback escapes through a global initializer."
@@ -1117,19 +1161,24 @@ let private closedCallbackEvidence (image: EnvironmentLLVM.Image)
                         (match plan.Extent with
                          | BoundaryCallbackExtent.DuringCall -> true
                          | BoundaryCallbackExtent.ProcessExit _ -> row.Bits = 32
-                         | BoundaryCallbackExtent.Retained _ -> false)
+                         | BoundaryCallbackExtent.Retained _ -> true)
                         "Process-exit callback lowered registration changed its signed32 result carrier."
 
                     { source with Position = row.Index })
 
-        let extentName, exitBinding, successStatus =
+        let extentName, exitBinding, successStatus, owner, releases =
             match plan.Extent with
-            | BoundaryCallbackExtent.DuringCall -> "during_call", None, None
+            | BoundaryCallbackExtent.DuringCall -> "during_call", None, None, None, [||]
             | BoundaryCallbackExtent.ProcessExit(binding, status) ->
-                "process_exit", binding |> Option.map NodeId.value, Some status
-            | BoundaryCallbackExtent.Retained _ ->
-                require false "Retained closed callback extent is not yet admitted in LLVM artifact proof"
-                "retained", None, None
+                "process_exit", binding |> Option.map NodeId.value, Some status, None, [||]
+            | BoundaryCallbackExtent.Retained(ownerOrdinal, releaseList) ->
+                let releaseNames =
+                    releaseList
+                    |> Array.map (function
+                        | BAREWire.Descriptors.RetentionRelease.Redefinition keys ->
+                            "redefinition:" + (keys |> Array.map string |> String.concat ",")
+                        | BAREWire.Descriptors.RetentionRelease.OwnerRelease rel -> rel.Binding)
+                "retained", None, None, Some ownerOrdinal, releaseNames
 
         {
             Formation = NodeId.value plan.Formation
@@ -1148,6 +1197,8 @@ let private closedCallbackEvidence (image: EnvironmentLLVM.Image)
             Extent = extentName
             ExitBinding = exitBinding
             SuccessStatus = successStatus
+            Owner = owner
+            Releases = releases
             Registrations = List.toArray plan.Registrations
             Calls = List.toArray calls
         })
@@ -1184,7 +1235,8 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
     let boundary = graph.Emission.Boundary
     let definitions = input.Catalog.Value.Units |> List.collect _.Definitions |> List.choose (fun definition ->
         match definition.Operation with
-        | MLIROp.FuncOp(FuncDef(symbol, _, _, body, _)) -> Some(definition.Occurrence.Focus.Id, symbol, OperationStructure.flatten body)
+        | MLIROp.FuncOp(FuncDef(symbol, _, _, body, _))
+        | MLIROp.NoUnwindFunction(FuncDef(symbol, _, _, body, _)) -> Some(definition.Occurrence.Focus.Id, symbol, OperationStructure.flatten body)
         | _ -> None)
     let prepared = boundary.Calls |> Map.toList |> List.collect (fun (_, call) ->
         call.Arguments |> List.mapi (fun ordinal operand -> ordinal, operand)
@@ -1199,7 +1251,7 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                          && imported.CallingConvention = "CDecl" && invocation.Extent = BoundaryCallbackExtent.DuringCall
                          && invocation.Import = absence.Import && invocation.Parameter = ordinal
                          && (call.Arguments |> List.map (fun argument -> argument.Formal, argument.Abi)) = imported.Parameters
-                         && (verified.CallResults |> List.map _.Type) = BoundaryAbi.results imported)
+                         && (verified.CallResults |> List.map _.Type) = BoundaryAbi.resultsIn boundary imported)
                     "Optional absence changed its exact direct during-call receiving signature."
                 let receiving =
                     { Site = call.Site
@@ -1212,7 +1264,7 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                 Some({ Account = absence
                        Call = receiving
                        ReceiverParameters = BoundaryAbi.parametersIn boundary imported
-                       ReceiverResults = BoundaryAbi.results imported
+                       ReceiverResults = BoundaryAbi.resultsIn boundary imported
                        Memory = verified.NoneMemory
                        Retirements = [] },
                      [verified.NoneScope])
@@ -1229,13 +1281,14 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                 let candidates = definitions |> List.collect (fun (owner, caller, body) ->
                     body |> List.indexed |> List.choose (fun (position, operation) ->
                         match operation with
-                        | MLIROp.OptionalEntryCall(site, arguments, slots, results) when site = call.Site ->
+                        | (MLIROp.OptionalEntryCall(site, arguments, slots, results)
+                          | MLIROp.BoundaryBufferCall(site, arguments, slots, _, results)) when site = call.Site ->
                             match slots |> List.filter (fun slot -> slot.Ordinal = ordinal), List.tryItem ordinal arguments with
                             | [{Choice = OptionalEntrySlotChoice.Direct arm}], Some actual
                                 when arm.Claim = selected.Obligation && arm.CaseOrdinal = 0 && arm.Code.IsNone
                                      && arguments.Length = call.Arguments.Length
                                      && actual.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph operand.Actual
-                                     && (results |> List.map _.Type) = BoundaryAbi.results imported ->
+                                     && (results |> List.map _.Type) = BoundaryAbi.resultsIn boundary imported ->
                                 Some(owner, body, operation, actual,
                                      { Site = call.Site; Caller = caller; Receiver = imported.Symbol
                                        Position = position; Parameter = ordinal; Arity = arguments.Length
@@ -1275,7 +1328,7 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                          protectedValues, [transport.HelperCall; MLIROp.MemRefOp transport.Release], operation, body]
                 Some({ Account = absence; Call = receiving
                        ReceiverParameters = BoundaryAbi.parametersIn boundary imported
-                       ReceiverResults = BoundaryAbi.results imported; Memory = memory
+                       ReceiverResults = BoundaryAbi.resultsIn boundary imported; Memory = memory
                        Retirements = transport |> Option.map (fun transport ->
                            {Account = transport.Account; Helper = transport.Helper; Call = receiving; CaseOrdinal = 0}) |> Option.toList },
                      scopes)
@@ -1301,6 +1354,12 @@ let prepareOptionalEntries (input: BackEndInput) =
             | OptionalEntrySlotChoice.Direct arm -> Option.toList arm.Code
             | OptionalEntrySlotChoice.Conditional(_, tag, whenTrue, whenFalse) ->
                 tag :: Option.toList whenTrue.Code @ Option.toList whenFalse.Code)
+    let absenceValues (absences: BufferAbsenceSlot list) =
+        absences |> List.collect (fun slot ->
+            match slot.Plan with
+            | BufferAbsenceSlotChoice.Direct arm -> Option.toList arm.Buffer
+            | BufferAbsenceSlotChoice.Conditional(_, tag, whenTrue, whenFalse) ->
+                tag :: Option.toList whenTrue.Buffer @ Option.toList whenFalse.Buffer)
     for label, (protectedValues, constants, _, body) in scopes do
         let safe value = not (List.contains value protectedValues)
         let values rows = rows |> List.forall (fun (value: Val) -> safe value.SSA)
@@ -1314,6 +1373,7 @@ let prepareOptionalEntries (input: BackEndInput) =
             | MLIROp.IndexOp indexOp -> mentions indexOp |> List.forall safe
             | MLIROp.FuncOp(FuncCall(results, _, arguments)) -> values (results @ arguments)
             | MLIROp.OptionalEntryCall(_, arguments, slots, results) -> values (arguments @ results @ slotValues slots)
+            | MLIROp.BoundaryBufferCall(_, arguments, slots, absences, results) -> values (arguments @ results @ slotValues slots @ absenceValues absences)
             | MLIROp.FuncOp(Return arguments) -> values arguments
             | MLIROp.SCFOp(SCFOp.If(condition, _, _, result)) -> safe condition && (result |> Option.forall (fst >> safe))
             | MLIROp.SCFOp(SCFOp.Yield arguments) -> arguments |> List.forall (fst >> safe)
@@ -10065,7 +10125,8 @@ let prepareResources (input: BackEndInput) =
     let boundary = graph.Emission.Boundary
     let functions = catalog.Units |> List.collect _.Definitions |> List.choose (fun row ->
         match row.Operation with
-        | FuncOp(FuncDef(symbol, _, _, body, _)) -> Some(row.Occurrence.Focus.Id, symbol, OperationStructure.flatten body)
+        | FuncOp(FuncDef(symbol, _, _, body, _))
+        | NoUnwindFunction(FuncDef(symbol, _, _, body, _)) -> Some(row.Occurrence.Focus.Id, symbol, OperationStructure.flatten body)
         | _ -> None)
     let citizen id =
         match graph.CurrentClaims.TryFind id with
@@ -10255,3 +10316,478 @@ let verifyResourceBitcode path (plans: ResourcePlan list) =
               TargetBytes = int layout.Bytes; TargetAlignment = int layout.Alignment; TargetPayloadOffset = int layout.Offsets[payloadIndex] })
         Ok(List.toArray evidence)
     with error -> Error("Resource lowered correspondence: " + error.Message)
+
+type BoundaryBufferAbsenceArmEvidence = {
+    Parameter: int
+    CaseOrdinal: int
+    Claim: string
+    IsNull: bool
+}
+
+type BoundaryBufferCallEvidence = {
+    Site: int
+    Function: string
+    Symbol: string
+    NativeCall: int
+    ReadOnlyBuffers: (int * string * string) array
+    BorrowedResultView: string option
+    BufferAbsences: BoundaryBufferAbsenceArmEvidence array
+}
+
+type BoundaryBufferEvidence = {
+    BitcodeSha256: string
+    DataLayout: string
+    Calls: BoundaryBufferCallEvidence array
+}
+
+type private PlannedBoundaryBufferAbsence =
+    | PlannedDirectAbsence of ordinal: int * caseOrdinal: int * claimId: string
+    | PlannedConditionalAbsence of ordinal: int * whenTrueIsSome: bool * presentClaimId: string * absentClaimId: string
+
+type private PlannedBoundaryBufferCall = {
+    Site: NodeId
+    Caller: string
+    Import: BoundaryImport
+    Position: int
+    ReadOnlyBuffers: (int * string * string) list
+    StagedCapacities: int list
+    BorrowedResultView: string option
+    HasNulTerminatedBorrowedView: bool
+    BufferAbsences: PlannedBoundaryBufferAbsence list
+}
+
+type BoundaryBufferPlan =
+    private {
+        Calls: PlannedBoundaryBufferCall list
+        Claims: Map<string, ObligationInfo>
+        TerminationClaims: Map<string, ObligationInfo * int * int>
+        AbsenceClaims: (ObligationInfo * BufferAbsenceArgumentConversionModel) list
+        Memory: MemRefOp list
+        Sites: Set<NodeId>
+    }
+
+let boundaryBufferClaims (plan: BoundaryBufferPlan) = plan.Claims
+let boundaryBufferTerminationClaims (plan: BoundaryBufferPlan) = plan.TerminationClaims
+let boundaryBufferAbsenceClaims (plan: BoundaryBufferPlan) = plan.AbsenceClaims
+let boundaryBufferMemory (plan: BoundaryBufferPlan) = plan.Memory
+let boundaryBufferSites (plan: BoundaryBufferPlan) = plan.Sites
+
+let prepareBoundaryBuffers (input: BackEndInput) : BoundaryBufferPlan option =
+    match input.Catalog with
+    | None -> None
+    | Some catalog ->
+        let graph = Alex.Correspondence.graph catalog.Scope
+        let boundary = graph.Emission.Boundary
+        let hasAbsenceCalls =
+            boundary.Calls.Values
+            |> Seq.exists (fun call -> call.Arguments |> List.exists (fun arg -> arg.BufferAbsence.IsSome))
+        if boundary.ReadOnlyBufferUses.IsEmpty && boundary.BorrowedResultViewUses.IsEmpty && not hasAbsenceCalls then
+            None
+        else
+            let definitions =
+                catalog.Units
+                |> List.collect _.Definitions
+                |> List.choose (fun definition ->
+                    match definition.Operation with
+                    | MLIROp.FuncOp(FuncDef(callerSymbol, _, _, rawBody, _))
+                    | MLIROp.NoUnwindFunction(FuncDef(callerSymbol, _, _, rawBody, _)) ->
+                        Some(definition.Occurrence.Focus.Id, callerSymbol, OperationStructure.flatten rawBody)
+                    | _ -> None)
+
+            let claimByNode (citizen: NodeId) reason =
+                match graph.CurrentClaims.TryFind citizen with
+                | Some info when List.contains info graph.Obligations -> info
+                | _ -> invalidOp ("Environment artifact correspondence: " + reason)
+
+            let claims = ResizeArray<string * ObligationInfo>()
+            let terminationClaims = ResizeArray<string * (ObligationInfo * int * int)>()
+            let absenceClaims = ResizeArray<ObligationInfo * BufferAbsenceArgumentConversionModel>()
+            let plannedCalls = ResizeArray<PlannedBoundaryBufferCall>()
+
+            let typedCalls =
+                definitions
+                |> List.collect (fun (_, callerSymbol, body) ->
+                    body
+                    |> List.indexed
+                    |> List.choose (fun (position, op) ->
+                        match op with
+                        | MLIROp.BoundaryBufferCall(site, arguments, optionalEntries, bufferAbsences, results) ->
+                            Some(callerSymbol, position, site, arguments, optionalEntries, bufferAbsences, results)
+                        | _ -> None))
+
+            let expectedSites =
+                Set.unionMany [
+                    boundary.ReadOnlyBufferUses.Keys |> Seq.map fst |> Set.ofSeq
+                    boundary.BorrowedResultViewUses.Keys |> Set.ofSeq
+                    boundary.Calls.Values
+                    |> Seq.choose (fun call ->
+                        if call.Arguments |> List.exists (fun arg -> arg.BufferAbsence.IsSome) then Some call.Site
+                        else None)
+                    |> Set.ofSeq
+                ]
+
+            let actualSites = typedCalls |> List.map (fun (_, _, site, _, _, _, _) -> site)
+            require
+                (actualSites.Length = (Set.ofList actualSites).Count
+                 && Set.ofList actualSites = expectedSites)
+                "Boundary buffer call inventory differs from its published source account."
+
+            let candidateMemorySites = ResizeArray<NodeId>()
+
+            for callerSymbol, position, site, arguments, _, bufferAbsences, results in typedCalls do
+                let call =
+                    boundary.Calls.TryFind site
+                    |> need "Boundary buffer call lacks its current source call."
+                let imported =
+                    boundary.Imports.TryFind call.Import
+                    |> need "Boundary buffer call lacks its current source import."
+                let resultsMatch =
+                    match call.Result, results with
+                    | Some(BoundaryScalar.BorrowedBytes _), [ result ] ->
+                        BoundaryAbi.matchesBorrowedResultViewAt graph site result.Type
+                    | Some(BoundaryScalar.BorrowedBytes _), _ -> false
+                    | _ -> (results |> List.map _.Type) = BoundaryAbi.resultsIn boundary imported
+                require
+                    (call.Site = site
+                     && call.Entry.IsNone
+                     && call.Resource.IsNone
+                     && call.Result = imported.Result
+                     && arguments.Length = call.Arguments.Length
+                     && (call.Arguments |> List.map (fun a -> a.Formal, a.Abi)) = imported.Parameters
+                     && resultsMatch)
+                    "Boundary buffer call changed its complete ordered signature."
+
+                let absenceOrdinals =
+                    bufferAbsences |> List.map _.BufferOrdinal |> Set.ofList
+
+                let plannedAbsences =
+                    bufferAbsences
+                    |> List.map (fun slot ->
+                        let operand =
+                            List.tryItem slot.BufferOrdinal call.Arguments
+                            |> need "Boundary buffer absence slot ordinal is out of range."
+                        match slot.Plan with
+                        | BufferAbsenceSlotChoice.Direct arm ->
+                            let selected =
+                                BoundaryAbi.bufferAbsenceConversionAt graph call slot.BufferOrdinal operand
+                                |> Result.defaultWith invalidOp
+                            require
+                                (arm.CaseOrdinal = selected.CaseOrdinal
+                                 && arm.Claim = selected.Obligation
+                                 && (arm.CaseOrdinal = 0 && arm.Buffer.IsNone || arm.CaseOrdinal = 1 && arm.Buffer.IsSome))
+                                "Boundary buffer direct absence slot changed its case, claim or buffer presence."
+                            candidateMemorySites.Add selected.Construction
+                            selected.Payload |> Option.iter candidateMemorySites.Add
+                            selected.Transport |> List.iter candidateMemorySites.Add
+                            let info = claimByNode selected.Obligation "Boundary buffer absence lacks its current required claim."
+                            match info.Body with
+                            | ObligationBody.BufferAbsenceArgumentConversion model ->
+                                claims.Add(info.Id, info)
+                                absenceClaims.Add(info, model)
+                                PlannedDirectAbsence(slot.BufferOrdinal, arm.CaseOrdinal, info.Id)
+                            | _ -> invalidOp "Environment artifact correspondence: Boundary buffer absence claim has an unexpected obligation body."
+                        | BufferAbsenceSlotChoice.Conditional(actualSelection, _, whenTrue, whenFalse) ->
+                            let selection, tagProjection, _, whenTrueIsSome, presentSelected, absentSelected =
+                                BoundaryAbi.bufferAbsenceConditionalAt graph call slot.BufferOrdinal operand
+                                |> Result.defaultWith invalidOp
+                            let presentArm, absentArm =
+                                if whenTrueIsSome then whenTrue, whenFalse
+                                else whenFalse, whenTrue
+                            require
+                                (actualSelection = selection
+                                 && presentArm.CaseOrdinal = 1
+                                 && presentArm.Claim = presentSelected.Obligation
+                                 && presentArm.Buffer.IsSome
+                                 && absentArm.CaseOrdinal = 0
+                                 && absentArm.Claim = absentSelected.Obligation
+                                 && absentArm.Buffer.IsNone)
+                                "Boundary buffer conditional absence slot changed its selection, arm claims or buffers."
+                            candidateMemorySites.Add selection
+                            candidateMemorySites.Add tagProjection
+                            candidateMemorySites.Add presentSelected.Construction
+                            candidateMemorySites.Add absentSelected.Construction
+                            presentSelected.Payload |> Option.iter candidateMemorySites.Add
+                            presentSelected.Transport |> List.iter candidateMemorySites.Add
+                            absentSelected.Transport |> List.iter candidateMemorySites.Add
+                            let presentInfo = claimByNode presentSelected.Obligation "Boundary buffer conditional present arm lacks its current required claim."
+                            let absentInfo = claimByNode absentSelected.Obligation "Boundary buffer conditional absent arm lacks its current required claim."
+                            match presentInfo.Body, absentInfo.Body with
+                            | ObligationBody.BufferAbsenceArgumentConversion presentModel,
+                              ObligationBody.BufferAbsenceArgumentConversion absentModel ->
+                                claims.Add(presentInfo.Id, presentInfo)
+                                claims.Add(absentInfo.Id, absentInfo)
+                                absenceClaims.Add(presentInfo, presentModel)
+                                absenceClaims.Add(absentInfo, absentModel)
+                                PlannedConditionalAbsence(slot.BufferOrdinal, whenTrueIsSome, presentInfo.Id, absentInfo.Id)
+                            | _ -> invalidOp "Environment artifact correspondence: Boundary buffer conditional absence claim has an unexpected obligation body.")
+
+                let stagedCaps = ResizeArray<int>()
+                let roBuffers =
+                    call.Arguments
+                    |> List.mapi (fun ordinal operand -> ordinal, operand)
+                    |> List.choose (fun (ordinal, operand) ->
+                        match operand.Abi with
+                        | BoundaryScalar.ReadOnlyBytes _ ->
+                            let isAbsentZero =
+                                match operand.BufferAbsence with
+                                | Some(BoundaryBufferAbsenceChoice.Direct selected) when selected.CaseOrdinal = 0 -> true
+                                | _ -> false
+                            if isAbsentZero then
+                                None
+                            else
+                                let _, row =
+                                    BoundaryAbi.readOnlyBufferUseAt graph call ordinal operand
+                                    |> Result.defaultWith invalidOp
+                                let retInfo = claimByNode row.RetentionProof "Read-only buffer lacks its current retention claim."
+                                claims.Add(retInfo.Id, retInfo)
+                                row.AccessExclusivityProof
+                                |> Option.iter (fun exId ->
+                                    let exInfo = claimByNode exId "Read-only buffer lacks its current access exclusivity claim."
+                                    claims.Add(exInfo.Id, exInfo))
+                                let crossingId =
+                                    match row.Crossing with
+                                    | BoundaryReadOnlyBufferCrossing.ExplicitZeroCopy(_, _, _, extentCoverage) ->
+                                        let extInfo = claimByNode extentCoverage "Read-only zero-copy buffer lacks its current extent coverage claim."
+                                        claims.Add(extInfo.Id, extInfo)
+                                        extInfo.Id
+                                    | BoundaryReadOnlyBufferCrossing.StaticImageNulBorrowed(poolEntry, _, byteLength, terminationProof) ->
+                                        let termInfo = claimByNode terminationProof "Read-only static NUL buffer lacks its current termination claim."
+                                        terminationClaims.Add(termInfo.Id, (termInfo, poolEntry, int byteLength))
+                                        termInfo.Id
+                                    | BoundaryReadOnlyBufferCrossing.CallScopedNulStaged(stagingBuffer, capacity, byteLength, terminationProof) ->
+                                        require (capacity = int byteLength + 1) "Read-only staged NUL buffer capacity disagrees with byteLength + 1."
+                                        candidateMemorySites.Add stagingBuffer
+                                        stagedCaps.Add capacity
+                                        let termInfo = claimByNode terminationProof "Read-only staged NUL buffer lacks its current termination claim."
+                                        claims.Add(termInfo.Id, termInfo)
+                                        termInfo.Id
+                                Some(ordinal, retInfo.Id, crossingId)
+                        | _ ->
+                            require (not (absenceOrdinals.Contains ordinal) || (match operand.Abi with BoundaryScalar.WritableBytes _ -> true | _ -> false))
+                                "Boundary buffer absence slot targets a non-buffer parameter."
+                            None)
+
+                let borrowedView, hasNulTerminatedBorrowedView =
+                    match call.Result with
+                    | Some(BoundaryScalar.BorrowedBytes _) ->
+                        let bvDecl, bvUse =
+                            BoundaryAbi.borrowedResultViewAt graph call
+                            |> Result.defaultWith invalidOp
+                        match bvDecl.Contract.Extent with
+                        | BAREWire.Descriptors.BorrowedExtent.NulTerminated -> ()
+                        | BAREWire.Descriptors.BorrowedExtent.CompanionCall _ ->
+                            invalidOp "Environment artifact correspondence: Companion-call borrowed result view formation requires source-published placement."
+                        let scopeInfo = claimByNode bvUse.ScopeProof "Borrowed result view lacks its current scope claim."
+                        claims.Add(scopeInfo.Id, scopeInfo)
+                        Some scopeInfo.Id, true
+                    | _ -> None, false
+
+                plannedCalls.Add
+                    { Site = site
+                      Caller = callerSymbol
+                      Import = imported
+                      Position = position
+                      ReadOnlyBuffers = roBuffers
+                      StagedCapacities = List.ofSeq stagedCaps
+                      BorrowedResultView = borrowedView
+                      HasNulTerminatedBorrowedView = hasNulTerminatedBorrowedView
+                      BufferAbsences = plannedAbsences }
+
+            let poolOrigins =
+                graph.StaticStringPool
+                |> Option.map (fun p -> p.Entries |> List.collect _.NodeIds |> Set.ofList)
+                |> Option.defaultValue Set.empty
+
+            let isOtherProfileSite (site: NodeId) =
+                if poolOrigins.Contains site then true
+                else
+                    match graph.Emission.Memory.Operations.TryFind site with
+                    | Some(MemoryWitnessOperation.LocalScalar _)
+                    | Some(MemoryWitnessOperation.ArrayAllocation _)
+                    | Some(MemoryWitnessOperation.ArrayLiteral _)
+                    | Some(MemoryWitnessOperation.ArrayAccess _)
+                    | Some(MemoryWitnessOperation.ArrayExtent _) -> true
+                    | _ -> false
+
+            let candidateSites =
+                candidateMemorySites
+                |> Seq.distinct
+                |> Seq.filter (not << isOtherProfileSite)
+                |> Seq.sort
+                |> Seq.toList
+
+            let ownedMemorySites =
+                candidateSites
+                |> List.filter graph.Emission.Memory.Operations.ContainsKey
+
+            let ownedMemory =
+                candidateSites
+                |> List.collect (fun site ->
+                    let matching =
+                        catalog.Emissions
+                        |> List.filter (fun row -> row.Occurrence.Focus.Id = site)
+                    for row in matching do
+                        require (Alex.Correspondence.validateOccurrence catalog.Scope row.Occurrence |> Result.isOk)
+                            "Boundary buffer witness occurrence receipt has a stale or different scope/path."
+                    matching
+                    |> List.collect (fun row -> row.InlineOps @ row.TopLevelOps)
+                    |> List.choose (function
+                        | MLIROp.MemRefOp m -> Some m
+                        | _ -> None))
+
+            Some
+                { Calls = List.ofSeq plannedCalls
+                  Claims = Map.ofSeq claims
+                  TerminationClaims = Map.ofSeq terminationClaims
+                  AbsenceClaims = List.ofSeq absenceClaims
+                  Memory = ownedMemory
+                  Sites = Set.ofList ownedMemorySites }
+
+let verifyBoundaryBufferBitcode (path: string) (plan: BoundaryBufferPlan) : Result<BoundaryBufferEvidence, string> =
+    try
+        let image = EnvironmentLLVM.observe path |> Result.defaultWith invalidOp
+        let pointer (ty: EnvironmentLLVM.MemoryType) = ty.Kind = 12
+        let integer bits (ty: EnvironmentLLVM.MemoryType) = ty.Kind = 8 && ty.IntegerBits = Some bits
+        let expectedParamType (_, scalar) (actual: EnvironmentLLVM.MemoryType) =
+            match scalar with
+            | BoundaryScalar.ReadOnlyBytes _
+            | BoundaryScalar.WritableBytes _
+            | BoundaryScalar.ResourceHandle _
+            | BoundaryScalar.Entry _ -> pointer actual
+            | BoundaryScalar.Integer(bits, _) -> integer bits actual
+            | BoundaryScalar.Boolean -> integer 1 actual
+            | BoundaryScalar.BorrowedBytes _ -> false
+        let expectedResultType (resultOpt: BoundaryScalar option) (actual: EnvironmentLLVM.MemoryType) =
+            match resultOpt with
+            | None -> actual.Kind = 0
+            | Some(BoundaryScalar.BorrowedBytes _ | BoundaryScalar.ResourceHandle _ | BoundaryScalar.Entry _) -> pointer actual
+            | Some(BoundaryScalar.Integer(bits, _)) -> integer bits actual
+            | Some BoundaryScalar.Boolean -> integer 1 actual
+            | Some(BoundaryScalar.ReadOnlyBytes _ | BoundaryScalar.WritableBytes _) -> false
+
+        let callsByGroup =
+            plan.Calls
+            |> List.groupBy (fun call -> call.Caller, call.Import.Symbol)
+
+        let resolvedCalls =
+            callsByGroup
+            |> List.collect (fun ((caller, symbol), expectedGroup) ->
+                let fn =
+                    image.Functions
+                    |> List.filter (fun row -> row.Symbol = caller)
+                    |> only "Boundary buffer lowered caller function is absent."
+                let instructions = fn.Instructions |> List.map (fun row -> row.Index, row) |> Map.ofList
+                let actualCalls =
+                    fn.Instructions
+                    |> List.filter (fun row ->
+                        row.Opcode = 45
+                        && row.Callee = Some symbol
+                        && row.CallTarget = Some(EnvironmentLLVM.Global symbol))
+                    |> List.sortBy _.Index
+                let sortedExpected = expectedGroup |> List.sortBy _.Position
+                require (actualCalls.Length = sortedExpected.Length)
+                    "Boundary buffer lowered receiving call count differs from its typed inventory."
+                List.zip sortedExpected actualCalls
+                |> List.map (fun (planned, callRow) ->
+                    require (callRow.Operands.Length = planned.Import.Parameters.Length)
+                        "Boundary buffer lowered call arity differs from its imported signature."
+                    match callRow.CallSignature with
+                    | Some sigRow when
+                        sigRow.CallingConvention = 0u
+                        && not sigRow.Variadic
+                        && sigRow.Parameters.Length = planned.Import.Parameters.Length
+                        && List.forall2 expectedParamType planned.Import.Parameters sigRow.Parameters
+                        && expectedResultType planned.Import.Result sigRow.Result -> ()
+                    | _ -> invalidOp "Environment artifact correspondence: Boundary buffer lowered call changed its CDecl signature."
+
+                    let absenceEvidence =
+                        planned.BufferAbsences
+                        |> List.collect (function
+                            | PlannedDirectAbsence(ordinal, caseOrdinal, claimId) ->
+                                let op = callRow.Operands[ordinal]
+                                if caseOrdinal = 0 then
+                                    require (op = EnvironmentLLVM.NullPointer)
+                                        "Boundary buffer absent direct operand is not a constant null pointer."
+                                    [ { Parameter = ordinal; CaseOrdinal = 0; Claim = claimId; IsNull = true } ]
+                                else
+                                    require (op <> EnvironmentLLVM.NullPointer)
+                                        "Boundary buffer present direct operand is a constant null pointer."
+                                    [ { Parameter = ordinal; CaseOrdinal = 1; Claim = claimId; IsNull = false } ]
+                            | PlannedConditionalAbsence(ordinal, _, presentClaimId, absentClaimId) ->
+                                match callRow.Operands[ordinal] with
+                                | EnvironmentLLVM.Computed selectIdx ->
+                                    match instructions.TryFind selectIdx with
+                                    | Some { Opcode = 46; Operands = [_; presentOp; absentOp] } ->
+                                        require (absentOp = EnvironmentLLVM.NullPointer && presentOp <> EnvironmentLLVM.NullPointer)
+                                            "Boundary buffer conditional select operands disagree with present/absent null correspondence."
+                                        [ { Parameter = ordinal; CaseOrdinal = 1; Claim = presentClaimId; IsNull = false }
+                                          { Parameter = ordinal; CaseOrdinal = 0; Claim = absentClaimId; IsNull = true } ]
+                                    | _ -> invalidOp "Environment artifact correspondence: Boundary buffer conditional operand is not an llvm.select instruction."
+                                | _ -> invalidOp "Environment artifact correspondence: Boundary buffer conditional operand is not a computed select value.")
+                        |> List.toArray
+
+                    let conditionalOrdinals =
+                        planned.BufferAbsences
+                        |> List.choose (function PlannedConditionalAbsence(ord, _, _, _) -> Some ord | _ -> None)
+                        |> Set.ofList
+
+                    for ordinal, _, _ in planned.ReadOnlyBuffers do
+                        if not (conditionalOrdinals.Contains ordinal) then
+                            require (callRow.Operands[ordinal] <> EnvironmentLLVM.NullPointer)
+                                "Boundary read-only buffer operand lowered to a constant null pointer."
+
+                    let isByteOp (row: EnvironmentLLVM.Instruction) =
+                        row.Bits = 8
+                        || (row.MemoryType |> Option.exists (fun ty -> ty.Kind = 8 && ty.IntegerBits = Some 8))
+
+                    for capacity in planned.StagedCapacities do
+                        let hasStagedAlloca =
+                            fn.Instructions
+                            |> List.exists (fun row ->
+                                row.Opcode = 26
+                                && row.Index < callRow.Index
+                                && (row.Operands = [ EnvironmentLLVM.Integer(64, int64 capacity) ]
+                                    || (row.MemoryType |> Option.exists (fun ty -> ty.Spelling.Contains(sprintf "[%d x i8]" capacity)))))
+                        let hasTrailingNulStore =
+                            fn.Instructions
+                            |> List.exists (fun row ->
+                                row.Opcode = 28
+                                && row.Index < callRow.Index
+                                && isByteOp row
+                                && (row.Operands |> List.tryHead = Some(EnvironmentLLVM.Integer(8, 0L))))
+                        require (hasStagedAlloca && hasTrailingNulStore)
+                            "Boundary call-scoped NUL-staged buffer lacks its lowered capacity allocation or trailing NUL store."
+
+                    if planned.HasNulTerminatedBorrowedView then
+                        let hasNullGuard =
+                            fn.Instructions
+                            |> List.exists (fun row ->
+                                row.Opcode = 42
+                                && row.Index > callRow.Index
+                                && List.contains (EnvironmentLLVM.Computed callRow.Index) row.Operands
+                                && List.contains EnvironmentLLVM.NullPointer row.Operands)
+                        let hasByteLoad =
+                            fn.Instructions
+                            |> List.exists (fun row ->
+                                row.Opcode = 27
+                                && row.Index > callRow.Index
+                                && isByteOp row)
+                        require (hasNullGuard && hasByteLoad)
+                            "Boundary borrowed result view lacks its lowered null guard or NUL-terminated byte scan load."
+
+                    { Site = NodeId.value planned.Site
+                      Function = planned.Caller
+                      Symbol = planned.Import.Symbol
+                      NativeCall = callRow.Index
+                      ReadOnlyBuffers = List.toArray planned.ReadOnlyBuffers
+                      BorrowedResultView = planned.BorrowedResultView
+                      BufferAbsences = absenceEvidence }))
+            |> List.sortBy _.Site
+            |> List.toArray
+
+        Ok
+            { BitcodeSha256 = image.Sha256
+              DataLayout = image.DataLayout
+              Calls = resolvedCalls }
+    with error ->
+        Error("Boundary buffer lowered correspondence: " + error.Message)

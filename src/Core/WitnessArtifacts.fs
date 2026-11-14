@@ -125,6 +125,12 @@ let conditionalPremisesWithOverride (overrideProjection: ObligationInfo -> Resou
                 match ResourceProof.anchoredPremisesQueries obligation.Id projection with
                 | [query] -> Ok [query]
                 | _ -> Error (sprintf "Optional absence obligation '%s' lacks its unique feasible None probe" obligation.Id))
+        | None, ObligationBody.BufferAbsenceArgumentConversion model ->
+            BufferAbsenceArgumentProof.project model
+            |> Result.bind (fun projection ->
+                match ResourceProof.anchoredPremisesQueries obligation.Id projection with
+                | [query] -> Ok [query]
+                | _ -> Error (sprintf "Buffer absence obligation '%s' lacks its unique feasible None probe" obligation.Id))
         | None, _ -> Ok []
         |> Result.map (List.map (fun query -> obligation, query))
     obligations
@@ -161,6 +167,7 @@ let conditionalNonVacuityClausesWithOverride (overrideProjection: ObligationInfo
         | None, ObligationBody.ResourceCleanup model -> ResourceProof.ofCleanup model |> resource
         | None, ObligationBody.OptionalEntryArgumentConversion model -> OptionalEntryArgumentProof.project model |> resource
         | None, ObligationBody.OptionalEntryAbsenceArgumentConversion model -> OptionalEntryArgumentProof.projectAbsence model |> resource
+        | None, ObligationBody.BufferAbsenceArgumentConversion model -> BufferAbsenceArgumentProof.project model |> resource
         | None, _ -> Ok []
     obligations
     |> List.fold (fun state obligation ->
@@ -328,6 +335,8 @@ let private consumedClaims (catalog: Catalog) =
     let revision = graph catalog.Scope
     let uses = revision.Emission.Numeric.ForeignResultUses
     let writableUses = revision.Emission.Boundary.WritableBufferUses |> Map.toList |> List.map snd
+    let readOnlyUses = revision.Emission.Boundary.ReadOnlyBufferUses |> Map.toList |> List.map snd
+    let borrowedViewUses = revision.Emission.Boundary.BorrowedResultViewUses |> Map.toList |> List.map snd
     let optionalClaims =
         revision.Obligations |> List.choose (fun info ->
             match info.Body with
@@ -340,6 +349,16 @@ let private consumedClaims (catalog: Catalog) =
             | _ -> None)
     let absenceClaims = revision.Obligations |> List.choose (fun info ->
         match info.Body with ObligationBody.OptionalEntryAbsenceArgumentConversion model -> Some(info, model) | _ -> None)
+    let bufferAbsenceClaims =
+        revision.Obligations |> List.choose (fun info ->
+            match info.Body with
+            | ObligationBody.BufferAbsenceArgumentConversion model -> Some(info, model)
+            | _ -> None)
+    let currentBufferAbsenceClaims =
+        revision.CurrentClaims |> Map.toList |> List.choose (fun (_, info) ->
+            match info.Body with
+            | ObligationBody.BufferAbsenceArgumentConversion _ -> Some info
+            | _ -> None)
 
     let pairs =
         uses
@@ -373,7 +392,10 @@ let private consumedClaims (catalog: Catalog) =
     elif ((optionalClaims |> List.map fst) @ (absenceClaims |> List.map fst) |> List.sortBy (fun (info: ObligationInfo) -> info.Id))
          <> (currentOptionalClaims |> List.sortBy (fun (info: ObligationInfo) -> info.Id)) then
         fail "optional entry consumption differs from the exact current required claims"
-    elif (not pairs.IsEmpty || not writableUses.IsEmpty || not optionalClaims.IsEmpty || not absenceClaims.IsEmpty) && common.Length <> 1 then
+    elif (bufferAbsenceClaims |> List.map fst |> List.sortBy (fun (info: ObligationInfo) -> info.Id))
+         <> (currentBufferAbsenceClaims |> List.sortBy (fun (info: ObligationInfo) -> info.Id)) then
+        fail "buffer absence consumption differs from the exact current required claims"
+    elif (not pairs.IsEmpty || not writableUses.IsEmpty || not readOnlyUses.IsEmpty || not borrowedViewUses.IsEmpty || not optionalClaims.IsEmpty || not absenceClaims.IsEmpty || not bufferAbsenceClaims.IsEmpty) && common.Length <> 1 then
         fail "foreign consumption requires exactly one current Common region"
     elif
         not pairs.IsEmpty
@@ -383,10 +405,16 @@ let private consumedClaims (catalog: Catalog) =
         fail "foreign call is outside the supported Common region"
     elif writableUses |> List.exists (fun account -> not (common.Head.Region.Members.Contains account.Call)) then
         fail "writable call is outside the supported Common region"
+    elif readOnlyUses |> List.exists (fun account -> not (common.Head.Region.Members.Contains account.Call)) then
+        fail "read-only buffer call is outside the supported Common region"
+    elif borrowedViewUses |> List.exists (fun account -> not (common.Head.Region.Members.Contains account.Call)) then
+        fail "borrowed result view call is outside the supported Common region"
     elif optionalClaims |> List.exists (fun (_, model) -> not (common.Head.Region.Members.Contains model.Call)) then
         fail "optional entry call is outside the supported Common region"
     elif absenceClaims |> List.exists (fun (_, model) -> not (common.Head.Region.Members.Contains model.Call)) then
         fail "optional absence call is outside the supported Common region"
+    elif bufferAbsenceClaims |> List.exists (fun (_, model) -> not (common.Head.Region.Members.Contains model.Call)) then
+        fail "buffer absence call is outside the supported Common region"
     else
         let projected =
             pairs
@@ -589,10 +617,209 @@ let private consumedClaims (catalog: Catalog) =
                         | None -> fail "optional absence consumption lost its exact argument ordinal"
                     | _ -> fail "optional absence consumption lost its exact current claim or ordered source support")) (Ok [])
 
+        let readOnly =
+            readOnlyUses
+            |> List.fold (fun state account ->
+                state |> Result.bind (fun held ->
+                    match revision.Emission.Boundary.ReadOnlyBufferDeclarations.TryFind account.Declaration, account.Participants with
+                    | None, _ -> fail "read-only buffer consumption has no exact current declaration"
+                    | _, ParticipantEvidence.Pending _ -> fail "read-only buffer consumption has pending source participants"
+                    | Some _, ParticipantEvidence.Established [] -> fail "read-only buffer consumption lacks established source participants"
+                    | Some declaration, ParticipantEvidence.Established participants ->
+                        let hypothesis = declaration.Contract.Hypothesis
+                        let makeRow (info: ObligationInfo) proposition =
+                            { Identity = info.Id
+                              Premises = "true"
+                              Proposition = proposition
+                              HypothesisIdentity = Some hypothesis.Identity
+                              HypothesisVersion = Some hypothesis.Version
+                              HypothesisSource = Some hypothesis.Source
+                              Participants = participants
+                              AbiIdentity = None
+                              DestinationIdentity = None
+                              Reusable = false }
+                        let consumeCitizen citizen project =
+                            match revision.CurrentClaims.TryFind citizen, revision.ObligationSources.TryFind citizen with
+                            | Some info, Some [support] when List.contains info revision.Obligations
+                                                           && not support.IsEmpty
+                                                           && List.contains account.Call support
+                                                           && (Set.ofList support).Count = support.Length ->
+                                project info |> Result.map (makeRow info)
+                            | _ -> fail "read-only buffer consumption lost its exact required claim or source support"
+                        let retentionResult =
+                            consumeCitizen account.RetentionProof (fun info ->
+                                match info.Body with
+                                | ObligationBody.BufferRetentionDomination model
+                                    when model.Call = account.Call && model.Declaration = account.Declaration
+                                         && model.Buffer = account.Buffer && model.Residence = account.Residence ->
+                                    Ok (Alex.Traversal.SMTTransfer.transfer [info])
+                                | _ -> fail "read-only buffer retention claim differs from its per-use account")
+                        let crossingResult =
+                            match account.Crossing with
+                            | BoundaryReadOnlyBufferCrossing.ExplicitZeroCopy(countParameter, countNode, extentCapacity, extentCoverage) ->
+                                consumeCitizen extentCoverage (fun info ->
+                                    match info.Body with
+                                    | ObligationBody.ZeroCopyBufferExtent model
+                                        when model.Call = account.Call && model.Declaration = account.Declaration
+                                             && model.Parameter = account.Parameter && model.CountParameter = countParameter
+                                             && model.Buffer = account.Buffer && model.Count = countNode
+                                             && model.ExtentCapacity = extentCapacity ->
+                                        Ok (Alex.Traversal.SMTTransfer.transfer [info])
+                                    | _ -> fail "read-only buffer zero-copy extent claim differs from its per-use account")
+                            | BoundaryReadOnlyBufferCrossing.StaticImageNulBorrowed(poolEntry, _, byteLength, terminationProof) ->
+                                consumeCitizen terminationProof (fun info ->
+                                    match info.Body with
+                                    | ObligationBody.UncountedPathTermination model
+                                        when model.Call = account.Call && model.Declaration = account.Declaration
+                                             && model.Parameter = account.Parameter && model.Source = account.Buffer
+                                             && model.Mode = UncountedPathStagingMode.StaticImageZeroCopy poolEntry
+                                             && model.ByteLength = byteLength ->
+                                        Ok (Alex.Traversal.SMTTransfer.transfer [info])
+                                    | _ -> fail "read-only buffer static NUL-termination claim differs from its per-use account")
+                            | BoundaryReadOnlyBufferCrossing.CallScopedNulStaged(stagingBuffer, capacity, byteLength, terminationProof) ->
+                                consumeCitizen terminationProof (fun info ->
+                                    match info.Body with
+                                    | ObligationBody.UncountedPathTermination model
+                                        when model.Call = account.Call && model.Declaration = account.Declaration
+                                             && model.Parameter = account.Parameter && model.Source = account.Buffer
+                                             && model.Mode = UncountedPathStagingMode.CallScopedStaged(stagingBuffer, capacity)
+                                             && model.ByteLength = byteLength ->
+                                        Ok (Alex.Traversal.SMTTransfer.transfer [info])
+                                    | _ -> fail "read-only buffer staged NUL-termination claim differs from its per-use account")
+                        let exclusivityResult =
+                            match account.AccessExclusivityProof with
+                            | None -> Ok []
+                            | Some exclusivityCitizen ->
+                                consumeCitizen exclusivityCitizen (fun info ->
+                                    match info.Body with
+                                    | ObligationBody.BufferRetentionDomination model
+                                        when model.Call = account.Call && model.Declaration = account.Declaration
+                                             && model.Buffer = account.Buffer ->
+                                        Ok (Alex.Traversal.SMTTransfer.transfer [info])
+                                    | _ -> fail "read-only buffer access exclusivity claim differs from its per-use account")
+                                |> Result.map List.singleton
+                        let elementCoverageMatches =
+                            revision.CurrentClaims
+                            |> Map.toList
+                            |> List.choose (fun (citizen, info) ->
+                                if info.Kind = "foreign-readonly-buffer-element-coverage" then
+                                    match revision.ObligationSources.TryFind citizen with
+                                    | Some [support] when List.contains account.Call support
+                                                       && List.contains account.Declaration support
+                                                       && List.contains account.Buffer support ->
+                                        Some(citizen, info, support)
+                                    | _ -> None
+                                else None)
+                        let elementCoverageResult =
+                            match elementCoverageMatches with
+                            | [] -> Ok []
+                            | [_, info, support]
+                                when List.contains info revision.Obligations
+                                     && not support.IsEmpty
+                                     && (Set.ofList support).Count = support.Length ->
+                                match info.Body with
+                                | ObligationBody.IntegerRepresentationCoverage(lower, upper, minimum, maximum) ->
+                                    let constant = ForeignResultCoverage.Term.Constant
+                                    let atMost left right = ForeignResultCoverage.Predicate.LessOrEqual(constant left, constant right)
+                                    let proposition =
+                                        ForeignResultCoverage.Predicate.And [atMost lower upper; atMost minimum lower; atMost upper maximum]
+                                        |> ForeignResultCoverage.smtLib
+                                    Ok [makeRow info proposition]
+                                | _ -> fail "read-only buffer element-coverage claim differs from its declared element range"
+                            | _ -> fail "read-only buffer consumption lost its exact element-coverage claim"
+                        retentionResult
+                        |> Result.bind (fun retRow ->
+                            crossingResult |> Result.bind (fun crossRow ->
+                                exclusivityResult |> Result.bind (fun exclRows ->
+                                    elementCoverageResult |> Result.map (fun elemRows ->
+                                        retRow :: crossRow :: exclRows @ elemRows @ held)))))) (Ok [])
+
+        let borrowedViews =
+            borrowedViewUses
+            |> List.fold (fun state account ->
+                state |> Result.bind (fun held ->
+                    match revision.Emission.Boundary.BorrowedResultViewDeclarations.TryFind account.Declaration, account.Participants with
+                    | None, _ -> fail "borrowed result view consumption has no exact current declaration"
+                    | _, ParticipantEvidence.Pending _ -> fail "borrowed result view consumption has pending source participants"
+                    | Some _, ParticipantEvidence.Established [] -> fail "borrowed result view consumption lacks established source participants"
+                    | Some declaration, ParticipantEvidence.Established participants ->
+                        match revision.CurrentClaims.TryFind account.ScopeProof, revision.ObligationSources.TryFind account.ScopeProof with
+                        | Some info, Some [support] when List.contains info revision.Obligations
+                                                       && not support.IsEmpty
+                                                       && List.contains account.Call support
+                                                       && (Set.ofList support).Count = support.Length ->
+                            match info.Body with
+                            | ObligationBody.BorrowedResultViewScope model
+                                when model.Call = account.Call && model.Declaration = account.Declaration
+                                     && model.Owner = account.Owner && model.View = account.View
+                                     && model.CallOrder = account.CallOrder
+                                     && model.InvalidationOrders = account.InvalidationOrders
+                                     && model.ReadOrders = account.ReadOrders
+                                     && model.NullToNoneBoundary = account.NullToNoneBoundary ->
+                                let hypothesis = declaration.Contract.Hypothesis
+                                Ok({ Identity = info.Id
+                                     Premises = "true"
+                                     Proposition = Alex.Traversal.SMTTransfer.transfer [info]
+                                     HypothesisIdentity = Some hypothesis.Identity
+                                     HypothesisVersion = Some hypothesis.Version
+                                     HypothesisSource = Some hypothesis.Source
+                                     Participants = participants
+                                     AbiIdentity = None
+                                     DestinationIdentity = None
+                                     Reusable = false } :: held)
+                            | _ -> fail "borrowed result view scope claim differs from its per-use account"
+                        | _ -> fail "borrowed result view consumption lost its exact required claim or source support")) (Ok [])
+
+        let bufferAbsent =
+            bufferAbsenceClaims |> List.fold (fun state ((info: ObligationInfo), (model: BufferAbsenceArgumentConversionModel)) ->
+                state |> Result.bind (fun held ->
+                    let citizen = revision.CurrentClaims |> Map.toList |> List.tryFind (fun (_, current) -> current = info) |> Option.map fst
+                    match revision.Emission.Boundary.Calls.TryFind model.Call,
+                          citizen |> Option.bind revision.ObligationSources.TryFind with
+                    | Some call, Some [support] when not support.IsEmpty && support.Head = model.Call
+                                                   && (Set.ofList support).Count = support.Length
+                                                   && Set.isSubset (Set.ofList support) call.Participants ->
+                        match List.tryItem model.Parameter call.Arguments with
+                        | Some operand ->
+                            let currentSelection =
+                                match operand.BufferAbsence with
+                                | Some (BoundaryBufferAbsenceChoice.Conditional _) ->
+                                    BoundaryAbi.bufferAbsenceConditionalAt revision call model.Parameter operand
+                                    |> Result.bind (fun (_, _, _, _, presentArm, absentArm) ->
+                                        if model.SourceCase = presentArm.CaseOrdinal then Ok presentArm
+                                        elif model.SourceCase = absentArm.CaseOrdinal then Ok absentArm
+                                        else Error "buffer absence conditional arm case ordinal mismatch")
+                                | _ ->
+                                    BoundaryAbi.bufferAbsenceConversionAt revision call model.Parameter operand
+                            match currentSelection, revision.Emission.Boundary.BufferAbsences.TryFind model.Absence with
+                            | Ok selected, Some absence
+                                when selected.Construction = model.Construction
+                                     && selected.CaseOrdinal = model.SourceCase
+                                     && selected.Absence = model.Absence
+                                     && Some selected.Obligation = citizen ->
+                                BufferAbsenceArgumentProof.project model |> Result.map (fun projection ->
+                                    let hypothesis = absence.Contract.Hypothesis
+                                    { Identity = info.Id
+                                      Premises = ResourceProof.smtLib projection.Premises
+                                      Proposition = ResourceProof.smtLib projection.Conclusion
+                                      HypothesisIdentity = Some hypothesis.Identity
+                                      HypothesisVersion = Some hypothesis.Version
+                                      HypothesisSource = Some hypothesis.Source
+                                      Participants = support |> List.mapi (fun ordinal node ->
+                                          { Node = node; Role = if ordinal = 0 then ParticipantRole.Site else ParticipantRole.Source
+                                            Ordinal = ordinal; Group = model.Call })
+                                      AbiIdentity = None; DestinationIdentity = None; Reusable = false } :: held)
+                            | _ -> fail "buffer absence consumption changed its current claim"
+                        | None -> fail "buffer absence consumption lost its exact argument ordinal"
+                    | _ -> fail "buffer absence consumption lost its exact current claim or ordered source support")) (Ok [])
+
         projected
         |> Result.bind (fun foreignRows -> writable |> Result.map (fun writableRows -> foreignRows @ writableRows))
+        |> Result.bind (fun rows -> readOnly |> Result.map (fun readOnlyRows -> rows @ readOnlyRows))
+        |> Result.bind (fun rows -> borrowedViews |> Result.map (fun borrowedViewRows -> rows @ borrowedViewRows))
         |> Result.bind (fun rows -> optional |> Result.map (fun optionalRows -> rows @ optionalRows))
         |> Result.bind (fun rows -> absent |> Result.map (fun absenceRows -> rows @ absenceRows))
+        |> Result.bind (fun rows -> bufferAbsent |> Result.map (fun bufferAbsenceRows -> rows @ bufferAbsenceRows))
         |> Result.bind (fun rows ->
             if (rows |> List.map _.Identity |> Set.ofList).Count <> rows.Length then
                 fail "duplicate issued foreign claim identities"
@@ -864,25 +1091,157 @@ let validate scope operations text writable (catalog: Catalog) =
                 let allResources = all |> List.choose (function MLIROp.ResourceImport declaration -> Some declaration | _ -> None)
                 let calls = all |> List.choose (function ResourceCall(site, _, _) -> Some site | _ -> None)
                 let expectedCalls = publication.Calls |> Map.toList |> List.choose (fun (site, call) -> if call.Resource.IsSome then Some site else None) |> Set.ofList
-                let writableCalls = all |> List.choose (function WritableBufferCall(site, arguments, result) -> Some(site, arguments, result) | _ -> None)
                 let writableSites = publication.WritableBufferUses.Keys |> Seq.map fst |> Set.ofSeq
-                let writableAgrees (site, arguments, result) =
+                let writableCalls =
+                    all |> List.choose (function
+                        | WritableBufferCall(site, arguments, result) -> Some(site, arguments, [], [], Option.toList result)
+                        | BoundaryBufferCall(site, arguments, optionalEntries, bufferAbsences, results) when writableSites.Contains site ->
+                            Some(site, arguments, optionalEntries, bufferAbsences, results)
+                        | _ -> None)
+                let writableAgrees (site, arguments: Val list, optionalEntries: OptionalEntrySlot list, bufferAbsences: BufferAbsenceSlot list, results: Val list) =
                     match publication.Calls.TryFind site with
                     | Some call when call.Site = site && call.Entry.IsNone && call.Resource.IsNone ->
                         match publication.Imports.TryFind call.Import with
                         | Some imported ->
-                            BoundaryAbi.parametersIn publication imported = List.map (fun (value: Val) -> value.Type) arguments
+                            let parametersAgree =
+                                if optionalEntries.IsEmpty && bufferAbsences.IsEmpty then
+                                    BoundaryAbi.parametersIn publication imported = List.map (fun (value: Val) -> value.Type) arguments
+                                else
+                                    call.Arguments.Length = arguments.Length
+                                    && List.forall2 (fun (operand: BoundaryOperand) (value: Val) ->
+                                        if operand.OptionalEntry.IsSome || operand.BufferAbsence.IsSome then
+                                            Alex.CodeGeneration.TypeMapping.tryValueTypeAt (graph scope) operand.Actual = Ok value.Type
+                                        else
+                                            BoundaryAbi.tryScalarTypeIn publication Set.empty operand.Abi = Ok value.Type) call.Arguments arguments
+                            let resultsAgree =
+                                match call.Result with
+                                | Some (BoundaryScalar.BorrowedBytes _) ->
+                                    results.Length = 1 && BoundaryAbi.matchesBorrowedResultViewAt (graph scope) site results.Head.Type
+                                | _ ->
+                                    BoundaryAbi.resultsIn publication imported = List.map (fun (value: Val) -> value.Type) results
+                            parametersAgree
                             && call.Result = imported.Result
-                            && BoundaryAbi.results imported = (result |> Option.toList |> List.map (fun (value: Val) -> value.Type))
+                            && resultsAgree
                             && call.Arguments.Length = arguments.Length
                             && (call.Arguments |> List.mapi (fun ordinal argument -> ordinal, argument)
                                 |> List.forall (fun (ordinal, argument) ->
-                                    match argument.Abi with
-                                    | BoundaryScalar.WritableBytes declaration ->
+                                    match argument.Abi, argument.BufferAbsence with
+                                    | BoundaryScalar.WritableBytes _, Some(BoundaryBufferAbsenceChoice.Direct selected) when selected.CaseOrdinal = 0 ->
+                                        not (publication.WritableBufferUses.ContainsKey(site, ordinal))
+                                    | BoundaryScalar.WritableBytes declaration, _ ->
                                         publication.WritableBufferUses.TryFind(site, ordinal)
                                         |> Option.exists (fun borrow -> borrow.Call = site && borrow.Parameter = ordinal
                                                                        && borrow.Declaration = declaration && borrow.Buffer = argument.Actual)
                                     | _ -> true))
+                        | None -> false
+                    | _ -> false
+                let boundaryBufferCalls =
+                    all |> List.choose (function
+                        | BoundaryBufferCall(site, arguments, optionalEntries, bufferAbsences, results) ->
+                            Some(site, arguments, optionalEntries, bufferAbsences, results)
+                        | _ -> None)
+                let expectedReadOnlyUses = publication.ReadOnlyBufferUses.Keys |> Set.ofSeq
+                let actualReadOnlyUses =
+                    boundaryBufferCalls
+                    |> List.collect (fun (site, _, _, bufferAbsences, _) ->
+                        match publication.Calls.TryFind site with
+                        | Some call ->
+                            call.Arguments
+                            |> List.mapi (fun ordinal operand ->
+                                let isDirectAbsent =
+                                    bufferAbsences |> List.exists (fun slot ->
+                                        slot.BufferOrdinal = ordinal
+                                        && match slot.Plan with BufferAbsenceSlotChoice.Direct arm -> arm.CaseOrdinal = 0 | _ -> false)
+                                match operand.Abi with
+                                | BoundaryScalar.ReadOnlyBytes _ when not isDirectAbsent -> Some(site, ordinal)
+                                | _ -> None)
+                            |> List.choose id
+                        | None -> [])
+                let expectedBorrowedViewSites = publication.BorrowedResultViewUses.Keys |> Set.ofSeq
+                let actualBorrowedViewSites =
+                    boundaryBufferCalls
+                    |> List.choose (fun (site, _, _, _, results) ->
+                        let isBorrowedResult =
+                            match publication.Calls.TryFind site |> Option.bind _.Result with
+                            | Some (BoundaryScalar.BorrowedBytes _) -> true
+                            | _ -> results |> List.exists (fun v -> BoundaryAbi.matchesBorrowedResultViewAt (graph scope) site v.Type)
+                        if isBorrowedResult then Some site else None)
+                let expectedBufferAbsenceSlots =
+                    publication.Calls
+                    |> Map.toList
+                    |> List.collect (fun (site, call) ->
+                        call.Arguments
+                        |> List.mapi (fun ordinal operand ->
+                            if operand.BufferAbsence.IsSome then Some(site, ordinal) else None)
+                        |> List.choose id)
+                    |> Set.ofList
+                let actualBufferAbsenceSlots =
+                    boundaryBufferCalls
+                    |> List.collect (fun (site, _, _, bufferAbsences, _) ->
+                        bufferAbsences |> List.map (fun slot -> site, slot.BufferOrdinal))
+                let boundaryBufferCallAgrees (site, arguments: Val list, optionalEntries: OptionalEntrySlot list, bufferAbsences: BufferAbsenceSlot list, results: Val list) =
+                    match publication.Calls.TryFind site with
+                    | Some call when call.Site = site && call.Entry.IsNone && call.Resource.IsNone ->
+                        match publication.Imports.TryFind call.Import with
+                        | Some imported ->
+                            let operandsAgree =
+                                call.Arguments.Length = arguments.Length
+                                && (call.Arguments |> List.map (fun actual -> actual.Formal, actual.Abi)) = imported.Parameters
+                                && List.forall2 (fun (ordinal, (operand: BoundaryOperand)) (value: Val) ->
+                                    if operand.OptionalEntry.IsSome then
+                                        Alex.CodeGeneration.TypeMapping.tryValueTypeAt (graph scope) operand.Actual = Ok value.Type
+                                        && (optionalEntries |> List.exists (fun slot -> slot.Ordinal = ordinal))
+                                    elif operand.BufferAbsence.IsSome then
+                                        let slotOk =
+                                            match bufferAbsences |> List.tryFind (fun slot -> slot.BufferOrdinal = ordinal) with
+                                            | Some { Plan = BufferAbsenceSlotChoice.Direct arm } ->
+                                                match BoundaryAbi.bufferAbsenceConversionAt (graph scope) call ordinal operand with
+                                                | Ok selected ->
+                                                    arm.CaseOrdinal = selected.CaseOrdinal
+                                                    && arm.Claim = selected.Obligation
+                                                    && arm.Buffer.IsSome = selected.Payload.IsSome
+                                                | Error _ -> false
+                                            | Some { Plan = BufferAbsenceSlotChoice.Conditional(selection, _, whenTrueArm, whenFalseArm) } ->
+                                                match BoundaryAbi.bufferAbsenceConditionalAt (graph scope) call ordinal operand with
+                                                | Ok(expectedSelection, _, _, whenTrueIsSome, presentSelected, absentSelected) ->
+                                                    let presentArm, absentArm =
+                                                        if whenTrueIsSome then whenTrueArm, whenFalseArm
+                                                        else whenFalseArm, whenTrueArm
+                                                    selection = expectedSelection
+                                                    && presentArm.CaseOrdinal = 1 && presentArm.Claim = presentSelected.Obligation && presentArm.Buffer.IsSome
+                                                    && absentArm.CaseOrdinal = 0 && absentArm.Claim = absentSelected.Obligation && absentArm.Buffer.IsNone
+                                                | Error _ -> false
+                                            | None -> false
+                                        Alex.CodeGeneration.TypeMapping.tryValueTypeAt (graph scope) operand.Actual = Ok value.Type
+                                        && slotOk
+                                    else
+                                        match operand.Abi with
+                                        | BoundaryScalar.ReadOnlyBytes _ ->
+                                            BoundaryAbi.readOnlyBufferUseAt (graph scope) call ordinal operand |> Result.isOk
+                                            && BoundaryAbi.tryScalarTypeIn publication Set.empty operand.Abi = Ok value.Type
+                                        | BoundaryScalar.WritableBytes declaration ->
+                                            publication.WritableBufferUses.TryFind(site, ordinal)
+                                            |> Option.exists (fun borrow ->
+                                                borrow.Call = site && borrow.Parameter = ordinal
+                                                && borrow.Declaration = declaration && borrow.Buffer = operand.Actual)
+                                            && BoundaryAbi.tryScalarTypeIn publication Set.empty operand.Abi = Ok value.Type
+                                        | BoundaryScalar.Entry invocation ->
+                                            BoundaryAbi.tryCallbackSignatureTypeAt (graph scope) invocation = Ok value.Type
+                                        | BoundaryScalar.ResourceHandle _ ->
+                                            Alex.CodeGeneration.TypeMapping.tryValueTypeAt (graph scope) operand.Actual = Ok value.Type
+                                        | _ ->
+                                            BoundaryAbi.tryScalarTypeIn publication Set.empty operand.Abi = Ok value.Type)
+                                    (call.Arguments |> List.indexed)
+                                    arguments
+                            let resultsAgree =
+                                match call.Result with
+                                | Some (BoundaryScalar.BorrowedBytes _) ->
+                                    BoundaryAbi.borrowedResultViewAt (graph scope) call |> Result.isOk
+                                    && results.Length = 1
+                                    && BoundaryAbi.matchesBorrowedResultViewAt (graph scope) site results.Head.Type
+                                | _ ->
+                                    BoundaryAbi.resultsIn publication imported = List.map (fun (value: Val) -> value.Type) results
+                            operandsAgree && call.Result = imported.Result && resultsAgree
                         | None -> false
                     | _ -> false
                 let accesses = all |> List.choose (function
@@ -891,9 +1250,19 @@ let validate scope operations text writable (catalog: Catalog) =
                     | ResourceAlias(site, _) -> Some(site, BoundaryResourceAccessKind.ImmutableAlias)
                     | _ -> None)
                 let expectedAccesses = publication.ResourceAccesses |> Map.toList |> List.map (fun (site, row) -> site, row.Kind) |> Set.ofList
-                if (writableCalls |> List.map (fun (site, _, _) -> site) |> Set.ofList) <> writableSites
+                if (writableCalls |> List.map (fun (site, _, _, _, _) -> site) |> Set.ofList) <> writableSites
                    || writableCalls.Length <> writableSites.Count || not (List.forall writableAgrees writableCalls) then
                     Some "writable invocation inventory differs from its exact source-issued per-use account"
+                elif Set.ofList actualReadOnlyUses <> expectedReadOnlyUses
+                     || actualReadOnlyUses.Length <> expectedReadOnlyUses.Count then
+                    Some "read-only buffer invocation inventory differs from its exact source-issued per-use account"
+                elif Set.ofList actualBorrowedViewSites <> expectedBorrowedViewSites
+                     || actualBorrowedViewSites.Length <> expectedBorrowedViewSites.Count then
+                    Some "borrowed result view invocation inventory differs from its exact source-issued per-use account"
+                elif Set.ofList actualBufferAbsenceSlots <> expectedBufferAbsenceSlots
+                     || actualBufferAbsenceSlots.Length <> expectedBufferAbsenceSlots.Count
+                     || not (List.forall boundaryBufferCallAgrees boundaryBufferCalls) then
+                    Some "boundary buffer or absence invocation inventory differs from its exact source-issued per-use account"
                 elif Set.ofList calls <> expectedCalls || calls.Length <> expectedCalls.Count
                    || Set.ofList accesses <> expectedAccesses || accesses.Length <> expectedAccesses.Count then
                     Some "resource invocation or access inventory differs from its complete source-published account"

@@ -55,6 +55,60 @@ let private summarizeBitcode owner path =
 let private elfTarget (triple: string) =
     not (["windows"; "mingw"; "darwin"; "apple"; "wasm"] |> List.exists triple.Contains)
 
+/// Inspect static archive members (`!<arch>\n`) and classify member formats:
+/// "native-objects" (all ELF ET_REL), "llvm-bitcode" (all LLVM bitcode), or "mixed".
+let inspectArchiveFormat (bytes: byte array) : Result<string, string> =
+    if bytes.Length < 8 || System.Text.Encoding.ASCII.GetString(bytes, 0, 8) <> "!<arch>\n" then
+        Error "not a regular static archive"
+    else
+        let rec loop offset hasElf hasBitcode =
+            if offset = bytes.Length then
+                match hasElf, hasBitcode with
+                | true, false -> Ok "native-objects"
+                | false, true -> Ok "llvm-bitcode"
+                | true, true -> Ok "mixed"
+                | false, false -> Error "archive contains no object or bitcode members"
+            elif offset + 60 > bytes.Length then
+                Error "truncated archive member header"
+            elif bytes[offset + 58] <> 0x60uy || bytes[offset + 59] <> 0x0Auy then
+                Error "invalid archive member header terminator"
+            else
+                let rawName = System.Text.Encoding.ASCII.GetString(bytes, offset, 16).TrimEnd(' ')
+                let sizeText = System.Text.Encoding.ASCII.GetString(bytes, offset + 48, 10).Trim()
+                match Int32.TryParse(sizeText, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture) with
+                | false, _ -> Error "invalid archive member size"
+                | true, size when size < 0 || offset + 60 + size > bytes.Length ->
+                    Error "archive member exceeds archive bounds"
+                | true, size ->
+                    let nextOffset =
+                        let rawNext = offset + 60 + size
+                        if rawNext % 2 = 1 && rawNext < bytes.Length then rawNext + 1 else rawNext
+                    let bodyOffset, bodySize, memberName =
+                        if rawName.StartsWith("#1/", StringComparison.Ordinal) then
+                            match Int32.TryParse(rawName.Substring(3), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture) with
+                            | true, extLen when extLen >= 0 && extLen <= size ->
+                                let extName = System.Text.Encoding.ASCII.GetString(bytes, offset + 60, extLen).TrimEnd('\000', ' ')
+                                offset + 60 + extLen, size - extLen, extName
+                            | _ -> offset + 60, -1, rawName
+                        else
+                            offset + 60, size, rawName
+                    if bodySize < 0 then
+                        Error "invalid BSD extended archive member name"
+                    elif rawName = "/" || rawName = "//" || rawName = "/SYM64/" || memberName.StartsWith("__.SYMDEF", StringComparison.Ordinal) then
+                        loop nextOffset hasElf hasBitcode
+                    elif bodySize >= 18
+                         && bytes[bodyOffset] = 0x7Fuy && bytes[bodyOffset + 1] = 0x45uy
+                         && bytes[bodyOffset + 2] = 0x4Cuy && bytes[bodyOffset + 3] = 0x46uy
+                         && bytes[bodyOffset + 16] = 1uy && bytes[bodyOffset + 17] = 0uy then
+                        loop nextOffset true hasBitcode
+                    elif bodySize >= 4
+                         && ((bytes[bodyOffset] = 0x42uy && bytes[bodyOffset + 1] = 0x43uy && bytes[bodyOffset + 2] = 0xC0uy && bytes[bodyOffset + 3] = 0xDEuy)
+                             || (bytes[bodyOffset] = 0xDEuy && bytes[bodyOffset + 1] = 0xC0uy && bytes[bodyOffset + 2] = 0x17uy && bytes[bodyOffset + 3] = 0x0Buy)) then
+                        loop nextOffset hasElf true
+                    else
+                        Error (sprintf "unsupported archive member '%s' (expected ELF ET_REL or LLVM bitcode)" memberName)
+        loop 8 false false
+
 /// Exact declared paths only. Library search directories never select archives.
 let resolveArchives (libraries: string list) (paths: Map<string, string>) : Result<NativeArchiveInput list, string> =
     try

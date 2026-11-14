@@ -320,6 +320,107 @@ let private resourceRenderer (context: BackEndContext) (source: BackEndInput) =
             sprintf "// exact immutable resource alias %d from %d" (NodeId.value site) (NodeId.value row.Source)
         | _ -> refuse "an unsupported operation requested resource realization"
 
+let private extractBufferPointerLines (prefix: string) (bufferSSA: SSA) =
+    [ sprintf "%s_base, %s_offset, %s_size, %s_stride = memref.extract_strided_metadata %s : memref<?xi8> -> memref<i8>, index, index, index"
+          prefix prefix prefix prefix (ssaToString bufferSSA)
+      sprintf "%s_base_address = memref.extract_aligned_pointer_as_index %s_base : memref<i8> -> index" prefix prefix
+      sprintf "%s_address = arith.addi %s_base_address, %s_offset : index" prefix prefix prefix
+      sprintf "%s_bits = arith.index_castui %s_address : index to i64" prefix prefix
+      sprintf "%s_pointer = llvm.inttoptr %s_bits : i64 to !llvm.ptr" prefix prefix ]
+
+let private convertOptionalEntrySlots
+    (refusePrefix: string)
+    (pointerBits: Result<int, string>)
+    (revision: Revision)
+    (original: MLIROp list)
+    (call: BoundaryCall)
+    (arguments: Val list)
+    (slots: OptionalEntrySlot list) =
+    let refuse reason = invalidOp (refusePrefix + reason)
+    let expectedSlots =
+        call.Arguments |> List.mapi (fun ordinal operand ->
+            operand.OptionalEntry |> Option.map (fun choice ->
+                match choice with
+                | BoundaryOptionalEntryChoice.Direct selected ->
+                    match selected.CaseOrdinal with
+                    | 0 ->
+                        let selected, _, model, _ = BoundaryAbi.optionalEntryAbsenceConversionAt revision call ordinal operand |> Result.defaultWith refuse
+                        ordinal, Choice1Of2(selected, Choice2Of2 model)
+                    | _ ->
+                        let selected, _, model = BoundaryAbi.optionalEntryConversionAt revision call ordinal operand |> Result.defaultWith refuse
+                        ordinal, Choice1Of2(selected, Choice1Of2 model)
+                | BoundaryOptionalEntryChoice.Conditional _ ->
+                    let selection, tagProjection, selectedRow, whenTrueIsSome, (presentSelected, _, presentModel), (absentSelected, _, _, _) =
+                        BoundaryAbi.optionalEntryConditionalAt revision call ordinal operand |> Result.defaultWith refuse
+                    ordinal, Choice2Of2(selection, tagProjection, selectedRow, whenTrueIsSome, presentSelected, presentModel, absentSelected))) |> List.choose id
+    if List.map fst expectedSlots <> List.map _.Ordinal slots then
+        refuse "the optional slot inventory differs from the exact original receiver ordinals"
+    List.zip expectedSlots slots |> List.map (fun ((ordinal, plan), slot) ->
+        let operand = call.Arguments[ordinal]
+        let originalValue = arguments[ordinal]
+        if slot.Ordinal <> ordinal
+           || operand.Adaptation.IsSome
+           || originalValue.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision operand.Actual then
+            refuse "the optional slot changed its exact case, citizen, Option operand or canonical closed code"
+        let name = sprintf "%%__clef_optional_%d_%d" (NodeId.value call.Site) ordinal
+        let text =
+            match plan, slot.Choice with
+            | Choice1Of2(selected, model), OptionalEntrySlotChoice.Direct arm ->
+                if arm.CaseOrdinal <> selected.CaseOrdinal || arm.Claim <> selected.Obligation then
+                    refuse "the optional slot changed its exact case, citizen, Option operand or canonical closed code"
+                match model, arm.CaseOrdinal, arm.Code with
+                | Choice1Of2 model, 1, Some code ->
+                    let _, symbol, signature =
+                        Alex.Patterns.FunctionPointerPatterns.closedFunctionAddress revision model.Formation |> Result.defaultWith refuse
+                    let constants = original |> List.choose (function
+                        | MLIROp.FuncOp(FuncConstant(ssa, target, ty)) when
+                            ssa = code.SSA && target = symbol && ty = signature -> Some ssa
+                        | _ -> None)
+                    if code.Type <> signature || constants.Length <> 1 then
+                        refuse "the optional slot changed its canonical closed code"
+                    sprintf "%s = builtin.unrealized_conversion_cast %s : %s to !llvm.ptr"
+                        name (ssaToString code.SSA) (typeToString pointerBits signature)
+                | Choice2Of2 _, 0, None -> sprintf "%s = llvm.mlir.zero : !llvm.ptr" name
+                | _ -> refuse "the optional slot code presence differs from its exact case and source-plan body"
+            | Choice2Of2(selection, tagProjection, selectedRow, whenTrueIsSome, presentSelected, presentModel, absentSelected),
+              OptionalEntrySlotChoice.Conditional(actualSelection, tag, whenTrue, whenFalse) ->
+                let expectedTagType = Alex.CodeGeneration.TypeMapping.valueTypeAt revision tagProjection
+                if actualSelection <> selection
+                   || tag.Type <> expectedTagType
+                   || (match tag.Type with TInt(IntWidth _) -> false | _ -> true) then
+                    refuse "the conditional optional slot changed its exact selection or tag carrier"
+                let presentArm, absentArm =
+                    if whenTrueIsSome then whenTrue, whenFalse
+                    else whenFalse, whenTrue
+                if presentArm.CaseOrdinal <> 1 || presentArm.Claim <> presentSelected.Obligation
+                   || absentArm.CaseOrdinal <> 0 || absentArm.Claim <> absentSelected.Obligation then
+                    refuse "the optional slot changed its exact case, citizen, Option operand or canonical closed code"
+                match presentArm.Code, absentArm.Code with
+                | Some code, None ->
+                    let _, symbol, signature =
+                        Alex.Patterns.FunctionPointerPatterns.closedFunctionAddress revision presentModel.Formation |> Result.defaultWith refuse
+                    let expectedCode =
+                        { SSA = Alex.Traversal.Values.aggregateComponent call.Site selectedRow.Slot ordinal 14
+                          Type = signature }
+                    let constants = original |> List.choose (function
+                        | MLIROp.FuncOp(FuncConstant(ssa, target, ty)) when
+                            ssa = code.SSA && target = symbol && ty = signature -> Some ssa
+                        | _ -> None)
+                    if code <> expectedCode || constants.Length <> 1 then
+                        refuse "the optional slot changed its canonical closed code"
+                    let tagTy = typeToString pointerBits tag.Type
+                    String.concat "\n" [
+                        sprintf "%s_code = builtin.unrealized_conversion_cast %s : %s to !llvm.ptr"
+                            name (ssaToString code.SSA) (typeToString pointerBits signature)
+                        sprintf "%s_null = llvm.mlir.zero : !llvm.ptr" name
+                        sprintf "%s_some = arith.constant 1 : %s" name tagTy
+                        sprintf "%s_cond = arith.cmpi eq, %s, %s_some : %s" name (ssaToString tag.SSA) name tagTy
+                        sprintf "%s = llvm.select %s_cond, %s_code, %s_null : i1, !llvm.ptr" name name name name
+                    ]
+                | _ -> refuse "the optional slot code presence differs from its exact case and source-plan body"
+            | _ -> refuse "the optional slot choice differs from its published source account"
+        ordinal, name, text)
+
 /// Realize the source-selected code or absence. The Option actual and per-use
 /// citizen remain explicit in the original neutral operation.
 let internal optionalEntryRenderer (context: BackEndContext) (source: BackEndInput) operation =
@@ -361,90 +462,9 @@ let internal optionalEntryRenderer (context: BackEndContext) (source: BackEndInp
         if call.Arguments |> List.exists (fun operand ->
             operand.OptionalEntry.IsNone && match operand.Abi with BoundaryScalar.Entry _ -> true | _ -> false) then
             refuse "the first optional entry profile does not mix optional and plain callback operands"
-        let expectedSlots =
-            call.Arguments |> List.mapi (fun ordinal operand ->
-                operand.OptionalEntry |> Option.map (fun choice ->
-                    match choice with
-                    | BoundaryOptionalEntryChoice.Direct selected ->
-                        match selected.CaseOrdinal with
-                        | 0 ->
-                            let selected, _, model, _ = BoundaryAbi.optionalEntryAbsenceConversionAt revision call ordinal operand |> Result.defaultWith refuse
-                            ordinal, Choice1Of2(selected, Choice2Of2 model)
-                        | _ ->
-                            let selected, _, model = BoundaryAbi.optionalEntryConversionAt revision call ordinal operand |> Result.defaultWith refuse
-                            ordinal, Choice1Of2(selected, Choice1Of2 model)
-                    | BoundaryOptionalEntryChoice.Conditional _ ->
-                        let selection, tagProjection, selectedRow, whenTrueIsSome, (presentSelected, _, presentModel), (absentSelected, _, _, _) =
-                            BoundaryAbi.optionalEntryConditionalAt revision call ordinal operand |> Result.defaultWith refuse
-                        ordinal, Choice2Of2(selection, tagProjection, selectedRow, whenTrueIsSome, presentSelected, presentModel, absentSelected))) |> List.choose id
-        if expectedSlots.IsEmpty || List.map fst expectedSlots <> List.map _.Ordinal slots then
+        if slots.IsEmpty then
             refuse "the optional slot inventory differs from the exact original receiver ordinals"
-        let converted =
-            List.zip expectedSlots slots |> List.map (fun ((ordinal, plan), slot) ->
-                let operand = call.Arguments[ordinal]
-                let originalValue = arguments[ordinal]
-                if slot.Ordinal <> ordinal
-                   || operand.Adaptation.IsSome
-                   || originalValue.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision operand.Actual then
-                    refuse "the optional slot changed its exact case, citizen, Option operand or canonical closed code"
-                let name = sprintf "%%__clef_optional_%d_%d" (NodeId.value site) ordinal
-                let text =
-                    match plan, slot.Choice with
-                    | Choice1Of2(selected, model), OptionalEntrySlotChoice.Direct arm ->
-                        if arm.CaseOrdinal <> selected.CaseOrdinal || arm.Claim <> selected.Obligation then
-                            refuse "the optional slot changed its exact case, citizen, Option operand or canonical closed code"
-                        match model, arm.CaseOrdinal, arm.Code with
-                        | Choice1Of2 model, 1, Some code ->
-                            let _, symbol, signature =
-                                Alex.Patterns.FunctionPointerPatterns.closedFunctionAddress revision model.Formation |> Result.defaultWith refuse
-                            let constants = original |> List.choose (function
-                                | MLIROp.FuncOp(FuncConstant(ssa, target, ty)) when
-                                    ssa = code.SSA && target = symbol && ty = signature -> Some ssa
-                                | _ -> None)
-                            if code.Type <> signature || constants.Length <> 1 then
-                                refuse "the optional slot changed its canonical closed code"
-                            sprintf "%s = builtin.unrealized_conversion_cast %s : %s to !llvm.ptr"
-                                name (ssaToString code.SSA) (typeToString source.PointerBits signature)
-                        | Choice2Of2 _, 0, None -> sprintf "%s = llvm.mlir.zero : !llvm.ptr" name
-                        | _ -> refuse "the optional slot code presence differs from its exact case and source-plan body"
-                    | Choice2Of2(selection, tagProjection, selectedRow, whenTrueIsSome, presentSelected, presentModel, absentSelected),
-                      OptionalEntrySlotChoice.Conditional(actualSelection, tag, whenTrue, whenFalse) ->
-                        let expectedTagType = Alex.CodeGeneration.TypeMapping.valueTypeAt revision tagProjection
-                        if actualSelection <> selection
-                           || tag.Type <> expectedTagType
-                           || (match tag.Type with TInt(IntWidth _) -> false | _ -> true) then
-                            refuse "the conditional optional slot changed its exact selection or tag carrier"
-                        let presentArm, absentArm =
-                            if whenTrueIsSome then whenTrue, whenFalse
-                            else whenFalse, whenTrue
-                        if presentArm.CaseOrdinal <> 1 || presentArm.Claim <> presentSelected.Obligation
-                           || absentArm.CaseOrdinal <> 0 || absentArm.Claim <> absentSelected.Obligation then
-                            refuse "the optional slot changed its exact case, citizen, Option operand or canonical closed code"
-                        match presentArm.Code, absentArm.Code with
-                        | Some code, None ->
-                            let _, symbol, signature =
-                                Alex.Patterns.FunctionPointerPatterns.closedFunctionAddress revision presentModel.Formation |> Result.defaultWith refuse
-                            let expectedCode =
-                                { SSA = Alex.Traversal.Values.aggregateComponent call.Site selectedRow.Slot ordinal 14
-                                  Type = signature }
-                            let constants = original |> List.choose (function
-                                | MLIROp.FuncOp(FuncConstant(ssa, target, ty)) when
-                                    ssa = code.SSA && target = symbol && ty = signature -> Some ssa
-                                | _ -> None)
-                            if code <> expectedCode || constants.Length <> 1 then
-                                refuse "the optional slot changed its canonical closed code"
-                            let tagTy = typeToString source.PointerBits tag.Type
-                            String.concat "\n" [
-                                sprintf "%s_code = builtin.unrealized_conversion_cast %s : %s to !llvm.ptr"
-                                    name (ssaToString code.SSA) (typeToString source.PointerBits signature)
-                                sprintf "%s_null = llvm.mlir.zero : !llvm.ptr" name
-                                sprintf "%s_some = arith.constant 1 : %s" name tagTy
-                                sprintf "%s_cond = arith.cmpi eq, %s, %s_some : %s" name (ssaToString tag.SSA) name tagTy
-                                sprintf "%s = llvm.select %s_cond, %s_code, %s_null : i1, !llvm.ptr" name name name name
-                            ]
-                        | _ -> refuse "the optional slot code presence differs from its exact case and source-plan body"
-                    | _ -> refuse "the optional slot choice differs from its published source account"
-                ordinal, name, text)
+        let converted = convertOptionalEntrySlots "LLVM optional entry realization: " source.PointerBits revision original call arguments slots
         call.Arguments |> List.mapi (fun ordinal operand -> ordinal, operand)
         |> List.iter (fun (ordinal, operand) ->
             if operand.OptionalEntry.IsNone && arguments[ordinal].Type <> BoundaryAbi.scalarTypeIn boundary operand.Abi then
@@ -514,17 +534,367 @@ let private writableRenderer (context: BackEndContext) (source: BackEndInput) op
                 |> List.mapi (fun ordinal value ->
                     if ordinal = bufferOrdinal then prefix + "_pointer" else ssaToString value.SSA)
                 |> String.concat ", "
-            String.concat "\n" [
-                sprintf "%s_base, %s_offset, %s_size, %s_stride = memref.extract_strided_metadata %s : memref<?xi8> -> memref<i8>, index, index, index"
-                    prefix prefix prefix prefix (ssaToString bufferValue.SSA)
-                sprintf "%s_base_address = memref.extract_aligned_pointer_as_index %s_base : memref<i8> -> index" prefix prefix
-                sprintf "%s_address = arith.addi %s_base_address, %s_offset : index" prefix prefix prefix
-                sprintf "%s_bits = arith.index_castui %s_address : index to i64" prefix prefix
-                sprintf "%s_pointer = llvm.inttoptr %s_bits : i64 to !llvm.ptr" prefix prefix
-                sprintf "%sllvm.call @%s(%s) : (%s) -> %s"
-                    resultPrefix (symbolName imported.Symbol) nativeArguments (nativeParameters imported) resultType ]
+            String.concat "\n" (
+                extractBufferPointerLines prefix bufferValue.SSA
+                @ [ sprintf "%sllvm.call @%s(%s) : (%s) -> %s"
+                        resultPrefix (symbolName imported.Symbol) nativeArguments (nativeParameters imported) resultType ])
         | _ -> refuse "the buffer/count actuals differ from their exact current source incidence"
     | _ -> refuse "an unsupported operation requested writable boundary realization"
+
+/// Realize source-published read-only byte crossings, buffer absence options,
+/// borrowed result views, and mixed boundary buffer calls.
+let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndInput) operation =
+    let refuse reason = invalidOp ("LLVM boundary buffer realization: " + reason)
+    let catalog = source.Catalog |> Option.defaultWith (fun () -> refuse "the current source catalog is absent")
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let boundary = revision.Emission.Boundary
+    let original = OperationStructure.flatten source.Operations
+    if not (List.contains operation original) then refuse "the intent differs from its original witnessed operation"
+    if source.PointerBits <> Ok 64 || context.TargetPointerBits <> Some 64 then
+        refuse "the source-declared and selected pointer dimensions are not the admitted 64-bit profile"
+    let currentImport identity =
+        boundary.Imports.TryFind identity |> Option.defaultWith (fun () -> refuse "the current source import is absent")
+    let nativeType = function
+        | BoundaryScalar.ReadOnlyBytes _
+        | BoundaryScalar.WritableBytes _
+        | BoundaryScalar.BorrowedBytes _
+        | BoundaryScalar.Entry _
+        | BoundaryScalar.ResourceHandle _ -> "!llvm.ptr"
+        | scalar -> BoundaryAbi.scalarType scalar |> typeToString source.PointerBits
+    let parameters (imported: BoundaryImport) = imported.Parameters |> List.map (snd >> nativeType) |> String.concat ", "
+    let results (imported: BoundaryImport) =
+        imported.Result |> Option.map nativeType |> Option.defaultValue "()"
+    let rec callbackTypeToString (ty: MLIRType) =
+        match ty with
+        | TOpaqueHandle _ -> "!llvm.ptr"
+        | TFunc(paramTypes, resultTypes) ->
+            let pStr = paramTypes |> List.map callbackTypeToString |> String.concat ", "
+            let rStr =
+                match resultTypes with
+                | [] -> "()"
+                | [single] -> callbackTypeToString single
+                | many -> sprintf "(%s)" (many |> List.map callbackTypeToString |> String.concat ", ")
+            sprintf "(%s) -> %s" pStr rStr
+        | other -> typeToString source.PointerBits other
+    let isBoundaryBufferDeclaration (imported: BoundaryImport) =
+        (imported.Parameters |> List.exists (function _, BoundaryScalar.ReadOnlyBytes _ -> true | _ -> false))
+        || (imported.Result |> Option.exists (function BoundaryScalar.BorrowedBytes _ -> true | _ -> false))
+        || (boundary.Calls.Values |> Seq.exists (fun call ->
+            call.Import = imported.Identity
+            && ((call.Arguments |> List.exists (fun operand ->
+                    operand.BufferAbsence.IsSome
+                    || (match operand.Abi with BoundaryScalar.ReadOnlyBytes _ -> true | _ -> false)))
+                || (call.Result |> Option.exists (function BoundaryScalar.BorrowedBytes _ -> true | _ -> false))
+                || ((call.Arguments |> List.exists (fun operand -> match operand.Abi with BoundaryScalar.WritableBytes _ -> true | _ -> false))
+                    && (call.Arguments |> List.exists (fun operand -> operand.OptionalEntry.IsSome))))))
+    let validateBorrowedHandle (imported: BoundaryImport) (formal: NodeId) (decl: NodeId) (nullable: bool) =
+        match boundary.ResourceDeclarations.TryFind decl with
+        | Some res when res.Identity = decl && res.PointerBits = 64 -> ()
+        | _ ->
+            if decl <> formal || (BoundaryAbi.borrowedCHandleRepAt revision imported decl nullable).IsNone then
+                refuse "a borrowed resource handle parameter lacks its source declaration or settled handle representation"
+    match operation with
+    | MLIROp.FuncOp(BoundaryFuncDecl(imported, actualParameters, actualResults)) ->
+        if currentImport imported.Identity <> imported || imported.CallingConvention <> "CDecl"
+           || not (isBoundaryBufferDeclaration imported) then
+            refuse "the declaration differs from its complete current source signature"
+        BoundaryAbi.validateImportCarriersIn boundary imported |> Result.defaultWith refuse
+        if actualParameters <> BoundaryAbi.parametersIn boundary imported
+           || actualResults <> BoundaryAbi.resultsIn boundary imported then
+            refuse "the declaration differs from its complete current source signature"
+        sprintf "llvm.func @%s(%s) -> %s" (symbolName imported.Symbol) (parameters imported) (results imported)
+    | ResourceImport imported ->
+        if currentImport imported.Identity <> imported || imported.CallingConvention <> "CDecl"
+           || not (isBoundaryBufferDeclaration imported) then
+            refuse "the declaration differs from its complete current source signature"
+        BoundaryAbi.validateImportCarriersIn boundary imported |> Result.defaultWith refuse
+        imported.Parameters |> List.iter (fun (formal, scalar) ->
+            match scalar with
+            | BoundaryScalar.ResourceHandle(decl, nullable) -> validateBorrowedHandle imported formal decl nullable
+            | _ -> ())
+        sprintf "llvm.func @%s(%s) -> %s" (symbolName imported.Symbol) (parameters imported) (results imported)
+    | BoundaryBufferCall(site, arguments, optionalEntries, bufferAbsences, actualResults) ->
+        let call = boundary.Calls.TryFind site |> Option.defaultWith (fun () -> refuse "the current source call is absent")
+        let imported = currentImport call.Import
+        if call.Site <> site || call.Entry.IsSome || call.Resource.IsSome || call.Result <> imported.Result
+           || imported.CallingConvention <> "CDecl" || arguments.Length <> call.Arguments.Length
+           || (call.Arguments |> List.map (fun operand -> operand.Formal, operand.Abi)) <> imported.Parameters then
+            refuse "the direct call differs from its original full ordered signature"
+        let convertedOptional =
+            convertOptionalEntrySlots "LLVM boundary buffer realization: " source.PointerBits revision original call arguments optionalEntries
+        let expectedAbsences =
+            call.Arguments |> List.mapi (fun ordinal operand ->
+                operand.BufferAbsence |> Option.map (fun choice ->
+                    match choice with
+                    | BoundaryBufferAbsenceChoice.Direct _ ->
+                        let selected = BoundaryAbi.bufferAbsenceConversionAt revision call ordinal operand |> Result.defaultWith refuse
+                        ordinal, Choice1Of2 selected
+                    | BoundaryBufferAbsenceChoice.Conditional _ ->
+                        let selection, tagProjection, selectedRow, whenTrueIsSome, presentSelected, absentSelected =
+                            BoundaryAbi.bufferAbsenceConditionalAt revision call ordinal operand |> Result.defaultWith refuse
+                        ordinal, Choice2Of2(selection, tagProjection, selectedRow, whenTrueIsSome, presentSelected, absentSelected))) |> List.choose id
+        if List.map fst expectedAbsences <> List.map _.BufferOrdinal bufferAbsences then
+            refuse "the buffer absence slot inventory differs from the exact original receiver ordinals"
+        let validateReadOnlyCrossing ordinal (operand: BoundaryOperand) =
+            match operand.Abi with
+            | BoundaryScalar.ReadOnlyBytes _ ->
+                let roDecl, row = BoundaryAbi.readOnlyBufferUseAt revision call ordinal operand |> Result.defaultWith refuse
+                match row.Crossing with
+                | BoundaryReadOnlyBufferCrossing.ExplicitZeroCopy(_, countNode, _, _) ->
+                    let countOk =
+                        roDecl.CountFormal
+                        |> Option.bind (fun cf -> roDecl.Formals |> List.tryFindIndex ((=) cf))
+                        |> Option.bind (fun fi -> List.tryItem fi call.Arguments)
+                        |> Option.exists (fun arg -> arg.Actual = countNode)
+                    if not countOk then refuse "the explicit zero-copy read-only buffer count actual differs from its source account"
+                | BoundaryReadOnlyBufferCrossing.StaticImageNulBorrowed(poolEntry, staticOrigin, byteLength, _) ->
+                    let poolOk =
+                        match revision.StaticStringPool with
+                        | Some pool ->
+                            match pool.Entries |> List.tryItem poolEntry with
+                            | Some entry ->
+                                List.contains staticOrigin entry.NodeIds
+                                && entry.Offset >= 0 && entry.Length >= 0
+                                && entry.StorageLength >= entry.Length + 1
+                                && bigint entry.Length = byteLength
+                            | None -> false
+                        | None -> false
+                    if not poolOk then refuse "the static-image NUL-borrowed read-only buffer differs from its static string pool entry"
+                | BoundaryReadOnlyBufferCrossing.CallScopedNulStaged(stagingBuffer, capacity, byteLength, _) ->
+                    if byteLength < 0I || bigint capacity <> byteLength + 1I || stagingBuffer = row.Buffer then
+                        refuse "the call-scoped NUL-staged read-only buffer differs from its staging capacity or source buffer"
+            | _ -> ()
+        let convertedAbsences =
+            List.zip expectedAbsences bufferAbsences |> List.map (fun ((ordinal, plan), slot) ->
+                let operand = call.Arguments[ordinal]
+                let originalValue = arguments[ordinal]
+                if slot.BufferOrdinal <> ordinal
+                   || operand.Adaptation.IsSome
+                   || originalValue.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision operand.Actual then
+                    refuse "the buffer absence slot changed its exact case, citizen, Option operand or payload buffer"
+                let prefix = sprintf "%%__clef_absence_%d_%d" (NodeId.value site) ordinal
+                match plan, slot.Plan with
+                | Choice1Of2 selected, BufferAbsenceSlotChoice.Direct arm ->
+                    if arm.CaseOrdinal <> selected.CaseOrdinal || arm.Claim <> selected.Obligation then
+                        refuse "the buffer absence slot changed its exact case, citizen, Option operand or payload buffer"
+                    match arm.CaseOrdinal, arm.Buffer, selected.Payload with
+                    | 0, None, None ->
+                        ordinal, prefix, sprintf "%s = llvm.mlir.zero : !llvm.ptr" prefix
+                    | 1, Some bufVal, Some payloadId when
+                        bufVal.Type = TMemRef(TInt(IntWidth 8))
+                        && bufVal.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt revision payloadId ->
+                        validateReadOnlyCrossing ordinal operand
+                        ordinal, prefix + "_pointer", String.concat "\n" (extractBufferPointerLines prefix bufVal.SSA)
+                    | _ -> refuse "the buffer absence slot payload differs from its exact case and source account"
+                | Choice2Of2(selection, tagProjection, _, whenTrueIsSome, presentSelected, absentSelected),
+                  BufferAbsenceSlotChoice.Conditional(actualSelection, tag, whenTrue, whenFalse) ->
+                    let expectedTagType = Alex.CodeGeneration.TypeMapping.valueTypeAt revision tagProjection
+                    if actualSelection <> selection
+                       || tag.Type <> expectedTagType
+                       || (match tag.Type with TInt(IntWidth _) -> false | _ -> true) then
+                        refuse "the conditional buffer absence slot changed its exact selection or tag carrier"
+                    let presentArm, absentArm =
+                        if whenTrueIsSome then whenTrue, whenFalse
+                        else whenFalse, whenTrue
+                    if presentArm.CaseOrdinal <> 1 || presentArm.Claim <> presentSelected.Obligation
+                       || absentArm.CaseOrdinal <> 0 || absentArm.Claim <> absentSelected.Obligation then
+                        refuse "the buffer absence slot changed its exact case, citizen, Option operand or payload buffer"
+                    match presentArm.Buffer, absentArm.Buffer, presentSelected.Payload with
+                    | Some bufVal, None, Some payloadId when
+                        bufVal.Type = TMemRef(TInt(IntWidth 8))
+                        && bufVal.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt revision payloadId ->
+                        validateReadOnlyCrossing ordinal operand
+                        let tagTy = typeToString source.PointerBits tag.Type
+                        let lines =
+                            extractBufferPointerLines (prefix + "_present") bufVal.SSA
+                            @ [ sprintf "%s_null = llvm.mlir.zero : !llvm.ptr" prefix
+                                sprintf "%s_some = arith.constant 1 : %s" prefix tagTy
+                                sprintf "%s_cond = arith.cmpi eq, %s, %s_some : %s" prefix (ssaToString tag.SSA) prefix tagTy
+                                sprintf "%s = llvm.select %s_cond, %s_present_pointer, %s_null : i1, !llvm.ptr" prefix prefix prefix prefix ]
+                        ordinal, prefix, String.concat "\n" lines
+                    | _ -> refuse "the conditional buffer absence slot payload differs from its exact case and source account"
+                | _ -> refuse "the buffer absence slot choice differs from its published source account")
+        let directConversions =
+            call.Arguments |> List.mapi (fun ordinal operand ->
+                if operand.OptionalEntry.IsSome && operand.BufferAbsence.IsSome then
+                    refuse "a boundary operand cannot hold both optional-entry and buffer-absence conversions"
+                elif operand.OptionalEntry.IsSome || operand.BufferAbsence.IsSome then
+                    None
+                else
+                    let value = arguments[ordinal]
+                    match operand.Abi with
+                    | BoundaryScalar.ReadOnlyBytes _ ->
+                        validateReadOnlyCrossing ordinal operand
+                        if value.Type <> TMemRef(TInt(IntWidth 8)) then
+                            refuse "a read-only buffer operand changed its published memref<?xi8> carrier"
+                        let prefix = sprintf "%%__clef_readonly_%d_%d" (NodeId.value site) ordinal
+                        Some(ordinal, prefix + "_pointer", String.concat "\n" (extractBufferPointerLines prefix value.SSA))
+                    | BoundaryScalar.WritableBytes declId ->
+                        match boundary.WritableBufferDeclarations.TryFind declId, boundary.WritableBufferUses.TryFind(site, ordinal) with
+                        | Some wbDecl, Some borrow when
+                            wbDecl.Identity = declId && wbDecl.Descriptor = imported.Identity
+                            && wbDecl.Declaration = imported.Binding && wbDecl.Parameter = ordinal
+                            && wbDecl.BufferFormal = operand.Formal && borrow.Call = site
+                            && borrow.Declaration = declId && borrow.Parameter = ordinal
+                            && borrow.CountParameter = wbDecl.CountParameter
+                            && borrow.Buffer = operand.Actual && operand.Adaptation.IsNone
+                            && (call.Arguments |> List.tryItem borrow.CountParameter |> Option.exists (fun countArg ->
+                                countArg.Actual = borrow.Count && countArg.Formal = wbDecl.CountFormal))
+                            && value.Type = TMemRef(TInt(IntWidth 8)) ->
+                            let prefix = sprintf "%%__clef_writable_%d_%d" (NodeId.value site) ordinal
+                            Some(ordinal, prefix + "_pointer", String.concat "\n" (extractBufferPointerLines prefix value.SSA))
+                        | _ -> refuse "a writable buffer operand lacks its exact current declaration and per-use account"
+                    | BoundaryScalar.Entry invocation ->
+                        let expectedSig = BoundaryAbi.tryCallbackSignatureTypeAt revision invocation |> Result.defaultWith refuse
+                        if value.Type <> expectedSig then
+                            refuse "a callback entry operand changed its published signature carrier"
+                        if boundary.ClosedEntries.ContainsKey operand.Actual then
+                            let _, _, closedSig = Alex.Patterns.FunctionPointerPatterns.closedFunctionAddress revision operand.Actual |> Result.defaultWith refuse
+                            if closedSig <> expectedSig then
+                                refuse "a closed callback entry operand disagrees with its published callback invocation signature"
+                        let name = sprintf "%%__clef_entry_%d_%d" (NodeId.value site) ordinal
+                        let castLine =
+                            sprintf "%s = builtin.unrealized_conversion_cast %s : %s to !llvm.ptr"
+                                name (ssaToString value.SSA) (callbackTypeToString expectedSig)
+                        Some(ordinal, name, castLine)
+                    | BoundaryScalar.ResourceHandle(decl, nullable) ->
+                        validateBorrowedHandle imported operand.Formal decl nullable
+                        let expectedType = Alex.CodeGeneration.TypeMapping.valueTypeAt revision operand.Actual
+                        let handleShapeOk =
+                            not nullable
+                            && (match value.Type with TOpaqueHandle(_, 64, alignment) when alignment > 0 -> true | _ -> false)
+                        if value.Type <> expectedType || not handleShapeOk then
+                            refuse "a borrowed resource handle operand changed its published source handle carrier"
+                        None
+                    | BoundaryScalar.BorrowedBytes _ ->
+                        refuse "a borrowed result view carrier cannot appear as a boundary call argument"
+                    | scalar ->
+                        if value.Type <> BoundaryAbi.scalarTypeIn boundary scalar then
+                            refuse "an ordinary operand changed its published native carrier"
+                        None) |> List.choose id
+        let allConverted = convertedOptional @ convertedAbsences @ directConversions
+        let nativeArgAt ordinal (value: Val) =
+            allConverted
+            |> List.tryPick (fun (position, name, _) -> if position = ordinal then Some name else None)
+            |> Option.defaultValue (ssaToString value.SSA)
+        let actualArguments = arguments |> List.mapi nativeArgAt |> String.concat ", "
+        let preludeLines = allConverted |> List.sortBy (fun (ordinal, _, _) -> ordinal) |> List.map (fun (_, _, text) -> text)
+        match call.Result with
+        | Some(BoundaryScalar.BorrowedBytes declId) ->
+            match boundary.BorrowedResultViewDeclarations.TryFind declId with
+            | Some d when (match d.Contract.Extent with BAREWire.Descriptors.BorrowedExtent.CompanionCall _ -> true | _ -> false) ->
+                refuse "companion-call borrowed result view formation requires source-published placement"
+            | _ -> ()
+            let bvDecl, _ = BoundaryAbi.borrowedResultViewAt revision call |> Result.defaultWith refuse
+            match actualResults with
+            | [result] when BoundaryAbi.matchesBorrowedResultViewAt revision site result.Type ->
+                let prefix = sprintf "%%__clef_borrowed_%d" (NodeId.value site)
+                let callLine =
+                    sprintf "%s_ptr = llvm.call @%s(%s) : (%s) -> !llvm.ptr"
+                        prefix (symbolName imported.Symbol) actualArguments (parameters imported)
+                let extentLines =
+                    match bvDecl.Contract.Extent with
+                    | BAREWire.Descriptors.BorrowedExtent.NulTerminated ->
+                        [ sprintf "%s_zero = arith.constant 0 : i64" prefix
+                          sprintf "%s_one = arith.constant 1 : i64" prefix
+                          sprintf "%s_zero_i8 = arith.constant 0 : i8" prefix
+                          sprintf "%s_null = llvm.mlir.zero : !llvm.ptr" prefix
+                          sprintf "%s_nonnull = llvm.icmp \"ne\" %s_ptr, %s_null : !llvm.ptr" prefix prefix prefix
+                          sprintf "%s_extent = scf.if %s_nonnull -> (i64) {" prefix prefix
+                          sprintf "  %s_scan = scf.while (%s_idx = %s_zero) : (i64) -> i64 {" prefix prefix prefix
+                          sprintf "    %s_elem = llvm.getelementptr %s_ptr[%s_idx] : (!llvm.ptr, i64) -> !llvm.ptr, i8" prefix prefix prefix
+                          sprintf "    %s_byte = llvm.load volatile %s_elem : !llvm.ptr -> i8" prefix prefix
+                          sprintf "    %s_more = arith.cmpi ne, %s_byte, %s_zero_i8 : i8" prefix prefix prefix
+                          sprintf "    scf.condition(%s_more) %s_idx : i64" prefix prefix
+                          "  } do {"
+                          sprintf "  ^bb0(%s_cur: i64):" prefix
+                          sprintf "    %s_next = arith.addi %s_cur, %s_one : i64" prefix prefix prefix
+                          sprintf "    scf.yield %s_next : i64" prefix
+                          "  }"
+                          sprintf "  scf.yield %s_scan : i64" prefix
+                          "} else {"
+                          sprintf "  scf.yield %s_zero : i64" prefix
+                          "}" ]
+                    | BAREWire.Descriptors.BorrowedExtent.CompanionCall _ ->
+                        refuse "companion-call borrowed result view formation requires source-published placement"
+                let descriptor = "!llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>"
+                let targetMemRef = typeToString source.PointerBits result.Type
+                let baseDescLines =
+                    [ sprintf "%s_desc0 = llvm.mlir.zero : %s" prefix descriptor
+                      sprintf "%s_desc1 = llvm.insertvalue %s_ptr, %s_desc0[0] : %s" prefix prefix prefix descriptor
+                      sprintf "%s_desc2 = llvm.insertvalue %s_ptr, %s_desc1[1] : %s" prefix prefix prefix descriptor
+                      sprintf "%s_desc3 = llvm.insertvalue %s_extent, %s_desc2[3, 0] : %s" prefix prefix prefix descriptor
+                      sprintf "%s_stride = arith.constant 1 : i64" prefix
+                      sprintf "%s_complete = llvm.insertvalue %s_stride, %s_desc3[4, 0] : %s" prefix prefix prefix descriptor ]
+                let descLines =
+                    match result.Type with
+                    | TMemRef(TInt(IntWidth 8)) ->
+                        baseDescLines
+                        @ [ sprintf "%s = builtin.unrealized_conversion_cast %s_complete : %s to %s" (ssaToString result.SSA) prefix descriptor targetMemRef ]
+                    | TMemRefStatic(bytes, TInt(IntWidth elemBits)) ->
+                        let pointerBytes =
+                            match source.PointerBits with
+                            | Ok pointerBits when elemBits > 0 && pointerBits > 0 && pointerBits % elemBits = 0 ->
+                                pointerBits / elemBits
+                            | _ -> refuse "target pointer width is unavailable for borrowed result view layout"
+                        let settledLayoutUnion =
+                            call.SourceTypes.TryFind site
+                            |> Option.orElseWith (fun () -> revision.Emission.Numeric.SourceTypes.TryFind site)
+                            |> Option.bind revision.Emission.Numeric.Layouts.TryFind
+                        let settledOptionPlacement =
+                            match revision.Emission.Numeric.OccurrenceRepresentations.TryFind site, settledLayoutUnion with
+                            | Some(Ok(ValueRepresentation.Buffer(Some repBytes, ValueRepresentation.Scalar(SettledSlot.Integer(slotBits, _))))),
+                              Some(SettledLayout.Union([(_, None); (_, Some(SettledSlot.Pointer words))], Some payloadOffset, Some lBytes, Some optAlign))
+                                when slotBits = elemBits && bytes = repBytes && lBytes = repBytes
+                                     && words > 0 && optAlign > 0 && payloadOffset > 0
+                                     && payloadOffset % optAlign = 0
+                                     && repBytes >= payloadOffset + words * pointerBytes ->
+                                Some(payloadOffset, repBytes, optAlign)
+                            | Some(Ok(ValueRepresentation.Union([(_, []); (_, [ValueRepresentation.Buffer(None, ValueRepresentation.Scalar(SettledSlot.Integer(slotBits, _)))])], Some(payloadOffset, repBytes, optAlign)))),
+                              Some(SettledLayout.Union([(_, None); (_, Some(SettledSlot.Pointer words))], Some lOffset, Some lBytes, Some lAlign))
+                                when slotBits = elemBits && bytes = repBytes
+                                     && words > 0 && lOffset = payloadOffset && lBytes = repBytes && lAlign = optAlign
+                                     && optAlign > 0 && payloadOffset > 0 && payloadOffset % optAlign = 0
+                                     && repBytes >= payloadOffset + words * pointerBytes ->
+                                Some(payloadOffset, repBytes, optAlign)
+                            | Some(Ok(ValueRepresentation.Union([(_, []); (_, [ValueRepresentation.Buffer(None, ValueRepresentation.Scalar(SettledSlot.Integer(slotBits, _)))])], Some(payloadOffset, repBytes, optAlign)))),
+                              None
+                                when slotBits = elemBits && bytes = repBytes
+                                     && optAlign > 0 && payloadOffset > 0 && payloadOffset % optAlign = 0
+                                     && repBytes > payloadOffset && (repBytes - payloadOffset) % pointerBytes = 0 ->
+                                Some(payloadOffset, repBytes, optAlign)
+                            | _ -> None
+                        match settledOptionPlacement with
+                        | Some(payloadOffset, _, optAlign) ->
+                            baseDescLines
+                            @ [ sprintf "%s = memref.alloca() {alignment = %d : i64} : %s" (ssaToString result.SSA) optAlign targetMemRef
+                                sprintf "%s_u_desc = builtin.unrealized_conversion_cast %s : %s to %s" prefix (ssaToString result.SSA) targetMemRef descriptor
+                                sprintf "%s_u_ptr = llvm.extractvalue %s_u_desc[1] : %s" prefix prefix descriptor
+                                sprintf "%s_tag_some = arith.constant 1 : i8" prefix
+                                sprintf "%s_tag_none = arith.constant 0 : i8" prefix
+                                sprintf "%s_tag = llvm.select %s_nonnull, %s_tag_some, %s_tag_none : i1, i8" prefix prefix prefix prefix
+                                sprintf "llvm.store %s_tag, %s_u_ptr : i8, !llvm.ptr" prefix prefix
+                                sprintf "%s_pay_off = arith.constant %d : i64" prefix payloadOffset
+                                sprintf "%s_pay_ptr = llvm.getelementptr %s_u_ptr[%s_pay_off] : (!llvm.ptr, i64) -> !llvm.ptr, i8" prefix prefix prefix
+                                sprintf "llvm.store %s_complete, %s_pay_ptr : %s, !llvm.ptr" prefix prefix descriptor ]
+                        | None ->
+                            refuse "borrowed result view static option union carrier lacks a settled two-case union layout"
+                    | _ ->
+                        refuse "the borrowed result view carrier differs from its source-settled byte view representation"
+                String.concat "\n" (preludeLines @ [callLine] @ extentLines @ descLines)
+            | _ -> refuse "the borrowed result view carrier differs from its source-settled byte view representation"
+        | _ ->
+            if (actualResults |> List.map _.Type) <> BoundaryAbi.resultsIn boundary imported then
+                refuse "the direct call result differs from its original source signature"
+            let assignment =
+                match actualResults with
+                | [] -> ""
+                | [value] -> ssaToString value.SSA + " = "
+                | _ -> refuse "the boundary buffer call has more than one native result"
+            String.concat "\n" (preludeLines @
+                [sprintf "%sllvm.call @%s(%s) : (%s) -> %s" assignment (symbolName imported.Symbol)
+                    actualArguments (parameters imported) (results imported)])
+    | _ -> refuse "an unsupported operation requested boundary buffer realization"
 
 /// RFC3629-v1 is a trusted operational primitive over one private byte snapshot.
 /// Its finite state scan grants no range, allocation or memory-access authority.
@@ -702,6 +1072,7 @@ let private renderOperations pointer moduleName indexWidthAgreement mmioOperatio
             | ResourceImport _ | ResourceCall _ | ResourceOptionTag _ | ResourceOptionPayload _ | ResourceAlias _ -> resourceOperation operation
             | WritableBufferCall _ -> resourceOperation operation
             | OptionalEntryCall _ -> resourceOperation operation
+            | BoundaryBufferCall _ -> resourceOperation operation
             | Utf8Validate _ | Utf8SnapshotRetire _ | EmptyBuffer _ -> resourceOperation operation
             | MLIROp.FuncOp(BoundaryFuncDecl _) -> resourceOperation operation
             | MLIROp.MmioLoad(site, result, address, bits) ->
@@ -723,7 +1094,7 @@ let private renderOperations pointer moduleName indexWidthAgreement mmioOperatio
                 let children = OperationStructure.flatten [operation]
                 if children |> List.exists (function MmioLoad _ | MmioStore _ -> true | _ -> false) then
                     invalidOp "LLVM MMIO target realization has no portable frame for its enclosing operation"
-                if children |> List.exists (function ResourceImport _ | ResourceCall _ | ResourceOptionTag _ | ResourceOptionPayload _ | ResourceAlias _ | WritableBufferCall _ | OptionalEntryCall _ -> true | _ -> false) then
+                if children |> List.exists (function ResourceImport _ | ResourceCall _ | ResourceOptionTag _ | ResourceOptionPayload _ | ResourceAlias _ | WritableBufferCall _ | OptionalEntryCall _ | BoundaryBufferCall _ -> true | _ -> false) then
                     invalidOp "LLVM resource target realization has no portable frame for its enclosing operation"
                 opToString pointer operation
     and renderParts parts =
@@ -746,7 +1117,8 @@ let internal renderRealizedModule pointer moduleName operations =
             (fun operation ->
                 match operation with
                 | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) when
-                    not (declaration.Parameters |> List.exists (function _, BoundaryScalar.WritableBytes _ -> true | _ -> false)) ->
+                    not (declaration.Parameters |> List.exists (function _, (BoundaryScalar.WritableBytes _ | BoundaryScalar.ReadOnlyBytes _) -> true | _ -> false))
+                    && not (declaration.Result |> Option.exists (function BoundaryScalar.BorrowedBytes _ -> true | _ -> false)) ->
                     opToString pointer operation
                 | _ -> invalidOp "Unresolved boundary intent requires its current conversion accounts") operations |> Ok
     with error -> Error("LLVM target formatting: " + error.Message)
@@ -773,10 +1145,26 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
                 && declared.Operation.StartsWith((if read then "read" else "write"), System.StringComparison.Ordinal)
                 && declared.Arguments.Length = (if read then 1 else 2) -> ()
             | _ -> invalidOp "LLVM MMIO intent lacks its exact current source access account"
+        let isBoundaryBufferDeclaration (declaration: BoundaryImport) =
+            (declaration.Parameters |> List.exists (function _, BoundaryScalar.ReadOnlyBytes _ -> true | _ -> false))
+            || (declaration.Result |> Option.exists (function BoundaryScalar.BorrowedBytes _ -> true | _ -> false))
+            || (revision.Emission.Boundary.Calls.Values |> Seq.exists (fun call ->
+                call.Import = declaration.Identity
+                && ((call.Arguments |> List.exists (fun operand ->
+                        operand.BufferAbsence.IsSome
+                        || (match operand.Abi with BoundaryScalar.ReadOnlyBytes _ -> true | _ -> false)))
+                    || (call.Result |> Option.exists (function BoundaryScalar.BorrowedBytes _ -> true | _ -> false))
+                    || ((call.Arguments |> List.exists (fun operand -> match operand.Abi with BoundaryScalar.WritableBytes _ -> true | _ -> false))
+                        && (call.Arguments |> List.exists (fun operand -> operand.OptionalEntry.IsSome))))))
         let boundaryOperation operation =
             match operation with
             | Utf8Validate _ | Utf8SnapshotRetire _ -> utf8Renderer source operation
             | EmptyBuffer _ -> emptyBufferRenderer context source operation
+            | BoundaryBufferCall _ -> boundaryBufferRenderer context source operation
+            | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) when isBoundaryBufferDeclaration declaration ->
+                boundaryBufferRenderer context source operation
+            | ResourceImport declaration when isBoundaryBufferDeclaration declaration ->
+                boundaryBufferRenderer context source operation
             | OptionalEntryCall _ -> optionalEntryRenderer context source operation
             | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) when
                 revision.Emission.Boundary.Calls.Values |> Seq.exists (fun call ->

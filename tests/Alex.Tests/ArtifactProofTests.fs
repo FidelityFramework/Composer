@@ -103,6 +103,7 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
             SolverOnlyAnchors = [||]
             Resources = [||]
             WritableBuffers = [||]
+            BoundaryBuffers = [||]
             UnmaterializedLiterals = [||]
             ForeignExtents = [||]
             Theorems = [||]
@@ -4406,7 +4407,8 @@ let ``runtime snapshot immutable ELF source keeps exact bytes and readonly resid
     let image:ObservedImage=
         {Sha256="current-artifact";Sections=[{Name=".rodata";Address=4096I;Offset=0;Bytes=source.Bytes;Flags=2UL}]
          Loads=[{Address=4096I;MemorySize=2I;Offset=0I;FileSize=2I;Flags=4UL}]
-         Pool=Some{Symbol=source.Symbol;Section=0;Address=4096I;Offset=0;Size=2}}
+         Pool=Some{Symbol=source.Symbol;Section=0;Address=4096I;Offset=0;Size=2}
+         Needed=[];Dynamic=[];Symbols=[]}
     verifyImmutableSourceObject source image |> good
 
 [<Theory>]
@@ -4428,7 +4430,8 @@ let ``runtime snapshot refuses changed immutable ELF source account`` defect exp
         {Sha256="current-artifact"
          Sections=[match defect with "bytes" -> {section with Bytes=[195uy;168uy]} | "section-write" -> {section with Flags=3UL} | "section-exec" -> {section with Flags=6UL} | "alignment" -> {section with Address=4097I} | _ -> section]
          Loads=[match defect with "load-write" -> {load with Flags=6UL} | "alignment" -> {load with Address=4097I} | _ -> load]
-         Pool=match defect with "missing" -> None | "symbol" -> Some{placed with Symbol="other"} | "extent" -> Some{placed with Size=1} | "alignment" -> Some{placed with Address=4097I} | _ -> Some placed}
+         Pool=match defect with "missing" -> None | "symbol" -> Some{placed with Symbol="other"} | "extent" -> Some{placed with Size=1} | "alignment" -> Some{placed with Address=4097I} | _ -> Some placed
+         Needed=[];Dynamic=[];Symbols=[]}
     match verifyImmutableSourceObject source image with
     | Error reason -> Assert.Contains(expected,reason)
     | Ok () -> failwith "Changed source ELF account acquired runtime snapshot authority"
@@ -5975,3 +5978,626 @@ let ``conditional optional callback compiles links proves ELF receipt and execut
         Assert.Equal(0, proc.ExitCode)
     finally
         if Directory.Exists directory then Directory.Delete(directory, true)
+
+// =============================================================================
+// Vertical Thread 1 Tests:
+// Part A (Farscape#213): recordToken closed-callback record token scoping
+// Part B (Composer#181 / Farscape#211): BoundaryBufferCall & Schema 53 admission
+// Part C (Farscape#204): Archive member-format inspector & ELF DT_NEEDED/.dynsym
+// =============================================================================
+
+let private buildArMember (name: string) (payload: byte array) : byte array =
+    let header = Array.create 60 (byte ' ')
+    let writeField offset maxLen (text: string) =
+        let ascii = Encoding.ASCII.GetBytes text
+        Array.Copy(ascii, 0, header, offset, min maxLen ascii.Length)
+    writeField 0 16 name
+    writeField 16 12 "0"
+    writeField 28 6 "0"
+    writeField 34 6 "0"
+    writeField 40 8 "100644"
+    writeField 48 10 (string payload.Length)
+    header[58] <- 0x60uy
+    header[59] <- 0x0Auy
+    let pad = if payload.Length % 2 = 1 then [| byte '\n' |] else [||]
+    Array.concat [ header; payload; pad ]
+
+let private buildElfRelMember () : byte array =
+    let bytes = Array.zeroCreate<byte> 64
+    bytes[0] <- 0x7Fuy
+    bytes[1] <- byte 'E'
+    bytes[2] <- byte 'L'
+    bytes[3] <- byte 'F'
+    bytes[4] <- 2uy // ELFCLASS64
+    bytes[5] <- 1uy // ELFDATA2LSB
+    bytes[6] <- 1uy // EV_CURRENT
+    bytes[16] <- 1uy // ET_REL (little-endian 1us)
+    bytes[17] <- 0uy
+    bytes
+
+let private buildBitcodeMember (wrapper: bool) : byte array =
+    let bytes = Array.zeroCreate<byte> 16
+    if wrapper then
+        bytes[0] <- 0xDEuy
+        bytes[1] <- 0xC0uy
+        bytes[2] <- 0x17uy
+        bytes[3] <- 0x0Buy
+    else
+        bytes[0] <- byte 'B'
+        bytes[1] <- byte 'C'
+        bytes[2] <- 0xC0uy
+        bytes[3] <- 0xDEuy
+    bytes
+
+[<Fact>]
+let ``archive member format inspector classifies native-objects llvm-bitcode mixed and refuses malformed archives`` () =
+    let archMagic = Encoding.ASCII.GetBytes "!<arch>\n"
+    let symtabMember = buildArMember "/" [| 0uy; 0uy; 0uy; 0uy |]
+    let elfMember = buildArMember "obj.o/" (buildElfRelMember ())
+    let bcMember = buildArMember "mod.bc/" (buildBitcodeMember false)
+    let wrapperBcMember = buildArMember "#1/8" (Array.append (Encoding.ASCII.GetBytes "long.bc\000") (buildBitcodeMember true))
+
+    let nativeArchive = Array.concat [ archMagic; symtabMember; elfMember ]
+    Assert.Equal(Ok "native-objects", BackEnd.LLVM.Codegen.inspectArchiveFormat nativeArchive)
+
+    let bitcodeArchive = Array.concat [ archMagic; symtabMember; bcMember; wrapperBcMember ]
+    Assert.Equal(Ok "llvm-bitcode", BackEnd.LLVM.Codegen.inspectArchiveFormat bitcodeArchive)
+
+    let mixedArchive = Array.concat [ archMagic; elfMember; bcMember ]
+    Assert.Equal(Ok "mixed", BackEnd.LLVM.Codegen.inspectArchiveFormat mixedArchive)
+
+    let emptyArchive = Array.concat [ archMagic; symtabMember ]
+    match BackEnd.LLVM.Codegen.inspectArchiveFormat emptyArchive with
+    | Error reason -> Assert.Contains("contains no object or bitcode members", reason)
+    | Ok other -> failwithf "Empty archive was classified as %s" other
+
+    let unknownMemberArchive = Array.concat [ archMagic; buildArMember "bad.o/" [| 1uy; 2uy; 3uy; 4uy; 5uy; 6uy; 7uy; 8uy |] ]
+    match BackEnd.LLVM.Codegen.inspectArchiveFormat unknownMemberArchive with
+    | Error reason -> Assert.Contains("unsupported archive member", reason)
+    | Ok other -> failwithf "Unknown member archive was classified as %s" other
+
+    match BackEnd.LLVM.Codegen.inspectArchiveFormat (Encoding.ASCII.GetBytes "not-an-archive") with
+    | Error reason -> Assert.Contains("not a regular static archive", reason)
+    | Ok other -> failwithf "Non-archive bytes were classified as %s" other
+
+[<Fact>]
+let ``ELF observer extracts DT_NEEDED dynamic symbols and static symbols while refusing malformed dynamic tables`` () =
+    let directory = temporary "elf-dynamic-observer"
+    try
+        // Build a synthetic valid AMD64 ELF64 image with .shstrtab, .text (allocated LOAD), .dynstr, .dynamic, .dynsym, and .symtab
+        let shstrtab = Encoding.UTF8.GetBytes "\000.shstrtab\000.text\000.dynstr\000.dynamic\000.dynsym\000.symtab\000"
+        let dynstr = Encoding.UTF8.GetBytes "\000libc.so.6\000libm.so.6\000puts\000local_helper\000"
+        let textBytes = [| 0xC3uy; 0x90uy |]
+        let writeU16 (buf: byte array) at (v: uint16) =
+            buf[at] <- byte (v &&& 0xFFus)
+            buf[at + 1] <- byte (v >>> 8)
+        let writeU32 (buf: byte array) at (v: uint32) =
+            for i in 0 .. 3 do buf[at + i] <- byte ((v >>> (8 * i)) &&& 0xFFu)
+        let writeU64 (buf: byte array) at (v: uint64) =
+            for i in 0 .. 7 do buf[at + i] <- byte ((v >>> (8 * i)) &&& 0xFFUL)
+
+        // Dynamic table: DT_NEEDED(1) -> "libc.so.6" (offset 1), DT_NEEDED(1) -> "libm.so.6" (offset 11), DT_NULL(0)
+        let dynamicBytes = Array.zeroCreate<byte> (3 * 16)
+        writeU64 dynamicBytes 0 1UL
+        writeU64 dynamicBytes 8 1UL
+        writeU64 dynamicBytes 16 1UL
+        writeU64 dynamicBytes 24 11UL
+        writeU64 dynamicBytes 32 0UL
+        writeU64 dynamicBytes 40 0UL
+
+        // .dynsym: 2 entries (null + "puts" at offset 21, STB_GLOBAL=1, STT_FUNC=2 -> info = 0x12)
+        let dynsymBytes = Array.zeroCreate<byte> (2 * 24)
+        writeU32 dynsymBytes 24 21u
+        dynsymBytes[28] <- 0x12uy
+        dynsymBytes[29] <- 0uy
+        writeU16 dynsymBytes 30 0us
+        writeU64 dynsymBytes 32 0UL
+        writeU64 dynsymBytes 40 0UL
+
+        // .symtab: 2 entries (null + "local_helper" at offset 26, STB_LOCAL=0, STT_FUNC=2 -> info = 0x02, section 2)
+        let symtabBytes = Array.zeroCreate<byte> (2 * 24)
+        writeU32 symtabBytes 24 26u
+        symtabBytes[28] <- 0x02uy
+        symtabBytes[29] <- 0uy
+        writeU16 symtabBytes 30 2us
+        writeU64 symtabBytes 32 0x1000UL
+        writeU64 symtabBytes 40 2UL
+
+        // Layout:
+        // 0..63: ELF64 header
+        // 64..119: 1 Program Header (56 bytes)
+        // 120..121: .text (2 bytes)
+        // 128..177: .shstrtab
+        // 184..222: .dynstr
+        // 224..271: .dynamic (48 bytes)
+        // 272..319: .dynsym (48 bytes)
+        // 320..367: .symtab (48 bytes)
+        // 368..368 + 7*64 - 1: 7 Section Headers
+        let shoff = 368
+        let totalSize = shoff + 7 * 64
+        let elf = Array.zeroCreate<byte> totalSize
+        elf[0] <- 0x7Fuy; elf[1] <- byte 'E'; elf[2] <- byte 'L'; elf[3] <- byte 'F'
+        elf[4] <- 2uy; elf[5] <- 1uy; elf[6] <- 1uy
+        writeU16 elf 16 3us // ET_DYN
+        writeU16 elf 18 62us // EM_X86_64
+        writeU32 elf 20 1u
+        writeU64 elf 32 64UL // e_phoff
+        writeU64 elf 40 (uint64 shoff) // e_shoff
+        writeU16 elf 54 56us // e_phentsize
+        writeU16 elf 56 1us // e_phnum
+        writeU16 elf 58 64us // e_shentsize
+        writeU16 elf 60 7us // e_shnum
+        writeU16 elf 62 1us // e_shstrndx
+
+        // Program header 0: PT_LOAD (1) covering .text at file offset 120, vaddr 0x1000, size 2
+        writeU32 elf 64 1u // PT_LOAD
+        writeU32 elf 68 5u // PF_R | PF_X
+        writeU64 elf 72 120UL // p_offset
+        writeU64 elf 80 0x1000UL // p_vaddr
+        writeU64 elf 88 0x1000UL // p_paddr
+        writeU64 elf 96 2UL // p_filesz
+        writeU64 elf 104 2UL // p_memsz
+        writeU64 elf 112 4096UL // p_align
+
+        Array.Copy(textBytes, 0, elf, 120, textBytes.Length)
+        Array.Copy(shstrtab, 0, elf, 128, shstrtab.Length)
+        Array.Copy(dynstr, 0, elf, 184, dynstr.Length)
+        Array.Copy(dynamicBytes, 0, elf, 224, dynamicBytes.Length)
+        Array.Copy(dynsymBytes, 0, elf, 272, dynsymBytes.Length)
+        Array.Copy(symtabBytes, 0, elf, 320, symtabBytes.Length)
+
+        let writeShdr idx nameOff kind flags addr offset size link entsize =
+            let at = shoff + idx * 64
+            writeU32 elf at (uint32 nameOff)
+            writeU32 elf (at + 4) (uint32 kind)
+            writeU64 elf (at + 8) flags
+            writeU64 elf (at + 16) addr
+            writeU64 elf (at + 24) (uint64 offset)
+            writeU64 elf (at + 32) (uint64 size)
+            writeU32 elf (at + 40) (uint32 link)
+            writeU64 elf (at + 56) (uint64 entsize)
+
+        // 0: SHT_NULL
+        // 1: .shstrtab (nameOff=1, SHT_STRTAB=3)
+        writeShdr 1 1 3 0UL 0UL 128 shstrtab.Length 0 0
+        // 2: .text (nameOff=11, SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+        writeShdr 2 11 1 6UL 0x1000UL 120 textBytes.Length 0 0
+        // 3: .dynstr (nameOff=17, SHT_STRTAB=3)
+        writeShdr 3 17 3 0UL 0UL 184 dynstr.Length 0 0
+        // 4: .dynamic (nameOff=25, SHT_DYNAMIC=6, link=3, entsize=16)
+        writeShdr 4 25 6 0UL 0UL 224 dynamicBytes.Length 3 16
+        // 5: .dynsym (nameOff=34, SHT_DYNSYM=11, link=3, entsize=24)
+        writeShdr 5 34 11 0UL 0UL 272 dynsymBytes.Length 3 24
+        // 6: .symtab (nameOff=42, SHT_SYMTAB=2, link=3, entsize=24)
+        writeShdr 6 42 2 0UL 0UL 320 symtabBytes.Length 3 24
+
+        let elfPath = Path.Combine(directory, "sample.elf")
+        File.WriteAllBytes(elfPath, elf)
+        let observed = observe elfPath None |> good
+        Assert.Equal<string list>([ "libc.so.6"; "libm.so.6" ], observed.Needed)
+        let putsSym = observed.Dynamic |> List.filter (fun row -> row.Name = "puts") |> Assert.Single
+        Assert.True putsSym.IsDynamic
+        Assert.Equal(1uy, putsSym.Binding)
+        Assert.Equal(2uy, putsSym.Kind)
+        let helperSym = observed.Symbols |> List.filter (fun row -> row.Name = "local_helper") |> Assert.Single
+        Assert.False helperSym.IsDynamic
+        Assert.Equal(0uy, helperSym.Binding)
+        Assert.Equal(2uy, helperSym.Kind)
+        Assert.Equal(4096I, helperSym.Value)
+
+        // Negative control: corrupt .dynamic sh_entsize to 8 (< 16)
+        let badElf = Array.copy elf
+        writeU64 badElf (shoff + 4 * 64 + 56) 8UL
+        let badPath = Path.Combine(directory, "bad.elf")
+        File.WriteAllBytes(badPath, badElf)
+        match observe badPath None with
+        | Error reason -> Assert.Contains("Invalid ELF dynamic table", reason)
+        | Ok _ -> failwith "Malformed SHT_DYNAMIC table was accepted"
+    finally
+        if Directory.Exists directory then Directory.Delete(directory, true)
+
+[<Fact>]
+let ``closed callback recordToken admits two closed callback record constructions in one caller with comparisons and refuses extra uses`` () =
+    let source = """module TwoClosedCallbacksRecordToken
+type Signedness = Signed | Unsigned
+type TypeRef = Integer of Signedness * int | Void | Entry of string
+type PassBy = | Value
+type CallConv = | CDecl
+type Transfer = | Undeclared
+type ParameterInfo = { Name: string; Type: TypeRef; PassBy: PassBy }
+type FunctionDescriptor = { CName: string; Parameters: ParameterInfo array; ReturnType: TypeRef; CallingConvention: CallConv; OwnershipTransfer: Transfer }
+type CallbackDescriptor = { Record: string; Field: string; Signature: FunctionDescriptor }
+type EntrySignature = { Parameters: ParameterInfo array; ReturnType: TypeRef; CallingConvention: CallConv }
+type ExternalExecutionHypothesis = { Identity: string; Version: string; Source: string }
+type ScopedCallbackDescriptor = { Binding: string; Parameter: string }
+type CallbackInvocationContract = { Binding: string; Parameter: int; Signature: EntrySignature; Hypothesis: ExternalExecutionHypothesis; Scope: string }
+type CbEntry1 = { Invoke1: FnPtr<int -> int> }
+type CbEntry2 = { Invoke2: FnPtr<int -> int> }
+let CbEntry1Descriptor: Expr<CallbackDescriptor> =
+    <@ { CallbackDescriptor.Record = "CbEntry1"
+         Field = "Invoke1"
+         Signature =
+           { FunctionDescriptor.CName = "TwoClosedCallbacksRecordToken::CbEntry1"
+             Parameters = [| { ParameterInfo.Name = "arg0"; Type = Integer (Signed, 64); PassBy = Value } |]
+             ReturnType = Integer (Signed, 64)
+             CallingConvention = CDecl
+             OwnershipTransfer = Undeclared } } @>
+let CbEntry2Descriptor: Expr<CallbackDescriptor> =
+    <@ { CallbackDescriptor.Record = "CbEntry2"
+         Field = "Invoke2"
+         Signature =
+           { FunctionDescriptor.CName = "TwoClosedCallbacksRecordToken::CbEntry2"
+             Parameters = [| { ParameterInfo.Name = "arg0"; Type = Integer (Signed, 64); PassBy = Value } |]
+             ReturnType = Integer (Signed, 64)
+             CallingConvention = CDecl
+             OwnershipTransfer = Undeclared } } @>
+[<FidelityExtern("c", "consume_callback_1")>]
+let private raw_receive1 (callback: FnPtr<int -> int>) : unit = NativeDefault.zeroed ()
+let raw_receive1Descriptor: Expr<FunctionDescriptor> =
+    <@ { FunctionDescriptor.CName = "consume_callback_1"
+         Parameters = [| { ParameterInfo.Name = "callback"; Type = Entry "TwoClosedCallbacksRecordToken.invocation1"; PassBy = Value } |]
+         ReturnType = Void
+         CallingConvention = CDecl
+         OwnershipTransfer = Undeclared } @>
+let scope1: Expr<ScopedCallbackDescriptor> =
+    <@ { ScopedCallbackDescriptor.Binding = "TwoClosedCallbacksRecordToken.raw_receive1"; Parameter = "callback" } @>
+let invocation1: Expr<CallbackInvocationContract> =
+    <@ { CallbackInvocationContract.Binding = "TwoClosedCallbacksRecordToken.raw_receive1"
+         Parameter = 0
+         Signature =
+           { EntrySignature.Parameters = [| { ParameterInfo.Name = "arg0"; Type = Integer (Signed, 64); PassBy = Value } |]
+             ReturnType = Integer (Signed, 64)
+             CallingConvention = CDecl }
+         Hypothesis = { ExternalExecutionHypothesis.Identity = "receiving-test-1"; Version = "v1"; Source = "declared-source-fixture" }
+         Scope = "TwoClosedCallbacksRecordToken.scope1" } @>
+[<FidelityExtern("c", "consume_callback_2")>]
+let private raw_receive2 (callback: FnPtr<int -> int>) : unit = NativeDefault.zeroed ()
+let raw_receive2Descriptor: Expr<FunctionDescriptor> =
+    <@ { FunctionDescriptor.CName = "consume_callback_2"
+         Parameters = [| { ParameterInfo.Name = "callback"; Type = Entry "TwoClosedCallbacksRecordToken.invocation2"; PassBy = Value } |]
+         ReturnType = Void
+         CallingConvention = CDecl
+         OwnershipTransfer = Undeclared } @>
+let scope2: Expr<ScopedCallbackDescriptor> =
+    <@ { ScopedCallbackDescriptor.Binding = "TwoClosedCallbacksRecordToken.raw_receive2"; Parameter = "callback" } @>
+let invocation2: Expr<CallbackInvocationContract> =
+    <@ { CallbackInvocationContract.Binding = "TwoClosedCallbacksRecordToken.raw_receive2"
+         Parameter = 0
+         Signature =
+           { EntrySignature.Parameters = [| { ParameterInfo.Name = "arg0"; Type = Integer (Signed, 64); PassBy = Value } |]
+             ReturnType = Integer (Signed, 64)
+             CallingConvention = CDecl }
+         Hypothesis = { ExternalExecutionHypothesis.Identity = "receiving-test-2"; Version = "v1"; Source = "declared-source-fixture" }
+         Scope = "TwoClosedCallbacksRecordToken.scope2" } @>
+let receive1 (cb: CbEntry1) : unit = raw_receive1 cb.Invoke1
+let receive2 (cb: CbEntry2) : unit = raw_receive2 cb.Invoke2
+let callback1 (x: int) = x + 1
+let callback2 (x: int) = x + 2
+[<EntryPoint>]
+let main _ =
+    receive1 { Invoke1 = FnPtr.ofFunction callback1 }
+    receive2 { Invoke2 = FnPtr.ofFunction callback2 }
+    let flag = 1
+    if flag = 1 then 0 else 1
+"""
+    let checkedSource = MemoryWitnessTests.checkMemoryWriteProgramWithSources [] source "two-closed-callbacks.clef"
+    let errors =
+        checkedSource.Diagnostics
+        |> List.filter (fun diagnostic ->
+            Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity diagnostic =
+                Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
+    Assert.Empty errors
+    let revision = Fixtures.publish checkedSource.Graph
+    Assert.Empty(Fidelity.PSG.Integrity.check revision)
+    let input, _ = witnessOptional revision
+    let callbacks = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks input
+    Assert.Equal(2, callbacks.Length)
+    let memOps = callbacks |> List.collect BackEnd.LLVM.EnvironmentArtifacts.closedCallbackMemory
+    Assert.Equal(2, memOps.Length)
+    BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+
+    // Exact-message negative test (#416 B1): extra use of the first record token SSA in the caller is refused
+    let firstToken =
+        input.Operations
+        |> OperationStructure.flatten
+        |> List.choose (function
+            | MLIROp.MemRefOp(MemRefOp.AllocStatic(ssa, (TMemRefStatic(0, TInt(IntWidth 8)) as ty), _)) -> Some { SSA = ssa; Type = ty }
+            | _ -> None)
+        |> List.head
+    let rec injectExtraUse op =
+        match op with
+        | MLIROp.FuncOp(FuncDef(name, ps, rs, body, vis)) ->
+            let hasToken = body |> List.exists (function MLIROp.MemRefOp(MemRefOp.AllocStatic(ssa, _, _)) -> ssa = firstToken.SSA | _ -> false)
+            let body' = if hasToken then body @ [ MLIROp.FuncOp(FuncCall([], "unaccounted-record-token-use", [ firstToken ])) ] else List.map injectExtraUse body
+            MLIROp.FuncOp(FuncDef(name, ps, rs, body', vis))
+        | MLIROp.NoUnwindFunction(FuncDef(name, ps, rs, body, vis)) ->
+            let hasToken = body |> List.exists (function MLIROp.MemRefOp(MemRefOp.AllocStatic(ssa, _, _)) -> ssa = firstToken.SSA | _ -> false)
+            let body' = if hasToken then body @ [ MLIROp.FuncOp(FuncCall([], "unaccounted-record-token-use", [ firstToken ])) ] else List.map injectExtraUse body
+            MLIROp.NoUnwindFunction(FuncDef(name, ps, rs, body', vis))
+        | other -> other
+    let catalog = input.Catalog.Value
+    let units =
+        catalog.Units
+        |> List.map (fun u ->
+            { u with Definitions = u.Definitions |> List.map (fun d -> { d with Operation = injectExtraUse d.Operation }) })
+    let extraUseInput =
+        { input with
+            Operations = List.map injectExtraUse input.Operations
+            Catalog = Some { catalog with Units = units } }
+    let ex = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks extraUseInput |> ignore)
+    Assert.Equal("Environment artifact correspondence: Closed callback record token has an extra or unsupported typed use or escape.", ex.Message)
+
+[<Fact>]
+let ``boundaryBufferRenderer and prepareBoundaryBuffers admit ReadOnlyBytes BorrowedBytes and BufferAbsence while refusing mismatched claims`` () =
+    let descriptorsSource = """module BAREWire.Descriptors
+type Signedness = Signed | Unsigned
+type TypeRef = Integer of Signedness * int | Float of int | Pointer of int | Bool | Void | Named of string | Entry of string
+type PassBy = Value | Reference | ReadOnlyReference
+type ParameterInfo = { Name: string; Type: TypeRef; PassBy: PassBy }
+type CallConv = CDecl | StdCall | FastCall | ThisCall | VectorCall
+type FunctionDescriptor = { CName: string; Parameters: ParameterInfo array; ReturnType: TypeRef; CallingConvention: CallConv }
+type ExternalExecutionHypothesis = { Identity: string; Version: string; Source: string }
+type OwnerReleaseTarget = { Binding: string; Parameter: int }
+type RetentionRelease = Redefinition of int array | OwnerRelease of OwnerReleaseTarget
+type BufferRetention = DuringCall | UntilRelease of RetentionRelease array
+type ReadOnlyBufferExtent = ExplicitCount of int | FixedBytes of int | NulTerminated
+type BorrowedContent = RawBytes | Utf8Text
+type ReadOnlyBufferDescriptor = { Binding: string; Parameter: int; Extent: ReadOnlyBufferExtent; Content: BorrowedContent; Retention: BufferRetention; Hypothesis: ExternalExecutionHypothesis }
+type BorrowedExtent = NulTerminated | CompanionCall of string * int array
+type BorrowInvalidation = AnyOwnerCall | OwnerCall of OwnerReleaseTarget
+type BorrowedResultViewDescriptor = { Binding: string; Owner: int; Content: BorrowedContent; Extent: BorrowedExtent; InvalidatedBy: BorrowInvalidation array; Hypothesis: ExternalExecutionHypothesis }
+type BufferAbsenceContract = { Binding: string; Parameter: int; Hypothesis: ExternalExecutionHypothesis }
+"""
+    let programSource = """module BoundaryBufferFixture
+open BAREWire.Descriptors
+
+[<FidelityExtern("c", "inspect_buffer")>]
+let inspect_buffer (buf: string) (n: int) (optBuf: string option) : string option = failwith "extern"
+
+let inspect_bufferDescriptor =
+    <@
+        { CName = "inspect_buffer"
+          Parameters =
+            [| { Name = "buf"; Type = Pointer 64; PassBy = Value }
+               { Name = "n"; Type = Integer(Signed, 64); PassBy = Value }
+               { Name = "optBuf"; Type = Pointer 64; PassBy = Value } |]
+          ReturnType = Pointer 64
+          CallingConvention = CDecl }
+    @>
+
+let inspectReadOnly0 =
+    <@
+        { Binding = "BoundaryBufferFixture.inspect_buffer"
+          Parameter = 0
+          Extent = ExplicitCount 1
+          Content = Utf8Text
+          Retention = DuringCall
+          Hypothesis = { Identity = "fixture.inspect.readonly0"; Version = "v1"; Source = "boundary-buffer.clef" } }
+    @>
+
+let inspectReadOnly2 =
+    <@
+        { Binding = "BoundaryBufferFixture.inspect_buffer"
+          Parameter = 2
+          Extent = ExplicitCount 1
+          Content = Utf8Text
+          Retention = DuringCall
+          Hypothesis = { Identity = "fixture.inspect.readonly2"; Version = "v1"; Source = "boundary-buffer.clef" } }
+    @>
+
+let inspectAbsence2 =
+    <@
+        { Binding = "BoundaryBufferFixture.inspect_buffer"
+          Parameter = 2
+          Hypothesis = { Identity = "fixture.inspect.absence2"; Version = "v1"; Source = "boundary-buffer.clef" } }
+    @>
+
+let inspectBorrowedView =
+    <@
+        { Binding = "BoundaryBufferFixture.inspect_buffer"
+          Owner = 1
+          Content = Utf8Text
+          Extent = NulTerminated
+          InvalidatedBy = [| AnyOwnerCall |]
+          Hypothesis = { Identity = "fixture.inspect.borrowed"; Version = "v1"; Source = "boundary-buffer.clef" } }
+    @>
+
+[<FidelityExtern("c", "touch_module")>]
+let touch_module (x: int) : int = failwith "extern"
+
+let touch_moduleDescriptor =
+    <@
+        { CName = "touch_module"
+          Parameters = [| { Name = "x"; Type = Integer(Signed, 64); PassBy = Value } |]
+          ReturnType = Integer(Signed, 64)
+          CallingConvention = CDecl }
+    @>
+
+[<EntryPoint>]
+let main _ =
+    let n = 5
+    let _ = inspect_buffer "hello" n (Some "world")
+    touch_module n
+"""
+    let checkedSource =
+        MemoryWitnessTests.checkMemoryWriteProgramWithSources
+            [ descriptorsSource, "descriptors.clef" ]
+            programSource
+            "boundary-buffer.clef"
+    let errors =
+        checkedSource.Diagnostics
+        |> List.filter (fun d ->
+            Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity d =
+                Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
+    Assert.True(errors.IsEmpty, errors |> List.map (fun d -> d.Code + ": " + d.Message) |> String.concat "; ")
+    let revision = Fixtures.publish checkedSource.Graph
+    Assert.Empty(Fidelity.PSG.Integrity.check revision)
+    let input, _ = witnessOptional revision
+    let catalog = input.Catalog.Value
+    BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
+    let bbPlan = BackEnd.LLVM.EnvironmentArtifacts.prepareBoundaryBuffers input |> Option.get
+    let claims = BackEnd.LLVM.EnvironmentArtifacts.boundaryBufferClaims bbPlan
+    let absClaims = BackEnd.LLVM.EnvironmentArtifacts.boundaryBufferAbsenceClaims bbPlan
+    Assert.NotEmpty(claims)
+    Assert.NotEmpty(absClaims)
+
+    let rec collectOps op =
+        match op with
+        | MLIROp.FuncOp(FuncDef(_, _, _, body, _))
+        | MLIROp.NoUnwindFunction(FuncDef(_, _, _, body, _))
+        | MLIROp.Block(_, body)
+        | MLIROp.Region body -> op :: (body |> List.collect collectOps)
+        | MLIROp.SCFOp(SCFOp.If(_, t, e, _)) -> op :: ((t @ Option.defaultValue [] e) |> List.collect collectOps)
+        | MLIROp.SCFOp(SCFOp.While(b, a)) -> op :: ((b @ a) |> List.collect collectOps)
+        | MLIROp.SCFOp(SCFOp.For(_, _, _, _, b)) -> op :: (b |> List.collect collectOps)
+        | _ -> [ op ]
+    let allOps = input.Operations |> List.collect collectOps
+    let declOp =
+        allOps
+        |> List.find (function
+            | MLIROp.FuncOp(BoundaryFuncDecl(imp, _, _)) when imp.Symbol = "inspect_buffer" -> true
+            | _ -> false)
+    let bbCallOp =
+        allOps
+        |> List.find (function
+            | MLIROp.BoundaryBufferCall _ -> true
+            | _ -> false)
+    let targetFuncName =
+        input.Operations
+        |> List.choose (function
+            | MLIROp.FuncOp(FuncDef(name, _, _, body, _))
+            | MLIROp.NoUnwindFunction(FuncDef(name, _, _, body, _))
+                when body |> List.collect collectOps |> List.exists (function MLIROp.BoundaryBufferCall _ -> true | _ -> false) ->
+                Some name
+            | _ -> None)
+        |> List.head
+
+    let target = context "unused"
+    let renderedDecl = BackEnd.LLVM.Lowering.boundaryBufferRenderer target input declOp
+    let renderedCall = BackEnd.LLVM.Lowering.boundaryBufferRenderer target input bbCallOp
+    Assert.Contains("llvm.func @inspect_buffer(!llvm.ptr, i64, !llvm.ptr) -> !llvm.ptr", renderedDecl)
+    Assert.Contains("llvm.call @inspect_buffer", renderedCall)
+    Assert.Contains("llvm.icmp \"ne\"", renderedCall)
+    Assert.Contains("scf.if", renderedCall)
+    Assert.Contains("scf.while", renderedCall)
+    Assert.Contains("builtin.unrealized_conversion_cast", renderedCall)
+
+    let renderedModule = BackEnd.LLVM.Lowering.renderTargetModule target input input.Operations |> good
+    let tmpDir = Path.Combine(Path.GetTempPath(), "composer-bb-test-" + Guid.NewGuid().ToString("N"))
+    Directory.CreateDirectory(tmpDir) |> ignore
+    try
+        let mlirPath = Path.Combine(tmpDir, "module.mlir")
+        let llPath = Path.Combine(tmpDir, "lowered.ll")
+        let bcPath = Path.Combine(tmpDir, "lowered.bc")
+        File.WriteAllText(mlirPath, renderedModule)
+        BackEnd.LLVM.Lowering.lowerToLLVM mlirPath llPath "x86_64-unknown-linux-gnu" (Some 64) |> good
+        let runTool tool args =
+            let psi =
+                System.Diagnostics.ProcessStartInfo(
+                    tool,
+                    String.concat " " args,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true)
+            use p = System.Diagnostics.Process.Start(psi)
+            let err = p.StandardError.ReadToEnd()
+            p.WaitForExit()
+            if p.ExitCode <> 0 then failwithf "%s failed (%d): %s" tool p.ExitCode err
+        runTool "opt" [ "-mtriple=x86_64-unknown-linux-gnu"; "-passes=no-op-module"; llPath; "-o"; bcPath ]
+        let bbEvidence = BackEnd.LLVM.EnvironmentArtifacts.verifyBoundaryBufferBitcode bcPath bbPlan |> good
+        let callEv = Assert.Single bbEvidence.Calls
+        Assert.Equal("inspect_buffer", callEv.Symbol)
+        let bvUse = revision.Emission.Boundary.BorrowedResultViewUses |> Map.toList |> List.head |> snd
+        let bvScopeOb = revision.CurrentClaims[bvUse.ScopeProof]
+        Assert.Equal(Some bvScopeOb.Id, callEv.BorrowedResultView)
+        Assert.Equal(2, callEv.ReadOnlyBuffers.Length)
+        let absEv = Assert.Single callEv.BufferAbsences
+        Assert.Equal(1, absEv.CaseOrdinal)
+        Assert.False(absEv.IsNull)
+
+        // Negative control on bitcode: stripping the null-pointer icmp causes verifyBoundaryBufferBitcode to refuse
+        let llText = File.ReadAllText(llPath)
+        let mutatedLlText = System.Text.RegularExpressions.Regex.Replace(llText, @"icmp ne ptr %[^,]+, null", "icmp ne i64 1, 0")
+        let badLlPath = Path.Combine(tmpDir, "bad.ll")
+        let badBcPath = Path.Combine(tmpDir, "bad.bc")
+        File.WriteAllText(badLlPath, mutatedLlText)
+        runTool "opt" [ "-mtriple=x86_64-unknown-linux-gnu"; "-passes=no-op-module"; badLlPath; "-o"; badBcPath ]
+        match BackEnd.LLVM.EnvironmentArtifacts.verifyBoundaryBufferBitcode badBcPath bbPlan with
+        | Error msg -> Assert.Contains("Boundary borrowed result view lacks its lowered null guard or NUL-terminated byte scan load.", msg)
+        | Ok _ -> failwith "Expected verifyBoundaryBufferBitcode to reject missing null guard"
+    finally
+        if Directory.Exists(tmpDir) then Directory.Delete(tmpDir, true)
+
+    // Negative control: injecting an unwitnessed MemRefOp.Alloca into targetFuncName is rejected by ArtifactProof.prepare
+    let forgedAlloca = MLIROp.MemRefOp(MemRefOp.Alloca(V(500099, 0), TMemRefStatic(8, TInt(IntWidth 8)), None))
+    let rec injectForgedAlloca op =
+        match op with
+        | MLIROp.FuncOp(FuncDef(name, ps, rs, body, vis)) when name = targetFuncName ->
+            MLIROp.FuncOp(FuncDef(name, ps, rs, forgedAlloca :: body, vis))
+        | MLIROp.NoUnwindFunction(FuncDef(name, ps, rs, body, vis)) when name = targetFuncName ->
+            MLIROp.NoUnwindFunction(FuncDef(name, ps, rs, forgedAlloca :: body, vis))
+        | other -> other
+    let forgedOps = input.Operations |> List.map injectForgedAlloca
+    let forgedUnits =
+        catalog.Units
+        |> List.map (fun u ->
+            { u with
+                Operations = u.Operations |> List.map injectForgedAlloca
+                Definitions = u.Definitions |> List.map (fun d -> { d with Operation = injectForgedAlloca d.Operation }) })
+    let forgedRegions =
+        catalog.Regions
+        |> List.map (fun r ->
+            { r with
+                Operations = r.Operations |> List.map injectForgedAlloca
+                Definitions = r.Definitions |> List.map (fun d -> { d with Operation = injectForgedAlloca d.Operation }) })
+    let forgedCatalog = { catalog with Units = forgedUnits; Regions = forgedRegions }
+    let forgedInput = { input with Operations = forgedOps; Catalog = Some forgedCatalog }
+    match BackEnd.LLVM.ArtifactProof.prepare forgedInput with
+    | Error msg -> Assert.Contains("Unsupported required artifact typed memory operation", msg)
+    | Ok _ -> failwith "Expected ArtifactProof.prepare to reject unwitnessed MemRefOp.Alloca"
+
+    // Negative control: CompanionCall borrowed extent is refused fail-closed in boundaryBufferRenderer
+    let boundary = revision.Emission.Boundary
+    let bvDeclId, bvDecl = boundary.BorrowedResultViewDeclarations |> Map.toList |> List.head
+    let callSiteId, bvUse = boundary.BorrowedResultViewUses |> Map.toList |> List.head
+    let compBvDecl =
+        { bvDecl with
+            Contract =
+                { bvDecl.Contract with
+                    Extent = BAREWire.Descriptors.BorrowedExtent.CompanionCall("get_len", [| 0 |]) } }
+    let compBvUse =
+        { bvUse with
+            CompanionCall = Some callSiteId
+            CompanionArguments = [ bvUse.Owner ] }
+    let compBoundary =
+        { boundary with
+            BorrowedResultViewDeclarations = Map.ofList [ bvDeclId, compBvDecl ]
+            BorrowedResultViewUses = Map.ofList [ callSiteId, compBvUse ] }
+    let compRev = { revision with Emission = { revision.Emission with Boundary = compBoundary } }
+    let compInput =
+        { input with
+            Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness compRev } }
+    let compEx = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.Lowering.boundaryBufferRenderer target compInput bbCallOp |> ignore)
+    Assert.Contains("companion-call borrowed result view formation requires source-published placement", compEx.Message)
+
+    // Negative control: corrupting the settled union layout in Numeric.Layouts is refused fail-closed in boundaryBufferRenderer
+    let siteTypeId = revision.Emission.Numeric.SourceTypes[callSiteId]
+    let badLayouts = revision.Emission.Numeric.Layouts.Add(siteTypeId, Fidelity.PSG.SettledLayout.Union([ ("None", None) ], Some 8, Some 48, Some 8))
+    let badLayoutRev =
+        { revision with
+            Emission =
+                { revision.Emission with
+                    Numeric = { revision.Emission.Numeric with Layouts = badLayouts } } }
+    let badLayoutInput =
+        { input with
+            Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness badLayoutRev } }
+    let layoutEx = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.Lowering.boundaryBufferRenderer target badLayoutInput bbCallOp |> ignore)
+    Assert.Contains("borrowed result view static option union carrier lacks a settled two-case union layout", layoutEx.Message)
+
+    // Negative control: withdrawing the borrowed result view's ScopeProof from CurrentClaims causes prepareBoundaryBuffers to fail
+    let missingClaimRev = { revision with CurrentClaims = revision.CurrentClaims.Remove bvUse.ScopeProof }
+    let missingClaimInput =
+        { input with
+            Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness missingClaimRev } }
+    let ex = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareBoundaryBuffers missingClaimInput |> ignore)
+    Assert.Contains("Borrowed result view at boundary call", ex.Message)

@@ -779,7 +779,7 @@ let ``dynamic snapshot compares high octet counts at their declared native width
     Assert.Contains(incoming, fun row -> row.Value = BackEnd.LLVM.EnvironmentLLVM.Integer(8, -56L))
     let artifactPlan = BackEnd.LLVM.ArtifactProof.prepare input |> good
     let image: BackEnd.LLVM.ArtifactProof.ObservedImage =
-        { Sha256 = "dynamic-high-render-only"; Sections = []; Loads = []; Pool = None }
+        { Sha256 = "dynamic-high-render-only"; Sections = []; Loads = []; Pool = None; Needed = []; Dynamic = []; Symbols = [] }
     let proof, _ = BackEnd.LLVM.ArtifactProof.render "ELF" artifactPlan image [] None (Some evidence)
     Assert.Contains("snapshot_conditional_copy_bounds", proof)
     BackEnd.LLVM.ArtifactProof.checkWith "rocq" (Path.Combine(directory, "dynamic-conditional-render")) proof |> good |> ignore
@@ -804,7 +804,7 @@ let ``dynamic zero snapshot retains actual selected counts and independent stora
     // Actual lowered evidence and source receipts; this empty image exercises
     // only conditional arithmetic rendering, never linked ELF admission.
     let image:BackEnd.LLVM.ArtifactProof.ObservedImage =
-        {Sha256="dynamic-render-only";Sections=[];Loads=[];Pool=None}
+        {Sha256="dynamic-render-only";Sections=[];Loads=[];Pool=None;Needed=[];Dynamic=[];Symbols=[]}
     let proof, _ = BackEnd.LLVM.ArtifactProof.render "ELF" artifactPlan image [] None (Some evidence)
     Assert.Contains("snapshot_conditional_copy_bounds",proof)
     Assert.DoesNotContain("snapshot_observed_order",proof)
@@ -889,7 +889,8 @@ let ``runtime snapshot rendered actual ordinal facts pass Rocq`` () =
         { Sha256 = "synthetic-render-control"
           Sections = [{ Name = ".rodata"; Address = 4096I; Offset = 0; Bytes = source.Bytes; Flags = 2UL }]
           Loads = [{ Address = 4096I; MemorySize = bigint source.Bytes.Length; Offset = 0I; FileSize = bigint source.Bytes.Length; Flags = 4UL }]
-          Pool = Some { Symbol = source.Symbol; Section = 0; Address = 4096I; Offset = 0; Size = source.Bytes.Length } }
+          Pool = Some { Symbol = source.Symbol; Section = 0; Address = 4096I; Offset = 0; Size = source.Bytes.Length }
+          Needed = []; Dynamic = []; Symbols = [] }
     let proof, _ = BackEnd.LLVM.ArtifactProof.render "ELF" plan image [] None (Some evidence)
     BackEnd.LLVM.ArtifactProof.checkWith "rocq" (Path.Combine(directory, "actual-ordinal-render")) proof |> good |> ignore
 
