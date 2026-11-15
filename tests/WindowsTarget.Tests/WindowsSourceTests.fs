@@ -8,13 +8,19 @@ open Composer.Hosting
 open BackEnd.LLVM
 open Alex.Dialects.Core.Types
 
+let private good = function Ok value -> value | Error reason -> failwith reason
+let private refusal f =
+    match f () with
+    | Error reason -> reason
+    | Ok _ -> failwith "Expected refusal"
+
 let private scalarMutationChecks project =
     let checkedProject = FrontEnd.ProjectLoader.load project |> Result.defaultWith failwith
     let revision = Core.Witnessing.publish checkedProject.CheckResult.Graph |> Result.defaultWith failwith
     let witnessed = Core.Witnessing.witness revision Core.Types.Dialects.CPU None (Set.singleton "kernel32") None
                     |> Result.mapError _.Reason |> Result.defaultWith failwith
     let input = witnessed.Input
-    Assert.Equal(3, ScalarStorageArtifacts.prepare input |> List.length)
+    Assert.Equal(3, ScalarStorageArtifacts.prepare input |> good |> List.length)
     let functions = input.Operations |> List.choose (function FuncOp(FuncDef(name, args, results, body, attrs)) -> Some(name, args, results, body, attrs) | _ -> None)
     for name, _, _, body, _ in functions do
         for position, operation in List.indexed body do
@@ -26,8 +32,7 @@ let private scalarMutationChecks project =
                 let operations = input.Operations |> List.map (function
                     | FuncOp(FuncDef(symbol, args, results, _, attrs)) when symbol = name -> FuncOp(FuncDef(symbol, args, results, changedBody, attrs))
                     | other -> other)
-                let error = Assert.Throws<InvalidOperationException>(fun () -> ScalarStorageArtifacts.prepare {input with Operations = operations} |> ignore)
-                Assert.Contains("source operand", error.Message)
+                Assert.Contains("source operand", refusal (fun () -> ScalarStorageArtifacts.prepare {input with Operations = operations}))
             | _ -> ()
     let name, args, results, body, attrs = functions |> List.find (fun (name, _, _, _, _) -> name = "main")
     let stores = body |> List.indexed |> List.filter (fun (_, op) -> match op with MemRefOp(MemRefOp.Store _) -> true | _ -> false)
@@ -40,13 +45,11 @@ let private scalarMutationChecks project =
                 | FuncOp(FuncDef(symbol, _, _, _, _)) when symbol = name -> FuncOp(FuncDef(name, args, results, newBody, attrs))
                 | other -> other)
         {input with Operations = operations}
-    let error = Assert.Throws<InvalidOperationException>(fun () -> ScalarStorageArtifacts.prepare (altered swapped) |> ignore)
-    Assert.Contains("startup order", error.Message)
+    Assert.Contains("startup order", refusal (fun () -> ScalarStorageArtifacts.prepare (altered swapped)))
     let readAt = body |> List.findIndex (function MemRefOp(MemRefOp.Load _) -> true | _ -> false)
     let readSequence = body |> List.skip (readAt - 2) |> List.take 3
     let moved = readSequence @ (body |> List.mapi (fun index op -> index, op) |> List.filter (fun (index, _) -> index < readAt - 2 || index > readAt) |> List.map snd)
-    let error = Assert.Throws<InvalidOperationException>(fun () -> ScalarStorageArtifacts.prepare (altered moved) |> ignore)
-    Assert.Contains("precedes its initializer", error.Message)
+    Assert.Contains("precedes its initializer", refusal (fun () -> ScalarStorageArtifacts.prepare (altered moved)))
     let dependencyStart = fst stores[1] + 1
     let dependencyCount = fst stores[2] - dependencyStart
     let dependency = body |> List.skip dependencyStart |> List.take dependencyCount
@@ -58,16 +61,14 @@ let private scalarMutationChecks project =
         (body |> List.take beforeState) @ dependency @
         (body |> List.skip beforeState |> List.take (dependencyStart - beforeState)) @
         (body |> List.skip (dependencyStart + dependencyCount))
-    let error = Assert.Throws<InvalidOperationException>(fun () -> ScalarStorageArtifacts.prepare (altered reordered) |> ignore)
-    Assert.Contains("precedes its initializer", error.Message)
+    Assert.Contains("precedes its initializer", refusal (fun () -> ScalarStorageArtifacts.prepare (altered reordered)))
     let results, callee, arguments =
         body |> List.choose (function FuncOp(FuncCall(results, callee, arguments)) -> Some(results, callee, arguments) | _ -> None) |> List.exactlyOne
     let duplicate = FuncOp(FuncCall(results |> List.mapi (fun index value -> {value with SSA = V(999991, index)}),
                                    callee, arguments |> List.mapi (fun index value -> {value with SSA = Arg index})))
     let early = [ArithOp(ArithOp.ConstI(V(999990, 0), 1I, TInt(IntWidth 1)))
                  SCFOp(SCFOp.If(V(999990, 0), [duplicate; SCFOp(SCFOp.Yield [])], None, None))]
-    let error = Assert.Throws<InvalidOperationException>(fun () -> ScalarStorageArtifacts.prepare (altered (early @ body)) |> ignore)
-    Assert.Contains("exactly one direct source entry call", error.Message)
+    Assert.Contains("exactly one direct source entry call", refusal (fun () -> ScalarStorageArtifacts.prepare (altered (early @ body))))
 
 [<Fact>]
 let ``Windows source publication retains solver Rocq and native ABI gates`` () =
@@ -141,12 +142,12 @@ archives={kernel32=%s}
             let checkedArrays = FrontEnd.ProjectLoader.load project |> Result.defaultWith failwith
             let arrayRevision = Core.Witnessing.publish checkedArrays.CheckResult.Graph |> Result.defaultWith failwith
             let arrayWitness = Core.Witnessing.witness arrayRevision Core.Types.Dialects.CPU None (Set.singleton "kernel32") None |> Result.mapError _.Reason |> Result.defaultWith failwith
-            let arrayPlan = ArrayStorageArtifacts.prepare arrayWitness.Input
+            let arrayPlan = ArrayStorageArtifacts.prepare arrayWitness.Input |> good
             Assert.Equal(2, arrayPlan.Arrays.Length)
             let sections = Codegen.immutableStorage arrayWitness.Input.Operations |> WindowsStorage.immutableSections None
             let reversed = Codegen.immutableStorage arrayWitness.Input.Operations |> List.rev |> WindowsStorage.immutableSections None
             Assert.Equal<Map<string,string>>(sections,reversed)
-            Assert.Equal(2, ScalarStorageArtifacts.prepareWithViews arrayPlan.Views arrayWitness.Input |> List.length)
+            Assert.Equal(2, ScalarStorageArtifacts.prepareWithViews arrayPlan.Views arrayWitness.Input |> good |> List.length)
             let rec alterMemory change operation =
                 let map = List.map (alterMemory change)
                 match operation with
@@ -168,13 +169,13 @@ archives={kernel32=%s}
                     | MemRefOp.Dim(result,_,index,ty) -> MemRefOp.Dim(result,V(999980,0),index,ty)
                     | _ -> failwith "Unexpected array memory test inventory"
                 let operations = arrayWitness.Input.Operations |> List.map (alterMemory (fun memory -> if memory = target then changed else memory))
-                Assert.ThrowsAny<Exception>(fun () -> ArrayStorageArtifacts.prepare {arrayWitness.Input with Operations = operations} |> ignore) |> ignore
-            let descriptor = ScalarStorageArtifacts.prepareWithViews arrayPlan.Views arrayWitness.Input |> List.head
+                Assert.True(ArrayStorageArtifacts.prepare {arrayWitness.Input with Operations = operations} |> Result.isError)
+            let descriptor = ScalarStorageArtifacts.prepareWithViews arrayPlan.Views arrayWitness.Input |> good |> List.head
             let store = descriptor.Memory |> List.find (function MemRefOp.Store _ -> true | _ -> false)
             let operations = arrayWitness.Input.Operations |> List.map (alterMemory (fun memory ->
                 if memory <> store then memory else
                 match memory with MemRefOp.Store(_,pointer,indices,ty,slot) -> MemRefOp.Store(V(999981,0),pointer,indices,ty,slot) | _ -> memory))
-            Assert.ThrowsAny<Exception>(fun () -> ScalarStorageArtifacts.prepareWithViews arrayPlan.Views {arrayWitness.Input with Operations = operations} |> ignore) |> ignore
+            Assert.True(ScalarStorageArtifacts.prepareWithViews arrayPlan.Views {arrayWitness.Input with Operations = operations} |> Result.isError)
             let arrayResult = compile Map.empty
             Assert.True(arrayResult.ExitCode = 0, arrayResult.StandardOutput + arrayResult.StandardError)
             if OperatingSystem.IsWindows() then
@@ -193,7 +194,7 @@ archives={kernel32=%s}
             let mutableChecked = FrontEnd.ProjectLoader.load project |> Result.defaultWith failwith
             let mutableRevision = Core.Witnessing.publish mutableChecked.CheckResult.Graph |> Result.defaultWith failwith
             let mutableWitness = Core.Witnessing.witness mutableRevision Core.Types.Dialects.CPU None (Set.singleton "kernel32") None |> Result.mapError _.Reason |> Result.defaultWith failwith
-            let mutablePlan = ArrayStorageArtifacts.prepare mutableWitness.Input
+            let mutablePlan = ArrayStorageArtifacts.prepare mutableWitness.Input |> good
             Assert.Single(mutablePlan.StackArrays) |> ignore
             Assert.NotEmpty(mutablePlan.DynamicBounds)
             let rec alterGuard change operation =
@@ -207,11 +208,9 @@ archives={kernel32=%s}
                 | _ -> operation
             for change in [ (fun _ -> Region []); (function Assert(_,message) -> Assert(V(999979,0),message) | other -> other) ] do
                 let operations = mutableWitness.Input.Operations |> List.map (alterGuard change)
-                let error = Assert.ThrowsAny<Exception>(fun () -> ArrayStorageArtifacts.prepare {mutableWitness.Input with Operations = operations} |> ignore)
-                Assert.Contains("Missing or duplicate exact source operation",error.Message)
+                Assert.Contains("Missing or duplicate exact source operation", refusal (fun () -> ArrayStorageArtifacts.prepare {mutableWitness.Input with Operations = operations}))
             let operations = mutableWitness.Input.Operations |> List.map (alterGuard (fun guard -> SCFOp(SCFOp.If(V(999977,0),[guard],None,None))))
-            let misplaced = Assert.ThrowsAny<Exception>(fun () -> ArrayStorageArtifacts.prepare {mutableWitness.Input with Operations = operations} |> ignore)
-            Assert.Contains("same block",misplaced.Message)
+            Assert.Contains("same block", refusal (fun () -> ArrayStorageArtifacts.prepare {mutableWitness.Input with Operations = operations}))
             let rec delayGuards operation =
                 let map body =
                     let guards, rest = body |> List.map delayGuards |> List.partition (function Assert _ -> true | _ -> false)
@@ -221,8 +220,7 @@ archives={kernel32=%s}
                 | SCFOp(SCFOp.If(condition,yes,no,result)) -> SCFOp(SCFOp.If(condition,map yes,Option.map map no,result))
                 | _ -> operation
             let operations = mutableWitness.Input.Operations |> List.map delayGuards
-            let delayed = Assert.ThrowsAny<Exception>(fun () -> ArrayStorageArtifacts.prepare {mutableWitness.Input with Operations = operations} |> ignore)
-            Assert.Contains("same block",delayed.Message)
+            Assert.Contains("same block", refusal (fun () -> ArrayStorageArtifacts.prepare {mutableWitness.Input with Operations = operations}))
             for target in mutablePlan.Memory do
                 let changed = match target with
                               | MemRefOp.Alloca(result,ty,_) -> MemRefOp.Alloca(result,ty,Some 4096)
@@ -230,7 +228,7 @@ archives={kernel32=%s}
                               | other -> other
                 if changed <> target then
                     let operations = mutableWitness.Input.Operations |> List.map (alterMemory (fun memory -> if memory = target then changed else memory))
-                    Assert.ThrowsAny<Exception>(fun () -> ArrayStorageArtifacts.prepare {mutableWitness.Input with Operations = operations} |> ignore) |> ignore
+                    Assert.True(ArrayStorageArtifacts.prepare {mutableWitness.Input with Operations = operations} |> Result.isError)
             let mutableResult = compile Map.empty
             Assert.True(mutableResult.ExitCode = 0, mutableResult.StandardOutput + mutableResult.StandardError)
             if OperatingSystem.IsWindows() then
@@ -243,14 +241,14 @@ archives={kernel32=%s}
             Assert.Contains("stack_array_0_layout", mutableReceipt)
             Assert.Contains("array_dynamic_0_guard", mutableReceipt)
             let linked = EnvironmentLLVM.observe (Path.Combine(Path.GetDirectoryName mutableReceiptPath,"windows-input-0.bc")) |> Result.defaultWith failwith
-            WindowsStackStorage.verify mutableWitness.Input mutablePlan linked
+            WindowsStackStorage.verify mutableWitness.Input mutablePlan linked |> good
             for change in [ (fun (row: EnvironmentLLVM.Instruction) -> {row with Alignment = 4096})
                             (fun row -> {row with Operands = [EnvironmentLLVM.Integer(64,4096L)]})
                             (fun row -> {row with Block = 999}) ] do
                 let functions = linked.Functions |> List.map (fun fn ->
                     {fn with Instructions = fn.Instructions |> List.map (fun row -> if row.Opcode = 26 then change row else row)})
                 let changed = {linked with Functions = functions}
-                Assert.ThrowsAny<Exception>(fun () -> WindowsStackStorage.verify mutableWitness.Input mutablePlan changed) |> ignore
+                Assert.True(WindowsStackStorage.verify mutableWitness.Input mutablePlan changed |> Result.isError)
             let loopText = mutableText.Replace("values.[position] <- 300","while position < 3 do\n        values.[position] <- 300\n        position <- position + 1").Replace("if values.[position] = 300", "if values.[1] = 300")
             File.WriteAllText(source,loopText)
             let loopResult = compile Map.empty
@@ -273,7 +271,7 @@ archives={kernel32=%s}
             let localChecked = FrontEnd.ProjectLoader.load project |> Result.defaultWith failwith
             let localRevision = Core.Witnessing.publish localChecked.CheckResult.Graph |> Result.defaultWith failwith
             let localWitness = Core.Witnessing.witness localRevision Core.Types.Dialects.CPU None (Set.singleton "kernel32") None |> Result.mapError _.Reason |> Result.defaultWith failwith
-            let localCells = LocalScalarArtifacts.prepare localWitness.Input
+            let localCells = LocalScalarArtifacts.prepare localWitness.Input |> good
             Assert.Equal(2,localCells.Length)
             for cell in localCells do
                 for target in cell.Memory do
@@ -284,8 +282,7 @@ archives={kernel32=%s}
                                   | other -> other
                     let operations = localWitness.Input.Operations |> List.map (alterMemory (fun operation -> if operation=target then changed else operation))
                     Assert.NotEqual<MLIROp list>(localWitness.Input.Operations,operations)
-                    let error = Assert.ThrowsAny<Exception>(fun () -> LocalScalarArtifacts.prepare {localWitness.Input with Operations=operations} |> ignore)
-                    Assert.Contains("source operation",error.Message)
+                    Assert.Contains("source operation", refusal (fun () -> LocalScalarArtifacts.prepare {localWitness.Input with Operations=operations}))
             let localResult = compile Map.empty
             Assert.True(localResult.ExitCode = 0, localResult.StandardOutput + localResult.StandardError)
             if OperatingSystem.IsWindows() then
@@ -296,16 +293,15 @@ archives={kernel32=%s}
             Assert.Contains("stack_scalar_0_layout",File.ReadAllText localReceiptPath)
             Assert.Contains("stack_combined_0_capacity",File.ReadAllText localReceiptPath)
             let localLinked = EnvironmentLLVM.observe (Path.Combine(Path.GetDirectoryName localReceiptPath,"windows-input-0.bc")) |> Result.defaultWith failwith
-            let localArrays = ArrayStorageArtifacts.prepare localWitness.Input
-            WindowsStackStorage.verifyWithLocals localWitness.Input localArrays localCells localLinked
+            let localArrays = ArrayStorageArtifacts.prepare localWitness.Input |> good
+            WindowsStackStorage.verifyWithLocals localWitness.Input localArrays localCells localLinked |> good
             let tooSmall = {localArrays with StackArrays=localArrays.StackArrays |> List.map (fun array -> {array with Capacity=16L})}
-            let budgetFailure = Assert.ThrowsAny<Exception>(fun () -> WindowsStackStorage.verifyWithLocals localWitness.Input tooSmall (localCells |> List.map (fun cell -> {cell with Capacity=16L})) localLinked)
-            Assert.Contains("complete activation budget",budgetFailure.Message)
+            Assert.Contains("complete activation budget", refusal (fun () -> WindowsStackStorage.verifyWithLocals localWitness.Input tooSmall (localCells |> List.map (fun cell -> {cell with Capacity=16L})) localLinked))
             for change in [ (fun (row: EnvironmentLLVM.Instruction) -> {row with Alignment=4096})
                             (fun row -> {row with Operands=[EnvironmentLLVM.Integer(64,2L)]})
                             (fun row -> {row with Block=1}) ] do
                 let altered = {localLinked with Functions=localLinked.Functions |> List.map (fun fn -> {fn with Instructions=fn.Instructions |> List.map (fun row -> if row.Opcode=26 then change row else row)})}
-                Assert.ThrowsAny<Exception>(fun () -> WindowsStackStorage.verifyWithLocals localWitness.Input localArrays localCells altered) |> ignore
+                Assert.True(WindowsStackStorage.verifyWithLocals localWitness.Input localArrays localCells altered |> Result.isError)
             let scalarOnly = "module WindowsSource\nlet main () =\n    let mutable flag = false\n    let mutable value = 0\n    flag <- true\n    value <- 300\n    if flag && value = 300 then 37 else 2\n"
             let dynamicLimit = localText.Replace("let mutable total = 0","let mutable total = 0\n    let mutable limit = 2\n    limit <- 1").Replace("0 to 2","0 to limit")
             for text in [scalarOnly; dynamicLimit; localText.Replace("0 to 2","2 downto 0")] do

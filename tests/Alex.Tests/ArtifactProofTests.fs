@@ -4423,7 +4423,7 @@ let ``no pool still checks actual ELF sections while required array storage refu
     finally Directory.Delete(directory,true)
     let _,array=checkProgram "    let values = [| 7; 11 |]\n    values.[1]\n"
     prepare array |> good |> ignore
-    Assert.NotEmpty((BackEnd.LLVM.ArrayStorageArtifacts.prepare array).Arrays)
+    Assert.NotEmpty((BackEnd.LLVM.ArrayStorageArtifacts.prepare array |> good).Arrays)
     let directory = temporary "array-elf-refusal"
     try
         match BackEnd.LLVM.Pipeline.backend.Compile array (context(Path.Combine(directory,"array"))) with

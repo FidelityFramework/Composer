@@ -92,6 +92,39 @@ let ``differential region route pins exactly MLIR lowering opt and the format li
         Ok ()) |> good
 
 [<Fact>]
+let ``differential region ELF observer refuses truncated string tables with Result`` () =
+    let path = Path.Combine(Path.GetTempPath(), "composer-elf-strtab-" + Guid.NewGuid().ToString("N") + ".o")
+    try
+        // 32-bit little-endian ELF with 2 section headers (symtab at 0 linking strtab at 1) and 2 symtab entries (32 bytes),
+        // where strtab declares Offset = 200, Size = 64 beyond the 164-byte file.
+        let bytes = Array.zeroCreate<byte> 164
+        bytes[0] <- 0x7Fuy; bytes[1] <- 0x45uy; bytes[2] <- 0x4Cuy; bytes[3] <- 0x46uy
+        bytes[4] <- 1uy; bytes[5] <- 1uy
+        BitConverter.GetBytes(52u).CopyTo(bytes, 32)  // e_shoff = 52
+        BitConverter.GetBytes(40us).CopyTo(bytes, 46) // e_shentsize = 40
+        BitConverter.GetBytes(2us).CopyTo(bytes, 48)  // e_shnum = 2
+        // Section 0 (at 52): SHT_SYMTAB (kind = 2), offset = 132, size = 32, link = 1, entsize = 16
+        BitConverter.GetBytes(2u).CopyTo(bytes, 52 + 4)
+        BitConverter.GetBytes(132u).CopyTo(bytes, 52 + 16)
+        BitConverter.GetBytes(32u).CopyTo(bytes, 52 + 20)
+        BitConverter.GetBytes(1u).CopyTo(bytes, 52 + 24)
+        BitConverter.GetBytes(16u).CopyTo(bytes, 52 + 36)
+        // Section 1 (at 92): SHT_STRTAB (kind = 3), offset = 200 (past file end), size = 64
+        BitConverter.GetBytes(3u).CopyTo(bytes, 92 + 4)
+        BitConverter.GetBytes(200u).CopyTo(bytes, 92 + 16)
+        BitConverter.GetBytes(64u).CopyTo(bytes, 92 + 20)
+        // Symbol 1 (at 132 + 16 = 148): st_name = 1, st_info = 1 (STT_OBJECT), st_shndx = 1
+        BitConverter.GetBytes(1u).CopyTo(bytes, 148)
+        bytes[148 + 12] <- 1uy
+        BitConverter.GetBytes(1us).CopyTo(bytes, 148 + 14)
+        File.WriteAllBytes(path, bytes)
+        match BackEnd.LLVM.DifferentialRegions.definedSymbols path with
+        | Error reason -> Assert.Contains("Truncated ELF string table in an LTO cache entry", reason)
+        | Ok syms -> failwithf "Expected truncated ELF string table refusal, got %A" syms
+    finally
+        if File.Exists path then File.Delete path
+
+[<Fact>]
 let ``an unstarted demand acquires no native process and sealing refuses launch`` () =
     let mutable starts = 0
     let owner = ManagedTools.createWithLauncher (fun child -> Interlocked.Increment(&starts) |> ignore; child.Start())

@@ -54,13 +54,16 @@ let private implementation : BackEnd = {
             else
                 // Phase 2: LLVM IR → native binary (target bitcode + LLD)
                 ArtifactProof.publishObserved witnessed runtimeText ctx (fun observeBitcode provisional ->
-                    let pool=(Alex.Correspondence.graph witnessed.Catalog.Value.Scope).StaticStringPool
-                    timePhase ctx.Timing "BackEnd.Link" "Linking provisional native binary" (fun () ->
-                        if (TargetProfiles.windowsAmd64Console ctx).IsSome then
-                            WindowsAbi.admit witnessed ctx
-                            |> Result.bind (fun _ -> WindowsAbi.compileOwnedSource ctx.NativeTools observeBitcode llPath provisional ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool (Codegen.immutableStorage witnessed.Operations))
-                        else
-                            Codegen.compileToNativeWithOwnedSourceObserver ctx.NativeTools observeBitcode llPath provisional targetTriple ctx.DeploymentMode ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool (Codegen.immutableStorage witnessed.Operations))))
+                    match witnessed.Catalog with
+                    | None -> Error "LLVM pipeline requires a current witness catalog"
+                    | Some catalog ->
+                        let pool = (Alex.Correspondence.graph catalog.Scope).StaticStringPool
+                        timePhase ctx.Timing "BackEnd.Link" "Linking provisional native binary" (fun () ->
+                            if (TargetProfiles.windowsAmd64Console ctx).IsSome then
+                                WindowsAbi.admit witnessed ctx
+                                |> Result.bind (fun _ -> WindowsAbi.compileOwnedSource ctx.NativeTools observeBitcode llPath provisional ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool (Codegen.immutableStorage witnessed.Operations))
+                            else
+                                Codegen.compileToNativeWithOwnedSourceObserver ctx.NativeTools observeBitcode llPath provisional targetTriple ctx.DeploymentMode ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool (Codegen.immutableStorage witnessed.Operations))))
 }
 
 /// Current source/witness ownership is validated before target realization.

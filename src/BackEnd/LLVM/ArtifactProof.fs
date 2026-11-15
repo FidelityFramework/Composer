@@ -135,14 +135,6 @@ let private needOption message : 'T option -> Result<'T, RealizationError> = fun
 let private ioOp (f: unit -> 'T) : Result<'T, RealizationError> =
     try Ok (f ())
     with :? IOException | :? UnauthorizedAccessException | :? ArgumentException | :? NotSupportedException as ex -> Error ex.Message
-// Transitional bridge for helper modules tracked by Composer#188 (ArrayStorageArtifacts, LocalScalarArtifacts, ScalarStorageArtifacts, Windows*, PeArtifact).
-let private catchUnmigrated (f: unit -> 'T) : Result<'T, RealizationError> =
-    try Ok (f ())
-    with
-    | :? InvalidOperationException
-    | :? ArgumentException
-    | :? System.Collections.Generic.KeyNotFoundException
-    | :? NullReferenceException as ex -> Error ex.Message
 let private sha (bytes: byte array) = SHA256.HashData bytes |> Convert.ToHexString
 let private fileHash path = ioOp (fun () -> use stream = File.OpenRead path in SHA256.HashData stream |> Convert.ToHexString)
 let private textHash (text: string) = Encoding.UTF8.GetBytes text |> sha
@@ -582,7 +574,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 "Unsupported artifact family: checked text mixed with another memory profile"
         let! arrays =
             if snapshot.IsSome || checkedText.IsSome || writableBuffer.IsSome then Ok ArrayStorageArtifacts.empty
-            else catchUnmigrated (fun () -> ArrayStorageArtifacts.prepare input)
+            else ArrayStorageArtifacts.prepare input
         let snapshotSites = snapshot |> Option.map EnvironmentArtifacts.snapshotSites |> Option.defaultValue Set.empty
         let memorySites =
             [snapshotSites; arrays.Sites
@@ -597,10 +589,10 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         // (EnvironmentArtifacts.writableOwner); an unclaimed entry, or an owner whose
         // correspondence produced no plan, refuses the artifact.
         let cellEntries = EnvironmentArtifacts.callableCellEntries callableCells
-        let! scalars = catchUnmigrated (fun () -> ScalarStorageArtifacts.prepareWithViews arrays.Views input)
+        let! scalars = ScalarStorageArtifacts.prepareWithViews arrays.Views input
         let! locals =
             if snapshot.IsSome || checkedText.IsSome || writableBuffer.IsSome || environment.IsSome || nativeEntry.IsSome || not callableCells.IsEmpty then Ok []
-            else catchUnmigrated (fun () -> LocalScalarArtifacts.prepare input)
+            else LocalScalarArtifacts.prepare input
         let scalarClaims = scalars |> List.collect _.Claims
         let writableAdmitted (symbol, entry) =
             match EnvironmentArtifacts.writableOwner graph entry with
@@ -842,13 +834,16 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             do! require (index>=0) (sprintf "Unsupported required artifact typed memory operation: %s" (describeMemRefOp operation))
             remaining.RemoveAt index
         do! require (remaining.Count=0) "Artifact memory instruction inventory omits a source-owned pool view or write extent"
+        let! localSupportRows =
+            memory.Operations.Values |> Seq.toList |> chooseList (function
+                | MemoryWitnessOperation.LocalScalar row when not (locals |> List.exists (fun cell -> cell.Source.Site=row.Site)) ->
+                    result {
+                        let! allocOp = LocalScalarArtifacts.allocation row
+                        return if expectedMemory.Contains allocOp then Some row else None
+                    }
+                | _ -> Ok None)
         let! localSupportClaims =
-            catchUnmigrated (fun () ->
-                memory.Operations.Values |> Seq.choose (function
-                    | MemoryWitnessOperation.LocalScalar row when not (locals |> List.exists (fun cell -> cell.Source.Site=row.Site))
-                        && expectedMemory.Contains(LocalScalarArtifacts.allocation row) -> Some row
-                    | _ -> None)
-                |> Seq.collect (LocalScalarArtifacts.claims graph >> fst) |> Seq.toList)
+            localSupportRows |> collectList (fun row -> LocalScalarArtifacts.claims graph row |> Result.map fst)
         let emptyBuffers=all |> List.filter(function MLIROp.EmptyBuffer _ -> true | _ -> false)
         do! require (emptyBuffers=(checkedText |> Option.map EnvironmentArtifacts.checkedTextEmptyBuffers |> Option.defaultValue []))
                 "Unsupported required artifact empty descriptor outside its exact checked-text plan"
@@ -1363,7 +1358,7 @@ let render formatName (plan:Plan) (image:ObservedImage) (commitments: BAREWire.P
         line "Import ListNotations. Open Scope Z_scope."
         let mutable theoremNames=[]
         let prove name proposition proof=lemma name proposition proof;theoremNames<-name::theoremNames
-        let! scalarPlans = catchUnmigrated (fun () -> ScalarStorageArtifacts.prepareWithViews plan.Arrays.Views plan.Input)
+        let! scalarPlans = ScalarStorageArtifacts.prepareWithViews plan.Arrays.Views plan.Input
         for ordinal, scalar in List.indexed scalarPlans do
             let! region, placed =
                 commitments |> List.collect (fun region -> region.Objects |> Array.toList |> List.map (fun object -> region, object))
@@ -2107,7 +2102,7 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
                         let! admittedEntry = WindowsAbi.admit plan.Input context
                         do! require (admittedEntry = entry) "Windows source entry contract changed"
                         let! helpers = RequirementRealization.helpers (RequirementRealization.selectRuntime context WindowsLink.target) plan.Input
-                        do! catchUnmigrated (fun () -> WindowsStackStorage.observeWithLocals plan.Input plan.Arrays plan.Locals path)
+                        do! WindowsStackStorage.observeWithLocals plan.Input plan.Arrays plan.Locals path
                         let! observedWin = WindowsAbi.observeWithHelpers helpers path
                         do! require (observedWin = previous) "Windows source linker inputs changed"
                     })
@@ -2225,11 +2220,11 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
                     let! helpers = RequirementRealization.helpers (RequirementRealization.selectRuntime context WindowsLink.target) plan.Input
                     let expected = if helpers.IsEmpty then ["ExitProcess"] else ["ExitProcess";"GetStdHandle";"WriteFile"]
                     do! require (List.sort pe.Imports = expected) "Windows source artifact has unexpected imports"
-                    let! extra, names = catchUnmigrated (fun () -> PeArtifact.proof pe)
+                    let! extra, names = PeArtifact.proof pe
                     let range = sprintf "Lemma windows_exit_range : -2147483648 <= %s /\\ %s <= %s /\\ %s <= 2147483647. Proof. lia. Qed.\nPrint Assumptions windows_exit_range.\n"
                                     (number entry.Minimum) (number entry.Minimum) (number entry.Maximum) (number entry.Maximum)
-                    let! arrayProof,arrayNames = catchUnmigrated (fun () -> WindowsArrayStorage.proof pe plan.Arrays.Arrays plan.Pool)
-                    let! stackProof,stackNames = catchUnmigrated (fun () -> WindowsStackStorage.proofWithLocals plan.Input plan.Arrays plan.Locals)
+                    let! arrayProof,arrayNames = WindowsArrayStorage.proof pe plan.Arrays.Arrays plan.Pool
+                    let! stackProof,stackNames = WindowsStackStorage.proofWithLocals plan.Input plan.Arrays plan.Locals
                     let bounds = plan.Arrays.Bounds |> List.mapi (fun index (lower,upper,length) ->
                         let name = sprintf "array_access_%d_bounds" index
                         sprintf "Lemma %s : 0 <= %s /\\ %s <= %s /\\ %s < %d. Proof. lia. Qed.\nPrint Assumptions %s.\n" name (number lower) (number lower) (number upper) (number upper) length name,name)
@@ -2525,7 +2520,7 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
                 do! windowsEntry |> iterOption (fun entry ->
                     result {
                         let! helpers = RequirementRealization.helpers (RequirementRealization.selectRuntime context WindowsLink.target) input
-                        do! catchUnmigrated (fun () -> WindowsStackStorage.observeWithLocals input plan.Arrays plan.Locals path)
+                        do! WindowsStackStorage.observeWithLocals input plan.Arrays plan.Locals path
                         let! obs = WindowsAbi.observeWithHelpers helpers path
                         windowsLowered <- Some(context, entry, path, obs)
                     })
@@ -2576,8 +2571,7 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
         let runResult =
             try
                 result {
-                    // Transitional bridge for produce callback callers tracked by Composer#188.
-                    do! catchUnmigrated (fun () -> produce observeBitcode provisional) |> Result.bind id
+                    do! produce observeBitcode provisional
                     do! require (not windows || windowsLowered.IsSome) "Windows artifact lacks its current startup/linker-input observation"
                     let! receipt = verifyWithLowered windowsLowered context.NativeTools executable evidence runtimeText provisional lowered snapshotLowered nativeLowered entryLowered resourceLowered writableLowered boundaryLowered checkedTextLowered plan
                     let! currentProvisionalHash = fileHash provisional

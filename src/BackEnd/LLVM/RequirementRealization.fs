@@ -72,74 +72,88 @@ let private helper name dataName (bytes: byte array) =
     let body = body.Replace("$FUNCTION", name).Replace("$DATA", dataName).Replace("$LENGTH", string bytes.Length)
     [MLIROp.RawMLIR globalText; MLIROp.RawMLIR body]
 
-let private realizeCore (runtime: LinuxX64Process option) (input: BackEndInput) =
-    try
-        // Reserve typed symbols, and the literal spelling in opaque backend ops
-        // conservatively. This is collision avoidance only, not IR parsing or
-        // semantic reconstruction; an opaque occurrence can only reserve a name.
-        let names = HashSet<string>(StringComparer.Ordinal)
-        let opaque = ResizeArray<string>()
-        let reserveOpaque text =
-            // Quoted MLIR symbols can encode ASCII bytes as \HH. Decoding
-            // these solely for conservative name reservation also covers
-            // escaped spellings, without interpreting any opaque operation.
-            let decoded = Regex.Replace(text, @"\\([0-9a-fA-F]{2})",
-                              MatchEvaluator(fun occurrence -> string (char (Convert.ToInt32(occurrence.Groups[1].Value, 16)))))
-            opaque.Add decoded
-        let rec inspect operation =
-            match operation with
-            | MLIROp.FuncOp(FuncDef(name, _, _, body, _))
-            | MLIROp.NoUnwindFunction(FuncDef(name, _, _, body, _)) ->
+let private mapList (f: 'T -> Result<'U, string>) (xs: 'T list) : Result<'U list, string> =
+    let rec loop acc = function
+        | [] -> Ok (List.rev acc)
+        | x :: rest ->
+            match f x with
+            | Ok y -> loop (y :: acc) rest
+            | Error err -> Error err
+    loop [] xs
+
+let private mapOption (f: 'T -> Result<'U, string>) (opt: 'T option) : Result<'U option, string> =
+    match opt with
+    | None -> Ok None
+    | Some x -> f x |> Result.map Some
+
+let private realizeCore (runtime: LinuxX64Process option) (input: BackEndInput) : Result<BackEndInput * Set<string>, string> =
+    // Reserve typed symbols, and the literal spelling in opaque backend ops
+    // conservatively. This is collision avoidance only, not IR parsing or
+    // semantic reconstruction; an opaque occurrence can only reserve a name.
+    let names = HashSet<string>(StringComparer.Ordinal)
+    let opaque = ResizeArray<string>()
+    let reserveOpaque text =
+        // Quoted MLIR symbols can encode ASCII bytes as \HH. Decoding
+        // these solely for conservative name reservation also covers
+        // escaped spellings, without interpreting any opaque operation.
+        let decoded = Regex.Replace(text, @"\\([0-9a-fA-F]{2})",
+                          MatchEvaluator(fun occurrence -> string (char (Convert.ToInt32(occurrence.Groups[1].Value, 16)))))
+        opaque.Add decoded
+    let rec inspect operation =
+        match operation with
+        | MLIROp.FuncOp(FuncDef(name, _, _, body, _))
+        | MLIROp.NoUnwindFunction(FuncDef(name, _, _, body, _)) ->
+            names.Add name |> ignore
+            List.iter inspect body
+        | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) -> names.Add declaration.Symbol |> ignore
+        | MLIROp.FuncOp(IntrinsicWriteDecl declaration) -> names.Add declaration.Symbol |> ignore
+        | MLIROp.FuncOp(FuncDecl(name, _, _, _, _))
+        | MLIROp.FuncOp(FuncCall(_, name, _))
+        | MLIROp.FuncOp(FuncConstant(_, name, _))
+        | MLIROp.MemRefOp(GetGlobal(_, name, _))
+        | MLIROp.GlobalString(name, _, _, _)
+        | MLIROp.GlobalBytePool(name, _, _, _)
+        | MLIROp.GlobalMemref(name, _, _)
+        | MLIROp.GlobalArray(name, _, _) -> names.Add name |> ignore
+        | MLIROp.HWOp(HWModule(name, _, _, body)) ->
+            names.Add name |> ignore
+            List.iter inspect body
+        | MLIROp.SCFOp(If(_, yes, no, _)) -> List.iter inspect yes; no |> Option.iter (List.iter inspect)
+        | MLIROp.SCFOp(While(condition, body)) -> List.iter inspect condition; List.iter inspect body
+        | MLIROp.SCFOp(For(_, _, _, _, body))
+        | MLIROp.Block(_, body)
+        | MLIROp.Region body
+        | MLIROp.SMTOp(SMTSolver body) -> List.iter inspect body
+        | MLIROp.SCFOp(IndexSwitch(_, cases, fallback, _)) ->
+            cases |> List.iter (snd >> List.iter inspect)
+            List.iter inspect fallback
+        | MLIROp.RawMLIR text -> reserveOpaque text
+        | _ -> ()
+    List.iter inspect input.Operations
+    let mutable next = 0
+    let fresh () =
+        let rec choose () =
+            let name = sprintf "__clef_requirement_%d" next
+            next <- next + 1
+            let dataName = name + "_bytes"
+            if names.Contains name || names.Contains dataName
+               || (opaque |> Seq.exists (fun text -> text.Contains(name, StringComparison.Ordinal))) then choose ()
+            else
                 names.Add name |> ignore
-                List.iter inspect body
-            | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) -> names.Add declaration.Symbol |> ignore
-            | MLIROp.FuncOp(IntrinsicWriteDecl declaration) -> names.Add declaration.Symbol |> ignore
-            | MLIROp.FuncOp(FuncDecl(name, _, _, _, _))
-            | MLIROp.FuncOp(FuncCall(_, name, _))
-            | MLIROp.FuncOp(FuncConstant(_, name, _))
-            | MLIROp.MemRefOp(GetGlobal(_, name, _))
-            | MLIROp.GlobalString(name, _, _, _)
-            | MLIROp.GlobalBytePool(name, _, _, _)
-            | MLIROp.GlobalMemref(name, _, _)
-            | MLIROp.GlobalArray(name, _, _) -> names.Add name |> ignore
-            | MLIROp.HWOp(HWModule(name, _, _, body)) ->
-                names.Add name |> ignore
-                List.iter inspect body
-            | MLIROp.SCFOp(If(_, yes, no, _)) -> List.iter inspect yes; no |> Option.iter (List.iter inspect)
-            | MLIROp.SCFOp(While(condition, body)) -> List.iter inspect condition; List.iter inspect body
-            | MLIROp.SCFOp(For(_, _, _, _, body))
-            | MLIROp.Block(_, body)
-            | MLIROp.Region body
-            | MLIROp.SMTOp(SMTSolver body) -> List.iter inspect body
-            | MLIROp.SCFOp(IndexSwitch(_, cases, fallback, _)) ->
-                cases |> List.iter (snd >> List.iter inspect)
-                List.iter inspect fallback
-            | MLIROp.RawMLIR text -> reserveOpaque text
-            | _ -> ()
-        List.iter inspect input.Operations
-        let mutable next = 0
-        let fresh () =
-            let rec choose () =
-                let name = sprintf "__clef_requirement_%d" next
-                next <- next + 1
-                let dataName = name + "_bytes"
-                if names.Contains name || names.Contains dataName
-                   || (opaque |> Seq.exists (fun text -> text.Contains(name, StringComparison.Ordinal))) then choose ()
-                else
-                    names.Add name |> ignore
-                    names.Add dataName |> ignore
-                    name, dataName
-            choose ()
-        let definitions = ResizeArray<MLIROp>()
-        let diagnostics = Dictionary<string, string>(StringComparer.Ordinal)
-        let rec transform operation =
-            let map = List.map transform
-            match operation with
-            | MLIROp.Assert(condition, message) ->
-                if runtime.IsNone then
-                    failwith "The selected platform has no admitted diagnostic-and-termination realization for a required assertion."
-                if input.PointerBits <> Ok 64 then
-                    failwith "Linux AMD64 diagnostic realization requires the witnessed 64-bit Pointer dimension."
+                names.Add dataName |> ignore
+                name, dataName
+        choose ()
+    let definitions = ResizeArray<MLIROp>()
+    let diagnostics = Dictionary<string, string>(StringComparer.Ordinal)
+    let rec transform operation : Result<MLIROp, string> =
+        let map = mapList transform
+        match operation with
+        | MLIROp.Assert(condition, message) ->
+            if runtime.IsNone then
+                Error "LLVM requirement realization failed: The selected platform has no admitted diagnostic-and-termination realization for a required assertion."
+            elif input.PointerBits <> Ok 64 then
+                Error "LLVM requirement realization failed: Linux AMD64 diagnostic realization requires the witnessed 64-bit Pointer dimension."
+            else
                 let name =
                     match diagnostics.TryGetValue message with
                     | true, name -> name
@@ -149,33 +163,43 @@ let private realizeCore (runtime: LinuxX64Process option) (input: BackEndInput) 
                         definitions.AddRange(render name dataName (diagnosticBytes message))
                         diagnostics.Add(message, name)
                         name
-                MLIROp.FuncOp(FuncCall([], name, [{ SSA = condition; Type = TInt(IntWidth 1) }]))
-            | MLIROp.FuncOp(FuncDef(name, arguments, results, body, visibility)) ->
-                MLIROp.FuncOp(FuncDef(name, arguments, results, map body, visibility))
-            | MLIROp.NoUnwindFunction(FuncDef(name, arguments, results, body, visibility)) ->
-                MLIROp.NoUnwindFunction(FuncDef(name, arguments, results, map body, visibility))
-            | MLIROp.SCFOp(If(condition, yes, no, result)) ->
-                MLIROp.SCFOp(If(condition, map yes, Option.map map no, result))
-            | MLIROp.SCFOp(While(condition, body)) -> MLIROp.SCFOp(While(map condition, map body))
-            | MLIROp.SCFOp(For(induction, lower, upper, step, body)) -> MLIROp.SCFOp(For(induction, lower, upper, step, map body))
-            | MLIROp.SCFOp(IndexSwitch(selector, cases, fallback, results)) ->
-                MLIROp.SCFOp(IndexSwitch(selector, cases |> List.map (fun (tag, body) -> tag, map body), map fallback, results))
-            | MLIROp.Block(label, body) -> MLIROp.Block(label, map body)
-            | MLIROp.Region body -> MLIROp.Region(map body)
-            | MLIROp.HWOp(HWModule(name, inputs, outputs, body)) ->
-                MLIROp.HWOp(HWModule(name, inputs, outputs, map body))
-            | MLIROp.SMTOp(SMTSolver body) -> MLIROp.SMTOp(SMTSolver(map body))
-            // Every operation kind that carries a body is traversed above, so
-            // no required assertion can survive unrealized (as a stock
-            // cf.assert) inside an untraversed region. Remaining kinds are leaves.
-            | _ -> operation
-        let transformed = List.map transform input.Operations
+                Ok (MLIROp.FuncOp(FuncCall([], name, [{ SSA = condition; Type = TInt(IntWidth 1) }])))
+        | MLIROp.FuncOp(FuncDef(name, arguments, results, body, visibility)) ->
+            map body |> Result.map (fun b -> MLIROp.FuncOp(FuncDef(name, arguments, results, b, visibility)))
+        | MLIROp.NoUnwindFunction(FuncDef(name, arguments, results, body, visibility)) ->
+            map body |> Result.map (fun b -> MLIROp.NoUnwindFunction(FuncDef(name, arguments, results, b, visibility)))
+        | MLIROp.SCFOp(If(condition, yes, no, result)) ->
+            map yes |> Result.bind (fun y ->
+                mapOption map no |> Result.map (fun n -> MLIROp.SCFOp(If(condition, y, n, result))))
+        | MLIROp.SCFOp(While(condition, body)) ->
+            map condition |> Result.bind (fun c ->
+                map body |> Result.map (fun b -> MLIROp.SCFOp(While(c, b))))
+        | MLIROp.SCFOp(For(induction, lower, upper, step, body)) ->
+            map body |> Result.map (fun b -> MLIROp.SCFOp(For(induction, lower, upper, step, b)))
+        | MLIROp.SCFOp(IndexSwitch(selector, cases, fallback, results)) ->
+            cases |> mapList (fun (tag, body) -> map body |> Result.map (fun b -> tag, b))
+            |> Result.bind (fun cs ->
+                map fallback |> Result.map (fun fb -> MLIROp.SCFOp(IndexSwitch(selector, cs, fb, results))))
+        | MLIROp.Block(label, body) ->
+            map body |> Result.map (fun b -> MLIROp.Block(label, b))
+        | MLIROp.Region body ->
+            map body |> Result.map MLIROp.Region
+        | MLIROp.HWOp(HWModule(name, inputs, outputs, body)) ->
+            map body |> Result.map (fun b -> MLIROp.HWOp(HWModule(name, inputs, outputs, b)))
+        | MLIROp.SMTOp(SMTSolver body) ->
+            map body |> Result.map (fun b -> MLIROp.SMTOp(SMTSolver b))
+        // Every operation kind that carries a body is traversed above, so
+        // no required assertion can survive unrealized (as a stock
+        // cf.assert) inside an untraversed region. Remaining kinds are leaves.
+        | _ -> Ok operation
+    match mapList transform input.Operations with
+    | Error err -> Error err
+    | Ok transformed ->
         if definitions.Count = 0 then Ok(input, Set.empty)
         else
             let imports = if runtime = Some WindowsX64Process then WindowsRequirements.declarations else []
             let operations = imports @ List.ofSeq definitions @ transformed
             Ok({ input with Operations = operations }, diagnostics.Values |> Set.ofSeq)
-    with error -> Error ("LLVM requirement realization failed: " + error.Message)
 
 let realize runtime input = realizeCore runtime input |> Result.map fst
 let helpers runtime input = realizeCore runtime input |> Result.map snd

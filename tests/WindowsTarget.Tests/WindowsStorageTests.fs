@@ -87,8 +87,8 @@ let ``PE pool correspondence refuses altered bytes layout or permissions`` mutat
     Assert.True(WindowsStorage.pool {sourceImage with Sections = [changed]} pool |> Result.isError)
     if mutation.StartsWith("allocation") then
         let larger = {sourceImage with Sections = [changed]}
-        Assert.Throws<System.InvalidOperationException>(fun () -> WindowsArrayStorage.verify larger [] (Some pool) |> ignore) |> ignore
-        let proof,names = WindowsArrayStorage.proof larger [] (Some {pool with Capacity = 8192L})
+        Assert.True(WindowsArrayStorage.verify larger [] (Some pool) |> Result.isError)
+        let proof,names = WindowsArrayStorage.proof larger [] (Some {pool with Capacity = 8192L}) |> good
         Assert.Contains("windows_pool_allocation_capacity",names)
         Assert.Contains("8192 <= 8192",proof)
 
@@ -113,7 +113,7 @@ let private arrayFixture () =
 [<InlineData("unexpected")>]
 let ``PE immutable arrays reject changed source correspondence`` mutation =
     let array,image = arrayFixture ()
-    WindowsArrayStorage.verify image [array] None |> ignore
+    WindowsArrayStorage.verify image [array] None |> good |> ignore
     let section = image.Sections.Head
     let changed =
         match mutation with
@@ -124,7 +124,7 @@ let ``PE immutable arrays reject changed source correspondence`` mutation =
         | "loader" -> {image with LoaderWrites = [section.Rva,8UL]}
         | "missing" -> {image with Sections = []}
         | _ -> {image with Sections = image.Sections @ [{section with Name = ".ca99999"}]}
-    Assert.ThrowsAny<System.Exception>(fun () -> WindowsArrayStorage.verify changed [array] None |> ignore) |> ignore
+    Assert.True(WindowsArrayStorage.verify changed [array] None |> Result.isError)
 
 [<Fact>]
 let ``PE immutable arrays share page budgets with the string pool`` () =
@@ -134,6 +134,7 @@ let ``PE immutable arrays share page budgets with the string pool`` () =
           Entries = []; SpaceName = "rodata"; Capacity = 4096L; SpaceAlignment = 4096; Granularity = 4096; DeclarationNode = array.Space }
     let section = {image.Sections.Head with Name = WindowsStorage.poolSection; Rva = 8192UL; VirtualSize = 4096UL; Bytes = pool.Bytes}
     let image = {image with Sections = image.Sections @ [section]}
-    let error = Assert.Throws<System.InvalidOperationException>(fun () -> WindowsArrayStorage.verify image [array] (Some pool) |> ignore)
-    Assert.Contains("shared immutable space capacity",error.Message)
-    WindowsArrayStorage.verify image [{array with Capacity = 8192L}] (Some {pool with Capacity = 8192L}) |> ignore
+    match WindowsArrayStorage.verify image [array] (Some pool) with
+    | Error msg -> Assert.Contains("shared immutable space capacity", msg)
+    | Ok _ -> failwith "Expected WindowsArrayStorage.verify to fail"
+    WindowsArrayStorage.verify image [{array with Capacity = 8192L}] (Some {pool with Capacity = 8192L}) |> good |> ignore

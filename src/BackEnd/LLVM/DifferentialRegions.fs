@@ -49,14 +49,62 @@ type Outcome = {
     ManifestPath: string
 }
 
+type private ResultBuilder() =
+    member _.Return(x: 'T) : Result<'T, string> = Ok x
+    member _.ReturnFrom(m: Result<'T, string>) : Result<'T, string> = m
+    member _.Bind(m: Result<'T, string>, f: 'T -> Result<'U, string>) : Result<'U, string> = Result.bind f m
+    member _.Zero() : Result<unit, string> = Ok ()
+    member _.Delay(f: unit -> Result<'T, string>) : unit -> Result<'T, string> = f
+    member _.Run(f: unit -> Result<'T, string>) : Result<'T, string> = f ()
+    member this.Combine(m: Result<unit, string>, f: unit -> Result<'T, string>) : Result<'T, string> = this.Bind(m, f)
+    member _.While(guard: unit -> bool, body: unit -> Result<unit, string>) : Result<unit, string> =
+        let mutable state = Ok ()
+        while Result.isOk state && guard () do
+            state <- body ()
+        state
+    member this.For(xs: seq<'T>, body: 'T -> Result<unit, string>) : Result<unit, string> =
+        use e = xs.GetEnumerator()
+        this.While((fun () -> e.MoveNext()), (fun () -> body e.Current))
+
+let private result = ResultBuilder()
+let private require condition reason : Result<unit, string> = if condition then Ok () else Error reason
+let private only reason : 'T list -> Result<'T, string> = function [value] -> Ok value | _ -> Error reason
+let private needOption reason : 'T option -> Result<'T, string> = function Some value -> Ok value | None -> Error reason
+let private mapList (f: 'T -> Result<'U, string>) (xs: 'T list) : Result<'U list, string> =
+    let rec loop acc = function
+        | [] -> Ok (List.rev acc)
+        | x :: rest ->
+            match f x with
+            | Ok y -> loop (y :: acc) rest
+            | Error err -> Error err
+    loop [] xs
+let private chooseList (f: 'T -> Result<'U option, string>) (xs: 'T list) : Result<'U list, string> =
+    let rec loop acc = function
+        | [] -> Ok (List.rev acc)
+        | x :: rest ->
+            match f x with
+            | Ok (Some y) -> loop (y :: acc) rest
+            | Ok None -> loop acc rest
+            | Error err -> Error err
+    loop [] xs
+let private iterList (f: 'T -> Result<unit, string>) (xs: 'T list) : Result<unit, string> =
+    let rec loop = function
+        | [] -> Ok ()
+        | x :: rest ->
+            match f x with
+            | Ok () -> loop rest
+            | Error err -> Error err
+    loop xs
+let private ioOp (f: unit -> 'T) : Result<'T, string> =
+    try Ok (f ())
+    with :? IOException | :? UnauthorizedAccessException | :? ArgumentException | :? NotSupportedException as ex -> Error ex.Message
+
 let private hash bytes = SHA256.HashData(bytes: byte array) |> Convert.ToHexString
 let private textHash (value: string) = Encoding.UTF8.GetBytes value |> hash
-let private fileHash path = File.ReadAllBytes path |> hash
+let private fileHash path = ioOp (fun () -> File.ReadAllBytes path |> hash)
 let private encodeStrings values =
     values |> List.map (fun (value: string) -> value.Length.ToString(CultureInfo.InvariantCulture) + ":" + value) |> String.concat ""
 let private optional render value = value |> Option.map render |> Option.toList |> encodeStrings
-let private need result = Result.defaultWith failwith result
-let private require condition reason = if not condition then failwith reason
 
 /// The current recipe and code remain independent of unrelated claims. Only
 /// proofs this source region consumed enter its retained-bitcode key.
@@ -106,108 +154,162 @@ let private declaration = function
 /// Physical definition ownership survives target realization by exact symbol.
 /// New backend helpers and all shared storage stay with the common domain.
 let private partition (input: BackEndInput) (realized: BackEndInput) (regions: RegionUnit list) =
-    let common = regions |> List.filter (fun region -> region.Region.Flavor = WitnessRegionKind.Common) |> List.exactlyOne
-    let owners = regions |> List.collect (fun region ->
-        region.Definitions |> List.choose (fun definition ->
-            Alex.Correspondence.definitionSymbol definition.Operation |> Option.map (fun symbol -> symbol, region.Region.Identity))) |> Map.ofList
-    let declarations = input.Operations |> List.choose declaration |> Map.ofList
-    let owner operation =
-        Alex.Correspondence.definitionSymbol operation |> Option.bind owners.TryFind |> Option.defaultValue common.Region.Identity
-    regions |> List.map (fun region ->
-        let operations = realized.Operations |> List.filter (fun operation -> owner operation = region.Region.Identity)
-        let references =
-            operations |> List.collect (Core.WitnessArtifacts.flatten >> Seq.toList)
-            |> List.choose (function
-                | MLIROp.FuncOp(FuncCall(_, name, _)) | MLIROp.FuncOp(FuncConstant(_, name, _)) -> Some name
-                | _ -> None)
-            |> Set.ofList
-        let imports = references |> Set.toList |> List.choose (fun symbol ->
-            let otherOwner = owners.TryFind symbol |> Option.exists ((<>) region.Region.Identity)
-            let needsDeclaration =
-                if region.Region.Flavor = WitnessRegionKind.Common then otherOwner
-                else owners.TryFind symbol <> Some region.Region.Identity
-            if not needsDeclaration then None else
-            match declarations.TryFind symbol with
-            | Some declaration -> Some declaration
-            | None -> failwith (sprintf "Region '%s' lacks an exact typed import for '%s'" region.Region.Identity symbol))
-        region, operations, imports @ operations)
+    result {
+        let! common = regions |> List.filter (fun region -> region.Region.Flavor = WitnessRegionKind.Common) |> only "Region catalog lacks a unique common region"
+        let owners = regions |> List.collect (fun region ->
+            region.Definitions |> List.choose (fun definition ->
+                Alex.Correspondence.definitionSymbol definition.Operation |> Option.map (fun symbol -> symbol, region.Region.Identity))) |> Map.ofList
+        let declarations = input.Operations |> List.choose declaration |> Map.ofList
+        let owner operation =
+            Alex.Correspondence.definitionSymbol operation |> Option.bind owners.TryFind |> Option.defaultValue common.Region.Identity
+        return!
+            regions |> mapList (fun region ->
+                result {
+                    let operations = realized.Operations |> List.filter (fun operation -> owner operation = region.Region.Identity)
+                    let references =
+                        operations |> List.collect (Core.WitnessArtifacts.flatten >> Seq.toList)
+                        |> List.choose (function
+                            | MLIROp.FuncOp(FuncCall(_, name, _)) | MLIROp.FuncOp(FuncConstant(_, name, _)) -> Some name
+                            | _ -> None)
+                        |> Set.ofList
+                    let! imports =
+                        references |> Set.toList |> chooseList (fun symbol ->
+                            let otherOwner = owners.TryFind symbol |> Option.exists ((<>) region.Region.Identity)
+                            let needsDeclaration =
+                                if region.Region.Flavor = WitnessRegionKind.Common then otherOwner
+                                else owners.TryFind symbol <> Some region.Region.Identity
+                            if not needsDeclaration then Ok None else
+                            match declarations.TryFind symbol with
+                            | Some declaration -> Ok (Some declaration)
+                            | None -> Error (sprintf "Region '%s' lacks an exact typed import for '%s'" region.Region.Identity symbol))
+                    return region, operations, imports @ operations
+                })
+    }
 
-let private intact (row: BitcodeReceipt) =
-    require (File.Exists row.BitcodePath && fileHash row.BitcodePath = row.BitcodeSha256) ("Retained bitcode is missing or changed: " + row.Identity)
+let private intact (row: BitcodeReceipt) : Result<unit, string> =
+    result {
+        do! require (File.Exists row.BitcodePath) ("Retained bitcode is missing or changed: " + row.Identity)
+        let! h = fileHash row.BitcodePath
+        do! require (h = row.BitcodeSha256) ("Retained bitcode is missing or changed: " + row.Identity)
+    }
 
 /// Defined symbol names in one relocatable ELF cache entry. ThinLTO promotion
 /// appends `.llvm.<hash>` to an exported local; the source name precedes it.
-let internal definedSymbols (path: string) : Set<string> =
-    let bytes = File.ReadAllBytes path
-    if bytes.Length < 52 || bytes[0..3] <> [| 0x7Fuy; 0x45uy; 0x4Cuy; 0x46uy |] then failwith ("LTO cache entry is not an ELF object: " + path)
-    let is64 = match bytes[4] with 1uy -> false | 2uy -> true | _ -> failwith "Unsupported ELF class in an LTO cache entry"
-    let little = match bytes[5] with 1uy -> true | 2uy -> false | _ -> failwith "Unsupported ELF byte order in an LTO cache entry"
-    let read (offset: int64) count =
-        if offset < 0L || offset > int64 bytes.Length - int64 count then failwith "Truncated LTO cache entry"
-        let mutable value = 0UL
-        for index in 0 .. count - 1 do
-            let shift = (if little then index else count - index - 1) * 8
-            value <- value ||| (uint64 bytes[int offset + index] <<< shift)
-        if value > uint64 Int32.MaxValue then failwith "LTO cache entry value exceeds the bounded observer"
-        int64 value
-    let word offset = read offset (if is64 then 8 else 4)
-    let tableOffset, entrySize, count = word (if is64 then 40L else 32L), read (if is64 then 58L else 46L) 2, read (if is64 then 60L else 48L) 2
-    let section index =
-        let at = tableOffset + index * entrySize
-        {| Kind = read (at + 4L) 4; Offset = word (at + (if is64 then 24L else 16L)); Size = word (at + (if is64 then 32L else 20L))
-           Link = read (at + (if is64 then 40L else 24L)) 4; Entry = word (at + (if is64 then 56L else 36L)) |}
-    let name (strings: {| Kind: int64; Offset: int64; Size: int64; Link: int64; Entry: int64 |}) offset =
-        if offset >= strings.Size then failwith "ELF symbol name lies outside its string table"
-        let start = strings.Offset + offset
-        let mutable ending = start
-        while ending < strings.Offset + strings.Size && bytes[int ending] <> 0uy do ending <- ending + 1L
-        if ending = strings.Offset + strings.Size then failwith "Unterminated ELF symbol name"
-        let text = Encoding.UTF8.GetString(bytes, int start, int (ending - start))
-        match text.IndexOf(".llvm.", StringComparison.Ordinal) with
-        | index when index > 0 -> text.Substring(0, index)
-        | _ -> text
-    [ for index in 0L .. count - 1L do
-        let table = section index
-        if table.Kind = 2L then
-            if table.Entry <= 0L || table.Size % table.Entry <> 0L || table.Link >= count then failwith "Malformed ELF symbol table in an LTO cache entry"
-            let strings = section table.Link
-            for ordinal in 1L .. table.Size / table.Entry - 1L do
-                let at = table.Offset + ordinal * table.Entry
-                let kind = read (at + (if is64 then 4L else 12L)) 1 &&& 15L
-                let index = read (at + (if is64 then 6L else 14L)) 2
-                if index <> 0L && (kind = 1L || kind = 2L) then yield name strings (read at 4) ]
-    |> Set.ofList
+let definedSymbols (path: string) : Result<Set<string>, string> =
+    result {
+        let! bytes = ioOp (fun () -> File.ReadAllBytes path)
+        do! require (bytes.Length >= 52 && bytes[0..3] = [| 0x7Fuy; 0x45uy; 0x4Cuy; 0x46uy |]) ("LTO cache entry is not an ELF object: " + path)
+        let! is64 =
+            match bytes[4] with
+            | 1uy -> Ok false
+            | 2uy -> Ok true
+            | _ -> Error "Unsupported ELF class in an LTO cache entry"
+        let! little =
+            match bytes[5] with
+            | 1uy -> Ok true
+            | 2uy -> Ok false
+            | _ -> Error "Unsupported ELF byte order in an LTO cache entry"
+        let read (offset: int64) count =
+            result {
+                do! require (offset >= 0L && offset <= int64 bytes.Length - int64 count) "Truncated LTO cache entry"
+                let mutable value = 0UL
+                for index in 0 .. count - 1 do
+                    let shift = (if little then index else count - index - 1) * 8
+                    value <- value ||| (uint64 bytes[int offset + index] <<< shift)
+                do! require (value <= uint64 Int32.MaxValue) "LTO cache entry value exceeds the bounded observer"
+                return int64 value
+            }
+        let word offset = read offset (if is64 then 8 else 4)
+        let! tableOffset = word (if is64 then 40L else 32L)
+        let! entrySize = read (if is64 then 58L else 46L) 2
+        let! count = read (if is64 then 60L else 48L) 2
+        let section index =
+            result {
+                let at = tableOffset + index * entrySize
+                let! kind = read (at + 4L) 4
+                let! offset = word (at + (if is64 then 24L else 16L))
+                let! size = word (at + (if is64 then 32L else 20L))
+                let! link = read (at + (if is64 then 40L else 24L)) 4
+                let! entry = word (at + (if is64 then 56L else 36L))
+                return {| Kind = kind; Offset = offset; Size = size; Link = link; Entry = entry |}
+            }
+        let name (strings: {| Kind: int64; Offset: int64; Size: int64; Link: int64; Entry: int64 |}) offset =
+            result {
+                do! require (strings.Offset >= 0L && strings.Size >= 0L && strings.Offset <= int64 bytes.Length - strings.Size) "Truncated ELF string table in an LTO cache entry"
+                do! require (offset >= 0L && offset < strings.Size) "ELF symbol name lies outside its string table"
+                let start = strings.Offset + offset
+                let limit = strings.Offset + strings.Size
+                let mutable ending = start
+                while ending < limit && bytes[int ending] <> 0uy do ending <- ending + 1L
+                do! require (ending < limit) "Unterminated ELF symbol name"
+                let text = Encoding.UTF8.GetString(bytes, int start, int (ending - start))
+                match text.IndexOf(".llvm.", StringComparison.Ordinal) with
+                | index when index > 0 -> return text.Substring(0, index)
+                | _ -> return text
+            }
+        let symbols = ResizeArray<string>()
+        for index in 0L .. count - 1L do
+            let! table = section index
+            if table.Kind = 2L then
+                do! require (table.Entry > 0L && table.Size % table.Entry = 0L && table.Link < count) "Malformed ELF symbol table in an LTO cache entry"
+                let! strings = section table.Link
+                for ordinal in 1L .. table.Size / table.Entry - 1L do
+                    let at = table.Offset + ordinal * table.Entry
+                    let! infoByte = read (at + (if is64 then 4L else 12L)) 1
+                    let kind = infoByte &&& 15L
+                    let! shndx = read (at + (if is64 then 6L else 14L)) 2
+                    if shndx <> 0L && (kind = 1L || kind = 2L) then
+                        let! nameOffset = read at 4
+                        let! symName = name strings nameOffset
+                        symbols.Add symName
+        return Set.ofSeq symbols
+    }
 
 /// LLD writes and prunes only `llvmcache-*` files; the timestamp is not an entry.
-let private snapshot directory =
-    if not (Directory.Exists directory) then Map.empty else
-    Directory.GetFiles(directory, "llvmcache-*")
-    |> Array.filter (fun path -> Path.GetFileName path <> "llvmcache.timestamp")
-    |> Array.map (fun path -> Path.GetFileName path, fileHash path) |> Map.ofArray
+let private snapshot directory : Result<Map<string, string>, string> =
+    if not (Directory.Exists directory) then Ok Map.empty else
+    result {
+        let! files = ioOp (fun () -> Directory.GetFiles(directory, "llvmcache-*"))
+        let! pairs =
+            files
+            |> Array.filter (fun path -> Path.GetFileName path <> "llvmcache.timestamp")
+            |> Array.toList
+            |> mapList (fun path ->
+                result {
+                    let! h = fileHash path
+                    return Path.GetFileName path, h
+                })
+        return Map.ofList pairs
+    }
 
 /// A project-bound cache carries one stable identity across generations.
-let private cacheIdentity directory =
-    Directory.CreateDirectory directory |> ignore
-    let path = Path.Combine(directory, "composer-cache-identity")
-    if not (File.Exists path) then File.WriteAllText(path, Guid.NewGuid().ToString("N"))
-    File.ReadAllText(path).Trim()
+let private cacheIdentity directory : Result<string, string> =
+    ioOp (fun () ->
+        Directory.CreateDirectory directory |> ignore
+        let path = Path.Combine(directory, "composer-cache-identity")
+        if not (File.Exists path) then File.WriteAllText(path, Guid.NewGuid().ToString("N"))
+        File.ReadAllText(path).Trim())
 
-let private implementation (prior: State option) (cache: string) (input: BackEndInput) (context: BackEndContext) =
-    try
-        require (not context.EmitIntermediateOnly) "Differential build requires native output"
-        let target = context.TargetTripleOverride |> Option.defaultWith (fun () -> failwith "Differential build requires a declared target triple")
-        let catalog = input.Catalog |> Option.defaultWith (fun () -> failwith "Differential build requires a current catalog")
-        require (not catalog.Regions.IsEmpty) "Differential build requires Baker's complete current region catalog"
+let private implementation (prior: State option) (cache: string) (input: BackEndInput) (context: BackEndContext) : Result<Outcome, string> =
+    result {
+        do! require (not context.EmitIntermediateOnly) "Differential build requires native output"
+        let! target = context.TargetTripleOverride |> needOption "Differential build requires a declared target triple"
+        let! catalog = input.Catalog |> needOption "Differential build requires a current catalog"
+        do! require (not catalog.Regions.IsEmpty) "Differential build requires Baker's complete current region catalog"
         let revision = Alex.Correspondence.graph catalog.Scope
-        let requiredMemory, consumedMemory = ArtifactProof.checkedTextConsumption input |> need
-        let proofConsumptions = Core.WitnessArtifacts.finalizeConsumedProofsWithMemoryClaims requiredMemory consumedMemory catalog |> need
-        let toolchain = verifiedTools context.NativeTools target |> need
+        let! requiredMemory, consumedMemory = ArtifactProof.checkedTextConsumption input
+        let! proofConsumptions = Core.WitnessArtifacts.finalizeConsumedProofsWithMemoryClaims requiredMemory consumedMemory catalog
+        let! toolchain = verifiedTools context.NativeTools target
         let launches = System.Collections.Concurrent.ConcurrentDictionary<string, string>()
         let owner = NativeToolchain.bind toolchain (fun tool -> launches[tool.Name] <- tool.Path) context.NativeTools
         let context = { context with NativeTools = owner }
-        let implementationIdentities =
+        let! implementationIdentities =
             [typeof<BackEndInput>.Assembly; typeof<Alex.Generation.Request>.Assembly; typeof<Revision>.Assembly]
-            |> List.map (fun assembly -> assembly.GetName().Name, fileHash assembly.Location)
+            |> mapList (fun assembly ->
+                result {
+                    let! h = fileHash assembly.Location
+                    return assembly.GetName().Name, h
+                })
         let link = context.NativeLink
         let recipe = encodeStrings [
             "region-bitcode-v1"; target; optional (fun (bits: int) -> bits.ToString(CultureInfo.InvariantCulture)) context.TargetPointerBits; optional id context.TargetCpu
@@ -218,66 +320,82 @@ let private implementation (prior: State option) (cache: string) (input: BackEnd
             toolchain.ManifestSha256
             toolchain.Tools |> List.map (fun tool -> encodeStrings [tool.Name; tool.Path; tool.Sha256]) |> encodeStrings
             implementationIdentities |> List.map (fun (name, digest) -> encodeStrings [name; digest]) |> encodeStrings ]
-        let directory =
-            context.IntermediatesDir |> Option.defaultValue (Path.Combine(Path.GetDirectoryName(Path.GetFullPath context.OutputPath), "regions-" + Guid.NewGuid().ToString("N")))
-        Directory.CreateDirectory directory |> ignore
-        let cache = Path.GetFullPath cache
-        let cacheId = cacheIdentity cache
-        let realized =
+        let! directory, cache =
+            ioOp (fun () ->
+                let dir =
+                    context.IntermediatesDir
+                    |> Option.defaultWith (fun () -> Path.Combine(Path.GetDirectoryName(Path.GetFullPath context.OutputPath), "regions-" + Guid.NewGuid().ToString("N")))
+                Directory.CreateDirectory dir |> ignore
+                dir, Path.GetFullPath cache)
+        let! cacheId = cacheIdentity cache
+        let! realized =
             IntrinsicWriteRealization.realize context input
             |> Result.bind (Lowering.realizeEntryStorage context)
-            |> Result.bind (RequirementRealization.realize (RequirementRealization.selectRuntime context target)) |> need
-        let units = partition input realized catalog.Regions |> List.map (fun (region, owned, operations) ->
-            let text = Lowering.renderTargetModule context input operations |> need
-            let targetHash = textHash text
-            let proofs = proofConsumptions[region.Region.Identity]
-            let key = bitcodeKey recipe region targetHash proofs
-            let defined = owned |> List.choose Alex.Correspondence.definitionSymbol |> Set.ofList
-            match prior |> Option.bind (fun state -> state.Regions.TryFind region.Region.Identity) with
-            | Some previous when canReuse key proofs previous ->
-                intact previous
-                defined, true, previous
-            | _ ->
-                let unitDirectory = Path.Combine(directory, "region-" + textHash region.Region.Identity)
-                Directory.CreateDirectory unitDirectory |> ignore
-                let mlir = Path.Combine(unitDirectory, "module.mlir")
-                let llvm = Path.Combine(unitDirectory, "module.ll")
-                File.WriteAllText(mlir, text)
-                Lowering.lowerToLLVMWithOwner owner mlir llvm target context.TargetPointerBits |> need
-                let storage, pool =
-                    if region.Region.Flavor = WitnessRegionKind.Common then input.WritableStorage, revision.StaticStringPool else [], None
-                let plans = StorageCommitment.plan target storage |> need
-                let bitcode = Codegen.realizeBitcode owner llvm target plans pool (Codegen.immutableStorage operations) |> need
-                defined, false,
-                { Identity = region.Region.Identity; Key = key
-                  CallableInterfaceDigest = CallableInterfaceDigest.value region.Region.CallableInterfaceDigest
-                  SemanticRealizationDigest = SemanticRealizationDigest.value region.Region.SemanticRealizationDigest
-                  TargetMlirSha256 = targetHash; BitcodePath = bitcode; BitcodeSha256 = fileHash bitcode
-                  Reused = false; Proofs = proofs; Cache = [] })
+            |> Result.bind (RequirementRealization.realize (RequirementRealization.selectRuntime context target))
+        let! partitioned = partition input realized catalog.Regions
+        let! units =
+            partitioned |> mapList (fun (region, owned, operations) ->
+                result {
+                    let! text = Lowering.renderTargetModule context input operations
+                    let targetHash = textHash text
+                    let! proofs = proofConsumptions.TryFind region.Region.Identity |> needOption ("Missing proof consumption for region " + region.Region.Identity)
+                    let key = bitcodeKey recipe region targetHash proofs
+                    let defined = owned |> List.choose Alex.Correspondence.definitionSymbol |> Set.ofList
+                    match prior |> Option.bind (fun state -> state.Regions.TryFind region.Region.Identity) with
+                    | Some previous when canReuse key proofs previous ->
+                        do! intact previous
+                        return defined, true, previous
+                    | _ ->
+                        let unitDirectory = Path.Combine(directory, "region-" + textHash region.Region.Identity)
+                        do! ioOp (fun () -> Directory.CreateDirectory unitDirectory |> ignore)
+                        let mlir = Path.Combine(unitDirectory, "module.mlir")
+                        let llvm = Path.Combine(unitDirectory, "module.ll")
+                        do! ioOp (fun () -> File.WriteAllText(mlir, text))
+                        do! Lowering.lowerToLLVMWithOwner owner mlir llvm target context.TargetPointerBits
+                        let storage, pool =
+                            if region.Region.Flavor = WitnessRegionKind.Common then input.WritableStorage, revision.StaticStringPool else [], None
+                        let! plans = StorageCommitment.plan target storage
+                        let! bitcode = Codegen.realizeBitcode owner llvm target plans pool (Codegen.immutableStorage operations)
+                        let! bcHash = fileHash bitcode
+                        return
+                            defined, false,
+                            { Identity = region.Region.Identity; Key = key
+                              CallableInterfaceDigest = CallableInterfaceDigest.value region.Region.CallableInterfaceDigest
+                              SemanticRealizationDigest = SemanticRealizationDigest.value region.Region.SemanticRealizationDigest
+                              TargetMlirSha256 = targetHash; BitcodePath = bitcode; BitcodeSha256 = bcHash
+                              Reused = false; Proofs = proofs; Cache = [] }
+                })
         let rows = units |> List.map (fun (_, _, row) -> row)
         let manifest = Path.Combine(directory, "region-bitcode-manifest.json")
         let mutable linked = None
         let produce observe output =
-            try
-                List.iter intact rows
-                let before = snapshot cache
-                let linkRecipe =
+            result {
+                do! iterList intact rows
+                let! before = snapshot cache
+                let! linkRecipe =
                     Codegen.linkBitcode owner observe
                         { Bitcode = rows |> List.map _.BitcodePath; Output = output; Target = target; Mode = context.DeploymentMode
                           Libraries = context.ExternLibraries; Options = context.NativeLink; Cpu = context.TargetCpu; Cache = Some cache
                           InputSet = Path.Combine(directory, "current-regions.link-inputs")
-                          StorageScript = Path.Combine(directory, "current-regions.storage.ld") } input.WritableStorage |> need
-                List.iter intact rows
-                require ((verifiedTools context.NativeTools target |> need) = toolchain) "Region tool identities changed during realization"
-                linked <- Some(linkRecipe, before, snapshot cache)
-                Ok ()
-            with error -> Error error.Message
-        let targetText = Lowering.renderTargetModule context input realized.Operations |> need
-        let artifact = ArtifactProof.publishObserved input targetText context produce |> need
-        List.iter intact rows
-        let linkRecipe, before, after = linked |> Option.defaultWith (fun () -> failwith "Artifact publication returned without its region link")
+                          StorageScript = Path.Combine(directory, "current-regions.storage.ld") } input.WritableStorage
+                do! iterList intact rows
+                let! rechecked = verifiedTools context.NativeTools target
+                do! require (rechecked = toolchain) "Region tool identities changed during realization"
+                let! afterSnap = snapshot cache
+                linked <- Some(linkRecipe, before, afterSnap)
+            }
+        let! targetText = Lowering.renderTargetModule context input realized.Operations
+        let! artifact = ArtifactProof.publishObserved input targetText context produce
+        do! iterList intact rows
+        let! linkRecipe, before, after = linked |> needOption "Artifact publication returned without its region link"
         // Attribute each cache entry to the one region whose definitions it holds.
-        let entries = after |> Map.map (fun name _ -> definedSymbols (Path.Combine(cache, name)))
+        let! entryPairs =
+            after |> Map.toList |> mapList (fun (name, _) ->
+                result {
+                    let! syms = definedSymbols (Path.Combine(cache, name))
+                    return name, syms
+                })
+        let entries = Map.ofList entryPairs
         let owners name =
             units |> List.filter (fun (defined, _, _) -> not (Set.intersect defined entries[name]).IsEmpty)
             |> List.map (fun (_, _, row) -> row.Identity)
@@ -300,7 +418,10 @@ let private implementation (prior: State option) (cache: string) (input: BackEnd
                         previous |> List.map (fun entry -> { entry with Created = false })
                     else mine |> Map.toList |> List.map (fun (name, digest) -> { Name = name; Sha256 = digest; Created = false })
             { row with Reused = retained && fresh.IsEmpty && not entries.IsEmpty; Cache = entries })
-        let outputPath = match artifact with NativeBinary path -> path | _ -> failwith "Differential backend did not return a native artifact"
+        let! outputPath =
+            match artifact with
+            | NativeBinary path -> Ok path
+            | _ -> Error "Differential backend did not return a native artifact"
         let currentIds = regions |> List.map _.Identity |> Set.ofList
         let retired = prior |> Option.map (fun state -> Set.difference (state.Regions.Keys |> Set.ofSeq) currentIds |> Set.toList) |> Option.defaultValue []
         let entry (value: CacheEntry) = J.object [ "Name", J.text value.Name; "Sha256", J.text value.Sha256; "Created", J.boolean value.Created ]
@@ -323,24 +444,30 @@ let private implementation (prior: State option) (cache: string) (input: BackEnd
                                      "DestinationIdentity", J.optional J.text proof.Claim.DestinationIdentity; "Reusable", J.boolean proof.Claim.Reusable]) ]
         let tool (value: NativeToolchain.VerifiedTool) =
             J.object [ "Name", J.text value.Name; "Path", J.text value.Path; "Version", J.text value.Version; "Sha256", J.text value.Sha256 ]
-        J.object [ "schema", J.integer 2; "recipe", J.text recipe
-                   "toolchain", J.object [ "ManifestSha256", J.text toolchain.ManifestSha256; "Tools", J.list tool toolchain.Tools ]
-                   "launched", launches |> Seq.sortBy _.Key |> Seq.toList |> J.list (fun pair -> J.object [ "Name", J.text pair.Key; "Path", J.text pair.Value ])
-                   "currentWitness", J.guid (Core.WitnessArtifacts.witnessRunId catalog.Scope)
-                   "link", J.object [ "Linker", J.text linkRecipe.Linker; "Arguments", J.list J.text linkRecipe.Arguments
-                                      "Observed", J.text linkRecipe.Observed; "ObservedSha256", J.text (fileHash linkRecipe.Observed) ]
-                   "cache", J.object [ "Directory", J.text cache; "Identity", J.text cacheId
-                                       "Before", listing before; "After", listing after
-                                       "Created", created |> Set.toList |> J.list J.text
-                                       "Unattributed", unattributed |> Set.toList |> J.list J.text ]
-                   "regions", J.list region regions; "retired", J.list J.text retired
-                   "artifact", J.text outputPath; "artifactSha256", J.text (fileHash outputPath)
-                   "assumption", J.text "Exact region bitcode set, linker recipe and content identities; code generation by LLD's ThinLTO backend at --lto-O0, trusted as in the whole-program route; no instruction equivalence theorem" ]
-        |> J.pretty |> fun json -> File.WriteAllText(manifest, json)
-        Ok { Artifact = artifact; State = { Regions = regions |> List.map (fun row -> row.Identity, row) |> Map.ofList }
-             Regions = regions; Compiled = regions |> List.filter (fun row -> not row.Reused) |> List.map _.Identity
-             Reused = regions |> List.filter _.Reused |> List.map _.Identity; Retired = retired; ManifestPath = manifest }
-    with error -> Error ("Differential native compilation refused: " + error.Message)
+        let! observedHash = fileHash linkRecipe.Observed
+        let! artifactHash = fileHash outputPath
+        let json =
+            J.object [ "schema", J.integer 2; "recipe", J.text recipe
+                       "toolchain", J.object [ "ManifestSha256", J.text toolchain.ManifestSha256; "Tools", J.list tool toolchain.Tools ]
+                       "launched", launches |> Seq.sortBy _.Key |> Seq.toList |> J.list (fun pair -> J.object [ "Name", J.text pair.Key; "Path", J.text pair.Value ])
+                       "currentWitness", J.guid (Core.WitnessArtifacts.witnessRunId catalog.Scope)
+                       "link", J.object [ "Linker", J.text linkRecipe.Linker; "Arguments", J.list J.text linkRecipe.Arguments
+                                          "Observed", J.text linkRecipe.Observed; "ObservedSha256", J.text observedHash ]
+                       "cache", J.object [ "Directory", J.text cache; "Identity", J.text cacheId
+                                           "Before", listing before; "After", listing after
+                                           "Created", created |> Set.toList |> J.list J.text
+                                           "Unattributed", unattributed |> Set.toList |> J.list J.text ]
+                       "regions", J.list region regions; "retired", J.list J.text retired
+                       "artifact", J.text outputPath; "artifactSha256", J.text artifactHash
+                       "assumption", J.text "Exact region bitcode set, linker recipe and content identities; code generation by LLD's ThinLTO backend at --lto-O0, trusted as in the whole-program route; no instruction equivalence theorem" ]
+            |> J.pretty
+        do! ioOp (fun () -> File.WriteAllText(manifest, json))
+        return
+            { Artifact = artifact; State = { Regions = regions |> List.map (fun row -> row.Identity, row) |> Map.ofList }
+              Regions = regions; Compiled = regions |> List.filter (fun row -> not row.Reused) |> List.map _.Identity
+              Reused = regions |> List.filter _.Reused |> List.map _.Identity; Retired = retired; ManifestPath = manifest }
+    }
+    |> Result.mapError (fun msg -> "Differential native compilation refused: " + msg)
 
 /// Fresh whole-current source/MLIR/native proof admission surrounds every link,
 /// including links that retain every eligible region's bitcode. `cache` is the

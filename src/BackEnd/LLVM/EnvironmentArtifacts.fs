@@ -192,14 +192,9 @@ let private need reason : 'T option -> Result<'T, RealizationError> =
     | Some value -> Ok value
     | None -> Error ("Environment artifact correspondence: " + reason)
 
-// Transitional bridge for LocalScalarArtifacts.requireOwnedCells until Composer#188 migrates LocalScalarArtifacts.fs to Result.
-let private catchUnmigrated (f: unit -> 'T) : Result<'T, RealizationError> =
-    try Ok (f ())
-    with
-    | :? System.InvalidOperationException
-    | :? System.ArgumentException
-    | :? System.Collections.Generic.KeyNotFoundException
-    | :? System.NullReferenceException as ex -> Error ("Environment artifact correspondence: " + ex.Message)
+let private requireOwnedCells (graph: Revision) sites memory : Result<Set<NodeId>, RealizationError> =
+    LocalScalarArtifacts.requireOwnedCells graph sites memory
+    |> Result.mapError (fun msg -> "Environment artifact correspondence: " + msg)
 
 let private hashFile (file: string) : Result<string, RealizationError> =
     try
@@ -4166,7 +4161,7 @@ let prepareCheckedText (input: BackEndInput) : Result<CheckedTextPlan option, Re
                             | MemRefOp.Alloca(result,ty,None) as row when ty=cellMemory -> Some(row,result)
                             | _ -> None) "Checked text cursor lost its owned stack cell."
                     expected.Add cellAllocation
-                    let! ownedCells = catchUnmigrated (fun () -> LocalScalarArtifacts.requireOwnedCells graph [cell] [cellAllocation])
+                    let! ownedCells = requireOwnedCells graph [cell] [cellAllocation]
                     sites.AddRange ownedCells
                     let! initial = graph.Nodes[cell].Children |> only "Checked text cursor lacks its exact initializer."
                     let! initialValue = assigned initial
@@ -6450,7 +6445,7 @@ let private prepareStaticSnapshot (input: BackEndInput) : Result<StaticSnapshotP
                     initialBuffers
 
             let! fdPoint = point numeric.Values[call.Fd].Range
-            let! ownedCells = catchUnmigrated (fun () -> LocalScalarArtifacts.requireOwnedCells graph [cell] (List.ofSeq expected))
+            let! ownedCells = requireOwnedCells graph [cell] (List.ofSeq expected)
 
             return
                 Some
@@ -6683,7 +6678,7 @@ let private prepareDynamicSnapshot (input: BackEndInput) : Result<DynamicSnapsho
                         @ loads
                         @ [storeOp]
                 })
-        let! counters = catchUnmigrated (fun () -> LocalScalarArtifacts.requireOwnedCells graph [init.Index; copyCell] indexMemory)
+        let! counters = requireOwnedCells graph [init.Index; copyCell] indexMemory
         let allowed = Set.union counters (Set.ofList [source.Site; destination.Site; snapshot.Site; fill.Site; read.Site; write.Site])
         let! accesses =
             memory.Operations
@@ -8118,7 +8113,7 @@ let private prepareWritablePrefixSnapshot
             |> Result.mapError (fun reason ->
                 "Writable prefix refined count lost its current paired source proof: " + reason)
 
-        let! ownedPrefixCells = catchUnmigrated (fun () -> LocalScalarArtifacts.requireOwnedCells graph [cell] expected)
+        let! ownedPrefixCells = requireOwnedCells graph [cell] expected
         let sites = Set.union (Set.ofList (copy.Site :: allocation.Site :: (accesses |> List.map fst)))
                         ownedPrefixCells
         let! refinedCoverage = refinedClaims |> only "Writable prefix refined count lost its current paired source proof."
@@ -8601,7 +8596,7 @@ let prepareWritableBuffer (input: BackEndInput) : Result<WritableBufferPlan opti
                     | MLIROp.MemRefOp row -> Some row
                     | _ -> None)
 
-            let! ownedInitCells = catchUnmigrated (fun () -> LocalScalarArtifacts.requireOwnedCells graph [init.Index] expected)
+            let! ownedInitCells = requireOwnedCells graph [init.Index] expected
             let boundarySites = Set.union (Set.ofList (allocation.Site :: (accesses |> List.map fst)))
                                     ownedInitCells
 
