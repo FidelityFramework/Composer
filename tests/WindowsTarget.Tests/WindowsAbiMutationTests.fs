@@ -20,7 +20,7 @@ let ``Windows ABI refuses exceptional calls and altered startup signatures`` () 
                 File.WriteAllText(runtime,startup)
                 let bits path = Codegen.realizeBitcode bound path WindowsLink.target [] None [] |> Result.defaultWith failwith
                 let inputs = [bits source;bits runtime]
-                EnvironmentLLVM.LinkInputSet.write inputset "lld-link" ["/machine:x64";"/subsystem:console";"/entry:composer_entry";"/nodefaultlib";"/out:{output}"] inputs
+                EnvironmentLLVM.LinkInputSet.write inputset "lld-link" ["/machine:x64";"/subsystem:console";"/entry:composer_entry";"/nodefaultlib";"/out:{output}"] inputs |> Result.defaultWith failwith
                 WindowsAbi.observe inputset
             let good = "target triple = \"x86_64-pc-windows-msvc\"\ndefine i64 @main(i32 %u) { ret i64 37 }\n"
             observe good WindowsAbi.startupLlvm |> Result.defaultWith failwith |> ignore

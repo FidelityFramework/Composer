@@ -31,7 +31,7 @@ let ``Windows startup observation refuses changed status and stale bitcode`` () 
             Codegen.realizeBitcode bound runtime WindowsLink.target [] None [] |> Result.defaultWith failwith |> ignore
             Assert.True(WindowsAbi.observe inputSet |> Result.isError, "Changed bitcode must invalidate the recorded digests.")
             let arguments = File.ReadAllLines inputSet |> Array.choose (fun line -> if line.StartsWith("argument\t") then Some(line.Substring 9) else None) |> Array.toList
-            EnvironmentLLVM.LinkInputSet.write inputSet "lld-link" arguments (List.map fst members)
+            EnvironmentLLVM.LinkInputSet.write inputSet "lld-link" arguments (List.map fst members) |> Result.defaultWith failwith
             match WindowsAbi.observe inputSet with
             | Error reason -> Assert.Contains("exit operand", reason)
             | Ok _ -> failwith "Fresh hash accepted a changed startup status operand"

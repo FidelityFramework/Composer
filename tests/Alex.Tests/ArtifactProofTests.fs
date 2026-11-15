@@ -1248,20 +1248,22 @@ let ``returned empty checked text compiles with canonical no backing and refuses
             let catalog=original.Catalog.Value
             {original with Catalog=Some {catalog with Scope=Alex.Correspondence.beginWholeGraphWitness changed}}
         let target=context "unused"
-        let expected=BackEnd.LLVM.Lowering.emptyBufferRenderer target original operation
+        let expected=BackEnd.LLVM.Lowering.emptyBufferRenderer target original operation |> good
         // Pure renderer controls over the captured published fields, not a
         // discharged/re-published forged graph or native-admission result.
         let differentCount={revision with Emission={revision.Emission with Numeric={revision.Emission.Numeric with Values=revision.Emission.Numeric.Values.Add(empty.Count,{count with Declaration=Some otherDeclaration})}}}
-        Assert.Equal(expected,BackEnd.LLVM.Lowering.emptyBufferRenderer target (controlledInput differentCount) operation)
+        Assert.Equal(expected,BackEnd.LLVM.Lowering.emptyBufferRenderer target (controlledInput differentCount) operation |> good)
         printfn "RETURNED_EMPTY_RENDER_CONTROL count-declaration-different ADMITTED"
         let view=
             match revision.Emission.Memory.Operations[validation.Construction.Text] with
             | Fidelity.PSG.MemoryWitnessOperation.StringView row -> row
             | _ -> failwith "Missing current checked view"
         let differentView={revision with Emission={revision.Emission with Memory={revision.Emission.Memory with Operations=revision.Emission.Memory.Operations.Add(view.Site,Fidelity.PSG.MemoryWitnessOperation.StringView {view with Declaration=otherDeclaration})}}}
-        let error=Assert.Throws<InvalidOperationException>(fun () -> BackEnd.LLVM.Lowering.emptyBufferRenderer target (controlledInput differentView) operation |> ignore)
-        Assert.Equal("LLVM empty checked snapshot: intent lacks its exact current zero-count source storage witness",error.Message)
-        printfn "RETURNED_EMPTY_RENDER_CONTROL view-declaration-different REFUSED %s" error.Message
+        match BackEnd.LLVM.Lowering.emptyBufferRenderer target (controlledInput differentView) operation with
+        | Error errorMsg ->
+            Assert.Equal("LLVM empty checked snapshot: intent lacks its exact current zero-count source storage witness",errorMsg)
+            printfn "RETURNED_EMPTY_RENDER_CONTROL view-declaration-different REFUSED %s" errorMsg
+        | Ok _ -> failwith "Expected emptyBufferRenderer to reject mismatched view declaration"
         let input=returnedConsumptionInput original
         let receipt=assertReturnedCompilation input None
         let assumptions=receipt |> J.field "Assumptions" |> J.asArray |> List.map J.asText
@@ -2705,9 +2707,10 @@ let ``optional Some renderer checks code presence against the current case and b
     // Isolate the production leaf guard. Full target admission also compares
     // against the original witnessed catalog before invoking this same leaf.
     let changed = {input with Operations = [operation]}
-    let error = Assert.ThrowsAny<Exception>(fun () ->
-        BackEnd.LLVM.Lowering.optionalEntryRenderer (optionalTargetContext ()) changed operation |> ignore)
-    Assert.Contains((if flipCase then "exact case, citizen" else "code presence differs"), error.Message)
+    match BackEnd.LLVM.Lowering.optionalEntryRenderer (optionalTargetContext ()) changed operation with
+    | Error errorMsg ->
+        Assert.Contains((if flipCase then "exact case, citizen" else "code presence differs"), errorMsg)
+    | Ok _ -> failwith "Expected optionalEntryRenderer to reject modified arm"
 
 // A bounded observer projection, not emitted native code or execution evidence.
 // The real source/typed fixture above supplies the canonical plan and identities.
@@ -2888,8 +2891,10 @@ let ``optional None renderer refuses code or a flipped case on its absence body`
                     | _ -> slot), results))
             | _ -> None) |> Assert.Single
     let changed = {input with Operations = [operation]}
-    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.Lowering.optionalEntryRenderer (optionalTargetContext ()) changed operation |> ignore)
-    Assert.Contains((if flipCase then "exact case, citizen" else "code presence differs"), error.Message)
+    match BackEnd.LLVM.Lowering.optionalEntryRenderer (optionalTargetContext ()) changed operation with
+    | Error errorMsg ->
+        Assert.Contains((if flipCase then "exact case, citizen" else "code presence differs"), errorMsg)
+    | Ok _ -> failwith "Expected optionalEntryRenderer to reject modified absence arm"
 
 [<Theory>]
 [<InlineData("missing", "claim-bound absence row")>]
@@ -5117,10 +5122,10 @@ let ``conditional optional renderer fault injection refuses altered arm case cod
             | _ -> None)
         |> Assert.Single
     let changed = { input with Operations = [ operation ] }
-    let error =
-        Assert.ThrowsAny<Exception>(fun () ->
-            BackEnd.LLVM.Lowering.optionalEntryRenderer (optionalTargetContext ()) changed operation |> ignore)
-    Assert.Contains(expectedReason, error.Message)
+    match BackEnd.LLVM.Lowering.optionalEntryRenderer (optionalTargetContext ()) changed operation with
+    | Error errorMsg ->
+        Assert.Contains(expectedReason, errorMsg)
+    | Ok _ -> failwith "Expected optionalEntryRenderer to reject altered conditional optional operation"
 
 [<Theory>]
 [<InlineData("flip-some-tag", "Optional callback token changed its exact allocation, tag, view, offset, extent, aligned store or branch yield.")>]
@@ -6476,8 +6481,8 @@ let main _ =
 
     let target = context "unused"
     BackEnd.LLVM.BoundaryAdmission.validate input target |> good
-    let renderedDecl = BackEnd.LLVM.Lowering.boundaryBufferRenderer target input declOp
-    let renderedCall = BackEnd.LLVM.Lowering.boundaryBufferRenderer target input bbCallOp
+    let renderedDecl = BackEnd.LLVM.Lowering.boundaryBufferRenderer target input declOp |> good
+    let renderedCall = BackEnd.LLVM.Lowering.boundaryBufferRenderer target input bbCallOp |> good
     Assert.Contains("llvm.func @inspect_buffer(!llvm.ptr, i64, !llvm.ptr) -> !llvm.ptr", renderedDecl)
     Assert.Contains("llvm.call @inspect_buffer", renderedCall)
     Assert.Contains("llvm.icmp \"ne\"", renderedCall)
@@ -6580,8 +6585,10 @@ let main _ =
     let compInput =
         { input with
             Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness compRev } }
-    let compEx = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.Lowering.boundaryBufferRenderer target compInput bbCallOp |> ignore)
-    Assert.Contains("companion-call borrowed result view formation requires source-published placement", compEx.Message)
+    match BackEnd.LLVM.Lowering.boundaryBufferRenderer target compInput bbCallOp with
+    | Error compErr ->
+        Assert.Contains("companion-call borrowed result view formation requires source-published placement", compErr)
+    | Ok _ -> failwith "Expected boundaryBufferRenderer to reject companion-call borrowed result view"
 
     // Negative control: corrupting the settled union layout in Numeric.Layouts is refused fail-closed in boundaryBufferRenderer
     let siteTypeId = revision.Emission.Numeric.SourceTypes[callSiteId]
@@ -6594,8 +6601,10 @@ let main _ =
     let badLayoutInput =
         { input with
             Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness badLayoutRev } }
-    let layoutEx = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.Lowering.boundaryBufferRenderer target badLayoutInput bbCallOp |> ignore)
-    Assert.Contains("borrowed result view static option union carrier lacks a settled two-case union layout", layoutEx.Message)
+    match BackEnd.LLVM.Lowering.boundaryBufferRenderer target badLayoutInput bbCallOp with
+    | Error layoutErr ->
+        Assert.Contains("borrowed result view static option union carrier lacks a settled two-case union layout", layoutErr)
+    | Ok _ -> failwith "Expected boundaryBufferRenderer to reject corrupted union layout"
 
     // Negative control: withdrawing the borrowed result view's ScopeProof from CurrentClaims causes prepareBoundaryBuffers to fail
     let missingClaimRev = { revision with CurrentClaims = revision.CurrentClaims.Remove bvUse.ScopeProof }
@@ -7075,9 +7084,9 @@ let main _ =
                             Scope = Alex.Correspondence.beginWholeGraphWitness fcloseRev
                             Proof = fcloseProof } }
         BackEnd.LLVM.BoundaryAdmission.validate fcloseInput target |> good
-        let renderedFcloseDecl = BackEnd.LLVM.Lowering.renderResourceOperation target fcloseInput fcloseOp
+        let renderedFcloseDecl = BackEnd.LLVM.Lowering.renderResourceOperation target fcloseInput fcloseOp |> good
         Assert.Contains("llvm.func @fclose(!llvm.ptr) -> i32", renderedFcloseDecl)
-        let renderedFcloseCall = BackEnd.LLVM.Lowering.renderResourceOperation target fcloseInput fcloseCallOp
+        let renderedFcloseCall = BackEnd.LLVM.Lowering.renderResourceOperation target fcloseInput fcloseCallOp |> good
         Assert.Contains("llvm.call @fclose(", renderedFcloseCall)
         Assert.Contains(") : (!llvm.ptr) -> i32", renderedFcloseCall)
 
@@ -7116,7 +7125,7 @@ let main _ =
                 Operations = bhOp :: input.Operations
                 Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness bhRev } }
         BackEnd.LLVM.BoundaryAdmission.validate bhInput target |> good
-        let renderedBhDecl = BackEnd.LLVM.Lowering.boundaryBufferRenderer target bhInput bhOp
+        let renderedBhDecl = BackEnd.LLVM.Lowering.boundaryBufferRenderer target bhInput bhOp |> good
         Assert.Contains("llvm.func @use_borrowed_handle(!llvm.ptr) -> i32", renderedBhDecl)
 
         // Negative control 4a: returning a ResourceHandle from a non-lifecycle import is refused by BoundaryAdmission.validate

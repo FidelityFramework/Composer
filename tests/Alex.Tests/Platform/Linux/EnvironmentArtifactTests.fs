@@ -699,7 +699,7 @@ let ``link input set observes every region module without a merged module`` () =
     let leaf = "define i32 @leaf(i32 %x) {\n  %y = add i32 %x, 1\n  ret i32 %y\n}\n@shared = global ptr null\n@bytes = private constant [2 x i8] c\"ok\"\n"
     withBitcode [caller; leaf] (fun directory bitcode ->
         let set = Path.Combine(directory, "current.link-inputs")
-        BackEnd.LLVM.EnvironmentLLVM.LinkInputSet.write set "ld.lld" ["--lto-O0"; "{output}"] bitcode
+        BackEnd.LLVM.EnvironmentLLVM.LinkInputSet.write set "ld.lld" ["--lto-O0"; "{output}"] bitcode |> good
         let image = BackEnd.LLVM.EnvironmentLLVM.observe set |> good
         Assert.Equal(File.ReadAllBytes set |> System.Security.Cryptography.SHA256.HashData |> Convert.ToHexString, image.Sha256)
         Assert.Equal<string list>(["main"; "leaf"], image.Functions |> List.map _.Symbol)
@@ -717,7 +717,7 @@ let ``link input set refuses a definition owned by two regions`` () =
     let leaf = "define internal i32 @leaf(i32 %x) {\n  ret i32 %x\n}\ndefine i32 @entry() {\n  %r = call i32 @leaf(i32 1)\n  ret i32 %r\n}\n"
     withBitcode [leaf; leaf.Replace("@entry", "@other")] (fun directory bitcode ->
         let set = Path.Combine(directory, "current.link-inputs")
-        BackEnd.LLVM.EnvironmentLLVM.LinkInputSet.write set "ld.lld" [] bitcode
+        BackEnd.LLVM.EnvironmentLLVM.LinkInputSet.write set "ld.lld" [] bitcode |> good
         match BackEnd.LLVM.EnvironmentLLVM.observe set with
         | Error reason -> Assert.Contains("Region bitcode set defines function 'leaf' more than once", reason)
         | Ok _ -> failwith "An ambiguous local definition received one observed identity")

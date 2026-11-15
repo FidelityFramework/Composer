@@ -260,44 +260,51 @@ let linkBitcode owner (observe: string -> Result<unit, string>) (request: LinkRe
             Error (sprintf "Target %s requires a separate LLD link profile; this backend admits ELF and Windows AMD64 MSVC console PE/COFF." request.Target)
         elif request.Bitcode.IsEmpty then Error "The LLVM link requires current bitcode inputs"
         else
-            let plans = storagePlan request.Target storage |> Result.defaultWith failwith
-            let options =
-                if request.Target = WindowsLink.target || request.Options.LinkerScript.IsSome then request.Options else
-                { request.Options with LinkerScript = StorageCommitment.linkerScript request.StorageScript plans }
-            let linker, cache = linkerFor request.Target
-            let bitcode = request.Bitcode |> List.map Path.GetFullPath
-            let output = Path.GetFullPath request.Output
-            validateArchives options.Archives |> Result.defaultWith failwith
-            let archiveLibraries = options.Archives |> List.map _.Library |> Set.ofList
-            if not (Set.isSubset archiveLibraries request.Libraries) then
-                failwith "An explicit archive does not name a current declared link library"
-            let arguments =
-                (if request.Target = WindowsLink.target then
-                    WindowsLink.arguments request.Mode request.Libraries options request.Cpu bitcode output
-                 else
-                    let nativeLinux = RuntimeInformation.IsOSPlatform(OSPlatform.Linux) && hostTriple () = Some request.Target
-                    ElfLink.arguments nativeLinux request.Target request.Mode request.Libraries options bitcode output
-                    @ (request.Cpu |> Option.map (fun value -> ["--plugin-opt=mcpu=" + value]) |> Option.defaultValue []))
-                @ (request.Cache |> Option.map (Path.GetFullPath >> cache) |> Option.defaultValue [])
-            let recipe = arguments |> List.map (fun argument ->
-                if argument = output then "{output}"
-                elif request.Target = WindowsLink.target && argument = "/out:" + output then "/out:{output}"
-                else argument)
-            let observed =
-                match bitcode with
-                | [single] -> single
-                | _ ->
-                    EnvironmentLLVM.LinkInputSet.write request.InputSet linker recipe bitcode
-                    Path.GetFullPath request.InputSet
-            request.Cache |> Option.iter (Directory.CreateDirectory >> ignore)
-            observe observed
-            |> Result.bind (fun () -> runArchiveLink owner linker arguments options.Archives output)
-            |> Result.bind (fun () -> verifyStorage request.Target output plans)
-            |> Result.map (fun commitments ->
-                if not commitments.IsEmpty then
-                    commitments |> Core.JsonEncoding.list StorageCommitment.encodeCommitment |> Core.JsonEncoding.serialize
-                    |> fun json -> File.WriteAllText(Path.ChangeExtension(request.StorageScript, ".json"), json)
-                { Linker = linker; Arguments = recipe; Cache = request.Cache |> Option.map Path.GetFullPath; Observed = observed })
+            storagePlan request.Target storage
+            |> Result.bind (fun plans ->
+                let scriptResult =
+                    if request.Target = WindowsLink.target || request.Options.LinkerScript.IsSome then
+                        Ok request.Options.LinkerScript
+                    else
+                        StorageCommitment.linkerScript request.StorageScript plans
+                scriptResult |> Result.map (fun linkerScript -> plans, { request.Options with LinkerScript = linkerScript }))
+            |> Result.bind (fun (plans, options) ->
+                let linker, cache = linkerFor request.Target
+                let bitcode = request.Bitcode |> List.map Path.GetFullPath
+                let output = Path.GetFullPath request.Output
+                validateArchives options.Archives |> Result.defaultWith failwith
+                let archiveLibraries = options.Archives |> List.map _.Library |> Set.ofList
+                if not (Set.isSubset archiveLibraries request.Libraries) then
+                    failwith "An explicit archive does not name a current declared link library"
+                let arguments =
+                    (if request.Target = WindowsLink.target then
+                        WindowsLink.arguments request.Mode request.Libraries options request.Cpu bitcode output
+                     else
+                        let nativeLinux = RuntimeInformation.IsOSPlatform(OSPlatform.Linux) && hostTriple () = Some request.Target
+                        ElfLink.arguments nativeLinux request.Target request.Mode request.Libraries options bitcode output
+                        @ (request.Cpu |> Option.map (fun value -> ["--plugin-opt=mcpu=" + value]) |> Option.defaultValue []))
+                    @ (request.Cache |> Option.map (Path.GetFullPath >> cache) |> Option.defaultValue [])
+                let recipe = arguments |> List.map (fun argument ->
+                    if argument = output then "{output}"
+                    elif request.Target = WindowsLink.target && argument = "/out:" + output then "/out:{output}"
+                    else argument)
+                let observedResult =
+                    match bitcode with
+                    | [single] -> Ok single
+                    | _ ->
+                        EnvironmentLLVM.LinkInputSet.write request.InputSet linker recipe bitcode
+                        |> Result.map (fun () -> Path.GetFullPath request.InputSet)
+                observedResult
+                |> Result.bind (fun observed ->
+                    request.Cache |> Option.iter (Directory.CreateDirectory >> ignore)
+                    observe observed
+                    |> Result.bind (fun () -> runArchiveLink owner linker arguments options.Archives output)
+                    |> Result.bind (fun () -> verifyStorage request.Target output plans)
+                    |> Result.map (fun commitments ->
+                        if not commitments.IsEmpty then
+                            commitments |> Core.JsonEncoding.list StorageCommitment.encodeCommitment |> Core.JsonEncoding.serialize
+                            |> fun json -> File.WriteAllText(Path.ChangeExtension(request.StorageScript, ".json"), json)
+                        { Linker = linker; Arguments = recipe; Cache = request.Cache |> Option.map Path.GetFullPath; Observed = observed })))
     with error -> Error (sprintf "Native compilation failed: %s" error.Message)
 
 /// Whole-program compilation is the same route with one realized module.
@@ -320,15 +327,17 @@ let compileToNativeWithOwnedSourceObserver owner
     else
     try
         let llvmPath = Path.GetFullPath llvmPath
-        let plans = StorageCommitment.plan targetTriple storage |> Result.defaultWith failwith
-        realizeBitcode owner llvmPath targetTriple plans pool immutable
-        |> Result.bind (fun bitcode ->
-            linkBitcode owner observeBitcode
-                { Bitcode = [bitcode]; Output = outputPath; Target = targetTriple; Mode = deploymentMode
-                  Libraries = externLibraries; Options = linkOptions; Cpu = cpu; Cache = None
-                  InputSet = Path.ChangeExtension(llvmPath, ".link-inputs")
-                  StorageScript = Path.ChangeExtension(llvmPath, ".storage.ld") } storage)
-        |> Result.map ignore
+        StorageCommitment.plan targetTriple storage
+        |> Result.mapError (fun msg -> sprintf "Native compilation failed: %s" msg)
+        |> Result.bind (fun plans ->
+            realizeBitcode owner llvmPath targetTriple plans pool immutable
+            |> Result.bind (fun bitcode ->
+                linkBitcode owner observeBitcode
+                    { Bitcode = [bitcode]; Output = outputPath; Target = targetTriple; Mode = deploymentMode
+                      Libraries = externLibraries; Options = linkOptions; Cpu = cpu; Cache = None
+                      InputSet = Path.ChangeExtension(llvmPath, ".link-inputs")
+                      StorageScript = Path.ChangeExtension(llvmPath, ".storage.ld") } storage)
+            |> Result.map ignore)
     with ex -> Error (sprintf "Native compilation failed: %s" ex.Message)
 
 /// Existing isolated backend callers retain their interface. Production artifact
