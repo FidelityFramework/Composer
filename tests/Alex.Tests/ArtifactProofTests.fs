@@ -6473,6 +6473,7 @@ let main _ =
         |> List.head
 
     let target = context "unused"
+    BackEnd.LLVM.BoundaryAdmission.validate input target |> good
     let renderedDecl = BackEnd.LLVM.Lowering.boundaryBufferRenderer target input declOp
     let renderedCall = BackEnd.LLVM.Lowering.boundaryBufferRenderer target input bbCallOp
     Assert.Contains("llvm.func @inspect_buffer(!llvm.ptr, i64, !llvm.ptr) -> !llvm.ptr", renderedDecl)
@@ -6601,3 +6602,634 @@ let main _ =
             Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness missingClaimRev } }
     let ex = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareBoundaryBuffers missingClaimInput |> ignore)
     Assert.Contains("Borrowed result view at boundary call", ex.Message)
+
+[<Fact>]
+let ``BoundaryAdmission and Lowering admit status-returning resource releases borrowed resource handles and callback counted arrays while refusing invalid signatures`` () =
+    let input0, _ = witnessedOptionalSome.Force()
+    match input0.Catalog with
+    | None -> Assert.Fail("Expected Catalog on witnessedOptionalSome")
+    | Some catalog ->
+        let revision0 = Alex.Correspondence.graph catalog.Scope
+        let boundary = { revision0.Emission.Boundary with Loading = (loadingFixture ()).Loading }
+        let handleTypeId =
+            Fidelity.PSG.TypeIdentity.Application(
+                { Declaration = { Module = [ "Test" ]; Name = "CHandle" }
+                  Parameters = []
+                  NativeKind = None },
+                [])
+        let handleRep = Fidelity.PSG.ValueRepresentation.Scalar(Fidelity.PSG.SettledSlot.CHandle(handleTypeId, 64, 8))
+        let numeric =
+            { revision0.Emission.Numeric with
+                TypeRepresentations = revision0.Emission.Numeric.TypeRepresentations.Add(handleTypeId, Ok handleRep) }
+        let revision = { revision0 with Emission = { revision0.Emission with Boundary = boundary; Numeric = numeric } }
+        let input = { input0 with Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness revision } }
+        let target = optionalTargetContext ()
+
+        // 1. Positive control: closedCallbacks coexist with checkedText in ArtifactProof.prepare and BoundaryAdmission.validate
+        BackEnd.LLVM.BoundaryAdmission.validate input target |> good
+        BackEnd.LLVM.ArtifactProof.prepare input0 |> good |> ignore
+        let coexistSource = """module ClosedCallbackCheckedTextCoexistence
+type Signedness = Signed | Unsigned
+type TypeRef = Integer of Signedness * int | Void | Entry of string
+type PassBy = | Value
+type CallConv = | CDecl
+type Transfer = | Undeclared
+type ParameterInfo = { Name: string; Type: TypeRef; PassBy: PassBy }
+type FunctionDescriptor = { CName: string; Parameters: ParameterInfo array; ReturnType: TypeRef; CallingConvention: CallConv; OwnershipTransfer: Transfer }
+type CallbackDescriptor = { Record: string; Field: string; Signature: FunctionDescriptor }
+type EntrySignature = { Parameters: ParameterInfo array; ReturnType: TypeRef; CallingConvention: CallConv }
+type ExternalExecutionHypothesis = { Identity: string; Version: string; Source: string }
+type ScopedCallbackDescriptor = { Binding: string; Parameter: string }
+type CallbackInvocationContract = { Binding: string; Parameter: int; Signature: EntrySignature; Hypothesis: ExternalExecutionHypothesis; Scope: string }
+type CbEntry1 = { Invoke1: FnPtr<int -> int> }
+let CbEntry1Descriptor: Expr<CallbackDescriptor> =
+    <@ { CallbackDescriptor.Record = "CbEntry1"
+         Field = "Invoke1"
+         Signature =
+           { FunctionDescriptor.CName = "ClosedCallbackCheckedTextCoexistence::CbEntry1"
+             Parameters = [| { ParameterInfo.Name = "arg0"; Type = Integer (Signed, 64); PassBy = Value } |]
+             ReturnType = Integer (Signed, 64)
+             CallingConvention = CDecl
+             OwnershipTransfer = Undeclared } } @>
+[<FidelityExtern("c", "consume_callback_1")>]
+let private raw_receive1 (callback: FnPtr<int -> int>) : unit = NativeDefault.zeroed ()
+let raw_receive1Descriptor: Expr<FunctionDescriptor> =
+    <@ { FunctionDescriptor.CName = "consume_callback_1"
+         Parameters = [| { ParameterInfo.Name = "callback"; Type = Entry "ClosedCallbackCheckedTextCoexistence.invocation1"; PassBy = Value } |]
+         ReturnType = Void
+         CallingConvention = CDecl
+         OwnershipTransfer = Undeclared } @>
+let scope1: Expr<ScopedCallbackDescriptor> =
+    <@ { ScopedCallbackDescriptor.Binding = "ClosedCallbackCheckedTextCoexistence.raw_receive1"; Parameter = "callback" } @>
+let invocation1: Expr<CallbackInvocationContract> =
+    <@ { CallbackInvocationContract.Binding = "ClosedCallbackCheckedTextCoexistence.raw_receive1"
+         Parameter = 0
+         Signature =
+           { EntrySignature.Parameters = [| { ParameterInfo.Name = "arg0"; Type = Integer (Signed, 64); PassBy = Value } |]
+             ReturnType = Integer (Signed, 64)
+             CallingConvention = CDecl }
+         Hypothesis = { ExternalExecutionHypothesis.Identity = "coexist-receiving-1"; Version = "v1"; Source = "declared-source-fixture" }
+         Scope = "ClosedCallbackCheckedTextCoexistence.scope1" } @>
+let receive1 (cb: CbEntry1) : unit = raw_receive1 cb.Invoke1
+let callback1 (x: int) = x + 1
+[<EntryPoint>]
+let main _ =
+    receive1 { Invoke1 = FnPtr.ofFunction callback1 }
+    let bytes = [| 65; 0; 66 |]
+    match String.tryFromBytes bytes with
+    | ValueSome text -> String.length text
+    | ValueNone -> 0
+"""
+        let coexistChecked = MemoryWitnessTests.checkMemoryWriteProgramWithSources [] coexistSource "coexist-cb-text.clef"
+        let coexistErrors =
+            coexistChecked.Diagnostics
+            |> List.filter (fun d ->
+                Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity d =
+                    Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
+        Assert.Empty coexistErrors
+        let coexistRev = Fixtures.publish coexistChecked.Graph
+        Assert.Empty(Fidelity.PSG.Integrity.check coexistRev)
+        let coexistInput, _ = witnessOptional coexistRev
+        Assert.Single(BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks coexistInput) |> ignore
+        Assert.True((BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText coexistInput).IsSome)
+        BackEnd.LLVM.ArtifactProof.prepare coexistInput |> good |> ignore
+
+        let optionTypeId =
+            Fidelity.PSG.TypeIdentity.Application(
+                { Declaration = { Module = [ "Test" ]; Name = "OptionHandle" }
+                  Parameters = []
+                  NativeKind = None },
+                [])
+        let resDeclId = Fidelity.PSG.NodeId 910001
+        let acqBindingId = Fidelity.PSG.NodeId 910002
+        let relBindingId = Fidelity.PSG.NodeId 910003
+        let relFormalId = Fidelity.PSG.NodeId 910004
+        let resDecl : Fidelity.PSG.BoundaryResourceDeclaration =
+            { Identity = resDeclId
+              Acquisition = acqBindingId
+              AcquisitionBody = acqBindingId
+              AcquisitionDescriptor = acqBindingId
+              Release = relBindingId
+              ReleaseBody = relBindingId
+              ReleaseDescriptor = relBindingId
+              ReleaseFormal = relFormalId
+              ReleaseOrdinal = 0
+              PointerBits = 64
+              AcquisitionType = optionTypeId
+              ResultType = optionTypeId
+              HandleType = handleTypeId
+              Contract =
+                { Resource = BAREWire.Descriptors.ResourceProtocol.OwnedNullableReturn { Binding = "Test.fclose"; Parameter = 0 }
+                  Hypothesis = { Identity = "test-res"; Version = "v1"; Source = "unit-test" } }
+              DeclarationFacts = Map.empty
+              Participants = Set.empty }
+
+        // 2. Callback invocation with CountedEntryArrays (ReadOnlyBytes) and ResourceHandle parameter
+        let invId, inv = boundary.CallbackInvocations |> Map.toList |> List.head
+        let countedDeclId = Fidelity.PSG.NodeId 920001
+        let countedEntry : Fidelity.PSG.BoundaryCountedEntryArray =
+            { Identity = countedDeclId
+              Import = inv.Import
+              Parameter = inv.Contract.Parameter
+              Invocation = invId
+              Contract =
+                { Binding = inv.Contract.Binding
+                  Parameter = inv.Contract.Parameter
+                  Argument = 0
+                  CountArgument = 1
+                  Element = BAREWire.Descriptors.CountedElement.Text }
+              DeclarationFacts = Map.empty
+              Participants = Fidelity.PSG.ParticipantEvidence.Established [] }
+        let cbWithCounted =
+            { inv with
+                Signature =
+                    { inv.Signature with
+                        Parameters =
+                            [ Fidelity.PSG.BoundaryScalar.ReadOnlyBytes countedDeclId
+                              Fidelity.PSG.BoundaryScalar.Integer(64, false) ] } }
+        let cbBoundary =
+            { boundary with
+                ResourceDeclarations = boundary.ResourceDeclarations.Add(resDeclId, resDecl)
+                CallbackInvocations = boundary.CallbackInvocations.Add(invId, cbWithCounted)
+                CountedEntryArrays = boundary.CountedEntryArrays.Add(countedDeclId, countedEntry) }
+        let updateDeclOps b =
+            let resultsOf (d: Fidelity.PSG.BoundaryImport) =
+                match d.Result with
+                | None -> []
+                | Some s -> [ BoundaryAbi.tryScalarTypeIn b Set.empty s |> good ]
+            input.Operations
+            |> List.map (function
+                | MLIROp.FuncOp(BoundaryFuncDecl(decl, _, _)) ->
+                    MLIROp.FuncOp(BoundaryFuncDecl(decl, BoundaryAbi.tryParametersIn b decl |> good, resultsOf decl))
+                | op -> op)
+        let cbRev =
+            { revision with
+                Emission =
+                    { revision.Emission with
+                        Boundary = cbBoundary } }
+        let cbInput =
+            { input with
+                Operations = updateDeclOps cbBoundary
+                Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness cbRev } }
+        BackEnd.LLVM.BoundaryAdmission.validate cbInput target |> good
+
+        // Also test ResourceImport carrying an Entry parameter whose callback has ResourceHandle + ReadOnlyBytes
+        let cbWithCountedAndHandle =
+            { inv with
+                Signature =
+                    { inv.Signature with
+                        Parameters =
+                            [ Fidelity.PSG.BoundaryScalar.ReadOnlyBytes countedDeclId
+                              Fidelity.PSG.BoundaryScalar.Integer(64, false)
+                              Fidelity.PSG.BoundaryScalar.ResourceHandle(resDeclId, false) ] } }
+        let cbHandleBoundary =
+            { cbBoundary with
+                CallbackInvocations = cbBoundary.CallbackInvocations.Add(invId, cbWithCountedAndHandle) }
+        let cbHandleOps =
+            input.Operations
+            |> List.map (function
+                | MLIROp.FuncOp(BoundaryFuncDecl(decl, _, _)) when decl.Identity = inv.Import ->
+                    MLIROp.ResourceImport decl
+                | op -> op)
+        let cbHandleRev = { revision with Emission = { revision.Emission with Boundary = cbHandleBoundary } }
+        let cbHandleInput =
+            { input with
+                Operations = cbHandleOps
+                Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness cbHandleRev } }
+        BackEnd.LLVM.BoundaryAdmission.validate cbHandleInput target |> good
+
+        // Also test callback borrowed handle parameter (ResourceHandle(inv.Formal, false)) backed by callbackHandleRepAt
+        let cbImp = cbBoundary.Imports[inv.Import]
+        let fnPtrCtor : Fidelity.PSG.ConstructorIdentity =
+            { Declaration = { Module = [ "FSharp"; "Core" ]; Name = "FnPtr" }
+              Parameters = []
+              NativeKind = Some Fidelity.PSG.NTUKind.NTUfnptr }
+        let int64TypeId =
+            Fidelity.PSG.TypeIdentity.Application(
+                { Declaration = { Module = [ "FSharp"; "Core" ]; Name = "int64" }
+                  Parameters = []
+                  NativeKind = Some(Fidelity.PSG.NTUKind.NTUint(Fidelity.PSG.NTUWidth.Fixed 64)) },
+                [])
+        let cbFnType =
+            Fidelity.PSG.TypeIdentity.Application(
+                fnPtrCtor,
+                [ Fidelity.PSG.TypeIdentity.Function(
+                    Fidelity.PSG.TypeIdentity.Tuple(false, [ int64TypeId; int64TypeId; handleTypeId ]),
+                    int64TypeId) ])
+        let cbImpFact : Fidelity.PSG.BoundaryDeclarationFact =
+            { Form = "Parameter"
+              Text = []
+              Numbers = []
+              References = []
+              Children = []
+              Parent = None
+              SourceType = cbFnType }
+        let cbImpWithFormalRep =
+            { cbImp with
+                DeclarationFacts = cbImp.DeclarationFacts.Add(inv.Formal, cbImpFact)
+                SourceTypes = cbImp.SourceTypes.Add(inv.Formal, cbFnType) }
+        let cbWithBorrowedFormal =
+            { inv with
+                Signature =
+                    { inv.Signature with
+                        Parameters =
+                            [ Fidelity.PSG.BoundaryScalar.ReadOnlyBytes countedDeclId
+                              Fidelity.PSG.BoundaryScalar.Integer(64, false)
+                              Fidelity.PSG.BoundaryScalar.ResourceHandle(inv.Formal, false) ] } }
+        let cbFormalBoundary =
+            { cbBoundary with
+                Imports = cbBoundary.Imports.Add(inv.Import, cbImpWithFormalRep)
+                CallbackInvocations = cbBoundary.CallbackInvocations.Add(invId, cbWithBorrowedFormal) }
+        let cbFormalOps =
+            input.Operations
+            |> List.map (function
+                | MLIROp.FuncOp(BoundaryFuncDecl(decl, _, _)) when decl.Identity = inv.Import ->
+                    MLIROp.ResourceImport cbImpWithFormalRep
+                | op -> op)
+        let cbFormalRev = { revision with Emission = { revision.Emission with Boundary = cbFormalBoundary } }
+        let cbFormalInput =
+            { input with
+                Operations = cbFormalOps
+                Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness cbFormalRev } }
+        BackEnd.LLVM.BoundaryAdmission.validate cbFormalInput target |> good
+
+        // Negative control: mismatched CountedEntryArrays Argument ordinal is refused by BoundaryAdmission.validate
+        let badCountedEntry = { countedEntry with Contract = { countedEntry.Contract with Argument = 2 } }
+        let badCbBoundary = { cbHandleBoundary with CountedEntryArrays = cbHandleBoundary.CountedEntryArrays.Add(countedDeclId, badCountedEntry) }
+        let badCbRev = { cbHandleRev with Emission = { cbHandleRev.Emission with Boundary = badCbBoundary } }
+        let badCbInput =
+            { input with
+                Operations = cbHandleOps
+                Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness badCbRev } }
+        match BackEnd.LLVM.BoundaryAdmission.validate badCbInput target with
+        | Error msg -> Assert.Contains("no exact current borrowed resource handle or carrier declaration", msg)
+        | Ok () -> Assert.Fail("Expected BoundaryAdmission.validate to reject mismatched CountedEntryArray argument ordinal")
+
+        // 3. Signed 32-bit status release (fclose shape) in BoundaryAdmission.validate and Lowering.renderResourceOperation (ResourceImport + adapted ResourceCall)
+        let baseImport = boundary.Imports |> Map.toList |> List.head |> snd
+        let fopenImportId = Fidelity.PSG.NodeId 910006
+        let fopenImport : Fidelity.PSG.BoundaryImport =
+            { baseImport with
+                Identity = fopenImportId
+                Binding = acqBindingId
+                Symbol = "fopen"
+                Parameters = []
+                Result = Some(Fidelity.PSG.BoundaryScalar.ResourceHandle(resDeclId, true)) }
+        let fcloseImportId = Fidelity.PSG.NodeId 910005
+        let fcloseImport : Fidelity.PSG.BoundaryImport =
+            { baseImport with
+                Identity = fcloseImportId
+                Binding = relBindingId
+                Symbol = "fclose"
+                Parameters = [ relFormalId, Fidelity.PSG.BoundaryScalar.ResourceHandle(resDeclId, false) ]
+                Result = Some(Fidelity.PSG.BoundaryScalar.Integer(32, true)) }
+        let fcloseOp = MLIROp.ResourceImport fcloseImport
+        let acqSite = Fidelity.PSG.NodeId 910010
+        let releaseSite = Fidelity.PSG.NodeId 910011
+        let handleNodeId = Fidelity.PSG.NodeId 910012
+        let convCitizenId = Fidelity.PSG.NodeId 910013
+        let cleanupCitizenId = Fidelity.PSG.NodeId 910014
+        let fcloseEvidence : Fidelity.PSG.BoundaryResourceEvidence =
+            { Platform = Fidelity.PSG.NodeId 910090
+              Core = Fidelity.PSG.NodeId 910091
+              Premises = Map.empty
+              Roots = []
+              Relations = []
+              Accesses = [ handleNodeId ] }
+        let convModel : Fidelity.PSG.ResourceConversionModel =
+            { Acquisition = acqSite
+              Declaration = resDeclId
+              Import = fopenImportId
+              Core = fcloseEvidence.Core
+              OptionType = optionTypeId
+              HandleType = handleTypeId
+              PointerBits = 64
+              SelectedPointerBits = 64
+              HandleBytes = 8
+              HandleAlignment = 8
+              TagBits = 8
+              TagBytes = 1
+              NoneCase = 0
+              SomeCase = 1
+              CaseCount = 2
+              PayloadOffset = 8
+              OptionBytes = 16
+              OptionAlignment = 8
+              Arms =
+                [ { NativeNonNull = false; CaseOrdinal = 0; PayloadOrigin = None }
+                  { NativeNonNull = true; CaseOrdinal = 1; PayloadOrigin = Some acqSite } ] }
+        let cleanupModel : Fidelity.PSG.ResourceCleanupModel =
+            { Acquisition = acqSite
+              Declaration = resDeclId
+              Release = relBindingId
+              Conversion = convCitizenId
+              ConversionModel = convModel
+              Entry = 0
+              Points =
+                [ { Label = 0
+                    Site = releaseSite
+                    Context = []
+                    Port = Fidelity.PSG.EvaluationPort.Exit
+                    Event = Some(Fidelity.PSG.ResourceFlowEvent.Release(handleNodeId, relBindingId)) } ]
+              Relations = []
+              Edges = []
+              Cases = []
+              LiteralGuards = []
+              Exits = [ 0 ] }
+        let convOb : Fidelity.PSG.ObligationInfo =
+            { Id = "test_fclose_conv"
+              Kind = "resource-conversion"
+              Logic = "QF_LIA"
+              Statement = "test conversion"
+              Source = "test.clef:1:1"
+              Refs = []
+              Body = Fidelity.PSG.ObligationBody.ResourceConversion convModel }
+        let cleanupOb : Fidelity.PSG.ObligationInfo =
+            { Id = "test_fclose_cleanup"
+              Kind = "resource-cleanup"
+              Logic = "QF_LIA"
+              Statement = "test cleanup"
+              Source = "test.clef:1:1"
+              Refs = []
+              Body = Fidelity.PSG.ObligationBody.ResourceCleanup cleanupModel }
+        let acqCall : Fidelity.PSG.BoundaryCall =
+            { Site = acqSite
+              Import = fopenImportId
+              Callee = acqBindingId
+              Entry = None
+              Arguments = []
+              ErasedUnitArguments = []
+              Result = fopenImport.Result
+              ResultAdaptation = None
+              Resource =
+                Some(
+                    Fidelity.PSG.BoundaryResourceUse.AcquireNullable
+                        { Declaration = resDeclId
+                          Tag = Fidelity.PSG.SettledSlot.Integer(8, None)
+                          NoneCase = 0
+                          SomeCase = 1
+                          Conversion = convCitizenId
+                          Cleanup = cleanupCitizenId })
+              Participants = Set.empty
+              SourceTypes = Map.empty }
+        let releaseCall : Fidelity.PSG.BoundaryCall =
+            { Site = releaseSite
+              Import = fcloseImportId
+              Callee = relBindingId
+              Entry = None
+              Arguments =
+                [ { Actual = handleNodeId
+                    Formal = relFormalId
+                    Abi = Fidelity.PSG.BoundaryScalar.ResourceHandle(resDeclId, false)
+                    Adaptation = None
+                    OptionalEntry = None
+                    BufferAbsence = None } ]
+              ErasedUnitArguments = []
+              Result = fcloseImport.Result
+              ResultAdaptation =
+                Some
+                    { Consumer = releaseSite
+                      Operand = releaseSite
+                      From = 32
+                      To = 64
+                      Adapt = Fidelity.PSG.MeetKind.ExtendSigned }
+              Resource =
+                Some(
+                    Fidelity.PSG.BoundaryResourceUse.ReleaseOwned
+                        { Declaration = resDeclId
+                          Acquisition = acqSite
+                          Cleanup = cleanupCitizenId })
+              Participants = Set.empty
+              SourceTypes = Map.empty }
+        let accessRow : Fidelity.PSG.BoundaryResourceAccess =
+            { Site = handleNodeId
+              Source = handleNodeId
+              Acquisition = acqSite
+              Declaration = resDeclId
+              Kind = Fidelity.PSG.BoundaryResourceAccessKind.ImmutableAlias
+              Selection = []
+              Cleanup = cleanupCitizenId
+              Participants = Set.empty }
+        let optionRep =
+            Fidelity.PSG.ValueRepresentation.Union(
+                [ "None", []; "Some", [ handleRep ] ],
+                Some(8, 16, 8))
+        let fcloseNumeric =
+            { numeric with
+                OccurrenceRepresentations =
+                    numeric.OccurrenceRepresentations
+                        .Add(handleNodeId, Ok handleRep)
+                        .Add(acqSite, Ok optionRep) }
+        let fcloseBoundary =
+            { boundary with
+                ResourceEvidence = Some fcloseEvidence
+                ResourceDeclarations = boundary.ResourceDeclarations.Add(resDeclId, resDecl)
+                ResourceAccesses = Map.ofList [ handleNodeId, accessRow ]
+                Imports =
+                    boundary.Imports
+                        .Add(fopenImportId, fopenImport)
+                        .Add(fcloseImportId, fcloseImport)
+                Calls =
+                    boundary.Calls
+                        .Add(acqSite, acqCall)
+                        .Add(releaseSite, releaseCall) }
+        let fcloseObligations = convOb :: cleanupOb :: revision.Obligations
+        let fcloseRev =
+            { revision with
+                CurrentClaims =
+                    revision.CurrentClaims
+                        .Add(convCitizenId, convOb)
+                        .Add(cleanupCitizenId, cleanupOb)
+                Obligations = fcloseObligations
+                Emission =
+                    { revision.Emission with
+                        Boundary = fcloseBoundary
+                        Numeric = fcloseNumeric } }
+        let fcloseCallOp =
+            MLIROp.ResourceCall(
+                releaseSite,
+                [ { SSA = V(910020, 0); Type = TOpaqueHandle(handleTypeId, 64, 8) } ],
+                Some { SSA = V(910021, 0); Type = TInt(IntWidth 32) })
+        let fcloseProof =
+            catalog.Proof
+            |> Option.map (fun p ->
+                let src =
+                    p.Source
+                    |> Option.map (fun s ->
+                        Core.Types.WitnessArtifacts.SourceProofReceipt(
+                            fcloseRev,
+                            fcloseObligations,
+                            s.Query,
+                            s.Evidence,
+                            s.Premises,
+                            s.NonVacuity))
+                { p with Source = src; Obligations = fcloseObligations })
+        let fcloseInput =
+            { input with
+                Operations = fcloseOp :: fcloseCallOp :: input.Operations
+                Catalog =
+                    Some
+                        { catalog with
+                            Scope = Alex.Correspondence.beginWholeGraphWitness fcloseRev
+                            Proof = fcloseProof } }
+        BackEnd.LLVM.BoundaryAdmission.validate fcloseInput target |> good
+        let renderedFcloseDecl = BackEnd.LLVM.Lowering.renderResourceOperation target fcloseInput fcloseOp
+        Assert.Contains("llvm.func @fclose(!llvm.ptr) -> i32", renderedFcloseDecl)
+        let renderedFcloseCall = BackEnd.LLVM.Lowering.renderResourceOperation target fcloseInput fcloseCallOp
+        Assert.Contains("llvm.call @fclose(", renderedFcloseCall)
+        Assert.Contains(") : (!llvm.ptr) -> i32", renderedFcloseCall)
+
+        // Negative control: 64-bit integer release return is refused by BoundaryAdmission.validate
+        let badFcloseImport = { fcloseImport with Result = Some(Fidelity.PSG.BoundaryScalar.Integer(64, true)) }
+        let badFcloseOp = MLIROp.ResourceImport badFcloseImport
+        let badFcloseBoundary = { fcloseBoundary with Imports = fcloseBoundary.Imports.Add(fcloseImportId, badFcloseImport) }
+        let badFcloseRev = { fcloseRev with Emission = { fcloseRev.Emission with Boundary = badFcloseBoundary } }
+        let badFcloseInput =
+            { input with
+                Operations = badFcloseOp :: input.Operations
+                Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness badFcloseRev } }
+        match BackEnd.LLVM.BoundaryAdmission.validate badFcloseInput target with
+        | Error msg -> Assert.Contains("the native signature differs from the exact acquisition/unary-void release profile", msg)
+        | Ok () -> Assert.Fail("Expected BoundaryAdmission.validate to reject 64-bit integer release return")
+
+        // 4. Non-lifecycle borrowed resource handle import (fgets/readdir/sqlite3_errmsg shape) and directional carrier checks
+        let handleFormalId = Fidelity.PSG.NodeId 930001
+        let handleImportId = Fidelity.PSG.NodeId 930002
+        let handleBindingId = Fidelity.PSG.NodeId 930003
+        let borrowedHandleImport : Fidelity.PSG.BoundaryImport =
+            { baseImport with
+                Identity = handleImportId
+                Binding = handleBindingId
+                Symbol = "use_borrowed_handle"
+                Parameters = [ handleFormalId, Fidelity.PSG.BoundaryScalar.ResourceHandle(resDeclId, false) ]
+                Result = Some(Fidelity.PSG.BoundaryScalar.Integer(32, true)) }
+        let bhBoundary =
+            { boundary with
+                ResourceDeclarations = boundary.ResourceDeclarations.Add(resDeclId, resDecl)
+                Imports = boundary.Imports.Add(handleImportId, borrowedHandleImport) }
+        let bhRev = { revision with Emission = { revision.Emission with Boundary = bhBoundary } }
+        let bhOp = MLIROp.ResourceImport borrowedHandleImport
+        let bhInput =
+            { input with
+                Operations = bhOp :: input.Operations
+                Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness bhRev } }
+        BackEnd.LLVM.BoundaryAdmission.validate bhInput target |> good
+        let renderedBhDecl = BackEnd.LLVM.Lowering.boundaryBufferRenderer target bhInput bhOp
+        Assert.Contains("llvm.func @use_borrowed_handle(!llvm.ptr) -> i32", renderedBhDecl)
+
+        // Negative control 4a: returning a ResourceHandle from a non-lifecycle import is refused by BoundaryAdmission.validate
+        let badBhImport = { borrowedHandleImport with Result = Some(Fidelity.PSG.BoundaryScalar.ResourceHandle(resDeclId, true)) }
+        let badBhOp = MLIROp.ResourceImport badBhImport
+        let badBhBoundary = { bhBoundary with Imports = bhBoundary.Imports.Add(handleImportId, badBhImport) }
+        let badBhRev = { bhRev with Emission = { bhRev.Emission with Boundary = badBhBoundary } }
+        let badBhInput =
+            { input with
+                Operations = badBhOp :: input.Operations
+                Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness badBhRev } }
+        match BackEnd.LLVM.BoundaryAdmission.validate badBhInput target with
+        | Error msg -> Assert.Contains("the native signature has no exact current borrowed resource handle or carrier declaration", msg)
+        | Ok () -> Assert.Fail("Expected BoundaryAdmission.validate to reject ResourceHandle return on non-lifecycle import")
+
+        // Negative control 4b: BorrowedBytes in Parameters or ReadOnlyBytes in Result is refused by BoundaryAdmission.validate
+        let bvDeclId = Fidelity.PSG.NodeId 940001
+        let roDeclId = Fidelity.PSG.NodeId 940002
+        let bvDecl : Fidelity.PSG.BoundaryBorrowedResultViewDeclaration =
+            { Identity = bvDeclId
+              Declaration = handleBindingId
+              Body = handleBindingId
+              Formals = [ handleFormalId ]
+              Descriptor = bvDeclId
+              OwnerParameter = 0
+              OwnerFormal = handleFormalId
+              Contract =
+                { Binding = "Test.use_borrowed_handle"
+                  Owner = 0
+                  Content = BAREWire.Descriptors.BorrowedContent.Utf8Text
+                  Extent = BAREWire.Descriptors.BorrowedExtent.NulTerminated
+                  InvalidatedBy = [| BAREWire.Descriptors.BorrowInvalidation.AnyOwnerCall |]
+                  Hypothesis = { Identity = "test-bv"; Version = "v1"; Source = "unit-test" } }
+              DeclarationFacts = Map.empty
+              Participants = Fidelity.PSG.ParticipantEvidence.Established [] }
+        let roDecl : Fidelity.PSG.BoundaryReadOnlyBufferDeclaration =
+            { Identity = roDeclId
+              Declaration = handleBindingId
+              Body = handleBindingId
+              Formals = [ handleFormalId ]
+              Descriptor = roDeclId
+              Parameter = 0
+              CountParameter = None
+              BufferFormal = handleFormalId
+              CountFormal = None
+              Contract =
+                { Binding = "Test.use_borrowed_handle"
+                  Parameter = 0
+                  Extent = BAREWire.Descriptors.ReadOnlyBufferExtent.UncountedNulTerminated
+                  Content = BAREWire.Descriptors.BorrowedContent.Utf8Text
+                  Retention = BAREWire.Descriptors.BufferRetention.DuringCall
+                  Hypothesis = { Identity = "test-ro"; Version = "v1"; Source = "unit-test" } }
+              DeclarationFacts = Map.empty
+              Participants = Fidelity.PSG.ParticipantEvidence.Established [] }
+        let dirBoundary =
+            { bhBoundary with
+                BorrowedResultViewDeclarations = bhBoundary.BorrowedResultViewDeclarations.Add(bvDeclId, bvDecl)
+                ReadOnlyBufferDeclarations = bhBoundary.ReadOnlyBufferDeclarations.Add(roDeclId, roDecl) }
+
+        // Positive control: ReadOnlyBytes (NulTerminated) in Parameters + BorrowedBytes in Result is admitted
+        let goodDirImport =
+            { borrowedHandleImport with
+                Parameters = [ handleFormalId, Fidelity.PSG.BoundaryScalar.ReadOnlyBytes roDeclId ]
+                Result = Some(Fidelity.PSG.BoundaryScalar.BorrowedBytes bvDeclId) }
+        let goodDirBoundary = { dirBoundary with Imports = dirBoundary.Imports.Add(handleImportId, goodDirImport) }
+        let goodDirDeclOp = MLIROp.FuncOp(BoundaryFuncDecl(goodDirImport, [ TMemRef(TInt(IntWidth 8)) ], [ TMemRef(TInt(IntWidth 8)) ]))
+        let goodDirRev = { bhRev with Emission = { bhRev.Emission with Boundary = goodDirBoundary } }
+        let goodDirInput =
+            { input with
+                Operations = goodDirDeclOp :: input.Operations
+                Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness goodDirRev } }
+        BackEnd.LLVM.BoundaryAdmission.validate goodDirInput target |> good
+
+        // Negative control: BorrowedBytes in Parameters is rejected
+        let badParamImport =
+            { borrowedHandleImport with
+                Parameters = [ handleFormalId, Fidelity.PSG.BoundaryScalar.BorrowedBytes bvDeclId ]
+                Result = Some(Fidelity.PSG.BoundaryScalar.Integer(32, true)) }
+        let badParamBoundary = { dirBoundary with Imports = dirBoundary.Imports.Add(handleImportId, badParamImport) }
+        let badParamDeclOp = MLIROp.FuncOp(BoundaryFuncDecl(badParamImport, [ TMemRef(TInt(IntWidth 8)) ], [ TInt(IntWidth 32) ]))
+        let badParamRev = { bhRev with Emission = { bhRev.Emission with Boundary = badParamBoundary } }
+        let badParamInput =
+            { input with
+                Operations = badParamDeclOp :: input.Operations
+                Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness badParamRev } }
+        match BackEnd.LLVM.BoundaryAdmission.validate badParamInput target with
+        | Error msg -> Assert.Contains("requires ABI realization for BorrowedBytes", msg)
+        | Ok () -> Assert.Fail("Expected BoundaryAdmission.validate to reject BorrowedBytes parameter")
+
+        // Negative control: ReadOnlyBytes in Result is rejected
+        let badResultImport =
+            { borrowedHandleImport with
+                Parameters = [ handleFormalId, Fidelity.PSG.BoundaryScalar.ReadOnlyBytes roDeclId ]
+                Result = Some(Fidelity.PSG.BoundaryScalar.ReadOnlyBytes roDeclId) }
+        let badResultBoundary = { dirBoundary with Imports = dirBoundary.Imports.Add(handleImportId, badResultImport) }
+        let badResultDeclOp = MLIROp.FuncOp(BoundaryFuncDecl(badResultImport, [ TMemRef(TInt(IntWidth 8)) ], [ TMemRef(TInt(IntWidth 8)) ]))
+        let badResultRev = { bhRev with Emission = { bhRev.Emission with Boundary = badResultBoundary } }
+        let badResultInput =
+            { input with
+                Operations = badResultDeclOp :: input.Operations
+                Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness badResultRev } }
+        match BackEnd.LLVM.BoundaryAdmission.validate badResultInput target with
+        | Error msg -> Assert.Contains("requires ABI realization for ReadOnlyBytes", msg)
+        | Ok () -> Assert.Fail("Expected BoundaryAdmission.validate to reject ReadOnlyBytes return")
+
+        // Negative control: ReadOnlyBytes belonging to a different Declaration binding is rejected
+        let wrongOwnerRoDecl = { roDecl with Declaration = Fidelity.PSG.NodeId 999999 }
+        let wrongOwnerBoundary =
+            { goodDirBoundary with
+                ReadOnlyBufferDeclarations = goodDirBoundary.ReadOnlyBufferDeclarations.Add(roDeclId, wrongOwnerRoDecl) }
+        let wrongOwnerRev = { bhRev with Emission = { bhRev.Emission with Boundary = wrongOwnerBoundary } }
+        let wrongOwnerInput =
+            { input with
+                Operations = goodDirDeclOp :: input.Operations
+                Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness wrongOwnerRev } }
+        match BackEnd.LLVM.BoundaryAdmission.validate wrongOwnerInput target with
+        | Error msg -> Assert.Contains("requires ABI realization for ReadOnlyBytes", msg)
+        | Ok () -> Assert.Fail("Expected BoundaryAdmission.validate to reject ReadOnlyBytes with mismatched Declaration binding")

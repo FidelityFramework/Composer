@@ -377,7 +377,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             | Some writable -> EnvironmentArtifacts.writableBufferCheckedText writable
             | None -> EnvironmentArtifacts.prepareCheckedText input
         require (checkedText.IsNone || (snapshot.IsNone && environment.IsNone && stackEnvironments.IsNone && nativeEntry.IsNone && callableCells.IsEmpty
-                 && closedCallbacks.IsEmpty && optionalAbsences.IsEmpty && resources.IsEmpty && boundaryBuffers.IsNone
+                 && optionalAbsences.IsEmpty && resources.IsEmpty && boundaryBuffers.IsNone
                  && (writableBuffer.IsNone || (writableBuffer |> Option.bind EnvironmentArtifacts.writableBufferCheckedText) = checkedText)
                  && boundary.IntrinsicWrites.IsEmpty))
             "Unsupported artifact family: checked text mixed with another memory profile"
@@ -390,7 +390,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
              boundaryBuffers |> Option.map EnvironmentArtifacts.boundaryBufferSites |> Option.defaultValue Set.empty
              checkedText |> Option.map EnvironmentArtifacts.checkedTextSites |> Option.defaultValue Set.empty]
             |> Set.unionMany
-        require (writableBuffer.IsNone || (snapshot.IsNone && environment.IsNone && nativeEntry.IsNone && callableCells.IsEmpty && closedCallbacks.IsEmpty && optionalAbsences.IsEmpty && resources.IsEmpty))
+        require (writableBuffer.IsNone || (snapshot.IsNone && environment.IsNone && nativeEntry.IsNone && callableCells.IsEmpty && optionalAbsences.IsEmpty && resources.IsEmpty))
             "Unsupported artifact family: writable borrow mixed with another memory profile"
         // Each writable entry is admitted by exactly the correspondence that owns it
         // (EnvironmentArtifacts.writableOwner); an unclaimed entry, or an owner whose

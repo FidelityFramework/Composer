@@ -228,6 +228,7 @@ let private resourceRenderer (context: BackEndContext) (source: BackEndInput) =
                 | Some(BoundaryScalar.ResourceHandle(identity, true)) when
                     identity = declaration.Identity && imported.Binding = declaration.Acquisition -> "!llvm.ptr"
                 | None when imported.Binding = declaration.Release -> "()"
+                | Some(BoundaryScalar.Integer(32, true)) when imported.Binding = declaration.Release -> "i32"
                 | _ -> refuse "the resource import differs from the acquisition/release ABI"
             sprintf "llvm.func @%s(%s) -> %s" (symbolName imported.Symbol)
                 (imported.Parameters |> List.map (snd >> parameter) |> String.concat ", ") result
@@ -269,13 +270,19 @@ let private resourceRenderer (context: BackEndContext) (source: BackEndInput) =
                     sprintf "%s_aggregate = llvm.mlir.undef : %s" prefix targetType
                     sprintf "%s_tagged = llvm.insertvalue %s_tag, %s_aggregate[0] : %s" prefix prefix prefix targetType
                     sprintf "%s = llvm.insertvalue %s_native, %s_tagged[%d] : %s" (valueName result) prefix prefix payloadIndex targetType ]
-            | Some(BoundaryResourceUse.ReleaseOwned release), None ->
+            | Some(BoundaryResourceUse.ReleaseOwned release), releaseResult ->
                 let _, _, declaration, _, _, cleanup = acquisition release.Acquisition
                 let imported = currentImport call.Import
+                let validResult =
+                    match releaseResult, imported.Result with
+                    | None, None -> call.Result.IsNone && call.ResultAdaptation.IsNone
+                    | Some raw, Some(BoundaryScalar.Integer(32, true)) ->
+                        call.Result = imported.Result && raw.Type = TInt(IntWidth 32)
+                    | _ -> false
                 match call.Arguments, arguments with
                 | [operand], [value] when
                     release.Declaration = declaration.Identity && imported.Binding = declaration.Release
-                    && imported.Result.IsNone && call.Result.IsNone && call.ResultAdaptation.IsNone
+                    && validResult
                     && operand.Abi = BoundaryScalar.ResourceHandle(declaration.Identity, false)
                     && operand.Adaptation.IsNone ->
                     let kind =
@@ -288,7 +295,11 @@ let private resourceRenderer (context: BackEndContext) (source: BackEndInput) =
                            point.Site = site && point.Port = EvaluationPort.Exit
                            && point.Event = Some(ResourceFlowEvent.Release(operand.Actual, declaration.Release)))) then
                         refuse "the release differs from its current completed event and handle lineage"
-                    sprintf "llvm.call @%s(%s) : (!llvm.ptr) -> ()" (symbolName imported.Symbol) (valueName value)
+                    match releaseResult with
+                    | None ->
+                        sprintf "llvm.call @%s(%s) : (!llvm.ptr) -> ()" (symbolName imported.Symbol) (valueName value)
+                    | Some raw ->
+                        sprintf "%s = llvm.call @%s(%s) : (!llvm.ptr) -> i32" (valueName raw) (symbolName imported.Symbol) (valueName value)
                 | _ -> refuse "the release lacks its exact unary nonnull handle actual"
             | _ -> refuse "the call has no exact resource conversion/release result account"
         | ResourceOptionTag(site, sourceValue, None) ->
@@ -319,6 +330,9 @@ let private resourceRenderer (context: BackEndContext) (source: BackEndInput) =
                 refuse "the immutable alias changes its original resource representation"
             sprintf "// exact immutable resource alias %d from %d" (NodeId.value site) (NodeId.value row.Source)
         | _ -> refuse "an unsupported operation requested resource realization"
+
+let internal renderResourceOperation (context: BackEndContext) (source: BackEndInput) operation =
+    resourceRenderer context source operation
 
 let private extractBufferPointerLines (prefix: string) (bufferSSA: SSA) =
     [ sprintf "%s_base, %s_offset, %s_size, %s_stride = memref.extract_strided_metadata %s : memref<?xi8> -> memref<i8>, index, index, index"
@@ -577,7 +591,13 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
             sprintf "(%s) -> %s" pStr rStr
         | other -> typeToString source.PointerBits other
     let isBoundaryBufferDeclaration (imported: BoundaryImport) =
-        (imported.Parameters |> List.exists (function _, BoundaryScalar.ReadOnlyBytes _ -> true | _ -> false))
+        let isBorrowedResourceDeclaration =
+            BoundaryAbi.importCarriesResourceHandle boundary imported
+            && not (
+                boundary.ResourceDeclarations.Values
+                |> Seq.exists (fun decl -> decl.Acquisition = imported.Binding || decl.Release = imported.Binding))
+        isBorrowedResourceDeclaration
+        || (imported.Parameters |> List.exists (function _, BoundaryScalar.ReadOnlyBytes _ -> true | _ -> false))
         || (imported.Result |> Option.exists (function BoundaryScalar.BorrowedBytes _ -> true | _ -> false))
         || (boundary.Calls.Values |> Seq.exists (fun call ->
             call.Import = imported.Identity
@@ -1146,7 +1166,13 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
                 && declared.Arguments.Length = (if read then 1 else 2) -> ()
             | _ -> invalidOp "LLVM MMIO intent lacks its exact current source access account"
         let isBoundaryBufferDeclaration (declaration: BoundaryImport) =
-            (declaration.Parameters |> List.exists (function _, BoundaryScalar.ReadOnlyBytes _ -> true | _ -> false))
+            let isBorrowedResourceDeclaration =
+                BoundaryAbi.importCarriesResourceHandle revision.Emission.Boundary declaration
+                && not (
+                    revision.Emission.Boundary.ResourceDeclarations.Values
+                    |> Seq.exists (fun decl -> decl.Acquisition = declaration.Binding || decl.Release = declaration.Binding))
+            isBorrowedResourceDeclaration
+            || (declaration.Parameters |> List.exists (function _, BoundaryScalar.ReadOnlyBytes _ -> true | _ -> false))
             || (declaration.Result |> Option.exists (function BoundaryScalar.BorrowedBytes _ -> true | _ -> false))
             || (revision.Emission.Boundary.Calls.Values |> Seq.exists (fun call ->
                 call.Import = declaration.Identity

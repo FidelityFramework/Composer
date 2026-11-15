@@ -3976,11 +3976,16 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
     for operation in actual do
         let index = remaining.IndexOf operation
         if index<0 then unaccounted.Add operation else remaining.RemoveAt index
-    // Runtime-prefix memory belongs to the writable profile. This profile
-    // accounts for its own exact occurrence-owned operations; ArtifactProof
-    // checks completeness of their joint function inventory.
+    // Runtime-prefix memory belongs to the writable profile, and closed-callback
+    // record tokens belong to the closed-callback profile. This profile accounts
+    // for its own exact occurrence-owned operations; ArtifactProof checks
+    // completeness of their joint module inventory.
+    let callbackMemory = prepareClosedCallbacks input |> List.collect closedCallbackMemory |> Set.ofList
     require
-        ((if sourceCopy.IsSome then unaccounted |> Seq.forall(fun operation -> not (expected.Contains operation)) else unaccounted.Count=0) &&
+        ((if sourceCopy.IsSome then
+              unaccounted |> Seq.forall(fun operation -> not (expected.Contains operation))
+          else
+              unaccounted |> Seq.forall callbackMemory.Contains) &&
          remaining.Count=0)
         (sprintf "Checked text typed memory inventory differs: unaccounted=%A missing=%A" (List.ofSeq unaccounted) (List.ofSeq remaining))
     for sourceGlobal in sourceGlobals do
@@ -7638,10 +7643,25 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
             | None -> Set.empty, []
             | Some checkedPlan -> checkedPlan.Sites, checkedPlan.Memory
 
+        let callbackMemorySet =
+            prepareClosedCallbacks input
+            |> List.collect closedCallbackMemory
+            |> Set.ofList
+
+        let callbackLocalMemory =
+            if callbackMemorySet.IsEmpty then []
+            else actual |> List.filter callbackMemorySet.Contains
+
         let requiredSites =
             Set.union (Set.ofSeq memory.Operations.Keys) (Set.ofSeq memory.ArrayCopies.Keys)
 
-        validateWritableMemoryInventory requiredSites [ boundarySites, expected; prefixSites, prefixMemory; checkedSites, checkedMemory ] actual
+        validateWritableMemoryInventory
+            requiredSites
+            [ boundarySites, expected
+              prefixSites, prefixMemory
+              checkedSites, checkedMemory
+              Set.empty, callbackLocalMemory ]
+            actual
 
         Some
             {
@@ -10095,7 +10115,7 @@ let verifyNativeEntryBitcode path (NativeEntryPlan plans) : Result<NativeEntryLo
 
 /// Correspondence for source-owned nullable acquisition and explicit release.
 /// This records the selected foreign hypothesis, not allocator/release truth.
-type ResourceCallPlan = { Site: NodeId; Symbol: string; Arguments: Val list; Position: int }
+type ResourceCallPlan = { Site: NodeId; Symbol: string; Arguments: Val list; Result: BoundaryScalar option; Position: int }
 type ResourcePlan = private {
     Acquisition: NodeId
     Declaration: BoundaryResourceDeclaration
@@ -10181,11 +10201,16 @@ let prepareResources (input: BackEndInput) =
                 | Some(BoundaryResourceUse.ReleaseOwned release) when release.Acquisition = site ->
                     let _, caller, position, arguments, result = occurrence releaseSite
                     let imported = boundary.Imports[releaseCall.Import]
-                    require (caller = owner && result.IsNone && releaseCall.Entry.IsNone
+                    let validReleaseResult =
+                        (result.IsNone && imported.Result.IsNone && releaseCall.Result.IsNone)
+                        || (imported.Result = Some(BoundaryScalar.Integer(32, true))
+                            && releaseCall.Result = imported.Result
+                            && result = Some { SSA = Names.value releaseSite 0; Type = TInt(IntWidth 32) })
+                    require (caller = owner && validReleaseResult && releaseCall.Entry.IsNone
                              && release.Declaration = declaration.Identity && release.Cleanup = acquisition.Cleanup
                              && imported.Binding = declaration.Release)
                         "Resource release differs from its original local acquisition and cleanup."
-                    Some { Site = releaseSite; Symbol = imported.Symbol; Arguments = arguments; Position = position }
+                    Some { Site = releaseSite; Symbol = imported.Symbol; Arguments = arguments; Result = imported.Result; Position = position }
                 | _ -> None) |> List.sortBy _.Position
             Some { Acquisition = site; Declaration = declaration; Import = imported; Function = owner
                    NativeArguments = arguments; Conversion = conversion; Cleanup = cleanup; Model = model; Releases = releases }
@@ -10298,7 +10323,12 @@ let verifyResourceBitcode path (plans: ResourcePlan list) =
                 let actual = calls symbol
                 require (actual.Length = expected.Length) "Resource lowered release inventory omits or duplicates an original source call."
                 List.zip expected actual |> List.map (fun (source, row) ->
-                    onlyCall (fun signature -> signature.Result.Kind = 0 && signature.Parameters.Length = 1 && pointer signature.Parameters.Head) row
+                    let validSignatureResult (signature: EnvironmentLLVM.CallSignature) =
+                        match source.Result with
+                        | None -> signature.Result.Kind = 0
+                        | Some(BoundaryScalar.Integer(bits, _)) -> integer bits signature.Result
+                        | _ -> false
+                    onlyCall (fun signature -> validSignatureResult signature && signature.Parameters.Length = 1 && pointer signature.Parameters.Head) row
                     require (row.Operands.Length = 1 && pointerOrigin row.Operands.Head = Some native.Index)
                         "Resource lowered release does not consume the exact acquired opaque pointer."
                     require (not (reachable false row.Block)) "Resource lowered release remains reachable on the native-null alternative."

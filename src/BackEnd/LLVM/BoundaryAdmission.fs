@@ -146,20 +146,75 @@ let private validatePlain (input: BackEndInput) (context: BackEndContext) =
         | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) -> Some declaration
         | _ -> None) |> fun portable -> portable @ resourceImports
     let runtime = context.TargetTripleOverride |> Option.bind (TargetProfiles.libcAmd64 context)
-    let boundary =
+    let revision =
         input.Catalog
-        |> Option.map (fun catalog -> (Alex.Correspondence.graph catalog.Scope).Emission.Boundary)
+        |> Option.map (fun catalog -> Alex.Correspondence.graph catalog.Scope)
+    let boundary =
+        revision
+        |> Option.map _.Emission.Boundary
     let unsupportedInteger = function
         | BoundaryScalar.Integer((32 | 64), _) -> false
         | _ -> true
-    let unsupportedScalar = function
-        | BoundaryScalar.Entry invocation ->
-            match boundary |> Option.bind (fun current -> current.CallbackInvocations.TryFind invocation) with
-            | Some callback ->
-                callback.Signature.CallingConvention <> "CDecl"
-                || (callback.Signature.Parameters @ Option.toList callback.Signature.Result
-                    |> List.exists unsupportedInteger)
+    let unsupportedResultScalar (enclosingImport: BoundaryImport) = function
+        | BoundaryScalar.BorrowedBytes identity ->
+            match boundary |> Option.bind (fun current -> current.BorrowedResultViewDeclarations.TryFind identity) with
+            | Some row -> row.Identity <> identity || row.Declaration <> enclosingImport.Binding
             | None -> true
+        | scalar -> unsupportedInteger scalar
+    let unsupportedParameterScalar (enclosingImport: BoundaryImport) = function
+        | BoundaryScalar.ReadOnlyBytes identity ->
+            match boundary |> Option.bind (fun current -> current.ReadOnlyBufferDeclarations.TryFind identity) with
+            | Some row -> row.Identity <> identity || row.Declaration <> enclosingImport.Binding
+            | None -> true
+        | BoundaryScalar.WritableBytes identity ->
+            match boundary |> Option.bind (fun current -> current.WritableBufferDeclarations.TryFind identity) with
+            | Some row -> row.Identity <> identity || row.Declaration <> enclosingImport.Binding
+            | None -> true
+        | BoundaryScalar.BorrowedBytes _ -> true
+        | BoundaryScalar.ResourceHandle(identity, nullable) ->
+            match revision, boundary with
+            | Some rev, Some current ->
+                let isLifecycle =
+                    current.ResourceDeclarations.Values
+                    |> Seq.exists (fun decl -> decl.Acquisition = enclosingImport.Binding || decl.Release = enclosingImport.Binding)
+                isLifecycle
+                || not (
+                    (current.ResourceDeclarations.TryFind identity
+                     |> Option.exists (fun decl -> decl.Identity = identity && decl.PointerBits = 64))
+                    || (enclosingImport.Parameters
+                        |> List.exists (fun (formal, s) ->
+                            s = BoundaryScalar.ResourceHandle(identity, nullable)
+                            && identity = formal
+                            && (BoundaryAbi.borrowedCHandleRepAt rev enclosingImport formal nullable).IsSome)))
+                || (BoundaryAbi.validateImportCarriersIn current enclosingImport |> Result.isError)
+                || (current.Calls.Values |> Seq.exists (fun call -> call.Import = enclosingImport.Identity && call.Resource.IsSome))
+            | _ -> true
+        | BoundaryScalar.Entry invocation ->
+            match revision, boundary |> Option.bind (fun current -> current.CallbackInvocations.TryFind invocation) with
+            | Some rev, Some callback ->
+                let current = rev.Emission.Boundary
+                callback.Identity <> invocation
+                || callback.Import <> enclosingImport.Identity
+                || callback.Signature.CallingConvention <> "CDecl"
+                || (BoundaryAbi.tryCallbackSignatureTypeAt rev invocation |> Result.isError)
+                || (callback.Signature.Parameters
+                    |> List.mapi (fun ordinal scalar ->
+                        match scalar with
+                        | BoundaryScalar.ReadOnlyBytes decl ->
+                            match current.CountedEntryArrays.TryFind decl with
+                            | Some counted ->
+                                counted.Identity <> decl || counted.Invocation <> invocation || counted.Contract.Argument <> ordinal
+                            | None -> true
+                        | BoundaryScalar.ResourceHandle(decl, nullable) ->
+                            not (
+                                (current.ResourceDeclarations.TryFind decl
+                                 |> Option.exists (fun r -> r.Identity = decl && r.PointerBits = 64))
+                                || (decl = callback.Formal
+                                    && (BoundaryAbi.callbackHandleRepAt rev enclosingImport callback.Formal ordinal nullable).IsSome))
+                        | _ -> unsupportedInteger scalar)
+                    |> List.exists id)
+                || (callback.Signature.Result |> Option.exists unsupportedInteger)
+            | _ -> true
         | scalar -> unsupportedInteger scalar
     let spatial = input.Operations |> List.exists (function MLIROp.SpatialModule _ -> true | _ -> false)
     let entryImports =
@@ -191,64 +246,94 @@ let private validatePlain (input: BackEndInput) (context: BackEndContext) =
                 validateLoading boundary context
 
     let signatureFailure =
+        let activeBoundary = boundary |> Option.defaultValue Fidelity.PSG.Empty.boundary
+        let tryResultsIn current (declaration: BoundaryImport) =
+            match declaration.Result with
+            | None -> Ok []
+            | Some scalar -> BoundaryAbi.tryScalarTypeIn current Set.empty scalar |> Result.map List.singleton
         input.Operations
         |> List.tryPick (function
             | MLIROp.FuncOp(BoundaryFuncDecl(declaration, parameters, results)) ->
-                try
-                    let expected =
-                        match boundary with
-                        | Some current -> BoundaryAbi.parametersIn current declaration
-                        | None -> BoundaryAbi.parameters declaration
-
-                    if parameters <> expected || results <> BoundaryAbi.results declaration then
+                match BoundaryAbi.tryParametersIn activeBoundary declaration, tryResultsIn activeBoundary declaration with
+                | Ok expectedParameters, Ok expectedResults ->
+                    if parameters <> expectedParameters || results <> expectedResults then
                         Some $"Boundary '{declaration.Symbol}' physical declaration differs from its current source signature"
                     else
                         None
-                with _ ->
+                | Error _, _
+                | _, Error _ ->
                     Some $"Boundary '{declaration.Symbol}' has no exact source-issued physical signature"
             | _ -> None)
 
     let resourceFailure (imported: BoundaryImport) =
         let fail reason = Some $"Resource boundary '{imported.Symbol}': {reason}"
-        match boundary with
-        | None -> fail "the current source catalog is absent"
-        | Some current when current.Imports.TryFind imported.Identity <> Some imported ->
+        match revision, boundary with
+        | _, None
+        | None, _ -> fail "the current source catalog is absent"
+        | Some rev, Some current when current.Imports.TryFind imported.Identity <> Some imported ->
             fail "the deferred import differs from its complete current source declaration"
-        | Some current ->
+        | Some rev, Some current ->
+            let isLifecycleBinding =
+                List.contains imported resourceImports
+                && (current.ResourceDeclarations.Values
+                    |> Seq.exists (fun decl -> decl.Acquisition = imported.Binding || decl.Release = imported.Binding))
             let identities =
                 (List.map snd imported.Parameters @ Option.toList imported.Result)
                 |> List.choose (function BoundaryScalar.ResourceHandle(identity, _) -> Some identity | _ -> None)
                 |> List.distinct
-            match identities with
-            | [identity] ->
-                match current.ResourceDeclarations.TryFind identity with
-                | Some declaration when declaration.Identity = identity && declaration.PointerBits = 64 ->
-                    let signature =
-                        if imported.Binding = declaration.Acquisition then
-                            imported.Result = Some(BoundaryScalar.ResourceHandle(identity, true))
-                            && (imported.Parameters |> List.forall (fun (_, scalar) ->
-                                match scalar with
-                                | BoundaryScalar.Integer _ -> not (unsupportedInteger scalar)
-                                | BoundaryScalar.Boolean -> true
-                                | _ -> false))
-                        elif imported.Binding = declaration.Release then
-                            declaration.ReleaseOrdinal = 0 && imported.Result.IsNone
-                            && imported.Parameters = [declaration.ReleaseFormal, BoundaryScalar.ResourceHandle(identity, false)]
-                        else false
-                    if not signature then fail "the native signature differs from the exact acquisition/unary-void release profile"
-                    elif current.Calls.Values |> Seq.exists (fun call ->
-                        call.Import = imported.Identity
-                        && (call.Entry.IsSome ||
-                            (match call.Resource with
-                             | Some(BoundaryResourceUse.AcquireNullable resource) ->
-                                 imported.Binding <> declaration.Acquisition || resource.Declaration <> identity
-                             | Some(BoundaryResourceUse.ReleaseOwned resource) ->
-                                 imported.Binding <> declaration.Release || resource.Declaration <> identity
-                             | None -> true))) then
-                        fail "an invocation lacks its exact direct resource conversion and cleanup account"
-                    else None
-                | _ -> fail "the selected target has no exact current opaque resource declaration"
-            | _ -> fail "the native signature has no unique source resource declaration"
+            if isLifecycleBinding then
+                match identities with
+                | [identity] ->
+                    match current.ResourceDeclarations.TryFind identity with
+                    | Some declaration when declaration.Identity = identity && declaration.PointerBits = 64 ->
+                        let signature =
+                            if imported.Binding = declaration.Acquisition then
+                                imported.Result = Some(BoundaryScalar.ResourceHandle(identity, true))
+                                && (imported.Parameters |> List.forall (fun (_, scalar) ->
+                                    match scalar with
+                                    | BoundaryScalar.Integer _ -> not (unsupportedInteger scalar)
+                                    | BoundaryScalar.Boolean -> true
+                                    | _ -> false))
+                            elif imported.Binding = declaration.Release then
+                                declaration.ReleaseOrdinal = 0
+                                && (imported.Result.IsNone || imported.Result = Some(BoundaryScalar.Integer(32, true)))
+                                && imported.Parameters = [declaration.ReleaseFormal, BoundaryScalar.ResourceHandle(identity, false)]
+                            else false
+                        if not signature then fail "the native signature differs from the exact acquisition/unary-void release profile"
+                        elif current.Calls.Values |> Seq.exists (fun call ->
+                            call.Import = imported.Identity
+                            && (call.Entry.IsSome ||
+                                (match call.Resource with
+                                 | Some(BoundaryResourceUse.AcquireNullable resource) ->
+                                     imported.Binding <> declaration.Acquisition || resource.Declaration <> identity
+                                 | Some(BoundaryResourceUse.ReleaseOwned resource) ->
+                                     imported.Binding <> declaration.Release || resource.Declaration <> identity
+                                 | None -> true))) then
+                            fail "an invocation lacks its exact direct resource conversion and cleanup account"
+                        else None
+                    | _ -> fail "the selected target has no exact current opaque resource declaration"
+                | _ -> fail "the native signature has no unique source resource declaration"
+            else
+                let validResult =
+                    match imported.Result with
+                    | Some(BoundaryScalar.ResourceHandle _) -> false
+                    | Some scalar -> not (unsupportedResultScalar imported scalar)
+                    | None -> true
+                let validParameters =
+                    imported.Parameters
+                    |> List.forall (fun (formal, scalar) ->
+                        match scalar with
+                        | BoundaryScalar.ResourceHandle(identity, nullable) ->
+                            (current.ResourceDeclarations.TryFind identity
+                             |> Option.exists (fun decl -> decl.Identity = identity && decl.PointerBits = 64))
+                            || (identity = formal && (BoundaryAbi.borrowedCHandleRepAt rev imported formal nullable).IsSome)
+                        | _ -> not (unsupportedParameterScalar imported scalar))
+                if not validResult || not validParameters || (BoundaryAbi.validateImportCarriersIn current imported |> Result.isError) then
+                    fail "the native signature has no exact current borrowed resource handle or carrier declaration"
+                elif current.Calls.Values |> Seq.exists (fun call -> call.Import = imported.Identity && call.Resource.IsSome) then
+                    fail "a borrowed resource handle call has an unexpected lifecycle conversion or cleanup account"
+                else
+                    None
 
     let writableFailure (imported: BoundaryImport) =
         let fail reason = Some $"Writable boundary '{imported.Symbol}': {reason}"
@@ -299,8 +384,14 @@ let private validatePlain (input: BackEndInput) (context: BackEndContext) =
             elif declaration.Parameters |> List.exists (function _, BoundaryScalar.WritableBytes _ -> true | _ -> false) then
                 writableFailure declaration
             else
-                let scalars = List.map snd declaration.Parameters @ Option.toList declaration.Result
-                scalars |> List.tryFind unsupportedScalar |> Option.map (fun scalar ->
+                let badParam =
+                    declaration.Parameters
+                    |> List.map snd
+                    |> List.tryFind (unsupportedParameterScalar declaration)
+                let badResult =
+                    declaration.Result
+                    |> Option.filter (unsupportedResultScalar declaration)
+                Option.orElse badParam badResult |> Option.map (fun scalar ->
                     match scalar with
                     | BoundaryScalar.Entry _ ->
                         $"Boundary '{declaration.Symbol}' requires an exact source-issued CDecl entry account with unextended 32/64-bit integer carriers"
