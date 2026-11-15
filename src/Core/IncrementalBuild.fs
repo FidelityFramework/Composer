@@ -298,7 +298,10 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
                                 else
                                     validateCurrent()
                                     |> Result.bind (fun () ->
-                                        let artifact = match native.Artifact with NativeBinary path -> path | _ -> failwith "Expected a native generation artifact"
+                                        match native.Artifact with
+                                        | NativeBinary path -> Ok path
+                                        | _ -> Error "Incremental build refused: Expected a native generation artifact")
+                                    |> Result.bind (fun artifact ->
                                         let accepted =
                                             { Generation = ticket.Generation; SourceVersion = ticket.SourceVersion
                                               ArtifactPath = artifact; ArtifactSha256 = fileHash artifact

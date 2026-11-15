@@ -19,11 +19,13 @@ let internal circtOptPath =
 let internal runTool owner (tool: string) (args: string) : Result<unit, string> =
     try
         let request = { Composer.Hosting.ToolRequest.create tool [] with Arguments = Composer.Hosting.CommandLine args }
-        let output = Composer.Hosting.Tool.runSynchronously owner request |> Result.defaultWith failwith
-        if output.ExitCode <> 0 then
-            Error (sprintf "%s failed (exit %d): %s" tool output.ExitCode output.StandardError)
-        else
-            Ok ()
+        Composer.Hosting.Tool.runSynchronously owner request
+        |> Result.mapError (fun msg -> sprintf "%s failed: %s" tool msg)
+        |> Result.bind (fun output ->
+            if output.ExitCode <> 0 then
+                Error (sprintf "%s failed (exit %d): %s" tool output.ExitCode output.StandardError)
+            else
+                Ok ())
     with
     | :? System.ComponentModel.Win32Exception ->
         Error (sprintf "%s not found. Ensure it is on PATH or set CIRCT_OPT_PATH." tool)
@@ -40,12 +42,14 @@ let optimizeHW owner (mlirPath: string) (optimizedPath: string) : Result<unit, s
 let internal runToolToFile owner (tool: string) (args: string) (outputPath: string) : Result<unit, string> =
     try
         let request = { Composer.Hosting.ToolRequest.create tool [] with Arguments = Composer.Hosting.CommandLine args }
-        let output = Composer.Hosting.Tool.runSynchronously owner request |> Result.defaultWith failwith
-        if output.ExitCode <> 0 then
-            Error (sprintf "%s failed (exit %d): %s" tool output.ExitCode output.StandardError)
-        else
-            File.WriteAllText(outputPath, output.StandardOutput)
-            Ok ()
+        Composer.Hosting.Tool.runSynchronously owner request
+        |> Result.mapError (fun msg -> sprintf "%s failed: %s" tool msg)
+        |> Result.bind (fun output ->
+            if output.ExitCode <> 0 then
+                Error (sprintf "%s failed (exit %d): %s" tool output.ExitCode output.StandardError)
+            else
+                File.WriteAllText(outputPath, output.StandardOutput)
+                Ok ())
     with
     | :? System.ComponentModel.Win32Exception ->
         Error (sprintf "%s not found. Ensure it is on PATH or set CIRCT_OPT_PATH." tool)

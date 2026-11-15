@@ -35,7 +35,7 @@ type private ResultBuilder() =
     member _.Using(resource: 'T when 'T :> System.IDisposable, body: 'T -> Result<'U, 'E>) =
         try body resource
         finally
-            if not (obj.ReferenceEquals(resource, null)) then
+            if not (isNull (box resource)) then
                 resource.Dispose()
     member _.While(guard: unit -> bool, body: unit -> Result<unit, 'E>) =
         let mutable state = Ok ()

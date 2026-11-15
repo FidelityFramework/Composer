@@ -22,7 +22,6 @@ type Snapshot = private {
 let private hash (bytes: byte array) = SHA256.HashData bytes |> Convert.ToHexString
 let private textHash (text: string) = Encoding.UTF8.GetBytes text |> hash
 let private normalize (path: string) = Path.GetFullPath(path).Replace('\\', '/')
-let private need result = Result.defaultWith failwith result
 let private receipt path =
     let bytes = File.ReadAllBytes path
     use input = new MemoryStream(bytes, false)
@@ -67,84 +66,85 @@ let internal watchArchives snapshot changed =
 let capture projectPath =
     try
         let projectPath = normalize projectPath
-        let options = FidprojLoader.load projectPath |> need
-
-        let resolved =
+        FidprojLoader.load projectPath
+        |> Result.bind (fun options ->
             SourceResolver.getSourcesAndLibraries options
             |> Result.mapError SourceResolutionError.format
-            |> need
+            |> Result.bind (fun resolved ->
+                let rec manifests seen (options: FidprojOptions) : Result<Set<string>, string> =
+                    let path = normalize options.ProjectPath
 
-        let rec manifests seen (options: FidprojOptions) =
-            let path = normalize options.ProjectPath
+                    if Set.contains path seen then
+                        Ok seen
+                    else
+                        let dependencies =
+                            (options.Dependencies |> List.choose _.Path)
+                            @ (options.AlloyPath |> Option.toList)
+                            @ (options.PlatformPath |> Option.toList)
+                            |> List.map normalize
+                            |> List.distinct
 
-            if Set.contains path seen then
-                seen
-            else
-                let dependencies =
-                    (options.Dependencies |> List.choose _.Path)
-                    @ (options.AlloyPath |> Option.toList)
-                    @ (options.PlatformPath |> Option.toList)
-                    |> List.map normalize
-                    |> List.distinct
+                        let rec foldDeps state = function
+                            | [] -> Ok state
+                            | dependency :: rest ->
+                                if Set.contains dependency state then
+                                    foldDeps state rest
+                                else
+                                    FidprojLoader.load dependency
+                                    |> Result.bind (manifests state)
+                                    |> Result.bind (fun next -> foldDeps next rest)
+                        foldDeps (Set.add path seen) dependencies
 
-                dependencies
-                |> List.fold
-                    (fun state dependency ->
-                        if Set.contains dependency state then
-                            state
-                        else
-                            FidprojLoader.load dependency |> need |> manifests state)
-                    (Set.add path seen)
+                manifests Set.empty options
+                |> Result.bind (fun manifestSet ->
+                    let sources = resolved.SourcePaths |> List.map normalize
 
-        let sources = resolved.SourcePaths |> List.map normalize
+                    let files =
+                        Set.union (Set.ofList sources) manifestSet
+                        |> Set.toList
+                        |> List.map receipt
 
-        let files =
-            Set.union (Set.ofList sources) (manifests Set.empty options)
-            |> Set.toList
-            |> List.map receipt
+                    BackEnd.LLVM.Codegen.resolveArchives resolved.LinkedLibraries options.LinkedArchives
+                    |> Result.map (fun archives ->
+                        // Lengths frame arbitrary paths and lists without printer truncation.
+                        let frame (values: string list) =
+                            values
+                            |> List.map (fun value -> string value.Length + ":" + value)
+                            |> String.concat ""
 
-        let archives =
-            BackEnd.LLVM.Codegen.resolveArchives resolved.LinkedLibraries options.LinkedArchives
-            |> need
-        // Lengths frame arbitrary paths and lists without printer truncation.
-        let frame (values: string list) =
-            values
-            |> List.map (fun value -> string value.Length + ":" + value)
-            |> String.concat ""
+                        let components =
+                            [
+                                "project-inputs-v1"
+                                projectPath
+                                frame sources
+                                files |> List.map (fun file -> frame [ file.Path; file.Sha256 ]) |> frame
+                            ]
 
-        let components =
-            [
-                "project-inputs-v1"
-                projectPath
-                frame sources
-                files |> List.map (fun file -> frame [ file.Path; file.Sha256 ]) |> frame
-            ]
+                        let identity =
+                            (if archives.IsEmpty then
+                                 components
+                             else
+                                 "project-inputs-archives-v1" :: components
+                                 @ [
+                                     archives
+                                     |> List.map (fun input -> frame [ input.Library; input.Path; input.Sha256 ])
+                                     |> frame
+                                 ])
+                            |> frame
+                            |> textHash
 
-        let identity =
-            (if archives.IsEmpty then
-                 components
-             else
-                 "project-inputs-archives-v1" :: components
-                 @ [
-                     archives
-                     |> List.map (fun input -> frame [ input.Library; input.Path; input.Sha256 ])
-                     |> frame
-                 ])
-            |> frame
-            |> textHash
-
-        Ok
-            {
-                Identity = identity
-                ProjectPath = projectPath
-                Files = files
-                Sources = sources
-                Options =
-                    { options with
-                        LinkedLibraries = resolved.LinkedLibraries
-                    }
-                Archives = archives
-            }
+                        {
+                            Identity = identity
+                            ProjectPath = projectPath
+                            Files = files
+                            Sources = sources
+                            Options =
+                                { options with
+                                    LinkedLibraries = resolved.LinkedLibraries
+                                }
+                            Archives = archives
+                        }))))
+        |> Result.mapError (fun msg -> "Project input snapshot refused: " + msg)
     with error ->
         Error("Project input snapshot refused: " + error.Message)
 

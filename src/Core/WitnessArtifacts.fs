@@ -1053,10 +1053,13 @@ let private validateRegions scope operations definitions (catalog: Catalog) =
         elif regions |> List.exists (fun region ->
             (region.Operations |> List.filter isOwnedOperation) <> (region.Definitions |> List.map _.Operation)) then
             Error "region has missing or changed definition ownership"
-        elif Result.isError consumption then consumption |> Result.map (fun _ -> ())
-        elif regions |> List.exists (fun region -> region.ConsumedClaims <> (Result.defaultWith invalidOp consumption)[region.Region.Identity]) then
-            Error "region has missing, changed or extra consumed foreign claims"
-        else Ok ()
+        else
+            match consumption with
+            | Error err -> Error err
+            | Ok consumed ->
+                if regions |> List.exists (fun region -> region.ConsumedClaims <> consumed[region.Region.Identity]) then
+                    Error "region has missing, changed or extra consumed foreign claims"
+                else Ok ()
 
 let validate scope operations text writable (catalog: Catalog) =
     let fail message = Error ("Witness artifact catalog: " + message)

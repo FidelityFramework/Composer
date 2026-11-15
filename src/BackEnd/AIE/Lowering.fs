@@ -63,11 +63,13 @@ let private runTool owner
         let request =
             { Composer.Hosting.ToolRequest.create tool args with
                 WorkingDirectory = Some workDir; Environment = Map.ofList extraEnv }
-        let output = Composer.Hosting.Tool.runSynchronously owner request |> Result.defaultWith failwith
-        if output.ExitCode <> 0 then
-            Error (sprintf "%s failed (exit %d):\n%s" tool output.ExitCode output.StandardError)
-        else
-            Ok output.StandardOutput
+        Composer.Hosting.Tool.runSynchronously owner request
+        |> Result.mapError (fun msg -> sprintf "%s failed: %s" tool msg)
+        |> Result.bind (fun output ->
+            if output.ExitCode <> 0 then
+                Error (sprintf "%s failed (exit %d):\n%s" tool output.ExitCode output.StandardError)
+            else
+                Ok output.StandardOutput)
     with
     | :? System.ComponentModel.Win32Exception ->
         Error (sprintf "%s not found. Ensure AIE_TOOLCHAIN is set or the tool is on PATH." tool)

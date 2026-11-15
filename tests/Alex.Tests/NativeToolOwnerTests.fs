@@ -125,6 +125,49 @@ let ``differential region ELF observer refuses truncated string tables with Resu
         if File.Exists path then File.Delete path
 
 [<Fact>]
+let ``summarizeBitcode preserves both operation and cleanup errors when File.Exists is false`` () =
+    let root = Path.Combine(Path.GetTempPath(), "composer-summarize-bitcode-" + Guid.NewGuid().ToString("N"))
+    Directory.CreateDirectory root |> ignore
+    try
+        let llvmPath = Path.Combine(root, "module.ll")
+        let bcPath = Path.ChangeExtension(llvmPath, ".bc")
+        let tmpPath = bcPath + ".summary.tmp"
+        File.WriteAllText(llvmPath, "target triple = \"x86_64-unknown-linux-gnu\"\n")
+        // Create a directory at tmpPath so File.Exists(tmpPath) is false while File.Delete(tmpPath) fails with UnauthorizedAccessException.
+        Directory.CreateDirectory tmpPath |> ignore
+        Assert.False(File.Exists tmpPath)
+        let expectedCleanupError =
+            try
+                File.Delete tmpPath
+                failwith "Expected File.Delete on a directory to fail"
+            with ex -> "Bitcode realization failed: " + ex.Message
+        let expectedSummaryArgs = (ToolRequest.create "opt" [ "-passes=no-op-module"; "-module-summary"; "-module-hash"; bcPath; "-o"; tmpPath ]).Arguments
+        let mutable calls = 0
+        let rec owner: ToolOwner =
+            { Start = fun request ->
+                  let call = Interlocked.Increment(&calls)
+                  let output =
+                      if request.Arguments = expectedSummaryArgs then
+                          Assert.Equal(2, call)
+                          Assert.Equal("opt", request.Executable)
+                          { ExitCode = 1; StandardOutput = ""; StandardError = "synthetic opt summary failure" }
+                      else
+                          Assert.Equal(1, call)
+                          { ExitCode = 0; StandardOutput = ""; StandardError = "" }
+                  Ok (OwnedTool.create (fun () -> async { return Ok output }) (fun () -> async { return Ok () }))
+              OpenScope = fun () -> Ok owner
+              Seal = ignore
+              RetireAsync = fun () -> async { return Ok () } }
+        match BackEnd.LLVM.Codegen.realizeBitcode owner llvmPath "x86_64-unknown-linux-gnu" [] None [] with
+        | Error reason ->
+            Assert.Equal(2, calls)
+            Assert.Contains("opt failed (1): synthetic opt summary failure", reason)
+            Assert.Contains("; " + expectedCleanupError, reason)
+        | Ok path -> failwithf "Expected dual operation and cleanup error, got %s" path
+    finally
+        if Directory.Exists root then Directory.Delete(root, true)
+
+[<Fact>]
 let ``an unstarted demand acquires no native process and sealing refuses launch`` () =
     let mutable starts = 0
     let owner = ManagedTools.createWithLauncher (fun child -> Interlocked.Increment(&starts) |> ignore; child.Start())

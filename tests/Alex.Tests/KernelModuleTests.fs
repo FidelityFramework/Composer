@@ -3,7 +3,7 @@ module Alex.Tests.KernelModuleTests
 [<Xunit.Fact>]
 let ``AIE backend formats its target LLVM attribute without the Alex portable guard`` () =
     let target = Alex.Dialects.Core.Types.RawMLIR "func.func private @target() attributes {llvm.emit_c_interface}"
-    let text = BackEnd.AIE.KernelRealization.formatTargetModule (Ok 64) (Some "aie") [target]
+    let text = BackEnd.AIE.KernelRealization.formatTargetModule (Ok 64) (Some "aie") [target] |> Result.defaultWith failwith
     Xunit.Assert.Equal("module @aie {\n  func.func private @target() attributes {llvm.emit_c_interface}\n}",text)
 
 open Xunit

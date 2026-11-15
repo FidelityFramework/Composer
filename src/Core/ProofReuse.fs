@@ -125,24 +125,25 @@ let private json (entry: Entry) (seal: string) =
         "invocation", J.guid entry.Invocation; "recorded", J.timestamp entry.Recorded
         "seal", J.text seal ]
 
-let private parse text =
+let private parse text : Result<Entry * string, string> =
     let document = J.parse text
     let field name = J.field name document
     let solver = field "solver"
-    if (field "schema" |> J.asText) <> schema then failwith "entry has another schema"
-    let key =
-        { Stage = field "stage" |> J.asText; Anchor = field "anchor" |> J.asText; Source = field "source" |> J.asText
-          Support = { Regions = field "support" |> J.asArray |> List.map (fun row -> (J.field "region" row |> J.asText), (J.field "canonicalProofSupportDigest" row |> J.asText)) }
-          QuerySha256 = field "querySha256" |> J.asText
-          Executable = J.field "executable" solver |> J.asText; ExecutableSha256 = J.field "sha256" solver |> J.asText
-          Arguments = J.field "arguments" solver |> J.asArray |> List.map J.asText
-          Expected = field "expected" |> J.asText }
-    let entry =
-        { Key = key; SolverVersion = J.field "version" solver |> J.asText
-          StandardOutput = field "standardOutput" |> J.asText; StandardError = field "standardError" |> J.asText
-          Invocation = field "invocation" |> J.asGuid
-          Recorded = DateTimeOffset.Parse(field "recorded" |> J.asText, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind) }
-    entry, field "seal" |> J.asText
+    if (field "schema" |> J.asText) <> schema then Error "entry has another schema"
+    else
+        let key =
+            { Stage = field "stage" |> J.asText; Anchor = field "anchor" |> J.asText; Source = field "source" |> J.asText
+              Support = { Regions = field "support" |> J.asArray |> List.map (fun row -> (J.field "region" row |> J.asText), (J.field "canonicalProofSupportDigest" row |> J.asText)) }
+              QuerySha256 = field "querySha256" |> J.asText
+              Executable = J.field "executable" solver |> J.asText; ExecutableSha256 = J.field "sha256" solver |> J.asText
+              Arguments = J.field "arguments" solver |> J.asArray |> List.map J.asText
+              Expected = field "expected" |> J.asText }
+        let entry =
+            { Key = key; SolverVersion = J.field "version" solver |> J.asText
+              StandardOutput = field "standardOutput" |> J.asText; StandardError = field "standardError" |> J.asText
+              Invocation = field "invocation" |> J.asGuid
+              Recorded = DateTimeOffset.Parse(field "recorded" |> J.asText, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind) }
+        Ok (entry, field "seal" |> J.asText)
 
 let private writeAtomically (path: string) (bytes: byte array) =
     let temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp"
@@ -199,13 +200,15 @@ type Cache private (directory: string, secret: Result<byte array, string>) =
             else
                 let verdict =
                     try
-                        let entry, stored = parse (File.ReadAllText path)
-                        let expected = Convert.FromHexString(seal secret entry)
-                        let actual = try Convert.FromHexString stored with _ -> [||]
-                        if not (CryptographicOperations.FixedTimeEquals(ReadOnlySpan expected, ReadOnlySpan actual)) then
-                            Rejected "entry seal does not match its content"
-                        elif entry.Key <> key then Rejected "entry is stored under another key"
-                        else Hit entry
+                        match parse (File.ReadAllText path) with
+                        | Error reason -> Rejected ("entry is unreadable: " + reason)
+                        | Ok (entry, stored) ->
+                            let expected = Convert.FromHexString(seal secret entry)
+                            let actual = try Convert.FromHexString stored with _ -> [||]
+                            if not (CryptographicOperations.FixedTimeEquals(ReadOnlySpan expected, ReadOnlySpan actual)) then
+                                Rejected "entry seal does not match its content"
+                            elif entry.Key <> key then Rejected "entry is stored under another key"
+                            else Hit entry
                     with error -> Rejected ("entry is unreadable: " + error.Message)
                 match verdict with
                 | Rejected _ -> quarantine path

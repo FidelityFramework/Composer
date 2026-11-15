@@ -184,17 +184,19 @@ let dischargeSourceWithProjectionOverride overrideProjection owner (revision: Re
     try
         let obligations = revision.Obligations
         let query = revision.ObligationQuery
-        Core.WitnessArtifacts.validateSourceReadiness revision |> Result.defaultWith invalidOp
-        let invocation = Guid.NewGuid()
-        write artifacts "06b_obligations.smt2" query
-        if (obligations |> List.map _.Id |> Set.ofList).Count <> obligations.Length then Error "PSG proof stage has duplicate obligation anchors"
-        else
-            dischargePremisesWithOverride overrideProjection owner invocation obligations artifacts
-            |> Result.bind (fun premises ->
-                dischargeNonVacuityWithOverride overrideProjection owner invocation obligations artifacts
-                |> Result.bind (fun nonVacuity ->
-                    solve "unsat" owner invocation "psg" (hash query) [] obligations query artifacts "06c_psg_discharge"
-                    |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence, premises, nonVacuity))))
+        match Core.WitnessArtifacts.validateSourceReadiness revision with
+        | Error reason -> Error ("PSG proof dispatch failed: " + reason)
+        | Ok () ->
+            let invocation = Guid.NewGuid()
+            write artifacts "06b_obligations.smt2" query
+            if (obligations |> List.map _.Id |> Set.ofList).Count <> obligations.Length then Error "PSG proof stage has duplicate obligation anchors"
+            else
+                dischargePremisesWithOverride overrideProjection owner invocation obligations artifacts
+                |> Result.bind (fun premises ->
+                    dischargeNonVacuityWithOverride overrideProjection owner invocation obligations artifacts
+                    |> Result.bind (fun nonVacuity ->
+                        solve "unsat" owner invocation "psg" (hash query) [] obligations query artifacts "06c_psg_discharge"
+                        |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence, premises, nonVacuity))))
     with error -> Error ("PSG proof dispatch failed: " + error.Message)
 
 let dischargeSourceWithOwner owner (revision: Revision) artifacts : Result<SourceProofReceipt, string> =
@@ -224,7 +226,9 @@ let dischargeSourceReusing (cache: Core.ProofReuse.Cache) overrideProjection own
     try
         let obligations = revision.Obligations
         let query = revision.ObligationQuery
-        Core.WitnessArtifacts.validateSourceReadiness revision |> Result.defaultWith invalidOp
+        match Core.WitnessArtifacts.validateSourceReadiness revision with
+        | Error reason -> Error ("PSG proof dispatch failed: " + reason)
+        | Ok () ->
         if (obligations |> List.map _.Id |> Set.ofList).Count <> obligations.Length then Error "PSG proof stage has duplicate obligation anchors"
         elif obligations.IsEmpty then
             // No obligation: no solver runs and there is nothing to reuse.

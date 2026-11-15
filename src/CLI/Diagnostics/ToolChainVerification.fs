@@ -77,17 +77,18 @@ module CommandDetection =
                     { Composer.Hosting.ToolRequest.create cmd [] with
                         Arguments = Composer.Hosting.CommandLine arguments
                         TimeoutMilliseconds = Some 5000 }
-                let output =
+                let outcome =
                     Composer.Hosting.ManagedTools.withOwner (fun owner ->
                         Composer.Hosting.Tool.runSynchronously owner request)
-                    |> Result.defaultWith failwith
-                
-                let combinedOutput = 
-                    [output.StandardOutput; output.StandardError]
-                    |> List.filter (not << String.IsNullOrWhiteSpace)
-                    |> String.concat " "
-                
-                (output.ExitCode = 0, combinedOutput)
+                match outcome with
+                | Microsoft.FSharp.Core.Result.Error reason -> (false, reason)
+                | Microsoft.FSharp.Core.Result.Ok output ->
+                    let combinedOutput =
+                        [output.StandardOutput; output.StandardError]
+                        |> List.filter (not << String.IsNullOrWhiteSpace)
+                        |> String.concat " "
+
+                    (output.ExitCode = 0, combinedOutput)
             with
             | ex -> (false, ex.Message)
         

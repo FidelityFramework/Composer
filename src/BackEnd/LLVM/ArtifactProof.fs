@@ -36,7 +36,7 @@ type private ResultBuilder() =
         try body ()
         finally compensation ()
     member this.Using(resource: 'T when 'T :> IDisposable, body: 'T -> Result<'U, 'E>) =
-        this.TryFinally((fun () -> body resource), (fun () -> if not ( obj.ReferenceEquals(resource, null) ) then resource.Dispose()))
+        this.TryFinally((fun () -> body resource), (fun () -> if not (isNull (box resource)) then resource.Dispose()))
     member _.While(guard: unit -> bool, body: unit -> Result<unit, 'E>) =
         let mutable state = Ok ()
         while Result.isOk state && guard () do

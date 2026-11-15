@@ -12,7 +12,7 @@ open Core.Types.Pipeline
 open BackEnd.LLVM.StorageCommitment
 
 let private succeed = function Ok value -> value | Error message -> failwith message
-let private target = BackEnd.LLVM.Codegen.getDefaultTarget()
+let private target = BackEnd.LLVM.Codegen.getDefaultTarget() |> succeed
 
 let private space: MemorySpace =
     { Name = "declared-data"; Kind = MemoryKind.Data; Capacity = 4096L

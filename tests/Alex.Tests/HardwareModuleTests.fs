@@ -3,7 +3,7 @@ module Alex.Tests.HardwareModuleTests
 [<Xunit.Fact>]
 let ``CIRCT backend formats its target LLVM attribute without the Alex portable guard`` () =
     let target = Alex.Dialects.Core.Types.RawMLIR "func.func private @target() attributes {llvm.emit_c_interface}"
-    let text = BackEnd.CIRCT.HardwareRealization.formatTargetModule (Ok 64) (Some "circt") [target]
+    let text = BackEnd.CIRCT.HardwareRealization.formatTargetModule (Ok 64) (Some "circt") [target] |> Result.defaultWith failwith
     Xunit.Assert.Equal("module @circt {\n  func.func private @target() attributes {llvm.emit_c_interface}\n}",text)
 
 open System.Diagnostics
