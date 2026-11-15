@@ -29,8 +29,13 @@ match second with
 | Error message when not missing -> failwithf "Unexpected native load error: %s" message
 | Error message ->
     if not (message.Contains selected) then failwith "Missing override diagnostic lost its path"
+    if Option.isSome (NativeLibraries.loadedLlvm ()) then failwith "Missing override recorded a loaded library"
     printfn "Missing explicit native library refused without fallback."
 | Ok () ->
     let pid = if OperatingSystem.IsWindows() then int (Probe.WindowsPid()) else Probe.LinuxPid()
     if pid <> Environment.ProcessId then failwithf "Incorrect native result: %d" pid
+    match NativeLibraries.loadedLlvm () with
+    | Some (candidate, handle) when candidate = selected && handle <> 0n -> ()
+    | None -> failwith "Native resolver did not record loaded library: None"
+    | Some (candidate, handle) -> failwithf "Native resolver recorded unexpected library '%s' (handle 0x%x)" candidate (int64 handle)
     printfn "Native resolver loaded the explicit host library and returned the actual process ID."

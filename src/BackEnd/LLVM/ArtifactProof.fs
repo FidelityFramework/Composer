@@ -591,8 +591,8 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let cellEntries = EnvironmentArtifacts.callableCellEntries callableCells
         let! scalars = ScalarStorageArtifacts.prepareWithViews arrays.Views input
         let! locals =
-            if snapshot.IsSome || checkedText.IsSome || writableBuffer.IsSome || environment.IsSome || nativeEntry.IsSome || not callableCells.IsEmpty then Ok []
-            else LocalScalarArtifacts.prepare input
+            if snapshot.IsSome || checkedText.IsSome || writableBuffer.IsSome then Ok []
+            else LocalScalarArtifacts.prepareInArtifact input
         let scalarClaims = scalars |> List.collect _.Claims
         let writableAdmitted (symbol, entry) =
             match EnvironmentArtifacts.writableOwner graph entry with
@@ -1376,9 +1376,23 @@ let render formatName (plan:Plan) (image:ObservedImage) (commitments: BAREWire.P
                 commitments |> List.filter (fun region -> region.Objects |> Array.exists (fun object -> object.Name = scalar.Symbol))) |> List.distinct
             prove (sprintf "scalar_space_%d_aggregate" ordinal)
                 (sprintf "%d <= %d" (regions |> List.sumBy _.AllocationSize) entries.Head.Entry.Space.Capacity) "lia."
+        let! callableCellPlans = EnvironmentArtifacts.prepareCallableCells plan.Input
+        for ordinal, cell in List.indexed callableCellPlans do
+            let! region, placed =
+                commitments |> List.collect (fun region -> region.Objects |> Array.toList |> List.map (fun object -> region, object))
+                |> List.filter (fun (_, object) -> object.Name = cell.Symbol) |> only "Callable cell storage has no unique actual object"
+            let! section = image.Sections |> List.filter (fun section -> section.Name = region.Section) |> only "Callable cell writable region has no selected section bytes"
+            let prefix = sprintf "callable_cell_%d" ordinal
+            prove (prefix + "_extent") (sprintf "%d = %d /\\ %d <= %d /\\ %d + %d <= %d + %d"
+                placed.Length cell.Entry.Bytes region.Address placed.Address placed.Address placed.Length region.Address region.UsedSize) "lia."
+            prove (prefix + "_alignment") (sprintf "Z.modulo %d %d = 0" placed.Address cell.Entry.Alignment) "vm_compute; reflexivity."
+            prove (prefix + "_permissions") (sprintf "Z.land %d 7 = 3" section.Flags) "vm_compute; reflexivity."
+            prove (prefix + "_capacity") (sprintf "0 <= %d /\\ %d <= %d /\\ %d <= %d"
+                region.UsedSize region.UsedSize region.AllocationSize region.AllocationSize cell.Entry.Space.Capacity) "lia."
         for ordinal, (_, claim) in List.indexed plan.Claims do
             match claim with
-            | ProgramScalar info ->
+            | ProgramScalar info
+            | CallableCell info ->
                 match info.Body with
                 | ObligationBody.ProgramInitializationOrder(initializer, count, uses) ->
                     let clauses = sprintf "0 <= %d /\\ %d < %d" initializer initializer count ::
@@ -2091,9 +2105,96 @@ let encodeReceipt (value: ArtifactReceipt) =
                                            "OptionalConversion",J.optional (fun (case, anchor) ->
                                                J.object ["CaseOrdinal",J.integer case;"Claim",J.text anchor]) call.OptionalConversion]) callback.Calls]) value.ClosedCallbacks ]
 
+let private windowsForeignImports (input: BackEndInput) =
+    let scalarSpelling = function
+        | BoundaryScalar.Integer(bits, _) -> sprintf "i%d" bits
+        | BoundaryScalar.Boolean -> "i1"
+        | BoundaryScalar.ReadOnlyBytes _
+        | BoundaryScalar.WritableBytes _
+        | BoundaryScalar.BorrowedBytes _
+        | BoundaryScalar.ResourceHandle _
+        | BoundaryScalar.Entry _ -> "ptr"
+    input.Operations
+    |> List.collect (Catalog.flatten >> Seq.toList)
+    |> List.choose (function
+        | MLIROp.FuncOp(BoundaryFuncDecl(decl, _, _))
+        | MLIROp.ResourceImport decl ->
+            let paramSpellings = decl.Parameters |> List.map (snd >> scalarSpelling)
+            let resultSpelling = decl.Result |> Option.map scalarSpelling |> Option.defaultValue "void"
+            Some(decl.Symbol, (paramSpellings, resultSpelling))
+        | _ -> None)
+    |> Map.ofList
+
+let private windowsIndirectCalls (input: BackEndInput) : Result<Map<string, (string list * string) list>, RealizationError> =
+    let paramSpellings = function
+        | TInt(IntWidth bits) -> Ok [sprintf "i%d" bits]
+        | TIndex -> Ok ["i64"]
+        | TFloat F32 -> Ok ["float"]
+        | TFloat F64 -> Ok ["double"]
+        | TFunc _ -> Ok ["ptr"]
+        | TMemRefScalar _ -> Ok ["ptr"; "ptr"; "i64"]
+        | TMemRef _ | TMemRefStatic _ -> Ok ["ptr"; "ptr"; "i64"; "i64"; "i64"]
+        | other -> Error (sprintf "Windows indirect call parameter has unsupported MLIR carrier: %s" (string other))
+    let singleResultSpelling = function
+        | TInt(IntWidth bits) -> Ok (sprintf "i%d" bits)
+        | TIndex -> Ok "i64"
+        | TFloat F32 -> Ok "float"
+        | TFloat F64 -> Ok "double"
+        | TFunc _ -> Ok "ptr"
+        | TMemRefScalar _ -> Ok "{ ptr, ptr, i64 }"
+        | TMemRef _ | TMemRefStatic _ -> Ok "{ ptr, ptr, i64, [1 x i64], [1 x i64] }"
+        | other -> Error (sprintf "Windows indirect call result has unsupported MLIR carrier: %s" (string other))
+    let resultSpelling (results: Val list) =
+        match results with
+        | [] -> Ok "void"
+        | [single] -> singleResultSpelling single.Type
+        | many ->
+            many
+            |> mapList (fun v -> singleResultSpelling v.Type)
+            |> Result.map (fun parts -> "{ " + String.concat ", " parts + " }")
+    input.Operations
+    |> chooseList (function
+        | MLIROp.FuncOp(FuncDef(name, _, _, body, _))
+        | MLIROp.NoUnwindFunction(FuncDef(name, _, _, body, _)) ->
+            result {
+                let! calls =
+                    body
+                    |> List.collect (Catalog.flatten >> Seq.toList)
+                    |> chooseList (function
+                        | MLIROp.FuncOp(FuncCallIndirect(results, _, args)) ->
+                            result {
+                                let! argSpellings = args |> collectList (fun arg -> paramSpellings arg.Type)
+                                let! retSpelling = resultSpelling results
+                                return Some(argSpellings, retSpelling)
+                            }
+                        | _ -> Ok None)
+                return if calls.IsEmpty then None else Some(name, calls)
+            }
+        | _ -> Ok None)
+    |> Result.map Map.ofList
+
+let private windowsExtraStackMemory (plan: Plan) : Result<MemRefOp list, RealizationError> =
+    result {
+        let! cellMemory = EnvironmentArtifacts.prepareStackCallableCellMemory plan.Input
+        return
+            (plan.StackEnvironments |> Option.map EnvironmentArtifacts.stackEnvironmentMemory |> Option.defaultValue [])
+            @ cellMemory
+            @ (plan.BoundaryBuffers |> Option.map EnvironmentArtifacts.boundaryBufferMemory |> Option.defaultValue [])
+    }
+
+let private windowsProfileStackFunctions (plan: Plan) =
+    [ yield! plan.Snapshot |> Option.map EnvironmentArtifacts.snapshotFunction |> Option.toList
+      yield! plan.CheckedText |> Option.map EnvironmentArtifacts.checkedTextFunctions |> Option.defaultValue []
+      yield! plan.WritableBuffer |> Option.map EnvironmentArtifacts.writableBufferFunction |> Option.toList ]
+    |> Set.ofList
+
 let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * string * WindowsAbi.Evidence) option) owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (snapshotLowered: (string * EnvironmentArtifacts.SnapshotLoweredEvidence) option) (nativeLowered: (string * EnvironmentArtifacts.NativeEntryLoweredEvidence array) option) (entryLowered: (string * (EnvironmentArtifacts.ClosedCallbackEvidence array * EnvironmentArtifacts.OptionalAbsenceEvidence array)) option) (resourceLowered: (string * EnvironmentArtifacts.ResourceEvidence array) option) (writableLowered: (string * EnvironmentArtifacts.WritableBufferEvidence) option) (boundaryLowered: (string * EnvironmentArtifacts.BoundaryBufferEvidence) option) (checkedTextLowered: (string * EnvironmentArtifacts.CheckedTextLoweredEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
     result {
         let! _ = prepare plan.Input
+        let! extraStackMemory = windowsExtraStackMemory plan
+        let profileStackFunctions = windowsProfileStackFunctions plan
+        let foreignImports = windowsForeignImports plan.Input
+        let! indirectCalls = windowsIndirectCalls plan.Input
         let checkLowered () =
             result {
                 do! windows |> iterOption (fun (context, entry, path, previous) ->
@@ -2102,8 +2203,11 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
                         let! admittedEntry = WindowsAbi.admit plan.Input context
                         do! require (admittedEntry = entry) "Windows source entry contract changed"
                         let! helpers = RequirementRealization.helpers (RequirementRealization.selectRuntime context WindowsLink.target) plan.Input
-                        do! WindowsStackStorage.observeWithLocals plan.Input plan.Arrays plan.Locals path
-                        let! observedWin = WindowsAbi.observeWithHelpers helpers path
+                        let writeHelpers = IntrinsicWriteRealization.windowsHelpers context plan.Input
+                        let completeStackExclusion =
+                            Some(Set.union profileStackFunctions (Set.add "composer_entry" (Set.union helpers writeHelpers)))
+                        do! WindowsStackStorage.observeCompleteWithCapacity context.PlatformStackCapacity completeStackExclusion plan.Input plan.Arrays plan.Locals extraStackMemory path
+                        let! observedWin = WindowsAbi.observeWithBoundary helpers writeHelpers foreignImports indirectCalls path
                         do! require (observedWin = previous) "Windows source linker inputs changed"
                     })
                 match plan.Environment, lowered with
@@ -2177,26 +2281,68 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
             }
         do! checkLowered ()
         let storageTarget = if windows.IsSome then WindowsLink.target else "x86_64-unknown-linux-gnu"
+        let foreignImportNames = foreignImports |> Map.keys |> Set.ofSeq
+        let allowedWindowsImports = Set.union (Set.ofList ["ExitProcess"; "GetStdHandle"; "WriteFile"]) foreignImportNames
         let! plans = Codegen.storagePlan storageTarget plan.Input.WritableStorage
-        let! commitments = Codegen.verifyStorage storageTarget artifact plans
+        let! commitments = Codegen.verifyStorageWithAllowedImports allowedWindowsImports storageTarget artifact plans
         let sections = commitments |> List.map _.Section |> Set.ofList
         let! ctSrc = checkedTextSource plan
+        let immutableObject =
+            (plan.Snapshot |> Option.bind EnvironmentArtifacts.snapshotSource)
+            |> Option.orElse ctSrc
         let sourceSymbol =
             plan.Pool |> Option.map _.Symbol
-            |> Option.orElseWith (fun () -> plan.Snapshot |> Option.bind EnvironmentArtifacts.snapshotSource |> Option.map _.Symbol)
-            |> Option.orElseWith (fun () -> ctSrc |> Option.map _.Symbol)
-        let! pe = windows |> mapOption (fun _ -> PeArtifact.observe artifact)
+            |> Option.orElseWith (fun () -> immutableObject |> Option.map _.Symbol)
+        let! pe = windows |> mapOption (fun _ -> PeArtifact.observeWithAllowedImports allowedWindowsImports artifact)
+        let! windowsImmutableSource =
+            match pe, immutableObject with
+            | Some _, Some source ->
+                result {
+                    let immutableSections = WindowsStorage.immutableSections plan.Pool (Codegen.immutableStorage plan.Input.Operations)
+                    let! sectionName = immutableSections.TryFind source.Symbol |> needOption ("Windows immutable source object lacks an assigned section: " + source.Symbol)
+                    let! catalog = plan.Input.Catalog |> needOption "Windows immutable source object lacks catalog"
+                    let graph = Alex.Correspondence.graph catalog.Scope
+                    let! proofReceipt = catalog.Proof |> needOption "Windows immutable source object lacks proof receipt"
+                    let! capacity =
+                        graph.CurrentClaims
+                        |> Map.toList
+                        |> List.choose (fun (citizen, info) ->
+                            match info.Body with
+                            | ObligationBody.CapacityFits(actual, limit)
+                                when actual = int64 source.Bytes.Length
+                                     && List.contains info proofReceipt.Obligations
+                                     && (graph.ObligationSources.TryFind citizen
+                                         |> Option.exists (List.exists (function first :: _ -> first = source.Site | _ -> false))) ->
+                                Some limit
+                            | _ -> None)
+                        |> only "Windows immutable source object lacks its exact current capacity claim"
+                    return Some(sectionName, source, capacity)
+                }
+            | _ -> Ok None
         let! image =
             match pe with
             | None -> observeSections sections artifact sourceSymbol
             | Some pe ->
                 result {
                     let! pool =
-                        plan.Pool |> mapOption (fun source ->
+                        match plan.Pool, windowsImmutableSource with
+                        | Some source, None ->
                             result {
                                 let! ordinal, section = WindowsStorage.pool pe source
-                                return { Symbol = source.Symbol; Section = ordinal; Address = bigint section.Rva; Offset = section.Offset; Size = int section.VirtualSize }
-                            })
+                                return Some { Symbol = source.Symbol; Section = ordinal; Address = bigint section.Rva; Offset = section.Offset; Size = int section.VirtualSize }
+                            }
+                        | None, Some(sectionName, source, _) ->
+                            result {
+                                let! _ = WindowsArrayStorage.verifyWithSource pe plan.Arrays.Arrays plan.Pool windowsImmutableSource
+                                let! ordinal, section =
+                                    pe.Sections
+                                    |> List.indexed
+                                    |> List.filter (fun (_, section) -> section.Name = sectionName)
+                                    |> only ("Expected exactly one PE section for immutable source: " + sectionName)
+                                return Some { Symbol = source.Symbol; Section = ordinal; Address = bigint section.Rva; Offset = section.Offset; Size = int section.VirtualSize }
+                            }
+                        | None, None -> Ok None
+                        | Some _, Some _ -> Error "Windows PE cannot combine static string pool and snapshot/checked-text immutable source"
                     let permissions (section: PeArtifact.Section) =
                         let writable = section.Characteristics &&& 0x80000000UL <> 0UL
                         let executable = section.Characteristics &&& 0x20000000UL <> 0UL
@@ -2218,13 +2364,15 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
             | Some pe, Some(context, entry, _, _) ->
                 result {
                     let! helpers = RequirementRealization.helpers (RequirementRealization.selectRuntime context WindowsLink.target) plan.Input
-                    let expected = if helpers.IsEmpty then ["ExitProcess"] else ["ExitProcess";"GetStdHandle";"WriteFile"]
-                    do! require (List.sort pe.Imports = expected) "Windows source artifact has unexpected imports"
+                    let writeHelpers = IntrinsicWriteRealization.windowsHelpers context plan.Input
+                    let baseExpected = if helpers.IsEmpty && writeHelpers.IsEmpty then Set.singleton "ExitProcess" else Set.ofList ["ExitProcess";"GetStdHandle";"WriteFile"]
+                    let actualImports = Set.ofList pe.Imports
+                    do! require (Set.isSubset baseExpected actualImports && Set.isSubset (Set.difference actualImports baseExpected) foreignImportNames) "Windows source artifact has unexpected imports"
                     let! extra, names = PeArtifact.proof pe
                     let range = sprintf "Lemma windows_exit_range : -2147483648 <= %s /\\ %s <= %s /\\ %s <= 2147483647. Proof. lia. Qed.\nPrint Assumptions windows_exit_range.\n"
                                     (number entry.Minimum) (number entry.Minimum) (number entry.Maximum) (number entry.Maximum)
-                    let! arrayProof,arrayNames = WindowsArrayStorage.proof pe plan.Arrays.Arrays plan.Pool
-                    let! stackProof,stackNames = WindowsStackStorage.proofWithLocals plan.Input plan.Arrays plan.Locals
+                    let! arrayProof,arrayNames = WindowsArrayStorage.proofWithSource pe plan.Arrays.Arrays plan.Pool windowsImmutableSource
+                    let! stackProof,stackNames = WindowsStackStorage.proofWithCapacity context.PlatformStackCapacity plan.Input plan.Arrays plan.Locals extraStackMemory
                     let bounds = plan.Arrays.Bounds |> List.mapi (fun index (lower,upper,length) ->
                         let name = sprintf "array_access_%d_bounds" index
                         sprintf "Lemma %s : 0 <= %s /\\ %s <= %s /\\ %s < %d. Proof. lia. Qed.\nPrint Assumptions %s.\n" name (number lower) (number lower) (number upper) (number upper) length name,name)
@@ -2239,20 +2387,25 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
             File.WriteAllText(Path.Combine(directory,"source.smt2"),plan.Source.Query)
             File.WriteAllText(Path.Combine(directory,"obligations.mlir"),plan.Mlir.Text)
             File.WriteAllText(Path.Combine(directory,"lowered.smt2"),plan.Mlir.Query)
-            lowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
-            snapshotLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
-            nativeLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
-            entryLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
-            resourceLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
-            writableLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
-            boundaryLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
-            checkedTextLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
+            if windows.IsNone then
+                lowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
+                snapshotLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
+                nativeLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
+                entryLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
+                resourceLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
+                writableLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
+                boundaryLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
+                checkedTextLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
             portable |> Option.map textHash)
         do! windows |> iterOption (fun (context, entry, path, observed) ->
             result {
                 do! ioOp (fun () -> File.Copy(path, Path.Combine(directory, "windows-link-inputs"), true))
                 let! membersOpt = EnvironmentLLVM.LinkInputSet.members path
                 let! members = membersOpt |> needOption "Windows link inputs lack members"
+                if lowered.IsSome || snapshotLowered.IsSome || nativeLowered.IsSome || entryLowered.IsSome
+                   || resourceLowered.IsSome || writableLowered.IsSome || boundaryLowered.IsSome || checkedTextLowered.IsSome then
+                    let! firstMember, _ = List.tryHead members |> needOption "Windows link inputs have no member bitcode"
+                    do! ioOp (fun () -> File.Copy(firstMember, Path.Combine(directory, "link-input.bc"), true))
                 for ordinal, (memberPath, _) in List.indexed members do
                     do! ioOp (fun () -> File.Copy(memberPath, Path.Combine(directory, sprintf "windows-input-%d.bc" ordinal), true))
                 let! catalog = plan.Input.Catalog |> needOption "Windows link inputs lack catalog"
@@ -2442,19 +2595,66 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
                             Array.append assumptions [|"Canonical empty descriptor: null data fields with zero extent; never dereferenced, freed, compared or foreign-transported; not an absence value."|]
                         else assumptions
                 {receipt with Assumptions=assumptions}
-        let receipt =
+        let! receipt =
             match windows with
-            | None -> receipt
+            | None -> Ok receipt
             | Some(_, _, _, observed) ->
-                { receipt with Stage = "pe-rocq"
-                               Scope = "Windows AMD64 Win32 scalar console entry, source-owned scalar and immutable-array descriptor slots, readonly integer arrays, bounded local mutable integer arrays, source-owned local Boolean/integer cells and for-loop counters, and static string pool; current source and MLIR solver receipts, typed access and initialization correspondence, finite index bounds or conditional runtime bounds guards, LLVM stack allocation inventory and source activation budgets, exact PE object extents, shared page budgets, array and pool bytes and complete section-byte accounting; bounded signed-32 exit status and separate startup ABI; no instruction-equivalence theorem"
-                               Assumptions = [|
-                                   "CCS source semantics, range analysis and obligation encoding; source and MLIR cvc5 verdicts remain solver-dependent"
-                                   "Clerical PE/LLVM extraction and compiler/backend realization; no instruction-level equivalence theorem"
-                                   "Windows PE loader mapping, relocation, import binding and permissions; the selected Kernel32 process-loading contract and ExitProcess behavior"
-                                   "Rocq kernel, selected executable and installed Stdlib; foreign machine-code bytes are accounted, not source-proved"
-                                   "Current graph-object publication identity; no durable source-revision claim"
-                                   "Exact linker-input statement SHA256: " + observed.InputSha256 |] }
+                result {
+                    let! callableCellPlans = EnvironmentArtifacts.prepareCallableCells plan.Input
+                    let! stackCallableCellMemory = EnvironmentArtifacts.prepareStackCallableCellMemory plan.Input
+                    let hasCallableCells =
+                        not callableCellPlans.IsEmpty
+                        || not stackCallableCellMemory.IsEmpty
+                    let activeFeatures =
+                        [ yield "Windows AMD64 Win32 console entry, source-owned scalar and immutable-array descriptor slots, readonly integer arrays, bounded local mutable integer arrays, source-owned local Boolean/integer cells and for-loop counters, static string pool, runtime static and dynamic byte snapshots, local checked UTF-8 text conversions, and bounded Win32 WriteFile console writes"
+                          if plan.Environment.IsSome || plan.StackEnvironments.IsSome then
+                              yield "program and stack closure environments"
+                          if hasCallableCells then
+                              yield "mutable callable cells"
+                          if not foreignImports.IsEmpty || plan.NativeEntry.IsSome then
+                              yield "explicit Kernel32 foreign imports and native entry slots"
+                          if not plan.Resources.IsEmpty then
+                              yield "resource null-conversion and completed release accounts"
+                          if plan.BoundaryBuffers.IsSome then
+                              yield "read-only and NUL-staged foreign byte buffers"
+                          if not plan.ClosedCallbacks.IsEmpty || not plan.OptionalAbsences.IsEmpty then
+                              yield "closed callback and optional native entry accounts"
+                          if plan.WritableBuffer.IsSome then
+                              yield "caller-allocated writable foreign buffers" ]
+                        |> String.concat ", "
+                    let featureAssumptions =
+                        [| if plan.Environment.IsSome || plan.StackEnvironments.IsSome then
+                               "Environment no-release evidence covers the closed observed pointer inventory of owned static globals, stack frames and copied scalar fields; foreign code and backend semantic correctness remain trusted"
+                           if hasCallableCells then
+                               "Mutable callable cells discharge finite published discriminator sets and exact indirect-call signatures; target lowering and backend semantic correctness remain trusted"
+                           if not foreignImports.IsEmpty || plan.NativeEntry.IsSome then
+                               "Declared Kernel32 foreign imports and native entry slots remain trusted external symbols under the selected Windows x64 calling convention; correspondence proves no foreign implementation behavior"
+                           if not plan.Resources.IsEmpty then
+                               "Resource null-conversion and completed release accounts retain source proof and linked pointer/branch correspondence; foreign acquisition/release behavior remains the versioned external hypothesis"
+                           if plan.BoundaryBuffers.IsSome then
+                               "Read-only boundary buffer and NUL-staged slices retain source bounds/staging correspondence; non-retaining read-only foreign consumption remains the external hypothesis"
+                           if not plan.ClosedCallbacks.IsEmpty then
+                               "Closed callback invocation metadata is an external execution hypothesis; scope/activation grants no foreign functionhood, argument values or invocation count"
+                           if not plan.OptionalAbsences.IsEmpty then
+                               "Optional entry absence acceptance remains the independent versioned receiving hypothesis; finite source-choice discharge and direct native-null correspondence prove no foreign behavior"
+                           if plan.WritableBuffer.IsSome then
+                               "Writable buffer native behavior remains the exact versioned external hypothesis; observed byte comparisons do not prove foreign output, termination or complete instruction equivalence"
+                           if receipt.TrustedUtf8Validators.Length > 0 then
+                               "RFC3629-v1 finite runtime byte-state validation is a trusted operational primitive over the exact private snapshot; it supplies no bounds, memory, solver certificate or Tier 3 completeness theorem"
+                               "Checked native outcomes consume source-issued local stack allocation and complete use/lifetime accounts; selected-backend allocation and lowering semantics remain trusted, with no escaping-value or heap permission"
+                               if plan.CheckedText |> Option.exists EnvironmentArtifacts.checkedTextEmpty then
+                                   "Canonical empty descriptor: null data fields with zero extent; never dereferenced, freed, compared or foreign-transported; not an absence value." |]
+                    return
+                        { receipt with Stage = "pe-rocq"
+                                       Scope = activeFeatures + "; current source and MLIR solver receipts, typed access and initialization correspondence, finite index bounds or conditional runtime bounds guards, LLVM stack allocation inventory and source/committed stack budgets, exact PE object extents, shared page budgets, array and pool bytes and complete section-byte accounting; bounded signed-32 exit status and separate startup ABI; no instruction-equivalence theorem"
+                                       Assumptions = Array.append [|
+                                           "CCS source semantics, range analysis and obligation encoding; source and MLIR cvc5 verdicts remain solver-dependent"
+                                           "Clerical PE/LLVM extraction and compiler/backend realization; no instruction-level equivalence theorem"
+                                           "Windows PE loader mapping, relocation, import binding and permissions; the selected Kernel32 process-loading contract and GetStdHandle/WriteFile/ExitProcess behavior"
+                                           "Rocq kernel, selected executable and installed Stdlib; foreign machine-code bytes are accounted, not source-proved"
+                                           "Current graph-object publication identity; no durable source-revision claim"
+                                           "Exact linker-input statement SHA256: " + observed.InputSha256 |] featureAssumptions }
+                }
         do! ioOp (fun () -> File.WriteAllText(Path.Combine(directory,"artifact-receipt.json"), receipt |> encodeReceipt |> J.pretty))
         return receipt
     }
@@ -2479,17 +2679,21 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
         let! windowsEntry =
             if not windows then Ok None else
             result {
-                do! require (plan.Writes.IsEmpty
-                             && plan.Environment.IsNone && plan.Snapshot.IsNone && plan.NativeEntry.IsNone
-                             && plan.ClosedCallbacks.IsEmpty && plan.OptionalAbsences.IsEmpty && plan.Resources.IsEmpty
-                             && plan.WritableBuffer.IsNone && plan.BoundaryBuffers.IsNone && plan.CheckedText.IsNone && plan.StackEnvironments.IsNone)
-                            "Windows PE source-owned storage and foreign contracts require separate artifact correspondence"
-                do! require (input.WritableStorage |> List.forall (fun (_, entry) ->
-                    match entry.Identity, entry.Shape with
-                    | _, ProgramStorageShape.Scalar _ -> true
-                    | ProgramStorageIdentity.BindingSlot binding, ProgramStorageShape.ValueView _ -> plan.Arrays.Views.ContainsKey binding
+                do! require (not (plan.CheckedText |> Option.exists EnvironmentArtifacts.checkedTextReturned))
+                        "Windows PE checked text currently requires local stack snapshots without CRT malloc/free"
+                let! callableCellPlans = EnvironmentArtifacts.prepareCallableCells input
+                let cellEntries = EnvironmentArtifacts.callableCellEntries callableCellPlans
+                let! catalog = input.Catalog |> needOption "Windows source storage lacks catalog"
+                let graph = Alex.Correspondence.graph catalog.Scope
+                do! require (input.WritableStorage |> List.forall (fun (symbol, entry) ->
+                    match EnvironmentArtifacts.writableOwner graph entry, entry.Identity, entry.Shape with
+                    | EnvironmentArtifacts.NativeEntryStorage, _, _ -> plan.NativeEntry.IsSome
+                    | EnvironmentArtifacts.ClosedEnvironment, _, _ -> plan.Environment.IsSome
+                    | EnvironmentArtifacts.ProgramCallableCell, _, _ -> List.contains (symbol, entry) cellEntries
+                    | EnvironmentArtifacts.Unclaimed, _, ProgramStorageShape.Scalar _ -> true
+                    | EnvironmentArtifacts.Unclaimed, ProgramStorageIdentity.BindingSlot binding, ProgramStorageShape.ValueView _ -> plan.Arrays.Views.ContainsKey binding
                     | _ -> false))
-                        "Windows source storage currently requires scalar binding slots"
+                        "Windows source storage contains an unclaimed writable entry"
                 let! admitted = WindowsAbi.admit input context
                 return Some admitted
             }
@@ -2520,8 +2724,15 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
                 do! windowsEntry |> iterOption (fun entry ->
                     result {
                         let! helpers = RequirementRealization.helpers (RequirementRealization.selectRuntime context WindowsLink.target) input
-                        do! WindowsStackStorage.observeWithLocals input plan.Arrays plan.Locals path
-                        let! obs = WindowsAbi.observeWithHelpers helpers path
+                        let writeHelpers = IntrinsicWriteRealization.windowsHelpers context input
+                        let! extraStackMemory = windowsExtraStackMemory plan
+                        let profileStackFunctions = windowsProfileStackFunctions plan
+                        let foreignImports = windowsForeignImports input
+                        let! indirectCalls = windowsIndirectCalls input
+                        let completeStackExclusion =
+                            Some(Set.union profileStackFunctions (Set.add "composer_entry" (Set.union helpers writeHelpers)))
+                        do! WindowsStackStorage.observeCompleteWithCapacity context.PlatformStackCapacity completeStackExclusion input plan.Arrays plan.Locals extraStackMemory path
+                        let! obs = WindowsAbi.observeWithBoundary helpers writeHelpers foreignImports indirectCalls path
                         windowsLowered <- Some(context, entry, path, obs)
                     })
                 do! plan.Environment |> iterOption (fun environment ->

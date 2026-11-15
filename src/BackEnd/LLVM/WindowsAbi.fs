@@ -65,6 +65,8 @@ let admit (input: BackEndInput) (context: BackEndContext) : Result<Entry, string
 /// The source program's register-width result is narrowed only after the current
 /// source range gate. Win32 receives the same 32-bit two's-complement status.
 let startupLlvm = """target triple = "x86_64-pc-windows-msvc"
+@_fltused = constant i32 0
+@llvm.used = appending global [1 x ptr] [ptr @_fltused], section "llvm.metadata"
 declare i64 @main(i32)
 declare dllimport void @ExitProcess(i32) noreturn
 define void @composer_entry() noreturn {
@@ -75,7 +77,7 @@ define void @composer_entry() noreturn {
 }
 """
 
-let observeWithHelpers (helpers: Set<string>) path : Result<Evidence, string> =
+let observeWithBoundary (helpers: Set<string>) (writeHelpers: Set<string>) (foreignImports: Map<string, string list * string>) (indirectCalls: Map<string, (string list * string) list>) path : Result<Evidence, string> =
     result {
         let! membersOpt = EnvironmentLLVM.LinkInputSet.members path
         let! members = membersOpt |> needOption "Windows source link requires separate program and startup modules"
@@ -110,12 +112,30 @@ let observeWithHelpers (helpers: Set<string>) path : Result<Evidence, string> =
                         "Windows startup call ABI differs"
         | _ -> return! Error "Windows startup has additional or missing instructions"
         let defined = image.Functions |> List.map _.Symbol |> Set.ofList
+        do! require (Set.isEmpty (Set.intersect helpers writeHelpers)) "Windows runtime helper accounts overlap"
         do! require (Set.isSubset helpers defined) "Windows requirement helper is missing"
+        do! require (Set.isSubset writeHelpers defined) "Windows intrinsic write helper is missing"
+        do! require (indirectCalls |> Map.forall (fun caller _ -> defined.Contains caller && caller <> "composer_entry" && not (helpers.Contains caller) && not (writeHelpers.Contains caller)))
+                "Windows indirect-call inventory names an absent or runtime-owned function"
+        let verifyHelperStackAlloca label (fn: EnvironmentLLVM.Function) =
+            let allocas = fn.Instructions |> List.filter (fun row -> row.Opcode = 26)
+            require
+                (match allocas with
+                 | [] -> true
+                 | [row] ->
+                     row.Block = 0
+                     && row.AddressSpace = Some 0u
+                     && (row.MemoryType |> Option.map _.Spelling) = Some "i32"
+                     && (match row.Operands with [EnvironmentLLVM.Integer((32 | 64), 1L)] -> true | _ -> false)
+                     && row.Alignment > 0 && row.Alignment <= 16
+                 | _ -> false)
+                label
         for fn in image.Functions do
             if helpers.Contains fn.Symbol then
                 do! require (fn.Parameters |> List.map _.IntegerBits = [Some 1] && fn.Result.Kind = 0 && fn.CallingConvention = 0u && not fn.Variadic)
                         "Windows requirement helper signature differs"
-                let imports = fn.Instructions |> List.choose _.Callee |> List.filter (defined.Contains >> not) |> List.sort
+                do! verifyHelperStackAlloca "Windows requirement helper stack allocation differs" fn
+                let imports = fn.Instructions |> List.choose _.Callee |> List.filter (defined.Contains >> not) |> List.distinct |> List.sort
                 do! require (imports = ["ExitProcess";"GetStdHandle";"WriteFile"]) "Windows requirement helper imports differ"
                 for instruction in fn.Instructions do
                     let expected =
@@ -131,19 +151,76 @@ let observeWithHelpers (helpers: Set<string>) path : Result<Evidence, string> =
                                 && (signature.Parameters |> List.map _.Spelling) = parameters && signature.Result.Spelling = resultTy))
                                 "Windows requirement import ABI differs"
                     | None -> ()
+            if writeHelpers.Contains fn.Symbol then
+                do! require ((fn.Parameters |> List.map _.Spelling) = ["i64";"ptr";"ptr";"i64";"i64";"i64";"i64"]
+                             && fn.Result.Spelling = "i64" && fn.CallingConvention = 0u && not fn.Variadic)
+                        "Windows intrinsic write helper signature differs"
+                do! verifyHelperStackAlloca "Windows intrinsic write helper stack allocation differs" fn
+                let imports = fn.Instructions |> List.choose _.Callee |> List.filter (defined.Contains >> not) |> List.distinct |> List.sort
+                do! require (imports = ["GetStdHandle";"WriteFile"]) "Windows intrinsic write helper imports differ"
+                for instruction in fn.Instructions do
+                    let expected =
+                        match instruction.Callee with
+                        | Some "GetStdHandle" -> Some(["i32"],"ptr")
+                        | Some "WriteFile" -> Some(["ptr";"ptr";"i32";"ptr";"ptr"],"i32")
+                        | _ -> None
+                    match expected with
+                    | Some (parameters, resultTy) ->
+                        do! require (instruction.CallSignature |> Option.exists (fun signature ->
+                                signature.CallingConvention = 0u && not signature.Variadic
+                                && (signature.Parameters |> List.map _.Spelling) = parameters && signature.Result.Spelling = resultTy))
+                                "Windows intrinsic write import ABI differs"
+                    | None -> ()
+            let isUserFunction =
+                fn.Symbol <> "composer_entry" && not (helpers.Contains fn.Symbol) && not (writeHelpers.Contains fn.Symbol)
+            let observedIndirectSignatures = ResizeArray<string list * string>()
             for instruction in fn.Instructions do
-                do! require (instruction.Opcode <> 5 && instruction.Opcode <> 67) "Windows scalar source profile contains an unsupported call form (invoke or callbr)"
+                do! require (instruction.Opcode <> 5 && instruction.Opcode <> 67) "Windows source profile contains an unsupported call form (invoke or callbr)"
                 if instruction.Opcode = 45 then
-                    do! require (instruction.Callee |> Option.exists (fun callee ->
-                            defined.Contains callee || (fn.Symbol = "composer_entry" && callee = "ExitProcess")
-                            || (helpers.Contains fn.Symbol && List.contains callee ["ExitProcess";"GetStdHandle";"WriteFile"])))
-                            "Windows scalar source profile contains an unsupported foreign or indirect call"
+                    let isIndirect =
+                        match instruction.CallTarget with
+                        | Some(EnvironmentLLVM.Parameter _ | EnvironmentLLVM.Computed _) -> true
+                        | _ -> false
+                    if isIndirect then
+                        do! require isUserFunction
+                                (sprintf "Windows runtime or startup function contains an indirect call (%s)" fn.Symbol)
+                        match instruction.CallSignature with
+                        | Some signature when signature.CallingConvention = 0u && not signature.Variadic ->
+                            observedIndirectSignatures.Add(signature.Parameters |> List.map _.Spelling, signature.Result.Spelling)
+                        | _ ->
+                            return! Error (sprintf "Windows source profile contains an unsupported indirect call ABI (%s)" fn.Symbol)
+                    else
+                        do! require (instruction.Callee |> Option.exists (fun callee ->
+                                defined.Contains callee || (fn.Symbol = "composer_entry" && callee = "ExitProcess")
+                                || (helpers.Contains fn.Symbol && List.contains callee ["ExitProcess";"GetStdHandle";"WriteFile"])
+                                || (writeHelpers.Contains fn.Symbol && List.contains callee ["GetStdHandle";"WriteFile"])
+                                || (isUserFunction
+                                    && (match foreignImports.TryFind callee with
+                                        | Some(expectedParams, expectedResult) ->
+                                            instruction.CallSignature |> Option.exists (fun signature ->
+                                                signature.CallingConvention = 0u && not signature.Variadic
+                                                && (signature.Parameters |> List.map _.Spelling) = expectedParams
+                                                && signature.Result.Spelling = expectedResult)
+                                        | None -> false))))
+                                (sprintf "Windows source profile contains an unsupported foreign call (%s -> %s)" fn.Symbol (defaultArg instruction.Callee "<unknown>"))
+            let remainingIndirect = ResizeArray(indirectCalls.TryFind fn.Symbol |> Option.defaultValue [])
+            for signature in observedIndirectSignatures do
+                let index = remainingIndirect.IndexOf signature
+                do! require (index >= 0)
+                        (sprintf "Windows source profile indirect call inventory differs in %s (unexpected (%s) -> %s)"
+                            fn.Symbol (String.concat ", " (fst signature)) (snd signature))
+                remainingIndirect.RemoveAt index
         let program, runtime = members[0], members[1]
         let! runtimeImage = EnvironmentLLVM.observe (fst runtime)
         do! require (runtimeImage.Functions = [startup]) "Windows startup module contains additional code"
         return { InputSha256 = image.Sha256; SourceBitcodeSha256 = snd program; StartupBitcodeSha256 = snd runtime }
     }
     |> Result.mapError (fun msg -> "Windows ABI observation: " + msg)
+
+let observeWithRuntime (helpers: Set<string>) (writeHelpers: Set<string>) path =
+    observeWithBoundary helpers writeHelpers Map.empty Map.empty path
+
+let observeWithHelpers (helpers: Set<string>) path = observeWithRuntime helpers Set.empty path
 
 let observe path = observeWithHelpers Set.empty path
 

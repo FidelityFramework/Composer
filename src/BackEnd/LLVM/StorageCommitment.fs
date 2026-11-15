@@ -159,6 +159,14 @@ module private LLVM =
     [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
     extern nativeint LLVMGetNamedGlobal(nativeint llvmModule, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string name)
     [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetFirstFunction(nativeint llvmModule)
+    [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetNextFunction(nativeint fn)
+    [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
+    extern nativeint LLVMCreateStringAttribute(nativeint context, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string key, uint32 keyLength, [<MarshalAs(UnmanagedType.LPUTF8Str)>] string value, uint32 valueLength)
+    [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
+    extern void LLVMAddAttributeAtIndex(nativeint fn, uint32 index, nativeint attribute)
+    [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
     extern nativeint LLVMGlobalGetValueType(nativeint globalValue)
     [<DllImport(Library, CallingConvention = CallingConvention.Cdecl)>]
     extern uint64 LLVMABISizeOfType(nativeint targetData, nativeint valueType)
@@ -209,8 +217,8 @@ module private LLVM =
 
 /// Work on the actual target-filled bitcode, using the installed LLVM C API.
 /// No LLVM/MLIR text substitution supplies layout or symbol correspondence.
-let realizeBitcodeWithSectionPolicy (sections: Map<string,string>) owner (path: string) (plans: RegionPlan list) (pool: StaticStringPool option) (immutable: (string * MemoryArrayLiteralWitness) list) : Result<unit, RealizationError> =
-    if plans.IsEmpty && pool.IsNone && immutable.IsEmpty then Ok () else
+let realizeBitcodeWithTargetPolicy (precommittedStack: bool) (sections: Map<string,string>) owner (path: string) (plans: RegionPlan list) (pool: StaticStringPool option) (immutable: (string * MemoryArrayLiteralWitness) list) : Result<unit, RealizationError> =
+    if not precommittedStack && plans.IsEmpty && pool.IsNone && immutable.IsEmpty then Ok () else
     result {
         do! Composer.Hosting.NativeLibraries.registerLlvm typeof<RegionPlan>.Assembly
         let mutable major, minor, patch = 0u, 0u, 0u
@@ -227,6 +235,13 @@ let realizeBitcodeWithSectionPolicy (sections: Map<string,string>) owner (path: 
                 return! Error (Marshal.PtrToStringUTF8 error)
             if LLVM.LLVMParseBitcodeInContext2(context, buffer, &llvmModule) <> 0 then
                 return! Error "LLVM cannot parse the target bitcode"
+            if precommittedStack then
+                let noStackProbe = LLVM.LLVMCreateStringAttribute(context, "no-stack-arg-probe", 18u, "", 0u)
+                let mutable fn = LLVM.LLVMGetFirstFunction llvmModule
+                while fn <> 0n do
+                    if LLVM.LLVMIsDeclaration fn = 0 then
+                        LLVM.LLVMAddAttributeAtIndex(fn, 0xFFFFFFFFu, noStackProbe)
+                    fn <- LLVM.LLVMGetNextFunction fn
             let layout = Marshal.PtrToStringUTF8(LLVM.LLVMGetDataLayoutStr llvmModule)
             if String.IsNullOrWhiteSpace layout then
                 return! Error "Target bitcode has no data layout"
@@ -353,6 +368,9 @@ let realizeBitcodeWithSectionPolicy (sections: Map<string,string>) owner (path: 
             LLVM.LLVMContextDispose context
     }
     |> Result.mapError (fun msg -> "LLVM storage realization failed: " + msg)
+
+let realizeBitcodeWithSectionPolicy (sections: Map<string,string>) owner (path: string) (plans: RegionPlan list) (pool: StaticStringPool option) (immutable: (string * MemoryArrayLiteralWitness) list) =
+    realizeBitcodeWithTargetPolicy false sections owner path plans pool immutable
 
 let realizeBitcodeWithSections poolSection owner path plans (pool: StaticStringPool option) immutable =
     let sections = match poolSection, pool with Some section, Some source -> Map.ofList [source.Symbol, section] | _ -> Map.empty

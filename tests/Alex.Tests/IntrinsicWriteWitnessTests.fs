@@ -124,7 +124,12 @@ let ``catalog rejects erased or changed intrinsic authority despite identical po
             | MLIROp.FuncOp(IntrinsicWriteDecl declaration) ->
                 if erase then MLIROp.FuncOp(FuncDecl(declaration.Symbol, IntrinsicWriteAbi.parameters declaration |> Result.defaultWith failwith,
                                                      IntrinsicWriteAbi.results declaration |> Result.defaultWith failwith, FuncVisibility.Private, []))
-                else MLIROp.FuncOp(IntrinsicWriteDecl { declaration with SyscallNumber = declaration.SyscallNumber + 1I })
+                else
+                    let changedTarget =
+                        match declaration.Target with
+                        | Fidelity.PSG.IntrinsicWriteEndpoint.SyscallNumber n -> Fidelity.PSG.IntrinsicWriteEndpoint.SyscallNumber(n + 1I)
+                        | Fidelity.PSG.IntrinsicWriteEndpoint.HostApiSymbol s -> Fidelity.PSG.IntrinsicWriteEndpoint.HostApiSymbol(s + "_changed")
+                    MLIROp.FuncOp(IntrinsicWriteDecl { declaration with Target = changedTarget })
             | other -> other)
         let text =
             match witnessed.ModuleName with

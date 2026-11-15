@@ -104,6 +104,9 @@ let verify (image: PeArtifact.Image) (plans: StorageCommitment.RegionPlan list) 
     }
     |> Result.mapError (fun msg -> "Windows storage correspondence: " + msg)
 
+let verifyNativeWithAllowedImports allowedImports path plans =
+    PeArtifact.observeWithAllowedImports allowedImports path |> Result.bind (fun image -> verify image plans)
+
 let verifyNative path plans = PeArtifact.observe path |> Result.bind (fun image -> verify image plans)
 
 let pool (image: PeArtifact.Image) (source: StaticStringPool) : Result<int * PeArtifact.Section, string> =

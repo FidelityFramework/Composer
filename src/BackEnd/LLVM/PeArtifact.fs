@@ -50,7 +50,7 @@ let private ioOp (f: unit -> 'T) : Result<'T, string> =
 
 /// Bounded PE32+ extraction for the explicit CRT-free AMD64 console profile.
 /// RVAs are image-relative; loader relocation and imported implementation remain assumptions.
-let observe (path: string) : Result<Image, string> =
+let observeWithAllowedImports (allowedImports: Set<string>) (path: string) : Result<Image, string> =
     result {
         let! fileLen = ioOp (fun () -> FileInfo(path).Length)
         do! require (fileLen <= 16777216L) "PE exceeds the admitted sixteen-MiB image budget"
@@ -172,24 +172,81 @@ let observe (path: string) : Result<Image, string> =
                 let! metadata, at = mapped unwind 4UL
                 do! require (metadata.Characteristics &&& 0xa0000000UL = 0UL) "PE unwind metadata must be read-only data"
                 let! unwindVer = number at 1
-                let! unwindFrame = number (at + 3) 1
-                do! require (unwindVer = 1UL && unwindFrame = 0UL) "Unsupported PE unwind version, handler, chain or frame register"
+                let! frameByte = number (at + 3) 1
+                let frameRegister, frameOffset = frameByte &&& 15UL, frameByte >>> 4
+                let nonvolGprs = [3UL; 5UL; 6UL; 7UL; 12UL; 13UL; 14UL; 15UL]
+                do! require (unwindVer = 1UL && (if frameRegister = 0UL then frameOffset = 0UL else List.contains frameRegister nonvolGprs))
+                        "Unsupported PE unwind version, handler, chain or frame register"
                 let! prolog = number (at + 1) 1
                 let! count = number (at + 2) 1
                 do! require (prolog <= last - first) "PE unwind prolog exceeds its function"
                 let unwindSize = 4UL + ((count + 1UL) / 2UL) * 4UL
                 let! _ = mapped unwind unwindSize
                 metadataExtents.Add(unwind,unwindSize)
-                let mutable previousOffset = prolog + 1UL
-                for slot in 0 .. int count - 1 do
+                let mutable previousOffset = prolog
+                let mutable seenFrameSet = false
+                let mutable slot = 0
+                while slot < int count do
                     let! offset = number (at + 4 + slot * 2) 1
                     let! operation = number (at + 5 + slot * 2) 1
-                    do! require (offset > 0UL && offset < previousOffset) "Invalid PE unwind operation order"
-                    // The scalar profile admits only register pushes and small stack allocations.
+                    do! require (offset > 0UL && offset <= previousOffset) "Invalid PE unwind operation order"
                     let kind, info = operation &&& 15UL, operation >>> 4
-                    do! require (kind = 2UL || (kind = 0UL && List.contains info [3UL; 5UL; 6UL; 7UL; 12UL; 13UL; 14UL; 15UL]))
-                            "Unsupported PE unwind operation"
+                    let! extraSlots =
+                        match kind with
+                        | 0UL ->
+                            result {
+                                do! require (List.contains info nonvolGprs) "Unsupported PE unwind operation"
+                                return 0
+                            }
+                        | 1UL ->
+                            result {
+                                do! require (info <= 1UL) "Unsupported PE unwind operation"
+                                if info = 0UL then
+                                    do! require (slot + 1 < int count) "Invalid PE unwind allocation operand"
+                                    let! allocSlots = number (at + 4 + (slot + 1) * 2) 2
+                                    do! require (allocSlots > 0UL) "Invalid PE unwind allocation operand"
+                                    return 1
+                                else
+                                    do! require (slot + 2 < int count) "Invalid PE unwind allocation operand"
+                                    let! allocBytes = number (at + 4 + (slot + 1) * 2) 4
+                                    do! require (allocBytes > 0UL && allocBytes % 8UL = 0UL && allocBytes <= 16777216UL) "Invalid PE unwind allocation operand"
+                                    return 2
+                            }
+                        | 2UL -> Ok 0
+                        | 3UL ->
+                            result {
+                                do! require (frameRegister <> 0UL && info = 0UL && not seenFrameSet) "Unsupported PE unwind frame-pointer operation"
+                                seenFrameSet <- true
+                                return 0
+                            }
+                        | 4UL ->
+                            result {
+                                do! require (List.contains info nonvolGprs && slot + 1 < int count) "Unsupported PE unwind operation"
+                                return 1
+                            }
+                        | 5UL ->
+                            result {
+                                do! require (List.contains info nonvolGprs && slot + 2 < int count) "Unsupported PE unwind operation"
+                                let! saveBytes = number (at + 4 + (slot + 1) * 2) 4
+                                do! require (saveBytes % 8UL = 0UL) "Unsupported PE unwind operation"
+                                return 2
+                            }
+                        | 8UL ->
+                            result {
+                                do! require (info >= 6UL && info <= 15UL && slot + 1 < int count) "Unsupported PE unwind operation"
+                                return 1
+                            }
+                        | 9UL ->
+                            result {
+                                do! require (info >= 6UL && info <= 15UL && slot + 2 < int count) "Unsupported PE unwind operation"
+                                let! saveBytes = number (at + 4 + (slot + 1) * 2) 4
+                                do! require (saveBytes % 16UL = 0UL) "Unsupported PE unwind operation"
+                                return 2
+                            }
+                        | _ -> Error "Unsupported PE unwind operation"
                     previousOffset <- offset
+                    slot <- slot + 1 + extraSlots
+                do! require (frameRegister = 0UL || seenFrameSet) "PE unwind frame register lacks its set-frame operation"
                 previousEnd <- last
         let ascii rva =
             result {
@@ -226,7 +283,8 @@ let observe (path: string) : Result<Image, string> =
                 let! lookup = number at 4
                 let! iat = number (at + 16) 4
                 let! iatRva, iatSize = directory 12
-                do! require (lookup <> 0UL && iat = iatRva && iatSize >= 16UL && iatSize <= 32UL && iatSize % 8UL = 0UL) "Invalid PE import address table"
+                let maxIatSize = min 4096UL (uint64 (max 1 (allowedImports.Count + 1)) * 8UL)
+                do! require (lookup <> 0UL && iat = iatRva && iatSize >= 16UL && iatSize <= maxIatSize && iatSize % 8UL = 0UL) "Invalid PE import address table"
                 let! _, lookupAt = mapped lookup iatSize
                 metadataExtents.Add(lookup,iatSize)
                 let! iatSection, iatAt = mapped iat iatSize
@@ -242,7 +300,7 @@ let observe (path: string) : Result<Image, string> =
                         let! _ = mapped value 2UL
                         metadataExtents.Add(value,2UL)
                         let! name = ascii (value + 2UL)
-                        do! require (List.contains name ["ExitProcess"; "GetStdHandle"; "WriteFile"]) "Unsupported PE import"
+                        do! require (allowedImports.Contains name) "Unsupported PE import"
                         imports.Add name
         do! require (ended && imports.Contains "ExitProcess" && (Seq.distinct imports |> Seq.length) = imports.Count) "Missing, duplicate or unterminated PE imports"
         let! relocRva, relocSize = directory 5
@@ -270,6 +328,9 @@ let observe (path: string) : Result<Image, string> =
                  ImageSize = imageSize; Entry = entry; Sections = sections; Imports = List.ofSeq imports; LoaderWrites = List.ofSeq loaderWrites }
     }
     |> Result.mapError (fun msg -> "Artifact PE extraction: " + msg)
+
+let observe (path: string) : Result<Image, string> =
+    observeWithAllowedImports (Set.ofList ["ExitProcess"; "GetStdHandle"; "WriteFile"]) path
 
 let proof (image: Image) : Result<string * string list, string> =
     result {

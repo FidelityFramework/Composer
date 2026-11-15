@@ -7,6 +7,9 @@ open Core.Types.Pipeline
 
 let target = "x86_64-pc-windows-msvc"
 
+[<Literal>]
+let committedStackBytes = 1048576L
+
 let private ioOp (f: unit -> 'T) : Result<'T, string> =
     try Ok (f ())
     with
@@ -23,8 +26,9 @@ let arguments mode libraries (options: NativeLinkOptions) (cpu: string option) i
         if declared <> libraries || not (Set.contains "kernel32" declared) then
             Error "Windows PE requires an explicit kernel32 archive and an exact archive for every declared library."
         else
+            let stackFlag = sprintf "/stack:%d,%d" committedStackBytes committedStackBytes
             ioOp (fun () -> Path.GetFullPath output)
             |> Result.map (fun fullOutput ->
-                ["/machine:x64"; "/subsystem:console"; "/entry:composer_entry"; "/nodefaultlib"; "/wx"
+                ["/machine:x64"; "/subsystem:console"; "/entry:composer_entry"; "/nodefaultlib"; stackFlag; "/wx"
                  "/opt:lldlto=0"; "/opt:noref"; "/opt:noicf"; "/out:" + fullOutput]
                 @ inputs @ (options.Archives |> List.map _.Path))

@@ -1439,9 +1439,15 @@ let write path (catalog: Catalog) =
                                                      "parameters", J.list (snd >> string >> J.text) declaration.Parameters
                                                      "result", J.optional (string >> J.text) declaration.Result ])
                                       "intrinsicWrite", row.IntrinsicWrite |> J.optional (fun declaration ->
+                                          let target =
+                                              match declaration.Target with
+                                              | IntrinsicWriteEndpoint.SyscallNumber number ->
+                                                  J.object [ "kind", J.text "syscall-number"; "number", J.text (string number) ]
+                                              | IntrinsicWriteEndpoint.HostApiSymbol symbol ->
+                                                  J.object [ "kind", J.text "host-api"; "symbol", J.text symbol ]
                                           J.object [ "declaration", J.integer (NodeId.value declaration.Identity); "core", J.integer (NodeId.value declaration.Core)
                                                      "endpoint", J.integer (NodeId.value declaration.Endpoint); "surface", J.integer (NodeId.value declaration.Surface)
-                                                     "syscallNumber", J.text (string declaration.SyscallNumber)
+                                                     "target", target
                                                      "returnContract", J.integer (NodeId.value declaration.ReturnContract)
                                                      "fd", J.text (string declaration.Fd); "count", J.text (string declaration.Count)
                                                      "result", J.text (string declaration.Result); "byteRepresentation", J.text declaration.ByteRepresentation.Name ]) ])

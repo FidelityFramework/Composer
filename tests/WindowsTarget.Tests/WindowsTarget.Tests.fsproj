@@ -13,6 +13,10 @@
     <Compile Include="WindowsStorageTests.fs" />
     <Compile Include="WindowsRequirementTests.fs" />
     <Compile Include="WindowsSourceTests.fs" />
+    <Compile Include="WindowsConsoleTests.fs" />
+    <Compile Include="WindowsStringTests.fs" />
+    <Compile Include="WindowsClosureTests.fs" />
+    <Compile Include="WindowsBoundaryTests.fs" />
     <PackageReference Include="FSharp.Core" Version="10.1.401" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageReference Include="xunit" Version="2.9.2" />

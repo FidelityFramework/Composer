@@ -42,6 +42,10 @@ ScaffoldingReadMe.txt
 ~$*
 *~
 CodeCoverage/
+__pycache__/
+*.py[cod]
+vivado*.jou
+vivado*.log
 
 # MSBuild Binary and Structured Log
 *.binlog

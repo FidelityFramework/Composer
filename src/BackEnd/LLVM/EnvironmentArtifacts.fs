@@ -3799,6 +3799,8 @@ let checkedTextSites plan = plan.Sites
 let checkedTextClaims plan = plan.Claims
 let checkedTextReturned plan = plan.Returned.IsSome
 let checkedTextEmpty plan = not plan.EmptyBuffers.IsEmpty
+let checkedTextFunctions (plan: CheckedTextPlan) =
+    plan.Function :: (plan.Returned |> Option.map (fun (_, caller, _) -> caller) |> Option.toList)
 
 let prepareCheckedText (input: BackEndInput) : Result<CheckedTextPlan option, RealizationError> =
     result {
@@ -4934,6 +4936,39 @@ type CheckedTextLoweredEvidence = {
     ObserverLibrarySha256: string
 }
 
+let private observerLibrarySha256 reason =
+    result {
+        let tryResolvePath path =
+            try
+                if System.String.IsNullOrWhiteSpace path || not (System.IO.File.Exists path) then None
+                else
+                    let info = System.IO.FileInfo path
+                    let target = info.ResolveLinkTarget true
+                    Some(if isNull target then info.FullName else target.FullName)
+            with _ -> None
+        let modules =
+            System.Diagnostics.Process.GetCurrentProcess().Modules
+            |> Seq.cast<System.Diagnostics.ProcessModule>
+            |> Seq.toList
+        let matching =
+            match Composer.Hosting.NativeLibraries.loadedLlvm () with
+            | Some(_, handle) when System.OperatingSystem.IsWindows() && handle <> 0n ->
+                modules |> List.filter (fun row -> row.BaseAddress = handle)
+            | Some(candidate, _) when System.IO.Path.IsPathRooted candidate ->
+                match tryResolvePath candidate with
+                | Some expected ->
+                    modules |> List.filter (fun row -> tryResolvePath row.FileName = Some expected)
+                | None -> []
+            | _ when System.OperatingSystem.IsWindows() ->
+                modules |> List.filter (fun row ->
+                    row.ModuleName.Equals("LLVM-C.dll", System.StringComparison.OrdinalIgnoreCase)
+                    || row.ModuleName.Equals("LLVM.dll", System.StringComparison.OrdinalIgnoreCase))
+            | _ ->
+                modules |> List.filter (fun row -> row.ModuleName.StartsWith("libLLVM", System.StringComparison.Ordinal))
+        let! library = matching |> only reason
+        return! hashFile library.FileName
+    }
+
 // Physical roles already checked by the owning writable/source-copy verifier;
 // the checked conversion contributes a disjoint inventory, not a second plan.
 type private CheckedTextPrelude = {
@@ -5702,11 +5737,8 @@ let private verifyCheckedTextCore path (prelude:CheckedTextPrelude option) (plan
             do! closed rows (computed read.Index) (indices extracts @ [returnedScalar.Index] @ indices callerFrees)
         | None,None,None -> ()
         | _ -> return! Error "Checked text native source projection evidence is incomplete."
-        let! library = System.Diagnostics.Process.GetCurrentProcess().Modules |> Seq.cast<System.Diagnostics.ProcessModule>
-                       |> Seq.filter(fun row -> row.ModuleName.StartsWith("libLLVM",System.StringComparison.Ordinal)) |> Seq.toList
-                       |> only "Checked text observer lacks its unique actual LLVM library identity."
         let! checkerSha256 = hashFile typeof<CheckedTextLoweredEvidence>.Assembly.Location
-        let! observerLibrarySha256 = hashFile library.FileName
+        let! observerLibrarySha256 = observerLibrarySha256 "Checked text observer lacks its unique actual LLVM library identity."
         let evidence =
             {
                 BitcodeSha256 = image.Sha256
@@ -5831,6 +5863,7 @@ type private DynamicSnapshotPlan = {
 type SnapshotPlan = private StaticSnapshot of StaticSnapshotPlan | DynamicZeroSnapshot of DynamicSnapshotPlan
 
 let snapshotSource = function StaticSnapshot plan -> Some plan.Source | DynamicZeroSnapshot _ -> None
+let snapshotFunction = function StaticSnapshot plan -> plan.Identity.Function | DynamicZeroSnapshot plan -> plan.Function
 let snapshotIdentity = function StaticSnapshot plan -> Some plan.Identity | DynamicZeroSnapshot _ -> None
 let snapshotWrite = function StaticSnapshot plan -> plan.Identity.Write | DynamicZeroSnapshot plan -> plan.Write.Site
 let snapshotMemory = function StaticSnapshot plan -> plan.Memory | DynamicZeroSnapshot plan -> plan.Memory
@@ -6524,10 +6557,13 @@ let private prepareDynamicSnapshot (input: BackEndInput) : Result<DynamicSnapsho
             match source.Residence, destination.Residence with
             | MemoryResidence.Stack(owner, space), MemoryResidence.Stack(other, otherSpace) when owner = other && space = otherSpace -> Ok owner
             | _ -> Error "Dynamic snapshot allocations lack one exact stack activation."
+        let! declaration = boundary.IntrinsicWriteImports.TryFind call.Import |> need "Dynamic snapshot lacks its published write import."
         do!
             require
-                (source.Element = destination.Element && source.ElementBytes = 1 && destination.ElementBytes = 1
-                 && source.Alignment = 1 && destination.Alignment = 1 && source.Element = SettledSlot.Integer(8, Some "octet"))
+                (declaration.ByteRepresentation.Bits = 8 && declaration.ByteRepresentation.Family = "uint"
+                 && source.Element = destination.Element && source.ElementBytes = 1 && destination.ElementBytes = 1
+                 && source.Alignment = 1 && destination.Alignment = 1
+                 && source.Element = SettledSlot.Integer(8, Some declaration.ByteRepresentation.Name))
                 "Dynamic zero snapshot requires the source-settled octet layout."
         let! fill =
             memory.Operations.Values
@@ -6714,7 +6750,6 @@ let private prepareDynamicSnapshot (input: BackEndInput) : Result<DynamicSnapsho
         let actual = flat |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
         do! require (List.sort actual = List.sort expected) "Dynamic snapshot typed memory inventory changed."
         let loops = body |> List.indexed |> List.choose (fun (position, operation) -> match operation with MLIROp.SCFOp(SCFOp.While _) -> Some position | _ -> None)
-        let declaration = boundary.IntrinsicWriteImports[call.Import]
         let! callPosition =
             body |> List.indexed |> List.choose (fun (position, operation) ->
                 match operation with MLIROp.FuncOp(FuncCall(_, symbol, _)) when symbol = declaration.Symbol -> Some position | _ -> None)
@@ -7147,16 +7182,8 @@ let private verifyStaticSnapshotBitcode path (plan: StaticSnapshotPlan) : Result
             if row.Operands |> List.exists (refers sourceAddress.Index) then
                 do! require (row.Index = read.Index) "Snapshot source address escapes its exact byte read."
 
-        let! library =
-            System.Diagnostics.Process.GetCurrentProcess().Modules
-            |> Seq.cast<System.Diagnostics.ProcessModule>
-            |> Seq.filter (fun moduleInfo ->
-                moduleInfo.ModuleName.StartsWith("libLLVM", System.StringComparison.Ordinal))
-            |> Seq.toList
-            |> only "Snapshot LLVM observer has no unique loaded library identity."
-
         let! checkerSha256 = hashFile typeof<StaticSnapshotLoweredEvidence>.Assembly.Location
-        let! observerLibrarySha256 = hashFile library.FileName
+        let! observerLibrarySha256 = observerLibrarySha256 "Snapshot LLVM observer has no unique loaded library identity."
 
         return
             {
@@ -7468,11 +7495,8 @@ let private verifyDynamicSnapshotBitcode path (plan: DynamicSnapshotPlan) : Resu
             for row in rows do
                 if (row.Operands @ (row.PhiIncoming |> List.map (fun incoming -> incoming.Value))) |> List.exists (containsOperand (computed root)) then
                     do! require (List.contains row.Index consumers) "Dynamic snapshot pointer escaped its exact access inventory."
-        let! library =
-            System.Diagnostics.Process.GetCurrentProcess().Modules |> Seq.cast<System.Diagnostics.ProcessModule>
-            |> Seq.filter (fun row -> row.ModuleName.StartsWith("libLLVM",System.StringComparison.Ordinal)) |> Seq.toList |> only "Dynamic snapshot observer lacks its loaded library identity."
         let! checkerSha256 = hashFile typeof<DynamicSnapshotLoweredEvidence>.Assembly.Location
-        let! observerLibrarySha256 = hashFile library.FileName
+        let! observerLibrarySha256 = observerLibrarySha256 "Dynamic snapshot observer lacks its loaded library identity."
         return
             {BitcodeSha256=image.Sha256;DataLayout=image.DataLayout;Function=fn.Symbol
              Source=NodeId.value plan.Source.Site;View=NodeId.value plan.View.Site;CopySite=NodeId.value plan.Copy.Site;AllocationSite=NodeId.value plan.Allocation.Site;WriteSite=NodeId.value plan.Write.Site
@@ -8187,6 +8211,7 @@ type WritableBufferPlan =
         }
 
 let writableBufferMemory (plan: WritableBufferPlan) = plan.Memory
+let writableBufferFunction (plan: WritableBufferPlan) = plan.Function
 let writableBufferSites (plan: WritableBufferPlan) = plan.Sites
 let writableBufferClaims (plan: WritableBufferPlan) = plan.Claims
 let writableBufferCheckedText (plan: WritableBufferPlan) =
@@ -9862,17 +9887,9 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
 
         let finish caller resultEvidence checkedEvidence =
             result {
-                let hash file =
-                    System.IO.File.ReadAllBytes file
-                    |> System.Security.Cryptography.SHA256.HashData
-                    |> System.Convert.ToHexString
-
-                let! library =
-                    System.Diagnostics.Process.GetCurrentProcess().Modules
-                    |> Seq.cast<System.Diagnostics.ProcessModule>
-                    |> Seq.filter (fun row -> row.ModuleName.StartsWith("libLLVM", System.StringComparison.Ordinal))
-                    |> Seq.toList
-                    |> only "Writable observer lacks its loaded library identity."
+                let! checkerSha256 = hashFile typeof<WritableBufferEvidence>.Assembly.Location
+                let! observerLibrarySha256 =
+                    observerLibrarySha256 "Writable observer lacks its loaded library identity."
 
                 let coverage body =
                     plan.Claims.Values
@@ -9921,8 +9938,8 @@ let verifyWritableBufferBitcode path (plan: WritableBufferPlan) : Result<Writabl
                         CheckedText = checkedEvidence
                         Hypothesis = plan.Declaration.Contract.Hypothesis
                         ClosedPointers = true
-                        CheckerSha256 = hash typeof<WritableBufferEvidence>.Assembly.Location
-                        ObserverLibrarySha256 = hash library.FileName
+                        CheckerSha256 = checkerSha256
+                        ObserverLibrarySha256 = observerLibrarySha256
                     }
             }
 

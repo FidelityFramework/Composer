@@ -1284,8 +1284,9 @@ let internal emptyBufferRenderer (context:BackEndContext) (source:BackEndInput) 
             match context.TargetTripleOverride with
             | Some t -> Ok t
             | None -> refuse "selected target is absent"
-        if (TargetProfiles.libcAmd64 context triple).IsNone || source.PointerBits<>Ok 64 then
-            return! refuse "only the selected Linux AMD64 libc target admits the descriptor"
+        let admittedTarget = (TargetProfiles.libcAmd64 context triple).IsSome || ((TargetProfiles.windowsAmd64Console context).IsSome && triple = "x86_64-pc-windows-msvc")
+        if not admittedTarget || source.PointerBits<>Ok 64 then
+            return! refuse "only the selected Linux AMD64 libc or Windows AMD64 Win32 console target admits the descriptor"
         let! catalog =
             match source.Catalog with
             | Some c -> Ok c
@@ -1576,12 +1577,16 @@ let realizeEntryStorage (context: BackEndContext) (input: BackEndInput) : Result
                 | Some t -> Ok t
                 | None -> refuse "the selected target is absent"
 
+            let admittedTarget =
+                (TargetProfiles.libcAmd64 context triple).IsSome
+                || ((TargetProfiles.windowsAmd64Console context).IsSome && triple = "x86_64-pc-windows-msvc")
+
             if
                 context.DeploymentMode <> Core.Types.Dialects.DeploymentMode.Console
-                || (TargetProfiles.libcAmd64 context triple).IsNone
+                || not admittedTarget
                 || input.PointerBits <> Ok 64
             then
-                return! refuse "only the selected Linux AMD64 libc executable admits this storage realization"
+                return! refuse "only the selected Linux AMD64 libc or Windows AMD64 Win32 console executable admits this storage realization"
 
             let! catalog =
                 match input.Catalog with

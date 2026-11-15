@@ -16,6 +16,12 @@ module NativeLibraries =
             @ ["LLVM-C.dll"; "LLVM.dll"]
         | None -> ["libLLVM.so"]
 
+    let private installed = System.Collections.Generic.HashSet<Assembly>()
+    let mutable private loaded : (string * nativeint) option = None
+
+    let loadedLlvm () =
+        lock installed (fun () -> loaded)
+
     let tryLoadLlvm (owner: Assembly) (search: Nullable<DllImportSearchPath>) : Result<nativeint, string> =
         let selected = Environment.GetEnvironmentVariable "COMPOSER_LLVM_LIBRARY" |> Option.ofObj |> Option.filter (String.IsNullOrWhiteSpace >> not)
         let candidates = llvmCandidates selected
@@ -23,13 +29,14 @@ module NativeLibraries =
             candidates
             |> List.tryPick (fun candidate ->
                 let mutable handle = 0n
-                if NativeLibrary.TryLoad(candidate, owner, search, &handle) then Some handle else None)
+                if NativeLibrary.TryLoad(candidate, owner, search, &handle) then Some(candidate, handle) else None)
         with
-        | Some handle -> Ok handle
+        | Some (candidate, handle) ->
+            lock installed (fun () -> loaded <- Some(candidate, handle))
+            Ok handle
         | None ->
+            lock installed (fun () -> loaded <- None)
             Error (sprintf "Cannot load host LLVM C API (%s). Set COMPOSER_LLVM_LIBRARY to a compatible library's absolute path." (String.concat ", " candidates))
-
-    let private installed = System.Collections.Generic.HashSet<Assembly>()
 
     /// Registers the assembly's LLVM C API resolver and verifies that a configured
     /// or default host library can be loaded, returning a structured refusal before

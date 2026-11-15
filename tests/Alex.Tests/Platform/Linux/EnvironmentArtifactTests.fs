@@ -183,6 +183,7 @@ let captureWritableFixture (snapshotPath: string) (projectPath: string) (directo
             IntermediatesDir = Some directory
             TargetTripleOverride = Some "x86_64-unknown-linux-gnu"
             TargetPointerBits = Some 64
+            PlatformStackCapacity = None
             TargetCpu = None
             PlatformOS = Some "linux"
             RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc
@@ -424,7 +425,7 @@ let private entryArgumentInput optional =
 let private entryConsumerContext () : BackEndContext =
   { NativeTools = Composer.Hosting.ManagedTools.create (); Timing = Core.Timing.silent ()
     OutputPath = "unused-optional-entry-control"; IntermediatesDir = None
-    TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64
+    TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64; PlatformStackCapacity = None
     TargetCpu = None; PlatformOS = Some "linux"; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc
     DeploymentMode = Core.Types.Dialects.Console; EmitIntermediateOnly = true
     ExternLibraries = Set.empty; NativeLink = NativeLinkOptions.Empty
@@ -783,7 +784,7 @@ let private lowerSnapshot input family =
     Directory.CreateDirectory directory |> ignore
     let context: BackEndContext =
         { NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent(); OutputPath = Path.Combine(directory, "unused"); IntermediatesDir = Some directory
-          TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64; TargetCpu = None
+          TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64; PlatformStackCapacity = None; TargetCpu = None
           PlatformOS = Some "linux"; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc
           DeploymentMode = Core.Types.Dialects.Console; EmitIntermediateOnly = true
           ExternLibraries = Set.empty; NativeLink = NativeLinkOptions.Empty
@@ -1070,7 +1071,7 @@ let private compile input directory =
     let output = Path.Combine(directory, "program")
     let context: BackEndContext =
         { NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent(); OutputPath = output; IntermediatesDir = Some directory
-          TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64; TargetCpu = None
+          TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64; PlatformStackCapacity = None; TargetCpu = None
           PlatformOS = Some "linux"; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc
           DeploymentMode = Core.Types.Dialects.Console; EmitIntermediateOnly = false
           ExternLibraries = Set.empty; NativeLink = NativeLinkOptions.Empty
@@ -1678,6 +1679,7 @@ let private lowerWritableFixture family input =
           IntermediatesDir = Some directory
           TargetTripleOverride = Some "x86_64-unknown-linux-gnu"
           TargetPointerBits = Some 64
+          PlatformStackCapacity = None
           TargetCpu = None
           PlatformOS = Some "linux"
           RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc

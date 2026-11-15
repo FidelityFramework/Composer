@@ -43,7 +43,7 @@ let mlirOpt (arguments: string list) (input: string) : string =
 /// A backend component with no target realization authority.
 let unrealizedBackendContext : Core.Types.Pipeline.BackEndContext =
     { NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent(); OutputPath = "unused"; IntermediatesDir = None
-      TargetTripleOverride = None; TargetPointerBits = None; TargetCpu = None
+      TargetTripleOverride = None; TargetPointerBits = None; PlatformStackCapacity = None; TargetCpu = None
       PlatformOS = None; RuntimeModel = None
       DeploymentMode = Core.Types.Dialects.Console; EmitIntermediateOnly = false
       ExternLibraries = Set.empty; NativeLink = Core.Types.Pipeline.NativeLinkOptions.Empty

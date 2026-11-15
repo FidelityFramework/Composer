@@ -73,16 +73,14 @@ let internal validateLoading (boundary: BoundaryEmissionProjection) (context: Ba
             elif context.DeploymentMode <> Core.Types.Dialects.Console then
                 fail "the selected artifact is not a process executable; exported-library entry loading is unsupported"
             elif runtime.IsNone && (TargetProfiles.windowsAmd64Console context).IsNone then
-                fail "the actual target/runtime is not the admitted Linux AMD64 libc process"
+                fail "the actual target/runtime is not an admitted Linux AMD64 libc or Windows AMD64 Win32 console process"
             elif
                 (if (TargetProfiles.windowsAmd64Console context).IsSome then
                     contract.Runtime <> "win32" || contract.Os <> "windows" || contract.Arch <> "x86_64"
-                    || contract.Library <> "kernel32" || not boundary.Imports.IsEmpty
-                    || not boundary.Entries.IsEmpty || not boundary.ClosedEntries.IsEmpty
-                    || not boundary.CallbackInvocations.IsEmpty || not calls.IsEmpty
+                    || contract.Library <> "kernel32"
                  else contract.Runtime <> "libc" || contract.Os <> "linux" || contract.Arch <> "x86_64")
             then
-                fail "the stated library/runtime/OS/architecture differs from the actual Console libc link recipe"
+                fail "the stated library/runtime/OS/architecture differs from the actual Console link recipe"
             elif
                 (contract.Library <> "c"
                  && not (context.ExternLibraries.Contains contract.Library))
@@ -374,8 +372,10 @@ let private validatePlain (input: BackEndInput) (context: BackEndContext) =
     elif spatial then Error "LLVM has no realization of source spatial declarations; select their declared hardware or kernel backend."
     else
         imports |> List.tryPick (fun declaration ->
-            if runtime.IsNone then
+            if runtime.IsNone && (TargetProfiles.windowsAmd64Console context).IsNone then
                 Some $"Boundary '{declaration.Symbol}' has no admitted C ABI realization for the selected target/runtime"
+            elif (TargetProfiles.windowsAmd64Console context).IsSome && declaration.Library <> "kernel32" then
+                Some $"Boundary '{declaration.Symbol}' requires explicit Windows 'kernel32' library authority, not '{declaration.Library}'"
             elif input.PointerBits <> Ok 64 then
                 Some $"Boundary '{declaration.Symbol}' witnessed pointer dimension disagrees with the selected 64-bit ABI"
             elif declaration.CallingConvention <> "CDecl" then

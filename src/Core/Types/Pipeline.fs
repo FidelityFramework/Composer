@@ -121,6 +121,7 @@ type BackEndContext = {
     /// Backend-specific: LLVM uses it, CIRCT ignores it.
     TargetTripleOverride: string option
     TargetPointerBits: int option
+    PlatformStackCapacity: int64 option
     TargetCpu: string option
     /// Explicit checked platform selections, distinct from the target triple.
     PlatformOS: string option

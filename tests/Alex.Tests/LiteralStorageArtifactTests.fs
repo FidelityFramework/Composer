@@ -39,6 +39,135 @@ let ``artifact omission evidence preserves call position and distinguishes an in
     Assert.DoesNotContain("\"Ordinal\"", initializer |> J.pretty)
     Assert.DoesNotContain("CallArgument", initializer |> J.pretty)
 
+[<Fact>]
+let ``indexCastForRange preserves unsigned narrow high bit and keeps signed cast for negative unknown or empty ranges`` () =
+    let cases =
+        [ "high unsigned bit", Fidelity.PSG.ValueRange.Bounded(128I, 255I), true
+          "zero", Fidelity.PSG.ValueRange.Bounded(0I, 0I), true
+          "nonnegative unbounded", Fidelity.PSG.ValueRange.Above 0I, true
+          "negative index", Fidelity.PSG.ValueRange.Bounded(-1I, -1I), false
+          "mixed sign", Fidelity.PSG.ValueRange.Bounded(-128I, 127I), false
+          "unknown", Fidelity.PSG.ValueRange.Unbounded, false
+          "empty is not proof", Fidelity.PSG.ValueRange.Empty, false ]
+    for name, range, expectedUnsigned in cases do
+        let operation =
+            Alex.Patterns.MemoryPatterns.indexCastForRange
+                range
+                (Alex.Dialects.Core.Types.V(1, 0))
+                (Alex.Dialects.Core.Types.V(1, 1))
+                (Alex.Dialects.Core.Types.TInt(Alex.Dialects.Core.Types.IntWidth 8))
+        let actualUnsigned =
+            match operation with
+            | Alex.Dialects.Core.Types.IndexOp(Alex.Dialects.Core.Types.IndexCastU _) -> true
+            | Alex.Dialects.Core.Types.IndexOp(Alex.Dialects.Core.Types.IndexCastS _) -> false
+            | _ -> failwith (name + ": unexpected index cast operation")
+        Assert.True((actualUnsigned = expectedUnsigned), name + ": index extension changed numeric meaning")
+
+[<Fact>]
+let ``StaticStorageValidation enforces settled byte pool views anchors and publication integrity`` () =
+    let sourceGraph =
+        Fixtures.checkProgramWithSpaces
+            64
+            "module PoolCheck\n[<EntryPoint>]\nlet main _ =\n    let a = \"A\"\n    let b = \"\u03bb\"\n    if a.Length + b.Length = 3 then 0 else 1\n"
+            "pool-check.clef"
+    let revision = Fixtures.publish sourceGraph
+    let pool = revision.StaticStringPool |> Option.defaultWith (fun () -> failwith "Expected settled static string pool")
+    let anchors = revision.Emission.Storage.LiteralPoolAnchors
+    Assert.NotEmpty anchors
+    let literalOps =
+        pool.Entries
+        |> List.collect (fun entry ->
+            entry.NodeIds
+            |> List.collect (fun nodeId ->
+                Alex.Patterns.LiteralPatterns.stringPoolView pool entry (Alex.Traversal.Values.values nodeId)
+                |> good
+                |> fst))
+    let allocation = Alex.Dialects.Core.Types.GlobalBytePool(pool.Symbol, pool.Bytes, pool.Alignment, anchors)
+    let ops = allocation :: literalOps
+    Assert.True(Alex.Traversal.StaticStorageValidation.validate revision ops |> Result.isOk, "settled pool")
+
+    let mutate transform = ops |> List.map transform
+    let firstOrigin = pool.Entries.Head.NodeIds.Head
+    let nonzeroEntry = pool.Entries |> List.find (fun entry -> entry.Offset > 0)
+    let nonzeroOffsetSsa = Alex.Traversal.Values.value nonzeroEntry.NodeIds.Head 3
+    let firstGlobalSsa = Alex.Traversal.Values.value firstOrigin 0
+
+    let expectRefusal label substring candidateRevision candidateOps =
+        match Alex.Traversal.StaticStorageValidation.validate candidateRevision candidateOps with
+        | Ok () -> failwith (label + ": unexpectedly admitted")
+        | Error reason -> Assert.Contains(substring, reason)
+
+    expectRefusal
+        "changed bytes"
+        "emitted pool bytes/extent differ"
+        revision
+        (mutate (function
+            | Alex.Dialects.Core.Types.GlobalBytePool(n, _, a, o) ->
+                Alex.Dialects.Core.Types.GlobalBytePool(n, (pool.Bytes.Head ^^^ 0xFFuy) :: pool.Bytes.Tail, a, o)
+            | op -> op))
+
+    expectRefusal
+        "changed alignment"
+        "emitted pool alignment differs"
+        revision
+        (mutate (function
+            | Alex.Dialects.Core.Types.GlobalBytePool(n, b, a, o) ->
+                Alex.Dialects.Core.Types.GlobalBytePool(n, b, a + 8, o)
+            | op -> op))
+
+    expectRefusal
+        "changed offset"
+        "literal byte offset differs"
+        revision
+        (mutate (function
+            | Alex.Dialects.Core.Types.IndexOp(Alex.Dialects.Core.Types.IndexConst(s, v)) when s = nonzeroOffsetSsa ->
+                Alex.Dialects.Core.Types.IndexOp(Alex.Dialects.Core.Types.IndexConst(s, v + 1L))
+            | op -> op))
+
+    expectRefusal
+        "changed symbol"
+        "source literal does not reference the settled pool allocation"
+        revision
+        (mutate (function
+            | Alex.Dialects.Core.Types.MemRefOp(Alex.Dialects.Core.Types.GetGlobal(s, _, t)) when s = firstGlobalSsa ->
+                Alex.Dialects.Core.Types.MemRefOp(Alex.Dialects.Core.Types.GetGlobal(s, "independent_string", t))
+            | op -> op))
+
+    expectRefusal
+        "missing anchor"
+        "emitted pool lost its source allocation obligation anchor"
+        revision
+        (mutate (function
+            | Alex.Dialects.Core.Types.GlobalBytePool(n, b, a, _) ->
+                Alex.Dialects.Core.Types.GlobalBytePool(n, b, a, [])
+            | op -> op))
+
+    expectRefusal
+        "duplicate pool"
+        "expected exactly one allocation"
+        revision
+        (allocation :: ops)
+
+    expectRefusal
+        "missing plan"
+        "emitted a byte pool without a settled BAREWire plan"
+        { revision with StaticStringPool = None }
+        ops
+
+    let missingProofGraph =
+        { sourceGraph with
+            Nodes =
+                sourceGraph.Nodes
+                |> Map.filter (fun _ node ->
+                    match node.Kind with
+                    | SemanticKind.Obligation _ -> false
+                    | _ -> true) }
+    Assert.True(Fixtures.tryPublish missingProofGraph |> Result.isError, "missing proof should refuse publication")
+
+    let sourcePool = sourceGraph.StaticStringPool |> Option.defaultWith (fun () -> failwith "Expected source pool")
+    let corruptPool = { sourcePool with Bytes = (sourcePool.Bytes.Head ^^^ 0xFFuy) :: sourcePool.Bytes.Tail }
+    Assert.True(Fixtures.tryPublish { sourceGraph with StaticStringPool = Some corruptPool } |> Result.isError, "corrupt pool bytes should refuse publication")
+
 let private platform =
     Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj"))
 
@@ -62,7 +191,7 @@ let private project =
 
 let private context output =
     { NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent(); OutputPath = output; IntermediatesDir = None
-      TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64; TargetCpu = None
+      TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64; PlatformStackCapacity = None; TargetCpu = None
       PlatformOS = Some "linux"; RuntimeModel = Some RuntimeModel.Libc; DeploymentMode = Core.Types.Dialects.Console
       EmitIntermediateOnly = false; ExternLibraries = Set.empty; NativeLink = NativeLinkOptions.Empty
       EmbeddedTarget = None; XtensaTarget = None; Deploy = false }

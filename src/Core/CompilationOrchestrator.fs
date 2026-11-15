@@ -236,6 +236,12 @@ let private setupContext (options: CompilationOptions) (project: ProjectCheckRes
 let private backendContextWithCore tools timing (options: CompilationOptions) (project: ProjectCheckResult) (ctx: CompilationContext) externLibraries
         (declaredCore: Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.DeclaredCore option)
         (archives: NativeArchiveInput list) : Result<BackEndContext, string> =
+    let stackCapacity =
+        Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.resolve project.CheckResult.Graph
+        |> Option.bind (fun platform ->
+            match platform.Spaces |> List.filter (fun space -> space.Kind = "stack" && space.Access.Contains("w")) with
+            | [stack] when stack.Capacity > 0L -> Some stack.Capacity
+            | _ -> None)
     // Backends need disk inputs even without retained diagnostic
     // dumps. An explicit artifact root owns that working storage
     // too; this path does not enable CCS/Alex evidence emission.
@@ -268,6 +274,7 @@ let private backendContextWithCore tools timing (options: CompilationOptions) (p
                 IntermediatesDir = backendWorkDirectory
                 TargetTripleOverride = options.TargetTriple |> Option.orElseWith (fun () -> declaredCore |> Option.map (fun c -> c.Triple) |> Option.filter (fun t -> t <> ""))
                 TargetPointerBits = declaredCore |> Option.bind (fun c -> c.Widths |> List.tryFind (fun w -> w.Name = "Pointer") |> Option.map (fun w -> w.Bits))
+                PlatformStackCapacity = stackCapacity
                 TargetCpu = declaredCore |> Option.map (fun c -> c.CpuModel) |> Option.filter (fun t -> t <> "")
                 PlatformOS = declaredCore |> Option.map _.Os |> Option.filter (System.String.IsNullOrWhiteSpace >> not)
                 RuntimeModel = declaredCore |> Option.bind Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.runtimeModel

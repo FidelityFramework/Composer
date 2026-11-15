@@ -1,6 +1,6 @@
 # Native scalar reference projections
 
-Run `python3 tests/ForeignScalarArrays/run.py src/bin/Debug/net10.0/Composer`
+Run `dotnet fsi tests/ForeignScalarArrays/Run.fsx -- src/bin/Debug/net10.0/Composer`
 from the Composer checkout. The driver retains fresh binaries, logs and
 compiler intermediates, uses timeouts, and disables core dumps for the expected
 rejection. Both gates passed on Composer Debug build 33 on 2026-09-09; local

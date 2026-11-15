@@ -14,7 +14,7 @@ open BackEnd.LLVM.IntrinsicWriteRealization
 
 let private context =
     { NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent(); OutputPath = "unused"; IntermediatesDir = None
-      TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64; TargetCpu = None
+      TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64; PlatformStackCapacity = None; TargetCpu = None
       PlatformOS = Some "linux"; RuntimeModel = Some RuntimeModel.Libc
       DeploymentMode = Core.Types.Dialects.Console; EmitIntermediateOnly = false
       ExternLibraries = Set.empty; NativeLink = NativeLinkOptions.Empty
@@ -29,7 +29,7 @@ let private sourceDeclaration : IntrinsicWriteImport =
       ByteRepresentation = { Name="uint8"; Capability="native"; Family="uint"; Bits=8
                              MinMagnitude="0"; MaxMagnitude="255"; Boundary="wrap" }
       Core = NodeId 3; ReturnContract = NodeId 4; Endpoint = NodeId 5; Surface = NodeId 6
-      SyscallNumber = 1I; Participants = Set.ofList [NodeId 1; NodeId 2; NodeId 3; NodeId 4; NodeId 5; NodeId 6] }
+      Target = IntrinsicWriteEndpoint.SyscallNumber 1I; Participants = Set.ofList [NodeId 1; NodeId 2; NodeId 3; NodeId 4; NodeId 5; NodeId 6] }
 
 /// The declaration as a backend receives it.
 let private declaration : Fidelity.PSG.IntrinsicWriteImport =
@@ -76,6 +76,7 @@ let ``source syscall capability does not depend on libc or startup selection`` (
 
 [<Theory>]
 [<InlineData("endpoint")>]
+[<InlineData("host-symbol")>]
 [<InlineData("fd")>]
 [<InlineData("count")>]
 [<InlineData("result")>]
@@ -84,7 +85,8 @@ let ``source syscall capability does not depend on libc or startup selection`` (
 let ``target realization refuses incompatible published syscall facts`` defect =
     let changed =
         match defect with
-        | "endpoint" -> { declaration with SyscallNumber = 64I }
+        | "endpoint" -> { declaration with Target = Fidelity.PSG.IntrinsicWriteEndpoint.SyscallNumber 64I }
+        | "host-symbol" -> { declaration with Target = Fidelity.PSG.IntrinsicWriteEndpoint.HostApiSymbol "WriteFile" }
         | "fd" -> { declaration with Fd = Fidelity.PSG.BoundaryScalar.Integer(32, true) }
         | "count" -> { declaration with Count = Fidelity.PSG.BoundaryScalar.Integer(64, true) }
         | "result" -> { declaration with Result = Fidelity.PSG.BoundaryScalar.Integer(64, false) }
@@ -167,3 +169,49 @@ func.func @main() -> i32 {
         Assert.Equal("", stderr)
     finally
         Directory.Delete(directory, true)
+
+let private windowsContext =
+    { context with
+        TargetTripleOverride = Some "x86_64-pc-windows-msvc"
+        PlatformOS = Some "windows"
+        RuntimeModel = Some RuntimeModel.Win32
+        ExternLibraries = Set.singleton "kernel32" }
+
+let private windowsDeclaration : Fidelity.PSG.IntrinsicWriteImport =
+    { declaration with Target = Fidelity.PSG.IntrinsicWriteEndpoint.HostApiSymbol "WriteFile" }
+
+[<Fact>]
+let ``Windows WriteFile realization emits verified MLIR and deduplicates shared Win32 declarations`` () =
+    let parameters = IntrinsicWriteAbi.parameters windowsDeclaration |> good |> List.mapi (fun ordinal ty -> Arg ordinal, ty)
+    let result = { SSA = Alex.Traversal.Values.value (Fixtures.psg (NodeId 10)) 0; Type = BoundaryAbi.scalarType windowsDeclaration.Result |> good }
+    let call = MLIROp.FuncOp(FuncCall([result], windowsDeclaration.Symbol, parameters |> List.map (fun (ssa, ty) -> { SSA = ssa; Type = ty })))
+    let guard = MLIROp.Assert(Alex.Traversal.Values.value (Fixtures.psg (NodeId 11)) 0, "Array index out of bounds")
+    let condConst = MLIROp.ArithOp(ArithOp.ConstI(Alex.Traversal.Values.value (Fixtures.psg (NodeId 11)) 0, 1I, TInt(IntWidth 1)))
+    let wrapper = MLIROp.FuncOp(FuncDef("invoke", parameters, [result.Type], [condConst; guard; call; MLIROp.FuncOp(Return [result])], FuncVisibility.Public))
+    let original = input [MLIROp.FuncOp(IntrinsicWriteDecl windowsDeclaration); wrapper]
+    let afterWrite = realize windowsContext original |> good
+    let runtime = BackEnd.LLVM.RequirementRealization.selectRuntime windowsContext "x86_64-pc-windows-msvc"
+    let afterReq = BackEnd.LLVM.RequirementRealization.realize runtime afterWrite |> good
+    let rendered = Alex.Tests.Fixtures.renderBackendText afterReq
+    Assert.DoesNotContain("llvm.inline_asm", rendered)
+    Assert.Contains("@GetStdHandle(", rendered)
+    Assert.Contains("@WriteFile(", rendered)
+    let countOccurrences (needle: string) (haystack: string) =
+        haystack.Split([| needle |], StringSplitOptions.None).Length - 1
+    Assert.Equal(1, countOccurrences "llvm.func @GetStdHandle(" rendered)
+    Assert.Equal(1, countOccurrences "llvm.func @WriteFile(" rendered)
+    Alex.Tests.Fixtures.mlirOpt ["--verify-each"] rendered |> ignore
+
+[<Theory>]
+[<InlineData("syscall-on-windows")>]
+[<InlineData("wrong-symbol")>]
+[<InlineData("missing-kernel32")>]
+[<InlineData("library-mode")>]
+let ``Windows WriteFile realization refuses unauthorized endpoints and link contexts`` (defect: string) =
+    let targetContext, targetDecl =
+        match defect with
+        | "syscall-on-windows" -> windowsContext, declaration
+        | "wrong-symbol" -> windowsContext, { windowsDeclaration with Target = Fidelity.PSG.IntrinsicWriteEndpoint.HostApiSymbol "MessageBoxA" }
+        | "missing-kernel32" -> { windowsContext with ExternLibraries = Set.empty }, windowsDeclaration
+        | _ -> { windowsContext with DeploymentMode = Core.Types.Dialects.DeploymentMode.Library }, windowsDeclaration
+    Assert.True(Result.isError (validate (declared targetDecl) targetContext))

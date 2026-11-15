@@ -197,7 +197,10 @@ let private realizeCore (runtime: LinuxX64Process option) (input: BackEndInput) 
     | Ok transformed ->
         if definitions.Count = 0 then Ok(input, Set.empty)
         else
-            let imports = if runtime = Some WindowsX64Process then WindowsRequirements.declarations else []
+            let imports =
+                if runtime = Some WindowsX64Process then
+                    WindowsRequirements.declarations |> List.filter (fun decl -> not (List.contains decl transformed))
+                else []
             let operations = imports @ List.ofSeq definitions @ transformed
             Ok({ input with Operations = operations }, diagnostics.Values |> Set.ofSeq)
 

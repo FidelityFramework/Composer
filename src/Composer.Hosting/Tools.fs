@@ -96,9 +96,12 @@ module ManagedTools =
                     Error "Native tool timeout must be nonnegative; use None for an unbounded observation."
                 elif isSealed scope then Error "Native tool owner is retiring; new launches are refused."
                 else
+                    let utf8 = System.Text.UTF8Encoding(false)
                     let start = ProcessStartInfo(request.Executable, UseShellExecute = false, CreateNoWindow = true,
                                                  RedirectStandardOutput = true, RedirectStandardError = true,
-                                                 RedirectStandardInput = request.StandardInput.IsSome)
+                                                 RedirectStandardInput = request.StandardInput.IsSome,
+                                                 StandardOutputEncoding = utf8, StandardErrorEncoding = utf8)
+                    if request.StandardInput.IsSome then start.StandardInputEncoding <- utf8
                     match request.Arguments with
                     | Arguments arguments -> for argument in arguments do start.ArgumentList.Add argument
                     | CommandLine arguments -> start.Arguments <- arguments

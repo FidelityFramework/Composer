@@ -76,7 +76,7 @@ let internal requireOwnedCells (graph: Revision) sites memory : Result<Set<NodeI
         return Set.ofList sites
     }
 
-let prepare (input: BackEndInput) : Result<Cell list, string> =
+let internal prepareInArtifact (input: BackEndInput) : Result<Cell list, string> =
     result {
         let! catalog = input.Catalog |> needOption "Local scalar lacks its current source catalog"
         let graph = Alex.Correspondence.graph catalog.Scope
@@ -112,7 +112,7 @@ let prepare (input: BackEndInput) : Result<Cell list, string> =
                     do! exact (ArithOp conversion)
                     return {SSA=destination;Type=target}
             }
-        let! cells =
+        return!
             rows |> mapList (fun row ->
                 result {
                     do! require (match row.Residence with MemoryResidence.Stack _ -> true | _ -> false) "Cell lacks a source stack residence"
@@ -124,7 +124,8 @@ let prepare (input: BackEndInput) : Result<Cell list, string> =
                     do! exact (MemRefOp allocOp)
                     let! owner,body =
                         input.Operations |> List.choose (function
-                            | FuncOp(FuncDef(name,_,_,body,_)) when List.contains (MemRefOp allocOp) body -> Some(name,body)
+                            | FuncOp(FuncDef(name,_,_,body,_))
+                            | NoUnwindFunction(FuncDef(name,_,_,body,_)) when List.contains (MemRefOp allocOp) body -> Some(name,body)
                             | _ -> None) |> only "Cell lacks a unique owning function"
                     let! rawInit = value row.Initializer
                     let! initValue = adapt row.Site row.Initializer rawInit
@@ -165,7 +166,13 @@ let prepare (input: BackEndInput) : Result<Cell list, string> =
                     let! cellClaims,capacity = claims graph row
                     return {Source=row;Owner=owner;Capacity=capacity;Memory=allocOp::initial::accesses;Claims=cellClaims}
                 })
+    }
+
+let prepare (input: BackEndInput) : Result<Cell list, string> =
+    result {
+        let! cells = prepareInArtifact input
         if not cells.IsEmpty then
+            let! catalog = input.Catalog |> needOption "Local scalar lacks its current source catalog"
             do! Core.WitnessArtifacts.validate catalog.Scope input.Operations input.Text input.WritableStorage catalog
         return cells
     }

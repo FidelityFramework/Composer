@@ -261,8 +261,9 @@ let realizeBitcode owner (llvmPath: string) targetTriple plans pool immutable : 
         // Keep the bitcode beside retained LLVM IR for inspecting the exact LLD input.
         let! bitcodePath = ioOp (fun () -> Path.ChangeExtension(llvmPath, ".bc")) |> Result.mapError (fun msg -> "Bitcode realization failed: " + msg)
         do! run owner "opt" ["-mtriple=" + targetTriple; "-passes=no-op-module"; llvmPath; "-o"; bitcodePath]
-        let sections = if targetTriple = WindowsLink.target then WindowsStorage.immutableSections pool immutable else Map.empty
-        do! StorageCommitment.realizeBitcodeWithSectionPolicy sections owner bitcodePath plans pool immutable
+        let isWindows = targetTriple = WindowsLink.target
+        let sections = if isWindows then WindowsStorage.immutableSections pool immutable else Map.empty
+        do! StorageCommitment.realizeBitcodeWithTargetPolicy isWindows sections owner bitcodePath plans pool immutable
         do! summarizeBitcode owner bitcodePath
         return bitcodePath
     }
@@ -294,8 +295,39 @@ type LinkRecipe = { Linker: string; Arguments: string list; Cache: string option
 let storagePlan target storage =
     if target = WindowsLink.target then WindowsStorage.plan storage else StorageCommitment.plan target storage
 
+let verifyStorageWithAllowedImports allowedImports target path plans =
+    if target = WindowsLink.target then WindowsStorage.verifyNativeWithAllowedImports allowedImports path plans else StorageCommitment.verifyNative path plans
+
 let verifyStorage target path plans =
     if target = WindowsLink.target then WindowsStorage.verifyNative path plans else StorageCommitment.verifyNative path plans
+
+let private windowsBitcodeAllowedImports observed =
+    let baseline = Set.ofList ["ExitProcess"; "GetStdHandle"; "WriteFile"]
+    match EnvironmentLLVM.observe observed with
+    | Error _ -> baseline
+    | Ok img ->
+        let defined =
+            (img.Functions |> List.map _.Symbol)
+            @ (img.ByteGlobals |> List.map _.Symbol)
+            @ (img.PointerGlobals |> List.map _.Symbol)
+            |> Set.ofList
+        let rec operandGlobals = function
+            | EnvironmentLLVM.Global s when s <> "" -> [s]
+            | EnvironmentLLVM.Aggregate items
+            | EnvironmentLLVM.Expression(_, items) -> items |> List.collect operandGlobals
+            | EnvironmentLLVM.Insert(agg, v, _) -> operandGlobals agg @ operandGlobals v
+            | EnvironmentLLVM.Extract(agg, _) -> operandGlobals agg
+            | _ -> []
+        let referenced =
+            img.GlobalReferences
+            @ (img.Functions |> List.collect (fun fn ->
+                fn.Instructions |> List.collect (fun ins ->
+                    (ins.Callee |> Option.toList)
+                    @ (ins.CallTarget |> Option.toList |> List.collect operandGlobals)
+                    @ (ins.Operands |> List.collect operandGlobals))))
+            |> List.filter (fun s -> s <> "" && not (s.StartsWith("llvm.", StringComparison.Ordinal)) && not (defined.Contains s))
+            |> Set.ofList
+        Set.union baseline referenced
 
 let linkBitcode owner (observe: string -> Result<unit, string>) (request: LinkRequest) storage : Result<LinkRecipe, string> =
     if not (elfTarget request.Target || request.Target = WindowsLink.target) then
@@ -350,7 +382,11 @@ let linkBitcode owner (observe: string -> Result<unit, string>) (request: LinkRe
             | None -> ()
             do! observe observed
             do! runArchiveLink owner linker arguments options.Archives output
-            let! commitments = verifyStorage request.Target output plans
+            let! commitments =
+                if request.Target = WindowsLink.target then
+                    verifyStorageWithAllowedImports (windowsBitcodeAllowedImports observed) request.Target output plans
+                else
+                    verifyStorage request.Target output plans
             if not commitments.IsEmpty then
                 let json = commitments |> Core.JsonEncoding.list StorageCommitment.encodeCommitment |> Core.JsonEncoding.serialize
                 do! ioOp (fun () -> File.WriteAllText(Path.ChangeExtension(request.StorageScript, ".json"), json)) |> Result.mapError prefix

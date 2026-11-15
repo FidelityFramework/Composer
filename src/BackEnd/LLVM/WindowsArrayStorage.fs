@@ -35,7 +35,12 @@ let private mapList (f: 'T -> Result<'U, string>) (xs: 'T list) : Result<'U list
 
 let private allocated = WindowsStorage.allocationSize
 
-let verify (image: PeArtifact.Image) (arrays: ArrayStorageArtifacts.Array list) (pool: StaticStringPool option) : Result<(ArrayStorageArtifacts.Array * PeArtifact.Section) list, string> =
+let verifyWithSource
+    (image: PeArtifact.Image)
+    (arrays: ArrayStorageArtifacts.Array list)
+    (pool: StaticStringPool option)
+    (immutableSource: (string * EnvironmentArtifacts.SnapshotSourceObject * int64) option)
+    : Result<(ArrayStorageArtifacts.Array * PeArtifact.Section) list, string> =
     result {
         do! require (arrays.Length <= 16) "Array inventory exceeds the bounded PE section budget"
         match pool with
@@ -43,7 +48,22 @@ let verify (image: PeArtifact.Image) (arrays: ArrayStorageArtifacts.Array list) 
             let! _ = WindowsStorage.pool image source
             ()
         | None -> ()
-        let expected = arrays |> List.mapi (fun index _ -> WindowsStorage.arraySection index) |> Set.ofList
+        match immutableSource with
+        | Some(sectionName, source, capacity) ->
+            do! require arrays.IsEmpty "Immutable snapshot/checked-text source cannot mix with general array inventory"
+            do! require pool.IsNone "Immutable snapshot/checked-text source cannot mix with static string pool"
+            let! section = image.Sections |> List.filter (fun section -> section.Name = sectionName) |> only "Missing or duplicate immutable source section"
+            do! require (section.VirtualSize = uint64 source.Bytes.Length && section.Bytes.Length >= source.Bytes.Length) "Immutable source extent or file backing differs"
+            do! require (section.Characteristics &&& 0xe0000000UL = 0x40000000UL) "Immutable source must be readonly and non-executable"
+            do! require (section.Rva % uint64 source.Alignment = 0UL) "Immutable source alignment differs"
+            do! require (List.take source.Bytes.Length section.Bytes = source.Bytes) "Immutable source bytes differ from the source initializer"
+            do! require (image.LoaderWrites |> List.forall (fun (rva,size) -> rva+size <= section.Rva || section.Rva+section.VirtualSize <= rva)) "Loader writes overlap immutable source bytes"
+            do! require (allocated section <= capacity) "Immutable source allocation exceeds its source space capacity"
+        | None -> ()
+        let expected =
+            (arrays |> List.mapi (fun index _ -> WindowsStorage.arraySection index))
+            @ (immutableSource |> Option.map (fun (sectionName, _, _) -> sectionName) |> Option.toList)
+            |> Set.ofList
         do! require (image.Sections |> List.filter (fun section -> section.Name.StartsWith(".ca")) |> List.forall (fun section -> expected.Contains section.Name)) "Unexpected immutable array section"
         let! observed =
             arrays |> List.indexed |> mapList (fun (index, array) ->
@@ -72,9 +92,11 @@ let verify (image: PeArtifact.Image) (arrays: ArrayStorageArtifacts.Array list) 
         return observed
     }
 
-let proof image arrays pool : Result<string * string list, string> =
+let verify image arrays pool = verifyWithSource image arrays pool None
+
+let proofWithSource image arrays pool immutableSource : Result<string * string list, string> =
     result {
-        let! observed = verify image arrays pool
+        let! observed = verifyWithSource image arrays pool immutableSource
         let lines = ResizeArray<string>()
         let names = ResizeArray<string>()
         let lemma name body tactic =
@@ -84,6 +106,11 @@ let proof image arrays pool : Result<string * string list, string> =
         | Some source ->
             let! _, section = WindowsStorage.pool image source
             lemma "windows_pool_allocation_capacity" (sprintf "%d <= %d" (allocated section) source.Capacity) "lia."
+        | None -> ()
+        match immutableSource with
+        | Some(sectionName, _, capacity) ->
+            let! section = image.Sections |> List.filter (fun section -> section.Name = sectionName) |> only "Missing or duplicate immutable source section"
+            lemma "windows_immutable_source_capacity" (sprintf "%d <= %d" (allocated section) capacity) "lia."
         | None -> ()
         for index,(array,section) in List.indexed observed do
             let prefix = sprintf "array_%d" index
@@ -105,3 +132,5 @@ let proof image arrays pool : Result<string * string list, string> =
             lemma (sprintf "array_space_%d_capacity" index) (sprintf "%d <= %d" (poolBytes + (members |> List.sumBy (snd >> allocated))) array.Capacity) "lia."
         return String.concat "\n" lines + "\n", List.ofSeq names
     }
+
+let proof image arrays pool = proofWithSource image arrays pool None

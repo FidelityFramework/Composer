@@ -115,7 +115,8 @@ let ``host run labels are stable without becoming witness identity authority`` (
     Assert.NotEqual(label, Catalog.witnessRunId next)
     Assert.False(sameScope scope next)
     let copiedGraph = { graph with Nodes = graph.Nodes }
-    let forged = WholeCheckedGraph(witnessRun scope, copiedGraph)
+    Assert.False(Catalog.sameRevision graph copiedGraph)
+    let forged = WholeCheckedGraph(witnessRun scope, { graph with Nodes = Map.empty })
     Assert.Equal(label, Catalog.witnessRunId forged)
     Assert.False(sameScope scope forged)
 
