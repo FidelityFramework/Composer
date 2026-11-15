@@ -898,7 +898,7 @@ let private checkedTextConsumption = lazy (
 let ``checked text retains every admitted memory claim in current region validity`` () =
     let input = checkedTextConsumption.Value
     let required, consumed = BackEnd.LLVM.ArtifactProof.checkedTextConsumption input |> good
-    let expected = BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText input |> Option.get
+    let expected = BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText input |> good |> Option.get
                    |> BackEnd.LLVM.EnvironmentArtifacts.checkedTextClaims
     Assert.Equal(10, expected.Count)
     Assert.Equal<Fidelity.PSG.ObligationInfo list>(expected.Values |> Seq.toList, required)
@@ -1056,11 +1056,12 @@ let ``checked text requires its exact current physical occurrence result`` defec
         | "duplicate" -> receipt::receipt::remaining
         | _ -> altered::remaining
     let changed = {input with Catalog=Some {catalog with Emissions=rows}}
-    let error = Assert.Throws<InvalidOperationException>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText changed |> ignore)
-    Assert.Contains(expected,error.Message)
+    match BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText changed with
+    | Error msg -> Assert.Contains(expected, msg)
+    | Ok _ -> failwith "Expected prepareCheckedText to fail"
 
 let private withCheckedTextLowering name input action =
-    let plan = BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText input |> Option.defaultWith(fun () -> failwith "Missing checked-text plan")
+    let plan = BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText input |> good |> Option.defaultWith(fun () -> failwith "Missing checked-text plan")
     let directory=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../artifacts/ffi-utf8-20261016",name,Guid.NewGuid().ToString("N")))
     Directory.CreateDirectory directory |> ignore
     try
@@ -1162,7 +1163,7 @@ let private assertReturnedCompilation (input:BackEndInput) (expectedCount:int op
     Assert.Single(groups |> List.filter(fun nodes -> nodes.Head=life.Application)) |> ignore
     let required,consumed=BackEnd.LLVM.ArtifactProof.checkedTextConsumption input |> good
     expectedCount |> Option.iter(fun count -> Assert.Equal(count,required.Length))
-    let plan=BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText input |> Option.get
+    let plan=BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText input |> good |> Option.get
     Assert.Equal<Set<string>>(BackEnd.LLVM.EnvironmentArtifacts.checkedTextClaims plan |> Map.keys |> Set.ofSeq, required |> List.map _.Id |> Set.ofList)
     let directory=Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../artifacts/ffi-utf8-20261016/returned-consumer/selective",Guid.NewGuid().ToString("N")))
     Directory.CreateDirectory directory |> ignore
@@ -1293,8 +1294,9 @@ let ``returned empty checked text compiles with canonical no backing and refuses
         let empty=BackEnd.LLVM.EnvironmentArtifacts.checkedTextEmptyBuffers plan |> Assert.Single
         let emissions=catalog.Emissions |> List.map(fun row -> {row with InlineOps=row.InlineOps |> List.filter((<>) empty);TopLevelOps=row.TopLevelOps |> List.filter((<>) empty)})
         let changed={original with Catalog=Some {catalog with Emissions=emissions}}
-        let error=Assert.Throws<InvalidOperationException>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText changed |> ignore)
-        Assert.EndsWith("Checked text empty snapshot lost its unique current neutral descriptor intent.",error.Message))
+        match BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText changed with
+        | Error msg -> Assert.EndsWith("Checked text empty snapshot lost its unique current neutral descriptor intent.", msg)
+        | Ok _ -> failwith "Expected prepareCheckedText to fail")
 
 [<Theory>]
 [<InlineData("local-static")>]
@@ -1401,10 +1403,10 @@ let ``returned checked text artifact admission separates claims and exact memory
             // manufacture a proof/current revision for the altered map.
             let extra=Fidelity.PSG.MemoryWitnessOperation.BufferExtent {extent with Site=lifetime.NoneUse}
             let operations=memory.Operations.Add(lifetime.NoneUse,extra)
-            let error=Assert.Throws<InvalidOperationException>(fun () ->
-                BackEnd.LLVM.ArtifactProof.validateMemoryExtentCensus (Set.ofSeq operations.Keys)
-                    (Set.ofSeq revision.Emission.Boundary.StringExtents.Keys) Set.empty sites true)
-            Assert.Equal("Unsupported required artifact family: memory extents outside bounded writes",error.Message))
+            match BackEnd.LLVM.ArtifactProof.validateMemoryExtentCensus (Set.ofSeq operations.Keys)
+                      (Set.ofSeq revision.Emission.Boundary.StringExtents.Keys) Set.empty sites true with
+            | Error msg -> Assert.Equal("Unsupported required artifact family: memory extents outside bounded writes", msg)
+            | Ok () -> failwith "Expected validateMemoryExtentCensus to fail")
 
 [<Theory>]
 [<InlineData("65; 0; 66")>]
@@ -1451,8 +1453,9 @@ let ``returned checked text refuses withdrawn or rebound caller carrier cleanup`
                 {cleanup with InlineOps=List.map rebound cleanup.InlineOps;TopLevelOps=List.map rebound cleanup.TopLevelOps}
         let emissions=catalog.Emissions |> List.map(fun row -> if row.Occurrence.Focus.Id=lifetime.SomeCarrierRetirement then changed else row)
         let altered={input with Catalog=Some {catalog with Emissions=emissions}}
-        let error=Assert.Throws<InvalidOperationException>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText altered |> ignore)
-        Assert.Contains("Checked text returned cleanup lost its exact assigned descriptor.",error.Message))
+        match BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText altered with
+        | Error msg -> Assert.Contains("Checked text returned cleanup lost its exact assigned descriptor.", msg)
+        | Ok _ -> failwith "Expected prepareCheckedText to fail")
 
 [<Theory>]
 [<InlineData("helper-free", "returned helper lost its unique failure snapshot free")>]
@@ -2087,7 +2090,7 @@ let ``optional result retains its source lifetime exact helper join and complete
     let selected = revision.Emission.Boundary.Calls.Values |> Seq.collect (fun call ->
         call.Arguments |> List.choose _.OptionalEntry) |> Assert.Single |> directOptional
     Assert.Equal(Some Fidelity.PSG.EscapeKind.EscapesViaReturn, revision.Codata.Escapes.TryFind selected.Construction)
-    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input
+    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input |> good
     Assert.Equal((if present then 1 else 0), callbacks.Length)
     Assert.Equal((if present then 0 else 1), absences.Length)
     let memory = (callbacks |> List.collect BackEnd.LLVM.EnvironmentArtifacts.closedCallbackMemory)
@@ -2142,10 +2145,13 @@ let ``optional result retains its source lifetime exact helper join and complete
                 {input with
                     Operations = List.map alter input.Operations
                     Catalog = Some {catalog with Units = units}}
-            let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changed |> ignore)
-            Assert.Contains((if wrongSlot then "changed its exact caller-local closed code." else "lost its exact caller-local closed code constant."), error.Message)
+            let expectedSub = if wrongSlot then "changed its exact caller-local closed code." else "lost its exact caller-local closed code constant."
+            match BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changed with
+            | Error msg -> Assert.Contains(expectedSub, msg)
+            | Ok _ -> failwith "Expected prepareOptionalEntries to fail"
             match BackEnd.LLVM.ArtifactProof.prepare changed with
-            | Error _ -> ()
+            | Error msg ->
+                Assert.True(msg.Contains(expectedSub, StringComparison.Ordinal) || msg.Contains("Witness artifact catalog:", StringComparison.Ordinal), msg)
             | Ok _ -> failwith "A substituted caller-local callback code acquired an artifact plan."
 
 [<Theory>]
@@ -2265,16 +2271,20 @@ let ``optional result refuses missing lifetime substituted activation and extra 
         {input with
             Operations = operations
             Catalog = Some {catalog with Scope = Alex.Correspondence.beginWholeGraphWitness changed; Units = definitions}}
-    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changedInput |> ignore)
+    let errorMsg =
+        match BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changedInput with
+        | Error msg -> msg
+        | Ok _ -> failwith "Expected prepareOptionalEntries to fail"
     if List.contains defect ["union-case"; "no-result"; "missing-account"; "representation"] then
         // These source-copy/incidence controls refuse in the public currentness
         // reader before the new Result guard; they are defense in depth.
-        Assert.StartsWith("Optional native-entry absence conversion has stale published source facts:", error.Message)
-    Assert.True(error.Message.Contains(reason, System.StringComparison.Ordinal), error.Message)
+        Assert.StartsWith("Optional native-entry absence conversion has stale published source facts:", errorMsg)
+    Assert.True(errorMsg.Contains(reason, System.StringComparison.Ordinal), errorMsg)
     // A finite source plan remains target-pending: this refusal creates no
     // artifact/observed receipt and never discharges the native receiving use.
     match BackEnd.LLVM.ArtifactProof.prepare changedInput with
-    | Error _ -> ()
+    | Error msg ->
+        Assert.True(msg.Contains(reason, System.StringComparison.Ordinal) || msg.Contains("Witness artifact catalog:", System.StringComparison.Ordinal) || msg.Contains("Witness proof envelope:", System.StringComparison.Ordinal), msg)
     | Ok _ -> failwith "A refused optional result acquired a native artifact plan."
 
 [<Theory>]
@@ -2304,12 +2314,16 @@ let ``optional result retirement refuses a missing wrong or early caller cleanup
             {definition with Operation = transform definition.Operation |> List.exactlyOne})
         {unit with Definitions = definitions})
     let changed = {input with Operations = input.Operations |> List.collect transform; Catalog = Some {catalog with Units = units}}
-    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changed |> ignore)
+    let errorMsg =
+        match BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changed with
+        | Error msg -> msg
+        | Ok _ -> failwith "Expected prepareOptionalEntries to fail"
     let reason = if defect = "early" then "has an intervening operation or repeated receiving use."
                  else "lost its unique caller cleanup after the exact receiver."
-    Assert.True(error.Message.Contains(reason, StringComparison.Ordinal), error.Message)
+    Assert.True(errorMsg.Contains(reason, StringComparison.Ordinal), errorMsg)
     match BackEnd.LLVM.ArtifactProof.prepare changed with
-    | Error _ -> ()
+    | Error msg ->
+        Assert.True(msg.Contains(reason, StringComparison.Ordinal) || msg.Contains("Witness artifact catalog:", StringComparison.Ordinal), msg)
     | Ok _ -> failwith "A missing, substituted or early cleanup acquired artifact authority."
 
 [<Theory>]
@@ -2323,7 +2337,7 @@ let ``optional result retirement refuses a missing wrong or early caller cleanup
 let ``optional result retirement observes exact lowered allocation instance free and order`` defect =
     let input, _ = returnedOptionalFixtures[false].Value
     let revision = Alex.Correspondence.graph input.Catalog.Value.Scope
-    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input
+    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input |> good
     let _, _, receiving = BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls absences |> Assert.Single
     let selected = revision.Emission.Boundary.Calls.Values |> Seq.collect (fun call ->
         call.Arguments |> List.filter (fun operand -> operand.OptionalEntry.IsSome)) |> Assert.Single
@@ -2376,16 +2390,19 @@ let ``optional result retirement observes exact lowered allocation instance free
          Functions = [fn helperSymbol descriptor helperBody; fn receiving.Caller voidType callerBody
                       fn "unrelated-memory" pointer [malloc; instruction 1 1 [allocated] None None]]}
     if defect = "valid" then
-        let _, evidence = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences
+        let _, evidence = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences |> good
         Assert.Single evidence |> ignore
     else
-        let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences |> ignore)
+        let errorMsg =
+            match BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences with
+            | Error msg -> msg
+            | Ok _ -> failwith "Expected verifyOptionalEntriesImage to fail"
         let reason = match defect with
                      | "wrong-instance" | "wrong-field" -> "frees a different returned instance or descriptor field."
                      | "early" -> "does not free its instance after the exact receiving call."
                      | "extra-malloc" -> "has a missing, duplicate or unaccounted lowered allocation."
                      | _ -> "lost its unique caller free."
-        Assert.Contains(reason, error.Message)
+        Assert.Contains(reason, errorMsg)
 
 let private mixedOptionalFixtures =
     [false, false; true, false; false, true]
@@ -2539,7 +2556,7 @@ let ``optional Some consumed proof refuses changed premise or ordered source sup
 [<Fact>]
 let ``optional Some source plan requires its exact callback row after SAT and UNSAT`` () =
     let input, source = witnessedOptionalSome.Value
-    let callbacks = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks input
+    let callbacks = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks input |> good
     let rows = BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls callbacks
     Assert.Single rows |> ignore
     BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source rows [] |> good
@@ -2553,7 +2570,7 @@ let ``optional Some source plan requires its exact callback row after SAT and UN
 let ``optional Some full artifact preparation retains every tag token memory operation`` () =
     let input, _ = witnessedOptionalSome.Value
     BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
-    let plans = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks input
+    let plans = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks input |> good
     let expected = plans |> List.collect BackEnd.LLVM.EnvironmentArtifacts.closedCallbackMemory
     let actual = input.Operations |> OperationStructure.flatten |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
     Assert.Equal<MemRefOp list>(actual, expected)
@@ -2593,8 +2610,9 @@ let ``optional Some tag token account refuses changed allocation tag or extra us
     let units = catalog.Units |> List.map (fun unit ->
         {unit with Definitions = unit.Definitions |> List.map (fun definition -> {definition with Operation = rewrite definition.Operation})})
     let changed = {input with Operations = List.map rewrite input.Operations; Catalog = Some {catalog with Units = units}}
-    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks changed |> ignore)
-    Assert.Contains(reason, error.Message)
+    match BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks changed with
+    | Error msg -> Assert.Contains(reason, msg)
+    | Ok _ -> failwith "Expected prepareClosedCallbacks to fail"
 
 [<Theory>]
 [<InlineData("plain", "remains target-pending")>]
@@ -2613,7 +2631,7 @@ let ``optional Some tag token account refuses changed allocation tag or extra us
 [<InlineData("unsat", "unique source-plan UNSAT outcome")>]
 let ``optional Some artifact census refuses detached or incomplete conversion binding`` defect reason =
     let input, normal = witnessedOptionalSome.Value
-    let rows = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks input |> BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls
+    let rows = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks input |> good |> BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls
     let formation, invocation, symbol, row = Assert.Single rows
     let changed =
         match defect with
@@ -2716,7 +2734,7 @@ let ``optional Some renderer checks code presence against the current case and b
 // The real source/typed fixture above supplies the canonical plan and identities.
 let private optionalCallbackImage () =
     let input, _ = witnessedOptionalSome.Value
-    let plans = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks input
+    let plans = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks input |> good
     let _, _, symbol, call = BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls plans |> Assert.Single
     let integer: BackEnd.LLVM.EnvironmentLLVM.MemoryType = {Kind = 8; IntegerBits = Some 64; Spelling = "i64"}
     let pointer: BackEnd.LLVM.EnvironmentLLVM.MemoryType = {Kind = 12; IntegerBits = None; Spelling = "ptr"}
@@ -2740,7 +2758,7 @@ let private optionalCallbackImage () =
 [<Fact>]
 let ``optional Some observer binds the direct retained symbol and conversion anchor`` () =
     let plans, image, _, _ = optionalCallbackImage ()
-    let actual = BackEnd.LLVM.EnvironmentArtifacts.verifyClosedCallbackImage image plans |> Assert.Single
+    let actual = BackEnd.LLVM.EnvironmentArtifacts.verifyClosedCallbackImage image plans |> good |> Assert.Single
     let row = Assert.Single actual.Calls
     Assert.True(row.OptionalConversion.IsSome)
     Assert.Equal(4, row.Position)
@@ -2752,7 +2770,7 @@ let ``optional Some final observed census refuses stripped conversion metadata``
     let _, source = witnessedOptionalSome.Value
     let plans, image, _, _ = optionalCallbackImage ()
     let typed = BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls plans
-    let fresh = BackEnd.LLVM.EnvironmentArtifacts.verifyClosedCallbackImage image plans |> Array.toList
+    let fresh = BackEnd.LLVM.EnvironmentArtifacts.verifyClosedCallbackImage image plans |> good |> Array.toList
     let observed =
         if strip then fresh |> List.map (fun callback ->
             {callback with Calls = callback.Calls |> Array.map (fun row -> {row with OptionalConversion = None})})
@@ -2778,8 +2796,9 @@ let ``optional Some observer refuses computed code instead of the direct retaine
         image.Functions |> List.map (fun fn ->
             if fn.Instructions.IsEmpty then fn else {fn with Instructions = [changed]})
     let image = {image with Functions = functions}
-    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.verifyClosedCallbackImage image plans |> ignore)
-    Assert.Contains("receiving operand changed its original code identity or ordinal", error.Message)
+    match BackEnd.LLVM.EnvironmentArtifacts.verifyClosedCallbackImage image plans with
+    | Error msg -> Assert.Contains("receiving operand changed its original code identity or ordinal", msg)
+    | Ok _ -> failwith "Expected verifyClosedCallbackImage to fail"
 
 [<Fact>]
 let ``optional Some observer refuses an extra native code address use`` () =
@@ -2790,8 +2809,9 @@ let ``optional Some observer refuses an extra native code address use`` () =
         image.Functions |> List.map (fun fn ->
             if fn.Instructions.IsEmpty then fn else {fn with Instructions = [extra; call]})
     let image = {image with Functions = functions}
-    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.verifyClosedCallbackImage image plans |> ignore)
-    Assert.Contains("code address has an unaccounted lowered use", error.Message)
+    match BackEnd.LLVM.EnvironmentArtifacts.verifyClosedCallbackImage image plans with
+    | Error msg -> Assert.Contains("code address has an unaccounted lowered use", msg)
+    | Ok _ -> failwith "Expected verifyClosedCallbackImage to fail"
 
 [<Fact>]
 let ``optional None source plan retains neutral Option intent and independent consumed promise`` () =
@@ -2825,7 +2845,7 @@ let ``optional None source plan retains neutral Option intent and independent co
     let citizen = revision.CurrentClaims |> Map.toList |> List.find (fun (_, current) -> current = info) |> fst
     Assert.Equal<Fidelity.PSG.NodeId list>(List.exactlyOne revision.ObligationSources[citizen], claim.Participants |> List.map _.Node)
     Assert.False claim.Reusable
-    let plans = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences input
+    let plans = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences input |> good
     let rows = BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls plans
     BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source [] rows |> good
 
@@ -2833,7 +2853,7 @@ let ``optional None source plan retains neutral Option intent and independent co
 let ``optional None full artifact preparation retains every tag token memory operation`` () =
     let input, _ = witnessedOptionalNone.Value
     BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
-    let expected = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences input |> List.collect BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceMemory
+    let expected = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences input |> good |> List.collect BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceMemory
     let actual = input.Operations |> OperationStructure.flatten |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
     Assert.Equal<MemRefOp list>(actual, expected)
     Assert.Equal(3, expected.Length)
@@ -2870,8 +2890,9 @@ let ``optional None tag token account refuses a changed tag duplicate store or e
         {unit with Definitions = unit.Definitions |> List.map (fun definition -> {definition with Operation = rewrite definition.Operation})})
     let changed = {input with Operations = List.map rewrite input.Operations; Catalog = Some {catalog with Units = units}}
     Assert.NotEqual<MLIROp list>(input.Operations, changed.Operations)
-    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences changed |> ignore)
-    Assert.Contains(reason, error.Message)
+    match BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences changed with
+    | Error msg -> Assert.Contains(reason, msg)
+    | Ok _ -> failwith "Expected prepareOptionalAbsences to fail"
 
 [<Theory>]
 [<InlineData(false)>]
@@ -2908,7 +2929,7 @@ let ``optional None renderer refuses code or a flipped case on its absence body`
 [<InlineData("sat", "unique same-anchor SAT premise")>]
 let ``optional None artifact census refuses incomplete or cross-kind conversion binding`` defect reason =
     let input, normal = witnessedOptionalNone.Value
-    let quote, invocation, row = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences input |> BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls |> Assert.Single
+    let quote, invocation, row = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences input |> good |> BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls |> Assert.Single
     let changed =
         match defect with
         | "claim" -> {row with OptionalConversion = Some(0, "wrong-anchor")}
@@ -2925,7 +2946,7 @@ let ``optional None artifact census refuses incomplete or cross-kind conversion 
     let callbacks =
         if defect = "callback" then
             let some, _ = witnessedOptionalSome.Value
-            BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks some |> BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls
+            BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks some |> good |> BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls
             |> List.map (fun (formation, invocation, symbol, callback) -> formation, invocation, symbol, {callback with OptionalConversion = Some(1, snd row.OptionalConversion.Value)})
         else []
     let source = Core.Types.WitnessArtifacts.SourceProofReceipt(normal.Revision, normal.Obligations, normal.Query,
@@ -2937,10 +2958,10 @@ let ``optional None artifact census refuses incomplete or cross-kind conversion 
 [<Fact>]
 let ``optional Some artifact census refuses an absence row carrying its anchor`` () =
     let some, source = witnessedOptionalSome.Value
-    let someRow = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks some |> BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls |> Assert.Single
+    let someRow = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks some |> good |> BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls |> Assert.Single
     let _, _, _, expected = someRow
     let none, _ = witnessedOptionalNone.Value
-    let quote, invocation, absent = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences none |> BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls |> Assert.Single
+    let quote, invocation, absent = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences none |> good |> BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls |> Assert.Single
     let substituted = {absent with Site = expected.Site; Parameter = expected.Parameter
                                    OptionalConversion = Some(0, snd expected.OptionalConversion.Value)}
     match BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims some source [] [quote, invocation, substituted] with
@@ -2973,7 +2994,7 @@ let ``optional None reader refuses withdrawn or stale absence quote facts`` with
 [<InlineData(true)>]
 let ``optional None census refuses a detached source receipt or withdrawn current claims`` detached =
     let input, normal = witnessedOptionalNone.Value
-    let rows = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences input |> BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls
+    let rows = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences input |> good |> BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls
     let source =
         Core.Types.WitnessArtifacts.SourceProofReceipt(
             (if detached then {normal.Revision with Edges = normal.Revision.Edges} else normal.Revision),
@@ -3008,7 +3029,7 @@ let ``optional None consumed proof refuses changed premise or ordered source sup
 // absence plan. They certify no emitted artifact or foreign execution.
 let private optionalAbsenceImage () =
     let input, _ = witnessedOptionalNone.Value
-    let plans = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences input
+    let plans = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences input |> good
     let _, _, call = BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls plans |> Assert.Single
     let pointer: BackEnd.LLVM.EnvironmentLLVM.MemoryType = {Kind = 12; IntegerBits = None; Spelling = "ptr"}
     let voidType: BackEnd.LLVM.EnvironmentLLVM.MemoryType = {Kind = 0; IntegerBits = None; Spelling = "void"}
@@ -3030,7 +3051,7 @@ let private optionalAbsenceImage () =
 [<Fact>]
 let ``optional None observer binds direct null at the exact foreign ordinal`` () =
     let plans, image, _ = optionalAbsenceImage ()
-    let observed = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalAbsenceImage image plans |> Assert.Single
+    let observed = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalAbsenceImage image plans |> good |> Assert.Single
     Assert.Equal(4, observed.Call.Position)
     Assert.True(observed.Call.OptionalConversion.IsSome)
 
@@ -3042,9 +3063,10 @@ let ``optional None observer binds direct null at the exact foreign ordinal`` ()
 let ``optional None observer refuses computed null instead of direct absence`` opcode =
     let plans, image, call = optionalAbsenceImage ()
     let computed = BackEnd.LLVM.EnvironmentLLVM.Expression(opcode, [BackEnd.LLVM.EnvironmentLLVM.Integer(64, 0L)])
-    let changed = {image with Functions = image.Functions |> List.map (fun fn -> {fn with Instructions = [{call with Operands = [computed]}]})}
-    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalAbsenceImage changed plans |> ignore)
-    Assert.Contains("not direct null at its exact receiving ordinal", error.Message)
+    let changed = {image with Functions = image.Functions |> List.map (fun fn -> {fn with Instructions = [{call with Operands = [computed]}]}) }
+    match BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalAbsenceImage changed plans with
+    | Error msg -> Assert.Contains("not direct null at its exact receiving ordinal", msg)
+    | Ok _ -> failwith "Expected verifyOptionalAbsenceImage to fail"
 
 [<Theory>]
 [<InlineData(false)>]
@@ -3053,7 +3075,7 @@ let ``optional None final observed census refuses stripped conversion metadata``
     let _, source = witnessedOptionalNone.Value
     let plans, image, _ = optionalAbsenceImage ()
     let typed = BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls plans
-    let fresh = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalAbsenceImage image plans |> Array.toList
+    let fresh = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalAbsenceImage image plans |> good |> Array.toList
     let observed = if strip then fresh |> List.map (fun row -> {row with Call = {row.Call with OptionalConversion = None}}) else fresh
     match BackEnd.LLVM.ArtifactProof.validateOptionalEntryObservedClaims source [] [] [] typed fresh observed with
     | Error reason when strip -> Assert.Contains("remains target-pending", reason)
@@ -3065,7 +3087,7 @@ let ``optional None final observed census refuses stripped conversion metadata``
 // They establish neither emitted bitcode nor native execution.
 let private mixedOptionalImage reverse aliases =
     let input, source = mixedOptionalFixtures[(reverse, aliases)].Value
-    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input
+    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input |> good
     let callbackRows = BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls callbacks
     let _, _, symbol, first = List.head callbackRows
     let expected =
@@ -3113,7 +3135,7 @@ let ``mixed optional source plans share one complete token and receiving invento
     Assert.Equal<MemRefOp list>(List.sort actual, List.sort memory)
     Assert.Equal(6, memory.Length)
     BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source typedCallbacks typedAbsences |> good
-    let observedCallbacks, observedAbsences = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences
+    let observedCallbacks, observedAbsences = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences |> good
     Assert.Equal(count, observedCallbacks |> Array.sumBy (fun row -> row.Calls.Length) |> (+) observedAbsences.Length)
     BackEnd.LLVM.ArtifactProof.validateOptionalEntryObservedClaims source typedCallbacks
         (Array.toList observedCallbacks) (Array.toList observedCallbacks) typedAbsences
@@ -3135,7 +3157,7 @@ let ``shared optional Some retains each ordinal activation with one formation an
     Assert.Single(models |> List.map (snd >> _.Formation) |> List.distinct) |> ignore
     Assert.Single(models |> List.map (snd >> _.Construction) |> List.distinct) |> ignore
     Assert.Equal(2, models |> List.map (snd >> _.Invocation) |> List.distinct |> List.length)
-    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input
+    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input |> good
     Assert.Empty absences
     let typed = BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls callbacks
     Assert.Equal(2, typed.Length)
@@ -3163,7 +3185,7 @@ let ``shared optional Some retains each ordinal activation with one formation an
         { Sha256 = "shared-optional-observer-projection"; DataLayout = "e-m:e-p:64:64-i64:64-n8:16:32:64-S128"
           Functions = [fn symbol [integer] integer []; fn first.Caller [] voidType [receiving]]
           GlobalReferences = []; ByteGlobals = []; PointerGlobals = []; StructureLayouts = []; RequestedResourceLayouts = [] }
-    let observed, absent = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences
+    let observed, absent = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences |> good
     Assert.Empty absent
     Assert.Equal(2, observed.Length)
     for claim, model in models do
@@ -3197,8 +3219,8 @@ let ``shared optional Some retains each ordinal activation with one formation an
     Assert.Equal<Map<Fidelity.PSG.NodeId, Fidelity.PSG.ObligationInfo>>(revision.CurrentClaims, swapped.CurrentClaims)
     let alternate, _ = witnessOptional swapped
     Assert.Equal<MLIROp list>(input.Operations, alternate.Operations)
-    let alternateCallbacks, alternateAbsences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries alternate
-    let alternateObserved, _ = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image alternateCallbacks alternateAbsences
+    let alternateCallbacks, alternateAbsences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries alternate |> good
+    let alternateObserved, _ = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image alternateCallbacks alternateAbsences |> good
     Assert.Equal<BackEnd.LLVM.EnvironmentArtifacts.ClosedCallbackEvidence list>(
         observed |> Array.toList |> List.sortBy _.Invocation,
         alternateObserved |> Array.toList |> List.sortBy _.Invocation)
@@ -3232,8 +3254,9 @@ let ``shared optional Some refuses borrowed invocation incompatible ABI or retir
             let boundary = {revision.Emission.Boundary with CallbackInvocations = revision.Emission.Boundary.CallbackInvocations.Add(second.Invocation, invocation)}
             {revision with Emission = {revision.Emission with Boundary = boundary}}
     let changed = {input with Catalog = Some {catalog with Scope = Alex.Correspondence.beginWholeGraphWitness changed}}
-    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changed |> ignore)
-    Assert.Equal(reason, error.Message)
+    match BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changed with
+    | Error msg -> Assert.Equal(reason, msg)
+    | Ok _ -> failwith "Expected prepareOptionalEntries to fail"
     Assert.Equal<MLIROp list>(input.Operations, changed.Operations)
     Assert.Equal(input.Text, changed.Text)
 
@@ -3253,9 +3276,9 @@ let ``mixed optional observer refuses swapped missing or extra receiving calls``
             | "extra" -> [first; second; {second with Index = second.Index + 1}]
             | _ -> failwith "Unknown mixed inventory control"
         {fn with Instructions = calls})
-    let error = Assert.ThrowsAny<Exception>(fun () ->
-        BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage {image with Functions = functions} callbacks absences |> ignore)
-    Assert.Equal("Environment artifact correspondence: " + reason, error.Message)
+    match BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage {image with Functions = functions} callbacks absences with
+    | Error msg -> Assert.Equal("Environment artifact correspondence: " + reason, msg)
+    | Ok _ -> failwith "Expected verifyOptionalEntriesImage to fail"
 
 [<Theory>]
 [<InlineData("collision", "Native entry typed receiving-call ordinals are duplicated.")>]
@@ -3281,8 +3304,9 @@ let ``mixed optional shared observer refuses cross-kind ordinal and signature di
         if defect <> "collision" then image
         else {image with Functions = image.Functions |> List.map (fun fn -> {fn with Instructions = fn.Instructions |> List.truncate 1})}
     // Isolate the same production matcher without constructing private plans.
-    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.receivingCalls image rows |> ignore)
-    Assert.Equal("Environment artifact correspondence: " + reason, error.Message)
+    match BackEnd.LLVM.EnvironmentArtifacts.receivingCalls image rows with
+    | Error msg -> Assert.Equal("Environment artifact correspondence: " + reason, msg)
+    | Ok _ -> failwith "Expected receivingCalls to fail"
 
 [<Theory>]
 [<InlineData("duplicate", "Optional absence token changed its exact allocation, tag, view, offset, extent or aligned store.")>]
@@ -3314,8 +3338,9 @@ let ``mixed optional shared token inventory refuses duplicate store escape or cr
         {unit with Definitions = unit.Definitions |> List.map (fun definition -> {definition with Operation = rewrite definition.Operation})})
     let changed = {input with Operations = List.map rewrite input.Operations; Catalog = Some {catalog with Units = units}}
     Assert.NotEqual<MLIROp list>(input.Operations, changed.Operations)
-    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changed |> ignore)
-    Assert.Equal("Environment artifact correspondence: " + reason, error.Message)
+    match BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changed with
+    | Error msg -> Assert.Equal("Environment artifact correspondence: " + reason, msg)
+    | Ok _ -> failwith "Expected prepareOptionalEntries to fail"
 
 // These are typed conditional-proof fixtures. The real source owner's
 // publication/incidence controls are separate; no foreign code is executed.
@@ -5061,7 +5086,7 @@ let ``conditional optional callback witnesses paired arms realizes llvm select a
     Assert.Contains("arith.cmpi eq,", targetText)
     Assert.Contains("llvm.select", targetText)
     Assert.Contains("llvm.call @consume_callback", targetText)
-    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input
+    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input |> good
     Assert.Single callbacks |> ignore
     Assert.Single absences |> ignore
     let memory =
@@ -5193,15 +5218,17 @@ let ``conditional optional preparation fault injection refuses altered branch ta
         { input with
             Operations = input.Operations |> List.collect rewriteOp
             Catalog = Some { catalog with Units = units } }
-    let error = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changed |> ignore)
-    Assert.Contains(expectedReason, error.Message)
+    match BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries changed with
+    | Error msg -> Assert.Contains(expectedReason, msg)
+    | Ok _ -> failwith "Expected prepareOptionalEntries to fail"
     match BackEnd.LLVM.ArtifactProof.prepare changed with
-    | Error _ -> ()
+    | Error msg ->
+        Assert.True(msg.Contains(expectedReason, StringComparison.Ordinal) || msg.Contains("Witness artifact catalog:", StringComparison.Ordinal), msg)
     | Ok _ -> failwithf "Conditional negative control '%s' acquired an artifact plan." defect
 
 let private conditionalOptionalComponentImage () =
     let input, source = witnessedConditionalOptionalFixtures[false].Value
-    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input
+    let callbacks, absences = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalEntries input |> good
     let _, _, symbol, call = BackEnd.LLVM.EnvironmentArtifacts.closedCallbackCalls callbacks |> Assert.Single
     let byteTy: BackEnd.LLVM.EnvironmentLLVM.MemoryType = { Kind = 8; IntegerBits = Some 8; Spelling = "i8" }
     let int64Ty: BackEnd.LLVM.EnvironmentLLVM.MemoryType = { Kind = 8; IntegerBits = Some 64; Spelling = "i64" }
@@ -5354,6 +5381,7 @@ let ``conditional optional census fault injection refuses unpaired or mismatched
             (imageWith (prefixInsts @ [ loadInst; zextInst; icmpInst; selectInst; recvInst; retInst ]))
             callbacks
             absences
+        |> good
     let cbObsList = Array.toList cbObserved
     let absObsList = Array.toList absObserved
     BackEnd.LLVM.ArtifactProof.validateOptionalEntryObservedClaims
@@ -5568,17 +5596,16 @@ let ``conditional optional bitcode observer verifies lowered select and refuses 
         | _ -> failwith "Unknown conditional bitcode observer control"
     let image = imageWith callerInsts
     if defect.StartsWith("valid", StringComparison.Ordinal) then
-        let cbEv, absEv = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences
+        let cbEv, absEv = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences |> good
         let cbSingle = Assert.Single cbEv
         let absSingle = Assert.Single absEv
         let expectedPos = (callerInsts |> List.find (fun row -> row.Opcode = 45 && row.Callee = Some call.Receiver)).Index
         Assert.Equal(expectedPos, (Assert.Single cbSingle.Calls).Position)
         Assert.Equal(expectedPos, absSingle.Call.Position)
     else
-        let error =
-            Assert.ThrowsAny<Exception>(fun () ->
-                BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences |> ignore)
-        Assert.Contains(expectedReason, error.Message)
+        match BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences with
+        | Error msg -> Assert.Contains(expectedReason, msg)
+        | Ok _ -> failwith "Expected verifyOptionalEntriesImage to fail"
 
 [<Fact>]
 let ``conditional optional callback compiles links proves ELF receipt and executes forward reversed and single-eval predicates`` () =
@@ -6297,7 +6324,7 @@ let main _ =
     let revision = Fixtures.publish checkedSource.Graph
     Assert.Empty(Fidelity.PSG.Integrity.check revision)
     let input, _ = witnessOptional revision
-    let callbacks = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks input
+    let callbacks = BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks input |> good
     Assert.Equal(2, callbacks.Length)
     let memOps = callbacks |> List.collect BackEnd.LLVM.EnvironmentArtifacts.closedCallbackMemory
     Assert.Equal(2, memOps.Length)
@@ -6331,8 +6358,9 @@ let main _ =
         { input with
             Operations = List.map injectExtraUse input.Operations
             Catalog = Some { catalog with Units = units } }
-    let ex = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks extraUseInput |> ignore)
-    Assert.Equal("Environment artifact correspondence: Closed callback record token has an extra or unsupported typed use or escape.", ex.Message)
+    match BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks extraUseInput with
+    | Error msg -> Assert.Equal("Environment artifact correspondence: Closed callback record token has an extra or unsupported typed use or escape.", msg)
+    | Ok _ -> failwith "Expected prepareClosedCallbacks to fail"
 
 [<Fact>]
 let ``boundaryBufferRenderer and prepareBoundaryBuffers admit ReadOnlyBytes BorrowedBytes and BufferAbsence while refusing mismatched claims`` () =
@@ -6442,7 +6470,7 @@ let main _ =
     let input, _ = witnessOptional revision
     let catalog = input.Catalog.Value
     BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
-    let bbPlan = BackEnd.LLVM.EnvironmentArtifacts.prepareBoundaryBuffers input |> Option.get
+    let bbPlan = BackEnd.LLVM.EnvironmentArtifacts.prepareBoundaryBuffers input |> good |> Option.get
     let claims = BackEnd.LLVM.EnvironmentArtifacts.boundaryBufferClaims bbPlan
     let absClaims = BackEnd.LLVM.EnvironmentArtifacts.boundaryBufferAbsenceClaims bbPlan
     Assert.NotEmpty(claims)
@@ -6611,8 +6639,9 @@ let main _ =
     let missingClaimInput =
         { input with
             Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness missingClaimRev } }
-    let ex = Assert.ThrowsAny<Exception>(fun () -> BackEnd.LLVM.EnvironmentArtifacts.prepareBoundaryBuffers missingClaimInput |> ignore)
-    Assert.Contains("Borrowed result view at boundary call", ex.Message)
+    match BackEnd.LLVM.EnvironmentArtifacts.prepareBoundaryBuffers missingClaimInput with
+    | Error msg -> Assert.Contains("Borrowed result view at boundary call", msg)
+    | Ok _ -> failwith "Expected prepareBoundaryBuffers to fail"
 
 [<Fact>]
 let ``BoundaryAdmission and Lowering admit status-returning resource releases borrowed resource handles and callback counted arrays while refusing invalid signatures`` () =
@@ -6701,8 +6730,8 @@ let main _ =
         let coexistRev = Fixtures.publish coexistChecked.Graph
         Assert.Empty(Fidelity.PSG.Integrity.check coexistRev)
         let coexistInput, _ = witnessOptional coexistRev
-        Assert.Single(BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks coexistInput) |> ignore
-        Assert.True((BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText coexistInput).IsSome)
+        Assert.Single(BackEnd.LLVM.EnvironmentArtifacts.prepareClosedCallbacks coexistInput |> good) |> ignore
+        Assert.True((BackEnd.LLVM.EnvironmentArtifacts.prepareCheckedText coexistInput |> good).IsSome)
         BackEnd.LLVM.ArtifactProof.prepare coexistInput |> good |> ignore
 
         let optionTypeId =

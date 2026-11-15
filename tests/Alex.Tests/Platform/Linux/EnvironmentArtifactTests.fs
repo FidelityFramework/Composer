@@ -241,7 +241,7 @@ let ``snapshot census admits only its exact validated copy`` dynamic =
     let revision = Alex.Correspondence.graph catalog.Scope
     let memory, boundary = revision.Emission.Memory, revision.Emission.Boundary
     let copySite, copy = memory.ArrayCopies |> Map.toList |> List.exactlyOne
-    let sites = Snapshot.prepareSnapshot input |> Option.get |> Snapshot.snapshotSites
+    let sites = Snapshot.prepareSnapshot input |> good |> Option.get |> Snapshot.snapshotSites
     Assert.True(sites.Contains copySite)
     let counters = memory.Operations.Values |> Seq.choose (function MemoryWitnessOperation.LocalScalar row -> Some row | _ -> None) |> Seq.toList
     Assert.NotEmpty counters
@@ -249,24 +249,41 @@ let ``snapshot census admits only its exact validated copy`` dynamic =
         Assert.Contains(counter.Site, sites)
         let missing = {revision with CurrentClaims=revision.CurrentClaims.Remove counter.Layout}
         let changed = {input with Catalog=Some {catalog with Scope=Alex.Correspondence.beginWholeGraphWitness missing}}
-        let refusal = Assert.Throws<InvalidOperationException>(fun () -> Snapshot.prepareSnapshot changed |> ignore)
-        Assert.Contains("Missing current local scalar layout", refusal.Message)
+        match Snapshot.prepareSnapshot changed with
+        | Error msg -> Assert.Contains("Missing current local scalar layout", msg)
+        | Ok _ -> failwith "Expected prepareSnapshot to fail"
     let operations = Set.union (Set.ofSeq memory.Operations.Keys) (Set.ofSeq memory.ArrayCopies.Keys)
     let counts = boundary.IntrinsicWrites.Values |> Seq.map _.Count |> Set.ofSeq
     let extents = Set.ofSeq boundary.StringExtents.Keys
-    BackEnd.LLVM.ArtifactProof.validateMemoryExtentCensus operations extents counts sites false
+    BackEnd.LLVM.ArtifactProof.validateMemoryExtentCensus operations extents counts sites false |> good
     // Probe an extra copy key only in the census input, without publishing a fabricated revision.
     let extraCopy = NodeId -1
     Assert.False(operations.Contains extraCopy)
-    let extra = Assert.Throws<InvalidOperationException>(fun () ->
-        BackEnd.LLVM.ArtifactProof.validateMemoryExtentCensus (Set.add extraCopy operations) extents counts sites false)
-    Assert.Contains("memory extents outside bounded writes", extra.Message)
+    match BackEnd.LLVM.ArtifactProof.validateMemoryExtentCensus (Set.add extraCopy operations) extents counts sites false with
+    | Error msg -> Assert.Contains("memory extents outside bounded writes", msg)
+    | Ok () -> failwith "Expected validateMemoryExtentCensus to fail"
     // Replace only the selected source offset; the snapshot owner must reject the changed copy.
     let changedMemory = { memory with ArrayCopies = memory.ArrayCopies.Add(copySite, { copy with SourceOffset = copy.Count }) }
     let changedRevision = { revision with Emission = { revision.Emission with Memory = changedMemory } }
     let changed = { input with Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness changedRevision } }
-    let changedCopy = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareSnapshot changed |> ignore)
-    Assert.Contains("zero-based", changedCopy.Message)
+    match Snapshot.prepareSnapshot changed with
+    | Error msg -> Assert.Contains("zero-based", msg)
+    | Ok _ -> failwith "Expected prepareSnapshot to fail"
+    let call = boundary.IntrinsicWrites.Values |> Seq.exactlyOne
+    let missingViewBoundary = { boundary with ByteViews = boundary.ByteViews.Remove call.Buffer }
+    let missingViewRevision = { revision with Emission = { revision.Emission with Boundary = missingViewBoundary } }
+    let missingViewInput = { input with Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness missingViewRevision } }
+    match Snapshot.prepareSnapshot missingViewInput with
+    | Error msg ->
+        Assert.Contains((if dynamic then "Dynamic snapshot write lacks its published byte view." else "Runtime snapshot write lacks its published byte view."), msg)
+    | Ok _ -> failwith "Expected prepareSnapshot to fail when ByteViews[call.Buffer] is absent"
+    if not dynamic then
+        let missingExtentBoundary = { boundary with StringExtents = boundary.StringExtents.Remove call.Count }
+        let missingExtentRevision = { revision with Emission = { revision.Emission with Boundary = missingExtentBoundary } }
+        let missingExtentInput = { input with Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness missingExtentRevision } }
+        match Snapshot.prepareSnapshot missingExtentInput with
+        | Error msg -> Assert.Contains("Runtime snapshot write lacks its published string extent.", msg)
+        | Ok _ -> failwith "Expected prepareSnapshot to fail when StringExtents[call.Count] is absent"
 
 // Same explicit local descriptor vocabulary as the source foreign-reference
 // controls. The actual generated custom archive is a separate integration gate.
@@ -420,7 +437,7 @@ let ``plain native entry argument does not trigger optional conversion refusal``
   Assert.True(call.Arguments.Head.OptionalEntry.IsNone)
   Assert.Equal(BoundaryScalar.Entry(NodeId 90001), call.Arguments.Head.Abi)
   // No ClosedEntry is supplied: this checks only the passive account barrier.
-  Assert.Empty(Snapshot.prepareClosedCallbacks input)
+  Assert.Empty(Snapshot.prepareClosedCallbacks input |> good)
 
 [<Theory>]
 [<InlineData(false)>]
@@ -438,10 +455,12 @@ let ``optional native entry consumers refuse Some and None before plain entry em
   let reason =
     if present then "Optional native-entry boundary conversion requires target-pathway authority; this consumer does not admit it."
     else "Optional native-entry absence conversion lacks its exact current source account."
-  let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareClosedCallbacks input |> ignore)
-  Assert.Equal(reason, refusal.Message)
-  let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareNativeEntry input |> ignore)
-  Assert.Equal(reason, refusal.Message)
+  match Snapshot.prepareClosedCallbacks input with
+  | Error msg -> Assert.Equal(reason, msg)
+  | Ok _ -> failwith "Expected prepareClosedCallbacks to fail"
+  match Snapshot.prepareNativeEntry input with
+  | Error msg -> Assert.Equal(reason, msg)
+  | Ok _ -> failwith "Expected prepareNativeEntry to fail"
   let context = entryConsumerContext ()
   match BackEnd.LLVM.BoundaryAdmission.validate input context with
   | Error actual -> Assert.Equal(reason, actual)
@@ -471,8 +490,9 @@ let ``conditional optional native entry refuses without assigned tag projection`
   let input = {original with Catalog=Some {catalog with Scope=Alex.Correspondence.beginWholeGraphWitness changed}}
   let (NodeId siteId) = call.Site
   let reason = sprintf "Conditional optional-entry conversion at boundary call %d operand 0 requires source-authored assigned tag projection and both arm conversions." siteId
-  let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareClosedCallbacks input |> ignore)
-  Assert.Equal(reason, refusal.Message)
+  match Snapshot.prepareClosedCallbacks input with
+  | Error msg -> Assert.Equal(reason, msg)
+  | Ok _ -> failwith "Expected prepareClosedCallbacks to fail"
   match BackEnd.LLVM.BoundaryAdmission.validate input (entryConsumerContext ()) with
   | Error actual -> Assert.Equal(reason, actual)
   | Ok () -> failwith "An unassigned conditional entry acquired native ABI admission."
@@ -482,7 +502,7 @@ let ``conditional optional native entry refuses without assigned tag projection`
 [<Fact>]
 let ``runtime snapshot artifact retains complete source and typed memory accounts`` () =
     let input = snapshotInput.Value
-    let plan = Snapshot.prepareSnapshot input |> Option.get
+    let plan = Snapshot.prepareSnapshot input |> good |> Option.get
     Assert.Equal(2L, (staticIdentity plan).Count)
     Assert.Equal<byte list>([0xC3uy; 0xA9uy], (staticSource plan).Bytes)
     Assert.Equal(5, (Snapshot.snapshotClaims plan).Count)
@@ -499,7 +519,7 @@ let ``scalar program environments have production artifact correspondence`` () =
         failwithf "%s\nLayouts: %A\nInstances: %A\nReservations: %A" reason graph.Codata.EnvironmentLayouts graph.Emission.Callable.ProgramInstances
             graph.Emission.Storage.EnvironmentReservations
 
-let private alteredCore includeEmissions (input: BackEndInput) change =
+let private tryAlteredCore includeEmissions (input: BackEndInput) change =
     let catalog = input.Catalog.Value
     let rec rewrite operation =
         match operation with
@@ -512,20 +532,25 @@ let private alteredCore includeEmissions (input: BackEndInput) change =
         | other -> change other
     let operations = List.map rewrite input.Operations
     let definitions = catalog.Units |> List.collect _.Definitions |> List.map (fun row -> { row with Operation = rewrite row.Operation })
-    let text =
+    let textResult =
         match input.Text with
-        | NeedsTargetRealization -> NeedsTargetRealization
-        | Available _ -> Available(Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value operations |> good)
-    let catalog = Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions operations text input.WritableStorage |> good
-    let catalog =
-        if not includeEmissions then catalog
-        else
-            input.Catalog.Value.Emissions
-            |> List.map (fun row -> { row with InlineOps = List.map rewrite row.InlineOps; TopLevelOps = List.map rewrite row.TopLevelOps })
-            |> fun rows -> Core.WitnessArtifacts.withEmissions rows catalog |> good
-    { input with Operations = operations; Text = text; Catalog = Some catalog }
+        | NeedsTargetRealization -> Ok NeedsTargetRealization
+        | Available _ -> Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value operations |> Result.map Available
+    textResult |> Result.bind (fun text ->
+        Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions operations text input.WritableStorage
+        |> Result.bind (fun catalog ->
+            if not includeEmissions then Ok catalog
+            else
+                input.Catalog.Value.Emissions
+                |> List.map (fun row -> { row with InlineOps = List.map rewrite row.InlineOps; TopLevelOps = List.map rewrite row.TopLevelOps })
+                |> fun rows -> Core.WitnessArtifacts.withEmissions rows catalog)
+        |> Result.map (fun catalog -> { input with Operations = operations; Text = text; Catalog = Some catalog }))
+
+let private alteredCore includeEmissions (input: BackEndInput) change =
+    tryAlteredCore includeEmissions input change |> good
 
 let private altered input change = alteredCore false input change
+let private tryAltered input change = tryAlteredCore false input change
 
 [<Theory>]
 [<InlineData(false, 0L)>]
@@ -557,10 +582,11 @@ let ``checked text constant index correspondence reads current occurrence receip
         | operation -> operation)
     Assert.True(reached >= 3, sprintf "Module, catalog definition and current occurrence must all be rewritten; reached %d" reached)
     if number = 0L then
-        Assert.True((Snapshot.prepareWritableBuffer changed).IsSome)
+        Assert.True((Snapshot.prepareWritableBuffer changed |> good).IsSome)
     else
-        let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer changed |> ignore)
-        Assert.Contains("Checked text cursor initialization changed its zero cell index.", refusal.Message)
+        match Snapshot.prepareWritableBuffer changed with
+        | Error msg -> Assert.Contains("Checked text cursor initialization changed its zero cell index.", msg)
+        | Ok _ -> failwith "Expected prepareWritableBuffer to fail"
 
 [<Fact>]
 let ``writable byte probe refuses a congruent out of range payload`` () =
@@ -572,8 +598,9 @@ let ``writable byte probe refuses a congruent out of range payload`` () =
             MLIROp.ArithOp(ArithOp.ConstI(result, 358I, ty))
         | operation -> operation)
     Assert.True reached
-    let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer changed |> ignore)
-    Assert.Contains("Writable artifact requires the original byte-102 observation profile.", refusal.Message)
+    match Snapshot.prepareWritableBuffer changed with
+    | Error msg -> Assert.Contains("Writable artifact requires the original byte-102 observation profile.", msg)
+    | Ok _ -> failwith "Expected prepareWritableBuffer to fail"
 
 [<Theory>]
 [<InlineData("allocation", "memory inventory is incomplete")>]
@@ -581,21 +608,29 @@ let ``writable byte probe refuses a congruent out of range payload`` () =
 let ``runtime snapshot artifact refuses incomplete or changed typed memory`` (defect, reason) =
     let input = snapshotInput.Value
     let mutable reached = false
-    let refusal = Assert.ThrowsAny<System.Exception>(fun () ->
-      let changed = altered input (function
-        | MLIROp.MemRefOp(MemRefOp.AllocaDynamic _) when defect = "allocation" ->
-            reached <- true
-            MLIROp.ArithOp(ArithOp.ConstI(Alex.Traversal.Values.undefined, 0I, TInt(IntWidth 8)))
-        | MLIROp.GlobalArray(symbol, shape, literal) when defect = "global" ->
-            reached <- true
-            let values = literal.Initializers.Value |> List.map (function
-                | NativeLiteral.Int(195L, kind) -> NativeLiteral.Int(194L, kind)
-                | value -> value)
-            MLIROp.GlobalArray(symbol, shape, {literal with Initializers = Some values})
-        | operation -> operation)
-      Snapshot.prepareSnapshot changed |> ignore)
-    Assert.True reached
-    Assert.Contains(reason, refusal.Message)
+    if defect = "global" then
+        let changed = tryAltered input (function
+            | MLIROp.GlobalArray(symbol, shape, literal) ->
+                reached <- true
+                let values = literal.Initializers.Value |> List.map (function
+                    | NativeLiteral.Int(195L, kind) -> NativeLiteral.Int(194L, kind)
+                    | value -> value)
+                MLIROp.GlobalArray(symbol, shape, {literal with Initializers = Some values})
+            | operation -> operation)
+        Assert.True reached
+        match changed with
+        | Error msg -> Assert.Contains(reason, msg)
+        | Ok _ -> failwith "Expected WitnessArtifacts.createWithProof to refuse changed global array"
+    else
+        let changed = altered input (function
+            | MLIROp.MemRefOp(MemRefOp.AllocaDynamic _) ->
+                reached <- true
+                MLIROp.ArithOp(ArithOp.ConstI(Alex.Traversal.Values.undefined, 0I, TInt(IntWidth 8)))
+            | operation -> operation)
+        Assert.True reached
+        match Snapshot.prepareSnapshot changed with
+        | Error msg -> Assert.Contains(reason, msg)
+        | Ok _ -> failwith "Expected prepareSnapshot to fail"
 
 [<Theory>]
 [<InlineData("allocation")>]
@@ -610,7 +645,7 @@ let ``same carrier substitutions do not retain environment artifact authority`` 
     let scalarInput =
         if defect <> "scalar" then None
         else
-            let call = Snapshot.prepare original |> Option.get |> Snapshot.calls |> List.head
+            let call = Snapshot.prepare original |> good |> Option.get |> Snapshot.calls |> List.head
             original.Operations |> List.collect (Core.WitnessArtifacts.flatten >> Seq.toList)
             |> List.choose (function
                 | MLIROp.FuncOp(FuncCall(_, callee, arguments)) when callee = call.Callee -> Some ((List.last arguments).SSA)
@@ -743,7 +778,7 @@ let ``byte global observer never defaults a nonbyte missing or unknown initializ
 // Only intermediate LLVM is produced here. Native publication/execution belongs
 // to the controller's current-artifact session gate.
 let private lowerSnapshot input family =
-    let plan = Snapshot.prepareSnapshot input |> Option.get
+    let plan = Snapshot.prepareSnapshot input |> good |> Option.get
     let directory = Path.GetFullPath(Path.Combine(suiteDirectory, "../../artifacts", family, Guid.NewGuid().ToString("N")))
     Directory.CreateDirectory directory |> ignore
     let context: BackEndContext =
@@ -782,7 +817,7 @@ let ``dynamic snapshot compares high octet counts at their declared native width
     let artifactPlan = BackEnd.LLVM.ArtifactProof.prepare input |> good
     let image: BackEnd.LLVM.ArtifactProof.ObservedImage =
         { Sha256 = "dynamic-high-render-only"; Sections = []; Loads = []; Pool = None; Needed = []; Dynamic = []; Symbols = [] }
-    let proof, _ = BackEnd.LLVM.ArtifactProof.render "ELF" artifactPlan image [] None (Some evidence)
+    let proof, _ = BackEnd.LLVM.ArtifactProof.render "ELF" artifactPlan image [] None (Some evidence) |> good
     Assert.Contains("snapshot_conditional_copy_bounds", proof)
     BackEnd.LLVM.ArtifactProof.checkWith "rocq" (Path.Combine(directory, "dynamic-conditional-render")) proof |> good |> ignore
 
@@ -807,7 +842,7 @@ let ``dynamic zero snapshot retains actual selected counts and independent stora
     // only conditional arithmetic rendering, never linked ELF admission.
     let image:BackEnd.LLVM.ArtifactProof.ObservedImage =
         {Sha256="dynamic-render-only";Sections=[];Loads=[];Pool=None;Needed=[];Dynamic=[];Symbols=[]}
-    let proof, _ = BackEnd.LLVM.ArtifactProof.render "ELF" artifactPlan image [] None (Some evidence)
+    let proof, _ = BackEnd.LLVM.ArtifactProof.render "ELF" artifactPlan image [] None (Some evidence) |> good
     Assert.Contains("snapshot_conditional_copy_bounds",proof)
     Assert.DoesNotContain("snapshot_observed_order",proof)
     BackEnd.LLVM.ArtifactProof.checkWith "rocq" (Path.Combine(directory,"dynamic-conditional-render")) proof |> good |> ignore
@@ -893,7 +928,7 @@ let ``runtime snapshot rendered actual ordinal facts pass Rocq`` () =
           Loads = [{ Address = 4096I; MemorySize = bigint source.Bytes.Length; Offset = 0I; FileSize = bigint source.Bytes.Length; Flags = 4UL }]
           Pool = Some { Symbol = source.Symbol; Section = 0; Address = 4096I; Offset = 0; Size = source.Bytes.Length }
           Needed = []; Dynamic = []; Symbols = [] }
-    let proof, _ = BackEnd.LLVM.ArtifactProof.render "ELF" plan image [] None (Some evidence)
+    let proof, _ = BackEnd.LLVM.ArtifactProof.render "ELF" plan image [] None (Some evidence) |> good
     BackEnd.LLVM.ArtifactProof.checkWith "rocq" (Path.Combine(directory, "actual-ordinal-render")) proof |> good |> ignore
 
 /// Realize one snapshot module through the single bitcode route.
@@ -1115,7 +1150,7 @@ let private exactScalarFixture kind seed directory =
                 | _ -> None) |> Assert.Single
         Assert.Equal(expected, negative)
     let calls =
-        try Snapshot.prepare input |> Option.get |> Snapshot.calls
+        try Snapshot.prepare input |> good |> Option.get |> Snapshot.calls
         with _ ->
             printfn "CONSTI_PREPARE_SLOT %A" slot
             input.Operations |> List.collect (Core.WitnessArtifacts.flatten >> Seq.toList)
@@ -1141,7 +1176,7 @@ let private exactScalarLowered =
             let directory = Path.GetFullPath(Path.Combine(suiteDirectory, "../../artifacts/consti-scalar", kind, Guid.NewGuid().ToString("N")))
             let input = exactScalarFixture kind seed directory
             let _, proof = compile input directory
-            input, Snapshot.prepare input |> Option.get, directory, proof))
+            input, Snapshot.prepare input |> good |> Option.get, directory, proof))
     |> Map.ofList
 
 [<Theory>]
@@ -1244,8 +1279,9 @@ let ``shared literal correspondence refuses another producer or consumer of its 
             inEntry (after ((=) producer) producer)
         | other -> failwithf "Unknown shared constant mutation: %s" other
     Assert.Equal(2, reached)
-    let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepare changed |> ignore)
-    Assert.Contains(reason, refusal.Message)
+    match Snapshot.prepare changed with
+    | Error msg -> Assert.Contains(reason, msg)
+    | Ok _ -> failwith "Expected prepare to fail"
 
 /// `EnvironmentArtifacts` pins constants and meet values by walking the typed operation
 /// value for every SSA it mentions and refusing any container it does not understand.
@@ -1280,7 +1316,7 @@ let ``scalar correspondence walk covers the complete portable operation vocabula
 let ``source scalar correspondence refuses a different declared native width`` () =
     let _, _, directory, proof = exactScalarLowered["signed"].Value
     let input = exactScalarFixture "narrow" "-4" (Path.Combine(directory, "different-width"))
-    let plan = Snapshot.prepare input |> Option.get
+    let plan = Snapshot.prepare input |> good |> Option.get
     match Snapshot.verifyBitcode (Path.Combine(proof, "link-input.bc")) plan with
     | Error reason -> Assert.Contains("Lowered initialization store changed its value, pointer, width or alignment.", reason)
     | Ok _ -> failwith "Native width mismatch retained source correspondence"
@@ -1294,7 +1330,7 @@ let ``high scalar correspondence refuses a changed actual or source value`` defe
     let checkedPath, checkedPlan =
         if defect = "expected" then
             let changed = exactScalarFixture "unsigned" "18446744073709551613" (Path.Combine(directory, "changed-source"))
-            original, Snapshot.prepare changed |> Option.get
+            original, Snapshot.prepare changed |> good |> Option.get
         else
             let source, bitcode = Path.Combine(directory, "changed-actual.ll"), Path.Combine(directory, "changed-actual.bc")
             run "llvm-dis" [original; "-o"; source] |> ignore
@@ -1523,8 +1559,9 @@ let ``source scalar meet correspondence refuses a changed published meet or exte
     let publishedOnly = Set.ofList [ "meet-missing"; "meet-consumer"; "meet-width"; "meet-from"; "meet-truncate"; "meet-signed" ]
     if not (publishedOnly.Contains defect) then
         Assert.True(reached >= 2, sprintf "Module and catalog definition must both be rewritten; reached %d" reached)
-    let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepare changed |> ignore)
-    Assert.Contains(reason, refusal.Message)
+    match Snapshot.prepare changed with
+    | Error msg -> Assert.Contains(reason, msg)
+    | Ok _ -> failwith "Expected prepare to fail"
 
 [<Fact>]
 let ``high scalar receipt remains an exact number and old int64 readers refuse it`` () =
@@ -1575,7 +1612,7 @@ let ``fresh scalar environments execute with current LLVM ELF and Rocq evidence`
 [<InlineData("return-escape")>]
 let ``actual lowered operand substitutions retract environment proof`` defect =
     let _, input, _, evidence = linked.Value
-    let plan = BackEnd.LLVM.EnvironmentArtifacts.prepare input |> Option.defaultWith (fun () -> failwith "No environment plan")
+    let plan = BackEnd.LLVM.EnvironmentArtifacts.prepare input |> good |> Option.defaultWith (fun () -> failwith "No environment plan")
     let objects = BackEnd.LLVM.EnvironmentArtifacts.objects plan
     let expected = BackEnd.LLVM.EnvironmentArtifacts.calls plan |> List.find (fun call -> call.Object = objects.Head.Symbol)
     let directory = Path.Combine(Path.GetTempPath(), "composer-environment-mutation-" + Guid.NewGuid().ToString("N"))
@@ -1618,7 +1655,7 @@ let ``actual lowered operand substitutions retract environment proof`` defect =
     finally Directory.Delete(directory, true)
 
 let private lowerWritableFixture family input =
-  let plan = Snapshot.prepareWritableBuffer input |> Option.get
+  let plan = Snapshot.prepareWritableBuffer input |> good |> Option.get
   BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
 
   let directory =
@@ -1922,10 +1959,9 @@ let ``guarded writable prefix refuses changed refined count scope and withdrawn 
                         }
             }
 
-        let refusal =
-            Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer input |> ignore)
-
-        Assert.Contains(expected, refusal.Message)
+        match Snapshot.prepareWritableBuffer input with
+        | Error msg -> Assert.Contains(expected, msg)
+        | Ok _ -> failwith "Expected prepareWritableBuffer to fail"
 
     let changedCopy =
         { copy with
@@ -2038,16 +2074,16 @@ let ``writable memory census refuses overlap unclaimed and duplicate physical op
     Assert.NotNull method
 
     let invoke required parts actual =
-        method.Invoke(null, [| box required; box parts; box actual |]) |> ignore
+        method.Invoke(null, [| box required; box parts; box actual |])
+        |> unbox<Result<unit, string>>
 
     let empty: MemRefOp list = []
-    invoke (Set.ofList [ one; two ]) [ Set.singleton one, empty; Set.singleton two, empty ] empty
+    invoke (Set.ofList [ one; two ]) [ Set.singleton one, empty; Set.singleton two, empty ] empty |> good
 
     let refuses expected required parts actual =
-        let refusal =
-            Assert.Throws<System.Reflection.TargetInvocationException>(fun () -> invoke required parts actual)
-
-        Assert.Contains(expected, refusal.InnerException.Message)
+        match invoke required parts actual with
+        | Error msg -> Assert.Contains(expected, msg)
+        | Ok () -> failwith "Expected validateWritableMemoryInventory to fail"
 
     refuses
         "Writable owners claimed the same source memory site twice."
@@ -2062,7 +2098,7 @@ let ``writable memory census refuses overlap unclaimed and duplicate physical op
         empty
 
     let operation = MemRefOp.Alloca(V(-1, 0), TMemRefStatic(1, TInt(IntWidth 8)), None)
-    invoke (Set.singleton one) [ Set.singleton one, [ operation ] ] [ operation ]
+    invoke (Set.singleton one) [ Set.singleton one, [ operation ] ] [ operation ] |> good
 
     refuses
         "Writable typed memory multiset contains an omitted, duplicated or unaccounted operation."
@@ -2110,10 +2146,9 @@ let ``guarded writable prefix refuses another zero extension source and hybrid p
     let changed = altered original change
     Assert.True(reached > 0, "The exact current zero-operand extension must be changed")
 
-    let refusal =
-        Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer changed |> ignore)
-
-    Assert.Contains("Writable comparison lost its exact source-selected operand adaptation.", refusal.Message)
+    match Snapshot.prepareWritableBuffer changed with
+    | Error msg -> Assert.Contains("Writable comparison lost its exact source-selected operand adaptation.", msg)
+    | Ok _ -> failwith "Expected prepareWritableBuffer to fail"
 
     let hybrid (source: string) =
         source.Replace(
@@ -2123,10 +2158,9 @@ let ``guarded writable prefix refuses another zero extension source and hybrid p
 
     let _, input = writableFixtureInputForSource hybrid true true "0" 1024 3
 
-    let refusal =
-        Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer input |> ignore)
-
-    Assert.Contains("Writable prefix escaped through its source return instead of yielding Length.", refusal.Message)
+    match Snapshot.prepareWritableBuffer input with
+    | Error msg -> Assert.Contains("Writable prefix escaped through its source return instead of yielding Length.", msg)
+    | Ok _ -> failwith "Expected prepareWritableBuffer to fail"
 
 [<Fact>]
 let ``guarded writable prefix refuses an unowned physical pointer exposure`` () =
@@ -2528,7 +2562,7 @@ let ``finite writable singleton observes current capacity count and selected loo
     Assert.Equal(int64 capacity, observed.Capacity)
     Assert.Equal(int64 count, observed.Count)
     Assert.True observed.ClosedPointers
-    Assert.Equal(6, (Snapshot.prepareWritableBuffer input |> Option.get |> Snapshot.writableBufferClaims).Count)
+    Assert.Equal(6, (Snapshot.prepareWritableBuffer input |> good |> Option.get |> Snapshot.writableBufferClaims).Count)
     if capacity = 1024 then
         let allocation = match revision.Emission.Memory.Operations[useRow.Allocation] with MemoryWitnessOperation.ArrayAllocation row -> row | _ -> failwith "Missing allocation"
         let init = allocation.Construction.Initialization.Value
@@ -2545,8 +2579,9 @@ let ``finite writable singleton refuses changed source initialization and physic
     let catalog = original.Catalog.Value
     let changed = {revision with Codata = {revision.Codata with Meets = revision.Codata.Meets.Remove init.Index}}
     let input = {original with Catalog = Some {catalog with Scope = Alex.Correspondence.beginWholeGraphWitness changed}}
-    let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer input |> ignore)
-    Assert.Contains("Writable initialization counter adaptation differs from its current source account.", refusal.Message)
+    match Snapshot.prepareWritableBuffer input with
+    | Error msg -> Assert.Contains("Writable initialization counter adaptation differs from its current source account.", msg)
+    | Ok _ -> failwith "Expected prepareWritableBuffer to fail"
     let renamed = System.Text.RegularExpressions.Regex.Replace(text, @"%(\d+)\b", "%singleton_$1")
                   |> fun source -> System.Text.RegularExpressions.Regex.Replace(source, @"(?m)^(\d+):", "singleton_$1:")
     let assemble label (source: string) =
@@ -2608,7 +2643,7 @@ let ``finite writable result retains separate current claims and ordinary result
 [<Fact>]
 let ``finite POSIX writable artifact retains source ordinals scalar carrier and result claims`` () =
     let revision, input = posixWritableFixtureInput.Value
-    let plan = Snapshot.prepareWritableBuffer input |> Option.get
+    let plan = Snapshot.prepareWritableBuffer input |> good |> Option.get
     let useRow = revision.Emission.Boundary.WritableBufferUses.Values |> Assert.Single
     let call = revision.Emission.Boundary.Calls[useRow.Call]
     Assert.Equal(1, useRow.Parameter)
@@ -2672,7 +2707,7 @@ let ``finite POSIX writable artifact admits current signed32 singleton fd litera
         Assert.Equal(32, current.To)
         Assert.Equal((if bits < 32 then MeetKind.ExtendSigned else MeetKind.Truncate), current.Adapt)
     | _ -> failwith "The source fd lost its exact current scalar adaptation"
-    let plan = Snapshot.prepareWritableBuffer input |> Option.get
+    let plan = Snapshot.prepareWritableBuffer input |> good |> Option.get
     Assert.Equal(6, (Snapshot.writableBufferClaims plan).Count)
     BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
 
@@ -2701,8 +2736,9 @@ let ``finite POSIX writable artifact refuses fd domains outside a signed32 singl
     let changed = { revision with Emission = { revision.Emission with Numeric = { numeric with Values = values } } }
     let catalog = original.Catalog.Value
     let input = { original with Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness changed } }
-    let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer input |> ignore)
-    Assert.Contains("Writable fd requires a current singleton within its declared signed32 ABI.", refusal.Message)
+    match Snapshot.prepareWritableBuffer input with
+    | Error msg -> Assert.Contains("Writable fd requires a current singleton within its declared signed32 ABI.", msg)
+    | Ok _ -> failwith "Expected prepareWritableBuffer to fail"
 
 [<Fact>]
 let ``finite POSIX writable artifact refuses changed typed negative fd literal`` () =
@@ -2719,8 +2755,9 @@ let ``finite POSIX writable artifact refuses changed typed negative fd literal``
         | other -> other)
     // altered rewrites both the emitted module and its catalog definition.
     Assert.Equal(2, reached)
-    let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer input |> ignore)
-    Assert.Contains("Writable fd lost its exact source literal.", refusal.Message)
+    match Snapshot.prepareWritableBuffer input with
+    | Error msg -> Assert.Contains("Writable fd lost its exact source literal.", msg)
+    | Ok _ -> failwith "Expected prepareWritableBuffer to fail"
 
 [<Theory>]
 [<InlineData("source-meet", "Writable fd adaptation differs from its original source account")>]
@@ -2750,8 +2787,9 @@ let ``finite POSIX writable artifact refuses changed current scalar meet and cou
     // Exercise this reader directly: retain the typed operations while replacing
     // the current graph facts it must compare them against.
     let input = { original with Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness changed } }
-    let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer input |> ignore)
-    Assert.Contains(reason, refusal.Message)
+    match Snapshot.prepareWritableBuffer input with
+    | Error msg -> Assert.Contains(reason, msg)
+    | Ok _ -> failwith "Expected prepareWritableBuffer to fail"
 
 [<Theory>]
 [<InlineData("fd-value", "ordered native argument vector or fd scalar")>]
@@ -2803,16 +2841,39 @@ let ``finite POSIX writable artifact refuses changed native scalar type and orde
 let ``finite writable result refuses missing or changed typed native result`` defect =
     let _, original = writableResultFixtureInput.Value
     let mutable reached = false
-    let refusal = Assert.ThrowsAny<Exception>(fun () ->
-        altered original (function
-            | WritableBufferCall(site, arguments, Some result) ->
-                reached <- true
-                WritableBufferCall(site, arguments,
-                    if defect = "missing" then None else Some { result with Type = TInt(IntWidth 32) })
-            | other -> other)
-        |> Snapshot.prepareWritableBuffer |> ignore)
+    let rewriteOp = function
+        | WritableBufferCall(site, arguments, Some result) ->
+            reached <- true
+            WritableBufferCall(site, arguments,
+                if defect = "missing" then None else Some { result with Type = TInt(IntWidth 32) })
+        | other -> other
+    let rec rewriteTree operation =
+        match operation with
+        | MLIROp.FuncOp(FuncDef(name, parameters, results, body, visibility)) ->
+            rewriteOp (MLIROp.FuncOp(FuncDef(name, parameters, results, List.map rewriteTree body, visibility)))
+        | MLIROp.SCFOp(SCFOp.While(before, after)) ->
+            rewriteOp (MLIROp.SCFOp(SCFOp.While(List.map rewriteTree before, List.map rewriteTree after)))
+        | MLIROp.SCFOp(SCFOp.If(condition, yes, no, result)) ->
+            rewriteOp (MLIROp.SCFOp(SCFOp.If(condition, List.map rewriteTree yes, Option.map (List.map rewriteTree) no, result)))
+        | other -> rewriteOp other
+    let catalogResult = tryAltered original rewriteOp
     Assert.True reached
-    Assert.Contains("writable invocation inventory", refusal.Message)
+    match catalogResult with
+    | Error msg -> Assert.Contains("writable invocation inventory", msg)
+    | Ok _ -> failwith "Expected WitnessArtifacts.createWithProof to refuse missing or changed typed native result"
+    let catalog = original.Catalog.Value
+    let bypassedUnits =
+        catalog.Units |> List.map (fun unit ->
+            { unit with
+                Operations = List.map rewriteTree unit.Operations
+                Definitions = unit.Definitions |> List.map (fun row -> { row with Operation = rewriteTree row.Operation }) })
+    let bypassedInput =
+        { original with
+            Operations = List.map rewriteTree original.Operations
+            Catalog = Some { catalog with Units = bypassedUnits } }
+    match Snapshot.prepareWritableBuffer bypassedInput with
+    | Error msg -> Assert.Contains("Writable result differs from its exact typed native result signature.", msg)
+    | Ok _ -> failwith "Expected prepareWritableBuffer to refuse bypassed missing or changed typed native result"
 
 [<Theory>]
 [<InlineData("LogicalCoverage")>]
@@ -2827,8 +2888,9 @@ let ``finite writable result refuses withdrawal of its exact current result proo
     let changed = { proof with Obligations = proof.Obligations |> List.filter (fun held -> held <> info) }
     Assert.Equal(proof.Obligations.Length - 1, changed.Obligations.Length)
     let input = { original with Catalog = Some { catalog with Proof = Some changed } }
-    let refusal = Assert.ThrowsAny<Exception>(fun () -> Snapshot.prepareWritableBuffer input |> ignore)
-    Assert.Contains("Writable result coverage is absent or stale", refusal.Message)
+    match Snapshot.prepareWritableBuffer input with
+    | Error msg -> Assert.Contains("Writable result coverage is absent or stale", msg)
+    | Ok _ -> failwith "Expected prepareWritableBuffer to fail"
 
 [<Theory>]
 [<InlineData("count", "requested native count")>]
@@ -3022,7 +3084,7 @@ let main _ =
         File.WriteAllText(Path.Combine(directory, "ProgramClosures.clef"), source)
         let graph, input = witnessed project
         BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
-        let plan = BackEnd.LLVM.EnvironmentArtifacts.prepare input |> Option.get
+        let plan = BackEnd.LLVM.EnvironmentArtifacts.prepare input |> good |> Option.get
         if kind = "bool" then
             let slot = (BackEnd.LLVM.EnvironmentArtifacts.layout plan).Slots |> Assert.Single
             Assert.Equal(CaptureSlotKind.Scalar SettledSlot.Bool, slot.Holds)
@@ -3030,7 +3092,7 @@ let main _ =
             Assert.True(BackEnd.LLVM.EnvironmentArtifacts.calls plan |> List.forall (fun call -> call.Bits = 1))
         else
             let _, original, _, evidence = linked.Value
-            let previous = BackEnd.LLVM.EnvironmentArtifacts.prepare original |> Option.get
+            let previous = BackEnd.LLVM.EnvironmentArtifacts.prepare original |> good |> Option.get
             Assert.Equal<NodeId list>(BackEnd.LLVM.EnvironmentArtifacts.objects previous |> List.map _.Allocation,
                                       BackEnd.LLVM.EnvironmentArtifacts.objects plan |> List.map _.Allocation)
             match BackEnd.LLVM.EnvironmentArtifacts.verifyBitcode (Path.Combine(evidence, "link-input.bc")) plan with
@@ -3056,13 +3118,14 @@ module CallableCellCorrespondence =
     let private withRevision (input: BackEndInput) revision =
         { input with Catalog = input.Catalog |> Option.map (fun catalog -> { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness revision }) }
 
-    let private refusal (action: unit -> 'a) =
-        let error = Assert.Throws<InvalidOperationException>(fun () -> action () |> ignore)
-        error.Message
+    let private refusal (action: unit -> Result<'a, string>) =
+        match action () with
+        | Error msg -> msg
+        | Ok _ -> failwith "Expected refusal"
 
     let private cell () =
         let revision, input = snapshots.Force()
-        let plan = Snapshot.prepareCallableCells input |> List.exactlyOne
+        let plan = Snapshot.prepareCallableCells input |> good |> List.exactlyOne
         revision, input, plan
 
     let private stackCell () =
@@ -3089,7 +3152,7 @@ module CallableCellCorrespondence =
         let value = Alex.Traversal.Values.value
         let cellType = TMemRefStatic(1, TIndex)
         let cell = value binding 0
-        let memory = Snapshot.prepareStackCallableCellMemory input
+        let memory = Snapshot.prepareStackCallableCellMemory input |> good
         Assert.Contains(MemRefOp.Alloca(cell, cellType, None), memory)
         let store site = MemRefOp.Store(value site 3, cell, [value site 2], TIndex, cellType)
         Assert.Contains(store binding, memory)
@@ -3230,7 +3293,7 @@ module CallableCellCorrespondence =
         Assert.Equal(Snapshot.callableCellSymbol plan.Binding, plan.Symbol)
         Assert.Equal(Snapshot.ProgramCallableCell, Snapshot.writableOwner revision plan.Entry)
         Assert.Equal(2 * (1 + storage.Writes.Length + storage.Reads.Count), plan.Memory.Length)
-        Assert.True((Snapshot.prepare input).IsNone, "The closed scalar-copy environment correspondence must not claim a callable cell.")
+        Assert.True((Snapshot.prepare input |> good).IsNone, "The closed scalar-copy environment correspondence must not claim a callable cell.")
         BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
 
     [<Fact>]
@@ -3572,15 +3635,16 @@ module StackClosureEnvironmentCorrespondence =
     let private withRevision (input: BackEndInput) revision =
         { input with Catalog = input.Catalog |> Option.map (fun catalog -> { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness revision }) }
 
-    let private refusal (action: unit -> 'a) =
-        let error = Assert.Throws<InvalidOperationException>(fun () -> action () |> ignore)
-        error.Message
+    let private refusal (action: unit -> Result<'a, string>) =
+        match action () with
+        | Error msg -> msg
+        | Ok _ -> failwith "Expected refusal"
 
     [<Fact>]
     let ``stack closure environment views enter artifact proof for CallableArgumentComponents`` () =
         let _, input = cacSnapshot.Force()
-        Assert.True((Snapshot.prepare input).IsNone)
-        let plan = Snapshot.prepareStackEnvironments input None |> Option.get
+        Assert.True((Snapshot.prepare input |> good).IsNone)
+        let plan = Snapshot.prepareStackEnvironments input None |> good |> Option.get
         let memory = Snapshot.stackEnvironmentMemory plan
         Assert.True(memory |> List.exists (function MemRefOp.View _ -> true | _ -> false))
         Assert.True(memory |> List.exists (function MemRefOp.Alloca _ -> true | _ -> false))
@@ -3591,8 +3655,8 @@ module StackClosureEnvironmentCorrespondence =
     [<Fact>]
     let ``stack closure cell-view operations enter artifact proof for CallEffects`` () =
         let _, input = callEffectsSnapshot.Force()
-        Assert.True((Snapshot.prepare input).IsNone)
-        let plan = Snapshot.prepareStackEnvironments input None |> Option.get
+        Assert.True((Snapshot.prepare input |> good).IsNone)
+        let plan = Snapshot.prepareStackEnvironments input None |> good |> Option.get
         let memory = Snapshot.stackEnvironmentMemory plan
         Assert.True(memory |> List.exists (function MemRefOp.View _ -> true | _ -> false))
         Assert.True(memory |> List.exists (function MemRefOp.LoadAligned _ -> true | _ -> false))
@@ -3652,7 +3716,7 @@ module StackClosureEnvironmentCorrespondence =
     [<Fact>]
     let ``stack closure environment refuses a changed layout extent proof`` () =
         let revision, input = cacSnapshot.Force()
-        let plan = Snapshot.prepareStackEnvironments input None |> Option.get
+        let plan = Snapshot.prepareStackEnvironments input None |> good |> Option.get
         let layout = plan.Layouts |> List.head
         let claimId = layout.Obligations |> List.exactlyOne
         let original = revision.CurrentClaims[claimId]
@@ -3771,7 +3835,7 @@ module StackClosureEnvironmentCorrespondence =
     [<Fact>]
     let ``stack closure environment refuses a slot whose settled field width differs from its kind`` () =
         let revision, input = callEffectsSnapshot.Force()
-        let plan = Snapshot.prepareStackEnvironments input None |> Option.get
+        let plan = Snapshot.prepareStackEnvironments input None |> good |> Option.get
         let layout, targetSlot, origSz =
             plan.Layouts |> List.pick (fun candidate ->
                 candidate.Slots |> List.tryPick (fun slot ->
@@ -3831,8 +3895,8 @@ module StackClosureEnvironmentCorrespondence =
     [<Fact>]
     let ``stack closure environment constructor refuses an altered cast source operand`` () =
         let revision, input = capturedValueViewSnapshot.Force()
-        Assert.True((Snapshot.prepare input).IsNone)
-        Assert.True((Snapshot.prepareStackEnvironments input None).IsSome)
+        Assert.True((Snapshot.prepare input |> good).IsNone)
+        Assert.True((Snapshot.prepareStackEnvironments input None |> good).IsSome)
         BackEnd.LLVM.ArtifactProof.prepare input |> good |> ignore
         let createNode, ordinal, valueId =
             revision.Nodes.Values
@@ -4143,7 +4207,7 @@ module StackClosureEnvironmentCorrespondence =
         let text = Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value newOperations |> good |> Available
         let updatedCatalog = rebaseCatalog changed newOperations text input.WritableStorage input.Catalog.Value
         let altered = { input with Operations = newOperations; Text = text; Catalog = Some updatedCatalog }
-        Assert.True((Snapshot.prepareStackEnvironments altered None).IsSome)
+        Assert.True((Snapshot.prepareStackEnvironments altered None |> good).IsSome)
 
     [<Fact>]
     let ``stack closure environment refuses constructor TRValue for Sequence capture`` () =
