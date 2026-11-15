@@ -109,17 +109,17 @@ let private run tool args =
 [<EntryPoint>]
 let main _ =
     let mutable passed = 0
+    let good res = Result.defaultWith failwith res
     let succeeds name f = f (); passed <- passed + 1; printfn "PASS %s" name
     let rejects name (fragment: string) f =
-        let failure = try f () |> ignore; None with ex -> Some ex.Message
-        match failure with
-        | Some message when message.Contains fragment -> passed <- passed + 1; printfn "PASS %s" name
-        | _ -> failwithf "%s expected '%s', got %A" name fragment failure
+        match f () with
+        | Error (message: string) when message.Contains fragment -> passed <- passed + 1; printfn "PASS %s" name
+        | other -> failwithf "%s expected '%s', got %A" name fragment other
 
     // --- the partition must account for the real SRAM exactly once ---------
     // This is the whole point. 192 KB of the shared bank to the instruction
     // side leaves 224 KB of it to the data side.
-    let w = XtensaLayout.windows (target 0x30000)
+    let w = XtensaLayout.windows (target 0x30000) |> good
     succeeds "instruction window is SRAM0 plus its share of the shared bank" (fun () ->
         if w.IramOrigin <> 0x40370000L then failwithf "IRAM origin 0x%X" w.IramOrigin
         if w.IramBytes <> 0x8000L + 0x30000L then failwithf "IRAM bytes 0x%X" w.IramBytes)
@@ -134,7 +134,7 @@ let main _ =
     // The invariant must hold for every legal split, not just the chosen one.
     succeeds "the sum is 512 KB at every legal split of the shared bank" (fun () ->
         for share in 0 .. 1024 .. int (dataLimit - sram1DataBase) - 1024 do
-            let v = XtensaLayout.windows (target share)
+            let v = XtensaLayout.windows (target share) |> good
             if v.IramBytes + v.DramBytes + reservedAboveLimit <> totalSram then
                 failwithf "Split 0x%X totals %d, not %d" share (v.IramBytes + v.DramBytes) totalSram
             // The data window must never begin inside the instruction share.
@@ -143,7 +143,7 @@ let main _ =
                 failwithf "Split 0x%X puts the data window at bank offset 0x%X" share dataOffsetInBank)
 
     succeeds "giving the whole shared bank to instructions leaves only SRAM2 for data, if the limit allows it" (fun () ->
-        let v = XtensaLayout.windows { target (int sram1.Capacity) with DataLimit = 0x3FD00000L }
+        let v = XtensaLayout.windows { target (int sram1.Capacity) with DataLimit = 0x3FD00000L } |> good
         if v.DramBytes <> sram2.Capacity then failwithf "DRAM bytes 0x%X" v.DramBytes
         if v.IramBytes <> sram0.Capacity + sram1.Capacity then failwithf "IRAM bytes 0x%X" v.IramBytes)
     // Learned on the badge: the ROM hands over with its own stacks and data at
@@ -154,7 +154,7 @@ let main _ =
     rejects "a data limit beyond the data-bus SRAM" "beyond the data-bus SRAM" (fun () ->
         XtensaLayout.windows { target 0x30000 with DataLimit = 0x3FD00010L })
     succeeds "giving none of it to instructions leaves only SRAM0 for code" (fun () ->
-        let v = XtensaLayout.windows (target 0)
+        let v = XtensaLayout.windows (target 0) |> good
         if v.IramBytes <> sram0.Capacity then failwithf "IRAM bytes 0x%X" v.IramBytes
         if v.DramOrigin <> 0x3FC88000L then failwithf "DRAM origin 0x%X" v.DramOrigin)
 
@@ -176,7 +176,7 @@ let main _ =
     let temporary = Path.Combine(Path.GetTempPath(), "composer-xtensa-layout-" + Guid.NewGuid().ToString("N"))
     try
         let boot = Path.Combine(temporary, "boot")
-        XtensaLayout.generate (target 0x30000) boot |> ignore
+        XtensaLayout.generate (target 0x30000) boot |> good |> ignore
         let script = File.ReadAllText(Path.Combine(boot, "memory.ld"))
 
         succeeds "script declares the computed windows" (fun () ->
@@ -237,7 +237,7 @@ let main _ =
         match which "ld.lld" with
         | None -> printfn "SKIP ld.lld script parse (ld.lld not found)"
         | Some lld ->
-            XtensaLayout.generate (target 0x30000) boot |> ignore
+            XtensaLayout.generate (target 0x30000) boot |> good |> ignore
             let scriptPath = Path.Combine(boot, "memory.ld")
             let _, output = run lld [ "-T"; scriptPath; "-o"; Path.Combine(temporary, "out.elf") ]
             let parseErrors =
@@ -264,7 +264,7 @@ let main _ =
         printfn "SKIP ELF PT_LOAD reader (no ELF32 fixture at %s)" helloBlinky
     else
         let elf = File.ReadAllBytes helloBlinky
-        let loads = XtensaImage.readLoadSegments elf
+        let loads = XtensaImage.readLoadSegments elf |> good
 
         succeeds "reader finds every PT_LOAD segment" (fun () ->
             if loads.Length <> 3 then failwithf "Expected 3 PT_LOAD segments, got %d" loads.Length)
@@ -298,9 +298,8 @@ let main _ =
                 if carried.Length <> 2 then failwithf "Expected 2 carried segments, got %d" carried.Length
             | other -> failwithf "Expected exactly one zero-filesz segment, got %d" other.Length)
         succeeds "the machine check is separate and rejects a non-Xtensa ELF" (fun () ->
-            let failure = try XtensaImage.requireXtensaElf elf; None with ex -> Some ex.Message
-            match failure with
-            | Some message when message.Contains "Xtensa" -> ()
+            match XtensaImage.requireXtensaElf elf with
+            | Error message when message.Contains "Xtensa" -> ()
             | other -> failwithf "Expected an Xtensa machine rejection, got %A" other)
 
         rejects "not an ELF file" "Not an ELF" (fun () ->
@@ -326,8 +325,8 @@ let main _ =
                   MinChipRevFull = 0; MaxChipRevFull = 9999
                   SpiMode = EspImage.SpiMode.Qio; SpiSpeed = 0xF
                   SpiSize = EspImage.FlashSize.Size8MB; HashAppended = true }
-            let built = EspImage.build header carried
-            let p = EspImage.verify built
+            let built = EspImage.build header carried |> good
+            let p = EspImage.verify built |> good
             if p.SegmentCount <> 2 then failwithf "Expected 2 segments, got %d" p.SegmentCount)
 
     printfn "%d Xtensa backend checks passed; no hardware, probe or Xtensa toolchain used" passed

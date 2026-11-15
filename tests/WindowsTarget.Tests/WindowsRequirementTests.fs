@@ -55,5 +55,6 @@ let ``Windows requirement preserves success and writes exact failure bytes`` suc
                 process.WaitForExit()
                 Assert.Equal((if succeeds then 37 else 1),process.ExitCode)
                 Assert.Equal((if succeeds then "" else message + "\n"),error.Result)
-                Assert.Equal("",output.Result))
+                Assert.Equal("",output.Result)
+            Ok ()) |> Result.defaultWith failwith
     finally Directory.Delete(scratch,true)

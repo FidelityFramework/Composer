@@ -35,7 +35,8 @@ let ``Windows startup observation refuses changed status and stale bitcode`` () 
             match WindowsAbi.observe inputSet with
             | Error reason -> Assert.Contains("exit operand", reason)
             | Ok _ -> failwith "Fresh hash accepted a changed startup status operand"
-            Assert.NotEmpty original.InputSha256)
+            Assert.NotEmpty original.InputSha256
+            Ok ()) |> Result.defaultWith failwith
     finally Directory.Delete(scratch, true)
 
 [<Fact>]
@@ -154,5 +155,6 @@ define i32 @main() {
             use stream = new FileStream(tampered, FileMode.Append)
             stream.WriteByte 0uy
             stream.Dispose()
-            refuse "changed" { request with Options = { request.Options with Archives = [changed] } })
+            refuse "changed" { request with Options = { request.Options with Archives = [changed] } }
+            Ok ()) |> Result.defaultWith failwith
     finally Directory.Delete(scratch, true)

@@ -257,15 +257,26 @@ module ManagedTools =
 
     let create () = createWithLauncher (fun child -> child.Start())
 
-    /// A scoped owner for standalone CLI APIs. Worker paths receive their owner
-    /// explicitly and never create one of these per invocation.
-    let withOwner action =
+    let withOwner (action: ToolOwner -> Result<'T, string>) : Result<'T, string> =
         let owner = create()
-        try action owner
-        finally
+        let mutable retired = false
+        let retire () =
+            retired <- true
             owner.Seal()
             Async.RunSynchronously(owner.RetireAsync(), cancellationToken = CancellationToken.None)
-            |> Result.defaultWith invalidOp
+        try
+            let outcome = action owner
+            match retire () with
+            | Ok () -> outcome
+            | Error reason ->
+                match outcome with
+                | Error existing -> Error (existing + "; " + reason)
+                | Ok _ -> Error reason
+        finally
+            if not retired then
+                match retire () with
+                | Ok () -> ()
+                | Error reason -> Console.Error.WriteLine("ManagedTools.withOwner retire failed during unwind: " + reason)
 
 /// The LLVM-family gate's pinned executable identities. Resolution and checks
 /// live together so callers can execute the exact paths they verified.

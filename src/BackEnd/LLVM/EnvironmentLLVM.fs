@@ -273,9 +273,11 @@ module LinkInputSet =
         with error -> Error("Link input set: " + error.Message)
 
 let private observeModule (requested: Lowering.ResourceCarrier list) path : Result<Image * Set<string>, string> =
+    match Composer.Hosting.NativeLibraries.registerLlvm typeof<Image>.Assembly with
+    | Error reason -> Error("Environment LLVM observation: " + reason)
+    | Ok () ->
     try
         let before = hash path
-        Composer.Hosting.NativeLibraries.registerLlvm typeof<Image>.Assembly
         let context = C.LLVMContextCreate()
         if context = 0n then invalidOp "Cannot create LLVM observation context."
         let mutable buffer, llvmModule, error = 0n, 0n, 0n

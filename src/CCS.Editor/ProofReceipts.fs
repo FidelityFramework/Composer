@@ -58,14 +58,17 @@ module ProofReceipts =
             Receipt = Some receipt
         }
 
-    /// clef's design-time run over this one compiler obligation.
     let internal receiptWith budget overrideProjection (obligation: ObligationView) =
         match Discharge.designTimeReceiptsWithProjectionOverride budget overrideProjection [ obligation.Obligation ] with
         | [ receipt ] when receipt.ObligationId = obligation.Id -> ofReceipt obligation receipt
         | receipts ->
-            invalidOp (
-                sprintf "clef returned %d design-time receipts for obligation '%s'" receipts.Length obligation.Id
-            )
+            {
+                State = "unavailable"
+                Detail = Some (sprintf "clef returned %d design-time receipts for obligation '%s'" receipts.Length obligation.Id)
+                Solver = solver ()
+                QueryHash = obligation.QueryHash
+                Receipt = None
+            }
 
     /// clef's run is synchronous and bounded by the budget. A caller's
     /// cancellation is observed before it starts and again after it completes,

@@ -373,6 +373,7 @@ archives={kernel32=%s}
             Assert.True((rejected.StandardOutput + rejected.StandardError).Contains("archive", StringComparison.OrdinalIgnoreCase), rejected.StandardOutput + rejected.StandardError)
             Assert.NotEqual<string>(previousHash, SHA256.HashData(File.ReadAllBytes localArchive) |> Convert.ToHexString)
             Assert.Contains(".v", File.ReadAllText log)
-            Assert.Equal<byte[]>(original, File.ReadAllBytes output))
+            Assert.Equal<byte[]>(original, File.ReadAllBytes output)
+            Ok ()) |> Result.defaultWith failwith
     finally
         Directory.Delete(scratch, true)

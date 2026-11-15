@@ -288,7 +288,9 @@ let foreignProofChecks () =
             | Error rows -> None, rows |> List.collect _.MissingPremises
 
         let role, trusted =
-            invoke "ledgerFields" (box info) :?> (string option * JsonValue list)
+            invoke "ledgerFields" (box info)
+            :?> Result<string option * JsonValue list, string>
+            |> Result.defaultWith failwith
 
         let premises = invoke "premisesQuery" (box info) :?> string option
 
@@ -1196,7 +1198,7 @@ let main _ = if message = "proof fixture" then 0 else 1
     printfn "PASS UTF-16 columns, CRLF text preservation and exclusive ranges"
 
     let pending = session.CheckAsync(Map.empty)
-    let invalidated = session.Invalidate()
+    let invalidated = session.Invalidate() |> function Ok rev -> rev | Error err -> failwith err
     let _ = pending.Result
     check session.Current.IsNone "Invalidated check republished stale data."
     equal invalidated session.Revision

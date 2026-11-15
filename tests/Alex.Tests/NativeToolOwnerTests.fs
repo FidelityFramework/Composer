@@ -22,7 +22,8 @@ let ``native tool manifest verifies the installed parity binaries`` () =
         Assert.Equal<string list>(names, receipt.Tools |> List.map _.Name)
         for tool in receipt.Tools do
             let expected = NativeToolchain.manifest |> List.find (fun item -> item.Name = tool.Name)
-            Assert.Equal(expected.Sha256, tool.Sha256))
+            Assert.Equal(expected.Sha256, tool.Sha256)
+        Ok ()) |> good
 
 [<Fact>]
 let ``native tool manifest gives exact missing version and digest refusals`` () =
@@ -87,7 +88,8 @@ let ``differential region route pins exactly MLIR lowering opt and the format li
     for name in NativeToolchain.refused do Assert.DoesNotContain(name, manifest)
     ManagedTools.withOwner (fun owner ->
         let receipt = BackEnd.LLVM.DifferentialRegions.verifiedTools owner "x86_64-unknown-linux-gnu" |> good
-        Assert.Equal<string list>(["mlir-opt"; "mlir-translate"; "opt"; "ld.lld"], receipt.Tools |> List.map _.Name))
+        Assert.Equal<string list>(["mlir-opt"; "mlir-translate"; "opt"; "ld.lld"], receipt.Tools |> List.map _.Name)
+        Ok ()) |> good
 
 [<Fact>]
 let ``an unstarted demand acquires no native process and sealing refuses launch`` () =

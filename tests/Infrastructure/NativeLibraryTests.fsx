@@ -21,13 +21,16 @@ let selected =
     elif OperatingSystem.IsWindows() then Path.Combine(Environment.SystemDirectory, "kernel32.dll")
     else "libc.so.6"
 Environment.SetEnvironmentVariable("COMPOSER_LLVM_LIBRARY", selected)
-NativeLibraries.registerLlvm typeof<Marker>.Assembly
-NativeLibraries.registerLlvm typeof<Marker>.Assembly
-try
+let first = NativeLibraries.registerLlvm typeof<Marker>.Assembly
+let second = NativeLibraries.registerLlvm typeof<Marker>.Assembly
+if first <> second then failwith "Idempotent registration returned different results"
+match second with
+| Ok () when missing -> failwith "Missing explicit override fell through to another library"
+| Error message when not missing -> failwithf "Unexpected native load error: %s" message
+| Error message ->
+    if not (message.Contains selected) then failwith "Missing override diagnostic lost its path"
+    printfn "Missing explicit native library refused without fallback."
+| Ok () ->
     let pid = if OperatingSystem.IsWindows() then int (Probe.WindowsPid()) else Probe.LinuxPid()
-    if missing then failwith "Missing explicit override fell through to another library"
     if pid <> Environment.ProcessId then failwithf "Incorrect native result: %d" pid
     printfn "Native resolver loaded the explicit host library and returned the actual process ID."
-with :? DllNotFoundException as error when missing ->
-    if not (error.Message.Contains selected) then failwith "Missing override diagnostic lost its path"
-    printfn "Missing explicit native library refused without fallback."

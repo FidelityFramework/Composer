@@ -55,7 +55,8 @@ let run (args: string array) =
         let overrideDirectory = Environment.GetEnvironmentVariable "COMPOSER_NATIVE_TOOLCHAIN_DIR" |> Option.ofObj
         Composer.Hosting.ManagedTools.withOwner (fun owner ->
             let names = Composer.Hosting.NativeToolchain.manifest |> List.map _.Name
-            Composer.Hosting.NativeToolchain.verify owner overrideDirectory names |> Result.defaultWith failwith)
+            Composer.Hosting.NativeToolchain.verify owner overrideDirectory names)
+        |> Result.defaultWith failwith
     let mlirOpt = (toolchain.Tools |> List.find (fun tool -> tool.Name = "mlir-opt")).Path
     let source = __SOURCE_DIRECTORY__
     let root = Path.GetFullPath(Path.Combine(source,"../.."))

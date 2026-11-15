@@ -49,5 +49,6 @@ let ``explicit Linux sysroot and startup objects link without host runtime disco
             | Ok () -> failwith "Missing explicit startup object accepted"
             match build "empty-root.elf" { options with Sysroot = Some scratch } |> fst with
             | Error message -> Assert.Contains("Target runtime file", message)
-            | Ok () -> failwith "Empty sysroot fell back to host runtime")
+            | Ok () -> failwith "Empty sysroot fell back to host runtime"
+            Ok ()) |> Result.defaultWith failwith
     finally Directory.Delete(scratch, true)

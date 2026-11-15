@@ -134,8 +134,10 @@ module private LLVM =
 /// No LLVM/MLIR text substitution supplies layout or symbol correspondence.
 let realizeBitcodeWithSectionPolicy (sections: Map<string,string>) owner (path: string) (plans: RegionPlan list) (pool: StaticStringPool option) (immutable: (string * MemoryArrayLiteralWitness) list) =
     if plans.IsEmpty && pool.IsNone && immutable.IsEmpty then Ok () else
+    match Composer.Hosting.NativeLibraries.registerLlvm typeof<RegionPlan>.Assembly with
+    | Error err -> Error ("Storage realization failed: " + err)
+    | Ok () ->
     try
-        Composer.Hosting.NativeLibraries.registerLlvm typeof<RegionPlan>.Assembly
         let mutable major, minor, patch = 0u, 0u, 0u
         LLVM.LLVMGetVersion(&major, &minor, &patch)
         let version = Composer.Hosting.Tool.runSynchronously owner (Composer.Hosting.ToolRequest.create "opt" ["--version"]) |> Result.defaultWith failwith

@@ -58,16 +58,16 @@ let private inspect tool path =
 [<EntryPoint>]
 let main _ =
     let mutable passed = 0
+    let good res = Result.defaultWith failwith res
     let succeeds name f = f (); passed <- passed + 1; printfn "PASS %s" name
     let rejects name (fragment: string) f =
-        let failure = try f () |> ignore; None with ex -> Some ex.Message
-        match failure with
-        | Some message when message.Contains fragment -> passed <- passed + 1; printfn "PASS %s" name
-        | _ -> failwithf "%s expected '%s', got %A" name fragment failure
+        match f () with
+        | Error (message: string) when message.Contains fragment -> passed <- passed + 1; printfn "PASS %s" name
+        | other -> failwithf "%s expected '%s', got %A" name fragment other
 
     // --- the container the badge will actually carry ----------------------
-    let image = build badgeHeader badgeSegments
-    let parsed = verify image
+    let image = build badgeHeader badgeSegments |> good
+    let parsed = verify image |> good
 
     succeeds "header is exactly 24 bytes" (fun () ->
         if image.[0] <> HeaderMagic then failwith "Bad magic"
@@ -89,16 +89,16 @@ let main _ =
         if parsed.Segments <> expected then failwithf "Segments changed: %A" parsed.Segments)
 
     // --- segment data is written in whole words ---------------------------
-    let odd = build badgeHeader [ { LoadAddress = 0x3FC88000u; Data = Array.init 301 byte } ]
+    let odd = build badgeHeader [ { LoadAddress = 0x3FC88000u; Data = Array.init 301 byte } ] |> good
     succeeds "a 301-byte segment is padded to 304" (fun () ->
-        match (verify odd).Segments with
+        match (verify odd |> good).Segments with
         | [ (_, 304) ] -> ()
         | other -> failwithf "Expected one 304-byte segment, got %A" other)
 
     // --- the hash is optional --------------------------------------------
-    let bare = build { badgeHeader with HashAppended = false } [ { LoadAddress = 0x3FC88000u; Data = Array.init 64 byte } ]
+    let bare = build { badgeHeader with HashAppended = false } [ { LoadAddress = 0x3FC88000u; Data = Array.init 64 byte } ] |> good
     succeeds "an image without an appended hash ends at its checksum" (fun () ->
-        let p = verify bare
+        let p = verify bare |> good
         if p.HashAppended then failwith "Hash flag set"
         if p.TotalBytes % ChecksumAlignment <> 0 then failwithf "Ends at %d" p.TotalBytes)
 
@@ -132,12 +132,11 @@ let main _ =
         bad.[HeaderBytes + SegmentHeaderBytes] <- bad.[HeaderBytes + SegmentHeaderBytes] ^^^ 0xFFuy
         verify bad)
     succeeds "the checksum alone catches corrupted data, with no hash present" (fun () ->
-        let unhashed = build { badgeHeader with HashAppended = false } badgeSegments
+        let unhashed = build { badgeHeader with HashAppended = false } badgeSegments |> good
         let bad = Array.copy unhashed
         bad.[HeaderBytes + SegmentHeaderBytes] <- bad.[HeaderBytes + SegmentHeaderBytes] ^^^ 0xFFuy
-        let failure = try verify bad |> ignore; None with ex -> Some ex.Message
-        match failure with
-        | Some message when message.Contains "checksum" -> ()
+        match verify bad with
+        | Error message when message.Contains "checksum" -> ()
         | other -> failwithf "Expected a checksum rejection, got %A" other)
     // The header is outside the checksum's coverage, so corrupting the entry
     // address is caught by the appended hash and by nothing else. This is the
@@ -147,12 +146,12 @@ let main _ =
         bad.[4] <- bad.[4] ^^^ 0xFFuy
         verify bad)
     succeeds "a corrupted header passes the checksum, which does not cover it" (fun () ->
-        let unhashed = build { badgeHeader with HashAppended = false } badgeSegments
+        let unhashed = build { badgeHeader with HashAppended = false } badgeSegments |> good
         let bad = Array.copy unhashed
         bad.[4] <- bad.[4] ^^^ 0xFFuy
         // Verify succeeds: the entry address is wrong but the checksum is not
         // computed over it. Without an appended hash this damage is invisible.
-        let parsedBad = verify bad
+        let parsedBad = verify bad |> good
         if parsedBad.EntryAddress = badgeHeader.EntryAddress then failwith "Entry address was not actually corrupted")
 
     // --- optional independent oracle --------------------------------------

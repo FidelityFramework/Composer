@@ -1074,7 +1074,8 @@ let private withCheckedTextLowering name input action =
             Composer.Hosting.ManagedTools.withOwner(fun owner ->
                 let result=Composer.Hosting.Tool.runSynchronously owner
                                (Composer.Hosting.ToolRequest.create "opt" ["-mtriple=x86_64-unknown-linux-gnu";"-passes=no-op-module";source;"-o";bitcode]) |> good
-                Assert.Equal(0,result.ExitCode))
+                Assert.Equal(0,result.ExitCode)
+                Ok ()) |> good
             bitcode
         let text=File.ReadAllText llvm
         action plan text assemble

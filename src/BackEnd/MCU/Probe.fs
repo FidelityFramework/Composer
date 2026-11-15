@@ -25,152 +25,298 @@ type private DownloadCall = delegate of nativeint * uint32 -> int
 
 let private export<'T when 'T :> Delegate> library name = Marshal.GetDelegateForFunctionPointer<'T>(NativeLibrary.GetExport(library, name))
 
-type private Connection(target: EmbeddedTarget, programming: bool) =
-    let library =
-        Target.requireProbeSupport target.Profile
-        NativeLibrary.Load(Tools.probeLibrary target.ProbeLibrary)
-    let mutable opened = false
+let private mapList f items =
+    let rec loop acc = function
+        | [] -> Ok (List.rev acc)
+        | x :: rest ->
+            match f x with
+            | Ok y -> loop (y :: acc) rest
+            | Error err -> Error err
+    loop [] items
+
+type private Connection private (target: EmbeddedTarget, library: nativeint, initialOpened: bool) =
+    let mutable opened = initialOpened
     let mutable disposed = false
     let call0 name = (export<Call0> library name).Invoke()
     let utf8 text action =
         let ptr = Marshal.StringToCoTaskMemUTF8 text
         try action ptr finally Marshal.FreeCoTaskMem ptr
-    let command text =
+    let command text : Result<unit, string> =
         let output = Marshal.AllocHGlobal 1024
         try
             Marshal.WriteByte(output, 0uy)
             let code = utf8 text (fun input -> (export<CommandCall> library "JLINKARM_ExecCommand").Invoke(input, output, 1024))
-            if code < 0 then failwithf "J-Link %s: %s" text (Marshal.PtrToStringUTF8 output)
+            if code < 0 then Error (sprintf "J-Link %s: %s" text (Marshal.PtrToStringUTF8 output))
+            else Ok ()
         finally Marshal.FreeHGlobal output
-    let read (address: uint32) (count: int) (width: int) =
+    let read (address: uint32) (count: int) (width: int) : Result<byte array, string> =
         let buffer = Marshal.AllocHGlobal count
         try
             let got = (export<ReadCall> library "JLINKARM_ReadMemEx").Invoke(address, uint32 count, buffer, uint32 width)
-            if got <> count then failwithf "J-Link short read at 0x%X: %d/%d" address got count
-            let bytes = Array.zeroCreate<byte> count
-            Marshal.Copy(buffer, bytes, 0, count)
-            bytes
+            if got <> count then Error (sprintf "J-Link short read at 0x%X: %d/%d" address got count)
+            else
+                let bytes = Array.zeroCreate<byte> count
+                Marshal.Copy(buffer, bytes, 0, count)
+                Ok bytes
         finally Marshal.FreeHGlobal buffer
-    let close () =
-        if not disposed then
-            if opened then call0 "JLINKARM_Close" |> ignore
+    let close () : Result<unit, string> =
+        if disposed then Ok ()
+        else
+            let code = if opened then call0 "JLINKARM_Close" else 0
             NativeLibrary.Free library
             disposed <- true
-    do
-        try
-            command "SuppressGUI 1"
-            command "DisableAutoUpdateFW"
-            let error = (export<OpenCall> library "JLINKARM_Open").Invoke()
-            if error <> 0n then failwith (Marshal.PtrToStringUTF8 error)
-            opened <- true
-            command ("device = " + if programming then target.Image.DebugDevice else "Cortex-M33")
-            if (export<Call1> library "JLINKARM_TIF_Select").Invoke(1) < 0 then failwith "J-Link SWD unavailable"
-            (export<Call1> library "JLINKARM_SetSpeed").Invoke(4000) |> ignore
-            if call0 "JLINKARM_Connect" < 0 then failwith "J-Link SWD connection failed"
-            let part = Encoding.ASCII.GetString(read (uint32 target.Image.PartNumberAddress) 16 4).Trim()
-            if part <> target.Image.PartNumber then failwith ("Unexpected silicon part: " + part)
-        with _ -> close (); reraise ()
-    member _.Read(address, count, width) = read address count width
-    member _.Options() = read (uint32 target.Image.PreservedOptionAddress) target.Image.PreservedOptionBytes 4
-    member _.Snapshot() =
-        J.object [ "utc", J.timestamp DateTimeOffset.UtcNow; "part", J.text target.Image.PartNumber
-                   "probe", J.uint64 (uint64 (uint32 (call0 "JLINKARM_GetSN")))
-                   "halted", J.boolean (call0 "JLINKARM_IsHalted" <> 0)
-                   "cpuid", J.uint64 (uint64 (BitConverter.ToUInt32(read 0xe000ed00u 4 4)))
-                   "vtor", J.uint64 (uint64 (BitConverter.ToUInt32(read 0xe000ed08u 4 4)))
-                   "preservedOptions", J.text (Convert.ToHexStringLower(read (uint32 target.Image.PreservedOptionAddress) target.Image.PreservedOptionBytes 4)) ]
-    member _.Reset() =
-        if call0 "JLINKARM_Reset" < 0 then failwith "J-Link reset failed"
-        call0 "JLINKARM_Go" |> ignore
-    member _.Download(path) =
-        if call0 "JLINKARM_Halt" < 0 then failwith "Cannot halt before code download"
-        let result = utf8 path (fun ptr -> (export<DownloadCall> library "JLINK_DownloadFile").Invoke(ptr, uint32 (Layout.origin target.Flash)))
-        if result < 0 then failwith "J-Link code-flash download failed"
-    interface IDisposable with member _.Dispose() = close ()
+            if code < 0 then Error (sprintf "J-Link close failed with code %d" code)
+            else Ok ()
+    static member Connect(target: EmbeddedTarget, programming: bool) : Result<Connection, string> =
+        Target.requireProbeSupport target.Profile
+        |> Result.bind (fun () -> Tools.probeLibrary target.ProbeLibrary)
+        |> Result.bind (fun libPath ->
+            let library = NativeLibrary.Load libPath
+            let probe = new Connection(target, library, false)
+            let initResult =
+                probe.ExecCommand "SuppressGUI 1"
+                |> Result.bind (fun () -> probe.ExecCommand "DisableAutoUpdateFW")
+                |> Result.bind (fun () ->
+                    let error = (export<OpenCall> library "JLINKARM_Open").Invoke()
+                    if error <> 0n then Error (Marshal.PtrToStringUTF8 error)
+                    else
+                        probe.MarkOpened()
+                        probe.ExecCommand ("device = " + if programming then target.Image.DebugDevice else "Cortex-M33")
+                        |> Result.bind (fun () ->
+                            if (export<Call1> library "JLINKARM_TIF_Select").Invoke(1) < 0 then Error "J-Link SWD unavailable"
+                            elif (export<Call1> library "JLINKARM_SetSpeed").Invoke(4000) < 0 then Error "J-Link SWD speed selection failed"
+                            elif (export<Call0> library "JLINKARM_Connect").Invoke() < 0 then Error "J-Link SWD connection failed"
+                            else
+                                probe.Read(uint32 target.Image.PartNumberAddress, 16, 4)
+                                |> Result.bind (fun partBytes ->
+                                    let part = Encoding.ASCII.GetString(partBytes).Trim()
+                                    if part <> target.Image.PartNumber then Error ("Unexpected silicon part: " + part)
+                                    else Ok ())))
+            match initResult with
+            | Ok () -> Ok probe
+            | Error err ->
+                match probe.Close() with
+                | Ok () -> Error err
+                | Error closeErr -> Error (err + "; " + closeErr))
+    member private _.MarkOpened() = opened <- true
+    member private _.ExecCommand(text: string) = command text
+    member _.Read(address, count, width) : Result<byte array, string> = read address count width
+    member _.Options() : Result<byte array, string> = read (uint32 target.Image.PreservedOptionAddress) target.Image.PreservedOptionBytes 4
+    member _.Snapshot() : Result<Fidelity.Data.JSON.JsonValue, string> =
+        read 0xe000ed00u 4 4
+        |> Result.bind (fun cpuidBytes ->
+        read 0xe000ed08u 4 4
+        |> Result.bind (fun vtorBytes ->
+        read (uint32 target.Image.PreservedOptionAddress) target.Image.PreservedOptionBytes 4
+        |> Result.map (fun optBytes ->
+            J.object [ "utc", J.timestamp DateTimeOffset.UtcNow; "part", J.text target.Image.PartNumber
+                       "probe", J.uint64 (uint64 (uint32 (call0 "JLINKARM_GetSN")))
+                       "halted", J.boolean (call0 "JLINKARM_IsHalted" <> 0)
+                       "cpuid", J.uint64 (uint64 (BitConverter.ToUInt32(cpuidBytes)))
+                       "vtor", J.uint64 (uint64 (BitConverter.ToUInt32(vtorBytes)))
+                       "preservedOptions", J.text (Convert.ToHexStringLower(optBytes)) ])))
+    member _.Reset() : Result<unit, string> =
+        if call0 "JLINKARM_Reset" < 0 then Error "J-Link reset failed"
+        elif call0 "JLINKARM_Go" < 0 then Error "J-Link go failed"
+        else Ok ()
+    member _.Download(path) : Result<unit, string> =
+        Layout.origin target.Flash
+        |> Result.bind (fun flashOrigin ->
+            if call0 "JLINKARM_Halt" < 0 then Error "Cannot halt before code download"
+            else
+                let result = utf8 path (fun ptr -> (export<DownloadCall> library "JLINK_DownloadFile").Invoke(ptr, uint32 flashOrigin))
+                if result < 0 then Error "J-Link code-flash download failed"
+                else Ok ())
+    member _.Close() : Result<unit, string> = close ()
+    interface IDisposable with
+        member _.Dispose() =
+            match close () with
+            | Ok () -> ()
+            | Error err -> Console.Error.WriteLine("J-Link close failure during dispose: " + err)
 
-let private readImage (probe: Connection) address size =
-    [| for offset in 0 .. 65536 .. size - 1 do
-           yield! probe.Read(address + uint32 offset, min 65536 (size - offset), 1) |]
+let private readImage (probe: Connection) address size : Result<byte array, string> =
+    let offsets = [ for offset in 0 .. 65536 .. size - 1 -> offset ]
+    offsets
+    |> mapList (fun offset -> probe.Read(address + uint32 offset, min 65536 (size - offset), 1))
+    |> Result.map Array.concat
 
-let private validateRecovery (target: EmbeddedTarget) =
-    let root = File.ReadAllText(Path.Combine(target.RecoveryDirectory, "manifest.json")) |> J.parse
-    if (root |> J.field "part" |> J.asText) <> target.Image.PartNumber then failwith "Recovery image belongs to another part"
-    let regions = root |> J.field "regions" |> J.asArray
-    for region in regions do
-        let name = region |> J.field "file" |> J.asText
-        if Path.GetFileName name <> name then failwith "Invalid recovery filename"
-        let bytes = File.ReadAllBytes(Path.Combine(target.RecoveryDirectory, name))
-        if bytes.Length <> (region |> J.field "bytes" |> J.asInt32) || Tools.sha256 bytes <> (region |> J.field "sha256" |> J.asText) then
-            failwith ("Invalid recovery hash/extent: " + name)
-    if not (regions |> List.exists (fun r -> (r |> J.field "file" |> J.asText) = "code-flash.bin" && (r |> J.field "base" |> J.asInt64) = Layout.origin target.Flash && (r |> J.field "bytes" |> J.asInt64) = target.Flash.Capacity)) then
-        failwith "Recovery manifest must contain the complete original code flash"
+let private validateRecovery (target: EmbeddedTarget) : Result<unit, string> =
+    Layout.origin target.Flash
+    |> Result.bind (fun flashOrigin ->
+        let root = File.ReadAllText(Path.Combine(target.RecoveryDirectory, "manifest.json")) |> J.parse
+        if (root |> J.field "part" |> J.asText) <> target.Image.PartNumber then
+            Error "Recovery image belongs to another part"
+        else
+            let regions = root |> J.field "regions" |> J.asArray
+            let regionError =
+                regions
+                |> List.tryPick (fun region ->
+                    let name = region |> J.field "file" |> J.asText
+                    if Path.GetFileName name <> name then Some "Invalid recovery filename"
+                    else
+                        let bytes = File.ReadAllBytes(Path.Combine(target.RecoveryDirectory, name))
+                        if bytes.Length <> (region |> J.field "bytes" |> J.asInt32) || Tools.sha256 bytes <> (region |> J.field "sha256" |> J.asText) then
+                            Some ("Invalid recovery hash/extent: " + name)
+                        else None)
+            match regionError with
+            | Some err -> Error err
+            | None ->
+                if not (regions |> List.exists (fun r -> (r |> J.field "file" |> J.asText) = "code-flash.bin" && (r |> J.field "base" |> J.asInt64) = flashOrigin && (r |> J.field "bytes" |> J.asInt64) = target.Flash.Capacity)) then
+                    Error "Recovery manifest must contain the complete original code flash"
+                else Ok ())
 
-let private currentImage (target: EmbeddedTarget) elfPath =
+let private currentImage (target: EmbeddedTarget) elfPath : Result<byte array * Map<string, uint32>, string> =
     let e = File.ReadAllText(Path.ChangeExtension(elfPath, "build-evidence.json")) |> J.parse
-    if (e |> J.field "orchestrator" |> J.asText) <> "Composer" || (e |> J.field "platform" |> J.asText) <> target.PlatformId then failwith "Build with Composer before using this artifact"
-    let elf, binary = File.ReadAllBytes elfPath, File.ReadAllBytes(Path.ChangeExtension(elfPath, "bin"))
-    if Tools.sha256 elf <> (e |> J.field "sha256" |> J.asText) || Tools.sha256 binary <> (e |> J.field "binarySha256" |> J.asText) || binary.Length <> (e |> J.field "binaryBytes" |> J.asInt32) then
-        failwith "Image changed since Composer verified it; rebuild before deployment"
-    let table = File.ReadAllText(Path.ChangeExtension(elfPath, "symbols.txt")) |> Image.symbols
-    Image.verify target elf binary table
-    binary, table
+    if (e |> J.field "orchestrator" |> J.asText) <> "Composer" || (e |> J.field "platform" |> J.asText) <> target.PlatformId then
+        Error "Build with Composer before using this artifact"
+    else
+        let elf, binary = File.ReadAllBytes elfPath, File.ReadAllBytes(Path.ChangeExtension(elfPath, "bin"))
+        if Tools.sha256 elf <> (e |> J.field "sha256" |> J.asText) || Tools.sha256 binary <> (e |> J.field "binarySha256" |> J.asText) || binary.Length <> (e |> J.field "binaryBytes" |> J.asInt32) then
+            Error "Image changed since Composer verified it; rebuild before deployment"
+        else
+            File.ReadAllText(Path.ChangeExtension(elfPath, "symbols.txt"))
+            |> Image.symbols
+            |> Result.bind (fun table ->
+                Image.verify target elf binary table
+                |> Result.map (fun () -> binary, table))
 
-let deploy (target: EmbeddedTarget) elfPath =
+let deploy (target: EmbeddedTarget) elfPath : Result<unit, string> =
     Target.requireProbeSupport target.Profile
-    validateRecovery target
-    let binary, _ = currentImage target elfPath
-    use probe = new Connection(target, true)
-    let before = probe.Options()
-    probe.Download(Path.ChangeExtension(elfPath, "bin"))
-    if readImage probe (uint32 (Layout.origin target.Flash)) binary.Length <> binary then failwith "Code-flash readback differs; target left halted"
-    if probe.Options() <> before then failwith "Preserved options changed; target left halted"
-    probe.Reset()
-    Tools.writeJson (Path.ChangeExtension(elfPath, "deployment.json"))
-        (J.object [ "binarySha256", J.text (Tools.sha256 binary); "readbackVerified", J.boolean true
-                    "optionsUnchanged", J.boolean true; "board", probe.Snapshot() ])
-    printfn "Composer deployed and readback-verified %d code bytes; reset and running" binary.Length
+    |> Result.bind (fun () -> validateRecovery target)
+    |> Result.bind (fun () -> currentImage target elfPath)
+    |> Result.bind (fun (binary, _) ->
+    Layout.origin target.Flash
+    |> Result.bind (fun flashOrigin ->
+    Connection.Connect(target, true)
+    |> Result.bind (fun probe ->
+        use probe = probe
+        probe.Options()
+        |> Result.bind (fun before ->
+        probe.Download(Path.ChangeExtension(elfPath, "bin"))
+        |> Result.bind (fun () ->
+        readImage probe (uint32 flashOrigin) binary.Length
+        |> Result.bind (fun readback ->
+            if readback <> binary then Error "Code-flash readback differs; target left halted"
+            else
+                probe.Options()
+                |> Result.bind (fun afterOptions ->
+                    if afterOptions <> before then Error "Preserved options changed; target left halted"
+                    else
+                        probe.Reset()
+                        |> Result.bind (fun () ->
+                        probe.Snapshot()
+                        |> Result.map (fun snap ->
+                            Tools.writeJson (Path.ChangeExtension(elfPath, "deployment.json"))
+                                (J.object [ "binarySha256", J.text (Tools.sha256 binary); "readbackVerified", J.boolean true
+                                            "optionsUnchanged", J.boolean true; "board", snap ])
+                            printfn "Composer deployed and readback-verified %d code bytes; reset and running" binary.Length))))))
+        |> fun outcome ->
+            match probe.Close() with
+            | Ok () -> outcome
+            | Error closeErr ->
+                match outcome with
+                | Error err -> Error (err + "; " + closeErr)
+                | Ok () -> Error closeErr)))
 
-let device action seconds (target: EmbeddedTarget) elfPath =
+let device action seconds (target: EmbeddedTarget) elfPath : Result<unit, string> =
     Target.requireProbeSupport target.Profile
-    if not (List.contains action ["inspect";"watch";"capture";"reset";"restore"]) then failwith "Device action must be inspect, watch, capture, reset or restore"
-    if action = "restore" then validateRecovery target
-    let current = if action = "watch" then Some (currentImage target elfPath) else None
-    use probe = new Connection(target, (action = "restore"))
-    match action with
-    | "capture" ->
-        Directory.CreateDirectory target.RecoveryDirectory |> ignore
-        let regions = [| "code-flash", Layout.origin target.Flash, int target.Flash.Capacity
-                         "watchdog-options", target.Image.PreservedOptionAddress, target.Image.PreservedOptionBytes |]
-        let captured = regions |> Array.map (fun (name, address, size) ->
-            let bytes = readImage probe (uint32 address) size
-            if readImage probe (uint32 address) size <> bytes then failwith ("Unstable recovery read: " + name)
-            let path = Path.Combine(target.RecoveryDirectory, name + ".bin")
-            if File.Exists path && File.ReadAllBytes path <> bytes then failwith "Refusing to overwrite an earlier recovery image; select a different embedded.recovery directory"
-            path, bytes, J.object [ "file", J.text (name + ".bin"); "base", J.int64 address; "bytes", J.integer size; "sha256", J.text (Tools.sha256 bytes) ])
-        for path, bytes, _ in captured do File.WriteAllBytes(path, bytes)
-        Tools.writeJson (Path.Combine(target.RecoveryDirectory,"manifest.json"))
-            (J.object [ "part", J.text target.Image.PartNumber; "capturedUtc", J.timestamp DateTimeOffset.UtcNow
-                        "regions", captured |> J.array (fun (_,_,row) -> row)
-                        "dataFlash", J.text "Not modified or backed up; erased reads are undefined (RA6M5 HW 50.16.2)." ])
-        printfn "Original code flash and option snapshot captured and double-read-verified"
-    | "restore" ->
-        let path = Path.Combine(target.RecoveryDirectory,"code-flash.bin")
-        let bytes, options = File.ReadAllBytes path, probe.Options()
-        probe.Download path
-        if readImage probe (uint32 (Layout.origin target.Flash)) bytes.Length <> bytes || probe.Options() <> options then failwith "Restore verification failed; target left halted"
-        probe.Reset()
-        printfn "Original code restored and readback-verified; option memory unchanged"
-    | "reset" -> probe.Reset()
-    | "watch" ->
-        let binary, table = current.Value
-        if readImage probe (uint32 (Layout.origin target.Flash)) binary.Length <> binary then failwith "Board differs from the current verified image"
-        for _ in 1 .. max 1 (min 60 seconds) do
-            let watches = target.WatchSymbols |> Map.toArray |> Array.map (fun (name, count) ->
-                let address = Map.tryFind name table |> Option.defaultWith (fun () -> failwith ("Missing watch symbol: " + name))
-                if int64 address < Layout.origin target.Ram || int64 address + int64 (4 * count) > Layout.origin target.Ram + target.Ram.Capacity then failwith "Watch must stay within declared SRAM"
-                let bytes = probe.Read(address, count * 4, 4)
-                name, ([| for i in 0 .. count - 1 -> BitConverter.ToUInt32(bytes, 4*i) |] |> J.array (uint64 >> J.uint64))) |> Array.toList |> J.object
-            printfn "%s" (J.object [ "board", probe.Snapshot(); "watches", watches ] |> J.serialize)
-            Thread.Sleep 1000
-    | _ -> ()
-    if action <> "watch" then printfn "%s" (probe.Snapshot() |> J.serialize)
+    |> Result.bind (fun () ->
+        if not (List.contains action ["inspect";"watch";"capture";"reset";"restore"]) then
+            Error "Device action must be inspect, watch, capture, reset or restore"
+        else
+            (if action = "restore" then validateRecovery target else Ok ())
+            |> Result.bind (fun () ->
+                if action = "watch" then currentImage target elfPath |> Result.map Some
+                else Ok None)
+            |> Result.bind (fun current ->
+            Layout.origin target.Flash
+            |> Result.bind (fun flashOrigin ->
+            Layout.origin target.Ram
+            |> Result.bind (fun ramOrigin ->
+            Connection.Connect(target, (action = "restore"))
+            |> Result.bind (fun probe ->
+                use probe = probe
+                let actionResult =
+                    match action with
+                    | "capture" ->
+                        Directory.CreateDirectory target.RecoveryDirectory |> ignore
+                        let regions = [ "code-flash", flashOrigin, int target.Flash.Capacity
+                                        "watchdog-options", target.Image.PreservedOptionAddress, target.Image.PreservedOptionBytes ]
+                        regions
+                        |> mapList (fun (name, address, size) ->
+                            readImage probe (uint32 address) size
+                            |> Result.bind (fun bytes ->
+                            readImage probe (uint32 address) size
+                            |> Result.bind (fun secondRead ->
+                                if secondRead <> bytes then Error ("Unstable recovery read: " + name)
+                                else
+                                    let path = Path.Combine(target.RecoveryDirectory, name + ".bin")
+                                    if File.Exists path && File.ReadAllBytes path <> bytes then
+                                        Error "Refusing to overwrite an earlier recovery image; select a different embedded.recovery directory"
+                                    else
+                                        Ok (path, bytes, J.object [ "file", J.text (name + ".bin"); "base", J.int64 address; "bytes", J.integer size; "sha256", J.text (Tools.sha256 bytes) ]))))
+                        |> Result.map (fun captured ->
+                            for path, bytes, _ in captured do File.WriteAllBytes(path, bytes)
+                            Tools.writeJson (Path.Combine(target.RecoveryDirectory,"manifest.json"))
+                                (J.object [ "part", J.text target.Image.PartNumber; "capturedUtc", J.timestamp DateTimeOffset.UtcNow
+                                            "regions", captured |> List.toArray |> J.array (fun (_,_,row) -> row)
+                                            "dataFlash", J.text "Not modified or backed up; erased reads are undefined (RA6M5 HW 50.16.2)." ])
+                            printfn "Original code flash and option snapshot captured and double-read-verified")
+                    | "restore" ->
+                        let path = Path.Combine(target.RecoveryDirectory,"code-flash.bin")
+                        let bytes = File.ReadAllBytes path
+                        probe.Options()
+                        |> Result.bind (fun options ->
+                        probe.Download path
+                        |> Result.bind (fun () ->
+                        readImage probe (uint32 flashOrigin) bytes.Length
+                        |> Result.bind (fun readback ->
+                        probe.Options()
+                        |> Result.bind (fun afterOptions ->
+                            if readback <> bytes || afterOptions <> options then
+                                Error "Restore verification failed; target left halted"
+                            else
+                                probe.Reset()
+                                |> Result.map (fun () ->
+                                    printfn "Original code restored and readback-verified; option memory unchanged")))))
+                    | "reset" -> probe.Reset()
+                    | "watch" ->
+                        let binary, table = current.Value
+                        readImage probe (uint32 flashOrigin) binary.Length
+                        |> Result.bind (fun readback ->
+                            if readback <> binary then Error "Board differs from the current verified image"
+                            else
+                                [ 1 .. max 1 (min 60 seconds) ]
+                                |> mapList (fun _ ->
+                                    target.WatchSymbols
+                                    |> Map.toList
+                                    |> mapList (fun (name, count) ->
+                                        match Map.tryFind name table with
+                                        | None -> Error ("Missing watch symbol: " + name)
+                                        | Some address ->
+                                            if int64 address < ramOrigin || int64 address + int64 (4 * count) > ramOrigin + target.Ram.Capacity then
+                                                Error "Watch must stay within declared SRAM"
+                                            else
+                                                probe.Read(address, count * 4, 4)
+                                                |> Result.map (fun bytes ->
+                                                    name, ([| for i in 0 .. count - 1 -> BitConverter.ToUInt32(bytes, 4*i) |] |> J.array (uint64 >> J.uint64))))
+                                    |> Result.bind (fun watchFields ->
+                                        probe.Snapshot()
+                                        |> Result.map (fun snap ->
+                                            printfn "%s" (J.object [ "board", snap; "watches", J.object watchFields ] |> J.serialize)
+                                            Thread.Sleep 1000)))
+                                |> Result.map ignore)
+                    | _ -> Ok ()
+                actionResult
+                |> Result.bind (fun () ->
+                    if action <> "watch" then
+                        probe.Snapshot()
+                        |> Result.map (fun snap -> printfn "%s" (snap |> J.serialize))
+                    else Ok ())
+                |> fun outcome ->
+                    match probe.Close() with
+                    | Ok () -> outcome
+                    | Error closeErr ->
+                        match outcome with
+                        | Error err -> Error (err + "; " + closeErr)
+                        | Ok () -> Error closeErr)))))

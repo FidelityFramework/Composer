@@ -34,6 +34,7 @@ let ``Windows array stores evaluate the RHS once before checking the destination
                 Assert.Equal((if failing then 1 else 37),execution.ExitCode)
                 if failing then
                     Assert.Contains("Program.clef:4:19",execution.StandardOutput+execution.StandardError)
-                    Assert.DoesNotContain("Program.clef:4:4",execution.StandardOutput+execution.StandardError))
+                    Assert.DoesNotContain("Program.clef:4:4",execution.StandardOutput+execution.StandardError)
+            Ok ()) |> Result.defaultWith failwith
     finally
         Directory.Delete(root,true)

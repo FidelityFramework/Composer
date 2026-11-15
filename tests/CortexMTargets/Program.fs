@@ -13,13 +13,16 @@ let work = Path.Combine(Path.GetTempPath(), "composer-cortexm-targets-" + Guid.N
 let compiler = Path.Combine(root, "src/bin/Debug/net10.0/Composer")
 let quote (text: string) = J.text text |> J.serialize
 let require holds message = if not holds then failwith message
+let good res = Result.defaultWith failwith res
 let mutable passed = 0
 let succeeds name action = action (); passed <- passed + 1; printfn "PASS %s" name
 let rejects name fragment action =
-    let error = try action (); None with ex -> Some ex.Message
-    require (error |> Option.exists (fun message -> message.Contains(fragment: string))) (sprintf "%s: expected '%s', got %A" name fragment error)
-    passed <- passed + 1
-    printfn "PASS %s" name
+    match action () with
+    | Error (message: string) when message.Contains(fragment: string) ->
+        passed <- passed + 1
+        printfn "PASS %s" name
+    | other ->
+        failwithf "%s: expected '%s', got %A" name fragment other
 
 // These small synthetic declarations exercise the image contract independently
 // of the board's much larger inventory. No fixture is installed as a platform.
@@ -150,15 +153,15 @@ let main _ =
             require (File.ReadAllText(path).Contains(sprintf ".equ RAM_ORIGIN, 0x%X\n" expected)) ("Wrong assembly RAM origin: " + path))
     succeeds "AXI SRAM contains the packed logo and reserved stack" (fun () ->
         let directory = Path.Combine(Path.GetDirectoryName axi, "targets")
-        let symbols = Image.symbols(File.ReadAllText(Path.Combine(directory, "test.symbols.txt")))
+        let symbols = Image.symbols(File.ReadAllText(Path.Combine(directory, "test.symbols.txt"))) |> good
         require (symbols.["RAM_ORIGIN"] = 0x24000000u) "Startup did not receive the AXI SRAM origin"
         require (symbols.["__stack_top"] = 0x24080000u && symbols.["__stack_bottom"] = 0x2407E000u) "AXI SRAM stack placement changed"
         require (symbols.["fixture_pixels"] >= 0x24000000u && symbols.["fixture_pixels"] + 346112u <= symbols.["__stack_bottom"]) "Packed logo overlaps the AXI SRAM stack")
-    let target = checkedTarget m7
+    let target = checkedTarget m7 |> good
     let directory = Path.Combine(Path.GetDirectoryName m7, "targets")
     let elf = File.ReadAllBytes(Path.Combine(directory, "test.elf"))
     let binary = File.ReadAllBytes(Path.Combine(directory, "test.bin"))
-    let symbols = Image.symbols(File.ReadAllText(Path.Combine(directory, "test.symbols.txt")))
+    let symbols = Image.symbols(File.ReadAllText(Path.Combine(directory, "test.symbols.txt"))) |> good
     succeeds "M7 FP code is hardware double precision" (fun () ->
         let text = File.ReadAllText(Path.Combine(directory, "test.disassembly.txt"))
         require (text.Contains "vmul.f64") "FP64 multiply disappeared or became a software call")
@@ -172,7 +175,7 @@ let main _ =
         Image.verify target changed binary symbols)
     rejects "M7 probe forbidden before library/recovery access" "image builds only" (fun () -> Probe.deploy target "/missing/firmware.elf")
     let negative name m7 fragment (before: string) (after: string) =
-        rejects name fragment (fun () -> create m7 name (fun text -> text.Replace(before, after)) "" |> checkedTarget |> ignore)
+        rejects name fragment (fun () -> create m7 name (fun text -> text.Replace(before, after)) "" |> checkedTarget)
     negative "m7_wrong_triple" true "triple architecture" "thumbv7em-none-eabihf" "thumbv8m.main-none-eabi"
     negative "m7_soft_float" true "target triple OS" "thumbv7em-none-eabihf" "thumbv7em-none-eabi"
     negative "m7_wrong_cpu" true "requires the declared" "cortex-m7" "cortex-m4"
@@ -185,13 +188,13 @@ let main _ =
         "m7_axi_wrong_name", "\"axi-sram\"", "\"other-sram\""
     ] do
         rejects name "512 KiB AXI SRAM" (fun () ->
-            create true name (fun text -> (axiRam text).Replace(before, after)) "" |> checkedTarget |> ignore)
+            create true name (fun text -> (axiRam text).Replace(before, after)) "" |> checkedTarget)
     negative "m7_wrong_identity" true "identity declaration" "PartNumberAddress = 1543507968" "PartNumberAddress = 1543507972"
     rejects "m7_wrong_vector_count" "166 words" (fun () ->
-        create true "m7_wrong_vector_count" (fun text -> text.Replace("Size = 664", "Size = 660").Replace("Count = 166", "Count = 165")) "" |> checkedTarget |> ignore)
+        create true "m7_wrong_vector_count" (fun text -> text.Replace("Size = 664", "Size = 660").Replace("Count = 166", "Count = 165")) "" |> checkedTarget)
     negative "m33_flash_nonzero" false "flash at zero" "Base = Some 0" "Base = Some 134217728"
     rejects "m7 reserved handler declaration" "Invalid/reserved vector slot" (fun () ->
-        create true "m7_reserved_handler" id "\"7\"=\"Fault_Handler\"" |> checkedTarget |> ignore)
+        create true "m7_reserved_handler" id "\"7\"=\"Fault_Handler\"" |> checkedTarget)
     succeeds "AXI SRAM data/stack collision is rejected by the native linker" (fun () ->
         let oversized = create true "m7_axi_collision" axiRam ""
         reservePixels oversized 524288
@@ -207,7 +210,7 @@ let main _ =
         DeploymentMode = Core.Types.Dialects.DeploymentMode.Embedded; EmitIntermediateOnly = false
         ExternLibraries = Set.empty; NativeLink = NativeLinkOptions.Empty; EmbeddedTarget = Some target; XtensaTarget = None; Deploy = false
     }
-    rejects "M7 image context disagreement" "declared triple" (fun () -> Image.build "/missing/input.ll" context target |> ignore)
+    rejects "M7 image context disagreement" "declared triple" (fun () -> Image.build "/missing/input.ll" context target)
     succeeds "rejected image invalidates evidence" (fun () -> require (not (File.Exists evidence)) "Stale accepted build evidence survived")
     let badAbiDirectory = Path.Combine(work, "m7_startup_abi")
     Directory.CreateDirectory badAbiDirectory |> ignore
@@ -215,6 +218,6 @@ let main _ =
     File.WriteAllText(badStartup, (startup true).Replace(".eabi_attribute 28, 1", ".eabi_attribute 28, 0"))
     let badAbiContext = { context with OutputPath = Path.Combine(badAbiDirectory, "test.elf"); TargetTripleOverride = Some "thumbv7em-none-eabihf" }
     rejects "M7 startup soft-float ABI rejected before link" "VFP argument registers" (fun () ->
-        Image.build (Path.Combine(directory, "intermediates/08_output.ll")) badAbiContext { target with StartupSource = badStartup } |> ignore)
+        Image.build (Path.Combine(directory, "intermediates/08_output.ll")) badAbiContext { target with StartupSource = badStartup })
     printfn "%d Cortex-M target checks passed; no probe opened and no firmware executed" passed
     0

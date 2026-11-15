@@ -107,32 +107,29 @@ module private Projection =
         IsUnnecessary = CompilerDiagnostics.Diagnostic.isUnnecessary value
     }
 
-    let private ledgerFields (obligation: ObligationInfo) =
+    let private ledgerFields (obligation: ObligationInfo) : Result<string option * JsonValue list, string> =
         let field name fields =
             fields
             |> List.tryPick (fun (key, value) -> if key = name then Some value else None)
 
-        let fields =
-            match Discharge.ledgerJson [ obligation ] |> Json.parseOrFail with
-            | JsonValue.Object root ->
-                match field "obligations" root with
-                | Some(JsonValue.Array [ JsonValue.Object fields ]) -> fields
-                | _ -> invalidOp "Compiler obligation ledger omitted its exact row."
-            | _ -> invalidOp "Compiler obligation ledger is not an object."
-
-        let role =
-            match field "role" fields with
-            | None -> None
-            | Some(JsonValue.String value) -> Some value
-            | _ -> invalidOp "Compiler obligation role is not text."
-
-        let trusted =
-            match field "trustedBase" fields with
-            | None -> []
-            | Some(JsonValue.Array rows) -> rows
-            | _ -> invalidOp "Compiler obligation trusted base is not an array."
-
-        role, trusted
+        match Discharge.ledgerJson [ obligation ] |> Json.parse with
+        | Error err -> Error (sprintf "Obligation ledger JSON parse failed for '%s': %s" obligation.Id err)
+        | Ok(JsonValue.Object root) ->
+            match field "obligations" root with
+            | Some(JsonValue.Array [ JsonValue.Object fields ]) ->
+                let roleResult =
+                    match field "role" fields with
+                    | None | Some JsonValue.Null -> Ok None
+                    | Some(JsonValue.String value) -> Ok (Some value)
+                    | _ -> Error (sprintf "Obligation ledger 'role' must be a JSON string for '%s'." obligation.Id)
+                let trustedResult =
+                    match field "trustedBase" fields with
+                    | None | Some JsonValue.Null -> Ok []
+                    | Some(JsonValue.Array rows) -> Ok rows
+                    | _ -> Error (sprintf "Obligation ledger 'trustedBase' must be a JSON array for '%s'." obligation.Id)
+                roleResult |> Result.bind (fun role -> trustedResult |> Result.map (fun trusted -> role, trusted))
+            | _ -> Error (sprintf "Obligation ledger JSON must contain exactly one obligation object for '%s'." obligation.Id)
+        | _ -> Error (sprintf "Obligation ledger JSON root must be an object for '%s'." obligation.Id)
 
     let private premisesQuery (obligation: ObligationInfo) =
         match obligation.Body with
@@ -160,6 +157,7 @@ module private Projection =
             | EdgeClass.Provenance, EdgeRole.ProgramInitializationPending reason ->
                 Some { Site = nodes[edge.Target]; Sources = edge.Sources |> List.map (fun id -> nodes[id]); Reason = reason }
             | _ -> None)
+        let ledgerErrors = ResizeArray<string>()
         let obligations =
             SemanticGraph.obligations graph
             |> List.map (fun (value, obligation) ->
@@ -173,7 +171,12 @@ module private Projection =
                     |> List.collect (fun edge -> edge.Sources)
                     |> List.distinct
                     |> List.choose (fun id -> Map.tryFind id nodes)
-                let role, trusted = ledgerFields obligation
+                let role, trusted =
+                    match ledgerFields obligation with
+                    | Ok (r, t) -> r, t
+                    | Error err ->
+                        ledgerErrors.Add err
+                        None, []
                 {
                     Id = obligation.Id; NodeId = NodeId.value value.Id
                     Kind = obligation.Kind; Logic = obligation.Logic
@@ -257,7 +260,8 @@ module private Projection =
             Diagnostics = result.CheckResult.Diagnostics |> List.map diagnostic
             ParseFailures = result.ParseErrors |> Map.toList |> List.map (fun (file, messages) -> { FilePath = path file; Messages = messages })
             Obligations = obligations; ProgramInitialization = startup
-            ProgramInitializationPending = startupPending; Failure = None
+            ProgramInitializationPending = startupPending
+            Failure = if ledgerErrors.Count = 0 then None else Some (String.concat "; " ledgerErrors)
         }
         snapshot, hovers
 
@@ -287,63 +291,72 @@ type EditorSession(projectPath: string) =
         | ProjectWorkspaceError.CheckFailed reason -> sprintf "CheckFailed \"%s\"" reason
         | ProjectWorkspaceError.HostFailed reason -> sprintf "HostFailed \"%s\"" reason
 
-    let reserve () =
+    let reserve () : Result<_, string> =
         lock stateGate (fun () ->
-            if closed then invalidOp "The editor session is closed."
-            current <- None
-            match workspace.BeginReserve() with
-            | Error error -> invalidOp (sprintf "Editor reservation refused: %s" (describeWorkspaceError error))
-            | Ok reservation ->
-                revision <- reservation.Revision
-                reservation)
+            if closed then Error "The editor session is closed."
+            else
+                current <- None
+                match workspace.BeginReserve() with
+                | Error error -> Error (sprintf "Editor reservation refused: %s" (describeWorkspaceError error))
+                | Ok reservation ->
+                    revision <- reservation.Revision
+                    Ok reservation)
 
     member _.Revision = lock stateGate (fun () -> revision)
     member _.Current = lock stateGate (fun () -> current |> Option.map fst)
     member _.DrainDiagnostics() : Fidelity.FSharp.Incremental.Hosting.HostDiagnostic list = workspace.DrainDiagnostics()
-    member _.Invalidate() = (reserve ()).Revision
+    member _.Invalidate() : Result<int64, string> = reserve () |> Result.map _.Revision
 
-    /// Reserving the revision and hiding prior reads happens synchronously at
-    /// invocation. Concurrent requests queue behind the process-wide CCS lock;
-    /// a superseded result is never published or returned as current.
     member _.CheckAsync(volatileContent: Map<string, string>) : Task<EditorSnapshot option> =
-        let reservation = reserve ()
-        let requested = reservation.Revision
-        let inputs = volatileContent |> Map.toList |> List.map (fun (file, text) -> Projection.path file, text) |> Map.ofList
-        Task.Run<EditorSnapshot option>(Func<Task<EditorSnapshot option>>(fun () -> task {
-            let! acknowledged = reservation.ObserveAsync() |> observed
-            let! checkedView = task {
-                match acknowledged with
-                | Error error -> return Error error
-                | Ok _ ->
-                    match workspace.BeginDemand(requested, inputs) with
+        match reserve () with
+        | Error reason ->
+            let failureSnapshot =
+                { Revision = lock stateGate (fun () -> revision)
+                  ProjectPath = projectPath
+                  CompilerIdentity = Projection.compilerIdentity.Value
+                  Sources = []; InputFiles = Projection.inputFiles projectPath
+                  Diagnostics = []; ParseFailures = []; Obligations = []
+                  ProgramInitialization = None; ProgramInitializationPending = []
+                  Failure = Some reason }
+            Task.FromResult<EditorSnapshot option>(Some failureSnapshot)
+        | Ok reservation ->
+            let requested = reservation.Revision
+            let inputs = volatileContent |> Map.toList |> List.map (fun (file, text) -> Projection.path file, text) |> Map.ofList
+            Task.Run<EditorSnapshot option>(Func<Task<EditorSnapshot option>>(fun () -> task {
+                let! acknowledged = reservation.ObserveAsync() |> observed
+                let! checkedView = task {
+                    match acknowledged with
                     | Error error -> return Error error
-                    | Ok demand ->
-                        let mutable view = None
-                        let mutable failure: System.Runtime.ExceptionServices.ExceptionDispatchInfo option = None
-                        try
-                            let! result = demand.ObserveAsync() |> observed
-                            view <- Some result
-                        with error -> failure <- Some(System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture error)
-                        let! released = demand.ReleaseAsync() |> observed
-                        failure |> Option.iter (fun error -> error.Throw())
-                        return released |> Result.bind (fun () -> view.Value)
-            }
-            let snapshot, index =
-                match checkedView with
-                | Ok(snapshot, index) -> { snapshot with Revision = requested }, index
-                | Error failure ->
-                    { Revision = requested; ProjectPath = projectPath
-                      CompilerIdentity = Projection.compilerIdentity.Value
-                      Sources = []; InputFiles = Projection.inputFiles projectPath
-                      Diagnostics = []; ParseFailures = []; Obligations = []
-                      ProgramInitialization = None; ProgramInitializationPending = []
-                      Failure = Some(describeWorkspaceError failure) }, Map.empty
-            return lock stateGate (fun () ->
-                if closed || requested <> revision then None
-                else
-                    current <- Some(snapshot, index)
-                    Some snapshot)
-        }))
+                    | Ok _ ->
+                        match workspace.BeginDemand(requested, inputs) with
+                        | Error error -> return Error error
+                        | Ok demand ->
+                            let! observedResult =
+                                task {
+                                    try
+                                        return! demand.ObserveAsync() |> observed
+                                    with error ->
+                                        return Error (ProjectWorkspaceError.CheckFailed error.Message)
+                                }
+                            let! released = demand.ReleaseAsync() |> observed
+                            return released |> Result.bind (fun () -> observedResult)
+                }
+                let snapshot, index =
+                    match checkedView with
+                    | Ok(snapshot, index) -> { snapshot with Revision = requested }, index
+                    | Error failure ->
+                        { Revision = requested; ProjectPath = projectPath
+                          CompilerIdentity = Projection.compilerIdentity.Value
+                          Sources = []; InputFiles = Projection.inputFiles projectPath
+                          Diagnostics = []; ParseFailures = []; Obligations = []
+                          ProgramInitialization = None; ProgramInitializationPending = []
+                          Failure = Some(describeWorkspaceError failure) }, Map.empty
+                return lock stateGate (fun () ->
+                    if closed || requested <> revision then None
+                    else
+                        current <- Some(snapshot, index)
+                        Some snapshot)
+            }))
 
     member _.CloseAsync() =
         lock stateGate (fun () ->

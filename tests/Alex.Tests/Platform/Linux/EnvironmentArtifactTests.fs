@@ -75,7 +75,8 @@ let ``LLD backend links hosted shared freestanding and scripted ARM artifacts an
             build "missing script" host Core.Types.Dialects.Embedded "define void @_start() { ret void }" { NativeLinkOptions.Empty with LinkerScript = Some(Path.Combine(directory, "missing.ld")) } |> reject
             build "unsupported image" "x86_64-pc-windows-gnu" Core.Types.Dialects.Console "define i32 @main() { ret i32 0 }" NativeLinkOptions.Empty |> reject
             build "conflicting target" host Core.Types.Dialects.Freestanding "target triple = \"aarch64-unknown-linux-gnu\"\ndefine void @_start() { ret void }" NativeLinkOptions.Empty |> reject
-            Assert.Equal<Set<string>>(set ["opt"; "ld.lld"], Set.ofSeq launched))
+            Assert.Equal<Set<string>>(set ["opt"; "ld.lld"], Set.ofSeq launched)
+            Ok ()) |> good
     finally Directory.Delete(directory, true)
 
 let private staticSource plan = Snapshot.snapshotSource plan |> Option.defaultWith(fun () -> failwith "Expected the static source profile")
@@ -665,7 +666,8 @@ let private observeByteInitializer declaration =
         Composer.Hosting.ManagedTools.withOwner(fun owner ->
             let result=Composer.Hosting.Tool.runSynchronously owner
                            (Composer.Hosting.ToolRequest.create "opt" ["-mtriple=x86_64-unknown-linux-gnu";"-passes=no-op-module";source;"-o";bitcode]) |> good
-            Assert.Equal(0,result.ExitCode))
+            Assert.Equal(0,result.ExitCode)
+            Ok ()) |> good
         BackEnd.LLVM.EnvironmentLLVM.observe bitcode |> good
     finally Directory.Delete(directory,true)
 

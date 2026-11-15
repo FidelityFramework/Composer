@@ -7,24 +7,24 @@ open BackEnd.MCU
 
 [<EntryPoint>]
 let main args =
+    let good res = Result.defaultWith failwith res
     let project = Path.GetFullPath args.[0]
     let checkedProject = FrontEnd.ProjectLoader.load project |> function Ok p -> p | Error e -> failwith e
-    let target = Target.resolve project checkedProject.CheckResult.Graph
+    let target = Target.resolve project checkedProject.CheckResult.Graph |> good
     let elfPath = Path.Combine(checkedProject.Options.ProjectDirectory, "targets", checkedProject.Options.OutputName.Value)
     let elf, image = File.ReadAllBytes elfPath, File.ReadAllBytes(Path.ChangeExtension(elfPath, "bin"))
-    let table = File.ReadAllText(Path.ChangeExtension(elfPath, "symbols.txt")) |> Image.symbols
+    let table = File.ReadAllText(Path.ChangeExtension(elfPath, "symbols.txt")) |> Image.symbols |> good
     let mutable passed = 0
     let succeeds name f = f (); passed <- passed + 1; printfn "PASS %s" name
     let rejects name fragment f =
-        let failure = try f (); None with ex -> Some ex.Message
-        match failure with
-        | Some message when message.Contains(fragment: string) -> passed <- passed + 1; printfn "PASS %s" name
-        | _ -> failwithf "%s expected '%s', got %A" name fragment failure
+        match f () with
+        | Error (message: string) when message.Contains(fragment: string) -> passed <- passed + 1; printfn "PASS %s" name
+        | other -> failwithf "%s expected '%s', got %A" name fragment other
     let changed offset value =
         let bytes = Array.copy image
         BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(offset,4),value)
         bytes
-    succeeds "valid real image" (fun () -> Image.verify target elf image table)
+    succeeds "valid real image" (fun () -> Image.verify target elf image table |> good)
     rejects "truncated vectors" "extent" (fun () -> Image.verify target elf image.[0..31] table)
     rejects "flash overflow" "extent" (fun () -> Image.verify {target with Flash = { target.Flash with Capacity = 16L }} elf image table)
     rejects "wrong MSP" "MSP" (fun () -> Image.verify target elf (changed 0 0x2007fffcu) table)
@@ -45,11 +45,12 @@ let main args =
     Directory.CreateDirectory temporary |> ignore
     try
         let tiny = { target with Image = { target.Image with StackBytes = int target.Ram.Capacity - 8 } }
-        Layout.generate tiny temporary
+        Layout.generate tiny temporary |> good
+        let tools = Composer.Hosting.ManagedTools.create()
         rejects "linker data/stack collision" "Data/stack collision" (fun () ->
-            Tools.run "ld.lld" ["--static";"--entry="+target.Image.EntrySymbol;"-T";Path.Combine(temporary,"memory.ld");
-                               Path.Combine(Path.GetDirectoryName(elfPath),"boot/startup.o");Path.ChangeExtension(elfPath,"o");
-                               "-o";Path.Combine(temporary,"must-not-deploy.elf")] None |> ignore)
+            Tools.run tools "ld.lld" ["--static";"--entry="+target.Image.EntrySymbol;"-T";Path.Combine(temporary,"memory.ld");
+                                      Path.Combine(Path.GetDirectoryName(elfPath),"boot/startup.o");Path.ChangeExtension(elfPath,"o");
+                                      "-o";Path.Combine(temporary,"must-not-deploy.elf")] None)
         let unsupported = Path.Combine(temporary, "heap.ll")
         File.WriteAllText(unsupported, String.concat "\n" [
             "target triple = \"thumbv8m.main-none-eabi\""
@@ -61,7 +62,7 @@ let main args =
             "}" ])
         let output = Path.Combine(temporary,"unsupported.elf")
         let ctx: Core.Types.Pipeline.BackEndContext = {
-            NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent()
+            NativeTools = tools; Timing = Core.Timing.silent()
             OutputPath = output; IntermediatesDir = None
             TargetTripleOverride = Some "thumbv8m.main-none-eabi"; TargetPointerBits = Some 32; TargetCpu = Some "cortex-m33"
             PlatformOS = None; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Bare
@@ -71,7 +72,7 @@ let main args =
         }
         let evidence = Path.ChangeExtension(output,"build-evidence.json")
         File.WriteAllText(evidence,"old build must be invalidated")
-        rejects "allocator import cannot enter firmware" "undefined symbol: malloc" (fun () -> Image.build unsupported ctx target |> ignore)
+        rejects "allocator import cannot enter firmware" "undefined symbol: malloc" (fun () -> Image.build unsupported ctx target)
         succeeds "failed image has no deployment evidence" (fun () -> if File.Exists evidence then failwith "Stale evidence survived failure")
     finally Directory.Delete(temporary,true)
     printfn "%d MCU checks passed; no probe opened or firmware downloaded" passed

@@ -25,8 +25,10 @@ module BackEnd.MCU.XtensaLayout
 open System.IO
 open Core.Types.Pipeline
 
-let origin (space: BAREWire.Platform.MemorySpace) =
-    space.Base |> Option.defaultWith (fun () -> failwith ("No base for " + space.Name))
+let origin (space: BAREWire.Platform.MemorySpace) : Result<int64, string> =
+    match space.Base with
+    | Some b -> Ok b
+    | None -> Error ("No base for " + space.Name)
 
 /// The instruction and data windows this image may use, after partitioning the
 /// shared bank. Computed once so the script and the image verifier agree.
@@ -42,56 +44,55 @@ type Windows = {
 }
 
 /// Partition the shared bank and check every premise the split relies on.
-let windows (target: XtensaTarget) : Windows =
+let windows (target: XtensaTarget) : Result<Windows, string> =
     let sram0, sram1, sram2 = target.Sram0, target.Sram1, target.Sram2
     let dataBase = target.Sram1DataBase
     let instructionShare = int64 target.Image.Sram1InstructionBytes
 
     if instructionShare < 0L || instructionShare > sram1.Capacity then
-        failwithf "Sram1InstructionBytes %d is outside the shared bank's %d bytes" instructionShare sram1.Capacity
-    // The ROM loader copies words, and the vector block needs a 1024-byte
-    // boundary inside the instruction window.
-    if instructionShare % int64 target.Image.VectorAlignment <> 0L then
-        failwithf "Sram1InstructionBytes %d must be a multiple of the %d-byte vector alignment so the data side starts aligned"
-            instructionShare target.Image.VectorAlignment
-    // SRAM0 must abut SRAM1 on the instruction bus for one region to cover both.
-    if origin sram0 + sram0.Capacity <> origin sram1 then
-        failwithf "%s does not abut %s on the instruction bus" sram0.Name sram1.Name
-    // The data share must abut SRAM2 on the data bus for the same reason.
-    if dataBase + sram1.Capacity <> origin sram2 then
-        failwithf "%s's data-bus window does not abut %s" sram1.Name sram2.Name
-    // The data window ends where the ROM loader's own memory and the cache's
-    // begin, not where the silicon does. What lies above the limit is not
-    // the image's to use, however much of it the part has.
-    let dramOrigin = dataBase + instructionShare
-    if target.DataLimit <= dramOrigin then
-        failwithf "DataLimit 0x%X leaves no data window: the data side of the shared bank starts at 0x%X"
-            target.DataLimit dramOrigin
-    if target.DataLimit > origin sram2 + sram2.Capacity then
-        failwithf "DataLimit 0x%X lies beyond the data-bus SRAM" target.DataLimit
+        Error (sprintf "Sram1InstructionBytes %d is outside the shared bank's %d bytes" instructionShare sram1.Capacity)
+    elif instructionShare % int64 target.Image.VectorAlignment <> 0L then
+        Error (sprintf "Sram1InstructionBytes %d must be a multiple of the %d-byte vector alignment so the data side starts aligned"
+            instructionShare target.Image.VectorAlignment)
+    else
+        origin sram0
+        |> Result.bind (fun sram0Origin ->
+        origin sram1
+        |> Result.bind (fun sram1Origin ->
+        origin sram2
+        |> Result.bind (fun sram2Origin ->
+            if sram0Origin + sram0.Capacity <> sram1Origin then
+                Error (sprintf "%s does not abut %s on the instruction bus" sram0.Name sram1.Name)
+            elif dataBase + sram1.Capacity <> sram2Origin then
+                Error (sprintf "%s's data-bus window does not abut %s" sram1.Name sram2.Name)
+            else
+                let dramOrigin = dataBase + instructionShare
+                if target.DataLimit <= dramOrigin then
+                    Error (sprintf "DataLimit 0x%X leaves no data window: the data side of the shared bank starts at 0x%X"
+                        target.DataLimit dramOrigin)
+                elif target.DataLimit > sram2Origin + sram2.Capacity then
+                    Error (sprintf "DataLimit 0x%X lies beyond the data-bus SRAM" target.DataLimit)
+                else
+                    Ok { IramOrigin = sram0Origin
+                         IramBytes = sram0.Capacity + instructionShare
+                         DramOrigin = dramOrigin
+                         DramBytes = target.DataLimit - dramOrigin })))
 
-    { IramOrigin = origin sram0
-      IramBytes = sram0.Capacity + instructionShare
-      DramOrigin = dramOrigin
-      DramBytes = target.DataLimit - dramOrigin }
-
-let generate (target: XtensaTarget) destination =
+let generate (target: XtensaTarget) destination : Result<Windows, string> =
     Directory.CreateDirectory destination |> ignore
-    let w = windows target
-    let image = target.Image
-    let stackTop = w.DramOrigin + w.DramBytes
-    let stackBottom = stackTop - int64 image.StackBytes
-    if image.StackBytes <= 0 || int64 image.StackBytes >= w.DramBytes || image.StackBytes % 16 <> 0 then
-        failwith "Invalid Xtensa stack reservation; the call ABI requires 16-byte stack alignment"
-
-    // The offset of the data window inside the shared bank, used by the script's
-    // non-overlap assertion. Expressed as an instruction-bus address so the two
-    // views can be compared in one arithmetic domain.
-    let sharedBankInstructionBase = origin target.Sram1
-    let dataShareAsInstructionAddress = sharedBankInstructionBase + int64 image.Sram1InstructionBytes
-
-    let script =
-        sprintf """/* Generated by Composer from BAREWire declarations; do not edit.
+    windows target
+    |> Result.bind (fun w ->
+        let image = target.Image
+        let stackTop = w.DramOrigin + w.DramBytes
+        let stackBottom = stackTop - int64 image.StackBytes
+        if image.StackBytes <= 0 || int64 image.StackBytes >= w.DramBytes || image.StackBytes % 16 <> 0 then
+            Error "Invalid Xtensa stack reservation; the call ABI requires 16-byte stack alignment"
+        else
+            origin target.Sram1
+            |> Result.map (fun sharedBankInstructionBase ->
+                let dataShareAsInstructionAddress = sharedBankInstructionBase + int64 image.Sram1InstructionBytes
+                let script =
+                    sprintf """/* Generated by Composer from BAREWire declarations; do not edit.
  *
  * All-SRAM image. The Espressif mask ROM loads each segment to its address and
  * jumps to %s, so there is no load-address/virtual-address split and no
@@ -161,29 +162,28 @@ ASSERT(__iram_end <= ORIGIN(IRAM) + LENGTH(IRAM), "IRAM overflow")
 ASSERT(__iram_end <= __shared_bank_data_split,
        "IRAM use crosses into the data side of the shared SRAM bank")
 """
-            image.EntrySymbol image.Sram1InstructionBytes image.EntrySymbol
-            w.IramOrigin w.IramBytes w.DramOrigin w.DramBytes
-            stackTop stackBottom
-            sharedBankInstructionBase dataShareAsInstructionAddress
-            image.VectorAlignment image.VectorAlignment
-            image.StackBytes
-            target.Vectors.Layout.Size image.VectorAlignment
+                        image.EntrySymbol image.Sram1InstructionBytes image.EntrySymbol
+                        w.IramOrigin w.IramBytes w.DramOrigin w.DramBytes
+                        stackTop stackBottom
+                        sharedBankInstructionBase dataShareAsInstructionAddress
+                        image.VectorAlignment image.VectorAlignment
+                        image.StackBytes
+                        target.Vectors.Layout.Size image.VectorAlignment
 
-    File.WriteAllText(Path.Combine(destination, "memory.ld"), script)
-    // Startup assembly reads these rather than hardcoding the same numbers.
-    File.WriteAllText(
-        Path.Combine(destination, "layout.inc"),
-        sprintf ".set VECTOR_BYTES, %d\n.set VECTOR_ALIGNMENT, %d\n.set STACK_BYTES, %d\n"
-            target.Vectors.Layout.Size image.VectorAlignment image.StackBytes)
-    Tools.writeJson (Path.Combine(destination, "layout.json"))
-        (Core.JsonEncoding.object [
-            "platform", Core.JsonEncoding.text target.PlatformId
-            "iramOrigin", Core.JsonEncoding.int64 w.IramOrigin; "iramBytes", Core.JsonEncoding.int64 w.IramBytes
-            "dramOrigin", Core.JsonEncoding.int64 w.DramOrigin; "dramBytes", Core.JsonEncoding.int64 w.DramBytes
-            "sharedBankInstructionBytes", Core.JsonEncoding.integer image.Sram1InstructionBytes
-            "sharedBankCapacity", Core.JsonEncoding.int64 target.Sram1.Capacity
-            "stackBottom", Core.JsonEncoding.int64 stackBottom; "stackTop", Core.JsonEncoding.int64 stackTop
-            "vectorBytes", Core.JsonEncoding.integer target.Vectors.Layout.Size
-            "vectorAlignment", Core.JsonEncoding.integer image.VectorAlignment
-            "dataCopiedByRomLoader", Core.JsonEncoding.boolean true ])
-    w
+                File.WriteAllText(Path.Combine(destination, "memory.ld"), script)
+                File.WriteAllText(
+                    Path.Combine(destination, "layout.inc"),
+                    sprintf ".set VECTOR_BYTES, %d\n.set VECTOR_ALIGNMENT, %d\n.set STACK_BYTES, %d\n"
+                        target.Vectors.Layout.Size image.VectorAlignment image.StackBytes)
+                Tools.writeJson (Path.Combine(destination, "layout.json"))
+                    (Core.JsonEncoding.object [
+                        "platform", Core.JsonEncoding.text target.PlatformId
+                        "iramOrigin", Core.JsonEncoding.int64 w.IramOrigin; "iramBytes", Core.JsonEncoding.int64 w.IramBytes
+                        "dramOrigin", Core.JsonEncoding.int64 w.DramOrigin; "dramBytes", Core.JsonEncoding.int64 w.DramBytes
+                        "sharedBankInstructionBytes", Core.JsonEncoding.integer image.Sram1InstructionBytes
+                        "sharedBankCapacity", Core.JsonEncoding.int64 target.Sram1.Capacity
+                        "stackBottom", Core.JsonEncoding.int64 stackBottom; "stackTop", Core.JsonEncoding.int64 stackTop
+                        "vectorBytes", Core.JsonEncoding.integer target.Vectors.Layout.Size
+                        "vectorAlignment", Core.JsonEncoding.integer image.VectorAlignment
+                        "dataCopiedByRomLoader", Core.JsonEncoding.boolean true ])
+                w))

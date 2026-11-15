@@ -230,7 +230,8 @@ let private withImmutableObject length (text: string) change action =
                                (Composer.Hosting.ToolRequest.create "opt" ["-S";bitcode;"-o";"-"]) |> succeed
                 Assert.Equal(0,observed.ExitCode)
                 observed.StandardOutput
-            action result image)
+            action result image
+            Ok ()) |> succeed
     finally Directory.Delete(directory,true)
 
 let private emptyImmutable = "@owned_empty = private constant [0 x i1] zeroinitializer, align 1\ndefine i32 @main() { ret i32 0 }\n"

@@ -30,12 +30,14 @@ type CancellationTarget(entered: TaskCompletionSource<JsonValue>, cancelled: Tas
     }
 
 let run () =
-    let formatter = FidelityJsonFormatter() :> IJsonRpcMessageFormatter
-    let decode text = formatter.Deserialize(ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(text: string)))
-    let encode message =
+    let rawFormatter = FidelityJsonFormatter()
+    let tryDecode text = rawFormatter.TryDeserialize(ReadOnlySequence<byte>(Encoding.UTF8.GetBytes(text: string)))
+    let decode text = tryDecode text |> Result.defaultWith failwith
+    let tryEncode message =
         let writer = ArrayBufferWriter<byte>()
-        formatter.Serialize(writer, message)
-        Encoding.UTF8.GetString(writer.WrittenSpan) |> J.parse
+        rawFormatter.TrySerialize(writer, message)
+        |> Result.map (fun () -> Encoding.UTF8.GetString(writer.WrittenSpan) |> J.parse)
+    let encode message = tryEncode message |> Result.defaultWith failwith
     for id in ["9007199254740993"; "9223372036854775807"; "-9223372036854775808"; "\"a\\\"b\""; "null"] do
         let request = decode ($"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"initialize\",\"params\":{{\"rootUri\":null}}}}") :?> JsonRpcRequest
         check (not request.IsNotification) "An explicit request id became a notification."
@@ -55,13 +57,9 @@ let run () =
         "{\"jsonrpc\":\"2.0\",\"id\":9223372036854775808,\"method\":\"initialize\"}"
         "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":false}"
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null,\"error\":{\"code\":-1,\"message\":\"bad\"}}" ] do
-        let mutable refused = false
-        try decode malformed |> ignore with _ -> refused <- true
-        check refused "Malformed JSON-RPC input was accepted."
-    let mutable reflected = false
-    try encode (JsonRpcResult(RequestId = RequestId(1L), Result = box {| hidden = "not a wire schema" |})) |> ignore
-    with _ -> reflected <- true
-    check reflected "An arbitrary CLR object crossed the explicit JSON boundary."
+        check (Result.isError (tryDecode malformed)) "Malformed JSON-RPC input was accepted."
+    check (Result.isError (tryEncode (JsonRpcResult(RequestId = RequestId(1L), Result = box {| hidden = "not a wire schema" |}))))
+        "An arbitrary CLR object crossed the explicit JSON boundary."
 
     // The actual transport must still deliver $/cancelRequest to the exact
     // running request. A local cancelled wait alone cannot satisfy this check.

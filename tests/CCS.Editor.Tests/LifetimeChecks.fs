@@ -10,6 +10,7 @@ let private check condition message = if not condition then failwith message
 let private signal<'T> () = TaskCompletionSource<'T>(TaskCreationOptions.RunContinuationsAsynchronously)
 let private wait (work: Task<'T>) = work.WaitAsync(TimeSpan.FromSeconds 15.).GetAwaiter().GetResult()
 let private join (work: Task) = work.WaitAsync(TimeSpan.FromSeconds 15.).GetAwaiter().GetResult()
+let private own (owner: ProofTaskOwnership) start = owner.Own start |> Result.defaultWith failwith
 
 let private cacheInvalidationJoins () =
     let owner = ProofTaskOwnership()
@@ -19,7 +20,7 @@ let private cacheInvalidationJoins () =
     use registration = source.Token.Register(fun () ->
         callbackEntered.TrySetResult () |> ignore
         wait callbackRelease.Task)
-    let work: Task<int> = owner.Own(fun () -> task {
+    let work: Task<int> = own owner (fun () -> task {
         entered.TrySetResult () |> ignore
         do! release.Task
         return 42
@@ -34,10 +35,7 @@ let private cacheInvalidationJoins () =
         wait callbackEntered.Task
         check cache.IsEmpty "Regression must clear the query cache."
         check (not retired.IsCompleted && not closing.IsCompleted) "Cache invalidation forgot an owned proof or callback."
-        let mutable refused = false
-        try owner.Own(fun () -> Task.FromResult 0) |> ignore
-        with :? InvalidOperationException -> refused <- true
-        check refused "Close must seal proof admission."
+        check (Result.isError (owner.Own(fun () -> Task.FromResult 0))) "Close must seal proof admission."
         release.TrySetResult () |> ignore
         check (wait work = 42) "Invalidation replaced the physical task's result."
         check (not closing.IsCompleted) "Proof completion forgot a held cancellation callback."
@@ -51,16 +49,16 @@ let private replacementAndCancellation () =
     let owner = ProofTaskOwnership()
     let previous = new CancellationTokenSource()
     let oldRelease, newRelease = signal<unit> (), signal<unit> ()
-    let oldWork = owner.Own(fun () -> oldRelease.Task)
+    let oldWork = own owner (fun () -> oldRelease.Task)
     let retired = owner.Retire previous
-    let current = owner.Own(fun () -> newRelease.Task)
+    let current = own owner (fun () -> newRelease.Task)
     try
         oldRelease.TrySetResult () |> ignore
         wait retired
         check (not current.IsCompleted) "Retiring one generation should not complete the next generation's work."
         let cancelled = new CancellationTokenSource()
         cancelled.Cancel()
-        let cancelledWork = owner.Own(fun () -> Task.FromCanceled<int>(cancelled.Token))
+        let cancelledWork = own owner (fun () -> Task.FromCanceled<int>(cancelled.Token))
         let mutable observed = false
         try wait cancelledWork |> ignore
         with :? OperationCanceledException -> observed <- true
@@ -79,7 +77,7 @@ let private retiredFaultRemainsVisible () =
     let source = new CancellationTokenSource()
     let release = signal<unit> ()
     let original = InvalidOperationException("held retired proof fault")
-    let work: Task<int> = owner.Own(fun () -> task {
+    let work: Task<int> = own owner (fun () -> task {
         do! release.Task
         return raise original
     })
@@ -114,7 +112,7 @@ let faultClassificationChecks () =
     let failures = ResizeArray<string>()
     let run name factory original expectedCancellation =
         let owner = ProofTaskOwnership()
-        let work: Task<int> = owner.Own factory
+        let work: Task<int> = own owner factory
         owner.Seal()
         let observed = outcome work
         let closed = outcome (owner.JoinAsync())
@@ -147,7 +145,7 @@ let faultClassificationChecks () =
     let owner = ProofTaskOwnership()
     let held = signal<int> ()
     let original = OperationCanceledException("retired faulted task remains owned")
-    let work = owner.Own(fun () -> held.Task)
+    let work = own owner (fun () -> held.Task)
     let retired = owner.Retire(new CancellationTokenSource())
     owner.Seal()
     let closing = owner.JoinAsync()

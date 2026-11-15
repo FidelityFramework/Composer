@@ -235,7 +235,7 @@ let private setupContext (options: CompilationOptions) (project: ProjectCheckRes
 
 let private backendContextWithCore tools timing (options: CompilationOptions) (project: ProjectCheckResult) (ctx: CompilationContext) externLibraries
         (declaredCore: Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.DeclaredCore option)
-        (archives: NativeArchiveInput list) : BackEndContext =
+        (archives: NativeArchiveInput list) : Result<BackEndContext, string> =
     // Backends need disk inputs even without retained diagnostic
     // dumps. An explicit artifact root owns that working storage
     // too; this path does not enable CCS/Alex evidence emission.
@@ -245,48 +245,52 @@ let private backendContextWithCore tools timing (options: CompilationOptions) (p
                 let directory = Path.Combine(ctx.BuildDir, "work")
                 Directory.CreateDirectory directory |> ignore
                 directory))
-    {
-        NativeTools = tools
-        Timing = timing
-        OutputPath = ctx.OutputPath
-        IntermediatesDir = backendWorkDirectory
-        TargetTripleOverride = options.TargetTriple |> Option.orElseWith (fun () -> declaredCore |> Option.map (fun c -> c.Triple) |> Option.filter (fun t -> t <> ""))
-        TargetPointerBits = declaredCore |> Option.bind (fun c -> c.Widths |> List.tryFind (fun w -> w.Name = "Pointer") |> Option.map (fun w -> w.Bits))
-        TargetCpu = declaredCore |> Option.map (fun c -> c.CpuModel) |> Option.filter (fun t -> t <> "")
-        PlatformOS = declaredCore |> Option.map _.Os |> Option.filter (System.String.IsNullOrWhiteSpace >> not)
-        RuntimeModel = declaredCore |> Option.bind Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.runtimeModel
-        DeploymentMode = ctx.DeploymentMode
-        EmitIntermediateOnly = options.EmitLLVMOnly
-        ExternLibraries = externLibraries
-        NativeLink = { options.NativeLink with Archives = archives }
-        // Exactly one embedded target is resolved, chosen by the
-        // declared architecture. The two MCU image paths are
-        // siblings: Cortex-M executes from selected flash with an
-        // address-table vector, Xtensa is ROM-loaded into SRAM
-        // with a vector block of code.
-        EmbeddedTarget =
-            if ctx.TargetPlatform = Core.Types.Dialects.TargetPlatform.MCU
-               && not options.EmitLLVMOnly
-               && not (BackEnd.MCU.XtensaTarget.isXtensa declaredCore) then
-                Some (BackEnd.MCU.Target.resolve project.Options.ProjectPath project.CheckResult.Graph)
-            else None
-        XtensaTarget =
-            if ctx.TargetPlatform = Core.Types.Dialects.TargetPlatform.MCU
-               && not options.EmitLLVMOnly
-               && BackEnd.MCU.XtensaTarget.isXtensa declaredCore then
-                Some (BackEnd.MCU.XtensaTarget.resolve project.Options.ProjectPath project.CheckResult.Graph)
-            else None
-        Deploy = options.Deploy
-    }
+    let embeddedTargetResult =
+        if ctx.TargetPlatform = Core.Types.Dialects.TargetPlatform.MCU
+           && not options.EmitLLVMOnly
+           && not (BackEnd.MCU.XtensaTarget.isXtensa declaredCore) then
+            BackEnd.MCU.Target.resolve project.Options.ProjectPath project.CheckResult.Graph |> Result.map Some
+        else Ok None
+    let xtensaTargetResult =
+        if ctx.TargetPlatform = Core.Types.Dialects.TargetPlatform.MCU
+           && not options.EmitLLVMOnly
+           && BackEnd.MCU.XtensaTarget.isXtensa declaredCore then
+            BackEnd.MCU.XtensaTarget.resolve project.Options.ProjectPath project.CheckResult.Graph |> Result.map Some
+        else Ok None
+    embeddedTargetResult
+    |> Result.bind (fun embeddedTarget ->
+        xtensaTargetResult
+        |> Result.map (fun xtensaTarget ->
+            {
+                NativeTools = tools
+                Timing = timing
+                OutputPath = ctx.OutputPath
+                IntermediatesDir = backendWorkDirectory
+                TargetTripleOverride = options.TargetTriple |> Option.orElseWith (fun () -> declaredCore |> Option.map (fun c -> c.Triple) |> Option.filter (fun t -> t <> ""))
+                TargetPointerBits = declaredCore |> Option.bind (fun c -> c.Widths |> List.tryFind (fun w -> w.Name = "Pointer") |> Option.map (fun w -> w.Bits))
+                TargetCpu = declaredCore |> Option.map (fun c -> c.CpuModel) |> Option.filter (fun t -> t <> "")
+                PlatformOS = declaredCore |> Option.map _.Os |> Option.filter (System.String.IsNullOrWhiteSpace >> not)
+                RuntimeModel = declaredCore |> Option.bind Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.runtimeModel
+                DeploymentMode = ctx.DeploymentMode
+                EmitIntermediateOnly = options.EmitLLVMOnly
+                ExternLibraries = externLibraries
+                NativeLink = { options.NativeLink with Archives = archives }
+                // Exactly one embedded target is resolved, chosen by the
+                // declared architecture. The two MCU image paths are
+                // siblings: Cortex-M executes from selected flash with an
+                // address-table vector, Xtensa is ROM-loaded into SRAM
+                // with a vector block of code.
+                EmbeddedTarget = embeddedTarget
+                XtensaTarget = xtensaTarget
+                Deploy = options.Deploy
+            }))
 
 let private backendContext tools timing options (project: ProjectCheckResult) ctx externLibraries =
     let declaredCore =
         Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.resolve project.CheckResult.Graph
         |> Option.bind (fun platform -> platform.Core)
-    let archives =
-        BackEnd.LLVM.Codegen.resolveArchives project.Options.LinkedLibraries project.Options.LinkedArchives
-        |> Result.defaultWith failwith
-    backendContextWithCore tools timing options project ctx externLibraries declaredCore archives
+    BackEnd.LLVM.Codegen.resolveArchives project.Options.LinkedLibraries project.Options.LinkedArchives
+    |> Result.bind (backendContextWithCore tools timing options project ctx externLibraries declaredCore)
 
 let private compileProjectCore tools (options: CompilationOptions) : int =
     if options.Deploy && (options.EmitMLIROnly || options.EmitLLVMOnly) then
@@ -398,9 +402,9 @@ let private compileProjectCore tools (options: CompilationOptions) : int =
                         outcome.Layers @ stopped, Ok ()
                 else
                     // Phase 3+: BackEnd — the backend function runs its own pipeline
-                    let backEndCtx = backendContext tools timing options project ctx externLibraries
                     outcome.Layers,
-                    (backEnd.Compile witnessed backEndCtx
+                    (backendContext tools timing options project ctx externLibraries
+                     |> Result.bind (fun backEndCtx -> backEnd.Compile witnessed backEndCtx)
                      |> Result.bind (fun artifact ->
                         printfn ""
                         match artifact with
@@ -452,15 +456,18 @@ let private compileProjectCore tools (options: CompilationOptions) : int =
 
 /// CLI and project sessions serialize CCS process-global checking state.
 let compileProject options =
-    Composer.Hosting.ManagedTools.withOwner (fun tools ->
-        let names = Composer.Hosting.NativeToolchain.manifest |> List.map _.Name
-        match Composer.Hosting.NativeToolchain.verify tools (Composer.Hosting.NativeToolchain.configuredOverride ()) names with
-        | Error reason ->
-            eprintfn "Error: %s" reason
-            1
-        | Ok receipt ->
-            let bound = Composer.Hosting.NativeToolchain.bind receipt ignore tools
-            Clef.Compiler.CheckExecution.run defaultConfig (fun () -> compileProjectCore bound options))
+    let outcome =
+        Composer.Hosting.ManagedTools.withOwner (fun tools ->
+            let names = Composer.Hosting.NativeToolchain.manifest |> List.map _.Name
+            Composer.Hosting.NativeToolchain.verify tools (Composer.Hosting.NativeToolchain.configuredOverride ()) names
+            |> Result.map (fun receipt ->
+                let bound = Composer.Hosting.NativeToolchain.bind receipt ignore tools
+                Clef.Compiler.CheckExecution.run defaultConfig (fun () -> compileProjectCore bound options)))
+    match outcome with
+    | Ok exitCode -> exitCode
+    | Error reason ->
+        eprintfn "Error: %s" reason
+        1
 
 /// Join both owners even if either close fails. Check diagnostics remain a
 /// separate channel; only failures of physical close are combined here.
@@ -679,10 +686,13 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                             File.WriteAllText(Path.Combine(proofDirectory, "proof-reuse.json"), Core.JsonEncoding.pretty (Core.ProofReuse.reportJson reuse))
                             proofReuse <- Some reuse
                             let libraries = Set.ofList project.Options.LinkedLibraries
-                            let request: Core.IncrementalBuild.Request =
-                                { Revision = revision; SourceProof = sourceProof; Target = context.TargetPlatform; Libraries = libraries
-                                  Context = backendContextWithCore tools timing options project context libraries declaredCore (Core.ProjectInputs.archives snapshot) }
-                            return! session.BuildValidatedAsync(bound, request, (fun () -> Core.ProjectInputs.validateCurrent snapshot), cancellation)
+                            match backendContextWithCore tools timing options project context libraries declaredCore (Core.ProjectInputs.archives snapshot) with
+                            | Error reason -> return session.Reject(bound, reason)
+                            | Ok backEndCtx ->
+                                let request: Core.IncrementalBuild.Request =
+                                    { Revision = revision; SourceProof = sourceProof; Target = context.TargetPlatform; Libraries = libraries
+                                      Context = backEndCtx }
+                                return! session.BuildValidatedAsync(bound, request, (fun () -> Core.ProjectInputs.validateCurrent snapshot), cancellation)
         with
         | :? System.OperationCanceledException -> return session.Reject(ticket, "Project generation was canceled")
         | error -> return session.Reject(ticket, "Project generation refused: " + error.Message)
@@ -746,7 +756,8 @@ let deviceProject projectPath action seconds =
         eprintfn "Device commands require an MCU project; '%s' targets %s" projectPath (describeTargetPlatform project.Options.TargetPlatform)
         1
     | Ok project ->
-        let target = BackEnd.MCU.Target.resolve project.Options.ProjectPath project.CheckResult.Graph
         let output = Path.Combine(project.Options.ProjectDirectory, "targets", project.Options.OutputName |> Option.defaultValue project.Options.Name)
-        BackEnd.MCU.Probe.device action seconds target output
-        0
+        match BackEnd.MCU.Target.resolve project.Options.ProjectPath project.CheckResult.Graph
+              |> Result.bind (fun target -> BackEnd.MCU.Probe.device action seconds target output) with
+        | Ok () -> 0
+        | Error e -> eprintfn "Error: %s" e; 1

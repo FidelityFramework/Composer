@@ -63,6 +63,7 @@ define void @composer_entry() noreturn {
                 match PeArtifact.observe path with
                 | Error reason -> Assert.Contains(expected,reason)
                 | Ok _ -> failures.Add label
-            Assert.True(failures.Count=0,"Admitted PE mutations: "+String.concat "; " failures))
+            Assert.True(failures.Count=0,"Admitted PE mutations: "+String.concat "; " failures)
+            Ok ()) |> Result.defaultWith failwith
     finally
         Directory.Delete(root,true)
