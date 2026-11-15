@@ -134,6 +134,18 @@ type private Connection private (target: EmbeddedTarget, library: nativeint, ini
             | Ok () -> ()
             | Error err -> Console.Error.WriteLine("J-Link close failure during dispose: " + err)
 
+type private ResultBuilder() =
+    member _.Return(x: 'T) : Result<'T, string> = Ok x
+    member _.ReturnFrom(m: Result<'T, string>) : Result<'T, string> = m
+    member _.Bind(m: Result<'T, string>, f: 'T -> Result<'U, string>) : Result<'U, string> = Result.bind f m
+    member _.Zero() : Result<unit, string> = Ok ()
+
+let private result = ResultBuilder()
+let private ioOp (f: unit -> 'T) : Result<'T, string> =
+    try Ok (f ())
+    with
+    | :? IOException | :? UnauthorizedAccessException | :? ArgumentException | :? NotSupportedException as ex -> Error ex.Message
+
 let private readImage (probe: Connection) address size : Result<byte array, string> =
     let offsets = [ for offset in 0 .. 65536 .. size - 1 -> offset ]
     offsets
@@ -141,44 +153,63 @@ let private readImage (probe: Connection) address size : Result<byte array, stri
     |> Result.map Array.concat
 
 let private validateRecovery (target: EmbeddedTarget) : Result<unit, string> =
-    Layout.origin target.Flash
-    |> Result.bind (fun flashOrigin ->
-        let root = File.ReadAllText(Path.Combine(target.RecoveryDirectory, "manifest.json")) |> J.parse
-        if (root |> J.field "part" |> J.asText) <> target.Image.PartNumber then
-            Error "Recovery image belongs to another part"
+    result {
+        let! flashOrigin = Layout.origin target.Flash
+        let! manifestText = ioOp (fun () -> File.ReadAllText(Path.Combine(target.RecoveryDirectory, "manifest.json")))
+        let! root = J.tryParse manifestText
+        let! part = J.tryField "part" root |> Result.bind J.tryAsText
+        if part <> target.Image.PartNumber then
+            return! Error "Recovery image belongs to another part"
         else
-            let regions = root |> J.field "regions" |> J.asArray
-            let regionError =
+            let! regions = J.tryField "regions" root |> Result.bind J.tryAsArray
+            let! decodedRegions =
                 regions
-                |> List.tryPick (fun region ->
-                    let name = region |> J.field "file" |> J.asText
-                    if Path.GetFileName name <> name then Some "Invalid recovery filename"
-                    else
-                        let bytes = File.ReadAllBytes(Path.Combine(target.RecoveryDirectory, name))
-                        if bytes.Length <> (region |> J.field "bytes" |> J.asInt32) || Tools.sha256 bytes <> (region |> J.field "sha256" |> J.asText) then
-                            Some ("Invalid recovery hash/extent: " + name)
-                        else None)
-            match regionError with
-            | Some err -> Error err
-            | None ->
-                if not (regions |> List.exists (fun r -> (r |> J.field "file" |> J.asText) = "code-flash.bin" && (r |> J.field "base" |> J.asInt64) = flashOrigin && (r |> J.field "bytes" |> J.asInt64) = target.Flash.Capacity)) then
-                    Error "Recovery manifest must contain the complete original code flash"
-                else Ok ())
+                |> mapList (fun region ->
+                    result {
+                        let! name = J.tryField "file" region |> Result.bind J.tryAsText
+                        if Path.GetFileName name <> name then
+                            return! Error "Invalid recovery filename"
+                        else
+                            let! expectedBytes = J.tryField "bytes" region |> Result.bind J.tryAsInt32
+                            let! expectedSha = J.tryField "sha256" region |> Result.bind J.tryAsText
+                            let! bytes = ioOp (fun () -> File.ReadAllBytes(Path.Combine(target.RecoveryDirectory, name)))
+                            if bytes.Length <> expectedBytes || Tools.sha256 bytes <> expectedSha then
+                                return! Error ("Invalid recovery hash/extent: " + name)
+                            elif name = "code-flash.bin" then
+                                let! baseAddr = J.tryField "base" region |> Result.bind J.tryAsInt64
+                                let! expectedInt64 = J.tryField "bytes" region |> Result.bind J.tryAsInt64
+                                return Some (baseAddr, expectedInt64)
+                            else
+                                return None
+                    })
+            if not (decodedRegions |> List.exists (function Some (baseAddr, bytesLen) -> baseAddr = flashOrigin && bytesLen = target.Flash.Capacity | None -> false)) then
+                return! Error "Recovery manifest must contain the complete original code flash"
+            else
+                return ()
+    }
 
 let private currentImage (target: EmbeddedTarget) elfPath : Result<byte array * Map<string, uint32>, string> =
-    let e = File.ReadAllText(Path.ChangeExtension(elfPath, "build-evidence.json")) |> J.parse
-    if (e |> J.field "orchestrator" |> J.asText) <> "Composer" || (e |> J.field "platform" |> J.asText) <> target.PlatformId then
-        Error "Build with Composer before using this artifact"
-    else
-        let elf, binary = File.ReadAllBytes elfPath, File.ReadAllBytes(Path.ChangeExtension(elfPath, "bin"))
-        if Tools.sha256 elf <> (e |> J.field "sha256" |> J.asText) || Tools.sha256 binary <> (e |> J.field "binarySha256" |> J.asText) || binary.Length <> (e |> J.field "binaryBytes" |> J.asInt32) then
-            Error "Image changed since Composer verified it; rebuild before deployment"
+    result {
+        let! evidenceText = ioOp (fun () -> File.ReadAllText(Path.ChangeExtension(elfPath, "build-evidence.json")))
+        let! e = J.tryParse evidenceText
+        let! orchestrator = J.tryField "orchestrator" e |> Result.bind J.tryAsText
+        let! platform = J.tryField "platform" e |> Result.bind J.tryAsText
+        if orchestrator <> "Composer" || platform <> target.PlatformId then
+            return! Error "Build with Composer before using this artifact"
         else
-            File.ReadAllText(Path.ChangeExtension(elfPath, "symbols.txt"))
-            |> Image.symbols
-            |> Result.bind (fun table ->
-                Image.verify target elf binary table
-                |> Result.map (fun () -> binary, table))
+            let! elf = ioOp (fun () -> File.ReadAllBytes elfPath)
+            let! binary = ioOp (fun () -> File.ReadAllBytes(Path.ChangeExtension(elfPath, "bin")))
+            let! expectedSha = J.tryField "sha256" e |> Result.bind J.tryAsText
+            let! expectedBinSha = J.tryField "binarySha256" e |> Result.bind J.tryAsText
+            let! expectedBinBytes = J.tryField "binaryBytes" e |> Result.bind J.tryAsInt32
+            if Tools.sha256 elf <> expectedSha || Tools.sha256 binary <> expectedBinSha || binary.Length <> expectedBinBytes then
+                return! Error "Image changed since Composer verified it; rebuild before deployment"
+            else
+                let! symbolsText = ioOp (fun () -> File.ReadAllText(Path.ChangeExtension(elfPath, "symbols.txt")))
+                let! table = Image.symbols symbolsText
+                do! Image.verify target elf binary table
+                return binary, table
+    }
 
 let deploy (target: EmbeddedTarget) elfPath : Result<unit, string> =
     Target.requireProbeSupport target.Profile

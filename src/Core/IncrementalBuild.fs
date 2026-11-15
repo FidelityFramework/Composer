@@ -170,6 +170,17 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
                 current <- None
                 writeStatus ticket "failed" None reason)
         Error reason
+    let tryFail (ticket: Ticket) (reason: string) : Result<'a, string> =
+        lock gate (fun () ->
+            if isCurrent ticket then
+                consumed <- true
+                current <- None
+                try
+                    writeStatus ticket "failed" None reason
+                    Error reason
+                with error ->
+                    Error (reason + "; status persistence failed: " + error.Message)
+            else Error reason)
 
     // Called under the publication gate after selecting the current artifact.
     let withdraw (accepted: Accepted) reason =
@@ -193,6 +204,21 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
     new(directory: string, parentTools: Composer.Hosting.ToolOwner) =
         let tools = parentTools.OpenScope() |> Result.defaultWith invalidOp
         new Session(directory, tools, true, None)
+    static member Create(directory: string, parentTools: Composer.Hosting.ToolOwner) : Result<Session, string> =
+        parentTools.OpenScope()
+        |> Result.bind (fun tools ->
+            try Ok (new Session(directory, tools, true, None))
+            with error ->
+                let retireError =
+                    try
+                        tools.Seal()
+                        match Async.RunSynchronously(tools.RetireAsync(), cancellationToken = CancellationToken.None) with
+                        | Ok () -> None
+                        | Error reason -> Some reason
+                    with ex -> Some ex.Message
+                match retireError with
+                | None -> Error ("Session initialization refused: " + error.Message)
+                | Some retireMsg -> Error ("Session initialization refused: " + error.Message + "; tool scope cleanup failed: " + retireMsg))
     internal new(directory: string, launch: Process -> bool) =
         let tools, startArtifact = Composer.Hosting.ManagedTools.createWithArtifactLauncher launch
         new Session(directory, tools, true, Some startArtifact)
@@ -218,6 +244,23 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
                 writeStatus { ticket with Generation = generation; SourceVersion = sourceVersion } "failed" None reason
                 true)
 
+    member _.TryReserve(sourceVersion: string) : Result<Ticket, string> =
+        if String.IsNullOrWhiteSpace sourceVersion then Error "A source version identity is required"
+        else
+            lock gate (fun () ->
+                if disposed then Error "Build session is closing or closed"
+                else
+                    generation <- generation + 1L
+                    consumed <- false
+                    current <- None
+                    let ticket = { Session = identity; Generation = generation; SourceVersion = sourceVersion }
+                    try
+                        writeStatus ticket "pending" None ""
+                        Ok ticket
+                    with error ->
+                        consumed <- true
+                        Error ("Session reservation refused: " + error.Message))
+
     /// Call when accepting an edit, before source checking starts. An older
     /// artifact immediately ceases to represent the current source generation.
     member _.Reserve(sourceVersion: string) =
@@ -233,6 +276,7 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
 
     /// Record a source-check refusal without invoking Alex or a backend.
     member _.Reject(ticket, reason: string) = fail ticket reason
+    member _.TryReject<'a>(ticket: Ticket, reason: string) : Result<'a, string> = tryFail ticket reason
 
     /// Bind a reserved edit to the exact checked input receipt, before its one
     /// build attempt. The caller keeps the returned ticket for that attempt.

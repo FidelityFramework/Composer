@@ -39,7 +39,7 @@ type ArchiveChange = { Path: string; ExpectedSha256: string; ObservedSha256: str
 
 /// Watch only explicitly selected files, including archives inside ignored
 /// artifact directories. Events acquire bytes; timestamps grant no authority.
-let internal watchArchives snapshot changed =
+let internal watchArchives snapshot changed : Result<IDisposable, string> =
     let watchers = ResizeArray<FileSystemWatcher>()
     try
         for archive in snapshot.Archives do
@@ -58,10 +58,14 @@ let internal watchArchives snapshot changed =
             watcher.EnableRaisingEvents <- true
             // Close the capture/subscription race using the same byte owner.
             observe ()
-        { new IDisposable with member _.Dispose() = for watcher in watchers do watcher.Dispose() }
-    with _ ->
-        for watcher in watchers do watcher.Dispose()
-        reraise ()
+        Ok { new IDisposable with member _.Dispose() = for watcher in watchers do watcher.Dispose() }
+    with ex ->
+        let cleanupErrors = ResizeArray<string>()
+        for watcher in watchers do
+            try watcher.Dispose()
+            with cleanupEx -> cleanupErrors.Add cleanupEx.Message
+        let suffix = if cleanupErrors.Count = 0 then "" else "; watcher cleanup failed: " + String.concat "; " cleanupErrors
+        Error ("Archive watcher initialization refused: " + ex.Message + suffix)
 
 let capture projectPath =
     try

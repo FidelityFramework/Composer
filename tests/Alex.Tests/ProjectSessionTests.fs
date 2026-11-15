@@ -110,9 +110,11 @@ let ``selected archive byte event withdraws its generation and restoration needs
     let ticket = native.Reserve "selected-archive"
     let bound = native.BindSourceVersion(ticket, Core.ProjectInputs.identity snapshot) |> good
     let received = TaskCompletionSource<Core.ProjectInputs.ArchiveChange>(TaskCreationOptions.RunContinuationsAsynchronously)
-    use watch = Core.ProjectInputs.watchArchives snapshot (fun change ->
-        if native.InvalidateInputs(bound, Core.ProjectInputs.identity snapshot, "Selected archive input changed; reserve and build a new generation") then
-            received.TrySetResult change |> ignore)
+    use watch =
+        Core.ProjectInputs.watchArchives snapshot (fun change ->
+            if native.InvalidateInputs(bound, Core.ProjectInputs.identity snapshot, "Selected archive input changed; reserve and build a new generation") then
+                received.TrySetResult change |> ignore)
+        |> good
     File.AppendAllText(archive, "changed-archive-bytes")
     let change = received.Task.WaitAsync(TimeSpan.FromSeconds 10.) |> await
     Assert.Equal(archive, change.Path)
@@ -131,7 +133,7 @@ let ``selected archive observer ignores equal bytes timestamps and unrelated arc
     let project, archive = archiveFixture "{call_twice=\"libcall_twice.a\"}"
     let snapshot = Core.ProjectInputs.capture project |> good
     let observed = TaskCompletionSource<Core.ProjectInputs.ArchiveChange>(TaskCreationOptions.RunContinuationsAsynchronously)
-    use watch = Core.ProjectInputs.watchArchives snapshot (fun change -> observed.TrySetResult change |> ignore)
+    use watch = Core.ProjectInputs.watchArchives snapshot (fun change -> observed.TrySetResult change |> ignore) |> good
     let bytes = File.ReadAllBytes archive
     File.SetLastWriteTimeUtc(archive, File.GetLastWriteTimeUtc(archive).AddSeconds(2.))
     let replacement = Path.Combine(Path.GetDirectoryName project, "same-bytes.a")
@@ -149,7 +151,7 @@ let ``selected archive deletion produces an exact missing-byte receipt`` () =
     let project, archive = archiveFixture "{call_twice=\"libcall_twice.a\"}"
     let snapshot = Core.ProjectInputs.capture project |> good
     let observed = TaskCompletionSource<Core.ProjectInputs.ArchiveChange>(TaskCreationOptions.RunContinuationsAsynchronously)
-    use watch = Core.ProjectInputs.watchArchives snapshot (fun change -> observed.TrySetResult change |> ignore)
+    use watch = Core.ProjectInputs.watchArchives snapshot (fun change -> observed.TrySetResult change |> ignore) |> good
     File.Delete archive
     let change = observed.Task.WaitAsync(TimeSpan.FromSeconds 10.) |> await
     Assert.Equal(archive, change.Path)

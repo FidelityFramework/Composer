@@ -506,10 +506,14 @@ module internal ProjectLifetime =
 type ProjectSession internal (options: CompilationOptions, directory: string, reservationAdmitted: string -> unit,
                               tools: Composer.Hosting.ToolOwner, ownsTools: bool,
                               capture: (Result<BuildCapture, string> -> Async<unit>) option,
-                              beforeArchiveWatch: unit -> unit) =
+                              beforeArchiveWatch: unit -> unit,
+                              precreatedSession: Core.IncrementalBuild.Session option) =
     let directory = Path.GetFullPath directory
     let projectPath = Path.GetFullPath options.ProjectPath
-    let session = new Core.IncrementalBuild.Session(directory, tools)
+    let session =
+        match precreatedSession with
+        | Some existing -> existing
+        | None -> new Core.IncrementalBuild.Session(directory, tools)
     // Opened after the native session holds this directory's lease: one writer.
     let proofCache = Core.ProofReuse.Cache.Open(Path.Combine(directory, "proof-cache"))
     let mutable proofReuse: Core.ProofReuse.Report option = None
@@ -534,10 +538,10 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
     let stopArchiveWatch () =
         archiveWatch |> Option.iter _.Dispose()
         archiveWatch <- None
-    let watchArchives ticket snapshot =
+    let watchArchives ticket snapshot : Result<unit, string> =
         // Initial observation can synchronously publish to a provider whose
         // reservation owns another gate. Never publish while holding closeGate.
-        let candidate = Core.ProjectInputs.watchArchives snapshot (fun change ->
+        Core.ProjectInputs.watchArchives snapshot (fun change ->
             let revoked = lock closeGate (fun () ->
                 if closeTask.IsSome then false
                 else
@@ -545,23 +549,52 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                     let reason = sprintf "Selected archive input changed: %s (expected %s, observed %s); reserve and build a new generation" change.Path change.ExpectedSha256 observed
                     session.InvalidateInputs(ticket, Core.ProjectInputs.identity snapshot, reason))
             if revoked then inputChanged.Trigger(ticket, change))
-        lock closeGate (fun () ->
-            if closeTask.IsNone && session.IsCurrent ticket then
-                stopArchiveWatch ()
-                archiveWatch <- Some candidate
-            else candidate.Dispose())
+        |> Result.map (fun candidate ->
+            lock closeGate (fun () ->
+                if closeTask.IsNone && session.IsCurrent ticket then
+                    stopArchiveWatch ()
+                    archiveWatch <- Some candidate
+                else candidate.Dispose()))
     let observed work = Async.StartAsTask(work, cancellationToken = System.Threading.CancellationToken.None)
     let workspaceError error = sprintf "Project checking refused: %s" (describeWorkspaceError error)
 
     new(options, directory, ?capture) =
-        new ProjectSession(options, directory, ignore, Composer.Hosting.ManagedTools.create(), true, capture, ignore)
+        new ProjectSession(options, directory, ignore, Composer.Hosting.ManagedTools.create(), true, capture, ignore, None)
     new(options, directory, parentTools: Composer.Hosting.ToolOwner, ?capture) =
         let tools = parentTools.OpenScope() |> Result.defaultWith invalidOp
-        new ProjectSession(options, directory, ignore, tools, true, capture, ignore)
+        new ProjectSession(options, directory, ignore, tools, true, capture, ignore, None)
+    static member Create(options, directory, parentTools: Composer.Hosting.ToolOwner, ?capture) : Result<ProjectSession, string> =
+        parentTools.OpenScope()
+        |> Result.bind (fun tools ->
+            let retireTools () =
+                try
+                    tools.Seal()
+                    match Async.RunSynchronously(tools.RetireAsync(), cancellationToken = System.Threading.CancellationToken.None) with
+                    | Ok () -> None
+                    | Error reason -> Some reason
+                with ex -> Some ex.Message
+            try
+                let fullDir = Path.GetFullPath directory
+                let _ = Path.GetFullPath options.ProjectPath
+                match Core.IncrementalBuild.Session.Create(fullDir, tools) with
+                | Error reason ->
+                    match retireTools () with
+                    | None -> Error reason
+                    | Some retireMsg -> Error (reason + "; tool scope cleanup failed: " + retireMsg)
+                | Ok nativeSession ->
+                    try Ok (new ProjectSession(options, fullDir, ignore, tools, true, capture, ignore, Some nativeSession))
+                    with error ->
+                        match retireTools () with
+                        | None -> Error ("Project session initialization refused: " + error.Message)
+                        | Some retireMsg -> Error ("Project session initialization refused: " + error.Message + "; tool scope cleanup failed: " + retireMsg)
+            with error ->
+                match retireTools () with
+                | None -> Error ("Project session initialization refused: " + error.Message)
+                | Some retireMsg -> Error ("Project session initialization refused: " + error.Message + "; tool scope cleanup failed: " + retireMsg))
     internal new(options, directory, reservationAdmitted) =
-        new ProjectSession(options, directory, reservationAdmitted, Composer.Hosting.ManagedTools.create(), true, None, ignore)
+        new ProjectSession(options, directory, reservationAdmitted, Composer.Hosting.ManagedTools.create(), true, None, ignore, None)
     internal new(options, directory, reservationAdmitted, beforeArchiveWatch) =
-        new ProjectSession(options, directory, reservationAdmitted, Composer.Hosting.ManagedTools.create(), true, None, beforeArchiveWatch)
+        new ProjectSession(options, directory, reservationAdmitted, Composer.Hosting.ManagedTools.create(), true, None, beforeArchiveWatch, None)
 
     member _.Current = session.Current
     member _.ManifestPath = session.ManifestPath
@@ -570,6 +603,35 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
     member _.ProofReuse = proofReuse
     member _.ProofCacheDirectory = proofCache.Directory
     member _.DrainDiagnostics() : Fidelity.FSharp.Incremental.Hosting.HostDiagnostic list = workspace.DrainDiagnostics()
+
+    /// Reserve before applying an editor change. This immediately withdraws the
+    /// old executable. The label is replaced by the checked input content hash.
+    member _.ReserveResultAsync(editLabel: string) = task {
+        // One admission orders both authorities against every other reservation
+        // and close. Acknowledgement and caller notification do not hold it.
+        let admitted = lock closeGate (fun () ->
+            if System.String.IsNullOrWhiteSpace editLabel then Error "A source version identity is required"
+            elif closeTask.IsSome then Error "Project session is closing or closed"
+            else
+                stopArchiveWatch ()
+                session.TryReserve editLabel
+                |> Result.map (fun ticket -> ticket, workspace.BeginReserve()))
+        match admitted with
+        | Error reason -> return Error reason
+        | Ok(ticket, sourceAdmission) ->
+            reservationAdmitted editLabel
+            match sourceAdmission with
+            | Error error ->
+                return session.TryReject(ticket, workspaceError error)
+            | Ok reservation ->
+                let! result = reservation.ObserveAsync() |> observed
+                match result with
+                | Error error ->
+                    return session.TryReject(ticket, workspaceError error)
+                | Ok _ ->
+                    reservations[ticket] <- reservation
+                    return Ok ticket
+    }
 
     /// Reserve before applying an editor change. This immediately withdraws the
     /// old executable. The label is replaced by the checked input content hash.
@@ -616,9 +678,8 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                         | Error reason -> return Error reason
                         | Ok snapshot ->
                             beforeArchiveWatch ()
-                            watchArchives ticket snapshot
-                            match workspace.BeginDemand(reservation.Revision, Map.empty) with
-                            | Error error -> return Error(workspaceError error)
+                            match watchArchives ticket snapshot |> Result.bind (fun () -> workspace.BeginDemand(reservation.Revision, Map.empty) |> Result.mapError workspaceError) with
+                            | Error reason -> return Error reason
                             | Ok demand ->
                                 // The retained demand owns the check. Caller
                                 // cancellation detaches this wait, then releases

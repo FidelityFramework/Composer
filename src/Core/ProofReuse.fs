@@ -125,25 +125,75 @@ let private json (entry: Entry) (seal: string) =
         "invocation", J.guid entry.Invocation; "recorded", J.timestamp entry.Recorded
         "seal", J.text seal ]
 
+type private ResultBuilder() =
+    member _.Return(x: 'T) : Result<'T, string> = Ok x
+    member _.ReturnFrom(m: Result<'T, string>) : Result<'T, string> = m
+    member _.Bind(m: Result<'T, string>, f: 'T -> Result<'U, string>) : Result<'U, string> = Result.bind f m
+    member _.Zero() : Result<unit, string> = Ok ()
+
+let private result = ResultBuilder()
+let private mapList (f: 'T -> Result<'U, string>) (xs: 'T list) : Result<'U list, string> =
+    let rec loop acc = function
+        | [] -> Ok (List.rev acc)
+        | x :: rest ->
+            match f x with
+            | Ok y -> loop (y :: acc) rest
+            | Error err -> Error err
+    loop [] xs
+
 let private parse text : Result<Entry * string, string> =
-    let document = J.parse text
-    let field name = J.field name document
-    let solver = field "solver"
-    if (field "schema" |> J.asText) <> schema then Error "entry has another schema"
-    else
-        let key =
-            { Stage = field "stage" |> J.asText; Anchor = field "anchor" |> J.asText; Source = field "source" |> J.asText
-              Support = { Regions = field "support" |> J.asArray |> List.map (fun row -> (J.field "region" row |> J.asText), (J.field "canonicalProofSupportDigest" row |> J.asText)) }
-              QuerySha256 = field "querySha256" |> J.asText
-              Executable = J.field "executable" solver |> J.asText; ExecutableSha256 = J.field "sha256" solver |> J.asText
-              Arguments = J.field "arguments" solver |> J.asArray |> List.map J.asText
-              Expected = field "expected" |> J.asText }
-        let entry =
-            { Key = key; SolverVersion = J.field "version" solver |> J.asText
-              StandardOutput = field "standardOutput" |> J.asText; StandardError = field "standardError" |> J.asText
-              Invocation = field "invocation" |> J.asGuid
-              Recorded = DateTimeOffset.Parse(field "recorded" |> J.asText, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind) }
-        Ok (entry, field "seal" |> J.asText)
+    result {
+        let! document = J.tryParse text
+        let field name = J.tryField name document
+        let fieldText name = field name |> Result.bind J.tryAsText
+        let! entrySchema = fieldText "schema"
+        if entrySchema <> schema then
+            return! Error "entry has another schema"
+        else
+            let! solver = field "solver"
+            let solverText name = J.tryField name solver |> Result.bind J.tryAsText
+            let! stage = fieldText "stage"
+            let! anchor = fieldText "anchor"
+            let! source = fieldText "source"
+            let! supportRows = field "support" |> Result.bind J.tryAsArray
+            let! regions =
+                supportRows
+                |> mapList (fun row ->
+                    result {
+                        let! region = J.tryField "region" row |> Result.bind J.tryAsText
+                        let! digest = J.tryField "canonicalProofSupportDigest" row |> Result.bind J.tryAsText
+                        return region, digest
+                    })
+            let! querySha256 = fieldText "querySha256"
+            let! executable = solverText "executable"
+            let! executableSha256 = solverText "sha256"
+            let! argumentValues = J.tryField "arguments" solver |> Result.bind J.tryAsArray
+            let! arguments = argumentValues |> mapList J.tryAsText
+            let! expected = fieldText "expected"
+            let! solverVersion = solverText "version"
+            let! standardOutput = fieldText "standardOutput"
+            let! standardError = fieldText "standardError"
+            let! invocation = field "invocation" |> Result.bind J.tryAsGuid
+            let! recordedText = fieldText "recorded"
+            let! recorded =
+                match DateTimeOffset.TryParse(recordedText, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind) with
+                | true, value -> Ok value
+                | false, _ -> Error ("Invalid ISO-8601 timestamp: " + recordedText)
+            let! seal = fieldText "seal"
+            let key =
+                { Stage = stage; Anchor = anchor; Source = source
+                  Support = { Regions = regions }
+                  QuerySha256 = querySha256
+                  Executable = executable; ExecutableSha256 = executableSha256
+                  Arguments = arguments
+                  Expected = expected }
+            let entry =
+                { Key = key; SolverVersion = solverVersion
+                  StandardOutput = standardOutput; StandardError = standardError
+                  Invocation = invocation
+                  Recorded = recorded }
+            return entry, seal
+    }
 
 let private writeAtomically (path: string) (bytes: byte array) =
     let temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp"

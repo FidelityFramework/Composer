@@ -26,30 +26,52 @@ let pretty value = Json.serializePretty value
 
 /// Required fields retain the existing readers' refusal semantics. The last
 /// duplicate property has the same meaning as at the former hosted boundary.
-let field name = function
+let tryField name = function
     | JsonValue.Object fields ->
-        fields |> List.rev |> List.tryPick (fun (key, value) -> if key = name then Some value else None)
-        |> Option.defaultWith (fun () -> invalidOp ("Missing JSON field: " + name))
-    | _ -> invalidOp "Expected a JSON object."
+        match fields |> List.rev |> List.tryPick (fun (key, value) -> if key = name then Some value else None) with
+        | Some value -> Ok value
+        | None -> Error ("Missing JSON field: " + name)
+    | _ -> Error "Expected a JSON object."
 
-let asText = function
-    | JsonValue.String value -> value
-    | _ -> invalidOp "Expected a JSON string."
+let tryAsText = function
+    | JsonValue.String value -> Ok value
+    | _ -> Error "Expected a JSON string."
 
-let asInt64 value = JsonValue.tryAsInt64 value |> Option.defaultWith (fun () -> invalidOp "Expected an exact JSON int64.")
-let asInt32 value =
-    let number = asInt64 value
-    if number < -2147483648L || number > 2147483647L then invalidOp "JSON integer is outside int32."
-    int number
+let tryAsInt64 value =
+    match JsonValue.tryAsInt64 value with
+    | Some number -> Ok number
+    | None -> Error "Expected an exact JSON int64."
 
-let asBoolean = function
-    | JsonValue.Bool value -> value
-    | _ -> invalidOp "Expected a JSON boolean."
+let tryAsInt32 value =
+    tryAsInt64 value
+    |> Result.bind (fun number ->
+        if number < -2147483648L || number > 2147483647L then Error "JSON integer is outside int32."
+        else Ok (int number))
 
+let tryAsBoolean = function
+    | JsonValue.Bool value -> Ok value
+    | _ -> Error "Expected a JSON boolean."
+
+let tryAsGuid value =
+    tryAsText value
+    |> Result.bind (fun text ->
+        match System.Guid.TryParse text with
+        | true, guid -> Ok guid
+        | false, _ -> Error ("Expected a JSON GUID: " + text))
+
+let tryAsArray = function
+    | JsonValue.Array values -> Ok values
+    | _ -> Error "Expected a JSON array."
+
+let tryParse text =
+    Json.parse text
+
+let field name value = tryField name value |> Result.defaultWith invalidOp
+let asText value = tryAsText value |> Result.defaultWith invalidOp
+let asInt64 value = tryAsInt64 value |> Result.defaultWith invalidOp
+let asInt32 value = tryAsInt32 value |> Result.defaultWith invalidOp
+let asBoolean value = tryAsBoolean value |> Result.defaultWith invalidOp
 let asGuid value = value |> asText |> System.Guid.Parse
-
-let asArray = function
-    | JsonValue.Array values -> values
-    | _ -> invalidOp "Expected a JSON array."
+let asArray value = tryAsArray value |> Result.defaultWith invalidOp
 
 let parse text = Json.parseOrFail text
