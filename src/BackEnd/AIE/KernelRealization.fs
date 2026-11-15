@@ -11,13 +11,13 @@ open Core.Types.Pipeline
 /// Target payloads remain in this backend; Alex supplies only neutral frames.
 let internal formatTargetModule pointer moduleName operations =
     let rec operationText operation =
-        match containerFrame pointer operation with
+        match containerFrame pointer operation |> Result.defaultWith invalidOp with
         | Some parts -> partsText parts
         | None ->
             match operation with
             | RawMLIR text -> text
             | MmioLoad _ | MmioStore _ -> invalidOp "AIE MMIO target realization is not implemented for the selected backend"
-            | _ -> opToString pointer operation
+            | _ -> opToString pointer operation |> Result.defaultWith invalidOp
     and partsText parts =
         parts |> List.map (function
             | Text text -> text

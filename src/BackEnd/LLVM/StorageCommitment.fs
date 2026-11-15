@@ -46,7 +46,9 @@ let plan (triple: string) (globals: (string * ProgramStorageEntry) list) =
             let requests = members |> List.map (fun (symbol, entry) ->
                 ({ Name = symbol; Length = int64 entry.Bytes; Alignment = entry.Alignment }: StorageRequest)) |> List.toArray
             match WritableStorage.reserve space requests with
-            | Error findings -> failwithf "Writable reservation failed: %A" findings
+            | Error findings ->
+                let detail = findings |> Array.map (fun f -> sprintf "%s (%s): %s" f.Subject f.Kind f.Message) |> String.concat "; "
+                failwithf "Writable reservation failed: %s" detail
             | Ok reservation -> { Section = section; Reservation = reservation; Globals = members })
         |> fun plans ->
             if plans |> List.map _.Section |> List.distinct |> List.length <> plans.Length then
@@ -404,7 +406,9 @@ let verifyNative path plans =
             | None -> Error(sprintf "Missing mapped writable section %s" plan.Section)
             | Some region ->
                 WritableStorage.commit plan.Reservation plan.Section region
-                |> Result.mapError (fun findings -> sprintf "Writable region commitment failed: %A" findings))
+                |> Result.mapError (fun findings ->
+                    let detail = findings |> Array.map (fun f -> sprintf "%s (%s): %s" f.Subject f.Kind f.Message) |> String.concat "; "
+                    sprintf "Writable region commitment failed: %s" detail))
         results |> List.fold (fun accumulated result ->
             match accumulated, result with
             | Ok values, Ok value -> Ok(value :: values)

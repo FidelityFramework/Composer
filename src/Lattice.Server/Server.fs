@@ -247,13 +247,26 @@ type Server(rpc: JsonRpc, configuredProject: string) =
             try
                 match value.CloseAsync().GetAwaiter().GetResult() with
                 | Ok () -> ()
-                | Error error -> invalidOp (sprintf "Editor close failed: %A" error)
+                | Error error ->
+                    let detail =
+                        match error with
+                        | Clef.Compiler.Project.ProjectWorkspaceError.Closed -> "Closed"
+                        | Clef.Compiler.Project.ProjectWorkspaceError.Superseded -> "Superseded"
+                        | Clef.Compiler.Project.ProjectWorkspaceError.Released -> "Released"
+                        | Clef.Compiler.Project.ProjectWorkspaceError.InvalidRevision -> "InvalidRevision"
+                        | Clef.Compiler.Project.ProjectWorkspaceError.ConflictingInputs -> "ConflictingInputs"
+                        | Clef.Compiler.Project.ProjectWorkspaceError.Busy -> "Busy"
+                        | Clef.Compiler.Project.ProjectWorkspaceError.LifetimeLimitReached -> "LifetimeLimitReached"
+                        | Clef.Compiler.Project.ProjectWorkspaceError.CheckFailed reason -> sprintf "CheckFailed \"%s\"" reason
+                        | Clef.Compiler.Project.ProjectWorkspaceError.HostFailed reason -> sprintf "HostFailed \"%s\"" reason
+                    invalidOp (sprintf "Editor close failed: %s" detail)
             with error -> failure <- Some(System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture error)
             // Close has joined the checker, so withdrawn consumers cannot add
             // another diagnostic after this final drain. A closed transport
             // falls back to stderr without hiding the original close failure.
             for diagnostic in value.DrainDiagnostics() do
-                let message = sprintf "CCS attempt %A: %s: %s" diagnostic.Attempt diagnostic.Failure.Code diagnostic.Failure.Message
+                let (Fidelity.FSharp.Incremental.AttemptId attempt) = diagnostic.Attempt
+                let message = sprintf "CCS attempt AttemptId %dUL: %s: %s" attempt diagnostic.Failure.Code diagnostic.Failure.Message
                 try log message |> fun work -> work.GetAwaiter().GetResult()
                 with _ -> Console.Error.WriteLine message
             failure |> Option.iter (fun error -> error.Throw())

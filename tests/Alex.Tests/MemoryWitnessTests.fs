@@ -72,6 +72,7 @@ let ``extent witness retains the published scalar carrier and exact buffer opera
         let definition = MLIROp.FuncOp(FuncDef("extent", [Arg 0, bufferType], [result.Type],
                             output.InlineOps @ [MLIROp.FuncOp(Return [result])], FuncVisibility.Public))
         Alex.Dialects.Core.Serialize.moduleToString (Ok 64) "memory_component" [definition]
+        |> Result.defaultWith failwith
         |> Alex.Tests.Fixtures.mlirOpt ["--verify-each"] |> ignore
 
 [<Fact>]
@@ -300,7 +301,7 @@ let ``element address preserves actual descriptor offset stride index and source
     let element = SettledScalar.tryType address.Element.Value |> Fixtures.require "Missing published element"
     let operands = MLIRAccumulator.empty ()
     MLIRAccumulator.bindNode buffer (Arg 13) (TMemRef element) operands
-    MLIRAccumulator.bindNode index (Arg 19) (Alex.CodeGeneration.TypeMapping.scalarCarrierType bounds.IndexCarrier) operands
+    MLIRAccumulator.bindNode index (Arg 19) (Alex.CodeGeneration.TypeMapping.scalarCarrierType bounds.IndexCarrier |> Result.defaultWith failwith) operands
     let ctx = context graph address.Site operands
     let output = Alex.Witnesses.MemoryWitness.nanopass.Witness ctx ctx.Zipper.Focus
     let result = match output.Result with TRValue value -> value | other -> failwithf "%A" other
@@ -338,9 +339,10 @@ let ``element address preserves actual descriptor offset stride index and source
     Assert.Contains(MLIROp.IndexOp(IndexOp.IndexAdd(result.SSA,pointer,byteOffset)), output.InlineOps)
     Assert.DoesNotContain(output.InlineOps, fun operation -> match operation with MLIROp.MemRefOp(MemRefOp.Load _ | MemRefOp.Alloca _) -> true | _ -> false)
     let definition = MLIROp.FuncOp(FuncDef("element_address",
-                        [Arg 13,TMemRef element;Arg 19,Alex.CodeGeneration.TypeMapping.scalarCarrierType bounds.IndexCarrier], [TIndex],
+                        [Arg 13,TMemRef element;Arg 19,Alex.CodeGeneration.TypeMapping.scalarCarrierType bounds.IndexCarrier |> Result.defaultWith failwith], [TIndex],
                         output.InlineOps @ [MLIROp.FuncOp(Return [result])], FuncVisibility.Public))
     Alex.Dialects.Core.Serialize.moduleToString (Ok address.PointerBits) "address_component" [definition]
+    |> Result.defaultWith failwith
     |> Alex.Tests.Fixtures.mlirOpt ["--verify-each"] |> ignore
 
 [<Fact>]
@@ -381,8 +383,8 @@ let ``immutable array catalog refuses erased or altered source storage inventory
     let definitions = catalog.Units.Head.Definitions |> List.choose (fun row -> replace row.Operation |> Option.map (fun operation -> { row with Operation=operation }))
     let text =
         match witnessed.ModuleName with
-        | Some name -> Alex.Dialects.Core.Serialize.moduleToString witnessed.PointerBits name operations
-        | None -> "module {\n" + Alex.Dialects.Core.Serialize.opsToString witnessed.PointerBits operations "  " + "\n}"
+        | Some name -> Alex.Dialects.Core.Serialize.moduleToString witnessed.PointerBits name operations |> Result.defaultWith failwith
+        | None -> "module {\n" + (Alex.Dialects.Core.Serialize.opsToString witnessed.PointerBits operations "  " |> Result.defaultWith failwith) + "\n}"
     match Catalog.create catalog.Scope catalog.Activation definitions operations (Available text) witnessed.WritableStorage with
     | Result.Error reason -> Assert.Contains("immutable array inventory",reason)
     | Result.Ok _ -> failwith "Altered physical declarations retained source array authority."

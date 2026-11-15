@@ -89,25 +89,25 @@ let private retiredFaultRemainsVisible () =
     release.TrySetResult () |> ignore
     let mutable observed = false
     try wait work |> ignore
-    with error -> observed <- obj.ReferenceEquals(error, original)
+    with error -> observed <- (error = (original :> exn))
     check observed "Proof fault identity changed or disappeared."
     wait retired
     let checkFault (joined: Task) =
         let mutable reported = false
         try join joined
         with :? AggregateException as errors ->
-            reported <- errors.Flatten().InnerExceptions |> Seq.exists (fun error -> obj.ReferenceEquals(error, original))
+            reported <- errors.Flatten().InnerExceptions |> Seq.exists (fun error -> error = (original :> exn))
         check reported "Close lost a retired proof failure after joining cleanup."
     checkFault closing
     checkFault (owner.JoinAsync())
     printfn "PASS retired proof failure remains visible through repeated close joins"
 
 let faultClassificationChecks () =
-    let contains original (error: exn) =
+    let contains (original: exn) (error: exn) =
         match error with
         | :? AggregateException as errors ->
-            errors.Flatten().InnerExceptions |> Seq.exists (fun item -> obj.ReferenceEquals(item, original))
-        | _ -> obj.ReferenceEquals(error, original)
+            errors.Flatten().InnerExceptions |> Seq.exists (fun item -> item = original)
+        | _ -> error = original
     let outcome (work: Task) =
         try join work; None
         with error -> Some error

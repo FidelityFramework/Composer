@@ -115,7 +115,7 @@ let main _ = if Result.defaultValue fallback (input ()) true then 0 else 1
             match tag.Kind with
             | Fidelity.PSG.SemanticKind.DUGetTag(sourceId, _) -> sourceId
             | other -> failwithf "Expected a DU tag read, got %A" other
-        let carrier = valueTypeAt revision sourceId
+        let carrier = valueTypeAt revision sourceId |> Result.defaultWith failwith
         let witnessTag graph =
             try
                 let position = Alex.Traversal.PSGZipper.create graph tag.Id |> Option.get

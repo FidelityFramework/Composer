@@ -2,7 +2,6 @@ module WindowsEvaluationTests
 
 open System
 open System.IO
-open System.Text.Json
 open Xunit
 open Composer.Hosting
 open BackEnd.LLVM
@@ -18,7 +17,7 @@ let ``Windows array stores evaluate the RHS once before checking the destination
     try
         let profile = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../../../Fidelity.Platform/Profiles/Windows_x86_64_Console/Fidelity.Platform.fidproj"))
         let project, output = Path.Combine(root,"Program.fidproj"),Path.Combine(root,"program.exe")
-        let quote (value:string) = JsonSerializer.Serialize value
+        let quote (value:string) = Core.JsonEncoding.serialize (Core.JsonEncoding.text value)
         File.WriteAllText(project, "[package]\nname=\"Evaluation\"\n[compilation]\ntarget=\"cpu\"\n[dependencies]\nplatform={path="+quote profile+"}\n[build]\nsources=[\"Program.clef\"]\noutput_kind=\"console\"\n[link]\nlibraries=[\"kernel32\"]\narchives={kernel32="+quote archive+"}\n")
         let source =
             if failing then "module Program\nlet main () =\n    let values = [| 37 |]\n    values.[99] <- values.[98]\n    37\n"

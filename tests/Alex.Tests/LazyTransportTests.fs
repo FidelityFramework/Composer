@@ -161,7 +161,7 @@ let ``lazy dispatch preserves each arm pair and refuses an unwitnessed alternati
     let graph =
         { published with
             Emission = { published.Emission with Numeric = { numeric with IndexTransports = numeric.IndexTransports.Add(choice, transport) } } }
-    let selectorType = Alex.CodeGeneration.TypeMapping.scalarCarrierType carrier
+    let selectorType = Alex.CodeGeneration.TypeMapping.scalarCarrierType carrier |> Result.defaultWith failwith
     let accumulator = MLIRAccumulator.empty ()
     let position = Zipper.create graph choice |> require "Missing choice"
     let ctx = context graph position accumulator
@@ -239,7 +239,7 @@ let ``validated lazy code is globally observed once while formations remain loca
             let carrier = numeric.Values.TryFind node.Id |> require "Missing declared scalar result carrier"
             { WitnessOutput.empty with
                 Result = TRValue { SSA = Alex.Traversal.Values.value node.Id 0
-                                   Type = Alex.CodeGeneration.TypeMapping.scalarCarrierType carrier } }
+                                   Type = Alex.CodeGeneration.TypeMapping.scalarCarrierType carrier |> Result.defaultWith failwith } }
         else WitnessOutput.empty
     if invalidated then
         // The compiler service publishes no revision once the layout proof is removed.

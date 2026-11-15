@@ -113,7 +113,11 @@ let prepareWithViews (views: Map<NodeId,MLIRType>) (input: BackEndInput) =
                 let operand = if site = binding then initialization.Initializer else
                               match kind with SemanticKind.Set(_, value) -> value | _ -> invalidOp "Missing source assignment"
                 let expectedValue = storedValue site operand access
-                require (value = expectedValue) (sprintf "Scalar store value differs from its source operand: site %A, operand %A, actual %A, expected %A" site operand value expectedValue)
+                require (value = expectedValue)
+                    (sprintf "Scalar store value differs from its source operand: site %d, operand %d, actual %s, expected %s"
+                        (NodeId.value site) (NodeId.value operand)
+                        (Alex.Dialects.Core.Serialize.ssaToString value)
+                        (Alex.Dialects.Core.Serialize.ssaToString expectedValue))
                 if site = binding then
                     require (body |> List.findIndex ((=) (MemRefOp access)) < call) "Scalar initializer does not precede source entry"
             | _ -> invalidOp "Unsupported scalar access"

@@ -40,7 +40,7 @@ let ``Environment reservations have matching source and exported MLIR counterexa
               Statement = "individual reservation, no lifetime or aggregate claim"; Source = "test"; Refs = []; Body = body }
         let query = Clef.Compiler.Nanopass.ObligationDischarge.smtLib [source]
         let published = Clef.Compiler.Baker.Ingredients.PublishedFactRows.mapObligationInfo source
-        let mlir = Alex.Traversal.SMTTransfer.transfer [published]
+        let mlir = Alex.Traversal.SMTTransfer.transfer [published] |> Result.defaultWith failwith
         let exported = run "mlir-translate" ["--export-smtlib"] mlir
         let sourceResult = run "cvc5" ["--lang=smt2"; "--tlimit=5000"] query
         let mlirResult = run "cvc5" ["--lang=smt2"; "--tlimit=5000"] exported

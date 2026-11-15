@@ -122,12 +122,12 @@ let ``physical thunk formal uses the exact environment extent of its lazy value`
     let shape = Operands.project ctx (psg first) |> ok
     let layout = Operands.contract shape
     let contract = Clef.Compiler.PSGSaturation.SemanticGraph.LazyValues.instance graph (sourceId layout.Owner) |> Option.get
-    let actual = mapTypeAt (psg contract.Formal) ctx
+    let actual = mapTypeAt (psg contract.Formal) ctx |> ok
     Assert.Equal(Operands.environmentType shape, actual)
     match Operands.functionType shape with
     | TFunc([formal], _) -> Assert.Equal(actual, formal)
     | other -> failwithf "Expected one actual environment formal: %A" other
-    let _, parameters, body = Alex.Traversal.CallableOperands.tryThunkDeclaration ctx (psg contract.Thunk) |> Option.get
+    let _, parameters, body = Alex.Traversal.CallableOperands.thunkDeclaration ctx (psg contract.Thunk) |> ok |> Option.get
     Assert.Equal(psg contract.ThunkBody, body)
     let _, _, formal = Assert.Single parameters
     Assert.Equal(psg contract.Formal, formal)

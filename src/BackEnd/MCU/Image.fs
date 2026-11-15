@@ -50,7 +50,7 @@ let build llPath (ctx: BackEndContext) (target: EmbeddedTarget) =
         failwith "Cortex-M image target must agree with the declared triple, CPU and 32-bit pointers"
     if ctx.NativeLink <> NativeLinkOptions.Empty then failwith "The MCU image backend owns linking; remove hosted link overrides"
     if not (Set.isSubset ctx.ExternLibraries target.ProvidedLibraries) then
-        failwithf "Unprovided MCU native libraries: %A" (Set.difference ctx.ExternLibraries target.ProvidedLibraries)
+        failwithf "Unprovided MCU native libraries: [%s]" (Set.difference ctx.ExternLibraries target.ProvidedLibraries |> Set.toList |> String.concat "; ")
     Layout.generate target boot
     let text = File.ReadAllText llPath
     let signature = Regex.Match(text, @"define i32 @main\(([^)]*)\)")

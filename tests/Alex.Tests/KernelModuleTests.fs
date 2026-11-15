@@ -100,8 +100,8 @@ let private fixture expression =
 [<InlineData("removed")>]
 let ``numeric invocation authority retains exact kernel ingress payload and membership`` defect =
     let graph,_=fixture "left * right"
-    let row,ingress=graph.Edges |> List.choose (fun edge ->
-        match edge.Role with EdgeRole.KernelIngress ingress -> Some(edge,ingress) | _ -> None) |> Assert.Single
+    let rowIndex,row,ingress=graph.Edges |> List.indexed |> List.choose (fun (index,edge) ->
+        match edge.Role with EdgeRole.KernelIngress ingress -> Some(index,edge,ingress) | _ -> None) |> Assert.Single
     let receipt=graph.RangeContextFacts |> Option.defaultWith (fun () -> failwith "Kernel range issuance is absent.")
     Assert.True(Clef.Compiler.Baker.Recipes.KernelDeclarations.read graph ingress.Site = Ok ingress)
     Assert.True(Clef.Compiler.Baker.Ingredients.NumericValues.rangeContextCurrent graph receipt)
@@ -112,9 +112,9 @@ let ``numeric invocation authority retains exact kernel ingress payload and memb
             let first=ingress.Inputs.Head
             Assert.NotEqual(ValueRange.point 0I,first.Range)
             let changed={ingress with Inputs={first with Range=ValueRange.point 0I}::ingress.Inputs.Tail}
-            graph.Edges |> List.map (fun edge -> if obj.ReferenceEquals(edge,row) then {edge with Role=EdgeRole.KernelIngress changed} else edge)
+            graph.Edges |> List.mapi (fun index edge -> if index = rowIndex then {edge with Role=EdgeRole.KernelIngress changed} else edge)
         | "duplicate" -> graph.Edges @ [row]
-        | "removed" -> graph.Edges |> List.filter (fun edge -> not(obj.ReferenceEquals(edge,row)))
+        | "removed" -> graph.Edges |> List.indexed |> List.choose (fun (index,edge) -> if index <> rowIndex then Some edge else None)
         | _ -> failwith "Unknown ingress defect."
     let changed={graph with Edges=edges}
     Assert.Same(graph.Nodes,changed.Nodes)

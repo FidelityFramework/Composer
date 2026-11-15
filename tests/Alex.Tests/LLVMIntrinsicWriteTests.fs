@@ -37,7 +37,7 @@ let private declaration : Fidelity.PSG.IntrinsicWriteImport =
 
 let private input operations =
     { Operations = operations; PointerBits = Ok 64; ModuleName = Some "intrinsic_write"
-      Text = Available(moduleToString (Ok 64) "intrinsic_write" operations); WritableStorage = []; Catalog = None }
+      Text = Available(moduleToString (Ok 64) "intrinsic_write" operations |> Result.defaultWith failwith); WritableStorage = []; Catalog = None }
 
 let private declared declaration = input [MLIROp.FuncOp(IntrinsicWriteDecl declaration)]
 let private good result = Result.defaultWith failwith result
@@ -101,8 +101,8 @@ let ``Sys write cannot replace the witnessed pointer dimension`` () =
 
 [<Fact>]
 let ``typed target realization preserves the exact portable call and descriptor offset`` () =
-    let parameters = IntrinsicWriteAbi.parameters declaration |> List.mapi (fun ordinal ty -> Arg ordinal, ty)
-    let result = { SSA = Alex.Traversal.Values.value (Fixtures.psg (NodeId 10)) 0; Type = BoundaryAbi.scalarType declaration.Result }
+    let parameters = IntrinsicWriteAbi.parameters declaration |> good |> List.mapi (fun ordinal ty -> Arg ordinal, ty)
+    let result = { SSA = Alex.Traversal.Values.value (Fixtures.psg (NodeId 10)) 0; Type = BoundaryAbi.scalarType declaration.Result |> good }
     let call = MLIROp.FuncOp(FuncCall([result], declaration.Symbol, parameters |> List.map (fun (ssa, ty) -> { SSA = ssa; Type = ty })))
     let wrapper = MLIROp.FuncOp(FuncDef("invoke", parameters, [result.Type], [call; MLIROp.FuncOp(Return [result])], FuncVisibility.Public))
     let original = input [MLIROp.FuncOp(IntrinsicWriteDecl declaration); wrapper]

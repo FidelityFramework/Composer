@@ -29,15 +29,11 @@ let ``ordinary omission and callable components give exact occurrence owned argu
     let position = Zipper.create graph implementation |> require "Missing admitted lambda"
     let owners = Zipper.enclosingLambdaIds position
     let platform = (coeffects graph 64).TargetPlatform
-    let values id = Alex.Traversal.Values.valuesOf platform graph owners id
+    let values id = Alex.Traversal.Values.valuesOf platform graph owners id |> Result.defaultWith failwith
     Assert.Empty(values (formal "unused"))
     Assert.Equal<SSA list>([Arg 0; Arg 1], values (formal "callback"))
     Assert.Equal<SSA list>([Arg 2], values (formal "used"))
-    Assert.Throws<System.InvalidOperationException>(fun () ->
-        Alex.Traversal.Values.resultOf platform graph owners (formal "unused") |> ignore) |> ignore
-    Assert.Throws<System.InvalidOperationException>(fun () ->
-        Alex.Traversal.Values.resultOf platform graph owners (formal "callback") |> ignore) |> ignore
-    Assert.Throws<System.InvalidOperationException>(fun () ->
-        Alex.Traversal.Values.valuesOf platform graph [] (formal "used") |> ignore) |> ignore
-    Assert.Throws<System.InvalidOperationException>(fun () ->
-        Alex.Traversal.Values.valuesOf platform graph [otherOwner; implementation] (formal "used") |> ignore) |> ignore
+    Assert.True(Result.isError (Alex.Traversal.Values.resultOf platform graph owners (formal "unused")))
+    Assert.True(Result.isError (Alex.Traversal.Values.resultOf platform graph owners (formal "callback")))
+    Assert.True(Result.isError (Alex.Traversal.Values.valuesOf platform graph [] (formal "used")))
+    Assert.True(Result.isError (Alex.Traversal.Values.valuesOf platform graph [otherOwner; implementation] (formal "used")))

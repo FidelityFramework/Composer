@@ -3,7 +3,7 @@ module SysrootPackage
 open System
 open System.IO
 open System.Security.Cryptography
-open System.Text.Json
+open Fidelity.Data.JSON
 
 let files = [
     "usr/lib/x86_64-linux-gnu/crt1.o"
@@ -17,6 +17,30 @@ let files = [
 ]
 
 type Receipt = { Target: string; Provenance: string; Files: Map<string, string> }
+
+let private encodeReceipt (receipt: Receipt) =
+    JsonValue.Object [
+        "Target", JsonValue.String receipt.Target
+        "Provenance", JsonValue.String receipt.Provenance
+        "Files", JsonValue.Object (receipt.Files |> Map.toList |> List.map (fun (k, v) -> k, JsonValue.String v))
+    ]
+    |> Json.serialize
+
+let private decodeReceipt (text: string) : Receipt =
+    match Json.parseOrFail text with
+    | JsonValue.Object fields ->
+        let findField name =
+            fields |> List.rev |> List.tryPick (fun (k, v) -> if k = name then Some v else None)
+            |> Option.defaultWith (fun () -> failwith ("Missing receipt field: " + name))
+        let asString = function JsonValue.String s -> s | _ -> failwith "Expected JSON string in receipt."
+        let filesMap =
+            match findField "Files" with
+            | JsonValue.Object entries -> entries |> List.map (fun (k, v) -> k, asString v) |> Map.ofList
+            | _ -> failwith "Expected JSON object for Files in receipt."
+        { Target = findField "Target" |> asString
+          Provenance = findField "Provenance" |> asString
+          Files = filesMap }
+    | _ -> failwith "Expected JSON object for sysroot receipt."
 
 let private hash path =
     use input = File.OpenRead path
@@ -35,7 +59,7 @@ let private inspect directory =
         name, hash path) |> Map.ofList
 
 let verify directory =
-    let receipt = JsonSerializer.Deserialize<Receipt>(File.ReadAllText(Path.Combine(directory, "composer-sysroot.json")))
+    let receipt = decodeReceipt (File.ReadAllText(Path.Combine(directory, "composer-sysroot.json")))
     if receipt.Target <> "x86_64-unknown-linux-gnu" || inspect directory <> receipt.Files then
         failwith "Target sysroot differs from its x86-64 Linux snapshot receipt."
 
@@ -58,7 +82,7 @@ let create source destination provenance =
                 input.CopyTo target
             if inspect staging <> before || inspect source <> before then failwith "Target inputs changed during export."
             File.WriteAllText(Path.Combine(staging, "composer-sysroot.json"),
-                JsonSerializer.Serialize({ Target = "x86_64-unknown-linux-gnu"; Provenance = provenance; Files = before }))
+                encodeReceipt { Target = "x86_64-unknown-linux-gnu"; Provenance = provenance; Files = before })
             Directory.Move(staging, destination)
         finally
             if Directory.Exists staging then Directory.Delete(staging, true)

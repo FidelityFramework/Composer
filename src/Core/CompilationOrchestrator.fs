@@ -112,6 +112,33 @@ let private requireReportedDiagnostics (warnaserror: bool) (project: ProjectChec
 
 /// Explicit CPU/MCU profiles fix the backend contract before any lowering.
 /// An absent triple must not turn a selected target into the build host.
+let private describeTargetPlatform = function
+    | TargetPlatform.CPU -> "CPU"
+    | TargetPlatform.GPU -> "GPU"
+    | TargetPlatform.FPGA -> "FPGA"
+    | TargetPlatform.MCU -> "MCU"
+    | TargetPlatform.NPU -> "NPU"
+    | TargetPlatform.Library -> "Library"
+
+let private describeDialectTargetPlatform = function
+    | Core.Types.Dialects.TargetPlatform.CPU -> "CPU"
+    | Core.Types.Dialects.TargetPlatform.GPU -> "GPU"
+    | Core.Types.Dialects.TargetPlatform.FPGA -> "FPGA"
+    | Core.Types.Dialects.TargetPlatform.MCU -> "MCU"
+    | Core.Types.Dialects.TargetPlatform.NPU -> "NPU"
+    | Core.Types.Dialects.TargetPlatform.Library -> "Library"
+
+let private describeWorkspaceError = function
+    | Clef.Compiler.Project.ProjectWorkspaceError.Closed -> "Closed"
+    | Clef.Compiler.Project.ProjectWorkspaceError.Superseded -> "Superseded"
+    | Clef.Compiler.Project.ProjectWorkspaceError.Released -> "Released"
+    | Clef.Compiler.Project.ProjectWorkspaceError.InvalidRevision -> "InvalidRevision"
+    | Clef.Compiler.Project.ProjectWorkspaceError.ConflictingInputs -> "ConflictingInputs"
+    | Clef.Compiler.Project.ProjectWorkspaceError.Busy -> "Busy"
+    | Clef.Compiler.Project.ProjectWorkspaceError.LifetimeLimitReached -> "LifetimeLimitReached"
+    | Clef.Compiler.Project.ProjectWorkspaceError.CheckFailed reason -> sprintf "CheckFailed \"%s\"" reason
+    | Clef.Compiler.Project.ProjectWorkspaceError.HostFailed reason -> sprintf "HostFailed \"%s\"" reason
+
 let private requireCompatibleTarget (options: CompilationOptions) (project: ProjectCheckResult) =
     let graph = project.CheckResult.Graph
     let selected = graph.Platform |> Option.bind (fun p -> p.PlatformDescription)
@@ -120,7 +147,7 @@ let private requireCompatibleTarget (options: CompilationOptions) (project: Proj
         match selected, project.PlatformTarget with
         | Some _, Some target ->
             if target = TargetPlatform.Library || target = project.Options.TargetPlatform then Ok ()
-            else Error (sprintf "Workload backend %A disagrees with selected platform backend %A" project.Options.TargetPlatform target)
+            else Error (sprintf "Workload backend %s disagrees with selected platform backend %s" (describeTargetPlatform project.Options.TargetPlatform) (describeTargetPlatform target))
         | _ -> Ok ()
     compatibleBackend |> Result.bind (fun () ->
     match selected, requiresCore with
@@ -311,7 +338,7 @@ let private compileProjectCore tools (options: CompilationOptions) : int =
             ctx.IntermediatesDir |> Option.iter (fun directory ->
                 Core.DeviceAccessEvidence.write (Path.Combine(directory, "device-access.json")) project.CheckResult.Graph)
             if options.Deploy && ctx.TargetPlatform <> Core.Types.Dialects.TargetPlatform.MCU then
-                [], Error (sprintf "backend (%A) has no Composer-managed deployment: --deploy is implemented for MCU images only" ctx.TargetPlatform)
+                [], Error (sprintf "backend (%s) has no Composer-managed deployment: --deploy is implemented for MCU images only" (describeDialectTargetPlatform ctx.TargetPlatform))
             elif ctx.DeploymentMode = Core.Types.Dialects.DeploymentMode.Library
                  && (project.CheckResult.Graph.DeclarationRoots
                      |> List.forall (fun (_, purpose) -> purpose = Clef.Compiler.PSGSaturation.SemanticGraph.Types.DeclRoot.LibraryExport)) then
@@ -319,7 +346,7 @@ let private compileProjectCore tools (options: CompilationOptions) : int =
                     [], Error "Library source packages have no standalone physical emission or deployment"
                 else
                     printfn "Project:  %s" ctx.ProjectName
-                    printfn "Platform: %A" ctx.TargetPlatform
+                    printfn "Platform: %s" (describeDialectTargetPlatform ctx.TargetPlatform)
                     printfn "Mode:     Library (source package check)"
                     printfn "  0 errors"
                     printfn ""
@@ -330,7 +357,7 @@ let private compileProjectCore tools (options: CompilationOptions) : int =
             let backEnd = PlatformPipeline.resolveBackEnd ctx.TargetPlatform
 
             printfn "Project:  %s" ctx.ProjectName
-            printfn "Platform: %A" ctx.TargetPlatform
+            printfn "Platform: %s" (describeDialectTargetPlatform ctx.TargetPlatform)
             printfn "Backend:  %s" backEnd.Name
             printfn "Output:   %s" ctx.OutputPath
             printfn ""
@@ -517,7 +544,7 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                 archiveWatch <- Some candidate
             else candidate.Dispose())
     let observed work = Async.StartAsTask(work, cancellationToken = System.Threading.CancellationToken.None)
-    let workspaceError error = sprintf "Project checking refused: %A" error
+    let workspaceError error = sprintf "Project checking refused: %s" (describeWorkspaceError error)
 
     new(options, directory, ?capture) =
         new ProjectSession(options, directory, ignore, Composer.Hosting.ManagedTools.create(), true, capture, ignore)
@@ -716,7 +743,7 @@ let deviceProject projectPath action seconds =
     match runFrontEnd (Core.Timing.silent()) (Path.GetFullPath projectPath) |> Result.bind (requireCleanDiagnostics false) with
     | Error e -> eprintfn "%s" e; 1
     | Ok project when project.Options.TargetPlatform <> TargetPlatform.MCU ->
-        eprintfn "Device commands require an MCU project; '%s' targets %A" projectPath project.Options.TargetPlatform
+        eprintfn "Device commands require an MCU project; '%s' targets %s" projectPath (describeTargetPlatform project.Options.TargetPlatform)
         1
     | Ok project ->
         let target = BackEnd.MCU.Target.resolve project.Options.ProjectPath project.CheckResult.Graph

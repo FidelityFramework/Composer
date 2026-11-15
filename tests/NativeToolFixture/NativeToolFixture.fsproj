@@ -6,6 +6,8 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="FSharp.Core" Version="10.1.401" />
+    <ProjectReference Include="../../../Fidelity.Data/src/Fidelity.Data/Fidelity.Data.fsproj" />
+    <Compile Include="../../src/Core/JsonEncoding.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 </Project>

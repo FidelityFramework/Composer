@@ -84,6 +84,7 @@ let private recalledBoundary (call: BoundaryCall) wrongType =
 
 let private serialize operations =
     Alex.Dialects.Core.Serialize.moduleToString (Result.Ok 64) "foreign_declarations" operations
+    |> Result.defaultWith failwith
 
 [<Fact>]
 let ``foreign declarations retain their published symbols without repair attributes`` () =
@@ -98,7 +99,7 @@ let ``foreign declarations retain their published symbols without repair attribu
 let ``catalog retains published boundary signedness when portable types are identical`` () =
     let _, graph, declaration, _ = boundaryFixture ()
     let imported = Published.mapBoundaryImport declaration
-    let operation = MLIROp.FuncOp(FuncOp.BoundaryFuncDecl(imported, BoundaryAbi.parameters imported, BoundaryAbi.results imported))
+    let operation = MLIROp.FuncOp(FuncOp.BoundaryFuncDecl(imported, BoundaryAbi.parameters imported |> Result.defaultWith failwith, BoundaryAbi.results imported |> Result.defaultWith failwith))
     let text = serialize [operation]
     let scope = Alex.Correspondence.beginWholeGraphWitness graph
     let catalog =
@@ -110,9 +111,9 @@ let ``catalog retains published boundary signedness when portable types are iden
             Parameters = declaration.Parameters |> List.map (fun (formal, scalar) ->
                 formal, match scalar with BoundaryScalar.Integer(bits, sign) -> BoundaryScalar.Integer(bits, not sign) | other -> other) }
     let importedChanged = Published.mapBoundaryImport changed
-    let changedOperation = MLIROp.FuncOp(FuncOp.BoundaryFuncDecl(importedChanged, BoundaryAbi.parameters importedChanged, BoundaryAbi.results importedChanged))
-    let erased = MLIROp.FuncOp(FuncDecl(declaration.Symbol, BoundaryAbi.parameters (Published.mapBoundaryImport declaration),
-                                       BoundaryAbi.results (Published.mapBoundaryImport declaration), FuncVisibility.Private, []))
+    let changedOperation = MLIROp.FuncOp(FuncOp.BoundaryFuncDecl(importedChanged, BoundaryAbi.parameters importedChanged |> Result.defaultWith failwith, BoundaryAbi.results importedChanged |> Result.defaultWith failwith))
+    let erased = MLIROp.FuncOp(FuncDecl(declaration.Symbol, BoundaryAbi.parameters (Published.mapBoundaryImport declaration) |> Result.defaultWith failwith,
+                                       BoundaryAbi.results (Published.mapBoundaryImport declaration) |> Result.defaultWith failwith, FuncVisibility.Private, []))
     for changedOperation in [changedOperation; erased] do
         Assert.Equal(text, serialize [changedOperation])
         match Catalog.create scope Core.Types.WitnessArtifacts.TargetModuleActivation [] [changedOperation] (Available text) [] with
@@ -123,7 +124,7 @@ let ``catalog retains published boundary signedness when portable types are iden
 let ``backend without a boundary realization refuses before its implementation runs`` () =
     let _, graph, declaration, _ = boundaryFixture ()
     let imported = Published.mapBoundaryImport declaration
-    let operations = [MLIROp.FuncOp(BoundaryFuncDecl(imported, BoundaryAbi.parameters imported, BoundaryAbi.results imported))]
+    let operations = [MLIROp.FuncOp(BoundaryFuncDecl(imported, BoundaryAbi.parameters imported |> Result.defaultWith failwith, BoundaryAbi.results imported |> Result.defaultWith failwith))]
     let text = serialize operations
     // The source declares obligations, so the catalog enters the backend with their proof.
     let scope = Alex.Correspondence.beginWholeGraphWitness graph
@@ -302,7 +303,9 @@ let ``source scalar boundary traverses the complete witness registry`` () =
         result
     Assert.Equal<Val>({ SSA = positiveAtCall; Type = TInt(IntWidth 32) }, actualValues[1])
     let callResult = Assert.Single resultValues
-    let canonicalResult = Alex.Traversal.Values.resultOf coeffects.TargetPlatform graph (Zipper.enclosingLambdaIds (position graph call.Site)) (psg call.Site)
+    let canonicalResult =
+        Alex.Traversal.Values.resultOf coeffects.TargetPlatform graph (Zipper.enclosingLambdaIds (position graph call.Site)) (psg call.Site)
+        |> Result.defaultWith failwith
     Assert.Equal(canonicalResult, callResult.SSA)
     let text = serialize operations
     Alex.Tests.Fixtures.mlirOpt ["--verify-each"] text |> ignore

@@ -18,7 +18,7 @@ let private expectDiagnosticRefusal (result: Result<'a, string>) =
     | Ok _ -> failwith "The deliberately refused proof tool unexpectedly succeeded"
 let private awaitHandoff (entered: Task<BuildCapture>) (build: Task<Result<'a, string>>) =
     let first = Task.WhenAny(entered :> Task, build :> Task).WaitAsync(TimeSpan.FromSeconds 30.) |> await
-    if obj.ReferenceEquals(first, build) then
+    if first = (build :> Task) then
         match await build with
         | Error reason -> failwithf "Build refused before diagnostic handoff: %s" reason
         | Ok _ -> failwith "Build completed before diagnostic handoff"
@@ -876,7 +876,7 @@ let ``workspace construction failure joins native ownership and preserves cleanu
         let failure = Record.Exception(fun () -> constructing.WaitAsync(TimeSpan.FromSeconds 10.) |> await |> ignore)
         if failPersistence then
             let aggregate = Assert.IsType<AggregateException>(failure)
-            Assert.Contains(aggregate.InnerExceptions, fun error -> obj.ReferenceEquals(error, original))
+            Assert.Contains(aggregate.InnerExceptions, fun error -> error = (original :> exn))
             Assert.Contains(aggregate.InnerExceptions, fun error -> error :? IOException)
             Directory.Delete native.ManifestPath
         else Assert.Same(original, failure)

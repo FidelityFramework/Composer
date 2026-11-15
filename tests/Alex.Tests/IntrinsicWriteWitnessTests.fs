@@ -42,8 +42,8 @@ let ``Hello World witnesses source byte views and explicit ordered intrinsic ope
     Assert.Equal(boundary.IntrinsicWrites.Count, calls.Length)
     for results, symbol, args in calls do
         let declaration = imports |> List.find (fun declaration -> declaration.Symbol = symbol)
-        Assert.Equal<MLIRType list>(IntrinsicWriteAbi.parameters declaration, args |> List.map _.Type)
-        Assert.Equal<MLIRType list>(IntrinsicWriteAbi.results declaration, results |> List.map _.Type)
+        Assert.Equal<MLIRType list>(IntrinsicWriteAbi.parameters declaration |> Result.defaultWith failwith, args |> List.map _.Type)
+        Assert.Equal<MLIRType list>(IntrinsicWriteAbi.results declaration |> Result.defaultWith failwith, results |> List.map _.Type)
     Alex.Tests.Fixtures.mlirOpt ["--verify-each"] (Alex.Tests.Fixtures.requirePortableText witnessed.Text) |> ignore
 
 [<Fact>]
@@ -59,7 +59,7 @@ let ``intrinsic Pattern preserves distinct actuals and their canonical source me
             let ty =
                 match meetFor graph site actual with
                 | Some(meet, _) -> TInt(IntWidth meet.From)
-                | None -> BoundaryAbi.scalarType abi
+                | None -> BoundaryAbi.scalarType abi |> Result.defaultWith failwith
             MLIRAccumulator.bindNode actual supplied ty accumulator
             { SSA = supplied; Type = ty }
         let fd = seed call.Fd (Arg 11) declaration.Fd
@@ -122,14 +122,14 @@ let ``catalog rejects erased or changed intrinsic authority despite identical po
     for erase in [false; true] do
         let operations = witnessed.Operations |> List.map (function
             | MLIROp.FuncOp(IntrinsicWriteDecl declaration) ->
-                if erase then MLIROp.FuncOp(FuncDecl(declaration.Symbol, IntrinsicWriteAbi.parameters declaration,
-                                                     IntrinsicWriteAbi.results declaration, FuncVisibility.Private, []))
+                if erase then MLIROp.FuncOp(FuncDecl(declaration.Symbol, IntrinsicWriteAbi.parameters declaration |> Result.defaultWith failwith,
+                                                     IntrinsicWriteAbi.results declaration |> Result.defaultWith failwith, FuncVisibility.Private, []))
                 else MLIROp.FuncOp(IntrinsicWriteDecl { declaration with SyscallNumber = declaration.SyscallNumber + 1I })
             | other -> other)
         let text =
             match witnessed.ModuleName with
-            | Some name -> Alex.Dialects.Core.Serialize.moduleToString witnessed.PointerBits name operations
-            | None -> sprintf "module {\n%s\n}" (Alex.Dialects.Core.Serialize.opsToString witnessed.PointerBits operations "  ")
+            | Some name -> Alex.Dialects.Core.Serialize.moduleToString witnessed.PointerBits name operations |> Result.defaultWith failwith
+            | None -> sprintf "module {\n%s\n}" (Alex.Dialects.Core.Serialize.opsToString witnessed.PointerBits operations "  " |> Result.defaultWith failwith)
         Assert.Equal(witnessed.Text, Available text)
         match Catalog.create catalog.Scope catalog.Activation catalog.Units.Head.Definitions operations (Available text) witnessed.WritableStorage with
         | Result.Error reason -> Assert.Contains("source-published ABI", reason)

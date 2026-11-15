@@ -29,11 +29,11 @@ let private declaration scalar =
 
 let private input operations =
     { Operations = operations; PointerBits = Ok 64; ModuleName = Some "boundary_abi"
-      Text = Available(moduleToString (Ok 64) "boundary_abi" operations); WritableStorage = []; Catalog = None }
+      Text = Available(moduleToString (Ok 64) "boundary_abi" operations |> Result.defaultWith failwith); WritableStorage = []; Catalog = None }
 
 let private checkedInput declaration =
     let imported = Published.mapBoundaryImport declaration
-    input [MLIROp.FuncOp(BoundaryFuncDecl(imported, BoundaryAbi.parameters imported, BoundaryAbi.results imported))]
+    input [MLIROp.FuncOp(BoundaryFuncDecl(imported, BoundaryAbi.parameters imported |> Result.defaultWith failwith, BoundaryAbi.results imported |> Result.defaultWith failwith))]
 let private good value = Result.defaultWith failwith value
 
 // Shared source fixture is issued by the compiler and witnessed through the
@@ -243,10 +243,10 @@ let ``admitted signed and unsigned 32 and 64 bit carriers interoperate with C in
     let operations = contracts |> List.collect (fun (suffix, bits, signed) ->
         let scalar = BoundaryScalar.Integer(bits, signed)
         let declaration = { declaration scalar with Symbol = "external_" + suffix; Parameters = [NodeId 4, scalar; NodeId 5, scalar] }
-        let ty = BoundaryAbi.scalarType (Published.mapBoundaryScalar scalar)
+        let ty = BoundaryAbi.scalarType (Published.mapBoundaryScalar scalar) |> good
         let declaration = Published.mapBoundaryImport declaration
         let result = { SSA = V(20, 0); Type = ty }
-        [ MLIROp.FuncOp(BoundaryFuncDecl(declaration, BoundaryAbi.parameters declaration, BoundaryAbi.results declaration))
+        [ MLIROp.FuncOp(BoundaryFuncDecl(declaration, BoundaryAbi.parameters declaration |> good, BoundaryAbi.results declaration |> good))
           MLIROp.FuncOp(FuncDef("invoke_" + suffix, [Arg 0, ty; Arg 1, ty], [ty],
               [MLIROp.FuncOp(FuncCall([result], declaration.Symbol, [{ SSA = Arg 0; Type = ty }; { SSA = Arg 1; Type = ty }]))
                MLIROp.FuncOp(Return [result])], FuncVisibility.Public)) ])

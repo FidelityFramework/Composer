@@ -55,7 +55,7 @@ let ``ordered source requirement retains its diagnostic through backend realizat
     let declaration =
         MLIROp.FuncOp(FuncOp.FuncDef("requirement", [Arg 0, TInt(IntWidth 1)], [],
             output.InlineOps @ [MLIROp.FuncOp(FuncOp.Return [])], FuncVisibility.Private))
-    let text = Alex.Dialects.Core.Serialize.moduleToString (Ok 64) "requirement_component" [declaration]
+    let text = Alex.Dialects.Core.Serialize.moduleToString (Ok 64) "requirement_component" [declaration] |> Result.defaultWith failwith
     let verified = Alex.Tests.Fixtures.mlirOpt ["--verify-each"] text
     Assert.Contains("cf.assert %arg0", verified)
     let triple = "x86_64-unknown-linux-gnu"

@@ -17,8 +17,8 @@ module Zipper = Alex.Traversal.PSGZipper
 module Published = Clef.Compiler.Baker.Ingredients.PublishedFactRows
 
 let private definition name body = MLIROp.FuncOp(FuncDef(name, [], [], body @ [MLIROp.FuncOp(Return [])], FuncVisibility.Private))
-let private text ops = Alex.Generation.serialize (Ok 64) (Some "catalog") ops
 let private good result = Result.defaultWith failwith result
+let private text ops = Alex.Generation.serialize (Ok 64) (Some "catalog") ops |> good
 
 [<Fact>]
 let ``deferred portable files and layers remove only their owned prior artifacts`` () =
@@ -49,7 +49,7 @@ let ``portable container framing preserves exact text without demanding an unuse
         [ FuncOp(FuncDef("framed", [Arg 0,TInt(IntWidth 1)], [],
             [SCFOp(If(Arg 0,[FuncOp(Return [])],Some[FuncOp(Return [])],None))],FuncVisibility.Private)) ]
     let expected = "module @framing {\n  func.func @framed(%arg0: i1) -> () {\n    scf.if %arg0 {\n      func.return\n    } else {\n      func.return\n    }\n}\n}"
-    Assert.Equal(Available expected, Alex.Generation.serialize (Result.Error "unused pointer width") (Some "framing") operations)
+    Assert.Equal(Result.Ok(Available expected), Alex.Generation.serialize (Result.Error "unused pointer width") (Some "framing") operations)
     Assert.Equal(expected, BackEnd.LLVM.Lowering.renderRealizedModule (Result.Error "unused pointer width") (Some "framing") operations |> good)
 
 [<Fact>]
@@ -367,12 +367,12 @@ let ``target index spelling preserves exact source and native declared bits`` wi
     // Every index leaf is nested in a real function frame, including the high-64 controls.
     let operations = [FuncOp(FuncDef("constant", [], [ty],
                                 [ArithOp(ConstI(result.SSA, value, ty)); FuncOp(Return [result])], FuncVisibility.Public))]
-    let portable = Alex.Dialects.Core.Serialize.moduleToString (Ok width) "constant" operations
+    let portable = Alex.Dialects.Core.Serialize.moduleToString (Ok width) "constant" operations |> good
     let sourceBefore = operations
     Assert.Contains("arith.constant " + decimal + " : ", portable)
     let target = BackEnd.LLVM.Lowering.renderRealizedModule (Ok width) (Some "constant") operations |> good
     Assert.Equal<MLIROp list>(sourceBefore, operations)
-    Assert.Equal(portable, Alex.Dialects.Core.Serialize.moduleToString (Ok width) "constant" operations)
+    Assert.Equal(Result.Ok portable, Alex.Dialects.Core.Serialize.moduleToString (Ok width) "constant" operations)
     let directory = System.IO.Path.GetFullPath(System.IO.Path.Combine(__SOURCE_DIRECTORY__, "../../artifacts", "target-index-" + Guid.NewGuid().ToString("N")))
     System.IO.Directory.CreateDirectory directory |> ignore
     let mlir, llvm = System.IO.Path.Combine(directory, "input.mlir"), System.IO.Path.Combine(directory, "output.ll")
@@ -509,7 +509,7 @@ let main _ = observe (-11)
     let original = checkScalarProgram source "backend-admission.clef"
     let publication = Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.tryBoundary original |> good
     let declaration = Assert.Single publication.Imports.Values |> Published.mapBoundaryImport
-    let operation = MLIROp.FuncOp(BoundaryFuncDecl(declaration, BoundaryAbi.parameters declaration, BoundaryAbi.results declaration))
+    let operation = MLIROp.FuncOp(BoundaryFuncDecl(declaration, BoundaryAbi.parameters declaration |> good, BoundaryAbi.results declaration |> good))
     let revision = publish original
     let scope = beginWholeGraphWitness revision
     // The source declares obligations, so a catalog enters a backend with their proof.
@@ -522,8 +522,8 @@ let main _ = observe (-11)
     let changed =
         if invalidate then Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.invalidate original
         else { original with DeclarationRoots = [] }
-    let erased = MLIROp.FuncOp(FuncDecl(declaration.Symbol, BoundaryAbi.parameters declaration,
-                                       BoundaryAbi.results declaration, FuncVisibility.Private, []))
+    let erased = MLIROp.FuncOp(FuncDecl(declaration.Symbol, BoundaryAbi.parameters declaration |> good,
+                                       BoundaryAbi.results declaration |> good, FuncVisibility.Private, []))
     Assert.Equal(input.Text, text [erased])
     // The compiler service publishes no revision once source authority is lost.
     tryPublish changed |> refused "Source emission admission"

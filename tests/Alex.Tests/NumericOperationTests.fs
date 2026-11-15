@@ -30,7 +30,7 @@ let private fixture category =
 let private operands graph (operation: Fidelity.PSG.NumericOperationWitness) repeat wrong =
     let accumulator = MLIRAccumulator.empty ()
     let parameters = operation.Operands |> List.mapi (fun ordinal operand ->
-        let ty = valueTypeAt graph operand.Actual
+        let ty = valueTypeAt graph operand.Actual |> Result.defaultWith failwith
         let supplied = if wrong && ordinal = 0 then TInt(IntWidth 16) else ty
         let ssa = Arg(if repeat then 0 else ordinal)
         MLIRAccumulator.bindNode operand.Actual ssa supplied accumulator
@@ -57,7 +57,7 @@ let ``published numeric operation composes canonical adaptations and ordered act
     let accumulator, parameters = operands graph operation (category = "repeat") false
     let operations, result = run graph operation accumulator |> Result.defaultWith failwith
     let value = match result with TRValue value -> value | other -> failwithf "Missing numeric result: %A" other
-    Assert.Equal(scalarCarrierType operation.Result, value.Type)
+    Assert.Equal(scalarCarrierType operation.Result |> Result.defaultWith failwith, value.Type)
     let adapted operand fallback =
         match meetFor graph operation.Site operand with
         | Some(_, ssa) -> ssa
@@ -66,8 +66,8 @@ let ``published numeric operation composes canonical adaptations and ordered act
     let operationType = operation.OperationCarrier |> Option.bind SettledScalar.tryType |> require "Missing published operation type"
     let position = Zipper.create graph operation.Site |> require "Missing numeric operation occurrence"
     let owners = Zipper.enclosingLambdaIds position
-    let resultSSA = Alex.Traversal.Values.resultOf Alex.Target.CPU graph owners operation.Site
-    let names = Alex.Traversal.Values.valuesOf Alex.Target.CPU graph owners operation.Site
+    let resultSSA = Alex.Traversal.Values.resultOf Alex.Target.CPU graph owners operation.Site |> Result.defaultWith failwith
+    let names = Alex.Traversal.Values.valuesOf Alex.Target.CPU graph owners operation.Site |> Result.defaultWith failwith
     let exact =
         match category, expected with
         | "divide", [left; right] -> MLIROp.ArithOp(ArithOp.DivSI(resultSSA,left,right,operationType))
@@ -85,7 +85,7 @@ let ``published numeric operation composes canonical adaptations and ordered act
         Assert.Equal(32, meet.To)
         Assert.Contains(MLIROp.ArithOp(ArithOp.ExtSI(ssa,Arg 0,TInt(IntWidth 8),TInt(IntWidth 32))), operations)
     let definition = MLIROp.FuncOp(FuncOp.FuncDef("numeric_operation",parameters,[value.Type],operations @ [MLIROp.FuncOp(FuncOp.Return[value])],FuncVisibility.Private))
-    let text = Alex.Dialects.Core.Serialize.moduleToString (Result.Ok 64) "numeric_operation" [definition]
+    let text = Alex.Dialects.Core.Serialize.moduleToString (Result.Ok 64) "numeric_operation" [definition] |> Result.defaultWith failwith
     Alex.Tests.Fixtures.mlirOpt ["--verify-each"] text |> ignore
 
 [<Theory>]
@@ -109,7 +109,7 @@ let ``numeric operations refuse missing or contradictory premises without resele
             {graph with Codata=lazy {previous with Meets=previous.Meets.Remove site}}
         | _ -> graph
     // The compiler service publishes no revision from a changed graph.
-    if not (obj.ReferenceEquals(changed, graph)) then
+    if defect = "unpublished" || defect = "stale-range" || defect = "missing-meet" then
         let admission =
             if defect = "unpublished" then "Source emission admission: The current graph has no complete source witness projection."
             else "Source emission admission: The current graph differs from its source witness projection input"

@@ -67,13 +67,13 @@ module ManagedTools =
     open System.Threading
     open System.Threading.Tasks
 
-    type private Scope = { Parent: Scope option; mutable IsSealed: bool }
+    type private Scope = { Id: int64; Parent: Scope option; mutable IsSealed: bool }
 
     let rec private isSealed scope =
         scope.IsSealed || (scope.Parent |> Option.exists isSealed)
 
     let rec private belongsTo ancestor scope =
-        obj.ReferenceEquals(ancestor, scope) || (scope.Parent |> Option.exists (belongsTo ancestor))
+        ancestor.Id = scope.Id || (scope.Parent |> Option.exists (belongsTo ancestor))
 
     // Joining cleanup cannot be abandoned by the caller's ambient cancellation.
     let private join (pending: Task<'T>) =
@@ -86,8 +86,9 @@ module ManagedTools =
     let private createBoundary (terminate: Process -> unit) =
         let gate = obj()
         let children = System.Collections.Generic.Dictionary<int64, Scope * (unit -> Task<Result<unit, string>>)>()
-        let root = { Parent = None; IsSealed = false }
+        let root = { Id = 0L; Parent = None; IsSealed = false }
         let mutable nextId = 0L
+        let mutable nextScopeId = 0L
 
         let start scope (launch: Process -> bool) (request: ToolRequest) =
             let acquired = lock gate (fun () ->
@@ -194,8 +195,12 @@ module ManagedTools =
                                     request.TimeoutMilliseconds |> Option.iter deadline.CancelAfter
                                     let interrupted = TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
                                     use registration = deadline.Token.Register(fun () -> interrupted.TrySetResult() |> ignore)
-                                    let! finished = Task.WhenAny(completion :> Task, interrupted.Task :> Task)
-                                    if obj.ReferenceEquals(finished, completion) then return! completion
+                                    let! finished =
+                                        Task.WhenAny(
+                                            completion.ContinueWith((fun (_: Task<Result<ToolOutput, string>>) -> true), TaskContinuationOptions.ExecuteSynchronously),
+                                            interrupted.Task.ContinueWith((fun (_: Task<unit>) -> false), TaskContinuationOptions.ExecuteSynchronously))
+                                    let! isCompletion = finished
+                                    if isCompletion then return! completion
                                     else
                                         let! stopped = stop()
                                         return match stopped with
@@ -222,7 +227,9 @@ module ManagedTools =
             { Start = start scope (fun child -> child.Start())
               OpenScope = fun () -> lock gate (fun () ->
                   if isSealed scope then Error "Native tool owner is retiring; new scopes are refused."
-                  else Ok (owner { Parent = Some scope; IsSealed = false }))
+                  else
+                      nextScopeId <- nextScopeId + 1L
+                      Ok (owner { Id = nextScopeId; Parent = Some scope; IsSealed = false }))
               Seal = fun () -> lock gate (fun () -> scope.IsSealed <- true)
               RetireAsync = fun () -> async {
                   let stops = lock gate (fun () ->

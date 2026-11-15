@@ -474,7 +474,7 @@ let ``project close joins both owners and preserves both independent failures`` 
         let failure = Assert.ThrowsAsync<AggregateException>(fun () -> pending :> Task).WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
         Assert.Equal(2, failure.InnerExceptions.Count)
         Assert.Contains(failure.InnerExceptions, fun error -> error.Message = "source physical close failed")
-        Assert.Contains(failure.InnerExceptions, fun error -> obj.ReferenceEquals(error, nativeFailure))
+        Assert.Contains(failure.InnerExceptions, fun error -> error = (nativeFailure :> exn))
     finally
         source.TrySetResult(Ok ()) |> ignore
         native.TrySetResult() |> ignore

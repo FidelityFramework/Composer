@@ -127,7 +127,9 @@ let resolve (projectPath: string) (graph: SemanticGraph) : XtensaTarget =
         Lifecycle = { Clocks = [||]; Resets = [||]; Entry = image.EntrySymbol; Teardown = ""; Persistence = Persistence.Volatile }
     }
     let findings = Check.run memoryProjection
-    if findings.Length <> 0 then failwithf "BAREWire memory declaration: %A" findings
+    if findings.Length <> 0 then
+        let detail = findings |> Array.map (fun f -> sprintf "%s (%s): %s" f.Subject f.Kind f.Message) |> String.concat "; "
+        failwithf "BAREWire memory declaration: %s" detail
 
     let space name = spaces |> Array.tryFind (fun s -> s.Name = name) |> required ("memory space " + name)
     let sram0, sram1, sram2 = space image.Sram0Space, space image.Sram1Space, space image.Sram2Space

@@ -70,7 +70,10 @@ let private witnessWith
     | Error refusal ->
         let layers =
             if List.isEmpty refusal.Witnessed then []
-            else portableLayer "07_output.mlir" (Alex.Generation.serialize refusal.PointerBits refusal.ModuleName refusal.Witnessed)
+            else
+                match Alex.Generation.serialize refusal.PointerBits refusal.ModuleName refusal.Witnessed with
+                | Ok text -> portableLayer "07_output.mlir" text
+                | Error _ -> []
         Error { Reason = refusal.Reason; Layers = layers }
     | Ok (witnessed: Alex.Generation.Witnessed, regions, state) ->
         // Each layer has one writer. The obligation module and the backend's MLIR

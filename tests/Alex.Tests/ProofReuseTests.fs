@@ -80,7 +80,9 @@ let private recordingSolver directory =
     let host = Composer.Hosting.HostPlatform.executableName "NativeToolFixture"
     let script = Path.Combine(bin, Composer.Hosting.HostPlatform.executableName "cvc5")
     File.Copy(Path.Combine(fixture, host), script)
-    let config = System.Text.Json.JsonSerializer.Serialize({| solver = real; log = log |})
+    let config =
+        Core.JsonEncoding.object [ "solver", Core.JsonEncoding.text real; "log", Core.JsonEncoding.text log ]
+        |> Core.JsonEncoding.serialize
     File.WriteAllText(Path.Combine(bin, "solver-recording.json"), config)
     bin, log
 

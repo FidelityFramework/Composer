@@ -19,7 +19,8 @@ open Clef.Compiler.PSGSaturation.SemanticGraph.Types
 /// what Alex is given.
 let transcribe (obligation: ObligationInfo) : string =
     Alex.Traversal.SMTTransfer.transfer
-        [ Clef.Compiler.PSGSaturation.Publication.RevisionMappers.mapObligationInfo obligation ]
+        [ Clef.Compiler.Baker.Ingredients.PublishedFactRows.mapObligationInfo obligation ]
+    |> Result.defaultWith failwith
 // This file tests source/build dispatch parity, including exact frame layouts;
 // the separate continuation placement tests check the graph facts' provenance.
 let m = Dimension.ofBase { Name = "m"; Module = ["Units"] }

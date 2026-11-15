@@ -1,3 +1,8 @@
+#r "nuget: XParsec, 0.3.0"
+#load "../../Fidelity.Data/src/Fidelity.Data/JsonTypes.fs"
+#load "../../Fidelity.Data/src/Fidelity.Data/JsonParser.fs"
+#load "../../Fidelity.Data/src/Fidelity.Data/JsonSerializer.fs"
+#load "../../Fidelity.Data/src/Fidelity.Data/Json.fs"
 #load "../src/Composer.Hosting/HostPlatform.fs"
 #load "../src/Composer.Hosting/ProofTools.fs"
 
@@ -5,7 +10,7 @@ open System
 open System.IO
 open System.Diagnostics
 open System.Security.Cryptography
-open System.Text.Json
+open Fidelity.Data.JSON
 open Composer.Hosting
 
 let archiveSha256 = "88e0c12d25762ab64325dbfff209416820bb46e01b92a51fe7b60a914eb8be68"
@@ -23,6 +28,29 @@ let run executable arguments environment =
 
 type Receipt = { ArchiveSha256: string; Files: Map<string, string> }
 let receiptName = "composer-rocq.json"
+
+let private encodeReceipt (receipt: Receipt) =
+    JsonValue.Object [
+        "ArchiveSha256", JsonValue.String receipt.ArchiveSha256
+        "Files", JsonValue.Object (receipt.Files |> Map.toList |> List.map (fun (k, v) -> k, JsonValue.String v))
+    ]
+    |> Json.serialize
+
+let private decodeReceipt (text: string) : Receipt =
+    match Json.parseOrFail text with
+    | JsonValue.Object fields ->
+        let findField name =
+            fields |> List.rev |> List.tryPick (fun (k, v) -> if k = name then Some v else None)
+            |> Option.defaultWith (fun () -> failwith ("Missing receipt field: " + name))
+        let asString = function JsonValue.String s -> s | _ -> failwith "Expected JSON string in receipt."
+        let filesMap =
+            match findField "Files" with
+            | JsonValue.Object entries -> entries |> List.map (fun (k, v) -> k, asString v) |> Map.ofList
+            | _ -> failwith "Expected JSON object for Files in receipt."
+        { ArchiveSha256 = findField "ArchiveSha256" |> asString
+          Files = filesMap }
+    | _ -> failwith "Expected JSON object for Rocq receipt."
+
 let inventory root =
     Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
     |> Seq.filter (fun path -> Path.GetFileName path <> receiptName)
@@ -30,7 +58,7 @@ let inventory root =
     |> Map.ofSeq
 
 let verify root =
-    let receipt = File.ReadAllText(Path.Combine(root, receiptName)) |> JsonSerializer.Deserialize<Receipt>
+    let receipt = File.ReadAllText(Path.Combine(root, receiptName)) |> decodeReceipt
     if receipt.ArchiveSha256 <> archiveSha256 || receipt.Files <> inventory root then
         failwith "Installed Rocq package differs from its receipt; use a new directory rather than overwriting it."
     if not (receipt.Files.ContainsKey "bin/rocq.exe") then failwith "Rocq executable is missing from receipt"
@@ -68,7 +96,7 @@ try
             run extractor ["x"; archive; "-o" + stage; "bin"; "lib"; "doc/rocq-runtime"; "doc/rocq-core"; "doc/rocq-stdlib"; "-y"; "-bso0"; "-bsp0"] Map.empty
             probe stage
             let receipt = { ArchiveSha256 = archiveSha256; Files = inventory stage }
-            File.WriteAllText(Path.Combine(stage, receiptName), JsonSerializer.Serialize receipt)
+            File.WriteAllText(Path.Combine(stage, receiptName), encodeReceipt receipt)
             Directory.Move(stage, destination)
         finally
             if Directory.Exists stage then Directory.Delete(stage, true)

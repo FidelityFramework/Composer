@@ -80,6 +80,71 @@ let private sourceExtentRole (plan:Plan) =
 
 let private sameKeys (left: Map<_,_>) (right: Map<_,_>) = Set.ofSeq left.Keys = Set.ofSeq right.Keys
 
+let private describeMemRefOp = function
+    | MemRefOp.Load(r, m, _, _, _) -> sprintf "Load (%s, %s)" (Alex.Dialects.Core.Serialize.ssaToString r) (Alex.Dialects.Core.Serialize.ssaToString m)
+    | MemRefOp.Store(v, m, _, _, _) -> sprintf "Store (%s, %s)" (Alex.Dialects.Core.Serialize.ssaToString v) (Alex.Dialects.Core.Serialize.ssaToString m)
+    | MemRefOp.LoadAligned(r, m, _, _, _, a) -> sprintf "LoadAligned (%s, %s, %d)" (Alex.Dialects.Core.Serialize.ssaToString r) (Alex.Dialects.Core.Serialize.ssaToString m) a
+    | MemRefOp.StoreAligned(v, m, _, _, _, a) -> sprintf "StoreAligned (%s, %s, %d)" (Alex.Dialects.Core.Serialize.ssaToString v) (Alex.Dialects.Core.Serialize.ssaToString m) a
+    | MemRefOp.Copy(s, d, _, _) -> sprintf "Copy (%s, %s)" (Alex.Dialects.Core.Serialize.ssaToString s) (Alex.Dialects.Core.Serialize.ssaToString d)
+    | MemRefOp.Alloca(r, _, _) -> sprintf "Alloca (%s)" (Alex.Dialects.Core.Serialize.ssaToString r)
+    | MemRefOp.AllocaDynamic(r, c, _, a) -> sprintf "AllocaDynamic (%s, %s, %d)" (Alex.Dialects.Core.Serialize.ssaToString r) (Alex.Dialects.Core.Serialize.ssaToString c) a
+    | MemRefOp.Alloc(r, s, _, _) -> sprintf "Alloc (%s, %s)" (Alex.Dialects.Core.Serialize.ssaToString r) (Alex.Dialects.Core.Serialize.ssaToString s)
+    | MemRefOp.Dealloc(m, _) -> sprintf "Dealloc (%s)" (Alex.Dialects.Core.Serialize.ssaToString m)
+    | MemRefOp.AllocStatic(r, _, _) -> sprintf "AllocStatic (%s)" (Alex.Dialects.Core.Serialize.ssaToString r)
+    | MemRefOp.SubView(r, s, _, _) -> sprintf "SubView (%s, %s)" (Alex.Dialects.Core.Serialize.ssaToString r) (Alex.Dialects.Core.Serialize.ssaToString s)
+    | MemRefOp.SubViewSlice(r, s, _, _, _, _) -> sprintf "SubViewSlice (%s, %s)" (Alex.Dialects.Core.Serialize.ssaToString r) (Alex.Dialects.Core.Serialize.ssaToString s)
+    | MemRefOp.ExtractBasePtr(r, m, _) -> sprintf "ExtractBasePtr (%s, %s)" (Alex.Dialects.Core.Serialize.ssaToString r) (Alex.Dialects.Core.Serialize.ssaToString m)
+    | MemRefOp.ExtractStridedMetadata(b, _, _, _, s, _, _) -> sprintf "ExtractStridedMetadata (%s, %s)" (Alex.Dialects.Core.Serialize.ssaToString b) (Alex.Dialects.Core.Serialize.ssaToString s)
+    | MemRefOp.GetGlobal(r, name, _) -> sprintf "GetGlobal (%s, %s)" (Alex.Dialects.Core.Serialize.ssaToString r) name
+    | MemRefOp.Dim(r, m, _, _) -> sprintf "Dim (%s, %s)" (Alex.Dialects.Core.Serialize.ssaToString r) (Alex.Dialects.Core.Serialize.ssaToString m)
+    | MemRefOp.Cast(r, s, _, _) -> sprintf "Cast (%s, %s)" (Alex.Dialects.Core.Serialize.ssaToString r) (Alex.Dialects.Core.Serialize.ssaToString s)
+    | MemRefOp.ReinterpretCast(r, s, o, sz, _, _) -> sprintf "ReinterpretCast (%s, %s, %d, %d)" (Alex.Dialects.Core.Serialize.ssaToString r) (Alex.Dialects.Core.Serialize.ssaToString s) o sz
+    | MemRefOp.ReinterpretCastDynamic(r, s, o, _, _, _) -> sprintf "ReinterpretCastDynamic (%s, %s, %d)" (Alex.Dialects.Core.Serialize.ssaToString r) (Alex.Dialects.Core.Serialize.ssaToString s) o
+    | MemRefOp.View(r, s, _, _, _) -> sprintf "View (%s, %s)" (Alex.Dialects.Core.Serialize.ssaToString r) (Alex.Dialects.Core.Serialize.ssaToString s)
+
+let private describeObligationBody = function
+    | ObligationBody.Pending reasons -> sprintf "Pending [%s]" (String.concat "; " reasons)
+    | ObligationBody.StorageReservation(length, size) -> sprintf "StorageReservation (%d, %d)" length size
+    | ObligationBody.ViewContainment(view, length, size) -> sprintf "ViewContainment (%d, %d, %d)" view length size
+    | ObligationBody.NulSentinel last -> sprintf "NulSentinel %d" last
+    | ObligationBody.StaticStorageLayout _ -> "StaticStorageLayout"
+    | ObligationBody.StringBorrowBound _ -> "StringBorrowBound"
+    | ObligationBody.ProgramInitializationOrder _ -> "ProgramInitializationOrder"
+    | ObligationBody.EnvironmentStorageReservation _ -> "EnvironmentStorageReservation"
+    | ObligationBody.ContinuationLayout _ -> "ContinuationLayout"
+    | ObligationBody.ConsecutiveLayout _ -> "ConsecutiveLayout"
+    | ObligationBody.ConcatCopyBound _ -> "ConcatCopyBound"
+    | ObligationBody.CapacityPositive _ -> "CapacityPositive"
+    | ObligationBody.CapacityFits _ -> "CapacityFits"
+    | ObligationBody.InputBufferBound _ -> "InputBufferBound"
+    | ObligationBody.InputCopyBound _ -> "InputCopyBound"
+    | ObligationBody.MappedElementSpan _ -> "MappedElementSpan"
+    | ObligationBody.SpatialKernelPartition _ -> "SpatialKernelPartition"
+    | ObligationBody.FiniteLoopTrip _ -> "FiniteLoopTrip"
+    | ObligationBody.FiniteSequencePull _ -> "FiniteSequencePull"
+    | ObligationBody.AdditiveLoopInvariant _ -> "AdditiveLoopInvariant"
+    | ObligationBody.FiniteLinearRecurrence _ -> "FiniteLinearRecurrence"
+    | ObligationBody.FiniteAdditiveEffects _ -> "FiniteAdditiveEffects"
+    | ObligationBody.IntegerLiteralRange _ -> "IntegerLiteralRange"
+    | ObligationBody.IntegerRepresentationCoverage _ -> "IntegerRepresentationCoverage"
+    | ObligationBody.IntegerDivisorNonzero _ -> "IntegerDivisorNonzero"
+    | ObligationBody.IntegerShiftCount _ -> "IntegerShiftCount"
+    | ObligationBody.ApplicationDimensions _ -> "ApplicationDimensions"
+    | ObligationBody.RealLiteralRange _ -> "RealLiteralRange"
+    | ObligationBody.RealRepresentationCoverage _ -> "RealRepresentationCoverage"
+    | ObligationBody.DimensionalRelation _ -> "DimensionalRelation"
+    | ObligationBody.ForeignResultCoverage _ -> "ForeignResultCoverage"
+    | ObligationBody.SnapshotBorrowBound _ -> "SnapshotBorrowBound"
+    | ObligationBody.ResourceConversion _ -> "ResourceConversion"
+    | ObligationBody.ResourceCleanup _ -> "ResourceCleanup"
+    | ObligationBody.OptionalEntryArgumentConversion _ -> "OptionalEntryArgumentConversion"
+    | ObligationBody.OptionalEntryAbsenceArgumentConversion _ -> "OptionalEntryAbsenceArgumentConversion"
+    | ObligationBody.BufferAbsenceArgumentConversion _ -> "BufferAbsenceArgumentConversion"
+    | ObligationBody.ZeroCopyBufferExtent _ -> "ZeroCopyBufferExtent"
+    | ObligationBody.BufferRetentionDomination _ -> "BufferRetentionDomination"
+    | ObligationBody.UncountedPathTermination _ -> "UncountedPathTermination"
+    | ObligationBody.BorrowedResultViewScope _ -> "BorrowedResultViewScope"
+
 /// Source UNSAT checks the finite plan only. Every such current claim must
 /// retain its own typed callback row before any artifact can be produced.
 let internal validateOptionalEntryConversionClaims (input: BackEndInput) (source: SourceProofReceipt)
@@ -94,7 +159,7 @@ let internal validateOptionalEntryConversionClaims (input: BackEndInput) (source
             | _ -> false
         let required = source.Obligations |> List.filter typed
         let current = revision.CurrentClaims.Values |> Seq.filter typed |> Seq.toList
-        require (Object.ReferenceEquals(source.Revision, revision)
+        require (Core.WitnessArtifacts.sameRevision source.Revision revision
                  && List.sortBy (fun (info: ObligationInfo) -> info.Id) required = List.sortBy (fun (info: ObligationInfo) -> info.Id) current
                  && (required |> List.map _.Id |> Set.ofList).Count = required.Length)
             "Optional entry source-plan ledger differs from its exact current required citizens"
@@ -457,7 +522,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             | MLIROp.FuncOp(FuncDef(_,_,_,body,_))
             | MLIROp.NoUnwindFunction(FuncDef(_,_,_,body,_)) -> Some(row.Occurrence.Focus.Id,body |> List.collect (Catalog.flatten >> Seq.toList))
             | _ -> None)
-        let scalarName owner id = Names.resultOf Alex.Target.TargetPlatform.CPU graph [owner] id
+        let scalarName owner id = Names.resultOf Alex.Target.TargetPlatform.CPU graph [owner] id |> need
         let bufferName owner id =
             let target = callable.AliasTargets.TryFind id |> Option.defaultWith (fun () -> invalidOp "Artifact operand has no published alias endpoint")
             match callable.Arguments.TryFind owner |> Option.bind (Map.tryFind target) with
@@ -468,8 +533,8 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 snapshot |> Option.bind (fun plan -> EnvironmentArtifacts.snapshotBuffer plan target) |> Option.get
             | None ->
                 let owners=callable.Arguments |> Map.toList |> List.choose (fun (owner,arguments) -> if arguments.ContainsKey target then Some(NodeId.value owner) else None)
-                invalidOp (sprintf "Unsupported artifact buffer operand %d (published target %d, definition owner %d, formal owners %A): no published local formal or static-pool origin"
-                    (NodeId.value id) (NodeId.value target) (NodeId.value owner) owners)
+                invalidOp (sprintf "Unsupported artifact buffer operand %d (published target %d, definition owner %d, formal owners [%s]): no published local formal or static-pool origin"
+                    (NodeId.value id) (NodeId.value target) (NodeId.value owner) (owners |> List.map string |> String.concat "; "))
         let adaptation owner site operand expected (body: MLIROp list) =
             let raw = scalarName owner operand
             match expected, Alex.Traversal.TransferTypes.meetFor graph site operand with
@@ -498,8 +563,9 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             let fd = adaptation owner site call.Fd call.FdAdaptation body
             let count = adaptation owner site call.Count call.CountAdaptation body
             let buffer = bufferName owner view.Source
-            let expected = List.zip [fd;buffer;count] (IntrinsicWriteAbi.parameters declaration) |> List.map (fun (ssa,ty) -> {SSA=ssa;Type=ty})
-            require (args=expected && results=[{SSA=scalarName owner site;Type=BoundaryAbi.scalarType declaration.Result}])
+            let expected = List.zip [fd;buffer;count] (IntrinsicWriteAbi.parameters declaration |> need) |> List.map (fun (ssa,ty) -> {SSA=ssa;Type=ty})
+            let expectedResultType = BoundaryAbi.scalarType declaration.Result |> need
+            require (args=expected && results=[{SSA=scalarName owner site;Type=expectedResultType}])
                 "Artifact write fd/buffer/count/result differ from the exact ordered source operands"
             adaptation owner site site call.ResultAdaptation body |> ignore
             let proofs = boundary.IntrinsicWriteProofs[site]
@@ -526,7 +592,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             | Some previous -> require (previous=dimension) "Shared write count has conflicting descriptor correspondence"
             | None -> expectedDimensions<-expectedDimensions.Add(call.Count,dimension)
             let zero=MLIROp.IndexOp(IndexOp.IndexConst(Names.value call.Count 0,0L))
-            let resultType=Alex.CodeGeneration.TypeMapping.scalarCarrierType extentFact.Result
+            let resultType=Alex.CodeGeneration.TypeMapping.scalarCarrierType extentFact.Result |> need
             let conversion=
                 if extentFact.IndexUnsigned then IndexOp.IndexCastU(scalarName owner call.Count,Names.value call.Count 1,TIndex,resultType)
                 else IndexOp.IndexCastS(scalarName owner call.Count,Names.value call.Count 1,TIndex,resultType)
@@ -576,7 +642,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             require (body |> List.filter ((=) (MemRefOp dimension)) |> List.length = 1) "Standalone extent measures a different descriptor"
             require (body |> List.filter ((=) (IndexOp(IndexOp.IndexConst(Names.value site 0, 0L)))) |> List.length = 1)
                 "Standalone extent dimension is not zero"
-            let resultType = Alex.CodeGeneration.TypeMapping.scalarCarrierType fact.Result
+            let resultType = Alex.CodeGeneration.TypeMapping.scalarCarrierType fact.Result |> need
             let conversion =
                 if fact.IndexUnsigned then IndexOp.IndexCastU(scalarName owner site, Names.value site 1, TIndex, resultType)
                 else IndexOp.IndexCastS(scalarName owner site, Names.value site 1, TIndex, resultType)
@@ -609,7 +675,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let remaining=ResizeArray<MemRefOp>(expectedMemory)
         for operation in actualMemory do
             let index=remaining.IndexOf operation
-            require (index>=0) (sprintf "Unsupported required artifact typed memory operation: %A" operation)
+            require (index>=0) (sprintf "Unsupported required artifact typed memory operation: %s" (describeMemRefOp operation))
             remaining.RemoveAt index
         require (remaining.Count=0) "Artifact memory instruction inventory omits a source-owned pool view or write extent"
         let localSupportClaims =
@@ -623,9 +689,14 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             "Unsupported required artifact empty descriptor outside its exact checked-text plan"
         for operation in all do
             match operation with
-            | MLIROp.MmioLoad _ | MLIROp.MmioStore _ | MLIROp.GlobalString _
-            | MLIROp.RawMLIR _ ->
-                invalidOp (sprintf "Unsupported required artifact memory or opaque target form: %A" operation)
+            | MLIROp.MmioLoad(site, _, _, _) ->
+                invalidOp (sprintf "Unsupported required artifact memory or opaque target form: MmioLoad %d" (NodeId.value site))
+            | MLIROp.MmioStore(site, _, _, _) ->
+                invalidOp (sprintf "Unsupported required artifact memory or opaque target form: MmioStore %d" (NodeId.value site))
+            | MLIROp.GlobalString(name, _, _, _) ->
+                invalidOp (sprintf "Unsupported required artifact memory or opaque target form: GlobalString %s" name)
+            | MLIROp.RawMLIR text ->
+                invalidOp (sprintf "Unsupported required artifact memory or opaque target form: RawMLIR %s" text)
             | MLIROp.GlobalArray _ when snapshot |> Option.exists (fun plan -> EnvironmentArtifacts.snapshotGlobal plan=Some operation) -> ()
             | MLIROp.GlobalArray _ when checkedText |> Option.exists (fun plan -> EnvironmentArtifacts.checkedTextGlobals plan |> List.contains operation) -> ()
             | MLIROp.GlobalArray(name, _, row) when arrays.Arrays |> List.exists (fun array -> array.Symbol = name && array.Source = row) -> ()
@@ -668,7 +739,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             match rows |> List.choose (function _,LiteralStorage.Materialized entry -> Some entry | _ -> None) |> List.distinct with
             | [entry] -> Some entry,literals
             | [] -> None,literals
-            | named -> invalidOp (sprintf "%s: its storage rows name pool entries %A" at named)
+            | named -> invalidOp (sprintf "%s: its storage rows name pool entries [%s]" at (named |> List.map string |> String.concat "; "))
         let claims,solverClaims,named = proof.Obligations |> List.fold (fun (claims,solver,named) info ->
             let add claim = (info,claim)::claims,solver,named
             let literal claim =
@@ -718,12 +789,12 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             | ObligationBody.EnvironmentStorageReservation _
             | ObligationBody.ContinuationLayout _ ->
                 require (environment |> Option.exists (fun plan -> (EnvironmentArtifacts.claims plan).TryFind info.Id = Some info))
-                    (sprintf "Unsupported required artifact environment obligation '%s' (%s): %A" info.Id info.Source info.Body)
+                    (sprintf "Unsupported required artifact environment obligation '%s' (%s): %s" info.Id info.Source (describeObligationBody info.Body))
                 add(Environment info)
             | ObligationBody.ConsecutiveLayout _ | ObligationBody.ConcatCopyBound _
             | ObligationBody.CapacityPositive _ | ObligationBody.CapacityFits _ | ObligationBody.InputBufferBound _
             | ObligationBody.InputCopyBound _ | ObligationBody.MappedElementSpan _ | ObligationBody.SpatialKernelPartition _ ->
-                invalidOp (sprintf "Unsupported required artifact obligation '%s' (%s): %A" info.Id info.Source info.Body)
+                invalidOp (sprintf "Unsupported required artifact obligation '%s' (%s): %s" info.Id info.Source (describeObligationBody info.Body))
             | ObligationBody.FiniteLoopTrip _ | ObligationBody.FiniteSequencePull _
             | ObligationBody.AdditiveLoopInvariant _ | ObligationBody.FiniteLinearRecurrence _
             | ObligationBody.FiniteAdditiveEffects _ | ObligationBody.IntegerLiteralRange _ | ObligationBody.IntegerRepresentationCoverage _
@@ -1855,12 +1926,37 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
             let members = EnvironmentLLVM.LinkInputSet.members path |> need |> Option.get
             for ordinal, (memberPath, _) in List.indexed members do
                 File.Copy(memberPath, Path.Combine(directory, sprintf "windows-input-%d.bc" ordinal), true)
-            let metadata = {| EntryAbi = "no-arguments-register64-to-win32-status"; Minimum = number entry.Minimum; Maximum = number entry.Maximum
-                              LinkInputSha256 = observed.InputSha256; SourceBitcodeSha256 = observed.SourceBitcodeSha256; StartupBitcodeSha256 = observed.StartupBitcodeSha256
-                              ArtifactSha256 = image.Sha256
-                              Archives = context.NativeLink.Archives |> List.map (fun archive -> {| Library = archive.Library; Path = archive.Path; Sha256 = archive.Sha256 |}) |> List.toArray
-                              LoadingContract = (Alex.Correspondence.graph plan.Input.Catalog.Value.Scope).Emission.Boundary.Loading.Value.Contract |}
-            File.WriteAllText(Path.Combine(directory, "windows-entry.json"), System.Text.Json.JsonSerializer.Serialize metadata)
+            let loadingContract = (Alex.Correspondence.graph plan.Input.Catalog.Value.Scope).Emission.Boundary.Loading.Value.Contract
+            let metadata =
+                J.object [
+                    "EntryAbi", J.text "no-arguments-register64-to-win32-status"
+                    "Minimum", J.text (number entry.Minimum)
+                    "Maximum", J.text (number entry.Maximum)
+                    "LinkInputSha256", J.text observed.InputSha256
+                    "SourceBitcodeSha256", J.text observed.SourceBitcodeSha256
+                    "StartupBitcodeSha256", J.text observed.StartupBitcodeSha256
+                    "ArtifactSha256", J.text image.Sha256
+                    "Archives", J.list (fun archive ->
+                        J.object [
+                            "Library", J.text archive.Library
+                            "Path", J.text archive.Path
+                            "Sha256", J.text archive.Sha256
+                        ]) context.NativeLink.Archives
+                    "LoadingContract", J.object [
+                        "Identity", J.text loadingContract.Identity
+                        "Version", J.text loadingContract.Version
+                        "Source", J.text loadingContract.Source
+                        "Library", J.text loadingContract.Library
+                        "Runtime", J.text loadingContract.Runtime
+                        "Os", J.text loadingContract.Os
+                        "Arch", J.text loadingContract.Arch
+                        "LoadAt", J.text loadingContract.LoadAt
+                        "LiveUntil", J.text loadingContract.LiveUntil
+                        "Unloading", J.text loadingContract.Unloading
+                        "ExportedLibrary", J.text loadingContract.ExportedLibrary
+                    ]
+                ]
+            File.WriteAllText(Path.Combine(directory, "windows-entry.json"), J.serialize metadata)
             File.WriteAllText(Path.Combine(directory, "windows-storage.json"), commitments |> J.list StorageCommitment.encodeCommitment |> J.pretty))
         let checkedProof=checkWithOwner owner executable directory proof |> need
         require (fileHash artifact=image.Sha256) "Linked artifact changed while Rocq checked its model"

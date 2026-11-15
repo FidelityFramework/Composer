@@ -676,7 +676,7 @@ let ``the compiler service reads a copied projection and refuses to publish an i
     let copied = { original with Nodes = original.Nodes }
     Assert.True(Result.isOk(Emission.tryRead copied))
     let graph = unpublished copied
-    Assert.False(obj.ReferenceEquals(original, graph))
+    Assert.NotSame(original, graph)
     Assert.Contains("Source emission admission: The current graph has no complete source witness projection.", publicationRefusal graph)
 
 [<Fact>]

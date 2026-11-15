@@ -22,7 +22,7 @@ let private context =
 
 let private input operations =
     { Operations = operations; PointerBits = Ok 64; ModuleName = Some "requirement_backend"
-      Text = Available(moduleToString (Ok 64) "requirement_backend" operations); WritableStorage = []; Catalog = None }
+      Text = Available(moduleToString (Ok 64) "requirement_backend" operations |> Result.defaultWith failwith); WritableStorage = []; Catalog = None }
 
 let private required message =
     input [MLIROp.FuncOp(FuncDef("check", [(Arg 0, TInt(IntWidth 1))], [],
@@ -61,7 +61,7 @@ let ``diagnostic realization requires the selected process runtime and exact tar
 let ``modules without requirements retain their exact portable handoff`` () =
     let original = input [MLIROp.FuncOp(FuncDef("plain", [], [], [MLIROp.FuncOp(Return [])], FuncVisibility.Public))]
     let actual = realize None original |> succeed
-    Assert.True(Object.ReferenceEquals(original, actual))
+    Assert.Same(original, actual)
 
 [<Fact>]
 let ``target realization preserves portable assertions and original ordered condition operands`` () =

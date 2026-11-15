@@ -14,10 +14,26 @@ open Core.Types.WitnessArtifacts
 
 type private WitnessRunLabel = { Id: Guid }
 let private witnessRunLabels = Runtime.CompilerServices.ConditionalWeakTable<WitnessRun, WitnessRunLabel>()
+type private RevisionPublicationLabel = { Id: Guid }
+let private revisionPublicationLabels = Runtime.CompilerServices.ConditionalWeakTable<Revision, RevisionPublicationLabel>()
 
 /// Serialized run labels are host bookkeeping; Alex compares the original run identity.
 let witnessRunId scope =
     witnessRunLabels.GetValue(witnessRun scope, fun _ -> { Id = Guid.NewGuid() }).Id
+
+let revisionPublicationId (revision: Revision) =
+    revisionPublicationLabels.GetValue(revision, fun _ -> { Id = Guid.NewGuid() }).Id
+
+let sameRevision (left: Revision) (right: Revision) =
+    revisionPublicationId left = revisionPublicationId right && left = right
+
+let sameSourceProofReceipt (left: SourceProofReceipt) (right: SourceProofReceipt) =
+    sameRevision left.Revision right.Revision
+    && left.Obligations = right.Obligations
+    && left.Query = right.Query
+    && left.Evidence = right.Evidence
+    && left.Premises = right.Premises
+    && left.NonVacuity = right.NonVacuity
 
 /// Structural operation walking is only physical inventory validation; it does
 /// not traverse or reconstruct any source computation.
@@ -242,7 +258,7 @@ let private validateDischargedProof scope (proof: ProofEnvelope) =
                         receipt.NonVacuity
 
             if
-                not (Object.ReferenceEquals(receipt.Revision, graph scope))
+                not (sameRevision receipt.Revision (graph scope))
                 || receipt.Obligations <> current
             then
                 Some "PSG discharge belongs to a different graph snapshot or obligation inventory"
@@ -268,7 +284,7 @@ let private validateDischargedProof scope (proof: ProofEnvelope) =
                 Some "MLIR discharge belongs to different witnessed operations or scope"
             else
                 match proof.Source with
-                | Some source when Object.ReferenceEquals(source, receipt.Source)
+                | Some source when sameSourceProofReceipt source receipt.Source
                                    && receipt.Evidence.Invocation = source.Evidence.Invocation
                                    && receipt.Evidence.Stage = "mlir"
                                    && receipt.Evidence.InputSha256 = hash proof.Text
@@ -278,8 +294,8 @@ let private validateDischargedProof scope (proof: ProofEnvelope) =
     if not (sameScope scope proof.Scope) then fail "different graph snapshot or witness run"
     elif proof.Obligations <> current then fail "missing, changed or reordered source obligation inventory"
     elif (current |> List.map _.Id |> Set.ofList).Count <> current.Length then fail "duplicate source obligation anchors"
-    elif proof.Operations <> Alex.Traversal.SMTTransfer.operations current then fail "typed SMT differs from the source obligation transcription"
-    elif proof.Text <> Alex.Traversal.SMTTransfer.transfer current then fail "SMT text differs from the exact typed obligation operations"
+    elif Ok proof.Operations <> Alex.Traversal.SMTTransfer.operations current then fail "typed SMT differs from the source obligation transcription"
+    elif Ok proof.Text <> Alex.Traversal.SMTTransfer.transfer current then fail "SMT text differs from the exact typed obligation operations"
     elif sourceFailure.IsSome then fail sourceFailure.Value
     elif mlirFailure.IsSome then fail mlirFailure.Value
     else Ok ()
@@ -311,9 +327,12 @@ let private imports operations =
                    Results = results; Visibility = FuncVisibility.Private
                    Byval = []; Boundary = Some declaration; IntrinsicWrite = None }
         | MLIROp.FuncOp(IntrinsicWriteDecl declaration) ->
-            Some { Symbol = declaration.Symbol; Arguments = IntrinsicWriteAbi.parameters declaration
-                   Results = IntrinsicWriteAbi.results declaration; Visibility = FuncVisibility.Private
-                   Byval = []; Boundary = None; IntrinsicWrite = Some declaration }
+            match IntrinsicWriteAbi.parameters declaration, IntrinsicWriteAbi.results declaration with
+            | Ok parameters, Ok results ->
+                Some { Symbol = declaration.Symbol; Arguments = parameters
+                       Results = results; Visibility = FuncVisibility.Private
+                       Byval = []; Boundary = None; IntrinsicWrite = Some declaration }
+            | _ -> None
         | _ -> None)
 
 let private spatialModules operations =
@@ -327,7 +346,9 @@ let private startup scope activation =
         |> Option.map (fun plan -> plan.EntryLambda, plan.Symbol)
 
 let private regionHash scope operations =
-    Alex.Generation.serialize (graph scope).Platform.Pointer (Some "main") operations |> contentHash
+    match Alex.Generation.serialize (graph scope).Platform.Pointer (Some "main") operations with
+    | Ok text -> contentHash text
+    | Error _ -> None
 
 /// Read only the source-issued FFI consumption census. The initial retained
 /// cohort has no foreign/storage authority in scalar regions; Common owns it.
@@ -652,7 +673,7 @@ let private consumedClaims (catalog: Catalog) =
                                 | ObligationBody.BufferRetentionDomination model
                                     when model.Call = account.Call && model.Declaration = account.Declaration
                                          && model.Buffer = account.Buffer && model.Residence = account.Residence ->
-                                    Ok (Alex.Traversal.SMTTransfer.transfer [info])
+                                    Alex.Traversal.SMTTransfer.transfer [info]
                                 | _ -> fail "read-only buffer retention claim differs from its per-use account")
                         let crossingResult =
                             match account.Crossing with
@@ -664,7 +685,7 @@ let private consumedClaims (catalog: Catalog) =
                                              && model.Parameter = account.Parameter && model.CountParameter = countParameter
                                              && model.Buffer = account.Buffer && model.Count = countNode
                                              && model.ExtentCapacity = extentCapacity ->
-                                        Ok (Alex.Traversal.SMTTransfer.transfer [info])
+                                        Alex.Traversal.SMTTransfer.transfer [info]
                                     | _ -> fail "read-only buffer zero-copy extent claim differs from its per-use account")
                             | BoundaryReadOnlyBufferCrossing.StaticImageNulBorrowed(poolEntry, _, byteLength, terminationProof) ->
                                 consumeCitizen terminationProof (fun info ->
@@ -674,7 +695,7 @@ let private consumedClaims (catalog: Catalog) =
                                              && model.Parameter = account.Parameter && model.Source = account.Buffer
                                              && model.Mode = UncountedPathStagingMode.StaticImageZeroCopy poolEntry
                                              && model.ByteLength = byteLength ->
-                                        Ok (Alex.Traversal.SMTTransfer.transfer [info])
+                                        Alex.Traversal.SMTTransfer.transfer [info]
                                     | _ -> fail "read-only buffer static NUL-termination claim differs from its per-use account")
                             | BoundaryReadOnlyBufferCrossing.CallScopedNulStaged(stagingBuffer, capacity, byteLength, terminationProof) ->
                                 consumeCitizen terminationProof (fun info ->
@@ -684,7 +705,7 @@ let private consumedClaims (catalog: Catalog) =
                                              && model.Parameter = account.Parameter && model.Source = account.Buffer
                                              && model.Mode = UncountedPathStagingMode.CallScopedStaged(stagingBuffer, capacity)
                                              && model.ByteLength = byteLength ->
-                                        Ok (Alex.Traversal.SMTTransfer.transfer [info])
+                                        Alex.Traversal.SMTTransfer.transfer [info]
                                     | _ -> fail "read-only buffer staged NUL-termination claim differs from its per-use account")
                         let exclusivityResult =
                             match account.AccessExclusivityProof with
@@ -695,7 +716,7 @@ let private consumedClaims (catalog: Catalog) =
                                     | ObligationBody.BufferRetentionDomination model
                                         when model.Call = account.Call && model.Declaration = account.Declaration
                                              && model.Buffer = account.Buffer ->
-                                        Ok (Alex.Traversal.SMTTransfer.transfer [info])
+                                        Alex.Traversal.SMTTransfer.transfer [info]
                                     | _ -> fail "read-only buffer access exclusivity claim differs from its per-use account")
                                 |> Result.map List.singleton
                         let elementCoverageMatches =
@@ -757,16 +778,19 @@ let private consumedClaims (catalog: Catalog) =
                                      && model.ReadOrders = account.ReadOrders
                                      && model.NullToNoneBoundary = account.NullToNoneBoundary ->
                                 let hypothesis = declaration.Contract.Hypothesis
-                                Ok({ Identity = info.Id
-                                     Premises = "true"
-                                     Proposition = Alex.Traversal.SMTTransfer.transfer [info]
-                                     HypothesisIdentity = Some hypothesis.Identity
-                                     HypothesisVersion = Some hypothesis.Version
-                                     HypothesisSource = Some hypothesis.Source
-                                     Participants = participants
-                                     AbiIdentity = None
-                                     DestinationIdentity = None
-                                     Reusable = false } :: held)
+                                match Alex.Traversal.SMTTransfer.transfer [info] with
+                                | Ok proposition ->
+                                    Ok({ Identity = info.Id
+                                         Premises = "true"
+                                         Proposition = proposition
+                                         HypothesisIdentity = Some hypothesis.Identity
+                                         HypothesisVersion = Some hypothesis.Version
+                                         HypothesisSource = Some hypothesis.Source
+                                         Participants = participants
+                                         AbiIdentity = None
+                                         DestinationIdentity = None
+                                         Reusable = false } :: held)
+                                | Error reason -> fail reason
                             | _ -> fail "borrowed result view scope claim differs from its per-use account"
                         | _ -> fail "borrowed result view consumption lost its exact required claim or source support")) (Ok [])
 
@@ -934,11 +958,14 @@ let internal finalizeConsumedProofsWithMemoryClaims (required: ObligationInfo li
                             // These three source-issued arithmetic families are unconditional.
                             // Proposition retains the canonical typed verification projection,
                             // not a bare SMT term or a separately dispatched proof query.
-                            Ok ({ Identity = info.Id; Premises = "true"
-                                  Proposition = Alex.Traversal.SMTTransfer.transfer [info]
-                                  HypothesisIdentity = None; HypothesisVersion = None; HypothesisSource = None
-                                  Participants = participants; AbiIdentity = None; DestinationIdentity = None
-                                  Reusable = false } :: rows)
+                            match Alex.Traversal.SMTTransfer.transfer [info] with
+                            | Ok proposition ->
+                                Ok ({ Identity = info.Id; Premises = "true"
+                                      Proposition = proposition
+                                      HypothesisIdentity = None; HypothesisVersion = None; HypothesisSource = None
+                                      Participants = participants; AbiIdentity = None; DestinationIdentity = None
+                                      Reusable = false } :: rows)
+                            | Error reason -> fail reason
                         | _ -> fail "memory claim lost its exact current ground body or ordered source support"
                     | _ -> fail "memory claim differs from its unique current required citizen")) (Ok [])
     consumedClaims catalog
@@ -1052,7 +1079,9 @@ let validate scope operations text writable (catalog: Catalog) =
                     | MLIROp.FuncOp(BoundaryFuncDecl(declaration, parameters, results)) ->
                         Some(declaration.Symbol, (parameters, results))
                     | MLIROp.FuncOp(IntrinsicWriteDecl declaration) ->
-                        Some(declaration.Symbol, (IntrinsicWriteAbi.parameters declaration, IntrinsicWriteAbi.results declaration))
+                        match IntrinsicWriteAbi.parameters declaration, IntrinsicWriteAbi.results declaration with
+                        | Ok parameters, Ok results -> Some(declaration.Symbol, (parameters, results))
+                        | _ -> None
                     | _ -> None)
                 |> List.groupBy fst
             let conflicting = signatures |> List.exists (fun (_, rows) -> rows |> List.map snd |> List.distinct |> List.length <> 1)
@@ -1105,7 +1134,7 @@ let validate scope operations text writable (catalog: Catalog) =
                         | Some imported ->
                             let parametersAgree =
                                 if optionalEntries.IsEmpty && bufferAbsences.IsEmpty then
-                                    BoundaryAbi.parametersIn publication imported = List.map (fun (value: Val) -> value.Type) arguments
+                                    BoundaryAbi.parametersIn publication imported = Ok (List.map (fun (value: Val) -> value.Type) arguments)
                                 else
                                     call.Arguments.Length = arguments.Length
                                     && List.forall2 (fun (operand: BoundaryOperand) (value: Val) ->
@@ -1118,7 +1147,7 @@ let validate scope operations text writable (catalog: Catalog) =
                                 | Some (BoundaryScalar.BorrowedBytes _) ->
                                     results.Length = 1 && BoundaryAbi.matchesBorrowedResultViewAt (graph scope) site results.Head.Type
                                 | _ ->
-                                    BoundaryAbi.resultsIn publication imported = List.map (fun (value: Val) -> value.Type) results
+                                    BoundaryAbi.resultsIn publication imported = Ok (List.map (fun (value: Val) -> value.Type) results)
                             parametersAgree
                             && call.Result = imported.Result
                             && resultsAgree
@@ -1240,7 +1269,7 @@ let validate scope operations text writable (catalog: Catalog) =
                                     && results.Length = 1
                                     && BoundaryAbi.matchesBorrowedResultViewAt (graph scope) site results.Head.Type
                                 | _ ->
-                                    BoundaryAbi.resultsIn publication imported = List.map (fun (value: Val) -> value.Type) results
+                                    BoundaryAbi.resultsIn publication imported = Ok (List.map (fun (value: Val) -> value.Type) results)
                             operandsAgree && call.Result = imported.Result && resultsAgree
                         | None -> false
                     | _ -> false

@@ -23,7 +23,7 @@ let private unitComparison predicate =
     let graph = publish graph
     let operands = MLIRAccumulator.empty ()
     for actual, ssa in [left,Arg 0; right,Arg 1] do
-        let ty = Alex.CodeGeneration.TypeMapping.valueTypeAt graph actual
+        let ty = Alex.CodeGeneration.TypeMapping.valueTypeAt graph actual |> Result.defaultWith failwith
         Assert.Equal(unitType, ty)
         MLIRAccumulator.bindNode actual ssa ty operands
     let position = Zipper.create graph (psg operation.Site) |> require "Missing unit equality occurrence"
@@ -42,7 +42,7 @@ let ``unit equality compares already witnessed carriers without inventing numeri
         Assert.Equal(unitType, carrier)
         let definition = MLIROp.FuncOp(FuncOp.FuncDef("unit_equality", [Arg 0, unitType; Arg 1, unitType], [result.Type],
             operations @ [MLIROp.FuncOp(FuncOp.Return [result])], FuncVisibility.Private))
-        let text = Alex.Dialects.Core.Serialize.moduleToString (Ok 64) "unit_equality" [definition]
+        let text = Alex.Dialects.Core.Serialize.moduleToString (Ok 64) "unit_equality" [definition] |> Result.defaultWith failwith
         let verified = Alex.Tests.Fixtures.mlirOpt ["--verify-each"] text
         Assert.Contains("arith.cmpi " + predicate, verified)
     | other -> failwithf "Unit comparison lost its actual carriers: %A" other

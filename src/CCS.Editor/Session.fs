@@ -276,13 +276,23 @@ type EditorSession(projectPath: string) =
         let snapshot, hovers = Projection.freeze 0L projectPath result
         snapshot, (hovers |> List.groupBy (fun view -> view.Range.FilePath) |> Map.ofList))
     let observed work = Async.StartAsTask(work, cancellationToken = CancellationToken.None)
+    let describeWorkspaceError = function
+        | ProjectWorkspaceError.Closed -> "Closed"
+        | ProjectWorkspaceError.Superseded -> "Superseded"
+        | ProjectWorkspaceError.Released -> "Released"
+        | ProjectWorkspaceError.InvalidRevision -> "InvalidRevision"
+        | ProjectWorkspaceError.ConflictingInputs -> "ConflictingInputs"
+        | ProjectWorkspaceError.Busy -> "Busy"
+        | ProjectWorkspaceError.LifetimeLimitReached -> "LifetimeLimitReached"
+        | ProjectWorkspaceError.CheckFailed reason -> sprintf "CheckFailed \"%s\"" reason
+        | ProjectWorkspaceError.HostFailed reason -> sprintf "HostFailed \"%s\"" reason
 
     let reserve () =
         lock stateGate (fun () ->
             if closed then invalidOp "The editor session is closed."
             current <- None
             match workspace.BeginReserve() with
-            | Error error -> invalidOp (sprintf "Editor reservation refused: %A" error)
+            | Error error -> invalidOp (sprintf "Editor reservation refused: %s" (describeWorkspaceError error))
             | Ok reservation ->
                 revision <- reservation.Revision
                 reservation)
@@ -327,7 +337,7 @@ type EditorSession(projectPath: string) =
                       Sources = []; InputFiles = Projection.inputFiles projectPath
                       Diagnostics = []; ParseFailures = []; Obligations = []
                       ProgramInitialization = None; ProgramInitializationPending = []
-                      Failure = Some(sprintf "%A" failure) }, Map.empty
+                      Failure = Some(describeWorkspaceError failure) }, Map.empty
             return lock stateGate (fun () ->
                 if closed || requested <> revision then None
                 else

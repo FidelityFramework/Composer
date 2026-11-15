@@ -10,19 +10,26 @@ open System.Threading
 let main arguments =
     let recording = Path.Combine(AppContext.BaseDirectory, "solver-recording.json")
     if File.Exists recording then
-        use config = System.Text.Json.JsonDocument.Parse(File.ReadAllText recording)
-        let solver = config.RootElement.GetProperty("solver").GetString()
-        let log = config.RootElement.GetProperty("log").GetString()
+        let config = Core.JsonEncoding.parse (File.ReadAllText recording)
+        let solver = config |> Core.JsonEncoding.field "solver" |> Core.JsonEncoding.asText
+        let log = config |> Core.JsonEncoding.field "log" |> Core.JsonEncoding.asText
         File.AppendAllText(log, String.concat " " arguments + "\n")
         let start = System.Diagnostics.ProcessStartInfo(solver, UseShellExecute = false)
         for argument in arguments do start.ArgumentList.Add argument
         use child = System.Diagnostics.Process.Start start
         child.WaitForExit()
-        let mutable archive = Unchecked.defaultof<System.Text.Json.JsonElement>
-        if child.ExitCode = 0 && (arguments |> Array.exists (fun argument -> argument.EndsWith(".v", StringComparison.Ordinal)))
-           && config.RootElement.TryGetProperty("tamperArchive", &archive) then
-            use stream = File.Open(archive.GetString(), FileMode.Append, FileAccess.Write)
-            stream.WriteByte 0uy
+        let tamperArchive =
+            match config with
+            | Fidelity.Data.JSON.JsonValue.Object fields ->
+                fields |> List.rev |> List.tryPick (fun (key, value) ->
+                    if key = "tamperArchive" then Some (Core.JsonEncoding.asText value) else None)
+            | _ -> None
+        if child.ExitCode = 0 && (arguments |> Array.exists (fun argument -> argument.EndsWith(".v", StringComparison.Ordinal))) then
+            match tamperArchive with
+            | Some archivePath ->
+                use stream = File.Open(archivePath, FileMode.Append, FileAccess.Write)
+                stream.WriteByte 0uy
+            | None -> ()
         child.ExitCode
     else
         let scenario = Path.Combine(AppContext.BaseDirectory, "scenario.txt")

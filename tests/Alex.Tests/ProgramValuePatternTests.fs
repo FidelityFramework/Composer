@@ -102,7 +102,7 @@ let ``program slot initialization consumes the declared writable authority`` () 
         let resultType = TInt(IntWidth 32)
         let body = ops @ [MLIROp.ArithOp(ArithOp.ConstI(zero, 0I, resultType)); MLIROp.FuncOp(FuncOp.Return([{ SSA = zero; Type = resultType }]))]
         let functionOp = MLIROp.FuncOp(FuncOp.FuncDef("initialize_program_slot", [Arg 0, ty], [resultType], body, FuncVisibility.Public))
-        let source = Alex.Dialects.Core.Serialize.moduleToString (Ok 64) "program_slot_component" (globals @ [functionOp])
+        let source = Alex.Dialects.Core.Serialize.moduleToString (Ok 64) "program_slot_component" (globals @ [functionOp]) |> Result.defaultWith failwith
         let verified = Alex.Tests.Fixtures.mlirOpt ["--verify-each"] source
         Assert.Contains("memref.global", verified)
         Assert.Contains("memref.store", verified)
@@ -231,7 +231,7 @@ let ``program callable witness retracts with its exact source authority`` defect
         | "startup" -> { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.ProgramValue) }
         | "destination" -> { original with Edges = original.Edges |> List.filter (fun edge -> edge.Role <> EdgeRole.EnvironmentResultCall) }
         | _ -> original
-    let retracted = not (obj.ReferenceEquals(graph, original))
+    let retracted = defect = "startup" || defect = "destination"
     let published = publish original
     let revision =
         if retracted then

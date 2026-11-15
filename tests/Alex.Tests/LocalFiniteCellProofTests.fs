@@ -107,7 +107,7 @@ let ``Ordinary local cell recurrence keeps paired solver evidence and rejects a 
         // Equal queries are not revision authority. This receipt is genuine,
         // but it belongs to a separate publication of unchanged source roots.
         let otherRevision = Fixtures.publish { native with Nodes = native.Nodes }
-        Assert.False(Object.ReferenceEquals(revision, otherRevision))
+        Assert.NotSame(revision, otherRevision)
         let otherSource = Core.ProofDispatch.dischargeSource otherRevision (Some(Path.Combine(directory, "other-revision"))) |> good
         Assert.Equal(sourceProof.Query, otherSource.Query)
         Assert.NotEqual(sourceProof.Evidence.Invocation, otherSource.Evidence.Invocation)

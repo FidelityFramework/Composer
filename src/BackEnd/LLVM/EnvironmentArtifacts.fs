@@ -13,6 +13,44 @@ let private require condition reason = if not condition then invalidOp ("Environ
 let private only reason = function [value] -> value | _ -> invalidOp ("Environment artifact correspondence: " + reason)
 let private need reason = Option.defaultWith (fun () -> invalidOp ("Environment artifact correspondence: " + reason))
 
+let private describeMemRefOp (op: MemRefOp) =
+    match Alex.Dialects.Core.Serialize.memrefOpToString (Ok 64) op with
+    | Ok s -> s
+    | Error e -> e
+
+let private describeMLIROp (op: MLIROp) =
+    match Alex.Dialects.Core.Serialize.opToString (Ok 64) op with
+    | Ok s -> s
+    | Error e -> e
+
+let private describeParticipantRole = function
+    | ParticipantRole.EnvironmentAllocation -> "EnvironmentAllocation"
+    | ParticipantRole.EnvironmentBinding -> "EnvironmentBinding"
+    | ParticipantRole.EnvironmentInitializer -> "EnvironmentInitializer"
+    | ParticipantRole.EnvironmentOwner -> "EnvironmentOwner"
+    | ParticipantRole.EnvironmentImplementation -> "EnvironmentImplementation"
+    | ParticipantRole.EnvironmentFormal -> "EnvironmentFormal"
+    | ParticipantRole.EnvironmentConstructor -> "EnvironmentConstructor"
+    | ParticipantRole.EnvironmentFactory -> "EnvironmentFactory"
+    | ParticipantRole.EnvironmentCall -> "EnvironmentCall"
+    | ParticipantRole.EnvironmentDestination -> "EnvironmentDestination"
+    | ParticipantRole.EnvironmentLayoutProof -> "EnvironmentLayoutProof"
+    | ParticipantRole.EnvironmentSpace -> "EnvironmentSpace"
+    | ParticipantRole.EnvironmentDeclarationInput -> "EnvironmentDeclarationInput"
+    | ParticipantRole.EnvironmentAuthorityInput -> "EnvironmentAuthorityInput"
+    | ParticipantRole.InitializationBinding -> "InitializationBinding"
+    | ParticipantRole.InitializationValue -> "InitializationValue"
+    | ParticipantRole.InitializationSpine -> "InitializationSpine"
+    | ParticipantRole.InitializationEntry -> "InitializationEntry"
+    | ParticipantRole.InitializationUse -> "InitializationUse"
+    | ParticipantRole.InitializationScope -> "InitializationScope"
+    | ParticipantRole.InitializationParent -> "InitializationParent"
+    | ParticipantRole.InitializationPhase -> "InitializationPhase"
+    | ParticipantRole.InitializationCaller -> "InitializationCaller"
+    | ParticipantRole.InitializationCallee -> "InitializationCallee"
+    | ParticipantRole.InitializationPremise -> "InitializationPremise"
+    | _ -> "ParticipantRole"
+
 // Every SSA name an operation mentions, as a result or an operand, read from the typed
 // operation value itself (nested regions included); no operation text is parsed. It pins
 // a value to its exact producer and consumer positions within one emitted body. The walk
@@ -322,7 +360,7 @@ let private optionalTokenOrigin (input: BackEndInput) (construction: NodeId) (oc
                     && parameters.IsEmpty && results = [bytes] -> Some(OperationStructure.flatten operations)
                 | _ -> None)
             |> only "Optional result token lacks its exact nullary typed helper definition."
-        let token = { SSA = Names.resultOf Alex.Target.TargetPlatform.CPU graph [helper] construction; Type = bytes }
+        let token = { SSA = Names.resultOf Alex.Target.TargetPlatform.CPU graph [helper] construction |> Result.defaultWith invalidOp; Type = bytes }
         let returned = MLIROp.FuncOp(Return [token])
         require (List.tryLast helperBody = Some returned
                  && (helperBody |> List.filter (function MLIROp.FuncOp(Return _) -> true | _ -> false)) = [returned]
@@ -456,10 +494,11 @@ let private validateConditionalOptionalSelection (input: BackEndInput) (graph: R
     let bytes = TMemRefStatic(1, TInt(IntWidth 8))
     let selectedToken =
         Names.valuesOf Alex.Target.TargetPlatform.CPU graph [owner] selection
+        |> Result.defaultWith invalidOp
         |> List.tryHead
         |> need "Conditional optional-entry token lacks its selection SSA."
     require (actual = { SSA = selectedToken; Type = bytes }
-             && actual.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph operand.Actual)
+             && Ok actual.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph operand.Actual)
         "Conditional optional-entry token changed its original selection SSA or source argument type."
     let condSSA, thenOps, elseOps, ifOp =
         flattenedBody
@@ -475,7 +514,7 @@ let private validateConditionalOptionalSelection (input: BackEndInput) (graph: R
         if whenTrueIsSome then OperationStructure.flatten thenOps, OperationStructure.flatten elseOps
         else OperationStructure.flatten elseOps, OperationStructure.flatten thenOps
     let checkBranch construction tagByte branchOps label =
-        let token = Names.resultOf Alex.Target.TargetPlatform.CPU graph [owner] construction
+        let token = Names.resultOf Alex.Target.TargetPlatform.CPU graph [owner] construction |> Result.defaultWith invalidOp
         let tag, view, index = Names.value construction 1, Names.value construction 2, Names.value construction 3
         let memory =
             [MemRefOp.AllocStatic(token, bytes, None)
@@ -497,7 +536,7 @@ let private validateConditionalOptionalSelection (input: BackEndInput) (graph: R
         checkBranch presentModel.Construction 1I someBranchOps "Optional callback"
     let noneProtectedLocal, noneBranchMemory, noneBranchConstants =
         checkBranch absentModel.Construction 0I noneBranchOps "Optional absence"
-    let tagSSAs = Names.valuesOf Alex.Target.TargetPlatform.CPU graph [owner] tagProjection
+    let tagSSAs = Names.valuesOf Alex.Target.TargetPlatform.CPU graph [owner] tagProjection |> Result.defaultWith invalidOp
     require (tagSSAs.Length >= 3) "Conditional optional-entry tag read lacks its three SSA slots."
     let castSSA, zeroSSA, rawTagSSA = tagSSAs[0], tagSSAs[1], tagSSAs[2]
     let tagMemory =
@@ -506,10 +545,10 @@ let private validateConditionalOptionalSelection (input: BackEndInput) (graph: R
     let meetOps, expectedTagSSA, expectedTagTy =
         match Alex.Traversal.TransferTypes.meetFor graph tagProjection tagProjection with
         | Some(meet, adapted) ->
-            [Alex.XParsec.PSGCombinators.meetOp meet adapted rawTagSSA], adapted, TInt(IntWidth meet.To)
+            [Alex.XParsec.PSGCombinators.meetOp meet adapted rawTagSSA |> Result.defaultWith invalidOp], adapted, TInt(IntWidth meet.To)
         | None -> [], rawTagSSA, TInt(IntWidth 8)
     require (tagVal = { SSA = expectedTagSSA; Type = expectedTagTy }
-             && expectedTagTy = Alex.CodeGeneration.TypeMapping.valueTypeAt graph tagProjection)
+             && Ok expectedTagTy = Alex.CodeGeneration.TypeMapping.valueTypeAt graph tagProjection)
         "Conditional optional-entry tag read changed its exact adapted SSA or carrier."
     let tagConstants = MLIROp.ArithOp(ArithOp.ConstI(zeroSSA, 0I, TIndex)) :: meetOps
     for expected in (tagMemory |> List.map MLIROp.MemRefOp) @ tagConstants do
@@ -687,11 +726,11 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                     (Some(invocation.Parameter, code, symbol, signature)) model.ResultRetirement
             require (transport.IsSome || code = {SSA = originalCode; Type = signature})
                 "Optional callback token changed its original closed code."
-            let token = Names.resultOf Alex.Target.TargetPlatform.CPU graph [memoryOwner] model.Construction
+            let token = Names.resultOf Alex.Target.TargetPlatform.CPU graph [memoryOwner] model.Construction |> Result.defaultWith invalidOp
             let tag, view, index = Names.value model.Construction 1, Names.value model.Construction 2, Names.value model.Construction 3
             let bytes = TMemRefStatic(1, TInt(IntWidth 8))
             require ((transport.IsSome || actual = {SSA = token; Type = bytes})
-                     && actual.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph argument.Actual)
+                     && Ok actual.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph argument.Actual)
                 "Optional callback token changed its original construction SSA or source argument type."
             let memory =
                 [MemRefOp.AllocStatic(token, bytes, None)
@@ -727,7 +766,7 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                 graph.Emission.Numeric.OccurrenceRepresentations.TryFind construction
                 |> Option.bind Result.toOption
                 |> need "Closed callback record token lacks its settled data layout."
-            let logicalType = Alex.CodeGeneration.TypeMapping.representationType representation
+            let logicalType = Alex.CodeGeneration.TypeMapping.representationType representation |> Result.defaultWith invalidOp
             require
                 (match node.Kind, representation, constructed.Alternatives with
                  | SemanticKind.RecordExpr([(_, actual)], None),
@@ -876,7 +915,7 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                                  && verified.PresentModel.Parameter = invocation.Parameter
                                  && invocation.Import = call.Import
                                  && invocation.Extent = BoundaryCallbackExtent.DuringCall
-                                 && List.map (fun (value: Val) -> value.Type) verified.CallResults = BoundaryAbi.resultsIn boundary imported)
+                                 && Ok (List.map (fun (value: Val) -> value.Type) verified.CallResults) = BoundaryAbi.resultsIn boundary imported)
                                 "Optional callback changed its retained source formation or during-call signature."
                             verified.SomeMemory |> List.iter expectedMemory.Add
                             optionalTokenScopes.Add verified.SomeScope
@@ -967,9 +1006,9 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                                             | [{Choice = OptionalEntrySlotChoice.Direct arm}] when
                                                 arm.Claim = selected.Obligation && arm.CaseOrdinal = selected.CaseOrdinal
                                                 && arm.Code = Some {SSA = code; Type = signature}
-                                                && arguments[invocation.Parameter].Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph argument.Actual ->
+                                                && Ok arguments[invocation.Parameter].Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph argument.Actual ->
                                                 require (invocation.Extent = BoundaryCallbackExtent.DuringCall
-                                                         && List.map (fun (value: Val) -> value.Type) results = BoundaryAbi.resultsIn boundary imported)
+                                                         && Ok (List.map (fun (value: Val) -> value.Type) results) = BoundaryAbi.resultsIn boundary imported)
                                                     "Optional callbacks require their exact during-call signature and result carriers."
                                                 Some { Site = site; Caller = caller; Receiver = imported.Symbol
                                                        Position = position; Parameter = invocation.Parameter; Arity = arguments.Length
@@ -1023,8 +1062,8 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
             Symbol = symbol
             Parameters = parameters
             Results = results
-            ReceiverParameters = BoundaryAbi.parametersIn boundary imported
-            ReceiverResults = BoundaryAbi.resultsIn boundary imported
+            ReceiverParameters = BoundaryAbi.parametersIn boundary imported |> Result.defaultWith invalidOp
+            ReceiverResults = BoundaryAbi.resultsIn boundary imported |> Result.defaultWith invalidOp
             Hypothesis = invocation.Contract.Hypothesis
             Extent = invocation.Extent
             Registrations = registrations
@@ -1251,7 +1290,7 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                          && imported.CallingConvention = "CDecl" && invocation.Extent = BoundaryCallbackExtent.DuringCall
                          && invocation.Import = absence.Import && invocation.Parameter = ordinal
                          && (call.Arguments |> List.map (fun argument -> argument.Formal, argument.Abi)) = imported.Parameters
-                         && (verified.CallResults |> List.map _.Type) = BoundaryAbi.resultsIn boundary imported)
+                         && Ok (verified.CallResults |> List.map _.Type) = BoundaryAbi.resultsIn boundary imported)
                     "Optional absence changed its exact direct during-call receiving signature."
                 let receiving =
                     { Site = call.Site
@@ -1263,8 +1302,8 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                       OptionalConversion = Some(0, verified.AbsentClaim.Id) }
                 Some({ Account = absence
                        Call = receiving
-                       ReceiverParameters = BoundaryAbi.parametersIn boundary imported
-                       ReceiverResults = BoundaryAbi.resultsIn boundary imported
+                       ReceiverParameters = BoundaryAbi.parametersIn boundary imported |> Result.defaultWith invalidOp
+                       ReceiverResults = BoundaryAbi.resultsIn boundary imported |> Result.defaultWith invalidOp
                        Memory = verified.NoneMemory
                        Retirements = [] },
                      [verified.NoneScope])
@@ -1287,8 +1326,8 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                             | [{Choice = OptionalEntrySlotChoice.Direct arm}], Some actual
                                 when arm.Claim = selected.Obligation && arm.CaseOrdinal = 0 && arm.Code.IsNone
                                      && arguments.Length = call.Arguments.Length
-                                     && actual.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph operand.Actual
-                                     && (results |> List.map _.Type) = BoundaryAbi.resultsIn boundary imported ->
+                                     && Ok actual.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt graph operand.Actual
+                                     && Ok (results |> List.map _.Type) = BoundaryAbi.resultsIn boundary imported ->
                                 Some(owner, body, operation, actual,
                                      { Site = call.Site; Caller = caller; Receiver = imported.Symbol
                                        Position = position; Parameter = ordinal; Arity = arguments.Length
@@ -1303,7 +1342,7 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                     "Optional absence token requires its exact published one-byte tag and zero-byte native payload."
                 let memoryOwner, memoryBody, transport =
                     optionalTokenOrigin input model.Construction operand.Actual owner body operation actual None model.ResultRetirement
-                let token = Names.resultOf Alex.Target.TargetPlatform.CPU graph [memoryOwner] model.Construction
+                let token = Names.resultOf Alex.Target.TargetPlatform.CPU graph [memoryOwner] model.Construction |> Result.defaultWith invalidOp
                 let tag, view, index = Names.value model.Construction 1, Names.value model.Construction 2, Names.value model.Construction 3
                 let bytes = TMemRefStatic(1, TInt(IntWidth 8))
                 require (transport.IsSome || actual = {SSA = token; Type = bytes})
@@ -1327,8 +1366,8 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                         [protectedValues, constants @ [transport.Returned], operation, memoryBody
                          protectedValues, [transport.HelperCall; MLIROp.MemRefOp transport.Release], operation, body]
                 Some({ Account = absence; Call = receiving
-                       ReceiverParameters = BoundaryAbi.parametersIn boundary imported
-                       ReceiverResults = BoundaryAbi.resultsIn boundary imported; Memory = memory
+                       ReceiverParameters = BoundaryAbi.parametersIn boundary imported |> Result.defaultWith invalidOp
+                       ReceiverResults = BoundaryAbi.resultsIn boundary imported |> Result.defaultWith invalidOp; Memory = memory
                        Retirements = transport |> Option.map (fun transport ->
                            {Account = transport.Account; Helper = transport.Helper; Call = receiving; CaseOrdinal = 0}) |> Option.toList },
                      scopes)
@@ -2149,7 +2188,7 @@ let prepare (input: BackEndInput) : Plan option =
         "Layout proof omits an environment participant."
     proofClaims.Add layoutInfo
     let rows role group (participants: Participant list) = participants |> List.filter (fun p -> p.Role = role && p.Group = group)
-    let one role group participants = rows role group participants |> only (sprintf "Missing or duplicate %A participant." role) |> _.Node
+    let one role group participants = rows role group participants |> only (sprintf "Missing or duplicate %s participant." (describeParticipantRole role)) |> _.Node
     let definitions = input.Catalog.Value.Units |> List.collect _.Definitions |> List.choose (fun row ->
         match row.Operation with
         | MLIROp.FuncOp(FuncDef(symbol, parameters, results, body, _)) -> Some(symbol, row.Occurrence.Focus.Id, parameters, results, body)
@@ -2176,7 +2215,7 @@ let prepare (input: BackEndInput) : Plan option =
             |> only "Only one scalar invocation formal beside the environment is admitted."
         | _ -> invalidOp "Environment artifact correspondence: Implementation is not its source lambda."
     require (formal implementationOwner scalarFormal = 1) "Implementation scalar formal is not its exact second physical component."
-    let implementationScalarType = Alex.CodeGeneration.TypeMapping.valueTypeAt graph scalarFormal
+    let implementationScalarType = Alex.CodeGeneration.TypeMapping.valueTypeAt graph scalarFormal |> Result.defaultWith invalidOp
     let implementationScalarBits =
         match implementationScalarType with
         | TInt(IntWidth width) when width > 0 && width <= 64 -> width
@@ -2269,7 +2308,7 @@ let prepare (input: BackEndInput) : Plan option =
     let findOperation expected =
         definitions |> List.collect (fun (symbol, _, _, _, body) -> body |> List.mapi (fun index operation -> symbol, index, operation))
         |> List.filter (fun (_, _, operation) -> operation = expected) |> only "Required environment operation lacks one exact top-level occurrence."
-    let expect body operation = require (body |> List.filter ((=) operation) |> List.length = 1) (sprintf "Missing or duplicated field operand/operation: %A" operation)
+    let expect body operation = require (body |> List.filter ((=) operation) |> List.length = 1) (sprintf "Missing or duplicated field operand/operation: %s" (describeMLIROp operation))
     let expectMemory body operation = expect body (MLIROp.MemRefOp operation); expectedMemory.Add operation
     let initializerNames = Names.continuationValue constructor 1
     expect factoryBody (MLIROp.ArithOp(ArithOp.ConstI(initializerNames 0, 0I, TIndex)))
@@ -2303,7 +2342,7 @@ let prepare (input: BackEndInput) : Plan option =
     let startupSymbol = startup.Symbol
     let _, startupOwner, _, _, startupBody = definition startupSymbol
     requireTyped startupBody
-    let scalarName owner id = Names.resultOf Alex.Target.TargetPlatform.CPU graph [owner] id
+    let scalarName owner id = Names.resultOf Alex.Target.TargetPlatform.CPU graph [owner] id |> Result.defaultWith invalidOp
     // Each verified call's scalar constant, keyed by its body and name: one literal may feed
     // several verified calls through an immutable local alias, which is checked after all
     // calls are known.
@@ -2322,7 +2361,7 @@ let prepare (input: BackEndInput) : Plan option =
             | _ -> None)
         let position, callee, arguments = matching |> only "Source call has no unique physical occurrence."
         let constant = scalarName owner scalar
-        let carrier = Alex.CodeGeneration.TypeMapping.valueTypeAt graph scalar
+        let carrier = Alex.CodeGeneration.TypeMapping.valueTypeAt graph scalar |> Result.defaultWith invalidOp
         let published = Alex.Traversal.TransferTypes.meetFor graph site scalar
         let actual, consumer =
             match published with
@@ -2567,10 +2606,10 @@ let prepareStackEnvironments (input: BackEndInput) (closedEnvironment: Plan opti
                 | _ -> refuse "Stack environment scalar slot has unsupported settled representation."
             | CaptureSlotKind.CellView _ ->
                 require (slot.Field.Slot = SettledSlot.Pointer 5) "Stack environment cell capture requires a complete descriptor field."
-                TMemRefStatic(1, Alex.CodeGeneration.TypeMapping.valueTypeAt graph slot.Source), 5 * pointerBytes
+                TMemRefStatic(1, Alex.CodeGeneration.TypeMapping.valueTypeAt graph slot.Source |> Result.defaultWith invalidOp), 5 * pointerBytes
             | CaptureSlotKind.InlineValue _ ->
                 match Alex.CodeGeneration.TypeMapping.settledLayoutAt graph slot.Source with
-                | Some(SettledLayout.Union(_, _, Some bytes, Some align))
+                | Ok(Some(SettledLayout.Union(_, _, Some bytes, Some align)))
                     when bytes > 0 && align > 0 && not slot.IsCapture
                          && slot.Field.Slot = SettledSlot.InlineBytes(bytes, align)
                          && slot.Field.Size = Some bytes && slot.Field.Align = Some align ->
@@ -2584,7 +2623,7 @@ let prepareStackEnvironments (input: BackEndInput) (closedEnvironment: Plan opti
                         let frame = graph.Codata.ContinuationFrames.TryFind seqOwner |> need "Stack environment sequence capture lacks its continuation frame."
                         TMemRefStatic(frame.Bytes, TInt(IntWidth 8))
                     | None ->
-                        let ty = Alex.CodeGeneration.TypeMapping.valueTypeAt graph slot.Source
+                        let ty = Alex.CodeGeneration.TypeMapping.valueTypeAt graph slot.Source |> Result.defaultWith invalidOp
                         match ty with
                         | TMemRef _ | TMemRefStatic _ -> ty
                         | TStruct(_, Some structBytes) ->
@@ -3447,7 +3486,7 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
         | _ -> invalidOp "Checked text source initializer account is inconsistent."
     let destination = assigned storageSite
     let countValue = assigned copy.Count
-    require (destination.Type=dynamicType && countValue.Type=Alex.CodeGeneration.TypeMapping.scalarCarrierType copy.CountCarrier)
+    require (destination.Type=dynamicType && Ok countValue.Type=Alex.CodeGeneration.TypeMapping.scalarCarrierType copy.CountCarrier)
         "Checked text snapshot lost its exact assigned count or descriptor."
     for allocation in Option.toList allocation do
       require (assigned allocation.Count=countValue) "Checked text allocation changed its assigned source count."
@@ -3488,7 +3527,7 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
             let cells = graph.SourceReadings.BindingUses |> Map.toList |> List.filter(fun (site,row) ->
                 copy.Participants.Contains site && row.Class=SourceBindingClass.MutableCell && not row.IsProgramSlotIntent)
             let cell = cells |> List.map(snd >> _.Binding) |> List.distinct |> only "Checked text copy lacks one exact source-owned cursor."
-            let cellType = Alex.CodeGeneration.TypeMapping.scalarCarrierType numeric.Values[cell]
+            let cellType = Alex.CodeGeneration.TypeMapping.scalarCarrierType numeric.Values[cell] |> Result.defaultWith invalidOp
             let bits = match cellType with TInt(IntWidth bits) when bits>0 && bits<=64 -> bits | _ -> invalidOp "Checked text cursor is not a settled integer."
             require (maximumCount<(1I <<< bits)) "Checked text cursor could wrap before completing the copy."
             let cellMemory = TMemRefStatic(1,cellType)
@@ -3580,7 +3619,7 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
                 | _ -> None) "Checked text extent lost its assigned source descriptor."
         require (constAt site index 0L TIndex) "Checked text extent changed its rank-one dimension."
         let result = assigned site
-        require (result.Type=Alex.CodeGeneration.TypeMapping.scalarCarrierType numeric.Values[site])
+        require (Ok result.Type=Alex.CodeGeneration.TypeMapping.scalarCarrierType numeric.Values[site])
             "Checked text extent occurrence has a different source numeric carrier."
         require
             (emitted site |> List.exists(function
@@ -3767,7 +3806,7 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
     let noneConstant,_ = armConstant noneTest 0 noneBody |> need "Checked text None case is not its exact source integer literal."
     let resultBits =
         match Alex.CodeGeneration.TypeMapping.scalarCarrierType numeric.Values[someTest] with
-        | TInt(IntWidth bits) when bits>0 && bits<=64 -> bits
+        | Ok(TInt(IntWidth bits)) when bits>0 && bits<=64 -> bits
         | _ -> invalidOp "Checked text case result lacks its exact source integer carrier."
     let tagBranches =
         tagTests |> List.map(fun (site,tag,_) ->
@@ -3788,7 +3827,7 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
                         left=tagValue && ty=byteType && constAt site right (int64 tag) byteType -> Some result
                     | _ -> None) |> only "Checked text case test changed its exact source tag comparison."
             let result = assigned site
-            require (result.Type=Alex.CodeGeneration.TypeMapping.scalarCarrierType numeric.Values[site])
+            require (Ok result.Type=Alex.CodeGeneration.TypeMapping.scalarCarrierType numeric.Values[site])
                 "Checked text case-test occurrence has a different source result carrier."
             let yes,no =
                 emitted site |> List.choose(function
@@ -3922,7 +3961,7 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
             require
                 (source.Type=TInt(IntWidth meet.From) && resultType=TInt(IntWidth meet.To) &&
                  assigned meet.Operand=source &&
-                 List.contains (Alex.XParsec.PSGCombinators.meetOp meet result source.SSA) branch)
+                 List.contains (Alex.XParsec.PSGCombinators.meetOp meet result source.SSA |> Result.defaultWith invalidOp) branch)
                 "Checked text source arm lost its exact assigned integer result transport."
     yielded someSite someBody someValue someBranch
     yielded noneSite noneBody noneValue noneBranch
@@ -3987,7 +4026,9 @@ let prepareCheckedText (input: BackEndInput) : CheckedTextPlan option =
           else
               unaccounted |> Seq.forall callbackMemory.Contains) &&
          remaining.Count=0)
-        (sprintf "Checked text typed memory inventory differs: unaccounted=%A missing=%A" (List.ofSeq unaccounted) (List.ofSeq remaining))
+        (sprintf "Checked text typed memory inventory differs: unaccounted=[%s] missing=[%s]"
+            (unaccounted |> Seq.map describeMemRefOp |> String.concat "; ")
+            (remaining |> Seq.map describeMemRefOp |> String.concat "; "))
     for sourceGlobal in sourceGlobals do
         require (input.Operations |> List.collect(Catalog.flatten >> Seq.toList) |> List.filter((=) sourceGlobal) |> List.length=1)
             "Checked text changed its exact immutable source global."
@@ -5044,7 +5085,7 @@ let private prepareStaticSnapshot (input: BackEndInput) : StaticSnapshotPlan opt
             |> only "Snapshot loop lacks one source-owned local index cell."
 
         let cellType =
-            Alex.CodeGeneration.TypeMapping.scalarCarrierType numeric.Values[cell]
+            Alex.CodeGeneration.TypeMapping.scalarCarrierType numeric.Values[cell] |> Result.defaultWith invalidOp
 
         let bits =
             match cellType with
@@ -5077,7 +5118,7 @@ let private prepareStaticSnapshot (input: BackEndInput) : StaticSnapshotPlan opt
             functions |> only "Snapshot has no unique native-write definition."
 
         let scalar id =
-            Names.resultOf Alex.Target.CPU graph [ owner ] id
+            Names.resultOf Alex.Target.CPU graph [ owner ] id |> Result.defaultWith invalidOp
 
         let buffer id =
             Names.value (alias id) (Names.Family - 1)
@@ -5108,14 +5149,14 @@ let private prepareStaticSnapshot (input: BackEndInput) : StaticSnapshotPlan opt
                 IndexOp.IndexCastU(
                     Names.value allocation.Site 0,
                     scalar allocation.Count,
-                    Alex.CodeGeneration.TypeMapping.scalarCarrierType allocation.CountCarrier,
+                    Alex.CodeGeneration.TypeMapping.scalarCarrierType allocation.CountCarrier |> Result.defaultWith invalidOp,
                     TIndex
                 )
             else
                 IndexOp.IndexCastS(
                     Names.value allocation.Site 0,
                     scalar allocation.Count,
-                    Alex.CodeGeneration.TypeMapping.scalarCarrierType allocation.CountCarrier,
+                    Alex.CodeGeneration.TypeMapping.scalarCarrierType allocation.CountCarrier |> Result.defaultWith invalidOp,
                     TIndex
                 )
 
@@ -5265,7 +5306,7 @@ let private prepareStaticSnapshot (input: BackEndInput) : StaticSnapshotPlan opt
 
         for operation in actual do
             let index = remaining.IndexOf operation
-            require (index >= 0) (sprintf "Snapshot typed memory inventory contains an unaccounted operation: %A" operation)
+            require (index >= 0) (sprintf "Snapshot typed memory inventory contains an unaccounted operation: %s" (describeMemRefOp operation))
             remaining.RemoveAt index
 
         require (remaining.Count = 0) "Snapshot typed memory inventory is incomplete."
@@ -5474,7 +5515,7 @@ let private prepareDynamicSnapshot (input: BackEndInput) =
         |> only "Dynamic snapshot lacks its original containing definition."
     require (arguments = [Arg 0, TInt(IntWidth 1)]) "Dynamic zero snapshot requires its original single Boolean formal."
     let flat = OperationStructure.flatten body
-    let scalar id = Names.resultOf Alex.Target.CPU graph [owner] id
+    let scalar id = Names.resultOf Alex.Target.CPU graph [owner] id |> Result.defaultWith invalidOp
     let sourceBuffer, destinationBuffer = scalar source.Site, scalar destination.Site
     let buffer id =
         let endpoint = alias id
@@ -6274,8 +6315,9 @@ let private validateWritableMemoryInventory
             Set.empty
 
     require (claimed = required)
-        (sprintf "Writable source memory inventory contains an unclaimed or extra operation/copy. Missing=%A Extra=%A"
-            (Set.difference required claimed) (Set.difference claimed required))
+        (sprintf "Writable source memory inventory contains an unclaimed or extra operation/copy. Missing=[%s] Extra=[%s]"
+            (Set.difference required claimed |> Seq.map (NodeId.value >> sprintf "NodeId %d") |> String.concat "; ")
+            (Set.difference claimed required |> Seq.map (NodeId.value >> sprintf "NodeId %d") |> String.concat "; "))
 
     require
         (parts |> List.collect snd |> List.sort = List.sort actual)
@@ -6304,7 +6346,7 @@ let private prepareWritablePrefixSnapshot (input: BackEndInput) (handoff: Writab
             "Writable checked text lost its exact copied-prefix source account."
 
     let scalar id =
-        Names.resultOf Alex.Target.CPU graph [ handoff.Scope ] id
+        Names.resultOf Alex.Target.CPU graph [ handoff.Scope ] id |> Result.defaultWith invalidOp
 
     let flat = OperationStructure.flatten handoff.PositiveRegion
 
@@ -6887,7 +6929,7 @@ let prepareWritableBuffer (input: BackEndInput) : WritableBufferPlan option =
         let flat = OperationStructure.flatten body
 
         let scalar id =
-            Names.resultOf Alex.Target.CPU graph [ owner ] id
+            Names.resultOf Alex.Target.CPU graph [ owner ] id |> Result.defaultWith invalidOp
 
         let buffer = scalar allocation.Site
         let byteType = TInt(IntWidth 8)
@@ -10476,7 +10518,7 @@ let prepareBoundaryBuffers (input: BackEndInput) : BoundaryBufferPlan option =
                     | Some(BoundaryScalar.BorrowedBytes _), [ result ] ->
                         BoundaryAbi.matchesBorrowedResultViewAt graph site result.Type
                     | Some(BoundaryScalar.BorrowedBytes _), _ -> false
-                    | _ -> (results |> List.map _.Type) = BoundaryAbi.resultsIn boundary imported
+                    | _ -> Ok (results |> List.map _.Type) = BoundaryAbi.resultsIn boundary imported
                 require
                     (call.Site = site
                      && call.Entry.IsNone

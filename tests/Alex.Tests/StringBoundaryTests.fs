@@ -46,7 +46,7 @@ let private executeSnapshot (witnessed:Core.Types.Pipeline.BackEndInput) =
              MLIROp.FuncOp(FuncOp.Return [{SSA=raw;Type=i64}])]
         | _ -> failwithf "Snapshot behavior fixture has no admitted integer result: %A" entry
     let harness=MLIROp.FuncOp(FuncOp.FuncDef("__snapshot_test_entry",[],[i64],body,FuncVisibility.Public))
-    let text=Alex.Dialects.Core.Serialize.moduleToString witnessed.PointerBits "snapshot_behavior" (witnessed.Operations@[harness])
+    let text=Alex.Dialects.Core.Serialize.moduleToString witnessed.PointerBits "snapshot_behavior" (witnessed.Operations@[harness]) |> Result.defaultWith failwith
     let width=witnessed.PointerBits |> Result.defaultWith failwith
     let atWidth pass=sprintf "%s{index-bitwidth=%d}" pass width
     let passes=["expand-strided-metadata";atWidth "finalize-memref-to-llvm";"convert-scf-to-cf";"convert-cf-to-llvm"

@@ -162,7 +162,7 @@ let build llPath (ctx: BackEndContext) (target: XtensaTarget) =
     if ctx.NativeLink <> NativeLinkOptions.Empty then
         failwith "The MCU image backend owns linking; remove hosted link overrides"
     if not (Set.isSubset ctx.ExternLibraries target.ProvidedLibraries) then
-        failwithf "Unprovided MCU native libraries: %A" (Set.difference ctx.ExternLibraries target.ProvidedLibraries)
+        failwithf "Unprovided MCU native libraries: [%s]" (Set.difference ctx.ExternLibraries target.ProvidedLibraries |> Set.toList |> String.concat "; ")
 
     let elfPath = Path.GetFullPath ctx.OutputPath
     let outDir = Path.GetDirectoryName elfPath

@@ -171,7 +171,7 @@ let private resourceRenderer (context: BackEndContext) (source: BackEndInput) =
             match SettledScalar.tryType resource.Tag with
             | Some(TInt(IntWidth bits) as ty) when bits = model.TagBits -> ty
             | _ -> refuse "the tag differs from its exact source discriminant carrier"
-        let representation = Alex.CodeGeneration.TypeMapping.typeOfIdentity revision declaration.ResultType
+        let representation = Alex.CodeGeneration.TypeMapping.typeOfIdentity revision declaration.ResultType |> Result.defaultWith refuse
         match representation with
         | TResourceOption(ValueRepresentation.Union(cases, Some(offset, bytes, alignment))) when
             cases.Length = model.CaseCount && offset = model.PayloadOffset
@@ -199,7 +199,7 @@ let private resourceRenderer (context: BackEndContext) (source: BackEndInput) =
             |> Option.defaultWith (fun () -> refuse "an original resource read has no current access account")
         BoundaryAbi.resourceAccessAt boundary site row.Source kind |> Result.defaultWith refuse |> ignore
         let _, _, declaration, _, _, cleanup = acquisition row.Acquisition
-        if sourceValue.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision row.Source then
+        if Ok sourceValue.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision row.Source then
             refuse "the resource read operand differs from its exact source subject representation"
         row, declaration, cleanup
     let valueName (value: Val) = ssaToString value.SSA
@@ -221,7 +221,7 @@ let private resourceRenderer (context: BackEndContext) (source: BackEndInput) =
             let parameter scalar =
                 match scalar with
                 | BoundaryScalar.ResourceHandle(identity, false) when identity = declaration.Identity -> "!llvm.ptr"
-                | BoundaryScalar.Integer _ | BoundaryScalar.Boolean -> BoundaryAbi.scalarType scalar |> typeToString source.PointerBits
+                | BoundaryScalar.Integer _ | BoundaryScalar.Boolean -> BoundaryAbi.scalarType scalar |> Result.bind (typeToString source.PointerBits) |> Result.defaultWith refuse
                 | _ -> refuse "the resource import has an unsupported native parameter"
             let result =
                 match imported.Result with
@@ -241,7 +241,7 @@ let private resourceRenderer (context: BackEndContext) (source: BackEndInput) =
                     match operand.Abi with
                     | BoundaryScalar.ResourceHandle _ -> Alex.CodeGeneration.TypeMapping.valueTypeAt revision operand.Actual
                     | scalar -> BoundaryAbi.scalarType scalar
-                if value.Type <> expected then refuse "a resource actual differs from its source carrier")
+                if Ok value.Type <> expected then refuse "a resource actual differs from its source carrier")
             match call.Resource, result with
             | Some(BoundaryResourceUse.AcquireNullable _), Some result ->
                 let _, _, _, imported, _, _ = acquisition site
@@ -257,9 +257,9 @@ let private resourceRenderer (context: BackEndContext) (source: BackEndInput) =
                    || some.CaseOrdinal <> model.SomeCase || some.PayloadOrigin <> Some site then
                     refuse "the actual native alternatives differ from the source conversion arms"
                 let prefix = sprintf "%%__clef_resource_%d" (NodeId.value site)
-                let tag = typeToString source.PointerBits tagType
+                let tag = typeToString source.PointerBits tagType |> Result.defaultWith refuse
                 let nativeArguments = arguments |> List.map valueName |> String.concat ", "
-                let argumentTypes = arguments |> List.map (fun value -> typeToString source.PointerBits value.Type) |> String.concat ", "
+                let argumentTypes = arguments |> List.map (fun value -> typeToString source.PointerBits value.Type |> Result.defaultWith refuse) |> String.concat ", "
                 String.concat "\n" [
                     sprintf "%s_native = llvm.call @%s(%s) : (%s) -> !llvm.ptr" prefix (symbolName imported.Symbol) nativeArguments argumentTypes
                     sprintf "%s_null = llvm.mlir.zero : !llvm.ptr" prefix
@@ -319,14 +319,14 @@ let private resourceRenderer (context: BackEndContext) (source: BackEndInput) =
         | ResourceOptionPayload(site, sourceValue, result) ->
             let row, _, _ = access site BoundaryResourceAccessKind.OptionPayload sourceValue
             let representation, targetType, _, payloadIndex, model = layout row.Acquisition
-            if sourceValue.Type <> representation || result.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision site then
+            if sourceValue.Type <> representation || Ok result.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision site then
                 refuse "the resource payload differs from its current source carrier"
             if row.Selection.IsEmpty || not (row.Selection |> List.exists (fun selection -> selection.CaseOrdinal = Some model.SomeCase)) then
                 refuse "the opaque payload lacks its actual source nonnull case selection"
             sprintf "%s = llvm.extractvalue %s[%d] : %s" (valueName result) (valueName sourceValue) payloadIndex targetType
         | ResourceAlias(site, sourceValue) ->
             let row, _, _ = access site BoundaryResourceAccessKind.ImmutableAlias sourceValue
-            if sourceValue.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision site then
+            if Ok sourceValue.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision site then
                 refuse "the immutable alias changes its original resource representation"
             sprintf "// exact immutable resource alias %d from %d" (NodeId.value site) (NodeId.value row.Source)
         | _ -> refuse "an unsupported operation requested resource realization"
@@ -374,7 +374,7 @@ let private convertOptionalEntrySlots
         let originalValue = arguments[ordinal]
         if slot.Ordinal <> ordinal
            || operand.Adaptation.IsSome
-           || originalValue.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision operand.Actual then
+           || Ok originalValue.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision operand.Actual then
             refuse "the optional slot changed its exact case, citizen, Option operand or canonical closed code"
         let name = sprintf "%%__clef_optional_%d_%d" (NodeId.value call.Site) ordinal
         let text =
@@ -393,12 +393,12 @@ let private convertOptionalEntrySlots
                     if code.Type <> signature || constants.Length <> 1 then
                         refuse "the optional slot changed its canonical closed code"
                     sprintf "%s = builtin.unrealized_conversion_cast %s : %s to !llvm.ptr"
-                        name (ssaToString code.SSA) (typeToString pointerBits signature)
+                        name (ssaToString code.SSA) (typeToString pointerBits signature |> Result.defaultWith refuse)
                 | Choice2Of2 _, 0, None -> sprintf "%s = llvm.mlir.zero : !llvm.ptr" name
                 | _ -> refuse "the optional slot code presence differs from its exact case and source-plan body"
             | Choice2Of2(selection, tagProjection, selectedRow, whenTrueIsSome, presentSelected, presentModel, absentSelected),
               OptionalEntrySlotChoice.Conditional(actualSelection, tag, whenTrue, whenFalse) ->
-                let expectedTagType = Alex.CodeGeneration.TypeMapping.valueTypeAt revision tagProjection
+                let expectedTagType = Alex.CodeGeneration.TypeMapping.valueTypeAt revision tagProjection |> Result.defaultWith refuse
                 if actualSelection <> selection
                    || tag.Type <> expectedTagType
                    || (match tag.Type with TInt(IntWidth _) -> false | _ -> true) then
@@ -422,10 +422,10 @@ let private convertOptionalEntrySlots
                         | _ -> None)
                     if code <> expectedCode || constants.Length <> 1 then
                         refuse "the optional slot changed its canonical closed code"
-                    let tagTy = typeToString pointerBits tag.Type
+                    let tagTy = typeToString pointerBits tag.Type |> Result.defaultWith refuse
                     String.concat "\n" [
                         sprintf "%s_code = builtin.unrealized_conversion_cast %s : %s to !llvm.ptr"
-                            name (ssaToString code.SSA) (typeToString pointerBits signature)
+                            name (ssaToString code.SSA) (typeToString pointerBits signature |> Result.defaultWith refuse)
                         sprintf "%s_null = llvm.mlir.zero : !llvm.ptr" name
                         sprintf "%s_some = arith.constant 1 : %s" name tagTy
                         sprintf "%s_cond = arith.cmpi eq, %s, %s_some : %s" name (ssaToString tag.SSA) name tagTy
@@ -450,15 +450,15 @@ let internal optionalEntryRenderer (context: BackEndContext) (source: BackEndInp
         boundary.Imports.TryFind identity |> Option.defaultWith (fun () -> refuse "the current receiving import is absent")
     let nativeType = function
         | BoundaryScalar.Entry _ -> "!llvm.ptr"
-        | scalar -> BoundaryAbi.scalarType scalar |> typeToString source.PointerBits
+        | scalar -> BoundaryAbi.scalarType scalar |> Result.bind (typeToString source.PointerBits) |> Result.defaultWith refuse
     let parameters (imported: BoundaryImport) = imported.Parameters |> List.map (snd >> nativeType) |> String.concat ", "
     let results (imported: BoundaryImport) =
         imported.Result |> Option.map nativeType |> Option.defaultValue "()"
     match operation with
     | MLIROp.FuncOp(BoundaryFuncDecl(imported, actualParameters, actualResults)) ->
         if currentImport imported.Identity <> imported || imported.CallingConvention <> "CDecl"
-           || actualParameters <> BoundaryAbi.parametersIn boundary imported
-           || actualResults <> BoundaryAbi.results imported then
+           || Ok actualParameters <> BoundaryAbi.parametersIn boundary imported
+           || Ok actualResults <> BoundaryAbi.results imported then
             refuse "the declaration differs from its complete current source signature"
         let calls = boundary.Calls.Values |> Seq.filter (fun call -> call.Import = imported.Identity) |> Seq.toList
         if calls.IsEmpty || (calls |> List.exists (fun call ->
@@ -471,7 +471,7 @@ let internal optionalEntryRenderer (context: BackEndContext) (source: BackEndInp
         if call.Entry.IsSome || call.Resource.IsSome || call.Result <> imported.Result
            || imported.CallingConvention <> "CDecl" || arguments.Length <> call.Arguments.Length
            || (call.Arguments |> List.map (fun operand -> operand.Formal, operand.Abi)) <> imported.Parameters
-           || (actualResults |> List.map _.Type) <> BoundaryAbi.results imported then
+           || Ok (actualResults |> List.map _.Type) <> BoundaryAbi.results imported then
             refuse "the direct call differs from its original full ordered signature"
         if call.Arguments |> List.exists (fun operand ->
             operand.OptionalEntry.IsNone && match operand.Abi with BoundaryScalar.Entry _ -> true | _ -> false) then
@@ -481,7 +481,7 @@ let internal optionalEntryRenderer (context: BackEndContext) (source: BackEndInp
         let converted = convertOptionalEntrySlots "LLVM optional entry realization: " source.PointerBits revision original call arguments slots
         call.Arguments |> List.mapi (fun ordinal operand -> ordinal, operand)
         |> List.iter (fun (ordinal, operand) ->
-            if operand.OptionalEntry.IsNone && arguments[ordinal].Type <> BoundaryAbi.scalarTypeIn boundary operand.Abi then
+            if operand.OptionalEntry.IsNone && Ok arguments[ordinal].Type <> BoundaryAbi.scalarTypeIn boundary operand.Abi then
                 refuse "an ordinary operand changed its published native carrier")
         let actualArguments = arguments |> List.mapi (fun ordinal value ->
             converted |> List.tryPick (fun (position, name, _) -> if position = ordinal then Some name else None)
@@ -519,7 +519,7 @@ let private writableRenderer (context: BackEndContext) (source: BackEndInput) op
     match operation with
     | MLIROp.FuncOp(BoundaryFuncDecl(imported, parameters, results)) ->
         let current = currentImport imported.Identity
-        if current <> imported || parameters <> BoundaryAbi.parametersIn boundary imported || results <> BoundaryAbi.results imported then
+        if current <> imported || Ok parameters <> BoundaryAbi.parametersIn boundary imported || Ok results <> BoundaryAbi.results imported then
             refuse "the writable declaration differs from its original neutral signature"
         signature imported |> ignore
         let resultType = if imported.Result.IsNone then "()" else "i64"
@@ -531,10 +531,10 @@ let private writableRenderer (context: BackEndContext) (source: BackEndInput) op
         let borrow = boundary.WritableBufferUses.TryFind(site, bufferOrdinal) |> Option.defaultWith (fun () -> refuse "the exact source buffer use is absent")
         if call.Site <> site || call.Entry.IsSome || call.Resource.IsSome || call.Result <> imported.Result
            || (call.Result.IsNone && call.ResultAdaptation.IsSome)
-           || (result |> Option.toList |> List.map (fun (value: Val) -> value.Type)) <> BoundaryAbi.results imported
+           || Ok (result |> Option.toList |> List.map (fun (value: Val) -> value.Type)) <> BoundaryAbi.results imported
            || borrow.Call <> site || borrow.Declaration <> declaration || borrow.Parameter <> bufferOrdinal || borrow.CountParameter <> countOrdinal
            || (call.Arguments |> List.map (fun argument -> argument.Formal, argument.Abi)) <> imported.Parameters
-           || arguments.Length <> call.Arguments.Length || List.map (fun (value: Val) -> value.Type) arguments <> BoundaryAbi.parametersIn boundary imported then
+           || arguments.Length <> call.Arguments.Length || Ok (List.map (fun (value: Val) -> value.Type) arguments) <> BoundaryAbi.parametersIn boundary imported then
             refuse "the direct invocation differs from its original ordered byte buffer/count account"
         match List.tryItem bufferOrdinal call.Arguments, List.tryItem countOrdinal call.Arguments,
               List.tryItem bufferOrdinal arguments with
@@ -574,7 +574,7 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
         | BoundaryScalar.BorrowedBytes _
         | BoundaryScalar.Entry _
         | BoundaryScalar.ResourceHandle _ -> "!llvm.ptr"
-        | scalar -> BoundaryAbi.scalarType scalar |> typeToString source.PointerBits
+        | scalar -> BoundaryAbi.scalarType scalar |> Result.bind (typeToString source.PointerBits) |> Result.defaultWith refuse
     let parameters (imported: BoundaryImport) = imported.Parameters |> List.map (snd >> nativeType) |> String.concat ", "
     let results (imported: BoundaryImport) =
         imported.Result |> Option.map nativeType |> Option.defaultValue "()"
@@ -589,7 +589,7 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                 | [single] -> callbackTypeToString single
                 | many -> sprintf "(%s)" (many |> List.map callbackTypeToString |> String.concat ", ")
             sprintf "(%s) -> %s" pStr rStr
-        | other -> typeToString source.PointerBits other
+        | other -> typeToString source.PointerBits other |> Result.defaultWith refuse
     let isBoundaryBufferDeclaration (imported: BoundaryImport) =
         let isBorrowedResourceDeclaration =
             BoundaryAbi.importCarriesResourceHandle boundary imported
@@ -619,8 +619,8 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
            || not (isBoundaryBufferDeclaration imported) then
             refuse "the declaration differs from its complete current source signature"
         BoundaryAbi.validateImportCarriersIn boundary imported |> Result.defaultWith refuse
-        if actualParameters <> BoundaryAbi.parametersIn boundary imported
-           || actualResults <> BoundaryAbi.resultsIn boundary imported then
+        if Ok actualParameters <> BoundaryAbi.parametersIn boundary imported
+           || Ok actualResults <> BoundaryAbi.resultsIn boundary imported then
             refuse "the declaration differs from its complete current source signature"
         sprintf "llvm.func @%s(%s) -> %s" (symbolName imported.Symbol) (parameters imported) (results imported)
     | ResourceImport imported ->
@@ -690,7 +690,7 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                 let originalValue = arguments[ordinal]
                 if slot.BufferOrdinal <> ordinal
                    || operand.Adaptation.IsSome
-                   || originalValue.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision operand.Actual then
+                   || Ok originalValue.Type <> Alex.CodeGeneration.TypeMapping.valueTypeAt revision operand.Actual then
                     refuse "the buffer absence slot changed its exact case, citizen, Option operand or payload buffer"
                 let prefix = sprintf "%%__clef_absence_%d_%d" (NodeId.value site) ordinal
                 match plan, slot.Plan with
@@ -702,13 +702,13 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                         ordinal, prefix, sprintf "%s = llvm.mlir.zero : !llvm.ptr" prefix
                     | 1, Some bufVal, Some payloadId when
                         bufVal.Type = TMemRef(TInt(IntWidth 8))
-                        && bufVal.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt revision payloadId ->
+                        && Ok bufVal.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt revision payloadId ->
                         validateReadOnlyCrossing ordinal operand
                         ordinal, prefix + "_pointer", String.concat "\n" (extractBufferPointerLines prefix bufVal.SSA)
                     | _ -> refuse "the buffer absence slot payload differs from its exact case and source account"
                 | Choice2Of2(selection, tagProjection, _, whenTrueIsSome, presentSelected, absentSelected),
                   BufferAbsenceSlotChoice.Conditional(actualSelection, tag, whenTrue, whenFalse) ->
-                    let expectedTagType = Alex.CodeGeneration.TypeMapping.valueTypeAt revision tagProjection
+                    let expectedTagType = Alex.CodeGeneration.TypeMapping.valueTypeAt revision tagProjection |> Result.defaultWith refuse
                     if actualSelection <> selection
                        || tag.Type <> expectedTagType
                        || (match tag.Type with TInt(IntWidth _) -> false | _ -> true) then
@@ -722,9 +722,9 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                     match presentArm.Buffer, absentArm.Buffer, presentSelected.Payload with
                     | Some bufVal, None, Some payloadId when
                         bufVal.Type = TMemRef(TInt(IntWidth 8))
-                        && bufVal.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt revision payloadId ->
+                        && Ok bufVal.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt revision payloadId ->
                         validateReadOnlyCrossing ordinal operand
-                        let tagTy = typeToString source.PointerBits tag.Type
+                        let tagTy = typeToString source.PointerBits tag.Type |> Result.defaultWith refuse
                         let lines =
                             extractBufferPointerLines (prefix + "_present") bufVal.SSA
                             @ [ sprintf "%s_null = llvm.mlir.zero : !llvm.ptr" prefix
@@ -783,13 +783,13 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                         let handleShapeOk =
                             not nullable
                             && (match value.Type with TOpaqueHandle(_, 64, alignment) when alignment > 0 -> true | _ -> false)
-                        if value.Type <> expectedType || not handleShapeOk then
+                        if Ok value.Type <> expectedType || not handleShapeOk then
                             refuse "a borrowed resource handle operand changed its published source handle carrier"
                         None
                     | BoundaryScalar.BorrowedBytes _ ->
                         refuse "a borrowed result view carrier cannot appear as a boundary call argument"
                     | scalar ->
-                        if value.Type <> BoundaryAbi.scalarTypeIn boundary scalar then
+                        if Ok value.Type <> BoundaryAbi.scalarTypeIn boundary scalar then
                             refuse "an ordinary operand changed its published native carrier"
                         None) |> List.choose id
         let allConverted = convertedOptional @ convertedAbsences @ directConversions
@@ -838,7 +838,7 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                     | BAREWire.Descriptors.BorrowedExtent.CompanionCall _ ->
                         refuse "companion-call borrowed result view formation requires source-published placement"
                 let descriptor = "!llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>"
-                let targetMemRef = typeToString source.PointerBits result.Type
+                let targetMemRef = typeToString source.PointerBits result.Type |> Result.defaultWith refuse
                 let baseDescLines =
                     [ sprintf "%s_desc0 = llvm.mlir.zero : %s" prefix descriptor
                       sprintf "%s_desc1 = llvm.insertvalue %s_ptr, %s_desc0[0] : %s" prefix prefix prefix descriptor
@@ -904,7 +904,7 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                 String.concat "\n" (preludeLines @ [callLine] @ extentLines @ descLines)
             | _ -> refuse "the borrowed result view carrier differs from its source-settled byte view representation"
         | _ ->
-            if (actualResults |> List.map _.Type) <> BoundaryAbi.resultsIn boundary imported then
+            if Ok (actualResults |> List.map _.Type) <> BoundaryAbi.resultsIn boundary imported then
                 refuse "the direct call result differs from its original source signature"
             let assignment =
                 match actualResults with
@@ -929,7 +929,7 @@ let private utf8Renderer (source: BackEndInput) operation =
         match revision.Emission.Memory.Operations.TryFind site with
         | Some(MemoryWitnessOperation.SnapshotRetirement witness)
             when witness.Site = site && witness.Construction.Retirement = site
-                 && snapshot.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt revision witness.Construction.Snapshot ->
+                 && Ok snapshot.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt revision witness.Construction.Snapshot ->
             match witness.Storage with
             | MemoryCheckedSnapshotStorage.Empty empty when
                 empty.Snapshot=witness.Construction.Snapshot && empty.Owner=witness.Construction.Owner &&
@@ -948,8 +948,8 @@ let private utf8Renderer (source: BackEndInput) operation =
                 when witness.Site = site && witness.Construction.Validation = site
                      && witness.Construction.Validator = "RFC3629-v1"
                      && witness.Copy.Source = witness.Construction.Input && witness.Copy.Count = witness.Construction.Length
-                     && snapshot.Type = Alex.CodeGeneration.TypeMapping.representationType witness.SourceCarrier
-                     && result.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt revision site -> witness
+                     && Ok snapshot.Type = Alex.CodeGeneration.TypeMapping.representationType witness.SourceCarrier
+                     && Ok result.Type = Alex.CodeGeneration.TypeMapping.valueTypeAt revision site -> witness
             | _ -> refuse "validation lacks its exact current source snapshot, named validator or boolean carrier"
         let currentStorage =
             match witness.Storage with
@@ -966,7 +966,7 @@ let private utf8Renderer (source: BackEndInput) operation =
         let name role = prefix + role
         let state value = name ("s" + string value)
         let byte value = name ("b" + string value)
-        let bufferType = typeToString source.PointerBits snapshot.Type
+        let bufferType = typeToString source.PointerBits snapshot.Type |> Result.defaultWith refuse
         let constants =
             [ for value in 0..8 -> sprintf "%s = arith.constant %d : i8" (state value) value ]
         let byteConstants =
@@ -1037,7 +1037,7 @@ let internal emptyBufferRenderer (context:BackEndContext) (source:BackEndInput) 
         match revision.Emission.Memory.Operations.TryFind site with
         | Some(MemoryWitnessOperation.EmptySnapshot empty) when
             empty.Site=site && result.Type=TMemRef(TInt(IntWidth 8)) &&
-            result.Type=Alex.CodeGeneration.TypeMapping.valueTypeAt revision site &&
+            Ok result.Type=Alex.CodeGeneration.TypeMapping.valueTypeAt revision site &&
             revision.Emission.Numeric.SourceTypes.TryFind site=Some empty.SourceType &&
             (revision.Emission.Numeric.Values.TryFind empty.Count |> Option.exists(fun value -> value.Site=empty.Count && value.Range=ValueRange.Bounded(0I,0I))) &&
             (revision.Emission.Memory.Operations.Values |> Seq.exists(function
@@ -1068,7 +1068,7 @@ let internal emptyBufferRenderer (context:BackEndContext) (source:BackEndInput) 
 /// unresolved access is realized; portable container grammar remains in Alex.
 let private renderOperations pointer moduleName indexWidthAgreement mmioOperation resourceOperation operations =
     let rec render operation =
-        match containerFrame pointer operation with
+        match containerFrame pointer operation |> Result.defaultWith invalidOp with
         | Some parts -> renderParts parts
         | None ->
             match operation with
@@ -1116,7 +1116,7 @@ let private renderOperations pointer moduleName indexWidthAgreement mmioOperatio
                     invalidOp "LLVM MMIO target realization has no portable frame for its enclosing operation"
                 if children |> List.exists (function ResourceImport _ | ResourceCall _ | ResourceOptionTag _ | ResourceOptionPayload _ | ResourceAlias _ | WritableBufferCall _ | OptionalEntryCall _ | BoundaryBufferCall _ -> true | _ -> false) then
                     invalidOp "LLVM resource target realization has no portable frame for its enclosing operation"
-                opToString pointer operation
+                opToString pointer operation |> Result.defaultWith invalidOp
     and renderParts parts =
         parts |> List.map (function
             | ContainerPart.Text text -> text
@@ -1139,7 +1139,7 @@ let internal renderRealizedModule pointer moduleName operations =
                 | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) when
                     not (declaration.Parameters |> List.exists (function _, (BoundaryScalar.WritableBytes _ | BoundaryScalar.ReadOnlyBytes _) -> true | _ -> false))
                     && not (declaration.Result |> Option.exists (function BoundaryScalar.BorrowedBytes _ -> true | _ -> false)) ->
-                    opToString pointer operation
+                    opToString pointer operation |> Result.defaultWith invalidOp
                 | _ -> invalidOp "Unresolved boundary intent requires its current conversion accounts") operations |> Ok
     with error -> Error("LLVM target formatting: " + error.Message)
 
@@ -1200,12 +1200,13 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
             | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) when
                 declaration.Parameters |> List.exists (function _, BoundaryScalar.WritableBytes _ -> true | _ -> false) ->
                 writableRenderer context source operation
-            | MLIROp.FuncOp(BoundaryFuncDecl _) -> opToString source.PointerBits operation
+            | MLIROp.FuncOp(BoundaryFuncDecl _) -> opToString source.PointerBits operation |> Result.defaultWith invalidOp
             | _ -> resourceRenderer context source operation
         let indexWidthAgreement result width =
             if context.TargetPointerBits <> Some width then
-                invalidOp (sprintf "LLVM index constant %s at width %d: target pointer width %A differs from the source-declared pointer width"
-                    (ssaToString result) width context.TargetPointerBits)
+                let targetBitsDesc = match context.TargetPointerBits with Some b -> sprintf "Some %d" b | None -> "None"
+                invalidOp (sprintf "LLVM index constant %s at width %d: target pointer width %s differs from the source-declared pointer width"
+                    (ssaToString result) width targetBitsDesc)
         renderOperations source.PointerBits source.ModuleName indexWidthAgreement mmioOperation boundaryOperation operations |> Ok
     with error -> Error("LLVM target realization: " + error.Message)
 
@@ -1469,7 +1470,7 @@ let realizeEntryStorage (context: BackEndContext) (input: BackEndInput) =
 
             let valueName = ssaToString
             let symbolName = symbolName
-            let signatureName = typeToString input.PointerBits
+            let signatureName ty = typeToString input.PointerBits ty |> Result.defaultWith refuse
 
             let rec transform operation =
                 match operation with

@@ -4,7 +4,10 @@ open BAREWire.Platform
 open Fidelity.PSG
 
 let private require condition message = if not condition then invalidOp message
-let private need = function Ok value -> value | Error reason -> invalidOp (sprintf "%A" reason)
+let private need = function
+    | Ok value -> value
+    | Error (findings: StorageFinding[]) ->
+        invalidOp (findings |> Array.map (fun f -> sprintf "%s (%s): %s" f.Subject f.Kind f.Message) |> String.concat "; ")
 let poolSection = ".cstr"
 let arraySection ordinal = sprintf ".ca%05d" ordinal
 let allocationSize (section: PeArtifact.Section) =

@@ -38,7 +38,8 @@ for bits, bytes, alignment in [32,1,1; 32,4,4; 64,4,4; 64,4,32; 64,8,8] do
     // Alex is given the obligation as the compiler service publishes it.
     let mlir =
         Alex.Traversal.SMTTransfer.transfer
-            [ Clef.Compiler.PSGSaturation.Publication.RevisionMappers.mapObligationInfo ob ]
+            [ Clef.Compiler.Baker.Ingredients.PublishedFactRows.mapObligationInfo ob ]
+        |> Result.defaultWith failwith
     let native = run "mlir-translate" "--export-smtlib" mlir
     if not (native.Contains ob.Id) then failwith "Mapped proof anchor lost in native dispatch."
     check "unsat" source

@@ -38,7 +38,7 @@ let main _ =
             match node.Kind with
             | SemanticKind.RecordExpr(fields, _) -> List.map fst fields = ["Value"; "Ready"]
             | _ -> false)
-    Assert.Equal(TInt(IntWidth 8), scalarCarrierType (Published.mapScalarCarrier facts.Values[literal.Id]))
+    Assert.Equal(TInt(IntWidth 8), scalarCarrierType (Published.mapScalarCarrier facts.Values[literal.Id]) |> Result.defaultWith failwith)
     Assert.Contains(literal.Id, facts.ResultSites)
     // Published once: every reader in this file receives this revision.
     let revision = publish graph
@@ -57,9 +57,10 @@ let private context graph nodeId fabric : WitnessContext =
       ScopeContext = scope; RootScopeContext = scope
       GlobalVisited = visited; TraversalVisited = visited }
 
-let private refuses (part: string) (action: unit -> 'a) =
-    let error = Assert.ThrowsAny<System.Exception>(fun () -> action() |> ignore)
-    Assert.Contains(part, error.Message)
+let private refuses (part: string) (action: unit -> Result<'a, string>) =
+    match action () with
+    | Result.Error message -> Assert.Contains(part, message)
+    | Result.Ok _ -> failwithf "Expected refusal containing '%s', but succeeded" part
 
 [<Theory>]
 [<InlineData(false)>]
@@ -67,11 +68,11 @@ let private refuses (part: string) (action: unit -> 'a) =
 let ``all target readers retain the source offered carrier instead of range width`` fabric =
     let _, graph, facts, literal, _ = sample.Value
     let literalId = psg literal.Id
-    Assert.Equal(Some(IntWidth 8), nodeWidth graph literalId)
-    Assert.Equal(IntWidth 8, requireNodeWidth graph literalId)
-    let selected = scalarCarrierType (Published.mapScalarCarrier facts.Values[literal.Id])
-    Assert.Equal(selected, mapTypeAt literalId (context graph literalId fabric))
-    Assert.Equal(selected, requireValueType graph literalId selected)
+    Assert.Equal(Result.Ok(Some(IntWidth 8)), nodeWidth graph literalId)
+    Assert.Equal(Result.Ok(IntWidth 8), requireNodeWidth graph literalId)
+    let selected = scalarCarrierType (Published.mapScalarCarrier facts.Values[literal.Id]) |> Result.defaultWith failwith
+    Assert.Equal(Result.Ok selected, mapTypeAt literalId (context graph literalId fabric))
+    Assert.Equal(Result.Ok selected, requireValueType graph literalId selected)
 
 [<Theory>]
 [<InlineData(0)>]
@@ -104,8 +105,8 @@ let ``missing or stale numeric publication cannot rerun width selection`` stale 
         let widened =
             { revision with
                 Nodes = revision.Nodes.Add(id, { revision.Nodes[id] with ValueRange = Some(Fidelity.PSG.ValueRange.Bounded(0I, 65535I)) }) }
-        Assert.Equal(Some(IntWidth 8), nodeWidth widened id)
-        Assert.Equal(TInt(IntWidth 8), requireValueType widened id (TInt(IntWidth 8)))
+        Assert.Equal(Result.Ok(Some(IntWidth 8)), nodeWidth widened id)
+        Assert.Equal(Result.Ok(TInt(IntWidth 8)), requireValueType widened id (TInt(IntWidth 8)))
         refuses "instead of its source-published carrier" (fun () -> requireValueType widened id (TInt(IntWidth 16)))
     else
         let lacking =
@@ -125,9 +126,9 @@ let ``missing or stale numeric publication cannot rerun width selection`` stale 
 let ``aggregate readers on every target use the same published field slots`` fabric =
     let _, graph, facts, _, record = sample.Value
     let recordId = psg record.Id
-    let mapped = valueTypeAt graph recordId
-    let actual = mapTypeAt recordId (context graph recordId fabric)
-    Assert.Equal(mapped, requireValueType graph recordId actual)
+    let mapped = valueTypeAt graph recordId |> Result.defaultWith failwith
+    let actual = mapTypeAt recordId (context graph recordId fabric) |> Result.defaultWith failwith
+    Assert.Equal(Result.Ok mapped, requireValueType graph recordId actual)
     match facts.Layouts[facts.SourceTypes[record.Id]], actual with
     | SettledLayout.Record(slots, _, _), TStruct(fields, _) ->
         Assert.Equal<string list>(slots |> List.map _.Name, fields |> List.map fst)
@@ -141,7 +142,7 @@ let ``aggregate readers on every target use the same published field slots`` fab
 [<InlineData("missing")>]
 let ``aggregate correspondence refuses wrong fields and concrete widths`` corruption =
     let _, graph, _, _, record = sample.Value
-    let mapped = valueTypeAt graph (psg record.Id)
+    let mapped = valueTypeAt graph (psg record.Id) |> Result.defaultWith failwith
     let changed =
         match mapped with
         | TStruct(fields, bytes) ->
@@ -200,8 +201,8 @@ let ``driver commits an arbitrary witness only at its exact published scalar car
           ScopeContext = scope; RootScopeContext = scope
           GlobalVisited = visited; TraversalVisited = visited }
     let supplied = Alex.Traversal.Values.value (psg literal.Id) 0
-    let ty = scalarCarrierType (Published.mapScalarCarrier facts.Values[literal.Id])
-    Assert.Equal(ty, mapTypeAt (psg literal.Id) ctx)
+    let ty = scalarCarrierType (Published.mapScalarCarrier facts.Values[literal.Id]) |> Result.defaultWith failwith
+    Assert.Equal(Result.Ok ty, mapTypeAt (psg literal.Id) ctx)
     let exact _ _ =
         { InlineOps = [MLIROp.ArithOp(ArithOp.ConstI(supplied, -7I, ty))]
           TopLevelOps = []; Result = TRValue { SSA = supplied; Type = ty } }
@@ -257,15 +258,15 @@ let ``application result carriers preserve shared callable interfaces through fu
   Assert.Equal(
     scalarCarrierType (Published.mapScalarCarrier numeric.Values[input.Id]),
     valueTypeAt revision (psg input.Id))
-  Assert.Equal(TInt(IntWidth 32), valueTypeAt revision (psg body))
+  Assert.Equal(Result.Ok(TInt(IntWidth 32)), valueTypeAt revision (psg body))
   for name, expected, bits in [ "small", smallResult, 8; "large", largeResult, 32 ] do
     let result = binding name
     let call = Assert.Single result.Children
     Assert.Equal(Some(ValueRange.point (bigint expected)), result.ValueRange)
     Assert.Equal(Some(ValueRange.point (bigint expected)), graph.Nodes[call].ValueRange)
-    let carrier = scalarCarrierType (Published.mapScalarCarrier numeric.Values[call])
+    let carrier = scalarCarrierType (Published.mapScalarCarrier numeric.Values[call]) |> Result.defaultWith failwith
     Assert.Equal(TInt(IntWidth bits), carrier)
-    Assert.Equal(carrier, valueTypeAt revision (psg call))
+    Assert.Equal(Result.Ok carrier, valueTypeAt revision (psg call))
   let witnessed =
     match Alex.Generation.generate { Revision = revision; Target = Alex.Target.CPU; LinkedLibraries = Set.empty } with
     | Result.Ok witnessed -> witnessed

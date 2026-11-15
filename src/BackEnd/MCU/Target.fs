@@ -94,7 +94,9 @@ let resolve (projectPath: string) (graph: SemanticGraph) : EmbeddedTarget =
         Lifecycle = { Clocks = [||]; Resets = [||]; Entry = image.EntrySymbol; Teardown = ""; Persistence = Persistence.Volatile }
     }
     let findings = Check.run memoryProjection
-    if findings.Length <> 0 then failwithf "BAREWire memory declaration: %A" findings
+    if findings.Length <> 0 then
+        let detail = findings |> Array.map (fun f -> sprintf "%s (%s): %s" f.Subject f.Kind f.Message) |> String.concat "; "
+        failwithf "BAREWire memory declaration: %s" detail
     let space name = spaces |> Array.tryFind (fun s -> s.Name = name) |> required ("memory space " + name)
     let flash, ram = space image.FlashSpace, space image.RamSpace
     if flash.Kind <> MemoryKind.Flash || flash.Access <> Access.ReadExecute || ram.Kind <> MemoryKind.Sram || ram.Access <> Access.ReadWrite then

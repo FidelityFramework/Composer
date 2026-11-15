@@ -260,7 +260,7 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
                 match prior with
                 | None -> return Error "Build generation is superseded, already consumed, or belongs to another session"
                 | Some(priorWitnesses, priorObjects) ->
-                    if not (Object.ReferenceEquals(request.Revision, request.SourceProof.Revision)) then
+                    if not (Core.WitnessArtifacts.sameRevision request.Revision request.SourceProof.Revision) then
                         return fail ticket "Source proof receipt belongs to another published revision"
                     elif request.Target <> Core.Types.Dialects.TargetPlatform.CPU then
                         return fail ticket "Incremental native session currently admits the CPU backend only"

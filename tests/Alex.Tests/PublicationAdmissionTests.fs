@@ -42,7 +42,7 @@ let private refused original changed =
 let ``production witnessing permits an exact root copy and preserves its operations`` () =
     let original = program ()
     let copied = { original with Nodes = original.Nodes }
-    Assert.False(obj.ReferenceEquals(original, copied))
+    Assert.NotSame(original, copied)
     let expected = accepted original
     Assert.NotEmpty expected
     Assert.Equal<Alex.Dialects.Core.Types.MLIROp list>(expected, accepted copied)

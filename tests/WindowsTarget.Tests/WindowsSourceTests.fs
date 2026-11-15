@@ -2,7 +2,6 @@ module WindowsSourceTests
 
 open System
 open System.IO
-open System.Text.Json
 open System.Security.Cryptography
 open Xunit
 open Composer.Hosting
@@ -86,7 +85,7 @@ let ``Windows source publication retains solver Rocq and native ABI gates`` () =
         let source = Path.Combine(scratch, "Program.clef")
         let project = Path.Combine(scratch, "Program.fidproj")
         let output = Path.Combine(scratch, "program.exe")
-        let quote (value: string) = JsonSerializer.Serialize value
+        let quote (value: string) = Core.JsonEncoding.serialize (Core.JsonEncoding.text value)
         File.WriteAllText(project, sprintf """[package]
 name="WindowsSource"
 version="0.1.0"
@@ -112,9 +111,9 @@ archives={kernel32=%s}
             Assert.Equal<string list>(["ExitProcess"], image.Imports)
             let receipts = Directory.GetFiles(scratch, "artifact-receipt.json", SearchOption.AllDirectories)
             let receiptPath = Assert.Single receipts
-            use receipt = JsonDocument.Parse(File.ReadAllText receiptPath)
-            Assert.Equal("pe-rocq", receipt.RootElement.GetProperty("Stage").GetString())
-            Assert.Equal(SHA256.HashData(File.ReadAllBytes output) |> Convert.ToHexString, receipt.RootElement.GetProperty("ArtifactSha256").GetString())
+            let receipt = Core.JsonEncoding.parse (File.ReadAllText receiptPath)
+            Assert.Equal("pe-rocq", receipt |> Core.JsonEncoding.field "Stage" |> Core.JsonEncoding.asText)
+            Assert.Equal(SHA256.HashData(File.ReadAllBytes output) |> Convert.ToHexString, receipt |> Core.JsonEncoding.field "ArtifactSha256" |> Core.JsonEncoding.asText)
             Assert.Contains("windows_exit_range", File.ReadAllText receiptPath)
             Assert.DoesNotContain("Linux AMD64", File.ReadAllText receiptPath)
             Assert.True(File.Exists(Path.Combine(Path.GetDirectoryName receiptPath, "windows-entry.json")))
@@ -362,7 +361,11 @@ archives={kernel32=%s}
             let rocq = ProofTools.resolve "rocq" |> Result.defaultWith failwith
             let log = Path.Combine(scratch, "rocq-arguments.log")
             File.WriteAllText(Path.Combine(wrapperDirectory, "solver-recording.json"),
-                JsonSerializer.Serialize {| solver = rocq; log = log; tamperArchive = localArchive |})
+                Core.JsonEncoding.object [
+                    "solver", Core.JsonEncoding.text rocq
+                    "log", Core.JsonEncoding.text log
+                    "tamperArchive", Core.JsonEncoding.text localArchive
+                ] |> Core.JsonEncoding.serialize)
             let environment = ProofTools.environment rocq |> Map.add "COMPOSER_ROCQ" wrapper
             let previousHash = SHA256.HashData(File.ReadAllBytes localArchive) |> Convert.ToHexString
             let rejected = compile environment

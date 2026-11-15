@@ -514,7 +514,7 @@ let private alteredCore includeEmissions (input: BackEndInput) change =
     let text =
         match input.Text with
         | NeedsTargetRealization -> NeedsTargetRealization
-        | Available _ -> Available(Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value operations)
+        | Available _ -> Available(Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value operations |> good)
     let catalog = Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions operations text input.WritableStorage |> good
     let catalog =
         if not includeEmissions then catalog
@@ -1354,7 +1354,7 @@ let ``source scalar meet correspondence refuses a changed published meet or exte
             parameters |> List.map (fun (_, _, id) -> id) |> List.filter ((<>) layout.Formal) |> Assert.Single, body
         | other -> failwithf "Expected the implementation lambda, got %A" other
     Assert.Equal<int list>([1], revision.Emission.Callable.Arguments[layout.Implementation][scalarFormal])
-    Assert.Equal(narrowType, Alex.CodeGeneration.TypeMapping.valueTypeAt revision scalarFormal)
+    Assert.Equal(Result.Ok narrowType, Alex.CodeGeneration.TypeMapping.valueTypeAt revision scalarFormal)
     let implementationActuals =
         revision.Emission.Callable.Calls.Values
         |> Seq.filter (fun call -> call.Implementation = layout.Implementation)
@@ -3614,7 +3614,7 @@ module StackClosureEnvironmentCorrespondence =
         let text =
             match input.Text with
             | NeedsTargetRealization -> NeedsTargetRealization
-            | Available _ -> Available(Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value operations)
+            | Available _ -> Available(Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value operations |> good)
         let catalog = input.Catalog.Value
         let definitions = catalog.Units |> List.collect _.Definitions |> List.map (fun row -> { row with Operation = rewriteOne row.Operation })
         let updatedCatalog =
@@ -3865,7 +3865,7 @@ module StackClosureEnvironmentCorrespondence =
                 | other -> [ other ])
         let newOperations = rewriteOps input.Operations
         Assert.NotEqual<MLIROp list>(input.Operations, newOperations)
-        let text = Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value newOperations |> Available
+        let text = Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value newOperations |> good |> Available
         let catalog = input.Catalog.Value
         let emissions =
             catalog.Emissions |> List.map (fun row ->
@@ -3965,7 +3965,7 @@ module StackClosureEnvironmentCorrespondence =
             | None -> createNode
         let updatedReadNode = { readNode with Kind = SemanticKind.EnvironmentRead(envSource, slotId) }
         let changed = { revision with Nodes = revision.Nodes.Add(readNode.Id, updatedReadNode) }
-        let text = Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value newOperations |> Available
+        let text = Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value newOperations |> good |> Available
         let updatedCatalog = rebaseCatalog changed newOperations text input.WritableStorage input.Catalog.Value
         let altered = { input with Operations = newOperations; Text = text; Catalog = Some updatedCatalog }
         Assert.Equal("Environment artifact correspondence: Stack environment access precedes or is unreachable from its constructor store.",
@@ -4138,7 +4138,7 @@ module StackClosureEnvironmentCorrespondence =
                     { revision.Codata with
                         Escapes = revision.Codata.Escapes.Add(secondCreateId, EscapeKind.StackScoped)
                         EnvironmentOrigins = revision.Codata.EnvironmentOrigins.Add(secondCreateId, owner) } }
-        let text = Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value newOperations |> Available
+        let text = Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value newOperations |> good |> Available
         let updatedCatalog = rebaseCatalog changed newOperations text input.WritableStorage input.Catalog.Value
         let altered = { input with Operations = newOperations; Text = text; Catalog = Some updatedCatalog }
         Assert.True((Snapshot.prepareStackEnvironments altered None).IsSome)
@@ -4280,7 +4280,7 @@ module StackClosureEnvironmentCorrespondence =
                 | other -> [ other ])
         let newOperations = insertAfterStore stripped
         Assert.NotEqual<MLIROp list>(input.Operations, newOperations)
-        let text = Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value newOperations |> Available
+        let text = Alex.Dialects.Core.Serialize.moduleToString input.PointerBits input.ModuleName.Value newOperations |> good |> Available
         let updatedCatalog = rebaseCatalog revision newOperations text input.WritableStorage input.Catalog.Value
         let altered = { input with Operations = newOperations; Text = text; Catalog = Some updatedCatalog }
         Assert.Equal("Environment artifact correspondence: Stack environment cell allocation must precede its constructor store.",

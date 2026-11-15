@@ -170,8 +170,8 @@ let proofEnvelope (scope: Alex.Correspondence.SemanticScope) : Core.Types.Witnes
     { Scope = scope
       Source = Some (Core.ProofDispatch.dischargeSource held None |> Result.defaultWith failwith)
       Obligations = held.Obligations
-      Operations = Alex.Traversal.SMTTransfer.operations held.Obligations
-      Text = Alex.Traversal.SMTTransfer.transfer held.Obligations
+      Operations = Alex.Traversal.SMTTransfer.operations held.Obligations |> Result.defaultWith failwith
+      Text = Alex.Traversal.SMTTransfer.transfer held.Obligations |> Result.defaultWith failwith
       Mlir = None }
 
 /// Check a complete program with explicit source-declared scalar platform

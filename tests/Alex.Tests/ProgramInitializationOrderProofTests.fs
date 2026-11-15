@@ -29,7 +29,7 @@ let private check ordinal count uses expected =
           Body = ObligationBody.ProgramInitializationOrder(ordinal, count, uses) }
     let query = Clef.Compiler.Nanopass.ObligationDischarge.smtLib [source]
     let published = Clef.Compiler.Baker.Ingredients.PublishedFactRows.mapObligationInfo source
-    let mlir = Alex.Traversal.SMTTransfer.transfer [published]
+    let mlir = Alex.Traversal.SMTTransfer.transfer [published] |> Result.defaultWith failwith
     let exported = run "mlir-translate" ["--export-smtlib"] mlir
     Assert.Equal(expected, run "cvc5" ["--lang=smt2"; "--tlimit=5000"] query)
     Assert.Equal(expected, run "cvc5" ["--lang=smt2"; "--tlimit=5000"] exported)

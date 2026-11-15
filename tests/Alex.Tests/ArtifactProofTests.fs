@@ -773,7 +773,7 @@ let private loadingInput boundary catalogPresent =
     {
         Operations =
             (boundary.Imports.Values
-             |> Seq.map (fun imported -> MLIROp.FuncOp(BoundaryFuncDecl(imported, BoundaryAbi.parameters imported, BoundaryAbi.results imported)))
+             |> Seq.map (fun imported -> MLIROp.FuncOp(BoundaryFuncDecl(imported, BoundaryAbi.parameters imported |> good, BoundaryAbi.results imported |> good)))
              |> Seq.toList)
             @ [
                 MLIROp.FuncOp(
@@ -910,7 +910,7 @@ let ``checked text retains every admitted memory claim in current region validit
     for row in rows do
         Assert.False(row.Claim.Reusable)
         Assert.Equal("true", row.Claim.Premises)
-        Assert.Equal(Alex.Traversal.SMTTransfer.transfer [expected[row.Claim.Identity]], row.Claim.Proposition)
+        Assert.Equal(Alex.Traversal.SMTTransfer.transfer [expected[row.Claim.Identity]] |> good, row.Claim.Proposition)
         let citizen = revision.CurrentClaims |> Map.toList |> List.filter (fun (_, info) -> info = expected[row.Claim.Identity]) |> Assert.Single |> fst
         Assert.Equal<Fidelity.PSG.NodeId list>(
             revision.ObligationSources[citizen] |> List.collect id, row.Claim.Participants |> List.map _.Node)
@@ -2234,7 +2234,7 @@ let ``optional result refuses missing lifetime substituted activation and extra 
         | MLIROp.FuncOp(FuncCall(_, name, _)) when name = symbol && defect = "retarget" ->
             [MLIROp.FuncOp(FuncCall([callerResult], name + "_lookalike", []))]
         | OptionalEntryCall(site, arguments, slots, results) when defect = "original-ssa" ->
-            let original = Alex.Traversal.Values.resultOf Alex.Target.CPU revision [caller] selected.Construction
+            let original = Alex.Traversal.Values.resultOf Alex.Target.CPU revision [caller] selected.Construction |> good
             [OptionalEntryCall(site, arguments |> List.map (fun value -> {value with SSA = original}), slots, results)]
         | MLIROp.MemRefOp(MemRefOp.Dealloc(instance, _)) when defect = "store" && instance = callerResult.SSA ->
             [operation; MLIROp.MemRefOp(MemRefOp.StoreAligned(V(-902, 0), callerResult.SSA, [V(-902, 1)], TInt(IntWidth 8), callerResult.Type, 1))]
@@ -2807,7 +2807,7 @@ let ``optional None source plan retains neutral Option intent and independent co
     Assert.Equal(0, directArm.CaseOrdinal)
     Assert.True(directArm.Code.IsNone)
     Assert.Equal(NeedsTargetRealization, input.Text)
-    Assert.Equal(Alex.CodeGeneration.TypeMapping.valueTypeAt revision model.Actual, actual.Type)
+    Assert.Equal(Alex.CodeGeneration.TypeMapping.valueTypeAt revision model.Actual |> good, actual.Type)
     let text = BackEnd.LLVM.Lowering.renderTargetModule (optionalTargetContext ()) input input.Operations |> good
     Assert.Contains("llvm.mlir.zero : !llvm.ptr", text)
     let nativeCall = text.Split('\n') |> Array.find (fun line -> line.Contains("llvm.call @consume_callback"))
@@ -3262,7 +3262,7 @@ let ``mixed optional shared observer refuses cross-kind ordinal and signature di
     let first, code = expected[0]
     let absent, nullValue = expected[1]
     let imported = revision.Emission.Boundary.Imports[revision.Emission.Boundary.Calls[first.Site].Import]
-    let parameters, results = BoundaryAbi.parametersIn revision.Emission.Boundary imported, BoundaryAbi.results imported
+    let parameters, results = BoundaryAbi.parametersIn revision.Emission.Boundary imported |> good, BoundaryAbi.results imported |> good
     let absent =
         match defect with
         | "collision" -> {absent with Site = first.Site; Position = first.Position}
@@ -3420,7 +3420,7 @@ let ``conditional foreign proof records satisfiable premises separately`` shape 
     Assert.Equal("unsat", (Assert.Single receipt.Evidence.Outcomes).Verdict)
     Assert.Equal(receipt.Evidence.Invocation, premises.Invocation)
     Assert.Equal<Core.Types.WitnessArtifacts.ProofTool list>(receipt.Evidence.Tools, premises.Tools)
-    let text = Alex.Traversal.SMTTransfer.transfer revision.Obligations
+    let text = Alex.Traversal.SMTTransfer.transfer revision.Obligations |> good
     Assert.Contains("foreign_result", text)
     Assert.DoesNotContain("foreign_arg_0", text)
     let scope = Alex.Correspondence.beginWholeGraphWitness revision
@@ -3430,7 +3430,7 @@ let ``conditional foreign proof records satisfiable premises separately`` shape 
             Scope = scope
             Source = Some receipt
             Obligations = revision.Obligations
-            Operations = Alex.Traversal.SMTTransfer.operations revision.Obligations
+            Operations = Alex.Traversal.SMTTransfer.operations revision.Obligations |> good
             Text = text
             Mlir = None
         }
@@ -3468,7 +3468,7 @@ let private snapshotBorrowObligation minimum maximum : Fidelity.PSG.ObligationIn
 let ``snapshot borrow projection retains one symbolic count and exact bigint bounds`` (minimum: string) (maximum: string) =
     let minimum, maximum = bigint.Parse minimum, bigint.Parse maximum
     let obligation = snapshotBorrowObligation minimum maximum
-    let operations = Alex.Traversal.SMTTransfer.operations [obligation] |> OperationStructure.flatten
+    let operations = Alex.Traversal.SMTTransfer.operations [obligation] |> good |> OperationStructure.flatten
     let counts = operations |> List.choose (function MLIROp.SMTOp(SMTDeclareFun(_, name, SMTInt)) -> Some name | _ -> None)
     Assert.Equal<string list>(["snapshot_allocation_capacity"; "snapshot_copy_extent"; "snapshot_count"], counts)
     let constants = operations |> List.choose (function MLIROp.SMTOp(SMTBigIntConstant(_, value)) -> Some value | _ -> None)
@@ -3495,8 +3495,9 @@ let ``snapshot borrow projection refuses negative or empty count domains`` (mini
         match Fidelity.PSG.SnapshotBorrowProof.ofBounds (Fidelity.PSG.NodeId 101) (Fidelity.PSG.NodeId 102) (Fidelity.PSG.NodeId 103) (Fidelity.PSG.NodeId 104) minimum maximum 1I (max 0I maximum) with
         | Error reason -> reason
         | Ok _ -> failwith "An invalid snapshot count domain was projected"
-    let error = Assert.Throws<ArgumentException>(fun () -> Alex.Traversal.SMTTransfer.operations [obligation] |> ignore)
-    Assert.Contains(reason, error.Message)
+    match Alex.Traversal.SMTTransfer.operations [obligation] with
+    | Error actual -> Assert.Contains(reason, actual)
+    | Ok _ -> failwith "An invalid snapshot count domain was transferred"
     match Core.WitnessArtifacts.conditionalPremises [obligation] with
     | Error actual -> Assert.Equal(reason, actual)
     | Ok _ -> failwith "An invalid snapshot count domain supplied premise evidence"
@@ -3549,8 +3550,8 @@ let ``resource conversion dispatch retains both satisfiable native alternatives`
     let proof: Core.Types.WitnessArtifacts.ProofEnvelope =
         { Scope = Alex.Correspondence.beginWholeGraphWitness revision; Source = Some receipt
           Obligations = revision.Obligations
-          Operations = Alex.Traversal.SMTTransfer.operations revision.Obligations
-          Text = Alex.Traversal.SMTTransfer.transfer revision.Obligations; Mlir = None }
+          Operations = Alex.Traversal.SMTTransfer.operations revision.Obligations |> good
+          Text = Alex.Traversal.SMTTransfer.transfer revision.Obligations |> good; Mlir = None }
     let lowered = Core.ProofDispatch.dischargeMlir proof None |> good
     Assert.Equal("unsat", (Assert.Single lowered.Evidence.Outcomes).Verdict)
 
@@ -3580,8 +3581,8 @@ let ``resource conversion receipt refuses missing changed or reordered alternati
     let scope = Alex.Correspondence.beginWholeGraphWitness revision
     let proof: Core.Types.WitnessArtifacts.ProofEnvelope =
         { Scope = scope; Source = Some altered; Obligations = revision.Obligations
-          Operations = Alex.Traversal.SMTTransfer.operations revision.Obligations
-          Text = Alex.Traversal.SMTTransfer.transfer revision.Obligations; Mlir = None }
+          Operations = Alex.Traversal.SMTTransfer.operations revision.Obligations |> good
+          Text = Alex.Traversal.SMTTransfer.transfer revision.Obligations |> good; Mlir = None }
     match Core.WitnessArtifacts.validateProof scope proof with
     | Error reason -> Assert.Contains("exact satisfiable-premise evidence", reason)
     | Ok _ -> failwith "An incomplete alternative account acquired discharge authority"
@@ -3824,8 +3825,8 @@ let private consumptionFixture prefix version transform =
             Scope = scope
             Source = Some source
             Obligations = obligations
-            Operations = Alex.Traversal.SMTTransfer.operations obligations
-            Text = Alex.Traversal.SMTTransfer.transfer obligations
+            Operations = Alex.Traversal.SMTTransfer.operations obligations |> good
+            Text = Alex.Traversal.SMTTransfer.transfer obligations |> good
             Mlir = None
         }
 
@@ -4251,7 +4252,7 @@ let ``write operand dimension and conversion tampering fails production artifact
     let operations=List.map change original.Operations
     Assert.True changed
     let definitions=catalog.Units.Head.Definitions |> List.map (fun row -> {row with Operation=change row.Operation})
-    let text=Alex.Dialects.Core.Serialize.moduleToString original.PointerBits original.ModuleName.Value operations
+    let text=Alex.Dialects.Core.Serialize.moduleToString original.PointerBits original.ModuleName.Value operations |> good
     let altered=Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions operations (Available text) original.WritableStorage |> good
     let input={original with Operations=operations;Text=Available text;Catalog=Some altered}
     match prepare input with
@@ -4368,7 +4369,7 @@ let ``empty source memory inventory does not authorize residual typed memory ins
     let replace operation=if operation=row.Operation then changed else operation
     let operations=List.map replace original.Operations
     let definitions=catalog.Units.Head.Definitions |> List.map (fun row -> {row with Operation=replace row.Operation})
-    let text=Alex.Dialects.Core.Serialize.moduleToString original.PointerBits original.ModuleName.Value operations
+    let text=Alex.Dialects.Core.Serialize.moduleToString original.PointerBits original.ModuleName.Value operations |> good
     let altered=Core.WitnessArtifacts.createWithProof catalog.Proof.Value catalog.Scope catalog.Activation definitions operations (Available text) original.WritableStorage |> good
     let input={original with Operations=operations;Text=Available text;Catalog=Some altered}
     WitnessedInput.validate input |> good
@@ -4474,8 +4475,8 @@ let ``snapshot borrow obligation passes for valid snapshot and fails when copy e
     let proof: Core.Types.WitnessArtifacts.ProofEnvelope =
         { Scope = Alex.Correspondence.beginWholeGraphWitness validRevision; Source = Some receipt
           Obligations = validRevision.Obligations
-          Operations = Alex.Traversal.SMTTransfer.operations validRevision.Obligations
-          Text = Alex.Traversal.SMTTransfer.transfer validRevision.Obligations; Mlir = None }
+          Operations = Alex.Traversal.SMTTransfer.operations validRevision.Obligations |> good
+          Text = Alex.Traversal.SMTTransfer.transfer validRevision.Obligations |> good; Mlir = None }
     let lowered = Core.ProofDispatch.dischargeMlir proof None |> good
     Assert.Equal("unsat", (Assert.Single lowered.Evidence.Outcomes).Verdict)
 
@@ -4914,8 +4915,8 @@ let ``per-clause non-vacuity guard and relevance check refuse tautological claus
     let scope = Alex.Correspondence.beginWholeGraphWitness validRevision
     let envelope: Core.Types.WitnessArtifacts.ProofEnvelope =
         { Scope = scope; Source = Some missingNonVacuity; Obligations = validRevision.Obligations
-          Operations = Alex.Traversal.SMTTransfer.operations validRevision.Obligations
-          Text = Alex.Traversal.SMTTransfer.transfer validRevision.Obligations; Mlir = None }
+          Operations = Alex.Traversal.SMTTransfer.operations validRevision.Obligations |> good
+          Text = Alex.Traversal.SMTTransfer.transfer validRevision.Obligations |> good; Mlir = None }
     Assert.Equal(
         Error "Witness proof envelope: PSG conditional discharge lacks exact non-vacuity evidence",
         Core.WitnessArtifacts.validateProof scope envelope)
@@ -4943,8 +4944,8 @@ let ``per-clause non-vacuity guard and relevance check refuse tautological claus
         { Scope = codexConstScope
           Source = Some codexConstReceipt
           Obligations = codexConstRevision.Obligations
-          Operations = Alex.Traversal.SMTTransfer.operations codexConstRevision.Obligations
-          Text = Alex.Traversal.SMTTransfer.transfer codexConstRevision.Obligations
+          Operations = Alex.Traversal.SMTTransfer.operations codexConstRevision.Obligations |> good
+          Text = Alex.Traversal.SMTTransfer.transfer codexConstRevision.Obligations |> good
           Mlir = None }
     let codexConstLowered = Core.ProofDispatch.dischargeMlir codexConstEnvelope None |> good
     Assert.Equal("unsat", (Assert.Single codexConstLowered.Evidence.Outcomes).Verdict)

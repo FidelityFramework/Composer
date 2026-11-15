@@ -8,17 +8,18 @@ open Alex.Dialects.Core.Types
 open Alex.Dialects.Core.Serialize
 open Core.Types.Pipeline
 module Representation = Alex.CodeGeneration.TypeMapping
+let private representationType rep = Representation.representationType rep |> Result.defaultWith invalidOp
 
 /// Target payloads remain in this backend; Alex supplies only neutral frames.
 let internal formatTargetModule pointer moduleName operations =
     let rec operationText operation =
-        match containerFrame pointer operation with
+        match containerFrame pointer operation |> Result.defaultWith invalidOp with
         | Some parts -> partsText parts
         | None ->
             match operation with
             | RawMLIR text -> text
             | MmioLoad _ | MmioStore _ -> invalidOp "CIRCT MMIO target realization is not implemented for the selected backend"
-            | _ -> opToString pointer operation
+            | _ -> opToString pointer operation |> Result.defaultWith invalidOp
     and partsText parts =
         parts |> List.map (function
             | Text text -> text
@@ -45,7 +46,7 @@ let private moduleFor (pointer: Result<int,string>) (stepSymbol: string) (plan: 
         // Decimal text retains the source integer, including unsigned values
         // outside the tooling host's signed 64-bit range.
         append (MLIROp.RawMLIR(sprintf "%s = arith.constant %s : %s"
-                    (ssaToString result) ((value:bigint).ToString(CultureInfo.InvariantCulture)) (typeToString pointer ty)))
+                    (ssaToString result) ((value:bigint).ToString(CultureInfo.InvariantCulture)) (typeToString pointer ty |> Result.defaultWith invalidOp)))
         result
     let bit = TInt(IntWidth 1)
     let reset = plan.Pins.Reset |> Option.defaultWith (fun () -> invalidOp "Published hardware plan lacks its explicit reset.")
@@ -67,8 +68,8 @@ let private moduleFor (pointer: Result<int,string>) (stepSymbol: string) (plan: 
                         (ssaToString seen) (ssaToString one) (ssaToString clock) (ssaToString initial)))
             append (MLIROp.CombOp(CombXor(active, seen, one, bit)))
             active
-    let stateType = Representation.representationType plan.StateRepresentation
-    let resultType = Representation.representationType plan.ResultRepresentation
+    let stateType = representationType plan.StateRepresentation
+    let resultType = representationType plan.ResultRepresentation
     let stateFields =
         match stateType with TStruct(fields, _) -> fields | _ -> invalidOp "Source hardware state is not a record."
     let registers = stateFields |> List.map (fun (_, ty) -> fresh (), ty)
@@ -79,9 +80,9 @@ let private moduleFor (pointer: Result<int,string>) (stepSymbol: string) (plan: 
     let state = fresh ()
     hw (HWStructCreate(state, registers, stateType))
     let baseArgument = if reset.IsExternal then 2 else 1
-    let inputs = plan.InputPorts |> List.mapi (fun index port -> port.Path, (Arg(baseArgument + index), Representation.representationType port.Representation)) |> Map.ofList
+    let inputs = plan.InputPorts |> List.mapi (fun index port -> port.Path, (Arg(baseArgument + index), representationType port.Representation)) |> Map.ofList
     let rec pack path representation =
-        let ty = Representation.representationType representation
+        let ty = representationType representation
         match representation with
         | ValueRepresentation.Record(fields, _) ->
             let operands = fields |> List.map (fun (name, field) -> pack (path @ [name]) field)
@@ -115,14 +116,14 @@ let private moduleFor (pointer: Result<int,string>) (stepSymbol: string) (plan: 
     let outputs = plan.OutputPorts |> List.map (fun port ->
         let source = output |> Option.defaultWith (fun () -> invalidOp "Published output ports lack their Step output component.")
         let value, ty = port.Path |> List.fold (fun (ssa, ty) field -> extract ssa ty field) source
-        if ty <> Representation.representationType port.Representation then invalidOp "Published output port changed representation."
+        if ty <> representationType port.Representation then invalidOp "Published output port changed representation."
         value, ty)
     hw (HWOutput outputs)
     let ports =
         [yield plan.Pins.Clock.PortName, TSeqClock
          if reset.IsExternal then yield reset.PortName, bit
-         yield! plan.InputPorts |> List.map (fun port -> port.Name, Representation.representationType port.Representation)]
-    let outputPorts = plan.OutputPorts |> List.map (fun port -> port.Name, Representation.representationType port.Representation)
+         yield! plan.InputPorts |> List.map (fun port -> port.Name, representationType port.Representation)]
+    let outputPorts = plan.OutputPorts |> List.map (fun port -> port.Name, representationType port.Representation)
     MLIROp.HWOp(HWModule(plan.Name, ports, outputPorts, List.ofSeq operations))
 
 let private declarations (input: BackEndInput) =
@@ -142,9 +143,9 @@ let private declarations (input: BackEndInput) =
         if published.Hardware.TryFind plan.Site <> Some plan then invalidOp "CIRCT hardware plan differs from current source publication."
         let symbol = Alex.CodeGeneration.CallableSymbols.tryBinding graph plan.Implementation
                      |> Option.defaultWith (fun () -> invalidOp "The source Step implementation lacks its published symbol.")
-        let parameterTypes = plan.StateRepresentation :: Option.toList plan.InputRepresentation |> List.map Representation.representationType
+        let parameterTypes = plan.StateRepresentation :: Option.toList plan.InputRepresentation |> List.map representationType
         let expectedInputs = List.map2 (fun (name, _) ty -> name, ty) plan.Parameters parameterTypes
-        let expectedOutputs = ["result", Representation.representationType plan.ResultRepresentation]
+        let expectedOutputs = ["result", representationType plan.ResultRepresentation]
         match input.Operations |> List.choose (function MLIROp.HWOp(HWModule(name, inputs, outputs, _)) when name = symbol -> Some(inputs,outputs) | _ -> None) with
         | [inputs,outputs] when inputs = expectedInputs && outputs = expectedOutputs -> ()
         | _ -> invalidOp "The witnessed Step declaration does not match the exact published hardware signature."

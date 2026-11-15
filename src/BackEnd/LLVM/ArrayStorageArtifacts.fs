@@ -89,7 +89,7 @@ let prepare (input: BackEndInput) =
             require (match array.Source.Residence with MemoryResidence.ImmutableProgram _ -> true | _ -> false) "Module descriptor cannot retain stack backing"
             require (match graph.Nodes[binding].Kind with SemanticKind.Binding(_,false,_,_) -> true | _ -> false) "Array descriptor binding must be immutable"
             let ty = TMemRef(element array.Source)
-            require (Alex.CodeGeneration.TypeMapping.valueTypeAt graph binding = ty) "Array descriptor source type differs"
+            require (Alex.CodeGeneration.TypeMapping.valueTypeAt graph binding = Ok ty) "Array descriptor source type differs"
             Some(binding,ty)
         | _ -> None) |> Map.ofList
     let source id =
@@ -133,14 +133,14 @@ let prepare (input: BackEndInput) =
                      && row.Result.Range = ValueRange.Bounded(bigint array.Source.Length,bigint array.Source.Length)) "Array extent differs from its source object"
             exact (IndexOp(IndexOp.IndexConst(v 0,0L)))
             expected.Add(MemRefOp.Dim(v 1,buffer.SSA,v 0,buffer.Type))
-            exact (IndexOp(IndexOp.IndexCastU(result.SSA,v 1,TIndex,Alex.CodeGeneration.TypeMapping.scalarCarrierType row.Result)))
+            exact (IndexOp(IndexOp.IndexCastU(result.SSA,v 1,TIndex,Alex.CodeGeneration.TypeMapping.scalarCarrierType row.Result |> Result.defaultWith invalidOp)))
             sites.Add site
         | MemoryWitnessOperation.ArrayAccess row ->
             let array, buffer, index = source row.Buffer, value row.Buffer, value row.Bounds.Index
             require (row.Element = array.Source.Element
                      && row.Index = row.Bounds.Index && row.Buffer = row.Bounds.Buffer
                      && buffer.Type = TMemRef(element array.Source)
-                     && index.Type = Alex.CodeGeneration.TypeMapping.scalarCarrierType row.Bounds.IndexCarrier
+                     && Ok index.Type = Alex.CodeGeneration.TypeMapping.scalarCarrierType row.Bounds.IndexCarrier
                      && graph.Emission.Storage.Requirements.TryFind row.Bounds.Requirement.Site = Some row.Bounds.Requirement)
                 "Array access differs from its exact source operands or bounds requirement"
             require (row.Bounds.ExtentCarrier.Range = ValueRange.Bounded(bigint array.Source.Length,bigint array.Source.Length)) "Array bounds extent differs"

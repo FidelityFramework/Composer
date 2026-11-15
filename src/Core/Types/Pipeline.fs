@@ -164,8 +164,8 @@ module WitnessedInput =
             | _ :: _ as violations -> Error (Fidelity.PSG.Integrity.describe violations)
             | [] ->
             let serialized =
-                try Ok(Alex.Generation.serialize input.PointerBits input.ModuleName input.Operations)
-                with error -> Error("Backend portable serialization refused: " + error.Message)
+                Alex.Generation.serialize input.PointerBits input.ModuleName input.Operations
+                |> Result.mapError (fun reason -> "Backend portable serialization refused: " + reason)
             match serialized with
             | Error reason -> Error reason
             | Ok text when text <> input.Text -> Error "Backend portable text differs from its actual witnessed operations"
