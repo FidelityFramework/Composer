@@ -780,9 +780,12 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
         let parameters (imported: BoundaryImport) =
             imported.Parameters |> mapList (snd >> nativeType) |> Result.map (String.concat ", ")
         let results (imported: BoundaryImport) =
-            match imported.Result with
-            | None -> Ok "()"
-            | Some scalar -> nativeType scalar
+            if BoundaryAbi.isSharedBufferAcquisitionImport revision imported then
+                Ok "!llvm.ptr"
+            else
+                match imported.Result with
+                | None -> Ok "()"
+                | Some scalar -> nativeType scalar
         let rec callbackTypeToString (ty: MLIRType) : Result<string, string> =
             match ty with
             | TOpaqueHandle _ -> Ok "!llvm.ptr"
@@ -799,13 +802,16 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                     return sprintf "(%s) -> %s" pStr rStr
                 }
             | other -> typeToString source.PointerBits other |> Result.mapError (fun reason -> "LLVM boundary buffer realization: " + reason)
+        let isSharedBufferImport (imported: BoundaryImport) = BoundaryAbi.isSharedBufferImport revision imported
+        let sharedRegionDescriptor = "!llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>"
         let isBoundaryBufferDeclaration (imported: BoundaryImport) =
             let isBorrowedResourceDeclaration =
                 BoundaryAbi.importCarriesResourceHandle boundary imported
                 && not (
                     boundary.ResourceDeclarations.Values
                     |> Seq.exists (fun decl -> decl.Acquisition = imported.Binding || decl.Release = imported.Binding))
-            isBorrowedResourceDeclaration
+            isSharedBufferImport imported
+            || isBorrowedResourceDeclaration
             || (imported.Parameters |> List.exists (function _, BoundaryScalar.ReadOnlyBytes _ -> true | _ -> false))
             || (imported.Result |> Option.exists (function BoundaryScalar.BorrowedBytes _ -> true | _ -> false))
             || (boundary.Calls.Values |> Seq.exists (fun call ->
@@ -829,10 +835,16 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
             if currentImp <> imported || imported.CallingConvention <> "CDecl"
                || not (isBoundaryBufferDeclaration imported) then
                 return! refuse "the declaration differs from its complete current source signature"
-            do! BoundaryAbi.validateImportCarriersIn boundary imported |> Result.bindError refuse
-            if Ok actualParameters <> BoundaryAbi.parametersIn boundary imported
-               || Ok actualResults <> BoundaryAbi.resultsIn boundary imported then
-                return! refuse "the declaration differs from its complete current source signature"
+            if isSharedBufferImport imported then
+                let! _ = BoundaryAdmission.sharedBufferSignature revision imported |> Result.bindError refuse
+                if Ok actualParameters <> BoundaryAbi.tryParametersInRevision revision imported
+                   || Ok actualResults <> BoundaryAbi.tryResultsInRevision revision imported then
+                    return! refuse "the shared-buffer declaration differs from its complete current source signature"
+            else
+                do! BoundaryAbi.validateImportCarriersIn boundary imported |> Result.bindError refuse
+                if Ok actualParameters <> BoundaryAbi.parametersIn boundary imported
+                   || Ok actualResults <> BoundaryAbi.resultsIn boundary imported then
+                    return! refuse "the declaration differs from its complete current source signature"
             let! paramStr = parameters imported
             let! resStr = results imported
             return sprintf "llvm.func @%s(%s) -> %s" (symbolName imported.Symbol) paramStr resStr
@@ -861,6 +873,37 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                || imported.CallingConvention <> "CDecl" || arguments.Length <> call.Arguments.Length
                || (call.Arguments |> List.map (fun operand -> operand.Formal, operand.Abi)) <> imported.Parameters then
                 return! refuse "the direct call differs from its original full ordered signature"
+            let! isSharedCall, isSharedAcquisition =
+                BoundaryAbi.validateSharedBufferCallAt revision call |> Result.bindError refuse
+            let! sharedViewUse, sharedAcquisitionValue =
+                if not isSharedCall then Ok(None, None)
+                else
+                    result {
+                        let! isAcquisitionImport = BoundaryAdmission.sharedBufferSignature revision imported |> Result.bindError refuse
+                        if isAcquisitionImport <> isSharedAcquisition then
+                            return! refuse "the shared-buffer call differs from its import's published region role"
+                        elif not optionalEntries.IsEmpty || not bufferAbsences.IsEmpty then
+                            return! refuse "a shared-buffer region call cannot carry optional-entry or buffer-absence slots"
+                        let matchingViews =
+                            boundary.SharedBufferViewUses.Values
+                            |> Seq.filter (fun viewUse ->
+                                viewUse.RegionAcquisitionCall = site
+                                || viewUse.RegionReleaseCall = Some site
+                                || List.contains site viewUse.SyncCalls
+                                || List.contains site viewUse.ForeignUseCalls)
+                            |> Seq.toList
+                        match matchingViews with
+                        | [ viewUse ] ->
+                            let acqValues =
+                                original |> List.choose (function
+                                    | BoundaryBufferCall(acqSite, _, _, _, [ acqResult ]) when acqSite = viewUse.RegionAcquisitionCall ->
+                                        Some acqResult
+                                    | _ -> None)
+                            match acqValues with
+                            | [ acqVal ] -> return Some viewUse, Some acqVal
+                            | _ -> return! refuse "the shared-buffer call lacks its unique witnessed region acquisition operation"
+                        | _ -> return! refuse "the shared-buffer call lacks its unique BoundarySharedBufferViewUse account"
+                    }
             let! convertedOptional =
                 convertOptionalEntrySlots "LLVM boundary buffer realization: " source.PointerBits revision original call arguments optionalEntries
             let! expectedAbsences =
@@ -1019,6 +1062,25 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                                     sprintf "%s = builtin.unrealized_conversion_cast %s : %s to !llvm.ptr"
                                         name (ssaToString value.SSA) cbSigStr
                                 return Some(ordinal, name, castLine)
+                            | BoundaryScalar.ResourceHandle(decl, false) when
+                                isSharedCall && decl = operand.Formal
+                                && BoundaryAbi.isSharedBufferFormalAt revision imported operand.Formal false ->
+                                let! expectedType =
+                                    BoundaryAbi.sharedBufferFormalStructTypeAt revision imported operand.Formal false
+                                    |> Result.bindError refuse
+                                match expectedType, sharedAcquisitionValue with
+                                | TStruct(_, Some bytes), Some acqVal when
+                                    value.Type = expectedType && value = acqVal && operand.Adaptation.IsNone && bytes.Size > 0 ->
+                                    // The region view is the byte-addressed memref<Nxi8> this leg
+                                    // formed at acquisition; its aligned pointer is the C `void*`.
+                                    let prefix = sprintf "%%__clef_region_%d_%d" (NodeId.value site) ordinal
+                                    let! memrefTy = typeToString source.PointerBits value.Type |> Result.bindError refuse
+                                    return Some(ordinal, prefix + "_pointer", String.concat "\n" [
+                                        sprintf "%s_desc = builtin.unrealized_conversion_cast %s : %s to %s"
+                                            prefix (ssaToString value.SSA) memrefTy sharedRegionDescriptor
+                                        sprintf "%s_pointer = llvm.extractvalue %s_desc[1] : %s" prefix prefix sharedRegionDescriptor ])
+                                | _ ->
+                                    return! refuse "a shared-buffer region operand changed its settled StructDescriptor memref carrier"
                             | BoundaryScalar.ResourceHandle(decl, nullable) ->
                                 do! validateBorrowedHandle imported operand.Formal decl nullable
                                 let expectedType = Alex.CodeGeneration.TypeMapping.valueTypeAt revision operand.Actual
@@ -1150,6 +1212,42 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                             refuse "the borrowed result view carrier differs from its source-settled byte view representation"
                     return String.concat "\n" (preludeLines @ [callLine] @ extentLines @ descLines)
                 | _ -> return! refuse "the borrowed result view carrier differs from its source-settled byte view representation"
+            | _ when isSharedAcquisition ->
+                // The region acquisition returns the C `void*` of the mapped
+                // region; this leg forms the byte-addressed memref<Nxi8> view
+                // whose extent N is the settled StructDescriptor layout size.
+                let! expectedResults = BoundaryAbi.tryResultsInRevision revision imported |> Result.bindError refuse
+                let validAcqResultScalar =
+                    match imported.Result with
+                    | Some(BoundaryScalar.Integer(64, false)) -> true
+                    | Some(BoundaryScalar.ResourceHandle(declaration, false)) -> declaration = imported.Binding
+                    | _ -> false
+                match expectedResults, actualResults, sharedViewUse with
+                | [TStruct(_, Some bytes) as structTy], [resVal], Some viewUse when
+                    validAcqResultScalar && resVal.Type = structTy && bytes.Size > 0
+                    && (match boundary.SharedBufferPlacements.TryFind viewUse.PlacementDeclaration with
+                        | Some pl -> pl.Placement.StructLayout.Layout.Size = bytes.Size && pl.Placement.StructLayout.Layout.Alignment = bytes.Align
+                        | None -> false) ->
+                    let prefix = sprintf "%%__clef_region_%d" (NodeId.value site)
+                    let! memrefTy = typeToString source.PointerBits structTy |> Result.bindError refuse
+                    let callLine =
+                        sprintf "%s_ptr = llvm.call @%s(%s) : (%s) -> !llvm.ptr"
+                            prefix (symbolName imported.Symbol) actualArguments paramStr
+                    let d = sharedRegionDescriptor
+                    let descriptorLines =
+                        [ sprintf "%s_desc0 = llvm.mlir.undef : %s" prefix d
+                          sprintf "%s_desc1 = llvm.insertvalue %s_ptr, %s_desc0[0] : %s" prefix prefix prefix d
+                          sprintf "%s_desc2 = llvm.insertvalue %s_ptr, %s_desc1[1] : %s" prefix prefix prefix d
+                          sprintf "%s_offset = arith.constant 0 : i64" prefix
+                          sprintf "%s_desc3 = llvm.insertvalue %s_offset, %s_desc2[2] : %s" prefix prefix prefix d
+                          sprintf "%s_extent = arith.constant %d : i64" prefix bytes.Size
+                          sprintf "%s_desc4 = llvm.insertvalue %s_extent, %s_desc3[3, 0] : %s" prefix prefix prefix d
+                          sprintf "%s_stride = arith.constant 1 : i64" prefix
+                          sprintf "%s_desc5 = llvm.insertvalue %s_stride, %s_desc4[4, 0] : %s" prefix prefix prefix d
+                          sprintf "%s = builtin.unrealized_conversion_cast %s_desc5 : %s to %s"
+                              (ssaToString resVal.SSA) prefix d memrefTy ]
+                    return String.concat "\n" (preludeLines @ [ callLine ] @ descriptorLines)
+                | _ -> return! refuse "the shared-buffer region acquisition result differs from its settled StructDescriptor carrier"
             | _ ->
                 if Ok (actualResults |> List.map _.Type) <> BoundaryAbi.resultsIn boundary imported then
                     return! refuse "the direct call result differs from its original source signature"
@@ -1448,7 +1546,8 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
                 && not (
                     revision.Emission.Boundary.ResourceDeclarations.Values
                     |> Seq.exists (fun decl -> decl.Acquisition = declaration.Binding || decl.Release = declaration.Binding))
-            isBorrowedResourceDeclaration
+            BoundaryAbi.isSharedBufferImport revision declaration
+            || isBorrowedResourceDeclaration
             || (declaration.Parameters |> List.exists (function _, BoundaryScalar.ReadOnlyBytes _ -> true | _ -> false))
             || (declaration.Result |> Option.exists (function BoundaryScalar.BorrowedBytes _ -> true | _ -> false))
             || (revision.Emission.Boundary.Calls.Values |> Seq.exists (fun call ->

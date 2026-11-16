@@ -31,6 +31,62 @@ let internal writableSignature (imported: BoundaryImport) =
         Some(BoundaryScalar.Integer(64, true)) -> Some(identity, 1, 2)
     | _ -> None
 
+/// The selected backend's shared-buffer region profile: CDecl, source region
+/// formals crossing as the region's aligned `void*`, unextended 32/64-bit
+/// integer carriers, and (for a region acquisition) a pointer-width result.
+/// Placement, layout, view-use and obligation facts remain source-published;
+/// this returns whether the import is the region acquisition.
+let internal sharedBufferSignature (revision: Revision) (imported: BoundaryImport) : Result<bool, string> =
+    if revision.Platform.Pointer <> Ok 64 then
+        Error "the shared-buffer region profile requires the admitted 64-bit pointer dimension"
+    elif not (BoundaryAbi.isSharedBufferImport revision imported) then
+        Error "the import is not a published shared-buffer region import"
+    else
+        match BoundaryAbi.sharedBufferIntegrityIn revision |> Result.bind (fun () -> BoundaryAbi.validateSharedBufferFormalsIn revision imported) with
+        | Error reason -> Error reason
+        | Ok () ->
+            let isAcquisition = BoundaryAbi.isSharedBufferAcquisitionImport revision imported
+            let parameterOk (formal, scalar) =
+                let sourceIsSharedStruct =
+                    imported.SourceTypes.TryFind formal
+                    |> Option.exists (BoundaryAbi.isSharedBufferStructType revision)
+                if sourceIsSharedStruct then
+                    match scalar with
+                    | BoundaryScalar.ResourceHandle(declaration, false) ->
+                        declaration = formal && BoundaryAbi.isSharedBufferFormalAt revision imported formal false
+                    | _ -> false
+                else
+                    match scalar with
+                    | BoundaryScalar.ResourceHandle(declaration, nullable) ->
+                        (revision.Emission.Boundary.ResourceDeclarations.TryFind declaration
+                         |> Option.exists (fun decl -> decl.Identity = declaration && decl.PointerBits = 64 && not nullable))
+                        || (declaration = formal && (BoundaryAbi.borrowedCHandleRepAt revision imported formal nullable).IsSome)
+                    | BoundaryScalar.ReadOnlyBytes identity ->
+                        match revision.Emission.Boundary.ReadOnlyBufferDeclarations.TryFind identity with
+                        | Some row -> row.Identity = identity && row.Declaration = imported.Binding
+                        | None -> false
+                    | BoundaryScalar.WritableBytes identity ->
+                        match revision.Emission.Boundary.WritableBufferDeclarations.TryFind identity with
+                        | Some row -> row.Identity = identity && row.Declaration = imported.Binding
+                        | None -> false
+                    | BoundaryScalar.Integer((32 | 64), _) -> true
+                    | _ -> false
+            let resultOk =
+                match imported.Result with
+                | None -> not isAcquisition
+                | Some(BoundaryScalar.Integer(64, false)) when isAcquisition -> true
+                | Some(BoundaryScalar.ResourceHandle(declaration, false)) when isAcquisition && declaration = imported.Binding -> true
+                | Some(BoundaryScalar.Integer((32 | 64), _)) -> not isAcquisition
+                | Some _ -> false
+            if imported.CallingConvention <> "CDecl" then
+                Error "the shared-buffer region import requires the CDecl calling convention"
+            elif not (List.forall parameterOk imported.Parameters) then
+                Error "a shared-buffer parameter is neither its source region formal nor an admitted carrier"
+            elif not resultOk then
+                Error "the shared-buffer result is neither the acquisition's pointer-width region handle nor an unextended 32/64-bit integer carrier"
+            else
+                Ok isAcquisition
+
 /// Read the current source loading account; runtime availability and ABI
 /// compatibility alone grant no native entry residence.
 let internal validateLoading (boundary: BoundaryEmissionProjection) (context: BackEndContext) =
@@ -254,7 +310,12 @@ let private validatePlain (input: BackEndInput) (context: BackEndContext) =
         input.Operations
         |> List.tryPick (function
             | MLIROp.FuncOp(BoundaryFuncDecl(declaration, parameters, results)) ->
-                match BoundaryAbi.tryParametersIn activeBoundary declaration, tryResultsIn activeBoundary declaration with
+                let expected =
+                    match revision with
+                    | Some rev when BoundaryAbi.isSharedBufferImport rev declaration ->
+                        BoundaryAbi.tryParametersInRevision rev declaration, BoundaryAbi.tryResultsInRevision rev declaration
+                    | _ -> BoundaryAbi.tryParametersIn activeBoundary declaration, tryResultsIn activeBoundary declaration
+                match expected with
                 | Ok expectedParameters, Ok expectedResults ->
                     if parameters <> expectedParameters || results <> expectedResults then
                         Some $"Boundary '{declaration.Symbol}' physical declaration differs from its current source signature"
@@ -335,6 +396,31 @@ let private validatePlain (input: BackEndInput) (context: BackEndContext) =
                 else
                     None
 
+    let sharedBufferFailure (imported: BoundaryImport) =
+        let fail reason = Some $"Shared-buffer boundary '{imported.Symbol}': {reason}"
+        match revision, boundary with
+        | _, None
+        | None, _ -> fail "the current source catalog is absent"
+        | Some _, Some current when current.Imports.TryFind imported.Identity <> Some imported ->
+            fail "the import differs from its exact current source declaration"
+        | Some rev, Some current ->
+            match sharedBufferSignature rev imported with
+            | Error reason -> fail reason
+            | Ok isAcquisition ->
+                let calls = current.Calls.Values |> Seq.filter (fun call -> call.Import = imported.Identity) |> Seq.toList
+                let callFailure =
+                    calls |> List.tryPick (fun call ->
+                        if call.Entry.IsSome || call.Resource.IsSome || call.Result <> imported.Result then
+                            Some "an invocation carries an entry, resource lifecycle or result account outside its region role"
+                        else
+                            match BoundaryAbi.validateSharedBufferCallAt rev call with
+                            | Ok(true, acquisition) when acquisition = isAcquisition -> None
+                            | Ok _ -> Some "an invocation differs from its published BoundarySharedBufferViewUse region role"
+                            | Error reason -> Some reason)
+                match callFailure with
+                | Some reason -> fail reason
+                | None -> None
+
     let writableFailure (imported: BoundaryImport) =
         let fail reason = Some $"Writable boundary '{imported.Symbol}': {reason}"
         match boundary with
@@ -380,6 +466,8 @@ let private validatePlain (input: BackEndInput) (context: BackEndContext) =
                 Some $"Boundary '{declaration.Symbol}' witnessed pointer dimension disagrees with the selected 64-bit ABI"
             elif declaration.CallingConvention <> "CDecl" then
                 Some $"Boundary '{declaration.Symbol}' requires an unimplemented calling convention: {declaration.CallingConvention}"
+            elif revision |> Option.exists (fun rev -> BoundaryAbi.isSharedBufferImport rev declaration) then
+                sharedBufferFailure declaration
             elif List.contains declaration resourceImports then resourceFailure declaration
             elif declaration.Parameters |> List.exists (function _, BoundaryScalar.WritableBytes _ -> true | _ -> false) then
                 writableFailure declaration

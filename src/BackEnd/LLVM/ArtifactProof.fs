@@ -965,9 +965,13 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                     return add(Environment info)
                 | ObligationBody.ConsecutiveLayout _ | ObligationBody.ConcatCopyBound _
                 | ObligationBody.CapacityPositive _ | ObligationBody.CapacityFits _ | ObligationBody.InputBufferBound _
-                | ObligationBody.InputCopyBound _ | ObligationBody.MappedElementSpan _ | ObligationBody.SpatialKernelPartition _
-                | ObligationBody.SharedBufferPlacementObligation _ ->
+                | ObligationBody.InputCopyBound _ | ObligationBody.MappedElementSpan _ | ObligationBody.SpatialKernelPartition _ ->
                     return! Error (sprintf "Unsupported required artifact obligation '%s' (%s): %s" info.Id info.Source (describeObligationBody info.Body))
+                | ObligationBody.SharedBufferPlacementObligation placement ->
+                    do! require (Core.WitnessArtifacts.sharedBufferPlacementAnchor info placement |> Result.isOk
+                                 && boundaryBuffers |> Option.exists (fun plan -> (EnvironmentArtifacts.boundaryBufferSharedClaims plan).TryFind info.Id = Some info))
+                            (sprintf "Shared-buffer placement claim '%s' (%s) has no exact current placement or region view-use account" info.Id info.Source)
+                    return claims,info::solver,named
                 | ObligationBody.FiniteLoopTrip _ | ObligationBody.FiniteSequencePull _
                 | ObligationBody.AdditiveLoopInvariant _ | ObligationBody.FiniteLinearRecurrence _
                 | ObligationBody.FiniteAdditiveEffects _ | ObligationBody.IntegerLiteralRange _ | ObligationBody.IntegerRepresentationCoverage _
@@ -1094,6 +1098,37 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 for (info, entry, len) in (EnvironmentArtifacts.boundaryBufferTerminationClaims bbPlan).Values do
                     do! require (claims |> List.filter (fun (actual, claim) -> actual = info && (match claim with UncountedTermination(e, l, _) -> e = entry && l = len | _ -> false)) |> List.length = 1)
                             "Boundary buffer static path termination lacks exactly one consumed artifact claim"
+                // FS9220-FS9223: each region claim retains its unique source UNSAT(H and not C),
+                // its same-invocation SAT(H), and SAT(not C_i) for every BAREWire conjunct.
+                for info in (EnvironmentArtifacts.boundaryBufferSharedClaims bbPlan).Values do
+                    do! require (solverClaims |> List.filter ((=) info) |> List.length = 1)
+                            "Shared-buffer region lacks exactly one consumed current solver claim"
+                    let! placement =
+                        match info.Body with
+                        | ObligationBody.SharedBufferPlacementObligation placement -> Ok placement
+                        | _ -> Error "Shared-buffer region claim has an unexpected obligation body"
+                    let anchored (evidence: ProofStageEvidence) =
+                        evidence.Outcomes |> List.filter (fun outcome -> outcome.Anchor = info.Id) |> List.map (fun outcome -> evidence, outcome)
+                    let outcomes = source.Evidence.Outcomes |> List.filter (fun outcome -> outcome.Anchor = info.Id)
+                    do! require (match outcomes with [outcome] -> outcome.Verdict = "unsat" && outcome.Source = info.Source | _ -> false)
+                            (sprintf "Shared-buffer claim '%s' unique source UNSAT(H and not C) outcome is absent" info.Id)
+                    let expectedPremiseHash = textHash (BAREWire.Platform.Obligations.smtLibPremises placement)
+                    do! require (match source.Premises |> List.collect anchored with
+                                 | [evidence, outcome] -> outcome.Verdict = "sat" && outcome.Source = info.Source
+                                                          && evidence.Invocation = source.Evidence.Invocation
+                                                          && evidence.QuerySha256 = expectedPremiseHash
+                                 | _ -> false)
+                            (sprintf "Shared-buffer claim '%s' unique same-invocation SAT(H) premise is absent" info.Id)
+                    let clauses = source.NonVacuity |> List.collect anchored
+                    let expectedClauses = BAREWire.Platform.Obligations.smtLibClauseNonVacuity placement |> Array.toList
+                    do! require (clauses.Length = (BAREWire.Platform.Obligations.conclusionConjuncts placement).Length
+                                 && clauses.Length = expectedClauses.Length
+                                 && List.forall2 (fun (evidence: ProofStageEvidence, outcome: ProofOutcome) expectedClause ->
+                                     let expectedHash = textHash expectedClause
+                                     outcome.Verdict = "sat" && outcome.Source = info.Source
+                                     && evidence.Invocation = source.Evidence.Invocation
+                                     && evidence.QuerySha256 = expectedHash) clauses expectedClauses)
+                            (sprintf "Shared-buffer claim '%s' lacks SAT(not C_i) for every conclusion conjunct" info.Id)
             })
         return {Input=input;Source=source;Mlir=mlir;Pool=pool;Claims=List.rev claims;SolverClaims=List.rev solverClaims
                 Unmaterialized=unmaterialized;Writes=writes;Environment=environment;StackEnvironments=stackEnvironments;Snapshot=snapshot;NativeEntry=nativeEntry;ClosedCallbacks=closedCallbacks;OptionalAbsences=optionalAbsences;Resources=resources;WritableBuffer=writableBuffer;BoundaryBuffers=boundaryBuffers;CheckedText=checkedText;Arrays=arrays;Locals=locals}
@@ -2043,7 +2078,12 @@ let encodeReceipt (value: ArtifactReceipt) =
                                            "BorrowedResultView",J.optional J.text call.BorrowedResultView
                                            "BufferAbsences",J.array (fun (arm: EnvironmentArtifacts.BoundaryBufferAbsenceArmEvidence) ->
                                                J.object ["Parameter",J.integer arm.Parameter;"CaseOrdinal",J.integer arm.CaseOrdinal
-                                                         "Claim",J.text arm.Claim;"IsNull",J.boolean arm.IsNull]) call.BufferAbsences]) bb.Calls]) value.BoundaryBuffers
+                                                         "Claim",J.text arm.Claim;"IsNull",J.boolean arm.IsNull]) call.BufferAbsences
+                                           "SharedBuffer",J.optional (fun (shared: EnvironmentArtifacts.SharedBufferCallEvidence) ->
+                                               J.object ["Role",J.text shared.Role;"Placement",J.text shared.Placement
+                                                         "ViewUse",J.integer shared.ViewUse;"Size",J.integer shared.Size
+                                                         "Alignment",J.integer shared.Alignment;"ByteOrder",J.text shared.ByteOrder
+                                                         "Obligations",J.array J.text shared.Obligations]) call.SharedBuffer]) bb.Calls]) value.BoundaryBuffers
                "OptionalAbsences", J.array (fun (absence: EnvironmentArtifacts.OptionalAbsenceEvidence) ->
                    J.object ["Absence",J.integer absence.Absence;"Invocation",J.integer absence.Invocation
                              "Import",J.integer absence.Import;"Formal",J.integer absence.Formal
@@ -2400,6 +2440,7 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
                            "Closed callback invocation metadata is an external execution hypothesis; scope/activation grants no foreign functionhood, argument values or invocation count"
                            "Optional entry absence acceptance remains the independent versioned receiving hypothesis; finite source-choice discharge and direct native-null correspondence prove no foreign behavior"
                            "Zero-payload callback record tokens, when present, have source/typed allocation and call-use correspondence only; lowering and allocator semantics remain trusted, with no allocation-elimination, nonnull or leak-freedom theorem"
+                           "Shared-buffer region acquisition non-null/alignment return, backing extent and foreign-use behavior remain the versioned external region hypothesis; source FS9220-FS9223 solver receipts and lowered descriptor/projection/ordering correspondence prove no foreign kernel or library behavior"
                            "Clerical ELF/typed-operand extraction and compiler/backend lowering; no instruction-level semantic equivalence theorem"
                            "Environment no-release evidence covers the closed observed pointer inventory of owned static globals and copied scalar fields; foreign code and backend semantic correctness remain trusted"
                            "ELF loader mapping, load bias and permissions; declared Linux AMD64 syscall and external runtime behavior"

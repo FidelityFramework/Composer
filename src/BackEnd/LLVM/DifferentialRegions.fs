@@ -160,6 +160,15 @@ let private partition (input: BackEndInput) (realized: BackEndInput) (regions: R
             region.Definitions |> List.choose (fun definition ->
                 Alex.Correspondence.definitionSymbol definition.Operation |> Option.map (fun symbol -> symbol, region.Region.Identity))) |> Map.ofList
         let declarations = input.Operations |> List.choose declaration |> Map.ofList
+        let boundaryOpt =
+            input.Catalog
+            |> Option.map (fun catalog -> (Alex.Correspondence.graph catalog.Scope).Emission.Boundary)
+        let boundarySymbol site =
+            boundaryOpt
+            |> Option.bind (fun boundary ->
+                boundary.Calls.TryFind site
+                |> Option.bind (fun call -> boundary.Imports.TryFind call.Import)
+                |> Option.map _.Symbol)
         let owner operation =
             Alex.Correspondence.definitionSymbol operation |> Option.bind owners.TryFind |> Option.defaultValue common.Region.Identity
         return!
@@ -170,6 +179,10 @@ let private partition (input: BackEndInput) (realized: BackEndInput) (regions: R
                         operations |> List.collect (Core.WitnessArtifacts.flatten >> Seq.toList)
                         |> List.choose (function
                             | MLIROp.FuncOp(FuncCall(_, name, _)) | MLIROp.FuncOp(FuncConstant(_, name, _)) -> Some name
+                            | MLIROp.BoundaryBufferCall(site, _, _, _, _)
+                            | MLIROp.WritableBufferCall(site, _, _)
+                            | MLIROp.OptionalEntryCall(site, _, _, _)
+                            | MLIROp.ResourceCall(site, _, _) -> boundarySymbol site
                             | _ -> None)
                         |> Set.ofList
                     let! imports =

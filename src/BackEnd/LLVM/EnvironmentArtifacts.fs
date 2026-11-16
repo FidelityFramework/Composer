@@ -12209,6 +12209,19 @@ type BoundaryBufferAbsenceArmEvidence = {
     IsNull: bool
 }
 
+/// The artifact-boundary account of one shared-buffer region call: its region
+/// role, placement, settled StructDescriptor extent/alignment, byte order and
+/// the FS9220-FS9223 claims its view use cites.
+type SharedBufferCallEvidence = {
+    Role: string
+    Placement: string
+    ViewUse: int
+    Size: int
+    Alignment: int
+    ByteOrder: string
+    Obligations: string array
+}
+
 type BoundaryBufferCallEvidence = {
     Site: int
     Function: string
@@ -12217,6 +12230,7 @@ type BoundaryBufferCallEvidence = {
     ReadOnlyBuffers: (int * string * string) array
     BorrowedResultView: string option
     BufferAbsences: BoundaryBufferAbsenceArmEvidence array
+    SharedBuffer: SharedBufferCallEvidence option
 }
 
 type BoundaryBufferEvidence = {
@@ -12229,6 +12243,15 @@ type private PlannedBoundaryBufferAbsence =
     | PlannedDirectAbsence of ordinal: int * caseOrdinal: int * claimId: string
     | PlannedConditionalAbsence of ordinal: int * whenTrueIsSome: bool * presentClaimId: string * absentClaimId: string
 
+type private PlannedSharedBufferCall = {
+    Evidence: SharedBufferCallEvidence
+    ExpectsRelease: bool
+    RegionOrdinals: int list
+    ProjectionSites: NodeId list
+    ReadProjections: (int * int) list
+    WriteProjections: (int * int) list
+}
+
 type private PlannedBoundaryBufferCall = {
     Site: NodeId
     Caller: string
@@ -12239,6 +12262,7 @@ type private PlannedBoundaryBufferCall = {
     BorrowedResultView: string option
     HasNulTerminatedBorrowedView: bool
     BufferAbsences: PlannedBoundaryBufferAbsence list
+    SharedBuffer: PlannedSharedBufferCall option
 }
 
 type BoundaryBufferPlan =
@@ -12247,6 +12271,8 @@ type BoundaryBufferPlan =
         Claims: Map<string, ObligationInfo>
         TerminationClaims: Map<string, ObligationInfo * int * int>
         AbsenceClaims: (ObligationInfo * BufferAbsenceArgumentConversionModel) list
+        SharedBufferClaims: Map<string, ObligationInfo>
+        PlacementByteOrders: string list
         Memory: MemRefOp list
         Sites: Set<NodeId>
     }
@@ -12254,6 +12280,7 @@ type BoundaryBufferPlan =
 let boundaryBufferClaims (plan: BoundaryBufferPlan) = plan.Claims
 let boundaryBufferTerminationClaims (plan: BoundaryBufferPlan) = plan.TerminationClaims
 let boundaryBufferAbsenceClaims (plan: BoundaryBufferPlan) = plan.AbsenceClaims
+let boundaryBufferSharedClaims (plan: BoundaryBufferPlan) = plan.SharedBufferClaims
 let boundaryBufferMemory (plan: BoundaryBufferPlan) = plan.Memory
 let boundaryBufferSites (plan: BoundaryBufferPlan) = plan.Sites
 
@@ -12267,7 +12294,8 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
             let hasAbsenceCalls =
                 boundary.Calls.Values
                 |> Seq.exists (fun call -> call.Arguments |> List.exists (fun arg -> arg.BufferAbsence.IsSome))
-            if boundary.ReadOnlyBufferUses.IsEmpty && boundary.BorrowedResultViewUses.IsEmpty && not hasAbsenceCalls then
+            if boundary.ReadOnlyBufferUses.IsEmpty && boundary.BorrowedResultViewUses.IsEmpty && not hasAbsenceCalls
+               && boundary.SharedBufferPlacements.IsEmpty && boundary.SharedBufferViewUses.IsEmpty then
                 return None
             else
                 let definitions =
@@ -12310,6 +12338,11 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
                             if call.Arguments |> List.exists (fun arg -> arg.BufferAbsence.IsSome) then Some call.Site
                             else None)
                         |> Set.ofSeq
+                        boundary.SharedBufferViewUses.Values
+                        |> Seq.collect (fun viewUse ->
+                            viewUse.RegionAcquisitionCall :: Option.toList viewUse.RegionReleaseCall
+                            @ viewUse.SyncCalls @ viewUse.ForeignUseCalls)
+                        |> Set.ofSeq
                     ]
 
                 let actualSites = typedCalls |> List.map (fun (_, _, site, _, _, _, _) -> site)
@@ -12320,6 +12353,51 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
 
                 let candidateMemorySites = ResizeArray<NodeId>()
 
+                let! sharedPlacementClaims =
+                    if boundary.SharedBufferPlacements.IsEmpty && boundary.SharedBufferViewUses.IsEmpty then
+                        Ok []
+                    else
+                        result {
+                            do!
+                                BoundaryAbi.sharedBufferIntegrityIn graph
+                                |> Result.mapError (fun reason -> "Environment artifact correspondence: " + reason)
+                            return!
+                                boundary.SharedBufferPlacements.Values
+                                |> Seq.toList
+                                |> collectList (fun placement ->
+                                    result {
+                                        let referencingViews =
+                                            boundary.SharedBufferViewUses.Values
+                                            |> Seq.filter (fun v -> v.PlacementDeclaration = placement.Identity)
+                                            |> Seq.toList
+                                        let citedAcrossViews =
+                                            referencingViews
+                                            |> List.collect (fun v ->
+                                                [ v.SpaceExtentObligation; v.ExtentObligation; v.LayoutObligation
+                                                  v.LifetimeObligation; v.ExclusivityObligation ])
+                                            |> Set.ofList
+                                        do! require
+                                                (placement.Obligations.Length >= 5
+                                                 && (Set.ofList placement.Obligations).Count = placement.Obligations.Length
+                                                 && (referencingViews.IsEmpty || citedAcrossViews = Set.ofList placement.Obligations))
+                                                "Shared-buffer placement does not publish its five distinct FS9220-FS9223 claims."
+                                        return!
+                                            placement.Obligations
+                                            |> collectList (fun citizen ->
+                                                result {
+                                                    let! info = claimByNode citizen "Shared-buffer placement lacks its current FS9220-FS9223 claim."
+                                                    match info.Body with
+                                                    | ObligationBody.SharedBufferPlacementObligation placementObligation ->
+                                                        do!
+                                                            Core.WitnessArtifacts.sharedBufferPlacementAnchor info placementObligation
+                                                            |> Result.mapError (fun reason -> "Environment artifact correspondence: " + reason)
+                                                        return [ info.Id, info ]
+                                                    | _ ->
+                                                        return! Error "Environment artifact correspondence: Shared-buffer claim has an unexpected obligation body."
+                                                })
+                                    })
+                        }
+
                 for callerSymbol, position, site, arguments, _, bufferAbsences, results in typedCalls do
                     let! call =
                         boundary.Calls.TryFind site
@@ -12327,11 +12405,14 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
                     let! imported =
                         boundary.Imports.TryFind call.Import
                         |> need "Boundary buffer call lacks its current source import."
+                    let! isSharedCall, isSharedAcquisition = BoundaryAbi.validateSharedBufferCallAt graph call
                     let resultsMatch =
                         match call.Result, results with
                         | Some(BoundaryScalar.BorrowedBytes _), [ result ] ->
                             BoundaryAbi.matchesBorrowedResultViewAt graph site result.Type
                         | Some(BoundaryScalar.BorrowedBytes _), _ -> false
+                        | _ when isSharedAcquisition ->
+                            Ok (results |> List.map _.Type) = BoundaryAbi.tryResultsInRevision graph imported
                         | _ -> Ok (results |> List.map _.Type) = BoundaryAbi.resultsIn boundary imported
                     do! require
                             (call.Site = site
@@ -12479,6 +12560,159 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
                             }
                         | _ -> Ok (None, false)
 
+                    let! sharedBuffer =
+                        if not isSharedCall then Ok None
+                        else
+                            result {
+                                let! viewUse =
+                                    boundary.SharedBufferViewUses.Values
+                                    |> Seq.filter (fun viewUse ->
+                                        viewUse.RegionAcquisitionCall = site
+                                        || viewUse.RegionReleaseCall = Some site
+                                        || List.contains site viewUse.SyncCalls
+                                        || List.contains site viewUse.ForeignUseCalls)
+                                    |> Seq.toList
+                                    |> only "Shared-buffer region call lacks its unique published view use."
+                                let! placement =
+                                    boundary.SharedBufferPlacements.TryFind viewUse.PlacementDeclaration
+                                    |> need "Shared-buffer view use lacks its published placement."
+                                let role =
+                                    if viewUse.RegionAcquisitionCall = site then "acquisition"
+                                    elif viewUse.RegionReleaseCall = Some site then "release"
+                                    elif List.contains site viewUse.SyncCalls then "sync"
+                                    else "foreign-use"
+                                do! require ((role = "acquisition") = isSharedAcquisition && viewUse.Copies = 0)
+                                        "Shared-buffer region call role or copy count differs from its view use."
+                                let layout = placement.Placement.StructLayout.Layout
+                                let byteOrder = placement.Placement.LayoutByteOrder
+                                do! require (layout.Size > 0 && layout.Alignment > 0
+                                             && placement.Placement.MeasuredElementSize = layout.Size
+                                             && placement.Placement.LayoutAlignment = layout.Alignment
+                                             && placement.Placement.SpaceDescriptor.RegionAlignment >= layout.Alignment
+                                             && placement.Placement.SpaceOffset >= 0L
+                                             && BAREWire.Platform.SharedBufferPlacement.byteOrderCode byteOrder <> 0L)
+                                        "Shared-buffer placement lacks its settled StructDescriptor extent, alignment or byte order."
+                                let! acqCaller, acqPosition, _, _, _, _, acqResults =
+                                    typedCalls
+                                    |> List.filter (fun (_, _, s, _, _, _, _) -> s = viewUse.RegionAcquisitionCall)
+                                    |> only "Shared-buffer view use lacks its unique witnessed region acquisition call."
+                                let! acqValue =
+                                    acqResults
+                                    |> only "Shared-buffer region acquisition call must produce one view value."
+                                do! require (callerSymbol = acqCaller)
+                                        "Shared-buffer region call occurs outside its acquisition caller function."
+                                do! require (not isSharedAcquisition
+                                             || (match results with
+                                                 | [ result ] ->
+                                                     match result.Type with
+                                                     | TStruct(_, Some bytes) -> bytes.Size = layout.Size && bytes.Align = layout.Alignment
+                                                     | _ -> false
+                                                 | _ -> false))
+                                        "Shared-buffer acquisition view extent or alignment differs from its placement StructDescriptor."
+                                let cited =
+                                    [ viewUse.SpaceExtentObligation; viewUse.ExtentObligation; viewUse.LayoutObligation
+                                      viewUse.LifetimeObligation; viewUse.ExclusivityObligation ]
+                                do! require ((Set.ofList cited).Count = 5 && Set.isSubset (Set.ofList cited) (Set.ofList placement.Obligations))
+                                        "Shared-buffer view use does not cite the exact five FS9220-FS9223 claims of its placement."
+                                let! infos =
+                                    cited |> collectList (fun citizen ->
+                                        result {
+                                            let! info = claimByNode citizen "Shared-buffer view use lacks its current FS9220-FS9223 claim."
+                                            match info.Body with
+                                            | ObligationBody.SharedBufferPlacementObligation placementObligation ->
+                                                do!
+                                                    Core.WitnessArtifacts.sharedBufferPlacementAnchor info placementObligation
+                                                    |> Result.mapError (fun reason -> "Environment artifact correspondence: " + reason)
+                                                return [ info ]
+                                            | _ -> return! Error "Environment artifact correspondence: Shared-buffer claim has an unexpected obligation body."
+                                        })
+                                let fieldBitsOf (fieldName: string) =
+                                    let descrField = layout.Fields |> Array.tryFind (fun f -> f.Name = fieldName)
+                                    let structFieldTy =
+                                        match acqValue.Type with
+                                        | TStruct(fields, _) -> fields |> List.tryFind (fun (n, _) -> n = fieldName) |> Option.map snd
+                                        | _ -> None
+                                    let tyBits =
+                                        match structFieldTy with
+                                        | Some(TInt(IntWidth bits)) when bits > 0 && bits % 8 = 0 -> Some bits
+                                        | Some(TFloat F32) -> Some 32
+                                        | Some(TFloat F64) -> Some 64
+                                        | _ -> None
+                                    match descrField, tyBits with
+                                    | Some fDesc, Some bits when
+                                        BAREWire.Platform.SharedBufferPlacement.viewElementWidth fDesc.Repr * 8 = bits
+                                        && fDesc.Offset >= 0
+                                        && fDesc.Offset + (bits / 8) <= layout.Size ->
+                                        Ok(fDesc.Offset, bits)
+                                    | _ ->
+                                        Error "Environment artifact correspondence: Shared-buffer projection field lacks a settled StructDescriptor offset and bit width."
+                                let! readProjections =
+                                    viewUse.ViewProjections
+                                    |> mapList (fun projection ->
+                                        result {
+                                            match graph.Nodes.TryFind projection with
+                                            | Some { Kind = SemanticKind.FieldGet(structId, fieldName) } ->
+                                                do!
+                                                    BoundaryAbi.validateSharedBufferProjectionAt graph projection structId fieldName false
+                                                    |> Result.mapError (fun reason -> "Environment artifact correspondence: " + reason)
+                                                return! fieldBitsOf fieldName
+                                            | _ ->
+                                                return! Error "Environment artifact correspondence: Shared-buffer read projection is not a source FieldGet node."
+                                        })
+                                let! writeProjections =
+                                    viewUse.WriteProjections
+                                    |> mapList (fun projection ->
+                                        result {
+                                            match graph.Nodes.TryFind projection with
+                                            | Some { Kind = SemanticKind.FieldSet(structId, fieldName, _) } ->
+                                                do!
+                                                    BoundaryAbi.validateSharedBufferProjectionAt graph projection structId fieldName true
+                                                    |> Result.mapError (fun reason -> "Environment artifact correspondence: " + reason)
+                                                return! fieldBitsOf fieldName
+                                            | _ ->
+                                                return! Error "Environment artifact correspondence: Shared-buffer write projection is not a source FieldSet node."
+                                        })
+                                let regionOrdinals =
+                                    call.Arguments
+                                    |> List.indexed
+                                    |> List.choose (fun (ordinal, operand) ->
+                                        match operand.Abi with
+                                        | BoundaryScalar.ResourceHandle(declaration, false) when
+                                            declaration = operand.Formal
+                                            && BoundaryAbi.isSharedBufferFormalAt graph imported operand.Formal false -> Some ordinal
+                                        | _ -> None)
+                                do! require (isSharedAcquisition || not regionOrdinals.IsEmpty)
+                                        "Shared-buffer consumer call lacks its region operand."
+                                do! require (isSharedAcquisition
+                                             || (position > acqPosition
+                                                 && (regionOrdinals |> List.forall (fun ordinal -> List.tryItem ordinal arguments = Some acqValue))))
+                                        "Shared-buffer consumer call does not consume its region acquisition value after acquisition."
+                                do!
+                                    match viewUse.RegionReleaseCall with
+                                    | Some relSite when not isSharedAcquisition && role <> "release" ->
+                                        typedCalls
+                                        |> List.filter (fun (_, _, s, _, _, _, _) -> s = relSite)
+                                        |> only "Shared-buffer view use lacks its unique witnessed region release call."
+                                        |> Result.bind (fun (_, relPosition, _, _, _, _, _) ->
+                                            require (position < relPosition)
+                                                "Shared-buffer sync or foreign-use call occurs at or after region release.")
+                                    | _ -> Ok ()
+                                return
+                                    Some { Evidence =
+                                             { Role = role
+                                               Placement = placement.Placement.Name
+                                               ViewUse = NodeId.value viewUse.Site
+                                               Size = layout.Size
+                                               Alignment = layout.Alignment
+                                               ByteOrder = byteOrder
+                                               Obligations = infos |> List.map _.Id |> List.toArray }
+                                           ExpectsRelease = viewUse.RegionReleaseCall.IsSome
+                                           RegionOrdinals = regionOrdinals
+                                           ProjectionSites = viewUse.ViewProjections @ viewUse.WriteProjections
+                                           ReadProjections = readProjections
+                                           WriteProjections = writeProjections }
+                            }
+
                     plannedCalls.Add
                         { Site = site
                           Caller = callerSymbol
@@ -12488,7 +12722,8 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
                           StagedCapacities = List.ofSeq stagedCaps
                           BorrowedResultView = borrowedView
                           HasNulTerminatedBorrowedView = hasNulTerminatedBorrowedView
-                          BufferAbsences = plannedAbsences }
+                          BufferAbsences = plannedAbsences
+                          SharedBuffer = sharedBuffer }
 
                 let poolOrigins =
                     graph.StaticStringPool
@@ -12506,12 +12741,17 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
                         | Some(MemoryWitnessOperation.ArrayExtent _) -> true
                         | _ -> false
 
-                let candidateSites =
-                    candidateMemorySites
-                    |> Seq.distinct
-                    |> Seq.filter (not << isOtherProfileSite)
-                    |> Seq.sort
+                let sharedProjectionSites =
+                    plannedCalls
+                    |> Seq.choose _.SharedBuffer
+                    |> Seq.collect _.ProjectionSites
                     |> Seq.toList
+
+                let candidateSites =
+                    (Seq.toList candidateMemorySites @ sharedProjectionSites)
+                    |> List.distinct
+                    |> List.filter (not << isOtherProfileSite)
+                    |> List.sort
 
                 let ownedMemorySites =
                     candidateSites
@@ -12535,19 +12775,37 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
                                     | _ -> None)
                         })
 
+                let placementByteOrders =
+                    boundary.SharedBufferPlacements.Values
+                    |> Seq.map _.Placement.LayoutByteOrder
+                    |> Seq.toList
+
                 return
                     Some
                         { Calls = List.ofSeq plannedCalls
                           Claims = Map.ofSeq claims
                           TerminationClaims = Map.ofSeq terminationClaims
                           AbsenceClaims = List.ofSeq absenceClaims
+                          SharedBufferClaims = Map.ofList sharedPlacementClaims
+                          PlacementByteOrders = placementByteOrders
                           Memory = ownedMemory
                           Sites = Set.ofList ownedMemorySites }
     }
 
+type private RegionPointerDerivation =
+    | NotFromRegion
+    | RegionOffset of int64
+    | InvalidRegionDerivation
+
 let verifyBoundaryBufferBitcode (path: string) (plan: BoundaryBufferPlan) : Result<BoundaryBufferEvidence, string> =
     result {
         let! image = EnvironmentLLVM.observe path
+        let bigEndian =
+            image.DataLayout.Split('-') |> Array.exists (fun part -> part = "E")
+        let expectedByteOrderCode = if bigEndian then 2L else 1L
+        for byteOrder in plan.PlacementByteOrders do
+            do! require (BAREWire.Platform.SharedBufferPlacement.byteOrderCode byteOrder = expectedByteOrderCode)
+                    "Shared-buffer placement byte order differs from the artifact data layout endianness."
         let pointer (ty: EnvironmentLLVM.MemoryType) = ty.Kind = 12
         let integer bits (ty: EnvironmentLLVM.MemoryType) = ty.Kind = 8 && ty.IntegerBits = Some bits
         let expectedParamType (_, scalar) (actual: EnvironmentLLVM.MemoryType) =
@@ -12559,19 +12817,22 @@ let verifyBoundaryBufferBitcode (path: string) (plan: BoundaryBufferPlan) : Resu
             | BoundaryScalar.Integer(bits, _) -> integer bits actual
             | BoundaryScalar.Boolean -> integer 1 actual
             | BoundaryScalar.BorrowedBytes _ -> false
-        let expectedResultType (resultOpt: BoundaryScalar option) (actual: EnvironmentLLVM.MemoryType) =
-            match resultOpt with
-            | None -> actual.Kind = 0
-            | Some(BoundaryScalar.BorrowedBytes _ | BoundaryScalar.ResourceHandle _ | BoundaryScalar.Entry _) -> pointer actual
-            | Some(BoundaryScalar.Integer(bits, _)) -> integer bits actual
-            | Some BoundaryScalar.Boolean -> integer 1 actual
-            | Some(BoundaryScalar.ReadOnlyBytes _ | BoundaryScalar.WritableBytes _) -> false
+        let expectedResultType (planned: PlannedBoundaryBufferCall) (actual: EnvironmentLLVM.MemoryType) =
+            match planned.SharedBuffer with
+            | Some shared when shared.Evidence.Role = "acquisition" -> pointer actual
+            | _ ->
+                match planned.Import.Result with
+                | None -> actual.Kind = 0
+                | Some(BoundaryScalar.BorrowedBytes _ | BoundaryScalar.ResourceHandle _ | BoundaryScalar.Entry _) -> pointer actual
+                | Some(BoundaryScalar.Integer(bits, _)) -> integer bits actual
+                | Some BoundaryScalar.Boolean -> integer 1 actual
+                | Some(BoundaryScalar.ReadOnlyBytes _ | BoundaryScalar.WritableBytes _) -> false
 
         let callsByGroup =
             plan.Calls
             |> List.groupBy (fun call -> call.Caller, call.Import.Symbol)
 
-        let! resolvedCallsList =
+        let! resolvedPairs =
             callsByGroup
             |> collectList (fun ((caller, symbol), expectedGroup) ->
                 result {
@@ -12602,7 +12863,7 @@ let verifyBoundaryBufferBitcode (path: string) (plan: BoundaryBufferPlan) : Resu
                                     && not sigRow.Variadic
                                     && sigRow.Parameters.Length = planned.Import.Parameters.Length
                                     && List.forall2 expectedParamType planned.Import.Parameters sigRow.Parameters
-                                    && expectedResultType planned.Import.Result sigRow.Result -> ()
+                                    && expectedResultType planned sigRow.Result -> ()
                                 | _ -> return! Error "Environment artifact correspondence: Boundary buffer lowered call changed its CDecl signature."
 
                                 let! absenceEvidenceList =
@@ -12685,17 +12946,239 @@ let verifyBoundaryBufferBitcode (path: string) (plan: BoundaryBufferPlan) : Resu
                                     do! require (hasNullGuard && hasByteLoad)
                                             "Boundary borrowed result view lacks its lowered null guard or NUL-terminated byte scan load."
 
-                                return
+                                match planned.SharedBuffer with
+                                | None -> ()
+                                | Some shared ->
+                                    // The placement's layout byte order must be the artifact's
+                                    // data layout endianness (LLVM: `E` big -> 2L, otherwise little -> 1L).
+                                    do! require (BAREWire.Platform.SharedBufferPlacement.byteOrderCode shared.Evidence.ByteOrder = expectedByteOrderCode)
+                                            "Shared-buffer placement byte order differs from the artifact data layout endianness."
+                                    for ordinal in shared.RegionOrdinals do
+                                        do! require (List.tryItem ordinal callRow.Operands |> Option.exists ((<>) EnvironmentLLVM.NullPointer))
+                                                "Shared-buffer region operand lowered to a constant null pointer."
+
+                                let evidence =
                                     { Site = NodeId.value planned.Site
                                       Function = planned.Caller
                                       Symbol = planned.Import.Symbol
                                       NativeCall = callRow.Index
                                       ReadOnlyBuffers = List.toArray planned.ReadOnlyBuffers
                                       BorrowedResultView = planned.BorrowedResultView
-                                      BufferAbsences = absenceEvidence }
+                                      BufferAbsences = absenceEvidence
+                                      SharedBuffer = planned.SharedBuffer |> Option.map _.Evidence }
+                                return evidence, planned.SharedBuffer |> Option.map (fun shared -> shared, callRow, fn, instructions)
                             })
                 })
-        let resolvedCalls = resolvedCallsList |> List.sortBy _.Site |> List.toArray
+
+        let sharedResolvedGroups =
+            resolvedPairs
+            |> List.choose snd
+            |> List.groupBy (fun (shared, _, _, _) -> shared.Evidence.ViewUse)
+
+        for _, viewCalls in sharedResolvedGroups do
+            let! acqShared, acqCallRow, acqFn, acqInstructions =
+                viewCalls
+                |> List.filter (fun (shared, _, _, _) -> shared.Evidence.Role = "acquisition")
+                |> only "Shared-buffer view use lacks its unique lowered acquisition call."
+            do! require (viewCalls |> List.forall (fun (_, _, fn, _) -> fn.Symbol = acqFn.Symbol))
+                    "Shared-buffer region calls span multiple lowered functions."
+            let releaseCalls =
+                viewCalls
+                |> List.choose (fun (shared, callRow, _, _) ->
+                    if shared.Evidence.Role = "release" then Some callRow else None)
+            let expectedReleaseCount = if acqShared.ExpectsRelease then 1 else 0
+            do! require (releaseCalls.Length = expectedReleaseCount)
+                    "Shared-buffer view use lowered release call count differs from its RegionReleaseCall account."
+            let! _, _, dominators = observedDominators acqFn
+            let blockMap = acqFn.ControlFlow |> List.map (fun b -> b.Index, b) |> Map.ofList
+            let dominates (before: EnvironmentLLVM.Instruction) (after: EnvironmentLLVM.Instruction) =
+                match dominators.TryFind after.Block with
+                | Some domSet ->
+                    domSet.Contains before.Block
+                    && (before.Block <> after.Block || before.Index < after.Index)
+                | None -> false
+            let reachableFromSuccessors (startBlock: int) =
+                let initial =
+                    blockMap.TryFind startBlock
+                    |> Option.map (fun b -> b.Successors)
+                    |> Option.defaultValue []
+                let rec bfs (visited: Set<int>) (queue: int list) =
+                    match queue with
+                    | [] -> visited
+                    | blk :: rest when Set.contains blk visited -> bfs visited rest
+                    | blk :: rest ->
+                        let succs =
+                            blockMap.TryFind blk
+                            |> Option.map (fun b -> b.Successors)
+                            |> Option.defaultValue []
+                        bfs (Set.add blk visited) (rest @ succs)
+                bfs Set.empty initial
+            let precedesWithNoPostReleaseReachability (useRow: EnvironmentLLVM.Instruction) (relRow: EnvironmentLLVM.Instruction) =
+                let postReleaseBlocks = reachableFromSuccessors relRow.Block
+                not (postReleaseBlocks.Contains useRow.Block)
+                && (useRow.Block <> relRow.Block || useRow.Index < relRow.Index)
+            let matchesAcquisitionDescriptor (op: EnvironmentLLVM.Operand) =
+                match op with
+                | EnvironmentLLVM.Computed idx when idx = acqCallRow.Index -> true
+                | EnvironmentLLVM.Extract(desc, [ 1 ]) ->
+                    EnvironmentLLVM.field [ 0 ] desc = Some(EnvironmentLLVM.Computed acqCallRow.Index)
+                    && EnvironmentLLVM.field [ 1 ] desc = Some(EnvironmentLLVM.Computed acqCallRow.Index)
+                    && EnvironmentLLVM.field [ 2 ] desc = Some(EnvironmentLLVM.Integer(64, 0L))
+                    && EnvironmentLLVM.field [ 3; 0 ] desc = Some(EnvironmentLLVM.Integer(64, int64 acqShared.Evidence.Size))
+                    && EnvironmentLLVM.field [ 4; 0 ] desc = Some(EnvironmentLLVM.Integer(64, 1L))
+                | _ -> false
+            for consumerShared, consumerCallRow, _, _ in viewCalls do
+                if consumerShared.Evidence.Role <> "acquisition" then
+                    let beforeRelease =
+                        if consumerShared.Evidence.Role = "release" then true
+                        else releaseCalls |> List.forall (precedesWithNoPostReleaseReachability consumerCallRow)
+                    do! require (dominates acqCallRow consumerCallRow && beforeRelease)
+                            "Shared-buffer region call order in bitcode violates acquisition-before-use-before-release bracketing."
+                    for ordinal in consumerShared.RegionOrdinals do
+                        do! require (List.tryItem ordinal consumerCallRow.Operands |> Option.exists matchesAcquisitionDescriptor)
+                                "Shared-buffer consumer call operand does not extract the aligned pointer of its acquisition descriptor."
+            let accessBits (row: EnvironmentLLVM.Instruction) =
+                match row.MemoryType with
+                | Some { Kind = 8; IntegerBits = Some bits } when bits > 0 && bits % 8 = 0 && row.Bits = bits -> Some bits
+                | Some { Kind = 2; Spelling = "float" } when row.Bits = 32 -> Some 32
+                | Some { Kind = 3; Spelling = "double" } when row.Bits = 64 -> Some 64
+                | _ -> None
+            let rec classifyRegionPointer (visited: Set<int>) (op: EnvironmentLLVM.Operand) : RegionPointerDerivation =
+                let resolved = EnvironmentLLVM.field [] op |> Option.defaultValue op
+                if matchesAcquisitionDescriptor op || matchesAcquisitionDescriptor resolved then
+                    RegionOffset 0L
+                else
+                    match resolved with
+                    | EnvironmentLLVM.Computed idx when Set.contains idx visited ->
+                        NotFromRegion
+                    | EnvironmentLLVM.Computed idx ->
+                        let visited' = Set.add idx visited
+                        match acqInstructions.TryFind idx with
+                        | Some gep when gep.Opcode = 29 ->
+                            match gep.Operands with
+                            | baseOp :: indices ->
+                                match classifyRegionPointer visited' baseOp with
+                                | NotFromRegion -> NotFromRegion
+                                | InvalidRegionDerivation -> InvalidRegionDerivation
+                                | RegionOffset baseOff ->
+                                    let offsets =
+                                        indices |> List.choose (function EnvironmentLLVM.Integer(_, value) -> Some value | _ -> None)
+                                    let isByteGep =
+                                        gep.AddressSpace = Some 0u
+                                        && (gep.MemoryType |> Option.exists (integer 8))
+                                    let validGepStep =
+                                        offsets.Length = indices.Length
+                                        && (match offsets with
+                                            | [ _ ] when isByteGep -> true
+                                            | _ -> List.forall ((=) 0L) offsets)
+                                    if validGepStep then
+                                        RegionOffset(baseOff + List.sum offsets)
+                                    else
+                                        InvalidRegionDerivation
+                            | [] -> NotFromRegion
+                        | Some loadRow when loadRow.Opcode = 27 ->
+                            match loadRow.Operands with
+                            | [ ptrOp ] ->
+                                match classifyRegionPointer visited' ptrOp with
+                                | InvalidRegionDerivation -> InvalidRegionDerivation
+                                | RegionOffset _ when accessBits loadRow |> Option.isNone -> InvalidRegionDerivation
+                                | RegionOffset _ | NotFromRegion -> NotFromRegion
+                            | _ -> NotFromRegion
+                        | Some otherRow when idx <> acqCallRow.Index ->
+                            let touchesRegion childOp =
+                                match classifyRegionPointer visited' childOp with
+                                | RegionOffset _ | InvalidRegionDerivation -> true
+                                | NotFromRegion -> false
+                            if List.exists touchesRegion otherRow.Operands
+                               || (otherRow.PhiIncoming |> List.exists (fun inc -> touchesRegion inc.Value)) then
+                                InvalidRegionDerivation
+                            else
+                                NotFromRegion
+                        | _ -> NotFromRegion
+                    | EnvironmentLLVM.Extract(agg, _) ->
+                        match classifyRegionPointer visited agg with
+                        | RegionOffset _ | InvalidRegionDerivation -> InvalidRegionDerivation
+                        | NotFromRegion -> NotFromRegion
+                    | _ -> NotFromRegion
+            let consumerCallIndices =
+                viewCalls
+                |> List.choose (fun (shared, row, _, _) ->
+                    if shared.Evidence.Role <> "acquisition" then Some(row.Index, Set.ofList shared.RegionOrdinals)
+                    else None)
+                |> Map.ofList
+            let hasInvalidRegionUse =
+                acqFn.Instructions
+                |> List.exists (fun row ->
+                    if row.Index = acqCallRow.Index || row.Opcode = 53 || row.Opcode = 54 then false
+                    elif row.Opcode = 29 then
+                        classifyRegionPointer Set.empty (EnvironmentLLVM.Computed row.Index) = InvalidRegionDerivation
+                    elif row.Opcode = 27 then
+                        match row.Operands with
+                        | [ ptrOp ] ->
+                            match classifyRegionPointer Set.empty ptrOp with
+                            | NotFromRegion -> false
+                            | InvalidRegionDerivation -> true
+                            | RegionOffset _ -> accessBits row |> Option.isNone
+                        | _ -> true
+                    elif row.Opcode = 28 then
+                        match row.Operands with
+                        | [ valOp; ptrOp ] ->
+                            classifyRegionPointer Set.empty valOp <> NotFromRegion
+                            || (match classifyRegionPointer Set.empty ptrOp with
+                                | NotFromRegion -> false
+                                | InvalidRegionDerivation -> true
+                                | RegionOffset _ -> accessBits row |> Option.isNone)
+                        | _ -> true
+                    else
+                        match consumerCallIndices.TryFind row.Index with
+                        | Some allowedOrdinals ->
+                            row.Operands
+                            |> List.mapi (fun ord op -> ord, op)
+                            |> List.exists (fun (ord, op) ->
+                                not (allowedOrdinals.Contains ord)
+                                && classifyRegionPointer Set.empty op <> NotFromRegion)
+                        | None ->
+                            (row.Operands |> List.exists (fun op -> classifyRegionPointer Set.empty op <> NotFromRegion))
+                            || (row.PhiIncoming |> List.exists (fun inc -> classifyRegionPointer Set.empty inc.Value <> NotFromRegion)))
+            do! require (not hasInvalidRegionUse)
+                    "Shared-buffer lowered projection pointer derivation or instruction use is not a byte-addressed region field access."
+            let projectionLoads =
+                acqFn.Instructions
+                |> List.choose (fun row ->
+                    if row.Opcode = 27 then
+                        match row.Operands, accessBits row with
+                        | [ ptrOp ], Some bits ->
+                            match classifyRegionPointer Set.empty ptrOp with
+                            | RegionOffset off -> Some(row, off, bits)
+                            | _ -> None
+                        | _ -> None
+                    else None)
+            let projectionStores =
+                acqFn.Instructions
+                |> List.choose (fun row ->
+                    if row.Opcode = 28 then
+                        match row.Operands, accessBits row with
+                        | [ _; ptrOp ], Some bits ->
+                            match classifyRegionPointer Set.empty ptrOp with
+                            | RegionOffset off -> Some(row, off, bits)
+                            | _ -> None
+                        | _ -> None
+                    else None)
+            let validProjectionAccess (row: EnvironmentLLVM.Instruction, byteOffset: int64, bits: int) =
+                dominates acqCallRow row
+                && (releaseCalls |> List.forall (precedesWithNoPostReleaseReachability row))
+                && byteOffset >= 0L
+                && byteOffset + int64 (bits / 8) <= int64 acqShared.Evidence.Size
+            let observedReads = projectionLoads |> List.map (fun (_, off, bits) -> int off, bits) |> List.sort
+            let observedWrites = projectionStores |> List.map (fun (_, off, bits) -> int off, bits) |> List.sort
+            do! require
+                    (observedReads = List.sort acqShared.ReadProjections
+                     && observedWrites = List.sort acqShared.WriteProjections
+                     && List.forall validProjectionAccess projectionLoads
+                     && List.forall validProjectionAccess projectionStores)
+                    "Shared-buffer lowered projection load or store count, ordering, width or field byte offset differs from its settled StructDescriptor account."
+
+        let resolvedCalls = resolvedPairs |> List.map fst |> List.sortBy _.Site |> List.toArray
 
         return
             { BitcodeSha256 = image.Sha256

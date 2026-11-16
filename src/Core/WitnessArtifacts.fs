@@ -97,6 +97,32 @@ let validateSourceReadiness (revision: Revision) =
     else Ok ()
 
 /// Canonical premise inventory shared by dispatch and receipt correspondence.
+/// A shared-buffer claim is anchored by its BAREWire obligation identity; the
+/// FS9220-FS9223 law and its SMT-LIB serializations are BAREWire's, never
+/// restated here.
+let internal sharedBufferPlacementAnchor (obligation: ObligationInfo) (placement: BAREWire.Platform.Obligation) =
+    if obligation.Id = placement.Id && obligation.Kind = placement.Kind && obligation.Logic = placement.Logic then Ok ()
+    else Error (sprintf "Shared-buffer obligation '%s' (%s) differs from its BAREWire placement obligation anchor" obligation.Id obligation.Source)
+
+/// Per-conjunct SAT(not C_i) queries with the pinned participants that the
+/// conclusion ignores (relevance), in BAREWire's conjunct order.
+let private sharedBufferPlacementClauses (obligation: ObligationInfo) (placement: BAREWire.Platform.Obligation) =
+    let conjuncts = BAREWire.Platform.Obligations.conclusionConjuncts placement
+    let queries = BAREWire.Platform.Obligations.smtLibClauseNonVacuity placement
+    if conjuncts.Length = 0 || conjuncts.Length <> queries.Length then
+        Error (sprintf "Shared-buffer obligation '%s' (%s) has no per-conjunct non-vacuity inventory" obligation.Id obligation.Source)
+    else
+        let pinned =
+            Regex.Matches(BAREWire.Platform.Obligations.smtLibPremises placement, @"\(\s*declare-const\s+([^\s()]+)\s+Int\s*\)")
+            |> Seq.map (fun m -> m.Groups[1].Value)
+            |> Seq.toList
+        let symbols =
+            conjuncts
+            |> Array.collect (fun clause -> clause.Split([| ' '; '('; ')'; '\t'; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries))
+            |> Set.ofArray
+        let missing = pinned |> List.filter (fun name -> not (symbols.Contains name))
+        Ok (Array.mapi2 (fun index clause query -> obligation, index, clause, missing, query) conjuncts queries |> Array.toList)
+
 /// Resource alternatives retain the original claim anchor; their ordered query
 /// hashes distinguish null/non-null coverage without inventing new claims.
 let conditionalPremisesWithOverride (overrideProjection: ObligationInfo -> ResourceProof.Projection option) (obligations: ObligationInfo list) =
@@ -147,6 +173,10 @@ let conditionalPremisesWithOverride (overrideProjection: ObligationInfo -> Resou
                 match ResourceProof.anchoredPremisesQueries obligation.Id projection with
                 | [query] -> Ok [query]
                 | _ -> Error (sprintf "Buffer absence obligation '%s' lacks its unique feasible None probe" obligation.Id))
+        | None, ObligationBody.SharedBufferPlacementObligation placement ->
+            // BAREWire owns the FS9220-FS9223 law and its SAT(H) serialization.
+            sharedBufferPlacementAnchor obligation placement
+            |> Result.map (fun () -> [ BAREWire.Platform.Obligations.smtLibPremises placement ])
         | None, _ -> Ok []
         |> Result.map (List.map (fun query -> obligation, query))
     obligations
@@ -184,6 +214,9 @@ let conditionalNonVacuityClausesWithOverride (overrideProjection: ObligationInfo
         | None, ObligationBody.OptionalEntryArgumentConversion model -> OptionalEntryArgumentProof.project model |> resource
         | None, ObligationBody.OptionalEntryAbsenceArgumentConversion model -> OptionalEntryArgumentProof.projectAbsence model |> resource
         | None, ObligationBody.BufferAbsenceArgumentConversion model -> BufferAbsenceArgumentProof.project model |> resource
+        | None, ObligationBody.SharedBufferPlacementObligation placement ->
+            sharedBufferPlacementAnchor obligation placement
+            |> Result.bind (fun () -> sharedBufferPlacementClauses obligation placement)
         | None, _ -> Ok []
     obligations
     |> List.fold (fun state obligation ->
@@ -380,6 +413,34 @@ let private consumedClaims (catalog: Catalog) =
             match info.Body with
             | ObligationBody.BufferAbsenceArgumentConversion _ -> Some info
             | _ -> None)
+    let sharedPlacements =
+        revision.Emission.Boundary.SharedBufferPlacements
+        |> Map.toList
+        |> List.map snd
+        |> List.sortBy (fun row -> NodeId.value row.Identity)
+    let sharedViewUses =
+        revision.Emission.Boundary.SharedBufferViewUses
+        |> Map.toList
+        |> List.map snd
+    let sharedObligationClaims =
+        revision.Obligations |> List.choose (fun info ->
+            match info.Body with
+            | ObligationBody.SharedBufferPlacementObligation ob -> Some(info, ob)
+            | _ -> None)
+    let currentSharedClaims =
+        revision.CurrentClaims |> Map.toList |> List.choose (fun (citizen, info) ->
+            match info.Body with
+            | ObligationBody.SharedBufferPlacementObligation _ -> Some(citizen, info)
+            | _ -> None)
+    let issuedSharedCitizens =
+        sharedPlacements
+        |> List.collect _.Obligations
+        |> List.distinct
+    let sharedCallSites =
+        sharedViewUses
+        |> List.collect (fun viewUse ->
+            viewUse.RegionAcquisitionCall :: Option.toList viewUse.RegionReleaseCall
+            @ viewUse.SyncCalls @ viewUse.ForeignUseCalls)
 
     let pairs =
         uses
@@ -416,8 +477,15 @@ let private consumedClaims (catalog: Catalog) =
     elif (bufferAbsenceClaims |> List.map fst |> List.sortBy (fun (info: ObligationInfo) -> info.Id))
          <> (currentBufferAbsenceClaims |> List.sortBy (fun (info: ObligationInfo) -> info.Id)) then
         fail "buffer absence consumption differs from the exact current required claims"
-    elif (not pairs.IsEmpty || not writableUses.IsEmpty || not readOnlyUses.IsEmpty || not borrowedViewUses.IsEmpty || not optionalClaims.IsEmpty || not absenceClaims.IsEmpty || not bufferAbsenceClaims.IsEmpty) && common.Length <> 1 then
+    elif (sharedObligationClaims |> List.map fst |> List.sortBy (fun (info: ObligationInfo) -> info.Id))
+         <> (currentSharedClaims |> List.map snd |> List.sortBy (fun (info: ObligationInfo) -> info.Id))
+         || Set.ofList issuedSharedCitizens <> (currentSharedClaims |> List.map fst |> Set.ofList) then
+        fail "shared-buffer placement consumption differs from the exact current required claims"
+    elif (not pairs.IsEmpty || not writableUses.IsEmpty || not readOnlyUses.IsEmpty || not borrowedViewUses.IsEmpty || not optionalClaims.IsEmpty || not absenceClaims.IsEmpty || not bufferAbsenceClaims.IsEmpty || not sharedPlacements.IsEmpty || not sharedViewUses.IsEmpty || not sharedObligationClaims.IsEmpty) && common.Length <> 1 then
         fail "foreign consumption requires exactly one current Common region"
+    elif (not sharedPlacements.IsEmpty || not sharedViewUses.IsEmpty)
+         && (BoundaryAbi.sharedBufferIntegrityIn revision |> Result.isError) then
+        fail "shared-buffer placement consumption failed boundary integrity"
     elif
         not pairs.IsEmpty
         && (uses
@@ -436,6 +504,8 @@ let private consumedClaims (catalog: Catalog) =
         fail "optional absence call is outside the supported Common region"
     elif bufferAbsenceClaims |> List.exists (fun (_, model) -> not (common.Head.Region.Members.Contains model.Call)) then
         fail "buffer absence call is outside the supported Common region"
+    elif sharedCallSites |> List.exists (fun site -> not (common.Head.Region.Members.Contains site)) then
+        fail "shared-buffer call is outside the supported Common region"
     else
         let projected =
             pairs
@@ -837,6 +907,48 @@ let private consumedClaims (catalog: Catalog) =
                         | None -> fail "buffer absence consumption lost its exact argument ordinal"
                     | _ -> fail "buffer absence consumption lost its exact current claim or ordered source support")) (Ok [])
 
+        let sharedBuffer =
+            issuedSharedCitizens
+            |> List.fold (fun state citizen ->
+                state |> Result.bind (fun held ->
+                    let citingPlacements =
+                        sharedPlacements
+                        |> List.filter (fun row -> List.contains citizen row.Obligations)
+                    let participantsResult =
+                        citingPlacements
+                        |> List.fold (fun pState row ->
+                            pState |> Result.bind (fun acc ->
+                                match row.Participants with
+                                | ParticipantEvidence.Established ps when not ps.IsEmpty -> Ok(acc @ ps)
+                                | ParticipantEvidence.Established _ -> fail "shared-buffer placement consumption lacks established source participants"
+                                | ParticipantEvidence.Pending _ -> fail "shared-buffer placement consumption has pending source participants"))
+                            (Ok [])
+                        |> Result.map List.distinct
+                    match participantsResult, revision.CurrentClaims.TryFind citizen, revision.ObligationSources.TryFind citizen with
+                    | Error err, _, _ -> Error err
+                    | Ok participants, Some info, Some supportGroups
+                        when not citingPlacements.IsEmpty
+                             && List.contains info revision.Obligations
+                             && not supportGroups.IsEmpty ->
+                        match info.Body with
+                        | ObligationBody.SharedBufferPlacementObligation placementOb
+                            when sharedBufferPlacementAnchor info placementOb |> Result.isOk ->
+                            match Alex.Traversal.SMTTransfer.transfer [info] with
+                            | Ok proposition ->
+                                Ok({ Identity = info.Id
+                                     Premises = BAREWire.Platform.Obligations.smtLibPremises placementOb
+                                     Proposition = proposition
+                                     HypothesisIdentity = None
+                                     HypothesisVersion = None
+                                     HypothesisSource = None
+                                     Participants = participants
+                                     AbiIdentity = None
+                                     DestinationIdentity = None
+                                     Reusable = false } :: held)
+                            | Error reason -> fail reason
+                        | _ -> fail "shared-buffer placement consumption differs from its BAREWire obligation body"
+                    | _ -> fail "shared-buffer placement consumption lost its exact required claim or source support")) (Ok [])
+
         projected
         |> Result.bind (fun foreignRows -> writable |> Result.map (fun writableRows -> foreignRows @ writableRows))
         |> Result.bind (fun rows -> readOnly |> Result.map (fun readOnlyRows -> rows @ readOnlyRows))
@@ -844,6 +956,7 @@ let private consumedClaims (catalog: Catalog) =
         |> Result.bind (fun rows -> optional |> Result.map (fun optionalRows -> rows @ optionalRows))
         |> Result.bind (fun rows -> absent |> Result.map (fun absenceRows -> rows @ absenceRows))
         |> Result.bind (fun rows -> bufferAbsent |> Result.map (fun bufferAbsenceRows -> rows @ bufferAbsenceRows))
+        |> Result.bind (fun rows -> sharedBuffer |> Result.map (fun sharedBufferRows -> rows @ sharedBufferRows))
         |> Result.bind (fun rows ->
             if (rows |> List.map _.Identity |> Set.ofList).Count <> rows.Length then
                 fail "duplicate issued foreign claim identities"
@@ -1259,6 +1372,10 @@ let validate scope operations text writable (catalog: Catalog) =
                                             && BoundaryAbi.tryScalarTypeIn publication Set.empty operand.Abi = Ok value.Type
                                         | BoundaryScalar.Entry invocation ->
                                             BoundaryAbi.tryCallbackSignatureTypeAt (graph scope) invocation = Ok value.Type
+                                        | BoundaryScalar.ResourceHandle(declaration, false) when
+                                            declaration = operand.Formal
+                                            && BoundaryAbi.isSharedBufferFormalAt (graph scope) imported operand.Formal false ->
+                                            BoundaryAbi.sharedBufferFormalStructTypeAt (graph scope) imported operand.Formal false = Ok value.Type
                                         | BoundaryScalar.ResourceHandle _ ->
                                             Alex.CodeGeneration.TypeMapping.tryValueTypeAt (graph scope) operand.Actual = Ok value.Type
                                         | _ ->
@@ -1271,11 +1388,28 @@ let validate scope operations text writable (catalog: Catalog) =
                                     BoundaryAbi.borrowedResultViewAt (graph scope) call |> Result.isOk
                                     && results.Length = 1
                                     && BoundaryAbi.matchesBorrowedResultViewAt (graph scope) site results.Head.Type
+                                | _ when BoundaryAbi.isSharedBufferAcquisitionImport (graph scope) imported ->
+                                    BoundaryAbi.tryResultsInRevision (graph scope) imported = Ok (List.map (fun (value: Val) -> value.Type) results)
                                 | _ ->
                                     BoundaryAbi.resultsIn publication imported = Ok (List.map (fun (value: Val) -> value.Type) results)
                             operandsAgree && call.Result = imported.Result && resultsAgree
                         | None -> false
                     | _ -> false
+                let expectedSharedBufferSites =
+                    publication.SharedBufferViewUses.Values
+                    |> Seq.collect (fun viewUse ->
+                        viewUse.RegionAcquisitionCall :: Option.toList viewUse.RegionReleaseCall
+                        @ viewUse.SyncCalls @ viewUse.ForeignUseCalls)
+                    |> Set.ofSeq
+                let actualSharedBufferSites =
+                    boundaryBufferCalls
+                    |> List.choose (fun (site, _, optionalEntries, bufferAbsences, _) ->
+                        match publication.Calls.TryFind site with
+                        | Some call ->
+                            match BoundaryAbi.validateSharedBufferCallAt (graph scope) call with
+                            | Ok(true, _) when optionalEntries.IsEmpty && bufferAbsences.IsEmpty -> Some site
+                            | _ -> None
+                        | None -> None)
                 let accesses = all |> List.choose (function
                     | ResourceOptionTag(site, _, _) -> Some(site, BoundaryResourceAccessKind.OptionTag)
                     | ResourceOptionPayload(site, _, _) -> Some(site, BoundaryResourceAccessKind.OptionPayload)
@@ -1295,6 +1429,9 @@ let validate scope operations text writable (catalog: Catalog) =
                      || actualBufferAbsenceSlots.Length <> expectedBufferAbsenceSlots.Count
                      || not (List.forall boundaryBufferCallAgrees boundaryBufferCalls) then
                     Some "boundary buffer or absence invocation inventory differs from its exact source-issued per-use account"
+                elif Set.ofList actualSharedBufferSites <> expectedSharedBufferSites
+                     || actualSharedBufferSites.Length <> expectedSharedBufferSites.Count then
+                    Some "shared-buffer region invocation inventory differs from its exact source-issued view-use account"
                 elif Set.ofList calls <> expectedCalls || calls.Length <> expectedCalls.Count
                    || Set.ofList accesses <> expectedAccesses || accesses.Length <> expectedAccesses.Count then
                     Some "resource invocation or access inventory differs from its complete source-published account"

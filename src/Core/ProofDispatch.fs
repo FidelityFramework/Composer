@@ -103,6 +103,7 @@ let private outcomes expected stage (clauseInfo: (int * string) option) (obligat
                     let kind =
                         match ob.Body with
                         | ObligationBody.ForeignResultCoverage _ -> "Foreign result"
+                        | ObligationBody.SharedBufferPlacementObligation _ -> "Shared-buffer placement"
                         | _ -> "Resource alternative"
                     Some(sprintf "%s premises for '%s' (%s) are vacuous (unsatisfiable)" kind ob.Id ob.Source)
             else Some (sprintf "Required obligation '%s' (%s) was not discharged: %s" ob.Id ob.Source verdict))
