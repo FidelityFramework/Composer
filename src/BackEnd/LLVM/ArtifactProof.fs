@@ -165,6 +165,7 @@ type Plan = private {
     Writes: WriteOrigin list
     Environment: EnvironmentArtifacts.Plan option
     StackEnvironments: EnvironmentArtifacts.StackEnvironmentPlan option
+    Async: EnvironmentArtifacts.AsyncPlan option
     Snapshot: EnvironmentArtifacts.SnapshotPlan option
     NativeEntry: EnvironmentArtifacts.NativeEntryPlan option
     ClosedCallbacks: EnvironmentArtifacts.ClosedCallbackPlan list
@@ -560,6 +561,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         do! require (Set.isEmpty (Set.intersect writableClaimKeys boundaryBufferClaimKeys))
                 "Writable buffer and boundary buffer plans cannot share consumed obligation claims"
         let! environment = EnvironmentArtifacts.prepare input
+        let! asyncPlan = EnvironmentArtifacts.prepareAsync input
         let! stackEnvironments = EnvironmentArtifacts.prepareStackEnvironments input environment
         let! callableCells = EnvironmentArtifacts.prepareCallableCells input
         let! snapshot = EnvironmentArtifacts.prepareSnapshot input
@@ -578,6 +580,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let snapshotSites = snapshot |> Option.map EnvironmentArtifacts.snapshotSites |> Option.defaultValue Set.empty
         let memorySites =
             [snapshotSites; arrays.Sites
+             asyncPlan |> Option.map EnvironmentArtifacts.asyncSites |> Option.defaultValue Set.empty
              memory.Operations |> Map.toSeq |> Seq.choose (fun (site,operation) -> match operation with MemoryWitnessOperation.LocalScalar _ -> Some site | _ -> None) |> Set.ofSeq
              writableBuffer |> Option.map EnvironmentArtifacts.writableBufferSites |> Option.defaultValue Set.empty
              boundaryBuffers |> Option.map EnvironmentArtifacts.boundaryBufferSites |> Option.defaultValue Set.empty
@@ -812,6 +815,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         for dimension in expectedDimensions.Values do expectedMemory.Add dimension
         environment |> Option.iter (EnvironmentArtifacts.memory >> List.iter expectedMemory.Add)
         stackEnvironments |> Option.iter (EnvironmentArtifacts.stackEnvironmentMemory >> List.iter expectedMemory.Add)
+        asyncPlan |> Option.iter (EnvironmentArtifacts.asyncMemory >> List.iter expectedMemory.Add)
         nativeEntry |> Option.iter (EnvironmentArtifacts.nativeEntryMemory >> List.iter expectedMemory.Add)
         callableCells |> List.collect EnvironmentArtifacts.callableCellMemory |> List.iter expectedMemory.Add
         let! stackCallableCellMem = EnvironmentArtifacts.prepareStackCallableCellMemory input
@@ -919,6 +923,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                 if ArrayStorageArtifacts.objects arrays |> List.exists (fun array -> List.contains info array.Claims) then return claims,info::solver,named else
                 if locals |> List.exists (fun cell -> List.contains info cell.Claims) then return claims,info::solver,named else
                 if stackEnvironments |> Option.exists (fun plan -> (EnvironmentArtifacts.stackEnvironmentClaims plan).TryFind info.Id = Some info) then return claims,info::solver,named else
+                if asyncPlan |> Option.exists (fun plan -> (EnvironmentArtifacts.asyncClaims plan).TryFind info.Id = Some info) then return claims,info::solver,named else
                 if List.contains info localSupportClaims then return claims,info::solver,named else
                 if snapshot |> Option.exists (fun plan -> (EnvironmentArtifacts.snapshotClaims plan).TryFind info.Id=Some info) then return add(Snapshot info) else
                 if writableBuffer |> Option.exists (fun plan -> (EnvironmentArtifacts.writableBufferClaims plan).TryFind info.Id=Some info) then
@@ -1079,6 +1084,12 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                     do! require (solverClaims |> List.filter ((=) info) |> List.length = 1)
                             "Stack environment lacks exactly one consumed current source layout claim"
             })
+        do! asyncPlan |> iterOption (fun plan ->
+            result {
+                for info in (EnvironmentArtifacts.asyncClaims plan).Values do
+                    do! require (solverClaims |> List.filter ((=) info) |> List.length = 1)
+                            "Async control lacks exactly one consumed current source claim"
+            })
         do! boundaryBuffers |> iterOption (fun bbPlan ->
             result {
                 for info in (EnvironmentArtifacts.boundaryBufferClaims bbPlan).Values do
@@ -1131,7 +1142,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                             (sprintf "Shared-buffer claim '%s' lacks SAT(not C_i) for every conclusion conjunct" info.Id)
             })
         return {Input=input;Source=source;Mlir=mlir;Pool=pool;Claims=List.rev claims;SolverClaims=List.rev solverClaims
-                Unmaterialized=unmaterialized;Writes=writes;Environment=environment;StackEnvironments=stackEnvironments;Snapshot=snapshot;NativeEntry=nativeEntry;ClosedCallbacks=closedCallbacks;OptionalAbsences=optionalAbsences;Resources=resources;WritableBuffer=writableBuffer;BoundaryBuffers=boundaryBuffers;CheckedText=checkedText;Arrays=arrays;Locals=locals}
+                Unmaterialized=unmaterialized;Writes=writes;Environment=environment;StackEnvironments=stackEnvironments;Async=asyncPlan;Snapshot=snapshot;NativeEntry=nativeEntry;ClosedCallbacks=closedCallbacks;OptionalAbsences=optionalAbsences;Resources=resources;WritableBuffer=writableBuffer;BoundaryBuffers=boundaryBuffers;CheckedText=checkedText;Arrays=arrays;Locals=locals}
     }
     |> Result.mapError (fun reason -> "Artifact claim admission: " + reason)
 
@@ -2131,11 +2142,18 @@ let encodeReceipt (value: ArtifactReceipt) =
                                            "OptionalConversion",J.optional (fun (case, anchor) ->
                                                J.object ["CaseOrdinal",J.integer case;"Claim",J.text anchor]) call.OptionalConversion]) callback.Calls]) value.ClosedCallbacks ]
 
-let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * string * WindowsAbi.Evidence) option) owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (snapshotLowered: (string * EnvironmentArtifacts.SnapshotLoweredEvidence) option) (nativeLowered: (string * EnvironmentArtifacts.NativeEntryLoweredEvidence array) option) (entryLowered: (string * (EnvironmentArtifacts.ClosedCallbackEvidence array * EnvironmentArtifacts.OptionalAbsenceEvidence array)) option) (resourceLowered: (string * EnvironmentArtifacts.ResourceEvidence array) option) (writableLowered: (string * EnvironmentArtifacts.WritableBufferEvidence) option) (boundaryLowered: (string * EnvironmentArtifacts.BoundaryBufferEvidence) option) (checkedTextLowered: (string * EnvironmentArtifacts.CheckedTextLoweredEvidence) option) (plan:Plan) : Result<ArtifactReceipt,string> =
+let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * string * WindowsAbi.Evidence) option) owner executable directory (runtimeText:string) artifact (lowered: (string * EnvironmentArtifacts.LoweredEvidence) option) (snapshotLowered: (string * EnvironmentArtifacts.SnapshotLoweredEvidence) option) (nativeLowered: (string * EnvironmentArtifacts.NativeEntryLoweredEvidence array) option) (entryLowered: (string * (EnvironmentArtifacts.ClosedCallbackEvidence array * EnvironmentArtifacts.OptionalAbsenceEvidence array)) option) (resourceLowered: (string * EnvironmentArtifacts.ResourceEvidence array) option) (writableLowered: (string * EnvironmentArtifacts.WritableBufferEvidence) option) (boundaryLowered: (string * EnvironmentArtifacts.BoundaryBufferEvidence) option) (checkedTextLowered: (string * EnvironmentArtifacts.CheckedTextLoweredEvidence) option) (asyncLowered: (string * string) option) (plan:Plan) : Result<ArtifactReceipt,string> =
     result {
         let! _ = prepare plan.Input
         let checkLowered () =
             result {
+                match plan.Async,asyncLowered with
+                | Some asyncPlan,Some(path,previous) when not ((EnvironmentArtifacts.asyncJoins asyncPlan).IsEmpty) ->
+                    let! image=WindowsStackStorage.observeAsyncStacks plan.Input path
+                    do! require (image.Sha256=previous) "Async linker input changed after observation"
+                    do! EnvironmentArtifacts.verifyAsyncScheduling asyncPlan image
+                | _,None when plan.Async |> Option.forall(fun asyncPlan -> (EnvironmentArtifacts.asyncJoins asyncPlan).IsEmpty) -> ()
+                | _ -> return! Error "Async orchestration lacks its current linker-input observation"
                 do! windows |> iterOption (fun (context, entry, path, previous) ->
                     result {
                         do! Codegen.validateArchives context.NativeLink.Archives
@@ -2253,6 +2271,9 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
         do! plan.Snapshot |> Option.bind EnvironmentArtifacts.snapshotSource |> iterOption (fun source -> verifyImmutableSourceObject source image)
         do! ctSrc |> iterOption (fun source -> verifyImmutableSourceObject source image)
         let! proof,theorems = render (if windows.IsSome then "PE" else "ELF") plan image commitments (lowered |> Option.map snd) (snapshotLowered |> Option.map snd)
+        if asyncLowered.IsSome then
+            do! require (List.contains "libmlir_async_runtime.so.22.1" image.Needed)
+                    "Async ELF does not name the admitted MLIR async runtime ABI 22.1"
         let! proof,theorems =
             match pe, windows with
             | Some pe, Some(context, entry, _, _) ->
@@ -2287,6 +2308,9 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
             writableLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
             boundaryLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
             checkedTextLowered |> Option.iter (fun (path, _) -> File.Copy(path, Path.Combine(directory, "link-input.bc"), true))
+            asyncLowered |> Option.iter (fun (path, hash) ->
+                File.Copy(path, Path.Combine(directory, "link-input.bc"), true)
+                File.WriteAllText(Path.Combine(directory, "async-link-input.sha256"), hash))
             portable |> Option.map textHash)
         do! windows |> iterOption (fun (context, entry, path, observed) ->
             result {
@@ -2347,7 +2371,8 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
                 })
         let foreign = List.concat foreignNested
         let baseScope =
-            if not plan.Resources.IsEmpty then "Linux AMD64 ELF owned nullable resources; current source conversion/cleanup solver receipts and typed/linked pointer, null-branch and explicit-release correspondence; external resource behavior remains a versioned hypothesis, with complete selected-section byte accounting"
+            if asyncLowered.IsSome then "Linux AMD64 ELF async orchestration; current source/typed result allocation and delivery, complete source stack allocation inventory, and observed launch-before-join token correspondence; stock coroutine lowering and MLIR async runtime ABI 22.1 behavior remain hypotheses"
+            elif not plan.Resources.IsEmpty then "Linux AMD64 ELF owned nullable resources; current source conversion/cleanup solver receipts and typed/linked pointer, null-branch and explicit-release correspondence; external resource behavior remains a versioned hypothesis, with complete selected-section byte accounting"
             elif not plan.ClosedCallbacks.IsEmpty then "Linux AMD64 ELF closed CDecl callbacks; structural source/typed/linker-input code identity, full signature and receiving-operand correspondence, with complete selected-section byte accounting; foreign activation and effects remain hypotheses"
             elif plan.NativeEntry.IsSome then "Linux AMD64 ELF immutable module imported-entry slots; structural source/typed/linked-LLVM initializer and reload correspondence, exact writable symbol/extent/capacity and complete selected-section byte accounting; foreign address and behavior remain trusted"
             elif plan.Snapshot.IsSome then "Linux AMD64 ELF immutable byte source, same-activation stack snapshot and bounded write; structural LLVM correspondence and finite Rocq bounds; complete selected-section accounting"
@@ -2435,6 +2460,7 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
              RuntimeSnapshots=runtimeSnapshots
              LoweredSnapshots=snapshotLowered |> Option.map (snd >> fun value -> [|value|]) |> Option.defaultValue [||]
              Assumptions=[|"CCS source semantics and obligation encoding; source and MLIR cvc5 verdicts are solver-dependent"
+                           "Async orchestration, when present, trusts stock LLVM coroutine conversion and MLIR async runtime ABI 22.1 token ownership, thread-pool scheduling, completion visibility and join behavior"
                            "Writable buffer native behavior remains the exact versioned external hypothesis; observed byte comparisons do not prove foreign output, termination or complete instruction equivalence"
                            "Resource null-conversion and completed release accounts retain source proof and linked pointer/branch correspondence; foreign acquisition/release behavior remains the versioned external hypothesis"
                            "Closed callback invocation metadata is an external execution hypothesis; scope/activation grants no foreign functionhood, argument values or invocation count"
@@ -2505,7 +2531,7 @@ let checkWith executable directory proof =
     Composer.Hosting.ManagedTools.withOwner (fun owner -> checkWithOwner owner executable directory proof)
 
 let verifyWith executable directory runtimeText artifact plan =
-    Composer.Hosting.ManagedTools.withOwner (fun owner -> verifyWithLowered None owner executable directory runtimeText artifact None None None None None None None None plan)
+    Composer.Hosting.ManagedTools.withOwner (fun owner -> verifyWithLowered None owner executable directory runtimeText artifact None None None None None None None None None plan)
 
 /// Link to a same-directory provisional file. The existing output remains
 /// untouched until the exact fresh ELF and generated Rocq object are checked.
@@ -2516,7 +2542,8 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
         do! require (target.IsSome || windows) "Required artifact proof has no admitted profile for the selected target (supported: Linux AMD64 ELF and explicit Win32 AMD64 scalar PE)"
         let! plan = prepare input
         do! require (windows || (ArrayStorageArtifacts.objects plan.Arrays).IsEmpty) "Immutable array profile currently requires Windows PE observation"
-        do! require (windows || plan.Locals.IsEmpty) "Local scalar profile currently requires Windows stack observation"
+        let asyncParallel=plan.Async |> Option.exists(fun asyncPlan -> not ((EnvironmentArtifacts.asyncJoins asyncPlan).IsEmpty))
+        do! require (windows || plan.Locals.IsEmpty || (target.IsSome && asyncParallel)) "Local scalar profile requires Windows or async Linux stack observation"
         let! windowsEntry =
             if not windows then Ok None else
             result {
@@ -2553,11 +2580,17 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
         let mutable writableLowered = None
         let mutable boundaryLowered = None
         let mutable checkedTextLowered = None
+        let mutable asyncLowered = None
         let mutable observed = false
         let observeBitcode path =
             if observed then Error "Artifact linker-input observation was invoked more than once" else
             result {
                 observed <- true
+                if asyncParallel then
+                    let! image=WindowsStackStorage.observeAsyncStacks input path
+                    let! asyncPlan=plan.Async |> needOption "Async scheduling plan disappeared"
+                    do! EnvironmentArtifacts.verifyAsyncScheduling asyncPlan image
+                    asyncLowered <- Some(path,image.Sha256)
                 do! windowsEntry |> iterOption (fun entry ->
                     result {
                         let! helpers = RequirementRealization.helpers (RequirementRealization.selectRuntime context WindowsLink.target) input
@@ -2614,7 +2647,7 @@ let private publishObservedWith executable (input:BackEndInput) runtimeText (con
                 result {
                     do! produce observeBitcode provisional
                     do! require (not windows || windowsLowered.IsSome) "Windows artifact lacks its current startup/linker-input observation"
-                    let! receipt = verifyWithLowered windowsLowered context.NativeTools executable evidence runtimeText provisional lowered snapshotLowered nativeLowered entryLowered resourceLowered writableLowered boundaryLowered checkedTextLowered plan
+                    let! receipt = verifyWithLowered windowsLowered context.NativeTools executable evidence runtimeText provisional lowered snapshotLowered nativeLowered entryLowered resourceLowered writableLowered boundaryLowered checkedTextLowered asyncLowered plan
                     let! currentProvisionalHash = fileHash provisional
                     do! require (currentProvisionalHash=receipt.ArtifactSha256) "Verified artifact changed before publication"
                     do! ioOp (fun () -> File.Move(provisional,output,true))

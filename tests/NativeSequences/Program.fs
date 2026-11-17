@@ -17,6 +17,18 @@ type Evidence = {
 
 let private normalized (value: string) = value.Replace("\r\n", "\n")
 
+let private matchesExpected sample (expected: string) (actual: string) =
+    if sample <> "19_AsyncParallel" then actual=expected else
+    let header="=== Async Parallel Test ===\n--- Running Parallel ---\n"
+    let suffix="--- Results ---\n1\n4\n9\n16\n25\n"
+    let traces=[1..5] |> List.map (sprintf "Computing %d") |> List.sort
+    actual.StartsWith(header,StringComparison.Ordinal)
+    && actual.EndsWith(suffix,StringComparison.Ordinal)
+    && actual.Length>=header.Length+suffix.Length
+    && (let middle=actual.Substring(header.Length,actual.Length-header.Length-suffix.Length)
+        let lines=middle.Split('\n')
+        lines.Length=6 && lines[5]="" && (lines |> Array.take 5 |> Array.toList |> List.sort)=traces)
+
 [<EntryPoint>]
 let main args =
     let compilerArgument, sampleName =
@@ -25,7 +37,7 @@ let main args =
         | [|compiler|] when compiler <> "--sample" -> Some compiler, "15a_SequenceSemantics"
         | [|"--sample"; sample|] -> None, sample
         | [|compiler; "--sample"; sample|] -> Some compiler, sample
-        | _ -> failwith "Usage: NativeSequences.Tests [Composer executable] [--sample 15a_SequenceSemantics|15b_SequenceElements|15c_SequenceTemplateBorrows|15d_SequenceAdditive|16_SeqOperations|16a_SequenceOperations|16b_SequenceCallbacks|16c_SequenceComposition|16d_SequenceCollect|16e_SequenceSearch|16f_SequenceOptions|16g_SequenceStartup|16h_SequenceApplications]"
+        | _ -> failwith "Usage: NativeSequences.Tests [Composer executable] [--sample 15a_SequenceSemantics|15b_SequenceElements|15c_SequenceTemplateBorrows|15d_SequenceAdditive|16_SeqOperations|16a_SequenceOperations|16b_SequenceCallbacks|16c_SequenceComposition|16d_SequenceCollect|16e_SequenceSearch|16f_SequenceOptions|16g_SequenceStartup|16h_SequenceApplications|17_BasicAsync|18_AsyncAwait|19_AsyncParallel]"
     let sourceName, outputName =
         match sampleName with
         | "15a_SequenceSemantics" -> "SequenceSemantics", "sequence-semantics"
@@ -41,13 +53,16 @@ let main args =
         | "16f_SequenceOptions" -> "SequenceOptions", "sequence-options"
         | "16g_SequenceStartup" -> "SequenceStartup", "sequence-startup"
         | "16h_SequenceApplications" -> "SequenceApplications", "sequence-applications"
-        | other -> failwithf "Unknown sequence sample: %s" other
+        | "17_BasicAsync" -> "BasicAsync", "basic-async"
+        | "18_AsyncAwait" -> "AsyncAwait", "async-await"
+        | "19_AsyncParallel" -> "AsyncParallel", "async-parallel"
+        | other -> failwithf "Unknown native sample: %s" other
     let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
     let compiler =
         compilerArgument |> Option.map Path.GetFullPath
         |> Option.defaultValue (Path.Combine(root, "src/bin/Debug/net10.0/Composer"))
     let sample = Path.Combine(root, "samples/console/FidelityHelloWorld", sampleName)
-    let work = Path.Combine(Path.GetTempPath(), "composer-native-sequences-" + Guid.NewGuid().ToString("N"))
+    let work = Path.Combine(root, "test-results/scratch", sampleName + "-" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory work |> ignore
     File.Copy(Path.Combine(sample, sourceName + ".clef"), Path.Combine(work, sourceName + ".clef"))
     let additionalSources = if sampleName = "16g_SequenceStartup" then ["StartupFirst.clef"] else []
@@ -65,7 +80,8 @@ let main args =
     File.WriteAllText(projectPath, copiedProject)
     let expected = File.ReadAllText(Path.Combine(work, "ExpectedOutput.txt")) |> normalized
     let compilerFiles =
-        [compiler; Path.Combine(Path.GetDirectoryName compiler, "Composer.dll"); Path.Combine(Path.GetDirectoryName compiler, "Clef.Compiler.Service.dll")]
+        compiler :: (["Composer.dll"; "Clef.Compiler.Service.dll"; "Alex.dll"; "Fidelity.PSG.dll"]
+                     |> List.map (fun name -> Path.Combine(Path.GetDirectoryName compiler, name)))
         |> List.map (fun path ->
             use stream = File.OpenRead path
             {| path = path; sha256 = Convert.ToHexString(SHA256.HashData stream) |})
@@ -77,8 +93,8 @@ let main args =
     try
         let compiled = Tests.Process.run compiler ["compile"; projectPath; "-k"; "--no-color"] 600000 (Some (Path.Combine(work, "compile.log")))
         compileExit <- compiled.ExitCode
-        if compileExit <> 0 then failwithf "Sequence compilation failed (%d)" compileExit
-        let mlir = Path.Combine(work, "targets/intermediates/10_output.mlir")
+        if compileExit <> 0 then failwithf "Native sample compilation failed (%d)" compileExit
+        let mlir = Path.Combine(work, "targets/intermediates/07_output.mlir")
         if not (File.Exists mlir) then failwith "Successful compilation omitted retained MLIR"
         let verified = Tests.Process.run "mlir-opt" [mlir; "--verify-each"; "-o"; Path.Combine(work, "verified.mlir")] 60000 (Some (Path.Combine(work, "verify.log")))
         verifyExit <- verified.ExitCode
@@ -87,8 +103,8 @@ let main args =
         let executed = Tests.Process.run executable [] 10000 (Some (Path.Combine(work, "run.log")))
         nativeExit <- executed.ExitCode
         actual <- normalized executed.Output
-        if nativeExit <> 0 then failwithf "Sequence semantics failed at native exit %d" nativeExit
-        if actual <> expected then failwith "Native sequence output differs from ExpectedOutput.txt"
+        if nativeExit <> 0 then failwithf "Native sample failed at exit %d" nativeExit
+        if not(matchesExpected sampleName expected actual) then failwith "Native output differs from its expected header, trace lines or results"
     with error -> failure <- error.Message
     let result = {
         Passed = failure = ""; CompileExit = compileExit; VerifyExit = verifyExit
@@ -96,6 +112,7 @@ let main args =
     File.WriteAllText(Path.Combine(work, "evidence.json"),
         J.object [ "compiler", compilerFiles |> J.list (fun file -> J.object [ "path", J.text file.path; "sha256", J.text file.sha256 ])
                    "sample", J.text sampleName
+                   "outputPolicy", J.text (if sampleName="19_AsyncParallel" then "exact header and result suffix; exact permutation of five Computing lines" else "exact output")
                    "result", J.object [ "Passed", J.boolean result.Passed; "CompileExit", J.integer result.CompileExit
                                         "VerifyExit", J.integer result.VerifyExit; "NativeExit", J.integer result.NativeExit
                                         "Failure", J.text result.Failure; "ExpectedOutput", J.text result.ExpectedOutput

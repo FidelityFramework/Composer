@@ -147,11 +147,13 @@ let lowerToLLVMWithOwner owner (mlirPath: string) (llvmPath: string) (triple: st
             // expansion, the second conversion lowers the expansion's output, and
             // reconcile-unrealized-casts closes the cast chains the two leave.
             let passes =
-                [ indexPass "finalize-memref-to-llvm"; "expand-strided-metadata"; indexPass "finalize-memref-to-llvm"
-                  "convert-scf-to-cf"; "convert-cf-to-llvm"
-                  indexPass "convert-index-to-llvm"; indexPass "convert-func-to-llvm"
-                  indexPass "convert-arith-to-llvm"
-                  "reconcile-unrealized-casts"; "canonicalize" ]
+                (if source.Contains("async.execute ") then
+                    ["async-to-async-runtime"; "async-runtime-ref-counting"; "convert-async-to-llvm"] else [])
+                @ [ indexPass "finalize-memref-to-llvm"; "expand-strided-metadata"; indexPass "finalize-memref-to-llvm"
+                    "convert-scf-to-cf"; "convert-cf-to-llvm"
+                    indexPass "convert-index-to-llvm"; indexPass "convert-func-to-llvm"
+                    indexPass "convert-arith-to-llvm"
+                    "reconcile-unrealized-casts"; "canonicalize" ]
             let pipeline = "builtin.module(" + String.concat "," passes + ")"
             let! optimized =
                 Composer.Hosting.Tool.runSynchronously owner (Composer.Hosting.ToolRequest.create "mlir-opt" ["--pass-pipeline=" + pipeline; mlirPath])
@@ -1590,6 +1592,58 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
 
 /// Target storage consumes the source-owned entry slot and typed intrinsic
 /// incidence. Pointer spelling exists only in this LLVM realization.
+type AsyncWork = { Site: NodeId; Call: MLIROp; Delivery: MLIROp }
+type AsyncJoin = { Site: NodeId; Function: string; Children: AsyncWork list }
+
+/// Enclose each published child call and its delivery in one runtime task.
+/// All launches precede the join; no child gains an ordering dependency.
+let realizeAsyncJoins (joins: AsyncJoin list) (input: BackEndInput) : Result<BackEndInput, RealizationError> =
+    result {
+        let seen = System.Collections.Generic.HashSet<NodeId>()
+        let transform operation =
+            result {
+                match operation with
+                | MLIROp.FuncOp(FuncDef(name,parameters,returns,body,visibility)) ->
+                    let selected = joins |> List.filter(fun join -> join.Function=name)
+                    if selected.IsEmpty then return operation else
+                    let! intervals = selected |> collectList(fun join ->
+                        result {
+                            if not(seen.Add join.Site) then return! Error "Async join has multiple owning definitions." else
+                            let position expected =
+                                match body |> List.indexed |> List.filter(fun (_,op) -> op=expected) with
+                                | [(index,_)] -> Ok index
+                                | _ -> Error "Async child call or delivery lacks a unique position in its settled function."
+                            return! join.Children |> mapListIndexed(fun ordinal child ->
+                                result {
+                                    let! first = position child.Call
+                                    let! last = position child.Delivery
+                                    if first>last then return! Error "Async child delivery precedes its activation." else
+                                    return first,last,join,ordinal,child
+                                })
+                        })
+                    let ordered = intervals |> List.sortBy(fun (first,_,_,_,_) -> first)
+                    if ordered |> List.pairwise |> List.exists(fun ((_,last,_,_,_),(first,_,_,_,_)) -> last>=first) then
+                        return! Error "Async child operation intervals overlap."
+                    else
+                    let token site = sprintf "%%__clef_async_%d" (NodeId.value site)
+                    let output = ResizeArray<MLIROp>()
+                    let mutable cursor = 0
+                    for first,last,join,ordinal,child in ordered do
+                        body |> List.skip cursor |> List.take(first-cursor) |> List.iter output.Add
+                        let! rendered = body |> List.skip first |> List.take(last-first+1) |> mapList(opToString input.PointerBits)
+                        output.Add(RawMLIR(sprintf "%s = async.execute {\n%s\nasync.yield\n}" (token child.Site) (String.concat "\n" rendered)))
+                        if ordinal=join.Children.Length-1 then
+                            for work in join.Children do output.Add(RawMLIR(sprintf "async.await %s : !async.token" (token work.Site)))
+                        cursor <- last+1
+                    body |> List.skip cursor |> List.iter output.Add
+                    return MLIROp.FuncOp(FuncDef(name,parameters,returns,List.ofSeq output,visibility))
+                | _ -> return operation
+            }
+        let! operations = input.Operations |> mapList transform
+        if seen.Count<>joins.Length then return! Error "Async join has no emitted owning definition." else
+        return {input with Operations=operations;Text=NeedsTargetRealization}
+    }
+
 let realizeEntryStorage (context: BackEndContext) (input: BackEndInput) : Result<BackEndInput, RealizationError> =
     let refuse reason =
         Error ("LLVM native-entry storage: " + reason)

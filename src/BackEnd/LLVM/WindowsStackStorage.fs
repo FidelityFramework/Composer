@@ -99,6 +99,52 @@ let observeWithLocals input (plan: ArrayStorageArtifacts.Plan) (locals: LocalSca
 
 let observe input plan path = observeWithLocals input plan [] path
 
+/// Async outlining adds runtime-owned functions. Check the complete allocation
+/// inventory of every original source function, including its closure frames,
+/// result arrays and loop cells; runtime coroutine storage has a separate ABI.
+let observeAsyncStacks (input:BackEndInput) path =
+    result {
+        let! catalog=input.Catalog |> needOption "Async storage has no current source catalog"
+        let graph=Alex.Correspondence.graph catalog.Scope
+        let allocations=graph.Emission.Memory.Operations.Values |> Seq.choose(function MemoryWitnessOperation.ArrayAllocation row -> Some row | _ -> None) |> Seq.toList
+        let dynamicCount destination =
+            result {
+                let! row =
+                    allocations |> List.filter(fun row ->
+                        catalog.Emissions |> List.exists(fun emitted ->
+                            emitted.Occurrence.Focus.Id=row.Site
+                            && (match emitted.Result with Alex.Traversal.TransferTypes.TRValue value -> value.SSA=destination | _ -> false)))
+                    |> only "Dynamic async storage lacks its unique source allocation"
+                match row.CountCarrier.Range with
+                | ValueRange.Bounded(lo,hi) when lo=hi && lo>=0I && hi<=bigint System.Int64.MaxValue -> return int64 lo
+                | _ -> return! Error "Async stack observation requires its exact source result count"
+            }
+        let! image=EnvironmentLLVM.observe path
+        for operation in input.Operations do
+            match operation with
+            | FuncOp(FuncDef(name,_,_,body,_)) | NoUnwindFunction(FuncDef(name,_,_,body,_)) ->
+                let! expected=OperationStructure.flatten body |> List.choose(function
+                    | MemRefOp(Alloca(_,TMemRefStatic(count,TInt(IntWidth bits)),alignment)) ->
+                        Some(Ok(bits,int64 count,Option.defaultValue ((bits+7)/8) alignment))
+                    | MemRefOp(AllocaDynamic(destination,_,TInt(IntWidth bits),alignment)) ->
+                        Some(dynamicCount destination |> Result.map(fun count -> bits,count,alignment))
+                    | MemRefOp(Alloca _ | AllocaDynamic _) -> Some(Error "Async stack observation has an unsupported allocation carrier")
+                    | _ -> None) |> mapList id
+                if not expected.IsEmpty then
+                    let! fn=image.Functions |> List.filter(fun fn -> fn.Symbol=name) |> only "Async stack owner is absent from the linker input"
+                    let! actual=fn.Instructions |> List.filter(fun row -> row.Opcode=26) |> mapList(fun row ->
+                        result {
+                            do! require (row.AddressSpace=Some 0u) "Async stack allocation changed address space"
+                            let! bits=row.MemoryType |> Option.bind _.IntegerBits |> needOption "Async stack allocation changed element type"
+                            match row.Operands with
+                            | [EnvironmentLLVM.Integer(64,count)] -> return bits,count,row.Alignment
+                            | _ -> return! Error "Async stack allocation changed its constant capacity"
+                        })
+                    do! require (List.sort actual=List.sort expected) "Async linker input changed the complete source stack allocation inventory"
+            | _ -> ()
+        return image
+    }
+
 let proof (plan: ArrayStorageArtifacts.Plan) =
     let rows = plan.StackArrays |> List.mapi (fun index array ->
         let name = sprintf "stack_array_%d_layout" index

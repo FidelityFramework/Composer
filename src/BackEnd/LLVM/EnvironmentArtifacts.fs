@@ -2974,12 +2974,284 @@ let stackEnvironmentClaims (plan: StackEnvironmentPlan) = plan.Claims
 /// Correspondence for stack-scoped closure and continuation environments whose
 /// allocations, constructors, views, reads, writes and borrows remain local to
 /// emitted MLIR functions rather than writable program globals.
+type AsyncPlan = private {
+    Claims: Map<string, ObligationInfo>
+    Sites: Set<NodeId>
+    Memory: MemRefOp list
+    Joins: Lowering.AsyncJoin list
+}
+
+let asyncClaims (plan: AsyncPlan) = plan.Claims
+let asyncSites (plan: AsyncPlan) = plan.Sites
+let asyncMemory (plan: AsyncPlan) = plan.Memory
+let asyncJoins (plan: AsyncPlan) = plan.Joins
+
+/// Async control is already explicit in the published revision. Account for
+/// its deferred formation, exact activation operands and resumption cases;
+/// frame memory is checked by the shared placed-storage correspondence below.
+let prepareAsync (input: BackEndInput) : Result<AsyncPlan option, RealizationError> =
+    result {
+        let! catalog = input.Catalog |> need "Async realization lacks its source catalog."
+        let graph = Alex.Correspondence.graph catalog.Scope
+        let codata = graph.Codata
+        if codata.AsyncFormations.IsEmpty && codata.AsyncOrchestrations.IsEmpty then return None else
+        let claims = ResizeArray<ObligationInfo>()
+        let emissions site = catalog.Emissions |> List.filter (fun row -> row.Occurrence.Focus.Id = site)
+        let claim ids =
+            ids |> mapList (fun id ->
+                result {
+                    let! info = graph.CurrentClaims.TryFind id |> need "Async obligation lacks its current source citizen."
+                    do! require (List.contains info graph.Obligations) "Async obligation is outside the source proof inventory."
+                    match info.Body with
+                    | ObligationBody.ContinuationLayout(slots, bytes, alignment) ->
+                        do! require (bytes >= 0 && alignment > 0 && slots |> List.forall (fun (offset, size, align) ->
+                            offset >= 0 && size > 0 && align > 0 && offset % align = 0 && offset + size <= bytes))
+                                "Async obligation has invalid settled geometry."
+                    | _ -> return! Error "Async control requires its settled continuation layout obligation."
+                    claims.Add info
+                    return info.Body
+                })
+        for formation in codata.AsyncFormations.Values do
+            let! frame = codata.ContinuationFrames.TryFind formation.Frame |> need "Async formation lacks its continuation frame."
+            do! require (frame.Generator = formation.Callable) "Async frame belongs to another deferred callable."
+            let! _ = claim formation.Obligations
+            for emitted in emissions formation.Formation do
+                do! require (emitted.InlineOps.IsEmpty && emitted.TopLevelOps.IsEmpty) "Async formation executes operations before activation."
+                match emitted.Result with
+                | Alex.Traversal.TransferTypes.TRCallable value ->
+                    do! require (Alex.Traversal.CallableOperands.exactCarrier value |> Option.exists (fun carrier ->
+                        carrier.Formation = formation.Formation && carrier.Implementation = formation.Callable))
+                            "Async formation does not carry its exact deferred callable."
+                | _ -> return! Error "Async formation has no witnessed callable."
+        for activation in codata.AsyncActivations.Values do
+            let! formation = codata.AsyncFormations.TryFind activation.Formation |> need "Async activation lacks its formation."
+            let! bodies = claim activation.Obligations
+            let! formationBodies = formation.Obligations |> mapList (fun id ->
+                graph.CurrentClaims.TryFind id |> need "Async formation result claim disappeared." |> Result.map _.Body)
+            do! require (bodies = formationBodies) "Async activation result layout differs from formation."
+            let emitted = emissions activation.Site
+            if graph.Emission.Ordinary.DeferredOnly.Contains activation.Site then
+                do! require emitted.IsEmpty "Deferred-only async activation unexpectedly executes."
+            else
+                do! require (not emitted.IsEmpty) "Demanded async activation has no witnessed call."
+                let! operand =
+                    match graph.Nodes.TryFind activation.Site with
+                    | Some { Kind = SemanticKind.Application(_, [operand]) } -> Ok operand
+                    | _ -> Error "Async activation lost its single source operand."
+                let! value =
+                    emissions operand |> List.choose (fun row ->
+                        match row.Result with Alex.Traversal.TransferTypes.TRCallable value -> Some value | _ -> None)
+                    |> only "Async activation operand lacks a unique witnessed callable."
+                for row in emitted do
+                    let! results, code, arguments =
+                        row.InlineOps |> List.choose (function
+                            | MLIROp.FuncOp(FuncCallIndirect(results, code, arguments)) -> Some(results, code, arguments)
+                            | _ -> None) |> only "Async activation requires exactly one indirect call."
+                    do! require (
+                        Alex.Traversal.CallableOperands.exactCarrier value |> Option.exists (fun carrier -> carrier.Implementation = formation.Callable)
+                        && (Alex.Traversal.CallableOperands.code value).SSA = code
+                        && Option.toList (Alex.Traversal.CallableOperands.environment value) = arguments)
+                            "Async activation changed its deferred code or captured environment."
+                    do! require (results.Length <= 1) "Async activation has unsupported multiple results."
+        for cut in codata.AsyncSuspensions.Values do
+            let! frame = codata.ContinuationFrames.TryFind cut.Frame |> need "Async suspension lacks its settled frame."
+            do! require (List.contains cut.StateOrdinal frame.ResumeStates && codata.AsyncActivations.ContainsKey cut.Site)
+                    "Async suspension lacks its state or awaited activation."
+            do! require (cut.LiveSlots |> List.forall (fun id -> frame.Slots |> List.exists (fun slot -> slot.Source = id)))
+                    "Async suspension retains an unplaced slot."
+            let! _ = claim cut.Obligations
+            ()
+        for node in graph.Nodes.Values do
+            match node.Kind with
+            | SemanticKind.ContinuationDispatch(_, cases, _) when node.IsReachable ->
+                for row in emissions node.Id do
+                    let! actual = row.InlineOps |> List.choose (function
+                        | MLIROp.SCFOp(IndexSwitch(_, cases, _, _)) -> Some(cases |> List.map fst)
+                        | _ -> None) |> only "Async resumption lacks its witnessed state dispatch."
+                    do! require (actual = (cases |> List.map (fst >> int64))) "Async resumption cases differ from source settlement."
+            | _ -> ()
+        let flat = input.Operations |> List.collect(Catalog.flatten >> Seq.toList)
+        let exact operation = require (flat |> List.filter((=) operation) |> List.length=1) "Async storage lost its unique exact typed operation."
+        let value site =
+            emissions site |> List.choose(fun row ->
+                match row.Result with Alex.Traversal.TransferTypes.TRValue value -> Some value | _ -> None)
+            |> List.distinct |> only "Async storage operand lacks its witnessed value."
+        let scalarType carrier = Alex.CodeGeneration.TypeMapping.scalarCarrierType carrier
+        let adapt site operand expected (raw:Val) =
+            result {
+                match expected,Alex.Traversal.TransferTypes.meetFor graph site operand with
+                | None,None -> return raw
+                | Some expected,Some(actual,destination) when expected=actual ->
+                    let source,target=TInt(IntWidth actual.From),TInt(IntWidth actual.To)
+                    do! require (raw.Type=source) "Async result adaptation changed its source carrier."
+                    let! op =
+                        match actual.Adapt with
+                        | MeetKind.ExtendUnsigned -> Ok(ArithOp.ExtUI(destination,raw.SSA,source,target))
+                        | MeetKind.ExtendSigned -> Ok(ArithOp.ExtSI(destination,raw.SSA,source,target))
+                        | MeetKind.Truncate -> Ok(ArithOp.TruncI(destination,raw.SSA,source,target))
+                        | _ -> Error "Async result has an unsupported adaptation."
+                    do! exact(MLIROp.ArithOp op)
+                    return {SSA=destination;Type=target}
+                | _ -> return! Error "Async result adaptation differs from the published memory operation."
+            }
+        let memory=ResizeArray<MemRefOp>()
+        let sites=ResizeArray<NodeId>()
+        let! joins = codata.AsyncOrchestrations.Values |> Seq.toList |> mapList(fun row ->
+            result {
+                do! require (row.Mode=AsyncOrchestrationMode.Parallel && row.WorkDependencies.IsEmpty
+                             && row.Children.Length=row.ResultCapacity && row.ResultCapacity>0
+                             && row.ResultOrdering=(row.Children |> List.mapi(fun ordinal child -> ordinal,child)))
+                        "Async parallel requires the exact independent child and ordered result account."
+                let! _ = claim row.SynchronizationObligations
+                let! allocation =
+                    match graph.Emission.Memory.Operations.TryFind row.ResultStorage with
+                    | Some(MemoryWitnessOperation.ArrayAllocation allocation) -> Ok allocation
+                    | _ -> Error "Async join lacks its source result allocation."
+                do! require (allocation.Construction.Owner=row.Site && allocation.ElementBytes=row.ElementStride
+                             && allocation.CountCarrier.Range=ValueRange.Bounded(bigint row.ResultCapacity,bigint row.ResultCapacity)
+                             && allocation.MinimumCount=bigint row.ResultCapacity && allocation.MaximumCount=bigint row.ResultCapacity
+                             && (match allocation.Residence with MemoryResidence.Stack _ -> true | _ -> false))
+                        "Async result allocation differs from its source capacity, stride or local lifetime."
+                let! element=SettledScalar.tryType allocation.Element |> need "Async result element is unsettled."
+                let! count=value allocation.Count
+                let! countType=scalarType allocation.CountCarrier
+                do! require (count.Type=countType) "Async result allocation count changed its source carrier."
+                let countIndex=Names.value allocation.Site 0
+                let cast=if allocation.IndexUnsigned then IndexOp.IndexCastU(countIndex,count.SSA,countType,TIndex)
+                         else IndexOp.IndexCastS(countIndex,count.SSA,countType,TIndex)
+                do! exact(MLIROp.IndexOp cast)
+                let! buffer=value allocation.Site
+                do! require (buffer.Type=TMemRef element) "Async result allocation changed its element type."
+                let alloca=MemRefOp.AllocaDynamic(buffer.SSA,countIndex,element,allocation.Alignment)
+                do! exact(MLIROp.MemRefOp alloca)
+                memory.Add alloca
+                sites.Add allocation.Site
+                let owned = graph.CurrentClaims |> Map.toList |> List.choose(fun (citizen,info) ->
+                    if graph.ObligationSources.TryFind citizen |> Option.exists(List.exists(function first::_ -> first=allocation.Site | _ -> false)) then
+                        match info.Body with
+                        | ObligationBody.ContinuationLayout _ | ObligationBody.CapacityFits _ -> Some info
+                        | _ -> None
+                    else None)
+                do! require (owned.Length=2 && owned |> List.exists(fun info ->
+                    info.Body=ObligationBody.ContinuationLayout([0,allocation.ElementBytes,allocation.Alignment],allocation.ElementBytes,allocation.Alignment)))
+                        "Async allocation lacks its exact current element-layout claim."
+                for info in owned do
+                    do! require (List.contains info graph.Obligations) "Async storage claim is not current."
+                    match info.Body with
+                    | ObligationBody.CapacityFits(bytes,capacity) ->
+                        do! require (bigint bytes=bigint row.ResultCapacity*bigint row.ElementStride && bytes<=capacity)
+                                "Async storage capacity differs from its result extent."
+                    | _ -> ()
+                    claims.Add info
+                let deliveries=ResizeArray<NodeId*MLIROp>()
+                for KeyValue(site,operation) in graph.Emission.Memory.Operations do
+                    match operation with
+                    | MemoryWitnessOperation.ArrayAccess access ->
+                        let! source=value access.Buffer
+                        if source=buffer then
+                            do! require (access.Element=allocation.Element) "Async array access changed its element carrier."
+                            let! index=value access.Index
+                            let! indexType=scalarType access.Bounds.IndexCarrier
+                            do! require (index.Type=indexType) "Async array index changed its source carrier."
+                            let position=Names.value site 0
+                            let cast=if access.Bounds.IndexUnsigned then IndexOp.IndexCastU(position,index.SSA,index.Type,TIndex)
+                                     else IndexOp.IndexCastS(position,index.SSA,index.Type,TIndex)
+                            do! exact(MLIROp.IndexOp cast)
+                            let! physical =
+                                match access.Value with
+                                | Some child ->
+                                    result {
+                                        do! require (List.contains child row.Children) "Async result array has an unrelated writer."
+                                        let ordinal=row.ResultOrdering |> List.find(fun (_,site) -> site=child) |> fst
+                                        do! require (access.Bounds.Index=access.Index && access.Bounds.IndexCarrier.Range=ValueRange.Bounded(bigint ordinal,bigint ordinal))
+                                                "Async child delivers into another result ordinal."
+                                        let! raw=value child
+                                        let! stored=adapt site child access.Adaptation raw
+                                        do! require (stored.Type=element) "Async child result differs from its array carrier."
+                                        let op=MemRefOp.Store(stored.SSA,buffer.SSA,[position],element,buffer.Type)
+                                        deliveries.Add(child,MLIROp.MemRefOp op)
+                                        return op
+                                    }
+                                | None ->
+                                    result {
+                                        let! result=adapt site site access.Adaptation {SSA=Names.value site 1;Type=element}
+                                        let! observed=value site
+                                        do! require (observed=result) "Async result read changed its source adaptation."
+                                        return MemRefOp.Load(Names.value site 1,buffer.SSA,[position],element,buffer.Type)
+                                    }
+                            do! exact(MLIROp.MemRefOp physical)
+                            memory.Add physical
+                            sites.Add site
+                    | MemoryWitnessOperation.ArrayExtent extent ->
+                        let! source=value extent.Source
+                        if source=buffer then
+                            do! require (extent.Element=allocation.Element) "Async result extent changed its element carrier."
+                            let dimension=MemRefOp.Dim(Names.value site 1,buffer.SSA,Names.value site 0,buffer.Type)
+                            do! exact(MLIROp.IndexOp(IndexOp.IndexConst(Names.value site 0,0L)))
+                            do! exact(MLIROp.MemRefOp dimension)
+                            let! result=value site
+                            let! resultType=scalarType extent.Result
+                            do! require (result.Type=resultType) "Async array extent changed its source carrier."
+                            do! exact(MLIROp.IndexOp(IndexOp.IndexCastU(result.SSA,Names.value site 1,TIndex,resultType)))
+                            memory.Add dimension
+                            sites.Add site
+                    | _ -> ()
+                let! children = row.Children |> mapList(fun child ->
+                    result {
+                        let! call=emissions child |> List.collect _.InlineOps |> List.filter(function MLIROp.FuncOp(FuncCallIndirect _) -> true | _ -> false)
+                                  |> only "Async child lacks its unique activation."
+                        let! delivery=deliveries |> Seq.filter(fun (site,_) -> site=child) |> Seq.map snd |> Seq.toList
+                                      |> only "Async child lacks its unique result delivery."
+                        return ({Site=child;Call=call;Delivery=delivery}:Lowering.AsyncWork)
+                    })
+                let! owner = input.Operations |> List.choose(function
+                    | MLIROp.FuncOp(FuncDef(name,_,_,body,_)) when children |> List.forall(fun child -> List.contains child.Call body && List.contains child.Delivery body) -> Some name
+                    | _ -> None) |> only "Async join calls and deliveries do not belong to one explicit function body."
+                return ({Site=row.Site;Function=owner;Children=children}:Lowering.AsyncJoin)
+            })
+        let byId = claims |> Seq.map (fun info -> info.Id, info) |> Map.ofSeq
+        do! require (byId.Count = claims.Count) "Async control shares a required obligation identity."
+        return Some { Claims=byId;Sites=Set.ofSeq sites;Memory=List.ofSeq memory;Joins=joins }
+    }
+
+/// Observe all launches before the blocking join, and one await of the actual
+/// returned token per child. Stock coroutine conversion and the async runtime
+/// remain explicit backend hypotheses, not source semantic authorities.
+let verifyAsyncScheduling (plan:AsyncPlan) (image:EnvironmentLLVM.Image) =
+    result {
+        let runtimeTarget name =
+            image.Functions |> List.exists(fun fn ->
+                fn.Symbol=name
+                && (fn.Instructions |> List.exists(fun op -> op.Callee=Some "mlirAsyncRuntimeCreateToken"))
+                && (fn.Instructions |> List.exists(fun op -> op.Callee=Some "mlirAsyncRuntimeExecute")))
+        for owner,joins in plan.Joins |> List.groupBy _.Function do
+            do! require (joins.Length=1) "Async scheduling observation currently requires one join per source function."
+            let! fn=image.Functions |> List.filter(fun fn -> fn.Symbol=owner) |> only "Async scheduling lost its source function."
+            let launches=fn.Instructions |> List.filter(fun op -> op.Callee |> Option.exists runtimeTarget)
+            let waits=fn.Instructions |> List.filter(fun op -> op.Callee=Some "mlirAsyncRuntimeAwaitToken")
+            do! require (launches.Length=joins.Head.Children.Length && waits.Length=launches.Length)
+                    "Async linker input changed the complete launch/join token inventory."
+            let lastLaunch=launches |> List.map(fun (launch:EnvironmentLLVM.Instruction) -> launch.Index) |> List.max
+            do! require (waits |> List.forall(fun wait -> lastLaunch<wait.Index))
+                    "Async linker input joins before every independent child is launched."
+            do! require (List.zip launches waits |> List.forall(fun (launch,wait) -> wait.Operands=[EnvironmentLLVM.Computed launch.Index]))
+                    "Async join no longer awaits each actual launched token in result order."
+        do! require (image.Functions |> List.forall(fun fn -> fn.Instructions |> List.forall(fun op ->
+            op.Callee |> Option.forall(fun name -> not(name.StartsWith("llvm.coro.",System.StringComparison.Ordinal))))))
+                "Async linker input retains an unlowered coroutine intrinsic."
+    }
+
 let prepareStackEnvironments (input: BackEndInput) (closedEnvironment: Plan option) : Result<StackEnvironmentPlan option, RealizationError> =
     result {
         let! catalog = input.Catalog |> need "Stack environment lacks its current source catalog."
         let graph = Alex.Correspondence.graph catalog.Scope
         let publication = graph.Emission
         let nodes = graph.Nodes
+        let asyncFrames = graph.Codata.AsyncFormations.Values |> Seq.map _.Frame |> Set.ofSeq
+        let origin source =
+            match graph.Codata.EnvironmentOrigins.TryFind source with
+            | Some owner -> Some owner
+            | None -> graph.Codata.SequenceOrigins.TryFind source |> Option.filter asyncFrames.Contains
         let closedOwners =
             match closedEnvironment with
             | Some plan -> Set.singleton plan.Layout.Owner
@@ -2988,6 +3260,7 @@ let prepareStackEnvironments (input: BackEndInput) (closedEnvironment: Plan opti
             nodes.Values |> Seq.choose (fun node ->
                 match node.Kind with
                 | SemanticKind.EnvironmentAllocate owner when node.IsReachable && not (closedOwners.Contains owner) -> Some(node.Id, owner)
+                | SemanticKind.ContinuationAllocate owner when node.IsReachable && asyncFrames.Contains owner -> Some(node.Id, owner)
                 | _ -> None) |> Seq.toList
         let creations =
             nodes.Values |> Seq.choose (fun node ->
@@ -3001,9 +3274,12 @@ let prepareStackEnvironments (input: BackEndInput) (closedEnvironment: Plan opti
                 | SemanticKind.EnvironmentRead(env, slotId) when node.IsReachable -> Some(node.Id, env, slotId, false, None)
                 | SemanticKind.EnvironmentBorrow(env, slotId) when node.IsReachable -> Some(node.Id, env, slotId, true, None)
                 | SemanticKind.EnvironmentWrite(env, slotId, valueId) when node.IsReachable -> Some(node.Id, env, slotId, false, Some valueId)
+                | SemanticKind.FrameRead(env, slotId) when node.IsReachable && (origin env).IsSome -> Some(node.Id, env, slotId, false, None)
+                | SemanticKind.FrameBorrow(env, slotId) when node.IsReachable && (origin env).IsSome -> Some(node.Id, env, slotId, true, None)
+                | SemanticKind.FrameWrite(env, slotId, valueId) when node.IsReachable && (origin env).IsSome -> Some(node.Id, env, slotId, false, Some valueId)
                 | _ -> None)
             |> Seq.filter (fun (_, env, _, _, _) ->
-                match graph.Codata.EnvironmentOrigins.TryFind env with
+                match origin env with
                 | Some owner -> not (closedOwners.Contains owner)
                 | None -> true)
             |> Seq.toList
@@ -3041,7 +3317,14 @@ let prepareStackEnvironments (input: BackEndInput) (closedEnvironment: Plan opti
             | true, cached -> Ok cached
             | false, _ ->
                 result {
-                    let! layout = graph.Codata.EnvironmentLayouts.TryFind owner |> need "Stack environment lacks its settled layout."
+                    let! layout =
+                        if asyncFrames.Contains owner then
+                            graph.Codata.ContinuationFrames.TryFind owner
+                            |> Option.map (fun frame ->
+                                { Owner = frame.Owner; Implementation = frame.Generator; Formal = frame.Formal
+                                  Slots = frame.Slots; Bytes = frame.Bytes; Alignment = frame.Alignment; Obligations = frame.Obligations }: EnvironmentLayout)
+                            |> need "Async continuation lacks its settled layout."
+                        else graph.Codata.EnvironmentLayouts.TryFind owner |> need "Stack environment lacks its settled layout."
                     do! require (layout.Bytes >= 0 && layout.Alignment > 0 && (layout.Bytes > 0 || layout.Alignment = 1))
                             "Stack environment has invalid byte extent or alignment."
                     let! layoutProof = layout.Obligations |> only "Stack environment requires one exact layout proof."
@@ -3055,7 +3338,10 @@ let prepareStackEnvironments (input: BackEndInput) (closedEnvironment: Plan opti
                     let! layoutSources =
                         layoutSourcesList
                         |> only "Stack environment layout proof has duplicate constraints."
-                    do! require (([layout.Owner; layout.Implementation; layout.Formal] @ (layout.Slots |> List.map _.Source))
+                    let participants =
+                        if asyncFrames.Contains owner then [layout.Owner; layout.Implementation]
+                        else [layout.Owner; layout.Implementation; layout.Formal] @ (layout.Slots |> List.map _.Source)
+                    do! require (participants
                                  |> List.forall (fun id -> List.contains id layoutSources))
                             "Stack environment layout proof omits an environment participant."
                     verifiedLayouts[owner] <- layout
@@ -3165,7 +3451,8 @@ let prepareStackEnvironments (input: BackEndInput) (closedEnvironment: Plan opti
                 | Some _ -> return! refuse "Unsupported multi-component stack environment formal."
                 | None ->
                     match nodes.TryFind target with
-                    | Some { Kind = SemanticKind.EnvironmentAllocate allocOwner } when allocOwner = layout.Owner ->
+                    | Some { Kind = SemanticKind.EnvironmentAllocate allocOwner }
+                    | Some { Kind = SemanticKind.ContinuationAllocate allocOwner } when allocOwner = layout.Owner ->
                         let allocaOp = MLIROp.MemRefOp(MemRefOp.Alloca(Names.value target 0, envType, Some layout.Alignment))
                         do! exactSingle allocaOp "Stack environment local allocation is missing or duplicated."
                         do! require (body |> List.exists (containsOperation allocaOp)) "Stack environment local allocation escapes its owning definition."
@@ -3503,7 +3790,7 @@ let prepareStackEnvironments (input: BackEndInput) (closedEnvironment: Plan opti
                     | _ -> do! refuse "Stack environment destination formal has duplicate owning definitions."
                 | _ -> do! refuse "Stack environment constructor residence mismatch."
         for nodeId, env, slotId, isBorrow, writeValueOpt in accesses do
-            let! owner = graph.Codata.EnvironmentOrigins.TryFind env |> need "Stack environment access lacks its origin owner."
+            let! owner = origin env |> need "Stack environment access lacks its origin owner."
             let! layout = validateLayout owner
             let! slot = layout.Slots |> List.tryFind (fun s -> s.Source = slotId) |> need "Stack environment access names an absent slot."
             let! offset, fieldType = slotPlacement layout slot

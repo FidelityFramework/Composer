@@ -34,9 +34,17 @@ let private implementation : BackEnd = {
             | Some dir -> Path.Combine(dir, artifactFilename ArtifactId.Llvm)
             | None -> Core.Utilities.IntermediateWriter.scratchPath "output.ll"
 
+        EnvironmentArtifacts.prepareAsync witnessed
+        |> Result.bind (fun asyncPlan ->
+        let joins=asyncPlan |> Option.map EnvironmentArtifacts.asyncJoins |> Option.defaultValue []
+        if not joins.IsEmpty && (TargetProfiles.linuxAmd64Syscalls ctx targetTriple).IsNone then
+            Error "Async orchestration requires the admitted Linux AMD64 process runtime."
+        else
+        let ctx = if joins.IsEmpty then ctx else {ctx with ExternLibraries=Set.add ":libmlir_async_runtime.so.22.1" ctx.ExternLibraries}
         IntrinsicWriteRealization.realize ctx witnessed
         |> Result.bind (Lowering.realizeEntryStorage ctx)
         |> Result.bind (RequirementRealization.realize (RequirementRealization.selectRuntime ctx targetTriple))
+        |> Result.bind (Lowering.realizeAsyncJoins joins)
         |> Result.bind (fun realized ->
             // Keep the portable artifact intact. Runtime realization is a
             // separate backend input, selected by the declared process ABI.
@@ -63,7 +71,7 @@ let private implementation : BackEnd = {
                                 WindowsAbi.admit witnessed ctx
                                 |> Result.bind (fun _ -> WindowsAbi.compileOwnedSource ctx.NativeTools observeBitcode llPath provisional ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool (Codegen.immutableStorage witnessed.Operations))
                             else
-                                Codegen.compileToNativeWithOwnedSourceObserver ctx.NativeTools observeBitcode llPath provisional targetTriple ctx.DeploymentMode ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool (Codegen.immutableStorage witnessed.Operations))))
+                                Codegen.compileToNativeWithOwnedSourceObserver ctx.NativeTools observeBitcode llPath provisional targetTriple ctx.DeploymentMode ctx.ExternLibraries ctx.NativeLink ctx.TargetCpu witnessed.WritableStorage pool (Codegen.immutableStorage witnessed.Operations)))))
 }
 
 /// Current source/witness ownership is validated before target realization.

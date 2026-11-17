@@ -1,0 +1,13 @@
+=== Async Parallel Test ===
+--- Running Parallel ---
+Computing 1
+Computing 2
+Computing 3
+Computing 4
+Computing 5
+--- Results ---
+1
+4
+9
+16
+25

@@ -1,0 +1,7 @@
+=== Async Await Test ===
+--- Composed Async ---
+Result: 35
+--- Async with do! ---
+Step 1
+Step 2
+Result: 42

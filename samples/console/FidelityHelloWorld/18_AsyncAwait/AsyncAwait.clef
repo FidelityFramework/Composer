@@ -1,0 +1,33 @@
+module AsyncAwaitSample
+
+let asyncAdd (a: int) (b: int) = async {
+    return a + b
+}
+
+let composed = async {
+    let! x = asyncAdd 10 20
+    let! y = asyncAdd x 5
+    return y
+}
+
+let withDo = async {
+    do! async { Console.writeln "Step 1" }
+    do! async { Console.writeln "Step 2" }
+    return 42
+}
+
+[<EntryPoint>]
+let main _ =
+    Console.writeln "=== Async Await Test ==="
+
+    Console.writeln "--- Composed Async ---"
+    let v1 = Async.RunSynchronously composed
+    Console.write "Result: "
+    Console.writeln (Format.int v1)
+
+    Console.writeln "--- Async with do! ---"
+    let v2 = Async.RunSynchronously withDo
+    Console.write "Result: "
+    Console.writeln (Format.int v2)
+
+    0

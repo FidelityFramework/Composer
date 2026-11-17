@@ -260,7 +260,9 @@ let realizeBitcode owner (llvmPath: string) targetTriple plans pool immutable : 
         | _ -> ()
         // Keep the bitcode beside retained LLVM IR for inspecting the exact LLD input.
         let! bitcodePath = ioOp (fun () -> Path.ChangeExtension(llvmPath, ".bc")) |> Result.mapError (fun msg -> "Bitcode realization failed: " + msg)
-        do! run owner "opt" ["-mtriple=" + targetTriple; "-passes=no-op-module"; llvmPath; "-o"; bitcodePath]
+        let! coroutines = ioOp(fun () -> File.ReadAllText(llvmPath).Contains("@llvm.coro."))
+        let passes = if coroutines then "coro-early,cgscc(coro-split),coro-cleanup" else "no-op-module"
+        do! run owner "opt" ["-mtriple=" + targetTriple; "-passes=" + passes; llvmPath; "-o"; bitcodePath]
         let sections = if targetTriple = WindowsLink.target then WindowsStorage.immutableSections pool immutable else Map.empty
         do! StorageCommitment.realizeBitcodeWithSectionPolicy sections owner bitcodePath plans pool immutable
         do! summarizeBitcode owner bitcodePath

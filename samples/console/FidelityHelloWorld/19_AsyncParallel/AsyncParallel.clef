@@ -1,0 +1,35 @@
+module AsyncParallelSample
+
+let makeAsync (n: int) = async {
+    // Each fixed sample trace is one write, so concurrent children keep whole lines.
+    let trace =
+        if n = 1 then "Computing 1\n"
+        elif n = 2 then "Computing 2\n"
+        elif n = 3 then "Computing 3\n"
+        elif n = 4 then "Computing 4\n"
+        elif n = 5 then "Computing 5\n"
+        else "Computing outside sample\n"
+    Console.write trace
+    return n * n
+}
+
+[<EntryPoint>]
+let main _ =
+    Console.writeln "=== Async Parallel Test ==="
+
+    let tasks = [|
+        makeAsync 1
+        makeAsync 2
+        makeAsync 3
+        makeAsync 4
+        makeAsync 5
+    |]
+
+    Console.writeln "--- Running Parallel ---"
+    let results = Async.Parallel tasks |> Async.RunSynchronously
+
+    Console.writeln "--- Results ---"
+    for r in results do
+        Console.writeln (Format.int r)
+
+    0

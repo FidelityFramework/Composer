@@ -1,0 +1,5 @@
+=== Basic Async Test ===
+--- Simple Async ---
+Result: 42
+--- Async with Capture ---
+Result: 42
