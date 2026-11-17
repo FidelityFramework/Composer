@@ -53,6 +53,47 @@ let private chooseList (f: 'T -> Result<'U option, string>) (xs: 'T list) : Resu
 let private collectList (f: 'T -> Result<'U list, string>) (xs: 'T list) : Result<'U list, string> =
     mapList f xs |> Result.map List.concat
 
+/// Descriptor aliases preserve the source-owned storage. Check the published
+/// conversion against its complete witnessed operation and result inventory.
+let prepareReadOnlyViews (input: BackEndInput) =
+    result {
+        let! catalog = input.Catalog |> needOption "Read-only views lack their current source catalog"
+        let graph = Alex.Correspondence.graph catalog.Scope
+        let! rows =
+            graph.Emission.Memory.Operations |> Map.toList |> chooseList (fun (site, operation) ->
+                match operation with
+                | MemoryWitnessOperation.ReadOnlyArrayView view -> result {
+                    let! sourceType = Alex.CodeGeneration.TypeMapping.tryRepresentationType view.SourceCarrier
+                    let! resultType = Alex.CodeGeneration.TypeMapping.tryRepresentationType view.ResultCarrier
+                    let! sourceEmission =
+                        catalog.Emissions |> List.filter (fun row -> row.Occurrence.Focus.Id = view.Source)
+                        |> only "Read-only view lacks its unique source emission"
+                    do! Alex.Correspondence.validateOccurrence catalog.Scope sourceEmission.Occurrence
+                    let! source =
+                        match sourceEmission.Result with
+                        | Alex.Traversal.TransferTypes.TRValue value -> Ok value
+                        | _ -> Error "Array storage correspondence: Read-only view source is not a witnessed value"
+                    let! emitted = catalog.Emissions |> List.filter (fun row -> row.Occurrence.Focus.Id = site)
+                                   |> only "Read-only view lacks its unique emission"
+                    do! Alex.Correspondence.validateOccurrence catalog.Scope emitted.Occurrence
+                    do! require (site = view.Site && source.Type = sourceType) "Read-only view changed its published source descriptor"
+                    let! resultValue =
+                        match emitted.Result with
+                        | Alex.Traversal.TransferTypes.TRValue value when value.Type = resultType -> Ok value
+                        | _ -> Error "Array storage correspondence: Read-only view changed its result carrier"
+                    let! expected =
+                        match sourceType, resultType with
+                        | TMemRef element, TMemRef target when element = target && source.SSA = resultValue.SSA -> Ok []
+                        | TMemRefStatic(_, element), TMemRef target when element = target ->
+                            Ok [MemRefOp.Cast(resultValue.SSA, source.SSA, sourceType, resultType)]
+                        | _ -> Error "Array storage correspondence: Read-only view changed storage or element representation"
+                    do! require (emitted.TopLevelOps.IsEmpty && emitted.InlineOps = List.map MLIROp.MemRefOp expected) "Read-only view changed its exact descriptor conversion"
+                    return Some(site, expected)
+                  }
+                | _ -> Ok None)
+        return rows |> List.map fst |> Set.ofList, rows |> List.collect snd
+    }
+
 let prepare (input: BackEndInput) : Result<Plan, string> =
     result {
         let! catalog = input.Catalog |> needOption "Array storage lacks its current source catalog"

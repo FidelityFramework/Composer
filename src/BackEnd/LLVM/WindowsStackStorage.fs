@@ -106,6 +106,20 @@ let observeSourceStacks (input:BackEndInput) path =
     result {
         let! catalog=input.Catalog |> needOption "Async storage has no current source catalog"
         let graph=Alex.Correspondence.graph catalog.Scope
+        let all=OperationStructure.flatten input.Operations
+        let borrowedOption operation site output = result {
+            do! require (input.PointerBits=Ok 64) "Borrowed option storage requires its supported 64-bit target profile"
+            do! require (all |> List.filter ((=) operation) |> List.length=1) "Borrowed option storage has a duplicated or absent typed call"
+            let! call=graph.Emission.Boundary.Calls.TryFind site |> needOption "Borrowed option storage has no current boundary call"
+            let! emitted=catalog.Emissions |> List.filter(fun row -> row.Occurrence.Focus.Id=site)
+                         |> only "Borrowed option storage has no unique current occurrence"
+            do! Alex.Correspondence.validateOccurrence catalog.Scope emitted.Occurrence
+            do! require (emitted.Result=Alex.Traversal.TransferTypes.TRValue output &&
+                         (OperationStructure.flatten emitted.InlineOps |> List.filter ((=) operation) |> List.length=1))
+                        "Borrowed option storage differs from its witnessed result or operation"
+            let! _,bytes,alignment=Lowering.borrowedResultOptionPlacement input call output
+            return 8,int64 bytes,alignment
+        }
         let allocations=graph.Emission.Memory.Operations.Values |> Seq.choose(function MemoryWitnessOperation.ArrayAllocation row -> Some row | _ -> None) |> Seq.toList
         let dynamicCount destination =
             result {
@@ -130,6 +144,8 @@ let observeSourceStacks (input:BackEndInput) path =
                     | MemRefOp(AllocaDynamic(destination,_,TInt(IntWidth bits),alignment)) ->
                         Some(dynamicCount destination |> Result.map(fun count -> bits,count,alignment))
                     | MemRefOp(Alloca _ | AllocaDynamic _) -> Some(Error "Async stack observation has an unsupported allocation carrier")
+                    | BoundaryBufferCall(site,_,_,_,[({Type=TMemRefStatic(_,TInt(IntWidth 8))} as output)]) as operation ->
+                        Some(borrowedOption operation site output)
                     | _ -> None) |> mapList id
                 if not expected.IsEmpty then
                     let! fn=image.Functions |> List.filter(fun fn -> fn.Symbol=name) |> only "Async stack owner is absent from the linker input"
@@ -141,7 +157,7 @@ let observeSourceStacks (input:BackEndInput) path =
                             | [EnvironmentLLVM.Integer(64,count)] -> return bits,count,row.Alignment
                             | _ -> return! Error "Async stack allocation changed its constant capacity"
                         })
-                    do! require (List.sort actual=List.sort expected) "Async linker input changed the complete source stack allocation inventory"
+                    do! require (List.sort actual=List.sort expected) ("Async linker input changed the complete source stack allocation inventory in " + name)
             | _ -> ()
         return image
     }

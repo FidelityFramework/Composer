@@ -182,6 +182,33 @@ open Alex.Dialects.Core.Types
 open Alex.Dialects.Core.Serialize
 open Core.Types.Pipeline
 
+// Every SSA name an operation mentions, as a result or an operand, read from the typed
+// operation value itself (nested regions included); no operation text is parsed. It pins
+// a value to its exact producer and consumer positions within one emitted body. The walk
+// fails closed: opaque MLIR text (`RawMLIR`) can name any SSA invisibly and is refused in
+// a checked body, and a value of a kind the walk does not understand is refused rather
+// than skipped. Leaves are SSA names, text, numbers and enumerations; containers are
+// unions, records, tuples, sequences and key/value pairs.
+let rec internal typedValueMentions (value: obj) : Result<SSA list, RealizationError> =
+    match value with
+    | null -> Ok []
+    | :? SSA as ssa -> Ok [ssa]
+    | :? MLIROp as operation when (match operation with MLIROp.RawMLIR _ -> true | _ -> false) ->
+        Error "Environment artifact correspondence: Checked body holds opaque MLIR text; only typed portable operations are admitted."
+    | :? string -> Ok []
+    | :? System.Collections.IEnumerable as items ->
+        collectList typedValueMentions [ for item in items -> item ]
+    | _ ->
+        let ty = value.GetType()
+        if ty.IsPrimitive || ty.IsEnum || ty = typeof<bigint> || ty = typeof<decimal> then Ok []
+        elif FSharp.Reflection.FSharpType.IsUnion ty then FSharp.Reflection.FSharpValue.GetUnionFields(value, ty) |> snd |> Array.toList |> collectList typedValueMentions
+        elif FSharp.Reflection.FSharpType.IsRecord ty then FSharp.Reflection.FSharpValue.GetRecordFields value |> Array.toList |> collectList typedValueMentions
+        elif FSharp.Reflection.FSharpType.IsTuple ty then FSharp.Reflection.FSharpValue.GetTupleFields value |> Array.toList |> collectList typedValueMentions
+        elif ty.IsGenericType && ty.GetGenericTypeDefinition() = typedefof<System.Collections.Generic.KeyValuePair<_, _>> then
+            [ ty.GetProperty("Key").GetValue value; ty.GetProperty("Value").GetValue value ] |> collectList typedValueMentions
+        else Error (sprintf "Environment artifact correspondence: Checked body holds a value of type %s outside the typed operation vocabulary." ty.FullName)
+
+
 /// The one selected-backend carrier recipe. The observer queries these same
 /// target fields against the actual linked data layout; neither consumer owns
 /// another source placement rule.
@@ -754,6 +781,58 @@ let private writableRenderer (context: BackEndContext) (source: BackEndInput) op
 
 /// Realize source-published read-only byte crossings, buffer absence options,
 /// borrowed result views, and mixed boundary buffer calls.
+/// The renderer and native stack census share the same source-selected option
+/// container geometry. This accounts for target storage introduced by the typed
+/// borrowed-result intent; it does not grant another lifetime or placement.
+let internal borrowedResultOptionPlacement (source: BackEndInput) (call: BoundaryCall) (resVal: Val) = result {
+    let! catalog = match source.Catalog with Some catalog -> Ok catalog | None -> Error "Borrowed option storage lacks its current catalog."
+    let revision = Alex.Correspondence.graph catalog.Scope
+    let site = call.Site
+    let refuse reason = Error ("LLVM borrowed option storage: " + reason)
+    if revision.Emission.Boundary.Calls.TryFind site <> Some call || not (BoundaryAbi.matchesBorrowedResultViewAt revision site resVal.Type) then
+        return! refuse "the call or result differs from its current published account"
+    let! _ = BoundaryAbi.borrowedResultViewAt revision call
+    let! bytes, elemBits =
+        match resVal.Type with
+        | TMemRefStatic(bytes, TInt(IntWidth elemBits)) -> Ok(bytes, elemBits)
+        | _ -> refuse "the result has no static option container"
+    let! pointerBytes =
+        match source.PointerBits with
+        | Ok pointerBits when elemBits > 0 && pointerBits > 0 && pointerBits % elemBits = 0 ->
+            Ok (pointerBits / elemBits)
+        | _ -> refuse "target pointer width is unavailable for borrowed result view layout"
+    let settledLayoutUnion =
+        call.SourceTypes.TryFind site
+        |> Option.orElseWith (fun () -> revision.Emission.Numeric.SourceTypes.TryFind site)
+        |> Option.bind revision.Emission.Numeric.Layouts.TryFind
+    let settledOptionPlacement =
+        match revision.Emission.Numeric.OccurrenceRepresentations.TryFind site, settledLayoutUnion with
+        | Some(Ok(ValueRepresentation.Buffer(Some repBytes, ValueRepresentation.Scalar(SettledSlot.Integer(slotBits, _))))),
+          Some(SettledLayout.Union([(_, None); (_, Some(SettledSlot.Pointer words))], Some payloadOffset, Some lBytes, Some optAlign))
+            when slotBits = elemBits && bytes = repBytes && lBytes = repBytes
+                 && words > 0 && optAlign > 0 && payloadOffset > 0
+                 && payloadOffset % optAlign = 0
+                 && repBytes >= payloadOffset + words * pointerBytes ->
+            Some(payloadOffset, repBytes, optAlign)
+        | Some(Ok(ValueRepresentation.Union([(_, []); (_, [ValueRepresentation.Buffer(None, ValueRepresentation.Scalar(SettledSlot.Integer(slotBits, _)))])], Some(payloadOffset, repBytes, optAlign)))),
+          Some(SettledLayout.Union([(_, None); (_, Some(SettledSlot.Pointer words))], Some lOffset, Some lBytes, Some lAlign))
+            when slotBits = elemBits && bytes = repBytes
+                 && words > 0 && lOffset = payloadOffset && lBytes = repBytes && lAlign = optAlign
+                 && optAlign > 0 && payloadOffset > 0 && payloadOffset % optAlign = 0
+                 && repBytes >= payloadOffset + words * pointerBytes ->
+            Some(payloadOffset, repBytes, optAlign)
+        | Some(Ok(ValueRepresentation.Union([(_, []); (_, [ValueRepresentation.Buffer(None, ValueRepresentation.Scalar(SettledSlot.Integer(slotBits, _)))])], Some(payloadOffset, repBytes, optAlign)))),
+          None
+            when slotBits = elemBits && bytes = repBytes
+                 && optAlign > 0 && payloadOffset > 0 && payloadOffset % optAlign = 0
+                 && repBytes > payloadOffset && (repBytes - payloadOffset) % pointerBytes = 0 ->
+            Some(payloadOffset, repBytes, optAlign)
+        | _ -> None
+    return! settledOptionPlacement |> function
+        | Some placement -> Ok placement
+        | None -> refuse "the static option carrier lacks its settled two-case union layout"
+}
+
 let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndInput) operation : Result<string, RealizationError> =
     let refuse reason = Error ("LLVM boundary buffer realization: " + reason)
     result {
@@ -1159,56 +1238,21 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                         | TMemRef(TInt(IntWidth 8)) ->
                             Ok (baseDescLines
                                 @ [ sprintf "%s = builtin.unrealized_conversion_cast %s_complete : %s to %s" (ssaToString resVal.SSA) prefix descriptor targetMemRef ])
-                        | TMemRefStatic(bytes, TInt(IntWidth elemBits)) ->
+                        | TMemRefStatic(_, TInt _) ->
                             result {
-                                let! pointerBytes =
-                                    match source.PointerBits with
-                                    | Ok pointerBits when elemBits > 0 && pointerBits > 0 && pointerBits % elemBits = 0 ->
-                                        Ok (pointerBits / elemBits)
-                                    | _ -> refuse "target pointer width is unavailable for borrowed result view layout"
-                                let settledLayoutUnion =
-                                    call.SourceTypes.TryFind site
-                                    |> Option.orElseWith (fun () -> revision.Emission.Numeric.SourceTypes.TryFind site)
-                                    |> Option.bind revision.Emission.Numeric.Layouts.TryFind
-                                let settledOptionPlacement =
-                                    match revision.Emission.Numeric.OccurrenceRepresentations.TryFind site, settledLayoutUnion with
-                                    | Some(Ok(ValueRepresentation.Buffer(Some repBytes, ValueRepresentation.Scalar(SettledSlot.Integer(slotBits, _))))),
-                                      Some(SettledLayout.Union([(_, None); (_, Some(SettledSlot.Pointer words))], Some payloadOffset, Some lBytes, Some optAlign))
-                                        when slotBits = elemBits && bytes = repBytes && lBytes = repBytes
-                                             && words > 0 && optAlign > 0 && payloadOffset > 0
-                                             && payloadOffset % optAlign = 0
-                                             && repBytes >= payloadOffset + words * pointerBytes ->
-                                        Some(payloadOffset, repBytes, optAlign)
-                                    | Some(Ok(ValueRepresentation.Union([(_, []); (_, [ValueRepresentation.Buffer(None, ValueRepresentation.Scalar(SettledSlot.Integer(slotBits, _)))])], Some(payloadOffset, repBytes, optAlign)))),
-                                      Some(SettledLayout.Union([(_, None); (_, Some(SettledSlot.Pointer words))], Some lOffset, Some lBytes, Some lAlign))
-                                        when slotBits = elemBits && bytes = repBytes
-                                             && words > 0 && lOffset = payloadOffset && lBytes = repBytes && lAlign = optAlign
-                                             && optAlign > 0 && payloadOffset > 0 && payloadOffset % optAlign = 0
-                                             && repBytes >= payloadOffset + words * pointerBytes ->
-                                        Some(payloadOffset, repBytes, optAlign)
-                                    | Some(Ok(ValueRepresentation.Union([(_, []); (_, [ValueRepresentation.Buffer(None, ValueRepresentation.Scalar(SettledSlot.Integer(slotBits, _)))])], Some(payloadOffset, repBytes, optAlign)))),
-                                      None
-                                        when slotBits = elemBits && bytes = repBytes
-                                             && optAlign > 0 && payloadOffset > 0 && payloadOffset % optAlign = 0
-                                             && repBytes > payloadOffset && (repBytes - payloadOffset) % pointerBytes = 0 ->
-                                        Some(payloadOffset, repBytes, optAlign)
-                                    | _ -> None
-                                match settledOptionPlacement with
-                                | Some(payloadOffset, _, optAlign) ->
-                                    return
-                                        baseDescLines
-                                        @ [ sprintf "%s = memref.alloca() {alignment = %d : i64} : %s" (ssaToString resVal.SSA) optAlign targetMemRef
-                                            sprintf "%s_u_desc = builtin.unrealized_conversion_cast %s : %s to %s" prefix (ssaToString resVal.SSA) targetMemRef descriptor
-                                            sprintf "%s_u_ptr = llvm.extractvalue %s_u_desc[1] : %s" prefix prefix descriptor
-                                            sprintf "%s_tag_some = arith.constant 1 : i8" prefix
-                                            sprintf "%s_tag_none = arith.constant 0 : i8" prefix
-                                            sprintf "%s_tag = llvm.select %s_nonnull, %s_tag_some, %s_tag_none : i1, i8" prefix prefix prefix prefix
-                                            sprintf "llvm.store %s_tag, %s_u_ptr : i8, !llvm.ptr" prefix prefix
-                                            sprintf "%s_pay_off = arith.constant %d : i64" prefix payloadOffset
-                                            sprintf "%s_pay_ptr = llvm.getelementptr %s_u_ptr[%s_pay_off] : (!llvm.ptr, i64) -> !llvm.ptr, i8" prefix prefix prefix
-                                            sprintf "llvm.store %s_complete, %s_pay_ptr : %s, !llvm.ptr" prefix prefix descriptor ]
-                                | None ->
-                                    return! refuse "borrowed result view static option union carrier lacks a settled two-case union layout"
+                                let! payloadOffset, _, optAlign = borrowedResultOptionPlacement source call resVal
+                                return
+                                    baseDescLines
+                                    @ [ sprintf "%s = memref.alloca() {alignment = %d : i64} : %s" (ssaToString resVal.SSA) optAlign targetMemRef
+                                        sprintf "%s_u_desc = builtin.unrealized_conversion_cast %s : %s to %s" prefix (ssaToString resVal.SSA) targetMemRef descriptor
+                                        sprintf "%s_u_ptr = llvm.extractvalue %s_u_desc[1] : %s" prefix prefix descriptor
+                                        sprintf "%s_tag_some = arith.constant 1 : i8" prefix
+                                        sprintf "%s_tag_none = arith.constant 0 : i8" prefix
+                                        sprintf "%s_tag = llvm.select %s_nonnull, %s_tag_some, %s_tag_none : i1, i8" prefix prefix prefix prefix
+                                        sprintf "llvm.store %s_tag, %s_u_ptr : i8, !llvm.ptr" prefix prefix
+                                        sprintf "%s_pay_off = arith.constant %d : i64" prefix payloadOffset
+                                        sprintf "%s_pay_ptr = llvm.getelementptr %s_u_ptr[%s_pay_off] : (!llvm.ptr, i64) -> !llvm.ptr, i8" prefix prefix prefix
+                                        sprintf "llvm.store %s_complete, %s_pay_ptr : %s, !llvm.ptr" prefix prefix descriptor ]
                             }
                         | _ ->
                             refuse "the borrowed result view carrier differs from its source-settled byte view representation"
@@ -1428,10 +1472,10 @@ let internal emptyBufferRenderer (context:BackEndContext) (source:BackEndInput) 
 
 /// Target-only composition. The caller supplies source validation before any
 /// unresolved access is realized; portable container grammar remains in Alex.
-let private renderOperations pointer moduleName indexWidthAgreement mmioOperation resourceOperation operations : Result<string, string> =
+let private renderOperations opaqueTypes pointer moduleName indexWidthAgreement mmioOperation resourceOperation operations : Result<string, string> =
     let rec render operation : Result<string, string> =
         result {
-            let! partsOpt = containerFrame pointer operation
+            let! partsOpt = containerFrameWithOpaqueTypes pointer opaqueTypes operation
             match partsOpt with
             | Some parts -> return! renderParts parts
             | None ->
@@ -1482,7 +1526,7 @@ let private renderOperations pointer moduleName indexWidthAgreement mmioOperatio
                         return! Error "LLVM MMIO target realization has no portable frame for its enclosing operation"
                     if children |> List.exists (function ResourceImport _ | ResourceCall _ | ResourceOptionTag _ | ResourceOptionPayload _ | ResourceAlias _ | WritableBufferCall _ | OptionalEntryCall _ | BoundaryBufferCall _ -> true | _ -> false) then
                         return! Error "LLVM resource target realization has no portable frame for its enclosing operation"
-                    return! opToString pointer operation
+                    return! opToStringWithOpaqueTypes pointer opaqueTypes operation
         }
     and renderParts parts : Result<string, string> =
         parts
@@ -1505,7 +1549,7 @@ let private renderOperations pointer moduleName indexWidthAgreement mmioOperatio
 /// Low-level formatter for operations already created by this backend. It grants
 /// no source, proof or execution authority and cannot realize source MMIO.
 let internal renderRealizedModule pointer moduleName operations : Result<string, RealizationError> =
-    renderOperations pointer moduleName (fun _ _ -> Ok ())
+    renderOperations Map.empty pointer moduleName (fun _ _ -> Ok ())
         (fun _ _ _ _ -> Error "Unresolved MMIO intent requires its current source access account")
         (fun operation ->
             match operation with
@@ -1528,7 +1572,89 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
         let revision = Alex.Correspondence.graph catalog.Scope
         do! BoundaryAdmission.validateEntryArguments revision
         do! WitnessedInput.validate source
+        // Only current source-selected handle slots receive the target pointer
+        // spelling. This map cannot replace integer widths or create storage.
+        let! opaqueTypes =
+            Seq.append revision.Emission.Numeric.TypeRepresentations.Values revision.Emission.Numeric.OccurrenceRepresentations.Values
+            |> Seq.choose (function
+                | Ok(ValueRepresentation.Scalar(SettledSlot.CHandle(identity, bits, alignment))) -> Some(identity, bits, alignment)
+                | _ -> None)
+            |> Seq.distinct |> Seq.toList
+            |> mapList (fun (identity, bits, alignment) -> result {
+                if source.PointerBits <> Ok bits || context.TargetPointerBits <> Some bits ||
+                   bits <= 0 || bits % 8 <> 0 || alignment <> bits / 8 then
+                    return! Error "Opaque handle slot differs from the declared target pointer carrier."
+                return TOpaqueHandle(identity, bits, alignment), "!llvm.ptr"
+              }) |> Result.map Map.ofList
         let sourceOperations = OperationStructure.flatten source.Operations
+        // Opaque frame fields have a settled byte address, not an MLIR memref
+        // element type. Preserve the typed source inventory and realize only
+        // closed, zero-index pointer loads/stores at the exact witnessed view.
+        let opaqueViews = sourceOperations |> List.choose (function
+            | MLIROp.MemRefOp(MemRefOp.View(view, buffer, offset, (TMemRefStatic(bytes, TInt(IntWidth 8)) as sourceType),
+                                          (TMemRefStatic(1, (TOpaqueHandle(_, bits, _) as element)) as viewType))) as operation ->
+                Some(operation, view, buffer, offset, bytes, sourceType, viewType, element, bits)
+            | _ -> None)
+        let! opaqueFieldText =
+            if opaqueViews.IsEmpty then Ok Map.empty else result {
+                let! mentions = typedValueMentions source.Operations
+                let mentions = mentions |> List.countBy id |> Map.ofList
+                let witnessed operation = result {
+                    if (sourceOperations |> List.filter ((=) operation)).Length <> 1 then
+                        return! Error "Opaque frame field operation is absent or duplicated."
+                    let rows = catalog.Emissions |> List.filter (fun row ->
+                        OperationStructure.flatten (row.InlineOps @ row.TopLevelOps) |> List.contains operation)
+                    if rows.IsEmpty then return! Error "Opaque frame field lacks its current catalog occurrence."
+                    for row in rows do
+                        do! Alex.Correspondence.validateOccurrence catalog.Scope row.Occurrence
+                }
+                let indexConstant name expected =
+                    sourceOperations |> List.filter (function
+                        | MLIROp.ArithOp(ArithOp.ConstI(actual, _, TIndex)) -> actual = name
+                        | _ -> false)
+                    |> function
+                        | [MLIROp.ArithOp(ArithOp.ConstI(_, value, TIndex))] when expected value -> Ok value
+                        | _ -> Error "Opaque frame field lacks its exact witnessed index constant."
+                let! rows = opaqueViews |> collectList (fun (operation, view, buffer, offset, bytes, sourceType, viewType, element, bits) -> result {
+                    do! witnessed operation
+                    if not (opaqueTypes.ContainsKey element) then
+                        return! Error "Opaque frame field has no published handle carrier."
+                    let! _ = indexConstant offset (fun value -> value >= 0I && value + bigint (bits / 8) <= bigint bytes)
+                    let uses = sourceOperations |> List.choose (function
+                        | MLIROp.MemRefOp(MemRefOp.LoadAligned(value, actual, [zero], ty, shape, alignment)) as op
+                            when actual = view && ty = element && shape = viewType -> Some(op, true, value, zero, alignment)
+                        | MLIROp.MemRefOp(MemRefOp.StoreAligned(value, actual, [zero], ty, shape, alignment)) as op
+                            when actual = view && ty = element && shape = viewType -> Some(op, false, value, zero, alignment)
+                        | _ -> None)
+                    if uses.IsEmpty || mentions.TryFind view <> Some(uses.Length + 1) then
+                        return! Error "Opaque frame field view escapes its exact pointer load/store inventory."
+                    let! useText = uses |> mapList (fun (op, read, value, zero, alignment) -> result {
+                        do! witnessed op
+                        let! _ = indexConstant zero ((=) 0I)
+                        if alignment <> 1 then return! Error "Opaque frame field differs from its witnessed packed access alignment."
+                        let text =
+                            if read then sprintf "%s = llvm.load %s {alignment = %d : i64} : !llvm.ptr -> !llvm.ptr"
+                                            (ssaToString value) (ssaToString view) alignment
+                            else sprintf "llvm.store %s, %s {alignment = %d : i64} : !llvm.ptr, !llvm.ptr"
+                                            (ssaToString value) (ssaToString view) alignment
+                        return op, text
+                      })
+                    let! sourceText = typeToString source.PointerBits sourceType
+                    let name suffix = ssaToString view + "_opaque_" + suffix
+                    let descriptor = sprintf "!llvm.struct<(ptr, ptr, i%d, array<1 x i%d>, array<1 x i%d>)>" bits bits bits
+                    let lines = [
+                        sprintf "%s = builtin.unrealized_conversion_cast %s : %s to %s" (name "descriptor") (ssaToString buffer) sourceText descriptor
+                        sprintf "%s = llvm.extractvalue %s[1] : %s" (name "base") (name "descriptor") descriptor
+                        sprintf "%s = llvm.extractvalue %s[2] : %s" (name "offset") (name "descriptor") descriptor
+                        sprintf "%s = arith.index_castui %s : index to i%d" (name "shift") (ssaToString offset) bits
+                        sprintf "%s = arith.addi %s, %s : i%d" (name "byte") (name "offset") (name "shift") bits
+                        sprintf "%s = llvm.getelementptr %s[%s] : (!llvm.ptr, i%d) -> !llvm.ptr, i8" (ssaToString view) (name "base") (name "byte") bits ]
+                    return (operation, String.concat "\n    " lines) :: useText
+                  })
+                if rows.Length <> (rows |> List.map fst |> List.distinct |> List.length) then
+                    return! Error "Opaque frame field has duplicate target realizations."
+                return Map.ofList rows
+              }
         let mmioOperation site bits read operation =
             result {
                 let! pointerWidth = source.PointerBits
@@ -1641,7 +1767,10 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
                 declaration.Parameters |> List.exists (function _, BoundaryScalar.WritableBytes _ -> true | _ -> false) ->
                 writableRenderer context source operation
             | MLIROp.FuncOp(BoundaryFuncDecl _) -> opToString source.PointerBits operation
-            | MLIROp.MemRefOp _ -> opToString source.PointerBits operation
+            | MLIROp.MemRefOp _ ->
+                match opaqueFieldText.TryFind operation with
+                | Some text -> Ok text
+                | None -> opToStringWithOpaqueTypes source.PointerBits opaqueTypes operation
             | _ -> resourceRenderer context source operation
         let boundaryOperation operation = result {
             let! realized=regionOperation operation
@@ -1655,7 +1784,7 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
                 Error (sprintf "LLVM index constant %s at width %d: target pointer width %s differs from the source-declared pointer width"
                     (ssaToString resSSA) width targetBitsDesc)
             else Ok ()
-        return! renderOperations source.PointerBits source.ModuleName indexWidthAgreement mmioOperation boundaryOperation operations
+        return! renderOperations opaqueTypes source.PointerBits source.ModuleName indexWidthAgreement mmioOperation boundaryOperation operations
     }
     |> Result.mapError (fun msg -> "LLVM target realization: " + msg)
 

@@ -241,31 +241,8 @@ let private describeParticipantRole = function
     | ParticipantRole.InitializationPremise -> "InitializationPremise"
     | _ -> "ParticipantRole"
 
-// Every SSA name an operation mentions, as a result or an operand, read from the typed
-// operation value itself (nested regions included); no operation text is parsed. It pins
-// a value to its exact producer and consumer positions within one emitted body. The walk
-// fails closed: opaque MLIR text (`RawMLIR`) can name any SSA invisibly and is refused in
-// a checked body, and a value of a kind the walk does not understand is refused rather
-// than skipped. Leaves are SSA names, text, numbers and enumerations; containers are
-// unions, records, tuples, sequences and key/value pairs.
-let rec private mentions (value: obj) : Result<SSA list, RealizationError> =
-    match value with
-    | null -> Ok []
-    | :? SSA as ssa -> Ok [ssa]
-    | :? MLIROp as operation when (match operation with MLIROp.RawMLIR _ -> true | _ -> false) ->
-        Error "Environment artifact correspondence: Checked body holds opaque MLIR text; only typed portable operations are admitted."
-    | :? string -> Ok []
-    | :? System.Collections.IEnumerable as items ->
-        collectList mentions [ for item in items -> item ]
-    | _ ->
-        let ty = value.GetType()
-        if ty.IsPrimitive || ty.IsEnum || ty = typeof<bigint> || ty = typeof<decimal> then Ok []
-        elif FSharp.Reflection.FSharpType.IsUnion ty then FSharp.Reflection.FSharpValue.GetUnionFields(value, ty) |> snd |> Array.toList |> collectList mentions
-        elif FSharp.Reflection.FSharpType.IsRecord ty then FSharp.Reflection.FSharpValue.GetRecordFields value |> Array.toList |> collectList mentions
-        elif FSharp.Reflection.FSharpType.IsTuple ty then FSharp.Reflection.FSharpValue.GetTupleFields value |> Array.toList |> collectList mentions
-        elif ty.IsGenericType && ty.GetGenericTypeDefinition() = typedefof<System.Collections.Generic.KeyValuePair<_, _>> then
-            [ ty.GetProperty("Key").GetValue value; ty.GetProperty("Value").GetValue value ] |> collectList mentions
-        else Error (sprintf "Environment artifact correspondence: Checked body holds a value of type %s outside the typed operation vocabulary." ty.FullName)
+// Share the backend typed-use census with target frame-field realization.
+let private mentions = Lowering.typedValueMentions
 
 /// The positions in `body` of every operation that mentions `name`.
 let private positionsMentioning (body: MLIROp list) name : Result<int list, RealizationError> =
@@ -1346,7 +1323,7 @@ let private prepareClosedCallbackPlans (input: BackEndInput) =
                                      | _ -> false))
                             "Closed callback registration inventory disagrees with its published extent."
 
-                    let! receiverParameters = BoundaryAbi.parametersIn boundary imported
+                    let! receiverParameters = BoundaryAbi.tryParametersInRevision graph imported
                     let! receiverResults = BoundaryAbi.resultsIn boundary imported
 
                     return
@@ -1627,7 +1604,7 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                                   Parameter = ordinal
                                   Arity = call.Arguments.Length
                                   OptionalConversion = Some(0, verified.AbsentClaim.Id) }
-                            let! receiverParameters = BoundaryAbi.parametersIn boundary imported
+                            let! receiverParameters = BoundaryAbi.tryParametersInRevision graph imported
                             let! receiverResults = BoundaryAbi.resultsIn boundary imported
                             return
                                 Some({ Account = absence
@@ -1697,7 +1674,7 @@ let private prepareOptionalAbsencePlans (input: BackEndInput) =
                                     let protectedValues = [token; tag; view; index; actual.SSA]
                                     [protectedValues, constants @ [transport.Returned], operation, memoryBody
                                      protectedValues, [transport.HelperCall; MLIROp.MemRefOp transport.Release], operation, body]
-                            let! receiverParameters = BoundaryAbi.parametersIn boundary imported
+                            let! receiverParameters = BoundaryAbi.tryParametersInRevision graph imported
                             let! receiverResults = BoundaryAbi.resultsIn boundary imported
                             return
                                 Some({ Account = absence; Call = receiving
@@ -2974,17 +2951,91 @@ let stackEnvironmentClaims (plan: StackEnvironmentPlan) = plan.Claims
 /// Correspondence for stack-scoped closure and continuation environments whose
 /// allocations, constructors, views, reads, writes and borrows remain local to
 /// emitted MLIR functions rather than writable program globals.
+type AsyncInvocation = private { Implementation:string; Operation:MLIROp }
+
 type AsyncPlan = private {
     Claims: Map<string, ObligationInfo>
     Sites: Set<NodeId>
     Memory: MemRefOp list
     Joins: Lowering.AsyncJoin list
+    Invocations: AsyncInvocation list
 }
 
 let asyncClaims (plan: AsyncPlan) = plan.Claims
 let asyncSites (plan: AsyncPlan) = plan.Sites
 let asyncMemory (plan: AsyncPlan) = plan.Memory
 let asyncJoins (plan: AsyncPlan) = plan.Joins
+
+let private unionFieldBytes (input: BackEndInput) slot fieldType =
+    match slot, fieldType with
+    | SettledSlot.Pointer 5, TMemRef(TInt(IntWidth 8)) -> input.PointerBits |> Result.map (fun bits -> 5 * (bits / 8))
+    | slot, ty when SettledScalar.tryType slot = Some ty ->
+        match slot with
+        | SettledSlot.Integer(bits, _) | SettledSlot.Real bits -> Ok((bits + 7) / 8)
+        | SettledSlot.Bool -> Ok 1
+        | SettledSlot.Char | SettledSlot.Unit -> Ok 4
+        | _ -> Error "Environment artifact correspondence: Union payload has no admitted scalar storage."
+    | _ -> Error "Environment artifact correspondence: Union payload read differs from its source slot."
+
+/// The existing source union layout fixes tag and payload geometry. Callers
+/// supply the lifetime/activation account that admits each reading occurrence.
+let private unionReadMemory (input: BackEndInput) site subject = result {
+    let! catalog = input.Catalog |> need "Union read lacks its current catalog."
+    let graph = Alex.Correspondence.graph catalog.Scope
+    let emitted id = result {
+        let! row = catalog.Emissions |> List.filter (fun row -> row.Occurrence.Focus.Id = id)
+                   |> only "Union read lacks its unique current occurrence."
+        do! Alex.Correspondence.validateOccurrence catalog.Scope row.Occurrence
+        return row
+    }
+    let! source = emitted subject
+    let! value = match source.Result with Alex.Traversal.TransferTypes.TRValue value -> Ok value | _ -> Error "Environment artifact correspondence: Union subject has no witnessed value."
+    let! row = emitted site
+    let! layout = Alex.CodeGeneration.TypeMapping.settledLayoutAt graph subject
+    let! cases, offset, bytes =
+        match layout with
+        | Some(SettledLayout.Union(cases, Some offset, Some bytes, Some alignment)) when bytes > 0 && offset >= 1 && offset < bytes && alignment > 0 -> Ok(cases, offset, bytes)
+        | _ -> Error "Environment artifact correspondence: Union read lacks its complete source layout."
+    let byte = TInt(IntWidth 8)
+    do! require (value.Type = TMemRefStatic(bytes, byte)) "Union subject changed its exact byte carrier."
+    let s = Names.value site
+    let constant name (number: int) = MLIROp.ArithOp(ArithOp.ConstI(name, bigint number, TIndex))
+    let! constants, memory =
+        match graph.Nodes[site].Kind with
+        | SemanticKind.CaseElimination(actual, [arm]) when actual = subject && arm.Guard.IsNone && arm.Bindings.IsEmpty -> result {
+            let! body = emitted arm.Body
+            let sameResult =
+                match row.Result, body.Result with
+                | Alex.Traversal.TransferTypes.TRValue left, Alex.Traversal.TransferTypes.TRValue right -> left = right
+                | Alex.Traversal.TransferTypes.TRVoid, Alex.Traversal.TransferTypes.TRVoid -> true
+                | _ -> false
+            do! require (sameResult && row.InlineOps = body.InlineOps && body.TopLevelOps.IsEmpty)
+                    "Selected union arm changed its exact body forwarding."
+            return [], []
+          }
+        | SemanticKind.CaseElimination(actual, _) when actual = subject ->
+            let shape = TMemRef byte
+            Ok([constant (s 2) 0], [MemRefOp.ReinterpretCast(s 1, value.SSA, 0, 1, value.Type, shape); MemRefOp.Load(s 3, s 1, [s 2], byte, shape)])
+        | SemanticKind.DUGetTag(actual, _) when actual = subject ->
+            let shape = TMemRefStatic(1, byte)
+            Ok([constant (s 1) 0], [MemRefOp.ReinterpretCast(s 0, value.SSA, 0, 1, value.Type, shape); MemRefOp.LoadAligned(s 2, s 0, [s 1], byte, shape, 1)])
+        | SemanticKind.DUEliminate(actual, ordinal, name, _) when actual = subject -> result {
+            let! slot = cases |> List.tryItem ordinal |> Option.bind (fun (actual, slot) -> if actual = name then slot else None)
+                        |> need "Union payload read changed its selected case."
+            let! fieldType = Alex.CodeGeneration.TypeMapping.valueTypeAt graph site
+            let! fieldBytes = unionFieldBytes input slot fieldType
+            do! require (offset + fieldBytes <= bytes) "Union payload exceeds its source allocation."
+            let shape = TMemRefStatic(1, fieldType)
+            return [constant (s 0) offset; constant (s 2) 0],
+                   [MemRefOp.View(s 1, value.SSA, s 0, value.Type, shape); MemRefOp.LoadAligned(s 3, s 1, [s 2], fieldType, shape, 1)]
+          }
+        | _ -> Error "Environment artifact correspondence: Union read has no exact current source subject."
+    do! require (row.TopLevelOps.IsEmpty && constants |> List.forall (fun op -> row.InlineOps |> List.filter ((=) op) |> List.length = 1))
+            (sprintf "Union read at %d changed its exact field constants." (NodeId.value site))
+    let actual = row.InlineOps |> List.choose (function MLIROp.MemRefOp op -> Some op | _ -> None)
+    do! require (actual = memory) (sprintf "Union read at %d changed its complete typed field-memory inventory." (NodeId.value site))
+    return memory
+}
 
 /// Async control is already explicit in the published revision. Account for
 /// its deferred formation, exact activation operands and resumption cases;
@@ -2996,6 +3047,7 @@ let prepareAsync (input: BackEndInput) : Result<AsyncPlan option, RealizationErr
         let codata = graph.Codata
         if codata.AsyncFormations.IsEmpty && codata.AsyncOrchestrations.IsEmpty then return None else
         let claims = ResizeArray<ObligationInfo>()
+        let invocations = ResizeArray<AsyncInvocation>()
         let emissions site = catalog.Emissions |> List.filter (fun row -> row.Occurrence.Focus.Id = site)
         let claim ids =
             ids |> mapList (fun id ->
@@ -3016,6 +3068,7 @@ let prepareAsync (input: BackEndInput) : Result<AsyncPlan option, RealizationErr
             do! require (frame.Generator = formation.Callable) "Async frame belongs to another deferred callable."
             let! _ = claim formation.Obligations
             for emitted in emissions formation.Formation do
+                do! Alex.Correspondence.validateOccurrence catalog.Scope emitted.Occurrence
                 do! require (emitted.InlineOps.IsEmpty && emitted.TopLevelOps.IsEmpty) "Async formation executes operations before activation."
                 match emitted.Result with
                 | Alex.Traversal.TransferTypes.TRCallable value ->
@@ -3034,14 +3087,28 @@ let prepareAsync (input: BackEndInput) : Result<AsyncPlan option, RealizationErr
                 do! require emitted.IsEmpty "Deferred-only async activation unexpectedly executes."
             else
                 do! require (not emitted.IsEmpty) "Demanded async activation has no witnessed call."
-                let! operand =
+                let! operand, destination =
                     match graph.Nodes.TryFind activation.Site with
-                    | Some { Kind = SemanticKind.Application(_, [operand]) } -> Ok operand
-                    | _ -> Error "Async activation lost its single source operand."
-                let! value =
+                    | Some { Kind = SemanticKind.Application(_, [operand]) } -> Ok(operand, None)
+                    | Some { Kind = SemanticKind.Application(_, [operand; destination]) } when destination = activation.ResultTarget ->
+                        match graph.Nodes.TryFind destination, graph.Nodes.TryFind formation.ResultStorage with
+                        | Some { Kind = SemanticKind.AggregateStorage owner; Type = actual }, Some { Kind = SemanticKind.PatternBinding _; Type = expected }
+                            when owner = activation.Site && actual = formation.ResultType && expected = actual -> Ok(operand, Some destination)
+                        | _ -> Error "Async result destination lost its source-owned allocation or typed formal."
+                    | _ -> Error "Async activation lost its exact source operand inventory."
+                let! operandEmission,value =
                     emissions operand |> List.choose (fun row ->
-                        match row.Result with Alex.Traversal.TransferTypes.TRCallable value -> Some value | _ -> None)
+                        match row.Result with Alex.Traversal.TransferTypes.TRCallable value -> Some(row,value) | _ -> None)
                     |> only "Async activation operand lacks a unique witnessed callable."
+                do! Alex.Correspondence.validateOccurrence catalog.Scope operandEmission.Occurrence
+                let! resultArguments =
+                    match destination with
+                    | None -> Ok []
+                    | Some destination ->
+                        emissions destination |> List.choose (fun row ->
+                            match row.Result with Alex.Traversal.TransferTypes.TRValue value -> Some value | _ -> None)
+                        |> only "Async result destination lacks its witnessed storage value."
+                        |> Result.map List.singleton
                 for row in emitted do
                     let! results, code, arguments =
                         row.InlineOps |> List.choose (function
@@ -3050,9 +3117,12 @@ let prepareAsync (input: BackEndInput) : Result<AsyncPlan option, RealizationErr
                     do! require (
                         Alex.Traversal.CallableOperands.exactCarrier value |> Option.exists (fun carrier -> carrier.Implementation = formation.Callable)
                         && (Alex.Traversal.CallableOperands.code value).SSA = code
-                        && Option.toList (Alex.Traversal.CallableOperands.environment value) = arguments)
-                            "Async activation changed its deferred code or captured environment."
+                        && Option.toList (Alex.Traversal.CallableOperands.environment value) @ resultArguments = arguments)
+                            "Async activation changed its deferred code, captured environment or result destination."
                     do! require (results.Length <= 1) "Async activation has unsupported multiple results."
+                    do! Alex.Correspondence.validateOccurrence catalog.Scope row.Occurrence
+                    let! implementation=Alex.CodeGeneration.CallableSymbols.tryBinding graph formation.Callable |> need "Async activation lacks its published implementation symbol."
+                    invocations.Add {Implementation=implementation;Operation=MLIROp.FuncOp(FuncCallIndirect(results,code,arguments))}
         for cut in codata.AsyncSuspensions.Values do
             let! frame = codata.ContinuationFrames.TryFind cut.Frame |> need "Async suspension lacks its settled frame."
             do! require (List.contains cut.StateOrdinal frame.ResumeStates && codata.AsyncActivations.ContainsKey cut.Site)
@@ -3060,6 +3130,40 @@ let prepareAsync (input: BackEndInput) : Result<AsyncPlan option, RealizationErr
             do! require (cut.LiveSlots |> List.forall (fun id -> frame.Slots |> List.exists (fun slot -> slot.Source = id)))
                     "Async suspension retains an unplaced slot."
             let! _ = claim cut.Obligations
+            for retention in cut.SpanningRetentions do
+                let! info = graph.CurrentClaims.TryFind retention.RetirementCheck |> need "Async retention lacks its current scope claim."
+                let! region = codata.RegionAllocations.TryFind retention.BackingRegion |> need "Async retention lacks its declared backing region."
+                let releases = region.ScopeExitReleases |> List.map snd |> List.distinct |> List.sort
+                do! require (List.contains info graph.Obligations && List.contains retention.Binding cut.LiveSlots &&
+                             cut.InitializedSlots.Contains retention.Binding && List.contains retention.Binding region.AllocatedValues &&
+                             not releases.IsEmpty && List.sort retention.InvalidatedBy = releases)
+                        "Async retention changed its initialized value or complete region release frontier."
+                match info.Body with
+                | ObligationBody.BorrowedResultViewScope model ->
+                    let! allocation =
+                        match graph.Emission.Memory.Operations.TryFind model.Call with
+                        | Some(MemoryWitnessOperation.Region row) when row.Kind = MemoryRegionKind.Allocate || row.Kind = MemoryRegionKind.CopyTo || row.Kind = MemoryRegionKind.CopyOut -> Ok row
+                        | _ -> Error "Async retention has no published region reservation."
+                    do! require (model.Declaration = cut.Site && model.View = retention.Binding && model.Owner = region.Region &&
+                                 region.Region = retention.BackingRegion && allocation.Region = region.Region && allocation.Site = model.Call &&
+                                 graph.Emission.Callable.AliasTargets.TryFind retention.Binding = Some allocation.Site &&
+                                 model.NullToNoneBoundary && not model.ReadOrders.IsEmpty && model.InvalidationOrders.Length = releases.Length)
+                            "Async retention scope model differs from its exact binding, allocation, suspension or backing region."
+                    for release in releases do
+                        do! require (graph.Emission.Memory.Operations.TryFind release |> Option.exists (function
+                            | MemoryWitnessOperation.Region row ->
+                                row.Site = release && row.Region = region.Region &&
+                                (row.Kind = MemoryRegionKind.Release || row.Kind = MemoryRegionKind.RetireCopy)
+                            | _ -> false)) "Async retention release differs from its published region endpoint."
+                    let subjects = [cut.Site; retention.Binding; retention.BackingRegion; model.Call; retention.RetainedUntil] @ releases
+                    let! sourceRows = graph.ObligationSources.TryFind retention.RetirementCheck |> need "Async retention claim has no current source participants."
+                    let! sources = sourceRows |> only "Async retention claim has ambiguous source participants."
+                    do! require (subjects |> List.forall (fun site -> List.contains site sources)) "Async retention claim omits a current storage or retirement participant."
+                    do! require ([retention.Binding; retention.BackingRegion; retention.RetainedUntil; retention.RetirementCheck] @ releases
+                                 |> List.forall (fun site -> cut.Participants |> List.exists (fun participant -> participant.Node = site)))
+                            "Async suspension omits a current retention participant."
+                    claims.Add info
+                | _ -> return! Error "Async retention requires its exact source-issued scope model."
             ()
         for node in graph.Nodes.Values do
             match node.Kind with
@@ -3096,6 +3200,85 @@ let prepareAsync (input: BackEndInput) : Result<AsyncPlan option, RealizationErr
             }
         let memory=ResizeArray<MemRefOp>()
         let sites=ResizeArray<NodeId>()
+        let aggregateTypes =
+            codata.AsyncFormations.Values |> Seq.map _.ResultType |> Set.ofSeq
+            |> Set.filter (fun identity ->
+                match graph.Emission.Numeric.Layouts.TryFind identity with
+                | Some(SettledLayout.Union(cases, Some _, Some bytes, Some alignment)) when bytes > 0 && alignment > 0 ->
+                    (cases |> List.map fst = ["Ok"; "Error"] || cases |> List.map fst = ["None"; "Some"]) &&
+                    (cases |> List.forall (fun (_, slot) -> slot |> Option.forall (function
+                        | SettledSlot.Integer _ | SettledSlot.Bool | SettledSlot.Char | SettledSlot.Unit | SettledSlot.Real _ -> true
+                        | _ -> false)))
+                | _ -> false)
+        let aggregate id = graph.Emission.Numeric.SourceTypes.TryFind id |> Option.exists aggregateTypes.Contains
+        let recordMemory site expected = result {
+            let! row = emissions site |> only "Async aggregate lacks its exact occurrence."
+            do! Alex.Correspondence.validateOccurrence catalog.Scope row.Occurrence
+            let actual = row.InlineOps |> List.choose (function MLIROp.MemRefOp op -> Some op | _ -> None)
+            do! require (row.TopLevelOps.IsEmpty && actual = expected) (sprintf "Async aggregate at %d changed its complete typed memory inventory." (NodeId.value site))
+            for op in expected do
+                do! exact(MLIROp.MemRefOp op)
+                memory.Add op
+        }
+        let initialize site target name (ordinal: int) (payload: NodeId option) = result {
+            let! destination = value target
+            let! layout = Alex.CodeGeneration.TypeMapping.settledLayoutAt graph target
+            let! cases, offset, bytes =
+                match layout with
+                | Some(SettledLayout.Union(cases, Some offset, Some bytes, Some _)) -> Ok(cases, offset, bytes)
+                | _ -> Error "Environment artifact correspondence: Async aggregate initialization lacks its source layout."
+            let! slot = cases |> List.tryItem ordinal |> need "Async aggregate initialization has no selected case."
+            do! require (fst slot = name && (snd slot).IsSome = payload.IsSome && destination.Type = TMemRefStatic(bytes, TInt(IntWidth 8)))
+                    "Async aggregate initialization changed its case, payload or destination."
+            do! require (offset >= 1 && offset < bytes) "Async aggregate has an invalid source payload offset."
+            let s = Names.value site
+            let byte = TInt(IntWidth 8)
+            let tagShape = TMemRefStatic(1, byte)
+            do! exact(MLIROp.ArithOp(ArithOp.ConstI(s 1, bigint ordinal, byte)))
+            do! exact(MLIROp.ArithOp(ArithOp.ConstI(s 3, 0I, TIndex)))
+            let tag = [MemRefOp.ReinterpretCast(s 2, destination.SSA, 0, 1, destination.Type, tagShape)
+                       MemRefOp.StoreAligned(s 1, s 2, [s 3], byte, tagShape, 1)]
+            match payload, snd slot with
+            | Some payload, Some slot ->
+                let! raw = value payload
+                let meet = Alex.Traversal.TransferTypes.meetFor graph site payload |> Option.map fst
+                let! stored = adapt site payload meet raw
+                do! require (SettledScalar.tryType slot = Some stored.Type) "Async aggregate payload changed its settled scalar carrier."
+                let! fieldBytes = unionFieldBytes input slot stored.Type
+                do! require (offset + fieldBytes <= bytes) "Async aggregate payload exceeds its source allocation."
+                let shape = TMemRefStatic(1, stored.Type)
+                do! exact(MLIROp.ArithOp(ArithOp.ConstI(s 4, bigint offset, TIndex)))
+                do! exact(MLIROp.ArithOp(ArithOp.ConstI(s 6, 0I, TIndex)))
+                return tag @ [MemRefOp.View(s 5, destination.SSA, s 4, destination.Type, shape)
+                              MemRefOp.StoreAligned(stored.SSA, s 5, [s 6], stored.Type, shape, 1)]
+            | None, None -> return tag
+            | _ -> return! Error "Environment artifact correspondence: Async aggregate has inconsistent payload presence."
+        }
+        for node in graph.Nodes.Values do
+            if node.IsReachable && not (emissions node.Id).IsEmpty then
+                match node.Kind with
+                | SemanticKind.DUConstruct(name, ordinal, payload, _) when aggregate node.Id ->
+                    do! require (codata.Escapes.TryFind node.Id = Some EscapeKind.StackScoped)
+                            "Async aggregate constructor lacks source-proved local residence."
+                    let! destination = value node.Id
+                    let! writes = initialize node.Id node.Id name ordinal payload
+                    do! recordMemory node.Id (MemRefOp.Alloca(destination.SSA, destination.Type, None) :: writes)
+                | SemanticKind.AggregateStorage _ when aggregate node.Id ->
+                    let! destination = value node.Id
+                    let! layout = Alex.CodeGeneration.TypeMapping.settledLayoutAt graph node.Id
+                    match layout with
+                    | Some(SettledLayout.Union(_, _, Some bytes, Some alignment)) when codata.Escapes.TryFind node.Id = Some EscapeKind.StackScoped ->
+                        do! require (destination.Type = TMemRefStatic(bytes, TInt(IntWidth 8))) "Async caller storage changed its union carrier."
+                        do! recordMemory node.Id [MemRefOp.Alloca(destination.SSA, destination.Type, Some alignment)]
+                    | _ -> do! Error "Environment artifact correspondence: Async caller storage lacks its complete stack layout."
+                | SemanticKind.DUInitialize(target, name, ordinal, payload) when aggregate target ->
+                    let! writes = initialize node.Id target name ordinal payload
+                    do! recordMemory node.Id writes
+                | SemanticKind.DUGetTag(subject, _) | SemanticKind.DUEliminate(subject, _, _, _)
+                | SemanticKind.CaseElimination(subject, _) when aggregate subject ->
+                    let! reads = unionReadMemory input node.Id subject
+                    do! recordMemory node.Id reads
+                | _ -> ()
         let! joins = codata.AsyncOrchestrations.Values |> Seq.toList |> mapList(fun row ->
             result {
                 let dependencies =
@@ -3218,7 +3401,7 @@ let prepareAsync (input: BackEndInput) : Result<AsyncPlan option, RealizationErr
             })
         let byId = claims |> Seq.map (fun info -> info.Id, info) |> Map.ofSeq
         do! require (byId.Count = claims.Count) "Async control shares a required obligation identity."
-        return Some { Claims=byId;Sites=Set.ofSeq sites;Memory=List.ofSeq memory;Joins=List.choose id joins }
+        return Some { Claims=byId;Sites=Set.ofSeq sites;Memory=List.ofSeq memory;Joins=List.choose id joins;Invocations=List.ofSeq invocations }
     }
 
 /// Observe all launches before the blocking join, and one await of the actual
@@ -3250,6 +3433,12 @@ let verifyAsyncScheduling (plan:AsyncPlan) (image:EnvironmentLLVM.Image) =
 
 type RegionNativeSite = { Row:MemoryRegionWitness; Function:string; Position:int; SourceRegion:NodeId option; SourceOffset:int64 option }
 
+type RegionAsyncInvocation = {
+    Implementation:string; Factory:string; Caller:string; ResultBits:int
+    EnvironmentAllocation:int; EnvironmentBytes:int; EnvironmentAlignment:int
+}
+type RegionFrameSlot = { Function:string; Allocation:int; Capacity:int; Alignment:int; Offset:int; Reads:int; Writes:int }
+
 type RegionPlan = {
     Rows: MemoryRegionWitness list
     Sites: Set<NodeId>
@@ -3257,11 +3446,13 @@ type RegionPlan = {
     Claims: Map<string, ObligationInfo>
     Native: RegionNativeSite list
     Calls: Map<string * string, int>
+    AsyncInvocations: RegionAsyncInvocation list
+    FrameSlots: RegionFrameSlot list
 }
 
 /// Bind the exact source-selected reservations, copies and guarded accesses to
 /// their typed operations before the LLVM leg realizes OS allocation calls.
-let prepareRegions (claimed: Set<NodeId>) (input: BackEndInput) = result {
+let prepareRegions (claimed: Set<NodeId>) (asyncPlan:AsyncPlan option) (stackPlan:StackEnvironmentPlan option) (input: BackEndInput) = result {
     let! catalog=input.Catalog |> need "Region storage lacks its current source catalog."
     let graph=Alex.Correspondence.graph catalog.Scope
     let memory=graph.Emission.Memory
@@ -3414,6 +3605,80 @@ let prepareRegions (claimed: Set<NodeId>) (input: BackEndInput) = result {
             | _ -> ()
     for operation in expected do do! exact(MLIROp.MemRefOp operation)
     let owners=native |> Seq.map _.Function |> Set.ofSeq
+    let definitions=flat |> List.choose(function
+        | MLIROp.FuncOp(FuncDef(name,args,results,body,_)) | MLIROp.NoUnwindFunction(FuncDef(name,args,results,body,_)) -> Some(name,args,results,OperationStructure.flatten body)
+        | _ -> None)
+    let stackMemory = match stackPlan with Some plan -> plan.Memory | None -> []
+    let! frameSlots=definitions |> List.filter(fun (name,_,_,_) -> owners.Contains name)
+                   |> collectList(fun (name,_,_,body) -> result {
+        let allocations=body |> List.choose(function MLIROp.MemRefOp(MemRefOp.Alloca _ as op) -> Some op | _ -> None)
+        let! fields=body |> List.choose(function
+            | MLIROp.MemRefOp(MemRefOp.View(view,frame,shift,_,TMemRefStatic(1,TMemRef _)) as operation) when List.contains operation stackMemory -> Some(view,frame,shift)
+            | _ -> None) |> mapList(fun (view,frame,shift) -> result {
+            let! allocation,capacity,alignment =
+                allocations |> List.indexed |> List.choose(function
+                    | ordinal,MemRefOp.Alloca(actual,TMemRefStatic(bytes,TInt(IntWidth 8)),Some alignment) when actual=frame -> Some(ordinal,bytes,alignment)
+                    | _ -> None) |> only "Region descriptor frame lacks its witnessed local allocation."
+            let! offset=body |> List.choose(function MLIROp.ArithOp(ArithOp.ConstI(actual,value,TIndex)) when actual=shift -> Some value | _ -> None)
+                        |> only "Region descriptor frame lacks its exact slot offset."
+            do! require (offset>=0I && offset+40I<=bigint capacity && input.PointerBits=Ok 64) "Region descriptor slot exceeds its frame."
+            let accesses=body |> List.choose(function
+                | MLIROp.MemRefOp(MemRefOp.LoadAligned(_,actual,_,TMemRef _,_,1) as op) when actual=view -> Some(op,true)
+                | MLIROp.MemRefOp(MemRefOp.StoreAligned(_,actual,_,TMemRef _,_,1) as op) when actual=view -> Some(op,false)
+                | _ -> None)
+            do! require (not accesses.IsEmpty && accesses |> List.forall(fun (op,_) -> List.contains op stackMemory)) "Region descriptor access lacks its current frame receipt."
+            return (allocation,capacity,alignment,int offset),accesses
+          })
+        if not fields.IsEmpty then
+            do! require (body |> List.forall(function MLIROp.MemRefOp(MemRefOp.AllocaDynamic _) -> false | _ -> true)) "Region descriptor frame has an unsupported dynamic allocation inventory."
+        return fields |> List.groupBy fst |> List.map(fun ((allocation,capacity,alignment,offset),rows) ->
+            let accesses=rows |> List.collect snd
+            {Function=name;Allocation=allocation;Capacity=capacity;Alignment=alignment;Offset=offset;
+             Reads=accesses |> List.filter snd |> List.length;Writes=accesses |> List.filter(snd >> not) |> List.length})
+      })
+    let! asyncInvocations = (match asyncPlan with Some plan -> plan.Invocations | None -> [])
+                           |> List.filter(fun row -> owners.Contains row.Implementation)
+                           |> mapList(fun invocation -> result {
+        let! caller,_,_,body=definitions |> List.filter(fun (_,_,_,body) -> List.contains invocation.Operation body)
+                             |> only "Region async activation lacks its unique source function."
+        do! exact invocation.Operation
+        let! code,environment,resultBits =
+            match invocation.Operation with
+            | MLIROp.FuncOp(FuncCallIndirect([{Type=TInt(IntWidth bits)}],code,[environment])) -> Ok(code,environment,bits)
+            | _ -> Error "Region async activation requires its exact environment-only signature."
+        let! factory,factoryArguments =
+            body |> List.choose(function
+                | MLIROp.FuncOp(FuncCall([actualCode;actualEnvironment],factory,arguments)) when actualCode.SSA=code && actualEnvironment=environment -> Some(factory,arguments)
+                | _ -> None) |> only "Region async activation lacks its exact returned callable pair."
+        let! _,parameters,_,factoryBody=definitions |> List.filter(fun (name,_,_,_) -> name=factory) |> only "Region async factory is absent or duplicated."
+        let! returned = factoryBody |> List.choose(function MLIROp.FuncOp(Return values) -> Some values | _ -> None)
+                        |> only "Region async factory must return one exact callable pair."
+        let! environmentParameter =
+            match returned with
+            | [returnedCode;returnedEnvironment] -> result {
+                do! require (factoryBody |> List.filter(function MLIROp.FuncOp(FuncConstant(code,symbol,_)) -> code=returnedCode.SSA && symbol=invocation.Implementation | _ -> false) |> List.length=1)
+                            "Region async factory returns another implementation."
+                return! parameters |> List.indexed |> List.choose(fun (i,(ssa,ty)) -> if returnedEnvironment={SSA=ssa;Type=ty} then Some i else None)
+                        |> only "Region async factory must return its declared environment parameter."
+              }
+            | _ -> Error "Region async factory changed its code/environment result inventory."
+        let! uses=mentions body
+        do! require ((uses |> List.filter((=) code) |> List.length)=2 && (uses |> List.filter((=) environment.SSA) |> List.length)=2)
+                    "Region async callable escapes its factory/activation pair."
+        do! require (environmentParameter=0 && (match environment.Type with TMemRefStatic(_,TInt(IntWidth 8)) -> true | _ -> false))
+                    "Region async factory requires its leading byte-frame environment parameter."
+        let! backing=factoryArguments |> List.tryHead |> need "Region async factory lacks its backing environment argument."
+        do! require (backing.Type=environment.Type && body |> List.forall(function MLIROp.MemRefOp(MemRefOp.AllocaDynamic _) -> false | _ -> true))
+                    "Region async factory environment differs from its returned carrier or has dynamic storage."
+        let! allocation,bytes,alignment =
+            body |> List.choose(function MLIROp.MemRefOp(MemRefOp.Alloca _ as op) -> Some op | _ -> None)
+            |> List.indexed |> List.choose(function
+                | ordinal,(MemRefOp.Alloca(ssa,TMemRefStatic(bytes,TInt(IntWidth 8)),Some alignment) as op)
+                    when ssa=backing.SSA && List.contains op stackMemory -> Some(ordinal,bytes,alignment)
+                | _ -> None) |> only "Region async factory lacks its exact source-backed local environment allocation."
+        return {Implementation=invocation.Implementation;Factory=factory;Caller=caller;ResultBits=resultBits;
+                EnvironmentAllocation=allocation;EnvironmentBytes=bytes;EnvironmentAlignment=alignment}
+      })
     let calls=flat |> List.collect(function
         | MLIROp.FuncOp(FuncDef(caller,_,_,body,_)) | MLIROp.NoUnwindFunction(FuncDef(caller,_,_,body,_)) ->
             OperationStructure.flatten body |> List.choose(function
@@ -3421,7 +3686,7 @@ let prepareRegions (claimed: Set<NodeId>) (input: BackEndInput) = result {
                 | _ -> None)
         | _ -> []) |> List.countBy id |> Map.ofList
     return Some {Rows=rows;Sites=Set.ofSeq sites;Memory=List.ofSeq expected
-                 Claims=claims |> Seq.map(fun claim -> claim.Id,claim) |> Map.ofSeq;Native=List.ofSeq native;Calls=calls}
+                 Claims=claims |> Seq.map(fun claim -> claim.Id,claim) |> Map.ofSeq;Native=List.ofSeq native;Calls=calls;AsyncInvocations=asyncInvocations;FrameSlots=frameSlots}
 }
 
 /// Recheck the exact linker input: generated mapping ABI, success guards,
@@ -3458,9 +3723,79 @@ let verifyRegionBitcode path (plan:RegionPlan) = result {
     let mappingCalls=image.Functions |> List.collect(fun fn -> fn.Instructions |> List.filter(fun row -> row.Callee=Some "mmap" || row.Callee=Some "munmap"))
     do! require (mappingCalls.Length=nativeCalls.Count) "The linker input contains an unaccounted region mapping call."
     let owners=plan.Native |> List.map _.Function |> Set.ofList
-    let calls=image.Functions |> List.collect(fun fn -> fn.Instructions |> List.choose(fun row ->
+    let asyncCalls=ResizeArray<(string*string)*(EnvironmentLLVM.Function*EnvironmentLLVM.Instruction)>()
+    let allowedAddressRows=System.Collections.Generic.HashSet<string*int>()
+    let descriptorFields=[[0];[1];[2];[3;0];[4;0]]
+    for receipt in plan.AsyncInvocations do
+        let! factory=functions.TryFind receipt.Factory |> need "Region async factory disappeared."
+        let! caller=functions.TryFind receipt.Caller |> need "Region async activation caller disappeared."
+        let! implementation=functions.TryFind receipt.Implementation |> need "Region async implementation disappeared."
+        let! returned=factory.Instructions |> List.filter(fun row -> row.Opcode=1) |> only "Region async factory no longer has one return."
+        let! pair=returned.Operands |> only "Region async factory changed its result pair."
+        do! require (EnvironmentLLVM.field [0] pair=Some(EnvironmentLLVM.Global receipt.Implementation) &&
+                     descriptorFields |> List.mapi(fun ordinal fields -> EnvironmentLLVM.field (1::fields) pair=Some(EnvironmentLLVM.Parameter ordinal)) |> List.forall id)
+                    "Region async factory changed its returned code or environment."
+        // Only the pair construction and its return may mention the implementation address.
+        let address=EnvironmentLLVM.Global receipt.Implementation
+        let! constructionOperands =
+            match pair with
+            | EnvironmentLLVM.Insert(previous,environment,[1]) -> Ok [previous;environment]
+            | _ -> Error "Region async factory lacks its exact pair construction."
+        let! _=factory.Instructions |> List.filter(fun row -> row.Opcode=54 && row.Operands=constructionOperands)
+               |> only "Region async factory pair construction is absent or duplicated."
+        for row in factory.Instructions do
+            if row.Operands |> List.exists(containsOperand address) then
+                do! require ((row.Index=returned.Index || (row.Opcode=54 && row.Operands=constructionOperands)) && row.CallTarget.IsNone && row.PhiIncoming.IsEmpty && row.BranchCondition.IsNone)
+                            "Region async implementation address escapes its returned pair."
+                allowedAddressRows.Add(factory.Symbol,row.Index) |> ignore
+        let! constructed=image.Functions |> List.collect(fun fn -> fn.Instructions |> List.choose(fun row -> if row.Callee=Some receipt.Factory then Some(fn,row) else None))
+                         |> only "Region async factory has an unaccounted invocation."
+        let actualCaller,construction=constructed
+        do! require (actualCaller.Symbol=caller.Symbol && construction.CallTarget=Some(EnvironmentLLVM.Global receipt.Factory)) "Region async factory changed its caller."
+        let! backing=caller.Instructions |> List.filter(fun row -> row.Opcode=26) |> List.tryItem receipt.EnvironmentAllocation
+                     |> need "Region async factory lost its source-backed environment allocation."
+        do! require (backing.Operands=[EnvironmentLLVM.Integer(64,int64 receipt.EnvironmentBytes)] && backing.Alignment=receipt.EnvironmentAlignment &&
+                     backing.MemoryType |> Option.bind _.IntegerBits=Some 8 && backing.AddressSpace=Some 0u)
+                    "Region async factory changed its environment allocation geometry."
+        let environment=EnvironmentLLVM.Computed backing.Index
+        let expectedEnvironment=[environment;environment;EnvironmentLLVM.Integer(64,0L);EnvironmentLLVM.Integer(64,int64 receipt.EnvironmentBytes);EnvironmentLLVM.Integer(64,1L)]
+        do! require (construction.Operands.Length>=5 && List.take 5 construction.Operands=expectedEnvironment &&
+                     signature (factory.Parameters |> List.map _.Spelling) factory.Result.Spelling construction && factory.CallingConvention=0u && not factory.Variadic)
+                    "Region async factory changed its exact environment instance or call signature."
+        let factoryAddress=EnvironmentLLVM.Global receipt.Factory
+        for fn in image.Functions do
+            for row in fn.Instructions do
+                let uses=row.Operands @ Option.toList row.BranchCondition @ (row.PhiIncoming |> List.map _.Value)
+                do! require (not(uses |> List.exists(containsOperand factoryAddress)) &&
+                             (row.CallTarget |> Option.forall(fun target ->
+                                 not(containsOperand factoryAddress target) ||
+                                 (fn.Symbol=caller.Symbol && row.Index=construction.Index && target=factoryAddress))))
+                            "Region async factory address has an unaccounted use."
+        let root=EnvironmentLLVM.Computed construction.Index
+        let target=EnvironmentLLVM.Extract(root,[0])
+        let arguments=descriptorFields |> List.map(fun fields -> EnvironmentLLVM.Extract(root,1::fields))
+        let! activation=caller.Instructions |> List.filter(fun row -> row.CallTarget=Some target) |> only "Region async returned code lacks its exact activation."
+        let parameterTypes=["ptr";"ptr";"i64";"i64";"i64"]
+        let resultType=sprintf "i%d" receipt.ResultBits
+        do! require (activation.Operands=arguments && signature parameterTypes resultType activation &&
+                     implementation.Parameters |> List.map _.Spelling=parameterTypes && implementation.Result.Spelling=resultType &&
+                     implementation.CallingConvention=0u && not implementation.Variadic)
+                    "Region async activation changed its signature or environment projections."
+        let! _,_,dominators=observedDominators caller
+        do! require (if backing.Block=construction.Block then backing.Index<construction.Index else dominators[construction.Block].Contains backing.Block)
+                    "Region async factory precedes its backing allocation."
+        do! require (if construction.Block=activation.Block then construction.Index<activation.Index else dominators[activation.Block].Contains construction.Block)
+                    "Region async activation precedes its factory result."
+        let uses=caller.Instructions |> List.filter(fun row ->
+            (row.Operands @ Option.toList row.CallTarget @ Option.toList row.BranchCondition @ (row.PhiIncoming |> List.map _.Value)) |> List.exists(containsOperand root))
+        do! require (uses.Length=7 && uses |> List.forall(fun row -> row.Index=activation.Index || (row.Opcode=53 && row.Operands=[root] && row.CallTarget.IsNone && row.PhiIncoming.IsEmpty && row.BranchCondition.IsNone)))
+                    "Region async returned pair escapes its complete extraction/activation inventory."
+        do! require (not(List.contains receipt.Factory image.GlobalReferences)) "Region async factory address escaped to global storage."
+        asyncCalls.Add((caller.Symbol,receipt.Implementation),(caller,activation))
+    let directCalls=image.Functions |> List.collect(fun fn -> fn.Instructions |> List.choose(fun row ->
         row.Callee |> Option.filter owners.Contains |> Option.map(fun callee -> (fn.Symbol,callee),(fn,row))))
-    do! require (calls |> List.map fst |> List.countBy id |> Map.ofList=plan.Calls) "Region helper invocation inventory changed in the linker input."
+    do! require (directCalls |> List.map fst |> List.countBy id |> Map.ofList=plan.Calls) "Region helper invocation inventory changed in the linker input."
+    let calls=directCalls @ List.ofSeq asyncCalls
     for _,(fn,call) in calls do
         let rec reaches seen block =
             if block=call.Block then true
@@ -3477,8 +3812,79 @@ let verifyRegionBitcode path (plan:RegionPlan) = result {
         | EnvironmentLLVM.Aggregate values | EnvironmentLLVM.Expression(_,values) -> List.exists referencesOwner values
         | _ -> false
     do! require (not(image.GlobalReferences |> List.exists owners.Contains) &&
-                 not(image.Functions |> List.collect _.Instructions |> List.collect _.Operands |> List.exists referencesOwner))
+                 not(image.Functions |> List.exists(fun fn -> fn.Instructions |> List.exists(fun row ->
+                     not(allowedAddressRows.Contains(fn.Symbol,row.Index)) &&
+                     ((row.Operands @ Option.toList row.BranchCondition @ (row.PhiIncoming |> List.map _.Value)) |> List.exists referencesOwner)))))
             "Region helper acquired an unaccounted address use."
+    for fn in image.Functions do
+        for row in fn.Instructions do
+            if row.CallTarget |> Option.exists referencesOwner then
+                do! require (directCalls |> List.exists(fun ((_,target),(caller,call)) -> caller.Symbol=fn.Symbol && call.Index=row.Index && row.CallTarget=Some(EnvironmentLLVM.Global target)))
+                            "Region helper acquired an unaccounted indirect call target."
+    let descriptorLoads=System.Collections.Generic.Dictionary<string*int,EnvironmentLLVM.Operand>()
+    let descriptorType="{ ptr, ptr, i64, [1 x i64], [1 x i64] }"
+    for (symbol,ordinal),slots in plan.FrameSlots |> List.groupBy(fun slot -> slot.Function,slot.Allocation) do
+        let! fn=functions.TryFind symbol |> need "Region descriptor frame owner disappeared."
+        let! allocation=fn.Instructions |> List.filter(fun row -> row.Opcode=26) |> List.tryItem ordinal |> need "Region descriptor frame allocation disappeared."
+        let first=slots.Head
+        do! require (allocation.Operands=[EnvironmentLLVM.Integer(64,int64 first.Capacity)] && allocation.Alignment=first.Alignment &&
+                     allocation.MemoryType |> Option.bind _.IntegerBits=Some 8 && allocation.AddressSpace=Some 0u)
+                    "Region descriptor frame changed its allocation geometry."
+        let root=EnvironmentLLVM.Computed allocation.Index
+        let rec address depth operand =
+            if depth>32 then None
+            elif operand=root then Some 0L
+            else
+                match operand with
+                | EnvironmentLLVM.Computed id ->
+                    fn.Instructions |> List.tryFind(fun row -> row.Index=id) |> Option.bind(fun row ->
+                        match row.Opcode,row.Operands,row.MemoryType |> Option.bind _.IntegerBits with
+                        | 29,[baseValue;EnvironmentLLVM.Integer(_,offset)],Some 8 -> address (depth+1) baseValue |> Option.map((+) offset)
+                        | _ -> None)
+                | _ -> None
+        let! _,_,dominators=observedDominators fn
+        let dominates (before:EnvironmentLLVM.Instruction) (after:EnvironmentLLVM.Instruction)=
+            if before.Block=after.Block then before.Index<after.Index else dominators[after.Block].Contains before.Block
+        // The local frame address may only form exact byte GEPs and be used as a
+        // memory address. In particular no call, store-value or return can alias it.
+        for row in fn.Instructions do
+            let operands=row.Operands @ Option.toList row.CallTarget @ Option.toList row.BranchCondition @ (row.PhiIncoming |> List.map _.Value)
+            if operands |> List.exists(fun operand -> (address 0 operand).IsSome || containsOperand root operand) then
+                let admitted =
+                    match row.Opcode,row.Operands with
+                    | 29,[baseValue;EnvironmentLLVM.Integer(_,offset)] ->
+                        (address 0 baseValue |> Option.exists(fun start -> start+offset>=0L && start+offset<int64 first.Capacity)) &&
+                        row.MemoryType |> Option.bind _.IntegerBits=Some 8
+                    | 27,[pointer] -> (address 0 pointer).IsSome
+                    | 28,[value;pointer] -> (address 0 pointer).IsSome && (address 0 value).IsNone && not(containsOperand root value)
+                    | _ -> false
+                do! require admitted "Region descriptor frame address escaped its closed memory inventory."
+        for slot in slots do
+            let atSlot pointer=address 0 pointer=Some(int64 slot.Offset)
+            let loads=fn.Instructions |> List.filter(fun row -> row.Opcode=27 && (match row.Operands with [pointer] -> atSlot pointer | _ -> false))
+            let stores=fn.Instructions |> List.filter(fun row -> row.Opcode=28 && (match row.Operands with [_;pointer] -> atSlot pointer | _ -> false))
+            do! require (loads.Length=slot.Reads && stores.Length=slot.Writes && stores.Length=1 && not loads.IsEmpty)
+                        "Region descriptor slot changed its complete read/write inventory."
+            let store=stores.Head
+            for row in loads @ stores do
+                do! require (row.Alignment=1 && row.MemoryType |> Option.exists(fun ty -> ty.Spelling=descriptorType)) "Region descriptor access changed its type or alignment."
+            for load in loads do
+                do! require (dominates store load) "Region descriptor reload precedes its unique store."
+                descriptorLoads.Add((symbol,load.Index),store.Operands[0])
+            for row in fn.Instructions |> List.filter(fun row -> row.Opcode=28 && row.Index<>store.Index) do
+                match row.Operands with
+                | [_;pointer] ->
+                    match address 0 pointer with
+                    | Some offset ->
+                        let! bytes = row.MemoryType |> Option.bind(fun ty ->
+                            match ty.IntegerBits,ty.Spelling with
+                            | Some bits,_ when bits>0 -> Some(int64((bits+7)/8))
+                            | _,"ptr" -> Some 8L
+                            | _,actual when actual=descriptorType -> Some 40L
+                            | _ -> None) |> need "Region frame write has an unaccounted native extent."
+                        do! require (offset+bytes<=int64 slot.Offset || offset>=int64 slot.Offset+40L) "Region descriptor slot has an overlapping write."
+                    | None -> ()
+                | _ -> ()
     let rec constant depth (frames:(EnvironmentLLVM.Function*EnvironmentLLVM.Operand list) list) (fn:EnvironmentLLVM.Function) operand indices =
         if depth>32 then None else
         let next operand indices=constant (depth+1) frames fn operand indices
@@ -3521,6 +3927,7 @@ let verifyRegionBitcode path (plan:RegionPlan) = result {
         | EnvironmentLLVM.Computed id,_ ->
             match allocations.TryGetValue((fn.Symbol,id)) with
             | true,site when indices.IsEmpty -> Set.singleton(site,Some 0L)
+            | _ when descriptorLoads.ContainsKey((fn.Symbol,id)) -> next descriptorLoads[(fn.Symbol,id)] indices
             | _ ->
                 match fn.Instructions |> List.tryFind(fun row -> row.Index=id) with
                 | Some row when row.Opcode=29 && not row.Operands.IsEmpty ->
@@ -3532,8 +3939,10 @@ let verifyRegionBitcode path (plan:RegionPlan) = result {
                         owner,(match current,offset with Some current,Some offset -> Some(current+offset) | _ -> None))
                 | Some row when row.Opcode=41 || row.Opcode=40 || row.Opcode=39 -> row.Operands |> List.tryHead |> Option.map(fun value -> next value indices) |> Option.defaultValue Set.empty
                 | Some row when row.Opcode=44 -> row.PhiIncoming |> List.map(fun incoming -> next incoming.Value indices) |> alternatives
-                | Some row when row.Callee.IsSome ->
-                    match row.Callee |> Option.bind functions.TryFind with
+                | Some row when row.CallTarget.IsSome ->
+                    let callee=asyncCalls |> Seq.tryPick(fun ((_,target),(caller,call)) -> if caller.Symbol=fn.Symbol && call.Index=row.Index then Some target else None)
+                               |> Option.orElse row.Callee
+                    match callee |> Option.bind functions.TryFind with
                     | Some callee -> callee.Instructions |> List.filter(fun row -> row.Opcode=1) |> List.collect _.Operands |> List.map(fun value -> locations (depth+1) ((fn,row.Operands)::frames) callee value indices) |> alternatives
                     | None when row.Bits=0 -> row.Operands |> List.map(fun operand -> next operand indices) |> Set.unionMany |> Set.map(fun (owner,_) -> owner,None)
                     | None -> Set.empty
@@ -3723,6 +4132,8 @@ let prepareStackEnvironments (input: BackEndInput) (closedEnvironment: Plan opti
                             | SettledSlot.Char | SettledSlot.Unit -> return TInt(IntWidth 32), 4
                             | SettledSlot.Real 32 -> return TFloat F32, 4
                             | SettledSlot.Real 64 -> return TFloat F64, 8
+                            | SettledSlot.CHandle(identity, bits, alignment) when bits = pointerBytes * 8 && alignment > 0 ->
+                                return TOpaqueHandle(identity, bits, alignment), pointerBytes
                             | SettledSlot.Pointer 1 -> return TIndex, pointerBytes
                             | _ -> return! refuse "Stack environment scalar slot has unsupported settled representation."
                         }
@@ -12942,10 +13353,16 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
             let hasAbsenceCalls =
                 boundary.Calls.Values
                 |> Seq.exists (fun call -> call.Arguments |> List.exists (fun arg -> arg.BufferAbsence.IsSome))
+            let borrowedHandleSites =
+                boundary.Calls.Values |> Seq.choose (fun call ->
+                    if call.Resource.IsNone && call.Entry.IsNone &&
+                       (boundary.Imports.TryFind call.Import |> Option.exists (BoundaryAbi.importCarriesNonSharedResourceHandle graph))
+                    then Some call.Site else None) |> Set.ofSeq
             if boundary.ReadOnlyBufferUses.IsEmpty && boundary.BorrowedResultViewUses.IsEmpty && not hasAbsenceCalls
-               && boundary.SharedBufferPlacements.IsEmpty && boundary.SharedBufferViewUses.IsEmpty then
+               && boundary.SharedBufferPlacements.IsEmpty && boundary.SharedBufferViewUses.IsEmpty && borrowedHandleSites.IsEmpty then
                 return None
             else
+                let borrowedReadMemory = ResizeArray<MemRefOp>()
                 let definitions =
                     catalog.Units
                     |> List.collect _.Definitions
@@ -12979,6 +13396,7 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
 
                 let expectedSites =
                     Set.unionMany [
+                        borrowedHandleSites
                         boundary.ReadOnlyBufferUses.Keys |> Seq.map fst |> Set.ofSeq
                         boundary.BorrowedResultViewUses.Keys |> Set.ofSeq
                         boundary.Calls.Values
@@ -13204,6 +13622,36 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
                                     return! Error "Environment artifact correspondence: Companion-call borrowed result view formation requires source-published placement."
                                 let! scopeInfo = claimByNode bvUse.ScopeProof "Borrowed result view lacks its current scope claim."
                                 claims.Add(scopeInfo.Id, scopeInfo)
+                                // Optional borrowed results keep the foreign scope
+                                // receipt through their exact tag/payload subjects.
+                                let rec recordedRead seen subject =
+                                    if List.contains subject bvUse.Reads then true
+                                    elif Set.contains subject seen then false
+                                    else
+                                        match graph.Nodes.TryFind subject with
+                                        | Some { Kind = SemanticKind.TypeAnnotation(inner, _); Children = [child]; Type = ty; IsReachable = true } when inner = child ->
+                                            match graph.Nodes.TryFind inner with
+                                            | Some value when value.IsReachable && value.Type = ty -> recordedRead (Set.add subject seen) inner
+                                            | _ -> false
+                                        | _ -> false
+                                for node in graph.Nodes.Values do
+                                    let subject =
+                                        match node.Kind with
+                                        | SemanticKind.CaseElimination(subject, _) | SemanticKind.DUGetTag(subject, _)
+                                        | SemanticKind.DUEliminate(subject, _, _, _) -> Some subject
+                                        | _ -> None
+                                    match subject with
+                                    | Some subject when node.IsReachable && recordedRead Set.empty subject ->
+                                        let matching = catalog.Emissions |> List.filter (fun row -> row.Occurrence.Focus.Id = node.Id)
+                                        if not matching.IsEmpty then
+                                            let! emitted = catalog.Emissions |> List.filter (fun row -> row.Occurrence.Focus.Id = subject)
+                                                           |> only "Borrowed union read has no unique subject occurrence."
+                                            do! Alex.Correspondence.validateOccurrence catalog.Scope emitted.Occurrence
+                                            let! actual = match emitted.Result with Alex.Traversal.TransferTypes.TRValue value -> Ok value | _ -> Error "Borrowed union read has no value subject."
+                                            do! require (results = [actual]) "Borrowed union read changed its actual foreign result instance."
+                                            let! reads = unionReadMemory input node.Id subject
+                                            for read in reads do borrowedReadMemory.Add read
+                                    | _ -> ()
                                 return Some scopeInfo.Id, true
                             }
                         | _ -> Ok (None, false)
@@ -13436,7 +13884,7 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
                           AbsenceClaims = List.ofSeq absenceClaims
                           SharedBufferClaims = Map.ofList sharedPlacementClaims
                           PlacementByteOrders = placementByteOrders
-                          Memory = ownedMemory
+                          Memory = ownedMemory @ List.ofSeq borrowedReadMemory
                           Sites = Set.ofList ownedMemorySites }
     }
 

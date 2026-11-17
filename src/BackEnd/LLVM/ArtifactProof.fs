@@ -578,10 +578,11 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let! arrays =
             if snapshot.IsSome || checkedText.IsSome || writableBuffer.IsSome then Ok ArrayStorageArtifacts.empty
             else ArrayStorageArtifacts.prepare input
-        let! regions = EnvironmentArtifacts.prepareRegions arrays.Sites input
+        let! regions = EnvironmentArtifacts.prepareRegions arrays.Sites asyncPlan stackEnvironments input
+        let! readOnlyViewSites, readOnlyViewMemory = ArrayStorageArtifacts.prepareReadOnlyViews input
         let snapshotSites = snapshot |> Option.map EnvironmentArtifacts.snapshotSites |> Option.defaultValue Set.empty
         let memorySites =
-            [snapshotSites; arrays.Sites
+            [snapshotSites; arrays.Sites; readOnlyViewSites
              regions |> Option.map _.Sites |> Option.defaultValue Set.empty
              asyncPlan |> Option.map EnvironmentArtifacts.asyncSites |> Option.defaultValue Set.empty
              memory.Operations |> Map.toSeq |> Seq.choose (fun (site,operation) -> match operation with MemoryWitnessOperation.LocalScalar _ -> Some site | _ -> None) |> Set.ofSeq
@@ -614,6 +615,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             let unsupported=
                 match operation with
                 | MemoryWitnessOperation.Region _ -> Some "source region storage and copy"
+                | MemoryWitnessOperation.ReadOnlyArrayView _ -> Some "read-only array descriptor conversion"
                 | MemoryWitnessOperation.BufferExtent _ -> None
                 | MemoryWitnessOperation.LocalScalar _ -> None
                 | MemoryWitnessOperation.ArrayExtent _ -> Some "array extent"
@@ -826,6 +828,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         stackCallableCellMem |> List.iter expectedMemory.Add
         scalars |> List.collect _.Memory |> List.iter expectedMemory.Add
         arrays.Memory |> List.iter expectedMemory.Add
+        readOnlyViewMemory |> List.iter expectedMemory.Add
         regions |> Option.iter (fun plan -> plan.Memory |> List.iter expectedMemory.Add)
         locals |> List.collect _.Memory |> List.iter expectedMemory.Add
         snapshot |> Option.iter (EnvironmentArtifacts.snapshotMemory >> List.iter expectedMemory.Add)
@@ -925,6 +928,12 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                             return (info,built)::claims,solver,named
                         | None -> return claims,solver,named
                     }
+                if (match info.Body with ObligationBody.BorrowedResultViewScope _ -> true | _ -> false) then
+                    let foreign = boundaryBuffers |> Option.exists (fun plan -> (EnvironmentArtifacts.boundaryBufferClaims plan).TryFind info.Id = Some info)
+                    let suspended = asyncPlan |> Option.exists (fun plan -> (EnvironmentArtifacts.asyncClaims plan).TryFind info.Id = Some info)
+                    do! require (foreign <> suspended) "Borrowed scope claim requires exactly one current foreign-view or async-retention account."
+                    return claims,info::solver,named
+                else
                 if ArrayStorageArtifacts.objects arrays |> List.exists (fun array -> List.contains info array.Claims) then return claims,info::solver,named else
                 if locals |> List.exists (fun cell -> List.contains info cell.Claims) then return claims,info::solver,named else
                 if stackEnvironments |> Option.exists (fun plan -> (EnvironmentArtifacts.stackEnvironmentClaims plan).TryFind info.Id = Some info) then return claims,info::solver,named else
@@ -1003,9 +1012,10 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                         row.OptionalConversion = Some(0, info.Id)))
                             "Optional absence source-plan anchor has no exact current typed absence row"
                     return claims,info::solver,named
+                | ObligationBody.BorrowedResultViewScope _ ->
+                    return! Error "Borrowed scope claim bypassed its exclusive ownership dispatch."
                 | ObligationBody.ZeroCopyBufferExtent _
                 | ObligationBody.BufferRetentionDomination _
-                | ObligationBody.BorrowedResultViewScope _
                 | ObligationBody.BufferAbsenceArgumentConversion _ ->
                     do! require (boundaryBuffers |> Option.exists (fun plan -> (EnvironmentArtifacts.boundaryBufferClaims plan).TryFind info.Id = Some info))
                             (sprintf "Boundary buffer source-plan anchor '%s' (%s) has no exact current boundary buffer account" info.Id info.Source)
