@@ -1459,6 +1459,7 @@ let private renderOperations pointer moduleName indexWidthAgreement mmioOperatio
                 | OptionalEntryCall _ -> return! resourceOperation operation
                 | BoundaryBufferCall _ -> return! resourceOperation operation
                 | Utf8Validate _ | Utf8SnapshotRetire _ | EmptyBuffer _ -> return! resourceOperation operation
+                | MLIROp.MemRefOp _ -> return! resourceOperation operation
                 | MLIROp.FuncOp(BoundaryFuncDecl _) -> return! resourceOperation operation
                 | MLIROp.MmioLoad(site, resSSA, address, bits) ->
                     do! mmioOperation site bits true operation
@@ -1508,6 +1509,7 @@ let internal renderRealizedModule pointer moduleName operations : Result<string,
         (fun _ _ _ _ -> Error "Unresolved MMIO intent requires its current source access account")
         (fun operation ->
             match operation with
+            | MLIROp.MemRefOp _ -> opToString pointer operation
             | MLIROp.FuncOp(BoundaryFuncDecl(declaration, _, _)) when
                 not (declaration.Parameters |> List.exists (function _, (BoundaryScalar.WritableBytes _ | BoundaryScalar.ReadOnlyBytes _) -> true | _ -> false))
                 && not (declaration.Result |> Option.exists (function BoundaryScalar.BorrowedBytes _ -> true | _ -> false)) ->
@@ -1560,7 +1562,67 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
                     || (call.Result |> Option.exists (function BoundaryScalar.BorrowedBytes _ -> true | _ -> false))
                     || ((call.Arguments |> List.exists (fun operand -> match operand.Abi with BoundaryScalar.WritableBytes _ -> true | _ -> false))
                         && (call.Arguments |> List.exists (fun operand -> operand.OptionalEntry.IsSome))))))
-        let boundaryOperation operation =
+        let regionRows = revision.Emission.Memory.Operations.Values |> Seq.choose(function MemoryWitnessOperation.Region row -> Some row | _ -> None) |> Seq.toList
+        let regionOperation operation = result {
+            let matching = regionRows |> List.filter(fun row ->
+                match operation,row.Kind with
+                | MLIROp.MemRefOp(MemRefOp.AllocStatic(destination,_,_)),(MemoryRegionKind.Create|MemoryRegionKind.CopyOut) -> destination=Alex.Traversal.Values.value row.Site 0
+                | MLIROp.MemRefOp(MemRefOp.Dealloc(operand,_)),(MemoryRegionKind.Release|MemoryRegionKind.RetireCopy) ->
+                    row.Operand |> Option.exists(fun site -> catalog.Emissions |> List.exists(fun emission ->
+                        emission.Occurrence.Focus.Id=site && (match emission.Result with Alex.Traversal.TransferTypes.TRValue value -> value.SSA=operand | _ -> false)))
+                | _ -> false)
+            match operation,matching with
+            | ResourceImport imported,[] ->
+                let runtimes=regionRows |> List.choose _.Runtime |> List.distinct
+                if runtimes |> List.exists(fun runtime -> runtime.Acquire=imported.Identity) then
+                    return Some(sprintf "llvm.func @%s(!llvm.ptr, i64, i32, i32, i32, i64) -> !llvm.ptr" (symbolName imported.Symbol))
+                elif runtimes |> List.exists(fun runtime -> runtime.Release=imported.Identity) then
+                    return Some(sprintf "llvm.func @%s(!llvm.ptr, i64) -> i32" (symbolName imported.Symbol))
+                else return None
+            | _,[] -> return None
+            | _,[row] ->
+                let! runtime=match row.Runtime with Some value -> Ok value | None -> Error "Region realization lacks its source OS memory contract."
+                let prefix=sprintf "%%__clef_region_%d" (NodeId.value row.Site)
+                let descriptor="!llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>"
+                let constant name bits value=sprintf "%s_%s = arith.constant %d : i%d" prefix name value bits
+                let contract=runtime.Contract
+                let lines=ResizeArray<string>()
+                lines.Add(constant "bytes" 64 row.Capacity)
+                match operation with
+                | MLIROp.MemRefOp(MemRefOp.AllocStatic(destination,ty,_)) ->
+                    let! ty=typeToString source.PointerBits ty
+                    let imported=revision.Emission.Boundary.Imports[runtime.Acquire]
+                    lines.Add(constant "address" 64 contract.Address)
+                    lines.Add(sprintf "%s_hint = llvm.inttoptr %s_address : i64 to !llvm.ptr" prefix prefix)
+                    for name,bits,value in ["protection",32,contract.Protection;"flags",32,contract.Flags;"fd",32,contract.FileDescriptor;"offset",64,contract.Offset] do
+                        lines.Add(constant name bits value)
+                    lines.Add(sprintf "%s_pointer = llvm.call @%s(%s_hint, %s_bytes, %s_protection, %s_flags, %s_fd, %s_offset) : (!llvm.ptr, i64, i32, i32, i32, i64) -> !llvm.ptr" prefix (symbolName imported.Symbol) prefix prefix prefix prefix prefix prefix)
+                    lines.Add(sprintf "%s_address_result = llvm.ptrtoint %s_pointer : !llvm.ptr to i64" prefix prefix)
+                    lines.Add(constant "failure" 64 contract.FailureValue)
+                    lines.Add(sprintf "%s_valid = arith.cmpi ne, %s_address_result, %s_failure : i64" prefix prefix prefix)
+                    lines.Add(sprintf "cf.assert %s_valid, \"region allocation failed\"" prefix)
+                    lines.Add(sprintf "%s_empty = llvm.mlir.zero : %s" prefix descriptor)
+                    lines.Add(sprintf "%s_allocated = llvm.insertvalue %s_pointer, %s_empty[0] : %s" prefix prefix prefix descriptor)
+                    lines.Add(sprintf "%s_aligned = llvm.insertvalue %s_pointer, %s_allocated[1] : %s" prefix prefix prefix descriptor)
+                    lines.Add(constant "length" 64 (int64 row.Length))
+                    lines.Add(sprintf "%s_sized = llvm.insertvalue %s_length, %s_aligned[3, 0] : %s" prefix prefix prefix descriptor)
+                    lines.Add(constant "stride" 64 1L)
+                    lines.Add(sprintf "%s_complete = llvm.insertvalue %s_stride, %s_sized[4, 0] : %s" prefix prefix prefix descriptor)
+                    lines.Add(sprintf "%s = builtin.unrealized_conversion_cast %s_complete : %s to %s" (ssaToString destination) prefix descriptor ty)
+                | MLIROp.MemRefOp(MemRefOp.Dealloc(operand,ty)) ->
+                    let! ty=typeToString source.PointerBits ty
+                    let imported=revision.Emission.Boundary.Imports[runtime.Release]
+                    lines.Add(sprintf "%s_descriptor = builtin.unrealized_conversion_cast %s : %s to %s" prefix (ssaToString operand) ty descriptor)
+                    lines.Add(sprintf "%s_pointer = llvm.extractvalue %s_descriptor[0] : %s" prefix prefix descriptor)
+                    lines.Add(sprintf "%s_status = llvm.call @%s(%s_pointer, %s_bytes) : (!llvm.ptr, i64) -> i32" prefix (symbolName imported.Symbol) prefix prefix)
+                    lines.Add(constant "success" 32 contract.ReleaseSuccess)
+                    lines.Add(sprintf "%s_valid = arith.cmpi eq, %s_status, %s_success : i32" prefix prefix prefix)
+                    lines.Add(sprintf "cf.assert %s_valid, \"region release failed\"" prefix)
+                | _ -> return! Error "Region realization lost its selected memory operation."
+                return Some(String.concat "\n    " lines)
+            | _ -> return! Error "Region realization has ambiguous storage ownership."
+        }
+        let ordinaryBoundaryOperation operation =
             match operation with
             | Utf8Validate _ | Utf8SnapshotRetire _ -> utf8Renderer source operation
             | EmptyBuffer _ -> emptyBufferRenderer context source operation
@@ -1579,7 +1641,14 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
                 declaration.Parameters |> List.exists (function _, BoundaryScalar.WritableBytes _ -> true | _ -> false) ->
                 writableRenderer context source operation
             | MLIROp.FuncOp(BoundaryFuncDecl _) -> opToString source.PointerBits operation
+            | MLIROp.MemRefOp _ -> opToString source.PointerBits operation
             | _ -> resourceRenderer context source operation
+        let boundaryOperation operation = result {
+            let! realized=regionOperation operation
+            match realized with
+            | Some text -> return text
+            | None -> return! ordinaryBoundaryOperation operation
+        }
         let indexWidthAgreement resSSA width =
             if context.TargetPointerBits <> Some width then
                 let targetBitsDesc = match context.TargetPointerBits with Some b -> sprintf "Some %d" b | None -> "None"

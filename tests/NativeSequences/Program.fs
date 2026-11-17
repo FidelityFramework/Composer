@@ -37,7 +37,7 @@ let main args =
         | [|compiler|] when compiler <> "--sample" -> Some compiler, "15a_SequenceSemantics"
         | [|"--sample"; sample|] -> None, sample
         | [|compiler; "--sample"; sample|] -> Some compiler, sample
-        | _ -> failwith "Usage: NativeSequences.Tests [Composer executable] [--sample 15a_SequenceSemantics|15b_SequenceElements|15c_SequenceTemplateBorrows|15d_SequenceAdditive|16_SeqOperations|16a_SequenceOperations|16b_SequenceCallbacks|16c_SequenceComposition|16d_SequenceCollect|16e_SequenceSearch|16f_SequenceOptions|16g_SequenceStartup|16h_SequenceApplications|17_BasicAsync|18_AsyncAwait|19_AsyncParallel]"
+        | _ -> failwith "Usage: NativeSequences.Tests [Composer executable] [--sample 15a_SequenceSemantics|15b_SequenceElements|15c_SequenceTemplateBorrows|15d_SequenceAdditive|16_SeqOperations|16a_SequenceOperations|16b_SequenceCallbacks|16c_SequenceComposition|16d_SequenceCollect|16e_SequenceSearch|16f_SequenceOptions|16g_SequenceStartup|16h_SequenceApplications|17_BasicAsync|18_AsyncAwait|19_AsyncParallel|20_BasicRegion|21_RegionPassing|22_RegionEscape]"
     let sourceName, outputName =
         match sampleName with
         | "15a_SequenceSemantics" -> "SequenceSemantics", "sequence-semantics"
@@ -56,6 +56,9 @@ let main args =
         | "17_BasicAsync" -> "BasicAsync", "basic-async"
         | "18_AsyncAwait" -> "AsyncAwait", "async-await"
         | "19_AsyncParallel" -> "AsyncParallel", "async-parallel"
+        | "20_BasicRegion" -> "BasicRegion", "basic-region"
+        | "21_RegionPassing" -> "RegionPassing", "region-passing"
+        | "22_RegionEscape" -> "RegionEscape", "region-escape"
         | other -> failwithf "Unknown native sample: %s" other
     let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
     let compiler =
@@ -94,7 +97,8 @@ let main args =
         let compiled = Tests.Process.run compiler ["compile"; projectPath; "-k"; "--no-color"] 600000 (Some (Path.Combine(work, "compile.log")))
         compileExit <- compiled.ExitCode
         if compileExit <> 0 then failwithf "Native sample compilation failed (%d)" compileExit
-        let mlir = Path.Combine(work, "targets/intermediates/07_output.mlir")
+        let layer = if ["20_BasicRegion";"21_RegionPassing";"22_RegionEscape"] |> List.contains sampleName then "07_output.runtime.mlir" else "07_output.mlir"
+        let mlir = Path.Combine(work, "targets/intermediates", layer)
         if not (File.Exists mlir) then failwith "Successful compilation omitted retained MLIR"
         let verified = Tests.Process.run "mlir-opt" [mlir; "--verify-each"; "-o"; Path.Combine(work, "verified.mlir")] 60000 (Some (Path.Combine(work, "verify.log")))
         verifyExit <- verified.ExitCode

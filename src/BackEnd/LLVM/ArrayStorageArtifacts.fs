@@ -186,6 +186,9 @@ let prepare (input: BackEndInput) : Result<Plan, string> =
                 return! arrays |> List.tryFind (fun array -> array.Source.Site = origin) |> needOption "Array source object is absent"
             }
         let expected = ResizeArray<MemRefOp>()
+        // Region correspondence separately checks accesses through region views
+        // and function parameters. This owner retains literal-backed objects.
+        let regionViews = rows.Values |> Seq.exists(function MemoryWitnessOperation.Region _ -> true | _ -> false)
         let bounds = ResizeArray<bigint * bigint * int>()
         let dynamicBounds = ResizeArray<int>()
         let sites = ResizeArray<NodeId>()
@@ -213,7 +216,7 @@ let prepare (input: BackEndInput) : Result<Plan, string> =
         for KeyValue(site, operation) in rows do
             let v = Alex.Traversal.Values.value site
             match operation with
-            | MemoryWitnessOperation.ArrayExtent row ->
+            | MemoryWitnessOperation.ArrayExtent row when not regionViews || Result.isOk(source row.Source) ->
                 let! array = source row.Source
                 let! buffer = value row.Source
                 let! resultVal = value site
@@ -225,7 +228,7 @@ let prepare (input: BackEndInput) : Result<Plan, string> =
                 let! carrierTy = Alex.CodeGeneration.TypeMapping.scalarCarrierType row.Result
                 do! exact (IndexOp(IndexOp.IndexCastU(resultVal.SSA,v 1,TIndex,carrierTy)))
                 sites.Add site
-            | MemoryWitnessOperation.ArrayAccess row ->
+            | MemoryWitnessOperation.ArrayAccess row when not regionViews || Result.isOk(source row.Buffer) ->
                 let! array = source row.Buffer
                 let! buffer = value row.Buffer
                 let! index = value row.Bounds.Index

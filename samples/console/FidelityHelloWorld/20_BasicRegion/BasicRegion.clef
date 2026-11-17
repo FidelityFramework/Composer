@@ -1,0 +1,29 @@
+module BasicRegionSample
+
+let writeDigit value = Console.write (Format.int value)
+
+let processInRegion () =
+    let region = Region.create 4
+    let buffer = Region.alloc<int> region 100
+    for i in 0..99 do
+        buffer.[i] <- i * i
+    let mutable sum = 0
+    for i in 0..99 do
+        let value = buffer.[i]
+        if value >= 0 && value <= 9801 && sum >= 0 && sum <= 980100 then
+            sum <- sum + value
+    sum
+
+[<EntryPoint>]
+let main _ =
+    Console.writeln "=== Basic Region Test ==="
+    let result = processInRegion ()
+    Console.write "Sum of squares 0-99: "
+    writeDigit (result / 100000)
+    writeDigit ((result / 10000) % 10)
+    writeDigit ((result / 1000) % 10)
+    writeDigit ((result / 100) % 10)
+    writeDigit ((result / 10) % 10)
+    writeDigit (result % 10)
+    Console.writeln ""
+    0

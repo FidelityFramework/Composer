@@ -1,0 +1,15 @@
+[package]
+name = "BasicRegion"
+version = "0.1.0"
+
+[compilation]
+target = "cpu"
+memory_model = "arena"
+
+[dependencies]
+platform = { path = "../../../../../Fidelity.Platform/Environments/Linux/x86_64/Fidelity.Platform.CompilerSurface.fidproj" }
+
+[build]
+sources = ["BasicRegion.clef"]
+output = "basic-region"
+output_kind = "console"

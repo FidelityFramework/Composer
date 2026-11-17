@@ -1,0 +1,39 @@
+module RegionPassingSample
+
+let writeValue value =
+    if value >= 0 && value <= 20 then Console.write (Format.int value)
+    else Console.write "invalid"
+
+let allocateAndFill (r: Region) (size: int) (value: int) =
+    let buffer = Region.alloc<int> r size
+    for i in 0..(size - 1) do
+        buffer.[i] <- value
+    buffer
+
+let doubleValues (r: Region) (input: int array) (len: int) =
+    let output = Region.alloc<int> r len
+    for i in 0..(len - 1) do
+        let value = input.[i]
+        if value >= 0 && value <= 100 then
+            output.[i] <- value * 2
+        else
+            output.[i] <- 0
+    output
+
+[<EntryPoint>]
+let main _ =
+    Console.writeln "=== Region Passing Test ==="
+    let region = Region.create 4
+    let data = allocateAndFill region 5 10
+    Console.write "Initial:"
+    for i in 0..4 do
+        Console.write " "
+        writeValue data.[i]
+    Console.writeln ""
+    let doubled = doubleValues region data 5
+    Console.write "Doubled:"
+    for i in 0..4 do
+        Console.write " "
+        writeValue doubled.[i]
+    Console.writeln ""
+    0

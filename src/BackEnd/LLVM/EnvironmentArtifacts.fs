@@ -3098,10 +3098,14 @@ let prepareAsync (input: BackEndInput) : Result<AsyncPlan option, RealizationErr
         let sites=ResizeArray<NodeId>()
         let! joins = codata.AsyncOrchestrations.Values |> Seq.toList |> mapList(fun row ->
             result {
-                do! require (row.Mode=AsyncOrchestrationMode.Parallel && row.WorkDependencies.IsEmpty
+                let dependencies =
+                    match row.Mode with
+                    | AsyncOrchestrationMode.Parallel -> []
+                    | AsyncOrchestrationMode.Sequential -> List.pairwise row.Children
+                do! require (row.WorkDependencies=dependencies
                              && row.Children.Length=row.ResultCapacity && row.ResultCapacity>0
                              && row.ResultOrdering=(row.Children |> List.mapi(fun ordinal child -> ordinal,child)))
-                        "Async parallel requires the exact independent child and ordered result account."
+                        "Async orchestration requires its exact mode-specific dependencies and ordered result account."
                 let! _ = claim row.SynchronizationObligations
                 let! allocation =
                     match graph.Emission.Memory.Operations.TryFind row.ResultStorage with
@@ -3207,11 +3211,14 @@ let prepareAsync (input: BackEndInput) : Result<AsyncPlan option, RealizationErr
                 let! owner = input.Operations |> List.choose(function
                     | MLIROp.FuncOp(FuncDef(name,_,_,body,_)) when children |> List.forall(fun child -> List.contains child.Call body && List.contains child.Delivery body) -> Some name
                     | _ -> None) |> only "Async join calls and deliveries do not belong to one explicit function body."
-                return ({Site=row.Site;Function=owner;Children=children}:Lowering.AsyncJoin)
+                return
+                    match row.Mode with
+                    | AsyncOrchestrationMode.Parallel -> Some({Site=row.Site;Function=owner;Children=children}:Lowering.AsyncJoin)
+                    | AsyncOrchestrationMode.Sequential -> None
             })
         let byId = claims |> Seq.map (fun info -> info.Id, info) |> Map.ofSeq
         do! require (byId.Count = claims.Count) "Async control shares a required obligation identity."
-        return Some { Claims=byId;Sites=Set.ofSeq sites;Memory=List.ofSeq memory;Joins=joins }
+        return Some { Claims=byId;Sites=Set.ofSeq sites;Memory=List.ofSeq memory;Joins=List.choose id joins }
     }
 
 /// Observe all launches before the blocking join, and one await of the actual
@@ -3240,6 +3247,360 @@ let verifyAsyncScheduling (plan:AsyncPlan) (image:EnvironmentLLVM.Image) =
             op.Callee |> Option.forall(fun name -> not(name.StartsWith("llvm.coro.",System.StringComparison.Ordinal))))))
                 "Async linker input retains an unlowered coroutine intrinsic."
     }
+
+type RegionNativeSite = { Row:MemoryRegionWitness; Function:string; Position:int; SourceRegion:NodeId option; SourceOffset:int64 option }
+
+type RegionPlan = {
+    Rows: MemoryRegionWitness list
+    Sites: Set<NodeId>
+    Memory: MemRefOp list
+    Claims: Map<string, ObligationInfo>
+    Native: RegionNativeSite list
+    Calls: Map<string * string, int>
+}
+
+/// Bind the exact source-selected reservations, copies and guarded accesses to
+/// their typed operations before the LLVM leg realizes OS allocation calls.
+let prepareRegions (claimed: Set<NodeId>) (input: BackEndInput) = result {
+    let! catalog=input.Catalog |> need "Region storage lacks its current source catalog."
+    let graph=Alex.Correspondence.graph catalog.Scope
+    let memory=graph.Emission.Memory
+    let rows=memory.Operations.Values |> Seq.choose(function MemoryWitnessOperation.Region row -> Some row | _ -> None) |> Seq.toList
+    if rows.IsEmpty then return None else
+    let flat=input.Operations |> List.collect(Catalog.flatten >> Seq.toList)
+    let exact operation = require (flat |> List.filter((=) operation) |> List.length=1) "Region storage lost an exact typed operation."
+    let ordered before after =
+        require (flat |> List.exists(function
+            | MLIROp.FuncOp(FuncDef(_,_,_,body,_)) | MLIROp.NoUnwindFunction(FuncDef(_,_,_,body,_)) -> dominatesInSeq body before after
+            | _ -> false)) "Region memory lost its source guard, copy or storage ordering."
+    let value site =
+        catalog.Emissions |> List.filter(fun row -> row.Occurrence.Focus.Id=site)
+        |> List.choose(fun row -> match row.Result with Alex.Traversal.TransferTypes.TRValue value -> Some value | _ -> None)
+        |> List.distinct |> only "Region storage operand has no unique witnessed value."
+    let scalar slot=SettledScalar.tryType slot |> need "Region storage lacks its settled scalar element."
+    let expected=ResizeArray<MemRefOp>()
+    let sites=ResizeArray<NodeId>()
+    let claims=ResizeArray<ObligationInfo>()
+    let native=ResizeArray<RegionNativeSite>()
+    let locate (row:MemoryRegionWitness) operation = result {
+        let! owner = flat |> List.choose(function
+            | MLIROp.FuncOp(FuncDef(symbol,_,_,body,_))
+            | MLIROp.NoUnwindFunction(FuncDef(symbol,_,_,body,_)) ->
+                OperationStructure.flatten body |> List.tryFindIndex((=) operation) |> Option.map(fun position -> symbol,position)
+            | _ -> None) |> only "Region operation lacks a unique owning function."
+        let copy=graph.Codata.RegionCopyEndpoints.TryFind row.Site
+        let! sourceOffset =
+            match copy with
+            | None -> Ok None
+            | Some copy ->
+                match memory.Operations.TryFind copy.EscapingValue with
+                | Some(MemoryWitnessOperation.Region source) when source.Region=copy.SourceRegion -> Ok(Some source.Offset)
+                | _ -> Error "Region copy lacks its source reservation offset."
+        native.Add {Row=row;Function=fst owner;Position=snd owner;SourceRegion=copy |> Option.map _.SourceRegion;SourceOffset=sourceOffset}
+    }
+    let addClaim id = result {
+        let! claim=graph.CurrentClaims.TryFind id |> need "Region storage lacks a current obligation citizen."
+        do! require (List.contains claim graph.Obligations) "Region obligation is outside the source proof inventory."
+        claims.Add claim
+    }
+    let adapt site operand meet (raw:Val) = result {
+        match meet,Alex.Traversal.TransferTypes.meetFor graph site operand with
+        | None,None -> return raw
+        | Some expected,Some(actual,destination) when expected=actual ->
+            let source,target=TInt(IntWidth actual.From),TInt(IntWidth actual.To)
+            do! require (raw.Type=source) "Region access adaptation changed its input carrier."
+            let! operation =
+                match actual.Adapt with
+                | MeetKind.ExtendUnsigned -> Ok(ArithOp.ExtUI(destination,raw.SSA,source,target))
+                | MeetKind.ExtendSigned -> Ok(ArithOp.ExtSI(destination,raw.SSA,source,target))
+                | MeetKind.Truncate -> Ok(ArithOp.TruncI(destination,raw.SSA,source,target))
+                | _ -> Error "Region access uses an unsupported adaptation."
+            do! exact(MLIROp.ArithOp operation)
+            return {SSA=destination;Type=target}
+        | _ -> return! Error "Region access differs from its published adaptation."
+    }
+    for row in rows do
+        let! element=scalar row.Element
+        let v=Names.value row.Site
+        let staticType=TMemRefStatic(row.Length,element)
+        let dynamicType=TMemRef element
+        for id in row.Obligations do do! addClaim id
+        match row.Kind with
+        | MemoryRegionKind.Release | MemoryRegionKind.RetireCopy ->
+            let! operand=row.Operand |> need "Region release lacks its operand."
+            let! region=value operand
+            let expectedType=if row.Kind=MemoryRegionKind.Release then TMemRef(TInt(IntWidth 8)) else dynamicType
+            do! require (region.Type=expectedType) "Region release changed its storage carrier."
+            let operation=MemRefOp.Dealloc(region.SSA,region.Type)
+            expected.Add operation
+            do! locate row (MLIROp.MemRefOp operation)
+        | _ ->
+            match row.Kind with
+            | MemoryRegionKind.Create | MemoryRegionKind.CopyOut ->
+                if row.Kind=MemoryRegionKind.CopyOut then
+                    do! require (graph.Codata.RegionCopyEndpoints.TryFind row.Site |> Option.bind _.Returned |> Option.exists(fun life -> life.Space=row.Space && not life.Retirements.IsEmpty))
+                            "Region copyOut lacks a source-published destination residence and retirement operation."
+                let operation=MemRefOp.AllocStatic(v 0,staticType,Some row.Alignment)
+                expected.Add operation
+                do! locate row (MLIROp.MemRefOp operation)
+            | MemoryRegionKind.Allocate | MemoryRegionKind.CopyTo ->
+                let! operand=row.Operand |> need "Region view lacks its operand."
+                let! region=value operand
+                do! require (region.Type=TMemRef(TInt(IntWidth 8))) "Region view changed its byte backing."
+                do! exact(MLIROp.IndexOp(IndexOp.IndexConst(v 2,row.Offset)))
+                let view=MemRefOp.View(v 0,region.SSA,v 2,region.Type,staticType)
+                expected.Add view
+                if row.Kind=MemoryRegionKind.Allocate then do! locate row (MLIROp.MemRefOp view)
+            | MemoryRegionKind.Release | MemoryRegionKind.RetireCopy -> ()
+            match row.Source with
+            | None -> ()
+            | Some source ->
+                let! source=value source
+                do! require (source.Type=dynamicType) "Region copy changed its source element carrier."
+                expected.Add(MemRefOp.ReinterpretCast(v 3,source.SSA,0,row.Length,source.Type,staticType))
+                expected.Add(MemRefOp.Copy(v 3,v 0,staticType,staticType))
+                do! ordered (MLIROp.MemRefOp(MemRefOp.ReinterpretCast(v 3,source.SSA,0,row.Length,source.Type,staticType)))
+                            (MLIROp.MemRefOp(MemRefOp.Copy(v 3,v 0,staticType,staticType)))
+                if row.Kind=MemoryRegionKind.CopyTo then do! locate row (MLIROp.MemRefOp(MemRefOp.Copy(v 3,v 0,staticType,staticType)))
+            let! output=value row.Site
+            do! require (output.Type=dynamicType && output.SSA=v 511) "Region storage changed its result carrier."
+            expected.Add(MemRefOp.Cast(output.SSA,v 0,staticType,dynamicType))
+        sites.Add row.Site
+    for passing in graph.Codata.RegionCallPassings.Values do
+        for id in passing.Obligations do do! addClaim id
+    for KeyValue(site,operation) in memory.Operations do
+        if not(claimed.Contains site) then
+            let v=Names.value site
+            match operation with
+            | MemoryWitnessOperation.ArrayExtent row ->
+                let! buffer=value row.Source
+                let! element=scalar row.Element
+                let! output=value site
+                let! resultType=Alex.CodeGeneration.TypeMapping.scalarCarrierType row.Result
+                do! require (buffer.Type=TMemRef element && output.Type=resultType) "Region extent changed its source carrier."
+                do! exact(MLIROp.IndexOp(IndexOp.IndexConst(v 0,0L)))
+                do! exact(MLIROp.IndexOp(IndexOp.IndexCastU(output.SSA,v 1,TIndex,resultType)))
+                expected.Add(MemRefOp.Dim(v 1,buffer.SSA,v 0,buffer.Type))
+                sites.Add site
+            | MemoryWitnessOperation.ArrayAccess row ->
+                let! buffer=value row.Buffer
+                let! element=scalar row.Element
+                let! index=value row.Index
+                let! indexType=Alex.CodeGeneration.TypeMapping.scalarCarrierType row.Bounds.IndexCarrier
+                do! require (buffer.Type=TMemRef element && index.Type=indexType && row.Bounds.Buffer=row.Buffer && row.Bounds.Index=row.Index
+                             && graph.Emission.Storage.Requirements.TryFind row.Bounds.Requirement.Site=Some row.Bounds.Requirement)
+                            "Region access changed its exact source bounds or operands."
+                let! condition=value row.Bounds.Requirement.Condition
+                let guard=MLIROp.Assert(condition.SSA,row.Bounds.Requirement.Diagnostic)
+                do! exact guard
+                let cast=if row.Bounds.IndexUnsigned then IndexOp.IndexCastU(v 0,index.SSA,index.Type,TIndex) else IndexOp.IndexCastS(v 0,index.SSA,index.Type,TIndex)
+                do! exact(MLIROp.IndexOp cast)
+                match row.Value with
+                | Some stored ->
+                    let! raw=value stored
+                    let! stored=adapt site stored row.Adaptation raw
+                    do! require (stored.Type=element) "Region write changed its element carrier."
+                    let operation=MemRefOp.Store(stored.SSA,buffer.SSA,[v 0],element,buffer.Type)
+                    expected.Add operation
+                    do! ordered guard (MLIROp.MemRefOp operation)
+                | None ->
+                    let! actual=value site
+                    let! output=adapt site site row.Adaptation {SSA=v 1;Type=element}
+                    do! require (actual=output) "Region read changed its source result."
+                    let operation=MemRefOp.Load(v 1,buffer.SSA,[v 0],element,buffer.Type)
+                    expected.Add operation
+                    do! ordered guard (MLIROp.MemRefOp operation)
+                sites.Add site
+            | _ -> ()
+    for operation in expected do do! exact(MLIROp.MemRefOp operation)
+    let owners=native |> Seq.map _.Function |> Set.ofSeq
+    let calls=flat |> List.collect(function
+        | MLIROp.FuncOp(FuncDef(caller,_,_,body,_)) | MLIROp.NoUnwindFunction(FuncDef(caller,_,_,body,_)) ->
+            OperationStructure.flatten body |> List.choose(function
+                | MLIROp.FuncOp(FuncCall(_,callee,_)) when owners.Contains callee -> Some(caller,callee)
+                | _ -> None)
+        | _ -> []) |> List.countBy id |> Map.ofList
+    return Some {Rows=rows;Sites=Set.ofSeq sites;Memory=List.ofSeq expected
+                 Claims=claims |> Seq.map(fun claim -> claim.Id,claim) |> Map.ofSeq;Native=List.ofSeq native;Calls=calls}
+}
+
+/// Recheck the exact linker input: generated mapping ABI, success guards,
+/// allocation identities, copy direction/count and retirement order.
+let verifyRegionBitcode path (plan:RegionPlan) = result {
+    let! image=EnvironmentLLVM.observe path
+    let allocations=System.Collections.Generic.Dictionary<string*int,NodeId>()
+    let nativeCalls=ResizeArray<RegionNativeSite*EnvironmentLLVM.Function*EnvironmentLLVM.Instruction>()
+    let acquire kind=kind=MemoryRegionKind.Create || kind=MemoryRegionKind.CopyOut
+    let release kind=kind=MemoryRegionKind.Release || kind=MemoryRegionKind.RetireCopy
+    let functions=image.Functions |> List.map(fun fn -> fn.Symbol,fn) |> Map.ofList
+    let signature parameters resultType (instruction:EnvironmentLLVM.Instruction) =
+        instruction.CallSignature |> Option.exists(fun observed -> observed.Parameters |> List.map _.Spelling=parameters && observed.Result.Spelling=resultType && observed.CallingConvention=0u && not observed.Variadic)
+    for symbol,sites in plan.Native |> List.groupBy _.Function do
+        let! fn=functions.TryFind symbol |> need "Region owning function disappeared from the linker input."
+        for select,name in [acquire,"mmap";release,"munmap"] do
+            let expected=sites |> List.filter(fun site -> select site.Row.Kind) |> List.sortBy _.Position
+            let observed=fn.Instructions |> List.filter(fun instruction -> instruction.Callee=Some name)
+            do! require (expected.Length=observed.Length) "Region mapping call inventory differs from its source occurrences."
+            for site,instruction in List.zip expected observed do
+                let! runtime=site.Row.Runtime |> need "Region linker input has no source runtime contract."
+                let contract=runtime.Contract
+                let integer bits value=EnvironmentLLVM.Integer(bits,value)
+                do! require (instruction.CallTarget=Some(EnvironmentLLVM.Global name)) "Region mapping call target changed."
+                if select MemoryRegionKind.Create then
+                    do! require (signature ["ptr";"i64";"i32";"i32";"i32";"i64"] "ptr" instruction &&
+                                 instruction.Operands=[EnvironmentLLVM.NullPointer;integer 64 site.Row.Capacity;integer 32 contract.Protection;integer 32 contract.Flags;integer 32 contract.FileDescriptor;integer 64 contract.Offset])
+                            "Region acquisition changed its exact generated ABI or declared arguments."
+                    allocations.Add((symbol,instruction.Index),site.Row.Site)
+                else
+                    do! require (signature ["ptr";"i64"] "i32" instruction && instruction.Operands.Length=2 && instruction.Operands[1]=integer 64 site.Row.Capacity)
+                            "Region retirement changed its generated ABI or exact byte capacity."
+                nativeCalls.Add(site,fn,instruction)
+    let mappingCalls=image.Functions |> List.collect(fun fn -> fn.Instructions |> List.filter(fun row -> row.Callee=Some "mmap" || row.Callee=Some "munmap"))
+    do! require (mappingCalls.Length=nativeCalls.Count) "The linker input contains an unaccounted region mapping call."
+    let owners=plan.Native |> List.map _.Function |> Set.ofList
+    let calls=image.Functions |> List.collect(fun fn -> fn.Instructions |> List.choose(fun row ->
+        row.Callee |> Option.filter owners.Contains |> Option.map(fun callee -> (fn.Symbol,callee),(fn,row))))
+    do! require (calls |> List.map fst |> List.countBy id |> Map.ofList=plan.Calls) "Region helper invocation inventory changed in the linker input."
+    for _,(fn,call) in calls do
+        let rec reaches seen block =
+            if block=call.Block then true
+            elif Set.contains block seen then false
+            else fn.ControlFlow |> List.tryFind(fun row -> row.Index=block)
+                 |> Option.exists(fun row -> row.Successors |> List.exists(reaches (Set.add block seen)))
+        let cyclic=fn.ControlFlow |> List.tryFind(fun row -> row.Index=call.Block)
+                   |> Option.exists(fun row -> row.Successors |> List.exists(reaches Set.empty))
+        do! require (not cyclic) "Region helper invocation moved into a repeated control-flow path."
+    let rec referencesOwner = function
+        | EnvironmentLLVM.Global symbol -> owners.Contains symbol
+        | EnvironmentLLVM.Extract(value,_) -> referencesOwner value
+        | EnvironmentLLVM.Insert(previous,value,_) -> referencesOwner previous || referencesOwner value
+        | EnvironmentLLVM.Aggregate values | EnvironmentLLVM.Expression(_,values) -> List.exists referencesOwner values
+        | _ -> false
+    do! require (not(image.GlobalReferences |> List.exists owners.Contains) &&
+                 not(image.Functions |> List.collect _.Instructions |> List.collect _.Operands |> List.exists referencesOwner))
+            "Region helper acquired an unaccounted address use."
+    let rec constant depth (frames:(EnvironmentLLVM.Function*EnvironmentLLVM.Operand list) list) (fn:EnvironmentLLVM.Function) operand indices =
+        if depth>32 then None else
+        let next operand indices=constant (depth+1) frames fn operand indices
+        match operand,indices with
+        | EnvironmentLLVM.Integer(_,value),[] -> Some value
+        | EnvironmentLLVM.Extract(value,fields),_ -> next value (fields@indices)
+        | EnvironmentLLVM.Insert(_,value,fields),_ when fields.Length<=indices.Length && List.take fields.Length indices=fields -> next value (List.skip fields.Length indices)
+        | EnvironmentLLVM.Insert(previous,_,_),_ -> next previous indices
+        | EnvironmentLLVM.Aggregate values,field::rest when field>=0 && field<values.Length -> next values[field] rest
+        | EnvironmentLLVM.Parameter ordinal,_ ->
+            match frames with
+            | (caller,actuals)::outer when ordinal<actuals.Length -> constant (depth+1) outer caller actuals[ordinal] indices
+            | _ -> None
+        | EnvironmentLLVM.Computed id,[] ->
+            match fn.Instructions |> List.tryFind(fun row -> row.Index=id) with
+            | Some row when row.Bits=64 && row.Operands.Length=2 ->
+                match next row.Operands[0] [],next row.Operands[1] [] with
+                | Some left,Some right ->
+                    match row.Opcode with 8 -> Some(left+right) | 10 -> Some(left-right) | 12 -> Some(left*right) | _ -> None
+                | _ -> None
+            | _ -> None
+        | _ -> None
+    let rec locations depth (frames:(EnvironmentLLVM.Function*EnvironmentLLVM.Operand list) list) (fn:EnvironmentLLVM.Function) operand indices =
+        if depth>32 then Set.empty else
+        let next operand indices=locations (depth+1) frames fn operand indices
+        let alternatives values =
+            let combined=Set.unionMany values
+            match List.distinct values with
+            | [_] -> combined
+            | _ -> combined |> Set.map(fun (owner,_) -> owner,None)
+        match operand,indices with
+        | EnvironmentLLVM.Extract(value,fields),_ -> next value (fields@indices)
+        | EnvironmentLLVM.Insert(previous,value,fields),_ when List.length fields<=List.length indices && List.take fields.Length indices=fields -> next value (List.skip fields.Length indices)
+        | EnvironmentLLVM.Insert(previous,_,_),_ -> next previous indices
+        | EnvironmentLLVM.Aggregate values,field::rest when field>=0 && field<values.Length -> next values[field] rest
+        | EnvironmentLLVM.Parameter ordinal,_ ->
+            match frames with
+            | (caller,actuals)::outer when ordinal<actuals.Length -> locations (depth+1) outer caller actuals[ordinal] indices
+            | _ -> Set.empty
+        | EnvironmentLLVM.Computed id,_ ->
+            match allocations.TryGetValue((fn.Symbol,id)) with
+            | true,site when indices.IsEmpty -> Set.singleton(site,Some 0L)
+            | _ ->
+                match fn.Instructions |> List.tryFind(fun row -> row.Index=id) with
+                | Some row when row.Opcode=29 && not row.Operands.IsEmpty ->
+                    let offset =
+                        match row.Operands,row.MemoryType |> Option.bind _.IntegerBits with
+                        | [_;index],Some bits when bits>0 && bits%8=0 -> constant (depth+1) frames fn index [] |> Option.map(fun index -> index*int64(bits/8))
+                        | _ -> None
+                    next row.Operands[0] indices |> Set.map(fun (owner,current) ->
+                        owner,(match current,offset with Some current,Some offset -> Some(current+offset) | _ -> None))
+                | Some row when row.Opcode=41 || row.Opcode=40 || row.Opcode=39 -> row.Operands |> List.tryHead |> Option.map(fun value -> next value indices) |> Option.defaultValue Set.empty
+                | Some row when row.Opcode=44 -> row.PhiIncoming |> List.map(fun incoming -> next incoming.Value indices) |> alternatives
+                | Some row when row.Callee.IsSome ->
+                    match row.Callee |> Option.bind functions.TryFind with
+                    | Some callee -> callee.Instructions |> List.filter(fun row -> row.Opcode=1) |> List.collect _.Operands |> List.map(fun value -> locations (depth+1) ((fn,row.Operands)::frames) callee value indices) |> alternatives
+                    | None when row.Bits=0 -> row.Operands |> List.map(fun operand -> next operand indices) |> Set.unionMany |> Set.map(fun (owner,_) -> owner,None)
+                    | None -> Set.empty
+                | Some row when row.Opcode<>27 && row.Opcode<>28 ->
+                    row.Operands |> List.map(fun operand -> next operand indices) |> Set.unionMany |> Set.map(fun (owner,_) -> owner,None)
+                | _ -> Set.empty
+        | _ -> Set.empty
+    let roots fn operand = locations 0 [] fn operand [] |> Set.map fst
+    for site,fn,instruction in nativeCalls do
+        let! _,_,dominators=observedDominators fn
+        let dominates (before:EnvironmentLLVM.Instruction) (after:EnvironmentLLVM.Instruction)=
+            if before.Block=after.Block then before.Index<after.Index else dominators[after.Block].Contains before.Block
+        let result=EnvironmentLLVM.Computed instruction.Index
+        let isResult operand =
+            if operand=result then true else
+            match operand with
+            | EnvironmentLLVM.Computed id -> fn.Instructions |> List.exists(fun row -> row.Index=id && row.Opcode=39 && row.Operands=[result])
+            | _ -> false
+        let sentinel=if acquire site.Row.Kind then -1L else 0L
+        let matchesSentinel = function EnvironmentLLVM.Integer(_,value) | EnvironmentLLVM.Address value -> value=sentinel | EnvironmentLLVM.NullPointer -> sentinel=0L | _ -> false
+        let comparisons = fn.Instructions |> List.filter(fun row ->
+            row.Opcode=42 && (row.Comparison=Some 32 || row.Comparison=Some 33) &&
+            (match row.Operands with
+             | [left;right] -> (isResult left && matchesSentinel right)||(isResult right && matchesSentinel left)
+             | _ -> false))
+        let! comparison=comparisons |> only "Region mapping result lacks its exact declared success/failure comparison."
+        let! branch=fn.Instructions |> List.filter(fun row -> row.BranchCondition=Some(EnvironmentLLVM.Computed comparison.Index)) |> only "Region mapping status is not guarded."
+        let! block=fn.ControlFlow |> List.filter(fun block -> block.Terminator=branch.Index && block.Successors.Length=2) |> only "Region mapping guard lacks two explicit successors."
+        let successWhenEqual=release site.Row.Kind
+        let trueIsSuccess=(comparison.Comparison=Some 32)=successWhenEqual
+        let success,failure=if trueIsSuccess then block.Successors[0],block.Successors[1] else block.Successors[1],block.Successors[0]
+        do! require (dominates instruction comparison && dominates comparison branch &&
+                     fn.Instructions |> List.exists(fun row -> row.Block=failure && row.Callee=Some "abort")) "Region mapping failure does not reach its declared abort guard."
+        if release site.Row.Kind then
+            let owner=if site.Row.Kind=MemoryRegionKind.RetireCopy then site.Row.CopyOwner else Some site.Row.Region
+            do! require (owner |> Option.exists(fun owner -> locations 0 [] fn instruction.Operands[0] []=Set.singleton(owner,Some 0L))) "Region retirement consumes another allocation or an interior pointer."
+            let rec reaches seen current target =
+                if current=target then true
+                elif Set.contains current seen then false
+                else
+                fn.ControlFlow |> List.tryFind(fun block -> block.Index=current)
+                |> Option.exists(fun block -> block.Successors |> List.exists(fun next -> reaches (Set.add current seen) next target))
+            for useRow in fn.Instructions do
+                if useRow.Index<>instruction.Index && (useRow.Opcode=27 || useRow.Opcode=28 || useRow.CallTarget.IsSome) &&
+                   (useRow.Operands |> List.exists(fun operand -> owner |> Option.exists(fun owner -> (roots fn operand).Contains owner))) then
+                    do! require (if useRow.Block=instruction.Block then useRow.Index<instruction.Index else not(reaches Set.empty success useRow.Block))
+                            "Region storage remains usable after its release."
+        else
+            for useRow in fn.Instructions do
+                if (useRow.Opcode=27 || useRow.Opcode=28 || useRow.CallTarget.IsSome) && useRow.Operands |> List.exists(fun operand -> (roots fn operand).Contains site.Row.Site) then
+                    do! require (dominators[useRow.Block].Contains success) "Region memory use precedes its allocation success guard."
+    for site in plan.Native |> List.filter(fun site -> site.Row.Kind=MemoryRegionKind.CopyOut || site.Row.Kind=MemoryRegionKind.CopyTo) do
+        let fn=functions[site.Function]
+        let! source=site.SourceRegion |> need "Region copy lost its source allocation identity."
+        let! sourceOffset=site.SourceOffset |> need "Region copy lost its source reservation offset."
+        let destination=if site.Row.Kind=MemoryRegionKind.CopyOut then site.Row.Site else site.Row.Region
+        let expectedBytes=int64 site.Row.Length*int64 site.Row.ElementBytes
+        let copies=fn.Instructions |> List.filter(fun row ->
+            row.Callee |> Option.exists(fun name -> name.StartsWith("llvm.memcpy.",System.StringComparison.Ordinal)) &&
+            (match row.Operands with
+             | [target;input;EnvironmentLLVM.Integer(64,bytes);EnvironmentLLVM.Integer(1,0L)] ->
+                 bytes=expectedBytes && locations 0 [] fn target []=Set.singleton(destination,Some site.Row.Offset) && locations 0 [] fn input []=Set.singleton(source,Some sourceOffset)
+             | _ -> false))
+        let! _=copies |> only "Region copy lost its exact source, destination or byte count in the linker input."
+        ()
+    return image.Sha256
+}
 
 let prepareStackEnvironments (input: BackEndInput) (closedEnvironment: Plan option) : Result<StackEnvironmentPlan option, RealizationError> =
     result {

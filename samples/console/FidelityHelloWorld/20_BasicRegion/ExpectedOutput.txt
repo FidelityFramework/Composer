@@ -1,0 +1,2 @@
+=== Basic Region Test ===
+Sum of squares 0-99: 328350

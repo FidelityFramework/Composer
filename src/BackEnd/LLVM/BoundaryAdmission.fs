@@ -196,6 +196,36 @@ let internal validateLoading (boundary: BoundaryEmissionProjection) (context: Ba
 /// integers and Boolean need explicit argument AND result extension attributes;
 /// admitting them from their signless MLIR types would lose source ABI facts.
 /// LLVM ABI attributes: https://llvm.org/docs/LangRef.html#parameter-attributes
+let regionImports (revision:Revision) =
+    revision.Emission.Memory.Operations.Values |> Seq.choose(function MemoryWitnessOperation.Region row -> row.Runtime | _ -> None)
+    |> Seq.toList |> List.distinct
+
+let isRegionImport (revision:Revision) identity =
+    regionImports revision |> List.exists(fun runtime -> runtime.Acquire=identity || runtime.Release=identity)
+
+/// A finite libc mapping realization, bound to the generated declarations.
+let validateRegionImports (revision:Revision) =
+    regionImports revision |> List.fold(fun state runtime -> state |> Result.bind(fun () ->
+        match revision.Emission.Boundary.Imports.TryFind runtime.Acquire,revision.Emission.Boundary.Imports.TryFind runtime.Release with
+        | Some acquire,Some release ->
+            let contract=runtime.Contract
+            let acquisition =
+                match acquire.Parameters |> List.map snd,acquire.Result with
+                | [BoundaryScalar.ResourceHandle(_,true);BoundaryScalar.Integer(64,false);BoundaryScalar.Integer(32,true)
+                   BoundaryScalar.Integer(32,true);BoundaryScalar.Integer(32,true);BoundaryScalar.Integer(64,true)],Some(BoundaryScalar.Integer(64,false)) -> true
+                | _ -> false
+            let retirement =
+                match release.Parameters |> List.map snd,release.Result with
+                | [BoundaryScalar.ResourceHandle(_,false);BoundaryScalar.Integer(64,false)],Some(BoundaryScalar.Integer(32,true)) -> true
+                | _ -> false
+            if not(acquisition && retirement && acquire.Library="c" && release.Library="c" && acquire.Symbol="mmap" && release.Symbol="munmap"
+                   && acquire.CallingConvention="CDecl" && release.CallingConvention="CDecl" && revision.Platform.Pointer=Ok 64
+                   && contract.Address=0L && contract.Protection=3L && contract.Flags=34L && contract.FileDescriptor= -1L && contract.Offset=0L
+                   && contract.FailureValue= -1L && contract.ReleaseSuccess=0L && contract.FailureAction="Abort") then
+                Error "Region storage requires its exact declared Linux libc private-anonymous mmap/munmap profile."
+            else Ok()
+        | _ -> Error "Region storage lost its generated mapping imports.")) (Ok())
+
 let private validatePlain (input: BackEndInput) (context: BackEndContext) =
     let resourceImports = input.Operations |> List.choose (function ResourceImport declaration -> Some declaration | _ -> None)
     let imports = input.Operations |> List.choose (function
@@ -466,6 +496,7 @@ let private validatePlain (input: BackEndInput) (context: BackEndContext) =
                 Some $"Boundary '{declaration.Symbol}' witnessed pointer dimension disagrees with the selected 64-bit ABI"
             elif declaration.CallingConvention <> "CDecl" then
                 Some $"Boundary '{declaration.Symbol}' requires an unimplemented calling convention: {declaration.CallingConvention}"
+            elif revision |> Option.exists(fun revision -> isRegionImport revision declaration.Identity) then None
             elif revision |> Option.exists (fun rev -> BoundaryAbi.isSharedBufferImport rev declaration) then
                 sharedBufferFailure declaration
             elif List.contains declaration resourceImports then resourceFailure declaration
@@ -491,6 +522,13 @@ let validate (input: BackEndInput) (context: BackEndContext) =
     let admission =
         input.Catalog
         |> Option.map (fun catalog -> Alex.Correspondence.graph catalog.Scope)
-        |> Option.map validateEntryArguments
+        |> Option.map (fun revision ->
+            validateEntryArguments revision |> Result.bind (fun () ->
+                let regions = revision.Emission.Memory.Operations.Values |> Seq.choose (function
+                    | MemoryWitnessOperation.Region row when row.Kind=MemoryRegionKind.Create || row.Kind=MemoryRegionKind.CopyOut -> Some row
+                    | _ -> None) |> Seq.toList
+                match regions |> List.tryFind(fun row -> row.Runtime.IsNone) with
+                | None -> validateRegionImports revision
+                | Some row -> Error(sprintf "Region storage at %d has no source-published OS allocation/release boundary contract." (NodeId.value row.Site))))
         |> Option.defaultValue (Ok())
     admission |> Result.bind (fun () -> validatePlain input context)

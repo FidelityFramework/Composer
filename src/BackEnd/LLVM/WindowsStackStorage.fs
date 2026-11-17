@@ -99,10 +99,10 @@ let observeWithLocals input (plan: ArrayStorageArtifacts.Plan) (locals: LocalSca
 
 let observe input plan path = observeWithLocals input plan [] path
 
-/// Async outlining adds runtime-owned functions. Check the complete allocation
-/// inventory of every original source function, including its closure frames,
-/// result arrays and loop cells; runtime coroutine storage has a separate ABI.
-let observeAsyncStacks (input:BackEndInput) path =
+/// Check the complete allocation inventory of each original source function,
+/// including closure frames, region loop cells and async result arrays.
+/// Runtime coroutine storage has a separate ABI.
+let observeSourceStacks (input:BackEndInput) path =
     result {
         let! catalog=input.Catalog |> needOption "Async storage has no current source catalog"
         let graph=Alex.Correspondence.graph catalog.Scope
@@ -125,7 +125,8 @@ let observeAsyncStacks (input:BackEndInput) path =
             | FuncOp(FuncDef(name,_,_,body,_)) | NoUnwindFunction(FuncDef(name,_,_,body,_)) ->
                 let! expected=OperationStructure.flatten body |> List.choose(function
                     | MemRefOp(Alloca(_,TMemRefStatic(count,TInt(IntWidth bits)),alignment)) ->
-                        Some(Ok(bits,int64 count,Option.defaultValue ((bits+7)/8) alignment))
+                        let alignment = match alignment with Some value -> value | None -> (bits+7)/8
+                        Some(Ok(bits,int64 count,alignment))
                     | MemRefOp(AllocaDynamic(destination,_,TInt(IntWidth bits),alignment)) ->
                         Some(dynamicCount destination |> Result.map(fun count -> bits,count,alignment))
                     | MemRefOp(Alloca _ | AllocaDynamic _) -> Some(Error "Async stack observation has an unsupported allocation carrier")
