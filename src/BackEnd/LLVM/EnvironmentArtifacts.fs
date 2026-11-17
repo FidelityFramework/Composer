@@ -3448,11 +3448,12 @@ type RegionPlan = {
     Calls: Map<string * string, int>
     AsyncInvocations: RegionAsyncInvocation list
     FrameSlots: RegionFrameSlot list
+    Callbacks: ClosedCallbackPlan list
 }
 
 /// Bind the exact source-selected reservations, copies and guarded accesses to
 /// their typed operations before the LLVM leg realizes OS allocation calls.
-let prepareRegions (claimed: Set<NodeId>) (asyncPlan:AsyncPlan option) (stackPlan:StackEnvironmentPlan option) (input: BackEndInput) = result {
+let prepareRegions (claimed: Set<NodeId>) (asyncPlan:AsyncPlan option) (stackPlan:StackEnvironmentPlan option) (callbacks: ClosedCallbackPlan list) (input: BackEndInput) = result {
     let! catalog=input.Catalog |> need "Region storage lacks its current source catalog."
     let graph=Alex.Correspondence.graph catalog.Scope
     let memory=graph.Emission.Memory
@@ -3686,7 +3687,8 @@ let prepareRegions (claimed: Set<NodeId>) (asyncPlan:AsyncPlan option) (stackPla
                 | _ -> None)
         | _ -> []) |> List.countBy id |> Map.ofList
     return Some {Rows=rows;Sites=Set.ofSeq sites;Memory=List.ofSeq expected
-                 Claims=claims |> Seq.map(fun claim -> claim.Id,claim) |> Map.ofSeq;Native=List.ofSeq native;Calls=calls;AsyncInvocations=asyncInvocations;FrameSlots=frameSlots}
+                 Claims=claims |> Seq.map(fun claim -> claim.Id,claim) |> Map.ofSeq;Native=List.ofSeq native;Calls=calls;AsyncInvocations=asyncInvocations;FrameSlots=frameSlots
+                 Callbacks=callbacks |> List.filter (fun callback -> owners.Contains callback.Symbol)}
 }
 
 /// Recheck the exact linker input: generated mapping ABI, success guards,
@@ -3811,6 +3813,18 @@ let verifyRegionBitcode path (plan:RegionPlan) = result {
         | EnvironmentLLVM.Insert(previous,value,_) -> referencesOwner previous || referencesOwner value
         | EnvironmentLLVM.Aggregate values | EnvironmentLLVM.Expression(_,values) -> List.exists referencesOwner values
         | _ -> false
+    // A region created inside a closed native callback belongs to each callback
+    // activation. Reuse its already-admitted receiving relation; an arbitrary
+    // address escape still cannot authorize invocation of a region owner.
+    let! callbackCalls = receivingCalls image (plan.Callbacks |> List.collect (fun callback ->
+        callback.Calls |> List.map (fun call -> call, callback.ReceiverParameters, callback.ReceiverResults, EnvironmentLLVM.Global callback.Symbol)))
+    for (caller, index), group in callbackCalls |> Map.toList |> List.groupBy (fun (call, row) -> call.Caller, row.Index) do
+        let row = group.Head |> snd
+        let parameters = group |> List.map (fst >> _.Parameter) |> Set.ofList
+        do! require (row.Operands |> List.indexed |> List.forall (fun (ordinal, operand) ->
+            not (referencesOwner operand) || parameters.Contains ordinal))
+                "Region callback address escaped its exact admitted receiving ordinal."
+        allowedAddressRows.Add(caller, index) |> ignore
     do! require (not(image.GlobalReferences |> List.exists owners.Contains) &&
                  not(image.Functions |> List.exists(fun fn -> fn.Instructions |> List.exists(fun row ->
                      not(allowedAddressRows.Contains(fn.Symbol,row.Index)) &&
@@ -13091,13 +13105,16 @@ let prepareResources (input: BackEndInput) : Result<ResourcePlan list, Realizati
                                 match releaseCall.Resource with
                                 | Some(BoundaryResourceUse.ReleaseOwned release) when release.Acquisition = site ->
                                     result {
-                                        let! _, caller, position, releaseArgs, releaseResult = occurrence releaseSite
+                                        let! releaseOwner, caller, position, releaseArgs, releaseResult = occurrence releaseSite
                                         let imported = boundary.Imports[releaseCall.Import]
-                                        let validReleaseResult =
-                                            (releaseResult.IsNone && imported.Result.IsNone && releaseCall.Result.IsNone)
-                                            || (imported.Result = Some(BoundaryScalar.Integer(32, true))
-                                                && releaseCall.Result = imported.Result
-                                                && releaseResult = Some { SSA = Names.value releaseSite 0; Type = TInt(IntWidth 32) })
+                                        let! expectedReleaseResult =
+                                            match imported.Result with
+                                            | None -> Ok None
+                                            | Some(BoundaryScalar.Integer(32, true)) ->
+                                                Names.resultOf Alex.Target.CPU graph [releaseOwner] releaseSite
+                                                |> Result.map (fun ssa -> Some { SSA = ssa; Type = TInt(IntWidth 32) })
+                                            | _ -> Error "Resource release has an unsupported native status type."
+                                        let validReleaseResult = releaseCall.Result = imported.Result && releaseResult = expectedReleaseResult
                                         do! require (caller = owner && validReleaseResult && releaseCall.Entry.IsNone
                                                      && release.Declaration = declaration.Identity && release.Cleanup = acquisition.Cleanup
                                                      && imported.Binding = declaration.Release)
@@ -13288,6 +13305,8 @@ type BoundaryBufferCallEvidence = {
     NativeCall: int
     ReadOnlyBuffers: (int * string * string) array
     BorrowedResultView: string option
+    CompanionExtentCall: int option
+    CompanionReads: (int * int) array
     BufferAbsences: BoundaryBufferAbsenceArmEvidence array
     SharedBuffer: SharedBufferCallEvidence option
 }
@@ -13311,6 +13330,106 @@ type private PlannedSharedBufferCall = {
     WriteProjections: (int * int) list
 }
 
+type internal CompanionReadExpression =
+    | ReadValue of int
+    | ReadTag of int
+    | ReadExtent of int
+    | ReadConstant of int * int64
+    | ReadChoice of CompanionReadExpression * CompanionReadExpression * CompanionReadExpression
+    | ReadComparison of int * CompanionReadExpression * CompanionReadExpression
+    | ReadConversion of int * int * CompanionReadExpression
+
+type internal CompanionReadConsumer = {
+    Expression: CompanionReadExpression
+    Constant: int64
+    Bits: int
+    Ordinal: int
+    Count: int
+}
+
+type internal CompanionReadPlan = {
+    TagCount: int
+    PayloadCount: int
+    Reads: (int * int64) list
+    Consumers: CompanionReadConsumer list
+}
+
+/// Retain source read identities through their explicit scalar forwarding to
+/// a comparison consumer. Unknown consumers remain outside this profile.
+let private companionReadConsumers (body: MLIROp list) optionValue (reads: (int * SSA) list) = result {
+    let values = System.Collections.Generic.Dictionary<SSA, CompanionReadExpression>()
+    for site, value in reads do values[value] <- ReadValue site
+    let comparisons = ResizeArray<CompanionReadExpression option * int * int64>()
+    let tagViews = System.Collections.Generic.HashSet<SSA>()
+    let mutable nextTag = 0
+    let value id = match values.TryGetValue id with true, expr -> Some expr | _ -> None
+    let rec visits operations =
+        for operation in operations do
+            match operation with
+            | MLIROp.MemRefOp(MemRefOp.ReinterpretCast(target, source, 0, 1, _, _)) when source = optionValue ->
+                tagViews.Add target |> ignore
+            | MLIROp.MemRefOp(MemRefOp.Load(target, source, _, TInt(IntWidth 8), _))
+            | MLIROp.MemRefOp(MemRefOp.LoadAligned(target, source, _, TInt(IntWidth 8), _, _)) when tagViews.Contains source ->
+                values[target] <- ReadTag nextTag
+                nextTag <- nextTag + 1
+            | MLIROp.ArithOp(ArithOp.ConstI(target, number, TInt(IntWidth bits))) when number >= bigint System.Int64.MinValue && number <= bigint System.Int64.MaxValue ->
+                values[target] <- ReadConstant(bits, int64 number)
+            | MLIROp.ArithOp(ArithOp.ExtUI(target, source, _, TInt(IntWidth bits))) ->
+                value source |> Option.iter (fun expr -> values[target] <- ReadConversion(31, bits, expr))
+            | MLIROp.ArithOp(ArithOp.ExtSI(target, source, _, TInt(IntWidth bits))) ->
+                value source |> Option.iter (fun expr -> values[target] <- ReadConversion(32, bits, expr))
+            | MLIROp.ArithOp(ArithOp.TruncI(target, source, _, TInt(IntWidth bits))) ->
+                value source |> Option.iter (fun expr -> values[target] <- ReadConversion(30, bits, expr))
+            | MLIROp.SCFOp(SCFOp.If(condition, yes, no, destination)) ->
+                visits yes
+                no |> Option.iter visits
+                let yielded branch =
+                    match List.tryLast branch with Some(MLIROp.SCFOp(SCFOp.Yield [source, _])) -> value source | _ -> None
+                match destination, value condition, yielded yes, no |> Option.bind yielded with
+                | Some(target, _), Some condition, Some first, Some second -> values[target] <- ReadChoice(condition, first, second)
+                | _ -> ()
+            | MLIROp.ArithOp(ArithOp.CmpI(target, ICmpPred.Eq, left, right, TInt(IntWidth bits))) ->
+                match value left, value right with
+                | Some left, Some right -> values[target] <- ReadComparison(32, left, right)
+                | _ -> ()
+                match value right with
+                | Some(ReadConstant(_, number)) -> comparisons.Add(value left, bits, number)
+                | _ -> ()
+            | _ -> ()
+    visits body
+    let rec containsRead = function
+        | ReadValue _ -> true
+        | ReadChoice(condition, yes, no) -> List.exists containsRead [condition; yes; no]
+        | ReadComparison(_, left, right) -> containsRead left || containsRead right
+        | ReadConversion(_, _, inner) -> containsRead inner
+        | ReadConstant _ | ReadTag _ | ReadExtent _ -> false
+    let rec readIds = function
+        | ReadValue site -> [site]
+        | ReadChoice(condition, yes, no) -> List.collect readIds [condition; yes; no]
+        | ReadComparison(_, left, right) -> readIds left @ readIds right
+        | ReadConversion(_, _, inner) -> readIds inner
+        | ReadConstant _ | ReadTag _ | ReadExtent _ -> []
+    let consumers =
+        comparisons |> Seq.groupBy (fun (_, bits, number) -> bits, number) |> Seq.collect (fun ((bits, number), group) ->
+            let group = Seq.toList group
+            group |> List.indexed |> List.choose (fun (ordinal, (expr, _, _)) ->
+                expr |> Option.filter containsRead |> Option.map (fun expression ->
+                    { Expression = expression; Constant = number; Bits = bits; Ordinal = ordinal; Count = group.Length }))) |> Seq.toList
+    do! require (Set.ofList (reads |> List.map fst) = (consumers |> List.collect (fun consumer -> readIds consumer.Expression) |> Set.ofList))
+            "Borrowed view reads require their exact supported scalar comparison consumers."
+    return consumers
+}
+
+type private PlannedCompanionView = {
+    Call: NodeId
+    Arguments: int list
+    PayloadOffset: int
+    ContainerBytes: int
+    Alignment: int
+    Reads: CompanionReadPlan
+    Invalidations: NodeId list
+}
+
 type private PlannedBoundaryBufferCall = {
     Site: NodeId
     Caller: string
@@ -13320,6 +13439,7 @@ type private PlannedBoundaryBufferCall = {
     StagedCapacities: int list
     BorrowedResultView: string option
     HasNulTerminatedBorrowedView: bool
+    CompanionExtent: PlannedCompanionView option
     BufferAbsences: PlannedBoundaryBufferAbsence list
     SharedBuffer: PlannedSharedBufferCall option
 }
@@ -13356,13 +13476,15 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
             let borrowedHandleSites =
                 boundary.Calls.Values |> Seq.choose (fun call ->
                     if call.Resource.IsNone && call.Entry.IsNone &&
-                       (boundary.Imports.TryFind call.Import |> Option.exists (BoundaryAbi.importCarriesNonSharedResourceHandle graph))
+                       (boundary.Imports.TryFind call.Import |> Option.exists (fun imported ->
+                            BoundaryAbi.importCarriesNonSharedResourceHandle graph imported || not imported.FixedSentinels.IsEmpty))
                     then Some call.Site else None) |> Set.ofSeq
             if boundary.ReadOnlyBufferUses.IsEmpty && boundary.BorrowedResultViewUses.IsEmpty && not hasAbsenceCalls
                && boundary.SharedBufferPlacements.IsEmpty && boundary.SharedBufferViewUses.IsEmpty && borrowedHandleSites.IsEmpty then
                 return None
             else
                 let borrowedReadMemory = ResizeArray<MemRefOp>()
+                let nullableHandleMemory = ResizeArray<MemRefOp>()
                 let definitions =
                     catalog.Units
                     |> List.collect _.Definitions
@@ -13490,6 +13612,68 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
                              && resultsMatch)
                             "Boundary buffer call changed its complete ordered signature."
 
+                    // A borrowed optional handle owns only its ordinary union
+                    // conversion. Its declaration does not invent acquisition
+                    // lineage or a ResourceCleanup obligation.
+                    for operand, actual in List.zip call.Arguments arguments do
+                        match operand.Abi with
+                        | BoundaryScalar.ResourceHandle(_, true) ->
+                            let! construction =
+                                catalog.Emissions |> List.filter (fun row ->
+                                    row.Result = Alex.Traversal.TransferTypes.TRValue actual &&
+                                    match row.Occurrence.Focus.Kind with SemanticKind.DUConstruct _ -> true | _ -> false)
+                                |> only "Nullable borrowed handle lacks its exact ordinary construction occurrence."
+                            do! Alex.Correspondence.validateOccurrence catalog.Scope construction.Occurrence
+                            let source = construction.Occurrence.Focus
+                            let! ordinal, payload =
+                                match source.Kind with
+                                | SemanticKind.DUConstruct("None", 0, None, _) -> Ok(0, None)
+                                | SemanticKind.DUConstruct("Some", 1, Some value, _) -> Ok(1, Some value)
+                                | _ -> Error "Nullable borrowed handle changed its canonical Option construction."
+                            let! offset, bytes, alignment =
+                                match graph.Emission.Numeric.OccurrenceRepresentations.TryFind source.Id with
+                                | Some(Ok(ValueRepresentation.Union([("None", []); ("Some", [ValueRepresentation.Scalar(SettledSlot.CHandle(_, 64, 8))])], Some(offset, bytes, alignment))))
+                                    when offset >= 1 && offset % 8 = 0 && offset + 8 <= bytes && alignment >= 8 -> Ok(offset, bytes, alignment)
+                                | _ -> Error "Nullable borrowed handle lost its current source union placement."
+                            do! require (actual.Type = TMemRefStatic(bytes, TInt(IntWidth 8)) &&
+                                         graph.Emission.Numeric.OccurrenceRepresentations.TryFind operand.Actual = graph.Emission.Numeric.OccurrenceRepresentations.TryFind source.Id)
+                                    "Nullable borrowed handle changed its actual union instance or representation."
+                            let s = Names.value source.Id
+                            let byte = TInt(IntWidth 8)
+                            let tagShape = TMemRefStatic(1, byte)
+                            let! allocation =
+                                match graph.Codata.Escapes.TryFind source.Id with
+                                | Some(EscapeKind.EscapesViaReturn | EscapeKind.EscapesViaClosure _ | EscapeKind.EscapesViaByRef) ->
+                                    Ok(MemRefOp.AllocStatic(actual.SSA, actual.Type, None))
+                                | Some EscapeKind.StackScoped -> Ok(MemRefOp.Alloca(actual.SSA, actual.Type, None))
+                                | _ -> Error "Nullable borrowed handle construction lacks its source residence."
+                            let! payloadMemory =
+                                match payload with
+                                | None -> Ok []
+                                | Some id -> result {
+                                    let! emitted = catalog.Emissions |> List.filter (fun row -> row.Occurrence.Focus.Id = id)
+                                                   |> only "Nullable borrowed handle payload lacks its exact occurrence."
+                                    do! Alex.Correspondence.validateOccurrence catalog.Scope emitted.Occurrence
+                                    let! value = match emitted.Result with Alex.Traversal.TransferTypes.TRValue value -> Ok value | _ -> Error "Nullable handle payload has no value."
+                                    do! require (match value.Type with TOpaqueHandle(_, 64, 8) -> true | _ -> false)
+                                            "Nullable borrowed handle payload changed its opaque carrier."
+                                    let shape = TMemRefStatic(1, value.Type)
+                                    return [MemRefOp.View(s 5, actual.SSA, s 4, actual.Type, shape)
+                                            MemRefOp.StoreAligned(value.SSA, s 5, [s 6], value.Type, shape, 1)]
+                                  }
+                            let expected = allocation :: MemRefOp.ReinterpretCast(s 2, actual.SSA, 0, 1, actual.Type, tagShape)
+                                           :: MemRefOp.StoreAligned(s 1, s 2, [s 3], byte, tagShape, 1) :: payloadMemory
+                            let constants =
+                                [MLIROp.ArithOp(ArithOp.ConstI(s 1, bigint ordinal, byte)); MLIROp.ArithOp(ArithOp.ConstI(s 3, 0I, TIndex))]
+                                @ (if payload.IsSome then [MLIROp.ArithOp(ArithOp.ConstI(s 4, bigint offset, TIndex)); MLIROp.ArithOp(ArithOp.ConstI(s 6, 0I, TIndex))] else [])
+                            let observed = construction.InlineOps |> List.choose (function MLIROp.MemRefOp operation -> Some operation | _ -> None)
+                            do! require (construction.TopLevelOps.IsEmpty && observed = expected &&
+                                         constants |> List.forall (fun op -> construction.InlineOps |> List.filter ((=) op) |> List.length = 1))
+                                    "Nullable borrowed handle changed its exact tag, payload or allocation operations."
+                            for operation in expected do
+                                if not (nullableHandleMemory.Contains operation) then nullableHandleMemory.Add operation
+                        | _ -> ()
+
                     let absenceOrdinals =
                         bufferAbsences |> List.map _.BufferOrdinal |> Set.ofList
 
@@ -13611,6 +13795,43 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
                                     return None
                                 })
 
+                    let! companionExtent =
+                        match boundary.BorrowedResultViewUses.TryFind site with
+                        | Some view when view.CompanionCall.IsSome -> result {
+                            let! declaration, _ = BoundaryAbi.borrowedResultViewAt graph call
+                            let! companion = boundary.Calls.TryFind view.CompanionCall.Value |> need "Borrowed view lost its companion call."
+                            let! _ = Lowering.companionExtentClaims graph companion
+                            let! resultValue = results |> only "Borrowed view lost its exact option result."
+                            let! offset, bytes, alignment = Lowering.borrowedResultOptionPlacement input call resultValue
+                            let! reads =
+                                graph.Emission.Memory.Operations.Values |> Seq.toList |> chooseList (function
+                                    | MemoryWitnessOperation.ArrayAccess access when access.Value.IsNone && List.contains access.Site view.Reads -> result {
+                                        do! require (access.Element = SettledSlot.Integer(8, Some "u8") ||
+                                                     (match access.Element with SettledSlot.Integer(8, _) -> true | _ -> false))
+                                                "Borrowed view read changed its byte element carrier."
+                                        let! index =
+                                            match access.Bounds.IndexCarrier.Range with
+                                            | ValueRange.Bounded(lo, hi) when lo = hi && lo >= 0I && hi <= bigint System.Int64.MaxValue -> Ok(int64 lo)
+                                            | _ -> Error "Borrowed view requires an exact source byte index in this artifact profile."
+                                        return Some(NodeId.value access.Site, index, Names.value access.Site 1)
+                                      }
+                                    | _ -> Ok None)
+                            do! require (not reads.IsEmpty) "Borrowed view has no source byte-read inventory."
+                            let! body =
+                                catalog.Units |> List.collect _.Definitions |> List.choose (fun definition ->
+                                    match definition.Operation with
+                                    | MLIROp.FuncOp(FuncDef(symbol, _, _, body, _)) | MLIROp.NoUnwindFunction(FuncDef(symbol, _, _, body, _)) when symbol = callerSymbol -> Some body
+                                    | _ -> None) |> only "Borrowed view lost its original typed function."
+                            let! consumers = companionReadConsumers body resultValue.SSA (reads |> List.map (fun (site, _, value) -> site, value))
+                            match declaration.Contract.Extent with
+                            | BAREWire.Descriptors.BorrowedExtent.CompanionCall(_, arguments) ->
+                                return Some { Call = companion.Site; Arguments = Array.toList arguments; PayloadOffset = offset; ContainerBytes = bytes; Alignment = alignment
+                                              Reads = { TagCount = 0; PayloadCount = 0; Reads = reads |> List.map (fun (site, index, _) -> site, index); Consumers = consumers }
+                                              Invalidations = view.Invalidations }
+                            | _ -> return! Error "Borrowed view companion differs from its declaration."
+                          }
+                        | _ -> Ok None
+                    let borrowedReadStart = borrowedReadMemory.Count
                     let! borrowedView, hasNulTerminatedBorrowedView =
                         match call.Result with
                         | Some(BoundaryScalar.BorrowedBytes _) ->
@@ -13619,7 +13840,12 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
                                 match bvDecl.Contract.Extent with
                                 | BAREWire.Descriptors.BorrowedExtent.NulTerminated -> ()
                                 | BAREWire.Descriptors.BorrowedExtent.CompanionCall _ ->
-                                    return! Error "Environment artifact correspondence: Companion-call borrowed result view formation requires source-published placement."
+                                    let! companion =
+                                        typedCalls |> List.filter (fun (_, _, site, _, _, _, _) -> Some site = bvUse.CompanionCall)
+                                        |> only "Borrowed view lacks its unique source-selected companion extent call."
+                                    let companionCaller, companionPosition, _, _, _, _, companionResults = companion
+                                    do! require (companionCaller = callerSymbol && companionPosition > position && companionResults.Length = 1)
+                                            "Borrowed view companion extent must follow its original call in the same source activation."
                                 let! scopeInfo = claimByNode bvUse.ScopeProof "Borrowed result view lacks its current scope claim."
                                 claims.Add(scopeInfo.Id, scopeInfo)
                                 // Optional borrowed results keep the foreign scope
@@ -13637,7 +13863,10 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
                                 for node in graph.Nodes.Values do
                                     let subject =
                                         match node.Kind with
-                                        | SemanticKind.CaseElimination(subject, _) | SemanticKind.DUGetTag(subject, _)
+                                        // A selected singleton forwards its body and does
+                                        // not read this byte union. The body's own tag,
+                                        // payload and view reads retain their own accounts.
+                                        | SemanticKind.CaseElimination(subject, _ :: _ :: _) | SemanticKind.DUGetTag(subject, _)
                                         | SemanticKind.DUEliminate(subject, _, _, _) -> Some subject
                                         | _ -> None
                                     match subject with
@@ -13652,9 +13881,16 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
                                             let! reads = unionReadMemory input node.Id subject
                                             for read in reads do borrowedReadMemory.Add read
                                     | _ -> ()
-                                return Some scopeInfo.Id, true
+                                return Some scopeInfo.Id, bvUse.CompanionCall.IsNone
                             }
                         | _ -> Ok (None, false)
+
+                    let companionExtent = companionExtent |> Option.map (fun companion ->
+                        let operations = borrowedReadMemory |> Seq.skip borrowedReadStart |> Seq.toList
+                        let count ty = operations |> List.filter (function
+                            | MemRefOp.Load(_, _, _, actual, _) | MemRefOp.LoadAligned(_, _, _, actual, _, _) -> actual = ty
+                            | _ -> false) |> List.length
+                        { companion with Reads = { companion.Reads with TagCount = count (TInt(IntWidth 8)); PayloadCount = count (TMemRef(TInt(IntWidth 8))) } })
 
                     let! sharedBuffer =
                         if not isSharedCall then Ok None
@@ -13818,6 +14054,7 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
                           StagedCapacities = List.ofSeq stagedCaps
                           BorrowedResultView = borrowedView
                           HasNulTerminatedBorrowedView = hasNulTerminatedBorrowedView
+                          CompanionExtent = companionExtent
                           BufferAbsences = plannedAbsences
                           SharedBuffer = sharedBuffer }
 
@@ -13884,7 +14121,7 @@ let prepareBoundaryBuffers (input: BackEndInput) : Result<BoundaryBufferPlan opt
                           AbsenceClaims = List.ofSeq absenceClaims
                           SharedBufferClaims = Map.ofList sharedPlacementClaims
                           PlacementByteOrders = placementByteOrders
-                          Memory = ownedMemory @ List.ofSeq borrowedReadMemory
+                          Memory = ownedMemory @ List.ofSeq borrowedReadMemory @ List.ofSeq nullableHandleMemory
                           Sites = Set.ofList ownedMemorySites }
     }
 
@@ -13892,6 +14129,337 @@ type private RegionPointerDerivation =
     | NotFromRegion
     | RegionOffset of int64
     | InvalidRegionDerivation
+
+/// Observe the exact native descriptor and Option tag authorized by a companion
+/// view. Taint reaching an arbitrary store is not evidence of this conversion.
+/// A guard's false edge must reach the real process termination effect or
+/// remain in its diagnostic loop; bare unreachable does not establish safety.
+let internal isNonReturningFalseGuard (fn: EnvironmentLLVM.Function) =
+    let blocks = fn.ControlFlow |> List.map (fun row -> row.Index, row) |> Map.ofList
+    let rows = fn.Instructions |> List.map (fun row -> row.Index, row) |> Map.ofList
+    let asm, constraints, number, status = RequirementRealization.linuxFailureExit
+    let terminates (block: EnvironmentLLVM.Block) =
+        block.Instructions |> List.rev |> List.tryItem 1 |> Option.bind rows.TryFind
+        |> Option.exists (fun row ->
+            row.Opcode = 45 && row.CallTarget = Some(EnvironmentLLVM.InlineAssembly(asm, constraints, true, false, 0, false)) &&
+            row.Operands = [EnvironmentLLVM.Integer(64, number); EnvironmentLLVM.Integer(64, status)] && row.Bits = 64 &&
+            (row.CallSignature |> Option.exists (fun signature ->
+                signature.CallingConvention = 0u && not signature.Variadic && signature.Result.IntegerBits = Some 64 &&
+                signature.Parameters.Length = 2 && signature.Parameters |> List.forall (fun ty -> ty.IntegerBits = Some 64))))
+    let rec noReturn seen block =
+        if Set.contains block seen then true else
+        match blocks.TryFind block with
+        | Some block ->
+            match rows.TryFind block.Terminator with
+            | Some terminator when terminator.Opcode <> 1 ->
+                (not block.Successors.IsEmpty || (terminator.Opcode = 7 && terminates block)) &&
+                (block.Successors |> List.forall (noReturn (Set.add block.Index seen)))
+            | _ -> false
+        | None -> false
+    match fn.Parameters, fn.ControlFlow |> List.tryHead with
+    | [parameter], Some entry when parameter.IntegerBits = Some 1 && fn.Result.Kind = 0 && not fn.Variadic && fn.CallingConvention = 0u ->
+        match rows.TryFind entry.Terminator, entry.Successors with
+        | Some { BranchCondition = Some(EnvironmentLLVM.Parameter 0) }, [_; failed] -> noReturn Set.empty failed
+        | _ -> false
+    | _ -> false
+
+let internal verifyCompanionView (fn: EnvironmentLLVM.Function) guardSymbols viewCall extentCall argumentOrdinals payloadOffset containerBytes alignment (readPlan: CompanionReadPlan) invalidations = result {
+    let instructions = fn.Instructions |> List.map (fun row -> row.Index, row) |> Map.ofList
+    let! before = instructions.TryFind viewCall |> need "Borrowed view lost its native call."
+    let! after = instructions.TryFind extentCall |> need "Borrowed view lost its native companion."
+    let! _, _, dominators = observedDominators fn
+    let dominates (a: EnvironmentLLVM.Instruction) (b: EnvironmentLLVM.Instruction) =
+        dominators[b.Block].Contains a.Block && (a.Block <> b.Block || a.Index < b.Index)
+    do! require (dominates before after) "The native borrowed call does not dominate its companion extent."
+    let expectedArguments = argumentOrdinals |> List.map (fun ordinal -> List.tryItem ordinal before.Operands)
+    do! require (expectedArguments.Length = after.Operands.Length && expectedArguments = (after.Operands |> List.map Some))
+            "Borrowed view companion changed its exact native owner or column operands."
+    let pointer = EnvironmentLLVM.Computed before.Index
+    let count = EnvironmentLLVM.Computed after.Index
+    let exactCount = function
+        | value when value = count && after.Bits = 64 -> true
+        | EnvironmentLLVM.Computed index ->
+            instructions.TryFind index |> Option.exists (fun row ->
+                (row.Opcode = 31 || row.Opcode = 32) && row.Bits = 64 && row.Operands = [count]
+                && after.Bits > 0 && after.Bits < 64 && dominates after row)
+        | _ -> false
+    let! payload = fn.Instructions |> List.filter (fun row ->
+        row.Opcode = 28 && dominates after row &&
+        match row.Operands with
+        | [descriptor; _] ->
+            EnvironmentLLVM.field [0] descriptor = Some pointer
+            && EnvironmentLLVM.field [1] descriptor = Some pointer
+            && EnvironmentLLVM.field [2] descriptor = Some(EnvironmentLLVM.Integer(64, 0L))
+            && (EnvironmentLLVM.field [3; 0] descriptor |> Option.exists exactCount)
+            && EnvironmentLLVM.field [4; 0] descriptor = Some(EnvironmentLLVM.Integer(64, 1L))
+        | _ -> false) |> only "Borrowed view lost its exact pointer, extent, offset or stride descriptor store."
+    let rec basePointer seen = function
+        | EnvironmentLLVM.Computed index as value when not (Set.contains index seen) ->
+            match instructions.TryFind index with
+            | Some row when row.Opcode = 29 ->
+                match row.Operands with
+                | base' :: indices when not indices.IsEmpty && indices |> List.forall (function EnvironmentLLVM.Integer(_, 0L) -> true | _ -> false) ->
+                    basePointer (Set.add index seen) base'
+                | _ -> value
+            | _ -> value
+        | value -> value
+    let! destination = payload.Operands |> List.tryItem 1 |> need "Borrowed view lost its payload destination."
+    let! payloadAddress =
+        match destination with
+        | EnvironmentLLVM.Computed index -> instructions.TryFind index |> need "Borrowed view payload address is absent."
+        | _ -> Error "Borrowed view payload address is not a native offset."
+    let! container =
+        match payloadAddress.Operands with
+        | [container; EnvironmentLLVM.Integer(_, offset)] when payloadAddress.Opcode = 29 && offset = int64 payloadOffset
+              && (payloadAddress.MemoryType |> Option.exists (fun ty -> ty.IntegerBits = Some 8)) -> Ok(basePointer Set.empty container)
+        | _ -> Error "Borrowed view changed its exact source-selected payload offset."
+    let! allocation =
+        match container with
+        | EnvironmentLLVM.Computed index -> instructions.TryFind index |> need "Borrowed view Option allocation is absent."
+        | _ -> Error "Borrowed view Option is not its own native allocation."
+    let allocationSize =
+        match allocation.MemoryType, allocation.Operands with
+        | Some ty, [EnvironmentLLVM.Integer(_, size)] when ty.IntegerBits = Some 8 -> size = int64 containerBytes
+        | Some ty, [EnvironmentLLVM.Integer(_, 1L)] -> ty.Spelling = sprintf "[%d x i8]" containerBytes
+        | _ -> false
+    do! require (allocation.Opcode = 26 && allocation.Alignment = alignment && allocationSize && dominates allocation payload)
+            "Borrowed view changed its exact source-selected Option allocation."
+    let! tag =
+        fn.Instructions |> List.filter (fun row ->
+            row.Opcode = 28 && dominates after row && dominates row payload &&
+            (row.MemoryType |> Option.exists (fun ty -> ty.IntegerBits = Some 8)) &&
+            match row.Operands with [_; destination] -> basePointer Set.empty destination = container | _ -> false)
+        |> only "Borrowed view lost its tag store on the same Option allocation."
+    let! selected =
+        match tag.Operands.Head with
+        | EnvironmentLLVM.Computed index -> instructions.TryFind index |> need "Borrowed view tag selection is absent."
+        | _ -> Error "Borrowed view tag is disconnected from its null comparison."
+    let! condition =
+        match selected.Opcode, selected.Operands with
+        | 46, [condition; EnvironmentLLVM.Integer(8, 1L); EnvironmentLLVM.Integer(8, 0L)] -> Ok condition
+        | 31, [condition] when selected.Bits = 8 -> Ok condition
+        | _ -> Error "Borrowed view changed its null-to-None tag selection."
+    let! comparison =
+        match condition with
+        | EnvironmentLLVM.Computed index -> instructions.TryFind index |> need "Borrowed view null comparison is absent."
+        | _ -> Error "Borrowed view tag does not use its pointer comparison."
+    do! require (comparison.Opcode = 42 && comparison.Comparison = Some 33
+                 && comparison.Operands = [pointer; EnvironmentLLVM.NullPointer]
+                 && dominates before comparison && dominates comparison selected && dominates selected tag)
+            "Borrowed view changed its exact native null-to-None correspondence."
+    let rec offsetFromContainer seen operand =
+        if basePointer Set.empty operand = container then Some 0L else
+        match operand with
+        | EnvironmentLLVM.Computed index when not (Set.contains index seen) ->
+            match instructions.TryFind index with
+            | Some row when row.Opcode = 29 && (row.MemoryType |> Option.exists (fun ty -> ty.IntegerBits = Some 8)) ->
+                match row.Operands with
+                | [base'; EnvironmentLLVM.Integer(_, offset)] ->
+                    offsetFromContainer (Set.add index seen) base' |> Option.map ((+) offset)
+                | _ -> None
+            | _ -> None
+        | _ -> None
+    let loads = fn.Instructions |> List.filter (fun row -> row.Opcode = 27 && (row.Operands |> List.exists (offsetFromContainer Set.empty >> Option.isSome)))
+    let tagLoads = loads |> List.filter (fun row ->
+        (row.Operands |> List.tryHead |> Option.bind (offsetFromContainer Set.empty)) = Some 0L
+        && (row.MemoryType |> Option.exists (fun ty -> ty.IntegerBits = Some 8)))
+    let payloadLoads = loads |> List.filter (fun row ->
+        (row.Operands |> List.tryHead |> Option.bind (offsetFromContainer Set.empty)) = Some(int64 payloadOffset)
+        && (row.MemoryType |> Option.exists (fun ty -> ty.Spelling = "{ ptr, ptr, i64, [1 x i64], [1 x i64] }")))
+    do! require (tagLoads.Length = readPlan.TagCount && payloadLoads.Length = readPlan.PayloadCount &&
+                 readPlan.TagCount > 0 && readPlan.PayloadCount > 0 && payloadOffset + 40 <= containerBytes &&
+                 loads.Length = tagLoads.Length + payloadLoads.Length && (loads |> List.forall (dominates payload)))
+            "Borrowed view descriptor is not the Option consumed by its lowered reads."
+    let rec mentionsContainer seen operand =
+        if offsetFromContainer Set.empty operand |> Option.isSome then true else
+        match operand with
+        | EnvironmentLLVM.Aggregate values | EnvironmentLLVM.Expression(_, values) -> values |> List.exists (mentionsContainer seen)
+        | EnvironmentLLVM.Insert(previous, value, _) -> mentionsContainer seen previous || mentionsContainer seen value
+        | EnvironmentLLVM.Extract(previous, _) -> mentionsContainer seen previous
+        | EnvironmentLLVM.Computed index when not (Set.contains index seen) ->
+            match instructions.TryFind index with
+            | Some row when List.contains row.Opcode [29; 39; 40; 41; 44; 46] -> row.Operands |> List.exists (mentionsContainer (Set.add index seen))
+            | _ -> false
+        | _ -> false
+    // This non-owning Option has exactly its construction writes. Reject later
+    // clobbers and pointer escapes, including aliases through byte offsets.
+    do! require (fn.Instructions |> List.forall (fun row ->
+        let carriesContainer = row.Operands |> List.exists (mentionsContainer Set.empty)
+        if not carriesContainer then true else
+        match row.Opcode with
+        | 29 -> offsetFromContainer Set.empty (EnvironmentLLVM.Computed row.Index) |> Option.isSome
+        | 27 -> true
+        | 28 -> row.Index = tag.Index || row.Index = payload.Index
+        | _ -> false)) "Borrowed view Option has an unaccounted write or escape."
+    let rec viewData seen = function
+        | EnvironmentLLVM.Extract(EnvironmentLLVM.Computed index, [1]) when payloadLoads |> List.exists (fun row -> row.Index = index) -> Some 0L
+        | EnvironmentLLVM.Computed index when not (Set.contains index seen) ->
+            match instructions.TryFind index with
+            | Some row when row.Opcode = 29 && (row.MemoryType |> Option.exists (fun ty -> ty.IntegerBits = Some 8)) ->
+                match row.Operands with
+                | [base'; EnvironmentLLVM.Integer(_, offset)] -> viewData (Set.add index seen) base' |> Option.map ((+) offset)
+                | _ -> None
+            | _ -> None
+        | _ -> None
+    let dataReads =
+        fn.Instructions |> List.filter (fun row ->
+            row.Opcode = 27 && (row.Operands |> List.exists (viewData Set.empty >> Option.isSome))) |> List.sortBy _.Index
+    do! require (dataReads.Length = readPlan.Reads.Length) "Borrowed view changed its complete source byte-read census."
+    let! readCorrespondence = List.zip readPlan.Reads dataReads |> mapList (fun ((site, index), row) -> result {
+        do! require ((row.MemoryType |> Option.exists (fun ty -> ty.IntegerBits = Some 8)) &&
+                     row.Operands.Length = 1 && viewData Set.empty row.Operands.Head = Some index && dominates payload row)
+                "Borrowed view changed its source byte index, width or descriptor instance."
+        return row.Index, site
+      })
+    let readSites = Map.ofList readCorrespondence
+    let tagSites = tagLoads |> List.sortBy _.Index |> List.mapi (fun ordinal row -> row.Index, ordinal) |> Map.ofList
+    let payloadSites = payloadLoads |> List.sortBy _.Index |> List.mapi (fun ordinal row -> row.Index, ordinal) |> Map.ofList
+    let blocks = fn.ControlFlow |> List.map (fun block -> block.Index, block.Successors) |> Map.ofList
+    let rec reachable seen source target =
+        source = target ||
+        (not (Set.contains source seen) &&
+         (blocks.TryFind source |> Option.defaultValue [] |> List.exists (fun next -> reachable (Set.add source seen) next target)))
+    for invalidation in invalidations do
+        let! retirement = instructions.TryFind invalidation |> need "Borrowed view lost its native invalidation frontier."
+        do! require (retirement.Opcode = 45 && (loads @ dataReads |> List.forall (fun read ->
+            if read.Block = retirement.Block then read.Index < retirement.Index
+            else not (reachable Set.empty retirement.Block read.Block))))
+                "Borrowed view native read exceeds its source owner invalidation frontier."
+    let rec expression seen = function
+        | EnvironmentLLVM.Integer(bits, number) -> Some(ReadConstant(bits, number))
+        | EnvironmentLLVM.Extract(EnvironmentLLVM.Computed index, [3; 0]) when payloadSites.ContainsKey index -> Some(ReadExtent payloadSites[index])
+        | EnvironmentLLVM.Computed index when readSites.ContainsKey index -> Some(ReadValue readSites[index])
+        | EnvironmentLLVM.Computed index when tagSites.ContainsKey index -> Some(ReadTag tagSites[index])
+        | EnvironmentLLVM.Computed index when not (Set.contains index seen) ->
+            let seen = Set.add index seen
+            match instructions.TryFind index with
+            | Some row when List.contains row.Opcode [30; 31; 32] && row.Operands.Length = 1 ->
+                expression seen row.Operands.Head |> Option.map (fun inner -> ReadConversion(row.Opcode, row.Bits, inner))
+            | Some row when row.Opcode = 42 && row.Operands.Length = 2 ->
+                match row.Comparison, expression seen row.Operands[0], expression seen row.Operands[1] with
+                | Some predicate, Some left, Some right -> Some(ReadComparison(predicate, left, right))
+                | _ -> None
+            | Some row when row.Opcode = 44 && row.PhiIncoming.Length = 2 ->
+                let rec reaches seen block target =
+                    if block = row.Block || Set.contains block seen then false
+                    elif block = target then true
+                    else blocks.TryFind block |> Option.defaultValue [] |> List.exists (fun next -> reaches (Set.add block seen) next target)
+                let choices = fn.ControlFlow |> List.choose (fun branch ->
+                    match branch.Successors, instructions.TryFind branch.Terminator with
+                    | [yes; no], Some { BranchCondition = Some condition } when dominators[row.Block].Contains branch.Index ->
+                        let arm first second = row.PhiIncoming |> List.filter (fun incoming -> reaches Set.empty first incoming.Predecessor && not (reaches Set.empty second incoming.Predecessor))
+                        match arm yes no, arm no yes, expression seen condition with
+                        | [first], [second], Some condition ->
+                            match expression seen first.Value, expression seen second.Value with
+                            | Some first, Some second -> Some(ReadChoice(condition, first, second))
+                            | _ -> None
+                        | _ -> None
+                    | _ -> None)
+                match choices with [choice] -> Some choice | _ -> None
+            | _ -> None
+        | _ -> None
+    let rec simplify = function
+        | ReadChoice(condition, yes, no) ->
+            match simplify condition, simplify yes, simplify no with
+            | ReadConstant(1, number), yes, no -> if number = 0L then no else yes
+            | condition, ReadConstant(1, yes), ReadConstant(1, 0L) when yes <> 0L -> condition
+            | condition, yes, no -> ReadChoice(condition, yes, no)
+        | ReadComparison(predicate, left, right) -> ReadComparison(predicate, simplify left, simplify right)
+        | ReadConversion(opcode, bits, inner) -> ReadConversion(opcode, bits, simplify inner)
+        | value -> value
+    let hasGuard predicate effect =
+        fn.Instructions |> List.exists (fun guard ->
+            guard.Opcode = 45 && dominates guard effect &&
+            (guard.Callee |> Option.exists (fun symbol -> Set.contains symbol guardSymbols && guard.CallTarget = Some(EnvironmentLLVM.Global symbol))) &&
+            (match guard.Operands with [condition] -> expression Set.empty condition |> Option.map simplify |> Option.exists predicate | _ -> false))
+    for loaded in payloadLoads do
+        do! require (hasGuard (function ReadComparison(32, ReadTag _, ReadConstant(8, 1L)) -> true | _ -> false) loaded)
+                "Borrowed view payload bypasses its exact Some presence guard."
+    for read in dataReads do
+        let index = viewData Set.empty read.Operands.Head |> Option.get
+        do! require (hasGuard (function
+            | ReadComparison(34, ReadExtent ordinal, ReadConstant(64, bound)) when bound = index ->
+                let loaded = payloadLoads |> List.sortBy _.Index |> List.item ordinal
+                let rec usesLoad seen = function
+                    | EnvironmentLLVM.Extract(EnvironmentLLVM.Computed id, [1]) -> id = loaded.Index
+                    | EnvironmentLLVM.Computed id when not (Set.contains id seen) ->
+                        instructions.TryFind id |> Option.exists (fun row -> row.Opcode = 29 && row.Operands |> List.exists (usesLoad (Set.add id seen)))
+                    | _ -> false
+                usesLoad Set.empty read.Operands.Head
+            | _ -> false) read)
+                "Borrowed view byte read bypasses its exact extent guard."
+    let rec uses operand = function
+        | actual when actual = operand -> true
+        | EnvironmentLLVM.Aggregate values | EnvironmentLLVM.Expression(_, values) -> List.exists (uses operand) values
+        | EnvironmentLLVM.Insert(previous, value, _) -> uses operand previous || uses operand value
+        | EnvironmentLLVM.Extract(previous, _) -> uses operand previous
+        | _ -> false
+    let rec observable seen index =
+        if Set.contains index seen then false else
+        let seen = Set.add index seen
+        fn.Instructions |> List.exists (fun row ->
+            let values = row.Operands @ Option.toList row.BranchCondition @ (row.PhiIncoming |> List.map _.Value)
+            List.exists (uses (EnvironmentLLVM.Computed index)) values &&
+            (List.contains row.Opcode [1; 2; 28; 45] || observable seen row.Index))
+    for consumer in readPlan.Consumers do
+        let matching = fn.Instructions |> List.filter (fun row ->
+            row.Opcode = 42 && row.Comparison = Some 32 &&
+            List.tryItem 1 row.Operands = Some(EnvironmentLLVM.Integer(consumer.Bits, consumer.Constant))) |> List.sortBy _.Index
+        do! require (matching.Length = consumer.Count && consumer.Ordinal >= 0 && consumer.Ordinal < matching.Length)
+                "Borrowed view changed its complete source comparison-consumer census."
+        let row = matching[consumer.Ordinal]
+        do! require (expression Set.empty row.Operands.Head |> Option.map simplify = Some(simplify consumer.Expression) && observable Set.empty row.Index)
+                "Borrowed view byte read is disconnected from its exact live source consumer."
+    do! require (not readPlan.Consumers.IsEmpty) "Borrowed view has no source consumer correspondence."
+    let rec carriesData seen operand =
+        if operand = pointer then true else
+        match operand with
+        | EnvironmentLLVM.Computed index when payloadLoads |> List.exists (fun row -> row.Index = index) -> true
+        | EnvironmentLLVM.Extract(EnvironmentLLVM.Computed index, fields) when payloadLoads |> List.exists (fun row -> row.Index = index) -> fields = [0] || fields = [1]
+        | EnvironmentLLVM.Aggregate values | EnvironmentLLVM.Expression(_, values) -> List.exists (carriesData seen) values
+        | EnvironmentLLVM.Insert(previous, value, _) -> carriesData seen previous || carriesData seen value
+        | EnvironmentLLVM.Extract(previous, _) -> carriesData seen previous
+        | EnvironmentLLVM.Computed index when not (Set.contains index seen) ->
+            match instructions.TryFind index with
+            | Some row when List.contains row.Opcode [29; 39; 40; 41; 44; 46] -> List.exists (carriesData (Set.add index seen)) row.Operands
+            | _ -> false
+        | _ -> false
+    do! require (fn.Instructions |> List.forall (fun row ->
+        let operands = row.Operands @ Option.toList row.CallTarget @ Option.toList row.BranchCondition @ (row.PhiIncoming |> List.map _.Value)
+        if not (operands |> List.exists (carriesData Set.empty)) then true else
+        match row.Opcode with
+        | 28 -> row.Index = payload.Index
+        | 27 -> readSites.ContainsKey row.Index
+        | 29 -> viewData Set.empty (EnvironmentLLVM.Computed row.Index) |> Option.exists (fun index -> readPlan.Reads |> List.exists (snd >> (=) index))
+        | 42 -> row.Index = comparison.Index
+        | 53 | 54 -> true
+        | _ -> false)) "Borrowed view data pointer has an unaccounted write, scaled address or escape."
+    return readCorrespondence |> List.map (fun (native, source) -> source, native)
+}
+
+let internal boundaryNativeOperands (imported: BoundaryImport) operands = result {
+    let! slots = BoundaryAbi.nativeSlots imported
+    do! require (List.length operands = slots.Length) "Boundary buffer lowered call arity differs from its imported signature."
+    for slot, operand in List.zip slots operands do
+        match slot with
+        | Choice1Of2 _ -> ()
+        | Choice2Of2(_, value, abi) ->
+            let! expected =
+                match abi with
+                | BoundaryFixedType.EntryPointer 64 ->
+                    Ok(if value = 0 then EnvironmentLLVM.NullPointer else EnvironmentLLVM.Address(int64 value))
+                | BoundaryFixedType.Integer(bits, signed) when bits > 0 && bits <= 64 ->
+                    let number = bigint value
+                    let minimum = if signed then -(1I <<< (bits - 1)) else 0I
+                    let maximum = (1I <<< (if signed then bits - 1 else bits)) - 1I
+                    if number < minimum || number > maximum then Error "Boundary buffer fixed integer exceeds its declared width."
+                    else
+                        let bitsValue = if number >= (1I <<< (bits - 1)) then number - (1I <<< bits) else number
+                        Ok(EnvironmentLLVM.Integer(bits, int64 bitsValue))
+                | _ -> Error "Boundary buffer fixed sentinel has no admitted native ABI width."
+            do! require (operand = expected) "Boundary buffer changed its exact fixed native sentinel operand."
+    return List.zip slots operands |> List.choose (function Choice1Of2 _, operand -> Some operand | Choice2Of2 _, _ -> None)
+}
 
 let verifyBoundaryBufferBitcode (path: string) (plan: BoundaryBufferPlan) : Result<BoundaryBufferEvidence, string> =
     result {
@@ -13951,16 +14519,25 @@ let verifyBoundaryBufferBitcode (path: string) (plan: BoundaryBufferPlan) : Resu
                         List.zip sortedExpected actualCalls
                         |> mapList (fun (planned, callRow) ->
                             result {
-                                do! require (callRow.Operands.Length = planned.Import.Parameters.Length)
+                                let! slots = BoundaryAbi.nativeSlots planned.Import
+                                do! require (callRow.Operands.Length = slots.Length)
                                         "Boundary buffer lowered call arity differs from its imported signature."
+                                let nativeType slot actual =
+                                    match slot with
+                                    | Choice1Of2(_, parameter) -> expectedParamType parameter actual
+                                    | Choice2Of2(_, _, BoundaryFixedType.EntryPointer _) -> pointer actual
+                                    | Choice2Of2(_, _, BoundaryFixedType.Integer(bits, _)) -> integer bits actual
                                 match callRow.CallSignature with
                                 | Some sigRow when
                                     sigRow.CallingConvention = 0u
                                     && not sigRow.Variadic
-                                    && sigRow.Parameters.Length = planned.Import.Parameters.Length
-                                    && List.forall2 expectedParamType planned.Import.Parameters sigRow.Parameters
+                                    && sigRow.Parameters.Length = slots.Length
+                                    && List.forall2 nativeType slots sigRow.Parameters
                                     && expectedResultType planned sigRow.Result -> ()
                                 | _ -> return! Error "Environment artifact correspondence: Boundary buffer lowered call changed its CDecl signature."
+
+                                let! sourceOperands = boundaryNativeOperands planned.Import callRow.Operands
+                                let callRow = { callRow with Operands = sourceOperands }
 
                                 let! absenceEvidenceList =
                                     planned.BufferAbsences
@@ -14060,11 +14637,32 @@ let verifyBoundaryBufferBitcode (path: string) (plan: BoundaryBufferPlan) : Resu
                                       NativeCall = callRow.Index
                                       ReadOnlyBuffers = List.toArray planned.ReadOnlyBuffers
                                       BorrowedResultView = planned.BorrowedResultView
+                                      CompanionExtentCall = planned.CompanionExtent |> Option.map (fun companion -> NodeId.value companion.Call)
+                                      CompanionReads = [||]
                                       BufferAbsences = absenceEvidence
                                       SharedBuffer = planned.SharedBuffer |> Option.map _.Evidence }
                                 return evidence, planned.SharedBuffer |> Option.map (fun shared -> shared, callRow, fn, instructions)
                             })
                 })
+
+        let companionReads = System.Collections.Generic.Dictionary<int, (int * int) array>()
+        for planned in plan.Calls do
+            match planned.CompanionExtent with
+            | None -> ()
+            | Some companion ->
+                do! require (image.TargetTriple = "x86_64-unknown-linux-gnu")
+                        "Borrowed view guard termination requires the selected Linux x86-64 artifact profile."
+                let! viewEvidence = resolvedPairs |> List.map fst |> List.filter (fun row -> row.Site = NodeId.value planned.Site) |> only "Borrowed result lost its observed native call."
+                let! extentEvidence = resolvedPairs |> List.map fst |> List.filter (fun row -> row.Site = NodeId.value companion.Call) |> only "Borrowed result lost its observed companion call."
+                do! require (viewEvidence.Function = extentEvidence.Function)
+                        "Borrowed result and companion extent span native activations."
+                let! fn = image.Functions |> List.filter (fun row -> row.Symbol = viewEvidence.Function) |> only "Borrowed result caller is absent."
+                let! invalidations = companion.Invalidations |> mapList (fun site ->
+                    resolvedPairs |> List.map fst |> List.filter (fun row -> row.Site = NodeId.value site && row.Function = viewEvidence.Function)
+                    |> only "Borrowed result lost its exact native invalidation call." |> Result.map _.NativeCall)
+                let guards = image.Functions |> List.filter isNonReturningFalseGuard |> List.map _.Symbol |> Set.ofList
+                let! reads = verifyCompanionView fn guards viewEvidence.NativeCall extentEvidence.NativeCall companion.Arguments companion.PayloadOffset companion.ContainerBytes companion.Alignment companion.Reads invalidations
+                companionReads[viewEvidence.Site] <- List.toArray reads
 
         let sharedResolvedGroups =
             resolvedPairs
@@ -14274,7 +14872,11 @@ let verifyBoundaryBufferBitcode (path: string) (plan: BoundaryBufferPlan) : Resu
                      && List.forall validProjectionAccess projectionStores)
                     "Shared-buffer lowered projection load or store count, ordering, width or field byte offset differs from its settled StructDescriptor account."
 
-        let resolvedCalls = resolvedPairs |> List.map fst |> List.sortBy _.Site |> List.toArray
+        let resolvedCalls =
+            resolvedPairs |> List.map (fun (call, _) ->
+                match companionReads.TryGetValue call.Site with
+                | true, reads -> { call with CompanionReads = reads }
+                | _ -> call) |> List.sortBy _.Site |> List.toArray
 
         return
             { BitcodeSha256 = image.Sha256

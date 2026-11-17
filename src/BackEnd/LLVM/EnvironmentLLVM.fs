@@ -85,6 +85,7 @@ type Operand =
     | NullPointer
     | Unknown
     | Computed of int
+    | InlineAssembly of text: string * constraints: string * sideEffects: bool * alignedStack: bool * dialect: int * canUnwind: bool
 
 /// Native type observations, not inferred storage layouts. Spelling retains
 /// types outside the scalar subset without assigning them a convenient width.
@@ -116,7 +117,7 @@ type PointerGlobal = {
     NullInitializer: bool; Linkage: int; Visibility: int; Type: MemoryType
 }
 type Image = {
-    Sha256: string; DataLayout: string; Functions: Function list
+    Sha256: string; DataLayout: string; TargetTriple: string; Functions: Function list
     GlobalReferences: string list; ByteGlobals: ByteGlobal list; PointerGlobals: PointerGlobal list
     StructureLayouts: StructureLayout list
     /// Explicit backend carrier queries against this module's actual data
@@ -143,6 +144,8 @@ module private C =
     extern void LLVMDisposeMessage(nativeint message)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMGetDataLayoutStr(nativeint llvmModule)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetTarget(nativeint llvmModule)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMGetFirstFunction(nativeint llvmModule)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
@@ -263,6 +266,20 @@ module private C =
     extern uint32 LLVMGetNumArgOperands(nativeint call)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMGetCalledValue(nativeint call)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMIsAInlineAsm(nativeint value)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetInlineAsmAsmString(nativeint value, unativeint& length)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern nativeint LLVMGetInlineAsmConstraintString(nativeint value, unativeint& length)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern int LLVMGetInlineAsmHasSideEffects(nativeint value)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern int LLVMGetInlineAsmNeedsAlignedStack(nativeint value)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern int LLVMGetInlineAsmDialect(nativeint value)
+    [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
+    extern int LLVMGetInlineAsmCanUnwind(nativeint value)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
     extern nativeint LLVMGetCalledFunctionType(nativeint call)
     [<DllImport(Library, CallingConvention=CallingConvention.Cdecl)>]
@@ -574,6 +591,15 @@ let private observeModule (requested: Lowering.ResourceCarrier list) path : Resu
                                 let at index = operand (depth + 1) (C.LLVMGetOperand(value, uint32 index))
                                 match parameters.TryFind value with
                                 | Some index -> Ok (Parameter index)
+                                | None when C.LLVMIsAInlineAsm value <> 0n ->
+                                    let mutable textLength = 0un
+                                    let mutable constraintLength = 0un
+                                    let text = C.LLVMGetInlineAsmAsmString(value, &textLength)
+                                    let constraints = C.LLVMGetInlineAsmConstraintString(value, &constraintLength)
+                                    if textLength > 65536un || constraintLength > 65536un then Error "LLVM inline assembly exceeds bounded observation."
+                                    else Ok(InlineAssembly(Marshal.PtrToStringUTF8(text, int textLength), Marshal.PtrToStringUTF8(constraints, int constraintLength),
+                                                           C.LLVMGetInlineAsmHasSideEffects value <> 0, C.LLVMGetInlineAsmNeedsAlignedStack value <> 0,
+                                                           C.LLVMGetInlineAsmDialect value, C.LLVMGetInlineAsmCanUnwind value <> 0))
                                 | None when C.LLVMIsAConstantInt value <> 0n ->
                                     let width = bits value
                                     Ok (if width > 64 then Unknown else Integer(width, C.LLVMConstIntGetSExtValue value))
@@ -581,6 +607,14 @@ let private observeModule (requested: Lowering.ResourceCarrier list) path : Resu
                                 | None when C.LLVMIsAGlobalValue value <> 0n -> name value |> Result.map Global
                                 | None when C.LLVMIsAConstantStruct value <> 0n ->
                                     [0 .. C.LLVMGetNumOperands value - 1] |> mapList at |> Result.map Aggregate
+                                | None when C.LLVMGetTypeKind(C.LLVMTypeOf value) = 10 && not(instructionIds.ContainsKey value) ->
+                                    let count = int(C.LLVMCountStructElementTypes(C.LLVMTypeOf value))
+                                    if count > 1024 then Error "LLVM constant structure exceeds bounded operand observation."
+                                    else
+                                        [0 .. count - 1] |> mapList (fun index ->
+                                            let element = C.LLVMGetAggregateElement(value, uint32 index)
+                                            if element = 0n then Ok Unknown else operand (depth + 1) element)
+                                        |> Result.map Aggregate
                                 | None when C.LLVMGetTypeKind(C.LLVMTypeOf value)=11 && not(instructionIds.ContainsKey value) ->
                                     let count=C.LLVMGetArrayLength2(C.LLVMTypeOf value)
                                     if count>1024UL then Error "LLVM constant array exceeds bounded operand observation."
@@ -699,7 +733,7 @@ let private observeModule (requested: Lowering.ResourceCarrier list) path : Resu
             if after <> before then
                 return! Error "Bitcode changed during observation."
             return ({
-                Sha256 = before; DataLayout = layout; Functions = functions; GlobalReferences = references
+                Sha256 = before; DataLayout = layout; TargetTriple = Marshal.PtrToStringUTF8(C.LLVMGetTarget llvmModule); Functions = functions; GlobalReferences = references
                 ByteGlobals = byteGlobals; PointerGlobals = pointerGlobals; StructureLayouts = List.ofSeq structureLayouts
                 RequestedResourceLayouts = requestedLayouts
             }, declared)
@@ -720,8 +754,11 @@ let private union identity (modules: (Image * Set<string>) list) : Result<Image,
     result {
         let images = List.map fst modules
         let layout = images.Head.DataLayout
+        let triple = images.Head.TargetTriple
         if images |> List.exists (fun image -> image.DataLayout <> layout) then
             return! Error "Region bitcode modules disagree on the target data layout."
+        if images |> List.exists (fun image -> image.TargetTriple <> triple) then
+            return! Error "Region bitcode modules disagree on the target triple."
         let unique what (symbols: string list) =
             match symbols |> List.countBy id |> List.tryFind (snd >> (<) 1) with
             | Some (symbol, _) -> Error (sprintf "Region bitcode set defines %s '%s' more than once." what symbol)
@@ -740,7 +777,7 @@ let private union identity (modules: (Image * Set<string>) list) : Result<Image,
             declarations |> List.map snd |> List.filter (fun row -> not (defined.Contains row.Symbol)) |> List.distinct
         do! unique "external pointer declaration" (external |> List.map _.Symbol)
         return {
-            Sha256 = identity; DataLayout = layout; Functions = functions
+            Sha256 = identity; DataLayout = layout; TargetTriple = triple; Functions = functions
             GlobalReferences = images |> List.collect _.GlobalReferences
             ByteGlobals = bytes; PointerGlobals = definitions @ external
             StructureLayouts = images |> List.collect _.StructureLayouts |> List.distinct

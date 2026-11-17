@@ -578,7 +578,7 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
         let! arrays =
             if snapshot.IsSome || checkedText.IsSome || writableBuffer.IsSome then Ok ArrayStorageArtifacts.empty
             else ArrayStorageArtifacts.prepare input
-        let! regions = EnvironmentArtifacts.prepareRegions arrays.Sites asyncPlan stackEnvironments input
+        let! regions = EnvironmentArtifacts.prepareRegions arrays.Sites asyncPlan stackEnvironments closedCallbacks input
         let! readOnlyViewSites, readOnlyViewMemory = ArrayStorageArtifacts.prepareReadOnlyViews input
         let snapshotSites = snapshot |> Option.map EnvironmentArtifacts.snapshotSites |> Option.defaultValue Set.empty
         let memorySites =
@@ -2163,6 +2163,8 @@ let encodeReceipt (value: ArtifactReceipt) =
                                            "ReadOnlyBuffers",J.array (fun (ordinal, retention, crossing) ->
                                                J.object ["Parameter",J.integer ordinal;"RetentionClaim",J.text retention;"CrossingClaim",J.text crossing]) call.ReadOnlyBuffers
                                            "BorrowedResultView",J.optional J.text call.BorrowedResultView
+                                           "CompanionExtentCall",J.optional J.integer call.CompanionExtentCall
+                                           "CompanionReads",J.array (fun (source, native) -> J.object ["Site",J.integer source;"NativeRead",J.integer native]) call.CompanionReads
                                            "BufferAbsences",J.array (fun (arm: EnvironmentArtifacts.BoundaryBufferAbsenceArmEvidence) ->
                                                J.object ["Parameter",J.integer arm.Parameter;"CaseOrdinal",J.integer arm.CaseOrdinal
                                                          "Claim",J.text arm.Claim;"IsNull",J.boolean arm.IsNull]) call.BufferAbsences

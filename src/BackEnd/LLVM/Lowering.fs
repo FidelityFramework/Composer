@@ -317,7 +317,7 @@ let private resourceRenderer (context: BackEndContext) (source: BackEndInput) (o
                     | Some(TInt(IntWidth bits) as ty) when bits = model.TagBits -> Ok ty
                     | _ -> refuse "the tag differs from its exact source discriminant carrier"
                 let! representation =
-                    Alex.CodeGeneration.TypeMapping.typeOfIdentity revision declaration.ResultType
+                    Alex.CodeGeneration.TypeMapping.valueTypeAt revision site
                     |> Result.bindError refuse
                 match representation with
                 | TResourceOption(ValueRepresentation.Union(cases, Some(offset, bytes, alignment))) when
@@ -833,6 +833,39 @@ let internal borrowedResultOptionPlacement (source: BackEndInput) (call: Boundar
         | None -> refuse "the static option carrier lacks its settled two-case union layout"
 }
 
+/// Read the companion call's existing source-owned numeric claims. A native
+/// descriptor may consume a length only when that exact call has a bounded,
+/// nonnegative result contract; the backend introduces no runtime policy.
+let internal companionExtentClaims (revision: Fidelity.PSG.Revision) (call: BoundaryCall) = result {
+    let refuse reason = Error ("LLVM companion extent: " + reason)
+    let! imported = revision.Emission.Boundary.Imports.TryFind call.Import |> function
+        | Some imported -> Ok imported
+        | None -> refuse "the current import is absent"
+    let! account =
+        revision.Emission.Numeric.ForeignResultUses |> List.filter (fun row ->
+            row.Application.Call = call.Site && row.Application.Declaration = imported.Binding)
+        |> function [account] -> Ok account | _ -> refuse "the exact source result account is absent or ambiguous"
+    let! hypothesis = account.Application.Hypothesis |> function
+        | Some hypothesis when List.contains hypothesis revision.Emission.Boundary.ResultHypotheses -> Ok hypothesis
+        | _ -> refuse "the current source result hypothesis is absent"
+    if (account.Application.Arguments |> List.map (fun arg -> arg.Index, arg.Node)) <> (call.Arguments |> List.map _.Actual |> List.indexed)
+       || List.map fst account.Claims <> [ForeignResultProofRole.LogicalCoverage; ForeignResultProofRole.AbiNarrowing] then
+        return! refuse "the source actuals or coverage claims changed"
+    let! lower, upper =
+        match hypothesis.Lower, hypothesis.Upper with
+        | ForeignResultBound.Constant lower, ForeignResultBound.Constant upper when lower >= 0I && upper >= lower && upper <= bigint System.Int64.MaxValue -> Ok(lower, upper)
+        | _ -> refuse "the source hypothesis does not establish a finite nonnegative byte length"
+    return! account.Claims |> mapList (fun (role, citizen) -> result {
+        match revision.CurrentClaims.TryFind citizen with
+        | Some info ->
+            match info.Body with
+            | ObligationBody.ForeignResultCoverage model when model.Application = account.Application && model.Role = role
+                  && model.ResultRange = ValueRange.Bounded(lower, upper) -> return info
+            | _ -> return! refuse "the exact result coverage citizen changed"
+        | None -> return! refuse "the exact result coverage citizen is absent"
+    })
+}
+
 let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndInput) operation : Result<string, RealizationError> =
     let refuse reason = Error ("LLVM boundary buffer realization: " + reason)
     result {
@@ -858,8 +891,14 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
             | BoundaryScalar.Entry _
             | BoundaryScalar.ResourceHandle _ -> Ok "!llvm.ptr"
             | scalar -> BoundaryAbi.scalarType scalar |> Result.bind (typeToString source.PointerBits) |> Result.mapError (fun reason -> "LLVM boundary buffer realization: " + reason)
+        let fixedType = function
+            | BoundaryFixedType.EntryPointer 64 -> Ok "!llvm.ptr"
+            | BoundaryFixedType.Integer(bits, _) when bits > 0 && bits <= 64 -> Ok(sprintf "i%d" bits)
+            | _ -> refuse "a fixed native slot has no admitted source ABI width"
         let parameters (imported: BoundaryImport) =
-            imported.Parameters |> mapList (snd >> nativeType) |> Result.map (String.concat ", ")
+            BoundaryAbi.nativeSlots imported |> Result.bind (mapList (function
+                | Choice1Of2(_, (_, abi)) -> nativeType abi
+                | Choice2Of2(_, _, abi) -> fixedType abi)) |> Result.map (String.concat ", ")
         let results (imported: BoundaryImport) =
             if BoundaryAbi.isSharedBufferAcquisitionImport revision imported then
                 Ok "!llvm.ptr"
@@ -892,6 +931,7 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                     boundary.ResourceDeclarations.Values
                     |> Seq.exists (fun decl -> decl.Acquisition = imported.Binding || decl.Release = imported.Binding))
             isSharedBufferImport imported
+            || not imported.FixedSentinels.IsEmpty
             || isBorrowedResourceDeclaration
             || (imported.Parameters |> List.exists (function _, BoundaryScalar.ReadOnlyBytes _ -> true | _ -> false))
             || (imported.Result |> Option.exists (function BoundaryScalar.BorrowedBytes _ -> true | _ -> false))
@@ -910,6 +950,74 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                 if decl <> formal || (BoundaryAbi.borrowedCHandleRepAt revision imported decl nullable).IsNone then
                     refuse "a borrowed resource handle parameter lacks its source declaration or settled handle representation"
                 else Ok ()
+        let formBorrowedView (call: BoundaryCall) (resVal: Val) prefix = result {
+            let descriptor = "!llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>"
+            let! targetMemRef = typeToString source.PointerBits resVal.Type |> Result.bindError refuse
+            let baseDescLines =
+                [ sprintf "%s_desc0 = llvm.mlir.zero : %s" prefix descriptor
+                  sprintf "%s_desc1 = llvm.insertvalue %s_ptr, %s_desc0[0] : %s" prefix prefix prefix descriptor
+                  sprintf "%s_desc2 = llvm.insertvalue %s_ptr, %s_desc1[1] : %s" prefix prefix prefix descriptor
+                  sprintf "%s_desc3 = llvm.insertvalue %s_extent, %s_desc2[3, 0] : %s" prefix prefix prefix descriptor
+                  sprintf "%s_stride = arith.constant 1 : i64" prefix
+                  sprintf "%s_complete = llvm.insertvalue %s_stride, %s_desc3[4, 0] : %s" prefix prefix prefix descriptor ]
+            let! descLines =
+                match resVal.Type with
+                | TMemRef(TInt(IntWidth 8)) ->
+                    Ok (baseDescLines
+                        @ [ sprintf "%s = builtin.unrealized_conversion_cast %s_complete : %s to %s" (ssaToString resVal.SSA) prefix descriptor targetMemRef ])
+                | TMemRefStatic(_, TInt _) ->
+                    result {
+                        let! payloadOffset, _, optAlign = borrowedResultOptionPlacement source call resVal
+                        return
+                            baseDescLines
+                            @ [ sprintf "%s = memref.alloca() {alignment = %d : i64} : %s" (ssaToString resVal.SSA) optAlign targetMemRef
+                                sprintf "%s_u_desc = builtin.unrealized_conversion_cast %s : %s to %s" prefix (ssaToString resVal.SSA) targetMemRef descriptor
+                                sprintf "%s_u_ptr = llvm.extractvalue %s_u_desc[1] : %s" prefix prefix descriptor
+                                sprintf "%s_tag_some = arith.constant 1 : i8" prefix
+                                sprintf "%s_tag_none = arith.constant 0 : i8" prefix
+                                sprintf "%s_tag = llvm.select %s_nonnull, %s_tag_some, %s_tag_none : i1, i8" prefix prefix prefix prefix
+                                sprintf "llvm.store %s_tag, %s_u_ptr : i8, !llvm.ptr" prefix prefix
+                                sprintf "%s_pay_off = arith.constant %d : i64" prefix payloadOffset
+                                sprintf "%s_pay_ptr = llvm.getelementptr %s_u_ptr[%s_pay_off] : (!llvm.ptr, i64) -> !llvm.ptr, i8" prefix prefix prefix
+                                sprintf "llvm.store %s_complete, %s_pay_ptr : %s, !llvm.ptr" prefix prefix descriptor ]
+                    }
+                | _ ->
+                    refuse "the borrowed result view carrier differs from its source-settled byte view representation"
+            return descLines
+        }
+        let companionViews (call: BoundaryCall) (results: Val list) =
+            boundary.BorrowedResultViewUses.Values
+            |> Seq.filter (fun view -> view.CompanionCall = Some call.Site)
+            |> Seq.toList
+            |> collectList (fun view -> result {
+                let! borrowed =
+                    match boundary.Calls.TryFind view.Call with
+                    | Some borrowed -> Ok borrowed
+                    | None -> refuse "the companion extent lost its original borrowed call"
+                let! _, current = BoundaryAbi.borrowedResultViewAt revision borrowed
+                if current <> view then return! refuse "the companion extent changed its source view account"
+                let! _ = companionExtentClaims revision call
+                let! resultValue =
+                    original |> List.choose (function
+                        | BoundaryBufferCall(site, _, _, _, [value]) when site = view.Call -> Some value
+                        | _ -> None)
+                    |> function [value] -> Ok value | _ -> refuse "the companion extent lacks its unique original view result"
+                let! count, bits, signed =
+                    match results, call.Result with
+                    | [count], Some(BoundaryScalar.Integer(bits, signed)) when bits > 0 && bits <= 64 && count.Type = TInt(IntWidth bits) ->
+                        Ok(count, bits, signed)
+                    | _ -> refuse "the companion extent lacks its original integer result"
+                let prefix = sprintf "%%__clef_borrowed_%d" (NodeId.value view.Call)
+                let extent =
+                    if bits = 64 then sprintf "%s_extent = arith.addi %s, %s_zero : i64" prefix (ssaToString count.SSA) prefix
+                    else sprintf "%s_extent = arith.%s %s : i%d to i64" prefix (if signed then "extsi" else "extui") (ssaToString count.SSA) bits
+                let! formation = formBorrowedView borrowed resultValue prefix
+                return
+                    [ sprintf "%s_zero = arith.constant 0 : i64" prefix
+                      extent
+                      sprintf "%s_null = llvm.mlir.zero : !llvm.ptr" prefix
+                      sprintf "%s_nonnull = llvm.icmp \"ne\" %s_ptr, %s_null : !llvm.ptr" prefix prefix prefix ] @ formation
+            })
         match operation with
         | MLIROp.FuncOp(BoundaryFuncDecl(imported, actualParameters, actualResults)) ->
             let! currentImp = currentImport imported.Identity
@@ -1165,12 +1273,42 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                             | BoundaryScalar.ResourceHandle(decl, nullable) ->
                                 do! validateBorrowedHandle imported operand.Formal decl nullable
                                 let expectedType = Alex.CodeGeneration.TypeMapping.valueTypeAt revision operand.Actual
-                                let handleShapeOk =
-                                    not nullable
-                                    && (match value.Type with TOpaqueHandle(_, 64, alignment) when alignment > 0 -> true | _ -> false)
-                                if Ok value.Type <> expectedType || not handleShapeOk then
+                                if Ok value.Type <> expectedType || operand.Adaptation.IsSome then
                                     return! refuse "a borrowed resource handle operand changed its published source handle carrier"
-                                return None
+                                if not nullable then
+                                    match value.Type with
+                                    | TOpaqueHandle(_, 64, alignment) when alignment > 0 -> return None
+                                    | _ -> return! refuse "a borrowed handle lacks its published opaque pointer carrier"
+                                else
+                                    let declared = BoundaryAbi.borrowedCHandleRepAt revision imported operand.Formal true
+                                    let actual = revision.Emission.Numeric.OccurrenceRepresentations.TryFind operand.Actual
+                                    match declared, actual, value.Type with
+                                    | Some(ValueRepresentation.Union([("None", []); ("Some", [ValueRepresentation.Scalar(SettledSlot.CHandle(_, bits, align))])], Some(offset, bytes, alignment)) as representation),
+                                      Some(Ok actual), TMemRefStatic(actualBytes, TInt(IntWidth 8))
+                                        when actual = representation && actualBytes = bytes && bits = 64 && align = 8
+                                             && alignment >= align && offset >= 1 && offset % align = 0
+                                             && bytes >= offset + bits / 8 ->
+                                        // The ordinary source union owns its byte placement. Read
+                                        // the payload only on Some; None may have no initialized payload.
+                                        let prefix = sprintf "%%__clef_handle_%d_%d" (NodeId.value site) ordinal
+                                        let! ty = typeToString source.PointerBits value.Type |> Result.bindError refuse
+                                        return Some(ordinal, prefix + "_pointer", String.concat "\n" [
+                                            sprintf "%s_zero = arith.constant 0 : index" prefix
+                                            sprintf "%s_tag = memref.load %s[%s_zero] : %s" prefix (ssaToString value.SSA) prefix ty
+                                            sprintf "%s_some = arith.constant 1 : i8" prefix
+                                            sprintf "%s_present = arith.cmpi eq, %s_tag, %s_some : i8" prefix prefix prefix
+                                            sprintf "%s_pointer = scf.if %s_present -> (!llvm.ptr) {" prefix prefix
+                                            sprintf "  %s_address = memref.extract_aligned_pointer_as_index %s : %s -> index" prefix (ssaToString value.SSA) ty
+                                            sprintf "  %s_bits = arith.index_castui %s_address : index to i64" prefix prefix
+                                            sprintf "  %s_base = llvm.inttoptr %s_bits : i64 to !llvm.ptr" prefix prefix
+                                            sprintf "  %s_slot = llvm.getelementptr %s_base[%d] : (!llvm.ptr) -> !llvm.ptr, i8" prefix prefix offset
+                                            sprintf "  %s_payload = llvm.load %s_slot {alignment = %d : i64} : !llvm.ptr -> !llvm.ptr" prefix prefix align
+                                            sprintf "  scf.yield %s_payload : !llvm.ptr" prefix
+                                            "} else {"
+                                            sprintf "  %s_null = llvm.mlir.zero : !llvm.ptr" prefix
+                                            sprintf "  scf.yield %s_null : !llvm.ptr" prefix
+                                            "}" ])
+                                    | _ -> return! refuse "a nullable borrowed handle lacks its exact ordinary Option placement"
                             | BoundaryScalar.BorrowedBytes _ ->
                                 return! refuse "a borrowed result view carrier cannot appear as a boundary call argument"
                             | scalar ->
@@ -1183,15 +1321,33 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                 allConverted
                 |> List.tryPick (fun (position, name, _) -> if position = ordinal then Some name else None)
                 |> Option.defaultValue (ssaToString value.SSA)
-            let actualArguments = arguments |> List.mapi nativeArgAt |> String.concat ", "
-            let preludeLines = allConverted |> List.sortBy (fun (ordinal, _, _) -> ordinal) |> List.map (fun (_, _, text) -> text)
+            let sourceArguments = arguments |> List.mapi nativeArgAt
+            let! nativeSlots = BoundaryAbi.nativeSlots imported |> Result.bindError refuse
+            let! fixedValues = nativeSlots |> chooseListIndexed (fun ordinal slot ->
+                match slot with
+                | Choice1Of2 _ -> Ok None
+                | Choice2Of2(_, value, abi) -> result {
+                    let! ty = fixedType abi
+                    let name = sprintf "%%__clef_fixed_%d_%d" (NodeId.value site) ordinal
+                    let lines =
+                        match abi with
+                        | BoundaryFixedType.EntryPointer _ when value = 0 -> [sprintf "%s = llvm.mlir.zero : !llvm.ptr" name]
+                        | BoundaryFixedType.EntryPointer _ ->
+                            [sprintf "%s_bits = arith.constant %d : i64" name value
+                             sprintf "%s = llvm.inttoptr %s_bits : i64 to !llvm.ptr" name name]
+                        | BoundaryFixedType.Integer _ -> [sprintf "%s = arith.constant %d : %s" name value ty]
+                    return Some(ordinal, name, lines)
+                  })
+            let actualArguments = nativeSlots |> List.indexed |> List.map (fun (ordinal, slot) ->
+                match slot with
+                | Choice1Of2(source, _) -> sourceArguments[source]
+                | Choice2Of2 _ -> fixedValues |> List.find (fun (position, _, _) -> position = ordinal) |> fun (_, name, _) -> name) |> String.concat ", "
+            let preludeLines =
+                (allConverted |> List.sortBy (fun (ordinal, _, _) -> ordinal) |> List.map (fun (_, _, text) -> text))
+                @ (fixedValues |> List.collect (fun (_, _, lines) -> lines))
             let! paramStr = parameters imported
             match call.Result with
-            | Some(BoundaryScalar.BorrowedBytes declId) ->
-                match boundary.BorrowedResultViewDeclarations.TryFind declId with
-                | Some d when (match d.Contract.Extent with BAREWire.Descriptors.BorrowedExtent.CompanionCall _ -> true | _ -> false) ->
-                    return! refuse "companion-call borrowed result view formation requires source-published placement"
-                | _ -> ()
+            | Some(BoundaryScalar.BorrowedBytes _) ->
                 let! bvDecl, _ = BoundaryAbi.borrowedResultViewAt revision call |> Result.bindError refuse
                 match actualResults with
                 | [resVal] when BoundaryAbi.matchesBorrowedResultViewAt revision site resVal.Type ->
@@ -1223,39 +1379,11 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                                  sprintf "  scf.yield %s_zero : i64" prefix
                                  "}" ]
                         | BAREWire.Descriptors.BorrowedExtent.CompanionCall _ ->
-                            refuse "companion-call borrowed result view formation requires source-published placement"
-                    let descriptor = "!llvm.struct<(ptr, ptr, i64, array<1 x i64>, array<1 x i64>)>"
-                    let! targetMemRef = typeToString source.PointerBits resVal.Type |> Result.bindError refuse
-                    let baseDescLines =
-                        [ sprintf "%s_desc0 = llvm.mlir.zero : %s" prefix descriptor
-                          sprintf "%s_desc1 = llvm.insertvalue %s_ptr, %s_desc0[0] : %s" prefix prefix prefix descriptor
-                          sprintf "%s_desc2 = llvm.insertvalue %s_ptr, %s_desc1[1] : %s" prefix prefix prefix descriptor
-                          sprintf "%s_desc3 = llvm.insertvalue %s_extent, %s_desc2[3, 0] : %s" prefix prefix prefix descriptor
-                          sprintf "%s_stride = arith.constant 1 : i64" prefix
-                          sprintf "%s_complete = llvm.insertvalue %s_stride, %s_desc3[4, 0] : %s" prefix prefix prefix descriptor ]
+                            Ok []
                     let! descLines =
-                        match resVal.Type with
-                        | TMemRef(TInt(IntWidth 8)) ->
-                            Ok (baseDescLines
-                                @ [ sprintf "%s = builtin.unrealized_conversion_cast %s_complete : %s to %s" (ssaToString resVal.SSA) prefix descriptor targetMemRef ])
-                        | TMemRefStatic(_, TInt _) ->
-                            result {
-                                let! payloadOffset, _, optAlign = borrowedResultOptionPlacement source call resVal
-                                return
-                                    baseDescLines
-                                    @ [ sprintf "%s = memref.alloca() {alignment = %d : i64} : %s" (ssaToString resVal.SSA) optAlign targetMemRef
-                                        sprintf "%s_u_desc = builtin.unrealized_conversion_cast %s : %s to %s" prefix (ssaToString resVal.SSA) targetMemRef descriptor
-                                        sprintf "%s_u_ptr = llvm.extractvalue %s_u_desc[1] : %s" prefix prefix descriptor
-                                        sprintf "%s_tag_some = arith.constant 1 : i8" prefix
-                                        sprintf "%s_tag_none = arith.constant 0 : i8" prefix
-                                        sprintf "%s_tag = llvm.select %s_nonnull, %s_tag_some, %s_tag_none : i1, i8" prefix prefix prefix prefix
-                                        sprintf "llvm.store %s_tag, %s_u_ptr : i8, !llvm.ptr" prefix prefix
-                                        sprintf "%s_pay_off = arith.constant %d : i64" prefix payloadOffset
-                                        sprintf "%s_pay_ptr = llvm.getelementptr %s_u_ptr[%s_pay_off] : (!llvm.ptr, i64) -> !llvm.ptr, i8" prefix prefix prefix
-                                        sprintf "llvm.store %s_complete, %s_pay_ptr : %s, !llvm.ptr" prefix prefix descriptor ]
-                            }
-                        | _ ->
-                            refuse "the borrowed result view carrier differs from its source-settled byte view representation"
+                        match bvDecl.Contract.Extent with
+                        | BAREWire.Descriptors.BorrowedExtent.NulTerminated -> formBorrowedView call resVal prefix
+                        | BAREWire.Descriptors.BorrowedExtent.CompanionCall _ -> Ok []
                     return String.concat "\n" (preludeLines @ [callLine] @ extentLines @ descLines)
                 | _ -> return! refuse "the borrowed result view carrier differs from its source-settled byte view representation"
             | _ when isSharedAcquisition ->
@@ -1303,9 +1431,10 @@ let internal boundaryBufferRenderer (context: BackEndContext) (source: BackEndIn
                     | [value] -> Ok (ssaToString value.SSA + " = ")
                     | _ -> refuse "the boundary buffer call has more than one native result"
                 let! resStr = results imported
+                let! formations = companionViews call actualResults
                 return String.concat "\n" (preludeLines @
                     [sprintf "%sllvm.call @%s(%s) : (%s) -> %s" assignment (symbolName imported.Symbol)
-                        actualArguments paramStr resStr])
+                        actualArguments paramStr resStr] @ formations)
         | _ -> return! refuse "an unsupported operation requested boundary buffer realization"
     }
 
@@ -1677,6 +1806,7 @@ let renderTargetModule (context: BackEndContext) (source: BackEndInput) operatio
                     revision.Emission.Boundary.ResourceDeclarations.Values
                     |> Seq.exists (fun decl -> decl.Acquisition = declaration.Binding || decl.Release = declaration.Binding))
             BoundaryAbi.isSharedBufferImport revision declaration
+            || not declaration.FixedSentinels.IsEmpty
             || isBorrowedResourceDeclaration
             || (declaration.Parameters |> List.exists (function _, BoundaryScalar.ReadOnlyBytes _ -> true | _ -> false))
             || (declaration.Result |> Option.exists (function BoundaryScalar.BorrowedBytes _ -> true | _ -> false))

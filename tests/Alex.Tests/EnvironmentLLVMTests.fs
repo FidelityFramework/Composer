@@ -56,6 +56,16 @@ let private observe (text: string) =
     finally
         Directory.Delete(directory, true)
 
+[<Fact>]
+let ``zero initialized native descriptor retains its exact aggregate fields`` () =
+    let image = observe "target datalayout = \"e-p:64:64-i64:64-n8:16:32:64-S128\"\ndefine { ptr, ptr, i64, [1 x i64], [1 x i64] } @zero() { ret { ptr, ptr, i64, [1 x i64], [1 x i64] } zeroinitializer }"
+    let returned = image.Functions |> List.find (fun fn -> fn.Symbol = "zero") |> _.Instructions |> List.find (fun row -> row.Opcode = 1)
+    let value = Assert.Single returned.Operands
+    Assert.Equal(Some LLVM.NullPointer, LLVM.field [0] value)
+    Assert.Equal(Some LLVM.NullPointer, LLVM.field [1] value)
+    for path in [[2]; [3; 0]; [4; 0]] do
+        Assert.Equal(Some(LLVM.Integer(64, 0L)), LLVM.field path value)
+
 let private resourceConsumers nested escape =
     let nestedLines = [
         "target datalayout = \"e-p:64:64-i64:64-n8:16:32:64-S128\""
@@ -231,6 +241,16 @@ let ``scalar pointer address space and inbounds are actual LLVM observations`` (
     Assert.Equal(Some true, address.InBounds)
     let elementType: LLVM.MemoryType = { Kind = 8; IntegerBits = Some 8; Spelling = "i8" }
     Assert.Equal(Some elementType, address.MemoryType)
+
+[<Fact>]
+let ``inline assembly termination retains its actual effect and calling convention`` () =
+    let asm, constraints, number, status = BackEnd.LLVM.RequirementRealization.linuxFailureExit
+    let text = sprintf "target triple = \"x86_64-unknown-linux-gnu\"\ndefine void @stop() {\n  %%result = call i64 asm sideeffect \"%s\", \"%s\"(i64 %d, i64 %d)\n  unreachable\n}\n" asm constraints number status
+    let image = observe text
+    Assert.Equal("x86_64-unknown-linux-gnu", image.TargetTriple)
+    let call = (Assert.Single image.Functions).Instructions |> List.find (fun row -> row.Opcode = 45)
+    Assert.Equal(Some(LLVM.InlineAssembly(asm, constraints, true, false, 0, false)), call.CallTarget)
+    Assert.Equal<LLVM.Operand list>([LLVM.Integer(64, number); LLVM.Integer(64, status)], call.Operands)
 
 [<Fact>]
 let ``vector pointer GEP retains its source type without a scalar address space`` () =

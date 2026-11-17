@@ -6,6 +6,7 @@ open System.Diagnostics
 open Fidelity.Data.JSON
 module J = Core.JsonEncoding
 module Snapshot = BackEnd.LLVM.EnvironmentArtifacts
+module E = BackEnd.LLVM.EnvironmentLLVM
 open Xunit
 open Fidelity.PSG
 open Alex.Dialects.Core.Types
@@ -14,6 +15,197 @@ open Core.Types.Pipeline
 let private suiteDirectory = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "..", ".."))
 
 let private good = function Ok value -> value | Error reason -> failwith reason
+
+module private CompanionView =
+    let integer bits : E.MemoryType = { Kind = 8; IntegerBits = Some bits; Spelling = sprintf "i%d" bits }
+    let row index opcode bits operands : E.Instruction =
+        { Index = index; Block = 0; Opcode = opcode; Bits = bits; Alignment = 0
+          Operands = operands; Callee = None; CallTarget = None; BranchCondition = None
+          PhiIncoming = []; MemoryType = None; AddressSpace = None; InBounds = None
+          Comparison = None; CallSignature = None }
+    let descriptor pointer count = E.Aggregate [pointer; pointer; E.Integer(64, 0L); E.Aggregate [count]; E.Aggregate [E.Integer(64, 1L)]]
+    let fixture () : E.Function =
+        let rows =
+            [ row 1 45 0 [E.Parameter 0; E.Integer(32, 0L)]
+              row 2 45 32 [E.Parameter 0; E.Integer(32, 0L)]
+              row 3 32 64 [E.Computed 2]
+              { row 4 26 0 [E.Integer(64, 48L)] with Alignment = 8; MemoryType = Some(integer 8) }
+              { row 5 42 1 [E.Computed 1; E.NullPointer] with Comparison = Some 33 }
+              row 6 46 8 [E.Computed 5; E.Integer(8, 1L); E.Integer(8, 0L)]
+              { row 7 28 0 [E.Computed 6; E.Computed 4] with MemoryType = Some(integer 8) }
+              { row 8 29 0 [E.Computed 4; E.Integer(64, 8L)] with MemoryType = Some(integer 8) }
+              row 9 28 0 [descriptor (E.Computed 1) (E.Computed 3); E.Computed 8]
+              { row 10 27 8 [E.Computed 4] with MemoryType = Some(integer 8) }
+              { row 11 42 1 [E.Computed 10; E.Integer(8, 1L)] with Comparison = Some 32 }
+              { row 12 45 0 [E.Computed 11] with Callee = Some "guard"; CallTarget = Some(E.Global "guard") }
+              { row 21 27 0 [E.Computed 8] with MemoryType = Some { Kind = 10; IntegerBits = None; Spelling = "{ ptr, ptr, i64, [1 x i64], [1 x i64] }" } }
+              { row 22 42 1 [E.Extract(E.Computed 21, [3; 0]); E.Integer(64, 0L)] with Comparison = Some 34 }
+              { row 23 45 0 [E.Computed 22] with Callee = Some "guard"; CallTarget = Some(E.Global "guard") }
+              { row 26 27 8 [E.Extract(E.Computed 21, [1])] with MemoryType = Some(integer 8) }
+              { row 27 42 1 [E.Computed 26; E.Integer(8, 65L)] with Comparison = Some 32 }
+              row 30 1 0 [E.Computed 27] ]
+        { Symbol = "probe"; ParameterCount = 1; Blocks = 1; Instructions = rows
+          ControlFlow = [{ Index = 0; Instructions = rows |> List.map _.Index; Terminator = 30; Successors = [] }]
+          Parameters = [{ Kind = 12; IntegerBits = None; Spelling = "ptr" }]
+          Result = integer 1; CallingConvention = 0u; Variadic = false }
+    let verifyWithInvalidations invalidations fn =
+        Snapshot.verifyCompanionView fn (Set.singleton "guard") 1 2 [0; 1] 8 48 8
+            { TagCount = 1; PayloadCount = 1; Reads = [100, 0L]
+              Consumers = [{ Expression = Snapshot.ReadValue 100; Constant = 65L; Bits = 8; Ordinal = 0; Count = 1 }] }
+            invalidations
+    let verify fn = verifyWithInvalidations [] fn
+    let change index f (fn: E.Function) = { fn with Instructions = fn.Instructions |> List.map (fun row -> if row.Index = index then f row else row) }
+
+[<Theory>]
+[<InlineData("exact")>]
+[<InlineData("offset32")>]
+[<InlineData("wrong-pointer")>]
+[<InlineData("wrong-count")>]
+[<InlineData("wrong-field")>]
+[<InlineData("wrong-owner")>]
+[<InlineData("wrong-column")>]
+[<InlineData("disconnected-null")>]
+[<InlineData("wrong-tag-destination")>]
+[<InlineData("wrong-payload-offset")>]
+[<InlineData("wrong-allocation-size")>]
+[<InlineData("unused-decoy")>]
+[<InlineData("tag-clobber")>]
+[<InlineData("payload-clobber")>]
+[<InlineData("aggregate-escape")>]
+[<InlineData("scaled-offset-clobber")>]
+[<InlineData("out-of-bounds-load")>]
+[<InlineData("dummy-read-redirect")>]
+[<InlineData("unused-consumer")>]
+[<InlineData("changed-consumer")>]
+[<InlineData("read-before-invalidation")>]
+[<InlineData("read-after-invalidation")>]
+[<InlineData("borrowed-data-write")>]
+[<InlineData("scaled-data-load")>]
+[<InlineData("inverted-presence")>]
+[<InlineData("bypassed-bounds")>]
+[<InlineData("indirect-data-call")>]
+let ``Companion borrowed view binds the exact native descriptor tag and operands`` shape =
+    let original = CompanionView.fixture ()
+    CompanionView.verify original |> good |> ignore
+    let changed =
+        match shape with
+        | "exact" -> original
+        | "offset32" -> original |> CompanionView.change 8 (fun row -> { row with Operands = [E.Computed 4; E.Integer(32, 8L)] })
+        | "wrong-pointer" -> original |> CompanionView.change 9 (fun row -> { row with Operands = [CompanionView.descriptor (E.Parameter 0) (E.Computed 3); E.Computed 8] })
+        | "wrong-count" -> original |> CompanionView.change 9 (fun row -> { row with Operands = [CompanionView.descriptor (E.Computed 1) (E.Integer(64, 3L)); E.Computed 8] })
+        | "wrong-field" -> original |> CompanionView.change 9 (fun row -> { row with Operands = [E.Aggregate [E.Computed 1; E.Computed 1; E.Computed 3; E.Aggregate [E.Integer(64, 0L)]; E.Aggregate [E.Integer(64, 1L)]]; E.Computed 8] })
+        | "wrong-owner" -> original |> CompanionView.change 2 (fun row -> { row with Operands = [E.Parameter 1; E.Integer(32, 0L)] })
+        | "wrong-column" -> original |> CompanionView.change 2 (fun row -> { row with Operands = [E.Parameter 0; E.Integer(32, 1L)] })
+        | "disconnected-null" -> original |> CompanionView.change 6 (fun row -> { row with Operands = [E.Integer(1, 1L); E.Integer(8, 1L); E.Integer(8, 0L)] })
+        | "wrong-tag-destination" -> original |> CompanionView.change 7 (fun row -> { row with Operands = [E.Computed 6; E.NullPointer] })
+        | "wrong-payload-offset" -> original |> CompanionView.change 8 (fun row -> { row with Operands = [E.Computed 4; E.Integer(64, 16L)] })
+        | "wrong-allocation-size" -> original |> CompanionView.change 4 (fun row -> { row with Operands = [E.Integer(64, 40L)] })
+        | "unused-decoy" -> original |> CompanionView.change 21 (fun row -> { row with Operands = [E.Parameter 0] })
+        | "unused-consumer" -> original |> CompanionView.change 30 (fun row -> { row with Operands = [E.Integer(1, 0L)] })
+        | "changed-consumer" -> original |> CompanionView.change 27 (fun row -> { row with Operands = [E.Integer(8, 65L); E.Integer(8, 65L)] })
+        | "inverted-presence" -> original |> CompanionView.change 11 (fun row -> { row with Comparison = Some 33 })
+        | "bypassed-bounds" -> original |> CompanionView.change 23 (fun row -> { row with Operands = [E.Integer(1, -1L)] })
+        | "indirect-data-call" ->
+            let call = { CompanionView.row 24 45 0 [] with CallTarget = Some(E.Extract(E.Computed 21, [1])) }
+            let rows = call :: original.Instructions |> List.sortBy _.Index
+            { original with Instructions = rows; ControlFlow = [{ original.ControlFlow.Head with Instructions = rows |> List.map _.Index }] }
+        | "out-of-bounds-load" ->
+            let address = { CompanionView.row 24 29 0 [E.Computed 4; E.Integer(64, 48L)] with MemoryType = Some(CompanionView.integer 8) }
+            let load = { CompanionView.row 25 27 64 [E.Computed 24] with MemoryType = Some(CompanionView.integer 64) }
+            let rows = address :: load :: original.Instructions |> List.sortBy _.Index
+            { original with Instructions = rows; ControlFlow = [{ original.ControlFlow.Head with Instructions = rows |> List.map _.Index }] }
+        | "dummy-read-redirect" ->
+            let changed = original |> CompanionView.change 26 (fun row -> { row with Operands = [E.Parameter 0] })
+            let dummy = { CompanionView.row 24 27 8 [E.Extract(E.Computed 21, [1])] with MemoryType = Some(CompanionView.integer 8) }
+            let rows = dummy :: changed.Instructions |> List.sortBy _.Index
+            { changed with Instructions = rows; ControlFlow = [{ changed.ControlFlow.Head with Instructions = rows |> List.map _.Index }] }
+        | "read-before-invalidation" | "read-after-invalidation" ->
+            let index = if shape = "read-before-invalidation" then 28 else 19
+            let rows = CompanionView.row index 45 32 [] :: original.Instructions |> List.sortBy _.Index
+            { original with Instructions = rows; ControlFlow = [{ original.ControlFlow.Head with Instructions = rows |> List.map _.Index }] }
+        | "borrowed-data-write" ->
+            let write = CompanionView.row 24 28 0 [E.Integer(8, 9L); E.Extract(E.Computed 21, [1])]
+            let rows = write :: original.Instructions |> List.sortBy _.Index
+            { original with Instructions = rows; ControlFlow = [{ original.ControlFlow.Head with Instructions = rows |> List.map _.Index }] }
+        | "scaled-data-load" ->
+            let address = { CompanionView.row 24 29 0 [E.Extract(E.Computed 21, [1]); E.Integer(64, 1L)] with MemoryType = Some(CompanionView.integer 64) }
+            let load = { CompanionView.row 25 27 64 [E.Computed 24] with MemoryType = Some(CompanionView.integer 64) }
+            let rows = address :: load :: original.Instructions |> List.sortBy _.Index
+            { original with Instructions = rows; ControlFlow = [{ original.ControlFlow.Head with Instructions = rows |> List.map _.Index }] }
+        | "tag-clobber" | "payload-clobber" ->
+            let address = if shape = "tag-clobber" then E.Computed 4 else E.Computed 8
+            let rows = CompanionView.row 24 28 0 [E.Integer(8, 7L); address] :: original.Instructions |> List.sortBy _.Index
+            { original with Instructions = rows; ControlFlow = [{ original.ControlFlow.Head with Instructions = rows |> List.map _.Index }] }
+        | "aggregate-escape" ->
+            let rows = CompanionView.row 24 28 0 [E.Aggregate [E.Computed 4]; E.Parameter 0] :: original.Instructions |> List.sortBy _.Index
+            { original with Instructions = rows; ControlFlow = [{ original.ControlFlow.Head with Instructions = rows |> List.map _.Index }] }
+        | "scaled-offset-clobber" ->
+            let alias = { CompanionView.row 24 29 0 [E.Computed 4; E.Integer(64, 1L)] with MemoryType = Some(CompanionView.integer 64) }
+            let rows = alias :: CompanionView.row 25 28 0 [E.Integer(64, 9L); E.Computed 24] :: original.Instructions |> List.sortBy _.Index
+            { original with Instructions = rows; ControlFlow = [{ original.ControlFlow.Head with Instructions = rows |> List.map _.Index }] }
+        | _ -> failwith "Unknown mutation"
+    let invalidations = match shape with "read-before-invalidation" -> [28] | "read-after-invalidation" -> [19] | _ -> []
+    match shape, CompanionView.verifyWithInvalidations invalidations changed with
+    | ("exact" | "offset32" | "read-before-invalidation"), Ok reads -> Assert.Equal<(int * int) list>([100, 26], reads)
+    | ("exact" | "offset32" | "read-before-invalidation"), Error reason -> failwith reason
+    | _, Error reason -> Assert.Contains("Borrowed view", reason)
+    | _, Ok _ -> Assert.Fail("Artifact observer accepted mutation: " + shape)
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``Companion consumer preserves its source branch polarity`` swapped =
+    let original = CompanionView.fixture ()
+    let entry = original.Instructions |> List.filter (fun row -> row.Index < 12)
+    let present = original.Instructions |> List.filter (fun row -> row.Index >= 12 && row.Index <= 26)
+    let branch = { CompanionView.row 13 2 0 [] with BranchCondition = Some(E.Computed 11) }
+    let yes = E.Computed 26
+    let no = E.Integer(8, 0L)
+    let phi =
+        { CompanionView.row 30 44 8 [] with
+            Block = 3
+            PhiIncoming = [{ Value = (if swapped then no else yes); Predecessor = 1 }; { Value = (if swapped then yes else no); Predecessor = 2 }] }
+    let rows = entry @ [branch] @ (present |> List.map (fun row -> { row with Block = 1 })) @
+               [{ CompanionView.row 28 2 0 [] with Block = 1 }; { CompanionView.row 29 2 0 [] with Block = 2 }; phi
+                { CompanionView.row 31 42 1 [E.Computed 30; E.Integer(8, 65L)] with Block = 3; Comparison = Some 32 }
+                { CompanionView.row 32 1 0 [E.Computed 31] with Block = 3 }]
+    let fn =
+        { original with Instructions = rows; Blocks = 4
+                        ControlFlow = [for block, terminator, successors in [0, 13, [1; 2]; 1, 28, [3]; 2, 29, [3]; 3, 32, []] do
+                                            yield { Index = block; Instructions = rows |> List.filter (fun row -> row.Block = block) |> List.map _.Index; Terminator = terminator; Successors = successors }] }
+    let expression = Snapshot.ReadChoice(Snapshot.ReadComparison(32, Snapshot.ReadTag 0, Snapshot.ReadConstant(8, 1L)), Snapshot.ReadValue 100, Snapshot.ReadConstant(8, 0L))
+    let result = Snapshot.verifyCompanionView fn (Set.singleton "guard") 1 2 [0; 1] 8 48 8
+                    { TagCount = 1; PayloadCount = 1; Reads = [100, 0L]
+                      Consumers = [{ Expression = expression; Constant = 65L; Bits = 8; Ordinal = 0; Count = 1 }] } []
+    if swapped then
+        match result with Error reason -> Assert.Contains("source consumer", reason) | Ok _ -> Assert.Fail("Swapped source arms were accepted")
+    else result |> good |> ignore
+
+[<Theory>]
+[<InlineData("exact")>]
+[<InlineData("return")>]
+[<InlineData("unreachable")>]
+[<InlineData("wrong-syscall")>]
+[<InlineData("no-effect")>]
+let ``Borrowed guard requires the exact terminating effect on its false edge`` shape =
+    let original = CompanionView.fixture ()
+    let asm, constraints, number, status = BackEnd.LLVM.RequirementRealization.linuxFailureExit
+    let exit =
+        { CompanionView.row 2 45 64 [E.Integer(64, (if shape = "wrong-syscall" then 1L else number)); E.Integer(64, status)] with
+            Block = 2; CallTarget = Some(E.InlineAssembly(asm, constraints, shape <> "no-effect", false, 0, false))
+            CallSignature = Some { Parameters = [CompanionView.integer 64; CompanionView.integer 64]; Result = CompanionView.integer 64; CallingConvention = 0u; Variadic = false } }
+    let rows =
+        [{ CompanionView.row 0 2 0 [] with BranchCondition = Some(E.Parameter 0) }
+         { CompanionView.row 1 1 0 [] with Block = 1 }
+         if shape <> "unreachable" then exit
+         { CompanionView.row 3 (if shape = "return" then 1 else 7) 0 [] with Block = 2 }]
+    let fn =
+        { original with Parameters = [CompanionView.integer 1]; Result = { Kind = 0; IntegerBits = None; Spelling = "void" }
+                        Instructions = rows; Blocks = 3
+                        ControlFlow = [{ Index = 0; Instructions = [0]; Terminator = 0; Successors = [1; 2] }
+                                       { Index = 1; Instructions = [1]; Terminator = 1; Successors = [] }
+                                       { Index = 2; Instructions = (rows |> List.filter (fun row -> row.Block = 2) |> List.map _.Index); Terminator = 3; Successors = [] }] }
+    Assert.Equal((shape = "exact"), Snapshot.isNonReturningFalseGuard fn)
 
 [<System.Runtime.InteropServices.UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Cdecl)>]
 type private NativeAnswer = delegate of unit -> int

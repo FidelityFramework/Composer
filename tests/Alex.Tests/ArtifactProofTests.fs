@@ -246,7 +246,7 @@ let private loadingFixture () =
             Library = "c"
             Symbol = "labs"
             CallingConvention = "CDecl"
-            DeclarationPath = []
+            FixedSentinels = []; DeclarationPath = []
             Parameters = [ id 8, Fidelity.PSG.BoundaryScalar.Integer(64, true) ]
             Result = Some(Fidelity.PSG.BoundaryScalar.Integer(64, true))
             Participants = Set.empty
@@ -2384,7 +2384,7 @@ let ``optional result retirement observes exact lowered allocation instance free
         {Symbol = symbol; ParameterCount = 0; Blocks = 1; Instructions = instructions; ControlFlow = []
          Parameters = []; Result = result; CallingConvention = 0u; Variadic = false}
     let image : BackEnd.LLVM.EnvironmentLLVM.Image =
-        {Sha256 = "retirement-component-image"; DataLayout = "e-p:64:64"; GlobalReferences = []; ByteGlobals = []; PointerGlobals = []
+        {Sha256 = "retirement-component-image"; TargetTriple = "x86_64-unknown-linux-gnu"; DataLayout = "e-p:64:64"; GlobalReferences = []; ByteGlobals = []; PointerGlobals = []
          StructureLayouts = []; RequestedResourceLayouts = []
          // Unrelated function memory is outside this protected two-body profile.
          Functions = [fn helperSymbol descriptor helperBody; fn receiving.Caller voidType callerBody
@@ -2750,7 +2750,7 @@ let private optionalCallbackImage () =
         { Symbol = name; ParameterCount = parameters.Length; Parameters = parameters; Result = result
           CallingConvention = 0u; Variadic = false; Blocks = 1; Instructions = instructions; ControlFlow = [] }
     let image: BackEnd.LLVM.EnvironmentLLVM.Image =
-        { Sha256 = "component-observer-image"; DataLayout = "e-m:e-p:64:64-i64:64-n8:16:32:64-S128"
+        { Sha256 = "component-observer-image"; TargetTriple = "x86_64-unknown-linux-gnu"; DataLayout = "e-m:e-p:64:64-i64:64-n8:16:32:64-S128"
           Functions = [functionAt symbol [integer] integer []; functionAt call.Caller [] voidType [receiving]]
           GlobalReferences = []; ByteGlobals = []; PointerGlobals = []; StructureLayouts = []; RequestedResourceLayouts = [] }
     plans, image, receiving, symbol
@@ -3044,7 +3044,7 @@ let private optionalAbsenceImage () =
         { Symbol = call.Caller; ParameterCount = 0; Parameters = []; Result = voidType
           CallingConvention = 0u; Variadic = false; Blocks = 1; Instructions = [receiving]; ControlFlow = [] }
     let image: BackEnd.LLVM.EnvironmentLLVM.Image =
-        { Sha256 = "absence-observer-projection"; DataLayout = "e-m:e-p:64:64-i64:64-n8:16:32:64-S128"
+        { Sha256 = "absence-observer-projection"; TargetTriple = "x86_64-unknown-linux-gnu"; DataLayout = "e-m:e-p:64:64-i64:64-n8:16:32:64-S128"
           Functions = [fn]; GlobalReferences = []; ByteGlobals = []; PointerGlobals = []; StructureLayouts = []; RequestedResourceLayouts = [] }
     plans, image, receiving
 
@@ -3106,7 +3106,7 @@ let private mixedOptionalImage reverse aliases =
         { Symbol = name; ParameterCount = List.length parameters; Parameters = parameters; Result = result
           CallingConvention = 0u; Variadic = false; Blocks = 1; Instructions = instructions; ControlFlow = [] }
     let image: BackEnd.LLVM.EnvironmentLLVM.Image =
-        { Sha256 = "mixed-observer-projection"; DataLayout = "e-m:e-p:64:64-i64:64-n8:16:32:64-S128"
+        { Sha256 = "mixed-observer-projection"; TargetTriple = "x86_64-unknown-linux-gnu"; DataLayout = "e-m:e-p:64:64-i64:64-n8:16:32:64-S128"
           Functions = [fn symbol [integer] integer []; fn first.Caller [] voidType calls]
           GlobalReferences = []; ByteGlobals = []; PointerGlobals = []; StructureLayouts = []; RequestedResourceLayouts = [] }
     input, source, callbacks, absences, image, expected
@@ -3182,7 +3182,7 @@ let ``shared optional Some retains each ordinal activation with one formation an
         { Symbol = name; ParameterCount = List.length parameters; Parameters = parameters; Result = result
           CallingConvention = 0u; Variadic = false; Blocks = 1; Instructions = instructions; ControlFlow = [] }
     let image: BackEnd.LLVM.EnvironmentLLVM.Image =
-        { Sha256 = "shared-optional-observer-projection"; DataLayout = "e-m:e-p:64:64-i64:64-n8:16:32:64-S128"
+        { Sha256 = "shared-optional-observer-projection"; TargetTriple = "x86_64-unknown-linux-gnu"; DataLayout = "e-m:e-p:64:64-i64:64-n8:16:32:64-S128"
           Functions = [fn symbol [integer] integer []; fn first.Caller [] voidType [receiving]]
           GlobalReferences = []; ByteGlobals = []; PointerGlobals = []; StructureLayouts = []; RequestedResourceLayouts = [] }
     let observed, absent = BackEnd.LLVM.EnvironmentArtifacts.verifyOptionalEntriesImage image callbacks absences |> good
@@ -5355,6 +5355,7 @@ let private conditionalOptionalComponentImage () =
           ControlFlow = controlFlow }
     let imageWith callerInsts : BackEnd.LLVM.EnvironmentLLVM.Image =
         { Sha256 = "conditional-optional-component-image"
+          TargetTriple = "x86_64-unknown-linux-gnu"
           DataLayout = "e-m:e-p:64:64-i64:64-n8:16:32:64-S128"
           Functions = [ mkFn symbol [ int64Ty ] int64Ty []; mkFn call.Caller [ boolTy ] voidTy callerInsts ]
           GlobalReferences = []

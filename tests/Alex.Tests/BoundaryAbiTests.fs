@@ -23,7 +23,7 @@ let private context =
 // ForeignDeclarationTests using actual source publication and the catalog.
 let private declaration scalar =
     { Identity = NodeId 1; Binding = NodeId 2; Scope = NodeId 3; Library = "c"; Symbol = "external"
-      CallingConvention = "CDecl"; DeclarationPath = [NodeId 2; NodeId 1]
+      CallingConvention = "CDecl"; FixedSentinels = []; DeclarationPath = [NodeId 2; NodeId 1]
       Parameters = [NodeId 4, scalar]; Result = Some scalar
       Participants = Set.empty; SourceTypes = Map.empty; DeclarationFacts = Map.empty }
 
@@ -35,6 +35,35 @@ let private checkedInput declaration =
     let imported = Published.mapBoundaryImport declaration
     input [MLIROp.FuncOp(BoundaryFuncDecl(imported, BoundaryAbi.parameters imported |> Result.defaultWith failwith, BoundaryAbi.results imported |> Result.defaultWith failwith))]
 let private good value = Result.defaultWith failwith value
+
+[<Theory>]
+[<InlineData(0)>]
+[<InlineData(1)>]
+let ``fixed sentinel ABI slots retain their native ordinal and exact pointer value`` ordinal =
+    let imported =
+        { Published.mapBoundaryImport (declaration (BoundaryScalar.Integer(32, true))) with
+            FixedSentinels = [ordinal, "SQLITE_STATIC", 0, Fidelity.PSG.BoundaryFixedType.EntryPointer 64] }
+    let ordinary = BackEnd.LLVM.EnvironmentLLVM.Integer(32, 7L)
+    let pointer = BackEnd.LLVM.EnvironmentLLVM.NullPointer
+    let operands = if ordinal = 0 then [pointer; ordinary] else [ordinary; pointer]
+    let verify = BackEnd.LLVM.EnvironmentArtifacts.boundaryNativeOperands imported
+    Assert.Equal<BackEnd.LLVM.EnvironmentLLVM.Operand list>([ordinary], verify operands |> good)
+    Assert.True(verify [ordinary] |> Result.isError)
+    Assert.True(verify (operands |> List.mapi (fun i value -> if i = ordinal then BackEnd.LLVM.EnvironmentLLVM.Address 1L else value)) |> Result.isError)
+    Assert.True(BoundaryAbi.nativeSlots { imported with FixedSentinels = imported.FixedSentinels @ imported.FixedSentinels } |> Result.isError)
+    Assert.True(BoundaryAbi.nativeSlots { imported with FixedSentinels = [2, "bad", 0, Fidelity.PSG.BoundaryFixedType.EntryPointer 64] } |> Result.isError)
+
+[<Fact>]
+let ``fixed sentinel ABI distinguishes pointer and narrow integer constants`` () =
+    let imported = Published.mapBoundaryImport (declaration (BoundaryScalar.Integer(32, true)))
+    let verify abi value operand =
+        BackEnd.LLVM.EnvironmentArtifacts.boundaryNativeOperands
+            { imported with FixedSentinels = [1, "fixed", value, abi] }
+            [BackEnd.LLVM.EnvironmentLLVM.Integer(32, 7L); operand]
+    verify (Fidelity.PSG.BoundaryFixedType.EntryPointer 64) -1 (BackEnd.LLVM.EnvironmentLLVM.Address -1L) |> good |> ignore
+    verify (Fidelity.PSG.BoundaryFixedType.Integer(8, false)) 255 (BackEnd.LLVM.EnvironmentLLVM.Integer(8, -1L)) |> good |> ignore
+    Assert.True(verify (Fidelity.PSG.BoundaryFixedType.EntryPointer 64) 0 (BackEnd.LLVM.EnvironmentLLVM.Integer(64, 0L)) |> Result.isError)
+    Assert.True(verify (Fidelity.PSG.BoundaryFixedType.Integer(8, true)) 255 (BackEnd.LLVM.EnvironmentLLVM.Integer(8, -1L)) |> Result.isError)
 
 // Shared source fixture is issued by the compiler and witnessed through the
 // fresh differential route. Its Common region owns these two proof citizens.

@@ -16,6 +16,9 @@ open Core.Types.Pipeline
 /// STDERR=2. The syscall register convention belongs to this backend profile.
 type LinuxX64Process = private | LinuxX64Process | WindowsX64Process
 
+/// Exact Linux termination effect shared by realization and artifact checking.
+let internal linuxFailureExit = "syscall", "={rax},0,{rdi},~{rcx},~{r11},~{memory},~{flags}", 231L, 1L
+
 let selectRuntime (context: BackEndContext) (triple: string) =
     let processDeployment =
         match context.DeploymentMode with
@@ -64,12 +67,14 @@ let private helper name dataName (bytes: byte array) =
   %complete = llvm.icmp "eq" %left, %zero : i64
   cf.cond_br %complete, ^terminate, ^write(%next, %left : !llvm.ptr, i64)
 ^terminate:
-  %exit_number = llvm.mlir.constant(231 : i64) : i64
-  %status = llvm.mlir.constant(1 : i64) : i64
-  %exited = llvm.inline_asm has_side_effects "syscall", "={rax},0,{rdi},~{rcx},~{r11},~{memory},~{flags}" %exit_number, %status : (i64, i64) -> i64
+  %exit_number = llvm.mlir.constant($EXIT_NUMBER : i64) : i64
+  %status = llvm.mlir.constant($EXIT_STATUS : i64) : i64
+  %exited = llvm.inline_asm has_side_effects "$EXIT_ASM", "$EXIT_CONSTRAINTS" %exit_number, %status : (i64, i64) -> i64
   llvm.unreachable
 }"""
+    let asm, constraints, number, status = linuxFailureExit
     let body = body.Replace("$FUNCTION", name).Replace("$DATA", dataName).Replace("$LENGTH", string bytes.Length)
+                   .Replace("$EXIT_NUMBER", string number).Replace("$EXIT_STATUS", string status).Replace("$EXIT_ASM", asm).Replace("$EXIT_CONSTRAINTS", constraints)
     [MLIROp.RawMLIR globalText; MLIROp.RawMLIR body]
 
 let private mapList (f: 'T -> Result<'U, string>) (xs: 'T list) : Result<'U list, string> =
