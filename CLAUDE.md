@@ -12,7 +12,7 @@ sessions can resume from the recorded state.
 The Clef specification governs language semantics. Current implementation
 summaries are [Architecture_Canonical.md](https://forge.spkez.dev/FidelityFramework/Composer/wiki/Architecture_Canonical),
 [Alex_Architecture_Overview.md](https://forge.spkez.dev/FidelityFramework/Composer/wiki/Alex_Architecture_Overview), and the
-[Baker contract](../clef/docs/fidelity/Baker_Saturation_Architecture.md). Historical
+[Baker contract](https://forge.spkez.dev/FidelityFramework/clef/wiki/fidelity-Baker_Saturation_Architecture). Historical
 FCS overlay, parallel-witness and SSA-preassignment sketches are not instructions
 for current work. M-01 admission/evidence transport remains planned.
 
@@ -142,7 +142,9 @@ fact/proof transport and reconciliation of existing target paths remain planned.
 | Resource | Purpose |
 |---|---|
 | [Clef specification](../clef-lang-spec/README.md) | Language and representation authority. |
-| [Baker architecture](../clef/docs/fidelity/Baker_Saturation_Architecture.md) | Ingredients/Recipes, graph construction and saturation boundary. |
+| [Baker architecture](https://forge.spkez.dev/FidelityFramework/clef/wiki/fidelity-Baker_Saturation_Architecture) | Ingredients/Recipes, graph construction and saturation boundary. |
+| [Clef Core Boundary & Saturation Recovery](https://forge.spkez.dev/FidelityFramework/clef/wiki/Compiler-Core-Boundary-and-Saturation-Recovery) | Zone A/B pure-core seam, analyzer rules (`AXC009`–`011`, `CLF001`–`004`), and saturation recovery. |
+| [Pipeline Guardrails & Canary Budgets](https://forge.spkez.dev/FidelityFramework/Composer/wiki/Pipeline-Guardrails-and-Canary-Budgets) | Shared typed-AST analyzers, deterministic canary circuit breakers, and blind audit packets. |
 | [Closure settlement contract](https://forge.spkez.dev/FidelityFramework/Composer/wiki/Closure_Settlement_Contract) | Capture, invocation, residence and separate callable operand obligations across Baker and Alex. |
 | [CCS architecture](https://forge.spkez.dev/FidelityFramework/Composer/wiki/CCS_Architecture) | Compiler service and graph facts. |
 | [Alex overview](https://forge.spkez.dev/FidelityFramework/Composer/wiki/Alex_Architecture_Overview) | Context, traversal, physical expression and current evidence limits. |

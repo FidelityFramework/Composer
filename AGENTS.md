@@ -29,8 +29,16 @@ These are owner requirements for all work in this repository.
   repair the owning PSG contract and witness, and retain a discriminating test.
   Do not weaken an oracle to preserve an obsolete implementation.
 - Use .NET for host/tooling automation. Do not introduce or run Python drivers.
-- Report actual compiler revisions, scope, failures and unrun gates. A compiler
-  build or focused pass is not completion of a feature area.
+- Report actual compiler revisions, scope, failures and unrun gates, including
+  live `.fidproj` canary receipts (`CLEF_PHASE_TIMING=1`, allocation/projection
+  counts, `cvc5` spawn counts, `Scale_1x`/`Scale_4x` slope, peak RSS, native
+  exit) per [Pipeline Guardrails and Canary Budgets](https://forge.spkez.dev/FidelityFramework/Composer/wiki/Pipeline-Guardrails-and-Canary-Budgets).
+  Synthetic micro-tests or a compiler build alone do not establish acceptance.
+- Load `fidelity-clef-core-boundary` before editing compiler/lowering core,
+  `fidelity-mlir-boundary` before touching Alex or backend legs, and
+  `fidelity-blind-audit` before any audit or checkpoint sign-off. Keep solver
+  dispatch batched (`ProofDispatch.fs`) and keep pure lowering free of
+  `ConditionalWeakTable` and `System.Reflection` / `Microsoft.FSharp.Reflection`.
 
 `build/WitnessArchitecture.targets` rejects plugin-loading references and any
 source under `src/MiddleEnd` during every Composer compilation. The retired
