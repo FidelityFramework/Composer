@@ -50,6 +50,12 @@ module ToolRequest =
           StandardInput = None; TimeoutMilliseconds = None }
 
 module Tool =
+    [<Literal>]
+    let JoinedDeadline = "Native tool execution exceeded its deadline; process and I/O joined."
+
+    [<Literal>]
+    let JoinedCancellation = "Native tool execution canceled; process and I/O joined."
+
     let run (owner: ToolOwner) request = async {
         match owner.Start request with
         | Error error -> return Error error
@@ -205,7 +211,7 @@ module ManagedTools =
                                         let! stopped = stop()
                                         return match stopped with
                                                | Error error -> Error error
-                                               | Ok () -> Error (if cancellation.IsCancellationRequested then "Native tool execution canceled; process and I/O joined." else "Native tool execution exceeded its deadline; process and I/O joined.")
+                                               | Ok () -> Error (if cancellation.IsCancellationRequested then Tool.JoinedCancellation else Tool.JoinedDeadline)
                                 })
                             }
                             Ok (OwnedTool.create observe (fun () -> async { return! join (stop()) }), launchFailure)

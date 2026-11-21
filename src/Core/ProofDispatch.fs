@@ -112,9 +112,10 @@ let private outcomes expected stage (clauseInfo: (int * string) option) (obligat
 
 /// Ordered verdict lines of a batch, their newline-terminated concatenation and
 /// the first non-empty stderr. The first failed query fails the whole batch.
-let private collectBatchVerdicts (results: Result<string * string, string> list) =
-    results
-    |> List.fold (fun state result ->
+let private collectBatchVerdicts (obligations: ObligationInfo list) (results: Result<string * string, string> list) =
+    List.zip obligations results
+    |> List.fold (fun state (obligation, result) ->
+        let result = result |> Result.mapError (fun reason -> sprintf "Obligation %s: %s" (anchors [ obligation ]) reason)
         state |> Result.bind (fun (lines, errAcc) ->
             result |> Result.map (fun (out: string, err) -> out.Trim() :: lines, (if String.IsNullOrEmpty errAcc then err else errAcc)))) (Ok ([], ""))
     |> Result.map (fun (reversed, stderr) ->
@@ -183,7 +184,7 @@ let private solveWithTool expected owner (solver: ProofTool option) invocation s
                 |> Result.bind (fun (tool, runQuery) ->
                     (match stage, Core.ProofReuse.blocks obligations query with
                      | "psg", Some blocks when not blocks.IsEmpty ->
-                         Core.ProofBatch.runBatchQueries runQuery blocks |> collectBatchVerdicts |> Result.map (fun (_, stdout, stderr) -> stdout, stderr)
+                         Core.ProofBatch.runBatchQueries runQuery blocks |> collectBatchVerdicts obligations |> Result.map (fun (_, stdout, stderr) -> stdout, stderr)
                      | _ -> runQuery query)
                     |> Result.bind (fun (stdout, stderr) ->
                         write artifacts (prefix + ".stdout") stdout
@@ -273,7 +274,7 @@ type private Planned = {
 /// same refusals as the uncached dispatch, and is stored once verified. The
 /// returned receipt is the current invocation's and satisfies the same
 /// validation as a wholly fresh one; the report says which verdicts were reused.
-let dischargeSourceReusing (cache: Core.ProofReuse.Cache) overrideProjection owner (revision: Revision) artifacts
+let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.Cache) overrideProjection owner (revision: Revision) artifacts
     : Result<SourceProofReceipt * Core.ProofReuse.Report, string> =
     try
         let obligations = revision.Obligations
@@ -355,23 +356,22 @@ let dischargeSourceReusing (cache: Core.ProofReuse.Cache) overrideProjection own
                              Invocation = origin }
             // A store failure loses only future reuse, never this verified
             // verdict; it is reported with the refused entries.
-            let store (item: Planned) stdout stderr =
-                match item.Key with
-                | None -> Ok ()
-                | Some key ->
+            let storeFresh (item: Planned) stdout stderr =
+                match item.Key, item.Lookup with
+                | Some _, Core.ProofReuse.Hit _ -> ()
+                | None, _ -> ()
+                | Some key, _ ->
                     match cache.Store { Key = key; SolverVersion = tool.Version; StandardOutput = stdout; StandardError = stderr
                                         Invocation = invocation; Recorded = DateTimeOffset.UtcNow } with
-                    | Ok () -> Ok ()
-                    | Error reason ->
-                        rejected.Add(Core.ProofReuse.name key, reason)
-                        Ok ()
+                    | Ok () -> ()
+                    | Error reason -> rejected.Add(Core.ProofReuse.name key, reason)
             let reusedEvidence (item: Planned) (entry: Core.ProofReuse.Entry) =
                 { Invocation = invocation; Stage = item.Stage; InputSha256 = hash item.Query; QuerySha256 = hash item.Query
                   Tools = [ tool ]; Outcomes = [ { Anchor = item.Obligation.Id; Source = item.Obligation.Source; Verdict = item.Expected } ]
                   StandardOutput = entry.StandardOutput; StandardError = entry.StandardError }
             // Batch all uncached single-obligation checks for a stage in framed,
             // `(reset)`-isolated chunks, then return one deferred step per item that
-            // assembles its receipt and cache write in canonical order.
+            // assembles its receipt in canonical order.
             let runStageBatch prefixBase (items: (Planned * (int * string) option) list) =
                 writeAndValidate artifacts prefixBase (items |> List.map (fun (item, _) -> item.Obligation, item.Query))
                 |> Result.map (fun () ->
@@ -391,12 +391,14 @@ let dischargeSourceReusing (cache: Core.ProofReuse.Cache) overrideProjection own
                             Ok evidence
                         | _ ->
                             buildStageItemEvidence artifacts invocation tool item.Stage item.Expected clauseInfo item.Obligation item.Query prefix (Map.find index answers)
-                            |> Result.bind (fun evidence ->
+                            |> Result.map (fun evidence ->
                                 record fresh item None
-                                store item evidence.StandardOutput evidence.StandardError |> Result.map (fun () -> evidence))))
+                                evidence)))
             // Wholly reused: no solver process starts and no identity check is needed.
             // Otherwise one executable SHA-256 check before and after all stages.
-            let guarded action = if allReused then action () else withTool tool action
+            let guarded action =
+                if split.IsSome && (planned |> List.forall (fun item -> match item.Lookup with Core.ProofReuse.Hit _ -> true | _ -> false)) then action ()
+                else Core.ProofBatch.withVerifiedTool verifyHash tool.Executable tool.Sha256 action
             guarded (fun () ->
                 runStageBatch "06c_psg_premises" (premises |> List.map (fun item -> item, None))
                 |> Result.bind runSteps
@@ -425,7 +427,7 @@ let dischargeSourceReusing (cache: Core.ProofReuse.Cache) overrideProjection own
                                 if not pending.IsEmpty && pending.Length < discharge.Length then
                                     write artifacts "06c_psg_discharge_dispatched.smt2" (pending |> List.map _.Query |> String.concat "\n\n")
                                 runBatch owner tool (pending |> List.map _.Query)
-                                |> collectBatchVerdicts
+                                |> collectBatchVerdicts (pending |> List.map _.Obligation)
                                 |> Result.bind (fun (lines, _, stderr) ->
                                     let answers = List.zip pending lines |> List.map (fun (item, line) -> item.Obligation.Id, line) |> Map.ofList
                                     let lineOf (item: Planned) =
@@ -437,18 +439,12 @@ let dischargeSourceReusing (cache: Core.ProofReuse.Cache) overrideProjection own
                                     write artifacts "06c_psg_discharge.stdout" stdout
                                     write artifacts "06c_psg_discharge.stderr" stderr
                                     outcomes "unsat" "psg" None obligations stdout
-                                    |> Result.bind (fun results ->
-                                        discharge
-                                        |> List.fold (fun state item ->
-                                            state |> Result.bind (fun () ->
-                                                match item.Lookup with
-                                                | Core.ProofReuse.Hit entry ->
-                                                    record reused item (Some entry.Invocation)
-                                                    Ok ()
-                                                | _ ->
-                                                    record fresh item None
-                                                    store item (Map.find item.Obligation.Id answers + "\n") "")) (Ok ())
-                                        |> Result.map (fun () -> results, stdout, stderr)))
+                                    |> Result.map (fun results ->
+                                        for item in discharge do
+                                            match item.Lookup with
+                                            | Core.ProofReuse.Hit entry -> record reused item (Some entry.Invocation)
+                                            | _ -> record fresh item None
+                                        results, stdout, stderr))
                         dischargeEvidence
                         |> Result.mapError (fun reason -> sprintf "psg proof stage (%s): %s" (anchors obligations) reason)
                         |> Result.map (fun (results, stdout, stderr) ->
@@ -456,12 +452,24 @@ let dischargeSourceReusing (cache: Core.ProofReuse.Cache) overrideProjection own
                                 { Invocation = invocation; Stage = "psg"; InputSha256 = hash query; QuerySha256 = hash query
                                   Tools = [ tool ]; Outcomes = results; StandardOutput = stdout; StandardError = stderr }
                             writeEvidence artifacts "06c_psg_discharge.json" evidence
-                            let report: Core.ProofReuse.Report =
-                                { Reused = List.ofSeq reused; Fresh = List.ofSeq fresh; Rejected = List.ofSeq rejected
-                                  Unsupported = obligations |> List.filter (fun ob -> not (supports.ContainsKey ob.Id)) |> List.map _.Id
-                                  DischargeSplit = split.IsSome }
-                            SourceProofReceipt(revision, obligations, query, evidence, premiseEvidence, nonVacuityEvidence), report)))))))))
+                            SourceProofReceipt(revision, obligations, query, evidence, premiseEvidence, nonVacuityEvidence)))))
+            |> Result.map (fun receipt ->
+                // Only a fully verified invocation may publish verdicts to another session.
+                let storeStage item (evidence: ProofStageEvidence) =
+                    storeFresh item evidence.StandardOutput evidence.StandardError
+                List.iter2 storeStage premises receipt.Premises
+                List.iter2 storeStage clauses receipt.NonVacuity
+                if split.IsSome then
+                    List.iter2 (fun item outcome -> storeFresh item (outcome.Verdict + "\n") "") discharge receipt.Evidence.Outcomes
+                let report: Core.ProofReuse.Report =
+                    { Reused = List.ofSeq reused; Fresh = List.ofSeq fresh; Rejected = List.ofSeq rejected
+                      Unsupported = obligations |> List.filter (fun ob -> not (supports.ContainsKey ob.Id)) |> List.map _.Id
+                      DischargeSplit = split.IsSome }
+                receipt, report))))))
     with error -> Error ("PSG proof dispatch failed: " + error.Message)
+
+let dischargeSourceReusing cache overrideProjection owner revision artifacts =
+    dischargeSourceReusingWithHash fileHash cache overrideProjection owner revision artifacts
 
 /// The receipt's premise and non-vacuity checks in order, as (artifact prefix,
 /// query, evidence), after checking that each stage has exact evidence.

@@ -412,12 +412,71 @@ let ``framed batch verdict parser enforces strict per-query boundaries and rejec
     let unmasked =
         Core.ProofBatch.isolateFailedChunk
             (fun _ -> Ok ("unsat\n", ""))
-            "batch timed out after 30 seconds"
+            "batch process failed"
             [| "q0"; "q1" |]
     Assert.All(unmasked, fun res ->
         match res with
         | Ok v -> failwithf "Expected non-reproducing batch failure not to be masked as Ok, got %A" v
-        | Error err -> Assert.Contains("batch timed out after 30 seconds", err))
+        | Error err -> Assert.Contains("batch process failed", err))
+
+[<Theory>]
+[<InlineData(false)>]
+[<InlineData(true)>]
+let ``refused source discharge publishes no reusable verdicts`` (changedSolver: bool) =
+    let directory = root ()
+    let cachePath = Path.Combine(directory, "proof-cache")
+    let artifacts = Directory.CreateDirectory(Path.Combine(directory, "evidence")).FullName
+    let dischargeOutput = Path.Combine(artifacts, "06c_psg_discharge.stdout")
+    let bin, log = recordingSolver directory
+    withSolver bin (fun () ->
+        let checkedRevision = revision (Path.Combine(directory, "project")) original
+        // A directory at the output path fails the action after earlier stages ran.
+        if not changedSolver then Directory.CreateDirectory(dischargeOutput) |> ignore
+        let verifiedHash path =
+            if changedSolver && File.Exists dischargeOutput then "changed-after-solving"
+            else
+                use stream = File.OpenRead path
+                System.Security.Cryptography.SHA256.HashData stream |> Convert.ToHexString
+        let refused =
+            Composer.Hosting.ManagedTools.withOwner (fun owner ->
+                Core.ProofDispatch.dischargeSourceReusingWithHash verifiedHash (Core.ProofReuse.Cache.Open cachePath)
+                    (fun _ -> None) owner checkedRevision (Some artifacts))
+        match refused with
+        | Ok _ -> failwith "Expected proof discharge to refuse the failed invocation"
+        | Error reason ->
+            if changedSolver then Assert.Contains("Proof tool changed during execution", reason)
+            else Assert.Contains("06c_psg_discharge.stdout", reason)
+        Assert.NotEmpty(Directory.GetFiles(artifacts, "06c_psg_premises_*.json"))
+        let before = checks log
+        let receipt, retry = discharge cachePath checkedRevision
+        Assert.Empty retry.Reused
+        Assert.NotEmpty retry.Fresh
+        assertBatchedSpawns "retry after refusal" retry (checks log - before)
+        admitted checkedRevision receipt)
+
+[<Fact>]
+let ``split discharge identifies the obligation whose individual process exceeded its deadline`` () =
+    let directory = root ()
+    let checkedRevision = revision (Path.Combine(directory, "project")) original
+    let pieces = Core.ProofReuse.blocks checkedRevision.Obligations checkedRevision.ObligationQuery |> Option.get
+    let bad, block = List.zip checkedRevision.Obligations pieces |> List.last
+    let cachePath = Path.Combine(directory, "cache")
+    let result =
+        Composer.Hosting.ManagedTools.withOwner (fun owner ->
+            let start (request: Composer.Hosting.ToolRequest) =
+                match request.StandardInput with
+                | Some input when input.Contains(block.Trim(), StringComparison.Ordinal) ->
+                    let timedOut () = async { return Error Composer.Hosting.Tool.JoinedDeadline }
+                    let stopped () = async { return Ok () }
+                    Ok (Composer.Hosting.OwnedTool.create timedOut stopped)
+                | _ -> owner.Start request
+            Core.ProofDispatch.dischargeSourceReusing (Core.ProofReuse.Cache.Open cachePath) (fun _ -> None)
+                { owner with Start = start } checkedRevision None)
+    match result with
+    | Ok _ -> failwith "Expected the timed-out obligation to be refused"
+    | Error reason ->
+        Assert.Contains(sprintf "Obligation '%s'" bad.Id, reason)
+        Assert.Contains(Composer.Hosting.Tool.JoinedDeadline, reason)
 
 /// Real cvc5 batch execution. Positive control: `batchChunkSize + 2` distinct
 /// queries run as two framed chunks in parallel; each query redeclares `x`, even
@@ -436,18 +495,39 @@ let ``real cvc5 batch isolates multi-chunk queries with reset and refuses a mid-
             else sprintf "(set-logic QF_LIA)\n(declare-const x Int)\n(assert (= x %d))\n(check-sat)" i ]
     let marker = Path.Combine(root (), "executable-replaced")
     Composer.Hosting.ManagedTools.withOwner (fun owner ->
-        let solve (input: string) =
+        let solveActual (input: string) =
             let request = { Composer.Hosting.ToolRequest.create solver [ "--lang=smt2" ] with StandardInput = Some input; TimeoutMilliseconds = Some 30000 }
             Composer.Hosting.Tool.runSynchronously owner request
             |> Result.bind (fun output ->
                 if output.ExitCode <> 0 then Error (sprintf "cvc5 exited %d: %s%s" output.ExitCode output.StandardError output.StandardOutput)
-                else Ok (output.StandardOutput, string (input.Split([| "(check-sat)" |], StringSplitOptions.None).Length - 1)))
+                else Ok (output.StandardOutput, output.StandardError))
+        let solve input =
+            solveActual input
+            |> Result.map (fun (stdout, _) -> stdout, string (input.Split([| "(check-sat)" |], StringSplitOptions.None).Length - 1))
         let positive = Core.ProofBatch.runBatchIdentified (fun _ -> "expected") solve solver "expected" queries |> good
         Assert.Equal(count, positive.Length)
         positive |> List.iteri (fun i result ->
             let verdict = if i % 2 = 0 then "unsat\n" else "sat\n"
             let chunk = if i < batchChunkSize then string batchChunkSize else "2"
             Assert.Equal(Ok (verdict, chunk), result))
+        let pair = List.take 2 queries
+        let standalone = pair |> List.collect (fun query -> Core.ProofBatch.runBatchQueries solveActual [query])
+        let withDeadline (input: string) =
+            if input.Contains("__fidelity_batch_begin_1__", StringComparison.Ordinal) then Error Composer.Hosting.Tool.JoinedDeadline
+            else solveActual input
+        Assert.Equal<Result<string * string, string> list>(standalone, Core.ProofBatch.runBatchQueries withDeadline pair)
+        let slowSecond input =
+            if (input: string).Contains(pair[1], StringComparison.Ordinal) then Error Composer.Hosting.Tool.JoinedDeadline
+            else withDeadline input
+        Assert.Equal<Result<string * string, string> list>(
+            [ standalone[0]; Error Composer.Hosting.Tool.JoinedDeadline ], Core.ProofBatch.runBatchQueries slowSecond pair)
+        let refuseMalformed (input: string) =
+            if input.Contains("__fidelity_batch_begin_1__", StringComparison.Ordinal) then Ok ("sat\n", "")
+            else solveActual input
+        Core.ProofBatch.runBatchQueries refuseMalformed pair
+        |> List.iter (function
+            | Error reason -> Assert.Contains("expected begin marker", reason)
+            | Ok _ -> failwith "Untrustworthy batch framing must refuse the chunk")
         // The runner creates the marker, so the post-batch hash differs from the pre-batch hash.
         let tampered =
             Core.ProofBatch.runBatchIdentified

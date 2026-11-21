@@ -119,29 +119,38 @@ let runBatchQueries
         let chunks =
             [| for start in 0 .. batchChunkSize .. unique.Length - 1 do
                    let len = min batchChunkSize (unique.Length - start)
-                   yield unique[start .. start + len - 1] |]
-        let runChunk (chunk: string[]) : Result<string * string, string>[] =
+                   yield start, unique[start .. start + len - 1] |]
+        let runChunk (offset, chunk: string[]) =
+            let completed results = Choice1Of2 (offset, results)
+            let refuse reason = Array.create chunk.Length (Error reason) |> completed
             match frameBatchQueries chunk with
-            | Error reason -> Array.create chunk.Length (Error reason)
+            | Error reason -> refuse reason
             | Ok combined ->
                 match run combined with
                 | Ok (stdout, stderr) ->
                     match parseFramedChunkVerdicts chunk.Length stdout with
-                    | Ok verdicts ->
-                        verdicts |> Array.map (fun line -> Ok (line + "\n", stderr))
-                    | Error reason ->
-                        Array.create chunk.Length (Error reason)
-                | Error batchReason ->
-                    isolateFailedChunk run batchReason chunk
-        let chunkResults =
-            if chunks.Length = 1 then
-                [| runChunk chunks[0] |]
-            else
-                chunks
-                |> Array.map (fun chunk -> async { return runChunk chunk })
-                |> fun work -> Async.Parallel(work, maxDegreeOfParallelism = maxBatchParallelism)
-                |> Async.RunSynchronously
-        let flat = chunkResults |> Array.concat
+                    | Ok verdicts -> verdicts |> Array.map (fun line -> Ok (line + "\n", stderr)) |> completed
+                    | Error reason -> refuse reason
+                | Error Composer.Hosting.Tool.JoinedDeadline when chunk.Length > 1 ->
+                    // A process deadline says nothing about an individual check. Re-solve smaller
+                    // independent groups under the same limits until the slow item is isolated.
+                    let half = chunk.Length / 2
+                    Choice2Of2 [| offset, chunk[..half - 1]; offset + half, chunk[half..] |]
+                | Error Composer.Hosting.Tool.JoinedCancellation -> refuse Composer.Hosting.Tool.JoinedCancellation
+                | Error reason -> isolateFailedChunk run reason chunk |> completed
+        let rec resolve groups =
+            let attempts =
+                match groups with
+                | [| only |] -> [| runChunk only |]
+                | _ ->
+                    groups
+                    |> Array.map (fun group -> async { return runChunk group })
+                    |> fun work -> Async.Parallel(work, maxDegreeOfParallelism = maxBatchParallelism)
+                    |> Async.RunSynchronously
+            let completed = attempts |> Array.choose (function Choice1Of2 rows -> Some rows | _ -> None)
+            let smaller = attempts |> Array.collect (function Choice2Of2 halves -> halves | _ -> [||])
+            if smaller.Length = 0 then completed else Array.append completed (resolve smaller)
+        let flat = chunks |> resolve |> Array.sortBy fst |> Array.collect snd
         mapping |> List.map (fun idx -> flat[idx])
 
 /// One batch against one already-identified solver binary: `runBatchQueries`
