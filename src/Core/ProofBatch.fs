@@ -69,10 +69,15 @@ let isolateFailedChunk
     : Result<Result<string * string, string>[], string> =
     if chunk.Length <= 1 then Ok (Array.create chunk.Length (Error batchReason))
     else
-        let isolated = chunk |> Array.map runSingle
-        if isolated |> Array.contains (Error Composer.Hosting.Tool.JoinedCancellation) then Error Composer.Hosting.Tool.JoinedCancellation
-        elif isolated |> Array.exists Result.isError then Ok isolated
-        else Error (sprintf "Batch execution failed (%s); individual re-runs did not reproduce a single-item failure" batchReason)
+        let rec isolate index held =
+            if index = chunk.Length then
+                if held |> List.exists Result.isError then Ok (held |> List.rev |> List.toArray)
+                else Error (sprintf "Batch execution failed (%s); individual re-runs did not reproduce a single-item failure" batchReason)
+            else
+                match runSingle chunk[index] with
+                | Error Composer.Hosting.Tool.JoinedCancellation -> Error Composer.Hosting.Tool.JoinedCancellation
+                | item -> isolate (index + 1) (item :: held)
+        isolate 0 []
 
 /// Verify the executable SHA-256 once before and once after `action`. A change
 /// at either point fails closed; the action's own error is returned unchanged.

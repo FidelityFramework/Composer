@@ -425,6 +425,18 @@ let ``malformed final frame explains its exact refusal`` (body: string, expected
     | Ok _ -> failwith "Expected malformed frame to be refused"
     | Error reason -> Assert.Contains("query 0: " + expected, reason)
 
+[<Fact>]
+let ``cancellation during isolation stops before the next query`` () =
+    let started = ResizeArray<string>()
+    let run query =
+        started.Add query
+        if query = "cancel" then Error Composer.Hosting.Tool.JoinedCancellation else Error "malformed response"
+    let isolated = Core.ProofBatch.isolateFailedChunk run "aggregate framing failed" [| "bad"; "cancel"; "unstarted" |]
+    match isolated with
+    | Error reason -> Assert.Equal(Composer.Hosting.Tool.JoinedCancellation, reason)
+    | Ok _ -> failwith "Expected cancellation to refuse the invocation"
+    Assert.Equal<string list>(["bad"; "cancel"], List.ofSeq started)
+
 [<Theory>]
 [<InlineData(false)>]
 [<InlineData(true)>]
