@@ -101,11 +101,11 @@ let withVerifiedTool
 /// order, fails closed on framing violations, and never masks a failing chunk
 /// behind succeeding per-item re-runs. Performs no executable identity check:
 /// the caller brackets it with `withVerifiedTool`.
-let runBatchQueries
+let runBatchWithDiagnostics
     (run: string -> Result<string * string, string>)
     (queries: string list)
-    : Result<Result<string * string, string> list, string> =
-    if List.isEmpty queries then Ok []
+    : Result<Result<string * string, string> list * string, string> =
+    if List.isEmpty queries then Ok ([], "")
     else
         let uniqueRev, _, mappingRev =
             queries
@@ -126,17 +126,20 @@ let runBatchQueries
             run combined
             |> Result.bind (fun (stdout, stderr) ->
                 parseFramedChunkVerdicts prefix chunk.Length stdout
-                |> Result.map (Array.map (fun line -> line + "\n", stderr)))
-        let runSingle query = framed [|query|] |> Result.map Array.exactlyOne
+                |> Result.map (fun lines -> Array.map (fun line -> line + "\n", stderr) lines, stderr))
+        let runSingle query = framed [|query|] |> Result.map (fst >> Array.exactlyOne)
         let runChunk (offset, chunk: string[]) =
             let completed rows = Choice1Of2 (offset, rows)
             match framed chunk with
-            | Ok verdicts -> Ok (Array.map Ok verdicts) |> completed
+            | Ok (verdicts, stderr) -> Ok (Array.map Ok verdicts, stderr) |> completed
             | Error Composer.Hosting.Tool.JoinedCancellation -> Error Composer.Hosting.Tool.JoinedCancellation |> completed
             | Error Composer.Hosting.Tool.JoinedDeadline when chunk.Length > 1 ->
                 let half = chunk.Length / 2
                 Choice2Of2 [| offset, chunk[..half - 1]; offset + half, chunk[half..] |]
-            | Error reason -> isolateFailedChunk runSingle reason chunk |> completed
+            | Error reason ->
+                isolateFailedChunk runSingle reason chunk
+                |> Result.map (fun rows -> rows, (rows |> Array.choose Result.toOption |> Array.map snd |> String.concat ""))
+                |> completed
         let rec resolve groups =
             let attempts =
                 match groups with
@@ -151,8 +154,11 @@ let runBatchQueries
                 let rows = completed |> Array.choose (function offset, Ok values -> Some (offset, values) | _ -> None)
                 if smaller.Length = 0 then Ok rows else resolve smaller |> Result.map (Array.append rows)
         resolve chunks |> Result.map (fun groups ->
-            let flat = groups |> Array.sortBy fst |> Array.collect snd
-            mapping |> List.map (fun idx -> flat[idx]))
+            let ordered = groups |> Array.sortBy fst |> Array.map snd
+            let flat = ordered |> Array.collect fst
+            mapping |> List.map (fun idx -> flat[idx]), ordered |> Array.map snd |> String.concat "")
+
+let runBatchQueries run queries = runBatchWithDiagnostics run queries |> Result.map fst
 
 /// One batch against one already-identified solver binary: `runBatchQueries`
 /// bracketed by a single `withVerifiedTool` check. An empty batch runs nothing.

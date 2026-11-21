@@ -154,12 +154,26 @@ let internal mlirQueryBlocks (obligations: ObligationInfo list) (query: string) 
             let rows = commands scope
             rows.Length >= 3 && rows[rows.Length - 2] = "(check-sat)" && Array.last rows = "(reset)"
             && singleStack rows
-        if String.concat "\n" scopes <> query || not (Array.mapi matchesHeader headers |> Array.forall id) then
+        if not (Array.mapi matchesHeader headers |> Array.forall id) then
             Error "MLIR solver scopes do not reassemble in the exported order"
         elif scopes.Length = 1 && singleStack (commands scopes[0]) then
             Ok None
-        elif scopes.Length <> obligations.Length || not (Array.forall independent scopes) then
+        elif not (Array.forall independent scopes) then
             Error "MLIR solver scope boundaries do not match the independent obligation inventory"
+        elif scopes.Length <> obligations.Length then
+            // A physical solver stack may serve several typed claims. Validate
+            // its ordered share of the inventory before retaining whole-query execution.
+            let rec shared remainingCount remaining = function
+                | [] when List.isEmpty remaining -> Ok None
+                | scope :: rest ->
+                    let count = commands scope |> Array.filter ((=) "(check-sat)") |> Array.length
+                    if count = 0 || count > remainingCount then
+                        Error "MLIR solver scope check count does not match the obligation inventory"
+                    else
+                        let claims, tail = List.splitAt count remaining
+                        validateQuery claims scope |> Result.bind (fun () -> shared (remainingCount - count) tail rest)
+                | [] -> Error "MLIR solver scope check count does not match the obligation inventory"
+            shared obligations.Length obligations (Array.toList scopes)
         else
             let blocks = Array.toList scopes
             validateStageQueries (List.zip obligations blocks) |> Result.map (fun () -> Some blocks)
@@ -199,7 +213,7 @@ let private checkClauses (rows: (ObligationInfo * int * string * string list * s
 /// With `Some tool` the caller already brackets this run in `withTool`; with
 /// None the solver is identified here and the run is checked by `runIdentified`.
 /// Every split `psg` discharge runs framed, `(reset)`-isolated and deduplicated.
-let private solveWithTool expected owner (solver: ProofTool option) invocation stage inputHash tools obligations query artifacts prefix =
+let private solveWithTool verifyHash expected owner (solver: ProofTool option) invocation stage inputHash tools obligations query artifacts prefix =
     validateQuery obligations query
     |> Result.bind (fun () ->
         let check =
@@ -216,7 +230,11 @@ let private solveWithTool expected owner (solver: ProofTool option) invocation s
                     (match stage with
                      | "mlir" ->
                          mlirQueryBlocks obligations query |> Result.bind (function
-                             | Some blocks -> withTool tool (fun () -> solveBlocks (run owner tool.Executable tool.Arguments) blocks)
+                             | Some blocks ->
+                                 Core.ProofBatch.withVerifiedTool verifyHash tool.Executable tool.Sha256 (fun () ->
+                                     Core.ProofBatch.runBatchWithDiagnostics (run owner tool.Executable tool.Arguments) blocks
+                                     |> Result.bind (fun (rows, stderr) ->
+                                         collectBatchVerdicts obligations rows |> Result.map (fun (_, stdout, _) -> stdout, stderr)))
                              | None -> runQuery query)
                      | "psg" ->
                          match Core.ProofReuse.blocks obligations query with
@@ -326,7 +344,7 @@ let internal dischargeSourceWithProjectionAndHash verifyHash overrideProjection 
             let solved =
                 if (obligations |> List.map _.Id |> Set.ofList).Count <> obligations.Length then Error "PSG proof stage has duplicate obligation anchors"
                 elif List.isEmpty obligations then
-                    solveWithTool "unsat" owner None invocation "psg" (hash query) [] obligations query None "06c_psg_discharge"
+                    solveWithTool verifyHash "unsat" owner None invocation "psg" (hash query) [] obligations query None "06c_psg_discharge"
                     |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence, [], []))
                 else
                     identify owner "cvc5" solverArguments
@@ -337,7 +355,7 @@ let internal dischargeSourceWithProjectionAndHash verifyHash overrideProjection 
                             |> Result.bind (fun premises ->
                                 dischargeNonVacuityWithTool overrideProjection owner tool invocation obligations
                                 |> Result.bind (fun nonVacuity ->
-                                    solveWithTool "unsat" owner (Some tool) invocation "psg" (hash query) [] obligations query None "06c_psg_discharge"
+                                    solveWithTool verifyHash "unsat" owner (Some tool) invocation "psg" (hash query) [] obligations query None "06c_psg_discharge"
                                     |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence, premises, nonVacuity))))))
             solved
             |> Result.bind (publishVerified destination overrideProjection None)
@@ -593,7 +611,7 @@ let validateSourceArtifacts (receipt: SourceProofReceipt) artifacts : Result<uni
 
 /// Called by common backend admission before any target realization. Every
 /// invocation exports and solves the exact witnessed module again; no reuse.
-let dischargeMlirWithOwner owner (proof: ProofEnvelope) artifacts : Result<MlirProofReceipt, string> =
+let internal dischargeMlirWithHash verifyHash owner (proof: ProofEnvelope) artifacts : Result<MlirProofReceipt, string> =
     try
         Core.WitnessArtifacts.validateProof proof.Scope proof
         |> Result.bind (fun () ->
@@ -610,7 +628,7 @@ let dischargeMlirWithOwner owner (proof: ProofEnvelope) artifacts : Result<MlirP
                 |> Result.mapError (fun reason -> sprintf "MLIR proof export (%s): %s" (anchors proof.Obligations) reason)
                 |> Result.bind (fun (query, translators) ->
                     write artifacts "09_obligations.smt2" query
-                    solveWithTool "unsat" owner None source.Evidence.Invocation "mlir" (hash proof.Text) translators proof.Obligations query artifacts "09_mlir_discharge"
+                    solveWithTool verifyHash "unsat" owner None source.Evidence.Invocation "mlir" (hash proof.Text) translators proof.Obligations query artifacts "09_mlir_discharge"
                     |> Result.map (fun evidence -> MlirProofReceipt(proof.Scope, source, proof.Operations, proof.Text, query, evidence))))
     with error -> Error ("MLIR proof dispatch failed: " + error.Message)
 
@@ -619,6 +637,8 @@ let dischargeSourceWithOverride overrideProjection revision artifacts =
 
 let dischargeSource revision artifacts =
     Composer.Hosting.ManagedTools.withOwner (fun owner -> dischargeSourceWithOwner owner revision artifacts)
+
+let dischargeMlirWithOwner owner proof artifacts = dischargeMlirWithHash fileHash owner proof artifacts
 
 let dischargeMlir proof artifacts =
     Composer.Hosting.ManagedTools.withOwner (fun owner -> dischargeMlirWithOwner owner proof artifacts)

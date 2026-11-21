@@ -67,6 +67,77 @@ let private revision directory text =
         Assert.Empty errors
         Clef.Compiler.Project.ProjectChecker.publish checkedProject |> good)
 
+[<Fact>]
+let ``MLIR discharge binds second chunk verdicts tool identity and ordered process diagnostics`` () =
+    let directory = root ()
+    try
+        let lines = [ for i in 1..9 -> sprintf "    Console.writeln \"scope-%d\"" i ]
+        let source = String.concat "\n" (["module ManyWitnessScopes"; ""; "[<EntryPoint>]"; "let main _ ="] @ lines @ ["    0"; ""])
+        let rev = revision (Path.Combine(directory, "project")) source
+        let sourceProof = Core.ProofDispatch.dischargeSource rev None |> good
+        let input, _ = Fixtures.witness rev Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> good
+        let proof = input.Catalog.Value.Proof.Value
+        let boundary = Core.ProofBatch.batchChunkSize
+        Assert.InRange(proof.Obligations.Length, boundary + 1, 2 * boundary)
+        let run name rejectBoundary changeIdentity =
+            let destination = Path.Combine(directory, name)
+            Directory.CreateDirectory destination |> ignore
+            let mutable calls = 0
+            let result =
+                Composer.Hosting.ManagedTools.withOwner (fun owner ->
+                    let start (request: Composer.Hosting.ToolRequest) =
+                        match request.StandardInput with
+                        | Some text when text.Contains("(check-sat)") ->
+                            let header = "; solver scope "
+                            let scopes =
+                                text.Split('\n') |> Array.choose (fun line ->
+                                    if line.StartsWith(header, StringComparison.Ordinal) then Some (int (line.Substring(header.Length))) else None)
+                            Assert.InRange(scopes.Length, 1, boundary)
+                            Assert.Contains("(echo ", text)
+                            Interlocked.Increment(&calls) |> ignore
+                            owner.Start request |> Result.map (fun child ->
+                                Composer.Hosting.OwnedTool.create (fun () -> async {
+                                    let! outcome = child.Await()
+                                    return outcome |> Result.map (fun output ->
+                                        let mutable index = 0
+                                        let stdout =
+                                            output.StandardOutput.Split('\n') |> Array.map (fun line ->
+                                                if line.Trim() <> "unsat" then line
+                                                else
+                                                    let refuse = rejectBoundary && scopes[index] = boundary
+                                                    index <- index + 1
+                                                    if refuse then "sat" else line) |> String.concat "\n"
+                                        Assert.Equal(scopes.Length, index)
+                                        { output with StandardOutput = stdout; StandardError = sprintf "scope %d\n" scopes[0] }) }) child.Stop)
+                        | _ -> owner.Start request
+                    let observed = { owner with Start = start }
+                    if changeIdentity then
+                        let verify path =
+                            use stream = File.OpenRead path
+                            let digest = Security.Cryptography.SHA256.HashData stream |> Convert.ToHexString
+                            if Volatile.Read(&calls) > 0 then "changed" else digest
+                        Core.ProofDispatch.dischargeMlirWithHash verify observed proof (Some destination)
+                    else Core.ProofDispatch.dischargeMlirWithOwner observed proof (Some destination))
+            Assert.Equal(2, calls)
+            destination, result
+        let accepted, success = run "accepted" false false
+        let receipt = good success
+        let diagnostics = sprintf "scope 0\nscope %d\n" boundary
+        Assert.Equal(diagnostics, receipt.Evidence.StandardError)
+        Assert.Equal(diagnostics, File.ReadAllText(Path.Combine(accepted, "09_mlir_discharge.stderr")))
+        Assert.True(File.Exists(Path.Combine(accepted, "09_mlir_discharge.json")))
+        let anchors = proof.Obligations |> List.map (fun ob -> sprintf "'%s' (%s)" ob.Id ob.Source) |> String.concat ", "
+        let refused name reject changed reason =
+            let dest, result = run name reject changed
+            match result with
+            | Error actual -> Assert.Equal(sprintf "mlir proof stage (%s): %s" anchors reason, actual)
+            | Ok _ -> failwith "MLIR proof unexpectedly accepted"
+            Assert.False(File.Exists(Path.Combine(dest, "09_mlir_discharge.json")))
+        let claim = proof.Obligations[boundary]
+        refused "sat" true false (sprintf "Required obligation '%s' (%s) was not discharged: sat" claim.Id claim.Source)
+        refused "changed" false true (sprintf "Proof tool changed during execution: %s" (List.last receipt.Evidence.Tools).Executable)
+    finally Directory.Delete(directory, true)
+
 /// A cvc5 that records every invocation's arguments before running the real solver.
 let private recordingSolver directory =
     let real = Clef.Compiler.Utilities.HostTools.findSolver (Environment.GetEnvironmentVariable "PATH")
