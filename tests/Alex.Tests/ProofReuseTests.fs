@@ -426,11 +426,20 @@ let ``refused source discharge publishes no reusable verdicts`` (changedSolver: 
     let directory = root ()
     let cachePath = Path.Combine(directory, "proof-cache")
     let artifacts = Directory.CreateDirectory(Path.Combine(directory, "evidence")).FullName
-    let dischargeOutput = Path.Combine(artifacts, "06c_psg_discharge.stdout")
+    let dischargeOutput = Path.Combine(artifacts, "06c_psg_discharge.json")
     let bin, log = recordingSolver directory
     withSolver bin (fun () ->
         let checkedRevision = revision (Path.Combine(directory, "project")) original
-        // A directory at the output path fails the action after earlier stages ran.
+        // The fixture's ordinary conditional obligations are common-owned. Inject a
+        // valid projection at a real, locally supported claim to exercise a cacheable
+        // premise and clause through the same dispatcher and real solver.
+        let anchor = Core.ProofReuse.supports checkedRevision |> Map.toSeq |> Seq.head |> fst
+        let nodes = checkedRevision.CurrentClaims |> Map.toArray |> Array.map fst
+        let projection =
+            Fidelity.PSG.SnapshotBorrowProof.ofBounds nodes[0] nodes[1] nodes[2] nodes[3] 0I 1I 1I 2I |> good
+        let overrideProjection (obligation: Fidelity.PSG.ObligationInfo) =
+            if obligation.Id = anchor then Some projection else None
+        // The aggregate evidence is written after all individual stages produced verdicts.
         if not changedSolver then Directory.CreateDirectory(dischargeOutput) |> ignore
         let verifiedHash path =
             if changedSolver && File.Exists dischargeOutput then "changed-after-solving"
@@ -440,19 +449,25 @@ let ``refused source discharge publishes no reusable verdicts`` (changedSolver: 
         let refused =
             Composer.Hosting.ManagedTools.withOwner (fun owner ->
                 Core.ProofDispatch.dischargeSourceReusingWithHash verifiedHash (Core.ProofReuse.Cache.Open cachePath)
-                    (fun _ -> None) owner checkedRevision (Some artifacts))
+                    overrideProjection owner checkedRevision (Some artifacts))
         match refused with
         | Ok _ -> failwith "Expected proof discharge to refuse the failed invocation"
         | Error reason ->
             if changedSolver then Assert.Contains("Proof tool changed during execution", reason)
-            else Assert.Contains("06c_psg_discharge.stdout", reason)
+            else Assert.Contains("06c_psg_discharge.json", reason)
         Assert.NotEmpty(Directory.GetFiles(artifacts, "06c_psg_premises_*.json"))
+        let entries () = Directory.GetFiles(Path.Combine(cachePath, "entries"), "*.json")
+        Assert.Empty(entries ())
         let before = checks log
-        let receipt, retry = discharge cachePath checkedRevision
+        let _, retry =
+            Composer.Hosting.ManagedTools.withOwner (fun owner ->
+                Core.ProofDispatch.dischargeSourceReusing (Core.ProofReuse.Cache.Open cachePath)
+                    overrideProjection owner checkedRevision None) |> good
         Assert.Empty retry.Reused
-        Assert.NotEmpty retry.Fresh
-        assertBatchedSpawns "retry after refusal" retry (checks log - before)
-        admitted checkedRevision receipt)
+        for stage in [ "psg-premises"; "psg-nonvacuity"; "psg" ] do
+            Assert.Contains(retry.Fresh, fun item -> item.Stage = stage && item.Anchor = anchor && item.Entry <> "")
+        Assert.NotEmpty(entries ())
+        assertBatchedSpawns "retry after refusal" retry (checks log - before))
 
 [<Fact>]
 let ``split discharge identifies the obligation whose individual process exceeded its deadline`` () =
