@@ -292,7 +292,7 @@ let private backendContext tools timing options (project: ProjectCheckResult) ct
     BackEnd.LLVM.Codegen.resolveArchives project.Options.LinkedLibraries project.Options.LinkedArchives
     |> Result.bind (backendContextWithCore tools timing options project ctx externLibraries declaredCore)
 
-let private compileProjectCore tools (options: CompilationOptions) : int =
+let private compileProjectCore tools retainSourceInputs (options: CompilationOptions) : int =
     if options.Deploy && (options.EmitMLIROnly || options.EmitLLVMOnly) then
         printfn "Error: Deployment requires a complete build; remove intermediate-only flags"
         1
@@ -318,12 +318,27 @@ let private compileProjectCore tools (options: CompilationOptions) : int =
     let artifactsDirectory = buildDirectory options projectDirectory
     let accessEvidence = Path.Combine(artifactsDirectory, "intermediates", "device-access.json")
     if File.Exists accessEvidence then File.Delete accessEvidence
+    let receipt = Path.Combine(artifactsDirectory, "intermediates", "source-inputs.json")
+    let receiptCleared =
+        try
+            if File.Exists receipt || (retainSourceInputs && Directory.Exists receipt) then
+                File.Delete receipt
+            Ok ()
+        with error -> Error (sprintf "Unable to prepare the checked source receipt '%s': %s" receipt error.Message)
     let needsIntermediates = options.KeepIntermediates || options.PruneIntermediates || options.EmitMLIROnly || options.EmitLLVMOnly
     if needsIntermediates then
         let intermediatesDir = Path.Combine(artifactsDirectory, "intermediates")
         Directory.CreateDirectory(intermediatesDir) |> ignore
         enableAllPhases intermediatesDir
         if options.PruneIntermediates then enablePrunedGraphArtifacts()
+
+    let retainedInputs =
+        receiptCleared
+        |> Result.bind (fun () ->
+            if retainSourceInputs then
+                Core.ProjectInputs.capture options.ProjectPath
+                |> Result.map (fun snapshot -> Some(receipt, snapshot))
+            else Ok None)
 
     // Run pipeline: FrontEnd → MiddleEnd → BackEnd
     // Run pipeline: FrontEnd → publication → Alex → BackEnd.
@@ -335,6 +350,11 @@ let private compileProjectCore tools (options: CompilationOptions) : int =
             runFrontEnd timing options.ProjectPath
             |> Result.bind (requireCleanDiagnostics options.TreatWarningsAsErrors)
             |> Result.bind (requireCompatibleTarget options)
+            |> Result.bind (fun project ->
+                retainedInputs |> Result.bind (function
+                    | None -> Ok project
+                    | Some (_, snapshot) ->
+                        Core.ProjectInputs.validateChecked snapshot project |> Result.map (fun () -> project)))
         match checkedProject with
         | Error message -> [], Error message
         | Ok project ->
@@ -448,6 +468,19 @@ let private compileProjectCore tools (options: CompilationOptions) : int =
         let timingPath = Path.Combine(artifactsDirectory, "timing.json")
         Core.Timing.writeReport timingPath timing
         printfn "Timing observations: %s" timingPath
+    let result =
+        match result, unwritten, retainedInputs with
+        | Ok (), [], Ok (Some (receipt, snapshot)) ->
+            try
+                Directory.CreateDirectory(Path.GetDirectoryName receipt) |> ignore
+                let pending = receipt + "." + Path.GetRandomFileName()
+                try
+                    Core.ProjectInputs.write pending snapshot
+                    Core.ProjectInputs.validateCurrent snapshot
+                    |> Result.map (fun () -> File.Move(pending, receipt, true))
+                finally File.Delete pending
+            with error -> Error (sprintf "Unable to publish the checked source receipt '%s': %s" receipt error.Message)
+        | _ -> result
     match result with
     | Ok () -> if List.isEmpty unwritten then 0 else 1
     | Error msg ->
@@ -455,19 +488,21 @@ let private compileProjectCore tools (options: CompilationOptions) : int =
         1
 
 /// CLI and project sessions serialize CCS process-global checking state.
-let compileProject options =
+let internal compileProjectWithReceipt retainSourceInputs options =
     let outcome =
         Composer.Hosting.ManagedTools.withOwner (fun tools ->
             let names = Composer.Hosting.NativeToolchain.manifest |> List.map _.Name
             Composer.Hosting.NativeToolchain.verify tools (Composer.Hosting.NativeToolchain.configuredOverride ()) names
             |> Result.map (fun receipt ->
                 let bound = Composer.Hosting.NativeToolchain.bind receipt ignore tools
-                Clef.Compiler.CheckExecution.run defaultConfig (fun () -> compileProjectCore bound options)))
+                Clef.Compiler.CheckExecution.run defaultConfig (fun () -> compileProjectCore bound retainSourceInputs options)))
     match outcome with
     | Ok exitCode -> exitCode
     | Error reason ->
         eprintfn "Error: %s" reason
         1
+
+let compileProject options = compileProjectWithReceipt false options
 
 /// Join both owners even if either close fails. Check diagnostics remain a
 /// separate channel; only failures of physical close are combined here.

@@ -26,6 +26,7 @@ type CompileArgs =
     | Artifacts_Dir of path: string
     | [<AltCommandLine("-t")>] Target of target: string
     | [<AltCommandLine("-k")>] Keep_Intermediates
+    | Retain_Source_Inputs
     | Prune_Intermediates
     | [<AltCommandLine("-v")>] Verbose
     | [<AltCommandLine("-T")>] Timing
@@ -49,6 +50,7 @@ type CompileArgs =
             | Artifacts_Dir _ -> "Compilation artifact directory (default: project's targets); use a distinct directory per concurrent invocation"
             | Target _ -> "Target triple (default: host platform)"
             | Keep_Intermediates -> "Keep intermediate files (.mlir, .ll, .bc) for debugging"
+            | Retain_Source_Inputs -> "Retain the checked source input receipt with the build artifacts"
             | Prune_Intermediates -> "Keep intermediates with PSG dumps limited to reachable nodes and complete joint evidence; use -k alone for full dumps"
             | Verbose -> "Enable verbose output"
             | Timing -> "Show timing for each compilation phase"
@@ -125,7 +127,7 @@ let private executeCompile (args: ParseResults<CompileArgs>) : int =
     }
 
     // THE single entry point for compilation
-    compileProject options
+    compileProjectWithReceipt (args.Contains(Retain_Source_Inputs)) options
 
 // ═══════════════════════════════════════════════════════════════════════════
 // CLI Entry Point
