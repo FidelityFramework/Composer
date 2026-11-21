@@ -13,6 +13,45 @@ module Published = Clef.Compiler.Baker.Ingredients.PublishedFactRows
 let private good = function Result.Ok value -> value | Result.Error reason -> failwith reason
 
 [<Fact>]
+let ``MLIR export scopes retain their exact bytes and typed anchors across a chunk boundary`` () =
+    let claims =
+        [ for i in 0 .. Core.ProofBatch.batchChunkSize ->
+            { Id = sprintf "range_%d" i; Source = "range.clef"; Refs = []; Kind = "range"
+              Logic = "QF_LIA"; Statement = "zero is in range"; Body = ObligationBody.IntegerLiteralRange(0I, 0I, 0I) } ]
+    let scope i (claim: ObligationInfo) =
+        sprintf "; solver scope %d\r\n(set-logic QF_LIA)\r\n(declare-const %s Bool)\r\n(assert %s)\r\n(check-sat)\r\n(reset)\r" i claim.Id claim.Id
+    let scopes = List.mapi scope claims
+    let exported = String.concat "\n" scopes + "\n"
+    let split query = Core.ProofDispatch.mlirQueryBlocks claims query
+    let blocks = split exported |> good |> Option.get
+    Assert.Equal(claims.Length, blocks.Length)
+    Assert.Equal(exported, String.concat "\n" blocks)
+    let wrongAnchor = exported.Replace("declare-const range_64 ", "declare-const other_range ")
+    match split wrongAnchor with
+    | Error reason -> Assert.Contains("exactly one declaration of obligation 'range_64'", reason)
+    | Ok _ -> failwith "The final scope was attributed to a different claim"
+    let extraCheck = exported.Replace("(declare-const range_64 Bool)", "(declare-const range_64 Bool)\r\n(check-sat)")
+    match split extraCheck with
+    | Error reason -> Assert.Contains("2 checks for 1 required obligations", reason)
+    | Ok _ -> failwith "An extra check in the final scope was accepted"
+    let acrossScopes =
+        exported.Replace("(declare-const range_1 Bool)\r\n", "")
+                .Replace("(declare-const range_0 Bool)", "(declare-const range_0 Bool)\r\n(declare-const range_1 Bool)")
+    Core.WitnessArtifacts.validateQuery claims acrossScopes |> good
+    match split acrossScopes with
+    | Error reason -> Assert.Contains("exactly one declaration of obligation 'range_1'", reason)
+    | Ok _ -> failwith "A declaration from the preceding scope satisfied an independent scope"
+    let wrongOrdinal = exported.Replace("; solver scope 64", "; solver scope 65")
+    Assert.Equal(Error "MLIR solver scopes do not reassemble in the exported order", split wrongOrdinal)
+    let missingReset = exported.Replace("(reset)\r\n; solver scope 1\r", "; solver scope 1\r")
+    Assert.Equal(Error "MLIR solver scope boundaries do not match the independent obligation inventory", split missingReset)
+    let shared =
+        claims |> List.map (fun claim -> sprintf "(declare-const %s Bool)\n(check-sat)" claim.Id) |> String.concat "\n"
+    for query in [shared; "; solver scope 0\n" + shared + "\n(reset)\n"] do
+        Core.WitnessArtifacts.validateQuery claims query |> good
+        Assert.Equal(Ok None, split query)
+
+[<Fact>]
 let ``Ordinary local cell recurrence keeps paired solver evidence and rejects a foreign revision receipt`` () =
     let source = String.concat "\n" [
         "module LocalFiniteCellProof"
@@ -92,7 +131,22 @@ let ``Ordinary local cell recurrence keeps paired solver evidence and rejects a 
         let input, _ = Fixtures.witness revision Core.Types.Dialects.CPU (Some directory) Set.empty (Some sourceProof) |> good
         let catalog = input.Catalog.Value
         let proof = catalog.Proof.Value
-        let mlirProof = Core.ProofDispatch.dischargeMlir proof (Some directory) |> good
+        let mlirProof =
+            Composer.Hosting.ManagedTools.withOwner (fun owner ->
+                let start (request: Composer.Hosting.ToolRequest) =
+                    match request.StandardInput with
+                    | Some input when input.Contains("(check-sat)") ->
+                        Assert.Contains("(echo ", input)
+                        let count = input.Split("(check-sat)").Length - 1
+                        Assert.InRange(count, 1, Core.ProofBatch.batchChunkSize)
+                    | _ -> ()
+                    owner.Start request
+                Core.ProofDispatch.dischargeMlirWithOwner { owner with Start = start } proof (Some directory)) |> good
+        Assert.Equal(proof.Text, File.ReadAllText(Path.Combine(directory, "09_obligations.mlir")))
+        Assert.Equal(mlirProof.Query, File.ReadAllText(Path.Combine(directory, "09_obligations.smt2")))
+        let digest (text: string) = Text.Encoding.UTF8.GetBytes text |> Security.Cryptography.SHA256.HashData |> Convert.ToHexString
+        Assert.Equal(digest proof.Text, mlirProof.Evidence.InputSha256)
+        Assert.Equal(digest mlirProof.Query, mlirProof.Evidence.QuerySha256)
         Assert.NotEqual(Guid.Empty, sourceProof.Evidence.Invocation)
         Assert.Equal(sourceProof.Evidence.Invocation, mlirProof.Evidence.Invocation)
         Assert.Equal<ObligationInfo list>(revision.Obligations, proof.Obligations)

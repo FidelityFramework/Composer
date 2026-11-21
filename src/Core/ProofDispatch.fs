@@ -126,6 +126,44 @@ let private validateStageQueries (rows: (ObligationInfo * string) list) =
     rows |> List.fold (fun state (obligation, query) ->
         state |> Result.bind (fun () -> validateQuery [obligation] query)) (Ok ())
 
+/// Only the pinned exporter's complete, independently reset solver scopes can
+/// run in parallel. A single solver stack may share declarations across checks.
+let internal mlirQueryBlocks (obligations: ObligationInfo list) (query: string) =
+    let marker = "; solver scope "
+    let lines = query.Split('\n')
+    let headers =
+        lines |> Array.indexed |> Array.choose (fun (index, line) ->
+            if line.StartsWith(marker, StringComparison.Ordinal) then Some index else None)
+    let commands (scope: string) =
+        scope.Split('\n') |> Array.map _.Trim() |> Array.filter (fun line -> line <> "" && not (line.StartsWith ";"))
+    let singleStack (rows: string[]) =
+        match Array.tryFindIndex ((=) "(reset)") rows with
+        | None -> true
+        | Some index -> index = rows.Length - 1
+    if headers.Length = 0 then
+        if singleStack (commands query) then Ok None
+        else Error "MLIR solver resets have no corresponding exported scope inventory"
+    elif headers[0] <> 0 then Error "MLIR solver scope inventory does not start at the beginning of the export"
+    else
+        let ends = Array.append (Array.skip 1 headers) [|lines.Length|]
+        let scopes =
+            Array.map2 (fun first past ->
+                lines[first .. past - 1] |> String.concat "\n") headers ends
+        let matchesHeader index first = lines[first].TrimEnd('\r') = marker + string index
+        let independent (scope: string) =
+            let rows = commands scope
+            rows.Length >= 3 && rows[rows.Length - 2] = "(check-sat)" && Array.last rows = "(reset)"
+            && singleStack rows
+        if String.concat "\n" scopes <> query || not (Array.mapi matchesHeader headers |> Array.forall id) then
+            Error "MLIR solver scopes do not reassemble in the exported order"
+        elif scopes.Length = 1 && singleStack (commands scopes[0]) then
+            Ok None
+        elif scopes.Length <> obligations.Length || not (Array.forall independent scopes) then
+            Error "MLIR solver scope boundaries do not match the independent obligation inventory"
+        else
+            let blocks = Array.toList scopes
+            validateStageQueries (List.zip obligations blocks) |> Result.map (fun () -> Some blocks)
+
 /// Build evidence in memory until every stage and the executable identity check succeed.
 let private buildStageItemEvidence invocation (tool: ProofTool) stage expected clauseInfo (obligation: ObligationInfo) (query: string) result =
     result
@@ -171,9 +209,19 @@ let private solveWithTool expected owner (solver: ProofTool option) invocation s
                  | Some tool -> Ok (tool, run owner tool.Executable tool.Arguments)
                  | None -> identify owner "cvc5" solverArguments |> Result.map (fun tool -> tool, runIdentified owner tool))
                 |> Result.bind (fun (tool, runQuery) ->
-                    (match stage, Core.ProofReuse.blocks obligations query with
-                     | "psg", Some blocks when not blocks.IsEmpty ->
-                         Core.ProofBatch.runBatchQueries runQuery blocks |> Result.bind (collectBatchVerdicts obligations) |> Result.map (fun (_, stdout, stderr) -> stdout, stderr)
+                    let solveBlocks runner blocks =
+                        Core.ProofBatch.runBatchQueries runner blocks
+                        |> Result.bind (collectBatchVerdicts obligations)
+                        |> Result.map (fun (_, stdout, stderr) -> stdout, stderr)
+                    (match stage with
+                     | "mlir" ->
+                         mlirQueryBlocks obligations query |> Result.bind (function
+                             | Some blocks -> withTool tool (fun () -> solveBlocks (run owner tool.Executable tool.Arguments) blocks)
+                             | None -> runQuery query)
+                     | "psg" ->
+                         match Core.ProofReuse.blocks obligations query with
+                         | Some blocks when not blocks.IsEmpty -> solveBlocks runQuery blocks
+                         | _ -> runQuery query
                      | _ -> runQuery query)
                     |> Result.bind (fun (stdout, stderr) ->
                         write artifacts (prefix + ".stdout") stdout
