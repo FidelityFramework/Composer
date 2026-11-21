@@ -437,6 +437,21 @@ let ``cancellation during isolation stops before the next query`` () =
     | Ok _ -> failwith "Expected cancellation to refuse the invocation"
     Assert.Equal<string list>(["bad"; "cancel"], List.ofSeq started)
 
+[<Fact>]
+let ``each chunk chooses a delimiter absent from every input including boundary comments`` () =
+    let input index =
+        let comment =
+            if index = batchChunkSize - 1 || index = batchChunkSize then "; __fidelity_batch_ __fidelity_batch1_\n"
+            else ""
+        comment + "(set-logic QF_LIA)\n(check-sat)"
+    let chunks = Array.init (batchChunkSize + 2) input |> Array.chunkBySize batchChunkSize
+    for chunk in chunks do
+        let prefix, framed = Core.ProofBatch.frameBatchQueries chunk
+        Assert.False(String.IsNullOrEmpty prefix)
+        Assert.All(chunk, fun query -> Assert.DoesNotContain(prefix, query))
+        Assert.Contains(sprintf "(echo \"%sbegin_0__\")" prefix, framed)
+        Assert.Contains(sprintf "(echo \"%send_%d__\")" prefix (chunk.Length - 1), framed)
+
 [<Theory>]
 [<InlineData(false)>]
 [<InlineData(true)>]
@@ -499,6 +514,16 @@ let ``refused source discharge publishes no reusable verdicts`` (changedSolver: 
             | Ok _ -> failwith "Expected uncached dispatch to refuse the changed solver"
             | Error reason -> Assert.Contains("Proof tool changed during execution", reason)
             Assert.Equal<Map<string,string>>(baseline, published ())
+            // Verified results still cannot enter the cache if publishing the receipt fails.
+            let blocked = Directory.CreateDirectory(Path.Combine(directory, "blocked-output")).FullName
+            Directory.CreateDirectory(Path.Combine(blocked, "06b_obligations.smt2")) |> ignore
+            let failedPublication = Composer.Hosting.ManagedTools.withOwner (fun owner ->
+                Core.ProofDispatch.dischargeSourceReusing (Core.ProofReuse.Cache.Open cachePath)
+                    overrideProjection owner checkedRevision (Some blocked))
+            match failedPublication with
+            | Ok _ -> failwith "Expected the obstructed receipt output to refuse publication"
+            | Error reason -> Assert.Contains("06b_obligations.smt2", reason)
+            Assert.False(File.Exists(Path.Combine(blocked, "06c_psg_discharge.json")))
         let entries () = Directory.GetFiles(Path.Combine(cachePath, "entries"), "*.json")
         Assert.Empty(entries ())
         let before = checks log
@@ -511,6 +536,45 @@ let ``refused source discharge publishes no reusable verdicts`` (changedSolver: 
             Assert.Contains(retry.Fresh, fun item -> item.Stage = stage && item.Anchor = anchor && item.Entry <> "")
         Assert.NotEmpty(entries ())
         assertBatchedSpawns "retry after refusal" retry (checks log - before))
+
+[<Fact>]
+let ``source dispatch refuses a contradictory premise and accepts independently passing neighbors after an aggregate deadline`` () =
+    let directory = root ()
+    let revision = revision (Path.Combine(directory, "project")) original
+    let anchor = Core.ProofReuse.supports revision |> Map.toSeq |> Seq.head |> fst
+    let nodes = revision.CurrentClaims |> Map.toArray |> Array.map fst
+    let projection = Fidelity.PSG.SnapshotBorrowProof.ofBounds nodes[0] nodes[1] nodes[2] nodes[3] 0I 1I 1I 2I |> good
+    let impossible =
+        Fidelity.PSG.ResourceProof.Expr.LessOrEqual(Fidelity.PSG.ResourceProof.Expr.Integer 1I, Fidelity.PSG.ResourceProof.Expr.Integer 0I)
+    let overrideProjection (ob: Fidelity.PSG.ObligationInfo) =
+        if ob.Id = anchor then Some { projection with Premises = Fidelity.PSG.ResourceProof.Expr.And [projection.Premises; impossible] }
+        else None
+    let cachePath = Path.Combine(directory, "proof-cache")
+    let discharge overrideProjection owner =
+        Core.ProofDispatch.dischargeSourceReusing (Core.ProofReuse.Cache.Open cachePath) overrideProjection owner revision None
+    match Composer.Hosting.ManagedTools.withOwner (discharge overrideProjection) with
+    | Ok _ -> failwith "Expected contradictory premises to refuse the source proof"
+    | Error reason ->
+        Assert.Contains("psg-premises proof stage", reason)
+        Assert.Contains(sprintf "premises for '%s'" anchor, reason)
+        Assert.Contains("are vacuous (unsatisfiable)", reason)
+    Assert.Empty(Directory.GetFiles(Path.Combine(cachePath, "entries"), "*.json"))
+    let blocks = Core.ProofReuse.blocks revision.Obligations revision.ObligationQuery |> Option.get
+    let first, last = blocks[0].Trim(), blocks[min (batchChunkSize - 1) (blocks.Length - 1)].Trim()
+    Assert.NotEqual<string>(first, last)
+    let mutable deadlines = 0
+    let receipt, _ =
+        Composer.Hosting.ManagedTools.withOwner (fun owner ->
+            let start (request: Composer.Hosting.ToolRequest) =
+                match request.StandardInput with
+                | Some input when input.Contains(first, StringComparison.Ordinal) && input.Contains(last, StringComparison.Ordinal) ->
+                    Interlocked.Increment(&deadlines) |> ignore
+                    Ok (Composer.Hosting.OwnedTool.create (fun () -> async { return Error Composer.Hosting.Tool.JoinedDeadline }) (fun () -> async { return Ok () }))
+                | _ -> owner.Start request
+            discharge (fun _ -> None) { owner with Start = start }) |> good
+    Assert.Equal(1, deadlines)
+    Assert.Equal<string list>(revision.Obligations |> List.map _.Id, receipt.Evidence.Outcomes |> List.map _.Anchor)
+    admitted revision receipt
 
 [<Theory>]
 [<InlineData("deadline")>]
