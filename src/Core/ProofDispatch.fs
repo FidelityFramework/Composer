@@ -4,12 +4,9 @@
 module Core.ProofDispatch
 
 open System
-open System.Diagnostics
 open System.IO
 open System.Security.Cryptography
 open System.Text
-open System.Threading
-open System.Threading.Tasks
 open Fidelity.PSG
 open Core.Types.WitnessArtifacts
 
@@ -49,6 +46,8 @@ let private run owner executable arguments input =
     | :? OperationCanceledException -> Error (sprintf "Proof tool %s timed out after 30 seconds; process and I/O joined" executable)
     | error -> Error (sprintf "Proof tool %s failed: %s" executable error.Message)
 
+let private solverArguments = ["--lang=smt2"; "--tlimit-per=25000"]
+
 let private identify owner name arguments =
     (if name = "mlir-translate" then
         Composer.Hosting.NativeToolchain.verify owner (Composer.Hosting.NativeToolchain.configuredOverride ()) [name]
@@ -62,13 +61,14 @@ let private identify owner name arguments =
                 Error (sprintf "Proof tool '%s' has no stable executable/version identity" name)
             else Ok { Executable = executable; Sha256 = before; Version = version.Trim(); Arguments = arguments }))
 
-let private runIdentified owner (tool: ProofTool) input =
-    if fileHash tool.Executable <> tool.Sha256 then Error (sprintf "Proof tool changed before execution: %s" tool.Executable)
-    else
-        run owner tool.Executable tool.Arguments input
-        |> Result.bind (fun result ->
-            if fileHash tool.Executable <> tool.Sha256 then Error (sprintf "Proof tool changed during execution: %s" tool.Executable)
-            else Ok result)
+/// One executable SHA-256 check before and one after `action`, however many
+/// solver processes the action starts.
+let private withTool (tool: ProofTool) action = Core.ProofBatch.withVerifiedTool fileHash tool.Executable tool.Sha256 action
+
+let private runIdentified owner (tool: ProofTool) input = withTool tool (fun () -> run owner tool.Executable tool.Arguments input)
+
+/// Framed, `(reset)`-isolated batch with no identity check: callers run it inside `withTool`.
+let private runBatch owner (tool: ProofTool) queries = Core.ProofBatch.runBatchQueries (run owner tool.Executable tool.Arguments) queries
 
 let private write artifacts name (text: string) =
     match artifacts with
@@ -82,8 +82,7 @@ let private writeEvidence artifacts name (evidence: ProofStageEvidence) =
 
 /// Reject missing/duplicate/reordered query anchors and check commands before
 /// dispatch. This validates physical correspondence, not the predicate itself.
-let private validateQuery (obligations: ObligationInfo list) (query: string) =
-    Core.WitnessArtifacts.validateQuery obligations query
+let private validateQuery (obligations: ObligationInfo list) (query: string) = Core.WitnessArtifacts.validateQuery obligations query
 
 let private outcomes expected stage (clauseInfo: (int * string) option) (obligations: ObligationInfo list) (stdout: string) =
     let verdicts = stdout.Split([|'\r'; '\n'|], StringSplitOptions.RemoveEmptyEntries) |> Array.map _.Trim() |> Array.toList
@@ -111,19 +110,85 @@ let private outcomes expected stage (clauseInfo: (int * string) option) (obligat
            | Some reason -> Error reason
            | None -> Ok (List.zip obligations verdicts |> List.map (fun (ob, verdict) -> { Anchor = ob.Id; Source = ob.Source; Verdict = verdict }))
 
-let private solveWithClause expected clauseInfo owner invocation stage inputHash tools obligations query artifacts prefix =
+/// Ordered verdict lines of a batch, their newline-terminated concatenation and
+/// the first non-empty stderr. The first failed query fails the whole batch.
+let private collectBatchVerdicts (results: Result<string * string, string> list) =
+    results
+    |> List.fold (fun state result ->
+        state |> Result.bind (fun (lines, errAcc) ->
+            result |> Result.map (fun (out: string, err) -> out.Trim() :: lines, (if String.IsNullOrEmpty errAcc then err else errAcc)))) (Ok ([], ""))
+    |> Result.map (fun (reversed, stderr) ->
+        let lines = List.rev reversed
+        lines, (lines |> List.map (fun line -> line + "\n") |> String.concat ""), stderr)
+
+/// Write each single-obligation query as `<prefixBase>_<index>.smt2` and validate its anchors.
+let private writeAndValidate artifacts prefixBase (rows: (ObligationInfo * string) list) =
+    rows
+    |> List.mapi (fun index row -> index, row)
+    |> List.fold (fun state (index, (obligation, query)) ->
+        state |> Result.bind (fun () ->
+            write artifacts (sprintf "%s_%d.smt2" prefixBase index) query
+            validateQuery [ obligation ] query)) (Ok ())
+
+/// Write one single-obligation check's output artifacts, validate its verdict,
+/// then build and write its stage evidence receipt.
+let private buildStageItemEvidence artifacts invocation (tool: ProofTool) stage expected clauseInfo (obligation: ObligationInfo) (query: string) prefix result =
+    result
+    |> Result.bind (fun (stdout, stderr) ->
+        write artifacts (prefix + ".stdout") stdout
+        write artifacts (prefix + ".stderr") stderr
+        outcomes expected stage clauseInfo [ obligation ] stdout |> Result.map (fun results -> results, stdout, stderr))
+    |> Result.mapError (fun reason -> sprintf "%s proof stage (%s): %s" stage (anchors [ obligation ]) reason)
+    |> Result.map (fun (results, stdout, stderr) ->
+        let evidence =
+            { Invocation = invocation; Stage = stage; InputSha256 = hash query; QuerySha256 = hash query
+              Tools = [ tool ]; Outcomes = results; StandardOutput = stdout; StandardError = stderr }
+        writeEvidence artifacts (prefix + ".json") evidence
+        evidence)
+
+/// Run deferred per-item steps in order, stopping at the first error.
+let private runSteps (steps: (unit -> Result<'T, string>) list) =
+    steps
+    |> List.fold (fun state step -> state |> Result.bind (fun held -> step () |> Result.map (fun value -> value :: held))) (Ok [])
+    |> Result.map List.rev
+
+/// Clause checks run in order. After the last clause of each obligation, every
+/// participant variable bound in its premises must occur in its conclusion.
+let private checkClauses (rows: (ObligationInfo * int * string * string list * string) list) (steps: (unit -> Result<ProofStageEvidence, string>) list) =
+    let rec loop held = function
+        | [] -> Ok (List.rev held)
+        | (step, ((ob: ObligationInfo), _, _, (missing: string list), _)) :: rest ->
+            match step () with
+            | Error reason -> Error reason
+            | Ok evidence ->
+                match rest with
+                | (_, ((nextOb: ObligationInfo), _, _, _, _)) :: _ when nextOb.Id = ob.Id -> loop (evidence :: held) rest
+                | _ when not missing.IsEmpty ->
+                    Error (sprintf "psg-nonvacuity proof stage (%s): obligation %s (%s) conclusion ignores participant variables: %s" (anchors [ob]) ob.Id ob.Kind (String.concat ", " missing))
+                | _ -> loop (evidence :: held) rest
+    loop [] (List.zip steps rows)
+
+/// With `Some tool` the caller already brackets this run in `withTool`; with
+/// None the solver is identified here and the run is checked by `runIdentified`.
+/// Every split `psg` discharge runs framed, `(reset)`-isolated and deduplicated.
+let private solveWithTool expected owner (solver: ProofTool option) invocation stage inputHash tools obligations query artifacts prefix =
     validateQuery obligations query
     |> Result.bind (fun () ->
         let check =
             if List.isEmpty obligations then Ok ([], "", "", tools)
             else
-                identify owner "cvc5" ["--lang=smt2"; "--tlimit=25000"]
-                |> Result.bind (fun solver ->
-                    runIdentified owner solver query
+                (match solver with
+                 | Some tool -> Ok (tool, run owner tool.Executable tool.Arguments)
+                 | None -> identify owner "cvc5" solverArguments |> Result.map (fun tool -> tool, runIdentified owner tool))
+                |> Result.bind (fun (tool, runQuery) ->
+                    (match stage, Core.ProofReuse.blocks obligations query with
+                     | "psg", Some blocks when not blocks.IsEmpty ->
+                         Core.ProofBatch.runBatchQueries runQuery blocks |> collectBatchVerdicts |> Result.map (fun (_, stdout, stderr) -> stdout, stderr)
+                     | _ -> runQuery query)
                     |> Result.bind (fun (stdout, stderr) ->
                         write artifacts (prefix + ".stdout") stdout
                         write artifacts (prefix + ".stderr") stderr
-                        outcomes expected stage clauseInfo obligations stdout |> Result.map (fun results -> results, stdout, stderr, tools @ [solver])))
+                        outcomes expected stage None obligations stdout |> Result.map (fun results -> results, stdout, stderr, tools @ [tool])))
         check
         |> Result.mapError (fun reason -> sprintf "%s proof stage (%s): %s" stage (anchors obligations) reason)
         |> Result.map (fun (results, stdout, stderr, checkedTools) ->
@@ -133,51 +198,30 @@ let private solveWithClause expected clauseInfo owner invocation stage inputHash
             writeEvidence artifacts (prefix + ".json") evidence
             evidence))
 
-let private solve expected owner invocation stage inputHash tools obligations query artifacts prefix =
-    solveWithClause expected None owner invocation stage inputHash tools obligations query artifacts prefix
-
 /// Each canonical premise query has its own receipt. Resource claims retain
 /// both native alternatives before any refutation can authorize realization.
-let private dischargePremisesWithOverride overrideProjection owner invocation obligations artifacts =
+let private dischargePremisesWithTool overrideProjection owner (tool: ProofTool) invocation obligations artifacts =
     Core.WitnessArtifacts.conditionalPremisesWithOverride overrideProjection obligations
     |> Result.bind (fun queries ->
-        queries
-        |> List.mapi (fun index (obligation, query) -> index, obligation, query)
-        |> List.fold
-            (fun state (index, obligation, query) ->
-                state
-                |> Result.bind (fun held ->
-                    let prefix = sprintf "06c_psg_premises_%d" index
-                    write artifacts (prefix + ".smt2") query
-                    solve "sat" owner invocation "psg-premises" (hash query) []
-                        [ obligation ] query artifacts prefix
-                    |> Result.map (fun evidence -> evidence :: held)))
-            (Ok [])
-        |> Result.map List.rev)
+        writeAndValidate artifacts "06c_psg_premises" queries
+        |> Result.bind (fun () ->
+            List.zip queries (runBatch owner tool (List.map snd queries))
+            |> List.mapi (fun index ((obligation, query), result) () ->
+                buildStageItemEvidence artifacts invocation tool "psg-premises" "sat" None obligation query (sprintf "06c_psg_premises_%d" index) result)
+            |> runSteps))
 
 /// Each conditional obligation also requires every conjunct of its conclusion
 /// to be falsifiable (SAT(not C_i) without premises) and every participant
 /// variable bound in its premises to occur in its conclusion before refutation.
-let private dischargeNonVacuityWithOverride overrideProjection owner invocation obligations artifacts =
+let private dischargeNonVacuityWithTool overrideProjection owner (tool: ProofTool) invocation obligations artifacts =
     Core.WitnessArtifacts.conditionalNonVacuityClausesWithOverride overrideProjection obligations
     |> Result.bind (fun clauses ->
-        let rec loop index held = function
-            | [] -> Ok (List.rev held)
-            | (obligation: ObligationInfo, clauseIndex: int, clauseText: string, missing: string list, query: string) :: rest ->
-                let prefix = sprintf "06c_psg_nonvacuity_%d" index
-                write artifacts (prefix + ".smt2") query
-                match solveWithClause "sat" (Some (clauseIndex, clauseText)) owner invocation "psg-nonvacuity" (hash query) [] [ obligation ] query artifacts prefix with
-                | Error reason -> Error reason
-                | Ok evidence ->
-                    let nextNeedsRelevance =
-                        match rest with
-                        | (nextOb, _, _, _, _) :: _ when nextOb.Id = obligation.Id -> false
-                        | _ -> true
-                    if nextNeedsRelevance && not missing.IsEmpty then
-                        Error (sprintf "psg-nonvacuity proof stage (%s): obligation %s (%s) conclusion ignores participant variables: %s" (anchors [obligation]) obligation.Id obligation.Kind (String.concat ", " missing))
-                    else
-                        loop (index + 1) (evidence :: held) rest
-        loop 0 [] clauses)
+        writeAndValidate artifacts "06c_psg_nonvacuity" (clauses |> List.map (fun (obligation, _, _, _, query) -> obligation, query))
+        |> Result.bind (fun () ->
+            List.zip clauses (runBatch owner tool (clauses |> List.map (fun (_, _, _, _, query) -> query)))
+            |> List.mapi (fun index ((obligation, clauseIndex, clauseText, _, query), result) () ->
+                buildStageItemEvidence artifacts invocation tool "psg-nonvacuity" "sat" (Some (clauseIndex, clauseText)) obligation query (sprintf "06c_psg_nonvacuity_%d" index) result)
+            |> checkClauses clauses))
 
 /// Called by core orchestration after publication and before Alex. This dispatches
 /// the design-time query the revision carries; it performs no settlement.
@@ -191,13 +235,20 @@ let dischargeSourceWithProjectionOverride overrideProjection owner (revision: Re
             let invocation = Guid.NewGuid()
             write artifacts "06b_obligations.smt2" query
             if (obligations |> List.map _.Id |> Set.ofList).Count <> obligations.Length then Error "PSG proof stage has duplicate obligation anchors"
+            elif List.isEmpty obligations then
+                solveWithTool "unsat" owner None invocation "psg" (hash query) [] obligations query artifacts "06c_psg_discharge"
+                |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence, [], []))
             else
-                dischargePremisesWithOverride overrideProjection owner invocation obligations artifacts
-                |> Result.bind (fun premises ->
-                    dischargeNonVacuityWithOverride overrideProjection owner invocation obligations artifacts
-                    |> Result.bind (fun nonVacuity ->
-                        solve "unsat" owner invocation "psg" (hash query) [] obligations query artifacts "06c_psg_discharge"
-                        |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence, premises, nonVacuity))))
+                identify owner "cvc5" solverArguments
+                |> Result.bind (fun tool ->
+                    // One executable SHA-256 check before and after all three stages.
+                    withTool tool (fun () ->
+                        dischargePremisesWithTool overrideProjection owner tool invocation obligations artifacts
+                        |> Result.bind (fun premises ->
+                            dischargeNonVacuityWithTool overrideProjection owner tool invocation obligations artifacts
+                            |> Result.bind (fun nonVacuity ->
+                                solveWithTool "unsat" owner (Some tool) invocation "psg" (hash query) [] obligations query artifacts "06c_psg_discharge"
+                                |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence, premises, nonVacuity))))))
     with error -> Error ("PSG proof dispatch failed: " + error.Message)
 
 let dischargeSourceWithOwner owner (revision: Revision) artifacts : Result<SourceProofReceipt, string> =
@@ -239,7 +290,7 @@ let dischargeSourceReusing (cache: Core.ProofReuse.Cache) overrideProjection own
         else
         let invocation = Guid.NewGuid()
         write artifacts "06b_obligations.smt2" query
-        let arguments = ["--lang=smt2"; "--tlimit=25000"]
+        let arguments = solverArguments
         resolveTool "cvc5"
         |> Result.bind (fun executable ->
         let executableSha = fileHash executable
@@ -318,129 +369,103 @@ let dischargeSourceReusing (cache: Core.ProofReuse.Cache) overrideProjection own
                 { Invocation = invocation; Stage = item.Stage; InputSha256 = hash item.Query; QuerySha256 = hash item.Query
                   Tools = [ tool ]; Outcomes = [ { Anchor = item.Obligation.Id; Source = item.Obligation.Source; Verdict = item.Expected } ]
                   StandardOutput = entry.StandardOutput; StandardError = entry.StandardError }
-            // One single-obligation check: reused, or run fresh with the
-            // uncached dispatch's verdict checks and wording.
-            let single clauseInfo prefix (item: Planned) =
-                write artifacts (prefix + ".smt2") item.Query
-                // The same anchor/command correspondence check as the uncached
-                // dispatch, whether the verdict is reused or run.
-                validateQuery [ item.Obligation ] item.Query
-                |> Result.bind (fun () ->
-                match item.Lookup with
-                | Core.ProofReuse.Hit entry ->
-                    let evidence = reusedEvidence item entry
-                    write artifacts (prefix + ".stdout") evidence.StandardOutput
-                    write artifacts (prefix + ".stderr") evidence.StandardError
-                    writeEvidence artifacts (prefix + ".json") evidence
-                    record reused item (Some entry.Invocation)
-                    Ok evidence
-                | _ ->
-                    runIdentified owner tool item.Query
-                    |> Result.bind (fun (stdout, stderr) ->
-                        write artifacts (prefix + ".stdout") stdout
-                        write artifacts (prefix + ".stderr") stderr
-                        outcomes item.Expected item.Stage clauseInfo [ item.Obligation ] stdout
-                        |> Result.map (fun results -> results, stdout, stderr))
-                    |> Result.mapError (fun reason -> sprintf "%s proof stage (%s): %s" item.Stage (anchors [ item.Obligation ]) reason)
-                    |> Result.bind (fun (results, stdout, stderr) ->
-                        let evidence =
-                            { Invocation = invocation; Stage = item.Stage; InputSha256 = hash item.Query; QuerySha256 = hash item.Query
-                              Tools = [ tool ]; Outcomes = results; StandardOutput = stdout; StandardError = stderr }
-                        writeEvidence artifacts (prefix + ".json") evidence
-                        record fresh item None
-                        store item stdout stderr |> Result.map (fun () -> evidence)))
-            let sequence results =
-                results |> List.fold (fun state next -> state |> Result.bind (fun held -> next () |> Result.map (fun value -> value :: held))) (Ok []) |> Result.map List.rev
-            sequence (premises |> List.mapi (fun index item -> fun () -> single None (sprintf "06c_psg_premises_%d" index) item))
-            |> Result.bind (fun premiseEvidence ->
-                // Clause checks run in order; relevance is checked after the
-                // last clause of each obligation, exactly as uncached.
-                let rec clauseLoop index held = function
-                    | [] -> Ok (List.rev held)
-                    | ((item: Planned), (row: ObligationInfo * int * string * string list * string)) :: rest ->
-                        let ob, clauseIndex, clauseText, missing, _ = row
-                        match single (Some (clauseIndex, clauseText)) (sprintf "06c_psg_nonvacuity_%d" index) item with
-                        | Error reason -> Error reason
-                        | Ok evidence ->
-                            let nextNeedsRelevance =
-                                match rest with
-                                | (next, _) :: _ when next.Obligation.Id = ob.Id -> false
-                                | _ -> true
-                            if nextNeedsRelevance && not missing.IsEmpty then
-                                Error (sprintf "psg-nonvacuity proof stage (%s): obligation %s (%s) conclusion ignores participant variables: %s" (anchors [ob]) ob.Id ob.Kind (String.concat ", " missing))
-                            else clauseLoop (index + 1) (evidence :: held) rest
-                clauseLoop 0 [] (List.zip clauses clauseRows)
-                |> Result.bind (fun nonVacuityEvidence ->
-                    let dischargeEvidence =
-                        match split with
-                        | None ->
-                            // The discharge query is not a sequence of independent
-                            // blocks: it runs whole and nothing is reused.
-                            runIdentified owner tool query
-                            |> Result.bind (fun (stdout, stderr) ->
-                                write artifacts "06c_psg_discharge.stdout" stdout
-                                write artifacts "06c_psg_discharge.stderr" stderr
-                                outcomes "unsat" "psg" None obligations stdout |> Result.map (fun results -> results, stdout, stderr))
-                            |> Result.map (fun result ->
-                                for ob in obligations do
-                                    fresh.Add { Stage = "psg"; Anchor = ob.Id; Regions = []; Entry = ""; Invocation = None }
-                                result)
-                        | Some _ ->
-                            let pending = discharge |> List.filter (fun item -> match item.Lookup with Core.ProofReuse.Hit _ -> false | _ -> true)
-                            let dispatched =
-                                if pending.IsEmpty then Ok ([], "", "")
-                                else
-                                    let partial = pending |> List.map _.Query |> String.concat "\n\n"
-                                    if pending.Length < discharge.Length then write artifacts "06c_psg_discharge_dispatched.smt2" partial
-                                    runIdentified owner tool partial
-                                    |> Result.bind (fun (stdout, stderr) ->
-                                        let lines = stdout.Split([|'\r'; '\n'|], StringSplitOptions.RemoveEmptyEntries) |> Array.map _.Trim() |> Array.toList
-                                        if lines.Length <> pending.Length then
-                                            Error (sprintf "Proof solver returned %d outcomes for %d obligations (%s): %s" lines.Length pending.Length (anchors (pending |> List.map _.Obligation)) stdout)
-                                        else Ok (List.zip pending lines, stdout, stderr))
-                            dispatched
-                            |> Result.bind (fun (answered, rawStdout, stderr) ->
-                                let answers = answered |> List.map (fun (item, line) -> item.Obligation.Id, line) |> Map.ofList
-                                let lineOf (item: Planned) =
-                                    match item.Lookup with
-                                    | Core.ProofReuse.Hit entry -> entry.StandardOutput.Trim()
-                                    | _ -> answers[item.Obligation.Id]
-                                // Each block's verdict line exactly as the solver printed it.
-                                let stdout =
-                                    if pending.Length = discharge.Length then rawStdout
-                                    else discharge |> List.map (fun item -> lineOf item + "\n") |> String.concat ""
-                                write artifacts "06c_psg_discharge.stdout" stdout
-                                write artifacts "06c_psg_discharge.stderr" stderr
-                                outcomes "unsat" "psg" None obligations stdout
-                                |> Result.bind (fun results ->
-                                    discharge
-                                    |> List.fold (fun state item ->
-                                        state |> Result.bind (fun () ->
-                                            match item.Lookup with
-                                            | Core.ProofReuse.Hit entry ->
-                                                record reused item (Some entry.Invocation)
-                                                Ok ()
-                                            | _ ->
-                                                record fresh item None
-                                                store item (answers[item.Obligation.Id] + "\n") "")) (Ok ())
-                                    |> Result.map (fun () -> results, stdout, stderr)))
-                    dischargeEvidence
-                    |> Result.mapError (fun reason -> sprintf "psg proof stage (%s): %s" (anchors obligations) reason)
-                    |> Result.map (fun (results, stdout, stderr) ->
-                        let evidence =
-                            { Invocation = invocation; Stage = "psg"; InputSha256 = hash query; QuerySha256 = hash query
-                              Tools = [ tool ]; Outcomes = results; StandardOutput = stdout; StandardError = stderr }
-                        writeEvidence artifacts "06c_psg_discharge.json" evidence
-                        let report: Core.ProofReuse.Report =
-                            { Reused = List.ofSeq reused; Fresh = List.ofSeq fresh; Rejected = List.ofSeq rejected
-                              Unsupported = obligations |> List.filter (fun ob -> not (supports.ContainsKey ob.Id)) |> List.map _.Id
-                              DischargeSplit = split.IsSome }
-                        SourceProofReceipt(revision, obligations, query, evidence, premiseEvidence, nonVacuityEvidence), report))))))))
+            // Batch all uncached single-obligation checks for a stage in framed,
+            // `(reset)`-isolated chunks, then return one deferred step per item that
+            // assembles its receipt and cache write in canonical order.
+            let runStageBatch prefixBase (items: (Planned * (int * string) option) list) =
+                writeAndValidate artifacts prefixBase (items |> List.map (fun (item, _) -> item.Obligation, item.Query))
+                |> Result.map (fun () ->
+                    let pending =
+                        items |> List.mapi (fun index (item, _) -> index, item)
+                        |> List.filter (fun (_, item) -> match item.Lookup with Core.ProofReuse.Hit _ -> false | _ -> true)
+                    let answers = List.zip (List.map fst pending) (runBatch owner tool (pending |> List.map (fun (_, item) -> item.Query))) |> Map.ofList
+                    items |> List.mapi (fun index (item, clauseInfo) () ->
+                        let prefix = sprintf "%s_%d" prefixBase index
+                        match item.Lookup with
+                        | Core.ProofReuse.Hit entry ->
+                            let evidence = reusedEvidence item entry
+                            write artifacts (prefix + ".stdout") evidence.StandardOutput
+                            write artifacts (prefix + ".stderr") evidence.StandardError
+                            writeEvidence artifacts (prefix + ".json") evidence
+                            record reused item (Some entry.Invocation)
+                            Ok evidence
+                        | _ ->
+                            buildStageItemEvidence artifacts invocation tool item.Stage item.Expected clauseInfo item.Obligation item.Query prefix (Map.find index answers)
+                            |> Result.bind (fun evidence ->
+                                record fresh item None
+                                store item evidence.StandardOutput evidence.StandardError |> Result.map (fun () -> evidence))))
+            // Wholly reused: no solver process starts and no identity check is needed.
+            // Otherwise one executable SHA-256 check before and after all stages.
+            let guarded action = if allReused then action () else withTool tool action
+            guarded (fun () ->
+                runStageBatch "06c_psg_premises" (premises |> List.map (fun item -> item, None))
+                |> Result.bind runSteps
+                |> Result.bind (fun premiseEvidence ->
+                    runStageBatch "06c_psg_nonvacuity"
+                        (List.zip clauses clauseRows |> List.map (fun (item, (_, clauseIndex, clauseText, _, _)) -> item, Some (clauseIndex, clauseText)))
+                    |> Result.bind (checkClauses clauseRows)
+                    |> Result.bind (fun nonVacuityEvidence ->
+                        let dischargeEvidence =
+                            match split with
+                            | None ->
+                                // The discharge query is not a sequence of independent
+                                // blocks: it runs whole and nothing is reused.
+                                run owner tool.Executable tool.Arguments query
+                                |> Result.bind (fun (stdout, stderr) ->
+                                    write artifacts "06c_psg_discharge.stdout" stdout
+                                    write artifacts "06c_psg_discharge.stderr" stderr
+                                    outcomes "unsat" "psg" None obligations stdout |> Result.map (fun results -> results, stdout, stderr))
+                                |> Result.map (fun result ->
+                                    for ob in obligations do
+                                        fresh.Add { Stage = "psg"; Anchor = ob.Id; Regions = []; Entry = ""; Invocation = None }
+                                    result)
+                            | Some _ ->
+                                // Every pending block runs framed, `(reset)`-isolated and deduplicated.
+                                let pending = discharge |> List.filter (fun item -> match item.Lookup with Core.ProofReuse.Hit _ -> false | _ -> true)
+                                if not pending.IsEmpty && pending.Length < discharge.Length then
+                                    write artifacts "06c_psg_discharge_dispatched.smt2" (pending |> List.map _.Query |> String.concat "\n\n")
+                                runBatch owner tool (pending |> List.map _.Query)
+                                |> collectBatchVerdicts
+                                |> Result.bind (fun (lines, _, stderr) ->
+                                    let answers = List.zip pending lines |> List.map (fun (item, line) -> item.Obligation.Id, line) |> Map.ofList
+                                    let lineOf (item: Planned) =
+                                        match item.Lookup with
+                                        | Core.ProofReuse.Hit entry -> entry.StandardOutput.Trim()
+                                        | _ -> Map.find item.Obligation.Id answers
+                                    // Each block's verdict line exactly as the solver printed it.
+                                    let stdout = discharge |> List.map (fun item -> lineOf item + "\n") |> String.concat ""
+                                    write artifacts "06c_psg_discharge.stdout" stdout
+                                    write artifacts "06c_psg_discharge.stderr" stderr
+                                    outcomes "unsat" "psg" None obligations stdout
+                                    |> Result.bind (fun results ->
+                                        discharge
+                                        |> List.fold (fun state item ->
+                                            state |> Result.bind (fun () ->
+                                                match item.Lookup with
+                                                | Core.ProofReuse.Hit entry ->
+                                                    record reused item (Some entry.Invocation)
+                                                    Ok ()
+                                                | _ ->
+                                                    record fresh item None
+                                                    store item (Map.find item.Obligation.Id answers + "\n") "")) (Ok ())
+                                        |> Result.map (fun () -> results, stdout, stderr)))
+                        dischargeEvidence
+                        |> Result.mapError (fun reason -> sprintf "psg proof stage (%s): %s" (anchors obligations) reason)
+                        |> Result.map (fun (results, stdout, stderr) ->
+                            let evidence =
+                                { Invocation = invocation; Stage = "psg"; InputSha256 = hash query; QuerySha256 = hash query
+                                  Tools = [ tool ]; Outcomes = results; StandardOutput = stdout; StandardError = stderr }
+                            writeEvidence artifacts "06c_psg_discharge.json" evidence
+                            let report: Core.ProofReuse.Report =
+                                { Reused = List.ofSeq reused; Fresh = List.ofSeq fresh; Rejected = List.ofSeq rejected
+                                  Unsupported = obligations |> List.filter (fun ob -> not (supports.ContainsKey ob.Id)) |> List.map _.Id
+                                  DischargeSplit = split.IsSome }
+                            SourceProofReceipt(revision, obligations, query, evidence, premiseEvidence, nonVacuityEvidence), report)))))))))
     with error -> Error ("PSG proof dispatch failed: " + error.Message)
 
-/// Persist an already-discharged source proof receipt into a lowered
-/// intermediates directory without minting a second invocation or authority.
-let writeSourceArtifacts (receipt: SourceProofReceipt) artifacts : Result<unit, string> =
+/// The receipt's premise and non-vacuity checks in order, as (artifact prefix,
+/// query, evidence), after checking that each stage has exact evidence.
+let private receiptStages (receipt: SourceProofReceipt) =
     Core.WitnessArtifacts.conditionalPremises receipt.Obligations
     |> Result.bind (fun queries ->
         Core.WitnessArtifacts.conditionalNonVacuity receipt.Obligations
@@ -450,25 +475,24 @@ let writeSourceArtifacts (receipt: SourceProofReceipt) artifacts : Result<unit, 
             elif nonVacuityQueries.Length <> receipt.NonVacuity.Length then
                 Error "Witness proof envelope: PSG conditional discharge lacks exact non-vacuity evidence"
             else
-                write artifacts "06b_obligations.smt2" receipt.Query
-                List.zip queries receipt.Premises
-                |> List.iteri (fun index ((_, query), evidence) ->
-                    let prefix = sprintf "06c_psg_premises_%d" index
-                    write artifacts (prefix + ".smt2") query
-                    write artifacts (prefix + ".stdout") evidence.StandardOutput
-                    write artifacts (prefix + ".stderr") evidence.StandardError
-                    writeEvidence artifacts (prefix + ".json") evidence)
-                List.zip nonVacuityQueries receipt.NonVacuity
-                |> List.iteri (fun index ((_, query), evidence) ->
-                    let prefix = sprintf "06c_psg_nonvacuity_%d" index
-                    write artifacts (prefix + ".smt2") query
-                    write artifacts (prefix + ".stdout") evidence.StandardOutput
-                    write artifacts (prefix + ".stderr") evidence.StandardError
-                    writeEvidence artifacts (prefix + ".json") evidence)
-                write artifacts "06c_psg_discharge.stdout" receipt.Evidence.StandardOutput
-                write artifacts "06c_psg_discharge.stderr" receipt.Evidence.StandardError
-                writeEvidence artifacts "06c_psg_discharge.json" receipt.Evidence
-                Ok ()))
+                let stage prefixBase pairs = pairs |> List.mapi (fun index (query, evidence) -> sprintf "%s_%d" prefixBase index, query, evidence)
+                Ok (stage "06c_psg_premises" (List.zip (List.map snd queries) receipt.Premises)
+                    @ stage "06c_psg_nonvacuity" (List.zip (List.map snd nonVacuityQueries) receipt.NonVacuity))))
+
+/// Persist an already-discharged source proof receipt into a lowered
+/// intermediates directory without minting a second invocation or authority.
+let writeSourceArtifacts (receipt: SourceProofReceipt) artifacts : Result<unit, string> =
+    receiptStages receipt
+    |> Result.map (fun stages ->
+        write artifacts "06b_obligations.smt2" receipt.Query
+        for prefix, query, (evidence: ProofStageEvidence) in stages do
+            write artifacts (prefix + ".smt2") query
+            write artifacts (prefix + ".stdout") evidence.StandardOutput
+            write artifacts (prefix + ".stderr") evidence.StandardError
+            writeEvidence artifacts (prefix + ".json") evidence
+        write artifacts "06c_psg_discharge.stdout" receipt.Evidence.StandardOutput
+        write artifacts "06c_psg_discharge.stderr" receipt.Evidence.StandardError
+        writeEvidence artifacts "06c_psg_discharge.json" receipt.Evidence)
 
 /// Verify that a lowered intermediates directory retains the exact source
 /// premise and refutation receipts under the current invocation identity.
@@ -476,53 +500,28 @@ let validateSourceArtifacts (receipt: SourceProofReceipt) artifacts : Result<uni
     match artifacts with
     | None -> Ok ()
     | Some directory ->
-        Core.WitnessArtifacts.conditionalPremises receipt.Obligations
-        |> Result.bind (fun queries ->
-            Core.WitnessArtifacts.conditionalNonVacuity receipt.Obligations
-            |> Result.bind (fun nonVacuityQueries ->
-                if queries.Length <> receipt.Premises.Length then
-                    Error "Witness proof envelope: PSG conditional discharge lacks exact satisfiable-premise evidence"
-                elif nonVacuityQueries.Length <> receipt.NonVacuity.Length then
-                    Error "Witness proof envelope: PSG conditional discharge lacks exact non-vacuity evidence"
+        receiptStages receipt
+        |> Result.bind (fun stages ->
+            let expectedJson evidence = evidence |> Core.ProofEvidenceJson.stage |> Core.JsonEncoding.pretty
+            let checkFile name expected mismatchReason =
+                let path = Path.Combine(directory, name)
+                if not (File.Exists path) then Error (sprintf "PSG proof receipt '%s' is missing from '%s'" name directory)
+                elif File.ReadAllText path <> expected then Error mismatchReason
+                else Ok ()
+            let checkStage (prefix: string, query, (evidence: ProofStageEvidence)) =
+                let mismatch = sprintf "PSG premise receipt '%s.json' in '%s' does not match invocation '%O'" prefix directory receipt.Evidence.Invocation
+                if evidence.Invocation <> receipt.Evidence.Invocation then Error mismatch
                 else
-                    let expectedJson evidence = evidence |> Core.ProofEvidenceJson.stage |> Core.JsonEncoding.pretty
-                    let checkFile name expected mismatchReason =
-                        let path = Path.Combine(directory, name)
-                        if not (File.Exists path) then
-                            Error (sprintf "PSG proof receipt '%s' is missing from '%s'" name directory)
-                        elif File.ReadAllText path <> expected then
-                            Error mismatchReason
-                        else
-                            Ok ()
-                    let checkStage prefixBase index ((_, query), (evidence: ProofStageEvidence)) =
-                        let prefix = sprintf "%s_%d" prefixBase index
-                        let jsonName = prefix + ".json"
-                        let smtName = prefix + ".smt2"
-                        let stdoutName = prefix + ".stdout"
-                        let stderrName = prefix + ".stderr"
-                        let mismatch =
-                            sprintf "PSG premise receipt '%s' in '%s' does not match invocation '%O'" jsonName directory receipt.Evidence.Invocation
-                        if evidence.Invocation <> receipt.Evidence.Invocation then
-                            Error mismatch
-                        else
-                            checkFile smtName query mismatch
-                            |> Result.bind (fun () -> checkFile stdoutName evidence.StandardOutput mismatch)
-                            |> Result.bind (fun () -> checkFile stderrName evidence.StandardError mismatch)
-                            |> Result.bind (fun () -> checkFile jsonName (expectedJson evidence) mismatch)
-                    let dischargeMismatch =
-                        sprintf "PSG discharge receipt '06c_psg_discharge.json' in '%s' does not match invocation '%O'" directory receipt.Evidence.Invocation
-                    checkFile "06b_obligations.smt2" receipt.Query dischargeMismatch
-                    |> Result.bind (fun () ->
-                        List.zip queries receipt.Premises
-                        |> List.mapi (fun index pair -> index, pair)
-                        |> List.fold (fun state (index, pair) -> state |> Result.bind (fun () -> checkStage "06c_psg_premises" index pair)) (Ok ()))
-                    |> Result.bind (fun () ->
-                        List.zip nonVacuityQueries receipt.NonVacuity
-                        |> List.mapi (fun index pair -> index, pair)
-                        |> List.fold (fun state (index, pair) -> state |> Result.bind (fun () -> checkStage "06c_psg_nonvacuity" index pair)) (Ok ()))
-                    |> Result.bind (fun () -> checkFile "06c_psg_discharge.stdout" receipt.Evidence.StandardOutput dischargeMismatch)
-                    |> Result.bind (fun () -> checkFile "06c_psg_discharge.stderr" receipt.Evidence.StandardError dischargeMismatch)
-                    |> Result.bind (fun () -> checkFile "06c_psg_discharge.json" (expectedJson receipt.Evidence) dischargeMismatch)))
+                    checkFile (prefix + ".smt2") query mismatch
+                    |> Result.bind (fun () -> checkFile (prefix + ".stdout") evidence.StandardOutput mismatch)
+                    |> Result.bind (fun () -> checkFile (prefix + ".stderr") evidence.StandardError mismatch)
+                    |> Result.bind (fun () -> checkFile (prefix + ".json") (expectedJson evidence) mismatch)
+            let dischargeMismatch = sprintf "PSG discharge receipt '06c_psg_discharge.json' in '%s' does not match invocation '%O'" directory receipt.Evidence.Invocation
+            checkFile "06b_obligations.smt2" receipt.Query dischargeMismatch
+            |> Result.bind (fun () -> stages |> List.fold (fun state stage -> state |> Result.bind (fun () -> checkStage stage)) (Ok ()))
+            |> Result.bind (fun () -> checkFile "06c_psg_discharge.stdout" receipt.Evidence.StandardOutput dischargeMismatch)
+            |> Result.bind (fun () -> checkFile "06c_psg_discharge.stderr" receipt.Evidence.StandardError dischargeMismatch)
+            |> Result.bind (fun () -> checkFile "06c_psg_discharge.json" (expectedJson receipt.Evidence) dischargeMismatch))
 
 /// Called by common backend admission before any target realization. Every
 /// invocation exports and solves the exact witnessed module again; no reuse.
@@ -543,7 +542,7 @@ let dischargeMlirWithOwner owner (proof: ProofEnvelope) artifacts : Result<MlirP
                 |> Result.mapError (fun reason -> sprintf "MLIR proof export (%s): %s" (anchors proof.Obligations) reason)
                 |> Result.bind (fun (query, translators) ->
                     write artifacts "09_obligations.smt2" query
-                    solve "unsat" owner source.Evidence.Invocation "mlir" (hash proof.Text) translators proof.Obligations query artifacts "09_mlir_discharge"
+                    solveWithTool "unsat" owner None source.Evidence.Invocation "mlir" (hash proof.Text) translators proof.Obligations query artifacts "09_mlir_discharge"
                     |> Result.map (fun evidence -> MlirProofReceipt(proof.Scope, source, proof.Operations, proof.Text, query, evidence))))
     with error -> Error ("MLIR proof dispatch failed: " + error.Message)
 

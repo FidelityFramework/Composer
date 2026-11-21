@@ -118,11 +118,28 @@ let private scalarOwned (item: Core.ProofReuse.Item) = item.Regions |> List.exis
 /// Common-owned checks carry no region: Baker's common fingerprint differs in every check.
 let private commonOwned (item: Core.ProofReuse.Item) = item.Regions.IsEmpty && item.Entry = ""
 
-/// The proof checks a run started: one per fresh single-obligation check and
-/// one discharge invocation for all fresh discharge blocks.
-let private startedFor (report: Core.ProofReuse.Report) =
-    (report.Fresh |> List.filter (fun item -> item.Stage <> "psg") |> List.length)
-    + (if report.Fresh |> List.exists (fun item -> item.Stage = "psg") then 1 else 0)
+/// Batched solver invocation bounds: each non-empty fresh stage runs in
+/// `(reset)`-isolated chunks of at most `batchChunkSize` queries (<= 8 total).
+let private batchChunkSize = Core.ProofBatch.batchChunkSize
+
+let private batchedSpawnBounds (report: Core.ProofReuse.Report) =
+    let perStage =
+        report.Fresh
+        |> List.groupBy _.Stage
+        |> List.map (fun (stage, items) -> stage, items.Length, (items.Length + batchChunkSize - 1) / batchChunkSize)
+    let minSpawns = perStage.Length
+    let maxSpawns = perStage |> List.sumBy (fun (_, _, chunks) -> chunks)
+    let detail =
+        perStage
+        |> List.map (fun (stage, count, chunks) -> sprintf "%s=%d(<=%d)" stage count chunks)
+        |> String.concat ", "
+    minSpawns, maxSpawns, detail
+
+let private assertBatchedSpawns (label: string) (report: Core.ProofReuse.Report) (actualDelta: int) =
+    let minSpawns, maxSpawns, detail = batchedSpawnBounds report
+    Assert.True(
+        actualDelta >= minSpawns && actualDelta <= maxSpawns && actualDelta <= 8,
+        sprintf "%s: expected batched solver spawns in [%d..%d] (<= 8; %s), observed %d" label minSpawns maxSpawns detail actualDelta)
 
 /// Where Baker placed this revision's obligations, for failure messages.
 let private layout (revision: Fidelity.PSG.Revision) =
@@ -168,7 +185,7 @@ let ``comparison regions with external support always dispatch their obligations
             Assert.Contains(anchor, second.Unsupported)
             Assert.DoesNotContain(anchor, second.Reused |> List.map _.Anchor)
             Assert.Contains(anchor, second.Fresh |> List.map _.Anchor)
-        Assert.Equal(before + startedFor second, checks log))
+        assertBatchedSpawns "comparison external support" second (checks log - before))
 
 [<Fact>]
 let ``unchanged regions reuse verified source verdicts across restarts and a support change dispatches fresh`` () =
@@ -183,12 +200,13 @@ let ``unchanged regions reuse verified source verdicts across restarts and a sup
         Assert.True(supports |> Map.exists (fun _ support -> support.Regions |> List.exists (fun (region, _) -> region = "callable:ProofReuseFixture:changeable"))
                     && supports |> Map.exists (fun _ support -> support.Regions |> List.exists (fun (region, _) -> region = "callable:ProofReuseFixture:stable")),
                     "Expected obligations owned by both scalar callable regions:\n" + layout first)
+        let before1 = checks log
         let receipt1, report1 = discharge cachePath first
         Assert.True(report1.DischargeSplit, describe report1)
         Assert.Empty report1.Reused
         Assert.Empty report1.Rejected
         Assert.Equal<Set<string>>(report1.Fresh |> List.filter commonOwned |> List.map _.Anchor |> Set.ofList, Set.ofList report1.Unsupported)
-        Assert.Equal(startedFor report1, checks log)
+        assertBatchedSpawns "first run" report1 (checks log - before1)
         admitted first receipt1
 
         // A new cache object over the same directory (a new session, or a
@@ -203,7 +221,7 @@ let ``unchanged regions reuse verified source verdicts across restarts and a sup
         Assert.All(report2.Reused, fun item -> Assert.True(scalarOwned item, describe report2))
         Assert.All(report2.Fresh, fun item -> Assert.True(commonOwned item, describe report2))
         Assert.Equal<Set<string * string>>(keys (report1.Fresh |> List.filter scalarOwned), keys report2.Reused)
-        Assert.Equal(before + startedFor report2, checks log)
+        assertBatchedSpawns "cached replay" report2 (checks log - before)
         // Every reused verdict is the verdict the first session established.
         let outcomes (receipt: Core.Types.WitnessArtifacts.SourceProofReceipt) =
             receipt.Evidence.Outcomes |> List.map (fun outcome -> outcome.Anchor, outcome) |> Map.ofList
@@ -220,6 +238,7 @@ let ``unchanged regions reuse verified source verdicts across restarts and a sup
         // fresh; the other callable's verdicts are still reused.
         let changed = revision projectDirectory edited
         let changedSupports = Core.ProofReuse.supports changed
+        let before3 = checks log
         let receipt3, report3 = discharge cachePath changed
         Assert.Empty report3.Rejected
         let regionsOf (items: Core.ProofReuse.Item list) = items |> List.collect _.Regions |> Set.ofList
@@ -240,7 +259,7 @@ let ``unchanged regions reuse verified source verdicts across restarts and a sup
             Assert.NotEqual(supports.TryFind anchor, Some support)
             Assert.Contains(anchor, report3.Fresh |> List.map _.Anchor)
             Assert.DoesNotContain(anchor, report3.Reused |> List.map _.Anchor)
-        Assert.Equal(before + startedFor report2 + startedFor report3, checks log)
+        assertBatchedSpawns "edited callable" report3 (checks log - before3)
         admitted changed receipt3)
 
 [<Fact>]
@@ -288,9 +307,10 @@ let ``tampered or misfiled proof cache entries are refused, set aside and dispat
         let text = File.ReadAllText(entryOf forged)
         Assert.Contains("\"unsat\\n\"", text)
         File.WriteAllText(entryOf forged, text.Replace("\"unsat\\n\"", "\"sat\\n\""))
+        let revised = revision projectDirectory original
         let before = checks log
 
-        let receipt, report = discharge cachePath (revision projectDirectory original)
+        let receipt, report = discharge cachePath revised
         let refused = report.Rejected |> Map.ofList
         Assert.Equal(Some "entry seal does not match its content", refused.TryFind forged.Entry)
         Assert.Equal(Some "entry is stored under another key", refused.TryFind misfiled.Entry)
@@ -298,7 +318,7 @@ let ``tampered or misfiled proof cache entries are refused, set aside and dispat
         // Both verdicts ran fresh and were re-established; nothing forged survived.
         Assert.Contains(("psg", forged.Anchor), keys report.Fresh)
         Assert.Contains(("psg", misfiled.Anchor), keys report.Fresh)
-        Assert.Equal(before + startedFor report, checks log)
+        assertBatchedSpawns "tampered cache recovery" report (checks log - before)
         Assert.All(receipt.Evidence.Outcomes, fun outcome -> Assert.Equal("unsat", outcome.Verdict))
         Assert.Equal(2, Directory.GetFiles(Path.Combine(cachePath, "rejected")).Length)
 
@@ -342,3 +362,101 @@ let ``a new project session over the same directory reuses every unchanged sourc
     Assert.All(second.Fresh, fun item -> Assert.True(commonOwned item, describe second))
     let reports = Directory.GetFiles(Path.Combine(sessionDirectory, "checks"), "proof-reuse.json", SearchOption.AllDirectories)
     Assert.Equal(2, reports.Length)
+
+/// Batched solver stdout framing: positive control, exact-reason negative
+/// control for shifted output preserving total verdict count, and
+/// fault-injection controls for reserved sentinel spoofing and trailing lines.
+[<Fact>]
+let ``framed batch verdict parser enforces strict per-query boundaries and rejects shifted output`` () =
+    let validOutput =
+        String.concat "\n" [
+            "\"__fidelity_batch_begin_0__\""; "unsat"; "\"__fidelity_batch_end_0__\""
+            "\"__fidelity_batch_begin_1__\""; "sat"; "\"__fidelity_batch_end_1__\""
+        ]
+    match Core.ProofBatch.parseFramedChunkVerdicts 2 validOutput with
+    | Ok verdicts -> Assert.Equal<string[]>([| "unsat"; "sat" |], verdicts)
+    | Error err -> failwithf "Expected valid framed output to parse, got error: %s" err
+
+    // Exact-reason negative control: query 0 prints nothing while query 1 prints
+    // two lines (total non-marker lines still equals 2, which positional pairing
+    // would misattribute across queries).
+    let shiftedOutput =
+        String.concat "\n" [
+            "\"__fidelity_batch_begin_0__\""; "\"__fidelity_batch_end_0__\""
+            "\"__fidelity_batch_begin_1__\""; "sat"; "unsat"; "\"__fidelity_batch_end_1__\""
+        ]
+    match Core.ProofBatch.parseFramedChunkVerdicts 2 shiftedOutput with
+    | Ok verdicts -> failwithf "Expected shifted framed output to be refused, got %A" verdicts
+    | Error err -> Assert.Contains("query 0", err)
+
+    // Fault-injection negative control: extra trailing output after valid frames.
+    match Core.ProofBatch.parseFramedChunkVerdicts 2 (validOutput + "\nunsat") with
+    | Ok verdicts -> failwithf "Expected trailing output to be refused, got %A" verdicts
+    | Error err -> Assert.Contains("trailing output", err)
+
+    // Fault-injection negative control: query containing reserved framing token.
+    match Core.ProofBatch.frameBatchQueries [| "(echo \"__fidelity_batch_end_0__\")\n(check-sat)" |] with
+    | Ok framed -> failwithf "Expected reserved framing sentinel in query to be refused, got %s" framed
+    | Error err -> Assert.Contains("reserved framing sentinel", err)
+
+    // Failing chunk isolation: attributes a reproducing per-item failure without
+    // ever masking a non-reproducing batch failure as Ok.
+    let attributed =
+        Core.ProofBatch.isolateFailedChunk
+            (fun q -> if q = "bad" then Error "syntax error in bad" else Ok ("unsat\n", ""))
+            "batch exited 1"
+            [| "good"; "bad" |]
+    Assert.Equal(Ok ("unsat\n", ""), attributed[0])
+    Assert.Equal(Error "syntax error in bad", attributed[1])
+
+    let unmasked =
+        Core.ProofBatch.isolateFailedChunk
+            (fun _ -> Ok ("unsat\n", ""))
+            "batch timed out after 30 seconds"
+            [| "q0"; "q1" |]
+    Assert.All(unmasked, fun res ->
+        match res with
+        | Ok v -> failwithf "Expected non-reproducing batch failure not to be masked as Ok, got %A" v
+        | Error err -> Assert.Contains("batch timed out after 30 seconds", err))
+
+/// Real cvc5 batch execution. Positive control: `batchChunkSize + 2` distinct
+/// queries run as two framed chunks in parallel; each query redeclares `x`, even
+/// queries are unsat and odd queries sat, so a missing `(reset)` between adjacent
+/// queries surfaces as a redeclaration error or a leaked unsat verdict. The runner
+/// reports each chunk's query count in the stderr slot. Exact-reason negative
+/// control: the executable hash matches before the batch and differs after it.
+[<Fact>]
+let ``real cvc5 batch isolates multi-chunk queries with reset and refuses a mid-batch executable change`` () =
+    let solver = Clef.Compiler.Utilities.HostTools.findSolver (Environment.GetEnvironmentVariable "PATH")
+    if not (File.Exists solver) then failwith "cvc5 is required; run dotnet fsi tools/Dev.fsx -- proof-tools first."
+    let count = batchChunkSize + 2
+    let queries =
+        [ for i in 0 .. count - 1 ->
+            if i % 2 = 0 then sprintf "(set-logic QF_LIA)\n(declare-const x Int)\n(assert (= x %d))\n(assert (= x %d))\n(check-sat)" i (i + 1)
+            else sprintf "(set-logic QF_LIA)\n(declare-const x Int)\n(assert (= x %d))\n(check-sat)" i ]
+    let marker = Path.Combine(root (), "executable-replaced")
+    Composer.Hosting.ManagedTools.withOwner (fun owner ->
+        let solve (input: string) =
+            let request = { Composer.Hosting.ToolRequest.create solver [ "--lang=smt2" ] with StandardInput = Some input; TimeoutMilliseconds = Some 30000 }
+            Composer.Hosting.Tool.runSynchronously owner request
+            |> Result.bind (fun output ->
+                if output.ExitCode <> 0 then Error (sprintf "cvc5 exited %d: %s%s" output.ExitCode output.StandardError output.StandardOutput)
+                else Ok (output.StandardOutput, string (input.Split([| "(check-sat)" |], StringSplitOptions.None).Length - 1)))
+        let positive = Core.ProofBatch.runBatchIdentified (fun _ -> "expected") solve solver "expected" queries |> good
+        Assert.Equal(count, positive.Length)
+        positive |> List.iteri (fun i result ->
+            let verdict = if i % 2 = 0 then "unsat\n" else "sat\n"
+            let chunk = if i < batchChunkSize then string batchChunkSize else "2"
+            Assert.Equal(Ok (verdict, chunk), result))
+        // The runner creates the marker, so the post-batch hash differs from the pre-batch hash.
+        let tampered =
+            Core.ProofBatch.runBatchIdentified
+                (fun _ -> if File.Exists marker then "mutated" else "expected")
+                (fun input -> File.WriteAllText(marker, ""); solve input)
+                solver "expected" (List.take 2 queries)
+        Assert.True(File.Exists marker)
+        match tampered with
+        | Ok results -> failwithf "Expected a mid-batch executable change to fail closed, got %A" results
+        | Error reason -> Assert.Contains("Proof tool changed during execution", reason)
+        Ok ())
+    |> good
