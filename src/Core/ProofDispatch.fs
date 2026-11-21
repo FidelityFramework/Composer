@@ -78,7 +78,7 @@ let private write artifacts name (text: string) =
         File.WriteAllText(Path.Combine(directory, name), text)
 
 let private writeEvidence artifacts name (evidence: ProofStageEvidence) =
-    write artifacts name (evidence |> Core.ProofEvidenceJson.stage |> Core.JsonEncoding.pretty)
+    if Option.isSome artifacts then write artifacts name (evidence |> Core.ProofEvidenceJson.stage |> Core.JsonEncoding.pretty)
 
 /// Reject missing/duplicate/reordered query anchors and check commands before
 /// dispatch. This validates physical correspondence, not the predicate itself.
@@ -122,30 +122,19 @@ let private collectBatchVerdicts (obligations: ObligationInfo list) (results: Re
         let lines = List.rev reversed
         lines, (lines |> List.map (fun line -> line + "\n") |> String.concat ""), stderr)
 
-/// Write each single-obligation query as `<prefixBase>_<index>.smt2` and validate its anchors.
-let private writeAndValidate artifacts prefixBase (rows: (ObligationInfo * string) list) =
-    rows
-    |> List.mapi (fun index row -> index, row)
-    |> List.fold (fun state (index, (obligation, query)) ->
-        state |> Result.bind (fun () ->
-            write artifacts (sprintf "%s_%d.smt2" prefixBase index) query
-            validateQuery [ obligation ] query)) (Ok ())
+let private validateStageQueries (rows: (ObligationInfo * string) list) =
+    rows |> List.fold (fun state (obligation, query) ->
+        state |> Result.bind (fun () -> validateQuery [obligation] query)) (Ok ())
 
-/// Write one single-obligation check's output artifacts, validate its verdict,
-/// then build and write its stage evidence receipt.
-let private buildStageItemEvidence artifacts invocation (tool: ProofTool) stage expected clauseInfo (obligation: ObligationInfo) (query: string) prefix result =
+/// Build evidence in memory until every stage and the executable identity check succeed.
+let private buildStageItemEvidence invocation (tool: ProofTool) stage expected clauseInfo (obligation: ObligationInfo) (query: string) result =
     result
     |> Result.bind (fun (stdout, stderr) ->
-        write artifacts (prefix + ".stdout") stdout
-        write artifacts (prefix + ".stderr") stderr
-        outcomes expected stage clauseInfo [ obligation ] stdout |> Result.map (fun results -> results, stdout, stderr))
-    |> Result.mapError (fun reason -> sprintf "%s proof stage (%s): %s" stage (anchors [ obligation ]) reason)
-    |> Result.map (fun (results, stdout, stderr) ->
-        let evidence =
+        outcomes expected stage clauseInfo [obligation] stdout
+        |> Result.map (fun results ->
             { Invocation = invocation; Stage = stage; InputSha256 = hash query; QuerySha256 = hash query
-              Tools = [ tool ]; Outcomes = results; StandardOutput = stdout; StandardError = stderr }
-        writeEvidence artifacts (prefix + ".json") evidence
-        evidence)
+              Tools = [tool]; Outcomes = results; StandardOutput = stdout; StandardError = stderr }))
+    |> Result.mapError (fun reason -> sprintf "%s proof stage (%s): %s" stage (anchors [obligation]) reason)
 
 /// Run deferred per-item steps in order, stopping at the first error.
 let private runSteps (steps: (unit -> Result<'T, string>) list) =
@@ -184,7 +173,7 @@ let private solveWithTool expected owner (solver: ProofTool option) invocation s
                 |> Result.bind (fun (tool, runQuery) ->
                     (match stage, Core.ProofReuse.blocks obligations query with
                      | "psg", Some blocks when not blocks.IsEmpty ->
-                         Core.ProofBatch.runBatchQueries runQuery blocks |> collectBatchVerdicts obligations |> Result.map (fun (_, stdout, stderr) -> stdout, stderr)
+                         Core.ProofBatch.runBatchQueries runQuery blocks |> Result.bind (collectBatchVerdicts obligations) |> Result.map (fun (_, stdout, stderr) -> stdout, stderr)
                      | _ -> runQuery query)
                     |> Result.bind (fun (stdout, stderr) ->
                         write artifacts (prefix + ".stdout") stdout
@@ -201,32 +190,84 @@ let private solveWithTool expected owner (solver: ProofTool option) invocation s
 
 /// Each canonical premise query has its own receipt. Resource claims retain
 /// both native alternatives before any refutation can authorize realization.
-let private dischargePremisesWithTool overrideProjection owner (tool: ProofTool) invocation obligations artifacts =
+let private dischargePremisesWithTool overrideProjection owner (tool: ProofTool) invocation obligations =
     Core.WitnessArtifacts.conditionalPremisesWithOverride overrideProjection obligations
     |> Result.bind (fun queries ->
-        writeAndValidate artifacts "06c_psg_premises" queries
-        |> Result.bind (fun () ->
-            List.zip queries (runBatch owner tool (List.map snd queries))
-            |> List.mapi (fun index ((obligation, query), result) () ->
-                buildStageItemEvidence artifacts invocation tool "psg-premises" "sat" None obligation query (sprintf "06c_psg_premises_%d" index) result)
+        validateStageQueries queries
+        |> Result.bind (fun () -> runBatch owner tool (List.map snd queries))
+        |> Result.bind (fun answers ->
+            List.zip queries answers
+            |> List.map (fun ((obligation, query), result) () ->
+                buildStageItemEvidence invocation tool "psg-premises" "sat" None obligation query result)
             |> runSteps))
 
 /// Each conditional obligation also requires every conjunct of its conclusion
 /// to be falsifiable (SAT(not C_i) without premises) and every participant
 /// variable bound in its premises to occur in its conclusion before refutation.
-let private dischargeNonVacuityWithTool overrideProjection owner (tool: ProofTool) invocation obligations artifacts =
+let private dischargeNonVacuityWithTool overrideProjection owner (tool: ProofTool) invocation obligations =
     Core.WitnessArtifacts.conditionalNonVacuityClausesWithOverride overrideProjection obligations
     |> Result.bind (fun clauses ->
-        writeAndValidate artifacts "06c_psg_nonvacuity" (clauses |> List.map (fun (obligation, _, _, _, query) -> obligation, query))
-        |> Result.bind (fun () ->
-            List.zip clauses (runBatch owner tool (clauses |> List.map (fun (_, _, _, _, query) -> query)))
-            |> List.mapi (fun index ((obligation, clauseIndex, clauseText, _, query), result) () ->
-                buildStageItemEvidence artifacts invocation tool "psg-nonvacuity" "sat" (Some (clauseIndex, clauseText)) obligation query (sprintf "06c_psg_nonvacuity_%d" index) result)
+        validateStageQueries (clauses |> List.map (fun (obligation, _, _, _, query) -> obligation, query))
+        |> Result.bind (fun () -> runBatch owner tool (clauses |> List.map (fun (_, _, _, _, query) -> query)))
+        |> Result.bind (fun answers ->
+            List.zip clauses answers
+            |> List.map (fun ((obligation, clauseIndex, clauseText, _, query), result) () ->
+                buildStageItemEvidence invocation tool "psg-nonvacuity" "sat" (Some (clauseIndex, clauseText)) obligation query result)
             |> checkClauses clauses))
+
+/// The receipt's premise and non-vacuity checks in order, as (artifact prefix,
+/// query, evidence), after checking that each stage has exact evidence.
+let private receiptStagesWithProjection overrideProjection (receipt: SourceProofReceipt) =
+    Core.WitnessArtifacts.conditionalPremisesWithOverride overrideProjection receipt.Obligations
+    |> Result.bind (fun queries ->
+        Core.WitnessArtifacts.conditionalNonVacuityClausesWithOverride overrideProjection receipt.Obligations
+        |> Result.map (List.map (fun (obligation, _, _, _, query) -> obligation, query))
+        |> Result.bind (fun nonVacuityQueries ->
+            if queries.Length <> receipt.Premises.Length then
+                Error "Witness proof envelope: PSG conditional discharge lacks exact satisfiable-premise evidence"
+            elif nonVacuityQueries.Length <> receipt.NonVacuity.Length then
+                Error "Witness proof envelope: PSG conditional discharge lacks exact non-vacuity evidence"
+            else
+                let stage prefixBase pairs = pairs |> List.mapi (fun index (query, evidence) -> sprintf "%s_%d" prefixBase index, query, evidence)
+                Ok (stage "06c_psg_premises" (List.zip (List.map snd queries) receipt.Premises)
+                    @ stage "06c_psg_nonvacuity" (List.zip (List.map snd nonVacuityQueries) receipt.NonVacuity))))
+
+/// Persist an already-discharged source proof receipt into a lowered
+/// intermediates directory without minting a second invocation or authority.
+let private writeSourceArtifactsWithProjection overrideProjection dispatched (receipt: SourceProofReceipt) artifacts : Result<unit, string> =
+    receiptStagesWithProjection overrideProjection receipt
+    |> Result.map (fun stages ->
+        // Publish the aggregate receipt last. Its invocation and the per-item files
+        // must agree before a reader admits the evidence.
+        dispatched |> Option.iter (write artifacts "06c_psg_discharge_dispatched.smt2")
+        write artifacts "06b_obligations.smt2" receipt.Query
+        for prefix, query, (evidence: ProofStageEvidence) in stages do
+            write artifacts (prefix + ".smt2") query
+            write artifacts (prefix + ".stdout") evidence.StandardOutput
+            write artifacts (prefix + ".stderr") evidence.StandardError
+            writeEvidence artifacts (prefix + ".json") evidence
+        write artifacts "06c_psg_discharge.stdout" receipt.Evidence.StandardOutput
+        write artifacts "06c_psg_discharge.stderr" receipt.Evidence.StandardError
+        writeEvidence artifacts "06c_psg_discharge.json" receipt.Evidence)
+
+let writeSourceArtifacts receipt artifacts =
+    writeSourceArtifactsWithProjection (fun _ -> None) None receipt artifacts
+
+let private publishVerified artifacts overrideProjection dispatched receipt =
+    match artifacts with
+    | None -> Ok receipt
+    | Some _ ->
+        writeSourceArtifactsWithProjection overrideProjection dispatched receipt artifacts
+        |> Result.map (fun () -> receipt)
+
+let private retainSourceRefusal artifacts invocation query result =
+    result |> Result.mapError (fun reason ->
+        write artifacts (sprintf "psg-refusal-%O.txt" invocation) (reason + "\n\n" + query)
+        reason)
 
 /// Called by core orchestration after publication and before Alex. This dispatches
 /// the design-time query the revision carries; it performs no settlement.
-let dischargeSourceWithProjectionOverride overrideProjection owner (revision: Revision) artifacts : Result<SourceProofReceipt, string> =
+let internal dischargeSourceWithProjectionAndHash verifyHash overrideProjection owner (revision: Revision) destination : Result<SourceProofReceipt, string> =
     try
         let obligations = revision.Obligations
         let query = revision.ObligationQuery
@@ -234,23 +275,29 @@ let dischargeSourceWithProjectionOverride overrideProjection owner (revision: Re
         | Error reason -> Error ("PSG proof dispatch failed: " + reason)
         | Ok () ->
             let invocation = Guid.NewGuid()
-            write artifacts "06b_obligations.smt2" query
-            if (obligations |> List.map _.Id |> Set.ofList).Count <> obligations.Length then Error "PSG proof stage has duplicate obligation anchors"
-            elif List.isEmpty obligations then
-                solveWithTool "unsat" owner None invocation "psg" (hash query) [] obligations query artifacts "06c_psg_discharge"
-                |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence, [], []))
-            else
-                identify owner "cvc5" solverArguments
-                |> Result.bind (fun tool ->
-                    // One executable SHA-256 check before and after all three stages.
-                    withTool tool (fun () ->
-                        dischargePremisesWithTool overrideProjection owner tool invocation obligations artifacts
-                        |> Result.bind (fun premises ->
-                            dischargeNonVacuityWithTool overrideProjection owner tool invocation obligations artifacts
-                            |> Result.bind (fun nonVacuity ->
-                                solveWithTool "unsat" owner (Some tool) invocation "psg" (hash query) [] obligations query artifacts "06c_psg_discharge"
-                                |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence, premises, nonVacuity))))))
+            let solved =
+                if (obligations |> List.map _.Id |> Set.ofList).Count <> obligations.Length then Error "PSG proof stage has duplicate obligation anchors"
+                elif List.isEmpty obligations then
+                    solveWithTool "unsat" owner None invocation "psg" (hash query) [] obligations query None "06c_psg_discharge"
+                    |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence, [], []))
+                else
+                    identify owner "cvc5" solverArguments
+                    |> Result.bind (fun tool ->
+                        // One executable SHA-256 check before and after all three stages.
+                        Core.ProofBatch.withVerifiedTool verifyHash tool.Executable tool.Sha256 (fun () ->
+                            dischargePremisesWithTool overrideProjection owner tool invocation obligations
+                            |> Result.bind (fun premises ->
+                                dischargeNonVacuityWithTool overrideProjection owner tool invocation obligations
+                                |> Result.bind (fun nonVacuity ->
+                                    solveWithTool "unsat" owner (Some tool) invocation "psg" (hash query) [] obligations query None "06c_psg_discharge"
+                                    |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence, premises, nonVacuity))))))
+            solved
+            |> Result.bind (publishVerified destination overrideProjection None)
+            |> retainSourceRefusal destination invocation query
     with error -> Error ("PSG proof dispatch failed: " + error.Message)
+
+let dischargeSourceWithProjectionOverride overrideProjection owner revision artifacts =
+    dischargeSourceWithProjectionAndHash fileHash overrideProjection owner revision artifacts
 
 let dischargeSourceWithOwner owner (revision: Revision) artifacts : Result<SourceProofReceipt, string> =
     dischargeSourceWithProjectionOverride (fun _ -> None) owner revision artifacts
@@ -274,7 +321,7 @@ type private Planned = {
 /// same refusals as the uncached dispatch, and is stored once verified. The
 /// returned receipt is the current invocation's and satisfies the same
 /// validation as a wholly fresh one; the report says which verdicts were reused.
-let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.Cache) overrideProjection owner (revision: Revision) artifacts
+let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.Cache) overrideProjection owner (revision: Revision) destination
     : Result<SourceProofReceipt * Core.ProofReuse.Report, string> =
     try
         let obligations = revision.Obligations
@@ -285,12 +332,11 @@ let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.C
         if (obligations |> List.map _.Id |> Set.ofList).Count <> obligations.Length then Error "PSG proof stage has duplicate obligation anchors"
         elif obligations.IsEmpty then
             // No obligation: no solver runs and there is nothing to reuse.
-            dischargeSourceWithProjectionOverride overrideProjection owner revision artifacts
+            dischargeSourceWithProjectionAndHash verifyHash overrideProjection owner revision destination
             |> Result.map (fun receipt ->
                 receipt, { Reused = []; Fresh = []; Rejected = []; Unsupported = []; DischargeSplit = false })
         else
         let invocation = Guid.NewGuid()
-        write artifacts "06b_obligations.smt2" query
         let arguments = solverArguments
         resolveTool "cvc5"
         |> Result.bind (fun executable ->
@@ -372,25 +418,22 @@ let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.C
             // Batch all uncached single-obligation checks for a stage in framed,
             // `(reset)`-isolated chunks, then return one deferred step per item that
             // assembles its receipt in canonical order.
-            let runStageBatch prefixBase (items: (Planned * (int * string) option) list) =
-                writeAndValidate artifacts prefixBase (items |> List.map (fun (item, _) -> item.Obligation, item.Query))
-                |> Result.map (fun () ->
-                    let pending =
-                        items |> List.mapi (fun index (item, _) -> index, item)
-                        |> List.filter (fun (_, item) -> match item.Lookup with Core.ProofReuse.Hit _ -> false | _ -> true)
-                    let answers = List.zip (List.map fst pending) (runBatch owner tool (pending |> List.map (fun (_, item) -> item.Query))) |> Map.ofList
+            let runStageBatch (items: (Planned * (int * string) option) list) =
+                let pending =
+                    items |> List.mapi (fun index (item, _) -> index, item)
+                    |> List.filter (fun (_, item) -> match item.Lookup with Core.ProofReuse.Hit _ -> false | _ -> true)
+                validateStageQueries (items |> List.map (fun (item, _) -> item.Obligation, item.Query))
+                |> Result.bind (fun () -> runBatch owner tool (pending |> List.map (fun (_, item) -> item.Query)))
+                |> Result.map (fun verdicts ->
+                    let answers = List.zip (List.map fst pending) verdicts |> Map.ofList
                     items |> List.mapi (fun index (item, clauseInfo) () ->
-                        let prefix = sprintf "%s_%d" prefixBase index
                         match item.Lookup with
                         | Core.ProofReuse.Hit entry ->
                             let evidence = reusedEvidence item entry
-                            write artifacts (prefix + ".stdout") evidence.StandardOutput
-                            write artifacts (prefix + ".stderr") evidence.StandardError
-                            writeEvidence artifacts (prefix + ".json") evidence
                             record reused item (Some entry.Invocation)
                             Ok evidence
                         | _ ->
-                            buildStageItemEvidence artifacts invocation tool item.Stage item.Expected clauseInfo item.Obligation item.Query prefix (Map.find index answers)
+                            buildStageItemEvidence invocation tool item.Stage item.Expected clauseInfo item.Obligation item.Query (Map.find index answers)
                             |> Result.map (fun evidence ->
                                 record fresh item None
                                 evidence)))
@@ -399,11 +442,12 @@ let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.C
             let guarded action =
                 if split.IsSome && (planned |> List.forall (fun item -> match item.Lookup with Core.ProofReuse.Hit _ -> true | _ -> false)) then action ()
                 else Core.ProofBatch.withVerifiedTool verifyHash tool.Executable tool.Sha256 action
+            let pendingDischarge = discharge |> List.filter (fun item -> match item.Lookup with Core.ProofReuse.Hit _ -> false | _ -> true)
             guarded (fun () ->
-                runStageBatch "06c_psg_premises" (premises |> List.map (fun item -> item, None))
+                runStageBatch (premises |> List.map (fun item -> item, None))
                 |> Result.bind runSteps
                 |> Result.bind (fun premiseEvidence ->
-                    runStageBatch "06c_psg_nonvacuity"
+                    runStageBatch
                         (List.zip clauses clauseRows |> List.map (fun (item, (_, clauseIndex, clauseText, _, _)) -> item, Some (clauseIndex, clauseText)))
                     |> Result.bind (checkClauses clauseRows)
                     |> Result.bind (fun nonVacuityEvidence ->
@@ -414,8 +458,6 @@ let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.C
                                 // blocks: it runs whole and nothing is reused.
                                 run owner tool.Executable tool.Arguments query
                                 |> Result.bind (fun (stdout, stderr) ->
-                                    write artifacts "06c_psg_discharge.stdout" stdout
-                                    write artifacts "06c_psg_discharge.stderr" stderr
                                     outcomes "unsat" "psg" None obligations stdout |> Result.map (fun results -> results, stdout, stderr))
                                 |> Result.map (fun result ->
                                     for ob in obligations do
@@ -423,11 +465,9 @@ let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.C
                                     result)
                             | Some _ ->
                                 // Every pending block runs framed, `(reset)`-isolated and deduplicated.
-                                let pending = discharge |> List.filter (fun item -> match item.Lookup with Core.ProofReuse.Hit _ -> false | _ -> true)
-                                if not pending.IsEmpty && pending.Length < discharge.Length then
-                                    write artifacts "06c_psg_discharge_dispatched.smt2" (pending |> List.map _.Query |> String.concat "\n\n")
+                                let pending = pendingDischarge
                                 runBatch owner tool (pending |> List.map _.Query)
-                                |> collectBatchVerdicts (pending |> List.map _.Obligation)
+                                |> Result.bind (collectBatchVerdicts (pending |> List.map _.Obligation))
                                 |> Result.bind (fun (lines, _, stderr) ->
                                     let answers = List.zip pending lines |> List.map (fun (item, line) -> item.Obligation.Id, line) |> Map.ofList
                                     let lineOf (item: Planned) =
@@ -436,8 +476,6 @@ let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.C
                                         | _ -> Map.find item.Obligation.Id answers
                                     // Each block's verdict line exactly as the solver printed it.
                                     let stdout = discharge |> List.map (fun item -> lineOf item + "\n") |> String.concat ""
-                                    write artifacts "06c_psg_discharge.stdout" stdout
-                                    write artifacts "06c_psg_discharge.stderr" stderr
                                     outcomes "unsat" "psg" None obligations stdout
                                     |> Result.map (fun results ->
                                         for item in discharge do
@@ -451,8 +489,12 @@ let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.C
                             let evidence =
                                 { Invocation = invocation; Stage = "psg"; InputSha256 = hash query; QuerySha256 = hash query
                                   Tools = [ tool ]; Outcomes = results; StandardOutput = stdout; StandardError = stderr }
-                            writeEvidence artifacts "06c_psg_discharge.json" evidence
                             SourceProofReceipt(revision, obligations, query, evidence, premiseEvidence, nonVacuityEvidence)))))
+            |> Result.bind (fun receipt ->
+                let dispatched =
+                    if pendingDischarge.IsEmpty || pendingDischarge.Length = discharge.Length then None
+                    else Some (pendingDischarge |> List.map _.Query |> String.concat "\n\n")
+                publishVerified destination overrideProjection dispatched receipt)
             |> Result.map (fun receipt ->
                 // Only a fully verified invocation may publish verdicts to another session.
                 let storeStage item (evidence: ProofStageEvidence) =
@@ -466,41 +508,11 @@ let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.C
                       Unsupported = obligations |> List.filter (fun ob -> not (supports.ContainsKey ob.Id)) |> List.map _.Id
                       DischargeSplit = split.IsSome }
                 receipt, report))))))
+        |> retainSourceRefusal destination invocation query
     with error -> Error ("PSG proof dispatch failed: " + error.Message)
 
 let dischargeSourceReusing cache overrideProjection owner revision artifacts =
     dischargeSourceReusingWithHash fileHash cache overrideProjection owner revision artifacts
-
-/// The receipt's premise and non-vacuity checks in order, as (artifact prefix,
-/// query, evidence), after checking that each stage has exact evidence.
-let private receiptStages (receipt: SourceProofReceipt) =
-    Core.WitnessArtifacts.conditionalPremises receipt.Obligations
-    |> Result.bind (fun queries ->
-        Core.WitnessArtifacts.conditionalNonVacuity receipt.Obligations
-        |> Result.bind (fun nonVacuityQueries ->
-            if queries.Length <> receipt.Premises.Length then
-                Error "Witness proof envelope: PSG conditional discharge lacks exact satisfiable-premise evidence"
-            elif nonVacuityQueries.Length <> receipt.NonVacuity.Length then
-                Error "Witness proof envelope: PSG conditional discharge lacks exact non-vacuity evidence"
-            else
-                let stage prefixBase pairs = pairs |> List.mapi (fun index (query, evidence) -> sprintf "%s_%d" prefixBase index, query, evidence)
-                Ok (stage "06c_psg_premises" (List.zip (List.map snd queries) receipt.Premises)
-                    @ stage "06c_psg_nonvacuity" (List.zip (List.map snd nonVacuityQueries) receipt.NonVacuity))))
-
-/// Persist an already-discharged source proof receipt into a lowered
-/// intermediates directory without minting a second invocation or authority.
-let writeSourceArtifacts (receipt: SourceProofReceipt) artifacts : Result<unit, string> =
-    receiptStages receipt
-    |> Result.map (fun stages ->
-        write artifacts "06b_obligations.smt2" receipt.Query
-        for prefix, query, (evidence: ProofStageEvidence) in stages do
-            write artifacts (prefix + ".smt2") query
-            write artifacts (prefix + ".stdout") evidence.StandardOutput
-            write artifacts (prefix + ".stderr") evidence.StandardError
-            writeEvidence artifacts (prefix + ".json") evidence
-        write artifacts "06c_psg_discharge.stdout" receipt.Evidence.StandardOutput
-        write artifacts "06c_psg_discharge.stderr" receipt.Evidence.StandardError
-        writeEvidence artifacts "06c_psg_discharge.json" receipt.Evidence)
 
 /// Verify that a lowered intermediates directory retains the exact source
 /// premise and refutation receipts under the current invocation identity.
@@ -508,7 +520,7 @@ let validateSourceArtifacts (receipt: SourceProofReceipt) artifacts : Result<uni
     match artifacts with
     | None -> Ok ()
     | Some directory ->
-        receiptStages receipt
+        receiptStagesWithProjection (fun _ -> None) receipt
         |> Result.bind (fun stages ->
             let expectedJson evidence = evidence |> Core.ProofEvidenceJson.stage |> Core.JsonEncoding.pretty
             let checkFile name expected mismatchReason =

@@ -9,32 +9,32 @@
 /// once after an action; `runBatchIdentified` combines the two for one batch.
 module internal Core.ProofBatch
 
-open System
-
 let [<Literal>] batchChunkSize = 64
-let maxBatchParallelism = min 4 (max 1 Environment.ProcessorCount)
 
 let private batchMarkerPrefix = "__fidelity_batch_"
-let private batchBeginMarker index = sprintf "%sbegin_%d__" batchMarkerPrefix index
-let private batchEndMarker index = sprintf "%send_%d__" batchMarkerPrefix index
+let private batchBeginMarker prefix index = sprintf "%sbegin_%d__" prefix index
+let private batchEndMarker prefix index = sprintf "%send_%d__" prefix index
 let private expectedEchoLine marker = sprintf "\"%s\"" marker
 
-let frameBatchQueries (chunk: string[]) : Result<string, string> =
-    if chunk |> Array.exists (fun q -> q.Contains(batchMarkerPrefix, StringComparison.Ordinal)) then
-        Error "Batch framing violation: SMT query contains reserved framing sentinel token"
-    else
-        chunk
-        |> Array.mapi (fun i q ->
-            sprintf "(echo \"%s\")\n%s\n(echo \"%s\")" (batchBeginMarker i) q (batchEndMarker i))
+let frameBatchQueries (chunk: string[]) =
+    let rec choosePrefix index =
+        let prefix = if index = 0 then batchMarkerPrefix else sprintf "__fidelity_batch%d_" index
+        if chunk |> Array.exists (fun q -> q.Contains prefix) then choosePrefix (index + 1)
+        else prefix
+    let prefix = choosePrefix 0
+    let framed =
+        chunk |> Array.mapi (fun i q ->
+            sprintf "(echo \"%s\")\n%s\n(echo \"%s\")" (batchBeginMarker prefix i) q (batchEndMarker prefix i))
         |> String.concat "\n(reset)\n\n"
-        |> Ok
+    prefix, framed
 
-let parseFramedChunkVerdicts (expectedCount: int) (stdout: string) : Result<string[], string> =
+let parseFramedChunkVerdicts prefix (expectedCount: int) (stdout: string) : Result<string[], string> =
     if expectedCount < 0 then
         Error (sprintf "Batch framing violation: negative expected query count %d" expectedCount)
     else
         let lines =
-            stdout.Split([|'\r'; '\n'|], StringSplitOptions.RemoveEmptyEntries)
+            stdout.Split([|'\r'; '\n'|])
+            |> Array.filter (fun line -> line.Length > 0)
             |> Array.map _.Trim()
         let rec parse index cursor acc =
             if index = expectedCount then
@@ -42,14 +42,14 @@ let parseFramedChunkVerdicts (expectedCount: int) (stdout: string) : Result<stri
                 else
                     Error (sprintf "Batch framing violation: %d unexpected trailing output line(s) after %d framed queries" (lines.Length - cursor) expectedCount)
             else
-                let beginLine = expectedEchoLine (batchBeginMarker index)
-                let endLine = expectedEchoLine (batchEndMarker index)
+                let beginLine = expectedEchoLine (batchBeginMarker prefix index)
+                let endLine = expectedEchoLine (batchEndMarker prefix index)
                 if cursor >= lines.Length || lines[cursor] <> beginLine then
                     let observed = if cursor < lines.Length then lines[cursor] else "<eof>"
                     Error (sprintf "Batch framing violation at query %d: expected begin marker %s, observed %s" index beginLine observed)
                 elif cursor + 1 >= lines.Length || lines[cursor + 1] = endLine then
                     Error (sprintf "Batch framing violation at query %d: expected a single verdict line before end marker %s" index endLine)
-                elif lines[cursor + 1].Contains(batchMarkerPrefix, StringComparison.Ordinal) then
+                elif lines[cursor + 1].Contains(prefix: string) then
                     Error (sprintf "Batch framing violation at query %d: reserved framing sentinel appeared in verdict position: %s" index lines[cursor + 1])
                 elif cursor + 2 >= lines.Length || lines[cursor + 2] <> endLine then
                     let observed = if cursor + 2 < lines.Length then lines[cursor + 2] else "<eof>"
@@ -66,17 +66,13 @@ let isolateFailedChunk
     (runSingle: string -> Result<string * string, string>)
     (batchReason: string)
     (chunk: string[])
-    : Result<string * string, string>[] =
-    if chunk.Length <= 1 then
-        Array.create chunk.Length (Error batchReason)
+    : Result<Result<string * string, string>[], string> =
+    if chunk.Length <= 1 then Ok (Array.create chunk.Length (Error batchReason))
     else
         let isolated = chunk |> Array.map runSingle
-        if isolated |> Array.exists Result.isError then
-            isolated
-        else
-            let nonMasked =
-                sprintf "Batch execution failed (%s); individual re-runs did not reproduce a single-item failure" batchReason
-            Array.create chunk.Length (Error nonMasked)
+        if isolated |> Array.contains (Error Composer.Hosting.Tool.JoinedCancellation) then Error Composer.Hosting.Tool.JoinedCancellation
+        elif isolated |> Array.exists Result.isError then Ok isolated
+        else Error (sprintf "Batch execution failed (%s); individual re-runs did not reproduce a single-item failure" batchReason)
 
 /// Verify the executable SHA-256 once before and once after `action`. A change
 /// at either point fails closed; the action's own error is returned unchanged.
@@ -103,8 +99,8 @@ let withVerifiedTool
 let runBatchQueries
     (run: string -> Result<string * string, string>)
     (queries: string list)
-    : Result<string * string, string> list =
-    if List.isEmpty queries then []
+    : Result<Result<string * string, string> list, string> =
+    if List.isEmpty queries then Ok []
     else
         let uniqueRev, _, mappingRev =
             queries
@@ -120,38 +116,38 @@ let runBatchQueries
             [| for start in 0 .. batchChunkSize .. unique.Length - 1 do
                    let len = min batchChunkSize (unique.Length - start)
                    yield start, unique[start .. start + len - 1] |]
+        let framed (chunk: string[]) =
+            let prefix, combined = frameBatchQueries chunk
+            run combined
+            |> Result.bind (fun (stdout, stderr) ->
+                parseFramedChunkVerdicts prefix chunk.Length stdout
+                |> Result.map (Array.map (fun line -> line + "\n", stderr)))
+        let runSingle query = framed [|query|] |> Result.map Array.exactlyOne
         let runChunk (offset, chunk: string[]) =
-            let completed results = Choice1Of2 (offset, results)
-            let refuse reason = Array.create chunk.Length (Error reason) |> completed
-            match frameBatchQueries chunk with
-            | Error reason -> refuse reason
-            | Ok combined ->
-                match run combined with
-                | Ok (stdout, stderr) ->
-                    match parseFramedChunkVerdicts chunk.Length stdout with
-                    | Ok verdicts -> verdicts |> Array.map (fun line -> Ok (line + "\n", stderr)) |> completed
-                    | Error reason -> refuse reason
-                | Error Composer.Hosting.Tool.JoinedDeadline when chunk.Length > 1 ->
-                    // A process deadline says nothing about an individual check. Re-solve smaller
-                    // independent groups under the same limits until the slow item is isolated.
-                    let half = chunk.Length / 2
-                    Choice2Of2 [| offset, chunk[..half - 1]; offset + half, chunk[half..] |]
-                | Error Composer.Hosting.Tool.JoinedCancellation -> refuse Composer.Hosting.Tool.JoinedCancellation
-                | Error reason -> isolateFailedChunk run reason chunk |> completed
+            let completed rows = Choice1Of2 (offset, rows)
+            match framed chunk with
+            | Ok verdicts -> Ok (Array.map Ok verdicts) |> completed
+            | Error Composer.Hosting.Tool.JoinedCancellation -> Error Composer.Hosting.Tool.JoinedCancellation |> completed
+            | Error Composer.Hosting.Tool.JoinedDeadline when chunk.Length > 1 ->
+                let half = chunk.Length / 2
+                Choice2Of2 [| offset, chunk[..half - 1]; offset + half, chunk[half..] |]
+            | Error reason -> isolateFailedChunk runSingle reason chunk |> completed
         let rec resolve groups =
             let attempts =
                 match groups with
                 | [| only |] -> [| runChunk only |]
-                | _ ->
-                    groups
-                    |> Array.map (fun group -> async { return runChunk group })
-                    |> fun work -> Async.Parallel(work, maxDegreeOfParallelism = maxBatchParallelism)
-                    |> Async.RunSynchronously
+                | _ -> Composer.Hosting.Tool.runIndependent 4 runChunk groups
             let completed = attempts |> Array.choose (function Choice1Of2 rows -> Some rows | _ -> None)
             let smaller = attempts |> Array.collect (function Choice2Of2 halves -> halves | _ -> [||])
-            if smaller.Length = 0 then completed else Array.append completed (resolve smaller)
-        let flat = chunks |> resolve |> Array.sortBy fst |> Array.collect snd
-        mapping |> List.map (fun idx -> flat[idx])
+            let refused = completed |> Array.choose (fun (_, result) -> match result with Error reason -> Some reason | Ok _ -> None)
+            if Array.contains Composer.Hosting.Tool.JoinedCancellation refused then Error Composer.Hosting.Tool.JoinedCancellation
+            elif refused.Length > 0 then Error refused[0]
+            else
+                let rows = completed |> Array.choose (function offset, Ok values -> Some (offset, values) | _ -> None)
+                if smaller.Length = 0 then Ok rows else resolve smaller |> Result.map (Array.append rows)
+        resolve chunks |> Result.map (fun groups ->
+            let flat = groups |> Array.sortBy fst |> Array.collect snd
+            mapping |> List.map (fun idx -> flat[idx]))
 
 /// One batch against one already-identified solver binary: `runBatchQueries`
 /// bracketed by a single `withVerifiedTool` check. An empty batch runs nothing.
@@ -163,4 +159,4 @@ let runBatchIdentified
     (queries: string list)
     : Result<Result<string * string, string> list, string> =
     if List.isEmpty queries then Ok []
-    else withVerifiedTool fileHash executable expectedSha256 (fun () -> Ok (runBatchQueries run queries))
+    else withVerifiedTool fileHash executable expectedSha256 (fun () -> runBatchQueries run queries)

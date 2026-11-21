@@ -50,6 +50,14 @@ module ToolRequest =
           StandardInput = None; TimeoutMilliseconds = None }
 
 module Tool =
+    /// Run independent synchronous tool requests with a bounded number of active workers.
+    let runIndependent limit run (requests: 'Request array) =
+        let workers = min limit (max 1 System.Environment.ProcessorCount)
+        requests
+        |> Array.map (fun request -> async { return run request })
+        |> fun work -> Async.Parallel(work, maxDegreeOfParallelism = workers)
+        |> Async.RunSynchronously
+
     [<Literal>]
     let JoinedDeadline = "Native tool execution exceeded its deadline; process and I/O joined."
 
