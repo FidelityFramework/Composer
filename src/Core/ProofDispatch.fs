@@ -571,7 +571,9 @@ let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.C
                                             | _ -> record fresh item None
                                         results, stdout, stderr))
                         dischargeEvidence
-                        |> Result.mapError (fun reason -> sprintf "psg proof stage (%s): %s" (anchors obligations) reason)
+                        |> Result.mapError (function
+                            | Composer.Hosting.Tool.JoinedCancellation -> Composer.Hosting.Tool.JoinedCancellation
+                            | reason -> sprintf "psg proof stage (%s): %s" (anchors obligations) reason)
                         |> Result.map (fun (results, stdout, stderr) ->
                             let evidence =
                                 { Invocation = invocation; Stage = "psg"; InputSha256 = hash query; QuerySha256 = hash query
