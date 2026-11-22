@@ -79,4 +79,36 @@ try
     check ((json |> Core.JsonEncoding.field "WallElapsedMilliseconds" |> Fidelity.Data.JSON.JsonValue.asNumber) = Some concurrent.WallElapsedMs) "Machine report substituted a span sum for elapsed time."
 finally
     System.IO.File.Delete report
-printfn "PASS: overlapping, concurrent, isolated, disabled, failed and completed timing sessions"
+
+let lines = ResizeArray<string>()
+let debug = TimingSession(false, ignore, Some lines.Add)
+let complete: Result<int, string> = debug.Observe(DebugPhase.CheckedProject, fun () -> Ok 42)
+debug.Trace(DebugPhase.ProgramStorage, DebugStatus.Started)
+debug.Trace(DebugPhase.ProgramStorage, DebugStatus.Completed)
+let refused: Result<int, string> = debug.Observe(DebugPhase.RevisionPublication, fun () -> Error "deliberate")
+let interrupted =
+    refuses (fun () ->
+        debug.Observe(DebugPhase.Witnessing, fun () -> invalidOp "no result") |> ignore)
+check (complete = Ok 42 && refused = Error "deliberate" && interrupted) "Debug observations changed the checked result."
+check debug.Phases.IsEmpty "Debug observations enabled legacy timing."
+let prefix = "[CompilerDebug] "
+let events =
+    lines |> Seq.map (fun line ->
+        check (line.StartsWith prefix) "A debug event lost its stream prefix."
+        line.Substring(prefix.Length) |> Core.JsonEncoding.parse) |> Seq.toList
+let textField name = Core.JsonEncoding.field name >> Core.JsonEncoding.asText
+let observed = events |> List.map (fun event -> textField "layer" event, textField "phase" event, textField "status" event)
+let expected =
+    [ "composer", "checked-project", "started"; "composer", "checked-project", "accepted"
+      "clef", "program-storage", "started"; "clef", "program-storage", "completed"
+      "psg", "revision-publication", "started"; "psg", "revision-publication", "refused"
+      "alex", "witnessing", "started" ]
+check (observed = expected) "Debug events misreported a layer, refusal or interrupted phase."
+check (events |> List.map (Core.JsonEncoding.field "invocation" >> Core.JsonEncoding.asGuid) |> Set.ofList |> Set.count = 1)
+    "One compiler invocation used more than one identity."
+let offsets = events |> List.map (Core.JsonEncoding.field "offsetMilliseconds" >> Fidelity.Data.JSON.JsonValue.asNumber)
+check (offsets |> List.forall (Option.exists (fun offset -> offset >= 0.0))) "An event lost its monotonic offset."
+check (List.sort offsets = offsets) "Debug events went backward in time."
+check (not disabled.DebugEnabled && disabled.Observe(DebugPhase.Compilation, fun () -> Ok 42) = Ok 42)
+    "The default timing session enabled debug output or changed a result."
+printfn "PASS: timing and opt-in compiler debug observations, including refusal and interruption"

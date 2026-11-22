@@ -14,3 +14,6 @@ open Clef.Compiler.Project
 /// This is the single entry point for the FrontEnd
 let load (projectPath: string) : Result<ProjectCheckResult, string> =
     ProjectChecker.checkProject projectPath
+
+let internal loadWithPhaseSink emit (projectPath: string) : Result<ProjectCheckResult, string> =
+    ProjectChecker.checkProjectWithPhaseSink emit projectPath

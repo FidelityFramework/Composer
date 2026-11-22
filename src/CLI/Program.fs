@@ -126,8 +126,13 @@ let private executeCompile (args: ParseResults<CompileArgs>) : int =
         Deploy = args.Contains(Deploy)
     }
 
-    // THE single entry point for compilation
-    compileProjectWithReceipt (args.Contains(Retain_Source_Inputs)) options
+    let debugOutput =
+        if Environment.GetEnvironmentVariable("COMPOSER_COMPILER_DEBUG") = "1" then
+            Some (fun line ->
+                try eprintfn "%s" line
+                with :? IOException -> ())
+        else None
+    compileProjectWithReceipt (args.Contains(Retain_Source_Inputs)) debugOutput options
 
 // ═══════════════════════════════════════════════════════════════════════════
 // CLI Entry Point

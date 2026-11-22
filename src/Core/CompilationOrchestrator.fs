@@ -63,9 +63,29 @@ type BuildCapture = {
 // Phase 1: FrontEnd - Compile Clef → PSG
 // ═══════════════════════════════════════════════════════════════════════════
 
-let private runFrontEnd timing (projectPath: string) : Result<ProjectCheckResult, string> =
+let private recordCheckPhase (timing: TimingSession) event =
+    let phase = function
+        | Clef.Compiler.NativeService.CheckPhase.ProgramStorage -> DebugPhase.ProgramStorage
+        | Clef.Compiler.NativeService.CheckPhase.MemoryAndBoundarySettlement -> DebugPhase.MemoryAndBoundarySettlement
+        | Clef.Compiler.NativeService.CheckPhase.FinalGraphReadiness -> DebugPhase.FinalGraphReadiness
+        | Clef.Compiler.NativeService.CheckPhase.ObligationPublication -> DebugPhase.ObligationPublication
+        | Clef.Compiler.NativeService.CheckPhase.CheckedWitnessPreparation -> DebugPhase.CheckedWitnessPreparation
+    match event with
+    | Clef.Compiler.NativeService.CheckPhaseEvent.PhaseStarted name ->
+        timing.Trace(phase name, DebugStatus.Started)
+    | Clef.Compiler.NativeService.CheckPhaseEvent.PhaseCompleted (name, outcome) ->
+        let status =
+            match outcome with
+            | Clef.Compiler.NativeService.CheckPhaseOutcome.Completed -> DebugStatus.Completed
+            | Clef.Compiler.NativeService.CheckPhaseOutcome.Accepted -> DebugStatus.Accepted
+            | Clef.Compiler.NativeService.CheckPhaseOutcome.Refused -> DebugStatus.Refused
+        timing.Trace(phase name, status)
+
+let private runFrontEnd (timing: TimingSession) (projectPath: string) : Result<ProjectCheckResult, string> =
     timePhase timing "FrontEnd" "Clef → PSG (Type Checking & Semantic Graph)" (fun () ->
-        Clef.Compiler.CheckExecution.synchronized (fun () -> FrontEnd.ProjectLoader.load projectPath))
+        Clef.Compiler.CheckExecution.synchronized (fun () ->
+            if timing.DebugEnabled then FrontEnd.ProjectLoader.loadWithPhaseSink (recordCheckPhase timing) projectPath
+            else FrontEnd.ProjectLoader.load projectPath))
 
 /// Diagnostic gate — emits all diagnostics with colored formatting, short-circuits on errors.
 /// Tiered model: unreachable diagnostics are demoted to info by effective severity.
@@ -177,7 +197,8 @@ let private publishRevision timing (project: ProjectCheckResult) : Result<Fideli
 let private runMiddleEnd timing (project: ProjectCheckResult) (ctx: CompilationContext) revision sourceProof =
     timePhase timing "MiddleEnd" "MLIR Generation" (fun () ->
         // Alex witnesses the published revision and its retained proof obligations.
-        Core.Witnessing.witness
+        Core.Witnessing.witnessWithTiming
+            (Some timing)
             revision
             ctx.TargetPlatform
             ctx.IntermediatesDir
@@ -294,13 +315,12 @@ let private backendContext tools timing options (project: ProjectCheckResult) ct
     BackEnd.LLVM.Codegen.resolveArchives project.Options.LinkedLibraries project.Options.LinkedArchives
     |> Result.bind (backendContextWithCore tools timing options project ctx externLibraries declaredCore)
 
-let private compileProjectCore tools retainSourceInputs (options: CompilationOptions) : int =
+let private compileProjectCore tools retainSourceInputs (timing: TimingSession) (options: CompilationOptions) : int =
     if options.Deploy && (options.EmitMLIROnly || options.EmitLLVMOnly) then
         printfn "Error: Deployment requires a complete build; remove intermediate-only flags"
         1
     else
     // Setup
-    let timing = Core.Timing.create options.ShowTiming
     disableEmission()
     if options.Verbose then
         enableVerboseMode()
@@ -350,14 +370,15 @@ let private compileProjectCore tools retainSourceInputs (options: CompilationOpt
     let layers, result =
         // Phase 1: FrontEnd - Compile Clef to PSG
         let checkedProject =
-            runFrontEnd timing options.ProjectPath
-            |> Result.bind (requireCleanDiagnostics options.TreatWarningsAsErrors)
-            |> Result.bind (compatibleTargetSelection options)
-            |> Result.bind (fun (project, selected) ->
-                retainedInputs |> Result.bind (function
-                    | None -> Ok (project, selected)
-                    | Some (_, snapshot) ->
-                        Core.ProjectInputs.validateChecked snapshot project |> Result.map (fun () -> project, selected)))
+            timing.Observe(DebugPhase.CheckedProject, fun () ->
+                runFrontEnd timing options.ProjectPath
+                |> Result.bind (requireCleanDiagnostics options.TreatWarningsAsErrors)
+                |> Result.bind (compatibleTargetSelection options)
+                |> Result.bind (fun (project, selected) ->
+                    retainedInputs |> Result.bind (function
+                        | None -> Ok (project, selected)
+                        | Some (_, snapshot) ->
+                            Core.ProjectInputs.validateChecked snapshot project |> Result.map (fun () -> project, selected))))
         match checkedProject with
         | Error message -> [], Error message
         | Ok (project, selected) ->
@@ -393,10 +414,11 @@ let private compileProjectCore tools retainSourceInputs (options: CompilationOpt
             // Alex witnesses it. The MLIR and linked-artifact stages discharge
             // independently and retain their own evidence.
             let discharged =
-                publishRevision timing project
+                timing.Observe(DebugPhase.RevisionPublication, fun () -> publishRevision timing project)
                 |> Result.bind (fun revision ->
-                    timePhase timing "FrontEnd.ProofDischarge" "PSG proof discharge" (fun () ->
-                        Core.ProofDispatch.dischargeSourceForInputs retainSourceInputs tools revision ctx.IntermediatesDir)
+                    timing.Observe(DebugPhase.SourceProofDischarge, fun () ->
+                        timePhase timing "FrontEnd.ProofDischarge" "PSG proof discharge" (fun () ->
+                            Core.ProofDispatch.dischargeSourceForInputs retainSourceInputs tools revision ctx.IntermediatesDir))
                     |> Result.map (fun (sourceProof, seal) ->
                         publishedSourceProof <- seal |> Option.map (fun binding -> project, selected, sourceProof, binding)
                         revision, sourceProof))
@@ -429,7 +451,8 @@ let private compileProjectCore tools retainSourceInputs (options: CompilationOpt
                     // Phase 3+: BackEnd — the backend function runs its own pipeline
                     outcome.Layers,
                     (backendContext tools timing options project ctx externLibraries
-                     |> Result.bind (fun backEndCtx -> backEnd.Compile witnessed backEndCtx)
+                     |> Result.bind (fun backEndCtx ->
+                         timing.Observe(DebugPhase.BackendCompilation, fun () -> backEnd.Compile witnessed backEndCtx))
                      |> Result.bind (fun artifact ->
                         printfn ""
                         match artifact with
@@ -499,21 +522,26 @@ let private compileProjectCore tools retainSourceInputs (options: CompilationOpt
         1
 
 /// CLI and project sessions serialize CCS process-global checking state.
-let internal compileProjectWithReceipt retainSourceInputs options =
-    let outcome =
+let internal compileProjectWithReceipt retainSourceInputs debugOutput options =
+    let exitCode =
         Composer.Hosting.ManagedTools.withOwner (fun tools ->
             let names = Composer.Hosting.NativeToolchain.manifest |> List.map _.Name
             Composer.Hosting.NativeToolchain.verify tools (Composer.Hosting.NativeToolchain.configuredOverride ()) names
             |> Result.map (fun receipt ->
                 let bound = Composer.Hosting.NativeToolchain.bind receipt ignore tools
-                Clef.Compiler.CheckExecution.run defaultConfig (fun () -> compileProjectCore bound retainSourceInputs options)))
-    match outcome with
-    | Ok exitCode -> exitCode
+                Clef.Compiler.CheckExecution.run defaultConfig (fun () ->
+                    let timing = Core.Timing.createCompilation options.ShowTiming debugOutput
+                    timing.Trace(DebugPhase.Compilation, DebugStatus.Started)
+                    let code = compileProjectCore bound retainSourceInputs timing options
+                    timing.Trace(DebugPhase.Compilation, if code = 0 then DebugStatus.Accepted else DebugStatus.Refused)
+                    code)))
+    match exitCode with
+    | Ok code -> code
     | Error reason ->
         eprintfn "Error: %s" reason
         1
 
-let compileProject options = compileProjectWithReceipt false options
+let compileProject options = compileProjectWithReceipt false None options
 
 /// Join both owners even if either close fails. Check diagnostics remain a
 /// separate channel; only failures of physical close are combined here.

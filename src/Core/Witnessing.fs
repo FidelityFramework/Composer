@@ -105,11 +105,18 @@ let private witnessWith
             outcome, state)
         |> Result.mapError (fun reason -> { Reason = reason; Layers = layers })
 
-let witness revision target intermediates linkedLibraries sourceProof =
+let internal witnessWithTiming (timing: Core.Timing.TimingSession option) revision target intermediates linkedLibraries sourceProof =
     witnessWith (fun request ->
-        Alex.Generation.generate request |> Result.map (fun witnessed -> witnessed, [], ()))
+        let result =
+            match timing with
+            | Some session -> session.Observe(Core.Timing.DebugPhase.Witnessing, fun () -> Alex.Generation.generate request)
+            | None -> Alex.Generation.generate request
+        result |> Result.map (fun witnessed -> witnessed, [], ()))
         revision target intermediates linkedLibraries sourceProof
     |> Result.map fst
+
+let witness revision target intermediates linkedLibraries sourceProof =
+    witnessWithTiming None revision target intermediates linkedLibraries sourceProof
 
 [<NoEquality; NoComparison>]
 type SelectiveOutcome = {

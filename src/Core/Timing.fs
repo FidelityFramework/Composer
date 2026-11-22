@@ -17,18 +17,79 @@ type PhaseTiming = {
 } with
     member this.ElapsedMs = float this.ElapsedTicks * 1000.0 / float Stopwatch.Frequency
 
+[<RequireQualifiedAccess>]
+type DebugPhase =
+    | Compilation
+    | CheckedProject
+    | ProgramStorage
+    | MemoryAndBoundarySettlement
+    | FinalGraphReadiness
+    | ObligationPublication
+    | CheckedWitnessPreparation
+    | RevisionPublication
+    | SourceProofDischarge
+    | Witnessing
+    | BackendCompilation
+
+[<RequireQualifiedAccess>]
+type DebugStatus = Started | Completed | Accepted | Refused
+
 /// Host-side instrumentation, independent of source identities and semantics.
 /// The output callback is serialized within this session; source compilation
 /// and timed work never run under the instrumentation lock.
-type TimingSession(enabled: bool, output: string -> unit) =
+type TimingSession(enabled: bool, output: string -> unit, debugOutput: (string -> unit) option) =
     let started = Stopwatch.GetTimestamp()
     let gate = obj()
+    let debug = debugOutput |> Option.map (fun emit -> Guid.NewGuid(), emit)
     let phases = ResizeArray<PhaseTiming>()
     let mutable nextId = 0L
     let mutable active = 0
     let mutable completed: int64 option = None
 
+    new(enabled, output) = TimingSession(enabled, output, None)
+
     member _.Enabled = enabled
+    member _.DebugEnabled = debug.IsSome
+
+    /// The invocation's monotonic clock is shared across all observed layers.
+    /// A phase interrupted before its return has only a start event.
+    /// Accepted and Refused describe the named local result.
+    member _.Trace(phase: DebugPhase, status: DebugStatus) =
+        match debug with
+        | None -> ()
+        | Some (invocation, emit) ->
+            let layer, operation =
+                match phase with
+                | DebugPhase.Compilation -> "composer", "compilation"
+                | DebugPhase.CheckedProject -> "composer", "checked-project"
+                | DebugPhase.ProgramStorage -> "clef", "program-storage"
+                | DebugPhase.MemoryAndBoundarySettlement -> "clef", "memory-and-boundary-settlement"
+                | DebugPhase.FinalGraphReadiness -> "clef", "final-graph-readiness"
+                | DebugPhase.ObligationPublication -> "clef", "obligation-publication"
+                | DebugPhase.CheckedWitnessPreparation -> "clef", "checked-witness-preparation"
+                | DebugPhase.RevisionPublication -> "psg", "revision-publication"
+                | DebugPhase.SourceProofDischarge -> "composer", "source-proof-discharge"
+                | DebugPhase.Witnessing -> "alex", "witnessing"
+                | DebugPhase.BackendCompilation -> "backend", "compilation"
+            let state =
+                match status with
+                | DebugStatus.Started -> "started"
+                | DebugStatus.Completed -> "completed"
+                | DebugStatus.Accepted -> "accepted"
+                | DebugStatus.Refused -> "refused"
+            lock gate (fun () ->
+                let offset = float (Stopwatch.GetTimestamp() - started) * 1000.0 / float Stopwatch.Frequency
+                J.object [ "schemaVersion", J.integer 1; "invocation", J.guid invocation
+                           "layer", J.text layer; "phase", J.text operation; "status", J.text state
+                           "offsetMilliseconds", J.number offset ]
+                |> J.serialize
+                |> fun json -> emit ("[CompilerDebug] " + json))
+
+    member this.Observe(phase: DebugPhase, work: unit -> Result<'value, 'error>) =
+        this.Trace(phase, DebugStatus.Started)
+        let result = work()
+        this.Trace(phase, match result with Ok _ -> DebugStatus.Accepted | Error _ -> DebugStatus.Refused)
+        result
 
     member _.StartPhase(name: string, description: string) : IDisposable =
         if not enabled then { new IDisposable with member _.Dispose() = () }
@@ -70,6 +131,8 @@ type TimingSession(enabled: bool, output: string -> unit) =
 
 let create enabled = TimingSession(enabled, printfn "%s")
 let silent () = TimingSession(false, ignore)
+
+let createCompilation enabled debugOutput = TimingSession(enabled, printfn "%s", debugOutput)
 
 let timePhase (session: TimingSession) name description f =
     use _span = session.StartPhase(name, description)
