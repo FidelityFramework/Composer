@@ -139,7 +139,7 @@ let private describeWorkspaceError = function
     | Clef.Compiler.Project.ProjectWorkspaceError.CheckFailed reason -> sprintf "CheckFailed \"%s\"" reason
     | Clef.Compiler.Project.ProjectWorkspaceError.HostFailed reason -> sprintf "HostFailed \"%s\"" reason
 
-let private requireCompatibleTarget (options: CompilationOptions) (project: ProjectCheckResult) =
+let private compatibleTargetSelection (options: CompilationOptions) (project: ProjectCheckResult) =
     let graph = project.CheckResult.Graph
     let selected = graph.Platform |> Option.bind (fun p -> p.PlatformDescription)
     let requiresCore = project.Options.TargetPlatform = TargetPlatform.CPU || project.Options.TargetPlatform = TargetPlatform.MCU
@@ -152,9 +152,8 @@ let private requireCompatibleTarget (options: CompilationOptions) (project: Proj
     compatibleBackend |> Result.bind (fun () ->
     match selected, requiresCore with
     | Some export, true ->
-        let core =
-            Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.resolve graph
-            |> Option.bind (fun p -> p.Core)
+        let declaration = Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.resolve graph
+        let core = declaration |> Option.bind (fun p -> p.Core)
         match core with
         | None -> Error (sprintf "Selected platform '%s' requires a declared TargetCore" export)
         | Some core when System.String.IsNullOrWhiteSpace core.Triple ->
@@ -163,8 +162,11 @@ let private requireCompatibleTarget (options: CompilationOptions) (project: Proj
             match options.TargetTriple with
             | Some requested when requested <> core.Triple ->
                 Error (sprintf "CLI target triple '%s' disagrees with selected platform triple '%s'" requested core.Triple)
-            | _ -> Ok project
-    | _ -> Ok project)
+            | _ -> Ok (project, declaration |> Option.map (fun platform -> export, platform))
+    | _ -> Ok (project, None))
+
+let private requireCompatibleTarget options project =
+    compatibleTargetSelection options project |> Result.map fst
 
 /// Ask CCS to publish the checked graph as one revision. Everything after this
 /// point that concerns the program reads the revision.
@@ -332,6 +334,7 @@ let private compileProjectCore tools retainSourceInputs (options: CompilationOpt
         enableAllPhases intermediatesDir
         if options.PruneIntermediates then enablePrunedGraphArtifacts()
 
+    let mutable publishedSourceProof = None
     let retainedInputs =
         receiptCleared
         |> Result.bind (fun () ->
@@ -349,15 +352,15 @@ let private compileProjectCore tools retainSourceInputs (options: CompilationOpt
         let checkedProject =
             runFrontEnd timing options.ProjectPath
             |> Result.bind (requireCleanDiagnostics options.TreatWarningsAsErrors)
-            |> Result.bind (requireCompatibleTarget options)
-            |> Result.bind (fun project ->
+            |> Result.bind (compatibleTargetSelection options)
+            |> Result.bind (fun (project, selected) ->
                 retainedInputs |> Result.bind (function
-                    | None -> Ok project
+                    | None -> Ok (project, selected)
                     | Some (_, snapshot) ->
-                        Core.ProjectInputs.validateChecked snapshot project |> Result.map (fun () -> project)))
+                        Core.ProjectInputs.validateChecked snapshot project |> Result.map (fun () -> project, selected)))
         match checkedProject with
         | Error message -> [], Error message
-        | Ok project ->
+        | Ok (project, selected) ->
             let ctx = setupContext options project
             ctx.IntermediatesDir |> Option.iter (fun directory ->
                 Core.DeviceAccessEvidence.write (Path.Combine(directory, "device-access.json")) project.CheckResult.Graph)
@@ -393,8 +396,10 @@ let private compileProjectCore tools retainSourceInputs (options: CompilationOpt
                 publishRevision timing project
                 |> Result.bind (fun revision ->
                     timePhase timing "FrontEnd.ProofDischarge" "PSG proof discharge" (fun () ->
-                        Core.ProofDispatch.dischargeSourceWithOwner tools revision ctx.IntermediatesDir)
-                    |> Result.map (fun sourceProof -> revision, sourceProof))
+                        Core.ProofDispatch.dischargeSourceForInputs retainSourceInputs tools revision ctx.IntermediatesDir)
+                    |> Result.map (fun (sourceProof, seal) ->
+                        publishedSourceProof <- seal |> Option.map (fun binding -> project, selected, sourceProof, binding)
+                        revision, sourceProof))
             match discharged with
             | Error message -> [], Error message
             | Ok (revision, sourceProof) ->
@@ -475,8 +480,14 @@ let private compileProjectCore tools retainSourceInputs (options: CompilationOpt
                 Directory.CreateDirectory(Path.GetDirectoryName receipt) |> ignore
                 let pending = receipt + "." + Path.GetRandomFileName()
                 try
-                    Core.ProjectInputs.write pending snapshot
-                    Core.ProjectInputs.validateCurrent snapshot
+                    let written =
+                        match publishedSourceProof with
+                        | Some (project, selected, proof, seal) ->
+                            Core.ProjectInputs.writeWithProof pending snapshot project selected proof seal
+                        | None ->
+                            Core.ProjectInputs.write pending snapshot
+                            Ok ()
+                    written |> Result.bind (fun () -> Core.ProjectInputs.validateCurrent snapshot)
                     |> Result.map (fun () -> File.Move(pending, receipt, true))
                 finally File.Delete pending
             with error -> Error (sprintf "Unable to publish the checked source receipt '%s': %s" receipt error.Message)

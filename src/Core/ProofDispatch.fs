@@ -77,8 +77,20 @@ let private write artifacts name (text: string) =
         Directory.CreateDirectory directory |> ignore
         File.WriteAllText(Path.Combine(directory, name), text)
 
-let private writeEvidence artifacts name (evidence: ProofStageEvidence) =
-    if Option.isSome artifacts then write artifacts name (evidence |> Core.ProofEvidenceJson.stage |> Core.JsonEncoding.pretty)
+let private writeEvidenceWithSeal retain (artifacts: string option) (name: string) (evidence: ProofStageEvidence) =
+    artifacts |> Option.bind (fun directory ->
+        let text = evidence |> Core.ProofEvidenceJson.stage |> Core.JsonEncoding.pretty
+        if retain then
+            let path = Path.Combine(directory, name)
+            let bytes = Encoding.UTF8.GetBytes text
+            Directory.CreateDirectory directory |> ignore
+            File.WriteAllBytes(path, bytes)
+            Some (path, SHA256.HashData bytes |> Convert.ToHexString)
+        else
+            write artifacts name text
+            None)
+
+let private writeEvidence artifacts name evidence = writeEvidenceWithSeal false artifacts name evidence |> ignore
 
 /// Reject missing/duplicate/reordered query anchors and check commands before
 /// dispatch. This validates physical correspondence, not the predicate itself.
@@ -300,7 +312,7 @@ let private receiptStagesWithProjection overrideProjection (receipt: SourceProof
 
 /// Persist an already-discharged source proof receipt into a lowered
 /// intermediates directory without minting a second invocation or authority.
-let private writeSourceArtifactsWithProjection overrideProjection dispatched (receipt: SourceProofReceipt) artifacts : Result<unit, string> =
+let private writeSourceArtifactsWithProjection retain overrideProjection dispatched (receipt: SourceProofReceipt) artifacts =
     receiptStagesWithProjection overrideProjection receipt
     |> Result.map (fun stages ->
         // Publish the aggregate receipt last. Its invocation and the per-item files
@@ -314,17 +326,20 @@ let private writeSourceArtifactsWithProjection overrideProjection dispatched (re
             writeEvidence artifacts (prefix + ".json") evidence
         write artifacts "06c_psg_discharge.stdout" receipt.Evidence.StandardOutput
         write artifacts "06c_psg_discharge.stderr" receipt.Evidence.StandardError
-        writeEvidence artifacts "06c_psg_discharge.json" receipt.Evidence)
+        writeEvidenceWithSeal retain artifacts "06c_psg_discharge.json" receipt.Evidence)
 
 let writeSourceArtifacts receipt artifacts =
-    writeSourceArtifactsWithProjection (fun _ -> None) None receipt artifacts
+    writeSourceArtifactsWithProjection false (fun _ -> None) None receipt artifacts |> Result.map ignore
+
+let private publishVerifiedWithSeal retain artifacts overrideProjection dispatched receipt =
+    match artifacts with
+    | None -> Ok (receipt, None)
+    | Some _ ->
+        writeSourceArtifactsWithProjection retain overrideProjection dispatched receipt artifacts
+        |> Result.map (fun seal -> receipt, seal)
 
 let private publishVerified artifacts overrideProjection dispatched receipt =
-    match artifacts with
-    | None -> Ok receipt
-    | Some _ ->
-        writeSourceArtifactsWithProjection overrideProjection dispatched receipt artifacts
-        |> Result.map (fun () -> receipt)
+    publishVerifiedWithSeal false artifacts overrideProjection dispatched receipt |> Result.map fst
 
 let private retainSourceRefusal artifacts invocation query result =
     result |> Result.mapError (fun reason ->
@@ -333,7 +348,7 @@ let private retainSourceRefusal artifacts invocation query result =
 
 /// Called by core orchestration after publication and before Alex. This dispatches
 /// the design-time query the revision carries; it performs no settlement.
-let internal dischargeSourceWithProjectionAndHash verifyHash overrideProjection owner (revision: Revision) destination : Result<SourceProofReceipt, string> =
+let private dischargeSourceWithSeal retain verifyHash overrideProjection owner (revision: Revision) destination =
     try
         let obligations = revision.Obligations
         let query = revision.ObligationQuery
@@ -358,9 +373,15 @@ let internal dischargeSourceWithProjectionAndHash verifyHash overrideProjection 
                                     solveWithTool verifyHash "unsat" owner (Some tool) invocation "psg" (hash query) [] obligations query None "06c_psg_discharge"
                                     |> Result.map (fun evidence -> SourceProofReceipt(revision, obligations, query, evidence, premises, nonVacuity))))))
             solved
-            |> Result.bind (publishVerified destination overrideProjection None)
+            |> Result.bind (publishVerifiedWithSeal retain destination overrideProjection None)
             |> retainSourceRefusal destination invocation query
     with error -> Error ("PSG proof dispatch failed: " + error.Message)
+
+let internal dischargeSourceWithProjectionAndHash verifyHash overrideProjection owner revision destination =
+    dischargeSourceWithSeal false verifyHash overrideProjection owner revision destination |> Result.map fst
+
+let internal dischargeSourceForInputs retain owner revision destination =
+    dischargeSourceWithSeal retain fileHash (fun _ -> None) owner revision destination
 
 let dischargeSourceWithProjectionOverride overrideProjection owner revision artifacts =
     dischargeSourceWithProjectionAndHash fileHash overrideProjection owner revision artifacts
