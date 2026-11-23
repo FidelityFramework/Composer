@@ -340,14 +340,16 @@ module NativeToolchain =
                 | Some candidate ->
                     let path = Path.GetFullPath candidate
                     let request = { ToolRequest.create path ["--version"] with TimeoutMilliseconds = Some 10000 }
-                    match checkHash name path tool.Sha256 |> Result.bind (fun () -> Tool.runSynchronously owner request) with
-                    | Error reason -> Error (sprintf "Toolchain version check failed for %s: %s" name reason)
-                    | Ok output when output.ExitCode <> 0 -> Error (sprintf "Toolchain version check failed for %s: exit %d" name output.ExitCode)
-                    | Ok output when not ((output.StandardOutput + output.StandardError).Contains(tool.Version, StringComparison.Ordinal)) ->
-                        Error (sprintf "Toolchain version mismatch for %s: expected substring %s, got %s" name tool.Version ((output.StandardOutput + output.StandardError).Trim()))
-                    | Ok _ ->
-                        checkHash name path tool.Sha256
-                        |> Result.map (fun () -> { Name = name; Path = path; Version = tool.Version; Sha256 = tool.Sha256 })
+                    checkHash name path tool.Sha256
+                    |> Result.bind (fun () ->
+                        match Tool.runSynchronously owner request with
+                        | Error reason -> Error (sprintf "Toolchain version check failed for %s: %s" name reason)
+                        | Ok output when output.ExitCode <> 0 -> Error (sprintf "Toolchain version check failed for %s: exit %d" name output.ExitCode)
+                        | Ok output when not ((output.StandardOutput + output.StandardError).Contains(tool.Version, StringComparison.Ordinal)) ->
+                            Error (sprintf "Toolchain version mismatch for %s: expected substring %s, got %s" name tool.Version ((output.StandardOutput + output.StandardError).Trim()))
+                        | Ok _ ->
+                            checkHash name path tool.Sha256
+                            |> Result.map (fun () -> { Name = name; Path = path; Version = tool.Version; Sha256 = tool.Sha256 }))
         let admittedNames =
             if List.isEmpty manifest then Error "No reviewed native-tool manifest exists for this host architecture."
             else Ok names

@@ -450,6 +450,11 @@ let ``project session archive event revokes accepted code and restores only thro
     let firstRun = session.RunCurrentAsync([], CancellationToken.None) |> await |> good
     Assert.Equal(0, firstRun.ExitCode)
     Assert.Equal("slot-callback\n", firstRun.StandardOutput)
+    let manifest = J.parse(File.ReadAllText first.ObjectManifest)
+    let arguments = manifest |> J.field "link" |> J.field "Arguments" |> J.asArray |> List.map J.asText
+    Assert.Contains(Path.GetFullPath archive, arguments)
+    Assert.DoesNotContain("-lcall_optional_pair", arguments)
+    Assert.Equal(first.ArtifactSha256, manifest |> J.field "artifactSha256" |> J.asText)
     File.AppendAllText(archive, "archive-event-counterexample")
     let receipt = changed.Task.WaitAsync(TimeSpan.FromSeconds 10.) |> await
     Assert.Equal(archive, receipt.Path)
@@ -466,43 +471,6 @@ let ``project session archive event revokes accepted code and restores only thro
     Assert.Equal(0, restoredRun.ExitCode)
     Assert.Equal("slot-callback\n", restoredRun.StandardOutput)
     Assert.True((original = File.ReadAllBytes archiveReceipt.ArchivePath), "The shared accepted archive was modified")
-
-[<Fact>]
-let ``explicit archive links its selected absolute file without library lookup`` () =
-    let project, archive = archiveFixture "{call_twice=\"libcall_twice.a\"}"
-    let snapshot = Core.ProjectInputs.capture project |> good
-
-    let options =
-        { Core.Types.Pipeline.NativeLinkOptions.Empty with
-            Archives = Core.ProjectInputs.archives snapshot
-        }
-
-    let owner =
-        typeof<Core.Types.Pipeline.NativeLinkOptions>.Assembly.GetType("BackEnd.LLVM.Codegen")
-
-    let method =
-        owner.GetMethod(
-            "linkArguments",
-            System.Reflection.BindingFlags.Static
-            ||| System.Reflection.BindingFlags.NonPublic
-        )
-
-    let arguments =
-        method.Invoke(
-            null,
-            [|
-                box "x86_64-unknown-linux-gnu"
-                box Core.Types.Dialects.DeploymentMode.Freestanding
-                box (Set.singleton "call_twice")
-                box options
-                box [ "current.o" ]
-                box "archive-output"
-            |]
-        )
-        :?> string list
-
-    Assert.Contains(archive, arguments)
-    Assert.DoesNotContain("-lcall_twice", arguments)
 
 [<Theory>]
 [<InlineData("{other=\"libcall_twice.a\"}", "must name a declared")>]

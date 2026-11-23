@@ -27,6 +27,8 @@ let ``native tool manifest verifies the installed parity binaries`` () =
 
 [<Fact>]
 let ``native tool manifest gives exact missing version and digest refusals`` () =
+    let installed = ManagedTools.withOwner (fun owner -> NativeToolchain.verify owner None ["opt"]) |> good
+    let tool = List.exactlyOne installed.Tools
     let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../test-results/scratch/toolchain-" + Guid.NewGuid().ToString("N")))
     Directory.CreateDirectory root |> ignore
     let mutable version = "different version"
@@ -42,17 +44,29 @@ let ``native tool manifest gives exact missing version and digest refusals`` () 
         let verify () = NativeToolchain.verify owner (Some root) ["opt"]
         Assert.Equal(Error "Toolchain tool missing: opt", verify())
         Assert.Equal(0, starts)
-        let path = Path.Combine(root, "opt")
+        let path = Path.Combine(root, Path.GetFileName tool.Path)
         File.WriteAllText(path, "not the pinned binary")
-        Assert.Equal(Error "Toolchain version mismatch for opt: expected substring 23.1.3, got different version", verify())
-        version <- "LLVM version 23.1.3"
         let actual = System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes path) |> Convert.ToHexString |> _.ToLowerInvariant()
-        Assert.Equal(Error (sprintf "Toolchain sha256 mismatch for opt: expected %s, got %s" NativeToolchain.manifest.Head.Sha256 actual), verify())
+        let digestRefusal = sprintf "Toolchain sha256 mismatch for opt: expected %s, got %s" tool.Sha256 actual
+        Assert.Equal(Error digestRefusal, verify())
+        Assert.Equal(0, starts)
+        File.Copy(tool.Path, path, true)
+        Assert.Equal(Error (sprintf "Toolchain version mismatch for opt: expected substring %s, got different version" tool.Version), verify())
+        Assert.Equal(1, starts)
+        version <- "LLVM version " + tool.Version
+        let receipt = verify () |> good
+        Assert.Equal<NativeToolchain.VerifiedTool>({ tool with Path = path }, List.exactlyOne receipt.Tools)
+        File.WriteAllText(path, "not the pinned binary")
+        let bound = NativeToolchain.bind receipt ignore owner
+        Assert.Equal(Error digestRefusal, Tool.runSynchronously bound (ToolRequest.create "opt" ["--version"]))
+        Assert.Equal(2, starts)
     finally
         Directory.Delete(root, true)
 
 [<Fact>]
 let ``bound owner launches verified paths and refuses drivers before any start`` () =
+    let receipt = ManagedTools.withOwner (fun owner -> NativeToolchain.verify owner None ["opt"]) |> good
+    let verifiedOpt = List.exactlyOne receipt.Tools
     let started = ResizeArray<string>()
     let rec owner: ToolOwner =
         { Start = fun request ->
@@ -61,23 +75,22 @@ let ``bound owner launches verified paths and refuses drivers before any start``
           OpenScope = fun () -> Ok owner
           Seal = ignore
           RetireAsync = fun () -> async { return Ok () } }
-    let verifiedOpt: NativeToolchain.VerifiedTool = { Name = "opt"; Path = "/verified/llvm/bin/opt"; Version = "23.1.3"; Sha256 = "pinned" }
-    let receipt: NativeToolchain.Receipt = { ManifestSha256 = NativeToolchain.identity; Tools = [verifiedOpt] }
     let recorded = ResizeArray<string>()
     let bound = NativeToolchain.bind receipt (fun tool -> recorded.Add tool.Path) owner
     let run executable = Tool.runSynchronously bound (ToolRequest.create executable ["--version"])
     for driver in ["llc"; "llvm-link"; "clang"; "/usr/bin/llc"; "gcc"] do
         Assert.Equal(Error ("Native tool refused by the LLVM-family route: " + Path.GetFileName driver), run driver)
     Assert.Equal(Error "Native tool is not verified for this gate: ld.lld", run "ld.lld")
-    Assert.Equal(Error "Native tool /usr/bin/opt is not its verified path /verified/llvm/bin/opt", run "/usr/bin/opt")
+    let otherPath = Path.Combine(Path.GetDirectoryName verifiedOpt.Path, "unverified", Path.GetFileName verifiedOpt.Path)
+    Assert.Equal(Error (sprintf "Native tool %s is not its verified path %s" otherPath verifiedOpt.Path), run otherPath)
     Assert.Empty started
     run "opt" |> good |> ignore
     run "rocq" |> good |> ignore
     let child = bound.OpenScope() |> good
     Assert.Equal(Error "Native tool refused by the LLVM-family route: llc", Tool.runSynchronously child (ToolRequest.create "llc" []))
     Tool.runSynchronously child (ToolRequest.create "opt" []) |> good |> ignore
-    Assert.Equal<string list>(["/verified/llvm/bin/opt"; "rocq"; "/verified/llvm/bin/opt"], List.ofSeq started)
-    Assert.Equal<string list>(["/verified/llvm/bin/opt"; "/verified/llvm/bin/opt"], List.ofSeq recorded)
+    Assert.Equal<string list>([verifiedOpt.Path; "rocq"; verifiedOpt.Path], List.ofSeq started)
+    Assert.Equal<string list>([verifiedOpt.Path; verifiedOpt.Path], List.ofSeq recorded)
 
 [<Fact>]
 let ``differential region route pins exactly MLIR lowering opt and the format linker`` () =
