@@ -54,7 +54,6 @@ let private witnessWith
     (revision: Fidelity.PSG.Revision)
     (targetPlatform: Core.Types.Dialects.TargetPlatform)
     (intermediatesDir: string option)
-    (linkedLibraries: Set<string>)
     (sourceProof: SourceProofReceipt option)
     : Result<Outcome * 'state, Refusal> =
     let layer name render =
@@ -65,7 +64,7 @@ let private witnessWith
             match text with Available value -> Some value | NeedsTargetRealization -> None))
         |> Option.toList
     let request : Alex.Generation.Request =
-        { Revision = revision; Target = targetOf targetPlatform; LinkedLibraries = linkedLibraries }
+        { Revision = revision; Target = targetOf targetPlatform }
     match generate request with
     | Error refusal ->
         let layers =
@@ -105,18 +104,18 @@ let private witnessWith
             outcome, state)
         |> Result.mapError (fun reason -> { Reason = reason; Layers = layers })
 
-let internal witnessWithTiming (timing: Core.Timing.TimingSession option) revision target intermediates linkedLibraries sourceProof =
+let internal witnessWithTiming (timing: Core.Timing.TimingSession option) revision target intermediates sourceProof =
     witnessWith (fun request ->
         let result =
             match timing with
             | Some session -> session.Observe(Core.Timing.DebugPhase.Witnessing, fun () -> Alex.Generation.generate request)
             | None -> Alex.Generation.generate request
         result |> Result.map (fun witnessed -> witnessed, [], ()))
-        revision target intermediates linkedLibraries sourceProof
+        revision target intermediates sourceProof
     |> Result.map fst
 
-let witness revision target intermediates linkedLibraries sourceProof =
-    witnessWithTiming None revision target intermediates linkedLibraries sourceProof
+let witness revision target intermediates sourceProof =
+    witnessWithTiming None revision target intermediates sourceProof
 
 [<NoEquality; NoComparison>]
 type SelectiveOutcome = {
@@ -127,10 +126,10 @@ type SelectiveOutcome = {
 
 /// A fresh current-source proof envelope accompanies retained operations. An
 /// earlier graph's source or MLIR receipt is never part of selective state.
-let witnessSelective revision target intermediates linkedLibraries sourceProof prior =
+let witnessSelective revision target intermediates sourceProof prior =
     witnessWith (fun request ->
         Alex.Generation.generateSelective request prior
         |> Result.map (fun output -> output.Witnessed, output.Regions, (output.State, output.Statistics)))
-        revision target intermediates linkedLibraries sourceProof
+        revision target intermediates sourceProof
     |> Result.map (fun (outcome, (state, statistics)) ->
         { Outcome = outcome; State = state; Statistics = statistics })

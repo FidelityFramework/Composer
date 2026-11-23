@@ -179,7 +179,7 @@ let private discharge cachePath revision =
 /// it and the backend's proof envelope validation accepts it.
 let private admitted (revision: Fidelity.PSG.Revision) receipt =
     let witnessed =
-        Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None Set.empty (Some receipt) None
+        Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None (Some receipt) None
         |> Result.mapError _.Reason |> good
     Core.Types.Pipeline.WitnessedInput.validate witnessed.Outcome.Input |> good
 

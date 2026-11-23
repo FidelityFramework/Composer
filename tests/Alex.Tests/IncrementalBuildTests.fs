@@ -37,7 +37,7 @@ let private request source =
     Assert.Empty(errors checkedSource.Diagnostics)
     let revision = Fixtures.publish checkedSource.Graph
     let proof = Core.ProofDispatch.dischargeSource revision None |> good
-    { Revision = revision; SourceProof = proof; Target = Core.Types.Dialects.CPU; Libraries = Set.empty; Context = context }
+    { Revision = revision; SourceProof = proof; Target = Core.Types.Dialects.CPU; Context = context }
 
 let private objects accepted =
     let document = J.parse(File.ReadAllText accepted.ObjectManifest)
@@ -668,12 +668,12 @@ let ``unchanged original program closures retain objects with combined bitcode a
     let revision = Fixtures.publish native
     use session = new Session(directory)
     evidence |> Option.iter (fun root -> File.WriteAllText(Path.Combine(root, "last-closures-session.txt"), directory))
-    let build version =
+    let build version revision libraries =
         let ticket = session.Reserve version
         // This is the unchanged published revision gate: source and MLIR solver
         // receipts are fresh, while the program's semantic contracts are equal.
         let proof = Core.ProofDispatch.dischargeSource revision None |> good
-        let request = { Revision = revision; SourceProof = proof; Target = Core.Types.Dialects.CPU; Libraries = Set.empty; Context = context }
+        let request = { Revision = revision; SourceProof = proof; Target = Core.Types.Dialects.CPU; Context = { context with ExternLibraries = libraries } }
         let accepted = session.BuildAsync(ticket, request, CancellationToken.None) |> await |> good
         let run = session.RunCurrentAsync([], CancellationToken.None) |> await |> good
         Assert.Equal(0, run.ExitCode)
@@ -688,11 +688,34 @@ let ``unchanged original program closures retain objects with combined bitcode a
         Assert.Equal(7, (lowered |> J.field "Calls" |> J.asArray |> List.length))
         Assert.True(File.Exists(Path.Combine(proofDirectory, "MemoryMap.vo")))
         accepted
-    let cold = build "closures-cold"
-    let retained = build "closures-unchanged"
+    let linkArguments (accepted: Accepted) =
+        File.ReadAllText accepted.ObjectManifest |> J.parse |> J.field "link" |> J.field "Arguments"
+        |> J.asArray |> List.map J.asText
+    let alexOutput (accepted: Accepted) =
+        File.ReadAllText(Path.Combine(Path.GetDirectoryName accepted.ObjectManifest, "07_output.mlir"))
+
+    let cold = build "closures-cold" revision context.ExternLibraries
+    let retained = build "closures-unchanged" revision context.ExternLibraries
     Assert.Empty retained.CompiledObjects
     Assert.Equal<Map<string, string * string>>(objects cold, objects retained)
     Assert.Equal(cold.CompiledObjects.Length, retained.ReusedObjects.Length)
+
+    Assert.DoesNotContain("m", revision.Emission.Boundary.Links)
+    Assert.DoesNotContain("-lm", linkArguments cold)
+    Assert.DoesNotContain("-lm", linkArguments retained)
+    let hostLink = build "closures-host-link" revision (Set.add "m" context.ExternLibraries)
+    Assert.Contains("-lm", linkArguments hostLink)
+    Assert.Equal(alexOutput retained, alexOutput hostLink)
+
+    let published = { revision.Emission.Boundary with Links = Set.add "m" revision.Emission.Boundary.Links }
+    let withPublishedLink = { revision with Emission = { revision.Emission with Boundary = published } }
+    Assert.Empty(Fidelity.PSG.Integrity.check withPublishedLink)
+    let witnessed =
+        Alex.Generation.generate { Revision = withPublishedLink; Target = Alex.Target.CPU }
+        |> Result.mapError _.Reason |> good
+    Assert.Equal<Set<string>>(published.Links, witnessed.Links)
+    let publishedLink = build "closures-published-link" withPublishedLink context.ExternLibraries
+    Assert.Contains("-lm", linkArguments publishedLink)
 
 // Classified boundary control (#114):
 // 1. Absent union payload (`Error false`) is refused at source checking by
@@ -736,7 +759,7 @@ let ``Result branch authority rebuilds its whole scope and rejects another revis
         let revision = Fixtures.publish source.Graph
         Assert.Empty(Fidelity.PSG.Integrity.check revision)
         let proof = Core.ProofDispatch.dischargeSource revision None |> good
-        { Revision = revision; SourceProof = proof; Target = Core.Types.Dialects.CPU; Libraries = Set.empty; Context = context }
+        { Revision = revision; SourceProof = proof; Target = Core.Types.Dialects.CPU; Context = context }
     let initial = request false
     let changed = request true
     for input in [initial; changed] do
@@ -751,7 +774,7 @@ let ``Result branch authority rebuilds its whole scope and rejects another revis
     Directory.CreateDirectory directory |> ignore
     try
         let coldWitnessed =
-            Core.Witnessing.witnessSelective initial.Revision initial.Target (Some directory) initial.Libraries (Some initial.SourceProof) None
+            Core.Witnessing.witnessSelective initial.Revision initial.Target (Some directory) (Some initial.SourceProof) None
             |> Result.mapError _.Reason
             |> good
         Assert.Empty coldWitnessed.Statistics.Retained
@@ -760,7 +783,7 @@ let ``Result branch authority rebuilds its whole scope and rejects another revis
         let coldMlir = Core.ProofDispatch.dischargeMlir coldProof (Some directory) |> good
         Core.WitnessArtifacts.validateProof coldWitnessed.Outcome.Input.Catalog.Value.Scope { coldProof with Mlir = Some coldMlir } |> good
         let editedWitnessed =
-            Core.Witnessing.witnessSelective changed.Revision changed.Target (Some directory) changed.Libraries (Some changed.SourceProof) (Some coldWitnessed.State)
+            Core.Witnessing.witnessSelective changed.Revision changed.Target (Some directory) (Some changed.SourceProof) (Some coldWitnessed.State)
             |> Result.mapError _.Reason
             |> good
         Assert.Empty editedWitnessed.Statistics.Retained

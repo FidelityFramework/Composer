@@ -238,7 +238,7 @@ let private fixture = lazy (
     Assert.Empty(Fidelity.PSG.Integrity.check revision)
     let source = Core.ProofDispatch.dischargeSource revision None |> good
     let selected =
-        Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None Set.empty (Some source) None
+        Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None (Some source) None
         |> Result.mapError (fun refusal -> refusal.Reason) |> good
     let input = selected.Outcome.Input
     let catalog = input.Catalog.Value
@@ -662,7 +662,7 @@ let ``shared-buffer region compiles links proves ELF receipt and executes zero-c
         Assert.Empty(Fidelity.PSG.Integrity.check revision)
         let source = Core.ProofDispatch.dischargeSource revision None |> good
         let selected =
-            Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None Set.empty (Some source) None
+            Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None (Some source) None
             |> Result.mapError (fun refusal -> refusal.Reason) |> good
         let rawInput = selected.Outcome.Input
         let catalog = rawInput.Catalog.Value

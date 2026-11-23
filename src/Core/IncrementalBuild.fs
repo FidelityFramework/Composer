@@ -31,7 +31,6 @@ type Request = {
     Revision: Fidelity.PSG.Revision
     SourceProof: SourceProofReceipt
     Target: Core.Types.Dialects.TargetPlatform
-    Libraries: Set<string>
     Context: BackEndContext
 }
 
@@ -318,7 +317,7 @@ type Session internal (directory: string, tools: Composer.Hosting.ToolOwner, own
                                                    OutputPath = Path.Combine(generationDirectory, "program")
                                                    IntermediatesDir = Some artifacts }
                         let! built = System.Threading.Tasks.Task.Run((fun () ->
-                            Core.Witnessing.witnessSelective request.Revision request.Target (Some artifacts) request.Libraries (Some request.SourceProof) priorWitnesses
+                            Core.Witnessing.witnessSelective request.Revision request.Target (Some artifacts) (Some request.SourceProof) priorWitnesses
                             |> Result.mapError _.Reason
                             |> Result.bind (fun witnessed ->
                                 cancellation.ThrowIfCancellationRequested()

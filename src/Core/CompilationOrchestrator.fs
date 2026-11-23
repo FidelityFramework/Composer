@@ -194,7 +194,7 @@ let private publishRevision timing (project: ProjectCheckResult) : Result<Fideli
     timePhase timing "FrontEnd.Publication" "PSG publication" (fun () ->
         ProjectChecker.publish project)
 
-let private runMiddleEnd timing (project: ProjectCheckResult) (ctx: CompilationContext) revision sourceProof =
+let private runMiddleEnd timing (ctx: CompilationContext) revision sourceProof =
     timePhase timing "MiddleEnd" "MLIR Generation" (fun () ->
         // Alex witnesses the published revision and its retained proof obligations.
         Core.Witnessing.witnessWithTiming
@@ -202,7 +202,6 @@ let private runMiddleEnd timing (project: ProjectCheckResult) (ctx: CompilationC
             revision
             ctx.TargetPlatform
             ctx.IntermediatesDir
-            (Set.ofList project.Options.LinkedLibraries)
             (Some sourceProof))
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -425,11 +424,11 @@ let private compileProjectCore tools retainSourceInputs (timing: TimingSession) 
             match discharged with
             | Error message -> [], Error message
             | Ok (revision, sourceProof) ->
-            match runMiddleEnd timing project ctx revision sourceProof with
+            match runMiddleEnd timing ctx revision sourceProof with
             | Error refusal -> refusal.Layers, Error refusal.Reason
             | Ok outcome ->
                 let witnessed = outcome.Input
-                let externLibraries = outcome.Links
+                let externLibraries = Set.union outcome.Links (Set.ofList project.Options.LinkedLibraries)
                 if options.EmitMLIROnly then
                     match witnessed.Text with
                     | Alex.Dialects.Core.Types.NeedsTargetRealization ->
@@ -825,7 +824,7 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                             | Error reason -> return session.Reject(bound, reason)
                             | Ok backEndCtx ->
                                 let request: Core.IncrementalBuild.Request =
-                                    { Revision = revision; SourceProof = sourceProof; Target = context.TargetPlatform; Libraries = libraries
+                                    { Revision = revision; SourceProof = sourceProof; Target = context.TargetPlatform
                                       Context = backEndCtx }
                                 return! session.BuildValidatedAsync(bound, request, (fun () -> Core.ProjectInputs.validateCurrent snapshot), cancellation)
         with

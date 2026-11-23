@@ -17,7 +17,7 @@ let private refusal f =
 let private scalarMutationChecks project =
     let checkedProject = FrontEnd.ProjectLoader.load project |> Result.defaultWith failwith
     let revision = Core.Witnessing.publish checkedProject.CheckResult.Graph |> Result.defaultWith failwith
-    let witnessed = Core.Witnessing.witness revision Core.Types.Dialects.CPU None (Set.singleton "kernel32") None
+    let witnessed = Core.Witnessing.witness revision Core.Types.Dialects.CPU None None
                     |> Result.mapError _.Reason |> Result.defaultWith failwith
     let input = witnessed.Input
     Assert.Equal(3, ScalarStorageArtifacts.prepare input |> good |> List.length)
@@ -141,7 +141,7 @@ archives={kernel32=%s}
             File.WriteAllText(source, arrayText)
             let checkedArrays = FrontEnd.ProjectLoader.load project |> Result.defaultWith failwith
             let arrayRevision = Core.Witnessing.publish checkedArrays.CheckResult.Graph |> Result.defaultWith failwith
-            let arrayWitness = Core.Witnessing.witness arrayRevision Core.Types.Dialects.CPU None (Set.singleton "kernel32") None |> Result.mapError _.Reason |> Result.defaultWith failwith
+            let arrayWitness = Core.Witnessing.witness arrayRevision Core.Types.Dialects.CPU None None |> Result.mapError _.Reason |> Result.defaultWith failwith
             let arrayPlan = ArrayStorageArtifacts.prepare arrayWitness.Input |> good
             Assert.Equal(2, arrayPlan.Arrays.Length)
             let sections = Codegen.immutableStorage arrayWitness.Input.Operations |> WindowsStorage.immutableSections None
@@ -193,7 +193,7 @@ archives={kernel32=%s}
             File.WriteAllText(source, mutableText)
             let mutableChecked = FrontEnd.ProjectLoader.load project |> Result.defaultWith failwith
             let mutableRevision = Core.Witnessing.publish mutableChecked.CheckResult.Graph |> Result.defaultWith failwith
-            let mutableWitness = Core.Witnessing.witness mutableRevision Core.Types.Dialects.CPU None (Set.singleton "kernel32") None |> Result.mapError _.Reason |> Result.defaultWith failwith
+            let mutableWitness = Core.Witnessing.witness mutableRevision Core.Types.Dialects.CPU None None |> Result.mapError _.Reason |> Result.defaultWith failwith
             let mutablePlan = ArrayStorageArtifacts.prepare mutableWitness.Input |> good
             Assert.Single(mutablePlan.StackArrays) |> ignore
             Assert.NotEmpty(mutablePlan.DynamicBounds)
@@ -270,7 +270,7 @@ archives={kernel32=%s}
             File.WriteAllText(source, localText)
             let localChecked = FrontEnd.ProjectLoader.load project |> Result.defaultWith failwith
             let localRevision = Core.Witnessing.publish localChecked.CheckResult.Graph |> Result.defaultWith failwith
-            let localWitness = Core.Witnessing.witness localRevision Core.Types.Dialects.CPU None (Set.singleton "kernel32") None |> Result.mapError _.Reason |> Result.defaultWith failwith
+            let localWitness = Core.Witnessing.witness localRevision Core.Types.Dialects.CPU None None |> Result.mapError _.Reason |> Result.defaultWith failwith
             let localCells = LocalScalarArtifacts.prepare localWitness.Input |> good
             Assert.Equal(2,localCells.Length)
             for cell in localCells do

@@ -342,7 +342,6 @@ let captureWritableFixture (snapshotPath: string) (projectPath: string) (directo
             revision
             Core.Types.Dialects.CPU
             None
-            (Set.ofList resolved.LinkedLibraries)
             (Some source)
             None
         |> Result.mapError (fun refusal -> refusal.Reason)
@@ -552,7 +551,7 @@ let main _ =
   let sourceReceipt = Core.ProofDispatch.dischargeSource revision None |> good
 
   let selected =
-      Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None Set.empty (Some sourceReceipt) None
+      Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None (Some sourceReceipt) None
       |> Result.mapError (fun refusal -> refusal.Reason)
       |> good
 

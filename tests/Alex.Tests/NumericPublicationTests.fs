@@ -268,7 +268,7 @@ let ``application result carriers preserve shared callable interfaces through fu
     Assert.Equal(TInt(IntWidth bits), carrier)
     Assert.Equal(Result.Ok carrier, valueTypeAt revision (psg call))
   let witnessed =
-    match Alex.Generation.generate { Revision = revision; Target = Alex.Target.CPU; LinkedLibraries = Set.empty } with
+    match Alex.Generation.generate { Revision = revision; Target = Alex.Target.CPU } with
     | Result.Ok witnessed -> witnessed
     | Result.Error refusal -> failwithf "Application source witnessing refused: %A" refusal
   Assert.NotEmpty witnessed.Operations

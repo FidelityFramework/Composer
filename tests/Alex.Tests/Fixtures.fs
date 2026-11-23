@@ -143,10 +143,10 @@ let publicationRefusal (graph: SemanticGraph) : string =
 /// before the caller reads any intermediate file or the refusal.
 let witness (revision: Fidelity.PSG.Revision) targetPlatform intermediatesDir linkedLibraries sourceProof
     : Result<Core.Types.Pipeline.BackEndInput * Set<string>, string> =
-    match Core.Witnessing.witness revision targetPlatform intermediatesDir linkedLibraries sourceProof with
+    match Core.Witnessing.witness revision targetPlatform intermediatesDir sourceProof with
     | Result.Ok outcome ->
         Xunit.Assert.Empty(Core.IntermediateSinks.awaitAll outcome.Layers)
-        Result.Ok (outcome.Input, outcome.Links)
+        Result.Ok (outcome.Input, Set.union outcome.Links linkedLibraries)
     | Result.Error refusal ->
         Xunit.Assert.Empty(Core.IntermediateSinks.awaitAll refusal.Layers)
         Result.Error refusal.Reason
@@ -159,7 +159,7 @@ let withoutLazyContracts (revision: Fidelity.PSG.Revision) : Fidelity.PSG.Revisi
 
 /// What Alex answers at its entry to a revision that it must refuse.
 let entryRefusal (revision: Fidelity.PSG.Revision) : Alex.Generation.Refusal =
-    match Alex.Generation.generate { Revision = revision; Target = Alex.Target.CPU; LinkedLibraries = Set.empty } with
+    match Alex.Generation.generate { Revision = revision; Target = Alex.Target.CPU } with
     | Result.Error refusal -> refusal
     | Result.Ok _ -> failwith "Alex witnessed a revision that it must refuse"
 
@@ -307,8 +307,7 @@ let refusePublication (reasonFragment: string) (graph: SemanticGraph) =
 
 let coeffects (_revision: Fidelity.PSG.Revision) pointerBits : TransferCoeffects =
     { Platform =
-        { TargetArch = { Register = Ok pointerBits; Pointer = Ok pointerBits }
-          LinkedLibraries = Set.empty }
+        { TargetArch = { Register = Ok pointerBits; Pointer = Ok pointerBits } }
       TargetPlatform = Alex.Target.CPU }
 
 let atChild childId (position: Zipper.PSGZipper) =

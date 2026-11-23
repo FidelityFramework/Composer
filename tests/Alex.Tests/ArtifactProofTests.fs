@@ -886,7 +886,7 @@ let private checkedTextConsumption = lazy (
     let _, witnessed = checkedText.Value
     let revision = Alex.Correspondence.graph witnessed.Catalog.Value.Scope
     let source = witnessed.Catalog.Value.Proof.Value.Source.Value
-    let selected = Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None Set.empty (Some source) None
+    let selected = Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None (Some source) None
                    |> Result.mapError _.Reason |> good
     let input = selected.Outcome.Input
     let catalog = input.Catalog.Value
@@ -1139,7 +1139,7 @@ libraries=["c"]
 
 let private returnedConsumptionInput (original:BackEndInput) =
     let source=original.Catalog.Value.Proof.Value.Source.Value
-    let selected=Core.Witnessing.witnessSelective source.Revision Core.Types.Dialects.CPU None Set.empty (Some source) None
+    let selected=Core.Witnessing.witnessSelective source.Revision Core.Types.Dialects.CPU None (Some source) None
                  |> Result.mapError _.Reason |> good
     let input=selected.Outcome.Input
     let catalog=input.Catalog.Value
@@ -1826,7 +1826,7 @@ let ``Pending blocks generic discharge and artifact readiness before receipts or
 let private witnessOptional revision =
     let source = Core.ProofDispatch.dischargeSource revision None |> good
     let selected =
-        Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None Set.empty (Some source) None
+        Core.Witnessing.witnessSelective revision Core.Types.Dialects.CPU None (Some source) None
         |> Result.mapError (fun refusal -> refusal.Reason) |> good
     let input = selected.Outcome.Input
     let catalog = input.Catalog.Value
@@ -2458,7 +2458,7 @@ let ``optional entry parser refuses source code presence or case inconsistent wi
     let accumulator = Alex.Traversal.TransferTypes.MLIRAccumulator.empty ()
     let position = Alex.Traversal.PSGZipper.create revision call.Site |> Option.defaultWith (fun () -> failwith "Missing real boundary site")
     let coeffects: Alex.Traversal.TransferTypes.TransferCoeffects =
-        { Platform = {TargetArch = {Register = Ok 64; Pointer = Ok 64}; LinkedLibraries = Set.empty}
+        { Platform = {TargetArch = {Register = Ok 64; Pointer = Ok 64}}
           TargetPlatform = Alex.Target.CPU }
     match Alex.XParsec.PSGCombinators.tryMatchWithDiagnostics
               Alex.Patterns.PlatformPatterns.pBoundaryCall revision revision.Nodes[call.Site] position coeffects accumulator with

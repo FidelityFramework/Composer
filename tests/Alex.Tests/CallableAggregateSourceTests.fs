@@ -92,7 +92,7 @@ let main _ = if Result.defaultValue fallback (input ()) true then 0 else 1
     // component storage. Code is reconstructed as a function value at use.
     for row in rows do Assert.Equal(0, row.Bytes)
     let witnessed =
-        match Alex.Generation.generate {Revision = revision; Target = Alex.Target.CPU; LinkedLibraries = Set.empty} with
+        match Alex.Generation.generate {Revision = revision; Target = Alex.Target.CPU} with
         | Result.Ok witnessed -> witnessed
         | Result.Error refusal -> failwithf "Aggregate source witnessing refused: %s" refusal.Reason
     mlirOpt ["--verify-each"] (Alex.Tests.Fixtures.requirePortableText witnessed.Text) |> ignore
