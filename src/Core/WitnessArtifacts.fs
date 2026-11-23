@@ -12,6 +12,8 @@ open Alex.Correspondence
 open Alex.Dialects.Core.Types
 open Core.Types.WitnessArtifacts
 
+// Composer #201 tracks replacement of the CLR weak tables and heap identity in proof binding.
+// https://forge.spkez.dev/FidelityFramework/Composer/issues/201
 type private WitnessRunLabel = { Id: Guid }
 let private witnessRunLabels = Runtime.CompilerServices.ConditionalWeakTable<WitnessRun, WitnessRunLabel>()
 type private RevisionPublicationLabel = { Id: Guid }
