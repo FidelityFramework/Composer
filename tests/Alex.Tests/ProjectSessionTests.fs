@@ -454,6 +454,7 @@ let ``project session archive event revokes accepted code and restores only thro
     let arguments = manifest |> J.field "link" |> J.field "Arguments" |> J.asArray |> List.map J.asText
     Assert.Contains(Path.GetFullPath archive, arguments)
     Assert.DoesNotContain("-lcall_optional_pair", arguments)
+    Assert.DoesNotContain("-l:" + Path.GetFileName archive, arguments)
     Assert.Equal(first.ArtifactSha256, manifest |> J.field "artifactSha256" |> J.asText)
     File.AppendAllText(archive, "archive-event-counterexample")
     let receipt = changed.Task.WaitAsync(TimeSpan.FromSeconds 10.) |> await

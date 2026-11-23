@@ -103,7 +103,8 @@ let private fixture () = fixtureParts () |> snd
 
 [<Fact>]
 let ``host run labels are stable without becoming witness identity authority`` () =
-    let graph = (fixture ()).Graph
+    let context = fixture ()
+    let graph = context.Graph
     let scope = beginWholeGraphWitness graph
     let label = Catalog.witnessRunId scope
     Assert.NotEqual(Guid.Empty, label)
@@ -114,8 +115,18 @@ let ``host run labels are stable without becoming witness identity authority`` (
     let next = beginWholeGraphWitness graph
     Assert.NotEqual(label, Catalog.witnessRunId next)
     Assert.False(sameScope scope next)
-    let copiedGraph = { graph with Nodes = graph.Nodes }
-    let forged = WholeCheckedGraph(witnessRun scope, copiedGraph)
+    let copiedNodes = graph.Nodes |> Map.toList |> Map.ofList
+    let equalValue = WholeCheckedGraph(witnessRun scope, { graph with Nodes = copiedNodes })
+    Assert.True(sameScope scope equalValue)
+    let focus = context.Zipper.Focus
+    let sibling =
+        context.Zipper |> Zipper.up |> require "Missing fixture sequence"
+        |> Zipper.down 1 |> require "Missing false sibling"
+    Assert.NotEqual(focus.Kind, sibling.Focus.Kind)
+    let changedFocus = { focus with Kind = sibling.Focus.Kind }
+    let changedGraph = { graph with Nodes = graph.Nodes.Add(focus.Id, changedFocus) }
+    Assert.Empty(Fidelity.PSG.Integrity.check changedGraph)
+    let forged = WholeCheckedGraph(witnessRun scope, changedGraph)
     Assert.Equal(label, Catalog.witnessRunId forged)
     Assert.False(sameScope scope forged)
 
