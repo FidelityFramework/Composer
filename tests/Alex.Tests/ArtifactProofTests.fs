@@ -4614,16 +4614,129 @@ let ``no pool still checks actual ELF sections while required array storage refu
         Assert.True((receipt |> J.field "ForeignExtents" |> J.asArray |> List.length)>0)
         Assert.True(File.Exists(Path.Combine(evidence,"MemoryMap.vo")))
     finally Directory.Delete(directory,true)
+
+    // Standalone immutable array without Linux region observation (`plan.Regions = None`) refuses fail-closed
     let _,array=checkProgram "    let values = [| 7; 11 |]\n    values.[1]\n"
     prepare array |> good |> ignore
-    Assert.NotEmpty((BackEnd.LLVM.ArrayStorageArtifacts.prepare array |> good).Arrays)
+    let arrayPlan = BackEnd.LLVM.ArrayStorageArtifacts.prepare array |> good
+    Assert.NotEmpty(arrayPlan.Arrays)
+    Assert.NotEmpty(BackEnd.LLVM.ArrayStorageArtifacts.objects arrayPlan)
+    Assert.True((BackEnd.LLVM.EnvironmentArtifacts.prepareRegions arrayPlan.Sites None None [] array |> good).IsNone)
     let directory = temporary "array-elf-refusal"
     try
         match BackEnd.LLVM.Pipeline.backend.Compile array (context(Path.Combine(directory,"array"))) with
-        | Error reason -> Assert.Contains("requires Windows PE observation",reason)
+        | Error reason ->
+            Assert.Equal("Native artifact publication refused: Immutable arrays require Windows or the admitted Linux region object observation", reason)
         | Ok _ -> failwith "Array storage acquired an unsupported ELF proof"
         Assert.False(File.Exists(Path.Combine(directory,"array")))
     finally Directory.Delete(directory,true)
+
+    // Reconcile the admitted Linux region-array observation (ArtifactProof.fs:2679):
+    // same Linux_x86_64_Default target and identical `[| 7; 11 |]` immutable array WITH Region succeeds on ELF
+    // and enforces ELF `.rodata` initializer byte fidelity; withdrawing ONLY Region refuses with exact diagnostic.
+    let regionDir = temporary "array-elf-region-reconcile"
+    try
+        let platformPath =
+            Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../../Fidelity.Platform/Environments/Linux/x86_64/Fidelity.Platform.CompilerSurface.fidproj"))
+        let loadLinuxProject (name: string) (source: string) =
+            let projectDir = Path.Combine(regionDir, name)
+            Directory.CreateDirectory projectDir |> ignore
+            let clefFile = name + ".clef"
+            File.WriteAllText(Path.Combine(projectDir, clefFile), source)
+            let fidprojPath = Path.Combine(projectDir, name + ".fidproj")
+            File.WriteAllText(
+                fidprojPath,
+                "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\n[compilation]\ntarget = \"cpu\"\nmemory_model = \"standard\"\n[dependencies]\n"
+                + sprintf "platform = { path = \"%s\" }\n" (platformPath.Replace('\\', '/'))
+                + "[build]\nsources = [\"" + clefFile + "\"]\noutput = \"" + name + "\"\noutput_kind = \"console\"\n")
+            let checkedProject =
+                Clef.Compiler.CheckExecution.synchronized (fun () -> FrontEnd.ProjectLoader.load fidprojPath |> good)
+            let errors =
+                checkedProject.CheckResult.Diagnostics
+                |> List.filter (fun diagnostic ->
+                    Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity diagnostic =
+                        Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
+            Assert.True(errors.IsEmpty, errors |> List.map (fun d -> d.Code + ": " + d.Message) |> String.concat "; ")
+            let witnessed = witness checkedProject.CheckResult.Graph
+            let rev = Alex.Correspondence.graph witnessed.Catalog.Value.Scope
+            Assert.Empty(Fidelity.PSG.Integrity.check rev)
+            rev, witnessed
+
+        let regRev, regInput =
+            loadLinuxProject "RegionArrayPositive" """module RegionArrayPositive
+[<EntryPoint>]
+let main _ =
+    Console.write "ok"
+    let region = Region.create 1
+    let slot = Region.alloc<int> region 1
+    slot.[0] <- 1
+    let values = [| 7; 11 |]
+    let answer = values.[1] + slot.[0]
+    Region.release region
+    answer
+"""
+        let regPrepared = prepare regInput |> good
+        let regArrayPlan = BackEnd.LLVM.ArrayStorageArtifacts.prepare regInput |> good
+        Assert.NotEmpty(regArrayPlan.Arrays)
+        Assert.NotEmpty(BackEnd.LLVM.ArrayStorageArtifacts.objects regArrayPlan)
+        Assert.True((BackEnd.LLVM.EnvironmentArtifacts.prepareRegions regArrayPlan.Sites None None [] regInput |> good).IsSome)
+        let regOutDir = Path.Combine(regionDir, "out-pos")
+        Directory.CreateDirectory regOutDir |> ignore
+        let regExe = Path.Combine(regOutDir, "region-array")
+        BackEnd.LLVM.Pipeline.backend.Compile regInput (context regExe) |> good |> ignore
+        Assert.True(File.Exists regExe)
+        let regEvidence = Directory.GetDirectories(regOutDir, "region-array.proof-*") |> Assert.Single
+        Assert.True(File.Exists(Path.Combine(regEvidence, "artifact-receipt.json")))
+        Assert.True(File.Exists(Path.Combine(regEvidence, "MemoryMap.vo")))
+
+        // Fault-injection negative on the positive region-array ELF: flipping 1 byte of the immutable array in `.rodata` refuses
+        let regPool = regRev.StaticStringPool.Value
+        let regImage = observe regExe (Some regPool.Symbol) |> good
+        render "ELF" regPrepared regImage [] None None |> good |> ignore
+        let regArr = regArrayPlan.Arrays |> List.head
+        let regSym = regImage.Symbols |> List.filter (fun s -> s.Name = regArr.Symbol) |> Assert.Single
+        let secIndex =
+            regImage.Sections
+            |> List.findIndex (fun sec ->
+                sec.Address <= regSym.Value && regSym.Value + bigint regSym.Size <= sec.Address + bigint sec.Bytes.Length)
+        let targetSec = regImage.Sections[secIndex]
+        let relOffset = int (regSym.Value - targetSec.Address)
+        let flippedBytes =
+            targetSec.Bytes
+            |> List.mapi (fun i b -> if i = relOffset then b ^^^ 1uy else b)
+        let flippedImage =
+            { regImage with
+                Sections =
+                    regImage.Sections
+                    |> List.mapi (fun i s -> if i = secIndex then { s with Bytes = flippedBytes } else s) }
+        match render "ELF" regPrepared flippedImage [] None None with
+        | Error flipErr ->
+            Assert.Equal("Runtime snapshot ELF source: Runtime snapshot ELF initializer bytes differ", flipErr)
+        | Ok _ -> failwith "Expected ELF array observation to reject flipped .rodata initializer byte"
+
+        // Single-fact negative on the same Linux_x86_64_Default target: withdrawing ONLY Region refuses with exact diagnostic
+        let _, noRegInput =
+            loadLinuxProject "RegionArrayNoRegion" """module RegionArrayNoRegion
+[<EntryPoint>]
+let main _ =
+    Console.write "ok"
+    let values = [| 7; 11 |]
+    values.[1]
+"""
+        prepare noRegInput |> good |> ignore
+        let noRegArrayPlan = BackEnd.LLVM.ArrayStorageArtifacts.prepare noRegInput |> good
+        Assert.NotEmpty(noRegArrayPlan.Arrays)
+        Assert.NotEmpty(BackEnd.LLVM.ArrayStorageArtifacts.objects noRegArrayPlan)
+        Assert.True((BackEnd.LLVM.EnvironmentArtifacts.prepareRegions noRegArrayPlan.Sites None None [] noRegInput |> good).IsNone)
+        let noRegOutDir = Path.Combine(regionDir, "out-neg")
+        Directory.CreateDirectory noRegOutDir |> ignore
+        let noRegExe = Path.Combine(noRegOutDir, "no-region-array")
+        match BackEnd.LLVM.Pipeline.backend.Compile noRegInput (context noRegExe) with
+        | Error reason ->
+            Assert.Equal("Native artifact publication refused: Immutable arrays require Windows or the admitted Linux region object observation", reason)
+        | Ok _ -> failwith "Non-region Linux immutable array acquired an unsupported ELF proof"
+        Assert.False(File.Exists noRegExe)
+    finally Directory.Delete(regionDir, true)
 
 [<Fact>]
 let ``runtime snapshot immutable ELF source keeps exact bytes and readonly residence`` () =
@@ -6786,33 +6899,336 @@ let main _ =
     | Error msg -> Assert.Contains("Unsupported required artifact typed memory operation", msg)
     | Ok _ -> failwith "Expected ArtifactProof.prepare to reject unwitnessed MemRefOp.Alloca"
 
-    // Negative control: CompanionCall borrowed extent is refused fail-closed in boundaryBufferRenderer
-    let boundary = revision.Emission.Boundary
-    let bvDeclId, bvDecl = boundary.BorrowedResultViewDeclarations |> Map.toList |> List.head
-    let callSiteId, bvUse = boundary.BorrowedResultViewUses |> Map.toList |> List.head
-    let compBvDecl =
-        { bvDecl with
-            Contract =
-                { bvDecl.Contract with
-                    Extent = BAREWire.Descriptors.BorrowedExtent.CompanionCall("get_len", [| 0 |]) } }
-    let compBvUse =
-        { bvUse with
-            CompanionCall = Some callSiteId
-            CompanionArguments = [ bvUse.Owner ] }
-    let compBoundary =
-        { boundary with
-            BorrowedResultViewDeclarations = Map.ofList [ bvDeclId, compBvDecl ]
-            BorrowedResultViewUses = Map.ofList [ callSiteId, compBvUse ] }
-    let compRev = { revision with Emission = { revision.Emission with Boundary = compBoundary } }
-    let compInput =
-        { input with
-            Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness compRev } }
-    match BackEnd.LLVM.Lowering.boundaryBufferRenderer target compInput bbCallOp with
-    | Error compErr ->
-        Assert.Contains("companion-call borrowed result view formation requires source-published placement", compErr)
-    | Ok _ -> failwith "Expected boundaryBufferRenderer to reject companion-call borrowed result view"
+    // Positive (with target-native bitcode evidence + .ll payload-offset fault injection),
+    // single-fault argument forgery, exact-reason placement-only negatives, and extent-bound negative
+    // on an otherwise valid checked CompanionCall using production Linux_x86_64_Default & BAREWire.Descriptors (Composer #200)
+    let compDir = temporary "companion-borrowed-reconcile"
+    try
+        let platformPath =
+            Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../../Fidelity.Platform/Environments/Linux/x86_64/Fidelity.Platform.CompilerSurface.fidproj"))
+        let compProjectDir = Path.Combine(compDir, "project")
+        Directory.CreateDirectory compProjectDir |> ignore
+        let companionProgramSource = """module CompanionBorrowedFixture
+open BAREWire.Descriptors
 
-    // Negative control: corrupting the settled union layout in Numeric.Layouts is refused fail-closed in boundaryBufferRenderer
+[<FidelityExtern("c", "get_col_bytes")>]
+let get_col_bytes (buf: string) (n: int) : int = NativeDefault.zeroed ()
+
+let get_col_bytesDescriptor: Expr<FunctionDescriptor> =
+    <@
+        { CName = "get_col_bytes"
+          Parameters =
+            [| { Name = "buf"; Type = Pointer 64; PassBy = Value }
+               { Name = "n"; Type = Integer(Signed, 64); PassBy = Value } |]
+          ReturnType = Integer(Signed, 32)
+          CallingConvention = CDecl
+          OwnershipTransfer = Undeclared }
+    @>
+
+let get_col_bytesReadOnly0: Expr<ReadOnlyBufferDescriptor> =
+    <@
+        { Binding = "CompanionBorrowedFixture.get_col_bytes"
+          Parameter = 0
+          Extent = ExplicitCount 1
+          Content = Utf8Text
+          Retention = DuringCall
+          Hypothesis = { Identity = "fixture.companion.bytes.ro0"; Version = "v1"; Source = "companion-borrowed.clef" } }
+    @>
+
+let get_col_bytesRange: Expr<ResultRangeDescriptor> =
+    <@
+        { Binding = "CompanionBorrowedFixture.get_col_bytes"
+          Role = ResultRole.ReturnValue
+          Hypothesis = { Identity = "fixture.companion.bytes"; Version = "v1"; Source = "companion-borrowed.clef" }
+          Lower = Constant 0
+          Upper = Constant 65536 }
+    @>
+
+[<FidelityExtern("c", "get_col_text")>]
+let get_col_text (buf: string) (n: int) : option<ReadOnlyView<int>> = NativeDefault.zeroed ()
+
+let get_col_textDescriptor: Expr<FunctionDescriptor> =
+    <@
+        { CName = "get_col_text"
+          Parameters =
+            [| { Name = "buf"; Type = Pointer 64; PassBy = Value }
+               { Name = "n"; Type = Integer(Signed, 64); PassBy = Value } |]
+          ReturnType = Pointer 64
+          CallingConvention = CDecl
+          OwnershipTransfer = Borrowed }
+    @>
+
+let get_col_textReadOnly0: Expr<ReadOnlyBufferDescriptor> =
+    <@
+        { Binding = "CompanionBorrowedFixture.get_col_text"
+          Parameter = 0
+          Extent = ExplicitCount 1
+          Content = Utf8Text
+          Retention = DuringCall
+          Hypothesis = { Identity = "fixture.companion.text.ro0"; Version = "v1"; Source = "companion-borrowed.clef" } }
+    @>
+
+[<FidelityExtern("c", "step_owner_c")>]
+let step_owner (buf: string) (n: int) : int = NativeDefault.zeroed ()
+
+let step_ownerDescriptor: Expr<FunctionDescriptor> =
+    <@
+        { CName = "step_owner_c"
+          Parameters =
+            [| { Name = "buf"; Type = Pointer 64; PassBy = Value }
+               { Name = "n"; Type = Integer(Signed, 64); PassBy = Value } |]
+          ReturnType = Integer(Signed, 64)
+          CallingConvention = CDecl
+          OwnershipTransfer = Undeclared }
+    @>
+
+let step_ownerReadOnly0: Expr<ReadOnlyBufferDescriptor> =
+    <@
+        { Binding = "CompanionBorrowedFixture.step_owner"
+          Parameter = 0
+          Extent = ExplicitCount 1
+          Content = Utf8Text
+          Retention = DuringCall
+          Hypothesis = { Identity = "fixture.companion.step.ro0"; Version = "v1"; Source = "companion-borrowed.clef" } }
+    @>
+
+let get_col_textBorrowedView: Expr<BorrowedResultViewDescriptor> =
+    <@
+        { Binding = "CompanionBorrowedFixture.get_col_text"
+          Owner = 1
+          Content = RawBytes
+          Extent = CompanionCall("CompanionBorrowedFixture.get_col_bytes", [| 0; 1 |])
+          InvalidatedBy = [| OwnerCall { Binding = "CompanionBorrowedFixture.step_owner"; Parameter = 1 } |]
+          Hypothesis = { Identity = "fixture.companion.borrowed"; Version = "v1"; Source = "companion-borrowed.clef" } }
+    @>
+
+[<EntryPoint>]
+let main _ =
+    let region = Region.create 1
+    let slot = Region.alloc<int> region 1
+    slot.[0] <- 1
+    let buf = "hello"
+    let n = 5
+    let view = get_col_text buf n
+    let count = get_col_bytes buf n
+    let matched =
+        match view with
+        | None -> 0
+        | Some bytes -> if count > 0 && ReadOnlyView.get bytes 0 = 65 then 1 else 0
+    let _ = step_owner buf n
+    Region.release region
+    matched
+"""
+        File.WriteAllText(Path.Combine(compProjectDir, "CompanionBorrowedFixture.clef"), companionProgramSource)
+        let compFidproj = Path.Combine(compProjectDir, "CompanionBorrowedFixture.fidproj")
+        File.WriteAllText(
+            compFidproj,
+            "[package]\nname = \"CompanionBorrowedFixture\"\nversion = \"0.1.0\"\n[compilation]\ntarget = \"cpu\"\nmemory_model = \"standard\"\n[dependencies]\n"
+            + sprintf "platform = { path = \"%s\" }\n" (platformPath.Replace('\\', '/'))
+            + "[build]\nsources = [\"CompanionBorrowedFixture.clef\"]\noutput = \"companion_borrowed\"\noutput_kind = \"console\"\n")
+        let compCheckedProject =
+            Clef.Compiler.CheckExecution.synchronized (fun () -> FrontEnd.ProjectLoader.load compFidproj |> good)
+        let compErrors =
+            compCheckedProject.CheckResult.Diagnostics
+            |> List.filter (fun d ->
+                Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity d =
+                    Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
+        Assert.True(compErrors.IsEmpty, compErrors |> List.map (fun d -> d.Code + ": " + d.Message) |> String.concat "; ")
+        let compInput = witness compCheckedProject.CheckResult.Graph
+        let compCatalog = compInput.Catalog.Value
+        let compRevision = Alex.Correspondence.graph compCatalog.Scope
+        Assert.Empty(Fidelity.PSG.Integrity.check compRevision)
+        BackEnd.LLVM.BoundaryAdmission.validate compInput target |> good
+        BackEnd.LLVM.ArtifactProof.prepare compInput |> good |> ignore
+        let compPlan = BackEnd.LLVM.EnvironmentArtifacts.prepareBoundaryBuffers compInput |> good |> Option.get
+
+        // Exact participant, extent, invalidation frontier, and scope claim evidence
+        let compBorrowedSite, compBvUse = compRevision.Emission.Boundary.BorrowedResultViewUses |> Map.toList |> Assert.Single
+        let compExtentSite = compBvUse.CompanionCall |> Option.get
+        Assert.NotEqual(compBorrowedSite, compExtentSite)
+        let compBorrowedBoundaryCall = compRevision.Emission.Boundary.Calls[compBorrowedSite]
+        let compExtentBoundaryCall = compRevision.Emission.Boundary.Calls[compExtentSite]
+        Assert.Equal<Fidelity.PSG.NodeId list>(compExtentBoundaryCall.Arguments |> List.map _.Actual, compBvUse.CompanionArguments)
+        let resolveBinding (id: Fidelity.PSG.NodeId) =
+            match compRevision.Nodes[id].Kind with
+            | Fidelity.PSG.SemanticKind.VarRef(_, Some defId) -> defId
+            | _ -> id
+        Assert.Equal<Fidelity.PSG.NodeId list>(
+            compBorrowedBoundaryCall.Arguments |> List.map (fun a -> resolveBinding a.Actual),
+            compBvUse.CompanionArguments |> List.map resolveBinding)
+        let compReadSite =
+            compBvUse.Reads
+            |> List.filter (fun site ->
+                match compRevision.Emission.Memory.Operations.TryFind site with
+                | Some(Fidelity.PSG.MemoryWitnessOperation.ArrayAccess access) -> access.Value.IsNone
+                | _ -> false)
+            |> Assert.Single
+        let compStepSite =
+            compRevision.Emission.Boundary.Calls
+            |> Map.toList
+            |> List.pick (fun (site, call) ->
+                if compRevision.Emission.Boundary.Imports[call.Import].Symbol = "step_owner_c" then Some site else None)
+        Assert.Equal<Fidelity.PSG.NodeId list>([ compStepSite ], compBvUse.Invalidations)
+        let compScopeOb = compRevision.CurrentClaims[compBvUse.ScopeProof]
+        Assert.True((BackEnd.LLVM.EnvironmentArtifacts.boundaryBufferClaims compPlan).ContainsKey compScopeOb.Id)
+        Assert.NotEmpty(BackEnd.LLVM.EnvironmentArtifacts.boundaryBufferMemory compPlan)
+
+        let compAllOps = compInput.Operations |> List.collect collectOps
+        let compBorrowedCallOp =
+            compAllOps
+            |> List.find (function MLIROp.BoundaryBufferCall(site, _, _, _, _) -> site = compBorrowedSite | _ -> false)
+        let compExtentCallOp =
+            compAllOps
+            |> List.find (function MLIROp.BoundaryBufferCall(site, _, _, _, _) -> site = compExtentSite | _ -> false)
+
+        // Positive control (MLIR rendering): borrowed call emits foreign ptr call only; companion call forms the bounded option view with settled offset/alignment
+        let renderedCompBorrowed = BackEnd.LLVM.Lowering.boundaryBufferRenderer target compInput compBorrowedCallOp |> good
+        Assert.Contains("llvm.call @get_col_text", renderedCompBorrowed)
+        Assert.DoesNotContain("scf.while", renderedCompBorrowed)
+        let renderedCompExtent = BackEnd.LLVM.Lowering.boundaryBufferRenderer target compInput compExtentCallOp |> good
+        Assert.Contains("llvm.call @get_col_bytes", renderedCompExtent)
+        Assert.Contains("arith.extsi", renderedCompExtent)
+        let compPrefix = sprintf "%%__clef_borrowed_%d" (Fixtures.psgValue compBorrowedSite)
+        Assert.Contains("memref.alloca() {alignment = 8 : i64}", renderedCompExtent)
+        Assert.Contains(sprintf "%s_pay_off = arith.constant 8 : i64" compPrefix, renderedCompExtent)
+        Assert.Contains(sprintf "%s_pay_ptr = llvm.getelementptr %s_u_ptr[%s_pay_off] : (!llvm.ptr, i64) -> !llvm.ptr, i8" compPrefix compPrefix compPrefix, renderedCompExtent)
+        Assert.Contains("llvm.icmp \"ne\"", renderedCompExtent)
+        Assert.Contains("llvm.select", renderedCompExtent)
+        Assert.Contains("llvm.store", renderedCompExtent)
+
+        // Positive control (target-native LLVM bitcode through production RequirementRealization + renderTargetModule + lowerToLLVM + opt)
+        // + real .ll payload-offset fault-injection negative
+        let compRealized =
+            BackEnd.LLVM.IntrinsicWriteRealization.realize target compInput
+            |> Result.bind (BackEnd.LLVM.Lowering.realizeEntryStorage target)
+            |> Result.bind (BackEnd.LLVM.RequirementRealization.realize (BackEnd.LLVM.RequirementRealization.selectRuntime target "x86_64-unknown-linux-gnu"))
+            |> good
+        let compRenderedModule = BackEnd.LLVM.Lowering.renderTargetModule target compInput compRealized.Operations |> good
+        let compMlirPath = Path.Combine(compDir, "companion.mlir")
+        let compLlPath = Path.Combine(compDir, "companion.ll")
+        let compBcPath = Path.Combine(compDir, "companion.bc")
+        File.WriteAllText(compMlirPath, compRenderedModule)
+        BackEnd.LLVM.Lowering.lowerToLLVM compMlirPath compLlPath "x86_64-unknown-linux-gnu" (Some 64) |> good
+        let runOpt args =
+            let psi =
+                System.Diagnostics.ProcessStartInfo(
+                    "opt",
+                    String.concat " " args,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true)
+            use p = System.Diagnostics.Process.Start(psi)
+            let err = p.StandardError.ReadToEnd()
+            p.WaitForExit()
+            if p.ExitCode <> 0 then failwithf "opt failed (%d): %s" p.ExitCode err
+        runOpt [ "-mtriple=x86_64-unknown-linux-gnu"; "-passes=no-op-module"; compLlPath; "-o"; compBcPath ]
+        let compEvidence = BackEnd.LLVM.EnvironmentArtifacts.verifyBoundaryBufferBitcode compBcPath compPlan |> good
+        let compCallEv =
+            compEvidence.Calls
+            |> Array.filter (fun c -> c.Symbol = "get_col_text")
+            |> Assert.Single
+        Assert.Equal(Some compScopeOb.Id, compCallEv.BorrowedResultView)
+        Assert.Equal(Some (Fixtures.psgValue compExtentSite), compCallEv.CompanionExtentCall)
+        let compObservedReadSite, _ = Assert.Single compCallEv.CompanionReads
+        Assert.Equal(Fixtures.psgValue compReadSite, compObservedReadSite)
+
+        // Fault-injection negative on lowered LLVM IR: shifting ONLY the borrowed option payload-store GEP from 8 to 16 is refused by verifyBoundaryBufferBitcode
+        let compLlText = File.ReadAllText(compLlPath)
+        let payloadStoreMatch =
+            System.Text.RegularExpressions.Regex.Match(
+                compLlText,
+                @"store \{ ptr, ptr, i64, \[1 x i64\], \[1 x i64\] \} [^,]+, ptr (%[A-Za-z0-9_.]+)")
+        Assert.True(payloadStoreMatch.Success, "Expected lowered LLVM IR to contain borrowed view descriptor store")
+        let payloadPtrSsa = payloadStoreMatch.Groups[1].Value
+        let mutatedCompLlText =
+            System.Text.RegularExpressions.Regex.Replace(
+                compLlText,
+                System.Text.RegularExpressions.Regex.Escape(payloadPtrSsa)
+                + @"(\s*=\s*getelementptr(?:\s+[a-z]+)*\s+i8,\s*ptr\s+%[A-Za-z0-9_.]+,\s*i(?:32|64)\s+)8\b",
+                payloadPtrSsa + "${1}16")
+        Assert.NotEqual<string>(compLlText, mutatedCompLlText)
+        let badCompLlPath = Path.Combine(compDir, "companion-bad-offset.ll")
+        let badCompBcPath = Path.Combine(compDir, "companion-bad-offset.bc")
+        File.WriteAllText(badCompLlPath, mutatedCompLlText)
+        runOpt [ "-mtriple=x86_64-unknown-linux-gnu"; "-passes=no-op-module"; badCompLlPath; "-o"; badCompBcPath ]
+        match BackEnd.LLVM.EnvironmentArtifacts.verifyBoundaryBufferBitcode badCompBcPath compPlan with
+        | Error offsetErr ->
+            Assert.Equal("Boundary buffer lowered correspondence: Borrowed view changed its exact source-selected payload offset.", offsetErr)
+        | Ok _ -> failwith "Expected verifyBoundaryBufferBitcode to reject companion view with mutated payload offset"
+
+        // Single-fault companion forgery on the valid checked companion: reversing ONLY CompanionArguments fails Types.fs:1025
+        let compBadArgsBoundary =
+            { compRevision.Emission.Boundary with
+                BorrowedResultViewUses =
+                    compRevision.Emission.Boundary.BorrowedResultViewUses.Add(
+                        compBorrowedSite,
+                        { compBvUse with CompanionArguments = List.rev compBvUse.CompanionArguments }) }
+        let compBadArgsRev = { compRevision with Emission = { compRevision.Emission with Boundary = compBadArgsBoundary } }
+        let compBadArgsInput =
+            { compInput with
+                Catalog = Some { compCatalog with Scope = Alex.Correspondence.beginWholeGraphWitness compBadArgsRev } }
+        match BackEnd.LLVM.Lowering.boundaryBufferRenderer target compBadArgsInput compBorrowedCallOp with
+        | Error argsErr ->
+            Assert.Equal(
+                sprintf "LLVM boundary buffer realization: Borrowed result view at boundary call %d lacks its exact non-owning declaration, invalidation frontier, or scope claim." (Fixtures.psgValue compBorrowedSite),
+                argsErr)
+        | Ok _ -> failwith "Expected boundaryBufferRenderer to reject companion view with reversed companion arguments"
+
+        // Exact-reason placement-only negative (1): corrupt ONLY the owning union layout to a single-case union
+        let compBorrowedTypeId = compRevision.Emission.Numeric.SourceTypes[compBorrowedSite]
+        let assertPlacementRefusal (badLayout: Fidelity.PSG.SettledLayout) label =
+            let compBadLayouts = compRevision.Emission.Numeric.Layouts.Add(compBorrowedTypeId, badLayout)
+            let compBadPlacementRev =
+                { compRevision with
+                    Emission =
+                        { compRevision.Emission with
+                            Numeric = { compRevision.Emission.Numeric with Layouts = compBadLayouts } } }
+            let compBadPlacementInput =
+                { compInput with
+                    Catalog = Some { compCatalog with Scope = Alex.Correspondence.beginWholeGraphWitness compBadPlacementRev } }
+            match BackEnd.LLVM.Lowering.boundaryBufferRenderer target compBadPlacementInput compExtentCallOp with
+            | Error placementErr ->
+                Assert.Equal("LLVM borrowed option storage: the static option carrier lacks its settled two-case union layout", placementErr)
+            | Ok _ -> failwithf "Expected boundaryBufferRenderer to reject companion view with %s" label
+            match BackEnd.LLVM.EnvironmentArtifacts.prepareBoundaryBuffers compBadPlacementInput with
+            | Error prepPlacementErr ->
+                Assert.Equal(
+                    "LLVM borrowed option storage: the static option carrier lacks its settled two-case union layout",
+                    prepPlacementErr)
+            | Ok _ -> failwithf "Expected prepareBoundaryBuffers to reject companion view with %s" label
+        assertPlacementRefusal
+            (Fidelity.PSG.SettledLayout.Union([ ("None", None) ], Some 8, Some 48, Some 8))
+            "single-case union layout"
+        // Exact-reason placement-only negative (2): well-formed two-case union layout whose payload offset disagrees with the published occurrence representation
+        assertPlacementRefusal
+            (Fidelity.PSG.SettledLayout.Union([ ("None", None); ("Some", Some(Fidelity.PSG.SettledSlot.Pointer 5)) ], Some 16, Some 48, Some 8))
+            "mismatched two-case union payload offset"
+
+        // Exact-reason extent-bound negative on the valid checked companion: withdrawing ONLY ResultHypotheses fails companionExtentClaims
+        let compNoHypRev =
+            { compRevision with
+                Emission =
+                    { compRevision.Emission with
+                        Boundary = { compRevision.Emission.Boundary with ResultHypotheses = [] } } }
+        let compNoHypInput =
+            { compInput with
+                Catalog = Some { compCatalog with Scope = Alex.Correspondence.beginWholeGraphWitness compNoHypRev } }
+        match BackEnd.LLVM.Lowering.boundaryBufferRenderer target compNoHypInput compExtentCallOp with
+        | Error hypErr ->
+            Assert.Equal("LLVM companion extent: the current source result hypothesis is absent", hypErr)
+        | Ok _ -> failwith "Expected boundaryBufferRenderer to reject companion view lacking its source result hypothesis"
+        match BackEnd.LLVM.EnvironmentArtifacts.prepareBoundaryBuffers compNoHypInput with
+        | Error prepHypErr ->
+            Assert.Equal(
+                "LLVM companion extent: the current source result hypothesis is absent",
+                prepHypErr)
+        | Ok _ -> failwith "Expected prepareBoundaryBuffers to reject companion view lacking its source result hypothesis"
+    finally
+        if Directory.Exists(compDir) then Directory.Delete(compDir, true)
+
+    // Negative control: corrupting the settled union layout in Numeric.Layouts on the Schema 53 NulTerminated fixture is refused fail-closed in boundaryBufferRenderer
+    let boundary = revision.Emission.Boundary
+    let callSiteId, bvUse = boundary.BorrowedResultViewUses |> Map.toList |> List.head
     let siteTypeId = revision.Emission.Numeric.SourceTypes[callSiteId]
     let badLayouts = revision.Emission.Numeric.Layouts.Add(siteTypeId, Fidelity.PSG.SettledLayout.Union([ ("None", None) ], Some 8, Some 48, Some 8))
     let badLayoutRev =
@@ -6825,7 +7241,7 @@ let main _ =
             Catalog = Some { catalog with Scope = Alex.Correspondence.beginWholeGraphWitness badLayoutRev } }
     match BackEnd.LLVM.Lowering.boundaryBufferRenderer target badLayoutInput bbCallOp with
     | Error layoutErr ->
-        Assert.Contains("borrowed result view static option union carrier lacks a settled two-case union layout", layoutErr)
+        Assert.Equal("LLVM borrowed option storage: the static option carrier lacks its settled two-case union layout", layoutErr)
     | Ok _ -> failwith "Expected boundaryBufferRenderer to reject corrupted union layout"
 
     // Negative control: withdrawing the borrowed result view's ScopeProof from CurrentClaims causes prepareBoundaryBuffers to fail
