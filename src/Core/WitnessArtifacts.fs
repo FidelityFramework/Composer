@@ -47,15 +47,18 @@ let private contentHash = function
     | Available text -> Some(hash text)
     | NeedsTargetRealization -> None
 
+let internal solverObligations (obligations: ObligationInfo list) =
+    obligations |> List.filter (fun ob -> ob.Body <> ObligationBody.OmittedNulSentinel)
+
 let private expectedOutcomes obligations =
-    obligations |> List.map (fun (ob: ObligationInfo) -> { Anchor = ob.Id; Source = ob.Source; Verdict = "unsat" })
+    solverObligations obligations |> List.map (fun ob -> { Anchor = ob.Id; Source = ob.Source; Verdict = "unsat" })
 
 /// One physical query census for both dispatch and artifact readiness.
 let validateQuery (obligations: ObligationInfo list) (query: string) =
     let withoutComments = Regex.Replace(query, @";[^\r\n]*", "")
-    let pending, ready = obligations |> List.partition (fun ob -> match ob.Body with ObligationBody.Pending _ -> true | _ -> false)
+    let ready, nondispatched = obligations |> List.partition (fun ob -> ObligationBody.hasSolverScope ob.Body)
     let pendingInQuery =
-        pending |> List.tryFind (fun ob ->
+        nondispatched |> List.tryFind (fun ob ->
             Regex.IsMatch(withoutComments, @"(?<![^\s()])(?:\|" + Regex.Escape ob.Id + @"\||" + Regex.Escape ob.Id + @")(?=\s|\)|$)"))
     let checks = Regex.Matches(withoutComments, @"\(\s*check-sat\s*\)").Count
     let matches =
@@ -63,7 +66,10 @@ let validateQuery (obligations: ObligationInfo list) (query: string) =
             let symbol = Regex.Escape ob.Id
             ob, Regex.Matches(withoutComments, @"\(\s*declare-(?:fun|const)\s+(?:\|" + symbol + @"\||" + symbol + @")(?=\s|\))"))
     match pendingInQuery, matches |> List.tryFind (fun (_, found) -> found.Count <> 1) with
-    | Some ob, _ -> Error (sprintf "Pending obligation '%s' (%s) occurs in the solver query" ob.Id ob.Source)
+    | Some ob, _ ->
+        let disposition =
+            match ob.Body with ObligationBody.OmittedNulSentinel -> "Omitted sentinel" | _ -> "Pending obligation"
+        Error (sprintf "%s '%s' (%s) occurs in the solver query" disposition ob.Id ob.Source)
     | _, Some(ob, _) -> Error (sprintf "Proof query does not retain exactly one declaration of obligation '%s' (%s)" ob.Id ob.Source)
     | _ when checks <> ready.Length ->
         let anchors = ready |> List.map (fun ob -> sprintf "'%s' (%s)" ob.Id ob.Source) |> String.concat ", "
@@ -77,15 +83,39 @@ let validateQuery (obligations: ObligationInfo list) (query: string) =
 /// Constrains groups even though it contributes no solver query.
 let validateSourceCensus (revision: Revision) =
     let pending = function ObligationBody.Pending _ -> true | _ -> false
+    let obsolete = function ObligationBody.NulSentinel _ -> true | _ -> false
+    let sentinel = function
+        | ObligationBody.MaterializedNulSentinel _ | ObligationBody.OmittedNulSentinel -> true
+        | _ -> false
     let required = revision.Obligations |> List.filter (fun ob -> pending ob.Body)
     let current = revision.CurrentClaims |> Map.toList |> List.filter (fun (_, ob) -> pending ob.Body)
-    if (required |> List.sortBy _.Id) <> (current |> List.map snd |> List.sortBy _.Id) then
+    let legacy = revision.Obligations @ (revision.CurrentClaims.Values |> Seq.toList) |> List.tryFind (fun ob -> obsolete ob.Body)
+    if legacy.IsSome then
+        let obligation = legacy.Value
+        Error (sprintf "Literal sentinel '%s' (%s) lacks a checked storage entry and offset" obligation.Id obligation.Source)
+    elif (required |> List.sortBy _.Id) <> (current |> List.map snd |> List.sortBy _.Id) then
         Error "Pending obligation ledger differs from the exact current required claims"
     else
-        let sourceIncidence = if current.IsEmpty then [] else Integrity.check revision
+        let sentinelRequired = revision.Obligations |> List.filter (fun ob -> sentinel ob.Body)
+        let sentinelClaims = revision.CurrentClaims.Values |> Seq.filter (fun ob -> sentinel ob.Body) |> Seq.toList
+        let sourceIncidence =
+            if not current.IsEmpty then Integrity.check revision
+            elif not sentinelClaims.IsEmpty then Integrity.stored revision
+            else []
         match sourceIncidence with
+        | [] when (sentinelRequired |> List.sortBy _.Id) <> (sentinelClaims |> List.sortBy _.Id) ->
+            Error "Literal sentinel ledger differs from the exact current required claims"
         | [] -> validateQuery revision.Obligations revision.ObligationQuery
-        | violations -> Error ("Pending obligation source incidence: " + Integrity.describe violations)
+        | violations ->
+            let owner = if current.IsEmpty then "Literal sentinel" else "Pending obligation"
+            let sentinelSource =
+                violations |> List.tryPick (fun violation ->
+                    if violation.Part <> "CurrentClaims.LiteralSentinel" then None
+                    else
+                        violation.Node |> Option.bind revision.CurrentClaims.TryFind
+                        |> Option.map (fun obligation -> sprintf "'%s' (%s): " obligation.Id obligation.Source))
+                |> Option.defaultValue ""
+            Error (owner + " source incidence: " + sentinelSource + Integrity.describe violations)
 
 let private pendingReadiness (revision: Revision) =
     match revision.Obligations |> List.tryFind (fun ob -> match ob.Body with ObligationBody.Pending _ -> true | _ -> false) with
@@ -94,7 +124,11 @@ let private pendingReadiness (revision: Revision) =
 
 let validateSourceReadiness (revision: Revision) =
     if revision.Obligations @ (revision.CurrentClaims.Values |> Seq.toList)
-       |> List.exists (fun ob -> match ob.Body with ObligationBody.Pending _ -> true | _ -> false) then
+       |> List.exists (fun ob ->
+           match ob.Body with
+           | ObligationBody.Pending _ | ObligationBody.NulSentinel _
+           | ObligationBody.MaterializedNulSentinel _ | ObligationBody.OmittedNulSentinel -> true
+           | _ -> false) then
         validateSourceCensus revision |> Result.bind (fun () -> pendingReadiness revision)
     else Ok ()
 
@@ -142,6 +176,7 @@ let conditionalPremisesWithOverride (overrideProjection: ObligationInfo -> Resou
                 | [query] -> Ok [query]
                 | _ -> Error (sprintf "%s obligation '%s' lacks its satisfiable-domain probe" kindLabel obligation.Id))
         match overrideProjection obligation, obligation.Body with
+        | _, ObligationBody.OmittedNulSentinel -> Ok []
         | None, ObligationBody.ForeignResultCoverage model ->
             ForeignResultCoverage.ofModel model
             |> Result.map (ForeignResultCoverage.anchoredPremisesQuery obligation.Id >> List.singleton)
@@ -179,6 +214,9 @@ let conditionalPremisesWithOverride (overrideProjection: ObligationInfo -> Resou
             // BAREWire owns the FS9220-FS9223 law and its SAT(H) serialization.
             sharedBufferPlacementAnchor obligation placement
             |> Result.map (fun () -> [ BAREWire.Platform.Obligations.smtLibPremises placement ])
+        | None, ObligationBody.MaterializedNulSentinel (entry, offset, observedEntry, observedOffset, observedByte) ->
+            if obligation.Logic = "QF_BV" then Ok [ObligationBody.sentinelPremisesQuery obligation.Id (entry, offset, observedEntry, observedOffset, observedByte)]
+            else Error (sprintf "Literal sentinel '%s' requires the QF_BV fragment" obligation.Id)
         | None, _ -> Ok []
         |> Result.map (List.map (fun query -> obligation, query))
     obligations
@@ -201,6 +239,7 @@ let conditionalNonVacuityClausesWithOverride (overrideProjection: ObligationInfo
                 ResourceProof.anchoredNonVacuityQueries obligation.Id projection
                 |> List.map (fun (clauseIndex, clauseText, query) -> obligation, clauseIndex, clauseText, missing, query))
         match overrideProjection obligation, obligation.Body with
+        | _, ObligationBody.OmittedNulSentinel -> Ok []
         | None, ObligationBody.ForeignResultCoverage model ->
             ForeignResultCoverage.ofModel model
             |> Result.map (fun projection ->
@@ -219,6 +258,15 @@ let conditionalNonVacuityClausesWithOverride (overrideProjection: ObligationInfo
         | None, ObligationBody.SharedBufferPlacementObligation placement ->
             sharedBufferPlacementAnchor obligation placement
             |> Result.bind (fun () -> sharedBufferPlacementClauses obligation placement)
+        | None, ObligationBody.MaterializedNulSentinel (entry, offset, observedEntry, observedOffset, observedByte) ->
+            if obligation.Logic = "QF_BV" then
+                let observation = entry, offset, observedEntry, observedOffset, observedByte
+                // Canonical clause probes for receipt correspondence. Structural
+                // participant relevance is checked on the actual parsed emitted
+                // SMT clauses in Core.ProofDispatch.sentinelProbes (PSG and MLIR).
+                Ok (ObligationBody.sentinelClauseQueries obligation.Id observation
+                    |> List.map (fun (index, clause, query) -> obligation, index, clause, [], query))
+            else Error (sprintf "Literal sentinel '%s' requires the QF_BV fragment" obligation.Id)
         | None, _ -> Ok []
     obligations
     |> List.fold (fun state obligation ->
@@ -315,8 +363,30 @@ let private validateDischargedProof scope (proof: ProofEnvelope) =
 
     let mlirFailure =
         proof.Mlir |> Option.bind (fun receipt ->
+            let planned =
+                current |> List.collect (fun obligation ->
+                    match obligation.Body with
+                    | ObligationBody.MaterializedNulSentinel (entry, offset, observedEntry, observedOffset, observed) ->
+                        let observation = entry, offset, observedEntry, observedOffset, observed
+                        (obligation, "mlir-premises", ObligationBody.sentinelPremisesQuery obligation.Id observation) ::
+                        (ObligationBody.sentinelClauseQueries obligation.Id observation
+                         |> List.map (fun (_, _, check) -> obligation, "mlir-nonvacuity", check))
+                    | _ -> [])
+            let probesAgree =
+                planned.Length = receipt.Probes.Length &&
+                List.forall2 (fun ((obligation: ObligationInfo), stage, expectedQuery) (check, evidence: ProofStageEvidence) ->
+                    check = expectedQuery &&
+                    evidence.Invocation = receipt.Evidence.Invocation &&
+                    evidence.Stage = stage &&
+                    evidence.InputSha256 = hash receipt.Query &&
+                    evidence.QuerySha256 = hash check &&
+                    evidence.Tools = (receipt.Evidence.Tools |> List.tryLast |> Option.toList) &&
+                    evidence.Outcomes = [{Anchor = obligation.Id; Source = obligation.Source; Verdict = "sat"}])
+                    planned receipt.Probes
             if not (sameScope scope receipt.Scope) || receipt.Operations <> proof.Operations || receipt.Text <> proof.Text then
                 Some "MLIR discharge belongs to different witnessed operations or scope"
+            elif not probesAgree then
+                Some "MLIR literal sentinel lacks exact premise or clause evidence for this export"
             else
                 match proof.Source with
                 | Some source when sameSourceProofReceipt source receipt.Source

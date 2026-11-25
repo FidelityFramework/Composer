@@ -122,15 +122,28 @@ let private compile formal = compileText (source formal)
 
 let private anchors (element: JsonValue) = (element |> J.asArray) |> Seq.map (fun row -> (row |> J.asText)) |> Set.ofSeq
 
-/// Both solver stages returned `unsat` for every obligation of the revision.
+/// Both solver stages returned `unsat` for every solver-dispatched obligation
+/// of the revision (excluding `OmittedNulSentinel`, which has no solver scope).
 let private discharged (compiled: Compiled) (root: JsonValue) =
-    let expected = compiled.Revision.Obligations |> List.map _.Id |> Set.ofList
+    let allObligations = compiled.Revision.Obligations |> List.map _.Id |> Set.ofList
+    let solverExpected = Core.WitnessArtifacts.solverObligations compiled.Revision.Obligations
+    let solverExpectedIds = solverExpected |> List.map _.Id |> Set.ofList
     for stage in ["SourceEvidence"; "MlirEvidence"] do
         let outcomes = (root |> J.field stage |> J.field "Outcomes" |> J.asArray) |> Seq.toList
-        Assert.Equal(compiled.Revision.Obligations.Length, outcomes.Length)
-        Assert.Equal<Set<string>>(expected, outcomes |> List.map (fun row -> (row |> J.field "Anchor" |> J.asText)) |> Set.ofList)
+        Assert.Equal(solverExpected.Length, outcomes.Length)
+        Assert.Equal<Set<string>>(solverExpectedIds, outcomes |> List.map (fun row -> (row |> J.field "Anchor" |> J.asText)) |> Set.ofList)
         Assert.All(outcomes, fun row -> Assert.Equal("unsat", (row |> J.field "Verdict" |> J.asText)))
-    expected
+    allObligations
+
+let private stageOutcomeAnchors (root: JsonValue) (stage: string) =
+    (root |> J.field stage |> J.field "Outcomes" |> J.asArray)
+    |> List.map (fun row -> row |> J.field "Anchor" |> J.asText)
+    |> Set.ofList
+
+let private currentClaimByAnchor (compiled: Compiled) (anchor: string) =
+    compiled.Revision.CurrentClaims.Values
+    |> Seq.filter (fun info -> info.Id = anchor)
+    |> Assert.Single
 
 let private literalProofs = set ["storage_never_demanded"; "view_never_demanded"; "sentinel_never_demanded"]
 
@@ -164,6 +177,14 @@ let ``a literal no demanded position reads compiles links runs and its receipt s
     let root = receipt
     let obligations = discharged compiled root
     Assert.True(Set.isSubset literalProofs obligations)
+    let omittedClaim = currentClaimByAnchor compiled "sentinel_never_demanded"
+    Assert.Equal(Fidelity.PSG.ObligationBody.OmittedNulSentinel, omittedClaim.Body)
+    let keptClaim = currentClaimByAnchor compiled "sentinel_kept"
+    Assert.True(match keptClaim.Body with Fidelity.PSG.ObligationBody.MaterializedNulSentinel _ -> true | _ -> false)
+    for stage in ["SourceEvidence"; "MlirEvidence"] do
+        let stageAnchors = stageOutcomeAnchors root stage
+        Assert.DoesNotContain("sentinel_never_demanded", stageAnchors)
+        Assert.Contains("sentinel_kept", stageAnchors)
     let claimed = (root |> J.field "Claims" |> J.asArray) |> Seq.map (fun row -> (row |> J.field "Anchor" |> J.asText)) |> Set.ofSeq
     Assert.Empty(Set.intersect claimed literalProofs)
     let never = literal compiled.Graph "never demanded"
@@ -195,6 +216,10 @@ let ``the same literal demanded compiles links runs and its proofs are claims of
     let receipt = J.parse compiled.Receipt
     let root = receipt
     let obligations = discharged compiled root
+    let demandedClaim = currentClaimByAnchor compiled "sentinel_never_demanded"
+    Assert.True(match demandedClaim.Body with Fidelity.PSG.ObligationBody.MaterializedNulSentinel _ -> true | _ -> false)
+    for stage in ["SourceEvidence"; "MlirEvidence"] do
+        Assert.Contains("sentinel_never_demanded", stageOutcomeAnchors root stage)
     let claimed = (root |> J.field "Claims" |> J.asArray) |> Seq.map (fun row -> (row |> J.field "Anchor" |> J.asText)) |> Set.ofSeq
     Assert.True(Set.isSubset literalProofs claimed)
     // Every obligation is a claim or a solver-only anchor.
@@ -210,6 +235,10 @@ let ``a text written by a demanded call and inside an omitted actual runs and it
     let receipt = J.parse compiled.Receipt
     let root = receipt
     let obligations = discharged compiled root
+    let bothClaim = currentClaimByAnchor compiled "sentinel_both"
+    Assert.True(match bothClaim.Body with Fidelity.PSG.ObligationBody.MaterializedNulSentinel _ -> true | _ -> false)
+    for stage in ["SourceEvidence"; "MlirEvidence"] do
+        Assert.Contains("sentinel_both", stageOutcomeAnchors root stage)
     let occurrences =
         compiled.Graph.Nodes.Values |> Seq.filter (fun node -> node.IsReachable && node.Kind = SemanticKind.Literal(NativeLiteral.String "both"))
         |> Seq.map _.Id |> Seq.toList

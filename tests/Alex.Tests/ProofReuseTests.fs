@@ -68,6 +68,441 @@ let private revision directory text =
         Clef.Compiler.Project.ProjectChecker.publish checkedProject |> good)
 
 [<Fact>]
+let ``literal sentinel refuses a different zero byte and a vacuous emitted clause`` () =
+    let directory = root ()
+    try
+        let source =
+            "module SentinelControls\n\n[<EntryPoint>]\nlet main _ =\n"
+            + "    Console.writeln \"first\"\n    Console.writeln \"second\"\n    0\n"
+        let checkedRevision = revision (Path.Combine(directory, "project")) source
+        let claim anchor = checkedRevision.Obligations |> List.find (fun obligation -> obligation.Id = anchor)
+        let first = claim "sentinel_first"
+        let second = claim "sentinel_second"
+        let replaceBody body =
+            let replace (obligation: Fidelity.PSG.ObligationInfo) =
+                if obligation.Id = first.Id then { obligation with Body = body } else obligation
+            { checkedRevision with
+                Obligations = List.map replace checkedRevision.Obligations
+                CurrentClaims = checkedRevision.CurrentClaims |> Map.map (fun _ -> replace) }
+        let refusal changed (expected: string) =
+            match Core.ProofDispatch.dischargeSource changed None with
+            | Error reason ->
+                Assert.Contains(first.Id, reason)
+                Assert.Contains(first.Source, reason)
+                Assert.Contains(expected, reason)
+            | Ok _ -> failwithf "Expected sentinel refusal containing '%s'" expected
+        let positive = Core.ProofDispatch.dischargeSource checkedRevision None |> good
+        Assert.Contains(positive.Evidence.Outcomes, fun outcome -> outcome.Anchor = first.Id && outcome.Verdict = "unsat")
+        refusal (replaceBody second.Body) "The named pool entry differs from the materialized literal occurrences."
+        let entry, offset, observedEntry, observedOffset, observed =
+            match first.Body with
+            | Fidelity.PSG.ObligationBody.MaterializedNulSentinel (entry, offset, observedEntry, observedOffset, observed) ->
+                entry, offset, observedEntry, observedOffset, observed
+            | _ -> failwith "The first reached literal has no materialized sentinel."
+        refusal (replaceBody (Fidelity.PSG.ObligationBody.MaterializedNulSentinel (entry, offset + 1, observedEntry, observedOffset, observed)))
+            "The claimed offset does not name the terminator of the checked pool entry."
+        refusal (replaceBody (Fidelity.PSG.ObligationBody.NulSentinel 0))
+            (sprintf "Literal sentinel '%s' (%s) lacks a checked storage entry and offset" first.Id first.Source)
+        let pool = Option.get checkedRevision.StaticStringPool
+        let position = pool.Entries[observedEntry].Offset + observedOffset
+        let bytes = pool.Bytes |> List.mapi (fun index value -> if index = position then 0x41uy else value)
+        let changedPool = Some { pool with Bytes = bytes }
+        refusal { checkedRevision with StaticStringPool = changedPool }
+            "The claimed byte differs from the byte at the checked terminator offset."
+        let _, originalPremises, clauses = Fidelity.PSG.ObligationBody.sentinelTerms first.Id (entry, offset, observedEntry, observedOffset, observed)
+        let _, changedPremises, _ = Fidelity.PSG.ObligationBody.sentinelTerms first.Id (entry, offset, observedEntry, observedOffset, 0x41uy)
+        let nonzeroQuery = checkedRevision.ObligationQuery.Replace(List.last originalPremises, List.last changedPremises, StringComparison.Ordinal)
+        Assert.NotEqual<string>(checkedRevision.ObligationQuery, nonzeroQuery)
+        let nonzero = replaceBody (Fidelity.PSG.ObligationBody.MaterializedNulSentinel (entry, offset, observedEntry, observedOffset, 0x41uy))
+        refusal { nonzero with StaticStringPool = changedPool; ObligationQuery = nonzeroQuery }
+            (sprintf "Required obligation '%s' (%s) was not discharged: sat" first.Id first.Source)
+        let conclusion = "(and " + String.concat " " clauses + ")"
+        let tautology = sprintf "(= %s_byte %s_byte)" first.Id first.Id
+        let droppedCoordinates = checkedRevision.ObligationQuery.Replace(conclusion, tautology, StringComparison.Ordinal)
+        Assert.NotEqual<string>(checkedRevision.ObligationQuery, droppedCoordinates)
+        refusal { checkedRevision with ObligationQuery = droppedCoordinates }
+            (sprintf "obligation %s (terminator-sentinel) conclusion ignores participant variables: %s_entry, %s_offset" first.Id first.Id first.Id)
+        let constantWhole = checkedRevision.ObligationQuery.Replace(conclusion, "(= #x00 #x00)", StringComparison.Ordinal)
+        Assert.NotEqual<string>(checkedRevision.ObligationQuery, constantWhole)
+        refusal { checkedRevision with ObligationQuery = constantWhole }
+            (sprintf "obligation %s (terminator-sentinel) conclusion ignores participant variables: %s_entry, %s_offset, %s_byte" first.Id first.Id first.Id first.Id)
+        let constantByteOnly = "(and " + String.concat " " (List.take 2 clauses @ ["(= #x00 #x00)"]) + ")"
+        let changedConstantByte = checkedRevision.ObligationQuery.Replace(conclusion, constantByteOnly, StringComparison.Ordinal)
+        Assert.NotEqual<string>(checkedRevision.ObligationQuery, changedConstantByte)
+        refusal { checkedRevision with ObligationQuery = changedConstantByte }
+            (sprintf "obligation %s (terminator-sentinel) conclusion ignores participant variables: %s_byte" first.Id first.Id)
+        let entryTautology = sprintf "(= %s_entry %s_entry)" first.Id first.Id
+        let entryOnlyTautology = "(and " + String.concat " " (entryTautology :: List.tail clauses) + ")"
+        let changedEntryClause = checkedRevision.ObligationQuery.Replace(conclusion, entryOnlyTautology, StringComparison.Ordinal)
+        refusal { checkedRevision with ObligationQuery = changedEntryClause }
+            (sprintf "obligation %s (terminator-sentinel) clause 0 is valid without premises: %s" first.Id entryTautology)
+        let byteOnlyTautology = "(and " + String.concat " " (List.take 2 clauses @ [tautology]) + ")"
+        let changedByteClause = checkedRevision.ObligationQuery.Replace(conclusion, byteOnlyTautology, StringComparison.Ordinal)
+        refusal { checkedRevision with ObligationQuery = changedByteClause }
+            (sprintf "obligation %s (terminator-sentinel) clause 2 is valid without premises: %s" first.Id tautology)
+        let wrongByteClause = "(and " + String.concat " " (List.take 2 clauses @ [sprintf "(= %s_byte #x01)" first.Id]) + ")"
+        let changedWrongClause = checkedRevision.ObligationQuery.Replace(conclusion, wrongByteClause, StringComparison.Ordinal)
+        refusal { checkedRevision with ObligationQuery = changedWrongClause }
+            (sprintf "PSG literal sentinel '%s' (%s) differs from its checked storage clauses" first.Id first.Source)
+        let refutation = sprintf "(assert (not %s))" first.Id
+        let unaccounted = checkedRevision.ObligationQuery.Replace(refutation, refutation + "\n\n  (assert false)", StringComparison.Ordinal)
+        refusal { checkedRevision with ObligationQuery = unaccounted }
+            "differs from its checked storage premise or refutation inventory"
+    finally Directory.Delete(directory, true)
+
+let private isMlirExport (request: Composer.Hosting.ToolRequest) =
+    request.Arguments = Composer.Hosting.Arguments ["--export-smtlib"]
+
+let private dispatchMlirWithMutatedExport
+    (proof: Core.Types.WitnessArtifacts.ProofEnvelope)
+    (artifacts: string option)
+    (mutate: string -> string)
+    : Result<Core.Types.WitnessArtifacts.MlirProofReceipt, string> * int =
+    let mutable cvc5Checks = 0
+    let result =
+        Composer.Hosting.ManagedTools.withOwner (fun owner ->
+            let start (request: Composer.Hosting.ToolRequest) =
+                if isMlirExport request then
+                    owner.Start request |> Result.map (fun child ->
+                        Composer.Hosting.OwnedTool.create (fun () -> async {
+                            let! outcome = child.Await()
+                            return outcome |> Result.map (fun output ->
+                                let mutated = mutate output.StandardOutput
+                                Assert.NotEqual<string>(output.StandardOutput, mutated)
+                                { output with StandardOutput = mutated }) }) child.Stop)
+                else
+                    match request.StandardInput with
+                    | Some text when text.Contains("(check-sat)", StringComparison.Ordinal) ->
+                        Interlocked.Increment(&cvc5Checks) |> ignore
+                    | _ -> ()
+                    owner.Start request
+            Core.ProofDispatch.dischargeMlirWithOwner { owner with Start = start } proof artifacts)
+    result, cvc5Checks
+
+let private replaceLast (needle: string) (replacement: string) (text: string) =
+    let first = text.IndexOf(needle, StringComparison.Ordinal)
+    let last = text.LastIndexOf(needle, StringComparison.Ordinal)
+    Assert.True(first >= 0 && last > first, sprintf "Expected premise and conclusion occurrences of '%s'" needle)
+    text.Remove(last, needle.Length).Insert(last, replacement)
+
+let private splitExportedScopes (exported: string) =
+    let marker = "; solver scope "
+    let lines = exported.Split('\n')
+    let headers =
+        lines |> Array.indexed |> Array.choose (fun (index, line) ->
+            if line.StartsWith(marker, StringComparison.Ordinal) then Some index else None)
+    Assert.NotEmpty headers
+    let ends = Array.append (Array.skip 1 headers) [| lines.Length |]
+    Array.map2 (fun first past -> lines[first .. past - 1] |> String.concat "\n") headers ends
+    |> Array.toList
+
+let private stripScopeFraming (scope: string) =
+    scope.Split('\n')
+    |> Array.filter (fun line ->
+        let trimmed = line.Trim()
+        not (trimmed.StartsWith("; solver scope ", StringComparison.Ordinal))
+        && not (trimmed.StartsWith("(set-logic ", StringComparison.Ordinal))
+        && trimmed <> "(reset)")
+    |> String.concat "\n"
+
+let private renumberScopes (scopes: string list) =
+    scopes
+    |> List.mapi (fun index scope ->
+        let lines = scope.Split('\n')
+        if lines.Length > 0 && lines[0].StartsWith("; solver scope ", StringComparison.Ordinal) then
+            lines[0] <- sprintf "; solver scope %d" index
+            String.concat "\n" lines
+        else
+            sprintf "; solver scope %d\n%s" index scope)
+    |> String.concat "\n"
+
+[<Fact>]
+let ``MLIR literal sentinel guards distinguish reflexive constant wrong-clause and tampered probe receipts`` () =
+    let directory = root ()
+    try
+        let source =
+            "module MlirSentinelControls\n\n[<EntryPoint>]\nlet main _ =\n"
+            + "    Console.writeln \"first\"\n    0\n"
+        let rev = revision (Path.Combine(directory, "project")) source
+        let sourceProof = Core.ProofDispatch.dischargeSource rev None |> good
+        let input, _ = Fixtures.witness rev Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> good
+        let proof = input.Catalog.Value.Proof.Value
+        let first = proof.Obligations |> List.find (fun ob -> ob.Id = "sentinel_first")
+
+        // Positive control (Console.writeln emits both "first" and "\n" -> 2 sentinels * 4 probes = 8)
+        let mlirReceipt = Core.ProofDispatch.dischargeMlir proof None |> good
+        Assert.Equal(8, mlirReceipt.Probes.Length)
+        Core.WitnessArtifacts.validateProof proof.Scope { proof with Mlir = Some mlirReceipt } |> good
+
+        let byteNeedle = sprintf "(= %s_byte #x00)" first.Id
+
+        // 1. Reflexive MLIR sentinel (= anchor_byte anchor_byte) passes relevance and fails mlir-nonvacuity clause guard
+        let reflexiveDir = Path.Combine(directory, "reflexive")
+        let reflexiveResult, reflexiveCalls =
+            dispatchMlirWithMutatedExport proof (Some reflexiveDir)
+                (replaceLast byteNeedle (sprintf "(= %s_byte %s_byte)" first.Id first.Id))
+        match reflexiveResult with
+        | Error reason ->
+            Assert.Contains("mlir-nonvacuity", reason)
+            Assert.Contains(sprintf "obligation %s (terminator-sentinel) clause 2 is valid without premises: (= %s_byte %s_byte)" first.Id first.Id first.Id, reason)
+            Assert.DoesNotContain("conclusion ignores participant variables", reason)
+        | Ok _ -> failwith "Expected reflexive MLIR sentinel to fail mlir-nonvacuity"
+        Assert.True(reflexiveCalls > 0)
+        Assert.False(File.Exists(Path.Combine(reflexiveDir, "09_mlir_discharge.json")))
+
+        // 2a. Constant MLIR sentinel byte clause (= #x00 #x00) fails participant-relevance BEFORE solver probes
+        let constantByteDir = Path.Combine(directory, "constant-byte")
+        let constantByteResult, constantByteCalls =
+            dispatchMlirWithMutatedExport proof (Some constantByteDir)
+                (replaceLast byteNeedle "(= #x00 #x00)")
+        match constantByteResult with
+        | Error reason ->
+            Assert.Contains("mlir-nonvacuity", reason)
+            Assert.Contains(sprintf "obligation %s (terminator-sentinel) conclusion ignores participant variables: %s_byte" first.Id first.Id, reason)
+            Assert.DoesNotContain("is valid without premises", reason)
+        | Ok _ -> failwith "Expected constant byte MLIR sentinel to fail participant relevance"
+        Assert.Equal(0, constantByteCalls)
+        Assert.False(File.Exists(Path.Combine(constantByteDir, "09_mlir_discharge.json")))
+
+        // 2b. Constant whole-conclusion MLIR sentinel (= #x00 #x00) refuses all three ignored variables BEFORE solver probes
+        let replaceWholeConclusion (exported: string) =
+            let obligations = Core.WitnessArtifacts.solverObligations proof.Obligations
+            let scopes = splitExportedScopes exported
+            let index = obligations |> List.findIndex (fun ob -> ob.Id = first.Id)
+            let scope = scopes[index]
+            let asserts =
+                System.Text.RegularExpressions.Regex.Matches(scope, @"(?m)^\(assert [^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*")
+            Assert.Equal(5, asserts.Count)
+            let definition = asserts[3]
+            let mutatedScope =
+                scope.Remove(definition.Index, definition.Length)
+                    .Insert(definition.Index, sprintf "(assert (= %s (= #x00 #x00)))" first.Id)
+            scopes |> List.mapi (fun i s -> if i = index then mutatedScope else s) |> String.concat "\n"
+        let constantWholeResult, constantWholeCalls =
+            dispatchMlirWithMutatedExport proof None replaceWholeConclusion
+        match constantWholeResult with
+        | Error reason ->
+            Assert.Contains("mlir-nonvacuity", reason)
+            Assert.Contains(sprintf "obligation %s (terminator-sentinel) conclusion ignores participant variables: %s_entry, %s_offset, %s_byte" first.Id first.Id first.Id first.Id, reason)
+        | Ok _ -> failwith "Expected constant whole-conclusion MLIR sentinel to fail participant relevance"
+        Assert.Equal(0, constantWholeCalls)
+
+        // 3. Wrong-clause MLIR sentinel passes relevance and SAT(~C_i), then fails exact clause correspondence
+        let wrongClauseResult, wrongClauseCalls =
+            dispatchMlirWithMutatedExport proof None
+                (replaceLast byteNeedle (sprintf "(= %s_byte #x01)" first.Id))
+        match wrongClauseResult with
+        | Error reason ->
+            Assert.Contains(sprintf "MLIR literal sentinel '%s' (%s) differs from its checked storage clauses" first.Id first.Source, reason)
+        | Ok _ -> failwith "Expected wrong-clause MLIR sentinel to fail exact storage-clause check"
+        Assert.True(wrongClauseCalls > 0)
+
+        // 4. Missing or tampered MLIR probe receipt refused by WitnessArtifacts.validateProof
+        let expectedProbeRefusal = "MLIR literal sentinel lacks exact premise or clause evidence for this export"
+        let withProbes probes =
+            let tampered =
+                Core.Types.WitnessArtifacts.MlirProofReceipt(
+                    mlirReceipt.Scope, mlirReceipt.Source, mlirReceipt.Operations,
+                    mlirReceipt.Text, mlirReceipt.Query, mlirReceipt.Evidence, probes)
+            match Core.WitnessArtifacts.validateProof proof.Scope { proof with Mlir = Some tampered } with
+            | Error reason -> Assert.Contains(expectedProbeRefusal, reason)
+            | Ok () -> failwith "Expected tampered MLIR probe receipt to be refused"
+        withProbes []
+        withProbes (List.tail mlirReceipt.Probes)
+        let firstQuery, firstEvidence = List.head mlirReceipt.Probes
+        withProbes ((firstQuery, { firstEvidence with Outcomes = [{ Anchor = first.Id; Source = first.Source; Verdict = "unsat" }] }) :: List.tail mlirReceipt.Probes)
+        withProbes ((firstQuery + "\n; tampered", firstEvidence) :: List.tail mlirReceipt.Probes)
+        withProbes ((firstQuery, { firstEvidence with Invocation = Guid.NewGuid() }) :: List.tail mlirReceipt.Probes)
+    finally Directory.Delete(directory, true)
+
+[<Fact>]
+let ``shared-stack MLIR export keeps non-sentinel claims flat while enforcing independent sentinel probes`` () =
+    let directory = root ()
+    try
+        let source =
+            "module SharedStackSentinel\n\n[<EntryPoint>]\nlet main _ =\n"
+            + "    Console.writeln \"first\"\n    0\n"
+        let rev = revision (Path.Combine(directory, "project")) source
+        let sourceProof = Core.ProofDispatch.dischargeSource rev None |> good
+        let input, _ = Fixtures.witness rev Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> good
+        let proof = input.Catalog.Value.Proof.Value
+        let obligations = Core.WitnessArtifacts.solverObligations proof.Obligations
+        let isSentinel (ob: Fidelity.PSG.ObligationInfo) =
+            match ob.Body with Fidelity.PSG.ObligationBody.MaterializedNulSentinel _ -> true | _ -> false
+        let sentinelIndex = obligations |> List.findIndex isSentinel
+        let first = obligations[sentinelIndex]
+        let nonSentinelPair =
+            [ 0 .. obligations.Length - 2 ]
+            |> List.find (fun i -> not (isSentinel obligations[i]) && not (isSentinel obligations[i + 1]))
+
+        let mergePair pairStart (exported: string) =
+            let scopes = splitExportedScopes exported
+            let merged =
+                String.concat "\n" [
+                    sprintf "; solver scope %d" pairStart
+                    "(set-option :incremental true)"
+                    "(set-logic ALL)"
+                    "(push 1)"
+                    stripScopeFraming scopes[pairStart]
+                    "(pop 1)"
+                    stripScopeFraming scopes[pairStart + 1]
+                    "(reset)"
+                ]
+            let before = List.take pairStart scopes
+            let after = List.skip (pairStart + 2) scopes
+            renumberScopes (before @ [merged] @ after)
+
+        // Positive control: shared-stack non-sentinel scope + independent sentinel scopes succeed in one batched cvc5 call
+        let mutable observedSharedExport = ""
+        let positiveResult, positiveCalls =
+            dispatchMlirWithMutatedExport proof None (fun exported ->
+                let shared = mergePair nonSentinelPair exported
+                observedSharedExport <- shared
+                shared)
+        Assert.Equal(Ok None, Core.ProofDispatch.mlirQueryBlocks obligations observedSharedExport)
+        let mlirReceipt = good positiveResult
+        Assert.Equal(1, positiveCalls)
+        Assert.Equal(8, mlirReceipt.Probes.Length)
+        Assert.Equal(obligations.Length, mlirReceipt.Evidence.Outcomes.Length)
+        Assert.All(mlirReceipt.Evidence.Outcomes, fun outcome -> Assert.Equal("unsat", outcome.Verdict))
+        Core.WitnessArtifacts.validateProof proof.Scope { proof with Mlir = Some mlirReceipt } |> good
+
+        // Fault-injection controls on the shared-stack export: sentinel guards remain fully active
+        let byteNeedle = sprintf "(= %s_byte #x00)" first.Id
+        let reflexiveResult, _ =
+            dispatchMlirWithMutatedExport proof None (fun exported ->
+                mergePair nonSentinelPair exported
+                |> replaceLast byteNeedle (sprintf "(= %s_byte %s_byte)" first.Id first.Id))
+        match reflexiveResult with
+        | Error reason ->
+            Assert.Contains("mlir-nonvacuity", reason)
+            Assert.Contains(sprintf "clause 2 is valid without premises: (= %s_byte %s_byte)" first.Id first.Id, reason)
+        | Ok _ -> failwith "Expected reflexive sentinel on shared-stack export to be refused"
+
+        let constantResult, constantCalls =
+            dispatchMlirWithMutatedExport proof None (fun exported ->
+                mergePair nonSentinelPair exported
+                |> replaceLast byteNeedle "(= #x00 #x00)")
+        match constantResult with
+        | Error reason ->
+            Assert.Contains(sprintf "conclusion ignores participant variables: %s_byte" first.Id, reason)
+        | Ok _ -> failwith "Expected constant sentinel on shared-stack export to fail participant relevance"
+        Assert.Equal(0, constantCalls)
+
+        // Exact-reason negative control: mixing the sentinel itself into an inseparable unreset scope fails closed
+        let inseparableStart = if sentinelIndex > 0 then sentinelIndex - 1 else 0
+        let inseparableResult, inseparableCalls =
+            dispatchMlirWithMutatedExport proof None (mergePair inseparableStart)
+        match inseparableResult with
+        | Error reason ->
+            Assert.Contains("MLIR literal sentinel checks require independently exported solver scopes", reason)
+        | Ok _ -> failwith "Expected sentinel mixed into shared scope to be refused"
+        Assert.Equal(0, inseparableCalls)
+    finally Directory.Delete(directory, true)
+
+[<Fact>]
+let ``omitted literal sentinel occurring in source or MLIR solver query is refused`` () =
+    let directory = root ()
+    try
+        let source =
+            "module OmittedSentinelControl\n\n"
+            + "let discard (value: int) = 0\n\n"
+            + "[<EntryPoint>]\nlet main _ =\n"
+            + "    if discard (Console.writeln \"never demanded\"; 0) = 0 then Console.writeln \"kept\"\n"
+            + "    0\n"
+        let rev = revision (Path.Combine(directory, "project")) source
+        let omitted =
+            rev.Obligations
+            |> List.find (fun ob -> ob.Body = Fidelity.PSG.ObligationBody.OmittedNulSentinel)
+        let expectedReason = sprintf "Omitted sentinel '%s' (%s) occurs in the solver query" omitted.Id omitted.Source
+
+        // Positive control: omitted sentinel is absent from both source and MLIR solver outcomes
+        let sourceProof = Core.ProofDispatch.dischargeSource rev None |> good
+        Assert.DoesNotContain(sourceProof.Evidence.Outcomes, fun outcome -> outcome.Anchor = omitted.Id)
+        let input, _ = Fixtures.witness rev Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> good
+        let proof = input.Catalog.Value.Proof.Value
+        let mlirProof = Core.ProofDispatch.dischargeMlir proof None |> good
+        Assert.DoesNotContain(mlirProof.Evidence.Outcomes, fun outcome -> outcome.Anchor = omitted.Id)
+
+        // Source-stage negative controls: omitted sentinel declaration or assertion in query is refused
+        for injected in [ sprintf "\n(declare-const %s Bool)\n(check-sat)" omitted.Id
+                          sprintf "\n(assert %s)" omitted.Id ] do
+            let polluted = { rev with ObligationQuery = rev.ObligationQuery + injected }
+            match Core.WitnessArtifacts.validateQuery polluted.Obligations polluted.ObligationQuery with
+            | Error reason -> Assert.Equal(expectedReason, reason)
+            | Ok () -> failwith "Expected validateQuery to refuse omitted sentinel in query"
+            match Core.WitnessArtifacts.validateSourceCensus polluted with
+            | Error reason -> Assert.Equal(expectedReason, reason)
+            | Ok () -> failwith "Expected validateSourceCensus to refuse omitted sentinel in query"
+            match Core.ProofDispatch.dischargeSource polluted None with
+            | Error reason -> Assert.Contains(expectedReason, reason)
+            | Ok _ -> failwith "Expected dischargeSource to refuse omitted sentinel in query"
+
+        // MLIR-stage negative control: omitted sentinel leaking into exported MLIR SMT query is refused
+        let mlirPolluted, mlirCalls =
+            dispatchMlirWithMutatedExport proof None (fun exported ->
+                exported + sprintf "\n(declare-const %s Bool)\n" omitted.Id)
+        match mlirPolluted with
+        | Error reason -> Assert.Contains(expectedReason, reason)
+        | Ok _ -> failwith "Expected dischargeMlir to refuse omitted sentinel in exported SMT query"
+        Assert.Equal(0, mlirCalls)
+    finally Directory.Delete(directory, true)
+
+[<Fact>]
+let ``sentinel source discharge unifies into one cvc5 batch and MLIR reuses verified solver identity without redundant version exec`` () =
+    let directory = root ()
+    try
+        let source =
+            "module UnifiedBatchBudget\n\n[<EntryPoint>]\nlet main _ =\n"
+            + "    Console.writeln \"budget\"\n    0\n"
+        let rev = revision (Path.Combine(directory, "project")) source
+        let countExecs action =
+            let mutable versionCalls = 0
+            let mutable batchCalls = 0
+            let result =
+                Composer.Hosting.ManagedTools.withOwner (fun owner ->
+                    let start (request: Composer.Hosting.ToolRequest) =
+                        if Path.GetFileName request.Executable = "cvc5" then
+                            if request.Arguments = Composer.Hosting.Arguments ["--version"] then
+                                Interlocked.Increment(&versionCalls) |> ignore
+                            else
+                                Interlocked.Increment(&batchCalls) |> ignore
+                        owner.Start request
+                    action { owner with Start = start })
+            result, versionCalls, batchCalls
+
+        // 1. Source discharge (uncached): 1 cvc5 --version + 1 unified cvc5 batch (NOT 3 separate batches)
+        let sourceResult, srcVersions, srcBatches =
+            countExecs (fun owner -> Core.ProofDispatch.dischargeSourceWithOwner owner rev None)
+        let sourceProof = good sourceResult
+        Assert.Equal(1, srcVersions)
+        Assert.Equal(1, srcBatches)
+        Assert.Equal(2, sourceProof.Premises.Length)
+        Assert.Equal(6, sourceProof.NonVacuity.Length)
+        Assert.NotEmpty sourceProof.Evidence.Outcomes
+
+        // 2. Source discharge (reusing cache, cold miss): 1 cvc5 --version + 1 unified cvc5 batch
+        let cachePath = Path.Combine(directory, "proof-cache")
+        let reusingResult, reuseVersions, reuseBatches =
+            countExecs (fun owner ->
+                Core.ProofDispatch.dischargeSourceReusing (Core.ProofReuse.Cache.Open cachePath) (fun _ -> None) owner rev None)
+        let _, _ = good reusingResult
+        Assert.Equal(1, reuseVersions)
+        Assert.Equal(1, reuseBatches)
+
+        // 3. MLIR discharge reusing verified cvc5 SourceProofReceipt: 0 redundant --version + 1 unified cvc5 batch
+        let input, _ = Fixtures.witness rev Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> good
+        let proof = input.Catalog.Value.Proof.Value
+        let mlirResult, mlirVersions, mlirBatches =
+            countExecs (fun owner -> Core.ProofDispatch.dischargeMlirWithOwner owner proof None)
+        let mlirProof = good mlirResult
+        Assert.Equal(0, mlirVersions)
+        Assert.Equal(1, mlirBatches)
+        Assert.Equal(8, mlirProof.Probes.Length)
+        Core.WitnessArtifacts.validateProof proof.Scope { proof with Mlir = Some mlirProof } |> good
+    finally Directory.Delete(directory, true)
+
+[<Fact>]
 let ``MLIR discharge binds second chunk verdicts tool identity and ordered process diagnostics`` () =
     let directory = root ()
     try
@@ -78,7 +513,14 @@ let ``MLIR discharge binds second chunk verdicts tool identity and ordered proce
         let input, _ = Fixtures.witness rev Core.Types.Dialects.CPU None Set.empty (Some sourceProof) |> good
         let proof = input.Catalog.Value.Proof.Value
         let boundary = Core.ProofBatch.batchChunkSize
+        Assert.Equal(64, boundary)
         Assert.InRange(proof.Obligations.Length, boundary + 1, 2 * boundary)
+        let probeCount = proof.Obligations |> List.sumBy (fun ob ->
+            match ob.Body with Fidelity.PSG.ObligationBody.MaterializedNulSentinel _ -> 4 | _ -> 0)
+        // 9 "scope-%d" literals + "\n" = 10 materialized sentinels * 4 probes each = 40 probes
+        Assert.Equal(40, probeCount)
+        let expectedCalls = 2
+        let expectedDiagnostics = "scope 0\nscope 24\n"
         let run name rejectBoundary changeIdentity =
             let destination = Path.Combine(directory, name)
             Directory.CreateDirectory destination |> ignore
@@ -92,7 +534,9 @@ let ``MLIR discharge binds second chunk verdicts tool identity and ordered proce
                             let scopes =
                                 text.Split('\n') |> Array.choose (fun line ->
                                     if line.StartsWith(header, StringComparison.Ordinal) then Some (int (line.Substring(header.Length))) else None)
-                            Assert.InRange(scopes.Length, 1, boundary)
+                            let checks = text.Split('\n') |> Array.filter (fun line -> line.Trim() = "(check-sat)")
+                            Assert.InRange(checks.Length, 1, boundary)
+                            Assert.InRange(scopes.Length, 1, checks.Length)
                             Assert.Contains("(echo ", text)
                             Interlocked.Increment(&calls) |> ignore
                             owner.Start request |> Result.map (fun child ->
@@ -118,13 +562,13 @@ let ``MLIR discharge binds second chunk verdicts tool identity and ordered proce
                             if Volatile.Read(&calls) > 0 then "changed" else digest
                         Core.ProofDispatch.dischargeMlirWithHash verify observed proof (Some destination)
                     else Core.ProofDispatch.dischargeMlirWithOwner observed proof (Some destination))
-            Assert.Equal(2, calls)
+            Assert.Equal(expectedCalls, calls)
             destination, result
         let accepted, success = run "accepted" false false
         let receipt = good success
-        let diagnostics = sprintf "scope 0\nscope %d\n" boundary
-        Assert.Equal(diagnostics, receipt.Evidence.StandardError)
-        Assert.Equal(diagnostics, File.ReadAllText(Path.Combine(accepted, "09_mlir_discharge.stderr")))
+        Assert.Equal(expectedDiagnostics, receipt.Evidence.StandardError)
+        Assert.Equal(40, receipt.Probes.Length)
+        Assert.Equal(expectedDiagnostics, File.ReadAllText(Path.Combine(accepted, "09_mlir_discharge.stderr")))
         Assert.True(File.Exists(Path.Combine(accepted, "09_mlir_discharge.json")))
         let anchors = proof.Obligations |> List.map (fun ob -> sprintf "'%s' (%s)" ob.Id ob.Source) |> String.concat ", "
         let refused name reject changed reason =
@@ -189,21 +633,20 @@ let private scalarOwned (item: Core.ProofReuse.Item) = item.Regions |> List.exis
 /// Common-owned checks carry no region: Baker's common fingerprint differs in every check.
 let private commonOwned (item: Core.ProofReuse.Item) = item.Regions.IsEmpty && item.Entry = ""
 
-/// Batched solver invocation bounds: each non-empty fresh stage runs in
-/// `(reset)`-isolated chunks of at most `batchChunkSize` queries (<= 8 total).
+/// Batched solver invocation bounds: all fresh checks across stages run in one
+/// unified `(reset)`-isolated batch of chunks of at most `batchChunkSize` queries (<= 8 total).
 let private batchChunkSize = Core.ProofBatch.batchChunkSize
 
 let private batchedSpawnBounds (report: Core.ProofReuse.Report) =
-    let perStage =
+    let totalFresh = report.Fresh.Length
+    let minSpawns = if totalFresh = 0 then 0 else 1
+    let maxSpawns = if totalFresh = 0 then 0 else (totalFresh + batchChunkSize - 1) / batchChunkSize
+    let stageDetail =
         report.Fresh
         |> List.groupBy _.Stage
-        |> List.map (fun (stage, items) -> stage, items.Length, (items.Length + batchChunkSize - 1) / batchChunkSize)
-    let minSpawns = perStage.Length
-    let maxSpawns = perStage |> List.sumBy (fun (_, _, chunks) -> chunks)
-    let detail =
-        perStage
-        |> List.map (fun (stage, count, chunks) -> sprintf "%s=%d(<=%d)" stage count chunks)
+        |> List.map (fun (stage, items) -> sprintf "%s=%d" stage items.Length)
         |> String.concat ", "
+    let detail = sprintf "total=%d(%s, <=%d)" totalFresh stageDetail maxSpawns
     minSpawns, maxSpawns, detail
 
 let private assertBatchedSpawns (label: string) (report: Core.ProofReuse.Report) (actualDelta: int) =
@@ -694,6 +1137,22 @@ let private actualCvc5 owner solver (input: string) =
     |> Result.bind (fun output ->
         if output.ExitCode <> 0 then Error (sprintf "cvc5 exited %d: %s%s" output.ExitCode output.StandardError output.StandardOutput)
         else Ok (output.StandardOutput, output.StandardError))
+
+[<Fact>]
+let ``literal sentinel refutation distinguishes a changed address while the observed byte stays zero`` () =
+    let requests =
+        [3, 11; 5, 11; 3, 13]
+        |> List.map (fun (entry, offset) ->
+            let claim: Clef.Compiler.PSGSaturation.SemanticGraph.Types.ObligationInfo =
+                { Id = "sentinel_checked_address"; Kind = "terminator-sentinel"; Logic = "QF_BV"
+                  Statement = "The nominated byte is the observed terminator."; Source = "fixture"; Refs = []
+                  Body = Clef.Compiler.PSGSaturation.SemanticGraph.Types.ObligationBody.MaterializedNulSentinel(entry, offset, 3, 11, 0uy) }
+            Clef.Compiler.Nanopass.ObligationDischarge.smtLib [claim])
+    let solver = Clef.Compiler.Utilities.HostTools.findSolver (Environment.GetEnvironmentVariable "PATH")
+    Composer.Hosting.ManagedTools.withOwner (fun owner ->
+        let verdicts = Core.ProofBatch.runBatchQueries (actualCvc5 owner solver) requests |> good |> List.map good
+        Assert.Equal<string list>(["unsat"; "sat"; "sat"], verdicts |> List.map (fst >> _.Trim()))
+        Ok ()) |> good
 
 [<Theory>]
 [<InlineData(2)>]

@@ -234,7 +234,8 @@ let private checkFixture () =
 
 let private fixture = lazy (
     let revision = Fixtures.publish (checkFixture ())
-    Assert.Equal(55, revision.Header.Schema)
+    Assert.Equal(62, Fidelity.PSG.Revision.Schema)
+    Assert.Equal(Fidelity.PSG.Revision.Schema, revision.Header.Schema)
     Assert.Empty(Fidelity.PSG.Integrity.check revision)
     let source = Core.ProofDispatch.dischargeSource revision None |> good
     let selected =

@@ -240,7 +240,10 @@ let internal sharedBufferOrigins (snapshot: Snapshot) (project: ProjectCheckResu
           "sourceProofInvocation", J.text (proof.Evidence.Invocation.ToString("D"))
           "sourceQuerySha256", J.text proof.Evidence.QuerySha256
           "sourceDischargeSha256", J.text dischargeSha256 ]
-    let expectedOutcomes = proof.Obligations |> List.map (fun row -> row.Id, row.Source, "unsat")
+    let expectedOutcomes =
+        proof.Obligations
+        |> List.filter (fun obligation -> obligation.Body <> Fidelity.PSG.ObligationBody.OmittedNulSentinel)
+        |> List.map (fun row -> row.Id, row.Source, "unsat")
     let outcomes = proof.Evidence.Outcomes |> List.map (fun row -> row.Anchor, row.Source, row.Verdict)
     match correspondenceError with
     | Some reason -> Error reason

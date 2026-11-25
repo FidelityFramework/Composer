@@ -66,13 +66,16 @@ type SourceProofReceipt
 /// Created only after the witnessed MLIR has been exported and checked by cvc5.
 type MlirProofReceipt internal
     (scope: SemanticScope, source: SourceProofReceipt, operations: MLIROp list,
-     text: string, query: string, evidence: ProofStageEvidence) =
+     text: string, query: string, evidence: ProofStageEvidence, probes: (string * ProofStageEvidence) list) =
+    internal new (scope, source, operations, text, query, evidence) =
+        MlirProofReceipt(scope, source, operations, text, query, evidence, [])
     member _.Scope = scope
     member _.Source = source
     member _.Operations = operations
     member _.Text = text
     member _.Query = query
     member _.Evidence = evidence
+    member _.Probes = probes
 
 /// The complete source obligation inventory and its passive typed transcription.
 /// No target realization may change or omit a required obligation.

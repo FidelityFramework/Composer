@@ -71,6 +71,9 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
         }
 
     let premises = if conditional then [ premise ] else []
+    let sourceNonVacuity = if conditional then [ { premise with Stage = "psg-nonvacuity" } ] else []
+    let mlirPremises = if conditional then [ { premise with Stage = "mlir-premises" } ] else []
+    let mlirNonVacuity = if conditional then [ { premise with Stage = "mlir-nonvacuity" } ] else []
 
     let receipt: ArtifactReceipt =
         {
@@ -85,7 +88,10 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
             MlirQuerySha256 = "mlir-query"
             SourceEvidence = evidence
             SourcePremises = premises
+            SourceNonVacuity = sourceNonVacuity
             MlirEvidence = { evidence with Stage = "mlir" }
+            MlirPremises = mlirPremises
+            MlirNonVacuity = mlirNonVacuity
             ComposerSha256 = "composer"
             CcsSha256 = "ccs"
             Rocq =
@@ -174,11 +180,16 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
     else
         Assert.Empty native
 
-    let rows = encoded |> J.field "SourcePremises" |> J.asArray
-    Assert.Equal(premises.Length, rows.Length)
+    for fieldName, expectedList in
+        [ "SourcePremises", premises
+          "SourceNonVacuity", sourceNonVacuity
+          "MlirPremises", mlirPremises
+          "MlirNonVacuity", mlirNonVacuity ] do
+        let rows = encoded |> J.field fieldName |> J.asArray
+        Assert.Equal(expectedList.Length, rows.Length)
 
-    for expected, actual in List.zip premises rows do
-        Assert.Equal(Core.ProofEvidenceJson.stage expected |> J.pretty, actual |> J.pretty)
+        for expected, actual in List.zip expectedList rows do
+            Assert.Equal(Core.ProofEvidenceJson.stage expected |> J.pretty, actual |> J.pretty)
 
     let validators = encoded |> J.field "TrustedUtf8Validators" |> J.asArray
     if conditional then
@@ -4188,7 +4199,7 @@ let ``native publication requires fresh source MLIR and actual ELF Rocq evidence
     let root=evidence
     Assert.Equal("elf-rocq",(root |> J.field "Stage" |> J.asText))
     Assert.Equal(input.Catalog.Value.Proof.Value.Source.Value.Evidence.Invocation,(root |> J.field "Invocation" |> J.asGuid))
-    let checkEvidence (expected:Core.Types.WitnessArtifacts.ProofStageEvidence) (actual:JsonValue) =
+    let checkEvidenceWith (expectedVerdict: string) (expected:Core.Types.WitnessArtifacts.ProofStageEvidence) (actual:JsonValue) =
         Assert.Equal(expected.Invocation,(actual |> J.field "Invocation" |> J.asGuid))
         Assert.Equal(expected.Stage,(actual |> J.field "Stage" |> J.asText))
         Assert.Equal(expected.InputSha256,(actual |> J.field "InputSha256" |> J.asText))
@@ -4209,9 +4220,21 @@ let ``native publication requires fresh source MLIR and actual ELF Rocq evidence
         for outcome,row in List.zip expected.Outcomes outcomes do
             Assert.Equal(outcome.Anchor,(row |> J.field "Anchor" |> J.asText))
             Assert.Equal(outcome.Source,(row |> J.field "Source" |> J.asText))
-            Assert.Equal("unsat",(row |> J.field "Verdict" |> J.asText))
-    checkEvidence input.Catalog.Value.Proof.Value.Source.Value.Evidence ((root |> J.field "SourceEvidence"))
-    checkEvidence input.Catalog.Value.Proof.Value.Mlir.Value.Evidence ((root |> J.field "MlirEvidence"))
+            Assert.Equal(expectedVerdict,(row |> J.field "Verdict" |> J.asText))
+    let checkStageList (expectedVerdict: string) (expectedRows: Core.Types.WitnessArtifacts.ProofStageEvidence list) (fieldName: string) =
+        let actualRows = root |> J.field fieldName |> J.asArray
+        Assert.NotEmpty actualRows
+        Assert.Equal(expectedRows.Length, actualRows.Length)
+        for expected, actual in List.zip expectedRows actualRows do
+            checkEvidenceWith expectedVerdict expected actual
+    let sourceReceipt = input.Catalog.Value.Proof.Value.Source.Value
+    let mlirReceipt = input.Catalog.Value.Proof.Value.Mlir.Value
+    checkEvidenceWith "unsat" sourceReceipt.Evidence (root |> J.field "SourceEvidence")
+    checkStageList "sat" sourceReceipt.Premises "SourcePremises"
+    checkStageList "sat" sourceReceipt.NonVacuity "SourceNonVacuity"
+    checkEvidenceWith "unsat" mlirReceipt.Evidence (root |> J.field "MlirEvidence")
+    checkStageList "sat" (mlirReceipt.Probes |> List.choose (fun (_, ev) -> if ev.Stage = "mlir-premises" then Some ev else None)) "MlirPremises"
+    checkStageList "sat" (mlirReceipt.Probes |> List.choose (fun (_, ev) -> if ev.Stage = "mlir-nonvacuity" then Some ev else None)) "MlirNonVacuity"
     Assert.Equal(SHA256.HashData(File.ReadAllBytes binary) |> Convert.ToHexString,(root |> J.field "ArtifactSha256" |> J.asText))
     Assert.True((root |> J.field "Claims" |> J.asArray |> List.length)>0)
     let boundary=Clef.Compiler.PSGSaturation.SemanticGraph.WitnessEmission.tryBoundary graph |> good
@@ -4324,6 +4347,176 @@ let ``fresh linked artifact tampering cannot retain checked source storage claim
         | Error reason -> Assert.Contains((if defect="symbol" then "pool symbol" else "Rocq"),reason)
         | Ok _ -> failwith "Altered ELF retained the original source claim"
     finally Directory.Delete(directory,true)
+
+[<Fact>]
+let ``linked artifact sentinel admission refuses wrong pool entry adjacent-zero offset omitted materialization legacy NulSentinel and ELF byte flip`` () =
+    // 1. Direct defense-in-depth checks on ArtifactProof.admitSentinelClaim (independent of upstream census gates)
+    let helloNode = Fidelity.PSG.NodeId 101
+    let worldNode = Fidelity.PSG.NodeId 102
+    let omittedNode = Fidelity.PSG.NodeId 103
+    let poolEntries : Fidelity.PSG.StaticStringEntry list =
+        [ { Content = "Hello"; Offset = 0; Length = 5; StorageLength = 6; NodeIds = [helloNode] }
+          { Content = "World"; Offset = 6; Length = 5; StorageLength = 6; NodeIds = [worldNode] } ]
+    let makeClaim id body : Fidelity.PSG.ObligationInfo =
+        { Id = id; Kind = "terminator-sentinel"; Logic = "QF_BV"
+          Statement = "Literal terminator sentinel"; Source = "artifact-sentinel.clef:1:1"; Refs = []
+          Body = body }
+    let expectAdmitRefusal (expected: string) storageOf claim =
+        match BackEnd.LLVM.ArtifactProof.admitSentinelClaim poolEntries storageOf claim with
+        | Error reason -> Assert.Equal(expected, reason)
+        | Ok value -> failwithf "Expected admitSentinelClaim refusal '%s', got Ok %A" expected value
+
+    // Positive controls
+    let validMaterialized = makeClaim "sentinel_Hello" (Fidelity.PSG.ObligationBody.MaterializedNulSentinel(0, 5, 0, 5, 0uy))
+    Assert.Equal(Ok (Some 0, [helloNode]), BackEnd.LLVM.ArtifactProof.admitSentinelClaim poolEntries (fun _ -> Ok (Some 0, [helloNode])) validMaterialized)
+    let validOmitted = makeClaim "sentinel_omitted" Fidelity.PSG.ObligationBody.OmittedNulSentinel
+    Assert.Equal(Ok (None, [omittedNode]), BackEnd.LLVM.ArtifactProof.admitSentinelClaim poolEntries (fun _ -> Ok (None, [omittedNode])) validOmitted)
+
+    // Exact-reason negative controls on ArtifactProof.admitSentinelClaim
+    expectAdmitRefusal "Sentinel claim differs from its current pool entry"
+        (fun _ -> Ok (Some 0, [helloNode]))
+        (makeClaim "sentinel_Hello" (Fidelity.PSG.ObligationBody.MaterializedNulSentinel(1, 5, 1, 5, 0uy)))
+    expectAdmitRefusal "Sentinel claim differs from its current pool entry"
+        (fun _ -> Ok (Some 0, [helloNode]))
+        (makeClaim "sentinel_Hello" (Fidelity.PSG.ObligationBody.MaterializedNulSentinel(0, 5, 1, 5, 0uy)))
+    // Adjacent-zero offset+1 (Hello\0\0): byte at offset 6 is 0uy, yet relative offset 6 <> entry.Length (5)
+    expectAdmitRefusal "Sentinel claim differs from the checked terminator byte"
+        (fun _ -> Ok (Some 0, [helloNode]))
+        (makeClaim "sentinel_Hello" (Fidelity.PSG.ObligationBody.MaterializedNulSentinel(0, 6, 0, 6, 0uy)))
+    expectAdmitRefusal "Sentinel claim differs from the checked terminator byte"
+        (fun _ -> Ok (Some 0, [helloNode]))
+        (makeClaim "sentinel_Hello" (Fidelity.PSG.ObligationBody.MaterializedNulSentinel(0, 5, 0, 6, 0uy)))
+    expectAdmitRefusal "Sentinel claim differs from the checked terminator byte"
+        (fun _ -> Ok (Some 0, [helloNode]))
+        (makeClaim "sentinel_Hello" (Fidelity.PSG.ObligationBody.MaterializedNulSentinel(0, 5, 0, 5, 0x41uy)))
+    expectAdmitRefusal "An omitted sentinel has materialized occurrences"
+        (fun _ -> Ok (Some 0, [helloNode]))
+        validOmitted
+    expectAdmitRefusal "Legacy NulSentinel claim lacks checked storage coordinates"
+        (fun _ -> Ok (Some 0, [helloNode]))
+        (makeClaim "sentinel_legacy" (Fidelity.PSG.ObligationBody.NulSentinel 0))
+
+    // 2. Real compiled & linked ELF positive + adjacent-zero Hello\0\0 + end-to-end prepare & ELF byte-flip controls
+    let directory = temporary "artifact-sentinel-controls"
+    try
+        let platformPath = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj"))
+        let projectDir = Path.Combine(directory, "project")
+        Directory.CreateDirectory projectDir |> ignore
+        let clefSource =
+            "module ArtifactSentinelFixture\n\n[<EntryPoint>]\nlet main _ =\n"
+            + "    Console.write \"first\"\n    Console.write \"Hello\"\n    0\n"
+        File.WriteAllText(Path.Combine(projectDir, "ArtifactSentinelFixture.clef"), clefSource)
+        let fidprojPath = Path.Combine(projectDir, "ArtifactSentinelFixture.fidproj")
+        File.WriteAllText(fidprojPath,
+            "[package]\nname = \"ArtifactSentinelFixture\"\nversion = \"0.1.0\"\n[compilation]\ntarget = \"cpu\"\n[dependencies]\n"
+            + sprintf "platform = { path = \"%s\" }\n" (platformPath.Replace('\\', '/'))
+            + "[build]\nsources = [\"ArtifactSentinelFixture.clef\"]\noutput = \"artifact_sentinel\"\noutput_kind = \"console\"\n")
+        let checkedProject =
+            Clef.Compiler.CheckExecution.synchronized (fun () -> FrontEnd.ProjectLoader.load fidprojPath |> good)
+        let errors = checkedProject.CheckResult.Diagnostics |> List.filter (fun diagnostic ->
+            Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.Diagnostic.effectiveSeverity diagnostic =
+                Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics.NativeDiagnosticSeverity.Error)
+        Assert.Empty errors
+        let witnessed = witness checkedProject.CheckResult.Graph
+        let catalog = witnessed.Catalog.Value
+        let revision = Alex.Correspondence.graph catalog.Scope
+        let pool = revision.StaticStringPool.Value
+        let sentinelFor text =
+            revision.Obligations
+            |> List.find (fun ob ->
+                match ob.Body with
+                | Fidelity.PSG.ObligationBody.MaterializedNulSentinel (ordinal, _, _, _, _) ->
+                    ordinal >= 0 && ordinal < pool.Entries.Length && pool.Entries[ordinal].Content = text
+                | _ -> false)
+        let helloClaim = sentinelFor "Hello"
+        let firstClaim = sentinelFor "first"
+        let helloOrdinal, helloRelative, helloObsOrdinal, helloObsOffset, _ =
+            match helloClaim.Body with
+            | Fidelity.PSG.ObligationBody.MaterializedNulSentinel (e, o, oe, oo, b) -> e, o, oe, oo, b
+            | other -> failwithf "Expected MaterializedNulSentinel for sentinel_Hello, got %A" other
+        let helloEntry = pool.Entries[helloOrdinal]
+        // Confirm real Hello\0\0 adjacent zero byte at offset + 1 in the aligned static string pool
+        Assert.True(helloEntry.Offset + helloEntry.Length + 1 < pool.Bytes.Length)
+        Assert.Equal(0uy, pool.Bytes[helloEntry.Offset + helloEntry.Length])
+        Assert.Equal(0uy, pool.Bytes[helloEntry.Offset + helloEntry.Length + 1])
+
+        // End-to-end prepare refusals for legacy NulSentinel, wrong pool entry, adjacent-zero offset+1, and materialized omission
+        let prepareWithBody body =
+            let replace (ob: Fidelity.PSG.ObligationInfo) = if ob.Id = helloClaim.Id then { ob with Body = body } else ob
+            let changedRev =
+                { revision with
+                    Obligations = List.map replace revision.Obligations
+                    CurrentClaims = revision.CurrentClaims |> Map.map (fun _ -> replace) }
+            let changedScope = Alex.Correspondence.WholeCheckedGraph(Alex.Correspondence.witnessRun catalog.Scope, changedRev)
+            let changedProof = catalog.Proof |> Option.map (fun p -> { p with Scope = changedScope; Obligations = changedRev.Obligations })
+            let changedInput = { witnessed with Catalog = Some { catalog with Scope = changedScope; Proof = changedProof } }
+            prepare changedInput
+        match prepareWithBody (Fidelity.PSG.ObligationBody.NulSentinel 0) with
+        | Error reason -> Assert.Contains("Legacy NulSentinel claim lacks checked storage entry, offset, and observed byte.", reason)
+        | Ok _ -> failwith "Expected prepare to refuse legacy NulSentinel 0"
+        match prepareWithBody firstClaim.Body with
+        | Error reason -> Assert.Contains("The named pool entry differs from the materialized literal occurrences.", reason)
+        | Ok _ -> failwith "Expected prepare to refuse wrong pool entry"
+        match prepareWithBody (Fidelity.PSG.ObligationBody.MaterializedNulSentinel(helloOrdinal, helloRelative + 1, helloObsOrdinal, helloObsOffset + 1, 0uy)) with
+        | Error reason -> Assert.Contains("The claimed offset does not name the terminator of the checked pool entry.", reason)
+        | Ok _ -> failwith "Expected prepare to refuse adjacent-zero offset + 1"
+        match prepareWithBody Fidelity.PSG.ObligationBody.OmittedNulSentinel with
+        | Error reason -> Assert.Contains("An omitted sentinel names text with materialized storage.", reason)
+        | Ok _ -> failwith "Expected prepare to refuse OmittedNulSentinel for a materialized literal"
+
+        // Compile and link a real ELF binary, then verify positive control and terminator byte-flip fault control
+        let binaryPath = Path.Combine(directory, "artifact_sentinel")
+        let ctx = context binaryPath
+        match BackEnd.LLVM.Pipeline.backend.Compile witnessed ctx |> good with
+        | NativeBinary linkedBinary ->
+            let runtimeWritten = BackEnd.LLVM.IntrinsicWriteRealization.realize ctx witnessed |> good
+            let runtimeRealized = BackEnd.LLVM.RequirementRealization.realize (BackEnd.LLVM.RequirementRealization.selectRuntime ctx ctx.TargetTripleOverride.Value) runtimeWritten |> good
+            let runtimeText = BackEnd.LLVM.Lowering.renderTargetModule ctx witnessed runtimeRealized.Operations |> good
+            let plan = prepare witnessed |> good
+            // Positive ELF Rocq verification + self-contained terminal receipt proof-stage verification
+            let positiveProofDir = Path.Combine(directory, "positive-proof")
+            verifyWith "rocq" positiveProofDir runtimeText linkedBinary plan |> good |> ignore
+            let terminalReceipt = J.parse (File.ReadAllText(Path.Combine(positiveProofDir, "artifact-receipt.json")))
+            let countVerdicts fieldName expectedStage expectedVerdict =
+                terminalReceipt
+                |> J.field fieldName
+                |> J.asArray
+                |> List.sumBy (fun stage ->
+                    Assert.Equal(expectedStage, stage |> J.field "Stage" |> J.asText)
+                    Assert.NotEmpty(stage |> J.field "Tools" |> J.asArray)
+                    let outs = stage |> J.field "Outcomes" |> J.asArray
+                    Assert.NotEmpty outs
+                    for row in outs do Assert.Equal(expectedVerdict, row |> J.field "Verdict" |> J.asText)
+                    outs.Length)
+            Assert.Equal(2, countVerdicts "SourcePremises" "psg-premises" "sat")
+            Assert.Equal(6, countVerdicts "SourceNonVacuity" "psg-nonvacuity" "sat")
+            Assert.Equal(2, countVerdicts "MlirPremises" "mlir-premises" "sat")
+            Assert.Equal(6, countVerdicts "MlirNonVacuity" "mlir-nonvacuity" "sat")
+            let sourceOutcomes = terminalReceipt |> J.field "SourceEvidence" |> J.field "Outcomes" |> J.asArray
+            let mlirOutcomes = terminalReceipt |> J.field "MlirEvidence" |> J.field "Outcomes" |> J.asArray
+            Assert.Equal(catalog.Proof.Value.Source.Value.Evidence.Outcomes.Length, sourceOutcomes.Length)
+            Assert.Equal(catalog.Proof.Value.Mlir.Value.Evidence.Outcomes.Length, mlirOutcomes.Length)
+            Assert.True(sourceOutcomes.Length >= 2)
+            for expectedAnchor in [ firstClaim.Id; helloClaim.Id ] do
+                Assert.Contains(sourceOutcomes, fun row -> (row |> J.field "Anchor" |> J.asText) = expectedAnchor && (row |> J.field "Verdict" |> J.asText) = "unsat")
+                Assert.Contains(mlirOutcomes, fun row -> (row |> J.field "Anchor" |> J.asText) = expectedAnchor && (row |> J.field "Verdict" |> J.asText) = "unsat")
+            for row in sourceOutcomes @ mlirOutcomes do Assert.Equal("unsat", row |> J.field "Verdict" |> J.asText)
+            // Fault-injection control: flip only the Hello terminator byte while leaving the adjacent offset+1 zero byte intact
+            let flippedPath = Path.Combine(directory, "artifact_sentinel_flipped")
+            File.Copy(linkedBinary, flippedPath)
+            let observed = observe flippedPath (Some pool.Symbol) |> good
+            let poolObj = observed.Pool.Value
+            let elfBytes = File.ReadAllBytes flippedPath
+            let terminatorIndex = poolObj.Offset + helloEntry.Offset + helloEntry.Length
+            Assert.Equal(0uy, elfBytes[terminatorIndex])
+            Assert.Equal(0uy, elfBytes[terminatorIndex + 1])
+            elfBytes[terminatorIndex] <- 1uy
+            File.WriteAllBytes(flippedPath, elfBytes)
+            match verifyWith "rocq" (Path.Combine(directory, "flipped-proof")) runtimeText flippedPath plan with
+            | Error reason -> Assert.Contains("Rocq", reason)
+            | Ok _ -> failwith "Expected ELF terminator byte flip to be refused by Rocq artifact proof"
+        | other -> failwithf "Expected NativeBinary, got %A" other
+    finally Directory.Delete(directory, true)
 
 [<Fact>]
 let ``Windows backend support does not bypass source artifact proof admission`` () =

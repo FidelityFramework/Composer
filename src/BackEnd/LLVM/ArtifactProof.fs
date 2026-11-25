@@ -222,6 +222,9 @@ let private describeObligationBody = function
     | ObligationBody.StorageReservation(length, size) -> sprintf "StorageReservation (%d, %d)" length size
     | ObligationBody.ViewContainment(view, length, size) -> sprintf "ViewContainment (%d, %d, %d)" view length size
     | ObligationBody.NulSentinel last -> sprintf "NulSentinel %d" last
+    | ObligationBody.MaterializedNulSentinel (entry, offset, observedEntry, observedOffset, observed) ->
+        sprintf "MaterializedNulSentinel (claimed %d:%d, observed %d:%d, #x%02x)" entry offset observedEntry observedOffset observed
+    | ObligationBody.OmittedNulSentinel -> "OmittedNulSentinel"
     | ObligationBody.StaticStorageLayout _ -> "StaticStorageLayout"
     | ObligationBody.StringBorrowBound _ -> "StringBorrowBound"
     | ObligationBody.ProgramInitializationOrder _ -> "ProgramInitializationOrder"
@@ -539,6 +542,30 @@ let internal validateMemoryExtentCensus (operationSites: Set<NodeId>) (extentSit
 
 /// Inventory checks read published aliases/formals and exact typed operations.
 /// They do not follow source syntax to discover a replacement source meaning.
+let internal admitSentinelClaim
+    (entries: StaticStringEntry list)
+    (storageOf: ObligationInfo -> Result<int option * NodeId list, RealizationError>)
+    (info: ObligationInfo)
+    : Result<int option * NodeId list, RealizationError> =
+    result {
+        match info.Body with
+        | ObligationBody.NulSentinel _ ->
+            return! Error "Legacy NulSentinel claim lacks checked storage coordinates"
+        | ObligationBody.MaterializedNulSentinel (ordinal, relative, observedOrdinal, observedOffset, observed) ->
+            let! entry, literals = storageOf info
+            do! require (entry = Some ordinal && observedOrdinal = ordinal && ordinal >= 0 && ordinal < entries.Length)
+                    "Sentinel claim differs from its current pool entry"
+            do! require (relative = entries[ordinal].Length && observedOffset = relative && observed = 0uy)
+                    "Sentinel claim differs from the checked terminator byte"
+            return Some ordinal, literals
+        | ObligationBody.OmittedNulSentinel ->
+            let! entry, literals = storageOf info
+            do! require entry.IsNone "An omitted sentinel has materialized occurrences"
+            return None, literals
+        | _ ->
+            return! Error "Expected a literal sentinel claim"
+    }
+
 let prepare (input: BackEndInput) : Result<Plan,string> =
     result {
         do! WitnessedInput.validate input |> need
@@ -884,7 +911,8 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
             currentClaims |> Map.toList
             |> List.filter (fun (_,info) ->
                 match info.Body with
-                | ObligationBody.StorageReservation _ | ObligationBody.ViewContainment _ | ObligationBody.NulSentinel _ -> true
+                | ObligationBody.StorageReservation _ | ObligationBody.ViewContainment _
+                | ObligationBody.MaterializedNulSentinel _ | ObligationBody.OmittedNulSentinel -> true
                 | _ -> false)
             |> List.groupBy (fun (_,info) -> info.Id) |> Map.ofList
         // The storage of a literal proof: the entry its materialized rows name, or
@@ -961,9 +989,14 @@ let prepare (input: BackEndInput) : Result<Plan,string> =
                             do! require (view=length && entries[entry].Length=length && entries[entry].StorageLength=size) "View claim differs from pool"
                             return View entry
                         })
-                | ObligationBody.NulSentinel last ->
-                    do! require (last=0) "Unsupported sentinel claim"
-                    return! literal (fun entry -> Ok (Sentinel entry))
+                | ObligationBody.NulSentinel _
+                | ObligationBody.MaterializedNulSentinel _
+                | ObligationBody.OmittedNulSentinel ->
+                    let! sentinelEntry, literals = admitSentinelClaim entries storageOf info
+                    let named = (literals |> List.map (fun occurrence -> occurrence, info)) @ named
+                    match sentinelEntry with
+                    | Some ordinal -> return (info, Sentinel ordinal) :: claims, solver, named
+                    | None -> return claims, solver, named
                 | ObligationBody.StaticStorageLayout(slots,used,size,alignment,capacity,spaceAlignment,granularity) ->
                     let! pool=pool |> needOption "Required layout has no string pool"
                     do! require (slots=(pool.Entries |> List.map (fun entry -> entry.Offset,entry.StorageLength,1)) &&
@@ -1866,7 +1899,10 @@ type ArtifactReceipt = {
     MlirQuerySha256:string
     SourceEvidence:ProofStageEvidence
     SourcePremises:ProofStageEvidence list
+    SourceNonVacuity:ProofStageEvidence list
     MlirEvidence:ProofStageEvidence
+    MlirPremises:ProofStageEvidence list
+    MlirNonVacuity:ProofStageEvidence list
     ComposerSha256:string
     CcsSha256:string
     Rocq:CheckedRocq
@@ -2101,8 +2137,12 @@ let encodeReceipt (value: ArtifactReceipt) =
                "ArtifactSha256", J.text value.ArtifactSha256; "PortableMlirSha256", J.optional J.text value.PortableMlirSha256
                "RuntimeMlirSha256", J.text value.RuntimeMlirSha256; "SourceQuerySha256", J.text value.SourceQuerySha256
                "MlirInputSha256", J.text value.MlirInputSha256; "MlirQuerySha256", J.text value.MlirQuerySha256
-               "SourceEvidence", Core.ProofEvidenceJson.stage value.SourceEvidence; "MlirEvidence", Core.ProofEvidenceJson.stage value.MlirEvidence
+               "SourceEvidence", Core.ProofEvidenceJson.stage value.SourceEvidence
                "SourcePremises", J.list Core.ProofEvidenceJson.stage value.SourcePremises
+               "SourceNonVacuity", J.list Core.ProofEvidenceJson.stage value.SourceNonVacuity
+               "MlirEvidence", Core.ProofEvidenceJson.stage value.MlirEvidence
+               "MlirPremises", J.list Core.ProofEvidenceJson.stage value.MlirPremises
+               "MlirNonVacuity", J.list Core.ProofEvidenceJson.stage value.MlirNonVacuity
                "ComposerSha256", J.text value.ComposerSha256; "CcsSha256", J.text value.CcsSha256; "Rocq", rocq value.Rocq
                "Claims", J.array claim value.Claims; "Origins", J.array origin value.Origins
                "SolverOnlyAnchors", J.array J.text value.SolverOnlyAnchors; "UnmaterializedLiterals", J.array literal value.UnmaterializedLiterals
@@ -2520,11 +2560,17 @@ let private verifyWithLowered (windows: (BackEndContext * WindowsAbi.Entry * str
                     }
         let! composerSha256 = fileHash typeof<BackEndInput>.Assembly.Location
         let! ccsSha256 = fileHash typeof<Clef.Compiler.PSGSaturation.SemanticGraph.Types.SemanticGraph>.Assembly.Location
+        let mlirPremises =
+            plan.Mlir.Probes |> List.choose (fun (_, evidence) -> if evidence.Stage = "mlir-premises" then Some evidence else None)
+        let mlirNonVacuity =
+            plan.Mlir.Probes |> List.choose (fun (_, evidence) -> if evidence.Stage = "mlir-nonvacuity" then Some evidence else None)
+        do! require (mlirPremises.Length + mlirNonVacuity.Length = plan.Mlir.Probes.Length) "MLIR proof probes contain an unrecognized stage"
         let receipt =
             {Invocation=plan.Source.Evidence.Invocation;Stage="elf-rocq";Scope=scope
              ArtifactSha256=image.Sha256;PortableMlirSha256=portableHash;RuntimeMlirSha256=textHash runtimeText
              SourceQuerySha256=plan.Source.Evidence.QuerySha256;MlirInputSha256=plan.Mlir.Evidence.InputSha256;MlirQuerySha256=plan.Mlir.Evidence.QuerySha256
-             SourceEvidence=plan.Source.Evidence;SourcePremises=plan.Source.Premises;MlirEvidence=plan.Mlir.Evidence
+             SourceEvidence=plan.Source.Evidence;SourcePremises=plan.Source.Premises;SourceNonVacuity=plan.Source.NonVacuity
+             MlirEvidence=plan.Mlir.Evidence;MlirPremises=mlirPremises;MlirNonVacuity=mlirNonVacuity
              ComposerSha256=composerSha256;CcsSha256=ccsSha256;Rocq=checkedProof
              Claims=plan.Claims |> List.mapi (fun ordinal (info,_) -> {Anchor=info.Id;Source=info.Source;Theorem=sprintf "claim_%d" ordinal}) |> List.toArray
              Origins=plan.Writes |> List.map (fun write -> {Site=NodeId.value write.Site;Origin=NodeId.value write.Origin;Entry=write.Entry;Count=number write.Count;Extent=number write.Extent;Anchor=write.Anchor}) |> List.toArray
