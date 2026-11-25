@@ -12,22 +12,7 @@ open Alex.Correspondence
 open Alex.Dialects.Core.Types
 open Core.Types.WitnessArtifacts
 
-// Composer #201 tracks replacement of the CLR weak tables and heap identity in proof binding.
-// https://forge.spkez.dev/FidelityFramework/Composer/issues/201
-type private WitnessRunLabel = { Id: Guid }
-let private witnessRunLabels = Runtime.CompilerServices.ConditionalWeakTable<WitnessRun, WitnessRunLabel>()
-type private RevisionPublicationLabel = { Id: Guid }
-let private revisionPublicationLabels = Runtime.CompilerServices.ConditionalWeakTable<Revision, RevisionPublicationLabel>()
-
-/// Serialized run labels are host bookkeeping; Alex compares the original run identity.
-let witnessRunId scope =
-    witnessRunLabels.GetValue(witnessRun scope, fun _ -> { Id = Guid.NewGuid() }).Id
-
-let revisionPublicationId (revision: Revision) =
-    revisionPublicationLabels.GetValue(revision, fun _ -> { Id = Guid.NewGuid() }).Id
-
-let sameRevision (left: Revision) (right: Revision) =
-    revisionPublicationId left = revisionPublicationId right && left = right
+let sameRevision (left: Revision) (right: Revision) = left = right
 
 let sameSourceProofReceipt (left: SourceProofReceipt) (right: SourceProofReceipt) =
     sameRevision left.Revision right.Revision
@@ -396,7 +381,7 @@ let private validateDischargedProof scope (proof: ProofEnvelope) =
                                    && receipt.Evidence.QuerySha256 = hash receipt.Query
                                    && receipt.Evidence.Outcomes = expectedOutcomes current -> None
                 | _ -> Some "MLIR discharge is not paired with the exact PSG discharge" )
-    if not (sameScope scope proof.Scope) then fail "different graph snapshot or witness run"
+    if not (sameScope scope proof.Scope) then fail "different checked graph snapshot"
     elif proof.Obligations <> current then fail "missing, changed or reordered source obligation inventory"
     elif (current |> List.map _.Id |> Set.ofList).Count <> current.Length then fail "duplicate source obligation anchors"
     elif Ok proof.Operations <> Alex.Traversal.SMTTransfer.operations current then fail "typed SMT differs from the source obligation transcription"
@@ -1223,7 +1208,7 @@ let private validateRegions scope operations definitions (catalog: Catalog) =
         if expected.IsEmpty || expectedById <> currentById || currentById.Count <> current.Length then
             Error "region inventory differs from the complete current Baker segmentation"
         elif regions |> List.exists (fun region -> not (sameScope scope region.Scope)) then
-            Error "region output belongs to a different current graph or witness run"
+            Error "region output belongs to a different checked graph snapshot"
         elif (regions |> List.collect _.Operations) <> operations then
             Error "region operations do not exactly cover the assembled portable module"
         elif (regions |> List.collect _.Definitions |> List.map _.Operation) <> (definitions |> List.map _.Operation) then
@@ -1248,7 +1233,7 @@ let private validateRegions scope operations definitions (catalog: Catalog) =
 
 let validate scope operations text writable (catalog: Catalog) =
     let fail message = Error ("Witness artifact catalog: " + message)
-    if not (sameScope scope catalog.Scope) then fail "different graph snapshot or witness run"
+    if not (sameScope scope catalog.Scope) then fail "different checked graph snapshot"
     else
         match catalog.Units with
         | [unit] when unit.Id = "whole-module" && sameScope scope unit.Scope ->
@@ -1588,7 +1573,7 @@ let private createCore proof scope activation definitions operations text writab
           Startup = startup scope activation
           HasOpaqueTargetContent = operations |> List.exists (function MLIROp.RawMLIR _ -> true | _ -> false)
           ContentHash = contentHash text }
-    let catalog = { Scope = scope; Emissions = []; Activation = activation; Units = [unit]; Regions = []; Proof = proof }
+    let catalog = { Scope = scope; RunLabel = Guid.NewGuid(); Emissions = []; Activation = activation; Units = [unit]; Regions = []; Proof = proof }
     validate scope operations text writable catalog |> Result.map (fun () -> catalog)
 
 let create scope activation definitions operations text writable =
@@ -1676,6 +1661,6 @@ let write path (catalog: Catalog) =
                    "contentSha256", J.optional J.text region.ContentHash; "reusedWitness", J.boolean region.Reused
                    "consumedClaims", J.list encodeClaim region.ConsumedClaims
                    "definitions", region.Definitions |> List.choose (fun definition -> definitionSymbol definition.Operation) |> J.list J.text ])
-    J.object [ "schema", J.integer 3; "witnessRun", J.guid (witnessRunId catalog.Scope); "semanticScope", J.text "whole-checked-graph"
+    J.object [ "schema", J.integer 3; "witnessRun", J.guid catalog.RunLabel; "semanticScope", J.text "whole-checked-graph"
                "activation", J.text (string catalog.Activation); "units", J.list id units; "regions", J.list id regions; "proof", proof ]
     |> J.pretty |> fun text -> File.WriteAllText(path, text)

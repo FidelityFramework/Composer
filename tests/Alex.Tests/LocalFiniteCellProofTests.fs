@@ -171,11 +171,24 @@ let ``Ordinary local cell recurrence keeps paired solver evidence and rejects a 
             Assert.Contains(receipt.Outcomes, fun outcome -> outcome.Anchor = finite.Id && outcome.Source = finite.Source)
         let complete = { proof with Mlir = Some mlirProof }
         Core.WitnessArtifacts.validateProof catalog.Scope complete |> good
-        // Equal queries are not revision authority. This receipt is genuine,
-        // but it belongs to a separate publication of unchanged source roots.
-        let otherRevision = Fixtures.publish { native with Nodes = native.Nodes }
-        Assert.NotSame(revision, otherRevision)
-        let otherSource = Core.ProofDispatch.dischargeSource otherRevision (Some(Path.Combine(directory, "other-revision"))) |> good
+        // Value-equal structural copy has no CLR heap-identity dependency, while an
+        // unpaired fresh invocation is refused distinctly from a changed graph snapshot.
+        let equalRevision = Fixtures.publish { native with Nodes = native.Nodes }
+        Assert.NotSame(revision, equalRevision)
+        Assert.True(Core.WitnessArtifacts.sameRevision revision equalRevision)
+        let equalSource = Core.ProofDispatch.dischargeSource equalRevision (Some(Path.Combine(directory, "equal-revision"))) |> good
+        Assert.Equal(sourceProof.Query, equalSource.Query)
+        Assert.NotEqual(sourceProof.Evidence.Invocation, equalSource.Evidence.Invocation)
+        Core.WitnessArtifacts.validateProof catalog.Scope { proof with Source = Some equalSource; Mlir = None } |> good
+        match Core.WitnessArtifacts.validateProof catalog.Scope { complete with Source = Some equalSource } with
+        | Result.Error reason -> Assert.Contains("MLIR discharge is not paired with the exact PSG discharge", reason)
+        | Result.Ok () -> failwith "Unpaired source discharge invocation authorized an existing MLIR discharge"
+        // Equal queries are not revision authority: a genuinely different checked revision
+        // carrying the exact same SMT query must still be refused as a different graph snapshot.
+        let changedRevision = { revision with DeclarationRoots = [] }
+        Assert.Empty(Fidelity.PSG.Integrity.check changedRevision)
+        Assert.False(Core.WitnessArtifacts.sameRevision revision changedRevision)
+        let otherSource = Core.ProofDispatch.dischargeSource changedRevision (Some(Path.Combine(directory, "other-revision"))) |> good
         Assert.Equal(sourceProof.Query, otherSource.Query)
         Assert.NotEqual(sourceProof.Evidence.Invocation, otherSource.Evidence.Invocation)
         match Core.WitnessArtifacts.validateProof catalog.Scope { complete with Source = Some otherSource } with

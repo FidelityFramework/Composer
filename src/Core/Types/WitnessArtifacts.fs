@@ -38,8 +38,8 @@ type ProofStageEvidence = {
     StandardError: string
 }
 
-/// Created only by the current-invocation source solver dispatch. Keeping the
-/// actual revision object prevents a receipt authorizing a different revision.
+/// Created only by the current-invocation source solver dispatch. Retaining the
+/// exact published revision binds the receipt by checked revision value.
 type SourceProofReceipt
     internal
     (
@@ -163,8 +163,11 @@ type RegionUnit =
 [<NoEquality; NoComparison>]
 type Catalog = {
     Scope: SemanticScope
+    /// Host observation bookkeeping only. Never compared for graph or proof
+    /// authority and never retained across build generations.
+    RunLabel: Guid
     /// Actual successful fresh witness occurrences. Retained operations do not
-    /// manufacture fresh result evidence for another checked graph or run.
+    /// manufacture fresh result evidence for another checked graph.
     Emissions: WitnessEmission list
     Activation: ActivationOwnership
     /// Complete aggregate inventory, including shared proof obligations.

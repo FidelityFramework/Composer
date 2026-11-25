@@ -430,6 +430,7 @@ let private entryStorageInput () =
     let catalog: Core.Types.WitnessArtifacts.Catalog =
         {
             Scope = Alex.Correspondence.beginWholeGraphWitness revision
+            RunLabel = Guid.NewGuid()
             Emissions = []
             Activation = Core.Types.WitnessArtifacts.CheckedProgramStartup
             Units = []
@@ -772,6 +773,7 @@ let private loadingInput boundary catalogPresent =
     let catalog: Core.Types.WitnessArtifacts.Catalog =
         {
             Scope = Alex.Correspondence.beginWholeGraphWitness revision
+            RunLabel = Guid.NewGuid()
             Emissions = []
             Activation = Core.Types.WitnessArtifacts.CheckedProgramStartup
             Units = []
@@ -950,7 +952,7 @@ let ``checked text refuses missing or stale memory consumption attribution`` def
             List.map replace required, List.map replace consumed, catalog
         | "support" ->
             let changed = { revision with ObligationSources = revision.ObligationSources.Remove current }
-            let scope = Alex.Correspondence.WholeCheckedGraph(Alex.Correspondence.witnessRun catalog.Scope, changed)
+            let scope = Alex.Correspondence.beginWholeGraphWitness changed
             required, consumed, { catalog with Scope = scope }
         | "stored" ->
             let retained = Core.WitnessArtifacts.finalizeConsumedProofsWithMemoryClaims required consumed catalog |> good
@@ -1051,7 +1053,7 @@ let ``checked text requires its exact current physical occurrence result`` defec
     let receipt = catalog.Emissions |> List.filter (fun row -> row.Occurrence.Focus.Id=site) |> Assert.Single
     let altered =
         match defect with
-        | "run" -> {receipt with Occurrence={receipt.Occurrence with Scope=Alex.Correspondence.beginWholeGraphWitness revision}}
+        | "run" -> {receipt with Occurrence={receipt.Occurrence with Scope=Alex.Correspondence.beginWholeGraphWitness { revision with DeclarationRoots = [] }}}
         | "path" -> {receipt with Occurrence={receipt.Occurrence with Path=[]}}
         | "result" -> {receipt with Result=Alex.Traversal.TransferTypes.TRVoid}
         | "type" ->
@@ -3006,9 +3008,19 @@ let ``optional None reader refuses withdrawn or stale absence quote facts`` with
 let ``optional None census refuses a detached source receipt or withdrawn current claims`` detached =
     let input, normal = witnessedOptionalNone.Value
     let rows = BackEnd.LLVM.EnvironmentArtifacts.prepareOptionalAbsences input |> good |> BackEnd.LLVM.EnvironmentArtifacts.optionalAbsenceCalls
+    // Value-equal structural copy of the same Revision passes without CLR heap-identity dependency
+    let equalRevision = { normal.Revision with Edges = normal.Revision.Edges }
+    Assert.NotSame(normal.Revision, equalRevision)
+    let equalSource =
+        Core.Types.WitnessArtifacts.SourceProofReceipt(
+            equalRevision, normal.Obligations, normal.Query, normal.Evidence, normal.Premises)
+    BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input equalSource [] rows |> good
+    // A genuinely different checked Revision (detached) or withdrawn obligations refuses
+    let detachedRevision = { normal.Revision with DeclarationRoots = [] }
+    Assert.NotEqual<Fidelity.PSG.Revision>(normal.Revision, detachedRevision)
     let source =
         Core.Types.WitnessArtifacts.SourceProofReceipt(
-            (if detached then {normal.Revision with Edges = normal.Revision.Edges} else normal.Revision),
+            (if detached then detachedRevision else normal.Revision),
             (if detached then normal.Obligations else []), normal.Query, normal.Evidence, normal.Premises)
     match BackEnd.LLVM.ArtifactProof.validateOptionalEntryConversionClaims input source [] rows with
     | Error reason -> Assert.Contains("source-plan ledger differs from its exact current required citizens", reason)
@@ -3905,6 +3917,7 @@ let private consumptionFixture prefix version transform =
     let catalog: Core.Types.WitnessArtifacts.Catalog =
         {
             Scope = scope
+            RunLabel = Guid.NewGuid()
             Emissions = []
             Activation = Core.Types.WitnessArtifacts.TargetModuleActivation
             Units = []
@@ -4265,17 +4278,34 @@ let ``artifact admission refuses missing prior stage receipts`` missing =
     | Ok _ -> failwith "An absent checked stage acquired artifact authority"
 
 [<Fact>]
-let ``equal source query from a different graph object cannot authorize the artifact`` () =
+let ``equal source query from a different checked revision cannot authorize the artifact while a value-equal revision remains valid`` () =
     let graph,input=sample.Value
     let catalog=input.Catalog.Value
     let proof=catalog.Proof.Value
-    // A different graph object is a different revision, published from its own copy.
-    let other=Core.ProofDispatch.dischargeSource (Fixtures.publish {graph with Nodes=graph.Nodes}) None |> good
+    let revision=Alex.Correspondence.graph catalog.Scope
+    // Value-equal structural copy: no CLR heap-identity dependency in sameRevision,
+    // but pairing a fresh invocation's source receipt against an older MLIR receipt is refused distinctly.
+    let equalRevision=Fixtures.publish {graph with Nodes=graph.Nodes}
+    Assert.NotSame(revision,equalRevision)
+    Assert.True(Core.WitnessArtifacts.sameRevision revision equalRevision)
+    let equalSource=Core.ProofDispatch.dischargeSource equalRevision None |> good
+    Assert.Equal(proof.Source.Value.Query,equalSource.Query)
+    Assert.NotEqual(proof.Source.Value.Evidence.Invocation,equalSource.Evidence.Invocation)
+    Core.WitnessArtifacts.validateProof catalog.Scope {proof with Source=Some equalSource; Mlir=None} |> good
+    let unpaired={input with Catalog=Some {catalog with Proof=Some {proof with Source=Some equalSource}}}
+    match prepare unpaired with
+    | Error reason -> Assert.Contains("MLIR discharge is not paired with the exact PSG discharge",reason)
+    | Ok _ -> failwith "Unpaired fresh invocation source receipt authorized an older MLIR receipt"
+    // Truly changed checked revision with the exact same SMT query is refused as a different graph snapshot.
+    let changedRevision={revision with DeclarationRoots=[]}
+    Assert.NotEqual<Fidelity.PSG.Revision>(revision,changedRevision)
+    Assert.False(Core.WitnessArtifacts.sameRevision revision changedRevision)
+    let other=Core.ProofDispatch.dischargeSource changedRevision None |> good
     Assert.Equal(proof.Source.Value.Query,other.Query)
     let changed={input with Catalog=Some {catalog with Proof=Some {proof with Source=Some other}}}
     match prepare changed with
     | Error reason -> Assert.Contains("different graph snapshot",reason)
-    | Ok _ -> failwith "Equal query text authorized a different graph object"
+    | Ok _ -> failwith "Equal query text authorized a different checked revision"
 
 [<Theory>]
 [<InlineData("argument")>]
@@ -4447,7 +4477,7 @@ let ``linked artifact sentinel admission refuses wrong pool entry adjacent-zero 
                 { revision with
                     Obligations = List.map replace revision.Obligations
                     CurrentClaims = revision.CurrentClaims |> Map.map (fun _ -> replace) }
-            let changedScope = Alex.Correspondence.WholeCheckedGraph(Alex.Correspondence.witnessRun catalog.Scope, changedRev)
+            let changedScope = Alex.Correspondence.beginWholeGraphWitness changedRev
             let changedProof = catalog.Proof |> Option.map (fun p -> { p with Scope = changedScope; Obligations = changedRev.Obligations })
             let changedInput = { witnessed with Catalog = Some { catalog with Scope = changedScope; Proof = changedProof } }
             prepare changedInput

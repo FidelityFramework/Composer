@@ -101,23 +101,47 @@ let private fixtureParts () = fixtureOver id
 
 let private fixture () = fixtureParts () |> snd
 
+let private recorded ctx operations =
+    EmissionCorrespondence.record ctx operations
+    Assert.Empty ctx.Accumulator.Errors
+    let scope = ctx.Accumulator.WitnessScope |> require "Missing witness scope"
+    let rows = ctx.Accumulator.EmittedDefinitions
+    let catalog = Catalog.create scope CheckedProgramStartup rows operations (text operations) [] |> good
+    scope, rows, catalog
+
 [<Fact>]
-let ``host run labels are stable without becoming witness identity authority`` () =
+let ``host run labels are bookkeeping only and never substitute for checked revision or occurrence authority`` () =
     let context = fixture ()
     let graph = context.Graph
     let scope = beginWholeGraphWitness graph
-    let label = Catalog.witnessRunId scope
-    Assert.NotEqual(Guid.Empty, label)
-    Assert.Equal(label, Catalog.witnessRunId scope)
-    let sameRun = WholeCheckedGraph(witnessRun scope, graph)
-    Assert.Equal(label, Catalog.witnessRunId sameRun)
-    Assert.True(sameScope scope sameRun)
-    let next = beginWholeGraphWitness graph
-    Assert.NotEqual(label, Catalog.witnessRunId next)
-    Assert.False(sameScope scope next)
+    let operations = [definition "body" []]
+    let _, rows, firstCatalog = recorded context operations
+    Assert.NotEqual(Guid.Empty, firstCatalog.RunLabel)
+    let secondCatalog = Catalog.create (beginWholeGraphWitness graph) CheckedProgramStartup rows operations (text operations) [] |> good
+    Assert.NotEqual(Guid.Empty, secondCatalog.RunLabel)
+    Assert.NotEqual(firstCatalog.RunLabel, secondCatalog.RunLabel)
+
+    // 1. Value-equal positive: structurally copied Revision with constant occurrence & content passes
     let copiedNodes = graph.Nodes |> Map.toList |> Map.ofList
-    let equalValue = WholeCheckedGraph(witnessRun scope, { graph with Nodes = copiedNodes })
-    Assert.True(sameScope scope equalValue)
+    let equalRevision = { graph with Nodes = copiedNodes }
+    Assert.NotSame(graph, equalRevision)
+    Assert.True(Catalog.sameRevision graph equalRevision)
+    let equalScope = beginWholeGraphWitness equalRevision
+    Assert.True(sameScope scope equalScope)
+    Catalog.validate equalScope operations (text operations) [] firstCatalog |> good
+    Catalog.validate scope operations (text operations) [] secondCatalog |> good
+    let relabeledFirst = { firstCatalog with RunLabel = Guid.NewGuid() }
+    Assert.NotEqual(firstCatalog.RunLabel, relabeledFirst.RunLabel)
+    Catalog.validate equalScope operations (text operations) [] relabeledFirst |> good
+    let manifestPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "witness-run-label-" + Guid.NewGuid().ToString("N") + ".json")
+    try
+        Catalog.write manifestPath firstCatalog
+        let document = Core.JsonEncoding.parse (System.IO.File.ReadAllText manifestPath)
+        Assert.Equal(firstCatalog.RunLabel.ToString("D"), document |> Core.JsonEncoding.field "witnessRun" |> Core.JsonEncoding.asText)
+    finally
+        if System.IO.File.Exists manifestPath then System.IO.File.Delete manifestPath
+
+    // 2. Changed checked content under IDENTICAL host RunLabel is refused cleanly
     let focus = context.Zipper.Focus
     let sibling =
         context.Zipper |> Zipper.up |> require "Missing fixture sequence"
@@ -126,17 +150,160 @@ let ``host run labels are stable without becoming witness identity authority`` (
     let changedFocus = { focus with Kind = sibling.Focus.Kind }
     let changedGraph = { graph with Nodes = graph.Nodes.Add(focus.Id, changedFocus) }
     Assert.Empty(Fidelity.PSG.Integrity.check changedGraph)
-    let forged = WholeCheckedGraph(witnessRun scope, changedGraph)
-    Assert.Equal(label, Catalog.witnessRunId forged)
-    Assert.False(sameScope scope forged)
+    Assert.False(Catalog.sameRevision graph changedGraph)
+    let changedScope = beginWholeGraphWitness changedGraph
+    Assert.False(sameScope scope changedScope)
+    let sameLabelChangedCatalog = { firstCatalog with Scope = changedScope }
+    Assert.Equal(firstCatalog.RunLabel, sameLabelChangedCatalog.RunLabel)
+    Catalog.validate scope operations (text operations) [] sameLabelChangedCatalog
+    |> refused "Witness artifact catalog: different checked graph snapshot"
 
-let private recorded ctx operations =
-    EmissionCorrespondence.record ctx operations
-    Assert.Empty ctx.Accumulator.Errors
-    let scope = ctx.Accumulator.WitnessScope |> require "Missing witness scope"
-    let rows = ctx.Accumulator.EmittedDefinitions
-    let catalog = Catalog.create scope CheckedProgramStartup rows operations (text operations) [] |> good
-    scope, rows, catalog
+[<Fact>]
+let ``proof correspondence distinguishes value-equal revisions changed content under the same label stale receipts and concurrent runs`` () =
+    let program (value: int) =
+        let template = """module ProofCorrespondenceFixture
+type Signedness = Signed | Unsigned
+type TypeRef = Integer of Signedness * int | Void
+type PassBy = Value | Reference
+type CallConv = | CDecl
+type Transfer = | Undeclared
+type ParameterInfo = { Name: string; Type: TypeRef; PassBy: PassBy }
+type FunctionDescriptor = { CName: string; Parameters: ParameterInfo array; ReturnType: TypeRef; CallingConvention: CallConv; OwnershipTransfer: Transfer }
+type ResultRole = | ReturnValue
+type ResultBound = Constant of int | Argument of int
+type ExternalExecutionHypothesis = { Identity: string; Version: string; Source: string }
+type ResultRangeDescriptor = { Binding: string; Role: ResultRole; Lower: ResultBound; Upper: ResultBound; Hypothesis: ExternalExecutionHypothesis }
+[<FidelityExtern("c", "observe")>]
+let observe (value: int) : int = NativeDefault.zeroed ()
+let observeDescriptor: Expr<FunctionDescriptor> = <@ {
+    CName = "observe"
+    Parameters = [| { Name="value"; Type=Integer(Signed,32); PassBy=Value } |]
+    ReturnType=Integer(Signed,32); CallingConvention=CDecl; OwnershipTransfer=Undeclared } @>
+let resultContract: Expr<ResultRangeDescriptor> = <@ { Binding = "ProofCorrespondenceFixture.observe"; Role = ReturnValue; Lower = Constant (-2147483648); Upper = Constant 2147483647; Hypothesis = { Identity = "ProofCorrespondenceFixture.observe.result"; Version = "1"; Source = "fixture:WitnessArtifactTests" } } @>
+[<EntryPoint>]
+"""
+        template + sprintf "let main _ = observe (%d)\n" value
+    let dischargeProgram value =
+        let checkedGraph = checkScalarProgram (program value) (sprintf "proof-correspondence-%d.clef" value)
+        let revision = publish checkedGraph
+        let source = Core.ProofDispatch.dischargeSource revision None |> good
+        let input, _ = Fixtures.witness revision Core.Types.Dialects.CPU None Set.empty (Some source) |> good
+        let catalog = input.Catalog.Value
+        let proof = catalog.Proof.Value
+        let mlir = Core.ProofDispatch.dischargeMlir proof None |> good
+        let completeProof = { proof with Mlir = Some mlir }
+        let commonRegion : Fidelity.PSG.WitnessRegion =
+            match revision.Codata.WitnessSegmentation with
+            | Some seg ->
+                seg.Regions |> List.find (fun r -> r.Flavor = Fidelity.PSG.WitnessRegionKind.Common)
+            | None ->
+                { Identity = "common"; Flavor = Fidelity.PSG.WitnessRegionKind.Common
+                  Root = None; Anchor = None; Path = []; Members = revision.Nodes.Keys |> Set.ofSeq
+                  OwnerSupport = Fidelity.PSG.SupportKey.WholeOwningAnalysisRegion "fixture-owner"
+                  Supports = Set.empty
+                  CallableInterfaceDigest = Fidelity.PSG.CallableInterfaceDigest "fixture-common"
+                  SemanticRealizationDigest = Fidelity.PSG.SemanticRealizationDigest "fixture-common"
+                  CanonicalProofSupportDigest = Fidelity.PSG.CanonicalProofSupportDigest "fixture-common"
+                  ProofSupportCoverage = Fidelity.PSG.ProofSupportCoverage.Unclassified("common", Set.empty)
+                  Dependencies = Set.empty }
+        let regionUnit : RegionUnit =
+            { Region = commonRegion
+              Scope = catalog.Scope
+              Operations = input.Operations
+              Definitions = catalog.Units.Head.Definitions
+              ContentHash = catalog.Units.Head.ContentHash
+              Reused = false
+              ConsumedClaims = [] }
+        let completeCatalog =
+            { catalog with Proof = Some completeProof; Regions = [ regionUnit ] }
+            |> Catalog.withConsumedClaims
+            |> good
+        revision, source, mlir, completeProof, completeCatalog, input
+
+    let rev1, src1, mlir1, proof1, cat1, input1 = dischargeProgram (-11)
+    let rev2, src2, mlir2, proof2, cat2, _ = dischargeProgram (-19)
+    Assert.NotEqual<Fidelity.PSG.Revision>(rev1, rev2)
+
+    // 1. Value-equal positive: constant proof contents and accepted occurrence pass on structurally copied Revision
+    let equalRev1 = { rev1 with Nodes = rev1.Nodes |> Map.toList |> Map.ofList }
+    Assert.NotSame(rev1, equalRev1)
+    Assert.True(Catalog.sameRevision rev1 equalRev1)
+    let equalScope1 = beginWholeGraphWitness equalRev1
+    Assert.True(sameScope cat1.Scope equalScope1)
+    Catalog.validate equalScope1 input1.Operations input1.Text input1.WritableStorage { cat1 with Regions = [] } |> good
+    Catalog.validateProof equalScope1 proof1 |> good
+    Catalog.finalizeConsumedProofs { cat1 with Scope = equalScope1 } |> good |> ignore
+    let relabeledCat1 = { cat1 with RunLabel = Guid.NewGuid() }
+    Assert.NotEqual(cat1.RunLabel, relabeledCat1.RunLabel)
+    Catalog.validate equalScope1 input1.Operations input1.Text input1.WritableStorage { relabeledCat1 with Regions = [] } |> good
+    Catalog.finalizeConsumedProofs relabeledCat1 |> good |> ignore
+
+    // 2. Changed checked content under IDENTICAL host RunLabel is refused in validate, validateProof, and finalizeConsumedProofs
+    let sameLabelChangedCat = { cat1 with Scope = cat2.Scope }
+    Assert.Equal(cat1.RunLabel, sameLabelChangedCat.RunLabel)
+    Catalog.validate cat1.Scope input1.Operations input1.Text input1.WritableStorage { sameLabelChangedCat with Regions = [] }
+    |> refused "Witness artifact catalog: different checked graph snapshot"
+    Catalog.validateProof cat2.Scope proof1
+    |> refused "Witness proof envelope: different checked graph snapshot"
+    match Catalog.finalizeConsumedProofs sameLabelChangedCat with
+    | Result.Error reason ->
+        Assert.Equal("Witness foreign consumption: stored region claim account is missing, changed or extra", reason)
+    | Result.Ok _ -> failwith "Expected finalizeConsumedProofs to refuse changed checked content under identical RunLabel"
+    let sameClaimDiffRev = { rev1 with DeclarationRoots = [] }
+    Assert.NotEqual<Fidelity.PSG.Revision>(rev1, sameClaimDiffRev)
+    let sameLabelDiffRevCat = { cat1 with Scope = beginWholeGraphWitness sameClaimDiffRev }
+    Assert.Equal(cat1.RunLabel, sameLabelDiffRevCat.RunLabel)
+    match Catalog.finalizeConsumedProofs sameLabelDiffRevCat with
+    | Result.Error reason ->
+        Assert.Equal("Witness proof envelope: different checked graph snapshot", reason)
+    | Result.Ok _ -> failwith "Expected finalizeConsumedProofs to refuse changed revision under identical RunLabel and unchanged claims"
+
+    // 3. Stale receipts across edits produce distinct diagnostics per failure mode
+    Catalog.validateProof cat2.Scope { proof2 with Source = Some src1 }
+    |> refused "PSG discharge belongs to a different graph snapshot or obligation inventory"
+    Catalog.validateProof cat2.Scope { proof2 with Mlir = Some mlir1 }
+    |> refused "MLIR discharge belongs to different witnessed operations or scope"
+    let freshSrc2 = Core.ProofDispatch.dischargeSource { rev2 with Nodes = rev2.Nodes |> Map.toList |> Map.ofList } None |> good
+    Assert.NotEqual(src2.Evidence.Invocation, freshSrc2.Evidence.Invocation)
+    Catalog.validateProof cat2.Scope { proof2 with Source = Some freshSrc2; Mlir = None } |> good
+    Catalog.validateProof cat2.Scope { proof2 with Source = Some freshSrc2; Mlir = Some mlir2 }
+    |> refused "MLIR discharge is not paired with the exact PSG discharge"
+
+    // 4. Independent concurrent runs execute deterministically with distinct bookkeeping labels and zero shared tables
+    let workerTasks =
+        [| for i in 0 .. 15 ->
+            System.Threading.Tasks.Task.Run(fun () ->
+                let copyRev = { rev1 with Nodes = rev1.Nodes |> Map.toList |> Map.ofList }
+                let workerScope = beginWholeGraphWitness copyRev
+                let workerProof = { proof1 with Scope = workerScope }
+                let workerRows =
+                    cat1.Units.Head.Definitions
+                    |> List.map (fun row -> { row with Occurrence = { row.Occurrence with Scope = workerScope } })
+                let workerCat =
+                    Catalog.createWithProof workerProof workerScope cat1.Activation workerRows input1.Operations input1.Text input1.WritableStorage
+                    |> good
+                Catalog.validate workerScope input1.Operations input1.Text input1.WritableStorage workerCat |> good
+                Catalog.validateProof workerScope workerProof |> good
+                let path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), sprintf "witness-concurrent-%d-%s.json" i (Guid.NewGuid().ToString("N")))
+                try
+                    Catalog.write path workerCat
+                    let doc = Core.JsonEncoding.parse (System.IO.File.ReadAllText path)
+                    Assert.Equal(workerCat.RunLabel.ToString("D"), doc |> Core.JsonEncoding.field "witnessRun" |> Core.JsonEncoding.asText)
+                finally
+                    if System.IO.File.Exists path then System.IO.File.Delete path
+                Catalog.validate cat2.Scope input1.Operations input1.Text input1.WritableStorage workerCat
+                |> refused "different checked graph snapshot"
+                workerCat.RunLabel, workerCat.Units.Head.ContentHash, workerScope, workerCat) |]
+    let results = System.Threading.Tasks.Task.WhenAll(workerTasks).GetAwaiter().GetResult()
+    let labels = results |> Array.map (fun (label, _, _, _) -> label)
+    Assert.Equal(16, (labels |> Set.ofArray).Count)
+    Assert.All(labels, fun label -> Assert.NotEqual(Guid.Empty, label))
+    let hashes = results |> Array.map (fun (_, h, _, _) -> h) |> Array.distinct
+    Assert.Single hashes |> ignore
+    let _, _, firstWorkerScope, firstWorkerCat = results.[0]
+    let _, _, lastWorkerScope, lastWorkerCat = results.[15]
+    Catalog.validate firstWorkerScope input1.Operations input1.Text input1.WritableStorage lastWorkerCat |> good
+    Catalog.validate lastWorkerScope input1.Operations input1.Text input1.WritableStorage firstWorkerCat |> good
 
 [<Fact>]
 let ``selective region catalog requires exact current contract operations and occurrence`` () =
@@ -173,7 +340,14 @@ let ``selective region catalog requires exact current contract operations and oc
     Catalog.withRegions [changedContract] operations (text operations) [] catalog |> refused "current Baker segmentation"
     let changedContent = { current with Regions = [{ current.Regions.Head with ContentHash = Some "stale" }] }
     Catalog.validate scope operations (text operations) [] changedContent |> refused "region operation content changed"
-    let staleScope = beginWholeGraphWitness ctx.Graph
+    let staleFocus =
+        let sibling =
+            ctx.Zipper |> Zipper.up |> require "Missing fixture sequence"
+            |> Zipper.down 1 |> require "Missing false sibling"
+        { ctx.Zipper.Focus with Kind = sibling.Focus.Kind }
+    let staleGraph = { ctx.Graph with Nodes = ctx.Graph.Nodes.Add(ctx.Zipper.Focus.Id, staleFocus) }
+    Assert.NotEqual<Fidelity.PSG.Revision>(ctx.Graph, staleGraph)
+    let staleScope = beginWholeGraphWitness staleGraph
     let staleRows = rows |> List.map (fun row -> { row with Occurrence = { row.Occurrence with Scope = staleScope } })
     Catalog.withRegions [{ region with Definitions = staleRows }] operations (text operations) [] catalog
     |> refused "region definition lacks a current occurrence"
@@ -213,17 +387,32 @@ let ``missing duplicate or changed definition ownership is refused`` mutation =
 [<Theory>]
 [<InlineData(false)>]
 [<InlineData(true)>]
-let ``same numeric ids do not authorize stale graph or mixed generation occurrences`` changedGraph =
-    let source, ctx = fixtureParts ()
+let ``same numeric ids admit value-equal revisions while refusing stale graph occurrences`` changedGraph =
+    let _, ctx = fixtureParts ()
     let operations = [definition "body" []]
     let scope, _, catalog = recorded ctx operations
-    // A changed graph is another revision, published from its own source snapshot.
-    let graph = if changedGraph then { source with DeclarationRoots = [] } |> publish else ctx.Graph
+    // A changed graph alters checked node content while keeping identical numeric NodeIds.
+    let graph =
+        if changedGraph then
+            let sibling =
+                ctx.Zipper |> Zipper.up |> require "Missing fixture sequence"
+                |> Zipper.down 1 |> require "Missing false sibling"
+            let changedFocus = { ctx.Zipper.Focus with Kind = sibling.Focus.Kind }
+            let changedRev = { ctx.Graph with Nodes = ctx.Graph.Nodes.Add(ctx.Zipper.Focus.Id, changedFocus) }
+            Assert.NotEqual<Fidelity.PSG.Revision>(ctx.Graph, changedRev)
+            Assert.Empty(Fidelity.PSG.Integrity.check changedRev)
+            changedRev
+        else
+            { ctx.Graph with Nodes = ctx.Graph.Nodes |> Map.toList |> Map.ofList }
     let foreignScope = beginWholeGraphWitness graph
     let row = catalog.Units.Head.Definitions.Head
     let foreign = { row with Occurrence = { row.Occurrence with Scope = foreignScope } }
     let changed = { catalog with Units = [{ catalog.Units.Head with Definitions = [foreign] }] }
-    Catalog.validate scope operations (text operations) [] changed |> refused "different checked graph snapshot or witness run"
+    Assert.Equal(catalog.RunLabel, changed.RunLabel)
+    if changedGraph then
+        Catalog.validate scope operations (text operations) [] changed |> refused "different checked graph snapshot"
+    else
+        Catalog.validate scope operations (text operations) [] changed |> good
 
 [<Theory>]
 [<InlineData(0)>]
@@ -241,6 +430,7 @@ let ``shared occurrence rejects truncated path wrong ordinal or copied focus`` m
             { row.Occurrence with Path = [{ row.Occurrence.Path.Head with Ordinal = 1 }] }
         | _ -> { row.Occurrence with Focus = { row.Occurrence.Focus with IsReachable = not row.Occurrence.Focus.IsReachable } }
     let changed = { catalog with Units = [{ catalog.Units.Head with Definitions = [{ row with Occurrence = occurrence }] }] }
+    Assert.Equal(catalog.RunLabel, changed.RunLabel)
     Catalog.validate scope operations (text operations) [] changed |> refused "actual current PSG focus and Huet path"
 
 [<Theory>]

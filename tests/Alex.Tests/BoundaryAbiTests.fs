@@ -108,7 +108,7 @@ let ``writable consumption refuses a withdrawn current claim or changed ordered 
             { revision with ObligationSources = revision.ObligationSources.Add(useRow.CountCoverage, [useRow.Declaration :: sources.Tail]) }
     // Invoke the consumption owner directly, before any public-preflight or
     // proof-scope mismatch can mask the exact required-claim/support check.
-    let scope = Alex.Correspondence.WholeCheckedGraph(Alex.Correspondence.witnessRun catalog.Scope, changed)
+    let scope = Alex.Correspondence.beginWholeGraphWitness changed
     match Core.WitnessArtifacts.finalizeConsumedProofs { catalog with Scope = scope } with
     | Error reason -> Assert.Contains("writable consumption lost its exact required claim or ordered source support", reason)
     | Ok _ -> failwith "Withdrawn writable evidence retained consumption authority"
