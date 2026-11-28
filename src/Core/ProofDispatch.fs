@@ -5,9 +5,11 @@ module Core.ProofDispatch
 
 open System
 open System.IO
+open System.Collections.Generic
 open System.Security.Cryptography
 open System.Text
 open Fidelity.PSG
+open Core.Observation
 open Core.Types.WitnessArtifacts
 
 let private hash (text: string) = SHA256.HashData(Encoding.UTF8.GetBytes text) |> Convert.ToHexString
@@ -33,68 +35,144 @@ let private countChecks (input: string) =
     if String.IsNullOrEmpty input then 0
     else input.Split('\n') |> Array.filter (fun line -> line.Trim() = "(check-sat)") |> Array.length
 
-let private logCvc5Spawn (stage: string) (executable: string) (arguments: string list) (input: string) =
-    if Path.GetFileName executable = "cvc5" && Environment.GetEnvironmentVariable "CLEF_PHASE_TIMING" = "1" then
-        let kind = if arguments = ["--version"] then "version" else "batch"
-        Console.Error.WriteLine(sprintf "[ProofDispatch.cvc5] stage=%s kind=%s binary=%s scopes=%d" stage kind executable (countChecks input))
+let private solverSpawnAnchors input =
+    let count = countChecks input
+    if count > 0 then [sprintf "check-sat:%d" count] else []
+
+let private solverSpawnKind arguments =
+    if arguments = ["--version"] then SolverKind.Identification else SolverKind.Batch
+
+/// A spawn is counted from the executable the host actually started, identified
+/// through the tool manifest. If CLEF_TOOL_MANIFEST is configured and cannot be
+/// read (missing, permission-denied, or I/O failure), a CaptureFailureEvent is
+/// recorded rather than silently dropping identity or throwing past the child.
+/// When CLEF_TOOL_MANIFEST is unset, no identity is invented for the executable.
+let private solverToolIdentity (capture: Core.Observation.ObservationCapture option) (executable: string) : Core.Observation.ToolIdentity option =
+    let manifestPath = Clef.Compiler.Utilities.HostTools.toolManifestPath ()
+    if String.IsNullOrWhiteSpace manifestPath then None
+    else
+        let manifestResult =
+            try Clef.Compiler.Utilities.HostTools.readToolManifestResult manifestPath
+            with
+            | :? OperationCanceledException -> reraise ()
+            | ex -> Error ex.Message
+        match manifestResult with
+        | Error reason ->
+            capture |> Option.iter (fun recorder ->
+                recorder.Record (ObservationEvent.CaptureFailureEvent (sprintf "tool manifest unreadable: %s" reason)))
+            None
+        | Ok manifest ->
+            match Clef.Compiler.Utilities.HostTools.resolveToolIdentity manifest executable with
+            | Some resolved ->
+                let digest =
+                    try if File.Exists executable then Some (fileHash executable) else None
+                    with
+                    | :? OperationCanceledException -> reraise ()
+                    | _ -> None
+                Some { Name = resolved.Name; Executable = resolved.Executable; Sha256 = digest; Version = resolved.Version }
+            | None -> None
+
+let internal recordSolverSpawn (observer: Core.Observation.SolverSpawnObserver) stage executable arguments input =
+    match observer.Capture with
+    | None -> ()
+    | Some recorder ->
+        let identity = solverToolIdentity observer.Capture executable
+        let manifestedSolver =
+            match identity with
+            | Some resolved -> String.Equals(resolved.Name, "cvc5", StringComparison.OrdinalIgnoreCase)
+            | None -> false
+        if observer.ContainsSolverPath executable || manifestedSolver then
+            recorder.Record (ObservationEvent.SolverProcessStartedEvent {
+                Phase = stage; Stage = stage; Kind = solverSpawnKind arguments;
+                Anchors = solverSpawnAnchors input; ToolIdentity = identity })
 
 /// stdin, stdout and stderr flow concurrently. One process has at most thirty
 /// seconds before cancellation, including query input; cleanup then kills and
 /// joins actual exit and all I/O rather than treating the deadline as a join.
-let private runStage stage owner executable arguments input =
+let internal runStage
+    (observer: Core.Observation.SolverSpawnObserver)
+    (stage: string)
+    (owner: Composer.Hosting.ToolOwner)
+    (executable: string)
+    (arguments: string list)
+    (input: string)
+    : Result<string * string, string> =
     try
-        logCvc5Spawn stage executable arguments input
         let request =
             { Composer.Hosting.ToolRequest.create executable arguments with
                 StandardInput = Some input; TimeoutMilliseconds = Some 30000 }
-        Composer.Hosting.Tool.runSynchronously owner request
-        |> Result.bind (fun output ->
-            if output.ExitCode <> 0 then
-                Error (sprintf "Proof tool %s exited %d: %s%s" executable output.ExitCode output.StandardError output.StandardOutput)
-            else Ok (output.StandardOutput, output.StandardError))
+        match owner.Start request with
+        | Error reason -> Error reason
+        | Ok child ->
+            // The child process exists now, so the spawn is counted from the
+            // process the host really launched rather than from an intent.
+            // If observation throws (including caller/sink OperationCanceledException),
+            // terminate and join the started child before propagating.
+            try
+                recordSolverSpawn observer stage executable arguments input
+            with _ ->
+                try child.Stop() |> Async.RunSynchronously |> ignore with _ -> ()
+                reraise ()
+            try
+                child.Await()
+                |> Async.RunSynchronously
+                |> Result.bind (fun output ->
+                    if output.ExitCode <> 0 then
+                        Error (sprintf "Proof tool %s exited %d: %s%s" executable output.ExitCode output.StandardError output.StandardOutput)
+                    else Ok (output.StandardOutput, output.StandardError))
+            with
+            | :? OperationCanceledException ->
+                Error (sprintf "Proof tool %s timed out after 30 seconds; process and I/O joined" executable)
     with
-    | :? OperationCanceledException -> Error (sprintf "Proof tool %s timed out after 30 seconds; process and I/O joined" executable)
+    | :? OperationCanceledException -> reraise ()
     | error -> Error (sprintf "Proof tool %s failed: %s" executable error.Message)
 
 let private solverArguments = ["--lang=smt2"; "--tlimit-per=25000"]
 
-let private identifyFor stage owner name arguments =
+let private identifyFor stage owner name arguments (observer: Core.Observation.SolverSpawnObserver) =
     (if name = "mlir-translate" then
         Composer.Hosting.NativeToolchain.verify owner (Composer.Hosting.NativeToolchain.configuredOverride ()) [name]
         |> Result.map (fun receipt -> receipt.Tools.Head.Path)
      else resolveTool name)
     |> Result.bind (fun executable ->
+        if name = "cvc5" then observer.AddSolverPath executable
         let before = fileHash executable
-        runStage stage owner executable ["--version"] ""
+        runStage observer stage owner executable ["--version"] ""
         |> Result.bind (fun (version, _) ->
             if String.IsNullOrWhiteSpace version || fileHash executable <> before then
                 Error (sprintf "Proof tool '%s' has no stable executable/version identity" name)
             else Ok { Executable = executable; Sha256 = before; Version = version.Trim(); Arguments = arguments }))
 
 /// Reuse the verified `cvc5` identity established earlier in this compile
-/// invocation when it still matches PATH resolution, avoiding a redundant
-/// `--version` spawn; `withVerifiedTool` still hashes the binary before and after.
-let private resolveMlirSolver owner (source: SourceProofReceipt) =
-    let reusable =
-        source.Evidence.Tools
-        |> List.tryFind (fun tool ->
-            Path.GetFileName tool.Executable = "cvc5"
-            && not (String.IsNullOrWhiteSpace tool.Version)
-            && not (String.IsNullOrWhiteSpace tool.Sha256)
-            && tool.Arguments = solverArguments
-            && File.Exists tool.Executable)
-    match reusable, resolveTool "cvc5" with
-    | Some tool, Ok resolved when tool.Executable = resolved -> Ok tool
-    | _ -> identifyFor "mlir" owner "cvc5" solverArguments
+/// invocation only when it still matches the `cvc5` resolved on PATH, avoiding
+/// a redundant `--version` spawn; `withVerifiedTool` still hashes the binary
+/// before and after.
+let private resolveMlirSolver owner (source: SourceProofReceipt) (observer: Core.Observation.SolverSpawnObserver) =
+    match resolveTool "cvc5" with
+    | Error _ -> identifyFor "mlir" owner "cvc5" solverArguments observer
+    | Ok resolvedPath ->
+        let reusable =
+            source.Evidence.Tools
+            |> List.tryFind (fun tool ->
+                String.Equals(tool.Executable, resolvedPath, StringComparison.Ordinal)
+                && not (String.IsNullOrWhiteSpace tool.Version)
+                && not (String.IsNullOrWhiteSpace tool.Sha256)
+                && tool.Arguments = solverArguments
+                && File.Exists tool.Executable)
+        match reusable with
+        | Some tool -> observer.AddSolverPath tool.Executable; Ok tool
+        | None -> identifyFor "mlir" owner "cvc5" solverArguments observer
 
 /// One executable SHA-256 check before and one after `action`, however many
 /// solver processes the action starts.
 let private withTool (tool: ProofTool) action = Core.ProofBatch.withVerifiedTool fileHash tool.Executable tool.Sha256 action
 
-let private runIdentified stage owner (tool: ProofTool) input = withTool tool (fun () -> runStage stage owner tool.Executable tool.Arguments input)
+let private runIdentified observer stage owner (tool: ProofTool) input =
+    withTool tool (fun () -> runStage observer stage owner tool.Executable tool.Arguments input)
 
 /// Framed, `(reset)`-isolated batch with no identity check: callers run it inside `withTool`.
-let private runBatch stage owner (tool: ProofTool) queries = Core.ProofBatch.runBatchQueries (runStage stage owner tool.Executable tool.Arguments) queries
+let private runBatch observer stage owner (tool: ProofTool) queries =
+    Core.ProofBatch.runBatchQueries (fun query -> runStage observer stage owner tool.Executable tool.Arguments query) queries
 
 let private write artifacts name (text: string) =
     match artifacts with
@@ -310,7 +388,7 @@ let private runSteps (steps: (unit -> Result<'T, string>) list) =
     |> List.fold (fun state step -> state |> Result.bind (fun held -> step () |> Result.map (fun value -> value :: held))) (Ok [])
     |> Result.map List.rev
 
-let private validateSourceSentinels verifyHash owner obligations query =
+let private validateSourceSentinels verifyHash owner obligations query (observer: Core.Observation.SolverSpawnObserver) =
     if not (hasSentinel obligations) then Ok ()
     else
         Core.ProofReuse.blocks obligations query
@@ -320,10 +398,10 @@ let private validateSourceSentinels verifyHash owner obligations query =
             let different = projected |> List.collect (fun (probes, matches) -> if matches then [] else probes)
             if different.IsEmpty then Ok ()
             else
-                identifyFor "psg-sentinel-verify" owner "cvc5" solverArguments |> Result.bind (fun tool ->
+                identifyFor "psg-sentinel-verify" owner "cvc5" solverArguments observer |> Result.bind (fun tool ->
                     Core.ProofBatch.withVerifiedTool verifyHash tool.Executable tool.Sha256 (fun () ->
                         let invocation = Guid.NewGuid()
-                        runBatch "psg-sentinel-verify" owner tool (different |> List.map (fun (_, _, _, check) -> check))
+                        runBatch observer "psg-sentinel-verify" owner tool (different |> List.map (fun (_, _, _, check) -> check))
                         |> Result.bind (fun answers ->
                             List.zip different answers
                             |> List.map (fun ((obligation, stage, clause, check), answer) () ->
@@ -351,17 +429,18 @@ let private checkClauses (rows: (ObligationInfo * int * string * string list * s
 
 /// With `Some tool` the caller already brackets this run in `withVerifiedTool`;
 /// with `None` the solver is identified and bracketed here.
-let private solveWithTool verifyHash expected owner (solver: ProofTool option) invocation stage inputHash tools obligations query artifacts prefix =
+let private solveWithTool verifyHash expected owner (solver: ProofTool option) invocation stage inputHash tools obligations query artifacts prefix (observer: Core.Observation.SolverSpawnObserver) =
     validateQuery obligations query
     |> Result.bind (fun () ->
         let check =
             if List.isEmpty obligations then Ok ([], "", "", tools)
             else
                 (match solver with
-                 | Some tool -> Ok (tool, false)
-                 | None -> identifyFor stage owner "cvc5" solverArguments |> Result.map (fun tool -> tool, true))
+                 | Some tool -> observer.AddSolverPath tool.Executable; Ok (tool, false)
+                 | None -> identifyFor stage owner "cvc5" solverArguments observer |> Result.map (fun tool -> tool, true))
                 |> Result.bind (fun (tool, bracket) ->
-                    let runQuery = runStage stage owner tool.Executable tool.Arguments
+                    observer.AddSolverPath tool.Executable
+                    let runQuery query = runStage observer stage owner tool.Executable tool.Arguments query
                     let execute () =
                         match stage with
                         | "mlir" ->
@@ -452,19 +531,19 @@ let private retainSourceRefusal artifacts invocation query result =
 
 /// Called by core orchestration after publication and before Alex. This dispatches
 /// the design-time query the revision carries; it performs no settlement.
-let private dischargeSourceWithSeal retain verifyHash overrideProjection owner (revision: Revision) destination =
+let private dischargeSourceWithSeal retain verifyHash overrideProjection owner (revision: Revision) destination (observer: Core.Observation.SolverSpawnObserver) =
     try
         let inventory = revision.Obligations
         let obligations = Core.WitnessArtifacts.solverObligations inventory
         let query = revision.ObligationQuery
-        match Core.WitnessArtifacts.validateSourceReadiness revision |> Result.bind (fun () -> validateSourceSentinels verifyHash owner obligations query) with
+        match Core.WitnessArtifacts.validateSourceReadiness revision |> Result.bind (fun () -> validateSourceSentinels verifyHash owner obligations query observer) with
         | Error reason -> Error ("PSG proof dispatch failed: " + reason)
         | Ok () ->
             let invocation = Guid.NewGuid()
             let solved =
                 if (inventory |> List.map _.Id |> Set.ofList).Count <> inventory.Length then Error "PSG proof stage has duplicate obligation anchors"
                 elif List.isEmpty obligations then
-                    solveWithTool verifyHash "unsat" owner None invocation "psg" (hash query) [] obligations query None "06c_psg_discharge"
+                    solveWithTool verifyHash "unsat" owner None invocation "psg" (hash query) [] obligations query None "06c_psg_discharge" observer
                     |> Result.map (fun evidence -> SourceProofReceipt(revision, inventory, query, evidence, [], []))
                 else
                     Core.WitnessArtifacts.conditionalPremisesWithOverride overrideProjection obligations
@@ -484,11 +563,12 @@ let private dischargeSourceWithSeal retain verifyHash overrideProjection owner (
                                     (premiseQueries |> List.map (fun (_, q) -> 1, q))
                                     @ (clauseRows |> List.map (fun (_, _, _, _, q) -> 1, q))
                                     @ dischargeScopes
-                                identifyFor "psg" owner "cvc5" solverArguments
+                                identifyFor "psg" owner "cvc5" solverArguments observer
                                 |> Result.bind (fun tool ->
+                                    observer.AddSolverPath tool.Executable
                                     // One executable SHA-256 check and one unified solver batch across all three source stages.
                                     Core.ProofBatch.withVerifiedTool verifyHash tool.Executable tool.Sha256 (fun () ->
-                                        Core.ProofBatch.runBatchScopesWithDiagnostics (runStage "psg" owner tool.Executable tool.Arguments) batchItems
+                                        Core.ProofBatch.runBatchScopesWithDiagnostics (fun query -> runStage observer "psg" owner tool.Executable tool.Arguments query) batchItems
                                         |> Result.bind (fun (answers, _) ->
                                             let premiseAnswers, restAnswers = List.splitAt premiseQueries.Length answers
                                             let clauseAnswers, dischargeAnswers = List.splitAt clauseRows.Length restAnswers
@@ -529,11 +609,18 @@ let private dischargeSourceWithSeal retain verifyHash overrideProjection owner (
             |> retainSourceRefusal destination invocation query
     with error -> Error ("PSG proof dispatch failed: " + error.Message)
 
+
+let internal dischargeSourceWithObservation verifyHash overrideProjection owner revision destination observer =
+    dischargeSourceWithSeal false verifyHash overrideProjection owner revision destination observer |> Result.map fst
+
+let internal dischargeSourceForInputsWithObservation retain owner revision destination observer =
+    dischargeSourceWithSeal retain fileHash (fun _ -> None) owner revision destination observer
+
 let internal dischargeSourceWithProjectionAndHash verifyHash overrideProjection owner revision destination =
-    dischargeSourceWithSeal false verifyHash overrideProjection owner revision destination |> Result.map fst
+    dischargeSourceWithObservation verifyHash overrideProjection owner revision destination (emptyObserver ())
 
 let internal dischargeSourceForInputs retain owner revision destination =
-    dischargeSourceWithSeal retain fileHash (fun _ -> None) owner revision destination
+    dischargeSourceForInputsWithObservation retain owner revision destination (emptyObserver ())
 
 let dischargeSourceWithProjectionOverride overrideProjection owner revision artifacts =
     dischargeSourceWithProjectionAndHash fileHash overrideProjection owner revision artifacts
@@ -560,13 +647,15 @@ type private Planned = {
 /// same refusals as the uncached dispatch, and is stored once verified. The
 /// returned receipt is the current invocation's and satisfies the same
 /// validation as a wholly fresh one; the report says which verdicts were reused.
-let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.Cache) overrideProjection owner (revision: Revision) destination
+/// Source discharge that carries the compile's own observer: every solver launch
+/// it starts is recorded, so the cap and the receipt see the same spawns.
+let internal dischargeSourceReusingWithObservation verifyHash (cache: Core.ProofReuse.Cache) overrideProjection owner (observer: Core.Observation.SolverSpawnObserver) (revision: Revision) destination
     : Result<SourceProofReceipt * Core.ProofReuse.Report, string> =
     try
         let inventory = revision.Obligations
         let obligations = Core.WitnessArtifacts.solverObligations inventory
         let query = revision.ObligationQuery
-        match Core.WitnessArtifacts.validateSourceReadiness revision |> Result.bind (fun () -> validateSourceSentinels verifyHash owner obligations query) with
+        match Core.WitnessArtifacts.validateSourceReadiness revision |> Result.bind (fun () -> validateSourceSentinels verifyHash owner obligations query observer) with
         | Error reason -> Error ("PSG proof dispatch failed: " + reason)
         | Ok () ->
         if (inventory |> List.map _.Id |> Set.ofList).Count <> inventory.Length then Error "PSG proof stage has duplicate obligation anchors"
@@ -620,7 +709,7 @@ let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.C
             | [ version ] when allReused ->
                 Ok { Executable = executable; Sha256 = executableSha; Version = version; Arguments = arguments }
             | _ ->
-                identifyFor "psg-reusing" owner "cvc5" arguments
+                identifyFor "psg-reusing" owner "cvc5" arguments observer
                 |> Result.bind (fun tool ->
                     if tool.Executable <> executable || tool.Sha256 <> executableSha then
                         Error (sprintf "Proof tool changed before execution: %s" tool.Executable)
@@ -691,7 +780,7 @@ let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.C
             |> Result.bind (fun () -> validateStageQueries (clauses |> List.map (fun item -> item.Obligation, item.Query)))
             |> Result.bind (fun () ->
                 guarded (fun () ->
-                    Core.ProofBatch.runBatchScopesWithDiagnostics (runStage "psg-reusing" owner tool.Executable tool.Arguments) allPendingScopes
+                    Core.ProofBatch.runBatchScopesWithDiagnostics (fun query -> runStage observer "psg-reusing" owner tool.Executable tool.Arguments query) allPendingScopes
                     |> Result.bind (fun (answers, _) ->
                         let premiseAnswers, restAnswers = List.splitAt pendingPremises.Length answers
                         let clauseAnswers, dischargeAnswers = List.splitAt pendingClauses.Length restAnswers
@@ -767,8 +856,21 @@ let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.C
         |> retainSourceRefusal destination invocation query
     with error -> Error ("PSG proof dispatch failed: " + error.Message)
 
+/// The compile's own observer is carried into the reused-discharge path so every
+/// solver launch it makes is counted. A caller with no budget capture supplies an
+/// explicitly capture-free observer instead of a silently empty one.
+/// Existing callers that do not carry a capture: the observer is passed
+/// explicitly as the capture-free one, never omitted.
+let internal dischargeSourceReusingWithHash verifyHash (cache: Core.ProofReuse.Cache) overrideProjection owner (revision: Revision) destination =
+    dischargeSourceReusingWithObservation verifyHash cache overrideProjection owner (emptyObserver ()) revision destination
+
+/// The orchestrator's entry point: the compile's observer is passed, so every
+/// solver launch this discharge makes is counted in the same receipt.
+let dischargeSourceReusingWithCapture cache overrideProjection owner (observer: Core.Observation.SolverSpawnObserver) revision artifacts =
+    dischargeSourceReusingWithObservation fileHash cache overrideProjection owner observer revision artifacts
+
 let dischargeSourceReusing cache overrideProjection owner revision artifacts =
-    dischargeSourceReusingWithHash fileHash cache overrideProjection owner revision artifacts
+    dischargeSourceReusingWithObservation fileHash cache overrideProjection owner (emptyObserver ()) revision artifacts
 
 /// Verify that a lowered intermediates directory retains the exact source
 /// premise and refutation receipts under the current invocation identity.
@@ -801,7 +903,8 @@ let validateSourceArtifacts (receipt: SourceProofReceipt) artifacts : Result<uni
 
 /// Called by common backend admission before any target realization. Every
 /// invocation exports and solves the exact witnessed module again; no reuse.
-let internal dischargeMlirWithHash verifyHash owner (proof: ProofEnvelope) artifacts : Result<MlirProofReceipt, string> =
+/// MLIR discharge carrying the compile's own observer.
+let internal dischargeMlirWithObservation verifyHash owner (observer: Core.Observation.SolverSpawnObserver) (proof: ProofEnvelope) artifacts : Result<MlirProofReceipt, string> =
     try
         Core.WitnessArtifacts.validateProof proof.Scope proof
         |> Result.bind (fun () ->
@@ -813,8 +916,8 @@ let internal dischargeMlirWithHash verifyHash owner (proof: ProofEnvelope) artif
                 let exported =
                     if obligations.IsEmpty then Ok ("", [])
                     else
-                        identifyFor "mlir-export" owner "mlir-translate" ["--export-smtlib"]
-                        |> Result.bind (fun translator -> runIdentified "mlir-export" owner translator proof.Text |> Result.map (fun (query, _) -> query, [translator]))
+                        identifyFor "mlir-export" owner "mlir-translate" ["--export-smtlib"] observer
+                        |> Result.bind (fun translator -> runIdentified observer "mlir-export" owner translator proof.Text |> Result.map (fun (query, _) -> query, [translator]))
                 exported
                 |> Result.mapError (fun reason -> sprintf "MLIR proof export (%s): %s" (anchors proof.Obligations) reason)
                 |> Result.bind (fun (query, translators) ->
@@ -826,13 +929,13 @@ let internal dischargeMlirWithHash verifyHash owner (proof: ProofEnvelope) artif
                         |> Result.mapError (fun reason -> sprintf "mlir proof stage (%s): %s" (anchors obligations) reason)
                         |> Result.bind (fun () ->
                             if obligations.IsEmpty then
-                                solveWithTool verifyHash "unsat" owner None invocation "mlir" inputHash translators obligations query artifacts "09_mlir_discharge"
+                                solveWithTool verifyHash "unsat" owner None invocation "mlir" inputHash translators obligations query artifacts "09_mlir_discharge" observer
                             else
-                                resolveMlirSolver owner source
+                                resolveMlirSolver owner source observer
                                 |> Result.mapError (fun reason -> sprintf "mlir proof stage (%s): %s" (anchors obligations) reason)
                                 |> Result.bind (fun tool ->
                                     Core.ProofBatch.withVerifiedTool verifyHash tool.Executable tool.Sha256 (fun () ->
-                                        solveWithTool verifyHash "unsat" owner (Some tool) invocation "mlir" inputHash translators obligations query artifacts "09_mlir_discharge")
+                                        solveWithTool verifyHash "unsat" owner (Some tool) invocation "mlir" inputHash translators obligations query artifacts "09_mlir_discharge" observer)
                                     |> Result.mapError (fun reason ->
                                         if reason.StartsWith("mlir proof stage (", StringComparison.Ordinal) then reason
                                         else sprintf "mlir proof stage (%s): %s" (anchors obligations) reason)))
@@ -847,7 +950,7 @@ let internal dischargeMlirWithHash verifyHash owner (proof: ProofEnvelope) artif
                                 sentinelScopeProbes "mlir" scopes |> Result.map (fun projected -> scopes, projected))
                         |> Result.bind (fun (scopes, projected) ->
                             let probes = projected |> List.collect fst
-                            resolveMlirSolver owner source
+                            resolveMlirSolver owner source observer
                             |> Result.bind (fun tool ->
                                 Core.ProofBatch.withVerifiedTool verifyHash tool.Executable tool.Sha256 (fun () ->
                                     let checks = probes |> List.map (fun (obligation, _, _, check) -> obligation, check)
@@ -856,7 +959,7 @@ let internal dischargeMlirWithHash verifyHash owner (proof: ProofEnvelope) artif
                                         let batchItems =
                                             (checks |> List.map (fun (_, check) -> 1, check))
                                             @ (scopes |> List.map (fun scope -> scope.Obligations.Length, scope.Query))
-                                        Core.ProofBatch.runBatchScopesWithDiagnostics (runStage "mlir" owner tool.Executable tool.Arguments) batchItems)
+                                        Core.ProofBatch.runBatchScopesWithDiagnostics (fun query -> runStage observer "mlir" owner tool.Executable tool.Arguments query) batchItems)
                                     |> Result.bind (fun (answers, stderr) ->
                                         let probeAnswers, refutations = List.splitAt probes.Length answers
                                         List.zip probes probeAnswers
@@ -896,7 +999,14 @@ let dischargeSourceWithOverride overrideProjection revision artifacts =
 let dischargeSource revision artifacts =
     Composer.Hosting.ManagedTools.withOwner (fun owner -> dischargeSourceWithOwner owner revision artifacts)
 
-let dischargeMlirWithOwner owner proof artifacts = dischargeMlirWithHash fileHash owner proof artifacts
+/// Callers without a capture pass the capture-free observer explicitly.
+let internal dischargeMlirWithHash verifyHash owner proof artifacts =
+    dischargeMlirWithObservation verifyHash owner (emptyObserver ()) proof artifacts
+
+let dischargeMlirWithObserver owner observer proof artifacts = dischargeMlirWithObservation fileHash owner observer proof artifacts
+
+let dischargeMlirWithOwner owner proof artifacts =
+    dischargeMlirWithObserver owner (emptyObserver ()) proof artifacts
 
 let dischargeMlir proof artifacts =
     Composer.Hosting.ManagedTools.withOwner (fun owner -> dischargeMlirWithOwner owner proof artifacts)

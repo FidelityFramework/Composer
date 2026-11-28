@@ -113,6 +113,10 @@ type NativeLinkOptions = {
 /// this but doesn't interpret it.
 type BackEndContext = {
     NativeTools: Composer.Hosting.ToolOwner
+    /// The compile's own solver observer: every `cvc5` launch a backend starts is
+    /// counted against the same budget as the source discharge. A context built
+    /// without one is capture-free, not implicitly counted elsewhere.
+    SolverObserver: Core.Observation.SolverSpawnObserver
     /// One compilation's overlap-safe timing collector, shared by its workers.
     Timing: Core.Timing.TimingSession
     OutputPath: string
@@ -182,7 +186,7 @@ module WitnessedInput =
                 | Some proof when proof.Source.IsSome ->
                     Core.ProofDispatch.writeSourceArtifacts proof.Source.Value context.IntermediatesDir
                     |> Result.bind (fun () ->
-                        Core.ProofDispatch.dischargeMlirWithOwner context.NativeTools proof context.IntermediatesDir)
+                        Core.ProofDispatch.dischargeMlirWithObserver context.NativeTools context.SolverObserver proof context.IntermediatesDir)
                     |> Result.bind (fun receipt ->
                         Core.ProofDispatch.validateSourceArtifacts proof.Source.Value context.IntermediatesDir
                         |> Result.map (fun () ->

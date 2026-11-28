@@ -262,7 +262,7 @@ let ``validated lazy code is globally observed once while formations remain loca
         let missingContext = context graph position missingScope
         Alex.Traversal.NanopassArchitecture.visitAllNodes observer missingContext position.Focus missingContext.TraversalVisited
         let firstError = missingScope.Errors |> List.rev |> List.head
-        Assert.Equal("Witness result capture requires the existing witness run scope", firstError.Message)
+        Assert.Equal("Witness result capture requires the checked revision witness scope", firstError.Message)
         observations.Clear()
         Assert.Contains(thunk, graph.Emission.Storage.DefinitionOnlyThunks)
         let thunkOrdinal = position.Focus.Children |> List.findIndex ((=) thunk)

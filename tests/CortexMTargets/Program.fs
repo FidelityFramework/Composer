@@ -204,6 +204,7 @@ let main _ =
     let evidence = Path.Combine(directory, "test.build-evidence.json")
     let context: BackEndContext = {
         NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent()
+        SolverObserver = Core.Observation.emptyObserver ()
         OutputPath = Path.Combine(directory, "test.elf"); IntermediatesDir = None
         TargetTripleOverride = Some "thumbv8m.main-none-eabi"; TargetPointerBits = Some 32; TargetCpu = Some "cortex-m7"
         PlatformOS = None; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Bare

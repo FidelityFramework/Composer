@@ -28,7 +28,9 @@
       <!-- Compiler Configuration -->
       <Compile Include="Core/JsonEncoding.fs" />
       <Compile Include="Core/CompilerConfig.fs" />
+      <Compile Include="Core/Observation.fs" />
       <Compile Include="Core/Timing.fs" />
+      <Compile Include="Core/BudgetGate.fs" />
       <Compile Include="Core/IntermediateSinks.fs" />
 
       <!-- Core Types -->

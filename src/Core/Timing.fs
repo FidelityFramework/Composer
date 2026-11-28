@@ -37,19 +37,35 @@ type DebugStatus = Started | Completed | Accepted | Refused
 /// Host-side instrumentation, independent of source identities and semantics.
 /// The output callback is serialized within this session; source compilation
 /// and timed work never run under the instrumentation lock.
-type TimingSession(enabled: bool, output: string -> unit, debugOutput: (string -> unit) option) =
+type PhaseOutcome(isClosed: bool, dispose: unit -> unit) =
+    member _.IsClosed = isClosed
+    interface IDisposable with
+        member _.Dispose() = dispose()
+
+let private closedOutcome (_reason: string) = new PhaseOutcome(true, ignore) :> IDisposable
+
+/// When no observation capture is attached (gate off), a completed session refuses
+/// late phase calls with InvalidOperationException. When budget capture is active,
+/// late phase calls return a closed outcome and record a LatePhaseSpan breach
+/// rather than throwing.
+type TimingSession(enabled: bool, output: string -> unit, debugOutput: (string -> unit) option, capture: Core.Observation.ObservationCapture option) =
     let started = Stopwatch.GetTimestamp()
     let gate = obj()
     let debug = debugOutput |> Option.map (fun emit -> Guid.NewGuid(), emit)
     let phases = ResizeArray<PhaseTiming>()
     let mutable nextId = 0L
     let mutable active = 0
+    let mutable lateSpans = 0
     let mutable completed: int64 option = None
 
-    new(enabled, output) = TimingSession(enabled, output, None)
+    new(enabled, output) = TimingSession(enabled, output, None, None)
+    new(enabled, output, debugOutput) = TimingSession(enabled, output, debugOutput, None)
 
     member _.Enabled = enabled
     member _.DebugEnabled = debug.IsSome
+    /// Spans opened after the session was completed. They are measured as nothing
+    /// and counted, so a late phase can never be presented as a full sample.
+    member _.LatePhaseSpans = lock gate (fun () -> lateSpans)
 
     /// The invocation's monotonic clock is shared across all observed layers.
     /// A phase interrupted before its return has only a start event.
@@ -91,29 +107,66 @@ type TimingSession(enabled: bool, output: string -> unit, debugOutput: (string -
         this.Trace(phase, match result with Ok _ -> DebugStatus.Accepted | Error _ -> DebugStatus.Refused)
         result
 
+    /// Allocation capture is driven by the presence of a capture, not by the
+    /// printing flag: CLEF_BUDGET_GATE=1 measures every phase even when the
+    /// human timing summary is switched off.
     member _.StartPhase(name: string, description: string) : IDisposable =
-        if not enabled then { new IDisposable with member _.Dispose() = () }
+        if not enabled && Option.isNone capture then new PhaseOutcome(false, ignore) :> IDisposable
         else
-            let id, start, wall = lock gate (fun () ->
-                if completed.IsSome then invalidOp "A completed timing session cannot accept new spans."
-                nextId <- nextId + 1L
-                active <- active + 1
-                let start = Stopwatch.GetTimestamp()
-                let wall = DateTimeOffset.UtcNow
-                output (sprintf "[%s] [%s:%d] %s..." (wall.ToString("HH:mm:ss.fff")) name nextId description)
-                nextId, start, wall)
-            let mutable disposed = 0
-            { new IDisposable with
-                member _.Dispose() =
+            let startedNow = lock gate (fun () ->
+                if Option.isSome completed then
+                    match capture with
+                    | None ->
+                        invalidOp "Cannot start a timing phase after completion."
+                    | Some recorder ->
+                        lateSpans <- lateSpans + 1
+                        let callerThread = Thread.CurrentThread.ManagedThreadId
+                        recorder.Record (Core.Observation.SpanIncompleteEvent {
+                            Name = name
+                            StartThread = callerThread
+                            EndThread = callerThread
+                            Reason = "the timing session was already complete" })
+                        None
+                else
+                    nextId <- nextId + 1L
+                    active <- active + 1
+                    let start = Stopwatch.GetTimestamp()
+                    let wall = DateTimeOffset.UtcNow
+                    if enabled then
+                        output (sprintf "[%s] [%s:%d] %s..." (wall.ToString("HH:mm:ss.fff")) name nextId description)
+                    Some (nextId, start, wall))
+
+            match startedNow with
+            | None -> closedOutcome "timing session is already complete"
+            | Some (id, start, wall) ->
+                let startThread = Thread.CurrentThread.ManagedThreadId
+                let startAlloc =
+                    if Option.isSome capture then GC.GetAllocatedBytesForCurrentThread() else 0L
+                let mutable disposed = 0
+                new PhaseOutcome(false, fun () ->
                     if Interlocked.Exchange(&disposed, 1) = 0 then
                         let ended = Stopwatch.GetTimestamp()
+                        let endThread = Thread.CurrentThread.ManagedThreadId
                         let phase = {
                             Id = id; Name = name; Description = description; StartTime = wall
                             StartOffsetTicks = start - started; ElapsedTicks = ended - start }
                         lock gate (fun () ->
                             phases.Add phase
                             active <- active - 1
-                            output (sprintf "[%s:%d] Done (%.3fms)" name id phase.ElapsedMs)) }
+                            if enabled then
+                                output (sprintf "[%s:%d] Done (%.3fms)" name id phase.ElapsedMs)
+                            capture |> Option.iter (fun recorder ->
+                                if startThread = endThread then
+                                    let endAlloc = GC.GetAllocatedBytesForCurrentThread()
+                                    recorder.Record (Core.Observation.PhaseAllocationEvent {
+                                        Name = name; StartBytes = startAlloc; EndBytes = endAlloc; ThreadId = startThread })
+                                else
+                                    // The span's two bounds belong to different threads.
+                                    // Report the incomplete span instead of dropping it.
+                                    recorder.Record (Core.Observation.SpanIncompleteEvent {
+                                        Name = name; StartThread = startThread; EndThread = endThread
+                                        Reason = "the span was closed on a different thread than it was opened" })))
+                ) :> IDisposable
 
     /// Call only after all workers and reconciliation have finished. Refusing
     /// active spans prevents a partial sample being presented as a full run.
@@ -132,7 +185,7 @@ type TimingSession(enabled: bool, output: string -> unit, debugOutput: (string -
 let create enabled = TimingSession(enabled, printfn "%s")
 let silent () = TimingSession(false, ignore)
 
-let createCompilation enabled debugOutput = TimingSession(enabled, printfn "%s", debugOutput)
+let createCompilation enabled debugOutput capture = TimingSession(enabled, printfn "%s", debugOutput, capture)
 
 let timePhase (session: TimingSession) name description f =
     use _span = session.StartPhase(name, description)

@@ -17,3 +17,17 @@ let load (projectPath: string) : Result<ProjectCheckResult, string> =
 
 let internal loadWithPhaseSink emit (projectPath: string) : Result<ProjectCheckResult, string> =
     ProjectChecker.checkProjectWithPhaseSink emit projectPath
+
+/// Zone B host adapter: hand the Zone A driver an observation port so the host
+/// can count driver-path projections without the core measuring itself.
+let internal loadWithObservationPort port (projectPath: string) : Result<ProjectCheckResult, string> =
+    ProjectChecker.checkProjectWithObservationPort port projectPath
+
+let internal loadWithObservationPortAndFailures onFailure port (projectPath: string) : Result<ProjectCheckResult, string> =
+    ProjectChecker.checkProjectWithObservationPortAndFailures onFailure port projectPath
+
+let internal loadWithPhaseSinkAndObservationPort emit port (projectPath: string) : Result<ProjectCheckResult, string> =
+    ProjectChecker.checkProjectWithPhaseSinkAndObservationPort emit port projectPath
+
+let internal loadWithPhaseSinkAndObservationPortAndFailures emit onFailure port (projectPath: string) : Result<ProjectCheckResult, string> =
+    ProjectChecker.checkProjectWithPhaseSinkAndObservationPortAndFailures emit onFailure port projectPath

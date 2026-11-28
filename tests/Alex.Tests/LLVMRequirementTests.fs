@@ -14,6 +14,7 @@ let private triple = "x86_64-unknown-linux-gnu"
 
 let private context =
     { NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent(); OutputPath = "unused"; IntermediatesDir = None; TargetTripleOverride = Some triple
+      SolverObserver = Core.Observation.emptyObserver ()
       TargetPointerBits = Some 64; TargetCpu = None; PlatformOS = Some "linux"
       RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc
       DeploymentMode = Core.Types.Dialects.Console; EmitIntermediateOnly = false

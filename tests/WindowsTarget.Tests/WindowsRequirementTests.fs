@@ -22,6 +22,7 @@ let ``Windows requirement preserves success and writes exact failure bytes`` suc
             let output = Path.Combine(scratch,"program.exe")
             let context: BackEndContext =
                 { NativeTools = bound; Timing = Core.Timing.silent(); OutputPath = output; IntermediatesDir = None
+                  SolverObserver = Core.Observation.emptyObserver ()
                   TargetTripleOverride = Some WindowsLink.target; TargetPointerBits = Some 64; TargetCpu = None
                   PlatformOS = Some "windows"; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Win32; DeploymentMode = Core.Types.Dialects.Console
                   EmitIntermediateOnly = false; ExternLibraries = Set.singleton "kernel32"; NativeLink = NativeLinkOptions.Empty

@@ -211,7 +211,7 @@ let ``artifact receipt projection retains conditional premise evidence or ordina
     )
 
 let private context output =
-    {NativeTools=Composer.Hosting.ManagedTools.create();Timing=Core.Timing.silent();OutputPath=output;IntermediatesDir=None
+    {NativeTools=Composer.Hosting.ManagedTools.create();SolverObserver=Core.Observation.emptyObserver ();Timing=Core.Timing.silent();OutputPath=output;IntermediatesDir=None
      TargetTripleOverride=Some "x86_64-unknown-linux-gnu";TargetPointerBits=Some 64;TargetCpu=None
      PlatformOS=Some "linux";RuntimeModel=Some RuntimeModel.Libc;DeploymentMode=Core.Types.Dialects.Console
      EmitIntermediateOnly=false;ExternLibraries=Set.empty;NativeLink=NativeLinkOptions.Empty
@@ -2677,6 +2677,7 @@ let ``optional Some artifact census refuses detached or incomplete conversion bi
 
 let private optionalTargetContext () : Core.Types.Pipeline.BackEndContext =
     { NativeTools = Composer.Hosting.ManagedTools.create (); Timing = Core.Timing.silent ()
+      SolverObserver = Core.Observation.emptyObserver ()
       OutputPath = "unused-optional-Some-control"; IntermediatesDir = None
       TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64
       TargetCpu = None; PlatformOS = Some "linux"; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc

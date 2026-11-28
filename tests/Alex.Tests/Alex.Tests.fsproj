@@ -53,6 +53,7 @@
     <Compile Include="SequenceBoundaryTests.fs" />
     <Compile Include="PublicationRefusalTests.fs" />
     <Compile Include="SharedBufferRegionTests.fs" />
+    <Compile Include="BudgetGateTests.fs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="FSharp.Core" Version="10.1.401" />

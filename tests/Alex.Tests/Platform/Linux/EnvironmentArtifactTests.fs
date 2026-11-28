@@ -369,6 +369,7 @@ let captureWritableFixture (snapshotPath: string) (projectPath: string) (directo
     let context: BackEndContext =
         {
             NativeTools = Composer.Hosting.ManagedTools.create ()
+            SolverObserver = Core.Observation.emptyObserver ()
             Timing = Core.Timing.silent ()
             OutputPath = Path.Combine(directory, "fill-observation")
             IntermediatesDir = Some directory
@@ -614,6 +615,7 @@ let private entryArgumentInput optional =
 
 let private entryConsumerContext () : BackEndContext =
   { NativeTools = Composer.Hosting.ManagedTools.create (); Timing = Core.Timing.silent ()
+    SolverObserver = Core.Observation.emptyObserver ()
     OutputPath = "unused-optional-entry-control"; IntermediatesDir = None
     TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64
     TargetCpu = None; PlatformOS = Some "linux"; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc
@@ -974,6 +976,7 @@ let private lowerSnapshot input family =
     Directory.CreateDirectory directory |> ignore
     let context: BackEndContext =
         { NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent(); OutputPath = Path.Combine(directory, "unused"); IntermediatesDir = Some directory
+          SolverObserver = Core.Observation.emptyObserver ()
           TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64; TargetCpu = None
           PlatformOS = Some "linux"; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc
           DeploymentMode = Core.Types.Dialects.Console; EmitIntermediateOnly = true
@@ -1261,6 +1264,7 @@ let private compile input directory =
     let output = Path.Combine(directory, "program")
     let context: BackEndContext =
         { NativeTools = Composer.Hosting.ManagedTools.create(); Timing = Core.Timing.silent(); OutputPath = output; IntermediatesDir = Some directory
+          SolverObserver = Core.Observation.emptyObserver ()
           TargetTripleOverride = Some "x86_64-unknown-linux-gnu"; TargetPointerBits = Some 64; TargetCpu = None
           PlatformOS = Some "linux"; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Libc
           DeploymentMode = Core.Types.Dialects.Console; EmitIntermediateOnly = false
@@ -1864,6 +1868,7 @@ let private lowerWritableFixture family input =
   let context: BackEndContext =
       {
           NativeTools = Composer.Hosting.ManagedTools.create ()
+          SolverObserver = Core.Observation.emptyObserver ()
           Timing = Core.Timing.silent ()
           OutputPath = Path.Combine(directory, "unused")
           IntermediatesDir = Some directory

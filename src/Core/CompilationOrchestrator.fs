@@ -8,10 +8,14 @@
 /// on target type.
 module Core.CompilationOrchestrator
 
+open System
+open System.Diagnostics
 open System.IO
 open System.Reflection
+open System.Threading
 open Clef.Compiler.Project
 
+open Core.Observation
 open Core.Timing
 open Core.CompilerConfig
 open Core.Types.Pipeline
@@ -81,11 +85,48 @@ let private recordCheckPhase (timing: TimingSession) event =
             | Clef.Compiler.NativeService.CheckPhaseOutcome.Refused -> DebugStatus.Refused
         timing.Trace(phase name, status)
 
-let private runFrontEnd (timing: TimingSession) (projectPath: string) : Result<ProjectCheckResult, string> =
+/// The Zone B adapter that turns the Zone A driver's closed observations into
+/// host budget events. The core never sees the capture or any sink.
+let private driverObservationPort (capture: ObservationCapture option) : Clef.Compiler.ObservationPort.ObservationPort =
+    { Emit = fun observation ->
+        match capture with
+        | None -> ()
+        | Some recorder ->
+            match observation with
+            | Clef.Compiler.ObservationPort.CompilerObservation.Phase name ->
+                recorder.Record (ObservationEvent.PhaseEvent name)
+            | Clef.Compiler.ObservationPort.CompilerObservation.Pass name ->
+                recorder.Record (ObservationEvent.PassEvent name)
+            | Clef.Compiler.ObservationPort.CompilerObservation.ProjectionComputed (owner, _rows) ->
+                let mapped =
+                    match owner with
+                    | Clef.Compiler.ObservationPort.ProjectionOwner.PlatformReading -> ProjectionOwner.PlatformReading
+                    | Clef.Compiler.ObservationPort.ProjectionOwner.PlatformDescriptors -> ProjectionOwner.PlatformDescriptors
+                    | Clef.Compiler.ObservationPort.ProjectionOwner.Numeric -> ProjectionOwner.Numeric
+                    | Clef.Compiler.ObservationPort.ProjectionOwner.Memory -> ProjectionOwner.Memory
+                    | Clef.Compiler.ObservationPort.ProjectionOwner.Spatial -> ProjectionOwner.Spatial
+                    | Clef.Compiler.ObservationPort.ProjectionOwner.Boundary -> ProjectionOwner.Boundary
+                    | Clef.Compiler.ObservationPort.ProjectionOwner.WitnessSegmentation -> ProjectionOwner.WitnessSegmentation
+                recorder.Record (ObservationEvent.ProjectionComputedEvent mapped)
+            | Clef.Compiler.ObservationPort.CompilerObservation.RootCensus (hardware, kernels) ->
+                recorder.Record (ObservationEvent.RootCensusEvent (hardware, kernels))
+                recorder.Record (ObservationEvent.BoundaryCounterEvent { Name = "hardwareModules"; Value = int64 hardware })
+                recorder.Record (ObservationEvent.BoundaryCounterEvent { Name = "kernelModules"; Value = int64 kernels }) }
+
+let private runFrontEnd (timing: TimingSession) (capture: ObservationCapture option) (observations: Clef.Compiler.ObservationPort.ObservationPort option) (projectPath: string) : Result<ProjectCheckResult, string> =
     timePhase timing "FrontEnd" "Clef → PSG (Type Checking & Semantic Graph)" (fun () ->
         Clef.Compiler.CheckExecution.synchronized (fun () ->
-            if timing.DebugEnabled then FrontEnd.ProjectLoader.loadWithPhaseSink (recordCheckPhase timing) projectPath
-            else FrontEnd.ProjectLoader.load projectPath))
+            match observations, capture with
+            | Some port, Some recorder ->
+                let onFailure (error: exn) =
+                    recorder.Record (ObservationEvent.CaptureFailureEvent (sprintf "host observation adapter failed: %s" error.Message))
+                if timing.DebugEnabled then
+                    FrontEnd.ProjectLoader.loadWithPhaseSinkAndObservationPortAndFailures (recordCheckPhase timing) onFailure port projectPath
+                else
+                    FrontEnd.ProjectLoader.loadWithObservationPortAndFailures onFailure port projectPath
+            | _ ->
+                if timing.DebugEnabled then FrontEnd.ProjectLoader.loadWithPhaseSink (recordCheckPhase timing) projectPath
+                else FrontEnd.ProjectLoader.load projectPath))
 
 /// Diagnostic gate — emits all diagnostics with colored formatting, short-circuits on errors.
 /// Tiered model: unreachable diagnostics are demoted to info by effective severity.
@@ -159,7 +200,7 @@ let private describeWorkspaceError = function
     | Clef.Compiler.Project.ProjectWorkspaceError.CheckFailed reason -> sprintf "CheckFailed \"%s\"" reason
     | Clef.Compiler.Project.ProjectWorkspaceError.HostFailed reason -> sprintf "HostFailed \"%s\"" reason
 
-let private compatibleTargetSelection (options: CompilationOptions) (project: ProjectCheckResult) =
+let private compatibleTargetSelection (capture: ObservationCapture option) (options: CompilationOptions) (project: ProjectCheckResult) =
     let graph = project.CheckResult.Graph
     let selected = graph.Platform |> Option.bind (fun p -> p.PlatformDescription)
     let requiresCore = project.Options.TargetPlatform = TargetPlatform.CPU || project.Options.TargetPlatform = TargetPlatform.MCU
@@ -172,6 +213,8 @@ let private compatibleTargetSelection (options: CompilationOptions) (project: Pr
     compatibleBackend |> Result.bind (fun () ->
     match selected, requiresCore with
     | Some export, true ->
+        capture |> Option.iter (fun recorder ->
+            recorder.Record (ObservationEvent.ProjectionComputedEvent ProjectionOwner.PlatformReading))
         let declaration = Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.resolve graph
         let core = declaration |> Option.bind (fun p -> p.Core)
         match core with
@@ -186,7 +229,7 @@ let private compatibleTargetSelection (options: CompilationOptions) (project: Pr
     | _ -> Ok (project, None))
 
 let private requireCompatibleTarget options project =
-    compatibleTargetSelection options project |> Result.map fst
+    compatibleTargetSelection None options project |> Result.map fst
 
 /// Ask CCS to publish the checked graph as one revision. Everything after this
 /// point that concerns the program reads the revision.
@@ -255,7 +298,30 @@ let private setupContext (options: CompilationOptions) (project: ProjectCheckRes
 // Main Pipeline
 // ═══════════════════════════════════════════════════════════════════════════
 
-let private backendContextWithCore tools timing (options: CompilationOptions) (project: ProjectCheckResult) (ctx: CompilationContext) externLibraries
+/// Read the compiler process's kernel peak resident set size (VmHWM on Linux,
+/// PeakWorkingSet64 elsewhere) without executing the emitted artifact.
+let private readCompilePeakRssBytes () : int64 =
+    let linuxVmHwm () =
+        if OperatingSystem.IsLinux() && File.Exists "/proc/self/status" then
+            File.ReadLines "/proc/self/status"
+            |> Seq.tryPick (fun line ->
+                if line.StartsWith("VmHWM:", StringComparison.Ordinal) then
+                    let parts = line.Substring(6).Trim().Split([| ' '; '\t' |], StringSplitOptions.RemoveEmptyEntries)
+                    if parts.Length >= 1 then
+                        match Int64.TryParse parts.[0] with
+                        | true, kib when kib > 0L -> Some (kib * 1024L)
+                        | _ -> None
+                    else None
+                else None)
+        else None
+    match linuxVmHwm () with
+    | Some bytes -> bytes
+    | None ->
+        use current = Process.GetCurrentProcess()
+        current.Refresh()
+        max 0L current.PeakWorkingSet64
+
+let private backendContextWithCore tools observer timing (options: CompilationOptions) (project: ProjectCheckResult) (ctx: CompilationContext) externLibraries
         (declaredCore: Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.DeclaredCore option)
         (archives: NativeArchiveInput list) : Result<BackEndContext, string> =
     // Backends need disk inputs even without retained diagnostic
@@ -285,6 +351,7 @@ let private backendContextWithCore tools timing (options: CompilationOptions) (p
         |> Result.map (fun xtensaTarget ->
             {
                 NativeTools = tools
+                SolverObserver = observer
                 Timing = timing
                 OutputPath = ctx.OutputPath
                 IntermediatesDir = backendWorkDirectory
@@ -307,14 +374,16 @@ let private backendContextWithCore tools timing (options: CompilationOptions) (p
                 Deploy = options.Deploy
             }))
 
-let private backendContext tools timing options (project: ProjectCheckResult) ctx externLibraries =
+let private backendContext tools observer (capture: ObservationCapture option) timing options (project: ProjectCheckResult) ctx externLibraries =
+    capture |> Option.iter (fun recorder ->
+        recorder.Record (ObservationEvent.ProjectionComputedEvent ProjectionOwner.PlatformReading))
     let declaredCore =
         Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution.resolve project.CheckResult.Graph
         |> Option.bind (fun platform -> platform.Core)
     BackEnd.LLVM.Codegen.resolveArchives project.Options.LinkedLibraries project.Options.LinkedArchives
-    |> Result.bind (backendContextWithCore tools timing options project ctx externLibraries declaredCore)
+    |> Result.bind (backendContextWithCore tools observer timing options project ctx externLibraries declaredCore)
 
-let private compileProjectCore tools retainSourceInputs (timing: TimingSession) (options: CompilationOptions) : int =
+let private compileProjectCore tools (observer: Observation.SolverSpawnObserver) (capture: ObservationCapture option) (budgetPolicy: Core.BudgetGate.BudgetPolicy) (wrapObservationPort: Clef.Compiler.ObservationPort.ObservationPort -> Clef.Compiler.ObservationPort.ObservationPort) retainSourceInputs (timing: TimingSession) (options: CompilationOptions) : int =
     if options.Deploy && (options.EmitMLIROnly || options.EmitLLVMOnly) then
         printfn "Error: Deployment requires a complete build; remove intermediate-only flags"
         1
@@ -337,25 +406,31 @@ let private compileProjectCore tools retainSourceInputs (timing: TimingSession) 
     // Setup intermediates directory BEFORE loading project (enables CCS phase emission)
     let projectDirectory = Path.GetDirectoryName(Path.GetFullPath options.ProjectPath)
     let artifactsDirectory = buildDirectory options projectDirectory
-    let accessEvidence = Path.Combine(artifactsDirectory, "intermediates", "device-access.json")
-    if File.Exists accessEvidence then File.Delete accessEvidence
-    let receipt = Path.Combine(artifactsDirectory, "intermediates", "source-inputs.json")
-    let receiptCleared =
+    let intermediatesDirPath = Path.Combine(artifactsDirectory, "intermediates")
+    let accessEvidence = Path.Combine(intermediatesDirPath, "device-access.json")
+    let receipt = Path.Combine(intermediatesDirPath, "source-inputs.json")
+    let needsIntermediates = options.KeepIntermediates || options.PruneIntermediates || options.EmitMLIROnly || options.EmitLLVMOnly
+    let intermediatesPrepared =
         try
+            if File.Exists accessEvidence then File.Delete accessEvidence
             if File.Exists receipt || (retainSourceInputs && Directory.Exists receipt) then
                 File.Delete receipt
+            if needsIntermediates then
+                Directory.CreateDirectory(intermediatesDirPath) |> ignore
+                enableAllPhases intermediatesDirPath
+                if options.PruneIntermediates then enablePrunedGraphArtifacts()
             Ok ()
-        with error -> Error (sprintf "Unable to prepare the checked source receipt '%s': %s" receipt error.Message)
-    let needsIntermediates = options.KeepIntermediates || options.PruneIntermediates || options.EmitMLIROnly || options.EmitLLVMOnly
-    if needsIntermediates then
-        let intermediatesDir = Path.Combine(artifactsDirectory, "intermediates")
-        Directory.CreateDirectory(intermediatesDir) |> ignore
-        enableAllPhases intermediatesDir
-        if options.PruneIntermediates then enablePrunedGraphArtifacts()
+        with
+        | :? OperationCanceledException -> reraise ()
+        | error ->
+            Error (sprintf "Unable to prepare intermediates directory '%s': %s" intermediatesDirPath error.Message)
 
+    let observations =
+        capture |> Option.map (fun _ -> wrapObservationPort (driverObservationPort capture))
+    let mutable budgetUniqueObligations = 0
     let mutable publishedSourceProof = None
     let retainedInputs =
-        receiptCleared
+        intermediatesPrepared
         |> Result.bind (fun () ->
             if retainSourceInputs then
                 Core.ProjectInputs.capture options.ProjectPath
@@ -369,15 +444,17 @@ let private compileProjectCore tools retainSourceInputs (timing: TimingSession) 
     let layers, result =
         // Phase 1: FrontEnd - Compile Clef to PSG
         let checkedProject =
-            timing.Observe(DebugPhase.CheckedProject, fun () ->
-                runFrontEnd timing options.ProjectPath
-                |> Result.bind (requireCleanDiagnostics options.TreatWarningsAsErrors)
-                |> Result.bind (compatibleTargetSelection options)
-                |> Result.bind (fun (project, selected) ->
-                    retainedInputs |> Result.bind (function
-                        | None -> Ok (project, selected)
-                        | Some (_, snapshot) ->
-                            Core.ProjectInputs.validateChecked snapshot project |> Result.map (fun () -> project, selected))))
+            intermediatesPrepared
+            |> Result.bind (fun () ->
+                timing.Observe(DebugPhase.CheckedProject, fun () ->
+                    runFrontEnd timing capture observations options.ProjectPath
+                    |> Result.bind (requireCleanDiagnostics options.TreatWarningsAsErrors)
+                    |> Result.bind (compatibleTargetSelection capture options)
+                    |> Result.bind (fun (project, selected) ->
+                        retainedInputs |> Result.bind (function
+                            | None -> Ok (project, selected)
+                            | Some (_, snapshot) ->
+                                Core.ProjectInputs.validateChecked snapshot project |> Result.map (fun () -> project, selected)))))
         match checkedProject with
         | Error message -> [], Error message
         | Ok (project, selected) ->
@@ -417,8 +494,9 @@ let private compileProjectCore tools retainSourceInputs (timing: TimingSession) 
                 |> Result.bind (fun revision ->
                     timing.Observe(DebugPhase.SourceProofDischarge, fun () ->
                         timePhase timing "FrontEnd.ProofDischarge" "PSG proof discharge" (fun () ->
-                            Core.ProofDispatch.dischargeSourceForInputs retainSourceInputs tools revision ctx.IntermediatesDir))
+                            Core.ProofDispatch.dischargeSourceForInputsWithObservation retainSourceInputs tools revision ctx.IntermediatesDir observer))
                     |> Result.map (fun (sourceProof, seal) ->
+                        budgetUniqueObligations <- sourceProof.Obligations |> List.length
                         publishedSourceProof <- seal |> Option.map (fun binding -> project, selected, sourceProof, binding)
                         revision, sourceProof))
             match discharged with
@@ -449,7 +527,7 @@ let private compileProjectCore tools retainSourceInputs (timing: TimingSession) 
                 else
                     // Phase 3+: BackEnd — the backend function runs its own pipeline
                     outcome.Layers,
-                    (backendContext tools timing options project ctx externLibraries
+                    (backendContext tools observer capture timing options project ctx externLibraries
                      |> Result.bind (fun backEndCtx ->
                          timing.Observe(DebugPhase.BackendCompilation, fun () -> backEnd.Compile witnessed backEndCtx))
                      |> Result.bind (fun artifact ->
@@ -490,11 +568,19 @@ let private compileProjectCore tools retainSourceInputs (timing: TimingSession) 
         printfn "Error: intermediate layer '%s' was not written: %s" failure.Layer failure.Reason
 
     printSummary timing
-    if options.ShowTiming && (options.ArtifactsDirectory.IsSome || needsIntermediates) then
-        Directory.CreateDirectory artifactsDirectory |> ignore
-        let timingPath = Path.Combine(artifactsDirectory, "timing.json")
-        Core.Timing.writeReport timingPath timing
-        printfn "Timing observations: %s" timingPath
+    let timingWriteError =
+        if options.ShowTiming && (options.ArtifactsDirectory.IsSome || needsIntermediates) then
+            let timingPath = Path.Combine(artifactsDirectory, "timing.json")
+            try
+                Directory.CreateDirectory artifactsDirectory |> ignore
+                Core.Timing.writeReport timingPath timing
+                printfn "Timing observations: %s" timingPath
+                None
+            with
+            | :? OperationCanceledException -> reraise ()
+            | error ->
+                Some (sprintf "Unable to write timing report '%s': %s" timingPath error.Message)
+        else None
     let result =
         match result, unwritten, retainedInputs with
         | Ok (), [], Ok (Some (receipt, snapshot)) ->
@@ -512,16 +598,71 @@ let private compileProjectCore tools retainSourceInputs (timing: TimingSession) 
                     written |> Result.bind (fun () -> Core.ProjectInputs.validateCurrent snapshot)
                     |> Result.map (fun () -> File.Move(pending, receipt, true))
                 finally File.Delete pending
-            with error -> Error (sprintf "Unable to publish the checked source receipt '%s': %s" receipt error.Message)
+            with
+            | :? OperationCanceledException -> reraise ()
+            | error -> Error (sprintf "Unable to publish the checked source receipt '%s': %s" receipt error.Message)
         | _ -> result
-    match result with
-    | Ok () -> if List.isEmpty unwritten then 0 else 1
-    | Error msg ->
-        printfn "Error: %s" msg
-        1
+    let exitCode =
+        let baseExit =
+            match result with
+            | Ok () -> if List.isEmpty unwritten then 0 else 1
+            | Error msg ->
+                printfn "Error: %s" msg
+                1
+        match timingWriteError with
+        | None -> baseExit
+        | Some msg ->
+            eprintfn "Error: %s" msg
+            if baseExit = 0 then 1 else baseExit
+    // A budget breach is a refusal, not a warning. The verdict and the receipt
+    // both have to land, and either failure changes the exit code.
+    if budgetPolicy.Enabled then
+        let budgetDir = Path.Combine(artifactsDirectory, "intermediates")
+        capture |> Option.iter (fun recorder ->
+            recorder.Record (ObservationEvent.CompilePeakRssEvent (readCompilePeakRssBytes ())))
+        let effectivePolicy =
+            { budgetPolicy with
+                UniqueObligations = budgetUniqueObligations
+                Cvc5SpawnLimit = Core.BudgetGate.cvc5SpawnLimit budgetPolicy.Target budgetUniqueObligations }
+        let captured = capture |> Option.map (fun recorder -> recorder.Observations) |> Option.defaultValue []
+        let prelim = Core.BudgetGate.evaluate effectivePolicy captured
+        let closeReason =
+            if prelim.Accepted then CloseReason.ProducerCompleted
+            else CloseReason.BudgetBreach (String.concat "; " prelim.Breaches)
+        let accounting =
+            capture
+            |> Option.map (fun recorder -> recorder.CloseAndDrain(closeReason, TimeSpan.FromSeconds 5.0))
+            |> Option.defaultValue { Dropped = 0L; Drain = DrainOutcome.NotApplicable; Transport = "synchronous" }
+        match Core.BudgetGate.emitReceipt (Path.Combine(budgetDir, "budget-receipt.json")) effectivePolicy None exitCode accounting (Some timing) captured with
+        | Ok verdict ->
+            for breach in verdict.Breaches do
+                eprintfn "Budget breach: %s" breach
+            if verdict.Accepted then exitCode
+            else (if exitCode = 0 then 1 else exitCode)
+        | Error reason ->
+            eprintfn "Error: budget receipt was not written: %s" reason
+            if exitCode = 0 then 1 else exitCode
+    else exitCode
+
+let private readEdgeFlag name =
+    Environment.GetEnvironmentVariable name |> Option.ofObj |> Option.exists (fun value -> value = "1")
 
 /// CLI and project sessions serialize CCS process-global checking state.
-let internal compileProjectWithReceipt retainSourceInputs debugOutput options =
+/// Run one compilation with the budget gate, an injectable Zone B observation
+/// sink (#192 -> #196 transport seam), and an optional observation wrapper.
+let compileProjectWithBudgetAndSink (retainSourceInputs: bool) (debugOutput: (string -> unit) option) (budgetPolicy: Core.BudgetGate.BudgetPolicy) (sink: ObservationSink) (wrapObservationPort: Clef.Compiler.ObservationPort.ObservationPort -> Clef.Compiler.ObservationPort.ObservationPort) (options: CompilationOptions) =
+    let initialSolverPaths =
+        if budgetPolicy.Enabled then
+            match Composer.Hosting.ProofTools.resolve "cvc5" with
+            | Ok path -> [ path ]
+            | Error _ -> []
+        else []
+    let capture =
+        if budgetPolicy.Enabled then
+            Some (ObservationCapture(Thread.CurrentThread.ManagedThreadId, sink))
+        else
+            None
+    let observer = Observation.SolverSpawnObserver(capture, initialSolverPaths)
     let exitCode =
         Composer.Hosting.ManagedTools.withOwner (fun tools ->
             let names = Composer.Hosting.NativeToolchain.manifest |> List.map _.Name
@@ -529,9 +670,9 @@ let internal compileProjectWithReceipt retainSourceInputs debugOutput options =
             |> Result.map (fun receipt ->
                 let bound = Composer.Hosting.NativeToolchain.bind receipt ignore tools
                 Clef.Compiler.CheckExecution.run defaultConfig (fun () ->
-                    let timing = Core.Timing.createCompilation options.ShowTiming debugOutput
+                    let timing = Core.Timing.createCompilation options.ShowTiming debugOutput capture
                     timing.Trace(DebugPhase.Compilation, DebugStatus.Started)
-                    let code = compileProjectCore bound retainSourceInputs timing options
+                    let code = compileProjectCore bound observer capture budgetPolicy wrapObservationPort retainSourceInputs timing options
                     timing.Trace(DebugPhase.Compilation, if code = 0 then DebugStatus.Accepted else DebugStatus.Refused)
                     code)))
     match exitCode with
@@ -539,6 +680,19 @@ let internal compileProjectWithReceipt retainSourceInputs debugOutput options =
     | Error reason ->
         eprintfn "Error: %s" reason
         1
+
+let compileProjectWithBudgetInstrumented (retainSourceInputs: bool) (debugOutput: (string -> unit) option) (budgetPolicy: Core.BudgetGate.BudgetPolicy) (wrapObservationPort: Clef.Compiler.ObservationPort.ObservationPort -> Clef.Compiler.ObservationPort.ObservationPort) (options: CompilationOptions) =
+    compileProjectWithBudgetAndSink retainSourceInputs debugOutput budgetPolicy (synchronousSink ()) wrapObservationPort options
+
+let compileProjectWithBudget retainSourceInputs debugOutput budgetPolicy options =
+    compileProjectWithBudgetInstrumented retainSourceInputs debugOutput budgetPolicy (fun port -> port) options
+
+let internal compileProjectWithReceipt retainSourceInputs debugOutput options =
+    let canonicalTarget =
+        if String.IsNullOrWhiteSpace options.ProjectPath then options.ProjectPath
+        else Path.GetFullPath options.ProjectPath
+    let budgetPolicy = Core.BudgetGate.defaultPolicy canonicalTarget (readEdgeFlag "CLEF_BUDGET_GATE")
+    compileProjectWithBudget retainSourceInputs debugOutput budgetPolicy options
 
 let compileProject options = compileProjectWithReceipt false None options
 
@@ -588,6 +742,9 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
         | Some existing -> existing
         | None -> new Core.IncrementalBuild.Session(directory, tools)
     // Opened after the native session holds this directory's lease: one writer.
+    // Project sessions do not run the budget gate, so there is no capture,
+    // solver-manifest identification, or spawn counting on this path.
+    let solverObserver = Core.Observation.emptyObserver ()
     let proofCache = Core.ProofReuse.Cache.Open(Path.Combine(directory, "proof-cache"))
     let mutable proofReuse: Core.ProofReuse.Report option = None
     let snapshots = System.Collections.Concurrent.ConcurrentDictionary<string, Core.ProjectInputs.Snapshot>()
@@ -813,14 +970,14 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
                             do! handoff |> observed
                         cancellation.ThrowIfCancellationRequested()
                         let! discharged = System.Threading.Tasks.Task.Run((fun () ->
-                            Core.ProofDispatch.dischargeSourceReusing proofCache (fun _ -> None) tools revision (Some proofDirectory)), cancellation)
+                            Core.ProofDispatch.dischargeSourceReusingWithCapture proofCache (fun _ -> None) tools solverObserver revision (Some proofDirectory)), cancellation)
                         match discharged with
                         | Error reason -> return session.Reject(bound, reason)
                         | Ok(sourceProof, reuse) ->
                             File.WriteAllText(Path.Combine(proofDirectory, "proof-reuse.json"), Core.JsonEncoding.pretty (Core.ProofReuse.reportJson reuse))
                             proofReuse <- Some reuse
                             let libraries = Set.ofList project.Options.LinkedLibraries
-                            match backendContextWithCore tools timing options project context libraries declaredCore (Core.ProjectInputs.archives snapshot) with
+                            match backendContextWithCore tools solverObserver timing options project context libraries declaredCore (Core.ProjectInputs.archives snapshot) with
                             | Error reason -> return session.Reject(bound, reason)
                             | Ok backEndCtx ->
                                 let request: Core.IncrementalBuild.Request =
@@ -884,7 +1041,7 @@ type ProjectSession internal (options: CompilationOptions, directory: string, re
 /// Read the same checked project/platform declarations for device operations.
 /// Deployment itself always goes through compileProject --deploy and a fresh build.
 let deviceProject projectPath action seconds =
-    match runFrontEnd (Core.Timing.silent()) (Path.GetFullPath projectPath) |> Result.bind (requireCleanDiagnostics false) with
+    match runFrontEnd (Core.Timing.silent()) None None (Path.GetFullPath projectPath) |> Result.bind (requireCleanDiagnostics false) with
     | Error e -> eprintfn "%s" e; 1
     | Ok project when project.Options.TargetPlatform <> TargetPlatform.MCU ->
         eprintfn "Device commands require an MCU project; '%s' targets %s" projectPath (describeTargetPlatform project.Options.TargetPlatform)
