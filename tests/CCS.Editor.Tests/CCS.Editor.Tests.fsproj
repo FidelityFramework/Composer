@@ -15,7 +15,7 @@
     <Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="FSharp.Core" Version="10.1.401" />
+    <PackageReference Include="FSharp.Core" Version="10.1.404" />
     <ProjectReference Include="../../src/CCS.Editor/CCS.Editor.fsproj" />
     <ProjectReference Include="../../src/Lattice.Server/Lattice.Server.fsproj" />
   </ItemGroup>
