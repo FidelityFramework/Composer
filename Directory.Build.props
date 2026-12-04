@@ -2,7 +2,7 @@
   <!-- Optional local checkout selection; command-line properties still take precedence. -->
   <Import Project="$(MSBuildThisFileDirectory)Directory.Build.local.props" Condition="Exists('$(MSBuildThisFileDirectory)Directory.Build.local.props')" />
   <PropertyGroup>
-    <RelationalParsingRoot Condition="'$(RelationalParsingRoot)' == ''">$(MSBuildThisFileDirectory)../../../../../wk/RelationalParsing</RelationalParsingRoot>
+    <RelationalParsingRoot Condition="'$(RelationalParsingRoot)' == ''">$(MSBuildThisFileDirectory)../../RelationalParsing</RelationalParsingRoot>
     <ClefArenaProject Condition="'$(ClefArenaProject)' == ''">$(RelationalParsingRoot)/src/ClefArena/ClefArena.fsproj</ClefArenaProject>
     <FidelityPhgProject Condition="'$(FidelityPhgProject)' == ''">$(RelationalParsingRoot)/src/Fidelity.PHG/Fidelity.PHG.fsproj</FidelityPhgProject>
     <ClefCompilerServiceProject Condition="'$(ClefCompilerServiceProject)' == ''">$(RelationalParsingRoot)/src/ClefCompilerService/ClefCompilerService.fsproj</ClefCompilerServiceProject>
