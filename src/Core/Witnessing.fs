@@ -98,7 +98,7 @@ let internal witnessWithWorkspace
                     Revision = check.Revision
                     Catalog = Some catalog
                 }
-                Links = Set.empty
+                Links = Set.ofArray bundle.ExternLibraries
                 Layers = layers
                 Stats = bundle.Stats
             }
