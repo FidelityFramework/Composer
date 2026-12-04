@@ -64,14 +64,23 @@ let getDefaultTarget () : Result<string, string> =
 
 let private resolveTool (tool: string) : string =
     let exeName = if OperatingSystem.IsWindows() then tool + ".exe" else tool
-    let paths = Environment.GetEnvironmentVariable "PATH" |> Option.ofObj |> Option.defaultValue ""
-    match Composer.Hosting.HostPlatform.tryFindInDirectories (Composer.Hosting.HostPlatform.pathDirectories paths) tool with
+    let localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+    let toolchainCandidates =
+        if String.IsNullOrEmpty localApp then []
+        else
+            [ Path.Combine(localApp, "Composer", "toolchains", "llvm-23.1.3", "bin", exeName)
+              Path.Combine(localApp, "Composer", "toolchains", "mlir-22.1.8", "bin", exeName) ]
+    match toolchainCandidates |> List.tryFind File.Exists with
     | Some found -> found
     | None ->
-        let candidates =
-            [ Path.Combine(@"C:\tools\llvm-22\bin", exeName)
-              Path.Combine(@"C:\Program Files\LLVM\bin", exeName) ]
-        candidates |> List.tryFind File.Exists |> Option.defaultValue tool
+        let paths = Environment.GetEnvironmentVariable "PATH" |> Option.ofObj |> Option.defaultValue ""
+        match Composer.Hosting.HostPlatform.tryFindInDirectories (Composer.Hosting.HostPlatform.pathDirectories paths) tool with
+        | Some found -> found
+        | None ->
+            let candidates =
+                [ Path.Combine(@"C:\tools\llvm-22\bin", exeName)
+                  Path.Combine(@"C:\Program Files\LLVM\bin", exeName) ]
+            candidates |> List.tryFind File.Exists |> Option.defaultValue tool
 
 let private run owner tool (arguments: string list) =
     let resolved = resolveTool tool

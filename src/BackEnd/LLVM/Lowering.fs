@@ -57,19 +57,25 @@ let private attachMcuAttributesIfNeeded (portableMlir: byte[]) (triple: string) 
         let dl =
             if isCortexM then "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"
             else "e-m:e-p:32:32-i8:8:32-i16:16:32-i64:64-n32"
-        let brace = source.IndexOf('{')
+        let attrTag = "attributes {"
+        let firstLineEnd =
+            let nl = source.IndexOf('\n')
+            if nl >= 0 then nl else source.Length
+        let attrIdx = source.IndexOf(attrTag, 0, firstLineEnd, StringComparison.Ordinal)
         let targetedSource =
-            if brace < 0 then source
+            if attrIdx >= 0 then
+                let closeAttr = source.IndexOf('}', attrIdx + attrTag.Length)
+                if closeAttr > attrIdx then
+                    source.Substring(0, closeAttr)
+                    + $", llvm.target_triple = \"{triple}\", llvm.data_layout = \"{dl}\""
+                    + source.Substring(closeAttr)
+                else source
             else
-                let header = source.Substring(0, brace).TrimEnd()
-                let tail = source.Substring(brace)
-                if header.Contains("attributes {") then
-                    let insertAt = header.LastIndexOf('}')
-                    if insertAt > 0 then
-                        header.Substring(0, insertAt) + $", llvm.target_triple = \"{triple}\", llvm.data_layout = \"{dl}\"}} " + tail
-                    else
-                        header + " " + tail
+                let brace = source.IndexOf('{')
+                if brace < 0 then source
                 else
+                    let header = source.Substring(0, brace).TrimEnd()
+                    let tail = source.Substring(brace)
                     header + $" attributes {{llvm.target_triple = \"{triple}\", llvm.data_layout = \"{dl}\"}} " + tail
         utf8NoBom.GetBytes(targetedSource)
 
@@ -80,7 +86,7 @@ let private buildPipelineArg (portableMlir: byte[]) (width: int) : string =
         (if hasAsync then
             ["async-to-async-runtime"; "async-runtime-ref-counting"; "convert-async-to-llvm"] else [])
         @ [ indexPass "finalize-memref-to-llvm"; "expand-strided-metadata"; indexPass "finalize-memref-to-llvm"
-            "convert-scf-to-cf"; "convert-cf-to-llvm"
+            "convert-scf-to-cf"; indexPass "convert-cf-to-llvm"
             indexPass "convert-index-to-llvm"; indexPass "convert-func-to-llvm"
             indexPass "convert-arith-to-llvm"
             "reconcile-unrealized-casts"; "canonicalize" ]
@@ -146,12 +152,15 @@ let realizeTargetRuntimeLlvmText (ir: string) (triple: string) (mode: Deployment
     let lines = ir.Split('\n')
     let willDefineStdout = usesStdout && (isWindows || isLinuxX64)
     let mutable needsAbort = false
+    let mutable needsPuts = false
     let mutable needsFree = false
     let mutable needsMalloc64 = false
     for line in lines do
         if willDefineStdout && line.Contains("declare ") && line.Contains("@__phg_write_stdout(") then ()
         elif (isWindows || mode = DeploymentMode.Freestanding) && line.Trim() = "declare void @abort()" then
             needsAbort <- true
+        elif (isWindows || mode = DeploymentMode.Freestanding) && (line.Trim() = "declare void @puts(ptr)" || line.Trim() = "declare i32 @puts(ptr)") then
+            needsPuts <- true
         elif (isWindows || mode = DeploymentMode.Freestanding) && line.Trim() = "declare void @free(ptr)" then
             needsFree <- true
         elif (isWindows || mode = DeploymentMode.Freestanding) && line.Trim() = "declare ptr @malloc(i64)" then
@@ -161,6 +170,11 @@ let realizeTargetRuntimeLlvmText (ir: string) (triple: string) (mode: Deployment
 
     if needsAbort then
         sb.AppendLine("define void @abort() { unreachable }") |> ignore
+    if needsPuts then
+        if ir.Contains("declare i32 @puts(ptr)") then
+            sb.AppendLine("define i32 @puts(ptr %s) { ret i32 0 }") |> ignore
+        else
+            sb.AppendLine("define void @puts(ptr %s) { ret void }") |> ignore
     if needsFree then
         sb.AppendLine("define void @free(ptr %p) { ret void }") |> ignore
     if needsMalloc64 then

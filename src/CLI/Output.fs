@@ -136,23 +136,27 @@ let private isReachableDiag (check: CheckResult) (diag: CompilerDiag) : bool =
 /// unreachable diagnostics in unreferenced platform/library files are demoted to Info
 /// so only reachable (or owned-source) errors block compilation.
 let private effectiveSeverity (projectDir: string option) (check: CheckResult) (diag: CompilerDiag) : byte =
-    if isReachableDiag check diag then
+    let file =
+        let f = diag.FileIndex
+        if f >= 0 && f < check.FileNames.Length then check.FileNames.[f] else "<unknown>"
+    let isOwned =
+        match projectDir with
+        | Some dir ->
+            let normDir = dir.TrimEnd('/', '\\').Replace('\\', '/')
+            let normFile = file.Replace('\\', '/')
+            normFile.StartsWith(normDir, StringComparison.OrdinalIgnoreCase)
+        | None -> true
+    if isOwned then
         diag.Severity
-    elif diag.Code <> CompilerDiagCode.SyntaxError then
-        CompilerSeverity.Info
     else
-        let file =
-            let f = diag.FileIndex
-            if f >= 0 && f < check.FileNames.Length then check.FileNames.[f] else "<unknown>"
-        let isOwned =
-            match projectDir with
-            | Some dir ->
-                let normDir = dir.TrimEnd('/', '\\').Replace('\\', '/')
-                let normFile = file.Replace('\\', '/')
-                normFile.StartsWith(normDir, StringComparison.OrdinalIgnoreCase)
-            | None -> true
-        if isOwned then diag.Severity
-        else CompilerSeverity.Info
+        // Dependency / platform files: suppress file-root and unreachable diagnostics as Info
+        let isFileRoot =
+            diag.NodeId >= 0 && diag.NodeId < check.Revision.TotalNodeCount &&
+            check.Revision.NodeKind.[diag.NodeId] = NodeKind.File
+        if not isFileRoot && isReachableDiag check diag then
+            diag.Severity
+        else
+            CompilerSeverity.Info
 
 let private renderDiagnostic
     (paint: Color -> string -> string)

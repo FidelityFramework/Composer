@@ -25,6 +25,8 @@ let private implementation : BackEnd = {
             | _, _, Some declared -> Ok declared
             | Some t, None, None -> Ok (Target.triple t.Profile)
             | None, Some _, None -> Ok "xtensa-esp32s3-elf"
+            | None, None, None when ctx.DeploymentMode = Core.Types.Dialects.DeploymentMode.Freestanding ->
+                Ok (Target.triple CortexMProfile.CortexM33SoftFloat)
             | None, None, None -> Error "The MCU image target requires a declared triple"
 
         tripleResult
@@ -34,6 +36,19 @@ let private implementation : BackEnd = {
             |> Result.bind (fun () ->
                 if ctx.EmitIntermediateOnly then
                     Ok (IntermediateOnly "LLVM IR")
+                elif ctx.DeploymentMode = Core.Types.Dialects.DeploymentMode.Freestanding && ctx.EmbeddedTarget.IsNone && ctx.XtensaTarget.IsNone then
+                    let objPath =
+                        if Path.HasExtension ctx.OutputPath then ctx.OutputPath
+                        else ctx.OutputPath + ".o"
+                    Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath objPath)) |> ignore
+                    match Fidelity.PHG.Mlir.NativeToolchainRunner.discoverToolchain () with
+                    | Error err -> Error err
+                    | Ok tools ->
+                        let llText = File.ReadAllText llvm
+                        Fidelity.PHG.Mlir.NativeToolchainRunner.compileArmCortexM33Object tools llText directory
+                        |> Result.map (fun objBytes ->
+                            File.WriteAllBytes(objPath, objBytes)
+                            NativeBinary objPath)
                 elif ctx.DeploymentMode <> Core.Types.Dialects.DeploymentMode.Embedded then
                     Error "MCU image requires output_kind = embedded"
                 else

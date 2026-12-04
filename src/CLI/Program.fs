@@ -261,16 +261,26 @@ let private executeDaemonArgs (args: string[]) : int =
             else
                 let psi = ProcessStartInfo(exe)
                 let entryAsm = AppContext.BaseDirectory
-                if Path.GetFileNameWithoutExtension(exe).Equals("dotnet", StringComparison.OrdinalIgnoreCase) then
-                    let dllPath = Path.Combine(entryAsm, "Composer.dll")
-                    psi.ArgumentList.Add(dllPath)
-                psi.ArgumentList.Add("daemon")
-                psi.ArgumentList.Add("run")
-                psi.UseShellExecute <- false
-                psi.CreateNoWindow <- true
-                psi.RedirectStandardInput <- false
-                psi.RedirectStandardOutput <- false
-                psi.RedirectStandardError <- false
+                let isDotnetHost = Path.GetFileNameWithoutExtension(exe).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+                if OperatingSystem.IsWindows() then
+                    // Detached launch via ShellExecute + Hidden avoids inheriting caller stdout/stderr pipes
+                    psi.UseShellExecute <- true
+                    psi.WindowStyle <- ProcessWindowStyle.Hidden
+                    psi.Arguments <-
+                        if isDotnetHost then
+                            let dllPath = Path.Combine(entryAsm, "Composer.dll")
+                            $"\"{dllPath}\" daemon run"
+                        else "daemon run"
+                else
+                    if isDotnetHost then
+                        psi.ArgumentList.Add(Path.Combine(entryAsm, "Composer.dll"))
+                    psi.ArgumentList.Add("daemon")
+                    psi.ArgumentList.Add("run")
+                    psi.UseShellExecute <- false
+                    psi.CreateNoWindow <- true
+                    psi.RedirectStandardInput <- false
+                    psi.RedirectStandardOutput <- false
+                    psi.RedirectStandardError <- false
                 let proc = Process.Start(psi)
                 if isNull proc then
                     Console.Error.WriteLine("Error: failed to launch composer daemon process")

@@ -1,6 +1,7 @@
 namespace Clef.Compiler.Editor
 
 open System
+open System.Collections.Concurrent
 open System.IO
 open System.Text
 open System.Threading
@@ -18,6 +19,26 @@ type ProofResult = {
 }
 
 module ProofReceipts =
+    let private solverUsersGate = obj()
+    let mutable private activePersistentServers = 0
+    /// Memoize deterministic `unsat`/`sat` cvc5 verdicts by semantic obligation shape `(Kind, LoBound, HiBound, AuxBits)`.
+    let private verdictMemo = ConcurrentDictionary<struct (byte * int64 * int64 * int), string>()
+
+    let enablePersistentSolver () =
+        lock solverUsersGate (fun () ->
+            activePersistentServers <- activePersistentServers + 1
+            if activePersistentServers = 1 then
+                enablePersistentCvc5 ())
+
+    let shutdownPersistentSolver () =
+        lock solverUsersGate (fun () ->
+            if activePersistentServers > 0 then
+                activePersistentServers <- activePersistentServers - 1
+                if activePersistentServers = 0 then
+                    shutdownCvc5Persistent ())
+
+    let clearVerdictMemo () = verdictMemo.Clear()
+
     let budget : DesignTimeBudget = {
         PerQuery = TimeSpan.FromSeconds 2.
         Total = TimeSpan.FromSeconds 5.
@@ -80,7 +101,18 @@ module ProofReceipts =
                 }
                 { State = "pending"; Detail = receipt.Reason; Solver = solver (); QueryHash = None; Receipt = Some receipt }
             | Some smt ->
-                match verifySmtWithCvc5 (Encoding.UTF8.GetBytes smt) with
+                let memoKey = struct (ob.Kind, ob.LoBound, ob.HiBound, ob.AuxBits)
+                let solverRes =
+                    match verdictMemo.TryGetValue(memoKey) with
+                    | true, cached -> Ok [| cached |]
+                    | false, _ ->
+                        match verifySmtWithCvc5 (Encoding.UTF8.GetBytes smt) with
+                        | Ok verdicts as ok ->
+                            if verdicts.Length > 0 && (verdicts.[0] = "unsat" || verdicts.[0] = "sat") then
+                                verdictMemo.[memoKey] <- verdicts.[0]
+                            ok
+                        | Error e -> Error e
+                match solverRes with
                 | Error err ->
                     let receipt = {
                         ObligationId = obligation.Id

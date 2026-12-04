@@ -101,6 +101,80 @@ let proofReceiptCancellationCheck () =
     check caught "Caller cancellation must propagate as OperationCanceledException."
     printfn "PASS ProofReceipts cancellation boundary"
 
+let incrementalParityAndLatencyBenchmark () =
+    let sampleProj =
+        Path.GetFullPath(
+            Path.Combine(
+                AppContext.BaseDirectory,
+                "..", "..", "..", "..", "..",
+                "samples", "console", "FidelityHelloWorld", "15d_SequenceAdditive", "SequenceAdditive.fidproj"))
+    let projPath, mainFile, origText, targetToken =
+        if File.Exists sampleProj then
+            let dir = Path.GetDirectoryName sampleProj
+            let mf = Path.GetFullPath(Path.Combine(dir, "SequenceAdditive.clef")).Replace('\\', '/')
+            sampleProj, mf, File.ReadAllText mf, "yield 1"
+        else
+            let src = "module BenchSample\nlet helper a b = a + b\n[<EntryPoint>]\nlet main _ =\n    let x = helper 10 20\n    x\n"
+            let mf = write "bench/Main.clef" src
+            let p = write "bench/Bench.fidproj" "[package]\nname = \"BenchSample\"\n[compilation]\ntarget = \"cpu\"\n[build]\nsources = [\"Main.clef\"]\noutput_kind = \"console\"\n"
+            p, mf, src, "helper 10 20"
+
+    let incSession = EditorSession(projPath)
+    let coldWarmup = incSession.CheckAsync(Map.empty).Result |> get
+    check coldWarmup.Failure.IsNone $"Initial incremental check failed: {coldWarmup.Failure}"
+    let fileCount = coldWarmup.Sources.Length
+
+    // Pick a concrete hover coordinate on the main file from the initial snapshot
+    let mutable hoverLine = 0
+    let mutable hoverCol = 0
+    let mainLines = origText.Split('\n')
+    for li = 0 to mainLines.Length - 1 do
+        let idx = mainLines.[li].IndexOf("main", StringComparison.Ordinal)
+        if hoverLine = 0 && idx >= 0 then
+            hoverLine <- li
+            hoverCol <- idx
+
+    let timesMs = Array.zeroCreate<float> 50
+    let mutable lastEditedText = origText
+    let mutable lastSnap = coldWarmup
+    let mutable lastHover : HoverView option = None
+    for step = 1 to 50 do
+        let replacement =
+            if targetToken = "yield 1" then $"yield {step}"
+            else $"helper {step} 20"
+        let edited =
+            let i = origText.IndexOf(targetToken, StringComparison.Ordinal)
+            if i >= 0 then origText.Substring(0, i) + replacement + origText.Substring(i + targetToken.Length)
+            else origText + $"\n// edit {step}\n"
+        lastEditedText <- edited
+        let sw = System.Diagnostics.Stopwatch.StartNew()
+        let snap = incSession.CheckAsync(Map.ofList [ mainFile, edited ]).Result |> get
+        let hover = incSession.TryHover(snap.Revision, mainFile, hoverLine, hoverCol)
+        sw.Stop()
+        timesMs.[step - 1] <- sw.Elapsed.TotalMilliseconds
+        lastSnap <- snap
+        lastHover <- hover
+        check snap.Failure.IsNone $"Incremental edit #{step} failed: {snap.Failure}"
+
+    // Exact parity check against a brand-new cold EditorSession on edit #50
+    let coldSession = EditorSession(projPath)
+    let coldSnap = coldSession.CheckAsync(Map.ofList [ mainFile, lastEditedText ]).Result |> get
+    let coldHover = coldSession.TryHover(coldSnap.Revision, mainFile, hoverLine, hoverCol)
+    equal (coldSnap.Diagnostics |> List.map (fun d -> d.Code, d.EffectiveSeverity, d.Range))
+          (lastSnap.Diagnostics |> List.map (fun d -> d.Code, d.EffectiveSeverity, d.Range))
+    equal coldSnap.Obligations.Length lastSnap.Obligations.Length
+    equal (coldHover |> Option.map (fun h -> h.Kind, h.Type, h.Name))
+          (lastHover |> Option.map (fun h -> h.Kind, h.Type, h.Name))
+
+    Array.Sort(timesMs)
+    let p50 = timesMs.[24]
+    let p95 = timesMs.[47]
+    let minMs = timesMs.[0]
+    let maxMs = timesMs.[49]
+    incSession.CloseAsync().GetAwaiter().GetResult()
+    coldSession.CloseAsync().GetAwaiter().GetResult()
+    printfn "PASS 50-edit incremental parity & latency (%d files): min=%.2f ms, p50=%.2f ms, p95=%.2f ms, max=%.2f ms" fileCount minMs p50 p95 maxMs
+
 [<EntryPoint>]
 let main _ =
     Directory.CreateDirectory root |> ignore
@@ -108,6 +182,7 @@ let main _ =
         inputFileChecks ()
         volatileEditAndHoverChecks ()
         proofReceiptCancellationCheck ()
+        incrementalParityAndLatencyBenchmark ()
         LifetimeChecks.run ()
         JsonRpcChecks.run ()
         printfn "All CCS.Editor + Lattice.Server checks passed."

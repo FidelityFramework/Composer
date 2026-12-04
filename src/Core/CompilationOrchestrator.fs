@@ -69,11 +69,11 @@ let private buildBackEndContext
         project.Manifest.RuntimeModel
         |> Option.bind RuntimeModel.tryParse
     let embeddedRes =
-        if targetPlatform = TargetPlatform.MCU && not options.EmitLLVMOnly && not (BackEnd.MCU.XtensaTarget.isXtensa triple) then
+        if targetPlatform = TargetPlatform.MCU && deploymentMode = DeploymentMode.Embedded && not options.EmitLLVMOnly && not (BackEnd.MCU.XtensaTarget.isXtensa triple) then
             BackEnd.MCU.Target.resolve project.Manifest.ProjectPath project.Platform |> Result.map Some
         else Ok None
     let xtensaRes =
-        if targetPlatform = TargetPlatform.MCU && not options.EmitLLVMOnly && BackEnd.MCU.XtensaTarget.isXtensa triple then
+        if targetPlatform = TargetPlatform.MCU && deploymentMode = DeploymentMode.Embedded && not options.EmitLLVMOnly && BackEnd.MCU.XtensaTarget.isXtensa triple then
             BackEnd.MCU.XtensaTarget.resolve project.Manifest.ProjectPath project.Platform |> Result.map Some
         else Ok None
     embeddedRes

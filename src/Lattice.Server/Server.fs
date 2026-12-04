@@ -217,6 +217,7 @@ type Server(rpc: JsonRpc, configuredProject: string) =
     let mutable inputFiles: Set<string> = Set.empty
     let mutable watchers: FileSystemWatcher list = []
     let mutable inputChanged: unit -> unit = ignore
+    do ProofReceipts.enablePersistentSolver ()
 
     let watchInputs files =
         let next = files |> Set.ofList
@@ -298,8 +299,9 @@ type Server(rpc: JsonRpc, configuredProject: string) =
 
     let stop () : Result<unit, string> =
         lock lifecycleGate (fun () ->
-            let editor = lock gate (fun () ->
-                if not stopping then
+            let shouldShutdownSolver, editor = lock gate (fun () ->
+                let firstStop = not stopping
+                if firstStop then
                     stopping <- true
                     // Retirement does not need another bounded edit admission.
                     invalidateProofs()
@@ -307,10 +309,12 @@ type Server(rpc: JsonRpc, configuredProject: string) =
                     proofOwnership.Seal()
                 let previous = session
                 session <- None
-                previous)
+                firstStop, previous)
             // The compiler owns physical checking. Never wait for it while
             // holding the gate needed by check completion and publication.
             let outcome = closeOwners editor
+            if shouldShutdownSolver then
+                ProofReceipts.shutdownPersistentSolver ()
             match outcome with
             | Ok () -> ()
             | Error reason -> Console.Error.WriteLine reason
