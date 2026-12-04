@@ -164,6 +164,8 @@ let realizeTargetRuntimeLlvmText (ir: string) (triple: string) (mode: Deployment
     let mutable needsPuts = false
     let mutable needsFree = false
     let mutable needsMalloc64 = false
+    let mutable needsViewFromRaw64 = false
+    let mutable needsCstrZeroCopy64 = false
     let nullFnNames = System.Collections.Generic.List<string>()
     for line in lines do
         if willDefineStdout && line.Contains("declare ") && line.Contains("@__phg_write_stdout(") then ()
@@ -171,6 +173,10 @@ let realizeTargetRuntimeLlvmText (ir: string) (triple: string) (mode: Deployment
         elif willDefineTimeNow && line.Contains("declare ") && line.Contains("@__phg_time_now_ms(") then ()
         elif willDefineTimeUtc && line.Contains("declare ") && line.Contains("@__phg_time_utc_offset_sec(") then ()
         elif willDefineNanosleep && line.Contains("declare ") && line.Contains("@__phg_sys_nanosleep(") then ()
+        elif line.Trim() = "declare { ptr, ptr, i64, [1 x i64], [1 x i64] } @__phg_view_from_raw(i64, i64)" then
+            needsViewFromRaw64 <- true
+        elif line.Trim() = "declare i64 @__phg_cstr_try_zero_copy(ptr, ptr, i64, i64, i64)" then
+            needsCstrZeroCopy64 <- true
         elif line.Contains("declare ptr @__phg_null_fn_") && line.Trim().EndsWith("()") then
             let tr = line.Trim()
             let atIdx = tr.IndexOf("@__phg_null_fn_", StringComparison.Ordinal)
@@ -190,6 +196,26 @@ let realizeTargetRuntimeLlvmText (ir: string) (triple: string) (mode: Deployment
 
     for nf in nullFnNames do
         sb.Append("define ptr ").Append(nf).AppendLine("() { ret ptr null }") |> ignore
+    if needsViewFromRaw64 then
+        sb.AppendLine("define { ptr, ptr, i64, [1 x i64], [1 x i64] } @__phg_view_from_raw(i64 %addr, i64 %len) {") |> ignore
+        sb.AppendLine("  %p = inttoptr i64 %addr to ptr") |> ignore
+        sb.AppendLine("  %s0 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } poison, ptr %p, 0") |> ignore
+        sb.AppendLine("  %s1 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s0, ptr %p, 1") |> ignore
+        sb.AppendLine("  %s2 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s1, i64 0, 2") |> ignore
+        sb.AppendLine("  %s3 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s2, i64 %len, 3, 0") |> ignore
+        sb.AppendLine("  %s4 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s3, i64 1, 4, 0") |> ignore
+        sb.AppendLine("  ret { ptr, ptr, i64, [1 x i64], [1 x i64] } %s4") |> ignore
+        sb.AppendLine("}") |> ignore
+    if needsCstrZeroCopy64 then
+        sb.AppendLine("define i64 @__phg_cstr_try_zero_copy(ptr %alloc, ptr %aligned, i64 %off, i64 %len, i64 %stride) {") |> ignore
+        sb.AppendLine("  %base = getelementptr i8, ptr %aligned, i64 %off") |> ignore
+        sb.AppendLine("  %endp = getelementptr i8, ptr %base, i64 %len") |> ignore
+        sb.AppendLine("  %term = load i8, ptr %endp, align 1") |> ignore
+        sb.AppendLine("  %isNul = icmp eq i8 %term, 0") |> ignore
+        sb.AppendLine("  %addr = ptrtoint ptr %base to i64") |> ignore
+        sb.AppendLine("  %res = select i1 %isNul, i64 %addr, i64 0") |> ignore
+        sb.AppendLine("  ret i64 %res") |> ignore
+        sb.AppendLine("}") |> ignore
 
     if needsAbort then
         sb.AppendLine("define void @abort() { unreachable }") |> ignore
