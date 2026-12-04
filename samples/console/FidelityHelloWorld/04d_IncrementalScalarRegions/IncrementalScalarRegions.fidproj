@@ -7,7 +7,7 @@ description = "Independent scalar regions for selective witnessing and native ob
 target = "cpu"
 
 [dependencies]
-platform = { path = "/home/hhh/repos/Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj" }
+platform = { path = "../../../../../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj" }
 
 [build]
 sources = ["IncrementalScalarRegions.clef"]
