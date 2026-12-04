@@ -20,8 +20,8 @@ let ``explicit Linux sysroot and startup objects link without host runtime disco
             File.WriteAllText(source, "target triple = \"x86_64-unknown-linux-gnu\"\ndeclare i32 @puts(ptr)\n@text = private constant [6 x i8] c\"hello\\00\"\ndefine i32 @main() { %v = call i32 @puts(ptr @text) ret i32 0 }\n")
             let build name options =
                 let output = Path.Combine(scratch, name)
-                let result = BackEnd.LLVM.Codegen.compileToNativeWithOwnedSourceObserver bound (fun _ -> Ok ())
-                                source output "x86_64-unknown-linux-gnu" Core.Types.Dialects.Console Set.empty options None [] None []
+                let result = BackEnd.LLVM.Codegen.compileToNativeWithOwnedObserver bound (fun _ -> Ok ())
+                                source output "x86_64-unknown-linux-gnu" Core.Types.Dialects.Console Set.empty options None false
                 result, output
             let check (result, output) =
                 result |> Result.defaultWith failwith

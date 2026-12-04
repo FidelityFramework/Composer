@@ -4,7 +4,6 @@ open System
 open System.IO
 module J = Core.JsonEncoding
 open System.Buffers.Binary
-open Clef.Compiler.Project
 open Core.Types.Pipeline
 open BackEnd.MCU
 
@@ -119,9 +118,8 @@ let create m7 name (transform: string -> string) extra =
     app
 
 let checkedTarget project =
-    let checkedProject = ProjectChecker.checkProject project |> function Ok p -> p | Error e -> failwith e
-    if ProjectChecker.hasErrors checkedProject then failwith (ProjectChecker.getErrorMessages checkedProject |> String.concat "\n")
-    Target.resolve project checkedProject.CheckResult.Graph
+    let checkedProject = FrontEnd.ProjectLoader.load project |> function Ok p -> p | Error e -> failwith e
+    Target.resolve project checkedProject.Platform
 
 let axiRam (text: string) =
     text.Replace("\"dtcm\"", "\"axi-sram\"")
@@ -207,7 +205,7 @@ let main _ =
         SolverObserver = Core.Observation.emptyObserver ()
         OutputPath = Path.Combine(directory, "test.elf"); IntermediatesDir = None
         TargetTripleOverride = Some "thumbv8m.main-none-eabi"; TargetPointerBits = Some 32; TargetCpu = Some "cortex-m7"
-        PlatformOS = None; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Bare
+        PlatformOS = None; RuntimeModel = Some Core.Types.Dialects.RuntimeModel.Embedded
         DeploymentMode = Core.Types.Dialects.DeploymentMode.Embedded; EmitIntermediateOnly = false
         ExternLibraries = Set.empty; NativeLink = NativeLinkOptions.Empty; EmbeddedTarget = Some target; XtensaTarget = None; Deploy = false
     }

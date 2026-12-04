@@ -27,7 +27,38 @@ let private resolveRocqExecutable (toolName: string) : Result<string, string> =
         let paths = Environment.GetEnvironmentVariable "PATH" |> Option.ofObj |> Option.defaultValue ""
         match Composer.Hosting.HostPlatform.tryFindInDirectories (Composer.Hosting.HostPlatform.pathDirectories paths) toolName with
         | Some found -> Ok (Path.GetFullPath found)
-        | None -> Error (sprintf "Required Rocq proof tool '%s' was not found on PATH" toolName)
+        | None when toolName = "rocq" ->
+            let tcRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Composer", "toolchains")
+            let ext = if OperatingSystem.IsWindows() then ".exe" else ""
+            let cand =
+                if Directory.Exists tcRoot then
+                    Directory.GetDirectories(tcRoot, "rocq-*")
+                    |> Array.sortDescending
+                    |> Array.tryPick (fun d ->
+                        let p = Path.Combine(d, "bin", "rocq" + ext)
+                        if File.Exists p then Some (Path.GetFullPath p) else None)
+                else None
+            match cand with
+            | Some p -> Ok p
+            | None -> Error $"Required Rocq proof tool '{toolName}' was not found on PATH"
+        | None -> Error $"Required Rocq proof tool '{toolName}' was not found on PATH"
+
+let private rocqEnvFor (exe: string) : Map<string, string> =
+    let mutable env = Map.empty<string, string>
+    let binDir = Path.GetDirectoryName exe
+    if not (String.IsNullOrEmpty binDir) then
+        let curPath = Environment.GetEnvironmentVariable "PATH" |> Option.ofObj |> Option.defaultValue ""
+        if not (curPath.Contains(binDir, StringComparison.OrdinalIgnoreCase)) then
+            env <- Map.add "PATH" (binDir + string Path.PathSeparator + curPath) env
+        let rootDir = Path.GetDirectoryName binDir
+        if not (String.IsNullOrEmpty rootDir) then
+            let findlib = Path.Combine(rootDir, "lib", "findlib.conf")
+            if File.Exists findlib && String.IsNullOrEmpty(Environment.GetEnvironmentVariable "OCAMLFIND_CONF") then
+                env <- Map.add "OCAMLFIND_CONF" findlib env
+            let rocqlib = Path.Combine(rootDir, "lib", "coq")
+            if Directory.Exists rocqlib && String.IsNullOrEmpty(Environment.GetEnvironmentVariable "ROCQLIB") then
+                env <- Map.add "ROCQLIB" rocqlib env
+    env
 
 /// Check a generated Rocq `.v` proof file with the specified `rocq` binary, returning the verified `.vo`
 /// path and tool identity (executable path, SHA-256, version). Removes any stale `.vo` on failure.
@@ -40,14 +71,16 @@ let checkWith (rocqTool: string) (directory: string) (sourceText: string) : Resu
     resolveRocqExecutable rocqTool
     |> Result.bind (fun exe ->
         let toolSha = File.ReadAllBytes(exe) |> SHA256.HashData |> Convert.ToHexString
+        let envVars = rocqEnvFor exe
+        let mkReq a = { Composer.Hosting.ToolRequest.create exe a with Environment = envVars }
         Composer.Hosting.ManagedTools.withOwner (fun owner ->
-            Composer.Hosting.Tool.runSynchronously owner (Composer.Hosting.ToolRequest.create exe ["--version"])
+            Composer.Hosting.Tool.runSynchronously owner (mkReq ["--version"])
             |> Result.bind (fun verOut ->
                 if verOut.ExitCode <> 0 || String.IsNullOrWhiteSpace verOut.StandardOutput then
-                    Error (sprintf "Rocq tool '%s' exited %d during --version" exe verOut.ExitCode)
+                    Error $"Rocq tool '{exe}' exited {verOut.ExitCode} during --version"
                 else
                     let args = ["compile"; sourcePath]
-                    Composer.Hosting.Tool.runSynchronously owner (Composer.Hosting.ToolRequest.create exe args)
+                    Composer.Hosting.Tool.runSynchronously owner (mkReq args)
                     |> Result.bind (fun cmpOut ->
                         if cmpOut.ExitCode <> 0 then
                             if File.Exists objectPath then try File.Delete objectPath with _ -> ()
