@@ -128,6 +128,14 @@ let private implementation : BackEnd = {
                     File.WriteAllBytes(Path.Combine(dir, "07_output.mlir"), witnessed.PortableMlir)
                 | None -> ()
 
+                // Overlap LLVM-C.dll loading + X86 target initialization concurrently with out-of-process `mlir-opt | mlir-translate`!
+                if isWindowsZeroCrt && not ctx.EmitIntermediateOnly then
+                    match Fidelity.PHG.Mlir.NativeToolchainRunner.discoverToolchain () with
+                    | Ok tools ->
+                        System.Threading.Tasks.Task.Run(fun () ->
+                            try Fidelity.PHG.Mlir.NativeToolchainRunner.preloadLlvmC tools with _ -> ()) |> ignore
+                    | Error _ -> ()
+
                 timePhase ctx.Timing "BackEnd.MLIRLower" "Lowering portable MLIR to LLVM IR" (fun () ->
                     Lowering.lowerBytesToLlvmIrWithOwner ctx.NativeTools witnessed.PortableMlir targetTriple pointerBits
                     |> Result.map (fun rawIr ->

@@ -291,8 +291,13 @@ let compileWindowsZeroCrtExeFromIr owner (irText: string) (outputPath: string) (
         match Fidelity.PHG.Mlir.NativeToolchainRunner.emitWindowsObjectFile tools irText objPath with
         | Error e -> Error ("Windows object codegen failed: " + e)
         | Ok () ->
+            let needsKernel32 =
+                usesStdout
+                || irText.Contains("GetStdHandle", StringComparison.Ordinal)
+                || irText.Contains("GetSystemTimeAsFileTime", StringComparison.Ordinal)
+                || irText.Contains("Sleep", StringComparison.Ordinal)
             let kernel32 =
-                if usesStdout then
+                if needsKernel32 then
                     if not (String.IsNullOrWhiteSpace tools.Kernel32LibPath) && File.Exists tools.Kernel32LibPath then
                         [ tools.Kernel32LibPath ]
                     else
@@ -302,6 +307,10 @@ let compileWindowsZeroCrtExeFromIr owner (irText: string) (outputPath: string) (
                 [ "/subsystem:console"
                   "/entry:main"
                   "/nodefaultlib"
+                  "/opt:lldlto=0"
+                  "/opt:noref"
+                  "/opt:noicf"
+                  "/incremental:no"
                   "/stack:1048576,1048576"
                   "/out:" + fullOut
                   objPath ]

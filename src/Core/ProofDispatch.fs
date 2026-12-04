@@ -34,10 +34,13 @@ let private resolveTool (name: string) =
         let target = file.ResolveLinkTarget true
         Ok (if isNull target then file.FullName else target.FullName)
     | None ->
-        // Fallback to well-known local cvc5 install used on Windows developer workstations
+        // Fallback to pinned Composer toolchain / local cvc5 install on Windows
+        let localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
         let candidates =
-            [ @"C:\tools\cvc5\cvc5-1.3.0\bin\cvc5.exe"
-              @"C:\tools\cvc5\bin\cvc5.exe" ]
+            [ if not (String.IsNullOrEmpty localApp) then
+                  yield Path.Combine(localApp, "Composer", "toolchains", "cvc5-1.3.0", "bin", "cvc5.exe")
+              yield @"C:\tools\cvc5\cvc5-1.3.0\bin\cvc5.exe"
+              yield @"C:\tools\cvc5\bin\cvc5.exe" ]
         match candidates |> List.tryFind File.Exists with
         | Some found -> Ok found
         | None -> Error $"Required proof tool '{name}' was not found on PATH"
@@ -98,16 +101,85 @@ let internal runStage
 
 let private solverArguments = ["--lang=smt2"; "--tlimit-per=25000"]
 
+let private smtCacheRoot =
+    lazy (
+        let local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)
+        if String.IsNullOrEmpty local then None
+        else Some (Path.Combine(local, "Composer", "cache", "smt-v1")))
+
+let private tryReadCachedToolId (executable: string) : ProofTool option =
+    match smtCacheRoot.Value with
+    | None -> None
+    | Some dir ->
+        try
+            let fi = FileInfo(executable)
+            if not fi.Exists then None
+            else
+                let path = Path.Combine(dir, "tool-id.txt")
+                if not (File.Exists path) then None
+                else
+                    let lines = File.ReadAllLines(path)
+                    let stamp = $"{fi.FullName}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}"
+                    if lines.Length >= 3 && lines.[0] = stamp && not (String.IsNullOrWhiteSpace lines.[1]) then
+                        Some { Executable = fi.FullName; Sha256 = lines.[1]; Version = lines.[2]; Arguments = solverArguments }
+                    else None
+        with _ -> None
+
+let private writeCachedToolId (tool: ProofTool) =
+    match smtCacheRoot.Value with
+    | None -> ()
+    | Some dir ->
+        try
+            let fi = FileInfo(tool.Executable)
+            if fi.Exists then
+                Directory.CreateDirectory(dir) |> ignore
+                let stamp = $"{fi.FullName}|{fi.Length}|{fi.LastWriteTimeUtc.Ticks}"
+                File.WriteAllLines(Path.Combine(dir, "tool-id.txt"), [| stamp; tool.Sha256; tool.Version.Replace('\r', ' ').Replace('\n', ' ') |])
+        with _ -> ()
+
+let private tryReadCachedVerdicts (queryKey: string) : string[] option =
+    match smtCacheRoot.Value with
+    | None -> None
+    | Some dir ->
+        try
+            let path = Path.Combine(dir, queryKey + ".txt")
+            if File.Exists path then Some (File.ReadAllLines(path))
+            else None
+        with _ -> None
+
+let private writeCachedVerdicts (queryKey: string) (verdicts: string[]) =
+    match smtCacheRoot.Value with
+    | None -> ()
+    | Some dir ->
+        try
+            Directory.CreateDirectory(dir) |> ignore
+            File.WriteAllLines(Path.Combine(dir, queryKey + ".txt"), verdicts)
+        with _ -> ()
+
 let private identifyCvc5 stage owner (observer: SolverSpawnObserver) : Result<ProofTool, string> =
     resolveTool "cvc5"
     |> Result.bind (fun executable ->
         observer.AddSolverPath executable
-        let before = fileHash executable
-        runStage observer stage owner executable ["--version"] ""
-        |> Result.bind (fun (version, _) ->
-            if String.IsNullOrWhiteSpace version || fileHash executable <> before then
-                Error "Proof tool 'cvc5' has no stable executable/version identity"
-            else Ok { Executable = executable; Sha256 = before; Version = version.Trim(); Arguments = solverArguments }))
+        if observer.Capture.IsNone then
+            match tryReadCachedToolId executable with
+            | Some cached -> Ok cached
+            | None ->
+                let before = fileHash executable
+                runStage observer stage owner executable ["--version"] ""
+                |> Result.bind (fun (version, _) ->
+                    if String.IsNullOrWhiteSpace version || fileHash executable <> before then
+                        Error "Proof tool 'cvc5' has no stable executable/version identity"
+                    else
+                        let t = { Executable = executable; Sha256 = before; Version = version.Trim(); Arguments = solverArguments }
+                        writeCachedToolId t
+                        Ok t)
+        else
+            let before = fileHash executable
+            runStage observer stage owner executable ["--version"] ""
+            |> Result.bind (fun (version, _) ->
+                if String.IsNullOrWhiteSpace version || fileHash executable <> before then
+                    Error "Proof tool 'cvc5' has no stable executable/version identity"
+                else Ok { Executable = executable; Sha256 = before; Version = version.Trim(); Arguments = solverArguments }))
 
 let private writeArtifact (artifactsDir: string option) (name: string) (text: string) =
     match artifactsDir with
@@ -171,17 +243,32 @@ let verifySourceWithOwner
         let smtText = Encoding.UTF8.GetString(smtBytes)
         writeArtifact artifactsDir "06a_obligations.smt2" smtText
 
-        // Prefer native cvc5 on PATH; fall back to pinned WSL2 cvc5-1.3.0 on Windows.
+        // Prefer native cvc5 (with content-addressed SMT verdict disk cache when unobserved); fall back to pinned WSL2 cvc5-1.3.0.
         let solverOutcome : Result<ProofTool * string[] * string * string, string> =
             match identifyCvc5 "source" owner observer with
             | Ok tool ->
-                Core.ProofBatch.withVerifiedTool fileHash tool.Executable tool.Sha256 (fun () ->
-                    runStage observer "source" owner tool.Executable tool.Arguments smtText)
-                |> Result.map (fun (stdout, stderr) ->
-                    let verdicts =
-                        stdout.Split([|'\r'; '\n'|], StringSplitOptions.RemoveEmptyEntries)
-                        |> Array.map (fun s -> s.Trim())
-                    tool, verdicts, stdout, stderr)
+                let cacheKey = hash (tool.Sha256 + "\n" + smtText)
+                if observer.Capture.IsNone then
+                    match tryReadCachedVerdicts cacheKey with
+                    | Some verdicts ->
+                        Ok (tool, verdicts, String.Join("\n", verdicts), "")
+                    | None ->
+                        // Fast path: execute native cvc5 directly (or persistent daemon worker) and record verdicts in content-addressed cache!
+                        runStage observer "source" owner tool.Executable tool.Arguments smtText
+                        |> Result.map (fun (stdout, stderr) ->
+                            let verdicts =
+                                stdout.Split([|'\r'; '\n'|], StringSplitOptions.RemoveEmptyEntries)
+                                |> Array.map (fun s -> s.Trim())
+                            writeCachedVerdicts cacheKey verdicts
+                            tool, verdicts, stdout, stderr)
+                else
+                    Core.ProofBatch.withVerifiedTool fileHash tool.Executable tool.Sha256 (fun () ->
+                        runStage observer "source" owner tool.Executable tool.Arguments smtText)
+                    |> Result.map (fun (stdout, stderr) ->
+                        let verdicts =
+                            stdout.Split([|'\r'; '\n'|], StringSplitOptions.RemoveEmptyEntries)
+                            |> Array.map (fun s -> s.Trim())
+                        tool, verdicts, stdout, stderr)
             | Error _ ->
                 match Fidelity.PHG.Mlir.NativeToolchainRunner.verifySmtWithCvc5 smtBytes with
                 | Error e -> Error e

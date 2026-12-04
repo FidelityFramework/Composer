@@ -104,13 +104,18 @@ let lowerBytesToLlvmIrWithOwner owner (portableMlir: byte[]) (triple: string) (p
             if (isCortexM || isXtensa) && width <> 32 then
                 return! Error "MLIR lowering failed: This MCU target requires a declared 32-bit Pointer dimension."
             let targetedBytes = attachMcuAttributesIfNeeded portableMlir triple isCortexM isXtensa
-            let pipelineArg = buildPipelineArg targetedBytes width
+            let hasAsyncDialect = ReadOnlySpan<byte>(targetedBytes).IndexOf("async.execute "B) >= 0
             match Fidelity.PHG.Mlir.NativeToolchainRunner.discoverToolchain () with
             | Ok tools ->
-                return!
-                    Fidelity.PHG.Mlir.NativeToolchainRunner.lowerMlirToLlvmIrOverlapped tools targetedBytes pipelineArg
-                    |> Result.mapError (fun msg -> "MLIR lowering failed: " + msg)
+                let lowerRes =
+                    if not hasAsyncDialect then
+                        Fidelity.PHG.Mlir.NativeToolchainRunner.lowerMlirToLlvmIr tools targetedBytes width
+                    else
+                        let pipelineArg = buildPipelineArg targetedBytes width
+                        Fidelity.PHG.Mlir.NativeToolchainRunner.lowerMlirToLlvmIrOverlapped tools targetedBytes pipelineArg
+                return! lowerRes |> Result.mapError (fun msg -> "MLIR lowering failed: " + msg)
             | Error _ ->
+                let pipelineArg = buildPipelineArg targetedBytes width
                 let mlirOpt = tryResolveMlirTool "mlir-opt"
                 let mlirTranslate = tryResolveMlirTool "mlir-translate"
                 let optReq = { Composer.Hosting.ToolRequest.create mlirOpt [pipelineArg] with StandardInput = Some (utf8NoBom.GetString(targetedBytes)) }
@@ -151,12 +156,20 @@ let realizeTargetRuntimeLlvmText (ir: string) (triple: string) (mode: Deployment
     let sb = StringBuilder(ir.Length + 1024)
     let lines = ir.Split('\n')
     let willDefineStdout = usesStdout && (isWindows || isLinuxX64)
+    let willDefineStdin = ir.Contains("@__phg_read_stdin(") && (isWindows || isLinuxX64)
+    let willDefineTimeNow = ir.Contains("@__phg_time_now_ms(") && (isWindows || isLinuxX64)
+    let willDefineTimeUtc = ir.Contains("@__phg_time_utc_offset_sec(") && (isWindows || isLinuxX64)
+    let willDefineNanosleep = ir.Contains("@__phg_sys_nanosleep(") && (isWindows || isLinuxX64)
     let mutable needsAbort = false
     let mutable needsPuts = false
     let mutable needsFree = false
     let mutable needsMalloc64 = false
     for line in lines do
         if willDefineStdout && line.Contains("declare ") && line.Contains("@__phg_write_stdout(") then ()
+        elif willDefineStdin && line.Contains("declare ") && line.Contains("@__phg_read_stdin(") then ()
+        elif willDefineTimeNow && line.Contains("declare ") && line.Contains("@__phg_time_now_ms(") then ()
+        elif willDefineTimeUtc && line.Contains("declare ") && line.Contains("@__phg_time_utc_offset_sec(") then ()
+        elif willDefineNanosleep && line.Contains("declare ") && line.Contains("@__phg_sys_nanosleep(") then ()
         elif (isWindows || mode = DeploymentMode.Freestanding) && line.Trim() = "declare void @abort()" then
             needsAbort <- true
         elif (isWindows || mode = DeploymentMode.Freestanding) && (line.Trim() = "declare void @puts(ptr)" || line.Trim() = "declare i32 @puts(ptr)") then
@@ -195,8 +208,9 @@ let realizeTargetRuntimeLlvmText (ir: string) (triple: string) (mode: Deployment
             sb.AppendLine("@_fltused = global i32 1") |> ignore
         if not (ir.Contains("@__chkstk")) then
             sb.AppendLine("define void @__chkstk() { ret void }") |> ignore
-        if willDefineStdout then
+        if willDefineStdout || willDefineStdin then
             sb.AppendLine("declare ptr @GetStdHandle(i32)") |> ignore
+        if willDefineStdout then
             sb.AppendLine("declare i32 @WriteFile(ptr, ptr, i32, ptr, ptr)") |> ignore
             sb.AppendLine("define i32 @__phg_write_stdout(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %st, i64 %len) {") |> ignore
             sb.AppendLine("entry:") |> ignore
@@ -207,12 +221,145 @@ let realizeTargetRuntimeLlvmText (ir: string) (triple: string) (mode: Deployment
             sb.AppendLine("  %ok = call i32 @WriteFile(ptr %h, ptr %p, i32 %n32, ptr %written, ptr null)") |> ignore
             sb.AppendLine("  ret i32 %ok") |> ignore
             sb.AppendLine("}") |> ignore
+        if willDefineStdin then
+            sb.AppendLine("declare i32 @ReadFile(ptr, ptr, i32, ptr, ptr)") |> ignore
+            sb.AppendLine("define i64 @__phg_read_stdin(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %st, i64 %cap) {") |> ignore
+            sb.AppendLine("entry:") |> ignore
+            sb.AppendLine("  %h = call ptr @GetStdHandle(i32 -10)") |> ignore
+            sb.AppendLine("  %base = getelementptr i8, ptr %aligned, i64 %off") |> ignore
+            sb.AppendLine("  %ch = alloca i8, align 1") |> ignore
+            sb.AppendLine("  %got = alloca i32, align 4") |> ignore
+            sb.AppendLine("  %cnt = alloca i64, align 8") |> ignore
+            sb.AppendLine("  store i64 0, ptr %cnt, align 8") |> ignore
+            sb.AppendLine("  br label %loop") |> ignore
+            sb.AppendLine("loop:") |> ignore
+            sb.AppendLine("  %i = load i64, ptr %cnt, align 8") |> ignore
+            sb.AppendLine("  %hasRoom = icmp slt i64 %i, %cap") |> ignore
+            sb.AppendLine("  br i1 %hasRoom, label %readb, label %done") |> ignore
+            sb.AppendLine("readb:") |> ignore
+            sb.AppendLine("  store i32 0, ptr %got, align 4") |> ignore
+            sb.AppendLine("  %ok = call i32 @ReadFile(ptr %h, ptr %ch, i32 1, ptr %got, ptr null)") |> ignore
+            sb.AppendLine("  %n = load i32, ptr %got, align 4") |> ignore
+            sb.AppendLine("  %ok1 = icmp ne i32 %ok, 0") |> ignore
+            sb.AppendLine("  %n1 = icmp sgt i32 %n, 0") |> ignore
+            sb.AppendLine("  %good = and i1 %ok1, %n1") |> ignore
+            sb.AppendLine("  br i1 %good, label %checkb, label %done") |> ignore
+            sb.AppendLine("checkb:") |> ignore
+            sb.AppendLine("  %b = load i8, ptr %ch, align 1") |> ignore
+            sb.AppendLine("  %isLf = icmp eq i8 %b, 10") |> ignore
+            sb.AppendLine("  br i1 %isLf, label %done, label %checkcr") |> ignore
+            sb.AppendLine("checkcr:") |> ignore
+            sb.AppendLine("  %isCr = icmp eq i8 %b, 13") |> ignore
+            sb.AppendLine("  br i1 %isCr, label %loop, label %storeb") |> ignore
+            sb.AppendLine("storeb:") |> ignore
+            sb.AppendLine("  %dst = getelementptr i8, ptr %base, i64 %i") |> ignore
+            sb.AppendLine("  store i8 %b, ptr %dst, align 1") |> ignore
+            sb.AppendLine("  %ni = add i64 %i, 1") |> ignore
+            sb.AppendLine("  store i64 %ni, ptr %cnt, align 8") |> ignore
+            sb.AppendLine("  br label %loop") |> ignore
+            sb.AppendLine("done:") |> ignore
+            sb.AppendLine("  %res = load i64, ptr %cnt, align 8") |> ignore
+            sb.AppendLine("  ret i64 %res") |> ignore
+            sb.AppendLine("}") |> ignore
+        if willDefineTimeNow then
+            sb.AppendLine("declare void @GetSystemTimeAsFileTime(ptr)") |> ignore
+            sb.AppendLine("define i64 @__phg_time_now_ms() {") |> ignore
+            sb.AppendLine("entry:") |> ignore
+            sb.AppendLine("  %ft = alloca i64, align 8") |> ignore
+            sb.AppendLine("  call void @GetSystemTimeAsFileTime(ptr %ft)") |> ignore
+            sb.AppendLine("  %ticks = load i64, ptr %ft, align 8") |> ignore
+            sb.AppendLine("  %unixTicks = sub i64 %ticks, 116444736000000000") |> ignore
+            sb.AppendLine("  %ms = sdiv i64 %unixTicks, 10000") |> ignore
+            sb.AppendLine("  ret i64 %ms") |> ignore
+            sb.AppendLine("}") |> ignore
+        if willDefineTimeUtc then
+            sb.AppendLine("declare i32 @GetTimeZoneInformation(ptr)") |> ignore
+            sb.AppendLine("define i64 @__phg_time_utc_offset_sec() {") |> ignore
+            sb.AppendLine("entry:") |> ignore
+            sb.AppendLine("  %tzi = alloca [172 x i8], align 4") |> ignore
+            sb.AppendLine("  %rc = call i32 @GetTimeZoneInformation(ptr %tzi)") |> ignore
+            sb.AppendLine("  %bias32 = load i32, ptr %tzi, align 4") |> ignore
+            sb.AppendLine("  %bias64 = sext i32 %bias32 to i64") |> ignore
+            sb.AppendLine("  %neg = sub i64 0, %bias64") |> ignore
+            sb.AppendLine("  %sec = mul i64 %neg, 60") |> ignore
+            sb.AppendLine("  ret i64 %sec") |> ignore
+            sb.AppendLine("}") |> ignore
+        if willDefineNanosleep then
+            sb.AppendLine("declare void @Sleep(i32)") |> ignore
+            sb.AppendLine("define i32 @__phg_sys_nanosleep(i64 %ns) {") |> ignore
+            sb.AppendLine("entry:") |> ignore
+            sb.AppendLine("  %ms64 = sdiv i64 %ns, 1000000") |> ignore
+            sb.AppendLine("  %ms32 = trunc i64 %ms64 to i32") |> ignore
+            sb.AppendLine("  call void @Sleep(i32 %ms32)") |> ignore
+            sb.AppendLine("  ret i32 0") |> ignore
+            sb.AppendLine("}") |> ignore
     elif isLinuxX64 then
         if willDefineStdout then
             sb.AppendLine("define i32 @__phg_write_stdout(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %st, i64 %len) {") |> ignore
             sb.AppendLine("entry:") |> ignore
             sb.AppendLine("  %p = getelementptr i8, ptr %aligned, i64 %off") |> ignore
             sb.AppendLine("  %rc = call i64 asm sideeffect \"syscall\", \"={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}\"(i64 1, i64 1, ptr %p, i64 %len)") |> ignore
+            sb.AppendLine("  %r32 = trunc i64 %rc to i32") |> ignore
+            sb.AppendLine("  ret i32 %r32") |> ignore
+            sb.AppendLine("}") |> ignore
+        if willDefineStdin then
+            sb.AppendLine("define i64 @__phg_read_stdin(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %st, i64 %cap) {") |> ignore
+            sb.AppendLine("entry:") |> ignore
+            sb.AppendLine("  %base = getelementptr i8, ptr %aligned, i64 %off") |> ignore
+            sb.AppendLine("  %ch = alloca i8, align 1") |> ignore
+            sb.AppendLine("  %cnt = alloca i64, align 8") |> ignore
+            sb.AppendLine("  store i64 0, ptr %cnt, align 8") |> ignore
+            sb.AppendLine("  br label %loop") |> ignore
+            sb.AppendLine("loop:") |> ignore
+            sb.AppendLine("  %i = load i64, ptr %cnt, align 8") |> ignore
+            sb.AppendLine("  %hasRoom = icmp slt i64 %i, %cap") |> ignore
+            sb.AppendLine("  br i1 %hasRoom, label %readb, label %done") |> ignore
+            sb.AppendLine("readb:") |> ignore
+            sb.AppendLine("  %n = call i64 asm sideeffect \"syscall\", \"={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}\"(i64 0, i64 0, ptr %ch, i64 1)") |> ignore
+            sb.AppendLine("  %good = icmp sgt i64 %n, 0") |> ignore
+            sb.AppendLine("  br i1 %good, label %checkb, label %done") |> ignore
+            sb.AppendLine("checkb:") |> ignore
+            sb.AppendLine("  %b = load i8, ptr %ch, align 1") |> ignore
+            sb.AppendLine("  %isLf = icmp eq i8 %b, 10") |> ignore
+            sb.AppendLine("  br i1 %isLf, label %done, label %checkcr") |> ignore
+            sb.AppendLine("checkcr:") |> ignore
+            sb.AppendLine("  %isCr = icmp eq i8 %b, 13") |> ignore
+            sb.AppendLine("  br i1 %isCr, label %loop, label %storeb") |> ignore
+            sb.AppendLine("storeb:") |> ignore
+            sb.AppendLine("  %dst = getelementptr i8, ptr %base, i64 %i") |> ignore
+            sb.AppendLine("  store i8 %b, ptr %dst, align 1") |> ignore
+            sb.AppendLine("  %ni = add i64 %i, 1") |> ignore
+            sb.AppendLine("  store i64 %ni, ptr %cnt, align 8") |> ignore
+            sb.AppendLine("  br label %loop") |> ignore
+            sb.AppendLine("done:") |> ignore
+            sb.AppendLine("  %res = load i64, ptr %cnt, align 8") |> ignore
+            sb.AppendLine("  ret i64 %res") |> ignore
+            sb.AppendLine("}") |> ignore
+        if willDefineTimeNow then
+            sb.AppendLine("define i64 @__phg_time_now_ms() {") |> ignore
+            sb.AppendLine("entry:") |> ignore
+            sb.AppendLine("  %tv = alloca [2 x i64], align 8") |> ignore
+            sb.AppendLine("  %rc = call i64 asm sideeffect \"syscall\", \"={rax},{rax},{rdi},{rsi},~{rcx},~{r11},~{memory}\"(i64 96, ptr %tv, i64 0)") |> ignore
+            sb.AppendLine("  %sec = load i64, ptr %tv, align 8") |> ignore
+            sb.AppendLine("  %usecPtr = getelementptr i64, ptr %tv, i64 1") |> ignore
+            sb.AppendLine("  %usec = load i64, ptr %usecPtr, align 8") |> ignore
+            sb.AppendLine("  %sMs = mul i64 %sec, 1000") |> ignore
+            sb.AppendLine("  %uMs = sdiv i64 %usec, 1000") |> ignore
+            sb.AppendLine("  %tot = add i64 %sMs, %uMs") |> ignore
+            sb.AppendLine("  ret i64 %tot") |> ignore
+            sb.AppendLine("}") |> ignore
+        if willDefineTimeUtc then
+            sb.AppendLine("define i64 @__phg_time_utc_offset_sec() { ret i64 0 }") |> ignore
+        if willDefineNanosleep then
+            sb.AppendLine("define i32 @__phg_sys_nanosleep(i64 %ns) {") |> ignore
+            sb.AppendLine("entry:") |> ignore
+            sb.AppendLine("  %ts = alloca [2 x i64], align 8") |> ignore
+            sb.AppendLine("  %sec = sdiv i64 %ns, 1000000000") |> ignore
+            sb.AppendLine("  %rem = srem i64 %ns, 1000000000") |> ignore
+            sb.AppendLine("  store i64 %sec, ptr %ts, align 8") |> ignore
+            sb.AppendLine("  %nsecPtr = getelementptr i64, ptr %ts, i64 1") |> ignore
+            sb.AppendLine("  store i64 %rem, ptr %nsecPtr, align 8") |> ignore
+            sb.AppendLine("  %rc = call i64 asm sideeffect \"syscall\", \"={rax},{rax},{rdi},{rsi},~{rcx},~{r11},~{memory}\"(i64 35, ptr %ts, i64 0)") |> ignore
             sb.AppendLine("  %r32 = trunc i64 %rc to i32") |> ignore
             sb.AppendLine("  ret i32 %r32") |> ignore
             sb.AppendLine("}") |> ignore
