@@ -23,6 +23,9 @@ type ProofOutcome = {
     Anchor: string
     Source: string
     Verdict: string
+    Tier: string
+    Logic: string
+    PremiseSha256: string
 }
 
 type ProofStageEvidence = {

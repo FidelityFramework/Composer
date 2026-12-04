@@ -137,23 +137,25 @@ let private writeCachedToolId (tool: ProofTool) =
                 File.WriteAllLines(Path.Combine(dir, "tool-id.txt"), [| stamp; tool.Sha256; tool.Version.Replace('\r', ' ').Replace('\n', ' ') |])
         with _ -> ()
 
-let private tryReadCachedVerdicts (queryKey: string) : string[] option =
+let private tryReadCachedSingleVerdict (premiseKey: string) : string option =
     match smtCacheRoot.Value with
     | None -> None
     | Some dir ->
         try
-            let path = Path.Combine(dir, queryKey + ".txt")
-            if File.Exists path then Some (File.ReadAllLines(path))
+            let path = Path.Combine(dir, "p_" + premiseKey + ".txt")
+            if File.Exists path then
+                let v = File.ReadAllText(path).Trim()
+                if String.IsNullOrEmpty v then None else Some v
             else None
         with _ -> None
 
-let private writeCachedVerdicts (queryKey: string) (verdicts: string[]) =
+let private writeCachedSingleVerdict (premiseKey: string) (verdict: string) =
     match smtCacheRoot.Value with
     | None -> ()
     | Some dir ->
         try
             Directory.CreateDirectory(dir) |> ignore
-            File.WriteAllLines(Path.Combine(dir, queryKey + ".txt"), verdicts)
+            File.WriteAllText(Path.Combine(dir, "p_" + premiseKey + ".txt"), verdict)
         with _ -> ()
 
 let private identifyCvc5 stage owner (observer: SolverSpawnObserver) : Result<ProofTool, string> =
@@ -210,7 +212,7 @@ let verifySourceWithOwner
     let anchors = reachableAnchors.ToArray()
 
     if pendingIndices.Count = 0 then
-        // All reachable obligations statically discharged (or zero obligations) — zero cvc5 spawns!
+        // All reachable obligations statically discharged at Tier 1 (or zero obligations) — zero cvc5 spawns!
         let outcomes =
             [ for i = 0 to obs.Count - 1 do
                 let ob = obs.Items.[i]
@@ -220,7 +222,9 @@ let verifySourceWithOwner
                         if ob.IsDischarged then "unsat"
                         elif ob.Status = PhgObligationStatus.Violated then "sat"
                         else "pending"
-                    { Anchor = ob.AnchorName; Source = PhgObligationKind.name ob.Kind; Verdict = verdict } ]
+                    let pHash = hash (PhgSmtEmitter.canonicalObligationKey ob)
+                    { Anchor = ob.AnchorName; Source = PhgObligationKind.name ob.Kind; Verdict = verdict
+                      Tier = "tier1-static"; Logic = "Tier1"; PremiseSha256 = pHash } ]
         let evidence =
             { Invocation = Guid.NewGuid()
               Stage = "source"
@@ -243,24 +247,55 @@ let verifySourceWithOwner
         let smtText = Encoding.UTF8.GetString(smtBytes)
         writeArtifact artifactsDir "06a_obligations.smt2" smtText
 
-        // Prefer native cvc5 (with content-addressed SMT verdict disk cache when unobserved); fall back to pinned WSL2 cvc5-1.3.0.
-        let solverOutcome : Result<ProofTool * string[] * string * string, string> =
+        // Collect every reachable non-statically-discharged obligation emitted by PhgSmtEmitter
+        let emittedIndices = ResizeArray<int>()
+        for i = 0 to obs.Count - 1 do
+            let ob = obs.Items.[i]
+            let reachable = ob.SiteNodeId < 0 || (ob.SiteNodeId < rev.TotalNodeCount && Fidelity.PHG.PhgRevision.Bitset.test rev.Reachable ob.SiteNodeId)
+            if reachable && ob.Status <> PhgObligationStatus.DischargedStatically then
+                emittedIndices.Add(i)
+
+        // Prefer native cvc5 with premise-keyed per-obligation `smt-v1` verdict caching (RFC 0004 Incremental.v / Width.v):
+        // each obligation is keyed by `(tool.Sha256, canonicalObligationKey)` — independent of site node IDs, file paths,
+        // and target bitwidth, so edits and 32/64-bit switches reuse prior verdicts without cold-start re-proving!
+        let solverOutcome : Result<ProofTool * string[] * bool[] * string * string, string> =
             match identifyCvc5 "source" owner observer with
             | Ok tool ->
-                let cacheKey = hash (tool.Sha256 + "\n" + smtText)
                 if observer.Capture.IsNone then
-                    match tryReadCachedVerdicts cacheKey with
-                    | Some verdicts ->
-                        Ok (tool, verdicts, String.Join("\n", verdicts), "")
-                    | None ->
-                        // Fast path: execute native cvc5 directly (or persistent daemon worker) and record verdicts in content-addressed cache!
-                        runStage observer "source" owner tool.Executable tool.Arguments smtText
+                    let nEmit = emittedIndices.Count
+                    let verdicts = Array.zeroCreate<string> nEmit
+                    let fromCache = Array.zeroCreate<bool> nEmit
+                    let premiseKeys = Array.zeroCreate<string> nEmit
+                    let missPositions = ResizeArray<int>()
+                    let missObIndices = ResizeArray<int>()
+                    for k = 0 to nEmit - 1 do
+                        let obIdx = emittedIndices.[k]
+                        let canon = PhgSmtEmitter.canonicalObligationKey obs.Items.[obIdx]
+                        let pKey = hash (tool.Sha256 + "|" + canon)
+                        premiseKeys.[k] <- pKey
+                        match tryReadCachedSingleVerdict pKey with
+                        | Some cachedV ->
+                            verdicts.[k] <- cachedV
+                            fromCache.[k] <- true
+                        | None ->
+                            missPositions.Add(k)
+                            missObIndices.Add(obIdx)
+                    if missObIndices.Count = 0 then
+                        Ok (tool, verdicts, fromCache, String.Join("\n", verdicts), "")
+                    else
+                        let subsetBytes = PhgSmtEmitter.emitSubsetSmt2Bytes obs (missObIndices.ToArray())
+                        let subsetText = Encoding.UTF8.GetString(subsetBytes)
+                        runStage observer "source" owner tool.Executable tool.Arguments subsetText
                         |> Result.map (fun (stdout, stderr) ->
-                            let verdicts =
+                            let fresh =
                                 stdout.Split([|'\r'; '\n'|], StringSplitOptions.RemoveEmptyEntries)
                                 |> Array.map (fun s -> s.Trim())
-                            writeCachedVerdicts cacheKey verdicts
-                            tool, verdicts, stdout, stderr)
+                            for m = 0 to min missPositions.Count fresh.Length - 1 do
+                                let pos = missPositions.[m]
+                                verdicts.[pos] <- fresh.[m]
+                                fromCache.[pos] <- false
+                                writeCachedSingleVerdict premiseKeys.[pos] fresh.[m]
+                            tool, verdicts, fromCache, String.Join("\n", verdicts), stderr)
                 else
                     Core.ProofBatch.withVerifiedTool fileHash tool.Executable tool.Sha256 (fun () ->
                         runStage observer "source" owner tool.Executable tool.Arguments smtText)
@@ -268,7 +303,8 @@ let verifySourceWithOwner
                         let verdicts =
                             stdout.Split([|'\r'; '\n'|], StringSplitOptions.RemoveEmptyEntries)
                             |> Array.map (fun s -> s.Trim())
-                        tool, verdicts, stdout, stderr)
+                        let fromCache = Array.zeroCreate<bool> verdicts.Length
+                        tool, verdicts, fromCache, stdout, stderr)
             | Error _ ->
                 match Fidelity.PHG.Mlir.NativeToolchainRunner.verifySmtWithCvc5 smtBytes with
                 | Error e -> Error e
@@ -277,29 +313,27 @@ let verifySourceWithOwner
                     observer.AddSolverPath tool.Executable
                     recordSolverSpawn observer "source" tool.Executable tool.Arguments smtText
                     let stdout = String.Join("\n", verdicts)
-                    Ok (tool, verdicts, stdout, "")
+                    let fromCache = Array.zeroCreate<bool> verdicts.Length
+                    Ok (tool, verdicts, fromCache, stdout, "")
 
         solverOutcome
-        |> Result.bind (fun (tool, verdicts, stdout, stderr) ->
+        |> Result.bind (fun (tool, verdicts, fromCache, stdout, stderr) ->
             writeArtifact artifactsDir "06b_cvc5_verdicts.txt" stdout
             let sn = rev.SyntaxNodeCount
             let obMask = Array.zeroCreate<uint64> (Bitset.wordCount (max 1 obs.Count))
             let siteMask = Array.zeroCreate<uint64> (Bitset.wordCount (max 1 sn))
             let mutable unsatCnt, satCnt, unkCnt = 0, 0, 0
             let outcomes = ResizeArray<ProofOutcome>()
-            // Match verdicts to every REACHABLE non-statically-discharged obligation emitted by PhgSmtEmitter
-            let emittedIndices = ResizeArray<int>()
-            for i = 0 to obs.Count - 1 do
-                let ob = obs.Items.[i]
-                let reachable = ob.SiteNodeId < 0 || (ob.SiteNodeId < rev.TotalNodeCount && Fidelity.PHG.PhgRevision.Bitset.test rev.Reachable ob.SiteNodeId)
-                if reachable && ob.Status <> PhgObligationStatus.DischargedStatically then
-                    emittedIndices.Add(i)
             let count = min emittedIndices.Count verdicts.Length
             for k = 0 to count - 1 do
                 let obIdx = emittedIndices.[k]
                 let ob = obs.Items.[obIdx]
                 let v = verdicts.[k]
-                outcomes.Add({ Anchor = ob.AnchorName; Source = PhgObligationKind.name ob.Kind; Verdict = v })
+                let tierLabel = if k < fromCache.Length && fromCache.[k] then "tier2-cvc5-cached" else "tier2-cvc5"
+                let logicLabel = PhgSmtEmitter.selectLogic ob
+                let pHash = hash (PhgSmtEmitter.canonicalObligationKey ob)
+                outcomes.Add({ Anchor = ob.AnchorName; Source = PhgObligationKind.name ob.Kind; Verdict = v
+                               Tier = tierLabel; Logic = logicLabel; PremiseSha256 = pHash })
                 match v with
                 | "unsat" ->
                     unsatCnt <- unsatCnt + 1

@@ -243,7 +243,10 @@ let main args =
     let work = Path.Combine(Path.GetTempPath(), "composer-source-admission-" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory work |> ignore
     let compilerFiles =
-        [compiler; Path.Combine(Path.GetDirectoryName compiler, "Composer.dll"); Path.Combine(Path.GetDirectoryName compiler, "Clef.Compiler.Service.dll")]
+        compiler :: (["Composer.dll"; "ClefArena.dll"; "Fidelity.PHG.dll"; "ClefCompilerService.dll"; "Fidelity.PHG.Mlir.dll"]
+                     |> List.map (fun name -> Path.Combine(Path.GetDirectoryName compiler, name)))
+        |> List.distinct
+        |> List.filter File.Exists
         |> List.map (fun path -> {| path = path; sha256 = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes path)) |})
     let results = selected |> List.map (check compiler platform work)
     let passed = results |> List.filter (fun result -> result.Passed) |> List.length

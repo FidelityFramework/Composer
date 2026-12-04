@@ -83,8 +83,10 @@ let main args =
     File.WriteAllText(projectPath, copiedProject)
     let expected = File.ReadAllText(Path.Combine(work, "ExpectedOutput.txt")) |> normalized
     let compilerFiles =
-        compiler :: (["Composer.dll"; "Clef.Compiler.Service.dll"; "Alex.dll"; "Fidelity.PSG.dll"]
+        compiler :: (["Composer.dll"; "ClefArena.dll"; "Fidelity.PHG.dll"; "ClefCompilerService.dll"; "Fidelity.PHG.Mlir.dll"]
                      |> List.map (fun name -> Path.Combine(Path.GetDirectoryName compiler, name)))
+        |> List.distinct
+        |> List.filter File.Exists
         |> List.map (fun path ->
             use stream = File.OpenRead path
             {| path = path; sha256 = Convert.ToHexString(SHA256.HashData stream) |})

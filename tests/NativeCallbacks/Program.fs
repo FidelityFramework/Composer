@@ -116,7 +116,10 @@ let run (args: string array) =
             observations.Add { Name = name; Passed = false; Phase = phase; Compilation = compilation; NativeExecution = nativeExecution; Directory = directory }
             eprintfn "FAIL %s during %s; native execution: %s. Evidence: %s" name phase nativeExecution directory
     let compilerFiles =
-        [compiler; Path.Combine(Path.GetDirectoryName compiler,"Composer.dll"); Path.Combine(Path.GetDirectoryName compiler,"Clef.Compiler.Service.dll")]
+        compiler :: (["Composer.dll"; "ClefArena.dll"; "Fidelity.PHG.dll"; "ClefCompilerService.dll"; "Fidelity.PHG.Mlir.dll"]
+                     |> List.map (fun name -> Path.Combine(Path.GetDirectoryName compiler, name)))
+        |> List.distinct
+        |> List.filter File.Exists
         |> List.map (fun path ->
             use stream = File.OpenRead path
             {| path = path; sha256 = Convert.ToHexString(SHA256.HashData stream) |})
