@@ -78,6 +78,12 @@ let internal witnessWithWorkspace
             | Some r -> r.Digest
             | None -> Core.WitnessArtifacts.computeRevisionDigest check.Revision
 
+        // Fail-closed witnessing gate (`clef-lang-spec/spec/conformance.md §5`):
+        // refuse compilation immediately if any construct lacked a faithful portable MLIR lowering.
+        if bundle.UnsupportedDiagnostics.Length > 0 then
+            let summary = System.String.Join("; ", bundle.UnsupportedDiagnostics)
+            Error { Reason = $"Fail-closed witnessing refusal ({bundle.UnsupportedDiagnostics.Length} unsupported construct(s)): {summary}"; Layers = layers }
+        else
         // Check first, then transform (`Obligation_Residency_Design` §5)
         match Core.WitnessArtifacts.verifyPortableBundle check.Revision digest sourceProof bundle with
         | Error reason -> Error { Reason = reason; Layers = layers }
