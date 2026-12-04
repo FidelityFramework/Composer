@@ -1,8 +1,10 @@
 <Project>
   <!--
     ARCH001  A source depends on a retired MLIR plugin.
-    ARCH002  Composer holds middle-end source. Alex is its own project and reads a
-             published PSG revision; Composer references it and never contains it.
+    ARCH002  Composer holds middle-end source. Fidelity.PHG.Mlir is its own project and flattens a
+             settled PhgRevision into portable MLIR; Composer references it and never contains it.
+    ARCH003  A source references a retired legacy compiler/IR package (Clef.Compiler, Fidelity.PSG,
+             Alex, or XParsec).
   -->
   <UsingTask TaskName="ValidateWitnessArchitecture"
              TaskFactory="RoslynCodeTaskFactory"
@@ -22,6 +24,12 @@
           "resolve-closure-casts", "reconcile-ffi-externs",
           "flat-closure-lowering"
         };
+        var legacyImportMarkers = new[] {
+          "open Clef.Compiler",
+          "open Fidelity.PSG",
+          "open Alex",
+          "open XParsec"
+        };
         foreach (var item in Sources) {
           var path = Path.GetFullPath(item.ItemSpec);
           var content = File.ReadAllText(path);
@@ -30,11 +38,24 @@
           foreach (var marker in pluginMarkers) {
             if (content.IndexOf(marker, StringComparison.OrdinalIgnoreCase) >= 0)
               Log.LogError(null, "ARCH001", null, path, 0, 0, 0, 0,
-                "Retired MLIR plugin dependency '{0}'. Resolve source semantics in CCS/Baker; use stock target lowering in the backend.", marker);
+                "Retired MLIR plugin dependency '{0}'. Resolve source semantics in ClefCompilerService/PHG; use stock target lowering in the backend.", marker);
           }
           if (relative.StartsWith("MiddleEnd/", StringComparison.Ordinal))
             Log.LogError(null, "ARCH002", null, path, 0, 0, 0, 0,
-              "Composer holds no middle-end source. Alex is its own project and reads a published PSG revision.");
+              "Composer holds no middle-end source. Fidelity.PHG.Mlir is its own project and flattens a settled PhgRevision.");
+          foreach (var legacy in legacyImportMarkers) {
+            var idx = 0;
+            while ((idx = content.IndexOf(legacy, idx, StringComparison.Ordinal)) >= 0) {
+              var isEditorNs = legacy == "open Clef.Compiler"
+                && content.IndexOf("open Clef.Compiler.Editor", idx, StringComparison.Ordinal) == idx;
+              if (!isEditorNs) {
+                Log.LogError(null, "ARCH003", null, path, 0, 0, 0, 0,
+                  "Retired legacy import '{0}'. Use ClefArena / Fidelity.PHG / ClefCompilerService / Fidelity.PHG.Mlir directly.", legacy);
+                break;
+              }
+              idx += legacy.Length;
+            }
+          }
         }
         return !Log.HasLoggedErrors;
       }

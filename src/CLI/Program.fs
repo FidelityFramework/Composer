@@ -1,173 +1,334 @@
-/// Composer CLI - Thin wrapper around CompilationOrchestrator
-///
-/// This is intentionally minimal. All compilation logic lives in the orchestrator.
-/// The CLI only handles:
-///   - Argument parsing
-///   - Calling the orchestrator
-///   - Returning exit codes
+/// Composer CLI - Zero-reflection, NativeAOT-ready wrapper around CompilationOrchestrator + BuildDaemon.
 module CLI.Program
 
 open System
+open System.Diagnostics
 open System.IO
-open System.Reflection
-open Argu
 open Core.CompilationOrchestrator
 open CLI.Commands.VerifyCommand
 open CLI.Commands.DoctorCommand
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Command Line Arguments
+// Zero-Reflection CLI Parsers
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Compile command arguments
-type CompileArgs =
-    | [<MainCommand; Unique>] Project of path: string
-    | [<AltCommandLine("-o")>] Output of path: string
-    | Artifacts_Dir of path: string
-    | [<AltCommandLine("-t")>] Target of target: string
-    | [<AltCommandLine("-k")>] Keep_Intermediates
-    | Retain_Source_Inputs
-    | Prune_Intermediates
-    | [<AltCommandLine("-v")>] Verbose
-    | [<AltCommandLine("-T")>] Timing
-    | Emit_MLIR
-    | Emit_LLVM
-    | [<AltCommandLine("--warnaserror")>] Warn_As_Error
-    | No_Color
-    | Sysroot of path: string
-    | Link_Library_Path of path: string
-    | Link_Start_File of path: string
-    | Link_End_File of path: string
-    | Dynamic_Linker of path: string
-    | Linker_Script of path: string
-    | Deploy
+type private ParsedCompile = {
+    Project: string option
+    Output: string option
+    ArtifactsDir: string option
+    Target: string option
+    KeepIntermediates: bool
+    RetainSourceInputs: bool
+    PruneIntermediates: bool
+    Verbose: bool
+    Timing: bool
+    EmitMlir: bool
+    EmitLlvm: bool
+    WarnAsError: bool
+    NoColor: bool
+    NoDaemon: bool
+    Sysroot: string option
+    LibraryPaths: string list
+    StartFiles: string list
+    EndFiles: string list
+    DynamicLinker: string option
+    LinkerScript: string option
+    Deploy: bool
+}
 
-    interface IArgParserTemplate with
-        member this.Usage =
-            match this with
-            | Project _ -> ".fidproj file or Clef source file to compile"
-            | Output _ -> "Output executable path"
-            | Artifacts_Dir _ -> "Compilation artifact directory (default: project's targets); use a distinct directory per concurrent invocation"
-            | Target _ -> "Target triple (default: host platform)"
-            | Keep_Intermediates -> "Keep intermediate files (.mlir, .ll, .bc) for debugging"
-            | Retain_Source_Inputs -> "Retain the checked source input receipt with the build artifacts"
-            | Prune_Intermediates -> "Keep intermediates with PSG dumps limited to reachable nodes and complete joint evidence; use -k alone for full dumps"
-            | Verbose -> "Enable verbose output"
-            | Timing -> "Show timing for each compilation phase"
-            | Emit_MLIR -> "Emit MLIR and stop (don't generate executable)"
-            | Emit_LLVM -> "Emit LLVM IR and stop (don't generate executable)"
-            | Warn_As_Error -> "Treat warnings as errors"
-            | No_Color -> "Disable colored output"
-            | Sysroot _ -> "Target runtime root for direct ELF linking"
-            | Link_Library_Path _ -> "Target library directory (repeatable)"
-            | Link_Start_File _ -> "Object before program bitcode (repeatable; replaces discovered startup files)"
-            | Link_End_File _ -> "Object after program libraries (repeatable; replaces discovered end files)"
-            | Dynamic_Linker _ -> "Runtime loader path recorded in the ELF (target path, not sysroot path)"
-            | Linker_Script _ -> "LLD script controlling target section/segment layout"
-            | Deploy -> "Build and verify an MCU image, then deploy through the vendor probe SDK"
+let private compileUsage =
+    """Usage: composer compile [<project.fidproj>] [options]
 
-type DeviceArgs =
-    | [<MainCommand; Unique>] Device_Project of path: string
-    | Action of action: string
-    | Seconds of seconds: int
-    interface IArgParserTemplate with
-        member this.Usage =
-            match this with
-            | Device_Project _ -> "MCU .fidproj providing the platform and recovery settings"
-            | Action _ -> "inspect (default), watch, capture, reset, or restore"
-            | Seconds _ -> "Watch duration, 1..60 seconds (default 5)"
+Options:
+  -o, --output <path>              Output executable path
+  --artifacts-dir <path>           Compilation artifact directory (default: project's targets)
+  -t, --target <triple>            Target triple (default: host platform)
+  -k, --keep-intermediates         Keep intermediate files (.mlir, .ll, .bc)
+  --retain-source-inputs           Retain the checked source input receipt
+  --prune-intermediates            Keep intermediates with reachable-only dumps
+  -v, --verbose                    Enable verbose output
+  -T, --timing                     Show timing for each compilation phase
+  --emit-mlir                      Emit portable MLIR and stop
+  --emit-llvm                      Emit LLVM IR and stop
+  --warn-as-error, --warnaserror   Treat warnings as errors
+  --no-color                       Disable colored output
+  --no-daemon                      Force direct in-process compilation (bypass warm daemon)
+  --sysroot <path>                 Target runtime root for direct ELF linking
+  --link-library-path <path>       Target library directory (repeatable)
+  --link-start-file <path>         Object before program bitcode (repeatable)
+  --link-end-file <path>           Object after program libraries (repeatable)
+  --dynamic-linker <path>          Runtime loader path recorded in the ELF
+  --linker-script <path>           LLD script controlling target section/segment layout
+  --deploy                         Build, verify, and deploy an MCU image"""
 
-// ═══════════════════════════════════════════════════════════════════════════
-// Compile Command Handler
-// ═══════════════════════════════════════════════════════════════════════════
+let private parseCompileArgs (args: string[]) : Result<ParsedCompile, int * string> =
+    let mutable project : string option = None
+    let mutable output : string option = None
+    let mutable artifactsDir : string option = None
+    let mutable target : string option = None
+    let mutable keepIntermediates = false
+    let mutable retainSourceInputs = false
+    let mutable pruneIntermediates = false
+    let mutable verbose = false
+    let mutable timing = false
+    let mutable emitMlir = false
+    let mutable emitLlvm = false
+    let mutable warnAsError = false
+    let mutable noColor = false
+    let mutable noDaemon = false
+    let mutable sysroot : string option = None
+    let libPaths = ResizeArray<string>()
+    let startFiles = ResizeArray<string>()
+    let endFiles = ResizeArray<string>()
+    let mutable dynamicLinker : string option = None
+    let mutable linkerScript : string option = None
+    let mutable deploy = false
+    let mutable err : (int * string) option = None
+    let mutable i = 0
 
-/// Execute compile command - delegates to orchestrator
-let private executeCompile (args: ParseResults<CompileArgs>) : int =
-    if args.Contains(No_Color) then CLI.Output.disableColor()
+    let requireVal flag =
+        if i + 1 < args.Length then
+            let v = args.[i + 1]
+            i <- i + 2
+            Some v
+        else
+            err <- Some (1, $"Missing value for {flag}")
+            None
 
-    // Find project path
-    let projectPath =
-        match args.TryGetResult(Project) with
-        | Some p -> p
-        | None ->
-            let fidprojs = Directory.GetFiles(".", "*.fidproj")
-            if fidprojs.Length = 1 then
-                fidprojs.[0]
-            elif fidprojs.Length > 1 then
-                printfn "Error: Multiple .fidproj files found. Please specify which one to compile."
-                exit 1
+    while i < args.Length && err.IsNone do
+        let a = args.[i]
+        match a with
+        | "--help" | "-h" -> err <- Some (0, compileUsage)
+        | "-o" | "--output" -> output <- requireVal a
+        | "--artifacts-dir" -> artifactsDir <- requireVal a
+        | "-t" | "--target" -> target <- requireVal a
+        | "-k" | "--keep-intermediates" -> keepIntermediates <- true; i <- i + 1
+        | "--retain-source-inputs" -> retainSourceInputs <- true; i <- i + 1
+        | "--prune-intermediates" -> pruneIntermediates <- true; i <- i + 1
+        | "-v" | "--verbose" -> verbose <- true; i <- i + 1
+        | "-T" | "--timing" -> timing <- true; i <- i + 1
+        | "--emit-mlir" -> emitMlir <- true; i <- i + 1
+        | "--emit-llvm" -> emitLlvm <- true; i <- i + 1
+        | "--warn-as-error" | "--warnaserror" -> warnAsError <- true; i <- i + 1
+        | "--no-color" -> noColor <- true; i <- i + 1
+        | "--no-daemon" -> noDaemon <- true; i <- i + 1
+        | "--sysroot" -> sysroot <- requireVal a
+        | "--link-library-path" -> requireVal a |> Option.iter libPaths.Add
+        | "--link-start-file" -> requireVal a |> Option.iter startFiles.Add
+        | "--link-end-file" -> requireVal a |> Option.iter endFiles.Add
+        | "--dynamic-linker" -> dynamicLinker <- requireVal a
+        | "--linker-script" -> linkerScript <- requireVal a
+        | "--deploy" -> deploy <- true; i <- i + 1
+        | flag when flag.StartsWith("-", StringComparison.Ordinal) ->
+            err <- Some (1, $"Unknown compile option: {flag}")
+        | positional ->
+            if project.IsSome then
+                err <- Some (1, $"Unexpected positional argument: {positional}")
             else
-                printfn "Error: No .fidproj file found and no project specified."
-                printfn "Usage: composer compile <project.fidproj>"
-                exit 1
+                project <- Some positional
+                i <- i + 1
 
-    // Build options and delegate to orchestrator
-    let options : CompilationOptions = {
-        ProjectPath = projectPath
-        OutputPath = args.TryGetResult(Output)
-        ArtifactsDirectory = args.TryGetResult(Artifacts_Dir)
-        TargetTriple = args.TryGetResult(Target)
-        NativeLink = {
-            Sysroot = args.TryGetResult(Sysroot)
-            LibraryPaths = args.GetResults(Link_Library_Path)
-            StartFiles = args.GetResults(Link_Start_File)
-            EndFiles = args.GetResults(Link_End_File)
-            DynamicLinker = args.TryGetResult(Dynamic_Linker)
-            LinkerScript = args.TryGetResult(Linker_Script)
-            Archives = []
+    match err with
+    | Some e -> Error e
+    | None ->
+        Ok {
+            Project = project
+            Output = output
+            ArtifactsDir = artifactsDir
+            Target = target
+            KeepIntermediates = keepIntermediates
+            RetainSourceInputs = retainSourceInputs
+            PruneIntermediates = pruneIntermediates
+            Verbose = verbose
+            Timing = timing
+            EmitMlir = emitMlir
+            EmitLlvm = emitLlvm
+            WarnAsError = warnAsError
+            NoColor = noColor
+            NoDaemon = noDaemon
+            Sysroot = sysroot
+            LibraryPaths = Seq.toList libPaths
+            StartFiles = Seq.toList startFiles
+            EndFiles = Seq.toList endFiles
+            DynamicLinker = dynamicLinker
+            LinkerScript = linkerScript
+            Deploy = deploy
         }
-        KeepIntermediates = args.Contains(Keep_Intermediates)
-        PruneIntermediates = args.Contains(Prune_Intermediates)
-        EmitMLIROnly = args.Contains(Emit_MLIR)
-        EmitLLVMOnly = args.Contains(Emit_LLVM)
-        Verbose = args.Contains(Verbose)
-        ShowTiming = args.Contains(Timing)
-        TreatWarningsAsErrors = args.Contains(Warn_As_Error)
-        Deploy = args.Contains(Deploy)
-    }
 
-    let debugOutput =
-        if Environment.GetEnvironmentVariable("COMPOSER_COMPILER_DEBUG") = "1" then
-            Some (fun line ->
-                try eprintfn "%s" line
-                with :? IOException -> ())
-        else None
-    compileProjectWithReceipt (args.Contains(Retain_Source_Inputs)) debugOutput options
+let private resolvePathFrom (cwd: string) (p: string) : string =
+    if Path.IsPathRooted(p) then p else Path.GetFullPath(Path.Combine(cwd, p))
+
+let private executeCompileParsed (session: WarmCompilationSession option) (cwd: string) (parsed: ParsedCompile) : int =
+    if parsed.NoColor then CLI.Output.disableColor()
+
+    let projectPathRes =
+        match parsed.Project with
+        | Some p -> Ok (resolvePathFrom cwd p)
+        | None ->
+            let fidprojs = Directory.GetFiles(cwd, "*.fidproj")
+            if fidprojs.Length = 1 then Ok fidprojs.[0]
+            elif fidprojs.Length > 1 then
+                Error "Multiple .fidproj files found. Please specify which one to compile."
+            else
+                Error "No .fidproj file found and no project specified.\nUsage: composer compile <project.fidproj>"
+
+    match projectPathRes with
+    | Error msg ->
+        Console.WriteLine($"Error: {msg}")
+        1
+    | Ok projectPath ->
+        let options : CompilationOptions = {
+            ProjectPath = projectPath
+            OutputPath = parsed.Output |> Option.map (resolvePathFrom cwd)
+            ArtifactsDirectory = parsed.ArtifactsDir |> Option.map (resolvePathFrom cwd)
+            TargetTriple = parsed.Target
+            NativeLink = {
+                Sysroot = parsed.Sysroot |> Option.map (resolvePathFrom cwd)
+                LibraryPaths = parsed.LibraryPaths |> List.map (resolvePathFrom cwd)
+                StartFiles = parsed.StartFiles |> List.map (resolvePathFrom cwd)
+                EndFiles = parsed.EndFiles |> List.map (resolvePathFrom cwd)
+                DynamicLinker = parsed.DynamicLinker
+                LinkerScript = parsed.LinkerScript |> Option.map (resolvePathFrom cwd)
+                Archives = []
+            }
+            KeepIntermediates = parsed.KeepIntermediates
+            PruneIntermediates = parsed.PruneIntermediates
+            EmitMLIROnly = parsed.EmitMlir
+            EmitLLVMOnly = parsed.EmitLlvm
+            Verbose = parsed.Verbose
+            ShowTiming = parsed.Timing
+            TreatWarningsAsErrors = parsed.WarnAsError
+            Deploy = parsed.Deploy
+        }
+
+        let debugOutput =
+            if Environment.GetEnvironmentVariable("COMPOSER_COMPILER_DEBUG") = "1" then
+                Some (fun (line: string) ->
+                    try Console.Error.WriteLine(line)
+                    with :? IOException -> ())
+            else None
+        compileProjectWithSession session parsed.RetainSourceInputs debugOutput options
+
+let private executeCompileArgs (session: WarmCompilationSession option) (cwd: string) (compileArgs: string[]) : int =
+    match parseCompileArgs compileArgs with
+    | Error (code, msg) ->
+        Console.WriteLine(msg)
+        code
+    | Ok parsed ->
+        executeCompileParsed session cwd parsed
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Device & Daemon Subcommands
+// ═══════════════════════════════════════════════════════════════════════════
+
+let private executeDeviceArgs (args: string[]) : int =
+    let mutable project : string option = None
+    let mutable action = "inspect"
+    let mutable seconds = 5
+    let mutable err : string option = None
+    let mutable i = 0
+    while i < args.Length && err.IsNone do
+        match args.[i] with
+        | "--help" | "-h" -> err <- Some "Usage: composer device <project.fidproj> [--action inspect|watch|capture|reset|restore] [--seconds 1..60]"
+        | "--action" when i + 1 < args.Length -> action <- args.[i + 1]; i <- i + 2
+        | "--seconds" when i + 1 < args.Length ->
+            match Int32.TryParse(args.[i + 1]) with
+            | true, v -> seconds <- v; i <- i + 2
+            | false, _ -> err <- Some $"Invalid --seconds integer: {args.[i + 1]}"
+        | flag when flag.StartsWith("-", StringComparison.Ordinal) ->
+            err <- Some $"Unknown device option: {flag}"
+        | pos ->
+            project <- Some pos; i <- i + 1
+    match err, project with
+    | Some msg, _ -> Console.WriteLine(msg); 1
+    | None, None -> Console.WriteLine("Error: MCU .fidproj path is required"); 1
+    | None, Some p -> deviceProject p action seconds
+
+let private executeDaemonArgs (args: string[]) : int =
+    let sub = if args.Length > 0 then args.[0].ToLowerInvariant() else "status"
+    match sub with
+    | "run" ->
+        Core.BuildDaemon.runServer (fun session cwd compileArgs -> executeCompileArgs (Some session) cwd compileArgs)
+    | "start" ->
+        if Core.BuildDaemon.ping () then
+            Console.WriteLine("Composer build daemon is already running.")
+            0
+        else
+            let exe = Environment.ProcessPath
+            if String.IsNullOrEmpty exe then
+                Console.Error.WriteLine("Error: unable to determine current composer executable path")
+                1
+            else
+                let psi = ProcessStartInfo(exe)
+                let entryAsm = AppContext.BaseDirectory
+                if Path.GetFileNameWithoutExtension(exe).Equals("dotnet", StringComparison.OrdinalIgnoreCase) then
+                    let dllPath = Path.Combine(entryAsm, "Composer.dll")
+                    psi.ArgumentList.Add(dllPath)
+                psi.ArgumentList.Add("daemon")
+                psi.ArgumentList.Add("run")
+                psi.UseShellExecute <- false
+                psi.CreateNoWindow <- true
+                psi.RedirectStandardInput <- false
+                psi.RedirectStandardOutput <- false
+                psi.RedirectStandardError <- false
+                let proc = Process.Start(psi)
+                if isNull proc then
+                    Console.Error.WriteLine("Error: failed to launch composer daemon process")
+                    1
+                else
+                    let sw = Stopwatch.StartNew()
+                    let mutable ready = false
+                    while not ready && sw.ElapsedMilliseconds < 4000L do
+                        if Core.BuildDaemon.ping () then ready <- true
+                        else System.Threading.Thread.Sleep(25)
+                    if ready then
+                        Console.WriteLine($"Composer build daemon started (pid {proc.Id}, ready in {sw.ElapsedMilliseconds} ms).")
+                        0
+                    else
+                        Console.Error.WriteLine($"Warning: daemon started (pid {proc.Id}) and is still warming up.")
+                        0
+    | "stop" ->
+        if Core.BuildDaemon.stopDaemon () then
+            Console.WriteLine("Composer build daemon stopped.")
+            0
+        else
+            Console.WriteLine("Composer build daemon is not running.")
+            0
+    | "status" ->
+        if Core.BuildDaemon.ping () then
+            Console.WriteLine($"Composer build daemon is running (pipe: {Core.BuildDaemon.PipeName}).")
+            0
+        else
+            Console.WriteLine("Composer build daemon is not running.")
+            1
+    | _ ->
+        Console.WriteLine("Usage: composer daemon <start|run|stop|status>")
+        1
 
 // ═══════════════════════════════════════════════════════════════════════════
 // CLI Entry Point
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Display version information
-/// Version is read from assembly (set in Composer.fsproj <Version>)
 let private showVersion() =
-    let assembly = Assembly.GetExecutingAssembly()
-    let version =
-        assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
-        |> Option.ofObj
-        |> Option.map (fun a -> a.InformationalVersion)
-        |> Option.defaultValue (assembly.GetName().Version.ToString())
-    printfn "Composer %s - Clef to Native Compiler with Deterministic Memory Management" version
-    printfn "Copyright (c) 2025-2026 SpeakEZ Technologies, Inc."
+    Console.WriteLine("Composer 0.1.0 - Clef to Native Compiler with Deterministic Memory Management")
+    Console.WriteLine("Copyright (c) 2025-2026 SpeakEZ Technologies, Inc.")
     0
 
-/// Display usage information
 let private showUsage() =
-    printfn "Composer - Clef to Native Compiler"
-    printfn ""
-    printfn "Usage:"
-    printfn "  composer compile [options]    Compile Clef to native code"
-    printfn "  composer verify [options]     Verify binary meets constraints"
-    printfn "  composer doctor [options]     Diagnose toolchain issues"
-    printfn "  composer device [options]     Inspect, watch, back up or restore an MCU"
-    printfn "  composer --version            Display version information"
-    printfn ""
-    printfn "Use 'composer <subcommand> --help' for more information about a subcommand."
+    Console.WriteLine("Composer - Clef to Native Compiler")
+    Console.WriteLine()
+    Console.WriteLine("Usage:")
+    Console.WriteLine("  composer compile [options]    Compile Clef to native code")
+    Console.WriteLine("  composer daemon <cmd>         Manage warm resident build daemon (start|run|stop|status)")
+    Console.WriteLine("  composer verify [options]     Verify binary meets constraints")
+    Console.WriteLine("  composer doctor [options]     Diagnose toolchain issues")
+    Console.WriteLine("  composer device [options]     Inspect, watch, back up or restore an MCU")
+    Console.WriteLine("  composer --version            Display version information")
+    Console.WriteLine()
+    Console.WriteLine("Use 'composer <subcommand> --help' for more information about a subcommand.")
 
 [<EntryPoint>]
 let main argv =
-    let errorHandler = ProcessExiter(colorizer = function ErrorCode.HelpText -> None | _ -> Some ConsoleColor.Red)
-
     try
         if argv.Length = 0 then
             showUsage()
@@ -175,38 +336,43 @@ let main argv =
         elif argv.[0] = "--version" then
             showVersion()
         elif argv.[0] = "compile" then
-            let compileParser = ArgumentParser.Create<CompileArgs>(programName = "composer compile", errorHandler = errorHandler)
             let compileArgs = Array.skip 1 argv
-            let compileResults = compileParser.ParseCommandLine(compileArgs)
-            executeCompile compileResults
+            let bypassDaemon =
+                compileArgs |> Array.exists (fun a -> a = "--no-daemon" || a = "--help" || a = "-h")
+                || Environment.GetEnvironmentVariable("COMPOSER_NO_DAEMON") = "1"
+            let cwd = Directory.GetCurrentDirectory()
+            if not bypassDaemon then
+                match Core.BuildDaemon.trySendRequest 40 cwd compileArgs with
+                | Some (code, stdout, stderr) ->
+                    if not (String.IsNullOrEmpty stdout) then Console.Out.Write(stdout)
+                    if not (String.IsNullOrEmpty stderr) then Console.Error.Write(stderr)
+                    code
+                | None ->
+                    executeCompileArgs None cwd compileArgs
+            else
+                executeCompileArgs None cwd compileArgs
+        elif argv.[0] = "daemon" then
+            executeDaemonArgs (Array.skip 1 argv)
         elif argv.[0] = "device" then
-            let parser = ArgumentParser.Create<DeviceArgs>(programName = "composer device", errorHandler = errorHandler)
-            let args = parser.ParseCommandLine(Array.skip 1 argv)
-            deviceProject (args.GetResult Device_Project) (args.GetResult(Action, defaultValue = "inspect")) (args.GetResult(Seconds, defaultValue = 5))
+            executeDeviceArgs (Array.skip 1 argv)
         elif argv.[0] = "verify" then
-            let verifyParser = ArgumentParser.Create<VerifyArgs>(programName = "composer verify", errorHandler = errorHandler)
-            let verifyArgs = Array.skip 1 argv
-            let verifyResults = verifyParser.ParseCommandLine(verifyArgs)
-            verify verifyResults
+            match parseVerifyArgs (Array.skip 1 argv) with
+            | Ok opts -> verify opts
+            | Error msg -> Console.WriteLine(msg); 1
         elif argv.[0] = "doctor" then
-            let doctorParser = ArgumentParser.Create<DoctorArgs>(programName = "composer doctor", errorHandler = errorHandler)
-            let doctorArgs = Array.skip 1 argv
-            let doctorResults = doctorParser.ParseCommandLine(doctorArgs)
-            doctor doctorResults
+            match parseDoctorArgs (Array.skip 1 argv) with
+            | Ok opts -> doctor opts
+            | Error msg -> Console.WriteLine(msg); 1
         elif argv.[0] = "--help" || argv.[0] = "-h" then
             showUsage()
             0
         else
-            printfn "Error: Unknown subcommand '%s'" argv.[0]
-            printfn ""
+            Console.WriteLine($"Error: Unknown subcommand '{argv.[0]}'")
+            Console.WriteLine()
             showUsage()
             1
-    with
-    | :? ArguParseException as ex ->
-        printfn "%s" ex.Message
-        1
-    | ex ->
-        printfn "Error: %s" ex.Message
+    with ex ->
+        Console.WriteLine($"Error: {ex.Message}")
         if argv |> Array.exists (fun arg -> arg = "-v" || arg = "--verbose") then
-            eprintfn "%s" (ex.ToString())
+            Console.Error.WriteLine(ex.ToString())
         1

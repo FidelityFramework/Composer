@@ -1,61 +1,48 @@
 /// CLI Output — Colored diagnostic formatting for terminal output.
 ///
-/// Uses Thuja's Color/Style vocabulary so the palette carries forward
-/// when Composer gains TUI mode. For now, bridges Thuja types to ANSI
-/// SGR escape sequences for direct console output.
-///
-/// Design: structural markers (severity, code, location) are colorized;
-/// message body stays in default terminal color for readability.
+/// Formats `ClefCompilerService.CompilerTypes.CompilerDiag` diagnostics using
+/// Thuja's Color/Style vocabulary (zero legacy `Clef.Compiler` dependency).
 module CLI.Output
 
 open System
+open ClefArena.SyntaxKinds
+open ClefCompilerService.CompilerTypes
 open Thuja
 open Thuja.Styles
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ANSI Bridge — Thuja.Color → SGR escape sequences
+// ANSI Bridge — Thuja.Color -> SGR escape sequences
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Color support: on by default, disabled by --no-color flag or NO_COLOR env var (https://no-color.org/)
 let mutable private useColor =
     Environment.GetEnvironmentVariable("NO_COLOR") |> isNull
 
-/// Disable colored output (called from CLI when --no-color is passed)
 let disableColor () = useColor <- false
 
-/// Convert a Thuja Color to its ANSI SGR foreground code
 let private fg (color: Color) =
     match color with
     | Reset -> "\x1b[0m"
-    | Ansi code -> sprintf "\x1b[38;5;%dm" code
-    | Rgb (r, g, b) -> sprintf "\x1b[38;2;%d;%d;%dm" r g b
+    | Ansi code -> $"\x1b[38;5;{code}m"
+    | Rgb (r, g, b) -> $"\x1b[38;2;{r};{g};{b}m"
 
 let private rst = "\x1b[0m"
 
-/// Apply foreground color to a string segment
 let private c (color: Color) (text: string) =
-    if useColor then sprintf "%s%s%s" (fg color) text rst
+    if useColor then fg color + text + rst
     else text
 
-/// Apply dim attribute
 let private dim (text: string) =
-    if useColor then sprintf "\x1b[2m%s%s" text rst
+    if useColor then "\x1b[2m" + text + rst
     else text
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Palette — Thuja color definitions (shared with future TUI)
-// ═══════════════════════════════════════════════════════════════════════════
 
 let private errorColor = Color.Red
 let private warningColor = Color.Yellow
 let private infoColor = Color.Blue
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Path Formatting
+// Path & Source Position Formatting
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Relativize a path against the project directory.
-/// Project sources → relative path. Dependencies → last 3 segments.
 let private relativizePath (projectDir: string option) (filePath: string) =
     match projectDir with
     | None -> filePath
@@ -66,77 +53,147 @@ let private relativizePath (projectDir: string option) (filePath: string) =
             normFile.Substring(normDir.Length).TrimStart('/')
         else
             let parts = normFile.Split('/')
-            if parts.Length >= 3 then
-                String.Join("/", parts.[parts.Length - 3..])
-            else
-                normFile
+            if parts.Length >= 3 then String.Join("/", parts.[parts.Length - 3..])
+            else normFile
 
-// ═══════════════════════════════════════════════════════════════════════════
-// Diagnostic Formatting
-// ═══════════════════════════════════════════════════════════════════════════
+let private byteOffsetToLineCol (src: byte[]) (offset: int) : int * int =
+    let limit = min offset src.Length
+    let mutable line = 1
+    let mutable col = 1
+    let mutable i = 0
+    while i < limit do
+        if src.[i] = '\n'B then
+            line <- line + 1
+            col <- 1
+        else
+            col <- col + 1
+        i <- i + 1
+    line, col
 
-open Clef.Compiler.PSGSaturation.SemanticGraph.Diagnostics
+let private diagCodeString (code: int) : string =
+    $"CCS{code:D4}"
 
-/// The interim warnings `--warnaserror` does not promote (Dimensional_Range_Design.md, CS-12
-/// ruling 5, step 5a): CCS8019, the width-spelling alias, while the corpus still carries the
-/// spellings and the suffixes. This set is the promotion switch: step three of the ruling deletes
-/// it with the alias, and a spelling is CCS8706, a suffix CCS8018, errors in their own right.
-let private interimWarnings : Set<string> = set [ "CCS8019" ]
+let private diagMessage (code: int) : string =
+    match code with
+    | CompilerDiagCode.TypeMismatch -> "Type mismatch"
+    | CompilerDiagCode.SyntaxError -> "Syntax error"
+    | CompilerDiagCode.UndefinedIdent -> "Undefined identifier, type, module, or field"
+    | CompilerDiagCode.OperatorMismatch -> "Operator type mismatch"
+    | CompilerDiagCode.OffsideIndentation -> "Offside indentation error"
+    | CompilerDiagCode.TightApplication -> "Successive arguments require whitespace or tuple syntax"
+    | CompilerDiagCode.NotNumeric -> "Operand is not numeric"
+    | CompilerDiagCode.ConversionNotNumeric -> "Conversion source is not numeric"
+    | CompilerDiagCode.NtuTypeMismatch -> "Native type universe unification mismatch"
+    | CompilerDiagCode.ArityMismatch -> "Function or constructor arity mismatch"
+    | CompilerDiagCode.InfiniteType -> "Occurs-check failed (infinite type)"
+    | CompilerDiagCode.TupleMismatch -> "Tuple arity or element kind mismatch"
+    | CompilerDiagCode.ByrefMismatch -> "Byref/inref kind mismatch"
+    | CompilerDiagCode.UnresolvedMeasure -> "Unresolved unit-of-measure constraint"
+    | CompilerDiagCode.RangeOverflow -> "Integer range coeffect overflow"
+    | CompilerDiagCode.MeasureMismatch -> "Unit-of-measure dimension mismatch"
+    | CompilerDiagCode.MeasureNoIntSolution -> "No integer unit-of-measure exponent solution"
+    | CompilerDiagCode.MeasureNotInScope -> "Undeclared unit-of-measure name"
+    | CompilerDiagCode.CyclicMeasure -> "Cyclic unit-of-measure abbreviation"
+    | CompilerDiagCode.MeasureVarInLiteral -> "Measure variable cannot appear on numeric literal"
+    | CompilerDiagCode.MeasureExpOutOfRange -> "Measure exponent is rational or out of range"
+    | CompilerDiagCode.UnusedPlatformKey -> "Retired or unused platform key"
+    | CompilerDiagCode.InvalidPlatformWidth -> "Undeclared or invalid platform Register/Pointer bit width"
+    | CompilerDiagCode.UnsupportedSigFile -> "Unsupported signature file construct"
+    | CompilerDiagCode.UnresolvedSrtp -> "Unresolved static member (SRTP) constraint"
+    | _ -> $"Compiler diagnostic {code}"
 
-/// Whether `--warnaserror` promotes this warning: every warning but the interim ones.
-let private promoted (warnaserror: bool) (diag: Diagnostic) : bool =
+let private interimWarnings : Set<int> = set [ 8019 ]
+
+let private promoted (warnaserror: bool) (diag: CompilerDiag) : bool =
     warnaserror && not (Set.contains diag.Code interimWarnings)
 
-/// The span the compiler recorded for one diagnostic, absolute and unrelativized,
-/// in the parser's own "file(line,col)" position spelling. No span is invented
-/// for a diagnostic the compiler did not locate.
-let private spanLine (diag: Diagnostic) =
-    let range = diag.Range
-    if String.IsNullOrWhiteSpace range.File || range.Start.Line < 1 then None
-    else Some (sprintf "    span: %s(%d,%d)-(%d,%d)" range.File range.Start.Line range.Start.Column range.End.Line range.End.Column)
+let private resolveLocation (check: CheckResult) (diag: CompilerDiag) : string * int * int * int * int =
+    let f = diag.FileIndex
+    if f >= 0 && f < check.FileNames.Length && f < check.FileArenas.Length then
+        let file = check.FileNames.[f]
+        let arena = check.FileArenas.[f]
+        let baseId = if f < check.Revision.FileNodeBases.Length then check.Revision.FileNodeBases.[f] else 0
+        let localId = diag.NodeId - baseId
+        let startOff, endOff =
+            if localId >= 0 && localId < arena.NodeCount then
+                let tok = arena.Nodes.[localId].Token
+                if tok >= 0 && tok < arena.TokenCount then
+                    let t = arena.Tokens.[tok]
+                    t.Start, t.Start + t.Length
+                else 0, 0
+            else 0, 0
+        let sl, sc = byteOffsetToLineCol arena.Source startOff
+        let el, ec = byteOffsetToLineCol arena.Source endOff
+        file, sl, sc, el, ec
+    else
+        "<unknown>", 1, 1, 1, 1
 
-/// One diagnostic as the CLI prints it: its located code and message line, then
-/// its recorded source span. `paint` and `shade` colour the structural markers;
-/// a refusal handed to a session caller uses the same lines without colour.
-let private renderDiagnostic (paint: Color -> string -> string) (shade: string -> string) (warnaserror: bool) (projectDir: string option) (diag: Diagnostic) =
-    let effectiveSev = Diagnostic.effectiveSeverity diag
+let private isReachableDiag (check: CheckResult) (diag: CompilerDiag) : bool =
+    diag.NodeId >= 0 && diag.NodeId < check.Revision.TotalNodeCount &&
+    Fidelity.PHG.PhgRevision.Bitset.test check.Revision.Reachable diag.NodeId
 
-    // When warnaserror is set, elevate reachable warnings to errors in display
+/// Effective severity aligned with Composer's reachability rule:
+/// unreachable diagnostics in unreferenced platform/library files are demoted to Info
+/// so only reachable (or owned-source) errors block compilation.
+let private effectiveSeverity (projectDir: string option) (check: CheckResult) (diag: CompilerDiag) : byte =
+    if isReachableDiag check diag then
+        diag.Severity
+    elif diag.Code <> CompilerDiagCode.SyntaxError then
+        CompilerSeverity.Info
+    else
+        let file =
+            let f = diag.FileIndex
+            if f >= 0 && f < check.FileNames.Length then check.FileNames.[f] else "<unknown>"
+        let isOwned =
+            match projectDir with
+            | Some dir ->
+                let normDir = dir.TrimEnd('/', '\\').Replace('\\', '/')
+                let normFile = file.Replace('\\', '/')
+                normFile.StartsWith(normDir, StringComparison.OrdinalIgnoreCase)
+            | None -> true
+        if isOwned then diag.Severity
+        else CompilerSeverity.Info
+
+let private renderDiagnostic
+    (paint: Color -> string -> string)
+    (shade: string -> string)
+    (warnaserror: bool)
+    (projectDir: string option)
+    (check: CheckResult)
+    (diag: CompilerDiag) =
+    let effSev = effectiveSeverity projectDir check diag
     let displaySev =
-        if promoted warnaserror diag && effectiveSev = NativeDiagnosticSeverity.Warning then
-            NativeDiagnosticSeverity.Error
+        if promoted warnaserror diag && effSev = CompilerSeverity.Warning then
+            CompilerSeverity.Error
         else
-            effectiveSev
+            effSev
 
     let sevLabel, sevColor =
         match displaySev with
-        | NativeDiagnosticSeverity.Error   -> "error", errorColor
-        | NativeDiagnosticSeverity.Warning -> "warning", warningColor
-        | NativeDiagnosticSeverity.Info    -> "info", infoColor
+        | CompilerSeverity.Error -> "error", errorColor
+        | CompilerSeverity.Warning -> "warning", warningColor
+        | _ -> "info", infoColor
 
-    let path = relativizePath projectDir diag.Range.File
-    let location = paint sevColor (sprintf "%s:%d" path diag.Range.Start.Line)
+    let file, sl, sc, el, ec = resolveLocation check diag
+    let path = relativizePath projectDir file
+    let location = paint sevColor $"{path}:{sl}"
+    let code = diagCodeString diag.Code
+    let isReachable = isReachableDiag check diag
+    let reachTag = if isReachable then "" else " " + shade "[unreachable]"
 
-    let reachTag =
-        match diag.Reachability with
-        | Unreachable -> " " + shade "[unreachable]"
-        | _ -> ""
-
-    sprintf "%s: %s %s: %s%s" location (paint sevColor sevLabel) (paint sevColor diag.Code) diag.Message reachTag
-    :: Option.toList (spanLine diag)
+    [ $"{location}: {paint sevColor sevLabel} {paint sevColor code}: {diagMessage diag.Code}{reachTag}"
+      $"    span: {file}({sl},{sc})-({el},{ec})" ]
 
 let private plainPaint (_: Color) (text: string) = text
 
-/// Every diagnostic in effective-severity order (errors, warnings, then info) and
-/// the counts the gate acts on. When warnaserror is set, reachable warnings are
-/// elevated to errors in both display and counts.
-let private renderAll (paint: Color -> string -> string) (shade: string -> string) (warnaserror: bool) (projectDir: string option) (diagnostics: Diagnostic list) =
-    let errors = diagnostics |> List.filter (fun d -> Diagnostic.effectiveSeverity d = NativeDiagnosticSeverity.Error)
-    let warnings = diagnostics |> List.filter (fun d -> Diagnostic.effectiveSeverity d = NativeDiagnosticSeverity.Warning)
-    let infos = diagnostics |> List.filter (fun d -> Diagnostic.effectiveSeverity d = NativeDiagnosticSeverity.Info)
-    let lines = errors @ warnings @ infos |> List.collect (renderDiagnostic paint shade warnaserror projectDir)
-
-    // Counts reflect elevation; an interim warning stays a warning under --warnaserror
+let private renderAll (paint: Color -> string -> string) (shade: string -> string) (warnaserror: bool) (projectDir: string option) (check: CheckResult) =
+    let diags = [ for i = 0 to check.DiagCount - 1 do yield check.Diagnostics.[i] ]
+    let errors = diags |> List.filter (fun d -> effectiveSeverity projectDir check d = CompilerSeverity.Error)
+    let warnings = diags |> List.filter (fun d -> effectiveSeverity projectDir check d = CompilerSeverity.Warning)
+    let infos = diags |> List.filter (fun d -> effectiveSeverity projectDir check d = CompilerSeverity.Info)
+    // Print errors and warnings; suppress unreachable platform-library info noise unless errors exist
+    let shown = errors @ warnings
+    let lines = shown |> List.collect (renderDiagnostic paint shade warnaserror projectDir check)
     let counts =
         if warnaserror then
             let elevated, interim = warnings |> List.partition (promoted warnaserror)
@@ -145,65 +202,24 @@ let private renderAll (paint: Color -> string -> string) (shade: string -> strin
             (List.length errors, List.length warnings, List.length infos)
     lines, counts
 
-/// The parse errors of a project: one error line per message, in the diagnostic line format,
-/// so a file that failed to parse is reported and counted like any other error. The parser's messages
-/// carry their own position text; they carry no CCS code yet, because the lexer and parser family
-/// takes its CCS codes with the step-4 mapping table (Dimensional_Vetting_Plan.md D3), and no code is
-/// minted here in the meantime.
-let private renderParse (paint: Color -> string -> string) (projectDir: string option) (parseErrors: Map<string, string list>) =
-    parseErrors
-    |> Map.toList
-    |> List.collect (fun (file, messages) ->
-        // The message is already located ("file(line,col): text", NativeService.parseString);
-        // print it with the project-relative path so the line reads like every other diagnostic.
-        let path = relativizePath projectDir file
-        // The message reads "CCS0NNN: file(line,col): text"; print it as "error CCS0NNN: ..."
-        messages |> List.map (fun message -> sprintf "%s %s" (paint errorColor "error") (message.Replace(file, path))))
-
 let private renderSummary (paint: Color -> string -> string) (errors: int) (warnings: int) (infos: int) =
     if errors > 0 || warnings > 0 || infos > 0 then
         let plural n = if n > 1 then "s" else ""
         let parts =
-            [ if errors > 0 then paint errorColor (sprintf "%d error%s" errors (plural errors))
-              if warnings > 0 then paint warningColor (sprintf "%d warning%s" warnings (plural warnings))
-              if infos > 0 then paint infoColor (sprintf "%d info" infos) ]
-        [ ""; sprintf "  %s" (String.Join("  ", parts)) ]
+            [ if errors > 0 then paint errorColor $"{errors} error{plural errors}"
+              if warnings > 0 then paint warningColor $"{warnings} warning{plural warnings}"
+              if infos > 0 then paint infoColor $"{infos} info" ]
+        [ ""; "  " + String.Join("  ", parts) ]
     else []
 
-/// Format and emit a single diagnostic to stderr.
-/// Colored: location, severity label, diagnostic code.
-/// Plain: message body and recorded span.
-/// Dim: [unreachable] tag.
-let emitDiagnostic (warnaserror: bool) (projectDir: string option) (diag: Diagnostic) =
-    renderDiagnostic c dim warnaserror projectDir diag |> List.iter (eprintfn "%s")
-
-/// Emit all diagnostics grouped by effective severity.
-/// When warnaserror is set, reachable warnings are elevated to errors in both display and counts.
-/// Returns (errors, warnings, infos) counts reflecting the elevation.
-let emitAllDiagnostics (warnaserror: bool) (projectDir: string option) (diagnostics: Diagnostic list) =
-    let lines, counts = renderAll c dim warnaserror projectDir diagnostics
-    lines |> List.iter (eprintfn "%s")
+let emitAllDiagnostics (warnaserror: bool) (projectDir: string option) (check: CheckResult) =
+    let lines, counts = renderAll c dim warnaserror projectDir check
+    for line in lines do Console.Error.WriteLine(line)
     counts
 
-/// Emit the parse errors of a project. Returns the number of error lines emitted.
-let emitParseErrors (projectDir: string option) (parseErrors: Map<string, string list>) : int =
-    let lines = renderParse c projectDir parseErrors
-    lines |> List.iter (eprintfn "%s")
-    List.length lines
-
-/// Emit a summary line after diagnostics.
 let emitSummary (errors: int) (warnings: int) (infos: int) =
-    renderSummary c errors warnings infos |> List.iter (eprintfn "%s")
+    for line in renderSummary c errors warnings infos do Console.Error.WriteLine(line)
 
-/// The exact lines `emitParseErrors` and `emitSummary` write, without colour,
-/// with the parse error count. A session refusal carries these to its caller.
-let renderParseErrors (projectDir: string option) (parseErrors: Map<string, string list>) =
-    let lines = renderParse plainPaint projectDir parseErrors
-    let count = List.length lines
-    lines @ renderSummary plainPaint count 0 0, count
-
-/// The exact lines `emitAllDiagnostics` and `emitSummary` write, without colour,
-/// with the (errors, warnings, infos) counts the diagnostic gate acts on.
-let renderDiagnostics (warnaserror: bool) (projectDir: string option) (diagnostics: Diagnostic list) =
-    let lines, (errors, warnings, infos) = renderAll plainPaint id warnaserror projectDir diagnostics
+let renderDiagnostics (warnaserror: bool) (projectDir: string option) (check: CheckResult) =
+    let lines, (errors, warnings, infos) = renderAll plainPaint id warnaserror projectDir check
     lines @ renderSummary plainPaint errors warnings infos, (errors, warnings, infos)

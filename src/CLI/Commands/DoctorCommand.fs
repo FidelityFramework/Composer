@@ -2,71 +2,80 @@
 
 open System
 open System.Runtime.InteropServices
-open Argu
 open CLI.Diagnostics.Types
 open CLI.Diagnostics
 
-/// Command line arguments for the doctor command
-type DoctorArgs =
-    | Verbose
-    | Quick
-    | Fix_Hints
-    | Host_Only
-with
-    interface IArgParserTemplate with
-        member this.Usage =
-            match this with
-            | Verbose -> "Show detailed information about each component"
-            | Quick -> "Perform only essential checks"
-            | Fix_Hints -> "Show installation commands for missing components"
-            | Host_Only -> "Report managed host readiness without requiring native backend tools"
+/// Parsed arguments for the doctor command (zero reflection, NativeAOT-ready).
+type DoctorOptions = {
+    Verbose: bool
+    Quick: bool
+    FixHints: bool
+    HostOnly: bool
+}
+
+let parseDoctorArgs (args: string[]) : Result<DoctorOptions, string> =
+    let mutable verbose = false
+    let mutable quick = false
+    let mutable fixHints = false
+    let mutable hostOnly = false
+    let mutable err : string option = None
+    for a in args do
+        if err.IsNone then
+            match a with
+            | "--help" | "-h" ->
+                err <- Some "Usage: composer doctor [--verbose] [--quick] [--fix-hints] [--host-only]"
+            | "--verbose" | "-v" -> verbose <- true
+            | "--quick" -> quick <- true
+            | "--fix-hints" -> fixHints <- true
+            | "--host-only" -> hostOnly <- true
+            | other -> err <- Some (sprintf "Unknown doctor option: %s" other)
+    match err with
+    | Some msg -> Error msg
+    | None -> Ok { Verbose = verbose; Quick = quick; FixHints = fixHints; HostOnly = hostOnly }
 
 /// Runs the doctor command to diagnose toolchain issues
-let private doctorNative (args: ParseResults<DoctorArgs>) =
-    let verbose = args.Contains Verbose
-    let quick = args.Contains Quick
-    let showHints = args.Contains Fix_Hints || not quick
-    
+let private doctorNative (args: DoctorOptions) =
+    let verbose = args.Verbose
+    let quick = args.Quick
+    let showHints = args.FixHints || not quick
+
     printfn "Composer Doctor - Checking System Health"
     printfn "======================================"
     printfn ""
-    
-    // First, show basic system information
+
     printfn "System Information:"
     printfn "  OS: %s" RuntimeInformation.OSDescription
     printfn "  Architecture: %s" (RuntimeInformation.OSArchitecture.ToString())
     printfn "  .NET Runtime: %s" RuntimeInformation.FrameworkDescription
-    
-    // Detect MSYS2 environment if on Windows
+
     if RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then
         match Environment.GetEnvironmentVariable("MSYSTEM") with
-        | null | "" -> 
+        | null | "" ->
             printfn "  Environment: Windows (native)"
-        | msysEnv -> 
+        | msysEnv ->
             printfn "  Environment: MSYS2 %s" msysEnv
             let msysRoot = Environment.GetEnvironmentVariable("MSYSTEM_PREFIX")
             if not (String.IsNullOrEmpty(msysRoot)) then
                 printfn "  MSYS2 Root: %s" msysRoot
-    
+
     printfn ""
-    
-    // Run toolchain verification - fixed casing
+
     match ToolchainVerification.verifyToolchain verbose with
     | Success () ->
         printfn ""
         printfn "Backend executables found. Target admission, pinned-tool verification and runtime inputs are checked separately."
-        
+
         if verbose then
             printfn ""
             printfn "You can compile Clef projects with:"
             printfn "  composer compile Project.fidproj"
-        
-        0 // Success exit code
-    
+
+        0
+
     | Failure errors ->
         printfn ""
         printfn "✗ Some issues were found that may prevent compilation."
-        
+
         if showHints then
             printfn ""
             printfn "Suggested fixes:"
@@ -87,11 +96,11 @@ let private doctorNative (args: ParseResults<DoctorArgs>) =
                     printfn "  - Parse: %s" message
                 | DependencyResolutionError(symbol, message) ->
                     printfn "  - Dependency '%s': %s" symbol message)
-        
-        1 // Error exit code
 
-let doctor (args: ParseResults<DoctorArgs>) =
-    if args.Contains Host_Only then
+        1
+
+let doctor (args: DoctorOptions) =
+    if args.HostOnly then
         printfn "Composer managed host is running."
         printfn "OS: %s" RuntimeInformation.OSDescription
         printfn "Runtime: %s" RuntimeInformation.FrameworkDescription

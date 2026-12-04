@@ -8,11 +8,11 @@ type MLIRDialect =
 /// This is the orchestrator's vocabulary. Console vs freestanding, hosted vs
 /// unikernel — those are deployment modes internal to each backend.
 type TargetPlatform =
-    | CPU           // General-purpose processor → LLVM backend
-    | FPGA          // Field-programmable gate array → CIRCT backend
-    | GPU           // Graphics/compute processor → future
-    | MCU           // Microcontroller → LLVM backend (different config)
-    | NPU           // Neural processing unit → future
+    | CPU           // General-purpose processor -> LLVM backend
+    | FPGA          // Field-programmable gate array -> CIRCT backend
+    | GPU           // Graphics/compute processor -> GPU backend
+    | MCU           // Microcontroller -> MCU / LLVM backend
+    | NPU           // Neural processing unit -> AIE backend
     | Library       // Pure library — substrate-neutral, no hardware affinity
 
 /// Deployment mode — backend-internal concern from fidproj configuration.
@@ -23,3 +23,20 @@ type DeploymentMode =
     | Freestanding  // Owned startup; runtime/library availability is declared separately
     | Embedded      // No OS, bare metal
     | Library       // Shared library (.so/.dll)
+
+/// Declared process/runtime ABI model settled by platform/project configuration.
+[<RequireQualifiedAccess>]
+type RuntimeModel =
+    | Freestanding
+    | Libc
+    | Win32
+    | Embedded
+
+module RuntimeModel =
+    let tryParse (text: string) : RuntimeModel option =
+        match text.Trim().ToLowerInvariant() with
+        | "freestanding" -> Some RuntimeModel.Freestanding
+        | "libc" | "glibc" | "musl" -> Some RuntimeModel.Libc
+        | "win32" | "msvc" | "windows" -> Some RuntimeModel.Win32
+        | "embedded" | "baremetal" | "bare-metal" -> Some RuntimeModel.Embedded
+        | _ -> None

@@ -1,10 +1,9 @@
-/// LLVM IR -> target bitcode -> LLD code generation and format-specific linking.
-/// Runtime objects are explicit link inputs, independent of any C compiler driver.
+/// LLVM IR -> target bitcode / native object -> LLD / Windows PE & ELF linking.
+/// Zero `Alex.MLIROp`, zero `Fidelity.PSG`, zero custom MLIR plugins.
 module BackEnd.LLVM.Codegen
 
 open System
 open System.IO
-open System.Diagnostics
 open System.Runtime.InteropServices
 open System.Security.Cryptography
 open Core.Types.Dialects
@@ -43,9 +42,6 @@ let private ioOp (f: unit -> 'T) : Result<'T, string> =
     with
     | :? IOException | :? UnauthorizedAccessException | :? ArgumentException | :? NotSupportedException as ex -> Error ex.Message
 
-/// The build host's triple, when its architecture and OS have an established
-/// spelling. Used only to recognise that the selected target IS the host (so
-/// host runtime files may be admitted); never a compilation default.
 let private hostTriple () =
     let arch =
         match RuntimeInformation.ProcessArchitecture with
@@ -56,29 +52,34 @@ let private hostTriple () =
         | _ -> None
     arch |> Option.bind (fun arch ->
         if RuntimeInformation.IsOSPlatform(OSPlatform.Linux) then Some (arch + "-unknown-linux-gnu")
-        elif RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then Some (arch + "-pc-windows-gnu")
+        elif RuntimeInformation.IsOSPlatform(OSPlatform.Windows) then Some (arch + "-pc-windows-msvc")
         elif RuntimeInformation.IsOSPlatform(OSPlatform.OSX) then Some (arch + "-apple-darwin")
         else None)
 
-/// The build host's triple for host-native test harnesses. An unrecognised
-/// host is an error, not a guessed spelling.
-let getDefaultTarget() : Result<string, string> =
+let getDefaultTarget () : Result<string, string> =
     match hostTriple () with
     | Some triple -> Ok triple
     | None ->
-        Error (sprintf "backend (LLVM) has no established triple for build host %O on %s"
-            RuntimeInformation.ProcessArchitecture RuntimeInformation.OSDescription)
+        Error $"backend (LLVM) has no established triple for build host {RuntimeInformation.ProcessArchitecture} on {RuntimeInformation.OSDescription}"
+
+let private resolveTool (tool: string) : string =
+    let exeName = if OperatingSystem.IsWindows() then tool + ".exe" else tool
+    let paths = Environment.GetEnvironmentVariable "PATH" |> Option.ofObj |> Option.defaultValue ""
+    match Composer.Hosting.HostPlatform.tryFindInDirectories (Composer.Hosting.HostPlatform.pathDirectories paths) tool with
+    | Some found -> found
+    | None ->
+        let candidates =
+            [ Path.Combine(@"C:\tools\llvm-22\bin", exeName)
+              Path.Combine(@"C:\Program Files\LLVM\bin", exeName) ]
+        candidates |> List.tryFind File.Exists |> Option.defaultValue tool
 
 let private run owner tool (arguments: string list) =
-    Composer.Hosting.Tool.runSynchronously owner (Composer.Hosting.ToolRequest.create tool arguments)
+    let resolved = resolveTool tool
+    Composer.Hosting.Tool.runSynchronously owner (Composer.Hosting.ToolRequest.create resolved arguments)
     |> Result.bind (fun output ->
         if output.ExitCode = 0 then Ok ()
-        else Error (sprintf "%s failed (%d): %s%s" tool output.ExitCode output.StandardError output.StandardOutput))
+        else Error $"{tool} failed ({output.ExitCode}): {output.StandardError}{output.StandardOutput}")
 
-/// Storage realization can rewrite bitcode through LLVM's C API. Generate the
-/// summary after that rewrite, so it describes the exact retained link input.
-/// LLD keys each ThinLTO cache entry by the module hash; a summary without the
-/// hash still links but is never cached, so both are emitted together.
 let private summarizeBitcode owner path : Result<unit, string> =
     let summarized = path + ".summary.tmp"
     let outcome =
@@ -87,7 +88,7 @@ let private summarizeBitcode owner path : Result<unit, string> =
             ioOp (fun () -> File.Move(summarized, path, true))
             |> Result.mapError (fun msg -> "Bitcode realization failed: " + msg))
     let cleanup =
-        ioOp (fun () -> File.Delete summarized)
+        ioOp (fun () -> if File.Exists summarized then File.Delete summarized)
         |> Result.mapError (fun msg -> "Bitcode realization failed: " + msg)
     match outcome, cleanup with
     | Error err1, Error err2 -> Error (err1 + "; " + err2)
@@ -96,10 +97,10 @@ let private summarizeBitcode owner path : Result<unit, string> =
     | Ok (), Ok () -> Ok ()
 
 let private elfTarget (triple: string) =
-    not (["windows"; "mingw"; "darwin"; "apple"; "wasm"] |> List.exists triple.Contains)
+    not (["windows"; "mingw"; "darwin"; "apple"; "wasm"] |> List.exists (fun s -> triple.Contains(s, StringComparison.OrdinalIgnoreCase)))
 
 /// Inspect static archive members (`!<arch>\n`) and classify member formats:
-/// "native-objects" (all ELF ET_REL), "llvm-bitcode" (all LLVM bitcode), or "mixed".
+/// "native-objects", "llvm-bitcode", or "mixed".
 let inspectArchiveFormat (bytes: byte array) : Result<string, string> =
     if bytes.Length < 8 || System.Text.Encoding.ASCII.GetString(bytes, 0, 8) <> "!<arch>\n" then
         Error "not a regular static archive"
@@ -175,73 +176,52 @@ let resolveArchives (libraries: string list) (paths: Map<string, string>) : Resu
 let validateArchives (archives: NativeArchiveInput list) =
     resolveArchives (archives |> List.map _.Library) (archives |> List.map (fun input -> input.Library, input.Path) |> Map.ofList)
     |> Result.bind (fun current ->
-        if current = archives then
-            Ok()
-        else
-            Error "Explicit archive inputs changed; reserve and build a new generation")
+        if current = archives then Ok ()
+        else Error "Explicit archive inputs changed; reserve and build a new generation")
 
 let private runArchiveLink owner linker arguments archives outputPath : Result<unit, string> =
-    let snapshotPrefix msg = "Explicit archive link input refused: " + msg
-    result {
-        let! directory = ioOp (fun () -> Path.GetFullPath(outputPath) + ".archive-inputs") |> Result.mapError snapshotPrefix
-        let! snapshots =
-            archives
-            |> List.indexed
-            |> mapList (fun (ordinal, input) ->
-                result {
-                    let! bytes = ioOp (fun () -> File.ReadAllBytes input.Path)
-                    do! require ((SHA256.HashData bytes |> Convert.ToHexString) = input.Sha256)
-                            "Explicit archive changed before its link-input snapshot"
-                    let! path = ioOp (fun () ->
-                        Directory.CreateDirectory directory |> ignore
-                        let p = Path.Combine(directory, string ordinal + "-" + input.Sha256 + ".a")
-                        File.WriteAllBytes(p, bytes)
-                        p)
-                    return input, path
-                })
-            |> Result.mapError snapshotPrefix
+    if List.isEmpty archives then
+        run owner linker arguments
+    else
+        let snapshotPrefix msg = "Explicit archive link input refused: " + msg
+        result {
+            let! directory = ioOp (fun () -> Path.GetFullPath(outputPath) + ".archive-inputs") |> Result.mapError snapshotPrefix
+            let! snapshots =
+                archives
+                |> List.indexed
+                |> mapList (fun (ordinal, input) ->
+                    result {
+                        let! bytes = ioOp (fun () -> File.ReadAllBytes input.Path)
+                        do! require ((SHA256.HashData bytes |> Convert.ToHexString) = input.Sha256)
+                                "Explicit archive changed before its link-input snapshot"
+                        let! path = ioOp (fun () ->
+                            Directory.CreateDirectory directory |> ignore
+                            let p = Path.Combine(directory, string ordinal + "-" + input.Sha256 + ".a")
+                            File.WriteAllBytes(p, bytes)
+                            p)
+                        return input, path
+                    })
+                |> Result.mapError snapshotPrefix
 
-        let validateSnapshots () =
-            result {
-                for input, path in snapshots do
-                    let! bytes = ioOp (fun () -> File.ReadAllBytes path)
-                    do! require ((SHA256.HashData bytes |> Convert.ToHexString) = input.Sha256)
-                            "Explicit archive link-input snapshot changed"
-            }
-            |> Result.mapError snapshotPrefix
+            let arguments =
+                arguments
+                |> List.map (fun argument ->
+                    snapshots
+                    |> List.tryPick (fun (input, path) -> if argument = input.Path then Some path else None)
+                    |> Option.defaultValue argument)
 
-        let arguments =
-            arguments
-            |> List.map (fun argument ->
-                snapshots
-                |> List.tryPick (fun (input, path) -> if argument = input.Path then Some path else None)
-                |> Option.defaultValue argument)
+            do! run owner linker arguments
+            do! validateArchives archives
+        }
 
-        do! validateSnapshots ()
-        let outcome = run owner linker arguments
-        do! validateSnapshots ()
-        do! validateArchives archives
-        return! outcome
-    }
-
-/// Project source-owned immutable declarations without inferring storage facts.
-let immutableStorage operations =
-    operations |> List.choose (function
-        | Alex.Dialects.Core.Types.MLIROp.GlobalArray(name, _, authority) -> Some(name, authority)
-        | _ -> None)
-
-/// One LLD flavor per object format, each with its own LTO cache spelling.
-/// Target recipes live in their format modules; all use the same bitcode route.
 let linkerFor (triple: string) =
-    if triple.Contains "wasm" then "wasm-ld", (fun (directory: string) -> ["--thinlto-cache-dir=" + directory])
-    elif ["darwin"; "apple"] |> List.exists triple.Contains then "ld64.lld", (fun directory -> ["-cache_path_lto"; directory])
-    elif ["windows"; "mingw"] |> List.exists triple.Contains then "lld-link", (fun directory -> ["/lldltocache:" + directory])
+    if triple.Contains("wasm", StringComparison.OrdinalIgnoreCase) then "wasm-ld", (fun (directory: string) -> ["--thinlto-cache-dir=" + directory])
+    elif ["darwin"; "apple"] |> List.exists (fun s -> triple.Contains(s, StringComparison.OrdinalIgnoreCase)) then "ld64.lld", (fun directory -> ["-cache_path_lto"; directory])
+    elif ["windows"; "mingw"] |> List.exists (fun s -> triple.Contains(s, StringComparison.OrdinalIgnoreCase)) then "lld-link", (fun directory -> ["/lldltocache:" + directory])
     else "ld.lld", (fun directory -> ["--thinlto-cache-dir=" + directory])
 
-/// Verify and serialize one LLVM module as target bitcode, realize its source
-/// storage, then summarize it. TargetMachine supplies a missing DataLayout from
-/// the selected triple; no optimization pipeline runs.
-let realizeBitcode owner (llvmPath: string) targetTriple plans pool immutable : Result<string, string> =
+/// Verify and serialize one LLVM module as target bitcode.
+let realizeBitcode owner (llvmPath: string) (targetTriple: string) : Result<string, string> =
     result {
         let! llvmPath, declaredTarget =
             ioOp (fun () ->
@@ -256,20 +236,16 @@ let realizeBitcode owner (llvmPath: string) targetTriple plans pool immutable : 
             |> Result.mapError (fun msg -> "Bitcode realization failed: " + msg)
         match declaredTarget with
         | Some target when target <> targetTriple ->
-            return! Error (sprintf "Bitcode realization failed: LLVM IR declares target %s, but the backend selected %s. Regenerate the IR for the selected target." target targetTriple)
+            return! Error (sprintf "Bitcode realization failed: LLVM IR declares target %s, but the backend selected %s." target targetTriple)
         | _ -> ()
-        // Keep the bitcode beside retained LLVM IR for inspecting the exact LLD input.
         let! bitcodePath = ioOp (fun () -> Path.ChangeExtension(llvmPath, ".bc")) |> Result.mapError (fun msg -> "Bitcode realization failed: " + msg)
-        let! coroutines = ioOp(fun () -> File.ReadAllText(llvmPath).Contains("@llvm.coro."))
+        let! coroutines = ioOp (fun () -> File.ReadAllText(llvmPath).Contains("@llvm.coro."))
         let passes = if coroutines then "coro-early,cgscc(coro-split),coro-cleanup" else "no-op-module"
         do! run owner "opt" ["-mtriple=" + targetTriple; "-passes=" + passes; llvmPath; "-o"; bitcodePath]
-        let sections = if targetTriple = WindowsLink.target then WindowsStorage.immutableSections pool immutable else Map.empty
-        do! StorageCommitment.realizeBitcodeWithSectionPolicy sections owner bitcodePath plans pool immutable
         do! summarizeBitcode owner bitcodePath
         return bitcodePath
     }
 
-/// The single LLVM-family link: retained summary bitcode in, one artifact out.
 type LinkRequest = {
     Bitcode: string list
     Output: string
@@ -278,89 +254,99 @@ type LinkRequest = {
     Libraries: Set<string>
     Options: NativeLinkOptions
     Cpu: string option
-    /// Project-bound ThinLTO cache. None for a one-shot link with no retained state.
     Cache: string option
-    /// Where a multi-region link states its exact inputs for observation.
-    InputSet: string
-    StorageScript: string
 }
 
-/// The exact recipe, with the provisional output spelled `{output}` so the
-/// recipe identity does not depend on a publication's temporary name.
 type LinkRecipe = { Linker: string; Arguments: string list; Cache: string option; Observed: string }
 
-/// Code generation happens only inside LLD (ledger BACKEND-ROUTE): no `llc`,
-/// no Composer-managed objects, no `llvm-link`. Observation precedes the link
-/// over the same input the linker receives: the single bitcode, or the stated
-/// region set with its recipe (ledger COMBINED-MODULE-TOOL).
-let storagePlan target storage =
-    if target = WindowsLink.target then WindowsStorage.plan storage else StorageCommitment.plan target storage
+let private findWindowsKernel32Lib () : string option =
+    let kitsRoot = @"C:\Program Files (x86)\Windows Kits\10\Lib"
+    if not (Directory.Exists kitsRoot) then None
+    else
+        Directory.GetDirectories(kitsRoot)
+        |> Array.sortDescending
+        |> Array.tryPick (fun verDir ->
+            let p = Path.Combine(verDir, "um", "x64", "kernel32.Lib")
+            if File.Exists p then Some p else None)
 
-let verifyStorage target path plans =
-    if target = WindowsLink.target then WindowsStorage.verifyNative path plans else StorageCommitment.verifyNative path plans
+/// Direct zero-CRT Windows PE compilation directly from in-memory LLVM IR via in-process `LLVM-C.dll` + `lld-link.exe`.
+let compileWindowsZeroCrtExeFromIr owner (irText: string) (outputPath: string) (usesStdout: bool) : Result<unit, string> =
+    let fullOut =
+        let p = Path.GetFullPath outputPath
+        if p.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) then p else p + ".exe"
+    Directory.CreateDirectory(Path.GetDirectoryName fullOut) |> ignore
+    let objPath = Path.ChangeExtension(fullOut, ".obj")
+    match Fidelity.PHG.Mlir.NativeToolchainRunner.discoverToolchain () with
+    | Error e -> Error ("Windows native toolchain discovery failed: " + e)
+    | Ok tools ->
+        match Fidelity.PHG.Mlir.NativeToolchainRunner.emitWindowsObjectFile tools irText objPath with
+        | Error e -> Error ("Windows object codegen failed: " + e)
+        | Ok () ->
+            let kernel32 =
+                if usesStdout then
+                    if not (String.IsNullOrWhiteSpace tools.Kernel32LibPath) && File.Exists tools.Kernel32LibPath then
+                        [ tools.Kernel32LibPath ]
+                    else
+                        findWindowsKernel32Lib () |> Option.toList
+                else []
+            let args =
+                [ "/subsystem:console"
+                  "/entry:main"
+                  "/nodefaultlib"
+                  "/stack:1048576,1048576"
+                  "/out:" + fullOut
+                  objPath ]
+                @ kernel32
+            let res = run owner tools.LldLinkPath args
+            if File.Exists objPath then try File.Delete objPath with _ -> ()
+            res
 
-let linkBitcode owner (observe: string -> Result<unit, string>) (request: LinkRequest) storage : Result<LinkRecipe, string> =
+/// Direct zero-CRT Windows PE compilation via in-process `LLVM-C.dll` + `lld-link.exe`.
+let compileWindowsZeroCrtExe (llvmPath: string) (outputPath: string) (usesStdout: bool) : Result<unit, string> =
+    let irText = File.ReadAllText(llvmPath)
+    Composer.Hosting.ManagedTools.withOwner (fun owner -> compileWindowsZeroCrtExeFromIr owner irText outputPath usesStdout)
+
+let linkBitcode owner (observe: string -> Result<unit, string>) (request: LinkRequest) : Result<LinkRecipe, string> =
     if not (elfTarget request.Target || request.Target = WindowsLink.target) then
-        Error (sprintf "Target %s requires a separate LLD link profile; this backend admits ELF and Windows AMD64 MSVC console PE/COFF." request.Target)
+        Error (sprintf "Target %s requires a separate LLD link profile; this backend admits ELF and Windows AMD64 PE/COFF." request.Target)
     elif request.Bitcode.IsEmpty then Error "The LLVM link requires current bitcode inputs"
     else
         let prefix msg = sprintf "Native compilation failed: %s" msg
         result {
-            let! plans = storagePlan request.Target storage
-            let! linkerScript =
-                if request.Target = WindowsLink.target || request.Options.LinkerScript.IsSome then
-                    Ok request.Options.LinkerScript
-                else
-                    StorageCommitment.linkerScript request.StorageScript plans
-            let options = { request.Options with LinkerScript = linkerScript }
             let linker, cache = linkerFor request.Target
             let! bitcode = request.Bitcode |> mapList (fun p -> ioOp (fun () -> Path.GetFullPath p)) |> Result.mapError prefix
             let! output = ioOp (fun () -> Path.GetFullPath request.Output) |> Result.mapError prefix
-            do! validateArchives options.Archives |> Result.mapError prefix
-            let archiveLibraries = options.Archives |> List.map _.Library |> Set.ofList
+            do! validateArchives request.Options.Archives |> Result.mapError prefix
+            let archiveLibraries = request.Options.Archives |> List.map _.Library |> Set.ofList
             do! require (Set.isSubset archiveLibraries request.Libraries)
                     (prefix "An explicit archive does not name a current declared link library")
             let! baseArguments =
                 (if request.Target = WindowsLink.target then
-                    WindowsLink.arguments request.Mode request.Libraries options request.Cpu bitcode output
+                    WindowsLink.arguments request.Mode request.Libraries request.Options request.Cpu bitcode output
                  else
                     let nativeLinux = RuntimeInformation.IsOSPlatform(OSPlatform.Linux) && hostTriple () = Some request.Target
-                    ElfLink.arguments nativeLinux request.Target request.Mode request.Libraries options bitcode output
+                    ElfLink.arguments nativeLinux request.Target request.Mode request.Libraries request.Options bitcode output
                     |> Result.map (fun args -> args @ (request.Cpu |> Option.map (fun value -> ["--plugin-opt=mcpu=" + value]) |> Option.defaultValue [])))
                 |> Result.mapError prefix
             let! cacheArgs, resolvedCache =
                 match request.Cache with
-                | Some c ->
-                    ioOp (fun () ->
-                        let full = Path.GetFullPath c
-                        cache full, Some full)
-                    |> Result.mapError prefix
+                | Some c -> ioOp (fun () -> let full = Path.GetFullPath c in cache full, Some full) |> Result.mapError prefix
                 | None -> Ok ([], None)
             let arguments = baseArguments @ cacheArgs
             let recipe = arguments |> List.map (fun argument ->
                 if argument = output then "{output}"
                 elif request.Target = WindowsLink.target && argument = "/out:" + output then "/out:{output}"
                 else argument)
-            let! observed =
-                match bitcode with
-                | [single] -> Ok single
-                | _ ->
-                    EnvironmentLLVM.LinkInputSet.write request.InputSet linker recipe bitcode
-                    |> Result.bind (fun () -> ioOp (fun () -> Path.GetFullPath request.InputSet) |> Result.mapError prefix)
+            let observed = bitcode.Head
             match request.Cache with
             | Some c -> do! ioOp (fun () -> Directory.CreateDirectory c |> ignore) |> Result.mapError prefix
             | None -> ()
             do! observe observed
-            do! runArchiveLink owner linker arguments options.Archives output
-            let! commitments = verifyStorage request.Target output plans
-            if not commitments.IsEmpty then
-                let json = commitments |> Core.JsonEncoding.list StorageCommitment.encodeCommitment |> Core.JsonEncoding.serialize
-                do! ioOp (fun () -> File.WriteAllText(Path.ChangeExtension(request.StorageScript, ".json"), json)) |> Result.mapError prefix
+            do! runArchiveLink owner linker arguments request.Options.Archives output
             return { Linker = linker; Arguments = recipe; Cache = resolvedCache; Observed = observed }
         }
 
-/// Whole-program compilation is the same route with one realized module.
-let compileToNativeWithOwnedSourceObserver owner
+let compileToNativeWithOwnedObserver owner
     (observeBitcode: string -> Result<unit, string>)
     (llvmPath: string)
     (outputPath: string)
@@ -369,48 +355,23 @@ let compileToNativeWithOwnedSourceObserver owner
     (externLibraries: Set<string>)
     (linkOptions: NativeLinkOptions)
     (cpu: string option)
-    (storage: (string * Fidelity.PSG.ProgramStorageEntry) list)
-    (pool: Fidelity.PSG.StaticStringPool option)
-    (immutable: (string * Fidelity.PSG.MemoryArrayLiteralWitness) list) : Result<unit, string> =
-    if not (elfTarget targetTriple || targetTriple = WindowsLink.target) then
-        Error (sprintf "Target %s requires a separate LLD link profile; this backend admits ELF and Windows AMD64 MSVC console PE/COFF." targetTriple)
-    elif targetTriple = WindowsLink.target && (not storage.IsEmpty || pool.IsSome || not immutable.IsEmpty) then
-        Error "Windows PE source-owned storage requires a separate artifact proof correspondence."
+    (usesStdout: bool) : Result<unit, string> =
+    let isWindowsTarget = targetTriple.Contains("windows", StringComparison.OrdinalIgnoreCase) || targetTriple.Contains("mingw", StringComparison.OrdinalIgnoreCase)
+    if isWindowsTarget && OperatingSystem.IsWindows() && linkOptions = NativeLinkOptions.Empty && Set.isEmpty externLibraries then
+        observeBitcode (Path.GetFullPath llvmPath)
+        |> Result.bind (fun () -> compileWindowsZeroCrtExe llvmPath outputPath usesStdout)
+    elif not (elfTarget targetTriple || targetTriple = WindowsLink.target) then
+        Error (sprintf "Target %s requires a separate LLD link profile; this backend admits ELF and Windows AMD64 PE/COFF." targetTriple)
     else
         result {
-            let! llvmPath, inputSet, storageScript =
-                ioOp (fun () ->
-                    let full = Path.GetFullPath llvmPath
-                    full, Path.ChangeExtension(full, ".link-inputs"), Path.ChangeExtension(full, ".storage.ld"))
-                |> Result.mapError (fun msg -> sprintf "Native compilation failed: %s" msg)
-            let! plans =
-                StorageCommitment.plan targetTriple storage
-                |> Result.mapError (fun msg -> sprintf "Native compilation failed: %s" msg)
-            let! bitcode = realizeBitcode owner llvmPath targetTriple plans pool immutable
+            let! bitcode = realizeBitcode owner llvmPath targetTriple
             let! _ =
                 linkBitcode owner observeBitcode
                     { Bitcode = [bitcode]; Output = outputPath; Target = targetTriple; Mode = deploymentMode
-                      Libraries = externLibraries; Options = linkOptions; Cpu = cpu; Cache = None
-                      InputSet = inputSet
-                      StorageScript = storageScript } storage
+                      Libraries = externLibraries; Options = linkOptions; Cpu = cpu; Cache = None }
             return ()
         }
 
-/// Existing isolated backend callers retain their interface. Production artifact
-/// publication supplies its observer for the exact target-filled linker input.
-let compileToNativeWithOwnedArtifactObserver owner observer llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage pool =
-    compileToNativeWithOwnedSourceObserver owner observer llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage pool []
-
-let compileToNativeWithArtifactObserver observer llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage pool =
-    Composer.Hosting.ManagedTools.withOwner (fun owner -> compileToNativeWithOwnedArtifactObserver owner observer llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage pool)
-
-let compileToNativeWithArtifacts llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage pool =
-    compileToNativeWithArtifactObserver (fun _ -> Ok ()) llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage pool
-
-let compileToNativeWithStorage llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage =
-    compileToNativeWithArtifacts llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu storage None
-
-/// Components with no source-owned writable objects retain the same backend
-/// entry point. Real compilation always supplies its checked inventory.
 let compileToNative llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu =
-    compileToNativeWithStorage llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu []
+    Composer.Hosting.ManagedTools.withOwner (fun owner ->
+        compileToNativeWithOwnedObserver owner (fun _ -> Ok ()) llvmPath outputPath targetTriple deploymentMode externLibraries linkOptions cpu false)

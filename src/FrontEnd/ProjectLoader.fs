@@ -1,33 +1,42 @@
 /// ProjectLoader - FrontEnd entry point
 ///
-/// Clean public API: .fidproj path → PSG + PlatformContext
-/// Wraps CCS project loading and type checking
+/// Clean public API: .fidproj path -> ClefCompilerService.ProjectService.ProjectCheckResult
 module FrontEnd.ProjectLoader
 
-open Clef.Compiler.Project
+open ClefCompilerService.ProjectService
+open Core.Types.Dialects
 
-// ═══════════════════════════════════════════════════════════════════════════
-// PUBLIC API
-// ═══════════════════════════════════════════════════════════════════════════
+let targetPlatformOf (substrate: ClefCompilerService.CompilerTypes.TargetSubstrate) : TargetPlatform =
+    match substrate with
+    | ClefCompilerService.CompilerTypes.TargetSubstrate.Cpu -> TargetPlatform.CPU
+    | ClefCompilerService.CompilerTypes.TargetSubstrate.Fpga -> TargetPlatform.FPGA
+    | ClefCompilerService.CompilerTypes.TargetSubstrate.Gpu -> TargetPlatform.GPU
+    | ClefCompilerService.CompilerTypes.TargetSubstrate.Npu -> TargetPlatform.NPU
+    | ClefCompilerService.CompilerTypes.TargetSubstrate.Mcu -> TargetPlatform.MCU
+    | ClefCompilerService.CompilerTypes.TargetSubstrate.Library -> TargetPlatform.Library
 
-/// Load and type-check a Composer project
-/// This is the single entry point for the FrontEnd
+let deploymentModeOf (outputKind: string) : DeploymentMode =
+    match outputKind.Trim().ToLowerInvariant() with
+    | "freestanding" -> DeploymentMode.Freestanding
+    | "embedded" -> DeploymentMode.Embedded
+    | "library" | "lib" -> DeploymentMode.Library
+    | _ -> DeploymentMode.Console
+
+/// Load and type-check a Composer project directly onto `Fidelity.PHG.PhgRevision`.
 let load (projectPath: string) : Result<ProjectCheckResult, string> =
-    ProjectChecker.checkProject projectPath
+    checkProjectWithManifest projectPath
 
-let internal loadWithPhaseSink emit (projectPath: string) : Result<ProjectCheckResult, string> =
-    ProjectChecker.checkProjectWithPhaseSink emit projectPath
+/// Type-check and saturate already-captured `ResolvedProjectInputs` (zero duplicate disk I/O).
+let checkResolved (resolved: ResolvedProjectInputs) : ProjectCheckResult =
+    checkResolvedInputs resolved
 
-/// Zone B host adapter: hand the Zone A driver an observation port so the host
-/// can count driver-path projections without the core measuring itself.
-let internal loadWithObservationPort port (projectPath: string) : Result<ProjectCheckResult, string> =
-    ProjectChecker.checkProjectWithObservationPort port projectPath
+/// Type-check and saturate already-captured `ResolvedProjectInputs` reusing a pooled `CompilerWorkspace`.
+let checkResolvedPooled (ws: ClefCompilerService.NativeTypeChecker.CompilerWorkspace) (resolved: ResolvedProjectInputs) : ProjectCheckResult =
+    checkResolvedInputsPooled ws resolved
 
-let internal loadWithObservationPortAndFailures onFailure port (projectPath: string) : Result<ProjectCheckResult, string> =
-    ProjectChecker.checkProjectWithObservationPortAndFailures onFailure port projectPath
-
-let internal loadWithPhaseSinkAndObservationPort emit port (projectPath: string) : Result<ProjectCheckResult, string> =
-    ProjectChecker.checkProjectWithPhaseSinkAndObservationPort emit port projectPath
-
-let internal loadWithPhaseSinkAndObservationPortAndFailures emit onFailure port (projectPath: string) : Result<ProjectCheckResult, string> =
-    ProjectChecker.checkProjectWithPhaseSinkAndObservationPortAndFailures emit onFailure port projectPath
+/// Load with phase timing/observation callback support.
+let internal loadWithPhaseSink (emit: string -> unit) (projectPath: string) : Result<ProjectCheckResult, string> =
+    emit "FrontEnd.Resolve"
+    let result = checkProjectWithManifest projectPath
+    emit "FrontEnd.CheckAndSaturate"
+    result

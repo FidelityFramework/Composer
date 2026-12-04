@@ -1,6 +1,8 @@
 namespace Clef.Compiler.Editor
 
+open System
 open Fidelity.Data.JSON
+open Fidelity.PHG.PhgBehavioralStores
 
 /// Zero-based lines and UTF-16 columns, with an exclusive end. No dummy ranges.
 type SourceSpan = {
@@ -24,8 +26,6 @@ type DiagnosticView = {
     IsUnnecessary: bool
 }
 
-/// The current CCS parser returns messages, not structured diagnostic ranges.
-/// Preserve them separately; consumers must not manufacture source locations.
 type ParseFailure = { FilePath: string; Messages: string list }
 
 type NodeView = {
@@ -51,10 +51,46 @@ type HoverView = {
     ObligationIds: string list
 }
 
-/// A compiler-authored obligation and its exact design-time query when ready.
-/// Pending obligations retain missing premises and have no query or query hash.
-/// This record contains no solver verdict; presence is not a proof result. Its
-/// verdict comes only from clef's design-time receipt (`ProofReceipts`).
+/// Design-time solver budget for bounded editor proof queries.
+type DesignTimeBudget = {
+    PerQuery: TimeSpan
+    Total: TimeSpan
+}
+
+/// Typed design-time verdict preserved verbatim over the clefProofs v1 JSON-RPC wire.
+[<RequireQualifiedAccess>]
+type DesignTimeVerdict =
+    | Proved
+    | Refuted
+    | VacuousPremises
+    | ValidWithoutPremises of clauseIndex: int * clause: string
+    | IgnoresParticipants of variables: string list
+    | Pending of blockers: string list
+    | Undecided of stageName: string
+    | SolverUnavailable
+
+type ProofStageReceipt = {
+    Stage: string
+    ObligationId: string
+    ClauseIndex: int option
+    Clause: string option
+    ParticipantVariables: string list
+    Verdict: string
+    Query: string
+}
+
+type ObligationReceipt = {
+    ObligationId: string
+    Verdict: DesignTimeVerdict
+    Reason: string option
+    Participants: string list
+    IgnoredParticipants: string list
+    Premises: ProofStageReceipt list
+    NonVacuity: ProofStageReceipt list
+    Evidence: ProofStageReceipt list
+}
+
+/// A PHG-resident proof obligation and its exact design-time SMT-LIB2 query.
 type ObligationView = {
     Id: string
     NodeId: int
@@ -68,19 +104,12 @@ type ObligationView = {
     SmtLib: string option
     QueryHash: string option
     MissingPremises: string list
-    /// Compiler-authored conditional setup, separate from the negated claim.
     PremisesSmtLib: string option
     Role: string option
-    /// Immutable ledger data, never graph-derived assumptions invented here.
     TrustedBase: JsonValue list
-    /// The compiler's own immutable obligation record: the only input clef's
-    /// design-time discharge accepts. It holds data, not checker state.
-    Obligation: Clef.Compiler.PSGSaturation.SemanticGraph.Types.ObligationInfo
+    Obligation: PhgObligation
 }
 
-/// Only immutable display values leave a check. No compiler union-find cells,
-/// mutable arrays, lazy graph computations, or compiler object references escape.
-/// NodeId is meaningful only together with this snapshot's revision.
 type ProgramInitializerView = {
     Ordinal: int
     Module: NodeView
@@ -109,8 +138,6 @@ type EditorSnapshot = {
     ProjectPath: string
     CompilerIdentity: string
     Sources: SourceFile list
-    /// Exact local source and manifest paths selected by CCS project metadata.
-    /// Includes known missing inputs on a failed check so repair can be watched.
     InputFiles: string list
     Diagnostics: DiagnosticView list
     ParseFailures: ParseFailure list

@@ -133,7 +133,8 @@ type TimingSession(enabled: bool, output: string -> unit, debugOutput: (string -
                     let start = Stopwatch.GetTimestamp()
                     let wall = DateTimeOffset.UtcNow
                     if enabled then
-                        output (sprintf "[%s] [%s:%d] %s..." (wall.ToString("HH:mm:ss.fff")) name nextId description)
+                        let ts = wall.ToString("HH:mm:ss.fff")
+                        output $"[{ts}] [{name}:{nextId}] {description}..."
                     Some (nextId, start, wall))
 
             match startedNow with
@@ -154,7 +155,7 @@ type TimingSession(enabled: bool, output: string -> unit, debugOutput: (string -
                             phases.Add phase
                             active <- active - 1
                             if enabled then
-                                output (sprintf "[%s:%d] Done (%.3fms)" name id phase.ElapsedMs)
+                                output $"[{name}:{id}] Done ({phase.ElapsedMs:F3}ms)"
                             capture |> Option.iter (fun recorder ->
                                 if startThread = endThread then
                                     let endAlloc = GC.GetAllocatedBytesForCurrentThread()
@@ -182,10 +183,10 @@ type TimingSession(enabled: bool, output: string -> unit, debugOutput: (string -
             let ended = completed |> Option.defaultWith Stopwatch.GetTimestamp
             float (ended - started) * 1000.0 / float Stopwatch.Frequency)
 
-let create enabled = TimingSession(enabled, printfn "%s")
+let create enabled = TimingSession(enabled, fun s -> Console.WriteLine(s))
 let silent () = TimingSession(false, ignore)
 
-let createCompilation enabled debugOutput capture = TimingSession(enabled, printfn "%s", debugOutput, capture)
+let createCompilation enabled debugOutput capture = TimingSession(enabled, (fun s -> Console.WriteLine(s)), debugOutput, capture)
 
 let timePhase (session: TimingSession) name description f =
     use _span = session.StartPhase(name, description)
@@ -213,11 +214,15 @@ let writeReport path (session: TimingSession) =
 let printSummary (session: TimingSession) =
     session.Complete()
     if session.Enabled then
-        printfn ""
-        printfn "Compilation timing"
+        Console.WriteLine()
+        Console.WriteLine("Compilation timing")
         for phase in session.Phases do
-            printfn "  %-24s %10.3f ms  %s" phase.Name phase.ElapsedMs phase.Description
+            let namePadded = phase.Name.PadRight(24)
+            let msStr = phase.ElapsedMs.ToString("F3", System.Globalization.CultureInfo.InvariantCulture).PadLeft(10)
+            Console.WriteLine($"  {namePadded} {msStr} ms  {phase.Description}")
         let phaseSum = session.Phases |> List.sumBy _.ElapsedMs
-        printfn "  Wall elapsed             %10.3f ms" session.WallElapsedMs
-        printfn "  Sum of phase spans       %10.3f ms (may overlap)" phaseSum
-        printfn ""
+        let wallStr = session.WallElapsedMs.ToString("F3", System.Globalization.CultureInfo.InvariantCulture).PadLeft(10)
+        let sumStr = phaseSum.ToString("F3", System.Globalization.CultureInfo.InvariantCulture).PadLeft(10)
+        Console.WriteLine($"  Wall elapsed             {wallStr} ms")
+        Console.WriteLine($"  Sum of phase spans       {sumStr} ms (may overlap)")
+        Console.WriteLine()

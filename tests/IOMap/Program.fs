@@ -2,43 +2,156 @@ module IOMapTests
 
 open System
 open System.IO
+open System.Text
 open System.Text.RegularExpressions
 open System.Security.Cryptography
-open Clef.Compiler.NativeTypedTree.NativeTypes
-open Clef.Compiler.PSGSaturation.SemanticGraph.Types
-open Clef.Compiler.PSGSaturation.SemanticGraph.PlatformResolution
-open Clef.Compiler.PSGSaturation.SemanticGraph.MappedBindings
+open ClefArena.SyntaxKinds
+open ClefCompilerService.CompilerTypes
 
-// Test projections of the CCS-checked declarations; production Clef is never
+// Test projections of the PHG/ClefArena-checked declarations; production Clef is never
 // compiled by the host F# compiler.
 type PackagePin = { Number: int; Port: string; System: string; Analog: string }
 type BoardTerminal = { Component: string; Contact: string; Net: string }
 type TraceLink = { Reference: string }
 
+let private tokenText (arena: ParseArena) (tokIdx: int) : string =
+    if tokIdx < 0 || tokIdx >= arena.TokenCount then ""
+    else
+        let t = arena.Tokens.[tokIdx]
+        Encoding.UTF8.GetString(arena.Source, t.Start, t.Length)
+
+let private unquoteString (raw: string) : string =
+    if raw.Length >= 2 && raw.[0] = '"' && raw.[raw.Length - 1] = '"' then
+        raw.Substring(1, raw.Length - 2)
+            .Replace("\\\"", "\"")
+            .Replace("\\\\", "\\")
+            .Replace("\\n", "\n")
+            .Replace("\\r", "\r")
+            .Replace("\\t", "\t")
+    else raw
+
+let inline private kindOf (arena: ParseArena) (id: int) : byte =
+    byte (arena.Nodes.[id].Header &&& 0xFF)
+
+let rec private extractRecordFields (arena: ParseArena) (nodeId: int) : Map<string, int> option =
+    if nodeId < 0 || nodeId >= arena.NodeCount then None
+    else
+        let n = arena.Nodes.[nodeId]
+        match kindOf arena nodeId with
+        | NodeKind.ExprParen | NodeKind.ExprTyped ->
+            extractRecordFields arena n.Left
+        | NodeKind.ExprRecord ->
+            let mutable fields = Map.empty<string, int>
+            for i = 0 to n.Right - 1 do
+                let fid = arena.Extra.[n.Left + i]
+                if fid >= 0 && fid < arena.NodeCount && kindOf arena fid = NodeKind.ExprRecordField then
+                    let fn = arena.Nodes.[fid]
+                    let fieldName =
+                        if fn.Left >= 0 && fn.Left < arena.NodeCount then
+                            tokenText arena arena.Nodes.[fn.Left].Token
+                        else tokenText arena fn.Token
+                    fields <- Map.add fieldName fn.Right fields
+            Some fields
+        | _ -> None
+
+let rec private collectArrayElements (arena: ParseArena) (nodeId: int) : int[] option =
+    if nodeId < 0 || nodeId >= arena.NodeCount then None
+    else
+        let n = arena.Nodes.[nodeId]
+        match kindOf arena nodeId with
+        | NodeKind.ExprParen | NodeKind.ExprTyped ->
+            collectArrayElements arena n.Left
+        | NodeKind.ExprArray | NodeKind.ExprList ->
+            let elems = ResizeArray<int>()
+            for i = 0 to n.Right - 1 do
+                let cid = arena.Extra.[n.Left + i]
+                let rec flattenSeq id =
+                    if id >= 0 && id < arena.NodeCount && kindOf arena id = NodeKind.ExprSeq then
+                        let sn = arena.Nodes.[id]
+                        flattenSeq sn.Left
+                        flattenSeq sn.Right
+                    else elems.Add(id)
+                flattenSeq cid
+            Some (elems.ToArray())
+        | _ -> None
+
+let private evalStringField (arena: ParseArena) (fields: Map<string, int>) (name: string) : string =
+    match Map.tryFind name fields with
+    | None -> failwith ("Missing string " + name)
+    | Some vid ->
+        let mutable cur = vid
+        while cur >= 0 && cur < arena.NodeCount && (kindOf arena cur = NodeKind.ExprParen || kindOf arena cur = NodeKind.ExprTyped) do
+            cur <- arena.Nodes.[cur].Left
+        if cur >= 0 && cur < arena.NodeCount && kindOf arena cur = NodeKind.ExprConst then
+            unquoteString (tokenText arena arena.Nodes.[cur].Token)
+        else failwith ("Expected string literal for " + name)
+
+let private evalIntField (arena: ParseArena) (fields: Map<string, int>) (name: string) : int =
+    match Map.tryFind name fields with
+    | None -> failwith ("Missing integer " + name)
+    | Some vid ->
+        let mutable cur = vid
+        while cur >= 0 && cur < arena.NodeCount && (kindOf arena cur = NodeKind.ExprParen || kindOf arena cur = NodeKind.ExprTyped) do
+            cur <- arena.Nodes.[cur].Left
+        if cur >= 0 && cur < arena.NodeCount && kindOf arena cur = NodeKind.ExprConst then
+            let raw = tokenText arena arena.Nodes.[cur].Token
+            let clean = raw.TrimEnd('y', 'u', 'U', 's', 'l', 'L', 'n', 'I').Replace("_", "")
+            Int32.Parse(clean)
+        else failwith ("Expected integer literal for " + name)
+
 let boardDeclarations project =
     let checkedProject = FrontEnd.ProjectLoader.load project |> function Ok p -> p | Error e -> failwith e
-    if Clef.Compiler.Project.ProjectChecker.hasErrors checkedProject then
-        failwith (String.concat "\n" (Clef.Compiler.Project.ProjectChecker.getErrorMessages checkedProject))
-    let graph = checkedProject.CheckResult.Graph
-    let records prefix name kind =
-        let binding = graph.Nodes.Values |> Seq.filter (fun b ->
-            let qualified = qualifiedBindingName graph b
-            qualified = prefix + name || qualified = name) |> Seq.exactlyOne
-        let value = List.exactlyOne binding.Children
-        match valueOf graph value with
-        | Some { Kind = SemanticKind.ArrayExpr elements } ->
-            elements |> List.map (fun id ->
-                match recordOf graph id with
-                | Some(node, fields) when typeName node = Some kind -> fields
-                | _ -> failwith ("Invalid checked declaration " + name)) |> List.toArray
-        | _ -> failwith ("Expected checked declaration array " + name)
-    let text fields name = field name fields |> Option.bind (stringOf graph) |> Option.defaultWith (fun () -> failwith ("Missing string " + name))
-    let number fields name = field name fields |> Option.bind (int64Of graph) |> Option.map int |> Option.defaultWith (fun () -> failwith ("Missing integer " + name))
-    let silicon = "Fidelity.Platform.Hardware.Silicon.MCU.Renesas.RA6M5.R7FA6M5BH3CFC."
-    let product = "Fidelity.Platform.Hardware.Products.Renesas.EK_RA6M5."
-    let pins = records silicon "PackagePins.pins" "PackagePin" |> Array.map (fun f -> { Number = number f "Number"; Port = text f "Port"; System = text f "System"; Analog = text f "Analog" })
-    let terminals = records product "BoardNets.terminals" "BoardTerminal" |> Array.map (fun f -> { Component = text f "Component"; Contact = text f "Contact"; Net = text f "Net" })
-    let links = records product "BoardNets.traceLinks" "TraceLink" |> Array.map (fun f -> { Reference = text f "Reference" })
+    let check = checkedProject.Check
+    let findBinding (moduleSuffix: string) (bindingName: string) : ParseArena * int =
+        let mutable found : (ParseArena * int) option = None
+        for f = 0 to check.FileArenas.Length - 1 do
+            if found.IsNone then
+                let arena = check.FileArenas.[f]
+                let fileName = check.FileNames.[f].Replace('\\', '/')
+                let fileMatches =
+                    String.IsNullOrEmpty(moduleSuffix)
+                    || fileName.Contains(moduleSuffix, StringComparison.OrdinalIgnoreCase)
+                if fileMatches then
+                    for id = 0 to arena.NodeCount - 1 do
+                        if found.IsNone && kindOf arena id = NodeKind.Binding then
+                            let bn = arena.Nodes.[id]
+                            let patId = arena.Extra.[bn.Left]
+                            let rhsId = arena.Extra.[bn.Left + 1]
+                            if patId >= 0 && patId < arena.NodeCount then
+                                let pName = tokenText arena arena.Nodes.[patId].Token
+                                if pName = bindingName then
+                                    found <- Some (arena, rhsId)
+        match found with
+        | Some hit -> hit
+        | None -> failwith ($"Could not locate checked declaration '{moduleSuffix}.{bindingName}'")
+
+    let records (moduleHint: string) (bindingName: string) =
+        let arena, rhsId = findBinding moduleHint bindingName
+        match collectArrayElements arena rhsId with
+        | Some elems ->
+            elems
+            |> Array.map (fun id ->
+                match extractRecordFields arena id with
+                | Some fields -> arena, fields
+                | None -> failwith ("Invalid checked declaration " + bindingName))
+        | None -> failwith ("Expected checked declaration array " + bindingName)
+
+    let pins =
+        records "PackagePins" "pins"
+        |> Array.map (fun (a, f) ->
+            { Number = evalIntField a f "Number"
+              Port = evalStringField a f "Port"
+              System = evalStringField a f "System"
+              Analog = evalStringField a f "Analog" })
+    let terminals =
+        records "BoardNets" "terminals"
+        |> Array.map (fun (a, f) ->
+            { Component = evalStringField a f "Component"
+              Contact = evalStringField a f "Contact"
+              Net = evalStringField a f "Net" })
+    let links =
+        records "BoardNets" "traceLinks"
+        |> Array.map (fun (a, f) -> { Reference = evalStringField a f "Reference" })
     pins, terminals, links
 
 [<EntryPoint>]

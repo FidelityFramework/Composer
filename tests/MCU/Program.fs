@@ -10,8 +10,8 @@ let main args =
     let good res = Result.defaultWith failwith res
     let project = Path.GetFullPath args.[0]
     let checkedProject = FrontEnd.ProjectLoader.load project |> function Ok p -> p | Error e -> failwith e
-    let target = Target.resolve project checkedProject.CheckResult.Graph |> good
-    let elfPath = Path.Combine(checkedProject.Options.ProjectDirectory, "targets", checkedProject.Options.OutputName.Value)
+    let target = Target.resolve project checkedProject.Platform |> good
+    let elfPath = Path.Combine(checkedProject.Manifest.ProjectDirectory, "targets", checkedProject.Manifest.OutputName)
     let elf, image = File.ReadAllBytes elfPath, File.ReadAllBytes(Path.ChangeExtension(elfPath, "bin"))
     let table = File.ReadAllText(Path.ChangeExtension(elfPath, "symbols.txt")) |> Image.symbols |> good
     let mutable passed = 0
@@ -66,7 +66,7 @@ let main args =
             SolverObserver = Core.Observation.emptyObserver ()
             OutputPath = output; IntermediatesDir = None
             TargetTripleOverride = Some "thumbv8m.main-none-eabi"; TargetPointerBits = Some 32; TargetCpu = Some "cortex-m33"
-            PlatformOS = None; RuntimeModel = Some Clef.Compiler.NativeTypedTree.NativeTypes.RuntimeModel.Bare
+            PlatformOS = None; RuntimeModel = Some Core.Types.Dialects.RuntimeModel.Embedded
             DeploymentMode = Core.Types.Dialects.DeploymentMode.Embedded; EmitIntermediateOnly = false
             ExternLibraries = Set.empty; NativeLink = Core.Types.Pipeline.NativeLinkOptions.Empty
             EmbeddedTarget = Some target; XtensaTarget = None; Deploy = false

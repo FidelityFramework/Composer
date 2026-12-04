@@ -7,63 +7,59 @@
 /// Mismatches surface as Result.Error diagnostics BEFORE the user runs
 /// synthesis tooling (Vivado, Yosys, etc.) where errors are harder to trace.
 ///
-/// Uses XParsec char parsers for extraction — same combinator framework
-/// that powers the rest of the compiler pipeline.
+/// Uses zero-dependency Span/index scanning (XParsec retired).
 module BackEnd.ArtifactVerification
 
+open System
 open System.IO
-open XParsec
-open XParsec.Parsers
-open XParsec.CharParsers
-
-// Type alias for readability
-type private R = Reader<char, unit, ReadableString, ReadableStringSlice>
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Parser primitives
+// Zero-dependency character scanning primitives
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Verilog identifier: [a-zA-Z_][a-zA-Z0-9_]*
-let private pIdent (reader: R) =
-    many1Chars2
-        (satisfyL (fun c -> System.Char.IsLetter c || c = '_') "identifier start")
-        (satisfyL (fun c -> System.Char.IsLetterOrDigit c || c = '_') "identifier char")
-        reader
+let inline private isIdentStart (c: char) = Char.IsLetter c || c = '_'
+let inline private isIdentChar (c: char) = Char.IsLetterOrDigit c || c = '_'
 
-/// Parse a port direction keyword (input | output | inout)
-let private pDirection (reader: R) =
-    let pos = reader.Position
-    match pIdent reader with
-    | Ok { Parsed = "input" }  -> preturn "input" reader
-    | Ok { Parsed = "output" } -> preturn "output" reader
-    | Ok { Parsed = "inout" }  -> preturn "inout" reader
+let private skipSpaces (text: string) (pos: byref<int>) =
+    while pos < text.Length && Char.IsWhiteSpace text.[pos] do
+        pos <- pos + 1
+
+let private tryReadIdent (text: string) (pos: byref<int>) : string option =
+    if pos < text.Length && isIdentStart text.[pos] then
+        let start = pos
+        pos <- pos + 1
+        while pos < text.Length && isIdentChar text.[pos] do
+            pos <- pos + 1
+        Some (text.Substring(start, pos - start))
+    else
+        None
+
+let private trySkipDirection (text: string) (pos: byref<int>) : bool =
+    let saved = pos
+    match tryReadIdent text &pos with
+    | Some ("input" | "output" | "inout") -> true
     | _ ->
-        reader.Position <- pos
-        fail (Message "expected port direction") reader
+        pos <- saved
+        false
 
-/// Skip a bit-width specifier like [7:0] or [63:0]
-let private skipWidth (reader: R) =
-    match reader.Peek() with
-    | ValueSome '[' ->
+let private skipWidth (text: string) (pos: byref<int>) =
+    if pos < text.Length && text.[pos] = '[' then
         let mutable depth = 0
         let mutable cont = true
-        while cont && not reader.AtEnd do
-            match reader.Peek() with
-            | ValueSome '[' -> depth <- depth + 1; reader.Skip()
-            | ValueSome ']' -> depth <- depth - 1; reader.Skip(); if depth = 0 then cont <- false
-            | ValueSome _ -> reader.Skip()
-            | ValueNone -> cont <- false
-        preturn () reader
-    | _ -> preturn () reader
+        while cont && pos < text.Length do
+            match text.[pos] with
+            | '[' -> depth <- depth + 1; pos <- pos + 1
+            | ']' ->
+                depth <- depth - 1
+                pos <- pos + 1
+                if depth = 0 then cont <- false
+            | _ -> pos <- pos + 1
 
-/// Skip to end of current line (past comma, comments), consuming the newline
-let private skipToNewline (reader: R) =
-    let mutable cont = true
-    while cont && not reader.AtEnd do
-        match reader.Peek() with
-        | ValueSome '\n' -> reader.Skip(); cont <- false
-        | ValueSome _ -> reader.Skip()
-        | ValueNone -> cont <- false
+let private skipToNewline (text: string) (pos: byref<int>) =
+    while pos < text.Length && text.[pos] <> '\n' do
+        pos <- pos + 1
+    if pos < text.Length && text.[pos] = '\n' then
+        pos <- pos + 1
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SV module name extraction
@@ -72,27 +68,20 @@ let private skipToNewline (reader: R) =
 /// Find all "module <Name>(" declarations in SV text; the last is the top-level.
 /// CIRCT emits modules bottom-up: leaf modules first, top-level last.
 let findTopModuleName (svText: string) : Result<string, string> =
-    let reader = Reader.ofString svText ()
+    let mutable pos = 0
     let mutable lastModule = None
 
-    while not reader.AtEnd do
-        let pos = reader.Position
-        // Try to match "module " at current position
-        match pstring "module " reader with
-        | Ok _ ->
-            let _ = spaces reader
-            match pIdent reader with
-            | Ok { Parsed = name } ->
-                // Verify it's followed by "(" (port list)
-                let _ = spaces reader
-                match reader.Peek() with
-                | ValueSome '(' -> lastModule <- Some name
-                | _ -> ()
-            | Error _ -> ()
-        | Error _ ->
-            reader.Position <- pos
-        // Advance past remainder of current line
-        skipToNewline reader
+    while pos < svText.Length do
+        if pos + 7 <= svText.Length && String.CompareOrdinal(svText, pos, "module ", 0, 7) = 0 then
+            let mutable scan = pos + 7
+            skipSpaces svText &scan
+            match tryReadIdent svText &scan with
+            | Some name ->
+                skipSpaces svText &scan
+                if scan < svText.Length && svText.[scan] = '(' then
+                    lastModule <- Some name
+            | None -> ()
+        skipToNewline svText &pos
 
     match lastModule with
     | Some name -> Ok name
@@ -103,49 +92,31 @@ let findTopModuleName (svText: string) : Result<string, string> =
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Extract port names from a CIRCT-generated SystemVerilog module declaration.
-/// Format:
-///   module Name(
-///     input  portA,   // comment
-///            portB,   // comment
-///     output portC    // comment
-///   );
 let extractSVModulePorts (svText: string) (moduleName: string) : Result<Set<string>, string> =
     let modulePrefix = sprintf "module %s(" moduleName
-    match svText.IndexOf(modulePrefix) with
+    match svText.IndexOf(modulePrefix, StringComparison.Ordinal) with
     | -1 -> Error (sprintf "Module '%s' not found in SystemVerilog output" moduleName)
     | startIdx ->
         let afterOpen = startIdx + modulePrefix.Length
-        match svText.IndexOf(");", afterOpen) with
+        match svText.IndexOf(");", afterOpen, StringComparison.Ordinal) with
         | -1 -> Error (sprintf "Module '%s' port list not terminated with );" moduleName)
         | closeIdx ->
             let portListText = svText.Substring(afterOpen, closeIdx - afterOpen)
-            let reader = Reader.ofString portListText ()
+            let mutable pos = 0
             let ports = ResizeArray<string>()
 
-            while not reader.AtEnd do
-                let _ = spaces reader
-                if not reader.AtEnd then
-                    // Try direction keyword
-                    let pos = reader.Position
-                    match pDirection reader with
-                    | Ok _ -> let _ = spaces reader in ()
-                    | Error _ -> reader.Position <- pos
-
-                    // Skip optional width specifier
-                    let _ = skipWidth reader
-                    let _ = spaces reader
-
-                    // Extract port name
-                    if not reader.AtEnd then
-                        let pos2 = reader.Position
-                        match pIdent reader with
-                        | Ok { Parsed = name } -> ports.Add(name)
-                        | Error _ ->
-                            reader.Position <- pos2
-                            if not reader.AtEnd then reader.Skip()
-
-                    // Skip remainder of line
-                    skipToNewline reader
+            while pos < portListText.Length do
+                skipSpaces portListText &pos
+                if pos < portListText.Length then
+                    if trySkipDirection portListText &pos then
+                        skipSpaces portListText &pos
+                    skipWidth portListText &pos
+                    skipSpaces portListText &pos
+                    if pos < portListText.Length then
+                        match tryReadIdent portListText &pos with
+                        | Some name -> ports.Add(name)
+                        | None -> pos <- pos + 1
+                    skipToNewline portListText &pos
 
             if ports.Count = 0 then
                 Error (sprintf "No ports found in module '%s' declaration" moduleName)
@@ -156,40 +127,32 @@ let extractSVModulePorts (svText: string) (moduleName: string) : Result<Set<stri
 // XDC port extraction
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Parse the "{identifier}" operand that follows a get_ports keyword
-let private pGetPortsOperand (reader: R) =
-    let _ = spaces reader
-    match pchar '{' reader with
-    | Ok _ ->
-        match pIdent reader with
-        | Ok { Parsed = name } ->
-            match pchar '}' reader with
-            | Ok _ -> preturn name reader
-            | Error e -> Error e
-        | Error e -> Error e
-    | Error e -> Error e
-
 /// Extract all port names from constraint file via [get_ports {name}].
 /// Text that is not a get_ports clause is skipped; a get_ports clause whose
 /// operand is not {identifier} is an error, never a silently dropped constraint.
 let extractConstraintPorts (constraintText: string) : Result<Set<string>, string> =
-    let reader = Reader.ofString constraintText ()
     let ports = ResizeArray<string>()
+    let mutable pos = 0
     let mutable failure = None
 
-    while failure.IsNone && not reader.AtEnd do
-        let pos = reader.Position
-        match pstring "get_ports" reader with
-        | Ok _ ->
-            match pGetPortsOperand reader with
-            | Ok { Parsed = name } ->
-                if not (ports.Contains(name)) then
-                    ports.Add(name)
-            | Error _ ->
-                failure <- Some (sprintf "backend (FPGA artifact verification) cannot read the get_ports clause at character %d of the constraints: expected get_ports {identifier}" pos.Index)
-        | Error _ ->
-            reader.Position <- pos
-            if not reader.AtEnd then reader.Skip()
+    while failure.IsNone && pos < constraintText.Length do
+        if pos + 9 <= constraintText.Length && String.CompareOrdinal(constraintText, pos, "get_ports", 0, 9) = 0 then
+            let clausePos = pos
+            pos <- pos + 9
+            skipSpaces constraintText &pos
+            if pos < constraintText.Length && constraintText.[pos] = '{' then
+                pos <- pos + 1
+                match tryReadIdent constraintText &pos with
+                | Some name when pos < constraintText.Length && constraintText.[pos] = '}' ->
+                    pos <- pos + 1
+                    if not (ports.Contains(name)) then
+                        ports.Add(name)
+                | _ ->
+                    failure <- Some (sprintf "backend (FPGA artifact verification) cannot read the get_ports clause at character %d of the constraints: expected get_ports {identifier}" clausePos)
+            else
+                failure <- Some (sprintf "backend (FPGA artifact verification) cannot read the get_ports clause at character %d of the constraints: expected get_ports {identifier}" clausePos)
+        else
+            pos <- pos + 1
 
     match failure with
     | Some reason -> Error reason
@@ -212,13 +175,7 @@ let verifyArtifacts (svPath: string) (xdcPath: string) : Result<string, string> 
         |> Result.bind (fun svPorts ->
           extractConstraintPorts xdcText
           |> Result.bind (fun xdcPorts ->
-
-            // Ports in XDC but not in SV — constraint references a non-existent port
             let xdcOnly = Set.difference xdcPorts svPorts
-
-            // Ports in SV but not in XDC. No port is exempt by name: a top-level
-            // reset the pin mapping did not constrain is an unconnected input,
-            // which is exactly what this check exists to report.
             let svOnly = Set.difference svPorts xdcPorts
 
             if Set.isEmpty xdcOnly && Set.isEmpty svOnly then

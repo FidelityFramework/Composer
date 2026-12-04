@@ -142,28 +142,26 @@ module private Wire =
 /// verdict, its reason, per-clause non-vacuity, premise and evidence stages and
 /// participants. Only `state` classifies that verdict for display.
 module internal ProofView =
-    module Discharge = Clef.Compiler.Nanopass.ObligationDischarge
-
-    let stage (row: Discharge.ProofStageReceipt) =
+    let stage (row: ProofStageReceipt) =
         J.object [ "stage", J.text row.Stage; "obligationId", J.text row.ObligationId
                    "clauseIndex", J.optional J.integer row.ClauseIndex; "clause", J.optional J.text row.Clause
                    "participantVariables", J.list J.text row.ParticipantVariables
                    "verdict", J.text row.Verdict; "query", J.text row.Query ]
 
-    let verdict (value: Discharge.DesignTimeVerdict) =
+    let verdict (value: DesignTimeVerdict) =
         match value with
-        | Discharge.DesignTimeVerdict.Proved -> J.object [ "case", J.text "Proved" ]
-        | Discharge.DesignTimeVerdict.Refuted -> J.object [ "case", J.text "Refuted" ]
-        | Discharge.DesignTimeVerdict.VacuousPremises -> J.object [ "case", J.text "VacuousPremises" ]
-        | Discharge.DesignTimeVerdict.ValidWithoutPremises(clauseIndex, clause) ->
+        | DesignTimeVerdict.Proved -> J.object [ "case", J.text "Proved" ]
+        | DesignTimeVerdict.Refuted -> J.object [ "case", J.text "Refuted" ]
+        | DesignTimeVerdict.VacuousPremises -> J.object [ "case", J.text "VacuousPremises" ]
+        | DesignTimeVerdict.ValidWithoutPremises(clauseIndex, clause) ->
             J.object [ "case", J.text "ValidWithoutPremises"; "clauseIndex", J.integer clauseIndex; "clause", J.text clause ]
-        | Discharge.DesignTimeVerdict.IgnoresParticipants variables ->
+        | DesignTimeVerdict.IgnoresParticipants variables ->
             J.object [ "case", J.text "IgnoresParticipants"; "variables", J.list J.text variables ]
-        | Discharge.DesignTimeVerdict.Pending blockers ->
+        | DesignTimeVerdict.Pending blockers ->
             J.object [ "case", J.text "Pending"; "blockers", J.list J.text blockers ]
-        | Discharge.DesignTimeVerdict.Undecided stageName ->
+        | DesignTimeVerdict.Undecided stageName ->
             J.object [ "case", J.text "Undecided"; "stage", J.text stageName ]
-        | Discharge.DesignTimeVerdict.SolverUnavailable -> J.object [ "case", J.text "SolverUnavailable" ]
+        | DesignTimeVerdict.SolverUnavailable -> J.object [ "case", J.text "SolverUnavailable" ]
 
     let diagnostic (obligation: ObligationView) (result: ProofResult) =
         let severity =
@@ -272,21 +270,8 @@ type Server(rpc: JsonRpc, configuredProject: string) =
         | Some value ->
             let closeOutcome =
                 try
-                    match value.CloseAsync().GetAwaiter().GetResult() with
-                    | Ok () -> Ok ()
-                    | Error error ->
-                        let detail =
-                            match error with
-                            | Clef.Compiler.Project.ProjectWorkspaceError.Closed -> "Closed"
-                            | Clef.Compiler.Project.ProjectWorkspaceError.Superseded -> "Superseded"
-                            | Clef.Compiler.Project.ProjectWorkspaceError.Released -> "Released"
-                            | Clef.Compiler.Project.ProjectWorkspaceError.InvalidRevision -> "InvalidRevision"
-                            | Clef.Compiler.Project.ProjectWorkspaceError.ConflictingInputs -> "ConflictingInputs"
-                            | Clef.Compiler.Project.ProjectWorkspaceError.Busy -> "Busy"
-                            | Clef.Compiler.Project.ProjectWorkspaceError.LifetimeLimitReached -> "LifetimeLimitReached"
-                            | Clef.Compiler.Project.ProjectWorkspaceError.CheckFailed reason -> sprintf "CheckFailed \"%s\"" reason
-                            | Clef.Compiler.Project.ProjectWorkspaceError.HostFailed reason -> sprintf "HostFailed \"%s\"" reason
-                        Error (sprintf "Editor close failed: %s" detail)
+                    value.CloseAsync().GetAwaiter().GetResult()
+                    Ok ()
                 with error -> Error error.Message
             // Close has joined the checker, so withdrawn consumers cannot add
             // another diagnostic after this final drain. A closed transport
