@@ -164,12 +164,19 @@ let realizeTargetRuntimeLlvmText (ir: string) (triple: string) (mode: Deployment
     let mutable needsPuts = false
     let mutable needsFree = false
     let mutable needsMalloc64 = false
+    let nullFnNames = System.Collections.Generic.List<string>()
     for line in lines do
         if willDefineStdout && line.Contains("declare ") && line.Contains("@__phg_write_stdout(") then ()
         elif willDefineStdin && line.Contains("declare ") && line.Contains("@__phg_read_stdin(") then ()
         elif willDefineTimeNow && line.Contains("declare ") && line.Contains("@__phg_time_now_ms(") then ()
         elif willDefineTimeUtc && line.Contains("declare ") && line.Contains("@__phg_time_utc_offset_sec(") then ()
         elif willDefineNanosleep && line.Contains("declare ") && line.Contains("@__phg_sys_nanosleep(") then ()
+        elif line.Contains("declare ptr @__phg_null_fn_") && line.Trim().EndsWith("()") then
+            let tr = line.Trim()
+            let atIdx = tr.IndexOf("@__phg_null_fn_", StringComparison.Ordinal)
+            let parenIdx = tr.IndexOf('(', atIdx)
+            if atIdx >= 0 && parenIdx > atIdx then
+                nullFnNames.Add(tr.Substring(atIdx, parenIdx - atIdx))
         elif (isWindows || mode = DeploymentMode.Freestanding) && line.Trim() = "declare void @abort()" then
             needsAbort <- true
         elif (isWindows || mode = DeploymentMode.Freestanding) && (line.Trim() = "declare void @puts(ptr)" || line.Trim() = "declare i32 @puts(ptr)") then
@@ -180,6 +187,9 @@ let realizeTargetRuntimeLlvmText (ir: string) (triple: string) (mode: Deployment
             needsMalloc64 <- true
         else
             sb.Append(line).Append('\n') |> ignore
+
+    for nf in nullFnNames do
+        sb.Append("define ptr ").Append(nf).AppendLine("() { ret ptr null }") |> ignore
 
     if needsAbort then
         sb.AppendLine("define void @abort() { unreachable }") |> ignore
