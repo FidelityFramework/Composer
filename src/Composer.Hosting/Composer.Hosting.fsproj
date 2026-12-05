@@ -7,8 +7,6 @@
   <ItemGroup>
     <InternalsVisibleTo Include="Alex.Tests" />
     <InternalsVisibleTo Include="Composer" />
-    <InternalsVisibleTo Include="CCS.Editor" />
-    <InternalsVisibleTo Include="CCS.Editor.Tests" />
     <PackageReference Include="FSharp.Core" Version="10.1.404" />
     <Compile Include="../Shared/ProcessLifetime.fs" Link="ProcessLifetime.fs" />
     <Compile Include="HostPlatform.fs" />
