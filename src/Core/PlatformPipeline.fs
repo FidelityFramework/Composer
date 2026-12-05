@@ -17,3 +17,4 @@ let resolveBackEnd (targetPlatform: TargetPlatform) : BackEnd =
     | CPU | TargetPlatform.Library -> BackEnd.LLVM.Pipeline.backend
     | GPU -> BackEnd.GPU.Pipeline.backend
     | NPU -> BackEnd.AIE.Pipeline.backend
+    | JSIR -> BackEnd.JSIR.Pipeline.backend

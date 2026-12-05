@@ -207,6 +207,7 @@ let compileProjectWithSession (session: WarmCompilationSession option) (retainSo
                 | Verilog p -> Console.WriteLine($"Built Verilog: {p}")
                 | Xclbin (x, i) -> Console.WriteLine($"Built AIE xclbin: {x} ({i})")
                 | GpuCodeObject p -> Console.WriteLine($"Built GPU code object: {p}")
+                | JavaScriptModule p -> Console.WriteLine($"Built JSIR module: {p}")
                 | IntermediateOnly fmt -> Console.WriteLine($"Completed intermediate emission: {fmt}")
             0
         | Error reason ->

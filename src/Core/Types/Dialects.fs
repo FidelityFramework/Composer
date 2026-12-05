@@ -13,6 +13,7 @@ type TargetPlatform =
     | GPU           // Graphics/compute processor -> GPU backend
     | MCU           // Microcontroller -> MCU / LLVM backend
     | NPU           // Neural processing unit -> AIE backend
+    | JSIR          // Managed JavaScript substrate -> JSIR backend
     | Library       // Pure library — substrate-neutral, no hardware affinity
 
 /// Deployment mode — backend-internal concern from fidproj configuration.

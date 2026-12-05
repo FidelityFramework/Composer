@@ -30,6 +30,7 @@ type BackEndArtifact =
     | Verilog of path: string
     | Xclbin of xclbinPath: string * instsPath: string
     | GpuCodeObject of path: string
+    | JavaScriptModule of path: string
     | IntermediateOnly of format: string
 
 /// The two accepted address-table Cortex-M image contracts.

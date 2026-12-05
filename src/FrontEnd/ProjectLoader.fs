@@ -13,6 +13,7 @@ let targetPlatformOf (substrate: ClefCompilerService.CompilerTypes.TargetSubstra
     | ClefCompilerService.CompilerTypes.TargetSubstrate.Gpu -> TargetPlatform.GPU
     | ClefCompilerService.CompilerTypes.TargetSubstrate.Npu -> TargetPlatform.NPU
     | ClefCompilerService.CompilerTypes.TargetSubstrate.Mcu -> TargetPlatform.MCU
+    | ClefCompilerService.CompilerTypes.TargetSubstrate.Jsir -> TargetPlatform.JSIR
     | ClefCompilerService.CompilerTypes.TargetSubstrate.Library -> TargetPlatform.Library
 
 let deploymentModeOf (outputKind: string) : DeploymentMode =

@@ -90,6 +90,9 @@
       <Compile Include="BackEnd/GPU/Lowering.fs" />
       <Compile Include="BackEnd/GPU/Pipeline.fs" />
 
+      <!-- BackEnd - JSIR -->
+      <Compile Include="BackEnd/JSIR/Pipeline.fs" />
+
       <!-- BackEnd - Artifact Verification (closed-loop HDL/constraint consistency) -->
       <Compile Include="BackEnd/ArtifactVerification.fs" />
 
