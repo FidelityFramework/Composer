@@ -320,8 +320,12 @@ let verifySourceWithOwner
         |> Result.bind (fun (tool, verdicts, fromCache, stdout, stderr) ->
             writeArtifact artifactsDir "06b_cvc5_verdicts.txt" stdout
             let sn = rev.SyntaxNodeCount
+            let words = Bitset.wordCount (max 1 sn)
             let obMask = Array.zeroCreate<uint64> (Bitset.wordCount (max 1 obs.Count))
-            let siteMask = Array.zeroCreate<uint64> (Bitset.wordCount (max 1 sn))
+            let siteMask = Array.zeroCreate<uint64> words
+            let divMask = Array.zeroCreate<uint64> words
+            let arrMask = Array.zeroCreate<uint64> words
+            let rngMask = Array.zeroCreate<uint64> words
             let mutable unsatCnt, satCnt, unkCnt = 0, 0, 0
             let outcomes = ResizeArray<ProofOutcome>()
             let count = min emittedIndices.Count verdicts.Length
@@ -335,12 +339,17 @@ let verifySourceWithOwner
                 outcomes.Add({ Anchor = ob.AnchorName; Source = PhgObligationKind.name ob.Kind; Verdict = v
                                Tier = tierLabel; Logic = logicLabel; PremiseSha256 = pHash })
                 match v with
-                | "unsat" ->
+                | "unsat" when isDecidableModeledObligation ob.Kind ->
                     unsatCnt <- unsatCnt + 1
                     obs.SetStatus(obIdx, PhgObligationStatus.DischargedBySolver)
                     Bitset.set obMask obIdx
                     if ob.SiteNodeId >= 0 && ob.SiteNodeId < sn then
                         Bitset.set siteMask ob.SiteNodeId
+                        match ob.Kind with
+                        | PhgObligationKind.DivisorNonZero   -> Bitset.set divMask ob.SiteNodeId
+                        | PhgObligationKind.ArrayIndexBounds -> Bitset.set arrMask ob.SiteNodeId
+                        | PhgObligationKind.RangeBounds      -> Bitset.set rngMask ob.SiteNodeId
+                        | _ -> ()
                 | "sat" ->
                     // Symbolic runtime check cannot be elided statically: retain PendingSolver so runtime `cf.assert` remains!
                     satCnt <- satCnt + 1
@@ -350,6 +359,9 @@ let verifySourceWithOwner
             let elision : SmtElisionResult =
                 { DischargedObligationMask = obMask
                   DischargedSiteMask = siteMask
+                  DivisorSiteMask = divMask
+                  ArrayBoundsSiteMask = arrMask
+                  RangeSiteMask = rngMask
                   Stats =
                       { Submitted = count
                         ProvedUnsat = unsatCnt

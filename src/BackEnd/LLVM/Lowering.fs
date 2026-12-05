@@ -224,20 +224,43 @@ let realizeTargetRuntimeLlvmText (ir: string) (triple: string) (mode: Deployment
             sb.AppendLine("define i32 @puts(ptr %s) { ret i32 0 }") |> ignore
         else
             sb.AppendLine("define void @puts(ptr %s) { ret void }") |> ignore
-    if needsFree then
+    if needsFree && not (isWindows && needsMalloc64) then
         sb.AppendLine("define void @free(ptr %p) { ret void }") |> ignore
     if needsMalloc64 then
-        sb.AppendLine("@__phg_bump_buf = internal global [262144 x i8] zeroinitializer, align 16") |> ignore
-        sb.AppendLine("@__phg_bump_pos = internal global i64 0, align 8") |> ignore
-        sb.AppendLine("define ptr @malloc(i64 %n) {") |> ignore
-        sb.AppendLine("  %cur = load i64, ptr @__phg_bump_pos") |> ignore
-        sb.AppendLine("  %n7 = add i64 %n, 7") |> ignore
-        sb.AppendLine("  %aligned = and i64 %n7, -8") |> ignore
-        sb.AppendLine("  %next = add i64 %cur, %aligned") |> ignore
-        sb.AppendLine("  store i64 %next, ptr @__phg_bump_pos") |> ignore
-        sb.AppendLine("  %ptr = getelementptr inbounds [262144 x i8], ptr @__phg_bump_buf, i64 0, i64 %cur") |> ignore
-        sb.AppendLine("  ret ptr %ptr") |> ignore
-        sb.AppendLine("}") |> ignore
+        if isWindows then
+            sb.AppendLine("declare ptr @GetProcessHeap()") |> ignore
+            sb.AppendLine("declare ptr @HeapAlloc(ptr, i32, i64)") |> ignore
+            sb.AppendLine("define ptr @malloc(i64 %n) {") |> ignore
+            sb.AppendLine("  %h = call ptr @GetProcessHeap()") |> ignore
+            sb.AppendLine("  %isZero = icmp eq i64 %n, 0") |> ignore
+            sb.AppendLine("  %sz = select i1 %isZero, i64 8, i64 %n") |> ignore
+            sb.AppendLine("  %p = call ptr @HeapAlloc(ptr %h, i32 8, i64 %sz)") |> ignore
+            sb.AppendLine("  ret ptr %p") |> ignore
+            sb.AppendLine("}") |> ignore
+            if needsFree then
+                sb.AppendLine("declare i32 @HeapFree(ptr, i32, ptr)") |> ignore
+                sb.AppendLine("define void @free(ptr %p) {") |> ignore
+                sb.AppendLine("  %isNull = icmp eq ptr %p, null") |> ignore
+                sb.AppendLine("  br i1 %isNull, label %done, label %do_free") |> ignore
+                sb.AppendLine("do_free:") |> ignore
+                sb.AppendLine("  %h = call ptr @GetProcessHeap()") |> ignore
+                sb.AppendLine("  %ok = call i32 @HeapFree(ptr %h, i32 0, ptr %p)") |> ignore
+                sb.AppendLine("  br label %done") |> ignore
+                sb.AppendLine("done:") |> ignore
+                sb.AppendLine("  ret void") |> ignore
+                sb.AppendLine("}") |> ignore
+        else
+            sb.AppendLine("@__phg_bump_buf = internal global [262144 x i8] zeroinitializer, align 16") |> ignore
+            sb.AppendLine("@__phg_bump_pos = internal global i64 0, align 8") |> ignore
+            sb.AppendLine("define ptr @malloc(i64 %n) {") |> ignore
+            sb.AppendLine("  %cur = load i64, ptr @__phg_bump_pos") |> ignore
+            sb.AppendLine("  %n7 = add i64 %n, 7") |> ignore
+            sb.AppendLine("  %aligned = and i64 %n7, -8") |> ignore
+            sb.AppendLine("  %next = add i64 %cur, %aligned") |> ignore
+            sb.AppendLine("  store i64 %next, ptr @__phg_bump_pos") |> ignore
+            sb.AppendLine("  %ptr = getelementptr inbounds [262144 x i8], ptr @__phg_bump_buf, i64 0, i64 %cur") |> ignore
+            sb.AppendLine("  ret ptr %ptr") |> ignore
+            sb.AppendLine("}") |> ignore
 
     if isWindows then
         if not (ir.Contains("@_fltused")) then

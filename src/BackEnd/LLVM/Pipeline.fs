@@ -163,7 +163,11 @@ let private implementation : BackEnd = {
                                 timePhase ctx.Timing "BackEnd.Link" "Linking provisional native binary" (fun () ->
                                     observeBitcode (llPathOpt |> Option.defaultValue "in-memory:llvm-ir")
                                     |> Result.bind (fun () ->
-                                        Codegen.compileWindowsZeroCrtExeFromIr ctx.NativeTools realizedIr provisional witnessed.UsesStdout)))
+                                        let needsWinKernel32 =
+                                            witnessed.UsesStdout
+                                            || realizedIr.Contains("@GetProcessHeap", StringComparison.Ordinal)
+                                            || realizedIr.Contains("@GetStdHandle", StringComparison.Ordinal)
+                                        Codegen.compileWindowsZeroCrtExeFromIr ctx.NativeTools realizedIr provisional needsWinKernel32)))
                         match res, cacheKeyOpt with
                         | Ok (NativeBinary finalPath), Some key -> NativeArtifactCache.put key finalPath
                         | _ -> ()
