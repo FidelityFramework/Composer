@@ -23,7 +23,7 @@ Never assume `../clef-lang-spec` exists — inside a detached or nested git work
 1. Sibling checkout: `../clef-lang-spec` (if `spec/Catalog.json` exists there)
 2. Git common-dir sibling (works from **any** git worktree anywhere on disk):
    ```powershell
-   $common = git rev-parse --path-format=absolute --git-common-dir
+   $common = git -c safe.directory='*' rev-parse --path-format=absolute --git-common-dir
    $SpecRoot = Join-Path (Split-Path (Split-Path $common -Parent) -Parent) 'clef-lang-spec'
    ```
 3. Environment override: `$env:CLEF_SPEC_ROOT`
