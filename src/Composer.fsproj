@@ -6,7 +6,7 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <PackAsTool>true</PackAsTool>
-    <ToolCommandName>composer</ToolCommandName>
+    <ToolCommandName>clef</ToolCommandName>
     <PackageOutputPath>./nupkg</PackageOutputPath>
     <Version>0.1.0</Version>
     <Description>Composer Clef Compiler — ClefArena + Fidelity.PHG + ClefCompilerService + Fidelity.PHG.Mlir</Description>
@@ -125,6 +125,7 @@
     <ProjectReference Include="$(ClefArenaProject)" />
     <ProjectReference Include="$(FidelityPhgProject)" />
     <ProjectReference Include="$(ClefCompilerServiceProject)" />
+    <ProjectReference Include="$(ClefInteractiveLibProject)" />
     <ProjectReference Include="$(FidelityPhgMlirProject)" />
     <!-- TUI foundation (Color/Style types) -->
   </ItemGroup>

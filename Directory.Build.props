@@ -6,6 +6,7 @@
     <ClefArenaProject Condition="'$(ClefArenaProject)' == ''">$(MSBuildThisFileDirectory)../clef/src/Clef.Arena/Clef.Arena.fsproj</ClefArenaProject>
     <FidelityPhgProject Condition="'$(FidelityPhgProject)' == ''">$(MSBuildThisFileDirectory)../Fidelity.PHG/src/Fidelity.PHG/Fidelity.PHG.fsproj</FidelityPhgProject>
     <ClefCompilerServiceProject Condition="'$(ClefCompilerServiceProject)' == ''">$(MSBuildThisFileDirectory)../clef/src/Compiler/Clef.Compiler.Service.fsproj</ClefCompilerServiceProject>
+    <ClefInteractiveLibProject Condition="'$(ClefInteractiveLibProject)' == ''">$(MSBuildThisFileDirectory)../clef/src/Clef.Interactive/Clef.Interactive.Lib.fsproj</ClefInteractiveLibProject>
     <FidelityPhgMlirProject Condition="'$(FidelityPhgMlirProject)' == ''">$(MSBuildThisFileDirectory)../Alex/src/Alex/Alex.fsproj</FidelityPhgMlirProject>
     <!-- BAREWire supplies pure hardware descriptor records for MCU backends. -->
     <BareWireProject Condition="'$(BareWireProject)' == ''">$(MSBuildThisFileDirectory)../BAREWire/src/BAREWire.fsproj</BareWireProject>

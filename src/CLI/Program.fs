@@ -316,35 +316,114 @@ let private executeDaemonArgs (args: string[]) : int =
         1
 
 // ═══════════════════════════════════════════════════════════════════════════
-// CLI Entry Point
+// Multi-Call Shim Installer (`clef` + `clefx` from one binary)
+// ═══════════════════════════════════════════════════════════════════════════
+
+module private ShimInterop =
+    open System.Runtime.InteropServices
+
+    [<DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)>]
+    extern bool CreateHardLinkW(string lpFileName, string lpExistingFileName, IntPtr lpSecurityAttributes)
+
+let private executeInstallShimsArgs (args: string[]) : int =
+    let mutable targetDir : string option = None
+    let mutable i = 0
+    while i < args.Length do
+        match args.[i] with
+        | "--dir" | "-d" when i + 1 < args.Length ->
+            targetDir <- Some args.[i + 1]
+            i <- i + 2
+        | "--help" | "-h" ->
+            Console.WriteLine("Usage: clef install-shims [--dir <bin-directory>]")
+            Console.WriteLine("Creates the 'clefx' command right next to 'clef' so both tools ship together.")
+            i <- args.Length
+            targetDir <- Some "__HELP__"
+        | _ -> i <- i + 1
+    if targetDir = Some "__HELP__" then 0
+    else
+        let procPath = Environment.ProcessPath
+        if String.IsNullOrEmpty procPath || not (File.Exists procPath) then
+            Console.Error.WriteLine("Error: unable to determine current clef executable path.")
+            1
+        elif Path.GetFileNameWithoutExtension(procPath).Equals("dotnet", StringComparison.OrdinalIgnoreCase) then
+            Console.Error.WriteLine("Error: install-shims must be run from the published native 'clef' binary (or use scripts/install-clef.ps1).")
+            1
+        else
+            let ext = if OperatingSystem.IsWindows() then ".exe" else ""
+            let dir =
+                match targetDir with
+                | Some d -> Path.GetFullPath(d)
+                | None -> Path.GetDirectoryName(procPath)
+            Directory.CreateDirectory(dir) |> ignore
+            let clefxPath = Path.Combine(dir, "clefx" + ext)
+            try
+                if File.Exists(clefxPath) then File.Delete(clefxPath)
+                let linked =
+                    if OperatingSystem.IsWindows() then
+                        ShimInterop.CreateHardLinkW(clefxPath, procPath, IntPtr.Zero)
+                    else
+                        try
+                            File.CreateSymbolicLink(clefxPath, procPath) |> ignore
+                            true
+                        with _ -> false
+                if not linked then
+                    File.Copy(procPath, clefxPath, true)
+                    Console.WriteLine($"Installed clefx shim (copy): {clefxPath} -> {procPath}")
+                else
+                    let kind = if OperatingSystem.IsWindows() then "hardlink" else "symlink"
+                    Console.WriteLine($"Installed clefx shim ({kind}): {clefxPath} -> {procPath}")
+                0
+            with ex ->
+                Console.Error.WriteLine($"Error installing clefx shim at {clefxPath}: {ex.Message}")
+                1
+
+// ═══════════════════════════════════════════════════════════════════════════
+// CLI Entry Point (Unified Multi-Call `clef` + `clefx`)
 // ═══════════════════════════════════════════════════════════════════════════
 
 let private showVersion() =
-    Console.WriteLine("Composer 0.1.0 - Clef to Native Compiler with Deterministic Memory Management")
+    Console.WriteLine("clef 0.1.0 (Composer + CCS + Alex + clefx) — Native Clef Compiler & Interactive Toolchain")
     Console.WriteLine("Copyright (c) 2025-2026 SpeakEZ Technologies, Inc.")
     0
 
 let private showUsage() =
-    Console.WriteLine("Composer - Clef to Native Compiler")
+    Console.WriteLine("clef — Clef Native Compiler & Interactive Toolchain (includes clefx)")
     Console.WriteLine()
     Console.WriteLine("Usage:")
-    Console.WriteLine("  composer compile [options]    Compile Clef to native code")
-    Console.WriteLine("  composer daemon <cmd>         Manage warm resident build daemon (start|run|stop|status)")
-    Console.WriteLine("  composer verify [options]     Verify binary meets constraints")
-    Console.WriteLine("  composer doctor [options]     Diagnose toolchain issues")
-    Console.WriteLine("  composer device [options]     Inspect, watch, back up or restore an MCU")
-    Console.WriteLine("  composer --version            Display version information")
+    Console.WriteLine("  clef compile [options]        Compile a Clef project (.fidproj) to native code")
+    Console.WriteLine("  clef repl [options]           Launch interactive native REPL (alias: clef x, clefx)")
+    Console.WriteLine("  clef <script.clefx> [opts]    Run a native .clefx script directly")
+    Console.WriteLine("  clef daemon <cmd>             Manage warm resident build daemon (start|run|stop|status)")
+    Console.WriteLine("  clef verify [options]         Verify binary meets constraints")
+    Console.WriteLine("  clef doctor [options]         Diagnose CPU/JSIR/GPU/FPGA/NPU/MCU toolchain health")
+    Console.WriteLine("  clef device [options]         Inspect, watch, back up or restore an MCU")
+    Console.WriteLine("  clef install-shims [--dir d]  Link 'clefx' beside 'clef' in one installation")
+    Console.WriteLine("  clef --version                Display version information")
     Console.WriteLine()
-    Console.WriteLine("Use 'composer <subcommand> --help' for more information about a subcommand.")
+    Console.WriteLine("Use 'clef <subcommand> --help' for more information about a subcommand.")
 
-[<EntryPoint>]
-let main argv =
+let private isInvokedAsClefx () : bool =
+    let procPath = Environment.ProcessPath
+    if not (String.IsNullOrEmpty procPath) then
+        let exeName = Path.GetFileNameWithoutExtension(procPath)
+        exeName.Equals("clefx", StringComparison.OrdinalIgnoreCase)
+    else false
+
+let run (argv: string[]) : int =
     try
-        if argv.Length = 0 then
+        if isInvokedAsClefx () then
+            Clef.Interactive.ReplCli.run argv
+        elif argv.Length = 0 then
             showUsage()
             0
-        elif argv.[0] = "--version" then
+        elif argv.[0] = "--version" || argv.[0] = "-V" then
             showVersion()
+        elif argv.[0] = "repl" || argv.[0] = "interactive" || argv.[0] = "x" then
+            Clef.Interactive.ReplCli.run (Array.skip 1 argv)
+        elif argv.[0].EndsWith(".clefx", StringComparison.OrdinalIgnoreCase) then
+            Clef.Interactive.ReplCli.run argv
+        elif argv.[0] = "install-shims" then
+            executeInstallShimsArgs (Array.skip 1 argv)
         elif argv.[0] = "compile" then
             let compileArgs = Array.skip 1 argv
             let bypassDaemon =
@@ -386,3 +465,6 @@ let main argv =
         if argv |> Array.exists (fun arg -> arg = "-v" || arg = "--verbose") then
             Console.Error.WriteLine(ex.ToString())
         1
+
+[<EntryPoint>]
+let main argv = run argv

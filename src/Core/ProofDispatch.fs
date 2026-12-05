@@ -326,6 +326,9 @@ let verifySourceWithOwner
             let divMask = Array.zeroCreate<uint64> words
             let arrMask = Array.zeroCreate<uint64> words
             let rngMask = Array.zeroCreate<uint64> words
+            let bitMask = Array.zeroCreate<uint64> words
+            let realMask = Array.zeroCreate<uint64> words
+            let satTraps = ResizeArray<SmtSatTrap>()
             let mutable unsatCnt, satCnt, unkCnt = 0, 0, 0
             let outcomes = ResizeArray<ProofOutcome>()
             let count = min emittedIndices.Count verdicts.Length
@@ -349,11 +352,23 @@ let verifySourceWithOwner
                         | PhgObligationKind.DivisorNonZero   -> Bitset.set divMask ob.SiteNodeId
                         | PhgObligationKind.ArrayIndexBounds -> Bitset.set arrMask ob.SiteNodeId
                         | PhgObligationKind.RangeBounds      -> Bitset.set rngMask ob.SiteNodeId
+                        | PhgObligationKind.BitwiseBounds    -> Bitset.set bitMask ob.SiteNodeId
+                        | PhgObligationKind.RealRangeBounds  -> Bitset.set realMask ob.SiteNodeId
                         | _ -> ()
-                | "sat" ->
-                    // Symbolic runtime check cannot be elided statically: retain PendingSolver so runtime `cf.assert` remains!
+                | "sat" when isDecidableModeledObligation ob.Kind ->
+                    // Option A strict front-end trap (`obligation-elision-and-bootstrap.md` §1.3, CCS8350):
+                    // decidably modeled `sat` proves a counterexample and traps before backend lowering.
                     satCnt <- satCnt + 1
+                    obs.SetStatus(obIdx, PhgObligationStatus.Violated)
+                    satTraps.Add(
+                        { ObligationIndex = obIdx
+                          SiteNodeId = ob.SiteNodeId
+                          Kind = ob.Kind
+                          LoBound = ob.LoBound
+                          HiBound = ob.HiBound
+                          AuxBits = ob.AuxBits })
                 | _ ->
+                    // `unknown` or unmodeled obligation retains PendingSolver so runtime `cf.assert` remains.
                     unkCnt <- unkCnt + 1
 
             let elision : SmtElisionResult =
@@ -362,6 +377,9 @@ let verifySourceWithOwner
                   DivisorSiteMask = divMask
                   ArrayBoundsSiteMask = arrMask
                   RangeSiteMask = rngMask
+                  BitwiseSiteMask = bitMask
+                  RealRangeSiteMask = realMask
+                  SatTraps = satTraps.ToArray()
                   Stats =
                       { Submitted = count
                         ProvedUnsat = unsatCnt
@@ -378,7 +396,8 @@ let verifySourceWithOwner
                   StandardOutput = stdout
                   StandardError = stderr }
 
-            Core.WitnessArtifacts.validateSourceReadiness rev
+            enforceFrontendSatTrap elision
+            |> Result.bind (fun _ -> Core.WitnessArtifacts.validateSourceReadiness rev)
             |> Result.map (fun () ->
                 { Revision = rev
                   Digest = digest

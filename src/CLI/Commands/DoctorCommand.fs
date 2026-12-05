@@ -39,8 +39,8 @@ let private doctorNative (args: DoctorOptions) =
     let quick = args.Quick
     let showHints = args.FixHints || not quick
 
-    printfn "Composer Doctor - Checking System Health"
-    printfn "======================================"
+    printfn "Clef Toolchain Doctor - Checking System Health"
+    printfn "=============================================="
     printfn ""
 
     printfn "System Information:"
@@ -59,6 +59,8 @@ let private doctorNative (args: DoctorOptions) =
                 printfn "  MSYS2 Root: %s" msysRoot
 
     printfn ""
+    printfn "%s" (Clef.Interactive.HardwareBridge.formatHardwareBridgeReport ())
+    printfn ""
 
     match ToolchainVerification.verifyToolchain verbose with
     | Success () ->
@@ -67,8 +69,9 @@ let private doctorNative (args: DoctorOptions) =
 
         if verbose then
             printfn ""
-            printfn "You can compile Clef projects with:"
-            printfn "  composer compile Project.fidproj"
+            printfn "You can compile or run Clef interactively with:"
+            printfn "  clef compile Project.fidproj"
+            printfn "  clefx                          (or: clef repl)"
 
         0
 
