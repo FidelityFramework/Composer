@@ -1,33 +1,36 @@
 /// CLI Output — Colored diagnostic formatting for terminal output.
 ///
 /// Formats `ClefCompilerService.CompilerTypes.CompilerDiag` diagnostics using
-/// Thuja's Color/Style vocabulary (zero legacy `Clef.Compiler` dependency).
+/// minimal ANSI SGR escape sequences (zero external TUI dependency).
 module CLI.Output
 
 open System
 open ClefArena.SyntaxKinds
 open ClefCompilerService.CompilerTypes
-open Thuja
-open Thuja.Styles
 
 // ═══════════════════════════════════════════════════════════════════════════
-// ANSI Bridge — Thuja.Color -> SGR escape sequences
+// ANSI SGR Escape Sequences
 // ═══════════════════════════════════════════════════════════════════════════
+
+type private AnsiColor =
+    | Red
+    | Yellow
+    | Blue
 
 let mutable private useColor =
     Environment.GetEnvironmentVariable("NO_COLOR") |> isNull
 
 let disableColor () = useColor <- false
 
-let private fg (color: Color) =
+let private fg (color: AnsiColor) =
     match color with
-    | Reset -> "\x1b[0m"
-    | Ansi code -> $"\x1b[38;5;{code}m"
-    | Rgb (r, g, b) -> $"\x1b[38;2;{r};{g};{b}m"
+    | Red    -> "\x1b[31m"
+    | Yellow -> "\x1b[33m"
+    | Blue   -> "\x1b[34m"
 
 let private rst = "\x1b[0m"
 
-let private c (color: Color) (text: string) =
+let private c (color: AnsiColor) (text: string) =
     if useColor then fg color + text + rst
     else text
 
@@ -35,9 +38,9 @@ let private dim (text: string) =
     if useColor then "\x1b[2m" + text + rst
     else text
 
-let private errorColor = Color.Red
-let private warningColor = Color.Yellow
-let private infoColor = Color.Blue
+let private errorColor = Red
+let private warningColor = Yellow
+let private infoColor = Blue
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Path & Source Position Formatting
@@ -159,7 +162,7 @@ let private effectiveSeverity (projectDir: string option) (check: CheckResult) (
             CompilerSeverity.Info
 
 let private renderDiagnostic
-    (paint: Color -> string -> string)
+    (paint: AnsiColor -> string -> string)
     (shade: string -> string)
     (warnaserror: bool)
     (projectDir: string option)
@@ -188,9 +191,9 @@ let private renderDiagnostic
     [ $"{location}: {paint sevColor sevLabel} {paint sevColor code}: {diagMessage diag.Code}{reachTag}"
       $"    span: {file}({sl},{sc})-({el},{ec})" ]
 
-let private plainPaint (_: Color) (text: string) = text
+let private plainPaint (_: AnsiColor) (text: string) = text
 
-let private renderAll (paint: Color -> string -> string) (shade: string -> string) (warnaserror: bool) (projectDir: string option) (check: CheckResult) =
+let private renderAll (paint: AnsiColor -> string -> string) (shade: string -> string) (warnaserror: bool) (projectDir: string option) (check: CheckResult) =
     let diags = [ for i = 0 to check.DiagCount - 1 do yield check.Diagnostics.[i] ]
     let errors = diags |> List.filter (fun d -> effectiveSeverity projectDir check d = CompilerSeverity.Error)
     let warnings = diags |> List.filter (fun d -> effectiveSeverity projectDir check d = CompilerSeverity.Warning)
@@ -206,7 +209,7 @@ let private renderAll (paint: Color -> string -> string) (shade: string -> strin
             (List.length errors, List.length warnings, List.length infos)
     lines, counts
 
-let private renderSummary (paint: Color -> string -> string) (errors: int) (warnings: int) (infos: int) =
+let private renderSummary (paint: AnsiColor -> string -> string) (errors: int) (warnings: int) (infos: int) =
     if errors > 0 || warnings > 0 || infos > 0 then
         let plural n = if n > 1 then "s" else ""
         let parts =

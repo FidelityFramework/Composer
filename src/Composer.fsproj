@@ -125,7 +125,6 @@
     <ProjectReference Include="$(ClefCompilerServiceProject)" />
     <ProjectReference Include="$(FidelityPhgMlirProject)" />
     <!-- TUI foundation (Color/Style types) -->
-    <ProjectReference Include="../../Thuja/src/Thuja/Thuja.fsproj" />
   </ItemGroup>
 
 </Project>

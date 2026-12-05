@@ -31,7 +31,7 @@ For manual builds use the same property. Build Windows and Linux checkouts in
 separate directories: sharing `obj`/`bin` between hosts is unsupported.
 
 The maintained source entry point is `src/CLI/Program.fs`. Build dependencies
-are `clef`, `Alex`, `Fidelity.PSG`, `BAREWire`, `Fidelity.Data` and `Thuja`.
+are `clef`, `Alex`, `Fidelity.PSG`, `BAREWire` and `Fidelity.Data`.
 Sample/source checking additionally needs `Fidelity.Platform` and the
 dependencies declared by each `.fidproj`. Bootstrap follows the current default
 branches; its revision output is the record for reproducing a run, not a lockfile.

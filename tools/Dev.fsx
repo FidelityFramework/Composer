@@ -10,7 +10,6 @@ let dependencies = [
     "Fidelity.PSG", "src/Fidelity.PSG/Fidelity.PSG.fsproj"
     "BAREWire", "src/BAREWire.fsproj"
     "Fidelity.Data", "src/Fidelity.Data/Fidelity.Data.fsproj"
-    "Thuja", "src/Thuja/Thuja.fsproj"
 ]
 
 let run executable arguments =
