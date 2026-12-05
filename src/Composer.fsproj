@@ -20,8 +20,7 @@
   <ItemGroup>
       <InternalsVisibleTo Include="WindowsTarget.Tests" />
       <InternalsVisibleTo Include="LinuxTarget.Tests" />
-      <InternalsVisibleTo Include="RocqTooling.Tests" />
-      <!-- Core Utilities -->
+        <!-- Core Utilities -->
       <Compile Include="Core/Utilities/IntermediateWriter.fs" />
       <Compile Include="Core/Utilities/RemoveIntermediates.fs" />
 

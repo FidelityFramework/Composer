@@ -1,6 +1,6 @@
 # Composer
 
-Clef native compiler orchestrator and target backend pathways (LLVM with direct LLD, CIRCT, MLIR-AIE, GPU, MCU, JSIR). Composer obtains a settled Fidelity.PSG revision from clef, invokes passive Alex witnessing, and lowers portable MLIR mechanically for the selected target.
+Clef native compiler orchestrator and target backend pathways (LLVM with direct LLD, CIRCT, MLIR-AIE, GPU, MCU, JSIR). Composer obtains a settled Fidelity.PHG revision from clef, invokes passive Alex witnessing, and lowers portable MLIR mechanically for the selected target.
 
 ## Specification & Proofs
 

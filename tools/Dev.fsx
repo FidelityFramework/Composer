@@ -7,7 +7,7 @@ let workspace = Directory.GetParent(root).FullName
 let dependencies = [
     "clef", "src/Compiler/Clef.Compiler.Service.fsproj"
     "Alex", "src/Alex/Alex.fsproj"
-    "Fidelity.PSG", "src/Fidelity.PSG/Fidelity.PSG.fsproj"
+    "Fidelity.PHG", "src/Fidelity.PHG/Fidelity.PHG.fsproj"
     "BAREWire", "src/BAREWire.fsproj"
     "Fidelity.Data", "src/Fidelity.Data/Fidelity.Data.fsproj"
 ]
@@ -74,7 +74,7 @@ let downstream () =
     elif OperatingSystem.IsLinux() then
         run "dotnet" ["fsi"; "../clef/tests/HostTooling/Linux/Suite.fsx"]
     run "dotnet" ["test"; "../clef/tests/Clef.Compiler.Service.Tests/Clef.Compiler.Service.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; "FullyQualifiedName~SolverEnvironmentCases"]
-    for project in ["../Alex/tests/Alex.Tests/Alex.Tests.fsproj"; "../Fidelity.PSG/tests/Fidelity.PSG.Tests/Fidelity.PSG.Tests.fsproj"] do
+    for project in ["../Alex/tests/Alex.Tests/Alex.Tests.fsproj"; "../Fidelity.PHG/tests/Fidelity.PHG.Tests/Fidelity.PHG.Tests.fsproj"] do
         run "dotnet" ["test"; project; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
     for project in ["../BAREWire/tests/BAREWire.Tests.fsproj"; "../Fidelity.Data/test/Fidelity.Data.Tests/Fidelity.Data.Tests.fsproj"] do
         run "dotnet" ["run"; "--project"; project; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
@@ -117,8 +117,7 @@ try
         configureSolver ()
         Environment.SetEnvironmentVariable("COMPOSER_TEST_KERNEL32", Path.GetFullPath archive)
         run "dotnet" ["test"; "tests/WindowsTarget.Tests/WindowsTarget.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
-    | ["rocq-tests"] -> run "dotnet" ["test"; "tests/RocqTooling.Tests/RocqTooling.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"]
-    | ["llvm-tools"; archive] -> run "dotnet" ["fsi"; "tools/InstallLlvm.fsx"; "--"; archive]
+        | ["llvm-tools"; archive] -> run "dotnet" ["fsi"; "tools/InstallLlvm.fsx"; "--"; archive]
     | ["llvm-tests"] ->
         run "dotnet" ["fsi"; "tests/Infrastructure/LlvmToolingTests.fsx"]
         run "dotnet" ["test"; "tests/Alex.Tests/Alex.Tests.fsproj"; "-p:FSharpCoreImplicitPackageVersion=10.1.401"; "--filter"; "FullyQualifiedName~LlvmHostStorageTests"]
