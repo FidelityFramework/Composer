@@ -1505,6 +1505,74 @@ let lowerToArmMcuObj (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (t
                     else
                         0
 
+/// Convert an absolute Windows path (`C:\dir\file` or `c:/dir/file`) to a WSL2 mount path (`/mnt/c/dir/file`).
+let winToWslPath (p: string) : string =
+    let n = p.Length
+    if n >= 2 && int p.[1] = 58 then
+        let bs = String.toBytes p
+        let out : int array = Array.zeroCreate (n + 16)
+        let pos : int array = Array.zeroCreate 1
+        bufEmitStr out pos "/mnt/"
+        let c0 = bs.[0]
+        let drv = if c0 >= 65 && c0 <= 90 then c0 + 32 else c0
+        bufEmitOctet out pos drv
+        let mutable i = 2
+        while i < n do
+            let c = bs.[i]
+            if c = 92 then bufEmitOctet out pos 47
+            else bufEmitOctet out pos c
+            i <- i + 1
+        bufToString out pos.[0]
+    else
+        p
+
+/// Mechanically unparse genuine Google `jsir`/`jshir` MLIR to ES2022 JS via native `jsir_gen --passes=jsir2ast,ast2source`.
+/// Spec: `spec/javascript-boundary.md §7.2`, `spec/backend-lowering-architecture.md §2.0, §7.2` (ZERO opaque optimizers!).
+let lowerJsirToJs (jsirBuf: int array) (jsirLen: int) (outPath: string) (tmpPrefix: string) : int =
+    let mlirPath = String.concat2 tmpPrefix ".jsir.mlir"
+    let tmpJsPath = String.concat2 tmpPrefix ".out.mjs"
+    if writeFileBytes mlirPath jsirBuf jsirLen <> 0 then
+        Console.ewriteln "clef: failed to write intermediate JSIR MLIR"
+        1
+    else
+        let rc =
+            if isWindowsHost () then
+                let wslIn = winToWslPath mlirPath
+                let wslOut = winToWslPath tmpJsPath
+                let cmd1 = String.concat2 "~/.local/bin/jsir_gen --input_file=" wslIn
+                let cmd2 = String.concat2 cmd1 " --passes=jsir2ast,ast2source --output_file="
+                let cmd = String.concat2 cmd2 wslOut
+                let args : string array = Array.zeroCreate 4
+                args.[0] <- "wsl"
+                args.[1] <- "bash"
+                args.[2] <- "-lc"
+                args.[3] <- cmd
+                runExec "wsl" args "" "" false
+            else
+                let args : string array = Array.zeroCreate 4
+                args.[0] <- "jsir_gen"
+                args.[1] <- String.concat2 "--input_file=" mlirPath
+                args.[2] <- "--passes=jsir2ast,ast2source"
+                args.[3] <- String.concat2 "--output_file=" tmpJsPath
+                runExec "jsir_gen" args "" "" false
+        let _ = c_unlink mlirPath
+        if rc <> 0 then
+            let _ = c_unlink tmpJsPath
+            Console.ewriteln "clef: native jsir_gen unparsing failed (expected ~/.local/bin/jsir_gen in WSL2 or jsir_gen on PATH)"
+            1
+        else
+            let rdSt : int array = Array.zeroCreate 64
+            let jsBytes = readFileBytes tmpJsPath rdSt
+            let _ = c_unlink tmpJsPath
+            if rdSt.[ST_ERR_CNT] <> 0 then
+                Console.ewriteln "clef: failed to read jsir_gen output"
+                1
+            elif writeFileBytes outPath jsBytes rdSt.[ST_SRC_LEN] <> 0 then
+                Console.ewriteln "clef: failed to write JS output file"
+                1
+            else
+                0
+
 /// Pure-NTU cvc5 SMT Elision Gate (`spec/obligation-elision-and-bootstrap.md` §1):
 /// Runs direct `cvc5 --lang smt2` (zero shell, zero .NET) on pending decidable obligations:
 ///   unsat   -> OB_ST_SOLVER (guard elided)

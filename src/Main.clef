@@ -559,15 +559,21 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 Console.writeln "check: OK"
                 0
             else
-                let outCap = if srcLen * 12 > 1048576 then srcLen * 12 else 1048576
+                let outCap =
+                    if target = TGT_JSIR then (if srcLen * 32 > 2097152 then srcLen * 32 else 2097152)
+                    elif srcLen * 12 > 1048576 then srcLen * 12
+                    else 1048576
                 let out : int array = Array.zeroCreate outCap
                 if target = TGT_JSIR then
                     emitJsirFile true src tok ast ex sym strBuf st out
-                    if outPath.Length > 0 then
-                        if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
+                    if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
+                        if outPath.Length > 0 then
+                            if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
+                        else
+                            writeStdoutBytes out st.[ST_OUT_LEN]
+                            0
                     else
-                        writeStdoutBytes out st.[ST_OUT_LEN]
-                        0
+                        lowerJsirToJs out st.[ST_OUT_LEN] outPath (getTempPrefix "clef_jsir")
                 elif target = TGT_GPU then
                     emitGpuFile src tok ast ex sym st out
                     if outPath.Length > 0 then
