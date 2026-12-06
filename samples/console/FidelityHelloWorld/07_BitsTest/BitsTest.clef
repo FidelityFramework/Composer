@@ -1,0 +1,33 @@
+/// BitwiseOps - Exercises bitwise, comparison, boolean, and Bits.* intrinsics
+module BitwiseOps
+
+prove (for x in 0 .. 15 -> (x &&& 7) <= 7)
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let flags = 214
+    let mask = 60
+    let field = flags &&& mask
+    Console.writeln ("AND: " + Format.int field)
+
+    let combined = 160 ||| 5
+    Console.writeln ("OR:  " + Format.int combined)
+
+    let toggled = 204 ^^^ 85
+    Console.writeln ("XOR: " + Format.int toggled)
+
+    let shiftedLeft = 1 <<< 4
+    Console.writeln ("SHL: " + Format.int shiftedLeft)
+
+    let shiftedRight = 256 >>> 3
+    Console.writeln ("SHR: " + Format.int shiftedRight)
+
+    let pop = Bits.popcount 214
+    let trailing = Bits.ctz 16
+    Console.writeln ("POPCOUNT: " + Format.int pop + ", CTZ: " + Format.int trailing)
+
+    if 5 < 10 && 5 <= 5 && 10 > 5 && 5 <> 10 then
+        Console.writeln "comparisons: ok"
+    else
+        Console.writeln "comparisons: fail"
+    0

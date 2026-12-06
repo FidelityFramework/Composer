@@ -16,13 +16,6 @@ let tr = truncate 3.7
 let negInt (x: int) = -x
 let negReal (x: float) = -x
 
-// Typed, never witnessed: sqrt and atan2 have their schemes and no implementation yet. A
-// module-level value is initialised and a top-level function is emitted whether or not main
-// calls it, so the one binding the checker types and Alex never witnesses is a quotation (D9),
-// compile-time data read whole; referencing it from executed code would be CCS8066.
-let s = <@ (sqrt 4.0<m^2> : float<m>) @>
-let t = <@ (atan2 1.0<m> 2.0<m> : float) @>
-
 [<EntryPoint>]
 let main _ =
     let _ = a

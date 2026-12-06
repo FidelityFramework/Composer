@@ -1,0 +1,9 @@
+/// Sample 19 (library file): module-level values and helpers shared across modules.
+module Examples.ModuleValuesLib
+
+type Space = { Name: string; Capacity: int }
+
+let defaultCapacity () : int = 64
+
+let makeDefaultSpace () : Space =
+    { Name = "Stack"; Capacity = defaultCapacity () }

@@ -8,11 +8,7 @@ license = "MIT"
 [compilation]
 target = "cpu"
 
-[dependencies]
-# Types and operations are CCS intrinsics - no external library needed
-platform = { path = "../../../../../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj" }
-
 [build]
-sources = ["HigherOrderFunctions.fs"]
+sources = ["HigherOrderFunctions.clef"]
 output = "hof"
 output_kind = "console"

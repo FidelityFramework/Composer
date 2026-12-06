@@ -1,0 +1,12 @@
+/// Sample 19: module-level values referenced across modules and functions.
+module Examples.ModuleValues
+open Examples.ModuleValuesLib
+
+let show (label: string) (n: int) : unit =
+    Console.writeln (String.concat2 label (Format.int n))
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let sp = makeDefaultSpace ()
+    show (sp.Name + "=") sp.Capacity
+    if sp.Capacity = 64 then 0 else 1

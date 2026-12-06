@@ -1,0 +1,21 @@
+/// Sample 23: Record surface — nested SoA record fields, shared labels, and short-circuit boolean ops.
+module Examples.RecordSurface
+
+type Entry = { Key: int; Weight: int }
+type Bucket = { Tag: int; Keys: int array; Weights: int array }
+
+let bucketTotal (b: Bucket) : int =
+    let mutable acc = 0
+    for i = 0 to b.Weights.Length - 1 do
+        acc <- acc + b.Weights.[i]
+    acc
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let e1 = { Key = 1; Weight = 10 }
+    let e2 = { Key = 2; Weight = 25 }
+    let bucket = { Tag = 7; Keys = [| e1.Key; e2.Key |]; Weights = [| e1.Weight; e2.Weight |] }
+    let total = bucketTotal bucket
+    let ok = (bucket.Tag = 7 && total = 35) || false
+    Console.writeln ("RecordSurface total=" + Format.int total)
+    if ok then 0 else 1

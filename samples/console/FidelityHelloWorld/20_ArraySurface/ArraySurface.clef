@@ -1,0 +1,23 @@
+/// Sample 20: Array surface — Array.length, literals, indexers, blit, SoA records, and loops.
+module Examples.ArraySurface
+
+type PointsSoA = {
+    Xs: int array
+    Ys: int array
+}
+
+let sumSlice ([<ReadOnly>] arr: int array) : int =
+    let mutable acc = 0
+    for i = 0 to arr.Length - 1 do
+        acc <- acc + arr.[i]
+    acc
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let src : int array = [| 10; 20; 30; 40 |]
+    let dst : int array = Array.zeroCreate 4
+    Array.blit src 0 dst 0 4
+    let pts = { Xs = [| 1; 3 |]; Ys = [| 2; 4 |] }
+    let total = sumSlice dst + pts.Xs.[0] + pts.Ys.[1]
+    Console.writeln ("ArraySurface total=" + Format.int total + " len=" + Format.int (Array.length dst))
+    if total = 105 && Array.length dst = 4 then 0 else 1

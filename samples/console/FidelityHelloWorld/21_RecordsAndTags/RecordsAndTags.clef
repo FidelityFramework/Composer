@@ -1,0 +1,27 @@
+/// Sample 21: Records and tags — nullary union tags in record fields and 3-arm matches.
+module Examples.RecordsAndTags
+
+type Color =
+    | Red
+    | Green
+    | Blue
+
+type TaggedSlot = {
+    Kind: string
+    Color: Color
+    Value: int
+}
+
+let colorCode (c: Color) : int =
+    match c with
+    | Red -> 1
+    | Green -> 2
+    | Blue -> 3
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let slot = { Kind = "sensor"; Color = Green; Value = 20 }
+    let code = colorCode slot.Color
+    let isSensor = slot.Kind = "sensor" && slot.Kind <> "other"
+    Console.writeln ("RecordsAndTags code=" + Format.int code)
+    if isSensor && code = 2 && slot.Value = 20 then 0 else 1

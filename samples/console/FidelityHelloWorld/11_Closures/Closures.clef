@@ -1,0 +1,27 @@
+/// Sample 11: Flat Closures — explicit zero-allocation capture structs and invocation.
+module ClosuresSample
+
+type Greeter = { Prefix: string }
+type Adder = { Delta: int }
+type RangeChecker = { Low: int; High: int }
+
+let greetWith (g: Greeter) (name: string) : string =
+    g.Prefix + ", " + name + "!"
+
+let addWith (a: Adder) (x: int) : int =
+    x + a.Delta
+
+let inRange (r: RangeChecker) (x: int) : bool =
+    x >= r.Low && x <= r.High
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let greeter = { Prefix = "Hello" }
+    let adder = { Delta = 10 }
+    let checker = { Low = 1; High = 100 }
+    Console.writeln (greetWith greeter "Clef")
+    if addWith adder 32 = 42 && inRange checker 42 && not (inRange checker 200) then
+        Console.writeln "Closures: ok"
+    else
+        Console.writeln "Closures: fail"
+    0

@@ -6,9 +6,6 @@ version = "0.1.0"
 target = "cpu"
 memory_model = "standard"
 
-[dependencies]
-platform = { path = "../../../../../Fidelity.Platform/Environments/Linux/x86_64/Fidelity.Platform.CompilerSurface.fidproj" }
-
 [build]
 sources = ["RegionEscape.clef"]
 output = "region-escape"

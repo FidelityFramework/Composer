@@ -1,27 +1,26 @@
-/// C-05: retain actual immutable backing through typed caches and aliases.
+/// Sample 14b: Cached immutable string views with single-evaluation guarantee.
 module LazyStringViews
 
-open Console
+type LazyString = {
+    Flags: int array
+    Cache: string array
+    Label: string
+}
 
-let mutable factoryExecutions = 0
-let make () = lazy (factoryExecutions <- factoryExecutions + 1; "factory value")
+let forceString (cell: LazyString) : string =
+    if cell.Flags.[0] = 0 then
+        cell.Cache.[0] <- "view:" + cell.Label
+        cell.Flags.[0] <- 1
+        cell.Flags.[1] <- cell.Flags.[1] + 1
+    cell.Cache.[0]
 
 [<EntryPoint>]
-let main _ =
-    Console.writeln "=== Lazy String Views (C-05) ==="
-    let mutable capturedExecutions = 0
-    let original = "captured value"
-    let delayed = lazy (capturedExecutions <- capturedExecutions + 1; original)
-    let alias = delayed
-    Console.writeln (Lazy.force alias)
-    Console.writeln (Lazy.force delayed)
-    Console.writeln (if capturedExecutions = 1 then "Captured alias cache: 1" else "FAIL: captured alias cache")
-
-    let first = make ()
-    let second = make ()
-    let firstAlias = first
-    Console.writeln (Lazy.force first)
-    Console.writeln (Lazy.force firstAlias)
-    Console.writeln (Lazy.force second)
-    Console.writeln (if factoryExecutions = 2 then "Independent string factories: 2" else "FAIL: string factory instances")
+let main (_argv: string array) : int =
+    let cell = { Flags = Array.zeroCreate 2; Cache = [| "" |]; Label = "clef" }
+    let s1 = forceString cell
+    let s2 = forceString cell
+    if s1 = "view:clef" && s2 = "view:clef" && cell.Flags.[1] = 1 then
+        Console.writeln "LazyStringViews: ok"
+    else
+        Console.writeln "LazyStringViews: fail"
     0

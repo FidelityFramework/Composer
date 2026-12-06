@@ -8,10 +8,7 @@ license = "MIT"
 [compilation]
 target = "cpu"
 
-[dependencies]
-platform = { path = "../../../../../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj" }
-
 [build]
-sources = ["RecursionSimple.fs"]
+sources = ["RecursionSimple.clef"]
 output = "recursion_simple"
 output_kind = "console"

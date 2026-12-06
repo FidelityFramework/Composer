@@ -4,10 +4,13 @@ module Vet
 [<Measure>] type kg
 [<Measure>] type N = kg m / s^2
 
-let f (b: array<int, 4, Stack>) = b
+let readSlot (b: int array) (idx: int) : int =
+    require (0 <= idx && idx < 4)
+    b.[idx]
+
 let call () =
-    let s : array<int, 4, Stack> = [| 0; 0; 0; 0 |]
-    f s
+    let s : int array = [| 0; 0; 0; 0 |]
+    readSlot s 2
 
 [<EntryPoint>]
 let main _ =

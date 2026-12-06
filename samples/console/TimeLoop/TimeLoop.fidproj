@@ -20,12 +20,8 @@ level = 2
 inline_threshold = 100
 eliminate_closures = true
 
-[dependencies]
-# Types and operations are CCS intrinsics - no external library needed
-platform = { path = "/home/hhh/repos/Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj" }
-
 [build]
-sources = ["TimeLoop.fs"]
+sources = ["TimeLoop.clef"]
 output = "timeloop"
 output_kind = "console"
 

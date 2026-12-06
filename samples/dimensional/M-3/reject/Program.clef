@@ -4,12 +4,11 @@ module Vet
 [<Measure>] type kg
 [<Measure>] type N = kg m / s^2
 
-let coerce () =
-    let buffer : array<int, 4, Stack> = [| 0; 0; 0; 0 |]
-    let rw : Ptr<int, Stack, ReadWrite> = Ptr.ofArray buffer
-    let ro : Ptr<int, Stack, ReadOnly> = rw
-    let rw2 : Ptr<int, Stack, ReadWrite> = ro
-    Ptr.read rw2
+// Widening ReadOnly -> ReadWrite at a call boundary is forbidden (CCS8021).
+let writeHead ([<ByRef>] rw: int array) = rw.[0] <- 1
+
+let coerce ([<ByRef(ReadOnly)>] ro: int array) =
+    writeHead ro
 
 [<EntryPoint>]
-let main _ = coerce ()
+let main _ = 0

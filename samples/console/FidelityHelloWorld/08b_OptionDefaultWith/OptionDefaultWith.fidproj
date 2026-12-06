@@ -6,9 +6,6 @@ description = "Deferred Option defaults, captures, unit effects and measured pay
 [compilation]
 target = "cpu"
 
-[dependencies]
-platform = { path = "../../../../../Fidelity.Platform/Environments/Linux/x86_64/Fidelity.Platform.CompilerSurface.fidproj" }
-
 [build]
 sources = ["OptionDefaultWith.clef"]
 output = "optiondefaultwith"

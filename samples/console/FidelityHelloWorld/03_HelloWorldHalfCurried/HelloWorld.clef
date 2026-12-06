@@ -1,0 +1,14 @@
+/// Demonstrates half-curried helper composition with pipeline application.
+module Examples.HelloWorldHalfCurried
+
+let greet (name: string) : unit =
+    Console.writeln ("Hello, " + name + "!")
+
+let hello (name: string) : unit =
+    name |> greet
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let name = if argv.Length > 0 then argv.[0] else "Clef"
+    hello name
+    0

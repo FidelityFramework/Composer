@@ -1,0 +1,19 @@
+/// Sample 18: Generalization & monomorphic specialization over records and scalars.
+module Examples.Generalization
+
+type Pair = { A: int; B: int }
+
+let idInt (x: int) : int = x
+let idStr (x: string) : string = x
+let idPair (p: Pair) : Pair = p
+
+let swapPair (p: Pair) : Pair =
+    { A = p.B; B = p.A }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let n = idInt 42
+    let s = idStr "generalized"
+    let p = swapPair (idPair { A = 1; B = 2 })
+    Console.writeln (s + ":" + Format.int n + ":" + Format.int p.A + "," + Format.int p.B)
+    if n = 42 && p.A = 2 && p.B = 1 then 0 else 1

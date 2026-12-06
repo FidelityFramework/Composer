@@ -1,0 +1,18 @@
+/// Sample 13 (Mutual Recursion): even/odd determination via tagged parity state machine.
+module MutualRecursionSample
+
+let rec checkParity (wantEven: bool) (n: int) : bool =
+    if n = 0 then wantEven
+    elif n < 0 then checkParity wantEven (-n)
+    else checkParity (not wantEven) (n - 1)
+
+let isEven (n: int) : bool = checkParity true n
+let isOdd (n: int) : bool = checkParity false n
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    if isEven 10 && isOdd 7 && not (isEven 9) then
+        Console.writeln "MutualRecursion: ok"
+    else
+        Console.writeln "MutualRecursion: fail"
+    0

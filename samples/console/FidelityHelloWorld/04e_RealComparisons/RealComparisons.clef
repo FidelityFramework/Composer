@@ -3,15 +3,15 @@ module RealComparisons
 
 [<Measure>] type m
 
-let equal (left: float<m>) (right: float<m>) = left = right
-let different (left: float<m>) (right: float<m>) = left <> right
-let less (left: float<m>) (right: float<m>) = left < right
-let atMost (left: float<m>) (right: float<m>) = left <= right
-let greater (left: float<m>) (right: float<m>) = left > right
-let atLeast (left: float<m>) (right: float<m>) = left >= right
+let equal (left: float<m>) (right: float<m>) : bool = left = right
+let different (left: float<m>) (right: float<m>) : bool = left <> right
+let less (left: float<m>) (right: float<m>) : bool = left < right
+let atMost (left: float<m>) (right: float<m>) : bool = left <= right
+let greater (left: float<m>) (right: float<m>) : bool = left > right
+let atLeast (left: float<m>) (right: float<m>) : bool = left >= right
 
 [<EntryPoint>]
-let main _ =
+let main (_argv: string array) : int =
     if equal 1.25<m> 1.25<m> then Console.writeln "equal" else Console.writeln "FAIL equal"
     if different 1.25<m> 2.5<m> then Console.writeln "different" else Console.writeln "FAIL different"
     if less 1.25<m> 2.5<m> then Console.writeln "less" else Console.writeln "FAIL less"

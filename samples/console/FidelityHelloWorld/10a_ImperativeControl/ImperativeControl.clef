@@ -1,0 +1,23 @@
+/// Sample 10a: Imperative Control Flow — mutable bindings, assignment, while and for loops.
+module ImperativeControlSample
+
+let sumTo (n: int) : int =
+    require (n >= 0)
+    let mutable acc = 0
+    let mutable i = 1
+    while i <= n do
+        acc <- acc + i
+        i <- i + 1
+    acc
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let s1 = sumTo 10
+    let mutable s2 = 0
+    for k = 1 to 10 do
+        s2 <- s2 + k
+    if s1 = 55 && s2 = 55 then
+        Console.writeln "ImperativeControl: ok"
+    else
+        Console.writeln "ImperativeControl: fail"
+    0

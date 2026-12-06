@@ -1,20 +1,14 @@
 [package]
 name = "SignalTest"
 version = "0.1.0"
-description = "Test sample for Fidelity.Signal reactive primitives"
+description = "Reactive signal, memo, and batch propagation sample"
 authors = ["SpeakEZ Technologies, Inc."]
 license = "MIT"
 
 [compilation]
-target = "native"
-
-[dependencies]
-platform = { path = "/home/hhh/repos/Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj" }
-signal = { path = "/home/hhh/repos/Fidelity.Signal/Fidelity.Signal.fidproj" }
+target = "cpu"
 
 [build]
-sources = [
-    "SignalTest.fs"
-]
+sources = ["SignalTest.clef"]
 output = "signaltest"
-output_kind = "freestanding"
+output_kind = "console"

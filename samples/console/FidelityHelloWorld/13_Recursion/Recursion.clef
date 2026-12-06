@@ -1,0 +1,28 @@
+/// Sample 13: Recursion — simple recursion, tail recursion, and mutual parity recursion.
+module RecursionSample
+
+let rec factorial (n: int) : int =
+    if n <= 1 then 1
+    else n * factorial (n - 1)
+
+let rec factTail (n: int) (acc: int) : int =
+    if n <= 1 then acc
+    else factTail (n - 1) (n * acc)
+
+let rec checkParity (wantEven: bool) (n: int) : bool =
+    if n = 0 then wantEven
+    elif n < 0 then checkParity wantEven (-n)
+    else checkParity (not wantEven) (n - 1)
+
+let isEven (n: int) : bool = checkParity true n
+let isOdd (n: int) : bool = checkParity false n
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let f5 = factorial 5
+    let ft6 = factTail 6 1
+    if f5 = 120 && ft6 = 720 && isEven 8 && isOdd 9 then
+        Console.writeln "Recursion: ok"
+    else
+        Console.writeln "Recursion: fail"
+    0

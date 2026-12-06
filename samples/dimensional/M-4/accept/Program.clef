@@ -4,8 +4,11 @@ module Vet
 [<Measure>] type kg
 [<Measure>] type N = kg m / s^2
 
-let f (p: Ptr<int, Peripheral, ReadWrite>) = Ptr.read p
-let gpioReg : Ptr<int, Peripheral, ReadWrite> = Ptr.ofAddress 0x48000000UL
+let readPeripheral ([<ByRef(ReadOnly)>] reg: int array) : int = reg.[0]
+
+let readGpio () =
+    let gpioReg : int array = [| 0; 0; 0; 0 |]
+    readPeripheral gpioReg
 
 [<EntryPoint>]
-let main _ = f gpioReg
+let main _ = readGpio ()

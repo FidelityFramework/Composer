@@ -1,0 +1,25 @@
+/// Sample 22: Union payloads — string, record, and option payloads in pattern matches.
+module Examples.UnionPayloads
+
+type Metrics = { Count: int; Total: int }
+
+type Event =
+    | Label of string
+    | Summary of Metrics
+    | Empty
+
+let describeEvent (ev: Event) : string =
+    match ev with
+    | Label s -> "label:" + s
+    | Summary m -> "summary:" + Format.int m.Count + "/" + Format.int m.Total
+    | Empty -> "empty"
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let e1 = Label "ready"
+    let e2 = Summary { Count = 3; Total = 42 }
+    let e3 = Empty
+    Console.writeln (describeEvent e1)
+    Console.writeln (describeEvent e2)
+    Console.writeln (describeEvent e3)
+    0

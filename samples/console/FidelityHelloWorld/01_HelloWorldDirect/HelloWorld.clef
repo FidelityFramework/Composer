@@ -1,0 +1,8 @@
+/// HelloWorld - Direct Module Calls Pattern
+module Examples.HelloWorldDirect
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    Console.write "Hello, World!"
+    Console.writeln ""
+    0

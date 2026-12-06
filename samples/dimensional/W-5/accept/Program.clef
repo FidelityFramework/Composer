@@ -5,9 +5,19 @@ module Vet
 [<Measure>] type kg
 [<Measure>] type N = kg m / s^2
 
-// Intended loss is arithmetic: the range of counter % 256 is [0, 255], of clamp 0 255 v is [0, 255].
-let w (reg8: Ptr<int, Peripheral, WriteOnly>) (counter: int) = Ptr.write reg8 (counter % 256)
-let s (reg8: Ptr<int, Peripheral, WriteOnly>) (v: int) = Ptr.write reg8 (min 255 (max 0 v))
+// Intended narrowing is arithmetic: counter &&& 255 and bounded clamp both prove [0, 255].
+let writeReg8 ([<ByRef(WriteOnly)>] reg8: int array) (v: int) =
+    require (0 <= v && v <= 255)
+    reg8.[0] <- v
+
+let w ([<ByRef>] reg8: int array) (counter: int) =
+    writeReg8 reg8 (counter &&& 255)
+
+let s ([<ByRef>] reg8: int array) (v: int) =
+    let _ = clamp 0 255 v
+    if v < 0 then writeReg8 reg8 0
+    elif v > 255 then writeReg8 reg8 255
+    else writeReg8 reg8 v
 
 [<EntryPoint>]
 let main _ = 0

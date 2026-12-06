@@ -1,10 +1,8 @@
-/// Minimal libc memory bindings for ExternCall regression test.
-/// This is a subset of the Farscape-generated Fidelity.Libc.Memory module,
-/// containing only malloc and free to isolate the ExternCall pathway test.
+/// Minimal Pure-NTU Farscape C memory bindings for ExternCall verification.
 module ExternCallSample.CMemory
 
-[<FidelityExtern("c", "malloc")>]
-val malloc (size: unativeint) : option<nativeint>
+[<FidelityExtern("c", "malloc", Ret = Uint64)>]
+val c_malloc ([<Abi(Uint64)>] size: int) : int
 
 [<FidelityExtern("c", "free")>]
-val free (ptr: nativeint) : unit
+val c_free ([<Abi(Uint64)>] handle: int) : unit

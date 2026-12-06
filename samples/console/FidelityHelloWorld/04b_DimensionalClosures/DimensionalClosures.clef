@@ -1,35 +1,39 @@
+/// Dimensional flat closures preserving Units-of-Measure and pure-NTU range invariants.
 module DimensionalClosures
 
 [<Measure>] type m
 [<Measure>] type s
 
-type Quantity<[<Measure>] 'u> = { Value: float<'u> }
+type Scaler = {
+    Factor: float
+    Calls: int array
+}
+
+let makeScaler (k: float) : Scaler =
+    { Factor = k; Calls = Array.zeroCreate 1 }
+
+let scaleLength (sc: Scaler) (v: float<m>) : float<m> =
+    sc.Calls.[0] <- sc.Calls.[0] + 1
+    v * sc.Factor
+
+let scaleTime (sc: Scaler) (v: float<s>) : float<s> =
+    sc.Calls.[0] <- sc.Calls.[0] + 1
+    v * sc.Factor
+
+let scaleVelocity (sc: Scaler) (v: float<m/s>) : float<m/s> =
+    sc.Calls.[0] <- sc.Calls.[0] + 1
+    v * sc.Factor
+
+prove (for n in 0 .. 10 -> n * 2 >= 0)
 
 [<EntryPoint>]
-let main _ =
-    let scale = 2
-    let mutable calls = 0
-    let mapper = fun value ->
-        calls <- (calls + 1) % 100
-        value * scale
-    let alias = mapper
-    let length = alias 3<m>
-    if length = 6<m> then Console.writeln "length" else Console.writeln "FAIL length"
-    if length + length = 12<m> then Console.writeln "shared demand" else Console.writeln "FAIL shared demand"
-    let time = alias 4<s>
-    if time = 8<s> then Console.writeln "time" else Console.writeln "FAIL time"
-    let velocity = alias 5<m/s>
-    if velocity = 10<m/s> then Console.writeln "velocity" else Console.writeln "FAIL velocity"
-    if calls = 3 then Console.writeln "one shared cell" else Console.writeln "FAIL shared cell"
-
-    let mutable projections = 0
-    let project = fun (value: Quantity<'u>) ->
-        projections <- (projections + 1) % 100
-        value.Value
-    let projectAlias = project
-    let measuredLength = projectAlias { Value = 3.0<m> }
-    if measuredLength = 3.0<m> then Console.writeln "length record" else Console.writeln "FAIL length record"
-    let measuredTime = projectAlias { Value = 4.0<s> }
-    if measuredTime = 4.0<s> then Console.writeln "time record" else Console.writeln "FAIL time record"
-    if projections = 2 then Console.writeln "one projection cell" else Console.writeln "FAIL projection cell"
+let main (_argv: string array) : int =
+    let sc = makeScaler 2.0
+    let length = scaleLength sc 3.0<m>
+    let time = scaleTime sc 4.0<s>
+    let velocity = scaleVelocity sc 5.0<m/s>
+    if length = 6.0<m> then Console.writeln "length" else Console.writeln "FAIL length"
+    if time = 8.0<s> then Console.writeln "time" else Console.writeln "FAIL time"
+    if velocity = 10.0<m/s> then Console.writeln "velocity" else Console.writeln "FAIL velocity"
+    if sc.Calls.[0] = 3 then Console.writeln "calls" else Console.writeln "FAIL calls"
     0

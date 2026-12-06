@@ -4,7 +4,9 @@ module Vet
 [<Measure>] type kg
 [<Measure>] type N = kg m / s^2
 
-let r (q: Ptr<int, Peripheral, ReadWrite>) = Ptr.read q
+let r ([<ByRef>] reg: int array) = reg.[0]
 
 [<EntryPoint>]
-let main _ = 0
+let main _ =
+    let reg : int array = [| 0; 0; 0; 0 |]
+    r reg

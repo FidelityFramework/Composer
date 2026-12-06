@@ -26,10 +26,10 @@ system_clock = 80_000_000  # 80 MHz (default after reset)
 
 [build]
 sources = [
-    "../common/startup/CortexM33.fs",
-    "../stm32l5-blinky/STM32L5.fs",
-    "STM32L5.UART.fs",
-    "Main.fs"
+    "../common/startup/CortexM33.clef",
+    "../stm32l5-blinky/STM32L5.clef",
+    "STM32L5.UART.clef",
+    "Main.clef"
 ]
 linker_script = "../common/linker/stm32l552.ld"
 output = "uart-echo"
