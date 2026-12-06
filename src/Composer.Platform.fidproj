@@ -1,0 +1,18 @@
+[package]
+name = "Composer.Platform"
+version = "0.5.0"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+ClefArena = { path = "../../clef/src/ClefArena/ClefArena.fidproj" }
+
+[build]
+output_kind = "library"
+sources = [
+    "Platform.clef"
+]

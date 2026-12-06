@@ -1,0 +1,25 @@
+[package]
+name = "Composer"
+version = "0.5.0"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.PHG = { path = "../../Fidelity.PHG/src/Fidelity.PHG.fidproj" }
+ClefArena = { path = "../../clef/src/ClefArena/ClefArena.fidproj" }
+ClefCompilerService = { path = "../../clef/src/ClefCompilerService/ClefCompilerService.fidproj" }
+Fidelity.PHG.Mlir = { path = "../../Alex/src/Fidelity.PHG.Mlir.fidproj" }
+Composer.Platform = { path = "./Composer.Platform.fidproj" }
+Clef.LSP = { path = "../../clef/src/Clef.LSP/Clef.LSP.fidproj" }
+
+[build]
+output_kind = "executable"
+sources = [
+    "Pipeline.clef",
+    "Tools.clef",
+    "Main.clef"
+]

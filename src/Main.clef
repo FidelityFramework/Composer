@@ -1,0 +1,719 @@
+module ClefCompiler.Main
+open ClefCompiler.Core
+open ClefCompiler.Lexer
+open ClefCompiler.Parser
+open ClefCompiler.TypeChecker
+open ClefCompiler.PhgStore
+open ClefCompiler.PhgBuilder
+open ClefCompiler.ContractChecker
+open ClefCompiler.Analysis
+open ClefCompiler.MlirEmitter
+open ClefCompiler.Targets
+open ClefCompiler.Platform
+open ClefCompiler.Pipeline
+open ClefCompiler.Tools
+open ClefCompiler.Lsp
+
+// =========================================================================
+// 15. Pure-Clef REPL & Script Runner (`clef repl` / `clef x` / `clefx`)
+// =========================================================================
+
+let [<Literal>] TGT_CPU = 0
+let [<Literal>] TGT_JSIR = 1
+let [<Literal>] TGT_GPU = 2
+let [<Literal>] TGT_FPGA = 3
+let [<Literal>] TGT_NPU = 4
+let [<Literal>] TGT_MCU = 5
+
+let parseTargetName (t: string) : int =
+    if t = "cpu" then TGT_CPU
+    elif t = "jsir" then TGT_JSIR
+    elif t = "gpu" then TGT_GPU
+    elif t = "fpga" then TGT_FPGA
+    elif t = "npu" then TGT_NPU
+    elif t = "mcu" then TGT_MCU
+    else -1
+
+let targetDisplayName (t: int) : string =
+    if t = TGT_CPU then "cpu"
+    elif t = TGT_JSIR then "jsir"
+    elif t = TGT_GPU then "gpu"
+    elif t = TGT_FPGA then "fpga"
+    elif t = TGT_NPU then "npu"
+    elif t = TGT_MCU then "mcu"
+    else "cpu"
+
+let makeEscStr () : string =
+    let a : int array = Array.zeroCreate 1
+    a.[0] <- 27
+    String.fromBytes a
+
+let trimLineBytes (buf: int array) (len: int) : string =
+    let mutable s = 0
+    while s < len && (buf.[s] = 32 || buf.[s] = 9 || buf.[s] = 13 || buf.[s] = 10) do
+        s <- s + 1
+    let mutable e = len
+    while e > s && (buf.[e - 1] = 32 || buf.[e - 1] = 9 || buf.[e - 1] = 13 || buf.[e - 1] = 10) do
+        e <- e - 1
+    sliceStr buf s (e - s)
+
+let classifyReplInput (line: string) : int =
+    if strStartsWith line "type " || strStartsWith line "module " || strStartsWith line "open " then
+        1
+    elif strStartsWith line "let " then
+        if strContains line " in " then
+            0
+        else
+            // Check if there are parameter tokens between `let [rec] <name>` and `=`
+            let bs = String.toBytes line
+            let n = bs.Length
+            let mutable i = 4
+            let mutable toksBeforeEq = 0
+            let mutable hitEq = false
+            while i < n && not hitEq do
+                while i < n && (bs.[i] = 32 || bs.[i] = 9) do i <- i + 1
+                if i < n then
+                    if bs.[i] = 61 then
+                        hitEq <- true
+                    elif bs.[i] = 58 then
+                        while i < n && bs.[i] <> 61 do i <- i + 1
+                        hitEq <- true
+                    elif bs.[i] = 40 then
+                        let mutable d = 1
+                        i <- i + 1
+                        while i < n && d > 0 do
+                            if bs.[i] = 40 then d <- d + 1
+                            elif bs.[i] = 41 then d <- d - 1
+                            i <- i + 1
+                        toksBeforeEq <- toksBeforeEq + 1
+                    else
+                        let ts = i
+                        while i < n && bs.[i] <> 32 && bs.[i] <> 9 && bs.[i] <> 61 && bs.[i] <> 58 && bs.[i] <> 40 do
+                            i <- i + 1
+                        if not (bytesEqLit bs ts (i - ts) "rec") && not (bytesEqLit bs ts (i - ts) "mutable") then
+                            toksBeforeEq <- toksBeforeEq + 1
+            if toksBeforeEq >= 2 then 1 else 2
+    else
+        0
+
+let findReplItType (src: int array) (tok: int array) (ast: int array) (st: int array) : int =
+    let cnt = st.[ST_AST_CNT]
+    let mutable found = TY_INT
+    let mutable i = 0
+    while i < cnt do
+        let o = i * 8
+        if ast.[o] = NK_LET then
+            let nt = ast.[o + 1]
+            if nt >= 0 && tokEqLit src tok nt "__repl_it" then
+                found <- ast.[o + 5]
+        i <- i + 1
+    found
+
+let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen: int) (exprStr: string) (target: int) (emitIr: bool) (checkOnly: bool) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) (out: int array) : int =
+    // Step 1: Probe expression type via pure-Clef compiler
+    let probe : int array = Array.zeroCreate (defsLen + valLen + exprStr.Length + 512)
+    let ppos : int array = Array.zeroCreate 1
+    bufEmitStr probe ppos "module ClefRepl.Eval\n"
+    bufEmitSlice probe ppos defsBuf 0 defsLen
+    bufEmitStr probe ppos "\n[<EntryPoint>]\nlet main (_: string array) : int =\n"
+    bufEmitSlice probe ppos valBuf 0 valLen
+    bufEmitStr probe ppos "    let __repl_it = ("
+    bufEmitStr probe ppos exprStr
+    bufEmitStr probe ppos ")\n    0\n"
+    let st : int array = Array.zeroCreate 64
+    st.[ST_SRC_LEN] <- ppos.[0]
+    lexAll probe tok st
+    parseFile probe tok ast ex stk st
+    checkFile probe tok ast ex sym strBuf st
+    if st.[ST_ERR_CNT] <> 0 then
+        Console.ewriteln "clefx: error checking expression"
+        1
+    else
+        let itTy = findReplItType probe tok ast st
+        let tbuf : int array = Array.zeroCreate 256
+        let tpos : int array = Array.zeroCreate 1
+        formatTypeToBuf itTy probe sym tbuf tpos
+        let tyName = bufToString tbuf tpos.[0]
+        if checkOnly then
+            Console.writeln (String.concat2 "val it : " tyName)
+            0
+        elif target = TGT_GPU || target = TGT_FPGA || target = TGT_NPU then
+            if target = TGT_GPU then emitGpuFile probe tok ast ex sym st out
+            elif target = TGT_FPGA then emitFpgaFile probe tok ast ex sym st out
+            else emitNpuFile probe sym st out
+            writeStdoutBytes out st.[ST_OUT_LEN]
+            0
+        else
+            // Step 2: Build runnable program printing `val it : <ty> = <val>`
+            let runSrc : int array = Array.zeroCreate (defsLen + valLen + exprStr.Length + 1024)
+            let rpos : int array = Array.zeroCreate 1
+            bufEmitStr runSrc rpos "module ClefRepl.Run\n"
+            bufEmitSlice runSrc rpos defsBuf 0 defsLen
+            bufEmitStr runSrc rpos "\n[<EntryPoint>]\nlet main (_: string array) : int =\n"
+            bufEmitSlice runSrc rpos valBuf 0 valLen
+            bufEmitStr runSrc rpos "    let __repl_it = ("
+            bufEmitStr runSrc rpos exprStr
+            bufEmitStr runSrc rpos ")\n"
+            if itTy = TY_INT then
+                bufEmitStr runSrc rpos "    Console.writeln (String.concat2 \"val it : int = \" (Format.int __repl_it))\n"
+            elif itTy = TY_BOOL then
+                bufEmitStr runSrc rpos "    Console.writeln (if __repl_it then \"val it : bool = true\" else \"val it : bool = false\")\n"
+            elif itTy = TY_STR then
+                bufEmitStr runSrc rpos "    Console.writeln (String.concat2 \"val it : string = \\\"\" (String.concat2 __repl_it \"\\\"\"))\n"
+            elif itTy = TY_UNIT then
+                bufEmitStr runSrc rpos "    Console.writeln \"val it : unit = ()\"\n"
+            else
+                bufEmitStr runSrc rpos "    Console.writeln \"val it : "
+                bufEmitStr runSrc rpos tyName
+                bufEmitStr runSrc rpos "\"\n"
+            bufEmitStr runSrc rpos "    0\n"
+            let st2 : int array = Array.zeroCreate 64
+            st2.[ST_SRC_LEN] <- rpos.[0]
+            lexAll runSrc tok st2
+            parseFile runSrc tok ast ex stk st2
+            checkFile runSrc tok ast ex sym strBuf st2
+            if st2.[ST_ERR_CNT] <> 0 then
+                Console.ewriteln "clefx: internal wrap check error"
+                1
+            elif target = TGT_JSIR then
+                emitJsirFile true runSrc tok ast ex sym strBuf st2 out
+                if emitIr then
+                    writeStdoutBytes out st2.[ST_OUT_LEN]
+                    0
+                else
+                    let jsPath = getTempPrefix "clef_repl_eval.mjs"
+                    if writeFileBytes jsPath out st2.[ST_OUT_LEN] <> 0 then 1
+                    else
+                        let nArgs : string array = Array.zeroCreate 2
+                        let nodeExe = if isWindowsHost () then findWinTool "node.exe" "" else "node"
+                        nArgs.[0] <- nodeExe
+                        nArgs.[1] <- "--input-type=module"
+                        let mutable rc = runExec nodeExe nArgs jsPath "" false
+                        if rc = 127 && not (isWindowsHost ()) then
+                            nArgs.[0] <- "node.exe"
+                            rc <- runExec "node.exe" nArgs jsPath "" false
+                        let _ = c_unlink jsPath
+                        if rc = 0 then 0 else 1
+            elif target = TGT_MCU then
+                emitFile runSrc tok ast ex stk sym strBuf st2 out
+                writeStdoutBytes out st2.[ST_OUT_LEN]
+                0
+            else
+                emitFile runSrc tok ast ex stk sym strBuf st2 out
+                if emitIr then
+                    writeStdoutBytes out st2.[ST_OUT_LEN]
+                    0
+                else
+                    let exePath = getTempPrefix (if isWindowsHost () then "clef_repl_eval.exe" else "clef_repl_eval.elf")
+                    let lrc = lowerAndLinkHostCpu out st2.[ST_OUT_LEN] exePath (getTempPrefix "clef_repl_tmp")
+                    if lrc <> 0 then 1
+                    else
+                        let eArgs : string array = Array.zeroCreate 1
+                        eArgs.[0] <- exePath
+                        let rrc = runExec exePath eArgs "" "" false
+                        let _ = c_unlink exePath
+                        if rrc = 0 then 0 else 1
+
+let replPrintTypes (defsBuf: int array) (defsLen: int) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) : unit =
+    if defsLen = 0 then
+        Console.writeln "(no definitions in session)"
+    else
+        let probe : int array = Array.zeroCreate (defsLen + 128)
+        let ppos : int array = Array.zeroCreate 1
+        bufEmitStr probe ppos "module ClefRepl.Types\n"
+        bufEmitSlice probe ppos defsBuf 0 defsLen
+        let st : int array = Array.zeroCreate 64
+        st.[ST_SRC_LEN] <- ppos.[0]
+        st.[ST_SILENT_DIAGS] <- 1
+        lexAll probe tok st
+        parseFile probe tok ast ex stk st
+        checkFile probe tok ast ex sym strBuf st
+        let fnCnt = st.[ST_FN_CNT]
+        let tbuf : int array = Array.zeroCreate 512
+        let tpos : int array = Array.zeroCreate 1
+        let mutable fi = 0
+        while fi < fnCnt do
+            let fo = SYM_FN_BASE + fi * 8
+            let flags = sym.[fo + 6]
+            if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 then
+                let fTy = getFnTypeTag fi ast ex sym st
+                tpos.[0] <- 0
+                bufEmitStr tbuf tpos "val "
+                bufEmitSlice tbuf tpos probe sym.[fo] sym.[fo + 1]
+                bufEmitStr tbuf tpos " : "
+                formatTypeToBuf fTy probe sym tbuf tpos
+                Console.writeln (bufToString tbuf tpos.[0])
+            fi <- fi + 1
+
+let runClefxScript (scriptPath: string) (target: int) (emitIr: bool) (checkOnly: bool) : int =
+    let st : int array = Array.zeroCreate 64
+    let src = loadSingleOrFidproj scriptPath st
+    if st.[ST_ERR_CNT] <> 0 then
+        Console.ewriteln "clefx: failed to read script"
+        1
+    else
+        let tok : int array = Array.zeroCreate 524288
+        let ast : int array = Array.zeroCreate 524288
+        let ex : int array = Array.zeroCreate 262144
+        let stk : int array = Array.zeroCreate 65536
+        let sym : int array = Array.zeroCreate 524288
+        let strBuf : int array = Array.zeroCreate 262144
+        let out : int array = Array.zeroCreate 4194304
+        lexAll src tok st
+        parseFile src tok ast ex stk st
+        checkFile src tok ast ex sym strBuf st
+        if st.[ST_ERR_CNT] <> 0 then
+            Console.ewriteln "clefx: script check failed"
+            1
+        elif checkOnly then
+            Console.writeln "check: OK"
+            0
+        elif target = TGT_JSIR then
+            emitJsirFile true src tok ast ex sym strBuf st out
+            if emitIr then
+                writeStdoutBytes out st.[ST_OUT_LEN]
+                0
+            else
+                let jsPath = getTempPrefix "clef_script_run.mjs"
+                if writeFileBytes jsPath out st.[ST_OUT_LEN] <> 0 then 1
+                else
+                    let nArgs : string array = Array.zeroCreate 2
+                    let nodeExe = if isWindowsHost () then findWinTool "node.exe" "" else "node"
+                    nArgs.[0] <- nodeExe
+                    nArgs.[1] <- "--input-type=module"
+                    let mutable rc = runExec nodeExe nArgs jsPath "" false
+                    if rc = 127 && not (isWindowsHost ()) then
+                        nArgs.[0] <- "node.exe"
+                        rc <- runExec "node.exe" nArgs jsPath "" false
+                    let _ = c_unlink jsPath
+                    if rc = 0 then 0 else 1
+        else
+            emitFile src tok ast ex stk sym strBuf st out
+            if emitIr then
+                writeStdoutBytes out st.[ST_OUT_LEN]
+                0
+            else
+                let exePath = getTempPrefix (if isWindowsHost () then "clef_script_run.exe" else "clef_script_run.elf")
+                let lrc = lowerAndLinkHostCpu out st.[ST_OUT_LEN] exePath (getTempPrefix "clef_script_tmp")
+                if lrc <> 0 then 1
+                else
+                    let eArgs : string array = Array.zeroCreate 1
+                    eArgs.[0] <- exePath
+                    let rrc = runExec exePath eArgs "" "" false
+                    let _ = c_unlink exePath
+                    if rrc = 0 then 0 else 1
+
+let cmdRepl (argv: string array) (startIdx: int) : int =
+    let mutable evalExpr = ""
+    let mutable hasEval = false
+    let mutable scriptPath = ""
+    let mutable target = TGT_CPU
+    let mutable emitIr = false
+    let mutable checkOnly = false
+    let mutable i = startIdx
+    while i < argv.Length do
+        let a = argv.[i]
+        if (a = "--eval" || a = "-e") && i + 1 < argv.Length then
+            evalExpr <- argv.[i + 1]
+            hasEval <- true
+            i <- i + 2
+        elif a = "--target" && i + 1 < argv.Length then
+            let t = parseTargetName argv.[i + 1]
+            if t >= 0 then target <- t
+            i <- i + 2
+        elif a = "--emit-ir" then
+            emitIr <- true
+            i <- i + 1
+        elif a = "--check-only" then
+            checkOnly <- true
+            i <- i + 1
+        elif scriptPath.Length = 0 && not (strStartsWith a "-") then
+            scriptPath <- a
+            i <- i + 1
+        else
+            i <- i + 1
+    if hasEval then
+        let defsBuf : int array = Array.zeroCreate 65536
+        let valBuf : int array = Array.zeroCreate 65536
+        let tok : int array = Array.zeroCreate 524288
+        let ast : int array = Array.zeroCreate 524288
+        let ex : int array = Array.zeroCreate 262144
+        let stk : int array = Array.zeroCreate 65536
+        let sym : int array = Array.zeroCreate 524288
+        let strBuf : int array = Array.zeroCreate 262144
+        let out : int array = Array.zeroCreate 4194304
+        replEvalExpr defsBuf 0 valBuf 0 evalExpr target emitIr checkOnly tok ast ex stk sym strBuf out
+    elif scriptPath.Length > 0 then
+        runClefxScript scriptPath target emitIr checkOnly
+    else
+        let defsBuf : int array = Array.zeroCreate 131072
+        let defsPos : int array = Array.zeroCreate 1
+        let valBuf : int array = Array.zeroCreate 65536
+        let valPos : int array = Array.zeroCreate 1
+        let tok : int array = Array.zeroCreate 524288
+        let ast : int array = Array.zeroCreate 524288
+        let ex : int array = Array.zeroCreate 262144
+        let stk : int array = Array.zeroCreate 65536
+        let sym : int array = Array.zeroCreate 524288
+        let strBuf : int array = Array.zeroCreate 262144
+        let out : int array = Array.zeroCreate 4194304
+        let one : int array = Array.zeroCreate 1
+        let lineBuf : int array = Array.zeroCreate 16384
+        let mutable useColor = c_isatty 1 <> 0
+        let esc = makeEscStr ()
+        let mutable curTarget = target
+        let mutable showIr = emitIr
+        let mutable chkMode = checkOnly
+        let mutable alive = true
+        while alive do
+            if useColor then
+                Console.write (String.concat2 esc "[36mclef> ")
+                Console.write (String.concat2 esc "[0m")
+            let mutable llen = 0
+            let mutable eol = false
+            let mutable eof = false
+            while not eol && not eof && llen < 16380 do
+                let b = readStdinByte one
+                if b < 0 then eof <- true
+                elif b = 10 then eol <- true
+                else
+                    lineBuf.[llen] <- b
+                    llen <- llen + 1
+            if eof && llen = 0 then
+                alive <- false
+            else
+                let line = trimLineBytes lineBuf llen
+                if line.Length = 0 then
+                    let _ = 0
+                    ()
+                elif line = "#quit" || line = "#exit" then
+                    alive <- false
+                elif line = "#help" then
+                    Console.writeln "Commands: #help #types #ir #target <cpu|jsir|gpu|fpga|npu|mcu> #check #reset #color [on|off] #quit"
+                elif line = "#types" then
+                    replPrintTypes defsBuf defsPos.[0] tok ast ex stk sym strBuf
+                elif line = "#ir" then
+                    showIr <- not showIr
+                    Console.writeln (if showIr then "ir: on" else "ir: off")
+                elif line = "#check" then
+                    chkMode <- not chkMode
+                    Console.writeln (if chkMode then "check-only: on" else "check-only: off")
+                elif line = "#reset" then
+                    defsPos.[0] <- 0
+                    valPos.[0] <- 0
+                    Console.writeln "Session reset."
+                elif strStartsWith line "#color" then
+                    if line = "#color on" then useColor <- true
+                    elif line = "#color off" then useColor <- false
+                    else useColor <- not useColor
+                    Console.writeln (if useColor then "color: on" else "color: off")
+                elif strStartsWith line "#target " then
+                    let lbs = String.toBytes line
+                    let tname = sliceStr lbs 8 (lbs.Length - 8)
+                    let t = parseTargetName tname
+                    if t >= 0 then
+                        curTarget <- t
+                        Console.writeln (String.concat2 "target: " (targetDisplayName curTarget))
+                    else
+                        Console.ewriteln "unknown target"
+                else
+                    let kind = classifyReplInput line
+                    if kind = 1 then
+                        let savedLen = defsPos.[0]
+                        bufEmitStr defsBuf defsPos line
+                        bufEmitOctet defsBuf defsPos 10
+                        let probe : int array = Array.zeroCreate (defsPos.[0] + 128)
+                        let ppos : int array = Array.zeroCreate 1
+                        bufEmitStr probe ppos "module ClefRepl.Def\n"
+                        bufEmitSlice probe ppos defsBuf 0 defsPos.[0]
+                        let st : int array = Array.zeroCreate 64
+                        st.[ST_SRC_LEN] <- ppos.[0]
+                        lexAll probe tok st
+                        parseFile probe tok ast ex stk st
+                        checkFile probe tok ast ex sym strBuf st
+                        if st.[ST_ERR_CNT] <> 0 then
+                            defsPos.[0] <- savedLen
+                            Console.ewriteln "clefx: definition rejected"
+                        else
+                            let lastFi = st.[ST_FN_CNT] - 1
+                            if lastFi >= 0 then
+                                let fo = SYM_FN_BASE + lastFi * 8
+                                let fTy = getFnTypeTag lastFi ast ex sym st
+                                let tbuf : int array = Array.zeroCreate 512
+                                let tpos : int array = Array.zeroCreate 1
+                                bufEmitStr tbuf tpos "val "
+                                bufEmitSlice tbuf tpos probe sym.[fo] sym.[fo + 1]
+                                bufEmitStr tbuf tpos " : "
+                                formatTypeToBuf fTy probe sym tbuf tpos
+                                Console.writeln (bufToString tbuf tpos.[0])
+                    elif kind = 2 then
+                        bufEmitStr valBuf valPos "    "
+                        bufEmitStr valBuf valPos line
+                        bufEmitOctet valBuf valPos 10
+                        Console.writeln "bound."
+                    else
+                        let _ = replEvalExpr defsBuf defsPos.[0] valBuf valPos.[0] line curTarget showIr chkMode tok ast ex stk sym strBuf out
+                        ()
+        0
+
+// =========================================================================
+// 16. `clef compile`, `clef doctor`, `clef install-shims` & Multi-Call Main
+// =========================================================================
+
+let cmdCompile (argv: string array) (startIdx: int) : int =
+    let mutable inPath = ""
+    let mutable outPath = ""
+    let mutable target = TGT_CPU
+    let mutable emitIr = false
+    let mutable checkOnly = false
+    let mutable useSmt = false
+    let mutable i = startIdx
+    while i < argv.Length do
+        let a = argv.[i]
+        if a = "-o" && i + 1 < argv.Length then
+            outPath <- argv.[i + 1]
+            i <- i + 2
+        elif a = "--target" && i + 1 < argv.Length then
+            let t = parseTargetName argv.[i + 1]
+            if t < 0 then
+                Console.ewriteln (String.concat2 "clef compile: unknown target: " argv.[i + 1])
+                i <- argv.Length
+                target <- -1
+            else
+                target <- t
+                i <- i + 2
+        elif a = "--emit-ir" then
+            emitIr <- true
+            i <- i + 1
+        elif a = "--check-only" then
+            checkOnly <- true
+            i <- i + 1
+        elif a = "--smt" then
+            useSmt <- true
+            i <- i + 1
+        elif inPath.Length = 0 then
+            inPath <- a
+            i <- i + 1
+        else
+            i <- i + 1
+    if target < 0 then 2
+    elif inPath.Length = 0 then
+        Console.ewriteln "usage: clef compile <input.clef|input.clefx|project.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu] [--emit-ir] [--check-only]"
+        2
+    else
+        let st : int array = Array.zeroCreate 64
+        let src = loadSingleOrFidproj inPath st
+        if st.[ST_ERR_CNT] <> 0 then
+            Console.ewriteln "clef compile: failed to read input"
+            1
+        else
+            let srcLen = st.[ST_SRC_LEN]
+            let tokCap = if srcLen * 4 > 131072 then srcLen * 4 else 131072
+            let astCap = if srcLen * 4 > 131072 then srcLen * 4 else 131072
+            let exCap = if srcLen * 2 > 65536 then srcLen * 2 else 65536
+            let stkCap = if srcLen / 4 > 32768 then srcLen / 4 else 32768
+            let symCap = if srcLen > 524288 then srcLen else 524288
+            let strCap = if srcLen > 131072 then srcLen else 131072
+            let tok : int array = Array.zeroCreate tokCap
+            let ast : int array = Array.zeroCreate astCap
+            let ex : int array = Array.zeroCreate exCap
+            let stk : int array = Array.zeroCreate stkCap
+            let sym : int array = Array.zeroCreate symCap
+            let strBuf : int array = Array.zeroCreate strCap
+            lexAll src tok st
+            let eLex = st.[ST_ERR_CNT]
+            parseFile src tok ast ex stk st
+            let eParse = st.[ST_ERR_CNT] - eLex
+            checkFile src tok ast ex sym strBuf st
+            if st.[ST_ERR_CNT] = 0 then
+                let phgN = st.[ST_AST_CNT] + 1
+                let obsCap = if phgN > 4096 then phgN else 4096
+                let ctsCap = if phgN / 2 > 2048 then phgN / 2 else 2048
+                let phgHdr : int array = Array.zeroCreate 32
+                let phgNodes : int array = Array.zeroCreate (phgN * PN_STRIDE + 16)
+                let phgEdges : int array = Array.zeroCreate ((phgN * 2 + 32) * 4)
+                let phgObs : int array = Array.zeroCreate (obsCap * 6)
+                let phgCts : int array = Array.zeroCreate (ctsCap * 6)
+                buildPhgFromAst src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+                checkContracts src tok ast ex sym st phgHdr phgObs phgCts
+                runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
+                if useSmt && st.[ST_ERR_CNT] = 0 then
+                    runCvc5SmtGate phgHdr phgObs st
+            let eCheck = st.[ST_ERR_CNT] - eLex - eParse
+            if st.[ST_ERR_CNT] <> 0 then
+                Console.ewriteln "clef compile: compilation failed"
+                Console.ewriteln (Format.int eLex)
+                Console.ewriteln (Format.int eParse)
+                Console.ewriteln (Format.int eCheck)
+                1
+            elif checkOnly then
+                Console.writeln "check: OK"
+                0
+            else
+                let outCap = if srcLen * 12 > 1048576 then srcLen * 12 else 1048576
+                let out : int array = Array.zeroCreate outCap
+                if target = TGT_JSIR then
+                    emitJsirFile true src tok ast ex sym strBuf st out
+                    if outPath.Length > 0 then
+                        if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
+                    else
+                        writeStdoutBytes out st.[ST_OUT_LEN]
+                        0
+                elif target = TGT_GPU then
+                    emitGpuFile src tok ast ex sym st out
+                    if outPath.Length > 0 then
+                        if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
+                    else
+                        writeStdoutBytes out st.[ST_OUT_LEN]
+                        0
+                elif target = TGT_FPGA then
+                    emitFpgaFile src tok ast ex sym st out
+                    if outPath.Length > 0 then
+                        if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
+                    else
+                        writeStdoutBytes out st.[ST_OUT_LEN]
+                        0
+                elif target = TGT_NPU then
+                    emitNpuFile src sym st out
+                    if outPath.Length > 0 then
+                        if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
+                    else
+                        writeStdoutBytes out st.[ST_OUT_LEN]
+                        0
+                elif target = TGT_MCU then
+                    emitFile src tok ast ex stk sym strBuf st out
+                    if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
+                        if outPath.Length > 0 then
+                            if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
+                        else
+                            writeStdoutBytes out st.[ST_OUT_LEN]
+                            0
+                    else
+                        lowerToArmMcuObj out st.[ST_OUT_LEN] outPath (getTempPrefix "clef_mcu")
+                else
+                    // TGT_CPU
+                    emitFile src tok ast ex stk sym strBuf st out
+                    if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
+                        if outPath.Length > 0 then
+                            if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
+                        else
+                            writeStdoutBytes out st.[ST_OUT_LEN]
+                            0
+                    else
+                        lowerAndLinkHostCpu out st.[ST_OUT_LEN] outPath (getTempPrefix "clef_build")
+
+let probeDirectTool (tool: string) : bool =
+    let args : string array = Array.zeroCreate 2
+    args.[0] <- tool
+    args.[1] <- "--version"
+    let devNull = if isWindowsHost () then "NUL" else "/dev/null"
+    let rc = runExec tool args "" devNull true
+    rc = 0
+
+let printProbeStatus (label: string) (ok: bool) : unit =
+    if ok then
+        Console.writeln (String.concat2 "  [OK]      " label)
+    else
+        Console.writeln (String.concat2 "  [MISSING] " label)
+
+let cmdDoctor () : int =
+    Console.writeln "clef doctor (pure-Clef native toolchain, zero .NET, zero shell):"
+    if isWindowsHost () then
+        let mlirOpt = findWinTool "mlir-opt.exe" "mlir-"
+        let mlirTr = findWinTool "mlir-translate.exe" "mlir-"
+        let llvmCDll = findWinTool "LLVM-C.dll" "llvm-"
+        let lldLink = findWinTool "lld-link.exe" "llvm-"
+        let cvc5 = findWinTool "cvc5.exe" "cvc5-"
+        let node = findWinTool "node.exe" ""
+        printProbeStatus "mlir-opt" (probeDirectTool mlirOpt)
+        printProbeStatus "mlir-translate" (probeDirectTool mlirTr)
+        printProbeStatus "LLVM-C.dll" (llvmCDll.Length > 0 && w_get_file_attrs llvmCDll <> -1)
+        printProbeStatus "lld-link" (probeDirectTool lldLink)
+        printProbeStatus "cvc5" (probeDirectTool cvc5)
+        printProbeStatus "node" (probeDirectTool node)
+        printProbeStatus "kernel32.Lib" ((findWinSdkLib "\\um\\x64\\kernel32.Lib").Length > 0)
+        printProbeStatus "ucrt.lib" ((findWinSdkLib "\\ucrt\\x64\\ucrt.lib").Length > 0)
+        0
+    else
+        printProbeStatus "mlir-opt" (probeDirectTool "mlir-opt")
+        printProbeStatus "mlir-translate" (probeDirectTool "mlir-translate")
+        printProbeStatus "libLLVM.so" ((findLinuxLlvmSo ()).Length > 0)
+        printProbeStatus "ld.lld" (probeDirectTool "ld.lld")
+        let home = readEnvHome ()
+        let cvc5Local = String.concat2 home "/.local/toolchains/cvc5-1.3.0/bin/cvc5"
+        let cvc5Ok = probeDirectTool "cvc5" || (home.Length > 0 && c_access cvc5Local 1 = 0)
+        printProbeStatus "cvc5" cvc5Ok
+        let nodeOk = probeDirectTool "node" || probeDirectTool "node.exe"
+        printProbeStatus "node" nodeOk
+        0
+
+let cmdInstallShims (argv: string array) (startIdx: int) : int =
+    if startIdx >= argv.Length then
+        Console.ewriteln "usage: clef install-shims <dir>"
+        2
+    else
+        let dir = argv.[startIdx]
+        let selfPath = readArgv0 ()
+        let sep = if strEndsWith dir "/" then "" else "/"
+        let linkPath = String.concat2 (String.concat2 dir sep) "clefx"
+        let _ = c_unlink linkPath
+        let rc = c_symlink selfPath linkPath
+        if rc <> 0 then
+            Console.ewriteln (String.concat2 "clef install-shims: symlink failed for " linkPath)
+            1
+        else
+            Console.writeln (String.concat2 "installed shim: " (String.concat2 linkPath (String.concat2 " -> " selfPath)))
+            0
+
+let printHelp () : unit =
+    Console.writeln "clef 0.4.0-selfhost — Pure-Clef Self-Hosted Toolchain (zero .NET)"
+    Console.writeln "Usage:"
+    Console.writeln "  clef --version | --help"
+    Console.writeln "  clef compile <input.clef|.clefx|.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu] [--emit-ir] [--check-only]"
+    Console.writeln "  clef repl | x | clefx [--eval \"<expr>\"] [<script.clefx>] [--target <t>] [--emit-ir] [--check-only]"
+    Console.writeln "  clef farscape <overlay.farscape.toml> [-o <out.clef>]"
+    Console.writeln "  clef phg <input.clef> -o <out.fphg>"
+    Console.writeln "  clef barewire"
+    Console.writeln "  clef lsp"
+    Console.writeln "  clef doctor"
+    Console.writeln "  clef install-shims <dir>"
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let invoked = basenameOfPath (readArgv0 ())
+    if strEndsWith invoked "clefx" || strEndsWith invoked "clefx.exe" then
+        cmdRepl argv 0
+    elif strEndsWith invoked "clef-lsp" || strEndsWith invoked "clef-lsp.exe" then
+        cmdLsp ()
+    elif argv.Length = 0 then
+        printHelp ()
+        0
+    else
+        let sub = argv.[0]
+        if sub = "--version" || sub = "-V" then
+            Console.writeln "clef 0.4.0-selfhost (pure-Clef native toolchain, zero-.NET)"
+            0
+        elif sub = "--help" || sub = "-h" then
+            printHelp ()
+            0
+        elif sub = "compile" then
+            cmdCompile argv 1
+        elif sub = "repl" || sub = "x" then
+            cmdRepl argv 1
+        elif sub = "farscape" then
+            cmdFarscape argv 1
+        elif sub = "phg" then
+            cmdPhg argv 1
+        elif sub = "barewire" then
+            cmdBarewire ()
+        elif sub = "lsp" then
+            cmdLsp ()
+        elif sub = "doctor" then
+            cmdDoctor ()
+        elif sub = "install-shims" then
+            cmdInstallShims argv 1
+        elif strEndsWith sub ".clefx" then
+            runClefxScript sub TGT_CPU false false
+        else
+            Console.ewriteln (String.concat2 "clef: unknown command: " sub)
+            2

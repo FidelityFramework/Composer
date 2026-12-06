@@ -1,7 +1,0 @@
-[package]
-name = "StartupProjection"
-[compilation]
-target = "cpu"
-[build]
-sources = ["Startup.clef"]
-output_kind = "console"

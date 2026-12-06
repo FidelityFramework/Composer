@@ -1,0 +1,184 @@
+module ClefCompiler.Platform
+open ClefCompiler.Core
+
+// =========================================================================
+// 1. Zone B Host POSIX / Win32 Farscape Externs & Flat File I/O
+// =========================================================================
+
+[<FidelityExtern("c", "open", Ret = Sint32)>]
+val c_open ([<NullTerminated>] path: string) ([<Abi(Sint32)>] flags: int) ([<Abi(Sint32)>] mode: int) : int
+
+[<FidelityExtern("c", "close", Ret = Sint32)>]
+val c_close ([<Abi(Sint32)>] fd: int) : int
+
+[<FidelityExtern("c", "lseek", Ret = Sint64)>]
+val c_lseek ([<Abi(Sint32)>] fd: int) ([<Abi(Sint64)>] offset: int) ([<Abi(Sint32)>] whence: int) : int
+
+[<FidelityExtern("c", "read", Ret = Sint64)>]
+val c_read ([<Abi(Sint32)>] fd: int) ([<ByRef(WriteOnly); Abi(Uint8)>] buf: int array) ([<Abi(Uint64)>] count: int) : int
+
+[<FidelityExtern("c", "write", Ret = Sint64)>]
+val c_write ([<Abi(Sint32)>] fd: int) ([<ByRef(ReadOnly); Abi(Uint8)>] buf: int array) ([<Abi(Uint64)>] count: int) : int
+
+[<FidelityExtern("c", "unlink", Ret = Sint32)>]
+val c_unlink ([<NullTerminated>] path: string) : int
+
+[<FidelityExtern("c", "isatty", Ret = Sint32)>]
+val c_isatty ([<Abi(Sint32)>] fd: int) : int
+
+[<FidelityExtern("c", "symlink", Ret = Sint32)>]
+val c_symlink ([<NullTerminated>] target: string) ([<NullTerminated>] linkpath: string) : int
+
+[<FidelityExtern("c", "fork", Ret = Sint32)>]
+val c_fork () : int
+
+[<FidelityExtern("c", "waitpid", Ret = Sint32)>]
+val c_waitpid ([<Abi(Sint32)>] pid: int) ([<ByRef(WriteOnly); Abi(Uint8)>] status: int array) ([<Abi(Sint32)>] options: int) : int
+
+[<FidelityExtern("c", "dup2", Ret = Sint32)>]
+val c_dup2 ([<Abi(Sint32)>] oldfd: int) ([<Abi(Sint32)>] newfd: int) : int
+
+[<FidelityExtern("c", "strdup", Ret = Sint64)>]
+val c_strdup ([<NullTerminated>] s: string) : int
+
+[<FidelityExtern("c", "execvp", Ret = Sint32)>]
+val c_execvp ([<NullTerminated>] file: string) ([<ByRef(ReadOnly); Abi(Uint64)>] argv: int array) : int
+
+[<FidelityExtern("c", "_exit", Ret = Void)>]
+val c_exit ([<Abi(Sint32)>] code: int) : unit
+
+[<FidelityExtern("c", "chmod", Ret = Sint32)>]
+val c_chmod ([<NullTerminated>] path: string) ([<Abi(Sint32)>] mode: int) : int
+
+[<FidelityExtern("c", "access", Ret = Sint32)>]
+val c_access ([<NullTerminated>] path: string) ([<Abi(Sint32)>] mode: int) : int
+
+let [<Literal>] O_RDONLY = 0
+let [<Literal>] O_WRONLY_CREAT_TRUNC = 577
+let [<Literal>] SEEK_SET = 0
+let [<Literal>] SEEK_END = 2
+
+// =========================================================================
+// 1b. Native Windows kernel32 Farscape Externs (direct CreateProcessA, zero shell)
+// =========================================================================
+
+[<FidelityExtern("kernel32", "CreateProcessA", Ret = Sint32)>]
+val w_create_process ([<Abi(Uint64)>] appName: int) ([<ByRef(ReadWrite); Abi(Uint8)>] cmdLine: int array) ([<Abi(Uint64)>] procAttrs: int) ([<Abi(Uint64)>] threadAttrs: int) ([<Abi(Sint32)>] inheritHandles: int) ([<Abi(Uint32)>] creationFlags: int) ([<Abi(Uint64)>] env: int) ([<Abi(Uint64)>] curDir: int) ([<ByRef(ReadOnly); Abi(Uint8)>] startupInfo: int array) ([<ByRef(WriteOnly); Abi(Uint8)>] procInfo: int array) : int
+
+[<FidelityExtern("kernel32", "WaitForSingleObject", Ret = Sint32)>]
+val w_wait_for_single_object ([<Abi(Uint64)>] handle: int) ([<Abi(Uint32)>] ms: int) : int
+
+[<FidelityExtern("kernel32", "GetExitCodeProcess", Ret = Sint32)>]
+val w_get_exit_code_process ([<Abi(Uint64)>] handle: int) ([<ByRef(WriteOnly); Abi(Uint8)>] exitCode: int array) : int
+
+[<FidelityExtern("kernel32", "CloseHandle", Ret = Sint32)>]
+val w_close_handle ([<Abi(Uint64)>] handle: int) : int
+
+[<FidelityExtern("kernel32", "CreateFileA", Ret = Sint64)>]
+val w_create_file ([<NullTerminated>] path: string) ([<Abi(Uint32)>] access: int) ([<Abi(Uint32)>] shareMode: int) ([<ByRef(ReadOnly); Abi(Uint8)>] secAttrs: int array) ([<Abi(Uint32)>] creationDisp: int) ([<Abi(Uint32)>] flagsAndAttrs: int) ([<Abi(Uint64)>] templateFile: int) : int
+
+[<FidelityExtern("kernel32", "GetStdHandle", Ret = Sint64)>]
+val w_get_std_handle ([<Abi(Sint32)>] nStdHandle: int) : int
+
+[<FidelityExtern("kernel32", "GetModuleFileNameA", Ret = Sint32)>]
+val w_get_module_filename ([<Abi(Uint64)>] hModule: int) ([<ByRef(WriteOnly); Abi(Uint8)>] buf: int array) ([<Abi(Uint32)>] size: int) : int
+
+[<FidelityExtern("kernel32", "GetEnvironmentVariableA", Ret = Sint32)>]
+val w_get_env_var ([<NullTerminated>] name: string) ([<ByRef(WriteOnly); Abi(Uint8)>] buf: int array) ([<Abi(Uint32)>] size: int) : int
+
+[<FidelityExtern("kernel32", "GetTempPathA", Ret = Sint32)>]
+val w_get_temp_path ([<Abi(Uint32)>] bufLen: int) ([<ByRef(WriteOnly); Abi(Uint8)>] buf: int array) : int
+
+[<FidelityExtern("kernel32", "GetFileAttributesA", Ret = Sint32)>]
+val w_get_file_attrs ([<NullTerminated>] path: string) : int
+
+[<FidelityExtern("kernel32", "FindFirstFileA", Ret = Sint64)>]
+val w_find_first_file ([<NullTerminated>] pattern: string) ([<ByRef(WriteOnly); Abi(Uint8)>] findData: int array) : int
+
+[<FidelityExtern("kernel32", "FindNextFileA", Ret = Sint32)>]
+val w_find_next_file ([<Abi(Uint64)>] handle: int) ([<ByRef(WriteOnly); Abi(Uint8)>] findData: int array) : int
+
+[<FidelityExtern("kernel32", "FindClose", Ret = Sint32)>]
+val w_find_close ([<Abi(Uint64)>] handle: int) : int
+
+// Direct LLVM-C object emission runtime hook (`spec/backend-lowering-architecture.md` §2.0: LLVMCodeGenLevelNone, zero opt, zero LTO)
+[<FidelityExtern("clef_rt", "__clef_llvm_emit_obj", Ret = Sint32)>]
+val clef_llvm_emit_obj ([<NullTerminated>] dllPath: string) ([<NullTerminated>] llPath: string) ([<NullTerminated>] triple: string) ([<NullTerminated>] cpu: string) ([<NullTerminated>] objPath: string) ([<Abi(Sint32)>] isArm: int) : int
+
+let readFileBytes (path: string) (st: int array) : int array =
+    let fd = c_open path O_RDONLY 0
+    if fd < 0 then
+        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+        let empty : int array = Array.zeroCreate 0
+        empty
+    else
+        let sz = c_lseek fd 0 SEEK_END
+        let _ = c_lseek fd 0 SEEK_SET
+        if sz < 0 then
+            let _ = c_close fd
+            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            let empty : int array = Array.zeroCreate 0
+            empty
+        else
+            let buf : int array = Array.zeroCreate sz
+            let mutable total = 0
+            let mutable ok = true
+            if sz > 0 && sz <= 1048576 then
+                let got0 = c_read fd buf sz
+                if got0 <= 0 then ok <- false
+                else total <- got0
+            if total < sz && ok then
+                let chunk : int array = Array.zeroCreate 65536
+                while total < sz && ok do
+                    let rem = sz - total
+                    let want = if rem < 65536 then rem else 65536
+                    let got = c_read fd chunk want
+                    if got <= 0 then
+                        ok <- false
+                    else
+                        Array.blit chunk 0 buf total got
+                        total <- total + got
+            let _ = c_close fd
+            if ok && total = sz then
+                st.[ST_SRC_LEN] <- sz
+                buf
+            else
+                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                let empty : int array = Array.zeroCreate 0
+                empty
+
+let writeFileBytes (path: string) (data: int array) (len: int) : int =
+    let fd = c_open path O_WRONLY_CREAT_TRUNC 420
+    if fd < 0 then -1
+    elif len <= 0 then
+        let _ = c_close fd
+        0
+    else
+        let chunkCap = if len < 262144 then len else 262144
+        let chunk : int array = Array.zeroCreate chunkCap
+        let mutable written = 0
+        let mutable ok = true
+        while written < len && ok do
+            let rem = len - written
+            let want = if rem < chunkCap then rem else chunkCap
+            Array.blit data written chunk 0 want
+            let n = c_write fd chunk want
+            if n <= 0 then ok <- false
+            else written <- written + n
+        let _ = c_close fd
+        if ok && written = len then 0 else -1
+
+let writeStdoutBytes (data: int array) (len: int) : unit =
+    if len > 0 then
+        let chunkCap = if len < 65536 then len else 65536
+        let chunk : int array = Array.zeroCreate chunkCap
+        let mutable written = 0
+        let mutable ok = true
+        while written < len && ok do
+            let rem = len - written
+            let want = if rem < chunkCap then rem else chunkCap
+            Array.blit data written chunk 0 want
+            let n = c_write 1 chunk want
+            if n <= 0 then ok <- false
+            else written <- written + n
+
