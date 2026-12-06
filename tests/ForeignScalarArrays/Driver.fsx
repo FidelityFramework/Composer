@@ -1,6 +1,5 @@
 // Hosted driver for the existing native scalar-reference regression.
 // This file neither builds Composer nor substitutes a host implementation for Clef.
-#r "../../src/bin/Debug/net10.0/XParsec.dll"
 #r "../../src/bin/Debug/net10.0/Fidelity.Data.dll"
 #load "../../src/Core/JsonEncoding.fs"
 open System

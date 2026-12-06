@@ -63,7 +63,7 @@ let main args =
     let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
     let compiler =
         compilerArgument |> Option.map Path.GetFullPath
-        |> Option.defaultValue (Path.Combine(root, "src/bin/Debug/net10.0/Composer"))
+        |> Option.defaultValue (Tests.Process.defaultCompiler root)
     let sample = Path.Combine(root, "samples/console/FidelityHelloWorld", sampleName)
     let work = Path.Combine(root, "test-results/scratch", sampleName + "-" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory work |> ignore

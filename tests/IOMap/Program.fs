@@ -156,8 +156,30 @@ let boardDeclarations project =
 
 [<EntryPoint>]
 let main args =
-    let path = Path.GetFullPath args.[0]
-    let project = if args.Length > 1 then Path.GetFullPath args.[1] else Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../../MCU/Renesas/EK-RA6M5/HelloBlinky/HelloBlinky.fidproj"))
+    let usage = "Usage: IOMap.Tests <ek-ra6m5-netlist-path> [HelloBlinky.fidproj]"
+    match args with
+    | [| "--help" |] | [| "-h" |] ->
+        printfn "%s" usage
+        0
+    | _ ->
+    let netlistArg =
+        if args.Length > 0 then Some (Path.GetFullPath args.[0])
+        else
+            Environment.GetEnvironmentVariable "COMPOSER_TEST_IOMAP_NETLIST"
+            |> Option.ofObj
+            |> Option.filter (String.IsNullOrWhiteSpace >> not)
+            |> Option.map Path.GetFullPath
+    let project =
+        if args.Length > 1 then Path.GetFullPath args.[1]
+        else Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../../MCU/Renesas/EK-RA6M5/HelloBlinky/HelloBlinky.fidproj"))
+    match netlistArg with
+    | None ->
+        printfn "SKIP IOMap.Tests (no pinned EK-RA6M5 netlist provided; set COMPOSER_TEST_IOMAP_NETLIST or pass args: %s)" usage
+        0
+    | Some path when args.Length = 0 && (not (File.Exists path) || not (File.Exists project)) ->
+        printfn "SKIP IOMap.Tests (external fixture missing: netlist='%s', project='%s')" path project
+        0
+    | Some path ->
     let pins, declaredTerminals, traceLinks = boardDeclarations project
     let bytes = File.ReadAllBytes path
     let hash = SHA256.HashData bytes |> Convert.ToHexStringLower

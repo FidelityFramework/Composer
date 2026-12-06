@@ -7,11 +7,29 @@ open BackEnd.MCU
 
 [<EntryPoint>]
 let main args =
+    let usage = "Usage: MCU.Tests <built-mcu-project.fidproj>"
+    match args with
+    | [| "--help" |] | [| "-h" |] ->
+        printfn "%s" usage
+        0
+    | _ ->
     let good res = Result.defaultWith failwith res
-    let project = Path.GetFullPath args.[0]
+    let defaultProject =
+        match Environment.GetEnvironmentVariable "COMPOSER_TEST_MCU_PROJECT" with
+        | null | "" -> Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../../../MCU/Renesas/EK-RA6M5/HelloBlinky/HelloBlinky.fidproj"))
+        | p -> Path.GetFullPath p
+    let project = if args.Length > 0 then Path.GetFullPath args.[0] else defaultProject
+    if args.Length = 0 && not (File.Exists project) then
+        printfn "SKIP MCU.Tests (no built MCU fixture project found at '%s'; set COMPOSER_TEST_MCU_PROJECT or pass args: %s)" project usage
+        0
+    else
     let checkedProject = FrontEnd.ProjectLoader.load project |> function Ok p -> p | Error e -> failwith e
     let target = Target.resolve project checkedProject.Platform |> good
     let elfPath = Path.Combine(checkedProject.Manifest.ProjectDirectory, "targets", checkedProject.Manifest.OutputName)
+    if args.Length = 0 && not (File.Exists elfPath) then
+        printfn "SKIP MCU.Tests (prebuilt ELF fixture missing at '%s'; compile the MCU fixture first or pass explicit path)" elfPath
+        0
+    else
     let elf, image = File.ReadAllBytes elfPath, File.ReadAllBytes(Path.ChangeExtension(elfPath, "bin"))
     let table = File.ReadAllText(Path.ChangeExtension(elfPath, "symbols.txt")) |> Image.symbols |> good
     let mutable passed = 0

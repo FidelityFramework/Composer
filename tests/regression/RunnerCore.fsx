@@ -1,5 +1,4 @@
 // Testable implementation for Runner.fsx.
-#r "../../src/bin/Debug/net10.0/XParsec.dll"
 #r "../../src/bin/Debug/net10.0/Fidelity.Data.dll"
 #load "../../src/Core/JsonEncoding.fs"
 #load "../Infrastructure/WindowsJob.fs"

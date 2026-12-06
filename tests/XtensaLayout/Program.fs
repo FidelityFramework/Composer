@@ -92,10 +92,9 @@ let private target instructionBytes : XtensaTarget = {
 let private totalSram = 32768L + 425984L + 65536L
 
 let private which tool =
-    (Environment.GetEnvironmentVariable "PATH" |> Option.ofObj |> Option.defaultValue "").Split(Path.PathSeparator)
-    |> Array.tryPick (fun d ->
-        let candidate = Path.Combine(d, tool)
-        if File.Exists candidate then Some candidate else None)
+    let candidates =
+        Composer.Hosting.HostPlatform.toolchainCandidates None "llvm-23.1.3" tool
+    candidates |> List.tryFind File.Exists
 
 let private run tool args =
     let start = ProcessStartInfo(tool, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true)

@@ -234,7 +234,7 @@ let private check compiler platform work (test: Case) =
 [<EntryPoint>]
 let main args =
     let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
-    let compiler = if args.Length > 0 then Path.GetFullPath args.[0] else Path.Combine(root, "src/bin/Debug/net10.0/Composer")
+    let compiler = if args.Length > 0 then Path.GetFullPath args.[0] else Tests.Process.defaultCompiler root
     let requested = args |> Array.skip (min 1 args.Length) |> Array.toList
     for name in requested do
         if not (cases |> List.exists (fun test -> test.Name = name)) then failwithf "Unknown source admission case: %s" name

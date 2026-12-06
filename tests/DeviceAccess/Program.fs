@@ -42,9 +42,13 @@ let main _ =
     0
 """
 
+let private normalizeLf (text: string) = text.Replace("\r\n", "\n")
+
 let replace (oldText: string) (newText: string) (source: string) =
+    let source = normalizeLf source
+    let oldText = normalizeLf oldText
     if not (source.Contains oldText) then failwith ("Missing test mutation: " + oldText)
-    source.Replace(oldText, newText)
+    source.Replace(oldText, normalizeLf newText)
 
 let cases = [|
     "mcu_bound", false, mcuSource, ""
@@ -102,7 +106,7 @@ let main args =
     let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
     let compiler =
         match Environment.GetEnvironmentVariable "COMPOSER_DEVICE_ACCESS_COMPILER" with
-        | null | "" -> Path.Combine(root, "src/bin/Debug/net10.0/Composer")
+        | null | "" -> Tests.Process.defaultCompiler root
         | path -> Path.GetFullPath path
     let work = Path.Combine(root, "artifacts", "device-access-" + Guid.NewGuid().ToString("N"))
     Directory.CreateDirectory work |> ignore
@@ -131,7 +135,7 @@ let main args =
                     File.Copy(Path.Combine(Path.GetDirectoryName originalPlatform, "Description.clef"), Path.Combine(local, "Description.clef"))
                     let manifest = Regex.Replace(File.ReadAllText(originalPlatform), "path\\s*=\\s*\"([^\"]+)\"", MatchEvaluator(fun m ->
                         let original = Path.GetFullPath(Path.Combine(Path.GetDirectoryName originalPlatform, m.Groups[1].Value))
-                        let selected = if original.Contains("Hardware/VirtualMachines/Synthetic/RestrictedGuest64/") then localMachine else original
+                        let selected = if original.Replace('\\', '/').Contains("Hardware/VirtualMachines/Synthetic/RestrictedGuest64/") then localMachine else original
                         "path = " + quote selected))
                     let project = Path.Combine(local, "Fidelity.Platform.fidproj")
                     File.WriteAllText(project, manifest)
@@ -139,6 +143,7 @@ let main args =
                 else originalPlatform
             // Match the application structure: platform/workload declarations
             // are a separate module from the executable entry point.
+            let source = normalizeLf source
             let entry = source.IndexOf("[<EntryPoint>]", StringComparison.Ordinal)
             File.WriteAllText(Path.Combine(directory, "Declarations.clef"), source.Substring(0, entry).Replace("module DeviceAccessCheck\n", "module DeviceAccessCheck.Declarations\n"))
             File.WriteAllText(Path.Combine(directory, "Main.clef"), "module DeviceAccessCheck\nopen DeviceAccessCheck.Declarations\n" + source.Substring(entry))
@@ -154,10 +159,19 @@ let main args =
             let reachableErrors =
                 [ for i = 0 to check.DiagCount - 1 do
                     let d = check.Diagnostics.[i]
+                    let f = d.FileIndex
+                    let globalId =
+                        if f >= 0 && f < check.FileArenas.Length then
+                            let arena = check.FileArenas.[f]
+                            let baseId = if f < check.Revision.FileNodeBases.Length then check.Revision.FileNodeBases.[f] else 0
+                            if d.NodeId >= 0 && d.NodeId < arena.NodeCount && (baseId = 0 || d.NodeId < baseId) then
+                                baseId + d.NodeId
+                            else d.NodeId
+                        else d.NodeId
                     if d.Severity = CompilerSeverity.Error &&
-                       d.NodeId >= 0 && d.NodeId < check.Revision.TotalNodeCount &&
-                       Bitset.test check.Revision.Reachable d.NodeId then
-                        yield sprintf "CCS%04d at node %d" d.Code d.NodeId ]
+                       globalId >= 0 && globalId < check.Revision.TotalNodeCount &&
+                       Bitset.test check.Revision.Reachable globalId then
+                        yield sprintf "CCS%04d at node %d" d.Code globalId ]
             let hasErrors = not reachableErrors.IsEmpty
             let messages = String.concat "\n" reachableErrors
             File.WriteAllText(Path.Combine(directory, "diagnostics.txt"), messages)

@@ -163,6 +163,7 @@ let realizeTargetRuntimeLlvmText (ir: string) (triple: string) (mode: Deployment
     let mutable needsAbort = false
     let mutable needsPuts = false
     let mutable needsFree = false
+    let mutable needsFreeRaw64 = false
     let mutable needsMalloc64 = false
     let mutable needsViewFromRaw64 = false
     let mutable needsCstrZeroCopy64 = false
@@ -177,6 +178,9 @@ let realizeTargetRuntimeLlvmText (ir: string) (triple: string) (mode: Deployment
             needsViewFromRaw64 <- true
         elif line.Trim() = "declare i64 @__phg_cstr_try_zero_copy(ptr, ptr, i64, i64, i64)" then
             needsCstrZeroCopy64 <- true
+        elif line.Trim() = "declare void @__phg_free_raw(i64)" then
+            needsFreeRaw64 <- true
+            if isWindows || mode = DeploymentMode.Freestanding then needsFree <- true
         elif line.Contains("declare ptr @__phg_null_fn_") && line.Trim().EndsWith("()") then
             let tr = line.Trim()
             let atIdx = tr.IndexOf("@__phg_null_fn_", StringComparison.Ordinal)
@@ -225,7 +229,29 @@ let realizeTargetRuntimeLlvmText (ir: string) (triple: string) (mode: Deployment
         else
             sb.AppendLine("define void @puts(ptr %s) { ret void }") |> ignore
     if needsFree && not (isWindows && needsMalloc64) then
-        sb.AppendLine("define void @free(ptr %p) { ret void }") |> ignore
+        if isWindows then
+            sb.AppendLine("declare ptr @GetProcessHeap()") |> ignore
+            sb.AppendLine("declare i32 @HeapFree(ptr, i32, ptr)") |> ignore
+            sb.AppendLine("define void @free(ptr %p) {") |> ignore
+            sb.AppendLine("  %isNull = icmp eq ptr %p, null") |> ignore
+            sb.AppendLine("  br i1 %isNull, label %done, label %do_free") |> ignore
+            sb.AppendLine("do_free:") |> ignore
+            sb.AppendLine("  %h = call ptr @GetProcessHeap()") |> ignore
+            sb.AppendLine("  %ok = call i32 @HeapFree(ptr %h, i32 0, ptr %p)") |> ignore
+            sb.AppendLine("  br label %done") |> ignore
+            sb.AppendLine("done:") |> ignore
+            sb.AppendLine("  ret void") |> ignore
+            sb.AppendLine("}") |> ignore
+        else
+            sb.AppendLine("define void @free(ptr %p) { ret void }") |> ignore
+    if needsFreeRaw64 then
+        if not needsFree && not (ir.Contains("declare void @free(ptr)")) && not (ir.Contains("define void @free(")) then
+            sb.AppendLine("declare void @free(ptr)") |> ignore
+        sb.AppendLine("define void @__phg_free_raw(i64 %addr) {") |> ignore
+        sb.AppendLine("  %p = inttoptr i64 %addr to ptr") |> ignore
+        sb.AppendLine("  call void @free(ptr %p)") |> ignore
+        sb.AppendLine("  ret void") |> ignore
+        sb.AppendLine("}") |> ignore
     if needsMalloc64 then
         if isWindows then
             sb.AppendLine("declare ptr @GetProcessHeap()") |> ignore

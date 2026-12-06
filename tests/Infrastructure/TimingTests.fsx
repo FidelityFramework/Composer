@@ -1,4 +1,3 @@
-#r "../../src/bin/Debug/net10.0/XParsec.dll"
 #r "../../src/bin/Debug/net10.0/Fidelity.Data.dll"
 #load "../../src/Core/JsonEncoding.fs"
 #load "../../src/Core/Observation.fs"

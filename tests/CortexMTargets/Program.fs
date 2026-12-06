@@ -9,7 +9,7 @@ open BackEnd.MCU
 
 let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 let work = Path.Combine(Path.GetTempPath(), "composer-cortexm-targets-" + Guid.NewGuid().ToString("N"))
-let compiler = Path.Combine(root, "src/bin/Debug/net10.0/Composer")
+let compiler = Tests.Process.defaultCompiler root
 let quote (text: string) = J.text text |> J.serialize
 let require holds message = if not holds then failwith message
 let good res = Result.defaultWith failwith res

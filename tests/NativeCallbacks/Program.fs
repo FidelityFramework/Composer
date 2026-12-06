@@ -60,7 +60,7 @@ let run (args: string array) =
     let mlirOpt = (toolchain.Tools |> List.find (fun tool -> tool.Name = "mlir-opt")).Path
     let source = __SOURCE_DIRECTORY__
     let root = Path.GetFullPath(Path.Combine(source,"../.."))
-    let compiler = if args.Length > 0 then Path.GetFullPath args.[0] else Path.Combine(root,"src/bin/Debug/net10.0/Composer")
+    let compiler = if args.Length > 0 then Path.GetFullPath args.[0] else Tests.Process.defaultCompiler root
     let requested = args |> Array.skip (min 1 args.Length) |> Array.toList
     let selected =
         if requested.IsEmpty then cases

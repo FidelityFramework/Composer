@@ -101,7 +101,18 @@ let private diagMessage (code: int) : string =
     | CompilerDiagCode.MeasureExpOutOfRange -> "Measure exponent is rational or out of range"
     | CompilerDiagCode.UnusedPlatformKey -> "Retired or unused platform key"
     | CompilerDiagCode.InvalidPlatformWidth -> "Undeclared or invalid platform Register/Pointer bit width"
+    | CompilerDiagCode.InvalidAbiWidth -> "Extern ABI width is invalid or malformed"
+    | CompilerDiagCode.ExternDescriptorMismatch -> "Extern boundary contract mismatch"
+    | CompilerDiagCode.BoundaryContractViolation -> "Boundary contract or platform predicate declaration malformed"
+    | CompilerDiagCode.MmioAccessNotEstablished -> "Static MMIO access missing, false, or pending predicate/grant evidence"
+    | CompilerDiagCode.ExceptionSyntaxDisallowed -> "Exception-style error handling is disallowed in native Clef"
+    | CompilerDiagCode.ObligationCounterexampleSat -> "Decidable obligation solver counterexample (sat)"
     | CompilerDiagCode.UnsupportedSigFile -> "Unsupported signature file construct"
+    | CompilerDiagCode.AccessWriteToReadOnly -> "Cannot write to ReadOnly storage, view, projection, or register"
+    | CompilerDiagCode.AccessReadFromWriteOnly -> "Cannot read from WriteOnly storage, location, or register"
+    | CompilerDiagCode.AccessKindWidening -> "Access kind widening or incompatible permission at boundary"
+    | CompilerDiagCode.LiteralSuffixForbidden -> "Width-bearing numeric literal suffix is forbidden (pure NTU)"
+    | CompilerDiagCode.WidthNamedTypeForbidden -> "Width-named numeric type or conversion is forbidden (pure NTU)"
     | CompilerDiagCode.UnresolvedSrtp -> "Unresolved static member (SRTP) constraint"
     | _ -> $"Compiler diagnostic {code}"
 
@@ -110,13 +121,26 @@ let private interimWarnings : Set<int> = set [ 8019 ]
 let private promoted (warnaserror: bool) (diag: CompilerDiag) : bool =
     warnaserror && not (Set.contains diag.Code interimWarnings)
 
+let private resolveNodeIndices (check: CheckResult) (diag: CompilerDiag) : int * int =
+    let f = diag.FileIndex
+    if f >= 0 && f < check.FileArenas.Length then
+        let arena = check.FileArenas.[f]
+        let baseId = if f < check.Revision.FileNodeBases.Length then check.Revision.FileNodeBases.[f] else 0
+        if diag.NodeId >= 0 && diag.NodeId < arena.NodeCount && (baseId = 0 || diag.NodeId < baseId) then
+            diag.NodeId, baseId + diag.NodeId
+        elif diag.NodeId >= baseId && diag.NodeId - baseId < arena.NodeCount then
+            diag.NodeId - baseId, diag.NodeId
+        else
+            -1, -1
+    else
+        -1, -1
+
 let private resolveLocation (check: CheckResult) (diag: CompilerDiag) : string * int * int * int * int =
     let f = diag.FileIndex
     if f >= 0 && f < check.FileNames.Length && f < check.FileArenas.Length then
         let file = check.FileNames.[f]
         let arena = check.FileArenas.[f]
-        let baseId = if f < check.Revision.FileNodeBases.Length then check.Revision.FileNodeBases.[f] else 0
-        let localId = diag.NodeId - baseId
+        let localId, _ = resolveNodeIndices check diag
         let startOff, endOff =
             if localId >= 0 && localId < arena.NodeCount then
                 let tok = arena.Nodes.[localId].Token
@@ -132,8 +156,9 @@ let private resolveLocation (check: CheckResult) (diag: CompilerDiag) : string *
         "<unknown>", 1, 1, 1, 1
 
 let private isReachableDiag (check: CheckResult) (diag: CompilerDiag) : bool =
-    diag.NodeId >= 0 && diag.NodeId < check.Revision.TotalNodeCount &&
-    Fidelity.PHG.PhgRevision.Bitset.test check.Revision.Reachable diag.NodeId
+    let _, globalId = resolveNodeIndices check diag
+    globalId >= 0 && globalId < check.Revision.TotalNodeCount &&
+    Fidelity.PHG.PhgRevision.Bitset.test check.Revision.Reachable globalId
 
 /// Effective severity aligned with Composer's reachability rule:
 /// unreachable diagnostics in unreferenced platform/library files are demoted to Info
@@ -153,9 +178,10 @@ let private effectiveSeverity (projectDir: string option) (check: CheckResult) (
         diag.Severity
     else
         // Dependency / platform files: suppress file-root and unreachable diagnostics as Info
+        let _, globalId = resolveNodeIndices check diag
         let isFileRoot =
-            diag.NodeId >= 0 && diag.NodeId < check.Revision.TotalNodeCount &&
-            check.Revision.NodeKind.[diag.NodeId] = NodeKind.File
+            globalId >= 0 && globalId < check.Revision.TotalNodeCount &&
+            check.Revision.NodeKind.[globalId] = NodeKind.File
         if not isFileRoot && isReachableDiag check diag then
             diag.Severity
         else

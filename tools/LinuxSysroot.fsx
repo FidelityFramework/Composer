@@ -1,4 +1,4 @@
-#r "nuget: XParsec, 0.3.0"
+#load "../../Fidelity.Data/src/Fidelity.Data/SpanScanner.fs"
 #load "../../Fidelity.Data/src/Fidelity.Data/JsonTypes.fs"
 #load "../../Fidelity.Data/src/Fidelity.Data/JsonParser.fs"
 #load "../../Fidelity.Data/src/Fidelity.Data/JsonSerializer.fs"

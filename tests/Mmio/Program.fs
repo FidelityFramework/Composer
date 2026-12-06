@@ -67,7 +67,7 @@ let check compiler platform work (name, body, expected) =
 [<EntryPoint>]
 let main args =
     let root = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__,"../.."))
-    let compiler = if args.Length > 0 then Path.GetFullPath args.[0] else Path.Combine(root,"src/bin/Debug/net10.0/Composer")
+    let compiler = if args.Length > 0 then Path.GetFullPath args.[0] else Tests.Process.defaultCompiler root
     let platform = Path.GetFullPath(Path.Combine(root,"../Fidelity.Platform/Profiles/EK_RA6M5_HelloBlinky/Fidelity.Platform.fidproj"))
     let work = Path.Combine(root,"artifacts","mmio-" + Guid.NewGuid().ToString("N"))
     let results = Array.zeroCreate cases.Length
