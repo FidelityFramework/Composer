@@ -4,9 +4,7 @@
 module ExternCallSample.CMemory
 
 [<FidelityExtern("c", "malloc")>]
-let malloc (size: unativeint) : option<nativeint> =
-    NativeDefault.zeroed ()
+val malloc (size: unativeint) : option<nativeint>
 
 [<FidelityExtern("c", "free")>]
-let free (ptr: nativeint) : unit =
-    NativeDefault.zeroed ()
+val free (ptr: nativeint) : unit

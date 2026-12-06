@@ -3,7 +3,7 @@ module PointerCells
 open BAREWire.Descriptors
 
 [<FidelityExtern("c", "posix_memalign")>]
-let allocate (cell: option<CHandle<unit>> array) (alignment: int) (bytes: int) : int = NativeDefault.zeroed ()
+val allocate (cell: option<CHandle<unit>> array) (alignment: int) (bytes: int) : int
 let allocateDescriptor : Expr<FunctionDescriptor> =
     <@ { CName = "posix_memalign"
          Parameters = [| { Name = "cell"; Type = Pointer 64; PassBy = Reference }
@@ -12,7 +12,7 @@ let allocateDescriptor : Expr<FunctionDescriptor> =
          ReturnType = Integer (Signed, 32); CallingConvention = CDecl; OwnershipTransfer = CallerOwns } @>
 
 [<FidelityExtern("c", "free")>]
-let release (handle: CHandle<unit>) : unit = NativeDefault.zeroed ()
+val release (handle: CHandle<unit>) : unit
 let releaseDescriptor : Expr<FunctionDescriptor> =
     <@ { CName = "free"; Parameters = [| { Name = "handle"; Type = Pointer 64; PassBy = Value } |]
          ReturnType = Void; CallingConvention = CDecl; OwnershipTransfer = CalleeOwns } @>

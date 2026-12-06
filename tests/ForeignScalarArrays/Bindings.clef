@@ -6,7 +6,7 @@ open BAREWire.Descriptors
 // and /usr/include/wchar.h on the selected Linux LP64 target. The void buffer
 // policies below declare octets and one IPv4 word; no source address is exposed.
 [<FidelityExtern("c", "pipe")>]
-let pipe (descriptors: int array) : int = NativeDefault.zeroed ()
+val pipe (descriptors: int array) : int
 let pipeDescriptor: Expr<FunctionDescriptor> = <@ {
     CName = "pipe"
     Parameters = [| { Name = "descriptors"; Type = Integer (Signed, 32); PassBy = Reference } |]
@@ -14,7 +14,7 @@ let pipeDescriptor: Expr<FunctionDescriptor> = <@ {
 } @>
 
 [<FidelityExtern("c", "write")>]
-let write (descriptor: int) (bytes: int array) (count: int) : int = NativeDefault.zeroed ()
+val write (descriptor: int) (bytes: int array) (count: int) : int
 let writeDescriptor: Expr<FunctionDescriptor> = <@ {
     CName = "write"
     Parameters = [| { Name = "descriptor"; Type = Integer (Signed, 32); PassBy = Value }
@@ -24,7 +24,7 @@ let writeDescriptor: Expr<FunctionDescriptor> = <@ {
 } @>
 
 [<FidelityExtern("c", "read")>]
-let read (descriptor: int) (bytes: int array) (count: int) : int = NativeDefault.zeroed ()
+val read (descriptor: int) (bytes: int array) (count: int) : int
 let readDescriptor: Expr<FunctionDescriptor> = <@ {
     CName = "read"
     Parameters = [| { Name = "descriptor"; Type = Integer (Signed, 32); PassBy = Value }
@@ -34,7 +34,7 @@ let readDescriptor: Expr<FunctionDescriptor> = <@ {
 } @>
 
 [<FidelityExtern("c", "close")>]
-let close (descriptor: int) : int = NativeDefault.zeroed ()
+val close (descriptor: int) : int
 let closeDescriptor: Expr<FunctionDescriptor> = <@ {
     CName = "close"
     Parameters = [| { Name = "descriptor"; Type = Integer (Signed, 32); PassBy = Value } |]
@@ -43,7 +43,7 @@ let closeDescriptor: Expr<FunctionDescriptor> = <@ {
 
 // AF_INET writes exactly one in_addr (uint32_t) into this declared destination.
 [<FidelityExtern("c", "inet_pton")>]
-let parseIPv4 (family: int) (text: string) (address: int array) : int = NativeDefault.zeroed ()
+val parseIPv4 (family: int) (text: string) (address: int array) : int
 let parseIPv4Descriptor: Expr<FunctionDescriptor> = <@ {
     CName = "inet_pton"
     Parameters = [| { Name = "family"; Type = Integer (Signed, 32); PassBy = Value }
@@ -54,7 +54,7 @@ let parseIPv4Descriptor: Expr<FunctionDescriptor> = <@ {
 
 // wchar_t is signed32 on the selected platform; the returned alias is opaque.
 [<FidelityExtern("c", "wmemset")>]
-let fillSigned (destination: int array) (value: int) (count: int) : CHandle<unit> = NativeDefault.zeroed ()
+val fillSigned (destination: int array) (value: int) (count: int) : CHandle<unit>
 let fillSignedDescriptor: Expr<FunctionDescriptor> = <@ {
     CName = "wmemset"
     Parameters = [| { Name = "destination"; Type = Integer (Signed, 32); PassBy = Reference }
