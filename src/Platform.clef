@@ -89,6 +89,9 @@ val w_get_env_var ([<NullTerminated>] name: string) ([<ByRef(WriteOnly); Abi(Uin
 [<FidelityExtern("kernel32", "GetTempPathA", Ret = Sint32)>]
 val w_get_temp_path ([<Abi(Uint32)>] bufLen: int) ([<ByRef(WriteOnly); Abi(Uint8)>] buf: int array) : int
 
+[<FidelityExtern("kernel32", "GetCurrentProcessId", Ret = Sint32)>]
+val w_get_current_process_id () : int
+
 [<FidelityExtern("kernel32", "GetFileAttributesA", Ret = Sint32)>]
 val w_get_file_attrs ([<NullTerminated>] path: string) : int
 

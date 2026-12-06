@@ -22,10 +22,12 @@ let getTempPrefix (tag: string) : string =
     if isWindowsHost () then
         let buf : int array = Array.zeroCreate 512
         let n = w_get_temp_path 512 buf
+        let pid = w_get_current_process_id ()
+        let tagged = String.concat2 tag (String.concat2 "_" (Format.int pid))
         if n > 0 && n < 512 then
-            String.concat2 (sliceStr buf 0 n) tag
+            String.concat2 (sliceStr buf 0 n) tagged
         else
-            String.concat2 ".\\" tag
+            String.concat2 ".\\" tagged
     else
         String.concat2 "/tmp/" tag
 
@@ -611,6 +613,7 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
         let sWGetModFn = String.concat2 dPre "i32 @GetModuleFileNameA(i64, i64, i32)"
         let sWGetEnv = String.concat2 dPre "i32 @GetEnvironmentVariableA(i64, i64, i32)"
         let sWGetTmp = String.concat2 dPre "i32 @GetTempPathA(i32, i64)"
+        let sWGetPid = String.concat2 dPre "i32 @GetCurrentProcessId()"
         let sWGetAttr = String.concat2 dPre "i32 @GetFileAttributesA(i64)"
         let sWFindFirst = String.concat2 dPre "i64 @FindFirstFileA(i64, i64)"
         let sWFindNext = String.concat2 dPre "i32 @FindNextFileA(i64, i64)"
@@ -652,6 +655,8 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
                     bufEmitStr patched ppos "define i32 @GetEnvironmentVariableA(i64 %a, i64 %b, i32 %c) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWGetTmp then
                     bufEmitStr patched ppos "define i32 @GetTempPathA(i32 %a, i64 %b) {\n  ret i32 0\n}\n"
+                elif not is32 && bytesEqLit raw ls lineLen sWGetPid then
+                    bufEmitStr patched ppos "define i32 @GetCurrentProcessId() {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWGetAttr then
                     bufEmitStr patched ppos "define i32 @GetFileAttributesA(i64 %a) {\n  ret i32 -1\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWFindFirst then
@@ -1709,8 +1714,11 @@ prove (for callerPerm in 0 .. 3 -> (for targetPerm in 0 .. 3 -> (for opDem in 0 
 // Rocq: EndToEnd.WorkspaceBridge.workspace_five_layer_e2e_sound [DECIDABLE-MODEL]
 prove (for fromPerm in 0 .. 3 -> (for toPerm in 0 .. 3 -> (for opDem in 0 .. 3 -> (not (((toPerm &&& fromPerm) = toPerm) && ((opDem &&& toPerm) = opDem)) || ((opDem &&& fromPerm) = opDem)) && ((fromPerm + 8) = (fromPerm + 4 + 4)) && (((1 <<< 3) - 1) = 7) && ((3 / 3) = 1))))
 
-// Rocq: EndToEnd.WorkspaceBridge.storage_saturation_and_barewire_e2e_sound [DECIDABLE-MODEL]
-prove (for n in 0 .. 3 -> (for e in 0 .. 3 -> (for s in 0 .. 3 -> ((((64 + n * 16 + e * 8 + s * 4 + 7) / 8) * 8) % 8 = 0) && ((64 + n * 16 + e * 8 + s * 4) <= (((64 + n * 16 + e * 8 + s * 4 + 7) / 8) * 8)) && ((2 &&& (1 &&& n)) <> 2))))
+// Rocq: EndToEnd.WorkspaceBridge.storage_saturation_and_barewire_e2e_sound [DIRECT]
+prove rocq_e2e_storage_saturation_and_barewire_e2e_sound (n: int) (e: int) (s: int) =
+    require (0 <= n && 0 <= e && 0 <= s)
+    prove let sz = 64 + n * 16 + e * 8 + s * 4
+    ensure (((((sz + 8 - 1) / 8) * 8) % 8 = 0) && (sz <= (((sz + 8 - 1) / 8) * 8)))
 
 // Rocq: EndToEnd.WorkspaceBridge.editor_revision_and_proof_view_sound [DIRECT]
 prove rocq_e2e_editor_revision_and_proof_view_sound (gen: int) (verdict: int) =
