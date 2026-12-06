@@ -12,6 +12,7 @@ open ClefCompiler.Targets
 open ClefCompiler.Platform
 open ClefCompiler.Pipeline
 open ClefCompiler.Tools
+open ClefCompiler.FidprojWorkspace
 open ClefCompiler.Lsp
 
 // =========================================================================
@@ -496,6 +497,14 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             i <- i + 1
         else
             i <- i + 1
+    if target >= 0 && inPath.Length = 0 then
+        let found : string array = Array.zeroCreate 8
+        let fcnt : int array = Array.zeroCreate 1
+        let _ = lspFindDirFidprojsShallow "." found fcnt
+        if fcnt.[0] = 0 then
+            let _ = lspFindDirFidprojsShallow "src" found fcnt
+            ()
+        if fcnt.[0] > 0 then inPath <- found.[0]
     if target < 0 then 2
     elif inPath.Length = 0 then
         Console.ewriteln "usage: clef compile <input.clef|input.clefx|project.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu] [--emit-ir] [--check-only]"

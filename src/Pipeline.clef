@@ -833,11 +833,14 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
         bufEmitStr patched ppos "@_fltused = global i32 1\n"
         bufEmitStr patched ppos "define void @__chkstk() {\n  ret void\n}\n"
         if hasMain then
+            bufEmitStr patched ppos "declare i32 @_setmode(i32, i32)\n"
             if mainTakesArgv then
                 bufEmitStr patched ppos "declare i32 @_configure_narrow_argv(i32)\n"
                 bufEmitStr patched ppos "declare ptr @__p___argc()\n"
                 bufEmitStr patched ppos "declare ptr @__p___argv()\n"
                 bufEmitStr patched ppos "define void @_clef_win_entry() {\n"
+                bufEmitStr patched ppos "  %sm0 = call i32 @_setmode(i32 0, i32 32768)\n"
+                bufEmitStr patched ppos "  %sm1 = call i32 @_setmode(i32 1, i32 32768)\n"
                 bufEmitStr patched ppos "  %cfg = call i32 @_configure_narrow_argv(i32 1)\n"
                 bufEmitStr patched ppos "  %pargc = call ptr @__p___argc()\n"
                 bufEmitStr patched ppos "  %argc = load i32, ptr %pargc, align 4\n"
@@ -850,6 +853,8 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
                 bufEmitStr patched ppos "}\n"
             else
                 bufEmitStr patched ppos "define void @_clef_win_entry() {\n"
+                bufEmitStr patched ppos "  %sm0 = call i32 @_setmode(i32 0, i32 32768)\n"
+                bufEmitStr patched ppos "  %sm1 = call i32 @_setmode(i32 1, i32 32768)\n"
                 bufEmitStr patched ppos "  %rc = call i32 @main()\n"
                 bufEmitStr patched ppos "  call void @ExitProcess(i32 %rc)\n"
                 bufEmitStr patched ppos "  unreachable\n"
@@ -1214,7 +1219,7 @@ let lowerAndLinkLinuxElf (mlirBuf: int array) (mlirLen: int) (outElfPath: string
     else
         let optArgs : string array = Array.zeroCreate 4
         optArgs.[0] <- "mlir-opt"
-        optArgs.[1] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},finalize-memref-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
+        optArgs.[1] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-scf-to-cf,convert-vector-to-llvm,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},finalize-memref-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
         optArgs.[2] <- "--emit-bytecode"
         optArgs.[3] <- mlirPath
         let rcOpt = runExec "mlir-opt" optArgs "" optPath false
@@ -1304,7 +1309,7 @@ let lowerAndLinkWindowsPe (mlirBuf: int array) (mlirLen: int) (outExePath: strin
         else
             let optArgs : string array = Array.zeroCreate 4
             optArgs.[0] <- mlirOpt
-            optArgs.[1] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},finalize-memref-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
+            optArgs.[1] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-scf-to-cf,convert-vector-to-llvm,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},finalize-memref-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
             optArgs.[2] <- "--emit-bytecode"
             optArgs.[3] <- mlirPath
             let rcOpt = runExecWin mlirOpt optArgs "" optPath false
@@ -1385,7 +1390,7 @@ let lowerToArmMcuObj (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (t
     else
         let optArgs : string array = Array.zeroCreate 4
         optArgs.[0] <- "mlir-opt"
-        optArgs.[1] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=32},convert-index-to-llvm{index-bitwidth=32},convert-arith-to-llvm{index-bitwidth=32},finalize-memref-to-llvm{index-bitwidth=32},convert-func-to-llvm{index-bitwidth=32},reconcile-unrealized-casts)"
+        optArgs.[1] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-scf-to-cf,convert-vector-to-llvm,convert-cf-to-llvm{index-bitwidth=32},convert-index-to-llvm{index-bitwidth=32},convert-arith-to-llvm{index-bitwidth=32},finalize-memref-to-llvm{index-bitwidth=32},convert-func-to-llvm{index-bitwidth=32},reconcile-unrealized-casts)"
         optArgs.[2] <- "--emit-bytecode"
         optArgs.[3] <- mlirPath
         let rcOpt = runExec "mlir-opt" optArgs "" optPath false
