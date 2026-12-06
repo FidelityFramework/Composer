@@ -902,7 +902,6 @@ prove rocq_bw_uleb128_bytes_valid (n: int) =
     let lo = n % 128
     let cont = 128 + lo
     ensure (0 <= lo && lo < 128 && 128 <= cont && cont < 256)
-    ()
 
 // Rocq: Boundary.BareWireCodec.uleb128_fuel_roundtrip [DECIDABLE-MODEL]
 prove (for hi in 0 .. 7 -> (for lo in 0 .. 7 -> (((128 + ((hi * 128 + lo) % 128)) - 128) + 128 * ((hi * 128 + lo) / 128)) = (hi * 128 + lo)))
@@ -923,7 +922,6 @@ prove rocq_bw_bare_frame_roundtrip_exact (payloadLen: int) (restLen: int) =
     prove (decodedLen = payloadLen)
     let remaining = streamLen - hdrBytes - payloadLen
     ensure (remaining = restLen)
-    ()
 
 // Rocq: Boundary.BareWireCodec.cursor_fault_sticky [DECIDABLE-MODEL]
 prove rocq_bw_cursor_fault_sticky (cap: int) (k0: int) (k1: int) (k2: int) =
@@ -943,7 +941,6 @@ prove rocq_bw_cursor_run_in_bounds (cap: int) (off: int) (k0: int) (k1: int) =
     require (off + k0 <= cap && off + k0 + k1 <= cap)
     let finalOff = off + k0 + k1
     ensure (off <= finalOff && finalOff <= cap)
-    ()
 
 // Rocq: Boundary.BareWireCodec.view_subslice_bounds_and_perm_safe [DIRECT]
 prove rocq_bw_view_subslice_bounds_and_perm_safe (backing: int) (mvOff: int) (mvLen: int) (relOff: int) (subLen: int) (mvPerm: int) (childPerm: int) =
@@ -953,7 +950,6 @@ prove rocq_bw_view_subslice_bounds_and_perm_safe (backing: int) (mvOff: int) (mv
     let newOff = mvOff + relOff
     let newLen = subLen
     ensure (newOff + newLen <= backing && mvOff <= newOff && newOff + newLen <= mvOff + mvLen)
-    ()
 
 let strGt (a: string) (b: string) : bool =
     let la = a.Length
@@ -1638,7 +1634,6 @@ prove rocq_e2e_farscape_to_phg_extern_abi_correspondence (widths: int array) (cl
     require (clefCnt >= 0 && fixedCnt >= 0 && clefCnt + fixedCnt = n)
     require (for i in 0 .. n - 1 -> widths.[i] > 0)
     ensure (clefCnt + fixedCnt = n && widths.[k] > 0)
-    ()
 
 // Rocq: EndToEnd.WorkspaceBridge.access_violation_triggers_fail_closed_gate [DECIDABLE-MODEL]
 prove (for callerPerm in 0 .. 3 -> (for targetPerm in 0 .. 3 -> (for opDem in 0 .. 3 -> not (not ((targetPerm &&& callerPerm) = targetPerm) || not ((opDem &&& targetPerm) = opDem)) || not (((targetPerm &&& callerPerm) = targetPerm) && ((opDem &&& targetPerm) = opDem)))))
