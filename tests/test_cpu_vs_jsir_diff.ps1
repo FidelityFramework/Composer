@@ -142,6 +142,166 @@ let main (args: string array) : int =
     } else {
         Fail "HARDEN_02_Parallel4xCompileNoTempCollision" "results=$($results -join ', ')"
     }
+
+    # -------------------------------------------------------------------------
+    # Test 3: Alloca-Free NK_MATCH + Direct Negated-Comparison Inversion (CPU vs JSIR + IR Check)
+    # -------------------------------------------------------------------------
+    $matchClef = @'
+module MatchAndNotCmpDiff
+
+type Tok =
+    | Num of int
+    | Pair of int * int
+    | Eof
+
+[<GradeZero>]
+let evalTok (t: Tok) : int =
+    match t with
+    | Num n -> n * 3
+    | Pair (a, b) -> a * 10 + b
+    | _ -> -7
+
+[<GradeZero>]
+let evalOpt (o: option<int>) : int =
+    match o with
+    | Some v -> v + 5
+    | None -> -2
+
+[<GradeZero>]
+let evalRes (r: Result<int, int>) : int =
+    match r with
+    | Ok v -> v * 4
+    | Error e -> -e
+
+[<GradeZero>]
+let evalGuarded (n: int) : int =
+    match n with
+    | x when x > 20 -> x + 100
+    | x when x > 0 -> x + 10
+    | _ -> 0
+
+[<GradeZero>]
+let evalNotCmp (a: int) (b: int) : int =
+    let c1 = if not (a = b) then 1 else 0
+    let c2 = if not (a <> b) then 2 else 0
+    let c3 = if not (a < b) then 4 else 0
+    let c4 = if not (a <= b) then 8 else 0
+    let c5 = if not (a > b) then 16 else 0
+    let c6 = if not (a >= b) then 32 else 0
+    let c7 = if not (not (a < b)) then 64 else 0
+    c1 + c2 + c3 + c4 + c5 + c6 + c7
+
+let bump (hits: int array) (x: int) : int =
+    hits.[0] <- hits.[0] + 1
+    x + 1
+
+[<EntryPoint>]
+let main (args: string array) : int =
+    let r1 = evalTok (Num 9) + evalTok (Pair (4, 6)) + evalTok Eof
+    let r2 = evalOpt (Some 11) + evalOpt None
+    let r3 = evalRes (Ok 8) + evalRes (Error 3)
+    let r4 = evalGuarded 25 + evalGuarded 7 + evalGuarded (-4)
+    let r5 = evalNotCmp 3 5 + evalNotCmp 5 5 * 100 + evalNotCmp 7 5 * 10000
+    let hits = [| 0 |]
+    let r6 = (if not (bump hits 4 < 3) then 100 else 0) + hits.[0]
+    Console.writeln (Format.int r1)
+    Console.writeln (Format.int r2)
+    Console.writeln (Format.int r3)
+    Console.writeln (Format.int r4)
+    Console.writeln (Format.int r5)
+    Console.writeln (Format.int r6)
+    0
+'@
+    $mSrc = Join-Path $tmpDir 'match_notcmp.clef'
+    $mIr = Join-Path $tmpDir 'match_notcmp.mlir'
+    $mCpu = Join-Path $tmpDir 'match_notcmp.exe'
+    $mJs = Join-Path $tmpDir 'match_notcmp.mjs'
+    [System.IO.File]::WriteAllText($mSrc, $matchClef, [System.Text.UTF8Encoding]::new($false))
+    & $ClefExe compile $mSrc --emit-ir -o $mIr 2>&1 | Out-Null
+    $rcIr = $LASTEXITCODE
+    & $ClefExe compile $mSrc --target cpu -o $mCpu 2>&1 | Out-Null
+    $rcMCpu = $LASTEXITCODE
+    & $ClefExe compile $mSrc --target jsir -o $mJs 2>&1 | Out-Null
+    $rcMJs = $LASTEXITCODE
+    if ($rcIr -ne 0 -or $rcMCpu -ne 0 -or $rcMJs -ne 0) {
+        Fail "DIFF_03_MatchAllocaFreeAndNotCmpInvert" "compile failed (ir=$rcIr cpu=$rcMCpu jsir=$rcMJs)"
+    } else {
+        $irText = [System.IO.File]::ReadAllText($mIr)
+        $evalTokBlock = if ($irText -match '(?s)func\.func @clef_evalTok\(.*?\n  \}') { $matches[0] } else { '' }
+        $evalOptBlock = if ($irText -match '(?s)func\.func @clef_evalOpt\(.*?\n  \}') { $matches[0] } else { '' }
+        $evalResBlock = if ($irText -match '(?s)func\.func @clef_evalRes\(.*?\n  \}') { $matches[0] } else { '' }
+        $hasAlloca = $evalTokBlock.Contains('memref.alloca') -or $evalOptBlock.Contains('memref.alloca') -or $evalResBlock.Contains('memref.alloca')
+        $cOut = ((& $mCpu 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
+        $cExit = $LASTEXITCODE
+        $nOut = ((& node $mJs 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
+        $nExit = $LASTEXITCODE
+        if (-not $hasAlloca -and $cExit -eq 0 -and $nExit -eq 0 -and $cOut -eq $nOut -and $cOut.EndsWith("101")) {
+            Pass "DIFF_03_MatchAllocaFreeAndNotCmpInvert (0 match allocas, CPU=JSIR=$($cOut -replace "`n", ', '))"
+        } else {
+            Fail "DIFF_03_MatchAllocaFreeAndNotCmpInvert" "hasAlloca=$hasAlloca cExit=$cExit nExit=$nExit CPU=[$cOut] JSIR=[$nOut]"
+        }
+    }
+
+    # -------------------------------------------------------------------------
+    # Test 4: Deterministic 20-Case Randomized Expression Fuzzer (CPU vs JSIR/Node)
+    # -------------------------------------------------------------------------
+    $seed = [int64]6221122
+    function NextRand([int]$bound) {
+        $script:seed = ($script:seed * 1103515245 + 12345) -band 0x7FFFFFFF
+        return [int]($script:seed % $bound)
+    }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine("module DiffFuzz20")
+    for ($i = 0; $i -lt 20; $i++) {
+        $a = (NextRand 40) - 15
+        $b = (NextRand 30) - 10
+        $c = (NextRand 20) + 1
+        $k = NextRand 5
+        $cmpOps = @('<', '<=', '>', '>=', '=', '<>')
+        $op1 = $cmpOps[(NextRand 6)]
+        $op2 = $cmpOps[(NextRand 6)]
+        [void]$sb.AppendLine("[<GradeZero>]")
+        [void]$sb.AppendLine("let fuzz_$i (x: int) (y: int) : int =")
+        [void]$sb.AppendLine("    let t1 = (x * $c + y) - ($a * 2)")
+        [void]$sb.AppendLine("    let t2 = ((t1 &&& 255) ||| ($b &&& 31)) ^^^ ($i + 3)")
+        [void]$sb.AppendLine("    let cond = (not (x $op1 y)) || (t1 $op2 t2)")
+        [void]$sb.AppendLine("    let baseV = if cond then t1 + t2 else t1 - t2")
+        [void]$sb.AppendLine("    match $k with")
+        [void]$sb.AppendLine("    | 0 -> baseV + x")
+        [void]$sb.AppendLine("    | 1 -> baseV - y")
+        [void]$sb.AppendLine("    | 2 -> baseV * 2 + 1")
+        [void]$sb.AppendLine("    | _ -> baseV + ($a + $b)")
+    }
+    [void]$sb.AppendLine("[<EntryPoint>]")
+    [void]$sb.AppendLine("let main (args: string array) : int =")
+    for ($i = 0; $i -lt 20; $i++) {
+        $x = (NextRand 25) - 12
+        $y = (NextRand 25) - 12
+        [void]$sb.AppendLine("    Console.writeln (Format.int (fuzz_$i ($x) ($y)))")
+    }
+    [void]$sb.AppendLine("    0")
+    $fSrc = Join-Path $tmpDir 'fuzz20.clef'
+    $fCpu = Join-Path $tmpDir 'fuzz20.exe'
+    $fJs = Join-Path $tmpDir 'fuzz20.mjs'
+    [System.IO.File]::WriteAllText($fSrc, $sb.ToString(), [System.Text.UTF8Encoding]::new($false))
+    & $ClefExe compile $fSrc --target cpu -o $fCpu 2>&1 | Out-Null
+    $rcFCpu = $LASTEXITCODE
+    & $ClefExe compile $fSrc --target jsir -o $fJs 2>&1 | Out-Null
+    $rcFJs = $LASTEXITCODE
+    if ($rcFCpu -ne 0 -or $rcFJs -ne 0) {
+        Fail "DIFF_04_Seeded20ExprFuzzer" "compile failed (cpu=$rcFCpu jsir=$rcFJs)"
+    } else {
+        $fcOut = ((& $fCpu 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
+        $fcExit = $LASTEXITCODE
+        $fnOut = ((& node $fJs 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
+        $fnExit = $LASTEXITCODE
+        $lineCnt = ($fcOut -split "`n").Count
+        if ($fcExit -eq 0 -and $fnExit -eq 0 -and $fcOut -eq $fnOut -and $lineCnt -eq 20) {
+            Pass "DIFF_04_Seeded20ExprFuzzer (20/20 randomized functions bit-identical CPU == JSIR/Node)"
+        } else {
+            Fail "DIFF_04_Seeded20ExprFuzzer" "fcExit=$fcExit fnExit=$fnExit lines=$lineCnt`n  CPU : $fcOut`n  JSIR: $fnOut"
+        }
+    }
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpDir
 }
