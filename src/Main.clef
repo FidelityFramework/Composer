@@ -154,7 +154,7 @@ let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: int array) (ast:
             buildPhgFromAst probe tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
             checkContracts probe tok ast ex sym st phgHdr phgObs phgCts
             runNtuAnalysis probe tok ast ex sym st phgHdr phgNodes
-        let stats : int array = Array.zeroCreate 24
+        let stats : int array = Array.zeroCreate 28
         diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
         let abuf : int array = Array.zeroCreate 512
         let apos : int array = Array.zeroCreate 1
@@ -352,7 +352,7 @@ let runClefxScript (scriptPath: string) (target: int) (emitIr: bool) (checkOnly:
             checkContracts src tok ast ex sym st phgHdr phgObs phgCts
             runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
         if st.[ST_ERR_CNT] <> 0 then
-            let stats : int array = Array.zeroCreate 24
+            let stats : int array = Array.zeroCreate 28
             diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
             let dOff : int array = Array.zeroCreate 256
             let dLen : int array = Array.zeroCreate 256
@@ -685,7 +685,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 if useSmt && st.[ST_ERR_CNT] = 0 then
                     runCvc5SmtGate phgHdr phgObs st
             let eCheck = st.[ST_ERR_CNT] - eLex - eParse
-            let stats : int array = Array.zeroCreate 24
+            let stats : int array = Array.zeroCreate 28
             diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
             if st.[ST_ERR_CNT] <> 0 then
                 let dOff : int array = Array.zeroCreate 256
