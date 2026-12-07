@@ -20,30 +20,43 @@ open ClefCompiler.Lsp
 // 15. Pure-Clef REPL & Script Runner (`clef repl` / `clef x` / `clefx`)
 // =========================================================================
 
-let [<Literal>] TGT_CPU = 0
-let [<Literal>] TGT_JSIR = 1
-let [<Literal>] TGT_GPU = 2
-let [<Literal>] TGT_FPGA = 3
-let [<Literal>] TGT_NPU = 4
-let [<Literal>] TGT_MCU = 5
+type CompileTarget =
+    | Invalid = -1
+    | Cpu = 0
+    | Jsir = 1
+    | Gpu = 2
+    | Fpga = 3
+    | Npu = 4
+    | Mcu = 5
 
-let parseTargetName (t: string) : int =
-    if t = "cpu" then TGT_CPU
-    elif t = "jsir" then TGT_JSIR
-    elif t = "gpu" then TGT_GPU
-    elif t = "fpga" then TGT_FPGA
-    elif t = "npu" then TGT_NPU
-    elif t = "mcu" then TGT_MCU
-    else -1
+type ReplInputKind =
+    | Expr = 0
+    | Decl = 1
+    | LetVal = 2
 
-let targetDisplayName (t: int) : string =
-    if t = TGT_CPU then "cpu"
-    elif t = TGT_JSIR then "jsir"
-    elif t = TGT_GPU then "gpu"
-    elif t = TGT_FPGA then "fpga"
-    elif t = TGT_NPU then "npu"
-    elif t = TGT_MCU then "mcu"
-    else "cpu"
+type ColorMode =
+    | Auto = 0
+    | Always = 1
+    | Never = 2
+
+let parseTargetName (t: string) : CompileTarget =
+    if t = "cpu" then CompileTarget.Cpu
+    elif t = "jsir" then CompileTarget.Jsir
+    elif t = "gpu" then CompileTarget.Gpu
+    elif t = "fpga" then CompileTarget.Fpga
+    elif t = "npu" then CompileTarget.Npu
+    elif t = "mcu" then CompileTarget.Mcu
+    else CompileTarget.Invalid
+
+let targetDisplayName (t: CompileTarget) : string =
+    match t with
+    | CompileTarget.Cpu -> "cpu"
+    | CompileTarget.Jsir -> "jsir"
+    | CompileTarget.Gpu -> "gpu"
+    | CompileTarget.Fpga -> "fpga"
+    | CompileTarget.Npu -> "npu"
+    | CompileTarget.Mcu -> "mcu"
+    | _ -> "cpu"
 
 let makeEscStr () : string =
     let a : int array = Array.zeroCreate 1
@@ -59,12 +72,12 @@ let trimLineBytes (buf: int array) (len: int) : string =
         e <- e - 1
     sliceStr buf s (e - s)
 
-let classifyReplInput (line: string) : int =
+let classifyReplInput (line: string) : ReplInputKind =
     if strStartsWith line "type " || strStartsWith line "module " || strStartsWith line "open " then
-        1
+        ReplInputKind.Decl
     elif strStartsWith line "let " then
         if strContains line " in " then
-            0
+            ReplInputKind.Expr
         else
             // Check if there are parameter tokens between `let [rec] <name>` and `=`
             let bs = String.toBytes line
@@ -94,9 +107,9 @@ let classifyReplInput (line: string) : int =
                             i <- i + 1
                         if not (bytesEqLit bs ts (i - ts) "rec") && not (bytesEqLit bs ts (i - ts) "mutable") then
                             toksBeforeEq <- toksBeforeEq + 1
-            if toksBeforeEq >= 2 then 1 else 2
+            if toksBeforeEq >= 2 then ReplInputKind.Decl else ReplInputKind.LetVal
     else
-        0
+        ReplInputKind.Expr
 
 let findReplItType (src: int array) (tok: int array) (ast: int array) (st: int array) : int =
     let cnt = st.[ST_AST_CNT]
@@ -161,7 +174,7 @@ let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: int array) (ast:
         diagFormatAnalysisSummary stats abuf apos
         Console.writeln (bufToString abuf apos.[0])
 
-let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen: int) (exprStr: string) (target: int) (emitIr: bool) (checkOnly: bool) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) (out: int array) : int =
+let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen: int) (exprStr: string) (target: CompileTarget) (emitIr: bool) (checkOnly: bool) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) (out: int array) : int =
     // Step 1: Probe expression type via pure-Clef compiler
     let probe : int array = Array.zeroCreate (defsLen + valLen + exprStr.Length + 512)
     let ppos : int array = Array.zeroCreate 1
@@ -190,12 +203,13 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
         if checkOnly then
             Console.writeln (String.concat2 "val it : " tyName)
             0
-        elif target = TGT_GPU || target = TGT_FPGA || target = TGT_NPU then
-            if target = TGT_GPU then emitGpuFile probe tok ast ex sym st out
-            elif target = TGT_FPGA then
+        elif target = CompileTarget.Gpu || target = CompileTarget.Fpga || target = CompileTarget.Npu then
+            match target with
+            | CompileTarget.Gpu -> emitGpuFile probe tok ast ex sym st out
+            | CompileTarget.Fpga ->
                 let emptyPhg : int array = Array.zeroCreate 1
                 emitFpgaFile probe tok ast ex sym st emptyPhg out
-            else emitNpuFile probe sym st out
+            | _ -> emitNpuFile probe sym st out
             writeStdoutBytes out st.[ST_OUT_LEN]
             0
         else
@@ -209,15 +223,16 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
             bufEmitStr runSrc rpos "    let __repl_it = ("
             bufEmitStr runSrc rpos exprStr
             bufEmitStr runSrc rpos ")\n"
-            if itTy = TY_INT then
+            match itTy with
+            | TY_INT ->
                 bufEmitStr runSrc rpos "    Console.writeln (String.concat2 \"val it : int = \" (Format.int __repl_it))\n"
-            elif itTy = TY_BOOL then
+            | TY_BOOL ->
                 bufEmitStr runSrc rpos "    Console.writeln (if __repl_it then \"val it : bool = true\" else \"val it : bool = false\")\n"
-            elif itTy = TY_STR then
+            | TY_STR ->
                 bufEmitStr runSrc rpos "    Console.writeln (String.concat2 \"val it : string = \\\"\" (String.concat2 __repl_it \"\\\"\"))\n"
-            elif itTy = TY_UNIT then
+            | TY_UNIT ->
                 bufEmitStr runSrc rpos "    Console.writeln \"val it : unit = ()\"\n"
-            else
+            | _ ->
                 bufEmitStr runSrc rpos "    Console.writeln \"val it : "
                 bufEmitStr runSrc rpos tyName
                 bufEmitStr runSrc rpos "\"\n"
@@ -230,7 +245,7 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
             if st2.[ST_ERR_CNT] <> 0 then
                 Console.ewriteln "clefx: internal wrap check error"
                 1
-            elif target = TGT_JSIR then
+            elif target = CompileTarget.Jsir then
                 emitJsirFile true runSrc tok ast ex sym strBuf st2 out
                 if emitIr then
                     writeStdoutBytes out st2.[ST_OUT_LEN]
@@ -249,7 +264,7 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
                             rc <- runExec "node.exe" nArgs jsPath "" false
                         let _ = c_unlink jsPath
                         if rc = 0 then 0 else 1
-            elif target = TGT_MCU then
+            elif target = CompileTarget.Mcu then
                 let phgHdr2 : int array = Array.zeroCreate 32
                 let phgN2 = st2.[ST_AST_CNT] + 1
                 let phgNodes2 : int array = Array.zeroCreate (phgN2 * PN_STRIDE + 16)
@@ -316,7 +331,7 @@ let replPrintTypes (defsBuf: int array) (defsLen: int) (tok: int array) (ast: in
                 Console.writeln (bufToString tbuf tpos.[0])
             fi <- fi + 1
 
-let runClefxScript (scriptPath: string) (target: int) (emitIr: bool) (checkOnly: bool) : int =
+let runClefxScript (scriptPath: string) (target: CompileTarget) (emitIr: bool) (checkOnly: bool) : int =
     let st : int array = Array.zeroCreate 64
     let filePaths : string array = Array.zeroCreate 512
     let fileStarts : int array = Array.zeroCreate 512
@@ -365,7 +380,7 @@ let runClefxScript (scriptPath: string) (target: int) (emitIr: bool) (checkOnly:
         elif checkOnly then
             Console.writeln "check: OK"
             0
-        elif target = TGT_JSIR then
+        elif target = CompileTarget.Jsir then
             emitJsirFile true src tok ast ex sym strBuf st out
             if emitIr then
                 writeStdoutBytes out st.[ST_OUT_LEN]
@@ -404,7 +419,7 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
     let mutable evalExpr = ""
     let mutable hasEval = false
     let mutable scriptPath = ""
-    let mutable target = TGT_CPU
+    let mutable target = CompileTarget.Cpu
     let mutable emitIr = false
     let mutable checkOnly = false
     let mutable i = startIdx
@@ -416,7 +431,7 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
             i <- i + 2
         elif a = "--target" && i + 1 < argv.Length then
             let t = parseTargetName argv.[i + 1]
-            if t >= 0 then target <- t
+            if t <> CompileTarget.Invalid then target <- t
             i <- i + 2
         elif a = "--emit-ir" then
             emitIr <- true
@@ -510,14 +525,14 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
                     let lbs = String.toBytes line
                     let tname = sliceStr lbs 8 (lbs.Length - 8)
                     let t = parseTargetName tname
-                    if t >= 0 then
+                    if t <> CompileTarget.Invalid then
                         curTarget <- t
                         Console.writeln (String.concat2 "target: " (targetDisplayName curTarget))
                     else
                         Console.ewriteln "unknown target"
                 else
-                    let kind = classifyReplInput line
-                    if kind = 1 then
+                    match classifyReplInput line with
+                    | ReplInputKind.Decl ->
                         let savedLen = defsPos.[0]
                         bufEmitStr defsBuf defsPos line
                         bufEmitOctet defsBuf defsPos 10
@@ -547,12 +562,12 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
                                 bufEmitStr tbuf tpos " : "
                                 formatTypeToBuf fTy probe sym tbuf tpos
                                 Console.writeln (bufToString tbuf tpos.[0])
-                    elif kind = 2 then
+                    | ReplInputKind.LetVal ->
                         bufEmitStr valBuf valPos "    "
                         bufEmitStr valBuf valPos line
                         bufEmitOctet valBuf valPos 10
                         Console.writeln "bound."
-                    else
+                    | _ ->
                         let _ = replEvalExpr defsBuf defsPos.[0] valBuf valPos.[0] line curTarget showIr chkMode tok ast ex stk sym strBuf out
                         ()
         0
@@ -564,13 +579,13 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
 let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable inPath = ""
     let mutable outPath = ""
-    let mutable target = TGT_CPU
+    let mutable target = CompileTarget.Cpu
     let mutable emitIr = false
     let mutable checkOnly = false
     let mutable useSmt = false
     let mutable jsonDiag = false
     let mutable showAnalysis = false
-    let mutable colorMode = 0 // 0=auto, 1=always, 2=never
+    let mutable colorMode = ColorMode.Auto
     let mutable i = startIdx
     while i < argv.Length do
         let a = argv.[i]
@@ -579,10 +594,10 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             i <- i + 2
         elif a = "--target" && i + 1 < argv.Length then
             let t = parseTargetName argv.[i + 1]
-            if t < 0 then
+            if t = CompileTarget.Invalid then
                 Console.ewriteln (String.concat2 "clef compile: unknown target: " argv.[i + 1])
                 i <- argv.Length
-                target <- -1
+                target <- CompileTarget.Invalid
             else
                 target <- t
                 i <- i + 2
@@ -592,12 +607,12 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             else
                 Console.ewriteln (String.concat2 "clef compile: unknown --diag-format (expected text|json): " argv.[i + 1])
                 i <- argv.Length
-                target <- -1
+                target <- CompileTarget.Invalid
             i <- i + 2
         elif a = "--color" && i + 1 < argv.Length then
-            if argv.[i + 1] = "always" then colorMode <- 1
-            elif argv.[i + 1] = "never" then colorMode <- 2
-            else colorMode <- 0
+            if argv.[i + 1] = "always" then colorMode <- ColorMode.Always
+            elif argv.[i + 1] = "never" then colorMode <- ColorMode.Never
+            else colorMode <- ColorMode.Auto
             i <- i + 2
         elif a = "--analysis" then
             showAnalysis <- true
@@ -616,7 +631,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             i <- i + 1
         else
             i <- i + 1
-    if target >= 0 && inPath.Length = 0 then
+    if target <> CompileTarget.Invalid && inPath.Length = 0 then
         let found : string array = Array.zeroCreate 8
         let fcnt : int array = Array.zeroCreate 1
         let _ = lspFindDirFidprojsShallow "." found fcnt
@@ -624,7 +639,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             let _ = lspFindDirFidprojsShallow "src" found fcnt
             ()
         if fcnt.[0] > 0 then inPath <- found.[0]
-    if target < 0 then 2
+    if target = CompileTarget.Invalid then 2
     elif inPath.Length = 0 then
         Console.ewriteln "usage: clef compile <input.clef|input.clefx|project.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu] [--emit-ir] [--check-only] [--diag-format text|json] [--analysis]"
         2
@@ -644,9 +659,10 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             1
         else
             let useColor =
-                if colorMode = 1 then true
-                elif colorMode = 2 then false
-                else c_isatty 2 <> 0
+                match colorMode with
+                | ColorMode.Always -> true
+                | ColorMode.Never -> false
+                | _ -> c_isatty 2 <> 0
             let fileCnt = st.[ST_FILE_CNT]
             st.[ST_SILENT_DIAGS] <- if jsonDiag then 1 else 2
             let srcLen = st.[ST_SRC_LEN]
@@ -728,11 +744,12 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     diagFormatAnalysisSummary stats abuf apos
                     Console.ewriteln (bufToString abuf apos.[0])
                 let outCap =
-                    if target = TGT_JSIR then (if srcLen * 32 > 2097152 then srcLen * 32 else 2097152)
+                    if target = CompileTarget.Jsir then (if srcLen * 32 > 2097152 then srcLen * 32 else 2097152)
                     elif srcLen * 12 > 1048576 then srcLen * 12
                     else 1048576
                 let out : int array = Array.zeroCreate outCap
-                if target = TGT_JSIR then
+                match target with
+                | CompileTarget.Jsir ->
                     emitJsirFile true src tok ast ex sym strBuf st out
                     if st.[ST_ERR_CNT] <> 0 then 1
                     elif emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
@@ -743,28 +760,28 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                             0
                     else
                         lowerJsirToJs out st.[ST_OUT_LEN] outPath (getTempPrefix "clef_jsir")
-                elif target = TGT_GPU then
+                | CompileTarget.Gpu ->
                     emitGpuFile src tok ast ex sym st out
                     if outPath.Length > 0 then
                         if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
                     else
                         writeStdoutBytes out st.[ST_OUT_LEN]
                         0
-                elif target = TGT_FPGA then
+                | CompileTarget.Fpga ->
                     emitFpgaFile src tok ast ex sym st phgNodes out
                     if outPath.Length > 0 then
                         if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
                     else
                         writeStdoutBytes out st.[ST_OUT_LEN]
                         0
-                elif target = TGT_NPU then
+                | CompileTarget.Npu ->
                     emitNpuFile src sym st out
                     if outPath.Length > 0 then
                         if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
                     else
                         writeStdoutBytes out st.[ST_OUT_LEN]
                         0
-                elif target = TGT_MCU then
+                | CompileTarget.Mcu ->
                     emitFile src tok ast ex stk sym strBuf st phgNodes out
                     if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                         if outPath.Length > 0 then
@@ -774,8 +791,8 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                             0
                     else
                         lowerToArmMcuObj out st.[ST_OUT_LEN] outPath (getTempPrefix "clef_mcu")
-                else
-                    // TGT_CPU
+                | _ ->
+                    // CompileTarget.Cpu
                     emitFile src tok ast ex stk sym strBuf st phgNodes out
                     if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                         if outPath.Length > 0 then
@@ -897,7 +914,7 @@ let main (argv: string array) : int =
         elif sub = "install-shims" then
             cmdInstallShims argv 1
         elif strEndsWith sub ".clefx" then
-            runClefxScript sub TGT_CPU false false
+            runClefxScript sub CompileTarget.Cpu false false
         else
             Console.ewriteln (String.concat2 "clef: unknown command: " sub)
             2
