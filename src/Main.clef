@@ -192,7 +192,9 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
             0
         elif target = TGT_GPU || target = TGT_FPGA || target = TGT_NPU then
             if target = TGT_GPU then emitGpuFile probe tok ast ex sym st out
-            elif target = TGT_FPGA then emitFpgaFile probe tok ast ex sym st out
+            elif target = TGT_FPGA then
+                let emptyPhg : int array = Array.zeroCreate 1
+                emitFpgaFile probe tok ast ex sym st emptyPhg out
             else emitNpuFile probe sym st out
             writeStdoutBytes out st.[ST_OUT_LEN]
             0
@@ -732,7 +734,8 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 let out : int array = Array.zeroCreate outCap
                 if target = TGT_JSIR then
                     emitJsirFile true src tok ast ex sym strBuf st out
-                    if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
+                    if st.[ST_ERR_CNT] <> 0 then 1
+                    elif emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                         if outPath.Length > 0 then
                             if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
                         else
@@ -748,7 +751,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         writeStdoutBytes out st.[ST_OUT_LEN]
                         0
                 elif target = TGT_FPGA then
-                    emitFpgaFile src tok ast ex sym st out
+                    emitFpgaFile src tok ast ex sym st phgNodes out
                     if outPath.Length > 0 then
                         if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
                     else

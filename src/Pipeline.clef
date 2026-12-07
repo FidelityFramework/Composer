@@ -1311,7 +1311,7 @@ let lowerAndLinkLinuxElf (mlirBuf: int array) (mlirLen: int) (outElfPath: string
     else
         let optArgs : string array = Array.zeroCreate 4
         optArgs.[0] <- "mlir-opt"
-        optArgs.[1] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
+        optArgs.[1] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-scf-to-cf,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
         optArgs.[2] <- "--emit-bytecode"
         optArgs.[3] <- mlirPath
         let rcOpt = runExec "mlir-opt" optArgs "" optPath false
@@ -1401,7 +1401,7 @@ let lowerAndLinkWindowsPe (mlirBuf: int array) (mlirLen: int) (outExePath: strin
         else
             let optArgs : string array = Array.zeroCreate 4
             optArgs.[0] <- mlirOpt
-            optArgs.[1] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
+            optArgs.[1] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-scf-to-cf,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
             optArgs.[2] <- "--emit-bytecode"
             optArgs.[3] <- mlirPath
             let rcOpt = runExecWin mlirOpt optArgs "" optPath false
@@ -1482,7 +1482,7 @@ let lowerToArmMcuObj (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (t
     else
         let optArgs : string array = Array.zeroCreate 4
         optArgs.[0] <- "mlir-opt"
-        optArgs.[1] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=32},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=32},convert-index-to-llvm{index-bitwidth=32},convert-arith-to-llvm{index-bitwidth=32},convert-func-to-llvm{index-bitwidth=32},reconcile-unrealized-casts)"
+        optArgs.[1] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-scf-to-cf,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=32},convert-cf-to-llvm{index-bitwidth=32},convert-index-to-llvm{index-bitwidth=32},convert-arith-to-llvm{index-bitwidth=32},convert-func-to-llvm{index-bitwidth=32},reconcile-unrealized-casts)"
         optArgs.[2] <- "--emit-bytecode"
         optArgs.[3] <- mlirPath
         let rcOpt = runExec "mlir-opt" optArgs "" optPath false
