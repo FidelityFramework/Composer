@@ -154,7 +154,7 @@ let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: int array) (ast:
             buildPhgFromAst probe tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
             checkContracts probe tok ast ex sym st phgHdr phgObs phgCts
             runNtuAnalysis probe tok ast ex sym st phgHdr phgNodes
-        let stats : int array = Array.zeroCreate 16
+        let stats : int array = Array.zeroCreate 24
         diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
         let abuf : int array = Array.zeroCreate 512
         let apos : int array = Array.zeroCreate 1
@@ -248,11 +248,27 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
                         let _ = c_unlink jsPath
                         if rc = 0 then 0 else 1
             elif target = TGT_MCU then
-                emitFile runSrc tok ast ex stk sym strBuf st2 out
+                let phgHdr2 : int array = Array.zeroCreate 32
+                let phgN2 = st2.[ST_AST_CNT] + 1
+                let phgNodes2 : int array = Array.zeroCreate (phgN2 * PN_STRIDE + 16)
+                let phgEdges2 : int array = Array.zeroCreate ((phgN2 * 2 + 32) * 4)
+                let phgObs2 : int array = Array.zeroCreate ((if phgN2 > 256 then phgN2 else 256) * 6)
+                let phgCts2 : int array = Array.zeroCreate ((if phgN2 > 256 then phgN2 else 256) * 6)
+                buildPhgFromAst runSrc tok ast ex sym strBuf st2 phgHdr2 phgNodes2 phgEdges2 phgObs2 phgCts2
+                runNtuAnalysis runSrc tok ast ex sym st2 phgHdr2 phgNodes2
+                emitFile runSrc tok ast ex stk sym strBuf st2 phgNodes2 out
                 writeStdoutBytes out st2.[ST_OUT_LEN]
                 0
             else
-                emitFile runSrc tok ast ex stk sym strBuf st2 out
+                let phgHdr2 : int array = Array.zeroCreate 32
+                let phgN2 = st2.[ST_AST_CNT] + 1
+                let phgNodes2 : int array = Array.zeroCreate (phgN2 * PN_STRIDE + 16)
+                let phgEdges2 : int array = Array.zeroCreate ((phgN2 * 2 + 32) * 4)
+                let phgObs2 : int array = Array.zeroCreate ((if phgN2 > 256 then phgN2 else 256) * 6)
+                let phgCts2 : int array = Array.zeroCreate ((if phgN2 > 256 then phgN2 else 256) * 6)
+                buildPhgFromAst runSrc tok ast ex sym strBuf st2 phgHdr2 phgNodes2 phgEdges2 phgObs2 phgCts2
+                runNtuAnalysis runSrc tok ast ex sym st2 phgHdr2 phgNodes2
+                emitFile runSrc tok ast ex stk sym strBuf st2 phgNodes2 out
                 if emitIr then
                     writeStdoutBytes out st2.[ST_OUT_LEN]
                     0
@@ -321,11 +337,12 @@ let runClefxScript (scriptPath: string) (target: int) (emitIr: bool) (checkOnly:
         parseFile src tok ast ex stk st
         checkFile src tok ast ex sym strBuf st
         let phgHdr : int array = Array.zeroCreate 32
+        let mutable phgNodes : int array = Array.zeroCreate 16
         let mutable phgObs : int array = Array.zeroCreate 6
         let mutable phgCts : int array = Array.zeroCreate 6
         if st.[ST_ERR_CNT] = 0 then
             let phgN = st.[ST_AST_CNT] + 1
-            let phgNodes : int array = Array.zeroCreate (phgN * PN_STRIDE + 16)
+            phgNodes <- Array.zeroCreate (phgN * PN_STRIDE + 16)
             let phgEdges : int array = Array.zeroCreate ((phgN * 2 + 32) * 4)
             phgObs <- Array.zeroCreate ((if phgN > 1024 then phgN else 1024) * 6)
             phgCts <- Array.zeroCreate ((if phgN > 1024 then phgN else 1024) * 6)
@@ -333,7 +350,7 @@ let runClefxScript (scriptPath: string) (target: int) (emitIr: bool) (checkOnly:
             checkContracts src tok ast ex sym st phgHdr phgObs phgCts
             runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
         if st.[ST_ERR_CNT] <> 0 then
-            let stats : int array = Array.zeroCreate 16
+            let stats : int array = Array.zeroCreate 24
             diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
             let dOff : int array = Array.zeroCreate 256
             let dLen : int array = Array.zeroCreate 256
@@ -366,7 +383,7 @@ let runClefxScript (scriptPath: string) (target: int) (emitIr: bool) (checkOnly:
                     let _ = c_unlink jsPath
                     if rc = 0 then 0 else 1
         else
-            emitFile src tok ast ex stk sym strBuf st out
+            emitFile src tok ast ex stk sym strBuf st phgNodes out
             if emitIr then
                 writeStdoutBytes out st.[ST_OUT_LEN]
                 0
@@ -649,13 +666,14 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             let eParse = st.[ST_ERR_CNT] - eLex
             checkFile src tok ast ex sym strBuf st
             let phgHdr : int array = Array.zeroCreate 32
+            let mutable phgNodes : int array = Array.zeroCreate 16
             let mutable phgObs : int array = Array.zeroCreate 6
             let mutable phgCts : int array = Array.zeroCreate 6
             if st.[ST_ERR_CNT] = 0 then
                 let phgN = st.[ST_AST_CNT] + 1
                 let obsCap = if phgN > 4096 then phgN else 4096
                 let ctsCap = if phgN / 2 > 2048 then phgN / 2 else 2048
-                let phgNodes : int array = Array.zeroCreate (phgN * PN_STRIDE + 16)
+                phgNodes <- Array.zeroCreate (phgN * PN_STRIDE + 16)
                 let phgEdges : int array = Array.zeroCreate ((phgN * 2 + 32) * 4)
                 phgObs <- Array.zeroCreate (obsCap * 6)
                 phgCts <- Array.zeroCreate (ctsCap * 6)
@@ -665,7 +683,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 if useSmt && st.[ST_ERR_CNT] = 0 then
                     runCvc5SmtGate phgHdr phgObs st
             let eCheck = st.[ST_ERR_CNT] - eLex - eParse
-            let stats : int array = Array.zeroCreate 16
+            let stats : int array = Array.zeroCreate 24
             diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
             if st.[ST_ERR_CNT] <> 0 then
                 let dOff : int array = Array.zeroCreate 256
@@ -744,7 +762,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         writeStdoutBytes out st.[ST_OUT_LEN]
                         0
                 elif target = TGT_MCU then
-                    emitFile src tok ast ex stk sym strBuf st out
+                    emitFile src tok ast ex stk sym strBuf st phgNodes out
                     if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                         if outPath.Length > 0 then
                             if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
@@ -755,7 +773,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         lowerToArmMcuObj out st.[ST_OUT_LEN] outPath (getTempPrefix "clef_mcu")
                 else
                     // TGT_CPU
-                    emitFile src tok ast ex stk sym strBuf st out
+                    emitFile src tok ast ex stk sym strBuf st phgNodes out
                     if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                         if outPath.Length > 0 then
                             if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
