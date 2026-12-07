@@ -1653,7 +1653,10 @@ let runCvc5SmtGate (phgHdr: int array) (phgObs: int array) (st: int array) : uni
                             phgObs.[oo + 2] <- OB_ST_SOLVER
                         elif strStartsWith outStr "sat" then
                             phgObs.[oo + 2] <- OB_ST_VIOLATED
+                            let prevSilent = st.[ST_SILENT_DIAGS]
+                            if prevSilent = 2 then st.[ST_SILENT_DIAGS] <- 1
                             reportOblDiag "CCS8350 [SmtObligationCounterexample]: cvc5 found counterexample for safety obligation" st
+                            st.[ST_SILENT_DIAGS] <- prevSilent
         i <- i + 1
     phgRecountObligations phgHdr phgObs
 

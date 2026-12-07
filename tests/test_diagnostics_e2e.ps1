@@ -146,7 +146,8 @@ prove broken (x: int) =
 let main (_: string array) : int = 0
 "@
     $r3a = Run-Proc $ClefExe @("compile", $fRef, "--check-only")
-    Assert-Check "DIAG_03a Proof refuted CCS8482" ($r3a.ExitCode -ne 0 -and ($r3a.Stderr -match "error\[CCS8482\] \[PostconditionRefuted\]:") -and ($r3a.Stderr -match "bad_proof_refuted\.clef:5:") -and ($r3a.Stderr -match "= hint:")) "rc=$($r3a.ExitCode)`n$($r3a.Stderr)"
+    $ccs8482Lines = @($r3a.Stderr -split "`r?`n" | Where-Object { $_ -match "CCS8482" })
+    Assert-Check "DIAG_03a Proof refuted CCS8482 (single formatted line)" ($r3a.ExitCode -ne 0 -and $ccs8482Lines.Count -eq 1 -and ($r3a.Stderr -match "error\[CCS8482\] \[PostconditionRefuted\]:") -and ($r3a.Stderr -match "bad_proof_refuted\.clef:5:") -and ($r3a.Stderr -match "= hint:")) "rc=$($r3a.ExitCode) cnt=$($ccs8482Lines.Count)`n$($r3a.Stderr)"
 
     $fUns = Join-Path $tmp "bad_proof_unsettled.clef"
     Set-Content -Path $fUns -NoNewline -Value @"
@@ -159,7 +160,8 @@ prove openBound (x: int) =
 let main (_: string array) : int = 0
 "@
     $r3b = Run-Proc $ClefExe @("compile", $fUns, "--check-only")
-    Assert-Check "DIAG_03b Proof unsettled CCS8483" ($r3b.ExitCode -ne 0 -and ($r3b.Stderr -match "error\[CCS8483\] \[PostconditionUnsettled\]:") -and ($r3b.Stderr -match "bad_proof_unsettled\.clef:4:") -and ($r3b.Stderr -match "= hint:")) "rc=$($r3b.ExitCode)`n$($r3b.Stderr)"
+    $ccs8483Lines = @($r3b.Stderr -split "`r?`n" | Where-Object { $_ -match "CCS8483" })
+    Assert-Check "DIAG_03b Proof unsettled CCS8483 (single formatted line)" ($r3b.ExitCode -ne 0 -and $ccs8483Lines.Count -eq 1 -and ($r3b.Stderr -match "error\[CCS8483\] \[PostconditionUnsettled\]:") -and ($r3b.Stderr -match "bad_proof_unsettled\.clef:4:") -and ($r3b.Stderr -match "= hint:")) "rc=$($r3b.ExitCode) cnt=$($ccs8483Lines.Count)`n$($r3b.Stderr)"
 
     # -----------------------------------------------------------------
     # DIAG_04: Static obligation violated (CCS8350 DivisorNonZero)
@@ -240,10 +242,166 @@ let main (_: string array) : int = x
     $lspPayload += Make-LspMsg '{"jsonrpc":"2.0","method":"exit","params":null}'
 
     $r8 = Run-Proc $ClefLspExe @() $lspPayload
-    $hasLsp8090 = ($r8.Stdout -match '"code":"CCS8090"') -and ($r8.Stdout -match 'hint:')
+    $hasLsp8090 = ($r8.Stdout -match '"code":"CCS8090"') -and ($r8.Stdout -match 'badPure') -and ($r8.Stdout -match 'hint:')
     $hasHoverJsExt = $r8.Stdout -match '\*\*Boundary:\*\* `\[<JsExtern>\]`'
     $hasHoverGrade0 = $r8.Stdout -match '\*\*Boundary:\*\* `\[<GradeZero>\]`'
     Assert-Check "DIAG_08 clef-lsp unified CCS8090 + Boundary hover" ($hasLsp8090 -and $hasHoverJsExt -and $hasHoverGrade0) "has8090=$hasLsp8090 jsExt=$hasHoverJsExt g0=$hasHoverGrade0`n$($r8.Stdout)"
+
+    # -----------------------------------------------------------------
+    # DIAG_09: Token-quoted message + "Did you mean?" typo suggestion (CLI + JSON)
+    # -----------------------------------------------------------------
+    $fTypo = Join-Path $tmp "bad_typo.clef"
+    Set-Content -Path $fTypo -NoNewline -Value @"
+module BadTypo
+
+type MyRecord = { value: int }
+let computeTotal (x: int) : int = x + 1
+
+[<EntryPoint>]
+let main (_: string array) : int = computeTotl 41
+"@
+    $r9a = Run-Proc $ClefExe @("compile", $fTypo, "--check-only")
+    $ok9a = ($r9a.ExitCode -ne 0) -and ($r9a.Stderr -match "Undefined function or constructor \('computeTotl'\)") -and ($r9a.Stderr -match "  = hint: Did you mean 'computeTotal'\?")
+    Assert-Check "DIAG_09a CLI token-quoted message + Did you mean?" $ok9a "rc=$($r9a.ExitCode)`n$($r9a.Stderr)"
+
+    $r9b = Run-Proc $ClefExe @("compile", $fTypo, "--check-only", "--diag-format", "json")
+    $j9 = $null
+    try { $j9 = $r9b.Stdout | ConvertFrom-Json } catch {}
+    $ok9b = ($r9b.ExitCode -ne 0) -and ($null -ne $j9) -and ($j9.diagnostics.Count -ge 1) -and ($j9.diagnostics[0].message -match "computeTotl") -and ($j9.diagnostics[0].hint -eq "Did you mean 'computeTotal'?")
+    Assert-Check "DIAG_09b JSON token-quoted message + Did you mean?" $ok9b "rc=$($r9b.ExitCode) stdout=$($r9b.Stdout)"
+
+    # -----------------------------------------------------------------
+    # DIAG_10: Previously orphaned TypeChecker spans (CCS8485 erased at runtime + CCS8350 negative array)
+    # -----------------------------------------------------------------
+    $fErased = Join-Path $tmp "bad_erased.clef"
+    Set-Content -Path $fErased -NoNewline -Value @"
+module BadErased
+
+prove lemmaPos (x: int) =
+    require (x > 0)
+    ensure (x >= 1)
+
+[<EntryPoint>]
+let main (_: string array) : int =
+    lemmaPos 5
+    0
+"@
+    $r10a = Run-Proc $ClefExe @("compile", $fErased, "--check-only", "--diag-format", "json")
+    $j10a = $null
+    try { $j10a = $r10a.Stdout | ConvertFrom-Json } catch {}
+    $ok10a = ($r10a.ExitCode -ne 0) -and ($null -ne $j10a) -and ($j10a.diagnostics.Count -ge 1) -and ($j10a.diagnostics[0].code -eq "CCS8485") -and ($j10a.diagnostics[0].line -eq 9)
+    Assert-Check "DIAG_10a Erased contract at runtime span (CCS8485)" $ok10a "rc=$($r10a.ExitCode) stdout=$($r10a.Stdout)"
+
+    $fNegArr = Join-Path $tmp "bad_neg_arr.clef"
+    Set-Content -Path $fNegArr -NoNewline -Value @"
+module BadNegArr
+
+[<EntryPoint>]
+let main (_: string array) : int =
+    let a : int array = Array.zeroCreate (-5)
+    a.Length
+"@
+    $r10b = Run-Proc $ClefExe @("compile", $fNegArr, "--check-only", "--diag-format", "json")
+    $j10b = $null
+    try { $j10b = $r10b.Stdout | ConvertFrom-Json } catch {}
+    $ok10b = ($r10b.ExitCode -ne 0) -and ($null -ne $j10b) -and ($j10b.diagnostics.Count -ge 1) -and ($j10b.diagnostics[0].code -eq "CCS8350") -and ($j10b.diagnostics[0].line -eq 5)
+    Assert-Check "DIAG_10b Negative Array.zeroCreate span (CCS8350)" $ok10b "rc=$($r10b.ExitCode) stdout=$($r10b.Stdout)"
+
+    # -----------------------------------------------------------------
+    # DIAG_11: --color always vs --color never (and default piped)
+    # -----------------------------------------------------------------
+    $escChar = [char]27
+    $r11a = Run-Proc $ClefExe @("compile", $fTypo, "--check-only", "--color", "always")
+    $r11b = Run-Proc $ClefExe @("compile", $fTypo, "--check-only", "--color", "never")
+    $ok11 = ($r11a.Stderr.Contains("$escChar[1;31m")) -and ($r11a.Stderr.Contains("$escChar[32m")) -and (-not $r11b.Stderr.Contains($escChar)) -and (-not $r9a.Stderr.Contains($escChar))
+    Assert-Check "DIAG_11 --color always/never & clean piped default" $ok11 "alwaysHasEsc=$($r11a.Stderr.Contains($escChar)) neverHasEsc=$($r11b.Stderr.Contains($escChar))"
+
+    # -----------------------------------------------------------------
+    # DIAG_12: T2/T3/T4 proof breakdown in JSON & --analysis + IO-error JSON fallback
+    # -----------------------------------------------------------------
+    $ok12a = ($null -ne $j6) -and (($j6.summary.contracts.t2Proved + $j6.summary.contracts.t3Kernel + $j6.summary.contracts.t4Product) -eq $j6.summary.contracts.proved) -and ($r6b.Stdout -match "\(\d+ T2, \d+ T3, \d+ T4\)")
+    Assert-Check "DIAG_12a T2/T3/T4 proof breakdown in JSON & --analysis" $ok12a "json=$($r6a.Stdout) text=$($r6b.Stdout)"
+
+    $r12b = Run-Proc $ClefExe @("compile", (Join-Path $tmp "does_not_exist.fidproj"), "--check-only", "--diag-format", "json")
+    $j12b = $null
+    try { $j12b = $r12b.Stdout | ConvertFrom-Json } catch {}
+    $ok12b = ($r12b.ExitCode -ne 0) -and ($null -ne $j12b) -and ($j12b.schemaVersion -eq 1) -and ($j12b.ok -eq $false) -and ($j12b.diagnostics.Count -eq 1) -and ($j12b.diagnostics[0].category -eq "IoError")
+    Assert-Check "DIAG_12b Missing-file IO error emits valid JSON" $ok12b "rc=$($r12b.ExitCode) stdout=$($r12b.Stdout)"
+
+    # -----------------------------------------------------------------
+    # DIAG_13: Expected-token syntax error (CCS0010) + preceding line context
+    # -----------------------------------------------------------------
+    $fSyn = Join-Path $tmp "bad_syntax.clef"
+    Set-Content -Path $fSyn -NoNewline -Value @"
+module BadSyntax
+
+let f (x: int) : int =
+    if x > 0
+        1
+    else 2
+"@
+    $r13 = Run-Proc $ClefExe @("compile", $fSyn, "--check-only")
+    $ok13 = ($r13.ExitCode -ne 0) -and ($r13.Stderr -match "error\[CCS0010\] \[SyntaxError\]: Syntax error: expected 'then', found '1'") -and ($r13.Stderr -match "4 \|     if x > 0") -and ($r13.Stderr -match "5 \|         1")
+    Assert-Check "DIAG_13 Expected-token syntax error + preceding line context" $ok13 "rc=$($r13.ExitCode)`n$($r13.Stderr)"
+
+    # -----------------------------------------------------------------
+    # DIAG_14: ContractChecker CCS8486 LemmaNotTotal exact span + JSON
+    # -----------------------------------------------------------------
+    $fTot = Join-Path $tmp "bad_lemma_total.clef"
+    Set-Content -Path $fTot -NoNewline -Value @"
+module BadLemmaTotal
+
+prove rec noDec (n: int) =
+    require (n >= 0)
+    ensure (n >= 0)
+
+[<EntryPoint>]
+let main (_: string array) : int = 0
+"@
+    $r14 = Run-Proc $ClefExe @("compile", $fTot, "--check-only", "--diag-format", "json")
+    $j14 = $null
+    try { $j14 = $r14.Stdout | ConvertFrom-Json } catch {}
+    $ok14 = ($r14.ExitCode -ne 0) -and ($null -ne $j14) -and ($j14.diagnostics.Count -ge 1) -and ($j14.diagnostics[0].code -eq "CCS8486") -and ($j14.diagnostics[0].category -eq "LemmaNotTotal") -and ($j14.diagnostics[0].line -eq 3) -and ($j14.diagnostics[0].hint -match "decreases")
+    Assert-Check "DIAG_14 ContractChecker CCS8486 LemmaNotTotal exact span" $ok14 "rc=$($r14.ExitCode) stdout=$($r14.Stdout)"
+
+    # -----------------------------------------------------------------
+    # DIAG_15: Record field typo suggestion ("Did you mean '.value'?")
+    # -----------------------------------------------------------------
+    $fFld = Join-Path $tmp "bad_field_typo.clef"
+    Set-Content -Path $fFld -NoNewline -Value @"
+module BadFieldTypo
+
+type Box = { value: int }
+let read (b: Box) : int = b.valeu
+
+[<EntryPoint>]
+let main (_: string array) : int = 0
+"@
+    $r15 = Run-Proc $ClefExe @("compile", $fFld, "--check-only")
+    $ok15 = ($r15.ExitCode -ne 0) -and ($r15.Stderr -match "Record type does not define this field \('valeu'\)") -and ($r15.Stderr -match "  = hint: Did you mean '\.value'\?")
+    Assert-Check "DIAG_15 Record field typo suggestion" $ok15 "rc=$($r15.ExitCode)`n$($r15.Stderr)"
+
+    # -----------------------------------------------------------------
+    # DIAG_16: clef-lsp One-Click Quick Fixes (typo + Pure-NTU width type)
+    # -----------------------------------------------------------------
+    $qfFile = Join-Path $tmp "lsp_quickfix.clef"
+    $qfText = "module LspQuickFix`n`nlet computeTotal (x: int) : int = x + 1`nlet badWidth (y: int32) : int = y`nlet callTypo () : int = computeTotl 41`n"
+    Set-Content -Path $qfFile -NoNewline -Value $qfText
+    $qfUri = "file:///" + ($qfFile -replace '\\', '/')
+    $escQf = ($qfText -replace '\\', '\\' -replace '"', '\"' -replace "`n", '\n')
+    $qfPayload = ""
+    $qfPayload += Make-LspMsg '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":null,"capabilities":{}}}'
+    $qfPayload += Make-LspMsg '{"jsonrpc":"2.0","method":"initialized","params":{}}'
+    $qfPayload += Make-LspMsg "{`"jsonrpc`":`"2.0`",`"method`":`"textDocument/didOpen`",`"params`":{`"textDocument`":{`"uri`":`"$qfUri`",`"languageId`":`"clef`",`"version`":1,`"text`":`"$escQf`"}}}"
+    $qfPayload += Make-LspMsg "{`"jsonrpc`":`"2.0`",`"id`":2,`"method`":`"textDocument/codeAction`",`"params`":{`"textDocument`":{`"uri`":`"$qfUri`"},`"range`":{`"start`":{`"line`":3,`"character`":17},`"end`":{`"line`":3,`"character`":22}},`"context`":{`"diagnostics`":[]}}}"
+    $qfPayload += Make-LspMsg "{`"jsonrpc`":`"2.0`",`"id`":3,`"method`":`"textDocument/codeAction`",`"params`":{`"textDocument`":{`"uri`":`"$qfUri`"},`"range`":{`"start`":{`"line`":4,`"character`":24},`"end`":{`"line`":4,`"character`":35}},`"context`":{`"diagnostics`":[]}}}"
+    $qfPayload += Make-LspMsg '{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}'
+    $qfPayload += Make-LspMsg '{"jsonrpc":"2.0","method":"exit","params":null}'
+
+    $r16 = Run-Proc $ClefLspExe @() $qfPayload
+    $hasQfWidth = ($r16.Stdout -match "Replace with Pure-NTU 'int'") -and ($r16.Stdout -match '"newText":"int"')
+    $hasQfTypo = ($r16.Stdout -match "Replace with 'computeTotal'") -and ($r16.Stdout -match '"newText":"computeTotal"')
+    Assert-Check "DIAG_16 clef-lsp Quick Fixes (typo + Pure-NTU width)" ($hasQfWidth -and $hasQfTypo) "width=$hasQfWidth typo=$hasQfTypo`n$($r16.Stdout)"
 }
 finally {
     Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue

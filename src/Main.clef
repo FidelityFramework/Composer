@@ -111,7 +111,7 @@ let findReplItType (src: int array) (tok: int array) (ast: int array) (st: int a
         i <- i + 1
     found
 
-let replRenderProbeError (label: string) (src: int array) (srcLen: int) (tok: int array) (ast: int array) (sym: int array) (st: int array) : unit =
+let replRenderProbeError (label: string) (src: int array) (srcLen: int) (tok: int array) (ast: int array) (sym: int array) (st: int array) (useColor: bool) : unit =
     let fPaths : string array = Array.zeroCreate 1
     let fStarts : int array = Array.zeroCreate 1
     let fEnds : int array = Array.zeroCreate 1
@@ -121,14 +121,14 @@ let replRenderProbeError (label: string) (src: int array) (srcLen: int) (tok: in
     let phgHdr : int array = Array.zeroCreate 32
     let phgObs : int array = Array.zeroCreate 6
     let phgCts : int array = Array.zeroCreate 6
-    let stats : int array = Array.zeroCreate 12
+    let stats : int array = Array.zeroCreate 16
     let dOff : int array = Array.zeroCreate 64
     let dLen : int array = Array.zeroCreate 64
     let dId : int array = Array.zeroCreate 64
     let dAux : int array = Array.zeroCreate 64
     let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts dOff dLen dId dAux 64
     if dCnt > 0 then
-        diagRenderCli src fPaths fStarts fEnds 1 dOff dLen dId dAux dCnt stats false
+        diagRenderCli src sym st fPaths fStarts fEnds 1 dOff dLen dId dAux dCnt stats false useColor
 
 let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) : unit =
     if defsLen = 0 then
@@ -154,7 +154,7 @@ let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: int array) (ast:
             buildPhgFromAst probe tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
             checkContracts probe tok ast ex sym st phgHdr phgObs phgCts
             runNtuAnalysis probe tok ast ex sym st phgHdr phgNodes
-        let stats : int array = Array.zeroCreate 12
+        let stats : int array = Array.zeroCreate 16
         diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
         let abuf : int array = Array.zeroCreate 512
         let apos : int array = Array.zeroCreate 1
@@ -179,7 +179,7 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
     parseFile probe tok ast ex stk st
     checkFile probe tok ast ex sym strBuf st
     if st.[ST_ERR_CNT] <> 0 then
-        replRenderProbeError "<repl>" probe ppos.[0] tok ast sym st
+        replRenderProbeError "<repl>" probe ppos.[0] tok ast sym st (c_isatty 2 <> 0)
         1
     else
         let itTy = findReplItType probe tok ast st
@@ -333,14 +333,14 @@ let runClefxScript (scriptPath: string) (target: int) (emitIr: bool) (checkOnly:
             checkContracts src tok ast ex sym st phgHdr phgObs phgCts
             runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
         if st.[ST_ERR_CNT] <> 0 then
-            let stats : int array = Array.zeroCreate 12
+            let stats : int array = Array.zeroCreate 16
             diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
             let dOff : int array = Array.zeroCreate 256
             let dLen : int array = Array.zeroCreate 256
             let dId : int array = Array.zeroCreate 256
             let dAux : int array = Array.zeroCreate 256
             let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts dOff dLen dId dAux 256
-            diagRenderCli src filePaths fileStarts fileEnds fileCnt dOff dLen dId dAux dCnt stats false
+            diagRenderCli src sym st filePaths fileStarts fileEnds fileCnt dOff dLen dId dAux dCnt stats false (c_isatty 2 <> 0)
             Console.ewriteln "clefx: script check failed"
             1
         elif checkOnly then
@@ -514,7 +514,7 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
                         checkFile probe tok ast ex sym strBuf st
                         if st.[ST_ERR_CNT] <> 0 then
                             defsPos.[0] <- savedLen
-                            replRenderProbeError "<repl>" probe ppos.[0] tok ast sym st
+                            replRenderProbeError "<repl>" probe ppos.[0] tok ast sym st useColor
                             Console.ewriteln "clefx: definition rejected"
                         else
                             let lastFi = st.[ST_FN_CNT] - 1
@@ -551,6 +551,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable useSmt = false
     let mutable jsonDiag = false
     let mutable showAnalysis = false
+    let mutable colorMode = 0 // 0=auto, 1=always, 2=never
     let mutable i = startIdx
     while i < argv.Length do
         let a = argv.[i]
@@ -573,6 +574,11 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 Console.ewriteln (String.concat2 "clef compile: unknown --diag-format (expected text|json): " argv.[i + 1])
                 i <- argv.Length
                 target <- -1
+            i <- i + 2
+        elif a = "--color" && i + 1 < argv.Length then
+            if argv.[i + 1] = "always" then colorMode <- 1
+            elif argv.[i + 1] = "never" then colorMode <- 2
+            else colorMode <- 0
             i <- i + 2
         elif a = "--analysis" then
             showAnalysis <- true
@@ -610,9 +616,18 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         let fileEnds : int array = Array.zeroCreate 2048
         let src = loadSingleOrFidprojWithMap inPath filePaths fileStarts fileEnds st
         if st.[ST_ERR_CNT] <> 0 then
-            Console.ewriteln "clef compile: failed to read input"
+            if jsonDiag then
+                let jBuf : int array = Array.zeroCreate 2048
+                let jLen = diagRenderIoErrorJson inPath "Failed to read input file or project" jBuf
+                writeStdoutBytes jBuf jLen
+            else
+                Console.ewriteln (String.concat2 "clef compile: failed to read input: " inPath)
             1
         else
+            let useColor =
+                if colorMode = 1 then true
+                elif colorMode = 2 then false
+                else c_isatty 2 <> 0
             let fileCnt = st.[ST_FILE_CNT]
             st.[ST_SILENT_DIAGS] <- if jsonDiag then 1 else 2
             let srcLen = st.[ST_SRC_LEN]
@@ -650,7 +665,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 if useSmt && st.[ST_ERR_CNT] = 0 then
                     runCvc5SmtGate phgHdr phgObs st
             let eCheck = st.[ST_ERR_CNT] - eLex - eParse
-            let stats : int array = Array.zeroCreate 12
+            let stats : int array = Array.zeroCreate 16
             diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
             if st.[ST_ERR_CNT] <> 0 then
                 let dOff : int array = Array.zeroCreate 256
@@ -660,10 +675,10 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts dOff dLen dId dAux 256
                 if jsonDiag then
                     let jBuf : int array = Array.zeroCreate 65536
-                    let jLen = diagRenderJson false src filePaths fileStarts fileEnds fileCnt dOff dLen dId dAux dCnt st.[ST_ERR_CNT] stats jBuf
+                    let jLen = diagRenderJson false src sym st filePaths fileStarts fileEnds fileCnt dOff dLen dId dAux dCnt st.[ST_ERR_CNT] stats jBuf
                     writeStdoutBytes jBuf jLen
                 else
-                    diagRenderCli src filePaths fileStarts fileEnds fileCnt dOff dLen dId dAux dCnt stats showAnalysis
+                    diagRenderCli src sym st filePaths fileStarts fileEnds fileCnt dOff dLen dId dAux dCnt stats showAnalysis useColor
                     Console.ewriteln
                         (String.concat2 "clef compile: failed ("
                             (String.concat2 (Format.int eLex)
@@ -676,7 +691,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 if jsonDiag then
                     let dEmpty : int array = Array.zeroCreate 1
                     let jBuf : int array = Array.zeroCreate 4096
-                    let jLen = diagRenderJson true src filePaths fileStarts fileEnds fileCnt dEmpty dEmpty dEmpty dEmpty 0 0 stats jBuf
+                    let jLen = diagRenderJson true src sym st filePaths fileStarts fileEnds fileCnt dEmpty dEmpty dEmpty dEmpty 0 0 stats jBuf
                     writeStdoutBytes jBuf jLen
                 else
                     Console.writeln "check: OK"
@@ -817,7 +832,7 @@ let printHelp () : unit =
     Console.writeln "clef 0.4.0-selfhost — Pure-Clef Self-Hosted Toolchain (zero .NET)"
     Console.writeln "Usage:"
     Console.writeln "  clef --version | --help"
-    Console.writeln "  clef compile <input.clef|.clefx|.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu] [--emit-ir] [--check-only] [--diag-format text|json] [--analysis]"
+    Console.writeln "  clef compile <input.clef|.clefx|.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu] [--emit-ir] [--check-only] [--diag-format text|json] [--analysis] [--color auto|always|never]"
     Console.writeln "  clef repl | x | clefx [--eval \"<expr>\"] [<script.clefx>] [--target <t>] [--emit-ir] [--check-only]"
     Console.writeln "  clef farscape <overlay.farscape.toml> [-o <out.clef>]"
     Console.writeln "  clef phg <input.clef> -o <out.fphg>"
