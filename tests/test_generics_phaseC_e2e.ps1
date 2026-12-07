@@ -184,6 +184,7 @@ let rec listLen (xs: List<'T>) : int =
     | Cons (_, t) -> 1 + listLen t
 
 let rec append (xs: List<'T>) (ys: List<'T>) : List<'T> =
+    decreases xs
     match xs with
     | Empty -> ys
     | Cons (h, t) -> Cons (h, append t ys)
@@ -230,6 +231,7 @@ type List<'T> =
     | Cons of 'T * List<'T>
 
 let rec append (xs: List<'T>) (ys: List<'T>) : List<'T> =
+    decreases xs
     match xs with
     | Empty -> ys
     | Cons (h, t) -> Cons (h, append t ys)

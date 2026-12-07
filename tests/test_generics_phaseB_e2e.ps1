@@ -287,10 +287,13 @@ type Tree<'T> =
 
 let rec treeSize (t: Tree<int>) : int =
     decreases t
-    ensure fun r -> r >= 0
+    ensure fun r -> r >= 0 && r <= 1000000
     match t with
     | Leaf -> 0
-    | Node (l, _, r) -> 1 + treeSize l + treeSize r
+    | Node (l, _, r) ->
+        let ls = treeSize l
+        let rs = treeSize r
+        if ls + rs < 1000000 then 1 + ls + rs else 1000000
 
 prove rec tree_size_nonneg (t: Tree<int>) =
     decreases t

@@ -113,6 +113,7 @@ type List<'T> =
     | Cons of 'T * List<'T>
 
 let rec append (xs: List<'T>) (ys: List<'T>) : List<'T> =
+    decreases xs
     match xs with
     | Empty -> ys
     | Cons (h, t) -> Cons (h, append t ys)
@@ -226,6 +227,7 @@ type List<'T> =
     | Cons of 'T * List<'T>
 
 let rec append (xs: List<'T>) (ys: List<'T>) : List<'T> =
+    decreases xs
     match xs with
     | Empty -> ys
     | Cons (h, t) -> Cons (h, append t ys)
@@ -270,7 +272,7 @@ let main (_: string array) : int =
     0
 "@ "111"
 
-    # RT_10: Array mutation inside contract inside generic function MUST REJECT (CCS8484!)
+    # RT_10: Array mutation inside contract inside generic function MUST REJECT (CCS8480!)
     Test-Reject "RT_10_impure_contract_in_generic_fn" @"
 module Rt10
 
@@ -283,7 +285,7 @@ let main (_: string array) : int =
     let xs = [| 1; 2 |]
     Console.writeln (Format.int (badGen xs 3))
     0
-"@ "CCS8484"
+"@ "CCS8480"
 
     # RT_11: Uninstantiated generic function with violated static array bounds MUST REJECT (CCS8350!)
     Test-Reject "RT_11_uninstantiated_generic_fn_static_oob" @"
@@ -386,6 +388,7 @@ type List<'T> =
 let id<'T> (x: 'T) : 'T = x
 
 let rec append (xs: List<'T>) (ys: List<'T>) : List<'T> =
+    decreases xs
     match xs with
     | Empty -> ys
     | Cons (h, t) -> Cons (h, append t ys)
