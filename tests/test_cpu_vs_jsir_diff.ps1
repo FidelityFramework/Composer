@@ -302,6 +302,65 @@ let main (args: string array) : int =
             Fail "DIFF_04_Seeded20ExprFuzzer" "fcExit=$fcExit fnExit=$fnExit lines=$lineCnt`n  CPU : $fcOut`n  JSIR: $fnOut"
         }
     }
+
+    # -------------------------------------------------------------------------
+    # Test 5: Self-Operand Identities + Demand-Driven 23-Constant LICM Hoisting (CPU vs JSIR + IR Check)
+    # -------------------------------------------------------------------------
+    $licmClef = @'
+module SelfAndLicmDiff
+
+[<GradeZero>]
+let evalSelf (x: int) : int =
+    let a = (x - x) + (x ^^^ x)
+    let b = (x &&& x) + (x ||| x)
+    let c = (if x = x then 1 else 0) + (if x <> x then 2 else 0) + (if x <= x then 4 else 0) + (if x < x then 8 else 0)
+    a + b + c
+
+[<GradeZero>]
+let evalLicm (n: int) : int =
+    let buf = [| 3; 5; 7; 11; 13; 17; 19; 23 |]
+    let mutable acc = 0
+    for i = 0 to n do
+        acc <- acc + buf.[0] + buf.[2] + buf.[5] + buf.[7] + (i * 16) + (i * 32) + 6 + 7 + 8
+    acc
+
+[<EntryPoint>]
+let main (args: string array) : int =
+    let r1 = evalSelf 13 + evalSelf (-7)
+    let r2 = evalLicm 5
+    Console.writeln (Format.int r1)
+    Console.writeln (Format.int r2)
+    0
+'@
+    $lSrc = Join-Path $tmpDir 'licm_self.clef'
+    $lIr = Join-Path $tmpDir 'licm_self.mlir'
+    $lCpu = Join-Path $tmpDir 'licm_self.exe'
+    $lJs = Join-Path $tmpDir 'licm_self.mjs'
+    [System.IO.File]::WriteAllText($lSrc, $licmClef, [System.Text.UTF8Encoding]::new($false))
+    & $ClefExe compile $lSrc --emit-ir -o $lIr 2>&1 | Out-Null
+    $rcLIr = $LASTEXITCODE
+    & $ClefExe compile $lSrc --target cpu -o $lCpu 2>&1 | Out-Null
+    $rcLCpu = $LASTEXITCODE
+    & $ClefExe compile $lSrc --target jsir -o $lJs 2>&1 | Out-Null
+    $rcLJs = $LASTEXITCODE
+    if ($rcLIr -ne 0 -or $rcLCpu -ne 0 -or $rcLJs -ne 0) {
+        Fail "DIFF_05_SelfBinopAndLicmHoisting" "compile failed (ir=$rcLIr cpu=$rcLCpu jsir=$rcLJs)"
+    } else {
+        $lIrText = [System.IO.File]::ReadAllText($lIr)
+        $evalLicmBlock = if ($lIrText -match '(?s)func\.func @clef_evalLicm\(.*?\n  \}') { $matches[0] } else { '' }
+        # Inside scf.while body of evalLicm, loop-invariant constants 5/6/7/8/16/32 and indices 0/2/5/7 should be hoisted!
+        $loopBody = if ($evalLicmBlock -match '(?s)\} do \{(.*)\}\s*\n\s*func\.return') { $matches[1] } else { '' }
+        $inLoopConsts = ([regex]::Matches($loopBody, 'arith\.constant')).Count
+        $lcOut = ((& $lCpu 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
+        $lcExit = $LASTEXITCODE
+        $lnOut = ((& node $lJs 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
+        $lnExit = $LASTEXITCODE
+        if ($inLoopConsts -eq 0 -and $lcExit -eq 0 -and $lnExit -eq 0 -and $lcOut -eq $lnOut -and $lcOut.Length -gt 0) {
+            Pass "DIFF_05_SelfBinopAndLicmHoisting (0 in-loop arith.constant, CPU=JSIR=$($lcOut -replace "`n", ', '))"
+        } else {
+            Fail "DIFF_05_SelfBinopAndLicmHoisting" "inLoopConsts=$inLoopConsts lcExit=$lcExit lnExit=$lnExit CPU=[$lcOut] JSIR=[$lnOut]"
+        }
+    }
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpDir
 }
