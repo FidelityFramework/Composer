@@ -633,6 +633,7 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
         let sWFindFirst = String.concat2 dPre "i64 @FindFirstFileA(i64, i64)"
         let sWFindNext = String.concat2 dPre "i32 @FindNextFileA(i64, i64)"
         let sWFindClose = String.concat2 dPre "i32 @FindClose(i64)"
+        let sWPeekPipe = String.concat2 dPre "i32 @PeekNamedPipe(i64, i64, i32, i64, i64, i64)"
         let mutable i = 0
         while i < n do
             let ls = i
@@ -680,6 +681,8 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
                     bufEmitStr patched ppos "define i32 @FindNextFileA(i64 %a, i64 %b) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWFindClose then
                     bufEmitStr patched ppos "define i32 @FindClose(i64 %a) {\n  ret i32 0\n}\n"
+                elif not is32 && bytesEqLit raw ls lineLen sWPeekPipe then
+                    bufEmitStr patched ppos "define i32 @PeekNamedPipe(i64 %a, i64 %b, i32 %c, i64 %d, i64 %e, i64 %f) {\n  ret i32 0\n}\n"
                 elif is32 && bytesEqLit raw ls lineLen sMalloc32 then
                     emitBumpMalloc32Stub patched ppos
                 elif is32 && bytesEqLit raw ls lineLen sFree then
@@ -1343,8 +1346,9 @@ let lowerAndLinkLinuxElf (mlirBuf: int array) (mlirLen: int) (outElfPath: string
                     1
                 else
                     // Spec §2.0 / §7.2: direct LLVM-C object emission at LLVMCodeGenLevelNone (zero opt, zero LTO!)
+                    // Deterministic x86-64-v3 ISA target (AVX2, BMI1/2, POPCNT, SSE4.2) with zero opaque backend passes.
                     let llvmSo = findLinuxLlvmSo ()
-                    let rcObj = clef_llvm_emit_obj llvmSo llPath "x86_64-unknown-linux-gnu" "generic" objPath 0
+                    let rcObj = clef_llvm_emit_obj llvmSo llPath "x86_64-unknown-linux-gnu" "x86-64-v3" objPath 0
                     if rcObj <> 0 then
                         let _ = c_unlink mlirPath
                         let _ = c_unlink optPath
@@ -1434,7 +1438,8 @@ let lowerAndLinkWindowsPe (mlirBuf: int array) (mlirLen: int) (outExePath: strin
                         1
                     else
                         // Spec §2.0 / §7.2: direct LLVM-C object emission at LLVMCodeGenLevelNone (zero opt, zero LTO!)
-                        let rcObj = clef_llvm_emit_obj llvmCDll llPath "x86_64-pc-windows-msvc" "generic" objPath 0
+                        // Deterministic x86-64-v3 ISA target (AVX2, BMI1/2, POPCNT, SSE4.2) with zero opaque backend passes.
+                        let rcObj = clef_llvm_emit_obj llvmCDll llPath "x86_64-pc-windows-msvc" "x86-64-v3" objPath 0
                         if rcObj <> 0 then
                             let _ = c_unlink mlirPath
                             let _ = c_unlink optPath

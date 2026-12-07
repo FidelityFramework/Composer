@@ -104,6 +104,19 @@ val w_find_next_file ([<Abi(Uint64)>] handle: int) ([<ByRef(WriteOnly); Abi(Uint
 [<FidelityExtern("kernel32", "FindClose", Ret = Sint32)>]
 val w_find_close ([<Abi(Uint64)>] handle: int) : int
 
+[<FidelityExtern("kernel32", "PeekNamedPipe", Ret = Sint32)>]
+val w_peek_named_pipe ([<Abi(Uint64)>] hNamedPipe: int) ([<Abi(Uint64)>] lpBuffer: int) ([<Abi(Uint32)>] nBufferSize: int) ([<Abi(Uint64)>] lpBytesRead: int) ([<ByRef(WriteOnly); Abi(Uint8)>] lpTotalBytesAvail: int array) ([<Abi(Uint64)>] lpBytesLeftThisMessage: int) : int
+
+/// Non-blocking check whether stdin pipe already has queued bytes (enables cooperative LSP didChange coalescing).
+let stdinHasPendingBytes () : bool =
+    let hIn = w_get_std_handle (-10)
+    if hIn = 0 || hIn = -1 then false
+    else
+        let avail : int array = Array.zeroCreate 8
+        let ok = w_peek_named_pipe hIn 0 0 0 avail 0
+        if ok = 0 then false
+        else (avail.[0] ||| avail.[1] ||| avail.[2] ||| avail.[3]) <> 0
+
 // Direct LLVM-C object emission runtime hook (`spec/backend-lowering-architecture.md` §2.0: LLVMCodeGenLevelNone, zero opt, zero LTO)
 [<FidelityExtern("clef_rt", "__clef_llvm_emit_obj", Ret = Sint32)>]
 val clef_llvm_emit_obj ([<NullTerminated>] dllPath: string) ([<NullTerminated>] llPath: string) ([<NullTerminated>] triple: string) ([<NullTerminated>] cpu: string) ([<NullTerminated>] objPath: string) ([<Abi(Sint32)>] isArm: int) : int
