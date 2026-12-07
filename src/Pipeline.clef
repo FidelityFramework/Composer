@@ -292,12 +292,16 @@ let rec collectFidprojDag (projPathRaw: string) (visPaths: string array) (visSta
         if vIdx < visPaths.Length then
             visState.[vIdx] <- 2
 
-let loadSingleOrFidproj (inPath: string) (st: int array) : int array =
+let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileStarts: int array) (fileEnds: int array) (st: int array) : int array =
     if not (strEndsWith inPath ".fidproj") then
         let buf = readFileBytes inPath st
         if st.[ST_ERR_CNT] = 0 then
             stripBomAndShebang buf st.[ST_SRC_LEN]
             st.[ST_FILE_CNT] <- 1
+            if filePaths.Length > 0 then
+                filePaths.[0] <- inPath
+                fileStarts.[0] <- 0
+                fileEnds.[0] <- st.[ST_SRC_LEN]
         buf
     else
         let visPaths : string array = Array.zeroCreate 256
@@ -344,9 +348,14 @@ let loadSingleOrFidproj (inPath: string) (st: int array) : int array =
                         if fi > 0 then
                             combined.[cLen] <- 10
                             cLen <- cLen + 1
+                        let fStart = cLen
                         if flen > 0 then
                             Array.blit fBytes 0 combined cLen flen
                             cLen <- cLen + flen
+                        if fi < filePaths.Length then
+                            filePaths.[fi] <- srcPaths.[fi]
+                            fileStarts.[fi] <- fStart
+                            fileEnds.[fi] <- cLen
                         combined.[cLen] <- 10
                         cLen <- cLen + 1
                     fi <- fi + 1
@@ -357,6 +366,12 @@ let loadSingleOrFidproj (inPath: string) (st: int array) : int array =
                     st.[ST_SRC_LEN] <- cLen
                     st.[ST_FILE_CNT] <- fileCount
                     combined
+
+let loadSingleOrFidproj (inPath: string) (st: int array) : int array =
+    let fPaths : string array = Array.zeroCreate 1
+    let fStarts : int array = Array.zeroCreate 1
+    let fEnds : int array = Array.zeroCreate 1
+    loadSingleOrFidprojWithMap inPath fPaths fStarts fEnds st
 
 // =========================================================================
 // 9. Pure-Clef Native Lowering & Linking Pipeline (ZERO .NET!)
