@@ -369,6 +369,17 @@ let main (args: string array) : int =
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmpDir
 }
 
+# Run Farscape DOM + Ranvier-style reactive component E2E suite (0 compiler DOM magic)
+$domSuite = Join-Path $PSScriptRoot 'test_farscape_dom_e2e.ps1'
+if (Test-Path $domSuite) {
+    & $domSuite -ClefExe $ClefExe -FarscapeJsirFidproj $FarscapeJsirFidproj
+    if ($LASTEXITCODE -eq 0) {
+        Pass "JSIR_07_FarscapeDomAndRanvierReactiveComponentE2E"
+    } else {
+        Fail "JSIR_07_FarscapeDomAndRanvierReactiveComponentE2E" "DOM E2E suite failed (rc=$LASTEXITCODE)"
+    }
+}
+
 Write-Host "Composer JSIR E2E: passed=$passed, failed=$failed"
 if ($failed -gt 0) { exit 1 }
 exit 0
