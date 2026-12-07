@@ -280,10 +280,10 @@ for ($i = 1; $i -le 520; $i++) {
 [void]$sb12.AppendLine("    ensure (x > 0)")
 Test-Reject "RT3B_12_thm_cache_no_poisoning_above_512" $sb12.ToString() "CCS8483" 0 $true
 
-# 13. Theorem cache hard ceiling (> 2048 theorems -> 2060): compiles cleanly AND reports SAT_THM (128)!
+# 13. Theorem cache hard ceiling (> 4096 theorems -> 4110): compiles cleanly AND reports SAT_THM (128)!
 $sb13 = [System.Text.StringBuilder]::new()
 [void]$sb13.AppendLine("module RT3B13")
-for ($i = 0; $i -lt 2060; $i++) {
+for ($i = 0; $i -lt 4110; $i++) {
     [void]$sb13.AppendLine("prove t$i (x: int) =")
     [void]$sb13.AppendLine("    require (x >= $i)")
     [void]$sb13.AppendLine("    ensure (x + 1 >= $($i + 1))")
