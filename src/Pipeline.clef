@@ -1309,11 +1309,12 @@ let lowerAndLinkLinuxElf (mlirBuf: int array) (mlirLen: int) (outElfPath: string
         Console.ewriteln "clef: failed to write intermediate MLIR"
         1
     else
-        let optArgs : string array = Array.zeroCreate 4
+        let optArgs : string array = Array.zeroCreate 5
         optArgs.[0] <- "mlir-opt"
-        optArgs.[1] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-scf-to-cf,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
-        optArgs.[2] <- "--emit-bytecode"
-        optArgs.[3] <- mlirPath
+        optArgs.[1] <- "--mlir-disable-threading"
+        optArgs.[2] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
+        optArgs.[3] <- "--emit-bytecode"
+        optArgs.[4] <- mlirPath
         let rcOpt = runExec "mlir-opt" optArgs "" optPath false
         if rcOpt <> 0 then
             let _ = c_unlink mlirPath
@@ -1399,11 +1400,12 @@ let lowerAndLinkWindowsPe (mlirBuf: int array) (mlirLen: int) (outExePath: strin
             Console.ewriteln "clef: failed to write intermediate MLIR"
             1
         else
-            let optArgs : string array = Array.zeroCreate 4
+            let optArgs : string array = Array.zeroCreate 5
             optArgs.[0] <- mlirOpt
-            optArgs.[1] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-scf-to-cf,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
-            optArgs.[2] <- "--emit-bytecode"
-            optArgs.[3] <- mlirPath
+            optArgs.[1] <- "--mlir-disable-threading"
+            optArgs.[2] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
+            optArgs.[3] <- "--emit-bytecode"
+            optArgs.[4] <- mlirPath
             let rcOpt = runExecWin mlirOpt optArgs "" optPath false
             if rcOpt <> 0 then
                 let _ = c_unlink mlirPath
@@ -1480,11 +1482,12 @@ let lowerToArmMcuObj (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (t
         Console.ewriteln "clef: failed to write intermediate MCU MLIR"
         1
     else
-        let optArgs : string array = Array.zeroCreate 4
+        let optArgs : string array = Array.zeroCreate 5
         optArgs.[0] <- "mlir-opt"
-        optArgs.[1] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-scf-to-cf,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=32},convert-cf-to-llvm{index-bitwidth=32},convert-index-to-llvm{index-bitwidth=32},convert-arith-to-llvm{index-bitwidth=32},convert-func-to-llvm{index-bitwidth=32},reconcile-unrealized-casts)"
-        optArgs.[2] <- "--emit-bytecode"
-        optArgs.[3] <- mlirPath
+        optArgs.[1] <- "--mlir-disable-threading"
+        optArgs.[2] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=32},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=32},convert-index-to-llvm{index-bitwidth=32},convert-arith-to-llvm{index-bitwidth=32},convert-func-to-llvm{index-bitwidth=32},reconcile-unrealized-casts)"
+        optArgs.[3] <- "--emit-bytecode"
+        optArgs.[4] <- mlirPath
         let rcOpt = runExec "mlir-opt" optArgs "" optPath false
         if rcOpt <> 0 then
             let _ = c_unlink mlirPath
