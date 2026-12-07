@@ -121,7 +121,7 @@ let replRenderProbeError (label: string) (src: int array) (srcLen: int) (tok: in
     let phgHdr : int array = Array.zeroCreate 32
     let phgObs : int array = Array.zeroCreate 6
     let phgCts : int array = Array.zeroCreate 6
-    let stats : int array = Array.zeroCreate 16
+    let stats : int array = Array.zeroCreate 28
     let dOff : int array = Array.zeroCreate 64
     let dLen : int array = Array.zeroCreate 64
     let dId : int array = Array.zeroCreate 64
