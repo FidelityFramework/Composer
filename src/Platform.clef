@@ -95,6 +95,9 @@ val w_get_current_process_id () : int
 [<FidelityExtern("kernel32", "GetFileAttributesA", Ret = Sint32)>]
 val w_get_file_attrs ([<NullTerminated>] path: string) : int
 
+[<FidelityExtern("kernel32", "CreateDirectoryA", Ret = Sint32)>]
+val w_create_directory ([<NullTerminated>] path: string) ([<Abi(Uint64)>] secAttrs: int) : int
+
 [<FidelityExtern("kernel32", "FindFirstFileA", Ret = Sint64)>]
 val w_find_first_file ([<NullTerminated>] pattern: string) ([<ByRef(WriteOnly); Abi(Uint8)>] findData: int array) : int
 

@@ -8,6 +8,8 @@ open ClefCompiler.PhgBuilder
 open ClefCompiler.ContractChecker
 open ClefCompiler.MlirEmitter
 open ClefCompiler.Platform
+open Fidelity.Data.SpanScanner
+open Fidelity.Data.Toml
 
 // =========================================================================
 // 8. Zone B Host Pipeline: .fidproj DAG, Direct LLVM-C Backend & cvc5 Gate
@@ -126,7 +128,9 @@ let normalizePath (raw: string) : string =
 
 let joinNormPath (baseDir: string) (rel: string) : string =
     if isAbsPath rel then normalizePath rel
-    else normalizePath (String.concat2 baseDir rel)
+    elif baseDir.Length = 0 then normalizePath rel
+    elif strEndsWith baseDir "/" || strEndsWith baseDir "\\" then normalizePath (String.concat2 baseDir rel)
+    else normalizePath (String.concat2 (String.concat2 baseDir "/") rel)
 
 let parseLineSection (src: int array) (ls: int) (le: int) : int =
     // Returns: -1 (not a section header), 1 ([build]), 2 ([dependencies] / [dependencies.*]), 3 ([platform]), 4 (other [...])
@@ -228,67 +232,64 @@ let rec collectFidprojDag (projPathRaw: string) (visPaths: string array) (visSta
             let projLen = pSt.[ST_SRC_LEN]
             stripBomAndShebang proj projLen
             let baseDir = dirOfPath normProj
-            // Pass 1: resolve [platform] word_size & all [dependencies] recursively (postorder topological sort!)
-            let mutable pos = 0
-            let mutable curSec = 0
-            while pos < projLen && st.[ST_ERR_CNT] = 0 do
-                let ls = pos
-                while pos < projLen && proj.[pos] <> 10 do
-                    pos <- pos + 1
-                let le = if pos > ls && proj.[pos - 1] = 13 then pos - 1 else pos
-                if pos < projLen then pos <- pos + 1
-                let hdr = parseLineSection proj ls le
-                if hdr >= 0 then
-                    curSec <- hdr
-                elif curSec = 2 then
-                    let depRel = extractDepPathOnLine proj ls le
-                    if depRel.Length > 0 then
-                        let depFull = joinNormPath baseDir depRel
-                        collectFidprojDag depFull visPaths visState srcPaths meta st
-                elif curSec = 3 then
-                    if lineHasKey proj ls le "word_size" then
-                        let wsVal = parseDecimalAfterEq proj ls le
-                        if wsVal > 0 && st.[ST_WORD_SIZE] = 0 then
-                            st.[ST_WORD_SIZE] <- wsVal
-            // Pass 2: collect own [build] sources = [...] in declared order, deduplicating shared views
-            if st.[ST_ERR_CNT] = 0 then
-                pos <- 0
-                curSec <- 0
-                let mutable foundSources = false
-                while pos < projLen && not foundSources do
-                    let ls = pos
-                    while pos < projLen && proj.[pos] <> 10 do
-                        pos <- pos + 1
-                    let le = if pos > ls && proj.[pos - 1] = 13 then pos - 1 else pos
-                    if pos < projLen then pos <- pos + 1
-                    let hdr = parseLineSection proj ls le
-                    if hdr >= 0 then
-                        curSec <- hdr
-                    elif (curSec = 1 || curSec = 0) && lineHasKey proj ls le "sources" then
-                        foundSources <- true
-                        let mutable j = ls
-                        while j < projLen && proj.[j] <> 91 do
-                            j <- j + 1
-                        if j < projLen then
-                            j <- j + 1
-                            while j < projLen && proj.[j] <> 93 do
-                                if proj.[j] = 35 then
-                                    while j < projLen && proj.[j] <> 10 do
-                                        j <- j + 1
-                                elif proj.[j] = 34 then
-                                    let fs = j + 1
-                                    j <- fs
-                                    while j < projLen && proj.[j] <> 34 do
-                                        j <- j + 1
-                                    let relPath = sliceStr proj fs (j - fs)
-                                    if j < projLen then j <- j + 1
-                                    if relPath.Length > 0 then
-                                        let fullSrc = joinNormPath baseDir relPath
-                                        if findPathIdx srcPaths meta.[1] fullSrc < 0 && meta.[1] < srcPaths.Length then
-                                            srcPaths.[meta.[1]] <- fullSrc
-                                            meta.[1] <- meta.[1] + 1
+            let tNodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+            let tPoolCap = if projLen * 2 + 256 > 4096 then projLen * 2 + 256 else 4096
+            let tPool : int array = Array.zeroCreate tPoolCap
+            let tMeta : int array = Array.zeroCreate 8
+            let err = tomlParseFidprojBytes proj projLen tNodes tPool tMeta
+            if err <> FD_OK then
+                Console.ewriteln (String.concat2 "CCS8601 [ManifestParseError]: invalid .fidproj TOML manifest: " normProj)
+                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            else
+                let rootId = tMeta.[4]
+                // 1. Resolve [platform].word_size
+                let wsNode = tomlTryGetPath tNodes tPool rootId "platform.word_size"
+                if wsNode >= 0 then
+                    let wsVal = tomlAsInt tNodes wsNode
+                    if wsVal > 0 && st.[ST_WORD_SIZE] = 0 then
+                        st.[ST_WORD_SIZE] <- wsVal
+                // 2. Resolve [dependencies] recursively in declared order (postorder topological sort!)
+                let depsNode = tomlTryGetPath tNodes tPool rootId "dependencies"
+                if depsNode >= 0 then
+                    let mutable depChild = tomlFirstChild tNodes depsNode
+                    let mutable depGuard = 0
+                    while depChild >= 0 && st.[ST_ERR_CNT] = 0 && depGuard < 1024 do
+                        let dk = tomlKind tNodes depChild
+                        let depFull =
+                            if dk = TOML_TABLE || dk = TOML_INLINE_TABLE then
+                                let pNode = tomlTryGetPath tNodes tPool depChild "path"
+                                if pNode >= 0 then
+                                    let depRel = tomlAsString tNodes tPool pNode
+                                    if depRel.Length > 0 then joinNormPath baseDir depRel else ""
                                 else
-                                    j <- j + 1
+                                    let depKey = tomlEntryKey tNodes tPool depChild
+                                    wsResolveExtendedDep normProj baseDir depKey tNodes tPool depChild st
+                            elif dk = TOML_STRING then
+                                let depRel = tomlAsString tNodes tPool depChild
+                                if depRel.Length > 0 then joinNormPath baseDir depRel else ""
+                            else ""
+                        if depFull.Length > 0 && st.[ST_ERR_CNT] = 0 then
+                            collectFidprojDag depFull visPaths visState srcPaths meta st
+                        depChild <- tomlNextSibling tNodes depChild
+                        depGuard <- depGuard + 1
+                // 3. Collect own [build].sources = [...] in declared order, deduplicating shared views
+                if st.[ST_ERR_CNT] = 0 then
+                    let mutable srcNode = tomlTryGetPath tNodes tPool rootId "build.sources"
+                    if srcNode < 0 then
+                        srcNode <- tomlTryGetPath tNodes tPool rootId "sources"
+                    if srcNode >= 0 && tomlKind tNodes srcNode = TOML_ARRAY then
+                        let mutable sChild = tomlFirstChild tNodes srcNode
+                        let mutable sGuard = 0
+                        while sChild >= 0 && sGuard < 4096 do
+                            if tomlKind tNodes sChild = TOML_STRING then
+                                let relPath = tomlAsString tNodes tPool sChild
+                                if relPath.Length > 0 then
+                                    let fullSrc = joinNormPath baseDir relPath
+                                    if findPathIdx srcPaths meta.[1] fullSrc < 0 && meta.[1] < srcPaths.Length then
+                                        srcPaths.[meta.[1]] <- fullSrc
+                                        meta.[1] <- meta.[1] + 1
+                            sChild <- tomlNextSibling tNodes sChild
+                            sGuard <- sGuard + 1
         if vIdx < visPaths.Length then
             visState.[vIdx] <- 2
 
@@ -1595,6 +1596,9 @@ let lowerJsirToJs (jsirBuf: int array) (jsirLen: int) (outPath: string) (tmpPref
             if rdSt.[ST_ERR_CNT] <> 0 then
                 Console.ewriteln "clef: failed to read jsir_gen output"
                 1
+            elif jsirLen > 0 && rdSt.[ST_SRC_LEN] = 0 then
+                Console.ewriteln "clef: jsir_gen produced empty 0-byte JS output (fail-closed)"
+                1
             elif writeFileBytes outPath jsBytes rdSt.[ST_SRC_LEN] <> 0 then
                 Console.ewriteln "clef: failed to write JS output file"
                 1
@@ -1768,6 +1772,277 @@ prove (for perm in 0 .. 3 -> (for opDem in 0 .. 3 -> (not ((opDem &&& perm) = op
 
 // Rocq: SpecAudit.clef_workspace_non_vacuity_witnesses [DIRECT]
 prove (((1 &&& 1) = 1) && ((2 &&& 1) <> 2) && ((1 &&& 3) = 1) && ((3 &&& 1) <> 3) && ((2 &&& 2) = 2) && ((1 &&& 2) <> 1) && ((((4660 &&& 255) <<< 8) ||| ((4660 >>> 8) &&& 255)) = 13330) && (4 + 2 + 8 <= 4 + 16) && not (4 + 12 + 8 <= 4 + 16) && ((((2 * 42 - 1) + 1) / 2) = 42) && (((64 + 3 * 16 + 4 * 8 + 2 * 4 + 7) / 8) * 8 % 8 = 0) && (0 <= 200 && 200 <= 255) && not (200 <= 127) && (16 + 32 + 16 = 64) && ((7 &&& 3) = 3) && ((7 &&& 3) <> 7))
+
+// =========================================================================
+// 9. Local `.fphg` + `.fnproof` Disk Cache (`CUTOFF-SOUNDNESS-D1`)
+//    - Strictly local build artifact cache under `.clef/cache/v1/`
+//    - Tier-1 (`CLEFCAC1`): warm no-op hit (verified `.fphg` + cached `.bin`)
+//    - Tier-2 (`CLEFFNC1`): per-function proof summary + conditional mode-shift cache
+//    - Fail-closed on any magic, compilerHash, sourceHash, bounds, or checksum mismatch
+// =========================================================================
+
+let [<Literal>] CLEF_CAC_BYTES = 320
+let [<Literal>] CLEF_FNC_HDR_BYTES = 64
+
+let ensureDirRecursive (dirPath: string) : unit =
+    let norm = normalizePath dirPath
+    if isWindowsHost () then
+        let b = String.toBytes norm
+        let n = b.Length
+        let mutable i = 0
+        if n >= 3 && b.[1] = 58 && b.[2] = 47 then i <- 3
+        elif n >= 1 && b.[0] = 47 then i <- 1
+        while i < n do
+            while i < n && b.[i] <> 47 do i <- i + 1
+            let sub = sliceStr b 0 i
+            if sub.Length > 0 then
+                let _ = w_create_directory sub 0
+                ()
+            if i < n && b.[i] = 47 then i <- i + 1
+    else
+        let args : string array = Array.zeroCreate 3
+        args.[0] <- "mkdir"
+        args.[1] <- "-p"
+        args.[2] <- norm
+        let _ = runExec "mkdir" args "" "" false
+        ()
+
+let computeCompilerSelfHash () : int =
+    let pBuf : int array = Array.zeroCreate 1024
+    let exePath =
+        if isWindowsHost () then
+            let n = w_get_module_filename 0 pBuf 1024
+            if n > 0 && n < 1024 then sliceStr pBuf 0 n else ""
+        else
+            "/proc/self/exe"
+    if exePath.Length = 0 then 1469598103934665603
+    else
+        let fd = c_open exePath O_RDONLY 0
+        if fd < 0 then 1469598103934665603
+        else
+            let chunk : int array = Array.zeroCreate 65536
+            let mutable h = 1469598103934665603
+            let mutable cont = true
+            while cont do
+                let got = c_read fd chunk 65536
+                if got <= 0 then
+                    cont <- false
+                else
+                    let mutable k = 0
+                    while k < got do
+                        h <- (h ^^^ (chunk.[k] &&& 255)) * 1099511628211
+                        k <- k + 1
+            let _ = c_close fd
+            if h = 0 then 1 else h
+
+let computeSourceBundleHash (src: int array) (srcLen: int) (filePaths: string array) (fileStarts: int array) (fileEnds: int array) (fileCnt: int) (wordSize: int) (targetKey: int) : int =
+    let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
+    let mutable h = phg4Fnv1a64 src 0 safeLen
+    h <- (h ^^^ (wordSize * 131 + targetKey * 37 + fileCnt * 17)) * 1099511628211
+    let mutable fi = 0
+    while fi < fileCnt && fi < filePaths.Length && fi < fileStarts.Length && fi < fileEnds.Length do
+        let pb = String.toBytes filePaths.[fi]
+        let mutable k = 0
+        while k < pb.Length do
+            h <- (h ^^^ (pb.[k] &&& 255)) * 1099511628211
+            k <- k + 1
+        h <- (h ^^^ (fileStarts.[fi] * 31 + fileEnds.[fi] * 73)) * 1099511628211
+        fi <- fi + 1
+    if h = 0 then 1 else h
+
+let resolveCacheDir (inPath: string) (cacheDirOverride: string) : string =
+    if cacheDirOverride.Length > 0 then normalizePath cacheDirOverride
+    else
+        let baseDir = dirOfPath (normalizePath inPath)
+        joinNormPath baseDir ".clef/cache/v1"
+
+let computeProjectCacheKey (inPath: string) : string =
+    let norm = normalizePath inPath
+    let b = String.toBytes norm
+    let h = phg4Fnv1a64 b 0 b.Length
+    phgHex64 h
+
+let writeCacheEnvelope (path: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (ifaceDigest: int) (fphgLen: int) (outBinLen: int) (outBinHash: int) (stats: int array) : int =
+    require (stats.Length >= 28)
+    let buf : int array = Array.zeroCreate CLEF_CAC_BYTES
+    buf.[0] <- 67; buf.[1] <- 76; buf.[2] <- 69; buf.[3] <- 70 // "CLEF"
+    buf.[4] <- 67; buf.[5] <- 65; buf.[6] <- 67; buf.[7] <- 49 // "CAC1"
+    phg4WriteI64LE buf 8 compilerHash
+    phg4WriteI64LE buf 16 sourceHash
+    phg4WriteI64LE buf 24 targetKey
+    phg4WriteI64LE buf 32 ifaceDigest
+    phg4WriteI64LE buf 40 fphgLen
+    phg4WriteI64LE buf 48 outBinLen
+    phg4WriteI64LE buf 56 outBinHash
+    let mutable si = 0
+    while si < 28 do
+        phg4WriteI64LE buf (64 + si * 8) stats.[si]
+        si <- si + 1
+    let cksum = phg4Fnv1a64 buf 0 312
+    phg4WriteI64LE buf 312 cksum
+    writeFileBytes path buf CLEF_CAC_BYTES
+
+/// Verify and read a `CLEFCAC1` envelope. Outputs `[0]=ifaceDigest, [1]=fphgLen, [2]=outBinLen, [3]=outBinHash` into `metaOut` and `stats.[0..27]` into `statsOut`.
+let readCacheEnvelope (path: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (metaOut: int array) (statsOut: int array) : bool =
+    require (metaOut.Length >= 4 && statsOut.Length >= 28)
+    let rSt : int array = Array.zeroCreate 64
+    let buf = readFileBytes path rSt
+    if rSt.[ST_ERR_CNT] <> 0 || rSt.[ST_SRC_LEN] <> CLEF_CAC_BYTES || buf.Length < CLEF_CAC_BYTES then false
+    elif buf.[0] <> 67 || buf.[1] <> 76 || buf.[2] <> 69 || buf.[3] <> 70 ||
+         buf.[4] <> 67 || buf.[5] <> 65 || buf.[6] <> 67 || buf.[7] <> 49 then false
+    else
+        let expectCksum = phg4ReadI64LE buf 312
+        let actualCksum = phg4Fnv1a64 buf 0 312
+        if actualCksum <> expectCksum then false
+        elif phg4ReadI64LE buf 8 <> compilerHash then false
+        elif phg4ReadI64LE buf 16 <> sourceHash then false
+        elif phg4ReadI64LE buf 24 <> targetKey then false
+        else
+            metaOut.[0] <- phg4ReadI64LE buf 32
+            metaOut.[1] <- phg4ReadI64LE buf 40
+            metaOut.[2] <- phg4ReadI64LE buf 48
+            metaOut.[3] <- phg4ReadI64LE buf 56
+            let mutable si = 0
+            while si < 28 do
+                statsOut.[si] <- phg4ReadI64LE buf (64 + si * 8)
+                si <- si + 1
+            true
+
+let copyFileAndHash (srcPath: string) (dstPath: string) (outMeta: int array) : bool =
+    require (outMeta.Length >= 2)
+    let rSt : int array = Array.zeroCreate 64
+    let buf = readFileBytes srcPath rSt
+    if rSt.[ST_ERR_CNT] <> 0 || rSt.[ST_SRC_LEN] <= 0 then false
+    else
+        let len = rSt.[ST_SRC_LEN]
+        let h = phg4Fnv1a64 buf 0 len
+        if writeFileBytes dstPath buf len = 0 then
+            outMeta.[0] <- len
+            outMeta.[1] <- h
+            true
+        else false
+
+let copyFileVerified (srcPath: string) (dstPath: string) (expectedLen: int) (expectedHash: int) : bool =
+    let rSt : int array = Array.zeroCreate 64
+    let buf = readFileBytes srcPath rSt
+    if rSt.[ST_ERR_CNT] <> 0 || rSt.[ST_SRC_LEN] <> expectedLen || expectedLen <= 0 then false
+    elif phg4Fnv1a64 buf 0 expectedLen <> expectedHash then false
+    else writeFileBytes dstPath buf expectedLen = 0
+
+let saveFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: int array) (fnCacheObs: int array) (fnCacheCts: int array) (fnCacheHdr: int array) (ccPool: int array) : int =
+    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheMeta.Length >= CC_INC_FN_CAP * CC_INC_META_STRIDE && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheCts.Length >= CC_INC_CTS_CAP * 3 && fnCacheHdr.Length >= 8 && ccPool.Length >= CC_POOL_LEN)
+    let fnCnt = fnCacheHdr.[0]
+    let obsCnt = fnCacheHdr.[1]
+    let ctsCnt = fnCacheHdr.[2]
+    if fnCnt < 0 || fnCnt > CC_INC_FN_CAP || obsCnt < 0 || obsCnt > CC_INC_OBS_CAP || ctsCnt < 0 || ctsCnt > CC_INC_CTS_CAP then -1
+    else
+        let nInts = fnCnt + fnCnt * CC_INC_META_STRIDE + obsCnt + ctsCnt * 3 + fnCnt * COND_CACHE_STRIDE
+        let payloadBytes = nInts * 8
+        let totalBytes = CLEF_FNC_HDR_BYTES + payloadBytes + 8
+        let buf : int array = Array.zeroCreate totalBytes
+        buf.[0] <- 67; buf.[1] <- 76; buf.[2] <- 69; buf.[3] <- 70 // "CLEF"
+        buf.[4] <- 70; buf.[5] <- 78; buf.[6] <- 67; buf.[7] <- 49 // "FNC1"
+        phg4WriteI64LE buf 8 compilerHash
+        phg4WriteI64LE buf 16 useSmtFlag
+        phg4WriteI64LE buf 24 fnCnt
+        phg4WriteI64LE buf 32 obsCnt
+        phg4WriteI64LE buf 40 ctsCnt
+        phg4WriteI64LE buf 48 fnCacheHdr.[6]
+        phg4WriteI64LE buf 56 payloadBytes
+        let mutable off = CLEF_FNC_HDR_BYTES
+        let mutable i = 0
+        while i < fnCnt do
+            phg4WriteI64LE buf off fnCacheKeys.[i]
+            off <- off + 8
+            i <- i + 1
+        let mTot = fnCnt * CC_INC_META_STRIDE
+        i <- 0
+        while i < mTot do
+            phg4WriteI64LE buf off fnCacheMeta.[i]
+            off <- off + 8
+            i <- i + 1
+        i <- 0
+        while i < obsCnt do
+            phg4WriteI64LE buf off fnCacheObs.[i]
+            off <- off + 8
+            i <- i + 1
+        let cTot = ctsCnt * 3
+        i <- 0
+        while i < cTot do
+            phg4WriteI64LE buf off fnCacheCts.[i]
+            off <- off + 8
+            i <- i + 1
+        let condTot = fnCnt * COND_CACHE_STRIDE
+        i <- 0
+        while i < condTot do
+            phg4WriteI64LE buf off ccPool.[CC_POOL_COND_CACHE + i]
+            off <- off + 8
+            i <- i + 1
+        let cksum = phg4Fnv1a64 buf 0 off
+        phg4WriteI64LE buf off cksum
+        writeFileBytes path buf totalBytes
+
+let loadFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: int array) (fnCacheObs: int array) (fnCacheCts: int array) (fnCacheHdr: int array) (ccPool: int array) : bool =
+    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheMeta.Length >= CC_INC_FN_CAP * CC_INC_META_STRIDE && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheCts.Length >= CC_INC_CTS_CAP * 3 && fnCacheHdr.Length >= 8 && ccPool.Length >= CC_POOL_LEN)
+    fnCacheHdr.[0] <- 0
+    fnCacheHdr.[1] <- 0
+    fnCacheHdr.[2] <- 0
+    fnCacheHdr.[6] <- 0
+    let rSt : int array = Array.zeroCreate 64
+    let buf = readFileBytes path rSt
+    let len = rSt.[ST_SRC_LEN]
+    if rSt.[ST_ERR_CNT] <> 0 || len < CLEF_FNC_HDR_BYTES + 8 || len > buf.Length then false
+    elif buf.[0] <> 67 || buf.[1] <> 76 || buf.[2] <> 69 || buf.[3] <> 70 ||
+         buf.[4] <> 70 || buf.[5] <> 78 || buf.[6] <> 67 || buf.[7] <> 49 then false
+    elif phg4ReadI64LE buf 8 <> compilerHash || phg4ReadI64LE buf 16 <> useSmtFlag then false
+    else
+        let fnCnt = phg4ReadI64LE buf 24
+        let obsCnt = phg4ReadI64LE buf 32
+        let ctsCnt = phg4ReadI64LE buf 40
+        let allIfaceDigest = phg4ReadI64LE buf 48
+        let payloadBytes = phg4ReadI64LE buf 56
+        if fnCnt < 0 || fnCnt > CC_INC_FN_CAP || obsCnt < 0 || obsCnt > CC_INC_OBS_CAP || ctsCnt < 0 || ctsCnt > CC_INC_CTS_CAP then false
+        else
+            let expectPayload = (fnCnt + fnCnt * CC_INC_META_STRIDE + obsCnt + ctsCnt * 3 + fnCnt * COND_CACHE_STRIDE) * 8
+            if payloadBytes <> expectPayload || CLEF_FNC_HDR_BYTES + payloadBytes + 8 <> len then false
+            else
+                let cksumOff = CLEF_FNC_HDR_BYTES + payloadBytes
+                if phg4Fnv1a64 buf 0 cksumOff <> phg4ReadI64LE buf cksumOff then false
+                else
+                    let mutable off = CLEF_FNC_HDR_BYTES
+                    let mutable i = 0
+                    while i < fnCnt do
+                        fnCacheKeys.[i] <- phg4ReadI64LE buf off
+                        off <- off + 8
+                        i <- i + 1
+                    let mTot = fnCnt * CC_INC_META_STRIDE
+                    i <- 0
+                    while i < mTot do
+                        fnCacheMeta.[i] <- phg4ReadI64LE buf off
+                        off <- off + 8
+                        i <- i + 1
+                    i <- 0
+                    while i < obsCnt do
+                        fnCacheObs.[i] <- phg4ReadI64LE buf off
+                        off <- off + 8
+                        i <- i + 1
+                    let cTot = ctsCnt * 3
+                    i <- 0
+                    while i < cTot do
+                        fnCacheCts.[i] <- phg4ReadI64LE buf off
+                        off <- off + 8
+                        i <- i + 1
+                    let condTot = fnCnt * COND_CACHE_STRIDE
+                    i <- 0
+                    while i < condTot do
+                        ccPool.[CC_POOL_COND_CACHE + i] <- phg4ReadI64LE buf off
+                        off <- off + 8
+                        i <- i + 1
+                    fnCacheHdr.[0] <- fnCnt
+                    fnCacheHdr.[1] <- obsCnt
+                    fnCacheHdr.[2] <- ctsCnt
+                    fnCacheHdr.[6] <- allIfaceDigest
+                    true
 
 
 

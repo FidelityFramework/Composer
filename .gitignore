@@ -82,6 +82,8 @@ targets/
 target/
 deps/
 **/build**
+.clef/
+**/.clef/
 # The architecture gate is source. It is imported by src/Composer.fsproj.
 !/build/
 !/build/WitnessArchitecture.targets

@@ -1,0 +1,1714 @@
+module ClefCompiler.Workspace
+open ClefCompiler.Core
+open ClefCompiler.Platform
+open ClefCompiler.Pipeline
+open Fidelity.Data.SpanScanner
+open Fidelity.Data.Toml
+open Fidelity.Data.Json
+open ClefPak.Core.Sha256
+open ClefPak.Core.SemVer
+open ClefPak.Core.Archive
+open ClefPak.Core.Admission
+
+// =========================================================================
+// Pure-Clef Workspaces, Offline Package Cache, FIPS 180-4 SHA-256 & clef.lock
+//   - Zero .NET, zero .clefi, 100% Fidelity.Data.Toml
+//   - Direct ProofKernel require/ensure/decreases contracts on runtime helpers
+//   - Fail-closed CCS8602 [LockfileMismatch] verification
+// =========================================================================
+
+let [<Literal>] WS_MAX_MEMBERS = 256
+let [<Literal>] WS_MAX_PACKAGES = 256
+let [<Literal>] WS_MAX_SOURCES = 2048
+let [<Literal>] SHA256_MASK32 = 4294967295
+
+// Compile-time layout invariants (0 runtime cost)
+prove ws_layout_sound =
+    ensure (WS_MAX_MEMBERS = 256 && WS_MAX_PACKAGES = 256 && WS_MAX_SOURCES = 2048 && SHA256_MASK32 = 4294967295)
+
+// =========================================================================
+// 1. Pure-Clef FIPS 180-4 SHA-256 (Streaming, Zero External Tools)
+// =========================================================================
+
+let shaRotr32 (x: int) (n: int) : int =
+    require (n >= 1 && n <= 31)
+    let u = x &&& 0xFFFFFFFF
+    ((Bits.shrUnsigned u n) ||| (u <<< (32 - n))) &&& 0xFFFFFFFF
+
+let shaShr32 (x: int) (n: int) : int =
+    require (n >= 0 && n <= 31)
+    Bits.shrUnsigned (x &&& 0xFFFFFFFF) n
+
+let shaFillK (k: int array) : unit =
+    require (k.Length >= 64)
+    k.[0] <- 0x428a2f98; k.[1] <- 0x71374491; k.[2] <- 0xb5c0fbcf; k.[3] <- 0xe9b5dba5
+    k.[4] <- 0x3956c25b; k.[5] <- 0x59f111f1; k.[6] <- 0x923f82a4; k.[7] <- 0xab1c5ed5
+    k.[8] <- 0xd807aa98; k.[9] <- 0x12835b01; k.[10] <- 0x243185be; k.[11] <- 0x550c7dc3
+    k.[12] <- 0x72be5d74; k.[13] <- 0x80deb1fe; k.[14] <- 0x9bdc06a7; k.[15] <- 0xc19bf174
+    k.[16] <- 0xe49b69c1; k.[17] <- 0xefbe4786; k.[18] <- 0x0fc19dc6; k.[19] <- 0x240ca1cc
+    k.[20] <- 0x2de92c6f; k.[21] <- 0x4a7484aa; k.[22] <- 0x5cb0a9dc; k.[23] <- 0x76f988da
+    k.[24] <- 0x983e5152; k.[25] <- 0xa831c66d; k.[26] <- 0xb00327c8; k.[27] <- 0xbf597fc7
+    k.[28] <- 0xc6e00bf3; k.[29] <- 0xd5a79147; k.[30] <- 0x06ca6351; k.[31] <- 0x14292967
+    k.[32] <- 0x27b70a85; k.[33] <- 0x2e1b2138; k.[34] <- 0x4d2c6dfc; k.[35] <- 0x53380d13
+    k.[36] <- 0x650a7354; k.[37] <- 0x766a0abb; k.[38] <- 0x81c2c92e; k.[39] <- 0x92722c85
+    k.[40] <- 0xa2bfe8a1; k.[41] <- 0xa81a664b; k.[42] <- 0xc24b8b70; k.[43] <- 0xc76c51a3
+    k.[44] <- 0xd192e819; k.[45] <- 0xd6990624; k.[46] <- 0xf40e3585; k.[47] <- 0x106aa070
+    k.[48] <- 0x19a4c116; k.[49] <- 0x1e376c08; k.[50] <- 0x2748774c; k.[51] <- 0x34b0bcb5
+    k.[52] <- 0x391c0cb3; k.[53] <- 0x4ed8aa4a; k.[54] <- 0x5b9cca4f; k.[55] <- 0x682e6ff3
+    k.[56] <- 0x748f82ee; k.[57] <- 0x78a5636f; k.[58] <- 0x84c87814; k.[59] <- 0x8cc70208
+    k.[60] <- 0x90befffa; k.[61] <- 0xa4506ceb; k.[62] <- 0xbef9a3f7; k.[63] <- 0xc67178f2
+
+let shaCompressBlock (ctx: int array) (block: int array) (off: int) (kTbl: int array) (w: int array) : unit =
+    require (ctx.Length >= 80 && kTbl.Length >= 64 && w.Length >= 64 && off >= 0 && off + 64 <= block.Length)
+    let mutable t = 0
+    while t < 16 do
+        invariant (0 <= t && t <= 16)
+        decreases (16 - t)
+        let bo = off + t * 4
+        let b0 = block.[bo] &&& 255
+        let b1 = block.[bo + 1] &&& 255
+        let b2 = block.[bo + 2] &&& 255
+        let b3 = block.[bo + 3] &&& 255
+        w.[t] <- ((b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3) &&& 0xFFFFFFFF
+        t <- t + 1
+    while t < 64 do
+        invariant (16 <= t && t <= 64)
+        decreases (64 - t)
+        let w15 = w.[t - 15]
+        let w2 = w.[t - 2]
+        let s0 = (shaRotr32 w15 7) ^^^ (shaRotr32 w15 18) ^^^ (shaShr32 w15 3)
+        let s1 = (shaRotr32 w2 17) ^^^ (shaRotr32 w2 19) ^^^ (shaShr32 w2 10)
+        let sum0 = ((w.[t - 16] &&& 0xFFFFFFFF) + (s0 &&& 0xFFFFFFFF)) &&& 0xFFFFFFFF
+        let sum1 = ((w.[t - 7] &&& 0xFFFFFFFF) + (s1 &&& 0xFFFFFFFF)) &&& 0xFFFFFFFF
+        w.[t] <- (sum0 + sum1) &&& 0xFFFFFFFF
+        t <- t + 1
+    let mutable a = ctx.[0] &&& 0xFFFFFFFF
+    let mutable b = ctx.[1] &&& 0xFFFFFFFF
+    let mutable c = ctx.[2] &&& 0xFFFFFFFF
+    let mutable d = ctx.[3] &&& 0xFFFFFFFF
+    let mutable e = ctx.[4] &&& 0xFFFFFFFF
+    let mutable f = ctx.[5] &&& 0xFFFFFFFF
+    let mutable g = ctx.[6] &&& 0xFFFFFFFF
+    let mutable h = ctx.[7] &&& 0xFFFFFFFF
+    t <- 0
+    while t < 64 do
+        invariant (0 <= t && t <= 64)
+        decreases (64 - t)
+        let s1 = (shaRotr32 e 6) ^^^ (shaRotr32 e 11) ^^^ (shaRotr32 e 25)
+        let ch = (e &&& f) ^^^ (((~~~e) &&& 0xFFFFFFFF) &&& g)
+        let t1a = ((h &&& 0xFFFFFFFF) + (s1 &&& 0xFFFFFFFF)) &&& 0xFFFFFFFF
+        let t1b = ((ch &&& 0xFFFFFFFF) + (kTbl.[t] &&& 0xFFFFFFFF)) &&& 0xFFFFFFFF
+        let t1c = (t1a + t1b) &&& 0xFFFFFFFF
+        let temp1 = (t1c + (w.[t] &&& 0xFFFFFFFF)) &&& 0xFFFFFFFF
+        let s0 = (shaRotr32 a 2) ^^^ (shaRotr32 a 13) ^^^ (shaRotr32 a 22)
+        let maj = (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
+        let temp2 = ((s0 &&& 0xFFFFFFFF) + (maj &&& 0xFFFFFFFF)) &&& 0xFFFFFFFF
+        h <- g
+        g <- f
+        f <- e
+        e <- ((d &&& 0xFFFFFFFF) + temp1) &&& 0xFFFFFFFF
+        d <- c
+        c <- b
+        b <- a
+        a <- (temp1 + temp2) &&& 0xFFFFFFFF
+        t <- t + 1
+    ctx.[0] <- ((ctx.[0] &&& 0xFFFFFFFF) + a) &&& 0xFFFFFFFF
+    ctx.[1] <- ((ctx.[1] &&& 0xFFFFFFFF) + b) &&& 0xFFFFFFFF
+    ctx.[2] <- ((ctx.[2] &&& 0xFFFFFFFF) + c) &&& 0xFFFFFFFF
+    ctx.[3] <- ((ctx.[3] &&& 0xFFFFFFFF) + d) &&& 0xFFFFFFFF
+    ctx.[4] <- ((ctx.[4] &&& 0xFFFFFFFF) + e) &&& 0xFFFFFFFF
+    ctx.[5] <- ((ctx.[5] &&& 0xFFFFFFFF) + f) &&& 0xFFFFFFFF
+    ctx.[6] <- ((ctx.[6] &&& 0xFFFFFFFF) + g) &&& 0xFFFFFFFF
+    ctx.[7] <- ((ctx.[7] &&& 0xFFFFFFFF) + h) &&& 0xFFFFFFFF
+
+let wsSha256Init (ctx: int array) (kTbl: int array) : unit =
+    require (ctx.Length >= 80 && kTbl.Length >= 64)
+    ctx.[0] <- 0x6a09e667
+    ctx.[1] <- 0xbb67ae85
+    ctx.[2] <- 0x3c6ef372
+    ctx.[3] <- 0xa54ff53a
+    ctx.[4] <- 0x510e527f
+    ctx.[5] <- 0x9b05688c
+    ctx.[6] <- 0x1f83d9ab
+    ctx.[7] <- 0x5be0cd19
+    ctx.[8] <- 0
+    ctx.[9] <- 0
+    shaFillK kTbl
+
+let wsSha256Update (ctx: int array) (kTbl: int array) (w: int array) (data: int array) (off: int) (len: int) : unit =
+    require (ctx.Length >= 80 && kTbl.Length >= 64 && w.Length >= 64 && off >= 0 && len >= 0 && off + len <= data.Length)
+    let b0 = ctx.[9]
+    let mutable blen = 0
+    if b0 >= 0 && b0 <= 63 then blen <- b0
+    ctx.[8] <- ctx.[8] + len
+    let mutable i = 0
+    // Phase 1: finish any partial buffered block
+    if blen > 0 then
+        while i < len && blen < 64 do
+            invariant (0 <= i && i <= len && 0 <= blen && blen <= 64)
+            decreases (len - i)
+            ctx.[10 + blen] <- data.[off + i] &&& 255
+            blen <- blen + 1
+            i <- i + 1
+        if blen = 64 then
+            shaCompressBlock ctx ctx 10 kTbl w
+            blen <- 0
+    // Phase 2: hot zero-copy 64-byte full-block loop (only when blen = 0)
+    if blen = 0 && i >= 0 && i <= len then
+        while i + 64 <= len do
+            invariant (0 <= i && i <= len)
+            decreases (len - i)
+            if off + i >= 0 && off + i + 64 <= data.Length then
+                shaCompressBlock ctx data (off + i) kTbl w
+            i <- i + 64
+        // Phase 3: buffer trailing < 64 bytes
+        while i < len && blen < 63 do
+            invariant (0 <= i && i <= len && 0 <= blen && blen <= 63)
+            decreases (len - i)
+            ctx.[10 + blen] <- data.[off + i] &&& 255
+            blen <- blen + 1
+            i <- i + 1
+    ctx.[9] <- blen
+
+let wsSha256UpdateStr (ctx: int array) (kTbl: int array) (w: int array) (s: string) : unit =
+    require (ctx.Length >= 80 && kTbl.Length >= 64 && w.Length >= 64)
+    let bs = String.toBytes s
+    if bs.Length > 0 then
+        wsSha256Update ctx kTbl w bs 0 bs.Length
+
+let wsHexNibble (v: int) : int =
+    let d = v &&& 15
+    if d < 10 then 48 + d else 87 + d
+
+let wsSha256FinalHex (ctx: int array) (kTbl: int array) (w: int array) : string =
+    require (ctx.Length >= 80 && kTbl.Length >= 64 && w.Length >= 64)
+    let totalBits = ctx.[8] * 8
+    let mutable blen = if ctx.[9] >= 0 && ctx.[9] <= 63 then ctx.[9] else 0
+    ctx.[10 + blen] <- 0x80
+    blen <- blen + 1
+    if blen > 56 then
+        while blen < 64 do
+            invariant (0 <= blen && blen <= 64)
+            decreases (64 - blen)
+            ctx.[10 + blen] <- 0
+            blen <- blen + 1
+        shaCompressBlock ctx ctx 10 kTbl w
+        blen <- 0
+    if blen >= 0 && blen <= 56 then
+        while blen < 56 do
+            invariant (0 <= blen && blen <= 56)
+            decreases (56 - blen)
+            ctx.[10 + blen] <- 0
+            blen <- blen + 1
+    ctx.[66] <- (Bits.shrUnsigned totalBits 56) &&& 255
+    ctx.[67] <- (Bits.shrUnsigned totalBits 48) &&& 255
+    ctx.[68] <- (Bits.shrUnsigned totalBits 40) &&& 255
+    ctx.[69] <- (Bits.shrUnsigned totalBits 32) &&& 255
+    ctx.[70] <- (Bits.shrUnsigned totalBits 24) &&& 255
+    ctx.[71] <- (Bits.shrUnsigned totalBits 16) &&& 255
+    ctx.[72] <- (Bits.shrUnsigned totalBits 8) &&& 255
+    ctx.[73] <- totalBits &&& 255
+    shaCompressBlock ctx ctx 10 kTbl w
+    let out : int array = Array.zeroCreate 64
+    let mutable hi = 0
+    while hi < 8 do
+        invariant (0 <= hi && hi <= 8)
+        decreases (8 - hi)
+        let word = ctx.[hi] &&& 0xFFFFFFFF
+        let o = hi * 8
+        out.[o] <- wsHexNibble (Bits.shrUnsigned word 28)
+        out.[o + 1] <- wsHexNibble (Bits.shrUnsigned word 24)
+        out.[o + 2] <- wsHexNibble (Bits.shrUnsigned word 20)
+        out.[o + 3] <- wsHexNibble (Bits.shrUnsigned word 16)
+        out.[o + 4] <- wsHexNibble (Bits.shrUnsigned word 12)
+        out.[o + 5] <- wsHexNibble (Bits.shrUnsigned word 8)
+        out.[o + 6] <- wsHexNibble (Bits.shrUnsigned word 4)
+        out.[o + 7] <- wsHexNibble word
+        hi <- hi + 1
+    bufToString out 64
+
+let wsSha256Hex (data: int array) (len: int) : string =
+    let safeLen = if len < 0 then 0 elif len <= data.Length then len else data.Length
+    let ctx : int array = Array.zeroCreate 80
+    let kTbl : int array = Array.zeroCreate 64
+    let w : int array = Array.zeroCreate 64
+    wsSha256Init ctx kTbl
+    if safeLen > 0 then
+        wsSha256Update ctx kTbl w data 0 safeLen
+    wsSha256FinalHex ctx kTbl w
+
+let wsSha256StrHex (s: string) : string =
+    let bs = String.toBytes s
+    wsSha256Hex bs bs.Length
+
+// =========================================================================
+// 2. Cross-Platform Path, Filesystem & Sorting Helpers
+// =========================================================================
+
+let wsFileExists (path: string) : bool =
+    if path.Length = 0 then false
+    elif isWindowsHost () then
+        let attrs = w_get_file_attrs path
+        attrs <> -1 && (attrs &&& 16) = 0
+    else
+        let fd = c_open path O_RDONLY 0
+        if fd < 0 then false
+        else
+            let sz = c_lseek fd 0 SEEK_END
+            let _ = c_close fd
+            sz >= 0
+
+let wsDirExists (path: string) : bool =
+    if path.Length = 0 then false
+    elif isWindowsHost () then
+        let attrs = w_get_file_attrs path
+        attrs <> -1 && (attrs &&& 16) <> 0
+    else
+        c_access path 0 = 0
+
+let wsToWinSep (p: string) : string =
+    let bs = String.toBytes p
+    let n = bs.Length
+    let out : int array = Array.zeroCreate (if n > 0 then n else 1)
+    let mutable i = 0
+    while i < n do
+        invariant (0 <= i && i <= n)
+        decreases (n - i)
+        out.[i] <- if bs.[i] = 47 then 92 else bs.[i]
+        i <- i + 1
+    bufToString out n
+
+let wsToOsExecPath (p: string) : string =
+    if isWindowsHost () then
+        let wp = wsToWinSep p
+        if isAbsPath wp || strStartsWith wp ".\\" || strStartsWith wp "..\\" then wp
+        else String.concat2 ".\\" wp
+    else
+        if isAbsPath p || strStartsWith p "./" || strStartsWith p "../" then p
+        else String.concat2 "./" p
+
+let wsTrimStr (s: string) : string =
+    let bs = String.toBytes s
+    let n = bs.Length
+    let mutable lo = 0
+    while lo < n && (bs.[lo] = 32 || bs.[lo] = 9 || bs.[lo] = 10 || bs.[lo] = 13) do
+        invariant (0 <= lo && lo <= n)
+        decreases (n - lo)
+        lo <- lo + 1
+    let mutable hi = n
+    while hi > lo && (bs.[hi - 1] = 32 || bs.[hi - 1] = 9 || bs.[hi - 1] = 10 || bs.[hi - 1] = 13) do
+        invariant (lo <= hi && hi <= n)
+        decreases (hi - lo)
+        hi <- hi - 1
+    sliceStr bs lo (hi - lo)
+
+let wsStripTrailingSep (p: string) : string =
+    let n = p.Length
+    if n <= 1 then p
+    elif n = 3 && int p.[1] = 58 && (int p.[2] = 47 || int p.[2] = 92) then p
+    elif int p.[n - 1] = 47 || int p.[n - 1] = 92 then
+        let bs = String.toBytes p
+        sliceStr bs 0 (n - 1)
+    else p
+
+let wsParentDir (dirRaw: string) : string =
+    let d =
+        if dirRaw.Length = 0 || dirRaw = "." then "."
+        else wsStripTrailingSep (normalizePath dirRaw)
+    if d.Length = 0 || d = "." then ".."
+    elif d = "/" || (d.Length = 3 && int d.[1] = 58 && int d.[2] = 47) then ""
+    elif d = ".." || strEndsWith d "/.." then String.concat2 d "/.."
+    else
+        let bs = String.toBytes d
+        let mutable lastSep = -1
+        let mutable i = 0
+        while i < bs.Length do
+            invariant (0 <= i && i <= bs.Length)
+            decreases (bs.Length - i)
+            if bs.[i] = 47 then lastSep <- i
+            i <- i + 1
+        if lastSep < 0 then "."
+        elif lastSep = 0 then "/"
+        elif lastSep = 2 && bs.[1] = 58 then sliceStr bs 0 3
+        else sliceStr bs 0 lastSep
+
+let wsDirOfFile (path: string) : string =
+    let norm = normalizePath path
+    let raw = dirOfPath norm
+    if raw.Length = 0 then "."
+    else wsStripTrailingSep raw
+
+let wsStemNoExt (name: string) : string =
+    let bs = String.toBytes name
+    let mutable dot = -1
+    let mutable i = 0
+    while i < bs.Length do
+        invariant (0 <= i && i <= bs.Length)
+        decreases (bs.Length - i)
+        if bs.[i] = 46 then dot <- i
+        i <- i + 1
+    if dot > 0 then sliceStr bs 0 dot else name
+
+let wsSanitizeIdent (raw: string) (allowDot: bool) : string =
+    let bs = String.toBytes raw
+    let n = bs.Length
+    let out : int array = Array.zeroCreate (if n > 0 then n + 2 else 4)
+    let mutable o = 0
+    let mutable i = 0
+    while i < n && o < n + 1 do
+        let c = bs.[i]
+        let isAlpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        let isNum = c >= 48 && c <= 57
+        if isAlpha || isNum || c = 95 || (allowDot && c = 46) then
+            if o = 0 && isNum then
+                out.[o] <- 95
+                o <- o + 1
+            out.[o] <- c
+            o <- o + 1
+        else
+            out.[o] <- 95
+            o <- o + 1
+        i <- i + 1
+    if o = 0 then "App"
+    else bufToString out o
+
+let wsSanitizeCacheSeg (raw: string) : string =
+    let bs = String.toBytes raw
+    let n = bs.Length
+    let lim = if n > 80 then 80 else n
+    let out : int array = Array.zeroCreate (if lim > 0 then lim else 4)
+    let mutable i = 0
+    while i < lim do
+        invariant (0 <= i && i <= lim)
+        decreases (lim - i)
+        let c = bs.[i]
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c = 45 || c = 95 || c = 46
+        out.[i] <- if ok then c else 95
+        i <- i + 1
+    if lim = 0 then "pkg"
+    else bufToString out lim
+
+let wsSortStrings (arr: string array) (cnt: int) : unit =
+    require (cnt >= 0 && cnt <= arr.Length)
+    if cnt > 1 then
+        let mutable i = 1
+        while i < cnt do
+            invariant (1 <= i && i <= cnt)
+            decreases (cnt - i)
+            let key = arr.[i]
+            let mutable j = i - 1
+            let mutable keep = true
+            while j >= 0 && keep do
+                if strGt arr.[j] key then
+                    arr.[j + 1] <- arr.[j]
+                    j <- j - 1
+                else
+                    keep <- false
+            arr.[j + 1] <- key
+            i <- i + 1
+
+let wsStrContainsInsensitive (hay: string) (needle: string) : bool =
+    let hb = String.toBytes hay
+    let nb = String.toBytes needle
+    let hl = hb.Length
+    let nl = nb.Length
+    if nl = 0 then true
+    elif nl > hl then false
+    else
+        let mutable found = false
+        let mutable i = 0
+        while i + nl <= hl && not found do
+            let mutable j = 0
+            let mutable eq = true
+            while j < nl && eq do
+                let ca0 = hb.[i + j]
+                let cb0 = nb.[j]
+                let ca = if ca0 >= 65 && ca0 <= 90 then ca0 + 32 else ca0
+                let cb = if cb0 >= 65 && cb0 <= 90 then cb0 + 32 else cb0
+                if ca <> cb then eq <- false
+                j <- j + 1
+            if eq then found <- true
+            i <- i + 1
+        found
+
+let wsRelPathFrom (baseDirRaw: string) (targetRaw: string) : string =
+    let bd = wsStripTrailingSep (normalizePath baseDirRaw)
+    let tg = normalizePath targetRaw
+    if bd.Length = 0 || bd = "." then tg
+    else
+        let pfx = String.concat2 bd "/"
+        if tg.Length > pfx.Length && strStartsWith tg pfx then
+            let bs = String.toBytes tg
+            sliceStr bs pfx.Length (tg.Length - pfx.Length)
+        else tg
+
+let wsReadEnvVar (name: string) : string =
+    if isWindowsHost () then
+        winGetEnv name
+    else
+        let fd = c_open "/proc/self/environ" O_RDONLY 0
+        if fd < 0 then ""
+        else
+            let buf : int array = Array.zeroCreate 32768
+            let chunk : int array = Array.zeroCreate 4096
+            let mutable total = 0
+            let mutable keep = true
+            while keep && total < 28672 do
+                let n = c_read fd chunk 4096
+                if n <= 0 then keep <- false
+                else
+                    Array.blit chunk 0 buf total n
+                    total <- total + n
+            let _ = c_close fd
+            let keyEq = String.concat2 name "="
+            let kl = keyEq.Length
+            let mutable i = 0
+            let mutable res = ""
+            let mutable found = false
+            while i < total && not found do
+                let es = i
+                while i < total && buf.[i] <> 0 do i <- i + 1
+                let el = i - es
+                if el > kl && bytesEqLit buf es kl keyEq then
+                    res <- sliceStr buf (es + kl) (el - kl)
+                    found <- true
+                if i < total then i <- i + 1
+            res
+
+let wsGetPkgCacheRoot () : string =
+    let ov = wsReadEnvVar "CLEF_PACKAGE_CACHE"
+    if ov.Length > 0 then normalizePath ov
+    elif isWindowsHost () then
+        let localApp = winGetEnv "LOCALAPPDATA"
+        if localApp.Length > 0 then joinNormPath localApp "Clef/packages"
+        else ".clef/packages"
+    else
+        let home = readEnvHome ()
+        if home.Length > 0 then joinNormPath home ".clef/packages"
+        else ".clef/packages"
+
+let wsFindGitExe () : string =
+    if isWindowsHost () then
+        let g1 = findWinToolInPath "git.exe"
+        if g1.Length > 0 then g1
+        elif winFileExists "C:\\Program Files\\Git\\cmd\\git.exe" then "C:\\Program Files\\Git\\cmd\\git.exe"
+        elif winFileExists "C:\\Program Files\\Git\\bin\\git.exe" then "C:\\Program Files\\Git\\bin\\git.exe"
+        else "git.exe"
+    else
+        "git"
+
+let wsListDirFidprojsShallow (dir: string) (outProjs: string array) : int =
+    let mutable cnt = 0
+    if dir.Length > 0 && isWindowsHost () then
+        let fd : int array = Array.zeroCreate 320
+        let wdir = wsToWinSep dir
+        let pat = if strEndsWith wdir "\\" then String.concat2 wdir "*.fidproj" else String.concat2 wdir "\\*.fidproj"
+        let h = w_find_first_file pat fd
+        if h <> -1 then
+            let mutable more = true
+            while more do
+                let attrs = winReadU32LE fd 0
+                let mutable nl = 0
+                while nl < 260 && fd.[44 + nl] <> 0 do nl <- nl + 1
+                let name = sliceStr fd 44 nl
+                if (attrs &&& 16) = 0 && strEndsWith name ".fidproj" && cnt < outProjs.Length then
+                    outProjs.[cnt] <- joinNormPath dir name
+                    cnt <- cnt + 1
+                more <- w_find_next_file h fd <> 0
+            let _ = w_find_close h
+            ()
+    elif dir.Length > 0 then
+        // POSIX: check `<dir>/<basename>.fidproj` first, plus `ls -1 <dir>` fallback
+        let tmpOut = getTempPrefix "clef_ls_fp.txt"
+        let args : string array = Array.zeroCreate 3
+        args.[0] <- "ls"
+        args.[1] <- "-1"
+        args.[2] <- dir
+        let rc = runExec "ls" args "" tmpOut true
+        if rc = 0 then
+            let rSt : int array = Array.zeroCreate 64
+            let buf = readFileBytes tmpOut rSt
+            let _ = c_unlink tmpOut
+            if rSt.[ST_ERR_CNT] = 0 then
+                let n = rSt.[ST_SRC_LEN]
+                let mutable p = 0
+                while p < n && cnt < outProjs.Length do
+                    let ls = p
+                    while p < n && buf.[p] <> 10 do p <- p + 1
+                    let le = if p > ls && buf.[p - 1] = 13 then p - 1 else p
+                    if p < n then p <- p + 1
+                    let nm = sliceStr buf ls (le - ls)
+                    if strEndsWith nm ".fidproj" then
+                        outProjs.[cnt] <- joinNormPath dir nm
+                        cnt <- cnt + 1
+        else
+            let _ = c_unlink tmpOut
+            ()
+    if cnt > 1 && cnt <= outProjs.Length then wsSortStrings outProjs cnt
+    cnt
+
+let wsFindFidprojInDir (dir: string) : string =
+    let normDir = wsStripTrailingSep (normalizePath dir)
+    let effDir = if normDir.Length = 0 then "." else normDir
+    let bname = basenameOfPath effDir
+    if bname.Length > 0 && bname <> "." && bname <> ".." then
+        let exact = joinNormPath effDir (String.concat2 bname ".fidproj")
+        if wsFileExists exact then exact
+        else
+            let found : string array = Array.zeroCreate 32
+            let cnt = wsListDirFidprojsShallow effDir found
+            if cnt = 0 then ""
+            else
+                // Prefer non-test library/app .fidproj when multiple exist
+                let mutable pick = found.[0]
+                let mutable i = 0
+                let mutable gotNonTest = false
+                while i < cnt && not gotNonTest do
+                    if not (wsStrContainsInsensitive (basenameOfPath found.[i]) "test") then
+                        pick <- found.[i]
+                        gotNonTest <- true
+                    i <- i + 1
+                pick
+    else
+        let found : string array = Array.zeroCreate 32
+        let cnt = wsListDirFidprojsShallow effDir found
+        if cnt > 0 then found.[0] else ""
+
+let wsScanDirTestFidprojs (rootDir: string) (outProjs: string array) : int =
+    let mutable cnt = 0
+    if isWindowsHost () then
+        let dirStack : string array = Array.zeroCreate 512
+        let depthStack : int array = Array.zeroCreate 512
+        let fd : int array = Array.zeroCreate 320
+        dirStack.[0] <- if rootDir.Length = 0 then "." else rootDir
+        depthStack.[0] <- 0
+        let mutable sp = 1
+        while sp > 0 && cnt < outProjs.Length do
+            sp <- sp - 1
+            let curDir = dirStack.[sp]
+            let curDepth = depthStack.[sp]
+            let wdir = wsToWinSep curDir
+            let pat = if strEndsWith wdir "\\" then String.concat2 wdir "*" else String.concat2 wdir "\\*"
+            let h = w_find_first_file pat fd
+            if h <> -1 then
+                let mutable more = true
+                while more do
+                    let attrs = winReadU32LE fd 0
+                    let mutable nl = 0
+                    while nl < 260 && fd.[44 + nl] <> 0 do nl <- nl + 1
+                    let name = sliceStr fd 44 nl
+                    if name.Length > 0 && name <> "." && name <> ".." then
+                        let full = joinNormPath curDir name
+                        if (attrs &&& 16) <> 0 then
+                            if curDepth < 4 && sp < 512 && name <> ".git" && name <> ".clef" && name <> "build" && name <> "bin" && name <> "obj" && name <> "node_modules" then
+                                dirStack.[sp] <- full
+                                depthStack.[sp] <- curDepth + 1
+                                sp <- sp + 1
+                        elif strEndsWith name ".fidproj" && wsStrContainsInsensitive name "test" && cnt < outProjs.Length then
+                            if findPathIdx outProjs cnt full < 0 then
+                                outProjs.[cnt] <- full
+                                cnt <- cnt + 1
+                    more <- w_find_next_file h fd <> 0
+                let _ = w_find_close h
+                ()
+    else
+        let shallow : string array = Array.zeroCreate 64
+        let sc = wsListDirFidprojsShallow rootDir shallow
+        let mutable i = 0
+        while i < sc && cnt < outProjs.Length do
+            if wsStrContainsInsensitive (basenameOfPath shallow.[i]) "test" then
+                outProjs.[cnt] <- shallow.[i]
+                cnt <- cnt + 1
+            i <- i + 1
+    if cnt > 1 && cnt <= outProjs.Length then wsSortStrings outProjs cnt
+    cnt
+
+// =========================================================================
+// 3. Package Tree Deterministic SHA-256 & Metadata Extraction
+// =========================================================================
+
+/// Extract package metadata from a `.fidproj`:
+///   outMeta.[0] = name, outMeta.[1] = version, outMeta.[2] = output_kind ("library" | "executable")
+let wsReadPackageMeta (projPath: string) (outMeta: string array) : bool =
+    require (outMeta.Length >= 3)
+    outMeta.[0] <- wsStemNoExt (basenameOfPath projPath)
+    outMeta.[1] <- "0.1.0"
+    outMeta.[2] <- "executable"
+    let pSt : int array = Array.zeroCreate 64
+    let proj = readFileBytes projPath pSt
+    if pSt.[ST_ERR_CNT] <> 0 || pSt.[ST_SRC_LEN] <= 0 then false
+    else
+        let projLen = pSt.[ST_SRC_LEN]
+        stripBomAndShebang proj projLen
+        let tNodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+        let tPoolCap = if projLen * 2 + 256 > 4096 then projLen * 2 + 256 else 4096
+        let tPool : int array = Array.zeroCreate tPoolCap
+        let tMeta : int array = Array.zeroCreate 8
+        if tomlParseFidprojBytes proj projLen tNodes tPool tMeta <> FD_OK then false
+        else
+            let rootId = tMeta.[4]
+            let nNode = tomlTryGetPath tNodes tPool rootId "package.name"
+            if nNode >= 0 then
+                let s = tomlAsString tNodes tPool nNode
+                if s.Length > 0 then outMeta.[0] <- s
+            let vNode = tomlTryGetPath tNodes tPool rootId "package.version"
+            if vNode >= 0 then
+                let s = tomlAsString tNodes tPool vNode
+                if s.Length > 0 then outMeta.[1] <- s
+            let kNode = tomlTryGetPath tNodes tPool rootId "build.output_kind"
+            if kNode >= 0 then
+                let s = tomlAsString tNodes tPool kNode
+                if s.Length > 0 then outMeta.[2] <- s
+            else
+                let cNode = tomlTryGetPath tNodes tPool rootId "compilation.target"
+                if cNode >= 0 then
+                    let s = tomlAsString tNodes tPool cNode
+                    if s = "library" || s = "executable" then outMeta.[2] <- s
+            true
+
+/// Deterministic FIPS 180-4 SHA-256 over a package's `.fidproj` + sorted `[build].sources` `.clef` files.
+/// Returns 64-char lowercase hex string, or `""` on I/O or manifest parse error (fail-closed).
+let wsSha256PackageTree (projPath: string) : string =
+    let normProj = normalizePath projPath
+    let pSt : int array = Array.zeroCreate 64
+    let projBytes = readFileBytes normProj pSt
+    if pSt.[ST_ERR_CNT] <> 0 || pSt.[ST_SRC_LEN] <= 0 then ""
+    else
+        let projLen = pSt.[ST_SRC_LEN]
+        // Keep exact raw bytes for SHA-256; parse on a copy with BOM stripped
+        let parseCopy : int array = Array.zeroCreate projLen
+        Array.blit projBytes 0 parseCopy 0 projLen
+        stripBomAndShebang parseCopy projLen
+        let tNodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+        let tPoolCap = if projLen * 2 + 256 > 4096 then projLen * 2 + 256 else 4096
+        let tPool : int array = Array.zeroCreate tPoolCap
+        let tMeta : int array = Array.zeroCreate 8
+        if tomlParseFidprojBytes parseCopy projLen tNodes tPool tMeta <> FD_OK then ""
+        else
+            let rootId = tMeta.[4]
+            let baseDir = dirOfPath normProj
+            let rels : string array = Array.zeroCreate WS_MAX_SOURCES
+            let mutable relCnt = 0
+            let mutable srcNode = tomlTryGetPath tNodes tPool rootId "build.sources"
+            if srcNode < 0 then srcNode <- tomlTryGetPath tNodes tPool rootId "sources"
+            if srcNode >= 0 && tomlKind tNodes srcNode = TOML_ARRAY then
+                let mutable sc = tomlFirstChild tNodes srcNode
+                let mutable guard = 0
+                while sc >= 0 && guard < WS_MAX_SOURCES do
+                    if tomlKind tNodes sc = TOML_STRING then
+                        let r = normalizePath (tomlAsString tNodes tPool sc)
+                        if r.Length > 0 && relCnt < WS_MAX_SOURCES && findPathIdx rels relCnt r < 0 then
+                            rels.[relCnt] <- r
+                            relCnt <- relCnt + 1
+                    sc <- tomlNextSibling tNodes sc
+                    guard <- guard + 1
+            if relCnt > 1 && relCnt <= rels.Length then wsSortStrings rels relCnt
+            let ctx : int array = Array.zeroCreate 80
+            let kTbl : int array = Array.zeroCreate 64
+            let w : int array = Array.zeroCreate 64
+            wsSha256Init ctx kTbl
+            wsSha256UpdateStr ctx kTbl w "clef-pkg-v1\nfidproj:"
+            wsSha256UpdateStr ctx kTbl w (basenameOfPath normProj)
+            wsSha256UpdateStr ctx kTbl w "\n"
+            if projLen <= projBytes.Length then
+                wsSha256Update ctx kTbl w projBytes 0 projLen
+            wsSha256UpdateStr ctx kTbl w "\n"
+            let mutable ok = true
+            let mutable i = 0
+            while i < relCnt && ok do
+                let fullSrc = joinNormPath baseDir rels.[i]
+                let fSt : int array = Array.zeroCreate 64
+                let fBytes = readFileBytes fullSrc fSt
+                if fSt.[ST_ERR_CNT] <> 0 then
+                    ok <- false
+                else
+                    let flen = fSt.[ST_SRC_LEN]
+                    wsSha256UpdateStr ctx kTbl w "src:"
+                    wsSha256UpdateStr ctx kTbl w rels.[i]
+                    wsSha256UpdateStr ctx kTbl w ":"
+                    wsSha256UpdateStr ctx kTbl w (Format.int flen)
+                    wsSha256UpdateStr ctx kTbl w "\n"
+                    if flen > 0 && flen <= fBytes.Length then
+                        wsSha256Update ctx kTbl w fBytes 0 flen
+                    wsSha256UpdateStr ctx kTbl w "\n"
+                i <- i + 1
+            if ok then wsSha256FinalHex ctx kTbl w else ""
+
+// =========================================================================
+// 4. `[workspace]` Manifest Discovery, Member Loading & Topo-Sort
+// =========================================================================
+
+let wsIsWorkspaceManifest (path: string) : bool =
+    if path.Length = 0 || not (wsFileExists path) then false
+    elif basenameOfPath path = "clef.workspace.toml" then true
+    elif strEndsWith path ".fidproj" then
+        let pSt : int array = Array.zeroCreate 64
+        let buf = readFileBytes path pSt
+        if pSt.[ST_ERR_CNT] <> 0 || pSt.[ST_SRC_LEN] <= 0 then false
+        else
+            let len = pSt.[ST_SRC_LEN]
+            stripBomAndShebang buf len
+            let tNodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+            let tPoolCap = if len * 2 + 256 > 4096 then len * 2 + 256 else 4096
+            let tPool : int array = Array.zeroCreate tPoolCap
+            let tMeta : int array = Array.zeroCreate 8
+            if tomlParseFidprojBytes buf len tNodes tPool tMeta <> FD_OK then false
+            else tomlTryGetPath tNodes tPool tMeta.[4] "workspace" >= 0
+    else false
+
+let wsFindEnclosingWorkspace (startPath: string) : string =
+    let norm = normalizePath startPath
+    if wsIsWorkspaceManifest norm then norm
+    else
+        let mutable curDir =
+            if startPath.Length = 0 || startPath = "." then "."
+            elif wsDirExists norm then wsStripTrailingSep norm
+            else wsDirOfFile norm
+        let mutable found = ""
+        let mutable depth = 0
+        while depth < 16 && curDir.Length > 0 && found.Length = 0 do
+            let candToml =
+                if curDir = "." then "clef.workspace.toml"
+                else joinNormPath curDir "clef.workspace.toml"
+            if wsFileExists candToml then
+                found <- normalizePath candToml
+            else
+                let shallow : string array = Array.zeroCreate 16
+                let sc = wsListDirFidprojsShallow curDir shallow
+                let mutable si = 0
+                while si < sc && found.Length = 0 do
+                    if wsIsWorkspaceManifest shallow.[si] then
+                        found <- normalizePath shallow.[si]
+                    si <- si + 1
+                if found.Length = 0 then
+                    curDir <- wsParentDir curDir
+            depth <- depth + 1
+        found
+
+// =========================================================================
+// 5. Git Offline Package Acquisition & Extended Dependency Resolution
+// =========================================================================
+
+let wsGitRevParse (repoDir: string) (revSpec: string) : string =
+    let gitExe = wsFindGitExe ()
+    let tmpOut = getTempPrefix "clef_git_rev.txt"
+    let args : string array = Array.zeroCreate 6
+    args.[0] <- gitExe
+    args.[1] <- "-C"
+    args.[2] <- repoDir
+    args.[3] <- "rev-parse"
+    args.[4] <- "--verify"
+    args.[5] <- revSpec
+    let rc = runExec gitExe args "" tmpOut true
+    if rc <> 0 then
+        let _ = c_unlink tmpOut
+        ""
+    else
+        let rSt : int array = Array.zeroCreate 64
+        let buf = readFileBytes tmpOut rSt
+        let _ = c_unlink tmpOut
+        if rSt.[ST_ERR_CNT] <> 0 || rSt.[ST_SRC_LEN] <= 0 then ""
+        else wsTrimStr (sliceStr buf 0 rSt.[ST_SRC_LEN])
+
+let wsIsRemoteGitUrl (u: string) : bool =
+    strStartsWith u "http://" || strStartsWith u "https://" || strStartsWith u "ssh://" || strStartsWith u "git@" || strStartsWith u "file://"
+
+/// Acquire `{ git = "<url-or-local-path>", rev = "<commit-or-tag>" }` into `<pkgCache>/git/<name>-<rev>/`.
+/// Verifies exact commit via `git rev-parse HEAD`. Writes `outInfo.[0]=resolvedRev, outInfo.[1]=sourceTag` when `outInfo.Length >= 2`.
+let wsAcquireGitDep (depName: string) (gitUrl: string) (gitRev: string) (baseDir: string) (outInfo: string array) (st: int array) : string =
+    let effectiveUrl =
+        if wsIsRemoteGitUrl gitUrl || isAbsPath gitUrl then gitUrl
+        else joinNormPath baseDir gitUrl
+    let pkgCache = wsGetPkgCacheRoot ()
+    let gitRoot = joinNormPath pkgCache "git"
+    let segName = wsSanitizeCacheSeg depName
+    let segRev = wsSanitizeCacheSeg gitRev
+    let checkoutDir = joinNormPath gitRoot (String.concat2 segName (String.concat2 "-" segRev))
+    let gitExe = wsFindGitExe ()
+    let revCommitSpec = String.concat2 gitRev "^{commit}"
+    let mutable ready = false
+    if wsDirExists (joinNormPath checkoutDir ".git") then
+        let headSha = wsGitRevParse checkoutDir "HEAD"
+        let wantSha = wsGitRevParse checkoutDir revCommitSpec
+        if headSha.Length >= 40 && wantSha.Length >= 40 && headSha = wantSha then
+            ready <- true
+        else
+            let fArgs : string array = Array.zeroCreate 6
+            fArgs.[0] <- gitExe
+            fArgs.[1] <- "-C"
+            fArgs.[2] <- checkoutDir
+            fArgs.[3] <- "fetch"
+            fArgs.[4] <- "--tags"
+            fArgs.[5] <- "--force"
+            let _ = runExec gitExe fArgs "" "" true
+            let coArgs : string array = Array.zeroCreate 6
+            coArgs.[0] <- gitExe
+            coArgs.[1] <- "-C"
+            coArgs.[2] <- checkoutDir
+            coArgs.[3] <- "checkout"
+            coArgs.[4] <- "--force"
+            coArgs.[5] <- gitRev
+            let coRc = runExec gitExe coArgs "" "" true
+            if coRc = 0 then
+                let h2 = wsGitRevParse checkoutDir "HEAD"
+                let w2 = wsGitRevParse checkoutDir revCommitSpec
+                if h2.Length >= 40 && (w2.Length < 40 || h2 = w2) then ready <- true
+    else
+        ensureDirRecursive gitRoot
+        let clArgs : string array = Array.zeroCreate 5
+        clArgs.[0] <- gitExe
+        clArgs.[1] <- "clone"
+        clArgs.[2] <- "--no-checkout"
+        clArgs.[3] <- effectiveUrl
+        clArgs.[4] <- checkoutDir
+        let clRc = runExec gitExe clArgs "" "" true
+        if clRc <> 0 then
+            Console.ewriteln (String.concat2 "CCS8603 [DependencyFetchError]: git clone failed for " (String.concat2 depName (String.concat2 " (" (String.concat2 gitUrl ")"))))
+            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+        else
+            let coArgs : string array = Array.zeroCreate 6
+            coArgs.[0] <- gitExe
+            coArgs.[1] <- "-C"
+            coArgs.[2] <- checkoutDir
+            coArgs.[3] <- "checkout"
+            coArgs.[4] <- "--force"
+            coArgs.[5] <- gitRev
+            let coRc = runExec gitExe coArgs "" "" true
+            if coRc <> 0 then
+                Console.ewriteln (String.concat2 "CCS8603 [DependencyFetchError]: git checkout failed for " (String.concat2 depName (String.concat2 " rev=" gitRev)))
+                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            else
+                ready <- true
+    if not ready then
+        if st.[ST_ERR_CNT] = 0 then
+            Console.ewriteln (String.concat2 "CCS8603 [DependencyFetchError]: unable to verify git checkout for " depName)
+            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+        ""
+    else
+        let finalHead = wsGitRevParse checkoutDir "HEAD"
+        let finalWant = wsGitRevParse checkoutDir revCommitSpec
+        if finalHead.Length < 40 || (finalWant.Length >= 40 && finalHead <> finalWant) then
+            Console.ewriteln (String.concat2 "CCS8603 [DependencyFetchError]: git rev-parse HEAD verification failed for " depName)
+            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            ""
+        else
+            let mutable projFile = wsFindFidprojInDir checkoutDir
+            if projFile.Length = 0 then
+                projFile <- wsFindFidprojInDir (joinNormPath checkoutDir "src")
+            if projFile.Length = 0 then
+                Console.ewriteln (String.concat2 "CCS8603 [DependencyFetchError]: no .fidproj found in git dependency " depName)
+                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                ""
+            else
+                if outInfo.Length >= 2 then
+                    outInfo.[0] <- finalHead
+                    outInfo.[1] <- String.concat2 "git:" (String.concat2 gitUrl (String.concat2 "#" finalHead))
+                normalizePath projFile
+
+let wsFindCurlExe () : string =
+    if isWindowsHost () then
+        let c1 = findWinToolInPath "curl.exe"
+        if c1.Length > 0 then c1
+        elif winFileExists "C:\\Windows\\System32\\curl.exe" then "C:\\Windows\\System32\\curl.exe"
+        else "curl.exe"
+    else "curl"
+
+let wsHttpGetToFile (url: string) (outPath: string) : int =
+    let curl = wsFindCurlExe ()
+    let args : string array = Array.zeroCreate 6
+    args.[0] <- curl
+    args.[1] <- "-sS"
+    args.[2] <- "-f"
+    args.[3] <- "-o"
+    args.[4] <- outPath
+    args.[5] <- url
+    runExec curl args "" "" true
+
+let wsExtractCpak1ToDir (buf: int array) (bufLen: int) (destDir: string) : bool =
+    ensureDirRecursive destDir
+    if bufLen < 20 || not (bytesEqLit buf 0 6 "CPAK1\n") then false
+    else
+        let mutable p = 6
+        while p < bufLen && buf.[p] <> 10 do p <- p + 1
+        if p >= bufLen then false
+        else
+            p <- p + 1
+            let mutable ok = true
+            let mutable fin = false
+            while p < bufLen && ok && not fin do
+                if p + 10 <= bufLen && bytesEqLit buf p 10 "END_CPAK1\n" then
+                    fin <- true
+                else
+                    let fls = p
+                    let mutable fle = p
+                    while fle < bufLen && buf.[fle] <> 10 do fle <- fle + 1
+                    if fle >= bufLen || fle - fls < 8 || not (bytesEqLit buf fls 5 "FILE:") then
+                        ok <- false
+                    else
+                        let mutable bar = -1
+                        let mutable k = fls + 5
+                        while k < fle && bar < 0 do
+                            if buf.[k] = 124 then bar <- k
+                            k <- k + 1
+                        let szOut : int array = Array.zeroCreate 1
+                        if bar <= fls + 5 || not (cpakParseUintSlice buf (bar + 1) fle szOut) then
+                            ok <- false
+                        else
+                            let relP = sliceStr buf (fls + 5) (bar - (fls + 5))
+                            let fLen = szOut.[0]
+                            let dStart = fle + 1
+                            if not (cpakIsSafeRelPath relP) || dStart + fLen + 1 > bufLen then
+                                ok <- false
+                            else
+                                let fullOut = joinNormPath destDir relP
+                                let parentDir = dirOfPath fullOut
+                                if parentDir.Length > 0 then ensureDirRecursive parentDir
+                                let fBytes : int array = Array.zeroCreate (if fLen > 0 then fLen else 1)
+                                if fLen > 0 then Array.blit buf dStart fBytes 0 fLen
+                                if writeFileBytes fullOut fBytes fLen <> 0 then
+                                    ok <- false
+                                else
+                                    p <- dStart + fLen + 1
+            ok && fin
+
+let wsDefaultRegistryUrl () : string =
+    let envR = wsReadEnvVar "CLEFPAK_REGISTRY"
+    if envR.Length > 0 then envR else "https://clefpak.dev"
+
+let wsTrimTrailingSlash (u: string) : string =
+    if strEndsWith u "/" && u.Length > 1 then
+        let bs = String.toBytes u
+        sliceStr bs 0 (bs.Length - 1)
+    else u
+
+/// Acquire, verify (`CPAK1` + SHA-256 + `clef.dossier.v1` admission gate), and cache a ClefPak registry dependency.
+/// Works offline from `%LOCALAPPDATA%\Clef\packages\registry\` once cached!
+let wsAcquireRegistryDep (depName: string) (verReq: string) (regUrlRaw: string) (outInfo: string array) (st: int array) : string =
+    let regUrl = wsTrimTrailingSlash (if regUrlRaw.Length > 0 then regUrlRaw else wsDefaultRegistryUrl ())
+    let regRoot = joinNormPath (wsGetPkgCacheRoot ()) "registry"
+    ensureDirRecursive regRoot
+    let keyStr = String.concat2 depName (String.concat2 "|" (String.concat2 verReq (String.concat2 "|" regUrl)))
+    let keySha = wsSha256StrHex keyStr
+    let keyTag = if keySha.Length >= 12 then sliceStr (String.toBytes keySha) 0 12 else "000000000000"
+    let pinMarker = joinNormPath regRoot (String.concat2 depName (String.concat2 "-" (String.concat2 keyTag ".pin")))
+    // 1. Offline cache check: if pinMarker exists and points to a cached extracted package directory, reuse offline!
+    let mutable cachedProj = ""
+    let mutable cachedVer = ""
+    if wsFileExists pinMarker then
+        let mSt : int array = Array.zeroCreate 64
+        let mBuf = readFileBytes pinMarker mSt
+        if mSt.[ST_ERR_CNT] = 0 && mSt.[ST_SRC_LEN] > 0 then
+            let pinVer = cpakTrimSpaces (bufToString mBuf mSt.[ST_SRC_LEN])
+            if pinVer.Length > 0 then
+                let cDir = joinNormPath regRoot (String.concat2 depName (String.concat2 "-" pinVer))
+                let fp = wsFindFidprojInDir cDir
+                if fp.Length > 0 then
+                    cachedProj <- normalizePath fp
+                    cachedVer <- pinVer
+    if cachedProj.Length > 0 then
+        if outInfo.Length >= 2 then
+            outInfo.[0] <- cachedVer
+            outInfo.[1] <- String.concat2 "registry:" (String.concat2 regUrl (String.concat2 "#" (String.concat2 depName (String.concat2 "@" cachedVer))))
+        cachedProj
+    else
+        // 2. Fetch package index from registry and resolve highest matching SemVer
+        let tmpPre = getTempPrefix "clef_reg"
+        let idxFile = String.concat2 tmpPre "_idx.json"
+        let idxUrl = String.concat2 regUrl (String.concat2 "/api/v1/packages/" depName)
+        let rcIdx = wsHttpGetToFile idxUrl idxFile
+        if rcIdx <> 0 then
+            let _ = c_unlink idxFile
+            Console.ewriteln (String.concat2 "CCS8603 [RegistryFetchError]: failed to fetch package index: " idxUrl)
+            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            ""
+        else
+            let iSt : int array = Array.zeroCreate 64
+            let iBuf = readFileBytes idxFile iSt
+            let _ = c_unlink idxFile
+            if iSt.[ST_ERR_CNT] <> 0 || iSt.[ST_SRC_LEN] <= 0 then
+                Console.ewriteln (String.concat2 "CCS8603 [RegistryFetchError]: empty package index for " depName)
+                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                ""
+            else
+                let jNodes : int array = Array.zeroCreate 32768
+                let jTp : int array = Array.zeroCreate 32768
+                let jMeta : int array = Array.zeroCreate 16
+                let root = jsonParseBytes iBuf iSt.[ST_SRC_LEN] jNodes jTp jMeta
+                let versArr = if root >= 0 then jsonProp jNodes jTp root "versions" else -1
+                let vCnt = if versArr >= 0 then jsonCount jNodes versArr else 0
+                let mutable bestVerStr = ""
+                let mutable bestSha = ""
+                let mutable hasBest = false
+                let mutable bestSv : SemVer = { major = 0; minor = 0; patch = 0; pre = "" }
+                let mutable vi = 0
+                while vi < vCnt do
+                    let item = jsonItem jNodes versArr vi
+                    let vNode = jsonProp jNodes jTp item "version"
+                    let sNode = jsonProp jNodes jTp item "sha256"
+                    if vNode >= 0 then
+                        let vStr = jsonAsString jNodes jTp vNode
+                        let sStr = if sNode >= 0 then jsonAsString jNodes jTp sNode else ""
+                        match cpakParseVersion vStr with
+                        | Ok sv ->
+                            match cpakMatchesReq verReq sv with
+                            | Ok true ->
+                                if not hasBest || cpakCompareVer sv bestSv > 0 then
+                                    bestSv <- sv
+                                    bestVerStr <- vStr
+                                    bestSha <- sStr
+                                    hasBest <- true
+                            | _ -> ()
+                        | Error _ -> ()
+                    vi <- vi + 1
+                if not hasBest then
+                    Console.ewriteln (String.concat2 "CCS8603 [RegistryResolveError]: no version of '" (String.concat2 depName (String.concat2 "' satisfies '" (String.concat2 verReq "'"))))
+                    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                    ""
+                else
+                    let destDir = joinNormPath regRoot (String.concat2 depName (String.concat2 "-" bestVerStr))
+                    let existFp = wsFindFidprojInDir destDir
+                    if existFp.Length > 0 then
+                        let pb = String.toBytes bestVerStr
+                        let _ = writeFileBytes pinMarker pb pb.Length
+                        if outInfo.Length >= 2 then
+                            outInfo.[0] <- bestVerStr
+                            outInfo.[1] <- String.concat2 "registry:" (String.concat2 regUrl (String.concat2 "#" (String.concat2 depName (String.concat2 "@" bestVerStr))))
+                        normalizePath existFp
+                    else
+                        // 3. Download CPAK1 archive + clef.dossier.v1 and verify fail-closed!
+                        let cpakFile = String.concat2 tmpPre "_pkg.cpak"
+                        let dossFile = String.concat2 tmpPre "_dossier.json"
+                        let dlUrl = String.concat2 regUrl (String.concat2 "/api/v1/packages/" (String.concat2 depName (String.concat2 "/" (String.concat2 bestVerStr "/download"))))
+                        let dsUrl = String.concat2 regUrl (String.concat2 "/api/v1/packages/" (String.concat2 depName (String.concat2 "/" (String.concat2 bestVerStr "/dossier"))))
+                        let rcDl = wsHttpGetToFile dlUrl cpakFile
+                        let rcDs = wsHttpGetToFile dsUrl dossFile
+                        if rcDl <> 0 || rcDs <> 0 then
+                            let _ = c_unlink cpakFile
+                            let _ = c_unlink dossFile
+                            Console.ewriteln (String.concat2 "CCS8603 [RegistryFetchError]: failed to download archive/dossier for " (String.concat2 depName (String.concat2 "@" bestVerStr)))
+                            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                            ""
+                        else
+                            let aSt : int array = Array.zeroCreate 64
+                            let aBuf = readFileBytes cpakFile aSt
+                            let dSt : int array = Array.zeroCreate 64
+                            let dBuf = readFileBytes dossFile dSt
+                            let _ = c_unlink cpakFile
+                            let _ = c_unlink dossFile
+                            let dossStr = if dSt.[ST_ERR_CNT] = 0 && dSt.[ST_SRC_LEN] > 0 then bufToString dBuf dSt.[ST_SRC_LEN] else ""
+                            match cpakVerifyPublishBundle depName bestVerStr aBuf aSt.[ST_SRC_LEN] bestSha dossStr with
+                            | Error reason ->
+                                Console.ewriteln (String.concat2 "CCS8604 [RegistryAdmissionFailed]: " reason)
+                                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                                ""
+                            | Ok rep ->
+                                if not (wsExtractCpak1ToDir aBuf aSt.[ST_SRC_LEN] destDir) then
+                                    Console.ewriteln (String.concat2 "CCS8604 [RegistryExtractError]: failed to extract CPAK1 archive for " depName)
+                                    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                                    ""
+                                else
+                                    let fp = wsFindFidprojInDir destDir
+                                    if fp.Length = 0 then
+                                        Console.ewriteln (String.concat2 "CCS8604 [RegistryExtractError]: extracted package contains no .fidproj: " depName)
+                                        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                                        ""
+                                    else
+                                        let pb = String.toBytes bestVerStr
+                                        let _ = writeFileBytes pinMarker pb pb.Length
+                                        Console.writeln (String.concat2 "clefpak: acquired " (String.concat2 depName (String.concat2 "@" (String.concat2 bestVerStr (String.concat2 " [" (String.concat2 rep.verdict (String.concat2 ", sha256=" (String.concat2 (sliceStr (String.toBytes rep.archiveSha256) 0 12) "...]"))))))))
+                                        if outInfo.Length >= 2 then
+                                            outInfo.[0] <- bestVerStr
+                                            outInfo.[1] <- String.concat2 "registry:" (String.concat2 regUrl (String.concat2 "#" (String.concat2 depName (String.concat2 "@" bestVerStr))))
+                                        normalizePath fp
+
+let wsResolveDepTable (projPath: string) (baseDir: string) (depName: string) (tNodes: int array) (tPool: int array) (depNode: int) (outInfo: string array) (st: int array) (allowWorkspaceRef: bool) : string =
+    let pNode = tomlTryGetPath tNodes tPool depNode "path"
+    if pNode >= 0 then
+        let rel = tomlAsString tNodes tPool pNode
+        if rel.Length = 0 then ""
+        else
+            let cand = joinNormPath baseDir rel
+            let res = if strEndsWith cand ".fidproj" then cand else wsFindFidprojInDir cand
+            if outInfo.Length >= 2 then
+                outInfo.[0] <- ""
+                outInfo.[1] <- String.concat2 "path:" res
+            res
+    else
+        let gNode = tomlTryGetPath tNodes tPool depNode "git"
+        if gNode >= 0 then
+            let gitUrl = tomlAsString tNodes tPool gNode
+            let rNode = tomlTryGetPath tNodes tPool depNode "rev"
+            let tNode = if rNode >= 0 then rNode else tomlTryGetPath tNodes tPool depNode "tag"
+            let gitRev = if tNode >= 0 then tomlAsString tNodes tPool tNode else "HEAD"
+            if gitUrl.Length = 0 then
+                Console.ewriteln (String.concat2 "CCS8601 [ManifestParseError]: empty git url for dependency: " depName)
+                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                ""
+            else
+                wsAcquireGitDep depName gitUrl gitRev baseDir outInfo st
+        else
+            let vNode = tomlTryGetPath tNodes tPool depNode "version"
+            if vNode >= 0 then
+                let verReq = tomlAsString tNodes tPool vNode
+                let rNode = tomlTryGetPath tNodes tPool depNode "registry"
+                let regUrl = if rNode >= 0 then tomlAsString tNodes tPool rNode else ""
+                wsAcquireRegistryDep depName verReq regUrl outInfo st
+            else
+                let wNode = tomlTryGetPath tNodes tPool depNode "workspace"
+                if allowWorkspaceRef && wNode >= 0 && tomlAsBool tNodes wNode = 1 then
+                    let wsPath = wsFindEnclosingWorkspace projPath
+                    if wsPath.Length = 0 then
+                        Console.ewriteln (String.concat2 "CCS8601 [WorkspaceDependencyError]: dependency specifies workspace = true but no enclosing clef.workspace.toml was found: " depName)
+                        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                        ""
+                    else
+                        let wSt : int array = Array.zeroCreate 64
+                        let wBuf = readFileBytes wsPath wSt
+                        if wSt.[ST_ERR_CNT] <> 0 || wSt.[ST_SRC_LEN] <= 0 then
+                            Console.ewriteln (String.concat2 "CCS8601 [WorkspaceDependencyError]: failed to read workspace manifest: " wsPath)
+                            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                            ""
+                        else
+                            let wLen = wSt.[ST_SRC_LEN]
+                            stripBomAndShebang wBuf wLen
+                            let wNodes : int array = Array.zeroCreate (4096 * TOML_NODE_STRIDE)
+                            let wPoolCap = if wLen * 2 + 256 > 8192 then wLen * 2 + 256 else 8192
+                            let wPool : int array = Array.zeroCreate wPoolCap
+                            let wMeta : int array = Array.zeroCreate 8
+                            if tomlParseFidprojBytes wBuf wLen wNodes wPool wMeta <> FD_OK then
+                                Console.ewriteln (String.concat2 "CCS8601 [ManifestParseError]: invalid workspace TOML: " wsPath)
+                                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                                ""
+                            else
+                                let wsDeps = tomlTryGetPath wNodes wPool wMeta.[4] "workspace.dependencies"
+                                if wsDeps < 0 then
+                                    Console.ewriteln (String.concat2 "CCS8601 [WorkspaceDependencyError]: [workspace.dependencies] missing for: " depName)
+                                    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                                    ""
+                                else
+                                    let mutable entry = tomlTableFindStr wNodes wPool wsDeps depName
+                                    if entry < 0 then entry <- tomlTryGetPath wNodes wPool wsDeps depName
+                                    if entry < 0 then
+                                        Console.ewriteln (String.concat2 "CCS8601 [WorkspaceDependencyError]: dependency not found in [workspace.dependencies]: " depName)
+                                        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                                        ""
+                                    else
+                                        let wsDir = dirOfPath wsPath
+                                        let ek = tomlKind wNodes entry
+                                        if ek = TOML_STRING then
+                                            let rel = tomlAsString wNodes wPool entry
+                                            let res = joinNormPath wsDir rel
+                                            if outInfo.Length >= 2 then
+                                                outInfo.[0] <- ""
+                                                outInfo.[1] <- String.concat2 "path:" res
+                                            res
+                                        elif ek = TOML_TABLE || ek = TOML_INLINE_TABLE then
+                                            // Resolve workspace dependency relative to workspace root (non-recursive: workspace=true cannot reference itself)
+                                            let wp = tomlTryGetPath wNodes wPool entry "path"
+                                            if wp >= 0 then
+                                                let rel = tomlAsString wNodes wPool wp
+                                                let cand = joinNormPath wsDir rel
+                                                let res = if strEndsWith cand ".fidproj" then cand else wsFindFidprojInDir cand
+                                                if outInfo.Length >= 2 then
+                                                    outInfo.[0] <- ""
+                                                    outInfo.[1] <- String.concat2 "path:" res
+                                                res
+                                            else
+                                                let wg = tomlTryGetPath wNodes wPool entry "git"
+                                                if wg >= 0 then
+                                                    let gUrl = tomlAsString wNodes wPool wg
+                                                    let wr = tomlTryGetPath wNodes wPool entry "rev"
+                                                    let wt = if wr >= 0 then wr else tomlTryGetPath wNodes wPool entry "tag"
+                                                    let gRev = if wt >= 0 then tomlAsString wNodes wPool wt else "HEAD"
+                                                    wsAcquireGitDep depName gUrl gRev wsDir outInfo st
+                                                else
+                                                    let wv = tomlTryGetPath wNodes wPool entry "version"
+                                                    if wv >= 0 then
+                                                        let verReq = tomlAsString wNodes wPool wv
+                                                        let wr2 = tomlTryGetPath wNodes wPool entry "registry"
+                                                        let regUrl = if wr2 >= 0 then tomlAsString wNodes wPool wr2 else ""
+                                                        wsAcquireRegistryDep depName verReq regUrl outInfo st
+                                                    else ""
+                                        else ""
+                else ""
+
+/// Hook called by `Pipeline.collectFidprojDag` when a `[dependencies]` inline/table entry does not carry `path`.
+let wsResolveExtendedDep (projPath: string) (baseDir: string) (depName: string) (tNodes: int array) (tPool: int array) (depNode: int) (st: int array) : string =
+    let dummy : string array = Array.zeroCreate 2
+    wsResolveDepTable projPath baseDir depName tNodes tPool depNode dummy st true
+
+// =========================================================================
+// 6. Workspace Member Loading & Topological Sorting
+// =========================================================================
+
+let rec wsTopoVisitMember (idx: int) (members: string array) (mCnt: int) (state: int array) (order: string array) (ordRef: int array) (st: int array) : unit =
+    require (idx >= 0 && idx < mCnt && mCnt <= members.Length && mCnt <= state.Length && mCnt <= order.Length && ordRef.Length >= 1)
+    if state.[idx] = 2 then ()
+    elif state.[idx] = 1 then
+        Console.ewriteln (String.concat2 "CCS8600 [ProjectDependencyCycle]: cyclic workspace member dependency: " members.[idx])
+        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+    else
+        state.[idx] <- 1
+        let projPath = members.[idx]
+        let pSt : int array = Array.zeroCreate 64
+        let proj = readFileBytes projPath pSt
+        if pSt.[ST_ERR_CNT] = 0 && pSt.[ST_SRC_LEN] > 0 then
+            let projLen = pSt.[ST_SRC_LEN]
+            stripBomAndShebang proj projLen
+            let tNodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+            let tPoolCap = if projLen * 2 + 256 > 4096 then projLen * 2 + 256 else 4096
+            let tPool : int array = Array.zeroCreate tPoolCap
+            let tMeta : int array = Array.zeroCreate 8
+            if tomlParseFidprojBytes proj projLen tNodes tPool tMeta = FD_OK then
+                let baseDir = dirOfPath projPath
+                let depsNode = tomlTryGetPath tNodes tPool tMeta.[4] "dependencies"
+                if depsNode >= 0 then
+                    let mutable dc = tomlFirstChild tNodes depsNode
+                    let mutable guard = 0
+                    let tmpInfo : string array = Array.zeroCreate 2
+                    while dc >= 0 && st.[ST_ERR_CNT] = 0 && guard < 256 do
+                        let dk = tomlKind tNodes dc
+                        let depFull =
+                            if dk = TOML_TABLE || dk = TOML_INLINE_TABLE then
+                                let key = tomlEntryKey tNodes tPool dc
+                                wsResolveDepTable projPath baseDir key tNodes tPool dc tmpInfo st true
+                            elif dk = TOML_STRING then
+                                joinNormPath baseDir (tomlAsString tNodes tPool dc)
+                            else ""
+                        if depFull.Length > 0 then
+                            let mIdx = findPathIdx members mCnt (normalizePath depFull)
+                            if mIdx >= 0 && mIdx < mCnt then
+                                wsTopoVisitMember mIdx members mCnt state order ordRef st
+                        dc <- tomlNextSibling tNodes dc
+                        guard <- guard + 1
+        state.[idx] <- 2
+        if ordRef.[0] < mCnt then
+            order.[ordRef.[0]] <- projPath
+            ordRef.[0] <- ordRef.[0] + 1
+
+let wsLoadWorkspaceMembers (wsManifestPath: string) (outMembers: string array) (outTestMembers: string array) (countsOut: int array) (st: int array) : bool =
+    require (countsOut.Length >= 2 && outMembers.Length >= WS_MAX_MEMBERS && outTestMembers.Length >= WS_MAX_MEMBERS)
+    countsOut.[0] <- 0
+    countsOut.[1] <- 0
+    let normWs = normalizePath wsManifestPath
+    let wsDir = dirOfPath normWs
+    let pSt : int array = Array.zeroCreate 64
+    let buf = readFileBytes normWs pSt
+    if pSt.[ST_ERR_CNT] <> 0 || pSt.[ST_SRC_LEN] <= 0 then
+        Console.ewriteln (String.concat2 "clef: failed to read workspace manifest: " normWs)
+        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+        false
+    else
+        let len = pSt.[ST_SRC_LEN]
+        stripBomAndShebang buf len
+        let tNodes : int array = Array.zeroCreate (4096 * TOML_NODE_STRIDE)
+        let tPoolCap = if len * 2 + 256 > 8192 then len * 2 + 256 else 8192
+        let tPool : int array = Array.zeroCreate tPoolCap
+        let tMeta : int array = Array.zeroCreate 8
+        if tomlParseFidprojBytes buf len tNodes tPool tMeta <> FD_OK then
+            Console.ewriteln (String.concat2 "CCS8601 [ManifestParseError]: invalid workspace TOML: " normWs)
+            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            false
+        else
+            let rootId = tMeta.[4]
+            let rawMembers : string array = Array.zeroCreate WS_MAX_MEMBERS
+            let mutable mCnt = 0
+            let memNode = tomlTryGetPath tNodes tPool rootId "workspace.members"
+            if memNode >= 0 && tomlKind tNodes memNode = TOML_ARRAY then
+                let mutable mc = tomlFirstChild tNodes memNode
+                let mutable guard = 0
+                while mc >= 0 && guard < WS_MAX_MEMBERS do
+                    if tomlKind tNodes mc = TOML_STRING then
+                        let rel = tomlAsString tNodes tPool mc
+                        if rel.Length > 0 then
+                            let cand = joinNormPath wsDir rel
+                            if strEndsWith cand ".fidproj" then
+                                if findPathIdx rawMembers mCnt cand < 0 && mCnt < WS_MAX_MEMBERS then
+                                    rawMembers.[mCnt] <- cand
+                                    mCnt <- mCnt + 1
+                            elif wsDirExists cand then
+                                let subProjs : string array = Array.zeroCreate 32
+                                let sc = wsListDirFidprojsShallow cand subProjs
+                                let mutable si = 0
+                                while si < sc do
+                                    let np = normalizePath subProjs.[si]
+                                    if findPathIdx rawMembers mCnt np < 0 && mCnt < WS_MAX_MEMBERS then
+                                        rawMembers.[mCnt] <- np
+                                        mCnt <- mCnt + 1
+                                    si <- si + 1
+                    mc <- tomlNextSibling tNodes mc
+                    guard <- guard + 1
+            // Topologically sort workspace members (dependencies before dependents)
+            let visitSt : int array = Array.zeroCreate WS_MAX_MEMBERS
+            let ordRef : int array = Array.zeroCreate 1
+            ordRef.[0] <- 0
+            if mCnt > 0 && mCnt <= WS_MAX_MEMBERS then
+                let mutable i = 0
+                while i < mCnt && st.[ST_ERR_CNT] = 0 do
+                    if visitSt.[i] = 0 then
+                        wsTopoVisitMember i rawMembers mCnt visitSt outMembers ordRef st
+                    i <- i + 1
+            countsOut.[0] <- ordRef.[0]
+            // Collect test_members (explicit if present, otherwise filter members for *Test* / *Integration*)
+            let mutable tCnt = 0
+            let tmNode = tomlTryGetPath tNodes tPool rootId "workspace.test_members"
+            if tmNode >= 0 && tomlKind tNodes tmNode = TOML_ARRAY then
+                let mutable tc = tomlFirstChild tNodes tmNode
+                let mutable guard = 0
+                while tc >= 0 && guard < WS_MAX_MEMBERS do
+                    if tomlKind tNodes tc = TOML_STRING then
+                        let rel = tomlAsString tNodes tPool tc
+                        if rel.Length > 0 then
+                            let cand = joinNormPath wsDir rel
+                            if findPathIdx outTestMembers tCnt cand < 0 && tCnt < WS_MAX_MEMBERS then
+                                outTestMembers.[tCnt] <- cand
+                                tCnt <- tCnt + 1
+                    tc <- tomlNextSibling tNodes tc
+                    guard <- guard + 1
+            else
+                let mutable mi = 0
+                while mi < ordRef.[0] do
+                    let mp = outMembers.[mi]
+                    let bn = basenameOfPath mp
+                    if (wsStrContainsInsensitive bn "test" || wsStrContainsInsensitive bn "integration") && tCnt < WS_MAX_MEMBERS then
+                        outTestMembers.[tCnt] <- mp
+                        tCnt <- tCnt + 1
+                    mi <- mi + 1
+            countsOut.[1] <- tCnt
+            st.[ST_ERR_CNT] = 0
+
+// =========================================================================
+// 7. Deterministic `clef.lock` (`version = 1`) Generation & Fail-Closed Verification
+// =========================================================================
+
+let rec wsCollectPkgClosure (projPathRaw: string) (lockDir: string) (pkgPaths: string array) (pkgNames: string array) (pkgVers: string array) (pkgSources: string array) (pkgRevs: string array) (pkgShas: string array) (cntRef: int array) (sourceOverride: string) (revOverride: string) (st: int array) : unit =
+    require (cntRef.Length >= 1 && pkgPaths.Length >= WS_MAX_PACKAGES && pkgNames.Length >= WS_MAX_PACKAGES && pkgVers.Length >= WS_MAX_PACKAGES && pkgSources.Length >= WS_MAX_PACKAGES && pkgRevs.Length >= WS_MAX_PACKAGES && pkgShas.Length >= WS_MAX_PACKAGES)
+    let normProj = normalizePath projPathRaw
+    let existIdx = findPathIdx pkgPaths cntRef.[0] normProj
+    if existIdx >= 0 then
+        // Preserve git source/rev provenance if discovered later via a git edge
+        if revOverride.Length > 0 && pkgRevs.[existIdx].Length = 0 then
+            pkgRevs.[existIdx] <- revOverride
+            pkgSources.[existIdx] <- sourceOverride
+    elif cntRef.[0] < WS_MAX_PACKAGES then
+        let idx = cntRef.[0]
+        let meta : string array = Array.zeroCreate 3
+        if not (wsReadPackageMeta normProj meta) then
+            Console.ewriteln (String.concat2 "clef restore: failed to read package manifest: " normProj)
+            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+        else
+            let sha = wsSha256PackageTree normProj
+            if sha.Length <> 64 then
+                Console.ewriteln (String.concat2 "clef restore: failed to compute SHA-256 for package: " normProj)
+                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            else
+                let srcTag =
+                    if sourceOverride.Length > 0 then sourceOverride
+                    else String.concat2 "path:" (wsRelPathFrom lockDir normProj)
+                pkgPaths.[idx] <- normProj
+                pkgNames.[idx] <- meta.[0]
+                pkgVers.[idx] <- meta.[1]
+                pkgSources.[idx] <- srcTag
+                pkgRevs.[idx] <- revOverride
+                pkgShas.[idx] <- sha
+                cntRef.[0] <- idx + 1
+                // Traverse `[dependencies]`
+                let pSt : int array = Array.zeroCreate 64
+                let proj = readFileBytes normProj pSt
+                if pSt.[ST_ERR_CNT] = 0 && pSt.[ST_SRC_LEN] > 0 then
+                    let projLen = pSt.[ST_SRC_LEN]
+                    stripBomAndShebang proj projLen
+                    let tNodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+                    let tPoolCap = if projLen * 2 + 256 > 4096 then projLen * 2 + 256 else 4096
+                    let tPool : int array = Array.zeroCreate tPoolCap
+                    let tMeta : int array = Array.zeroCreate 8
+                    if tomlParseFidprojBytes proj projLen tNodes tPool tMeta = FD_OK then
+                        let baseDir = dirOfPath normProj
+                        let depsNode = tomlTryGetPath tNodes tPool tMeta.[4] "dependencies"
+                        if depsNode >= 0 then
+                            let mutable dc = tomlFirstChild tNodes depsNode
+                            let mutable guard = 0
+                            let depInfo : string array = Array.zeroCreate 2
+                            while dc >= 0 && st.[ST_ERR_CNT] = 0 && guard < 256 do
+                                depInfo.[0] <- ""
+                                depInfo.[1] <- ""
+                                let dk = tomlKind tNodes dc
+                                let depFull =
+                                    if dk = TOML_TABLE || dk = TOML_INLINE_TABLE then
+                                        let key = tomlEntryKey tNodes tPool dc
+                                        wsResolveDepTable normProj baseDir key tNodes tPool dc depInfo st true
+                                    elif dk = TOML_STRING then
+                                        joinNormPath baseDir (tomlAsString tNodes tPool dc)
+                                    else ""
+                                if depFull.Length > 0 && st.[ST_ERR_CNT] = 0 then
+                                    let childSrc = if depInfo.[0].Length > 0 then depInfo.[1] else ""
+                                    wsCollectPkgClosure depFull lockDir pkgPaths pkgNames pkgVers pkgSources pkgRevs pkgShas cntRef childSrc depInfo.[0] st
+                                dc <- tomlNextSibling tNodes dc
+                                guard <- guard + 1
+
+let wsEmitTomlEscStr (out: int array) (pos: int array) (s: string) : unit =
+    require (pos.Length >= 1)
+    bufEmitOctet out pos 34
+    let bs = String.toBytes s
+    let mutable i = 0
+    while i < bs.Length do
+        invariant (0 <= i && i <= bs.Length)
+        decreases (bs.Length - i)
+        let b = bs.[i]
+        if b = 34 then bufEmitStr out pos "\\\""
+        elif b = 92 then bufEmitStr out pos "\\\\"
+        elif b = 10 then bufEmitStr out pos "\\n"
+        elif b = 13 then bufEmitStr out pos "\\r"
+        elif b = 9 then bufEmitStr out pos "\\t"
+        else bufEmitOctet out pos b
+        i <- i + 1
+    bufEmitOctet out pos 34
+
+let wsResolveRootPackages (targetPath: string) (lockPathOut: string array) (pkgPaths: string array) (pkgNames: string array) (pkgVers: string array) (pkgSources: string array) (pkgRevs: string array) (pkgShas: string array) (cntRef: int array) (st: int array) : bool =
+    require (lockPathOut.Length >= 1 && cntRef.Length >= 1 && pkgPaths.Length >= WS_MAX_PACKAGES && pkgNames.Length >= WS_MAX_PACKAGES && pkgVers.Length >= WS_MAX_PACKAGES && pkgSources.Length >= WS_MAX_PACKAGES && pkgRevs.Length >= WS_MAX_PACKAGES && pkgShas.Length >= WS_MAX_PACKAGES)
+    cntRef.[0] <- 0
+    if wsIsWorkspaceManifest targetPath then
+        let lockDir = wsDirOfFile targetPath
+        lockPathOut.[0] <- joinNormPath lockDir "clef.lock"
+        let members : string array = Array.zeroCreate WS_MAX_MEMBERS
+        let testMembers : string array = Array.zeroCreate WS_MAX_MEMBERS
+        let mCounts : int array = Array.zeroCreate 2
+        if not (wsLoadWorkspaceMembers targetPath members testMembers mCounts st) then false
+        else
+            let mutable i = 0
+            while i < mCounts.[0] && st.[ST_ERR_CNT] = 0 do
+                wsCollectPkgClosure members.[i] lockDir pkgPaths pkgNames pkgVers pkgSources pkgRevs pkgShas cntRef "" "" st
+                i <- i + 1
+            st.[ST_ERR_CNT] = 0
+    else
+        let encWs = wsFindEnclosingWorkspace targetPath
+        let lockDir = if encWs.Length > 0 then wsDirOfFile encWs else wsDirOfFile targetPath
+        lockPathOut.[0] <- joinNormPath lockDir "clef.lock"
+        wsCollectPkgClosure targetPath lockDir pkgPaths pkgNames pkgVers pkgSources pkgRevs pkgShas cntRef "" "" st
+        st.[ST_ERR_CNT] = 0
+
+let wsSortPackageIndices (pkgNames: string array) (pkgPaths: string array) (cnt: int) (order: int array) : unit =
+    require (cnt >= 0 && cnt <= pkgNames.Length && cnt <= pkgPaths.Length && cnt <= order.Length)
+    let mutable i = 0
+    while i < cnt do
+        invariant (0 <= i && i <= cnt)
+        decreases (cnt - i)
+        order.[i] <- i
+        i <- i + 1
+    if cnt > 1 then
+        let mutable k = 1
+        while k < cnt do
+            invariant (1 <= k && k <= cnt)
+            decreases (cnt - k)
+            let cur = order.[k]
+            let curName = pkgNames.[cur]
+            let curPath = pkgPaths.[cur]
+            let mutable j = k - 1
+            let mutable keep = true
+            while j >= 0 && keep do
+                let prev = order.[j]
+                let gt =
+                    if pkgNames.[prev] = curName then strGt pkgPaths.[prev] curPath
+                    else strGt pkgNames.[prev] curName
+                if gt then
+                    order.[j + 1] <- prev
+                    j <- j - 1
+                else
+                    keep <- false
+            order.[j + 1] <- cur
+            k <- k + 1
+
+/// Generate deterministic `clef.lock` (`version = 1` TOML) for a project or workspace.
+let wsWriteLock (targetPath: string) (st: int array) : int =
+    let lockOut : string array = Array.zeroCreate 1
+    let pkgPaths : string array = Array.zeroCreate WS_MAX_PACKAGES
+    let pkgNames : string array = Array.zeroCreate WS_MAX_PACKAGES
+    let pkgVers : string array = Array.zeroCreate WS_MAX_PACKAGES
+    let pkgSources : string array = Array.zeroCreate WS_MAX_PACKAGES
+    let pkgRevs : string array = Array.zeroCreate WS_MAX_PACKAGES
+    let pkgShas : string array = Array.zeroCreate WS_MAX_PACKAGES
+    let cntRef : int array = Array.zeroCreate 1
+    if not (wsResolveRootPackages targetPath lockOut pkgPaths pkgNames pkgVers pkgSources pkgRevs pkgShas cntRef st) then 1
+    else
+        let cnt = cntRef.[0]
+        let order : int array = Array.zeroCreate WS_MAX_PACKAGES
+        wsSortPackageIndices pkgNames pkgPaths cnt order
+        let out : int array = Array.zeroCreate (cnt * 512 + 4096)
+        let pos : int array = Array.zeroCreate 1
+        bufEmitStr out pos "# Deterministic Clef lockfile (Pure-Clef, FIPS 180-4 SHA-256)\nversion = 1\n"
+        let mutable i = 0
+        while i < cnt do
+            let idx = order.[i]
+            bufEmitStr out pos "\n[[package]]\nname = "
+            wsEmitTomlEscStr out pos pkgNames.[idx]
+            bufEmitStr out pos "\nversion = "
+            wsEmitTomlEscStr out pos pkgVers.[idx]
+            bufEmitStr out pos "\nsource = "
+            wsEmitTomlEscStr out pos pkgSources.[idx]
+            if pkgRevs.[idx].Length > 0 then
+                bufEmitStr out pos "\nrev = "
+                wsEmitTomlEscStr out pos pkgRevs.[idx]
+            bufEmitStr out pos "\nsha256 = "
+            wsEmitTomlEscStr out pos pkgShas.[idx]
+            bufEmitStr out pos "\n"
+            i <- i + 1
+        if writeFileBytes lockOut.[0] out pos.[0] <> 0 then
+            Console.ewriteln (String.concat2 "clef restore: failed to write lockfile: " lockOut.[0])
+            1
+        else
+            Console.writeln (String.concat2 "restore: wrote " (String.concat2 lockOut.[0] (String.concat2 " (" (String.concat2 (Format.int cnt) " packages)"))))
+            0
+
+/// Fail-closed verification of `clef.lock` (`CCS8602 [LockfileMismatch]`) on `--locked` / `clef restore --frozen`.
+let wsVerifyLock (targetPath: string) (st: int array) : int =
+    let lockOut : string array = Array.zeroCreate 1
+    let pkgPaths : string array = Array.zeroCreate WS_MAX_PACKAGES
+    let pkgNames : string array = Array.zeroCreate WS_MAX_PACKAGES
+    let pkgVers : string array = Array.zeroCreate WS_MAX_PACKAGES
+    let pkgSources : string array = Array.zeroCreate WS_MAX_PACKAGES
+    let pkgRevs : string array = Array.zeroCreate WS_MAX_PACKAGES
+    let pkgShas : string array = Array.zeroCreate WS_MAX_PACKAGES
+    let cntRef : int array = Array.zeroCreate 1
+    if not (wsResolveRootPackages targetPath lockOut pkgPaths pkgNames pkgVers pkgSources pkgRevs pkgShas cntRef st) then 1
+    else
+        let lockPath = lockOut.[0]
+        let lSt : int array = Array.zeroCreate 64
+        let lBuf = readFileBytes lockPath lSt
+        if lSt.[ST_ERR_CNT] <> 0 || lSt.[ST_SRC_LEN] <= 0 then
+            Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: missing or unreadable clef.lock: " lockPath)
+            1
+        else
+            let lLen = lSt.[ST_SRC_LEN]
+            stripBomAndShebang lBuf lLen
+            let tNodes : int array = Array.zeroCreate (8192 * TOML_NODE_STRIDE)
+            let tPoolCap = if lLen * 2 + 256 > 16384 then lLen * 2 + 256 else 16384
+            let tPool : int array = Array.zeroCreate tPoolCap
+            let tMeta : int array = Array.zeroCreate 8
+            if tomlParseBytes lBuf lLen tNodes tPool tMeta <> FD_OK then
+                Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: malformed clef.lock TOML: " lockPath)
+                1
+            else
+                let rootId = tMeta.[4]
+                let vNode = tomlTryGetPath tNodes tPool rootId "version"
+                if vNode < 0 || tomlAsInt tNodes vNode <> 1 then
+                    Console.ewriteln "CCS8602 [LockfileMismatch]: unsupported clef.lock version (expected version = 1)"
+                    1
+                else
+                    let arrNode = tomlTryGetPath tNodes tPool rootId "package"
+                    if arrNode < 0 || tomlKind tNodes arrNode <> TOML_ARRAY then
+                        Console.ewriteln "CCS8602 [LockfileMismatch]: clef.lock missing [[package]] entries"
+                        1
+                    else
+                        let lNames : string array = Array.zeroCreate WS_MAX_PACKAGES
+                        let lSources : string array = Array.zeroCreate WS_MAX_PACKAGES
+                        let lRevs : string array = Array.zeroCreate WS_MAX_PACKAGES
+                        let lShas : string array = Array.zeroCreate WS_MAX_PACKAGES
+                        let mutable lCnt = 0
+                        let mutable elem = tomlFirstChild tNodes arrNode
+                        let mutable guard = 0
+                        while elem >= 0 && guard < WS_MAX_PACKAGES do
+                            let nn = tomlTryGetPath tNodes tPool elem "name"
+                            let sn = tomlTryGetPath tNodes tPool elem "source"
+                            let rn = tomlTryGetPath tNodes tPool elem "rev"
+                            let hn = tomlTryGetPath tNodes tPool elem "sha256"
+                            lNames.[lCnt] <- if nn >= 0 then tomlAsString tNodes tPool nn else ""
+                            lSources.[lCnt] <- if sn >= 0 then tomlAsString tNodes tPool sn else ""
+                            lRevs.[lCnt] <- if rn >= 0 then tomlAsString tNodes tPool rn else ""
+                            lShas.[lCnt] <- if hn >= 0 then tomlAsString tNodes tPool hn else ""
+                            lCnt <- lCnt + 1
+                            elem <- tomlNextSibling tNodes elem
+                            guard <- guard + 1
+                        let actualCnt = cntRef.[0]
+                        let mutable mismatches = 0
+                        let mutable i = 0
+                        while i < actualCnt do
+                            let nm = pkgNames.[i]
+                            let li = findPathIdx lNames lCnt nm
+                            if li < 0 then
+                                Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: package missing from clef.lock: " nm)
+                                mismatches <- mismatches + 1
+                            else
+                                if lShas.[li] <> pkgShas.[i] then
+                                    Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: sha256 mismatch for package '" (String.concat2 nm (String.concat2 "' (locked=" (String.concat2 lShas.[li] (String.concat2 ", actual=" (String.concat2 pkgShas.[i] ")"))))))
+                                    mismatches <- mismatches + 1
+                                if (lRevs.[li].Length > 0 || pkgRevs.[i].Length > 0) && lRevs.[li] <> pkgRevs.[i] then
+                                    Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: git rev mismatch for package '" (String.concat2 nm (String.concat2 "' (locked=" (String.concat2 lRevs.[li] (String.concat2 ", actual=" (String.concat2 pkgRevs.[i] ")"))))))
+                                    mismatches <- mismatches + 1
+                                if lSources.[li] <> pkgSources.[i] then
+                                    Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: source mismatch for package '" (String.concat2 nm (String.concat2 "' (locked=" (String.concat2 lSources.[li] (String.concat2 ", actual=" (String.concat2 pkgSources.[i] ")"))))))
+                                    mismatches <- mismatches + 1
+                            i <- i + 1
+                        if lCnt <> actualCnt && mismatches = 0 then
+                            Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: locked package count mismatch (locked=" (String.concat2 (Format.int lCnt) (String.concat2 ", actual=" (String.concat2 (Format.int actualCnt) ")"))))
+                            mismatches <- mismatches + 1
+                        if mismatches > 0 then 1 else 0
+
+// =========================================================================
+// 8. Local `.clef/cache/v1/` Cleaner & Target Auto-Discovery
+// =========================================================================
+
+let wsCleanSingleCacheDir (cacheDir: string) : int =
+    let mutable removed = 0
+    if wsDirExists cacheDir then
+        if isWindowsHost () then
+            let fd : int array = Array.zeroCreate 320
+            let wdir = wsToWinSep cacheDir
+            let pat = if strEndsWith wdir "\\" then String.concat2 wdir "*" else String.concat2 wdir "\\*"
+            let h = w_find_first_file pat fd
+            if h <> -1 then
+                let mutable more = true
+                while more do
+                    let attrs = winReadU32LE fd 0
+                    let mutable nl = 0
+                    while nl < 260 && fd.[44 + nl] <> 0 do nl <- nl + 1
+                    let name = sliceStr fd 44 nl
+                    if name.Length > 0 && name <> "." && name <> ".." && (attrs &&& 16) = 0 then
+                        let fp = joinNormPath cacheDir name
+                        if c_unlink fp = 0 then removed <- removed + 1
+                    more <- w_find_next_file h fd <> 0
+                let _ = w_find_close h
+                ()
+            // Remove the now-empty `.clef/cache/v1` directory cleanly (strict suffix guard!)
+            let normC = normalizePath cacheDir
+            if strEndsWith normC ".clef/cache/v1" then
+                let cmdExe = findWinToolInPath "cmd.exe"
+                let effCmd = if cmdExe.Length > 0 then cmdExe else "C:\\Windows\\System32\\cmd.exe"
+                let rArgs : string array = Array.zeroCreate 6
+                rArgs.[0] <- effCmd
+                rArgs.[1] <- "/c"
+                rArgs.[2] <- "rmdir"
+                rArgs.[3] <- "/s"
+                rArgs.[4] <- "/q"
+                rArgs.[5] <- wdir
+                let _ = runExecWin effCmd rArgs "" "" true
+                ()
+        else
+            let normC = normalizePath cacheDir
+            if strEndsWith normC ".clef/cache/v1" then
+                let args : string array = Array.zeroCreate 3
+                args.[0] <- "rm"
+                args.[1] <- "-rf"
+                args.[2] <- normC
+                let rc = runExec "rm" args "" "" true
+                if rc = 0 then removed <- removed + 1
+    removed
+
+/// Resolve a CLI `[path]` argument into an explicit workspace manifest or `.fidproj` path.
+/// Returns `""` if nothing found.
+let wsResolveCliTarget (rawPath: string) : string =
+    let p = if rawPath.Length = 0 then "." else rawPath
+    if strEndsWith p ".fidproj" || basenameOfPath p = "clef.workspace.toml" then
+        if wsFileExists p then normalizePath p else ""
+    elif wsDirExists p then
+        let wsToml = if p = "." then "clef.workspace.toml" else joinNormPath p "clef.workspace.toml"
+        if wsFileExists wsToml then normalizePath wsToml
+        else
+            let fp1 = wsFindFidprojInDir p
+            if fp1.Length > 0 then normalizePath fp1
+            else
+                let srcDir = if p = "." then "src" else joinNormPath p "src"
+                let fp2 = wsFindFidprojInDir srcDir
+                if fp2.Length > 0 then normalizePath fp2 else ""
+    elif wsFileExists p then
+        normalizePath p
+    else ""

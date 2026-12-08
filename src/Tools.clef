@@ -9,6 +9,7 @@ open ClefCompiler.ContractChecker
 open ClefCompiler.Analysis
 open ClefCompiler.Platform
 open ClefCompiler.Pipeline
+open ClefCompiler.Workspace
 
 // =========================================================================
 // 11. Pure-Clef Farscape Overlay -> .clef Binding Emitter (`clef farscape`)
@@ -515,4 +516,179 @@ let cmdBarewire () : int =
     else
         Console.ewriteln (String.concat2 "barewire: FAIL count=" (Format.int fails))
         1
+
+// =========================================================================
+// 14. Pure-Clef Package Lifecycle Scaffolding, Lockfile & Cache Commands
+//     (`clef new`, `clef init`, `clef restore`, `clef cache clean`)
+// =========================================================================
+
+let writeTextFile (path: string) (content: string) : int =
+    let bs = String.toBytes content
+    writeFileBytes path bs bs.Length
+
+let scaffoldProject (targetDir: string) (pkgName: string) (isLib: bool) : int =
+    let safeDir = if targetDir.Length = 0 then "." else normalizePath targetDir
+    let effDir = if safeDir.Length = 0 then "." else safeDir
+    let srcDir = if effDir = "." then "src" else joinNormPath effDir "src"
+    if effDir <> "." then ensureDirRecursive effDir
+    ensureDirRecursive srcDir
+    let fidName = String.concat2 pkgName ".fidproj"
+    let fidPath = if effDir = "." then fidName else joinNormPath effDir fidName
+    let modName = wsSanitizeIdent pkgName true
+    let out : int array = Array.zeroCreate 4096
+    let pos : int array = Array.zeroCreate 1
+    bufEmitStr out pos "[package]\nname = \""
+    bufEmitStr out pos pkgName
+    bufEmitStr out pos "\"\nversion = \"0.1.0\"\n\n[compilation]\ntarget = \""
+    bufEmitStr out pos (if isLib then "library" else "executable")
+    bufEmitStr out pos "\"\n\n[platform]\nword_size = 64\n\n[build]\noutput_kind = \""
+    bufEmitStr out pos (if isLib then "library" else "executable")
+    bufEmitStr out pos "\"\nsources = [\n    \""
+    bufEmitStr out pos (if isLib then "src/Lib.clef" else "src/Main.clef")
+    bufEmitStr out pos "\"\n]\n"
+    if writeFileBytes fidPath out pos.[0] <> 0 then
+        Console.ewriteln (String.concat2 "clef: failed to write manifest: " fidPath)
+        1
+    else
+        let srcPath = joinNormPath srcDir (if isLib then "Lib.clef" else "Main.clef")
+        pos.[0] <- 0
+        bufEmitStr out pos "module "
+        bufEmitStr out pos modName
+        if isLib then
+            bufEmitStr out pos "\n\nlet add (a: int) (b: int) : int =\n    require (a >= -1000000000 && a <= 1000000000 && b >= -1000000000 && b <= 1000000000)\n    ensure fun r -> r = a + b\n    a + b\n"
+        else
+            bufEmitStr out pos "\n\n[<EntryPoint>]\nlet main (_: string array) : int =\n    Console.writeln \"Hello from "
+            bufEmitStr out pos pkgName
+            bufEmitStr out pos "!\"\n    0\n"
+        if writeFileBytes srcPath out pos.[0] <> 0 then
+            Console.ewriteln (String.concat2 "clef: failed to write starter source: " srcPath)
+            1
+        else
+            Console.writeln (String.concat2 (if isLib then "created library: " else "created binary: ") fidPath)
+            0
+
+let cmdNew (argv: string array) (startIdx: int) : int =
+    let mutable isLib = false
+    let mutable rawTarget = ""
+    let mutable i = startIdx
+    while i < argv.Length do
+        let a = argv.[i]
+        if a = "--lib" then
+            isLib <- true
+            i <- i + 1
+        elif a = "--bin" then
+            isLib <- false
+            i <- i + 1
+        elif rawTarget.Length = 0 && not (strStartsWith a "-") then
+            rawTarget <- a
+            i <- i + 1
+        else
+            i <- i + 1
+    if rawTarget.Length = 0 then
+        Console.ewriteln "usage: clef new [--lib|--bin] <name>"
+        2
+    else
+        let normDir = wsStripTrailingSep (normalizePath rawTarget)
+        let pkgName = basenameOfPath normDir
+        if pkgName.Length = 0 || pkgName = "." || pkgName = ".." then
+            Console.ewriteln "clef new: invalid package name"
+            2
+        else
+            scaffoldProject normDir pkgName isLib
+
+let cmdInit (argv: string array) (startIdx: int) : int =
+    let mutable isLib = false
+    let mutable dirArg = "."
+    let mutable nameOverride = ""
+    let mutable i = startIdx
+    while i < argv.Length do
+        let a = argv.[i]
+        if a = "--lib" then
+            isLib <- true
+            i <- i + 1
+        elif a = "--bin" then
+            isLib <- false
+            i <- i + 1
+        elif a = "--name" && i + 1 < argv.Length then
+            nameOverride <- argv.[i + 1]
+            i <- i + 2
+        elif dirArg = "." && not (strStartsWith a "-") then
+            dirArg <- a
+            i <- i + 1
+        else
+            i <- i + 1
+    let pkgName =
+        if nameOverride.Length > 0 then nameOverride
+        elif dirArg <> "." then
+            let bn = basenameOfPath (wsStripTrailingSep (normalizePath dirArg))
+            if bn.Length > 0 && bn <> "." && bn <> ".." then bn
+            elif isLib then "Lib" else "App"
+        elif isLib then "Lib"
+        else "App"
+    scaffoldProject dirArg pkgName isLib
+
+let cmdRestore (argv: string array) (startIdx: int) : int =
+    let mutable rawPath = ""
+    let mutable frozen = false
+    let mutable i = startIdx
+    while i < argv.Length do
+        let a = argv.[i]
+        if a = "--frozen" || a = "--locked" then
+            frozen <- true
+            i <- i + 1
+        elif rawPath.Length = 0 && not (strStartsWith a "-") then
+            rawPath <- a
+            i <- i + 1
+        else
+            i <- i + 1
+    let target = wsResolveCliTarget rawPath
+    if target.Length = 0 then
+        Console.ewriteln "clef restore: no .fidproj or clef.workspace.toml found"
+        1
+    else
+        let st : int array = Array.zeroCreate 64
+        if frozen then
+            let rc = wsVerifyLock target st
+            if rc = 0 then
+                Console.writeln "restore --frozen: OK (clef.lock verified)"
+            rc
+        else
+            wsWriteLock target st
+
+let cmdCache (argv: string array) (startIdx: int) : int =
+    if startIdx >= argv.Length || argv.[startIdx] <> "clean" then
+        Console.ewriteln "usage: clef cache clean [path]"
+        2
+    else
+        let rawPath = if startIdx + 1 < argv.Length then argv.[startIdx + 1] else "."
+        let effPath = if rawPath.Length = 0 then "." else rawPath
+        let mutable totalRemoved = 0
+        let target = wsResolveCliTarget effPath
+        if target.Length > 0 && wsIsWorkspaceManifest target then
+            let wsDir = wsDirOfFile target
+            let wsCache = if wsDir = "." then ".clef/cache/v1" else joinNormPath wsDir ".clef/cache/v1"
+            totalRemoved <- totalRemoved + wsCleanSingleCacheDir wsCache
+            let members : string array = Array.zeroCreate WS_MAX_MEMBERS
+            let testMembers : string array = Array.zeroCreate WS_MAX_MEMBERS
+            let mCounts : int array = Array.zeroCreate 2
+            let st : int array = Array.zeroCreate 64
+            if wsLoadWorkspaceMembers target members testMembers mCounts st then
+                let mutable mi = 0
+                while mi < mCounts.[0] do
+                    let md = wsDirOfFile members.[mi]
+                    let mc = if md = "." then ".clef/cache/v1" else joinNormPath md ".clef/cache/v1"
+                    totalRemoved <- totalRemoved + wsCleanSingleCacheDir mc
+                    mi <- mi + 1
+        else
+            let baseDir =
+                if strEndsWith effPath ".fidproj" || basenameOfPath effPath = "clef.workspace.toml" then
+                    wsDirOfFile effPath
+                elif effPath = "." then "."
+                else wsStripTrailingSep (normalizePath effPath)
+            let c1 = if baseDir = "." then ".clef/cache/v1" else joinNormPath baseDir ".clef/cache/v1"
+            totalRemoved <- totalRemoved + wsCleanSingleCacheDir c1
+            let srcCache = if baseDir = "." then "src/.clef/cache/v1" else joinNormPath baseDir "src/.clef/cache/v1"
+            totalRemoved <- totalRemoved + wsCleanSingleCacheDir srcCache
+        Console.writeln (String.concat2 "cache clean: removed " (String.concat2 (Format.int totalRemoved) " artifact(s)"))
+        0
 

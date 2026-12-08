@@ -1,0 +1,435 @@
+module ClefCompiler.ClefPakCli
+
+open ClefCompiler.Core
+open ClefCompiler.Dossier
+open ClefCompiler.Platform
+open ClefCompiler.Pipeline
+open ClefCompiler.Workspace
+open Fidelity.Data.SpanScanner
+open Fidelity.Data.Toml
+open Fidelity.Data.Json
+open ClefPak.Core.Sha256
+open ClefPak.Core.SemVer
+open ClefPak.Core.Archive
+open ClefPak.Core.Admission
+
+// =========================================================================
+// Pure-Clef ClefPak CLI Commands (`clef pack`, `clef publish`, `clef search`, `clef add`)
+// Zero .NET, zero external scripts — shares `ClefPak.Core` directly with `ClefPak.Worker`.
+// =========================================================================
+
+let cpakCliSortStrings (arr: string array) (cnt: int) : unit =
+    require (cnt >= 0 && cnt <= arr.Length)
+    if cnt > 1 then
+        let mutable i = 1
+        while i < cnt do
+            let cur = arr.[i]
+            let mutable j = i - 1
+            let mutable keep = true
+            while j >= 0 && keep do
+                if strGt arr.[j] cur then
+                    arr.[j + 1] <- arr.[j]
+                    j <- j - 1
+                else keep <- false
+            arr.[j + 1] <- cur
+            i <- i + 1
+
+/// Collect `.fidproj` + `[build] sources` relative paths (sorted), run `clef compile --check-only --emit-dossier`
+/// and `clef doc --emit-json --llms`, build deterministic `CPAK1` archive in `archOut`, and return `(archLen, pkgName, pkgVer, sha256, dossierStr, docsStr, llmsStr, ok)`.
+let cpakCliPackProject (projPath: string) (archOut: int array) (metaOut: string array) : int =
+    require (metaOut.Length >= 6)
+    let normProj = normalizePath projPath
+    let projDir = wsDirOfFile normProj
+    let meta : string array = Array.zeroCreate 3
+    if not (wsReadPackageMeta normProj meta) then
+        Console.ewriteln (String.concat2 "clef pack: failed to read package metadata from " normProj)
+        -1
+    else
+        let pkgName = meta.[0]
+        let pkgVer = meta.[1]
+        if not (cpakIsValidPkgName pkgName) then
+            Console.ewriteln (String.concat2 "clef pack: invalid package name: " pkgName)
+            -1
+        else
+            match cpakParseVersion pkgVer with
+            | Error e ->
+                Console.ewriteln (String.concat2 "clef pack: " e)
+                -1
+            | Ok _ ->
+                let selfExe = readArgv0 ()
+                let tmpPre = getTempPrefix "clef_pack"
+                let dossPath = String.concat2 tmpPre "_dossier.json"
+                let docPath = String.concat2 tmpPre "_doc.json"
+                let llmsPath = String.concat2 tmpPre "_llms.txt"
+                // 1. Run Composer ProofKernel admission gate (`clef compile --check-only --emit-dossier`)
+                let cArgs : string array = Array.zeroCreate 7
+                cArgs.[0] <- selfExe; cArgs.[1] <- "compile"; cArgs.[2] <- normProj; cArgs.[3] <- "--check-only"; cArgs.[4] <- "--emit-dossier"; cArgs.[5] <- dossPath; cArgs.[6] <- "--no-cache"
+                let crc = runExec selfExe cArgs "" "" false
+                if crc <> 0 then
+                    let _ = c_unlink dossPath
+                    Console.ewriteln "clef pack: package failed compile/ProofKernel verification (refusing to pack fail-closed)"
+                    -1
+                else
+                    let dSt : int array = Array.zeroCreate 64
+                    let dBuf = readFileBytes dossPath dSt
+                    let dossStr = if dSt.[ST_ERR_CNT] = 0 && dSt.[ST_SRC_LEN] > 0 then bufToString dBuf dSt.[ST_SRC_LEN] else ""
+                    let _ = c_unlink dossPath
+                    match cpakVerifyDossier dossStr with
+                    | Error reason ->
+                        Console.ewriteln (String.concat2 "clef pack: dossier admission failed: " reason)
+                        -1
+                    | Ok verdict ->
+                        // 2. Generate `clef.doc.v1` + `llms.txt`
+                        let dArgs : string array = Array.zeroCreate 7
+                        dArgs.[0] <- selfExe; dArgs.[1] <- "doc"; dArgs.[2] <- normProj; dArgs.[3] <- "--emit-json"; dArgs.[4] <- docPath; dArgs.[5] <- "--llms"; dArgs.[6] <- llmsPath
+                        let _ = runExec selfExe dArgs "" "" true
+                        let djSt : int array = Array.zeroCreate 64
+                        let djBuf = readFileBytes docPath djSt
+                        let docsStr = if djSt.[ST_ERR_CNT] = 0 && djSt.[ST_SRC_LEN] > 0 then bufToString djBuf djSt.[ST_SRC_LEN] else "{\"schema\":\"clef.doc.v1\",\"modules\":[]}"
+                        let lSt : int array = Array.zeroCreate 64
+                        let lBuf = readFileBytes llmsPath lSt
+                        let llmsStr = if lSt.[ST_ERR_CNT] = 0 && lSt.[ST_SRC_LEN] > 0 then bufToString lBuf lSt.[ST_SRC_LEN] else ""
+                        let _ = c_unlink docPath
+                        let _ = c_unlink llmsPath
+                        // 3. Collect `.fidproj` + `[build] sources` relative paths
+                        let pSt : int array = Array.zeroCreate 64
+                        let pBuf = readFileBytes normProj pSt
+                        let pLen = pSt.[ST_SRC_LEN]
+                        stripBomAndShebang pBuf pLen
+                        let tNodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+                        let tPoolCap = if pLen * 2 + 256 > 4096 then pLen * 2 + 256 else 4096
+                        let tPool : int array = Array.zeroCreate tPoolCap
+                        let tMeta : int array = Array.zeroCreate 8
+                        if tomlParseFidprojBytes pBuf pLen tNodes tPool tMeta <> FD_OK then
+                            Console.ewriteln "clef pack: malformed .fidproj TOML"
+                            -1
+                        else
+                            let relFiles : string array = Array.zeroCreate 256
+                            let mutable fCnt = 0
+                            relFiles.[fCnt] <- basenameOfPath normProj
+                            fCnt <- fCnt + 1
+                            let srcNode = tomlTryGetPath tNodes tPool tMeta.[4] "build.sources"
+                            if srcNode >= 0 && tomlKind tNodes srcNode = TOML_ARRAY then
+                                let mutable sc = tomlFirstChild tNodes srcNode
+                                let mutable guard = 0
+                                while sc >= 0 && guard < 250 && fCnt < 250 do
+                                    if tomlKind tNodes sc = TOML_STRING then
+                                        let rel = normalizePath (tomlAsString tNodes tPool sc)
+                                        if rel.Length > 0 && cpakIsSafeRelPath rel then
+                                            relFiles.[fCnt] <- rel
+                                            fCnt <- fCnt + 1
+                                    sc <- tomlNextSibling tNodes sc
+                                    guard <- guard + 1
+                            if fCnt >= 0 && fCnt <= relFiles.Length then
+                                cpakCliSortStrings relFiles fCnt
+                            // Add 3 provenance artifacts (`clef.dossier.v1.json`, `clef.doc.v1.json`, `llms.txt`)
+                            let totalFiles = fCnt + 3
+                            let pos : int array = Array.zeroCreate 1
+                            if not (cpakArchiveEmitHeader archOut pos pkgName pkgVer totalFiles) then -1
+                            else
+                                let mutable ok = true
+                                let mutable fi = 0
+                                while fi < fCnt && ok do
+                                    let rel = relFiles.[fi]
+                                    let fullP = if projDir = "." then rel else joinNormPath projDir rel
+                                    let fst : int array = Array.zeroCreate 64
+                                    let fb = readFileBytes fullP fst
+                                    if fst.[ST_ERR_CNT] <> 0 then
+                                        Console.ewriteln (String.concat2 "clef pack: failed to read source file: " fullP)
+                                        ok <- false
+                                    else
+                                        ok <- cpakArchiveEmitEntry archOut pos rel fb fst.[ST_SRC_LEN]
+                                    fi <- fi + 1
+                                if ok then
+                                    let db = String.toBytes dossStr
+                                    let jb = String.toBytes docsStr
+                                    let lb = String.toBytes llmsStr
+                                    ok <- cpakArchiveEmitEntry archOut pos "clef.dossier.v1.json" db db.Length &&
+                                          cpakArchiveEmitEntry archOut pos "clef.doc.v1.json" jb jb.Length &&
+                                          cpakArchiveEmitEntry archOut pos "llms.txt" lb lb.Length
+                                if not ok then
+                                    Console.ewriteln "clef pack: archive encoding failed (buffer capacity or unsafe path)"
+                                    -1
+                                else
+                                    cpakArchiveEmitTrailer archOut pos
+                                    let archLen = pos.[0]
+                                    let sha = cpakSha256Hex archOut archLen
+                                    match cpakVerifyPublishBundle pkgName pkgVer archOut archLen sha dossStr with
+                                    | Error err ->
+                                        Console.ewriteln (String.concat2 "clef pack: self-verification failed: " err)
+                                        -1
+                                    | Ok _ ->
+                                        metaOut.[0] <- pkgName
+                                        metaOut.[1] <- pkgVer
+                                        metaOut.[2] <- sha
+                                        metaOut.[3] <- dossStr
+                                        metaOut.[4] <- docsStr
+                                        metaOut.[5] <- llmsStr
+                                        archLen
+
+let cmdPack (argv: string array) (startIdx: int) : int =
+    let mutable rawPath = ""
+    let mutable outFile = ""
+    let mutable i = startIdx
+    while i < argv.Length do
+        let a = argv.[i]
+        if a = "-o" && i + 1 < argv.Length then
+            outFile <- argv.[i + 1]
+            i <- i + 2
+        elif rawPath.Length = 0 && not (strStartsWith a "-") then
+            rawPath <- a
+            i <- i + 1
+        else i <- i + 1
+    let target = wsResolveCliTarget rawPath
+    if target.Length = 0 || not (strEndsWith target ".fidproj") then
+        Console.ewriteln "clef pack: no .fidproj package found"
+        1
+    else
+        let archBuf : int array = Array.zeroCreate 2097152
+        let metaOut : string array = Array.zeroCreate 6
+        let archLen = cpakCliPackProject target archBuf metaOut
+        if archLen <= 0 then 1
+        else
+            let pkgName = metaOut.[0]
+            let pkgVer = metaOut.[1]
+            let sha = metaOut.[2]
+            let dest =
+                if outFile.Length > 0 then outFile
+                else String.concat2 pkgName (String.concat2 "-" (String.concat2 pkgVer ".cpak"))
+            if writeFileBytes dest archBuf archLen <> 0 then
+                Console.ewriteln (String.concat2 "clef pack: failed to write " dest)
+                1
+            else
+                Console.writeln (String.concat2 "packed: " (String.concat2 dest (String.concat2 " (sha256=" (String.concat2 sha (String.concat2 ", bytes=" (String.concat2 (Format.int archLen) ", verdict=admitted)"))))))
+                0
+
+let cmdPublish (argv: string array) (startIdx: int) : int =
+    let mutable rawPath = ""
+    let mutable regUrlRaw = ""
+    let mutable token = ""
+    let mutable i = startIdx
+    while i < argv.Length do
+        let a = argv.[i]
+        if a = "--registry" && i + 1 < argv.Length then
+            regUrlRaw <- argv.[i + 1]
+            i <- i + 2
+        elif a = "--token" && i + 1 < argv.Length then
+            token <- argv.[i + 1]
+            i <- i + 2
+        elif rawPath.Length = 0 && not (strStartsWith a "-") then
+            rawPath <- a
+            i <- i + 1
+        else i <- i + 1
+    let regUrl = wsTrimTrailingSlash (if regUrlRaw.Length > 0 then regUrlRaw else wsDefaultRegistryUrl ())
+    let target = wsResolveCliTarget rawPath
+    if target.Length = 0 || not (strEndsWith target ".fidproj") then
+        Console.ewriteln "clef publish: no .fidproj package found"
+        1
+    else
+        let archBuf : int array = Array.zeroCreate 2097152
+        let metaOut : string array = Array.zeroCreate 6
+        let archLen = cpakCliPackProject target archBuf metaOut
+        if archLen <= 0 then 1
+        else
+            let pkgName = metaOut.[0]
+            let pkgVer = metaOut.[1]
+            let sha = metaOut.[2]
+            let dossStr = metaOut.[3]
+            let docsStr = metaOut.[4]
+            let llmsStr = metaOut.[5]
+            // Build JSON publish envelope using UTF-8-lossless `jsonEmitEscapedBytes`
+            let envBuf : int array = Array.zeroCreate (archLen * 2 + dossStr.Length * 2 + docsStr.Length * 2 + llmsStr.Length * 2 + 16384)
+            let epos : int array = Array.zeroCreate 1
+            let nb = String.toBytes pkgName
+            let vb = String.toBytes pkgVer
+            let sb = String.toBytes sha
+            let db = String.toBytes dossStr
+            let jb = String.toBytes docsStr
+            let lb = String.toBytes llmsStr
+            fdEmitStr envBuf epos "{\"name\":"
+            jsonEmitEscapedBytes envBuf epos nb 0 nb.Length
+            fdEmitStr envBuf epos ",\"version\":"
+            jsonEmitEscapedBytes envBuf epos vb 0 vb.Length
+            fdEmitStr envBuf epos ",\"sha256\":"
+            jsonEmitEscapedBytes envBuf epos sb 0 sb.Length
+            fdEmitStr envBuf epos ",\"archive\":"
+            jsonEmitEscapedBytes envBuf epos archBuf 0 archLen
+            fdEmitStr envBuf epos ",\"dossier\":"
+            jsonEmitEscapedBytes envBuf epos db 0 db.Length
+            fdEmitStr envBuf epos ",\"docs\":"
+            jsonEmitEscapedBytes envBuf epos jb 0 jb.Length
+            fdEmitStr envBuf epos ",\"llms\":"
+            jsonEmitEscapedBytes envBuf epos lb 0 lb.Length
+            fdEmitStr envBuf epos "}"
+            let tmpPre = getTempPrefix "clef_pub"
+            let bodyPath = String.concat2 tmpPre "_body.json"
+            let respPath = String.concat2 tmpPre "_resp.txt"
+            let _ = writeFileBytes bodyPath envBuf epos.[0]
+            let curl = wsFindCurlExe ()
+            let pubUrl = String.concat2 regUrl (String.concat2 "/api/v1/packages/" (String.concat2 pkgName (String.concat2 "/" pkgVer)))
+            let hasTok = token.Length > 0
+            let args : string array = Array.zeroCreate (if hasTok then 13 else 11)
+            let mutable k = 0
+            args.[k] <- curl; k <- k + 1
+            args.[k] <- "-sS"; k <- k + 1
+            args.[k] <- "-X"; k <- k + 1
+            args.[k] <- "PUT"; k <- k + 1
+            args.[k] <- "-H"; k <- k + 1
+            args.[k] <- "Content-Type: application/json"; k <- k + 1
+            if hasTok then
+                args.[k] <- "-H"; k <- k + 1
+                args.[k] <- String.concat2 "Authorization: Bearer " token; k <- k + 1
+            args.[k] <- "--data-binary"; k <- k + 1
+            args.[k] <- String.concat2 "@" bodyPath; k <- k + 1
+            args.[k] <- "-w"; k <- k + 1
+            args.[k] <- "\nHTTP_STATUS:%{http_code}"; k <- k + 1
+            args.[k] <- pubUrl
+            let rc = runExec curl args "" respPath true
+            let rSt : int array = Array.zeroCreate 64
+            let rBuf = readFileBytes respPath rSt
+            let rStr = if rSt.[ST_ERR_CNT] = 0 && rSt.[ST_SRC_LEN] > 0 then bufToString rBuf rSt.[ST_SRC_LEN] else ""
+            let _ = c_unlink bodyPath
+            let _ = c_unlink respPath
+            if rc = 0 && (strContains rStr "HTTP_STATUS:200" || strContains rStr "HTTP_STATUS:201") then
+                Console.writeln (String.concat2 "published: " (String.concat2 pkgName (String.concat2 "@" (String.concat2 pkgVer (String.concat2 " -> " (String.concat2 regUrl (String.concat2 " (sha256=" (String.concat2 sha ")"))))))))
+                0
+            else
+                Console.ewriteln (String.concat2 "clef publish: registry rejected publish -> " rStr)
+                1
+
+let cmdSearch (argv: string array) (startIdx: int) : int =
+    let mutable query = ""
+    let mutable regUrlRaw = ""
+    let mutable i = startIdx
+    while i < argv.Length do
+        let a = argv.[i]
+        if a = "--registry" && i + 1 < argv.Length then
+            regUrlRaw <- argv.[i + 1]
+            i <- i + 2
+        elif query.Length = 0 && not (strStartsWith a "-") then
+            query <- a
+            i <- i + 1
+        else i <- i + 1
+    let regUrl = wsTrimTrailingSlash (if regUrlRaw.Length > 0 then regUrlRaw else wsDefaultRegistryUrl ())
+    let url = String.concat2 regUrl (String.concat2 "/api/v1/search?q=" query)
+    let tmpFile = String.concat2 (getTempPrefix "clef_search") ".json"
+    let rc = wsHttpGetToFile url tmpFile
+    if rc <> 0 then
+        let _ = c_unlink tmpFile
+        Console.ewriteln (String.concat2 "clef search: failed to query registry: " url)
+        1
+    else
+        let rSt : int array = Array.zeroCreate 64
+        let rBuf = readFileBytes tmpFile rSt
+        let _ = c_unlink tmpFile
+        let jNodes : int array = Array.zeroCreate 32768
+        let jTp : int array = Array.zeroCreate 32768
+        let jMeta : int array = Array.zeroCreate 16
+        let root = jsonParseBytes rBuf rSt.[ST_SRC_LEN] jNodes jTp jMeta
+        let arr = if root >= 0 then jsonProp jNodes jTp root "packages" else -1
+        let cnt = if arr >= 0 then jsonCount jNodes arr else 0
+        if cnt = 0 then
+            Console.writeln "No packages found."
+            0
+        else
+            let mutable idx = 0
+            while idx < cnt do
+                let item = jsonItem jNodes arr idx
+                let nN = jsonProp jNodes jTp item "name"
+                let vN = jsonProp jNodes jTp item "latest"
+                let vdN = jsonProp jNodes jTp item "verdict"
+                let nm = if nN >= 0 then jsonAsString jNodes jTp nN else "?"
+                let vr = if vN >= 0 then jsonAsString jNodes jTp vN else "?"
+                let vd = if vdN >= 0 then jsonAsString jNodes jTp vdN else "admitted"
+                Console.writeln (String.concat2 nm (String.concat2 " " (String.concat2 vr (String.concat2 " [" (String.concat2 vd "]")))))
+                idx <- idx + 1
+            0
+
+let cmdAdd (argv: string array) (startIdx: int) : int =
+    let mutable pkgSpec = ""
+    let mutable regUrlRaw = ""
+    let mutable projRaw = ""
+    let mutable i = startIdx
+    while i < argv.Length do
+        let a = argv.[i]
+        if a = "--registry" && i + 1 < argv.Length then
+            regUrlRaw <- argv.[i + 1]
+            i <- i + 2
+        elif a = "--project" && i + 1 < argv.Length then
+            projRaw <- argv.[i + 1]
+            i <- i + 2
+        elif pkgSpec.Length = 0 && not (strStartsWith a "-") then
+            pkgSpec <- a
+            i <- i + 1
+        else i <- i + 1
+    if pkgSpec.Length = 0 then
+        Console.ewriteln "usage: clef add <package>[@<verReq>] [--registry <url>] [--project <path.fidproj>]"
+        2
+    else
+        let regUrl = wsTrimTrailingSlash (if regUrlRaw.Length > 0 then regUrlRaw else wsDefaultRegistryUrl ())
+        // Split optional `<name>@<verReq>`
+        let bs = String.toBytes pkgSpec
+        let mutable atPos = -1
+        let mutable k = 0
+        while k < bs.Length && atPos < 0 do
+            if bs.[k] = 64 then atPos <- k
+            k <- k + 1
+        let pkgName = if atPos > 0 then sliceStr bs 0 atPos else pkgSpec
+        let mutable verReq = if atPos > 0 && atPos + 1 < bs.Length then sliceStr bs (atPos + 1) (bs.Length - atPos - 1) else ""
+        let target = wsResolveCliTarget projRaw
+        if target.Length = 0 || not (strEndsWith target ".fidproj") then
+            Console.ewriteln "clef add: no .fidproj found in current directory"
+            1
+        else
+            // Query registry for latest version if no explicit `@verReq` given
+            if verReq.Length = 0 then
+                let idxFile = String.concat2 (getTempPrefix "clef_add") "_idx.json"
+                let idxUrl = String.concat2 regUrl (String.concat2 "/api/v1/packages/" pkgName)
+                if wsHttpGetToFile idxUrl idxFile = 0 then
+                    let iSt : int array = Array.zeroCreate 64
+                    let iBuf = readFileBytes idxFile iSt
+                    let jNodes : int array = Array.zeroCreate 16384
+                    let jTp : int array = Array.zeroCreate 16384
+                    let jMeta : int array = Array.zeroCreate 16
+                    let root = jsonParseBytes iBuf iSt.[ST_SRC_LEN] jNodes jTp jMeta
+                    let latN = if root >= 0 then jsonProp jNodes jTp root "latest" else -1
+                    if latN >= 0 then
+                        verReq <- String.concat2 "^" (jsonAsString jNodes jTp latN)
+                let _ = c_unlink idxFile
+            if verReq.Length = 0 then
+                Console.ewriteln (String.concat2 "clef add: package not found in registry: " pkgName)
+                1
+            else
+                // Update `.fidproj` `[dependencies]` table
+                let fSt : int array = Array.zeroCreate 64
+                let fBuf = readFileBytes target fSt
+                if fSt.[ST_ERR_CNT] <> 0 then
+                    Console.ewriteln (String.concat2 "clef add: failed to read " target)
+                    1
+                else
+                    let origStr = bufToString fBuf fSt.[ST_SRC_LEN]
+                    let depLine = String.concat2 pkgName (String.concat2 " = { version = \"" (String.concat2 verReq (String.concat2 "\", registry = \"" (String.concat2 regUrl "\" }\n"))))
+                    let newStr =
+                        if strContains origStr "[dependencies]" then
+                            // Insert right after `[dependencies]\n`
+                            let ob = String.toBytes origStr
+                            let mutable hit = -1
+                            let mutable p = 0
+                            while p + 14 <= ob.Length && hit < 0 do
+                                if bytesEqLit ob p 14 "[dependencies]" then hit <- p + 14
+                                p <- p + 1
+                            while hit >= 0 && hit < ob.Length && ob.[hit] <> 10 do hit <- hit + 1
+                            if hit >= 0 && hit < ob.Length then hit <- hit + 1
+                            let headS = if hit > 0 then sliceStr ob 0 hit else origStr
+                            let tailS = if hit > 0 && hit < ob.Length then sliceStr ob hit (ob.Length - hit) else ""
+                            String.concat2 headS (String.concat2 depLine tailS)
+                        else
+                            String.concat2 origStr (String.concat2 "\n[dependencies]\n" depLine)
+                    let nb = String.toBytes newStr
+                    if writeFileBytes target nb nb.Length <> 0 then
+                        Console.ewriteln (String.concat2 "clef add: failed to update " target)
+                        1
+                    else
+                        Console.writeln (String.concat2 "added: " (String.concat2 pkgName (String.concat2 " " verReq)))
+                        let lockSt : int array = Array.zeroCreate 64
+                        wsWriteLock target lockSt
