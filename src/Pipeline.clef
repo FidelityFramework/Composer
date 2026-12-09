@@ -763,6 +763,7 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
         let sWFindNext = String.concat2 dPre "i32 @FindNextFileA(i64, i64)"
         let sWFindClose = String.concat2 dPre "i32 @FindClose(i64)"
         let sWPeekPipe = String.concat2 dPre "i32 @PeekNamedPipe(i64, i64, i32, i64, i64, i64)"
+        let sWCreateDir = String.concat2 dPre "i32 @CreateDirectoryA(i64, i64)"
         let mutable i = 0
         while i < n do
             let ls = i
@@ -812,6 +813,8 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
                     bufEmitStr patched ppos "define i32 @FindClose(i64 %a) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWPeekPipe then
                     bufEmitStr patched ppos "define i32 @PeekNamedPipe(i64 %a, i64 %b, i32 %c, i64 %d, i64 %e, i64 %f) {\n  ret i32 0\n}\n"
+                elif not is32 && bytesEqLit raw ls lineLen sWCreateDir then
+                    bufEmitStr patched ppos "define i32 @CreateDirectoryA(i64 %a, i64 %b) {\n  ret i32 0\n}\n"
                 elif is32 && bytesEqLit raw ls lineLen sMalloc32 then
                     emitBumpMalloc32Stub patched ppos
                 elif is32 && bytesEqLit raw ls lineLen sFree then
@@ -861,8 +864,12 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
         let sExit = String.concat2 dPre "void @_exit(i32)"
         let sChmod = String.concat2 dPre "i32 @chmod(i64, i32)"
         let sAccess = String.concat2 dPre "i32 @access(i64, i32)"
-        // Pass 1: inspect whether GetStdHandle is already declared and check @main signature
+        // Pass 1: inspect whether Win32 console/stdio decls already exist and check @main signature
         let mutable hasGetStdHandle = false
+        let mutable hasSetConsoleOutputCP = false
+        let mutable hasSetConsoleCP = false
+        let mutable hasGetConsoleMode = false
+        let mutable hasSetConsoleMode = false
         let mutable hasMain = false
         let mutable mainTakesArgv = false
         let mutable si = 0
@@ -875,6 +882,14 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
             if ll >= 18 && raw.[ls] = 100 && raw.[ls + 1] = 101 then
                 if bytesEqLit raw ls ll sWGetStdH then
                     hasGetStdHandle <- true
+                elif bytesEqLit raw ls ll "declare i32 @SetConsoleOutputCP(i32)" then
+                    hasSetConsoleOutputCP <- true
+                elif bytesEqLit raw ls ll "declare i32 @SetConsoleCP(i32)" then
+                    hasSetConsoleCP <- true
+                elif bytesEqLit raw ls ll "declare i32 @GetConsoleMode(ptr, ptr)" then
+                    hasGetConsoleMode <- true
+                elif bytesEqLit raw ls ll "declare i32 @SetConsoleMode(ptr, i32)" then
+                    hasSetConsoleMode <- true
                 elif bytesEqLit raw ls 18 "define i32 @main()" then
                     hasMain <- true
                 elif ll >= 20 && bytesEqLit raw ls 20 "define i32 @main(i32" then
@@ -986,6 +1001,32 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
         bufEmitStr patched ppos "define void @__chkstk() {\n  ret void\n}\n"
         if hasMain then
             bufEmitStr patched ppos "declare i32 @_setmode(i32, i32)\n"
+            if not hasSetConsoleOutputCP then
+                bufEmitStr patched ppos "declare i32 @SetConsoleOutputCP(i32)\n"
+            if not hasSetConsoleCP then
+                bufEmitStr patched ppos "declare i32 @SetConsoleCP(i32)\n"
+            if not hasGetStdHandle && not emittedWinIoDecls then
+                bufEmitStr patched ppos "declare i64 @GetStdHandle(i32)\n"
+            if not hasGetConsoleMode then
+                bufEmitStr patched ppos "declare i32 @GetConsoleMode(ptr, ptr)\n"
+            if not hasSetConsoleMode then
+                bufEmitStr patched ppos "declare i32 @SetConsoleMode(ptr, i32)\n"
+            bufEmitStr patched ppos "define private void @__clef_win_enable_vt(i32 %stdId) {\n"
+            bufEmitStr patched ppos "  %hi = call i64 @GetStdHandle(i32 %stdId)\n"
+            bufEmitStr patched ppos "  %h = inttoptr i64 %hi to ptr\n"
+            bufEmitStr patched ppos "  %m = alloca i32, align 4\n"
+            bufEmitStr patched ppos "  store i32 0, ptr %m, align 4\n"
+            bufEmitStr patched ppos "  %ok = call i32 @GetConsoleMode(ptr %h, ptr %m)\n"
+            bufEmitStr patched ppos "  %isOk = icmp ne i32 %ok, 0\n"
+            bufEmitStr patched ppos "  br i1 %isOk, label %set_vt, label %done_vt\n"
+            bufEmitStr patched ppos "set_vt:\n"
+            bufEmitStr patched ppos "  %cur = load i32, ptr %m, align 4\n"
+            bufEmitStr patched ppos "  %nxt = or i32 %cur, 4\n"
+            bufEmitStr patched ppos "  %sres = call i32 @SetConsoleMode(ptr %h, i32 %nxt)\n"
+            bufEmitStr patched ppos "  br label %done_vt\n"
+            bufEmitStr patched ppos "done_vt:\n"
+            bufEmitStr patched ppos "  ret void\n"
+            bufEmitStr patched ppos "}\n"
             if mainTakesArgv then
                 bufEmitStr patched ppos "declare i32 @_configure_narrow_argv(i32)\n"
                 bufEmitStr patched ppos "declare ptr @__p___argc()\n"
@@ -993,6 +1034,10 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
                 bufEmitStr patched ppos "define void @_clef_win_entry() {\n"
                 bufEmitStr patched ppos "  %sm0 = call i32 @_setmode(i32 0, i32 32768)\n"
                 bufEmitStr patched ppos "  %sm1 = call i32 @_setmode(i32 1, i32 32768)\n"
+                bufEmitStr patched ppos "  %cpOut = call i32 @SetConsoleOutputCP(i32 65001)\n"
+                bufEmitStr patched ppos "  %cpIn = call i32 @SetConsoleCP(i32 65001)\n"
+                bufEmitStr patched ppos "  call void @__clef_win_enable_vt(i32 -11)\n"
+                bufEmitStr patched ppos "  call void @__clef_win_enable_vt(i32 -12)\n"
                 bufEmitStr patched ppos "  %cfg = call i32 @_configure_narrow_argv(i32 1)\n"
                 bufEmitStr patched ppos "  %pargc = call ptr @__p___argc()\n"
                 bufEmitStr patched ppos "  %argc = load i32, ptr %pargc, align 4\n"
@@ -1007,6 +1052,10 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
                 bufEmitStr patched ppos "define void @_clef_win_entry() {\n"
                 bufEmitStr patched ppos "  %sm0 = call i32 @_setmode(i32 0, i32 32768)\n"
                 bufEmitStr patched ppos "  %sm1 = call i32 @_setmode(i32 1, i32 32768)\n"
+                bufEmitStr patched ppos "  %cpOut = call i32 @SetConsoleOutputCP(i32 65001)\n"
+                bufEmitStr patched ppos "  %cpIn = call i32 @SetConsoleCP(i32 65001)\n"
+                bufEmitStr patched ppos "  call void @__clef_win_enable_vt(i32 -11)\n"
+                bufEmitStr patched ppos "  call void @__clef_win_enable_vt(i32 -12)\n"
                 bufEmitStr patched ppos "  %rc = call i32 @main()\n"
                 bufEmitStr patched ppos "  call void @ExitProcess(i32 %rc)\n"
                 bufEmitStr patched ppos "  unreachable\n"
