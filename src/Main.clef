@@ -415,6 +415,8 @@ let runClefxScript (scriptPath: string) (target: CompileTarget) (emitIr: bool) (
                     let _ = c_unlink jsPath
                     if rc = 0 then 0 else 1
         else
+            if st.[(stSlotIdx StateSlot.EntryFn)] < 0 then
+                st.[(stSlotIdx StateSlot.EntryFn)] <- -2
             emitFile src tok ast ex stk sym strBuf st phgNodes out
             if emitIr then
                 writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
@@ -1894,7 +1896,7 @@ let main (argv: string array) : int =
             cmdCache argv 1
         elif sub = "compile" then
             cmdCompile argv 1
-        elif sub = "repl" || sub = "x" then
+        elif sub = "repl" || sub = "x" || sub = "clefx" then
             cmdRepl argv 1
         elif sub = "farscape" then
             cmdFarscape argv 1
