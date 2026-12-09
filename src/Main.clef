@@ -79,7 +79,7 @@ let trimLineBytes (buf: int array) (len: int) : string =
     sliceStr buf s (e - s)
 
 let classifyReplInput (line: string) : ReplInputKind =
-    if strStartsWith line "type " || strStartsWith line "module " || strStartsWith line "open " then
+    if strStartsWith line "type " || strStartsWith line "module " || strStartsWith line "open " || strStartsWith line "require " || strStartsWith line "prove " then
         ReplInputKind.Decl
     elif strStartsWith line "let " then
         if strContains line " in " then
@@ -117,39 +117,32 @@ let classifyReplInput (line: string) : ReplInputKind =
     else
         ReplInputKind.Expr
 
-let findReplItType (src: int array) (tok: int array) (ast: int array) (st: int array) : int =
-    let cnt = st.[ST_AST_CNT]
-    let mutable found = TY_INT
+let findReplItType (src: int array) (tok: TokenSoA) (ast: AstSoA) (st: int array) : int =
+    let cnt = st.[(stSlotIdx StateSlot.AstCnt)]
+    let mutable found = (int PrimType.Int)
     let mutable i = 0
     while i < cnt do
-        let o = i * 8
-        if ast.[o] = NK_LET then
-            let nt = ast.[o + 1]
+        let o = i
+        if ast.Kind.[o] = (int NodeKind.Let) then
+            let nt = ast.F1.[o]
             if nt >= 0 && tokEqLit src tok nt "__repl_it" then
-                found <- ast.[o + 5]
+                found <- ast.F5.[o]
         i <- i + 1
     found
 
-let replRenderProbeError (label: string) (src: int array) (srcLen: int) (tok: int array) (ast: int array) (sym: int array) (st: int array) (useColor: bool) : unit =
+let replRenderProbeError (label: string) (src: int array) (srcLen: int) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (useColor: bool) : unit =
     let fPaths : string array = Array.zeroCreate 1
-    let fStarts : int array = Array.zeroCreate 1
-    let fEnds : int array = Array.zeroCreate 1
+    let fSpans = fileSpanSoaCreate 1
     fPaths.[0] <- label
-    fStarts.[0] <- 0
-    fEnds.[0] <- srcLen
-    let phgHdr : int array = Array.zeroCreate 32
-    let phgObs : int array = Array.zeroCreate 6
-    let phgCts : int array = Array.zeroCreate 6
+    fSpans.Start.[0] <- 0
+    fSpans.End.[0] <- srcLen
     let stats : int array = Array.zeroCreate 28
-    let dOff : int array = Array.zeroCreate 64
-    let dLen : int array = Array.zeroCreate 64
-    let dId : int array = Array.zeroCreate 64
-    let dAux : int array = Array.zeroCreate 64
-    let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts dOff dLen dId dAux 64
+    let diags = diagTableSoaCreate 64
+    let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 64
     if dCnt > 0 then
-        diagRenderCli src sym st fPaths fStarts fEnds 1 dOff dLen dId dAux dCnt stats false useColor
+        diagRenderCli src sym st fPaths fSpans 1 diags dCnt stats false useColor
 
-let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) : unit =
+let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) : unit =
     if defsLen = 0 then
         Console.writeln "(no definitions in session)"
     else
@@ -158,18 +151,18 @@ let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: int array) (ast:
         bufEmitStr probe ppos "module ClefRepl.Analysis\n"
         bufEmitSlice probe ppos defsBuf 0 defsLen
         let st : int array = Array.zeroCreate 64
-        st.[ST_SRC_LEN] <- ppos.[0]
-        st.[ST_SILENT_DIAGS] <- 1
+        st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
+        st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
         lexAll probe tok st
         parseFile probe tok ast ex stk st
         checkFile probe tok ast ex sym strBuf st
         let phgHdr : int array = Array.zeroCreate 32
-        let phgN = st.[ST_AST_CNT] + 1
-        let phgNodes : int array = Array.zeroCreate (phgN * PN_STRIDE + 16)
-        let phgEdges : int array = Array.zeroCreate ((phgN * 2 + 32) * 4)
-        let phgObs : int array = Array.zeroCreate ((if phgN > 256 then phgN else 256) * 6)
-        let phgCts : int array = Array.zeroCreate ((if phgN > 256 then phgN else 256) * 6)
-        if st.[ST_ERR_CNT] = 0 then
+        let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
+        let phgNodes = phgNodesSoaCreate (phgN + 2)
+        let phgEdges = phgEdgesSoaCreate (phgN * 2 + 32)
+        let phgObs = phgObsSoaCreate (if phgN > 256 then phgN else 256)
+        let phgCts = phgCtsSoaCreate (if phgN > 256 then phgN else 256)
+        if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
             buildPhgFromAst probe tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
             checkContracts probe tok ast ex sym st phgHdr phgObs phgCts
             runNtuAnalysis probe tok ast ex sym st phgHdr phgNodes
@@ -180,7 +173,7 @@ let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: int array) (ast:
         diagFormatAnalysisSummary stats abuf apos
         Console.writeln (bufToString abuf apos.[0])
 
-let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen: int) (exprStr: string) (target: CompileTarget) (emitIr: bool) (checkOnly: bool) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) (out: int array) : int =
+let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen: int) (exprStr: string) (target: CompileTarget) (emitIr: bool) (checkOnly: bool) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (out: int array) : int =
     // Step 1: Probe expression type via pure-Clef compiler
     let probe : int array = Array.zeroCreate (defsLen + valLen + exprStr.Length + 512)
     let ppos : int array = Array.zeroCreate 1
@@ -192,13 +185,22 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
     bufEmitStr probe ppos exprStr
     bufEmitStr probe ppos ")\n    0\n"
     let st : int array = Array.zeroCreate 64
-    st.[ST_SRC_LEN] <- ppos.[0]
-    st.[ST_SILENT_DIAGS] <- 2
+    st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
+    st.[(stSlotIdx StateSlot.SilentDiags)] <- 2
     lexAll probe tok st
     parseFile probe tok ast ex stk st
     checkFile probe tok ast ex sym strBuf st
-    if st.[ST_ERR_CNT] <> 0 then
-        replRenderProbeError "<repl>" probe ppos.[0] tok ast sym st (c_isatty 2 <> 0)
+    let phgHdr1 : int array = Array.zeroCreate 32
+    let phgN1 = st.[(stSlotIdx StateSlot.AstCnt)] + 1
+    let phgNodes1 = phgNodesSoaCreate (phgN1 + 2)
+    let phgEdges1 = phgEdgesSoaCreate (phgN1 * 2 + 32)
+    let phgObs1 = phgObsSoaCreate (if phgN1 > 256 then phgN1 else 256)
+    let phgCts1 = phgCtsSoaCreate (if phgN1 > 256 then phgN1 else 256)
+    if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+        buildPhgFromAst probe tok ast ex sym strBuf st phgHdr1 phgNodes1 phgEdges1 phgObs1 phgCts1
+        checkContracts probe tok ast ex sym st phgHdr1 phgObs1 phgCts1
+    if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || st.[(stSlotIdx StateSlot.ContractErr)] <> 0 then
+        replRenderProbeError "<repl>" probe ppos.[0] tok ast sym st phgHdr1 phgObs1 phgCts1 (c_isatty 2 <> 0)
         1
     else
         let itTy = findReplItType probe tok ast st
@@ -213,10 +215,10 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
             match target with
             | CompileTarget.Gpu -> emitGpuFile probe tok ast ex sym st out
             | CompileTarget.Fpga ->
-                let emptyPhg : int array = Array.zeroCreate 1
+                let emptyPhg = phgNodesSoaCreate 1
                 emitFpgaFile probe tok ast ex sym st emptyPhg out
             | _ -> emitNpuFile probe sym st out
-            writeStdoutBytes out st.[ST_OUT_LEN]
+            writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
             0
         else
             // Step 2: Build runnable program printing `val it : <ty> = <val>`
@@ -229,14 +231,14 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
             bufEmitStr runSrc rpos "    let __repl_it = ("
             bufEmitStr runSrc rpos exprStr
             bufEmitStr runSrc rpos ")\n"
-            match itTy with
-            | TY_INT ->
+            match toPrimType (itTy) with
+            | PrimType.Int ->
                 bufEmitStr runSrc rpos "    Console.writeln (String.concat2 \"val it : int = \" (Format.int __repl_it))\n"
-            | TY_BOOL ->
+            | PrimType.Bool ->
                 bufEmitStr runSrc rpos "    Console.writeln (if __repl_it then \"val it : bool = true\" else \"val it : bool = false\")\n"
-            | TY_STR ->
+            | PrimType.Str ->
                 bufEmitStr runSrc rpos "    Console.writeln (String.concat2 \"val it : string = \\\"\" (String.concat2 __repl_it \"\\\"\"))\n"
-            | TY_UNIT ->
+            | PrimType.Unit ->
                 bufEmitStr runSrc rpos "    Console.writeln \"val it : unit = ()\"\n"
             | _ ->
                 bufEmitStr runSrc rpos "    Console.writeln \"val it : "
@@ -244,21 +246,29 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
                 bufEmitStr runSrc rpos "\"\n"
             bufEmitStr runSrc rpos "    0\n"
             let st2 : int array = Array.zeroCreate 64
-            st2.[ST_SRC_LEN] <- rpos.[0]
+            st2.[(stSlotIdx StateSlot.SrcLen)] <- rpos.[0]
             lexAll runSrc tok st2
             parseFile runSrc tok ast ex stk st2
             checkFile runSrc tok ast ex sym strBuf st2
-            if st2.[ST_ERR_CNT] <> 0 then
+            if st2.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                 Console.ewriteln "clefx: internal wrap check error"
                 1
             elif target = CompileTarget.Jsir then
+                let phgHdrJ : int array = Array.zeroCreate 32
+                let phgNJ = st2.[(stSlotIdx StateSlot.AstCnt)] + 1
+                let phgNodesJ = phgNodesSoaCreate (phgNJ + 2)
+                let phgEdgesJ = phgEdgesSoaCreate (phgNJ * 2 + 32)
+                let phgObsJ = phgObsSoaCreate (if phgNJ > 256 then phgNJ else 256)
+                let phgCtsJ = phgCtsSoaCreate (if phgNJ > 256 then phgNJ else 256)
+                buildPhgFromAst runSrc tok ast ex sym strBuf st2 phgHdrJ phgNodesJ phgEdgesJ phgObsJ phgCtsJ
+                checkContracts runSrc tok ast ex sym st2 phgHdrJ phgObsJ phgCtsJ
                 emitJsirFile true runSrc tok ast ex sym strBuf st2 out
                 if emitIr then
-                    writeStdoutBytes out st2.[ST_OUT_LEN]
+                    writeStdoutBytes out st2.[(stSlotIdx StateSlot.OutLen)]
                     0
                 else
                     let jsPath = getTempPrefix "clef_repl_eval.mjs"
-                    if writeFileBytes jsPath out st2.[ST_OUT_LEN] <> 0 then 1
+                    if writeFileBytes jsPath out st2.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1
                     else
                         let nArgs : string array = Array.zeroCreate 2
                         let nodeExe = if isWindowsHost () then findWinTool "node.exe" "" else "node"
@@ -272,32 +282,34 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
                         if rc = 0 then 0 else 1
             elif target = CompileTarget.Mcu then
                 let phgHdr2 : int array = Array.zeroCreate 32
-                let phgN2 = st2.[ST_AST_CNT] + 1
-                let phgNodes2 : int array = Array.zeroCreate (phgN2 * PN_STRIDE + 16)
-                let phgEdges2 : int array = Array.zeroCreate ((phgN2 * 2 + 32) * 4)
-                let phgObs2 : int array = Array.zeroCreate ((if phgN2 > 256 then phgN2 else 256) * 6)
-                let phgCts2 : int array = Array.zeroCreate ((if phgN2 > 256 then phgN2 else 256) * 6)
+                let phgN2 = st2.[(stSlotIdx StateSlot.AstCnt)] + 1
+                let phgNodes2 = phgNodesSoaCreate (phgN2 + 2)
+                let phgEdges2 = phgEdgesSoaCreate (phgN2 * 2 + 32)
+                let phgObs2 = phgObsSoaCreate (if phgN2 > 256 then phgN2 else 256)
+                let phgCts2 = phgCtsSoaCreate (if phgN2 > 256 then phgN2 else 256)
                 buildPhgFromAst runSrc tok ast ex sym strBuf st2 phgHdr2 phgNodes2 phgEdges2 phgObs2 phgCts2
+                checkContracts runSrc tok ast ex sym st2 phgHdr2 phgObs2 phgCts2
                 runNtuAnalysis runSrc tok ast ex sym st2 phgHdr2 phgNodes2
                 emitFile runSrc tok ast ex stk sym strBuf st2 phgNodes2 out
-                writeStdoutBytes out st2.[ST_OUT_LEN]
+                writeStdoutBytes out st2.[(stSlotIdx StateSlot.OutLen)]
                 0
             else
                 let phgHdr2 : int array = Array.zeroCreate 32
-                let phgN2 = st2.[ST_AST_CNT] + 1
-                let phgNodes2 : int array = Array.zeroCreate (phgN2 * PN_STRIDE + 16)
-                let phgEdges2 : int array = Array.zeroCreate ((phgN2 * 2 + 32) * 4)
-                let phgObs2 : int array = Array.zeroCreate ((if phgN2 > 256 then phgN2 else 256) * 6)
-                let phgCts2 : int array = Array.zeroCreate ((if phgN2 > 256 then phgN2 else 256) * 6)
+                let phgN2 = st2.[(stSlotIdx StateSlot.AstCnt)] + 1
+                let phgNodes2 = phgNodesSoaCreate (phgN2 + 2)
+                let phgEdges2 = phgEdgesSoaCreate (phgN2 * 2 + 32)
+                let phgObs2 = phgObsSoaCreate (if phgN2 > 256 then phgN2 else 256)
+                let phgCts2 = phgCtsSoaCreate (if phgN2 > 256 then phgN2 else 256)
                 buildPhgFromAst runSrc tok ast ex sym strBuf st2 phgHdr2 phgNodes2 phgEdges2 phgObs2 phgCts2
+                checkContracts runSrc tok ast ex sym st2 phgHdr2 phgObs2 phgCts2
                 runNtuAnalysis runSrc tok ast ex sym st2 phgHdr2 phgNodes2
                 emitFile runSrc tok ast ex stk sym strBuf st2 phgNodes2 out
                 if emitIr then
-                    writeStdoutBytes out st2.[ST_OUT_LEN]
+                    writeStdoutBytes out st2.[(stSlotIdx StateSlot.OutLen)]
                     0
                 else
                     let exePath = getTempPrefix (if isWindowsHost () then "clef_repl_eval.exe" else "clef_repl_eval.elf")
-                    let lrc = lowerAndLinkHostCpu out st2.[ST_OUT_LEN] exePath (getTempPrefix "clef_repl_tmp")
+                    let lrc = lowerAndLinkHostCpu out st2.[(stSlotIdx StateSlot.OutLen)] exePath (getTempPrefix "clef_repl_tmp")
                     if lrc <> 0 then 1
                     else
                         let eArgs : string array = Array.zeroCreate 1
@@ -306,7 +318,8 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
                         let _ = c_unlink exePath
                         if rrc = 0 then 0 else 1
 
-let replPrintTypes (defsBuf: int array) (defsLen: int) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) : unit =
+let replPrintTypes (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) : unit =
+    let _sFn = sym.Core.Fn
     if defsLen = 0 then
         Console.writeln "(no definitions in session)"
     else
@@ -315,23 +328,23 @@ let replPrintTypes (defsBuf: int array) (defsLen: int) (tok: int array) (ast: in
         bufEmitStr probe ppos "module ClefRepl.Types\n"
         bufEmitSlice probe ppos defsBuf 0 defsLen
         let st : int array = Array.zeroCreate 64
-        st.[ST_SRC_LEN] <- ppos.[0]
-        st.[ST_SILENT_DIAGS] <- 1
+        st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
+        st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
         lexAll probe tok st
         parseFile probe tok ast ex stk st
         checkFile probe tok ast ex sym strBuf st
-        let fnCnt = st.[ST_FN_CNT]
+        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
         let tbuf : int array = Array.zeroCreate 512
         let tpos : int array = Array.zeroCreate 1
         let mutable fi = 0
         while fi < fnCnt do
-            let fo = SYM_FN_BASE + fi * 8
-            let flags = sym.[fo + 6]
-            if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 then
+            let fo = fi
+            let flags = _sFn.Flags.[fo]
+            if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.LocalErased) then
                 let fTy = getFnTypeTag fi ast ex sym st
                 tpos.[0] <- 0
                 bufEmitStr tbuf tpos "val "
-                bufEmitSlice tbuf tpos probe sym.[fo] sym.[fo + 1]
+                bufEmitSlice tbuf tpos probe _sFn.NameOff.[fo] _sFn.NameLen.[fo]
                 bufEmitStr tbuf tpos " : "
                 formatTypeToBuf fTy probe sym tbuf tpos
                 Console.writeln (bufToString tbuf tpos.[0])
@@ -340,47 +353,43 @@ let replPrintTypes (defsBuf: int array) (defsLen: int) (tok: int array) (ast: in
 let runClefxScript (scriptPath: string) (target: CompileTarget) (emitIr: bool) (checkOnly: bool) : int =
     let st : int array = Array.zeroCreate 64
     let filePaths : string array = Array.zeroCreate 512
-    let fileStarts : int array = Array.zeroCreate 512
-    let fileEnds : int array = Array.zeroCreate 512
-    let src = loadSingleOrFidprojWithMap scriptPath filePaths fileStarts fileEnds st
-    if st.[ST_ERR_CNT] <> 0 then
+    let fileSpans = fileSpanSoaCreate 512
+    let src = loadSingleOrFidprojWithMap scriptPath filePaths fileSpans st
+    if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
         Console.ewriteln "clefx: failed to read script"
         1
     else
-        let fileCnt = st.[ST_FILE_CNT]
-        st.[ST_SILENT_DIAGS] <- 2
-        let tok : int array = Array.zeroCreate 524288
-        let ast : int array = Array.zeroCreate 524288
+        let fileCnt = st.[(stSlotIdx StateSlot.FileCnt)]
+        st.[(stSlotIdx StateSlot.SilentDiags)] <- 2
+        let tok = tokenSoaCreate 131072
+        let ast = astSoaCreate 65536
         let ex : int array = Array.zeroCreate 262144
         let stk : int array = Array.zeroCreate 65536
-        let sym : int array = Array.zeroCreate 524288
+        let sym = symStoreCreate SYM_CAP
         let strBuf : int array = Array.zeroCreate 262144
         let out : int array = Array.zeroCreate 4194304
         lexAll src tok st
         parseFile src tok ast ex stk st
         checkFile src tok ast ex sym strBuf st
         let phgHdr : int array = Array.zeroCreate 32
-        let mutable phgNodes : int array = Array.zeroCreate 16
-        let mutable phgObs : int array = Array.zeroCreate 6
-        let mutable phgCts : int array = Array.zeroCreate 6
-        if st.[ST_ERR_CNT] = 0 then
-            let phgN = st.[ST_AST_CNT] + 1
-            phgNodes <- Array.zeroCreate (phgN * PN_STRIDE + 16)
-            let phgEdges : int array = Array.zeroCreate ((phgN * 2 + 32) * 4)
-            phgObs <- Array.zeroCreate ((if phgN > 1024 then phgN else 1024) * 6)
-            phgCts <- Array.zeroCreate ((if phgN > 1024 then phgN else 1024) * 6)
+        let mutable phgNodes = phgNodesSoaCreate 1
+        let mutable phgObs = phgObsSoaCreate 1
+        let mutable phgCts = phgCtsSoaCreate 1
+        if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+            let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
+            phgNodes <- phgNodesSoaCreate (phgN + 2)
+            let phgEdges = phgEdgesSoaCreate (phgN * 2 + 32)
+            phgObs <- phgObsSoaCreate (if phgN > 1024 then phgN else 1024)
+            phgCts <- phgCtsSoaCreate (if phgN > 1024 then phgN else 1024)
             buildPhgFromAst src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
             checkContracts src tok ast ex sym st phgHdr phgObs phgCts
             runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
-        if st.[ST_ERR_CNT] <> 0 then
+        if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
             let stats : int array = Array.zeroCreate 28
             diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
-            let dOff : int array = Array.zeroCreate 256
-            let dLen : int array = Array.zeroCreate 256
-            let dId : int array = Array.zeroCreate 256
-            let dAux : int array = Array.zeroCreate 256
-            let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts dOff dLen dId dAux 256
-            diagRenderCli src sym st filePaths fileStarts fileEnds fileCnt dOff dLen dId dAux dCnt stats false (c_isatty 2 <> 0)
+            let diags = diagTableSoaCreate 256
+            let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
+            diagRenderCli src sym st filePaths fileSpans fileCnt diags dCnt stats false (c_isatty 2 <> 0)
             Console.ewriteln "clefx: script check failed"
             1
         elif checkOnly then
@@ -389,11 +398,11 @@ let runClefxScript (scriptPath: string) (target: CompileTarget) (emitIr: bool) (
         elif target = CompileTarget.Jsir then
             emitJsirFile true src tok ast ex sym strBuf st out
             if emitIr then
-                writeStdoutBytes out st.[ST_OUT_LEN]
+                writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                 0
             else
                 let jsPath = getTempPrefix "clef_script_run.mjs"
-                if writeFileBytes jsPath out st.[ST_OUT_LEN] <> 0 then 1
+                if writeFileBytes jsPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1
                 else
                     let nArgs : string array = Array.zeroCreate 2
                     let nodeExe = if isWindowsHost () then findWinTool "node.exe" "" else "node"
@@ -408,11 +417,11 @@ let runClefxScript (scriptPath: string) (target: CompileTarget) (emitIr: bool) (
         else
             emitFile src tok ast ex stk sym strBuf st phgNodes out
             if emitIr then
-                writeStdoutBytes out st.[ST_OUT_LEN]
+                writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                 0
             else
                 let exePath = getTempPrefix (if isWindowsHost () then "clef_script_run.exe" else "clef_script_run.elf")
-                let lrc = lowerAndLinkHostCpu out st.[ST_OUT_LEN] exePath (getTempPrefix "clef_script_tmp")
+                let lrc = lowerAndLinkHostCpu out st.[(stSlotIdx StateSlot.OutLen)] exePath (getTempPrefix "clef_script_tmp")
                 if lrc <> 0 then 1
                 else
                     let eArgs : string array = Array.zeroCreate 1
@@ -453,11 +462,11 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
     if hasEval then
         let defsBuf : int array = Array.zeroCreate 65536
         let valBuf : int array = Array.zeroCreate 65536
-        let tok : int array = Array.zeroCreate 524288
-        let ast : int array = Array.zeroCreate 524288
+        let tok = tokenSoaCreate 131072
+        let ast = astSoaCreate 65536
         let ex : int array = Array.zeroCreate 262144
         let stk : int array = Array.zeroCreate 65536
-        let sym : int array = Array.zeroCreate 524288
+        let sym = symStoreCreate SYM_CAP
         let strBuf : int array = Array.zeroCreate 262144
         let out : int array = Array.zeroCreate 4194304
         replEvalExpr defsBuf 0 valBuf 0 evalExpr target emitIr checkOnly tok ast ex stk sym strBuf out
@@ -468,11 +477,12 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
         let defsPos : int array = Array.zeroCreate 1
         let valBuf : int array = Array.zeroCreate 65536
         let valPos : int array = Array.zeroCreate 1
-        let tok : int array = Array.zeroCreate 524288
-        let ast : int array = Array.zeroCreate 524288
+        let tok = tokenSoaCreate 131072
+        let ast = astSoaCreate 65536
         let ex : int array = Array.zeroCreate 262144
         let stk : int array = Array.zeroCreate 65536
-        let sym : int array = Array.zeroCreate 524288
+        let sym = symStoreCreate SYM_CAP
+        let _sFn = sym.Core.Fn
         let strBuf : int array = Array.zeroCreate 262144
         let out : int array = Array.zeroCreate 4194304
         let one : int array = Array.zeroCreate 1
@@ -547,24 +557,35 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
                         bufEmitStr probe ppos "module ClefRepl.Def\n"
                         bufEmitSlice probe ppos defsBuf 0 defsPos.[0]
                         let st : int array = Array.zeroCreate 64
-                        st.[ST_SRC_LEN] <- ppos.[0]
-                        st.[ST_SILENT_DIAGS] <- 2
+                        st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
+                        st.[(stSlotIdx StateSlot.SilentDiags)] <- 2
                         lexAll probe tok st
                         parseFile probe tok ast ex stk st
                         checkFile probe tok ast ex sym strBuf st
-                        if st.[ST_ERR_CNT] <> 0 then
+                        let phgHdrD : int array = Array.zeroCreate 32
+                        let phgND = st.[(stSlotIdx StateSlot.AstCnt)] + 1
+                        let phgNodesD = phgNodesSoaCreate (phgND + 2)
+                        let phgEdgesD = phgEdgesSoaCreate (phgND * 2 + 32)
+                        let phgObsD = phgObsSoaCreate (if phgND > 256 then phgND else 256)
+                        let phgCtsD = phgCtsSoaCreate (if phgND > 256 then phgND else 256)
+                        if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                            buildPhgFromAst probe tok ast ex sym strBuf st phgHdrD phgNodesD phgEdgesD phgObsD phgCtsD
+                            checkContracts probe tok ast ex sym st phgHdrD phgObsD phgCtsD
+                        if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || st.[(stSlotIdx StateSlot.ContractErr)] <> 0 then
                             defsPos.[0] <- savedLen
-                            replRenderProbeError "<repl>" probe ppos.[0] tok ast sym st useColor
+                            replRenderProbeError "<repl>" probe ppos.[0] tok ast sym st phgHdrD phgObsD phgCtsD useColor
                             Console.ewriteln "clefx: definition rejected"
                         else
-                            let lastFi = st.[ST_FN_CNT] - 1
+                            let mutable lastFi = st.[(stSlotIdx StateSlot.FnCnt)] - 1
+                            while lastFi >= 0 && (hasFnFlag _sFn.Flags.[lastFi] FnFlag.Lambda || hasFnFlag _sFn.Flags.[lastFi] FnFlag.LocalErased) do
+                                lastFi <- lastFi - 1
                             if lastFi >= 0 then
-                                let fo = SYM_FN_BASE + lastFi * 8
+                                let fo = lastFi
                                 let fTy = getFnTypeTag lastFi ast ex sym st
                                 let tbuf : int array = Array.zeroCreate 512
                                 let tpos : int array = Array.zeroCreate 1
                                 bufEmitStr tbuf tpos "val "
-                                bufEmitSlice tbuf tpos probe sym.[fo] sym.[fo + 1]
+                                bufEmitSlice tbuf tpos probe _sFn.NameOff.[fo] _sFn.NameLen.[fo]
                                 bufEmitStr tbuf tpos " : "
                                 formatTypeToBuf fTy probe sym tbuf tpos
                                 Console.writeln (bufToString tbuf tpos.[0])
@@ -596,7 +617,7 @@ let targetKeyCode (target: CompileTarget) (useSmt: bool) (emitIr: bool) : int =
 
 /// Attempt a Tier-1 warm no-op cache hit (`CUTOFF-SOUNDNESS-D1`).
 /// Returns `0` on verified hit (response already emitted/written), or `-1` on miss (fail-closed).
-let tryServeTier1Cache (cacheBase: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (checkOnly: bool) (emitIr: bool) (jsonDiag: bool) (showAnalysis: bool) (outPath: string) (src: int array) (sym: int array) (st: int array) (filePaths: string array) (fileStarts: int array) (fileEnds: int array) (fileCnt: int) : int =
+let tryServeTier1Cache (cacheBase: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (checkOnly: bool) (emitIr: bool) (jsonDiag: bool) (showAnalysis: bool) (outPath: string) (src: int array) (st: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (fileCnt: int) : int =
     let cacPath = String.concat2 cacheBase ".cac"
     let fphgPath = String.concat2 cacheBase ".fphg"
     let binPath = String.concat2 cacheBase ".bin"
@@ -607,12 +628,13 @@ let tryServeTier1Cache (cacheBase: string) (compilerHash: int) (sourceHash: int)
         // Verify `.fphg` binary magic, bounds, fingerprint == sourceHash, and FNV-1a checksum
         let fSt : int array = Array.zeroCreate 64
         let fBuf = readFileBytes fphgPath fSt
-        if fSt.[ST_ERR_CNT] <> 0 || fSt.[ST_SRC_LEN] <> metaOut.[1] || verifyFphgIdx4 fBuf fSt.[ST_SRC_LEN] sourceHash = 0 then -1
+        if fSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || fSt.[(stSlotIdx StateSlot.SrcLen)] <> metaOut.[1] || verifyFphgIdx4 fBuf fSt.[(stSlotIdx StateSlot.SrcLen)] sourceHash = 0 then -1
         elif checkOnly then
             if jsonDiag then
-                let dEmpty : int array = Array.zeroCreate 1
+                let emptySym = symStoreCreate SYM_CAP
+                let dEmpty = diagTableSoaCreate 1
                 let jBuf : int array = Array.zeroCreate 4096
-                let jLen = diagRenderJson true src sym st filePaths fileStarts fileEnds fileCnt dEmpty dEmpty dEmpty dEmpty 0 0 cachedStats jBuf
+                let jLen = diagRenderJson true src emptySym st filePaths fileSpans fileCnt dEmpty 0 0 cachedStats jBuf
                 writeStdoutBytes jBuf jLen
             else
                 Console.writeln "check: OK"
@@ -633,17 +655,17 @@ let tryServeTier1Cache (cacheBase: string) (compilerHash: int) (sourceHash: int)
             else -1
         else -1
 
-let saveCompileCache (cacheDir: string) (cacheBase: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (useSmtFlag: int) (phgHdr: int array) (phgNodes: int array) (phgEdges: int array) (phgObs: int array) (phgCts: int array) (strBuf: int array) (fnCacheKeys: int array) (fnCacheMeta: int array) (fnCacheObs: int array) (fnCacheCts: int array) (fnCacheHdr: int array) (ccPool: int array) (stats: int array) (outPath: string) (didWriteOut: bool) : unit =
-    require (phgHdr.Length >= 32 && stats.Length >= 28 && fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheMeta.Length >= CC_INC_FN_CAP * CC_INC_META_STRIDE && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheCts.Length >= CC_INC_CTS_CAP * 3 && fnCacheHdr.Length >= 8 && ccPool.Length >= CC_POOL_LEN)
+let saveCompileCache (cacheDir: string) (cacheBase: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (useSmtFlag: int) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (strBuf: int array) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) (stats: int array) (outPath: string) (didWriteOut: bool) : unit =
+    require (phgHdr.Length >= 32 && stats.Length >= 28 && fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
     // stats.[6] = contractsRefuted, stats.[7] = contractsUnsettled
-    if phgHdr.[PHG_OB_VIOLATED] = 0 && phgHdr.[PHG_SAT_CNT] = 0 && stats.[6] = 0 && stats.[7] = 0 then
+    if phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] = 0 && stats.[6] = 0 && stats.[7] = 0 then
         ensureDirRecursive cacheDir
         let fncPath = String.concat2 cacheBase ".fnproof"
         let fphgPath = String.concat2 cacheBase ".fphg"
         let binPath = String.concat2 cacheBase ".bin"
         let cacPath = String.concat2 cacheBase ".cac"
         let _ = saveFnProofCache fncPath compilerHash useSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
-        phgHdr.[PHG_FP] <- sourceHash
+        phgHdr.[(phgHdrSlot PhgHdrSlot.Fp)] <- sourceHash
         let reqBytes = fphg4RequiredBytes phgHdr
         if reqBytes >= FPHG4_HEADER_BYTES && reqBytes <= 134217728 then
             let fBuf : int array = Array.zeroCreate reqBytes
@@ -663,10 +685,10 @@ let extractPackageNameVersion (inPath: string) (outMeta: string array) : unit =
     if strEndsWith inPath ".fidproj" then
         let pSt : int array = Array.zeroCreate 64
         let proj = readFileBytes inPath pSt
-        if pSt.[ST_ERR_CNT] = 0 && pSt.[ST_SRC_LEN] > 0 then
-            let projLen = pSt.[ST_SRC_LEN]
+        if pSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && pSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then
+            let projLen = pSt.[(stSlotIdx StateSlot.SrcLen)]
             stripBomAndShebang proj projLen
-            let tNodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+            let tNodes = tomlNodeSoaCreate 2048
             let tPoolCap = if projLen * 2 + 256 > 4096 then projLen * 2 + 256 else 4096
             let tPool : int array = Array.zeroCreate tPoolCap
             let tMeta : int array = Array.zeroCreate 8
@@ -681,8 +703,8 @@ let extractPackageNameVersion (inPath: string) (outMeta: string array) : unit =
                     let vr = tomlAsString tNodes tPool vNode
                     if vr.Length > 0 then outMeta.[1] <- vr
 
-let writeCompileDossier (dossierPath: string) (inPath: string) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgHdr: int array) (phgObs: int array) (phgCts: int array) (ccPool: int array) (stats: int array) (ifaceDigest: int) : unit =
-    require (phgHdr.Length >= 32 && stats.Length >= 28 && ccPool.Length >= CC_POOL_LEN)
+let writeCompileDossier (dossierPath: string) (inPath: string) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) (stats: int array) (ifaceDigest: int) : unit =
+    require (phgHdr.Length >= 32 && stats.Length >= 28 && ccPool.Raw.Length >= CC_POOL_LEN)
     if dossierPath.Length > 0 then
         let pkgMeta : string array = Array.zeroCreate 2
         extractPackageNameVersion inPath pkgMeta
@@ -781,10 +803,9 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     else
         let st : int array = Array.zeroCreate 64
         let filePaths : string array = Array.zeroCreate 2048
-        let fileStarts : int array = Array.zeroCreate 2048
-        let fileEnds : int array = Array.zeroCreate 2048
-        let src = loadSingleOrFidprojWithMap inPath filePaths fileStarts fileEnds st
-        if st.[ST_ERR_CNT] <> 0 then
+        let fileSpans = fileSpanSoaCreate 2048
+        let src = loadSingleOrFidprojWithMap inPath filePaths fileSpans st
+        if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
             if jsonDiag then
                 let jBuf : int array = Array.zeroCreate 2048
                 let jLen = diagRenderIoErrorJson inPath "Failed to read input file or project" jBuf
@@ -793,8 +814,8 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 Console.ewriteln (String.concat2 "clef compile: failed to read input: " inPath)
             1
         else
-            let fileCnt = st.[ST_FILE_CNT]
-            let srcLen = st.[ST_SRC_LEN]
+            let fileCnt = st.[(stSlotIdx StateSlot.FileCnt)]
+            let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
             let effEmitIr = emitIr || (not checkOnly && (outPath.Length = 0 || strEndsWith outPath ".mlir"))
             let tKey = targetKeyCode target useSmt effEmitIr
             let useSmtFlag = if useSmt then 1 else 0
@@ -802,11 +823,10 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             let projKey = computeProjectCacheKey inPath
             let cacheBase = joinNormPath cacheDir projKey
             let compilerHash = if noCache then 0 else computeCompilerSelfHash ()
-            let sourceHash = if noCache then 0 else computeSourceBundleHash src srcLen filePaths fileStarts fileEnds fileCnt st.[ST_WORD_SIZE] tKey
-            let emptySym : int array = Array.zeroCreate 16
+            let sourceHash = if noCache then 0 else computeSourceBundleHash src srcLen filePaths fileSpans fileCnt st.[(stSlotIdx StateSlot.WordSize)] tKey
             let tier1Rc =
                 if not noCache && dossierPath.Length = 0 then
-                    tryServeTier1Cache cacheBase compilerHash sourceHash tKey checkOnly effEmitIr jsonDiag showAnalysis outPath src emptySym st filePaths fileStarts fileEnds fileCnt
+                    tryServeTier1Cache cacheBase compilerHash sourceHash tKey checkOnly effEmitIr jsonDiag showAnalysis outPath src st filePaths fileSpans fileCnt
                 else -1
             if tier1Rc = 0 then 0
             else
@@ -815,74 +835,72 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     | ColorMode.Always -> true
                     | ColorMode.Never -> false
                     | _ -> c_isatty 2 <> 0
-                st.[ST_SILENT_DIAGS] <- if jsonDiag then 1 else 2
-                let tokCap = if srcLen * 4 > 131072 then srcLen * 4 else 131072
-                let astCap = if srcLen * 4 > 131072 then srcLen * 4 else 131072
+                st.[(stSlotIdx StateSlot.SilentDiags)] <- if jsonDiag then 1 else 2
+                let tokCap = if srcLen / 3 > 32768 then srcLen / 3 else 32768
+                let astCap = if srcLen / 4 > 32768 then srcLen / 4 else 32768
                 let exCap = if srcLen * 2 > 65536 then srcLen * 2 else 65536
                 let stkCap = if srcLen / 4 > 32768 then srcLen / 4 else 32768
-                let symCap = if srcLen > 524288 then srcLen else 524288
+                let symCap = SYM_CAP
                 let strCap = if srcLen > 131072 then srcLen else 131072
-                let tok : int array = Array.zeroCreate tokCap
-                let ast : int array = Array.zeroCreate astCap
+                let tok = tokenSoaCreate tokCap
+                let ast = astSoaCreate astCap
                 let ex : int array = Array.zeroCreate exCap
                 let stk : int array = Array.zeroCreate stkCap
-                let sym : int array = Array.zeroCreate symCap
+                let sym = symStoreCreate symCap
                 let strBuf : int array = Array.zeroCreate strCap
                 lexAll src tok st
-                let eLex = st.[ST_ERR_CNT]
+                let eLex = st.[(stSlotIdx StateSlot.ErrCnt)]
                 parseFile src tok ast ex stk st
-                let eParse = st.[ST_ERR_CNT] - eLex
+                let eParse = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex
+                sym.Raw.[tcFlagIdx TcFlagSlot.TargetIsFpga] <- if target = CompileTarget.Fpga then 1 else 0
                 checkFile src tok ast ex sym strBuf st
                 let phgHdr : int array = Array.zeroCreate 32
-                let mutable phgNodes : int array = Array.zeroCreate 16
-                let mutable phgEdges : int array = Array.zeroCreate 16
-                let mutable phgObs : int array = Array.zeroCreate 6
-                let mutable phgCts : int array = Array.zeroCreate 6
-                let ccPool : int array = Array.zeroCreate CC_POOL_LEN
+                let mutable phgNodes = phgNodesSoaCreate 1
+                let mutable phgEdges = phgEdgesSoaCreate 4
+                let mutable phgObs = phgObsSoaCreate 1
+                let mutable phgCts = phgCtsSoaCreate 1
+                let ccPool = ccPoolStoreCreate ()
                 let fnCacheKeys : int array = Array.zeroCreate CC_INC_FN_CAP
-                let fnCacheMeta : int array = Array.zeroCreate (CC_INC_FN_CAP * CC_INC_META_STRIDE)
+                let fnCacheMeta = incCacheMetaSoaCreate ()
                 let fnCacheObs : int array = Array.zeroCreate CC_INC_OBS_CAP
-                let fnCacheCts : int array = Array.zeroCreate (CC_INC_CTS_CAP * 3)
+                let fnCacheCts = incCacheCtsSoaCreate ()
                 let fnCacheHdr : int array = Array.zeroCreate 8
-                if st.[ST_ERR_CNT] = 0 then
-                    let phgN = st.[ST_AST_CNT] + 1
+                if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                    let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
                     let obsCap = if phgN > 4096 then phgN else 4096
                     let ctsCap = if phgN / 2 > 2048 then phgN / 2 else 2048
-                    phgNodes <- Array.zeroCreate (phgN * PN_STRIDE + 16)
-                    phgEdges <- Array.zeroCreate ((phgN * 2 + 32) * 4)
-                    phgObs <- Array.zeroCreate (obsCap * 6)
-                    phgCts <- Array.zeroCreate (ctsCap * 6)
+                    phgNodes <- phgNodesSoaCreate (phgN + 2)
+                    phgEdges <- phgEdgesSoaCreate (phgN * 2 + 32)
+                    phgObs <- phgObsSoaCreate obsCap
+                    phgCts <- phgCtsSoaCreate ctsCap
                     buildPhgFromAst src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    let fEnv : int array = Array.zeroCreate CC_POOL_FENV_LEN
-                    let relEnv : int array = Array.zeroCreate REL_LIA_ALLOC_LEN
+                    let fEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+                    let relEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
                     let fMeta : int array = Array.zeroCreate FMETA_LEN
-                    let modFEnv : int array = Array.zeroCreate CC_POOL_FENV_LEN
-                    let modRelEnv : int array = Array.zeroCreate REL_LIA_ALLOC_LEN
+                    let modFEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+                    let modRelEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
                     let modFMeta : int array = Array.zeroCreate FMETA_LEN
                     if not noCache then
                         let _ = loadFnProofCache (String.concat2 cacheBase ".fnproof") compilerHash useSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
                         ()
                     checkContractsIncremental src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
                     runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
-                    if useSmt && st.[ST_ERR_CNT] = 0 then
+                    if useSmt && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                         runCvc5SmtGate phgHdr phgObs st
-                let eCheck = st.[ST_ERR_CNT] - eLex - eParse
+                let eCheck = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex - eParse
                 let stats : int array = Array.zeroCreate 28
                 diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
                 if dossierPath.Length > 0 then
                     writeCompileDossier dossierPath inPath src tok ast ex sym st phgHdr phgObs phgCts ccPool stats fnCacheHdr.[6]
-                if st.[ST_ERR_CNT] <> 0 then
-                    let dOff : int array = Array.zeroCreate 256
-                    let dLen : int array = Array.zeroCreate 256
-                    let dId : int array = Array.zeroCreate 256
-                    let dAux : int array = Array.zeroCreate 256
-                    let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts dOff dLen dId dAux 256
+                if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+                    let diags = diagTableSoaCreate 256
+                    let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
                     if jsonDiag then
                         let jBuf : int array = Array.zeroCreate 65536
-                        let jLen = diagRenderJson false src sym st filePaths fileStarts fileEnds fileCnt dOff dLen dId dAux dCnt st.[ST_ERR_CNT] stats jBuf
+                        let jLen = diagRenderJson false src sym st filePaths fileSpans fileCnt diags dCnt st.[(stSlotIdx StateSlot.ErrCnt)] stats jBuf
                         writeStdoutBytes jBuf jLen
                     else
-                        diagRenderCli src sym st filePaths fileStarts fileEnds fileCnt dOff dLen dId dAux dCnt stats showAnalysis useColor
+                        diagRenderCli src sym st filePaths fileSpans fileCnt diags dCnt stats showAnalysis useColor
                         Console.ewriteln
                             (String.concat2 "clef compile: failed ("
                                 (String.concat2 (Format.int eLex)
@@ -892,22 +910,19 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                                 (String.concat2 (Format.int eCheck) " check/proof error(s))"))))))
                     1
                 elif checkOnly then
-                    let dOff : int array = Array.zeroCreate 256
-                    let dLen : int array = Array.zeroCreate 256
-                    let dId : int array = Array.zeroCreate 256
-                    let dAux : int array = Array.zeroCreate 256
+                    let diags = diagTableSoaCreate 256
                     let dCnt =
-                        if st.[ST_DIAG_CNT] > 0 then diagCollectAll tok ast sym st phgHdr phgObs phgCts dOff dLen dId dAux 256
+                        if st.[(stSlotIdx StateSlot.DiagCnt)] > 0 then diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
                         else 0
                     if not noCache && dCnt = 0 then
                         saveCompileCache cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats "" false
                     if jsonDiag then
                         let jBuf : int array = Array.zeroCreate 65536
-                        let jLen = diagRenderJson true src sym st filePaths fileStarts fileEnds fileCnt dOff dLen dId dAux dCnt 0 stats jBuf
+                        let jLen = diagRenderJson true src sym st filePaths fileSpans fileCnt diags dCnt 0 stats jBuf
                         writeStdoutBytes jBuf jLen
                     else
                         if dCnt > 0 then
-                            diagRenderCli src sym st filePaths fileStarts fileEnds fileCnt dOff dLen dId dAux dCnt stats false useColor
+                            diagRenderCli src sym st filePaths fileSpans fileCnt diags dCnt stats false useColor
                         Console.writeln "check: OK"
                         if showAnalysis then
                             let abuf : int array = Array.zeroCreate 512
@@ -916,14 +931,11 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                             Console.writeln (bufToString abuf apos.[0])
                     0
                 else
-                    if st.[ST_DIAG_CNT] > 0 && not jsonDiag then
-                        let dOff : int array = Array.zeroCreate 256
-                        let dLen : int array = Array.zeroCreate 256
-                        let dId : int array = Array.zeroCreate 256
-                        let dAux : int array = Array.zeroCreate 256
-                        let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts dOff dLen dId dAux 256
+                    if st.[(stSlotIdx StateSlot.DiagCnt)] > 0 && not jsonDiag then
+                        let diags = diagTableSoaCreate 256
+                        let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
                         if dCnt > 0 then
-                            diagRenderCli src sym st filePaths fileStarts fileEnds fileCnt dOff dLen dId dAux dCnt stats false useColor
+                            diagRenderCli src sym st filePaths fileSpans fileCnt diags dCnt stats false useColor
                     if showAnalysis && not jsonDiag then
                         let abuf : int array = Array.zeroCreate 512
                         let apos : int array = Array.zeroCreate 1
@@ -938,57 +950,57 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         match target with
                         | CompileTarget.Jsir ->
                             emitJsirFile true src tok ast ex sym strBuf st out
-                            if st.[ST_ERR_CNT] <> 0 then 1
+                            if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then 1
                             elif emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                                 if outPath.Length > 0 then
-                                    if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
+                                    if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
                                 else
-                                    writeStdoutBytes out st.[ST_OUT_LEN]
+                                    writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                     0
                             else
-                                lowerJsirToJs out st.[ST_OUT_LEN] outPath (getTempPrefix "clef_jsir")
+                                lowerJsirToJs out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_jsir")
                         | CompileTarget.Gpu ->
                             emitGpuFile src tok ast ex sym st out
                             if outPath.Length > 0 then
-                                if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
+                                if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
                             else
-                                writeStdoutBytes out st.[ST_OUT_LEN]
+                                writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                 0
                         | CompileTarget.Fpga ->
                             emitFpgaFile src tok ast ex sym st phgNodes out
                             if outPath.Length > 0 then
-                                if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
+                                if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
                             else
-                                writeStdoutBytes out st.[ST_OUT_LEN]
+                                writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                 0
                         | CompileTarget.Npu ->
                             emitNpuFile src sym st out
                             if outPath.Length > 0 then
-                                if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
+                                if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
                             else
-                                writeStdoutBytes out st.[ST_OUT_LEN]
+                                writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                 0
                         | CompileTarget.Mcu ->
                             emitFile src tok ast ex stk sym strBuf st phgNodes out
                             if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                                 if outPath.Length > 0 then
-                                    if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
+                                    if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
                                 else
-                                    writeStdoutBytes out st.[ST_OUT_LEN]
+                                    writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                     0
                             else
-                                lowerToArmMcuObj out st.[ST_OUT_LEN] outPath (getTempPrefix "clef_mcu")
+                                lowerToArmMcuObj out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_mcu")
                         | _ ->
                             emitFile src tok ast ex stk sym strBuf st phgNodes out
                             if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                                 if outPath.Length > 0 then
-                                    if writeFileBytes outPath out st.[ST_OUT_LEN] <> 0 then 1 else 0
+                                    if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
                                 else
-                                    writeStdoutBytes out st.[ST_OUT_LEN]
+                                    writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                     0
                             else
-                                lowerAndLinkHostCpu out st.[ST_OUT_LEN] outPath (getTempPrefix "clef_build")
-                    if rc = 0 && not noCache && st.[ST_DIAG_CNT] = 0 then
+                                lowerAndLinkHostCpu out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_build")
+                    if rc = 0 && not noCache && st.[(stSlotIdx StateSlot.DiagCnt)] = 0 then
                         saveCompileCache cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats outPath (outPath.Length > 0)
                     rc
 
@@ -1377,19 +1389,18 @@ let cmdTestDoc (rawPath: string) : int =
     else
         let st : int array = Array.zeroCreate 64
         let filePaths : string array = Array.zeroCreate 2048
-        let fileStarts : int array = Array.zeroCreate 2048
-        let fileEnds : int array = Array.zeroCreate 2048
-        let src = loadSingleOrFidprojWithMap target filePaths fileStarts fileEnds st
-        if st.[ST_ERR_CNT] <> 0 then
+        let fileSpans = fileSpanSoaCreate 2048
+        let src = loadSingleOrFidprojWithMap target filePaths fileSpans st
+        if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
             Console.ewriteln (String.concat2 "clef test --doc: failed to read " target)
             1
         else
-            let srcLen = st.[ST_SRC_LEN]
-            let entries : int array = Array.zeroCreate (DOC_MAX_ENTRIES * DOC_ENTRY_STRIDE)
+            let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
+            let entries = docEntrySoaCreate ()
             let textBuf : int array = Array.zeroCreate 262144
             let tpos : int array = Array.zeroCreate 1
             let eCnt = docScanFileDocs src srcLen entries textBuf tpos
-            let dtRows : int array = Array.zeroCreate (DOC_MAX_DOCTESTS * DOC_DOCTEST_STRIDE)
+            let dtRows = docTestSoaCreate ()
             let codeBuf : int array = Array.zeroCreate 262144
             let cpos : int array = Array.zeroCreate 1
             let dtCnt = docExtractDoctests entries eCnt textBuf dtRows codeBuf cpos
@@ -1401,14 +1412,14 @@ let cmdTestDoc (rawPath: string) : int =
                 let tmpPre = getTempPrefix "clef_doctest"
                 let mutable passed = 0
                 let mutable failed = 0
+                let dtLim = if dtCnt < dtRows.Mode.Length then dtCnt else dtRows.Mode.Length
                 let mutable di = 0
-                while di < dtCnt do
-                    let ro = di * DOC_DOCTEST_STRIDE
-                    let mode = dtRows.[ro]
-                    let cOff = dtRows.[ro + 1]
-                    let cLen = dtRows.[ro + 2]
-                    let expOff = dtRows.[ro + 4]
-                    let expLen = dtRows.[ro + 5]
+                while di < dtLim do
+                    let mode = dtRows.Mode.[di]
+                    let cOff = dtRows.CodeOff.[di]
+                    let cLen = dtRows.CodeLen.[di]
+                    let expOff = dtRows.ExpOff.[di]
+                    let expLen = dtRows.ExpLen.[di]
                     let harness : int array = Array.zeroCreate (srcLen + cLen + 4096)
                     let hpos : int array = Array.zeroCreate 1
                     docStripEntryPoint src srcLen harness hpos
@@ -1447,7 +1458,7 @@ let cmdTestDoc (rawPath: string) : int =
                     let tmpExe = String.concat2 tmpPre (String.concat2 "_" (String.concat2 idStr (if isWindowsHost () then ".exe" else ".bin")))
                     let _ = writeFileBytes tmpClef harness hpos.[0]
                     let mutable ok = false
-                    if mode = DT_MODE_RUN then
+                    if mode = (int DocTestMode.Run) then
                         let cArgs : string array = Array.zeroCreate 6
                         cArgs.[0] <- selfExe; cArgs.[1] <- "compile"; cArgs.[2] <- tmpClef; cArgs.[3] <- "-o"; cArgs.[4] <- tmpExe; cArgs.[5] <- "--no-cache"
                         let crc = runExec selfExe cArgs "" tmpOut true
@@ -1456,26 +1467,26 @@ let cmdTestDoc (rawPath: string) : int =
                             rArgs.[0] <- tmpExe
                             let rrc = runExec tmpExe rArgs "" tmpOut true
                             ok <- (rrc = 0)
-                    elif mode = DT_MODE_CHECK then
+                    elif mode = (int DocTestMode.Check) then
                         let cArgs : string array = Array.zeroCreate 5
                         cArgs.[0] <- selfExe; cArgs.[1] <- "compile"; cArgs.[2] <- tmpClef; cArgs.[3] <- "--check-only"; cArgs.[4] <- "--no-cache"
                         let crc = runExec selfExe cArgs "" tmpOut true
                         ok <- (crc = 0)
-                    elif mode = DT_MODE_PROVE then
+                    elif mode = (int DocTestMode.Prove) then
                         let cArgs : string array = Array.zeroCreate 7
                         cArgs.[0] <- selfExe; cArgs.[1] <- "compile"; cArgs.[2] <- tmpClef; cArgs.[3] <- "--check-only"; cArgs.[4] <- "--diag-format"; cArgs.[5] <- "json"; cArgs.[6] <- "--no-cache"
                         let crc = runExec selfExe cArgs "" tmpOut true
                         if crc = 0 then
                             let ost : int array = Array.zeroCreate 64
                             let oBytes = readFileBytes tmpOut ost
-                            let oStr = bufToString oBytes ost.[ST_SRC_LEN]
+                            let oStr = bufToString oBytes ost.[(stSlotIdx StateSlot.SrcLen)]
                             // Non-vacuous proof check: ok:true, violated:0, refuted:0, unsettled:0, and proved > 0
                             ok <- strContains oStr "\"ok\":true" &&
                                   strContains oStr "\"violated\":0" &&
                                   strContains oStr "\"refuted\":0" &&
                                   strContains oStr "\"unsettled\":0" &&
                                   not (strContains oStr "\"proved\":0,")
-                    elif mode = DT_MODE_COMPILE_FAIL then
+                    elif mode = (int DocTestMode.CompileFail) then
                         let cArgs : string array = Array.zeroCreate 7
                         cArgs.[0] <- selfExe; cArgs.[1] <- "compile"; cArgs.[2] <- tmpClef; cArgs.[3] <- "--check-only"; cArgs.[4] <- "--diag-format"; cArgs.[5] <- "json"; cArgs.[6] <- "--no-cache"
                         let crc = runExec selfExe cArgs "" tmpOut true
@@ -1486,7 +1497,7 @@ let cmdTestDoc (rawPath: string) : int =
                                 let expCode = sliceStr codeBuf expOff expLen
                                 let ost : int array = Array.zeroCreate 64
                                 let oBytes = readFileBytes tmpOut ost
-                                let oStr = bufToString oBytes ost.[ST_SRC_LEN]
+                                let oStr = bufToString oBytes ost.[(stSlotIdx StateSlot.SrcLen)]
                                 ok <- strContains oStr expCode
                     let _ = c_unlink tmpClef
                     let _ = c_unlink tmpOut
@@ -1542,13 +1553,13 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
         let st2 : int array = Array.zeroCreate 64
         let b1 = readFileBytes diffOld st1
         let b2 = readFileBytes diffNew st2
-        if st1.[ST_ERR_CNT] <> 0 || st2.[ST_ERR_CNT] <> 0 then
+        if st1.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || st2.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
             Console.ewriteln "clef doc --diff: failed to read input JSON file(s)"
             1
         else
             let outBuf : int array = Array.zeroCreate 65536
             let outPos : int array = Array.zeroCreate 1
-            let breaks = docDiffJson b1 st1.[ST_SRC_LEN] b2 st2.[ST_SRC_LEN] outBuf outPos
+            let breaks = docDiffJson b1 st1.[(stSlotIdx StateSlot.SrcLen)] b2 st2.[(stSlotIdx StateSlot.SrcLen)] outBuf outPos
             writeStdoutBytes outBuf outPos.[0]
             if breaks = 0 then 0 else 1
     else
@@ -1569,55 +1580,54 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                     if meta.[1].Length > 0 then pkgVer <- meta.[1]
             let st : int array = Array.zeroCreate 64
             let filePaths : string array = Array.zeroCreate 2048
-            let fileStarts : int array = Array.zeroCreate 2048
-            let fileEnds : int array = Array.zeroCreate 2048
-            let src = loadSingleOrFidprojWithMap target filePaths fileStarts fileEnds st
-            if st.[ST_ERR_CNT] <> 0 then
+            let fileSpans = fileSpanSoaCreate 2048
+            let src = loadSingleOrFidprojWithMap target filePaths fileSpans st
+            if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                 Console.ewriteln (String.concat2 "clef doc: failed to read " target)
                 1
             else
-                let srcLen = st.[ST_SRC_LEN]
-                st.[ST_SILENT_DIAGS] <- 2
-                let tokCap = if srcLen * 4 > 131072 then srcLen * 4 else 131072
-                let astCap = if srcLen * 4 > 131072 then srcLen * 4 else 131072
+                let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
+                st.[(stSlotIdx StateSlot.SilentDiags)] <- 2
+                let tokCap = if srcLen > 32768 then srcLen else 32768
+                let astCap = if srcLen > 32768 then srcLen else 32768
                 let exCap = if srcLen * 2 > 65536 then srcLen * 2 else 65536
                 let stkCap = if srcLen / 4 > 32768 then srcLen / 4 else 32768
-                let symCap = if srcLen > 524288 then srcLen else 524288
+                let symCap = if srcLen > SYM_CAP then srcLen else SYM_CAP
                 let strCap = if srcLen > 131072 then srcLen else 131072
-                let tok : int array = Array.zeroCreate tokCap
-                let ast : int array = Array.zeroCreate astCap
+                let tok = tokenSoaCreate tokCap
+                let ast = astSoaCreate astCap
                 let ex : int array = Array.zeroCreate exCap
                 let stk : int array = Array.zeroCreate stkCap
-                let sym : int array = Array.zeroCreate symCap
+                let sym = symStoreCreate symCap
                 let strBuf : int array = Array.zeroCreate strCap
                 lexAll src tok st
                 parseFile src tok ast ex stk st
                 checkFile src tok ast ex sym strBuf st
                 let phgHdr : int array = Array.zeroCreate 32
-                let mutable phgNodes : int array = Array.zeroCreate 16
-                let mutable phgEdges : int array = Array.zeroCreate 16
-                let mutable phgObs : int array = Array.zeroCreate 6
-                let mutable phgCts : int array = Array.zeroCreate 6
-                if st.[ST_ERR_CNT] = 0 then
-                    let phgN = st.[ST_AST_CNT] + 1
+                let mutable phgNodes = phgNodesSoaCreate 1
+                let mutable phgEdges = phgEdgesSoaCreate 4
+                let mutable phgObs = phgObsSoaCreate 1
+                let mutable phgCts = phgCtsSoaCreate 1
+                if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                    let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
                     let obsCap = if phgN > 4096 then phgN else 4096
                     let ctsCap = if phgN / 2 > 2048 then phgN / 2 else 2048
-                    phgNodes <- Array.zeroCreate (phgN * PN_STRIDE + 16)
-                    phgEdges <- Array.zeroCreate ((phgN * 2 + 32) * 4)
-                    phgObs <- Array.zeroCreate (obsCap * 6)
-                    phgCts <- Array.zeroCreate (ctsCap * 6)
+                    phgNodes <- phgNodesSoaCreate (phgN + 2)
+                    phgEdges <- phgEdgesSoaCreate (phgN * 2 + 32)
+                    phgObs <- phgObsSoaCreate obsCap
+                    phgCts <- phgCtsSoaCreate ctsCap
                     buildPhgFromAst src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    let ccPool : int array = Array.zeroCreate CC_POOL_LEN
-                    let fEnv : int array = Array.zeroCreate CC_POOL_FENV_LEN
-                    let relEnv : int array = Array.zeroCreate REL_LIA_ALLOC_LEN
+                    let ccPool = ccPoolStoreCreate ()
+                    let fEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+                    let relEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
                     let fMeta : int array = Array.zeroCreate FMETA_LEN
-                    let modFEnv : int array = Array.zeroCreate CC_POOL_FENV_LEN
-                    let modRelEnv : int array = Array.zeroCreate REL_LIA_ALLOC_LEN
+                    let modFEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+                    let modRelEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
                     let modFMeta : int array = Array.zeroCreate FMETA_LEN
                     let fnCacheKeys : int array = Array.zeroCreate CC_INC_FN_CAP
-                    let fnCacheMeta : int array = Array.zeroCreate (CC_INC_FN_CAP * CC_INC_META_STRIDE)
+                    let fnCacheMeta = incCacheMetaSoaCreate ()
                     let fnCacheObs : int array = Array.zeroCreate CC_INC_OBS_CAP
-                    let fnCacheCts : int array = Array.zeroCreate (CC_INC_CTS_CAP * 3)
+                    let fnCacheCts = incCacheCtsSoaCreate ()
                     let fnCacheHdr : int array = Array.zeroCreate 8
                     checkContractsIncremental src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
                     runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
@@ -1635,8 +1645,8 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                 if htmlOut.Length > 0 then
                     let hLen = docEmitHtml pkgName pkgVer src srcLen tok ast ex sym st phgHdr phgCts outBuf
                     if writeFileBytes htmlOut outBuf hLen <> 0 then rc <- 1
-                if denyWarnings && (lintOut.[0] > 0 || st.[ST_DIAG_CNT] > 0) then
-                    Console.ewriteln (String.concat2 "clef doc: failed under --deny-warnings (" (String.concat2 (Format.int (lintOut.[0] + st.[ST_DIAG_CNT])) " warning(s))"))
+                if denyWarnings && (lintOut.[0] > 0 || st.[(stSlotIdx StateSlot.DiagCnt)] > 0) then
+                    Console.ewriteln (String.concat2 "clef doc: failed under --deny-warnings (" (String.concat2 (Format.int (lintOut.[0] + st.[(stSlotIdx StateSlot.DiagCnt)])) " warning(s))"))
                     1
                 else rc
 

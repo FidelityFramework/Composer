@@ -98,10 +98,11 @@ let makeOrFallback (x: int) : Box =
     let fallback : int array = Array.zeroCreate 8
     fallback.[0] <- 777
     fallback.[7] <- 888
-    check (x > 0) else { Tag = 1; Data = fallback }
-    let ok : int array = Array.zeroCreate 8
-    ok.[0] <- x
-    { Tag = 0; Data = ok }
+    check (x > 0) then
+        let ok : int array = Array.zeroCreate 8
+        ok.[0] <- x
+        { Tag = 0; Data = ok }
+    else { Tag = 1; Data = fallback }
 let clobberStack (n: int) : int =
     let tmp : int array = Array.zeroCreate 32
     tmp.[0] <- n
@@ -128,10 +129,11 @@ Run-Test "E3_check_else_param_escape" {
     $src = @'
 module E3
 let idViaCheck (arr: int array) (x: int) : int array =
-    check (x > 0) else arr
-    let fresh : int array = Array.zeroCreate 8
-    fresh.[0] <- x
-    fresh
+    check (x > 0) then
+        let fresh : int array = Array.zeroCreate 8
+        fresh.[0] <- x
+        fresh
+    else arr
 let callIdViaCheck (x: int) : int array =
     let local : int array = Array.zeroCreate 8
     local.[0] <- 999
@@ -168,8 +170,7 @@ type Small =
     | Leaf of int
 let badEscape (x: int) (defVal: Small) : Small =
     let d = Leaf 42
-    check (x > 0) else d
-    defVal
+    check (x > 0) then defVal else d
 [<EntryPoint>]
 let main (_: string array) : int =
     0

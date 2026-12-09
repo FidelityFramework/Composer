@@ -53,10 +53,13 @@ val c_chmod ([<NullTerminated>] path: string) ([<Abi(Sint32)>] mode: int) : int
 [<FidelityExtern("c", "access", Ret = Sint32)>]
 val c_access ([<NullTerminated>] path: string) ([<Abi(Sint32)>] mode: int) : int
 
-let [<Literal>] O_RDONLY = 0
-let [<Literal>] O_WRONLY_CREAT_TRUNC = 577
-let [<Literal>] SEEK_SET = 0
-let [<Literal>] SEEK_END = 2
+type PosixOpenFlag =
+    | RdOnly = 0
+    | WrOnlyCreatTrunc = 577
+
+type PosixSeekWhence =
+    | Set = 0
+    | End = 2
 
 // =========================================================================
 // 1b. Native Windows kernel32 Farscape Externs (direct CreateProcessA, zero shell)
@@ -125,17 +128,17 @@ let stdinHasPendingBytes () : bool =
 val clef_llvm_emit_obj ([<NullTerminated>] dllPath: string) ([<NullTerminated>] llPath: string) ([<NullTerminated>] triple: string) ([<NullTerminated>] cpu: string) ([<NullTerminated>] objPath: string) ([<Abi(Sint32)>] isArm: int) : int
 
 let readFileBytes (path: string) (st: int array) : int array =
-    let fd = c_open path O_RDONLY 0
+    let fd = c_open path (int PosixOpenFlag.RdOnly) 0
     if fd < 0 then
-        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
         let empty : int array = Array.zeroCreate 0
         empty
     else
-        let sz = c_lseek fd 0 SEEK_END
-        let _ = c_lseek fd 0 SEEK_SET
+        let sz = c_lseek fd 0 (int PosixSeekWhence.End)
+        let _ = c_lseek fd 0 (int PosixSeekWhence.Set)
         if sz < 0 then
             let _ = c_close fd
-            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             let empty : int array = Array.zeroCreate 0
             empty
         else
@@ -159,15 +162,15 @@ let readFileBytes (path: string) (st: int array) : int array =
                         total <- total + got
             let _ = c_close fd
             if ok && total = sz then
-                st.[ST_SRC_LEN] <- sz
+                st.[(stSlotIdx StateSlot.SrcLen)] <- sz
                 buf
             else
-                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 let empty : int array = Array.zeroCreate 0
                 empty
 
 let writeFileBytes (path: string) (data: int array) (len: int) : int =
-    let fd = c_open path O_WRONLY_CREAT_TRUNC 420
+    let fd = c_open path (int PosixOpenFlag.WrOnlyCreatTrunc) 420
     if fd < 0 then -1
     elif len <= 0 then
         let _ = c_close fd

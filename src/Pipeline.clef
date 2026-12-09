@@ -39,7 +39,7 @@ let readArgv0 () : string =
     if wn > 0 && wn < 1024 then
         sliceStr wbuf 0 wn
     else
-        let fd = c_open "/proc/self/cmdline" O_RDONLY 0
+        let fd = c_open "/proc/self/cmdline" (int PosixOpenFlag.RdOnly) 0
         if fd < 0 then "clef"
         else
             let buf : int array = Array.zeroCreate 1024
@@ -86,8 +86,7 @@ let normalizePath (raw: string) : string =
         elif bs.[0] = 47 || bs.[0] = 92 then
             hasRoot <- true
             i <- 1
-        let segS : int array = Array.zeroCreate 128
-        let segL : int array = Array.zeroCreate 128
+        let segs = segSpanSoaCreate 128
         let mutable segCnt = 0
         while i < n do
             while i < n && (bs.[i] = 47 || bs.[i] = 92) do
@@ -99,17 +98,17 @@ let normalizePath (raw: string) : string =
             if l = 0 || (l = 1 && bs.[s] = 46) then
                 ()
             elif l = 2 && bs.[s] = 46 && bs.[s + 1] = 46 then
-                if segCnt > 0 && not (segL.[segCnt - 1] = 2 && bs.[segS.[segCnt - 1]] = 46 && bs.[segS.[segCnt - 1] + 1] = 46) then
+                if segCnt > 0 && not (segs.Len.[segCnt - 1] = 2 && bs.[segs.Start.[segCnt - 1]] = 46 && bs.[segs.Start.[segCnt - 1] + 1] = 46) then
                     segCnt <- segCnt - 1
                 elif not hasRoot then
                     if segCnt < 128 then
-                        segS.[segCnt] <- s
-                        segL.[segCnt] <- l
+                        segs.Start.[segCnt] <- s
+                        segs.Len.[segCnt] <- l
                         segCnt <- segCnt + 1
             else
                 if segCnt < 128 then
-                    segS.[segCnt] <- s
-                    segL.[segCnt] <- l
+                    segs.Start.[segCnt] <- s
+                    segs.Len.[segCnt] <- l
                     segCnt <- segCnt + 1
         let out : int array = Array.zeroCreate (n + 16)
         let opos : int array = Array.zeroCreate 1
@@ -122,7 +121,7 @@ let normalizePath (raw: string) : string =
         while k < segCnt do
             if k > 0 then
                 bufEmitOctet out opos 47
-            bufEmitSlice out opos bs segS.[k] segL.[k]
+            bufEmitSlice out opos bs segs.Start.[k] segs.Len.[k]
             k <- k + 1
         bufToString out opos.[0]
 
@@ -216,7 +215,7 @@ let rec collectFidprojDag (projPathRaw: string) (visPaths: string array) (visSta
     if existIdx >= 0 then
         if visState.[existIdx] = 1 then
             Console.ewriteln (String.concat2 "CCS8600 [ProjectDependencyCycle]: cyclic .fidproj dependency detected: " normProj)
-            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
     else
         let vIdx = meta.[0]
         if vIdx < visPaths.Length then
@@ -225,35 +224,35 @@ let rec collectFidprojDag (projPathRaw: string) (visPaths: string array) (visSta
             meta.[0] <- vIdx + 1
         let pSt : int array = Array.zeroCreate 64
         let proj = readFileBytes normProj pSt
-        if pSt.[ST_ERR_CNT] <> 0 then
+        if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
             Console.ewriteln (String.concat2 "clef: failed to read .fidproj: " normProj)
-            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
         else
-            let projLen = pSt.[ST_SRC_LEN]
+            let projLen = pSt.[(stSlotIdx StateSlot.SrcLen)]
             stripBomAndShebang proj projLen
             let baseDir = dirOfPath normProj
-            let tNodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+            let tNodes = tomlNodeSoaCreate 2048
             let tPoolCap = if projLen * 2 + 256 > 4096 then projLen * 2 + 256 else 4096
             let tPool : int array = Array.zeroCreate tPoolCap
             let tMeta : int array = Array.zeroCreate 8
             let err = tomlParseFidprojBytes proj projLen tNodes tPool tMeta
             if err <> FD_OK then
                 Console.ewriteln (String.concat2 "CCS8601 [ManifestParseError]: invalid .fidproj TOML manifest: " normProj)
-                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             else
                 let rootId = tMeta.[4]
                 // 1. Resolve [platform].word_size
                 let wsNode = tomlTryGetPath tNodes tPool rootId "platform.word_size"
                 if wsNode >= 0 then
                     let wsVal = tomlAsInt tNodes wsNode
-                    if wsVal > 0 && st.[ST_WORD_SIZE] = 0 then
-                        st.[ST_WORD_SIZE] <- wsVal
+                    if wsVal > 0 && st.[(stSlotIdx StateSlot.WordSize)] = 0 then
+                        st.[(stSlotIdx StateSlot.WordSize)] <- wsVal
                 // 2. Resolve [dependencies] recursively in declared order (postorder topological sort!)
                 let depsNode = tomlTryGetPath tNodes tPool rootId "dependencies"
                 if depsNode >= 0 then
                     let mutable depChild = tomlFirstChild tNodes depsNode
                     let mutable depGuard = 0
-                    while depChild >= 0 && st.[ST_ERR_CNT] = 0 && depGuard < 1024 do
+                    while depChild >= 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && depGuard < 1024 do
                         let dk = tomlKind tNodes depChild
                         let depFull =
                             if dk = TOML_TABLE || dk = TOML_INLINE_TABLE then
@@ -268,12 +267,12 @@ let rec collectFidprojDag (projPathRaw: string) (visPaths: string array) (visSta
                                 let depRel = tomlAsString tNodes tPool depChild
                                 if depRel.Length > 0 then joinNormPath baseDir depRel else ""
                             else ""
-                        if depFull.Length > 0 && st.[ST_ERR_CNT] = 0 then
+                        if depFull.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                             collectFidprojDag depFull visPaths visState srcPaths meta st
                         depChild <- tomlNextSibling tNodes depChild
                         depGuard <- depGuard + 1
                 // 3. Collect own [build].sources = [...] in declared order, deduplicating shared views
-                if st.[ST_ERR_CNT] = 0 then
+                if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                     let mutable srcNode = tomlTryGetPath tNodes tPool rootId "build.sources"
                     if srcNode < 0 then
                         srcNode <- tomlTryGetPath tNodes tPool rootId "sources"
@@ -293,17 +292,147 @@ let rec collectFidprojDag (projPathRaw: string) (visPaths: string array) (visSta
         if vIdx < visPaths.Length then
             visState.[vIdx] <- 2
 
-let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileStarts: int array) (fileEnds: int array) (st: int array) : int array =
+let bufContainsAsciiLit (buf: int array) (len: int) (pat: string) : bool =
+    let pLen = pat.Length
+    if pLen <= 0 || len < pLen || buf.Length < len then false
+    else
+        let c0 = int pat.[0]
+        let lim = len - pLen
+        let mutable i = 0
+        let mutable found = false
+        while i <= lim && not found do
+            invariant (0 <= i && i <= lim + 1)
+            decreases (lim + 1 - i)
+            if buf.[i] = c0 then
+                let mutable j = 1
+                let mutable ok = true
+                while j < pLen && ok do
+                    invariant (1 <= j && j <= pLen)
+                    decreases (pLen - j)
+                    if buf.[i + j] <> int pat.[j] then ok <- false
+                    j <- j + 1
+                if ok then found <- true
+            i <- i + 1
+        found
+
+let rfc0007SoaStdlibPrelude () : string =
+    "module View =\n"
+    + "    require let sameLength2<'A, 'B> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) : bool = b.Length = a.Length\n"
+    + "    require let sameLength3<'A, 'B, 'C> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) : bool = b.Length = a.Length && c.Length = a.Length\n"
+    + "    require let sameLength4<'A, 'B, 'C, 'D> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) : bool = b.Length = a.Length && c.Length = a.Length && d.Length = a.Length\n"
+    + "    require let sameLength5<'A, 'B, 'C, 'D, 'E> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) (e: ReadOnlyView<'E>) : bool = b.Length = a.Length && c.Length = a.Length && d.Length = a.Length && e.Length = a.Length\n"
+    + "    require let sameLength6<'A, 'B, 'C, 'D, 'E, 'F> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) (e: ReadOnlyView<'E>) (f: ReadOnlyView<'F>) : bool = b.Length = a.Length && c.Length = a.Length && d.Length = a.Length && e.Length = a.Length && f.Length = a.Length\n"
+    + "    require let disjointAll2<'A, 'B> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) : bool = View.disjoint a b\n"
+    + "    require let disjointAll3<'A, 'B, 'C> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) : bool = View.disjoint a b && View.disjoint a c && View.disjoint b c\n"
+    + "    require let disjointAll4<'A, 'B, 'C, 'D> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) : bool = View.disjoint a b && View.disjoint a c && View.disjoint a d && View.disjoint b c && View.disjoint b d && View.disjoint c d\n"
+    + "    require let disjointAll5<'A, 'B, 'C, 'D, 'E> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) (e: ReadOnlyView<'E>) : bool = View.disjoint a b && View.disjoint a c && View.disjoint a d && View.disjoint a e && View.disjoint b c && View.disjoint b d && View.disjoint b e && View.disjoint c d && View.disjoint c e && View.disjoint d e\n"
+    + "    require let disjointAll6<'A, 'B, 'C, 'D, 'E, 'F> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) (e: ReadOnlyView<'E>) (f: ReadOnlyView<'F>) : bool = View.disjoint a b && View.disjoint a c && View.disjoint a d && View.disjoint a e && View.disjoint a f && View.disjoint b c && View.disjoint b d && View.disjoint b e && View.disjoint b f && View.disjoint c d && View.disjoint c e && View.disjoint c f && View.disjoint d e && View.disjoint d f && View.disjoint e f\n"
+    + "module StructOfArrays =\n"
+    + "    let inline fillColumn<'T> (col: View<'T>) (value: 'T) : unit =\n"
+    + "        let n = col.Length\n"
+    + "        let mutable i = 0\n"
+    + "        while i < n do\n"
+    + "            invariant (0 <= i && i <= n)\n"
+    + "            decreases (n - i)\n"
+    + "            col.[i] <- value\n"
+    + "            i <- i + 1\n"
+    + "    let inline mapColumnInPlace<'T> (col: View<'T>) ([<InlineIfLambda>] f: 'T -> 'T) : unit =\n"
+    + "        let n = col.Length\n"
+    + "        let mutable i = 0\n"
+    + "        while i < n do\n"
+    + "            invariant (0 <= i && i <= n)\n"
+    + "            decreases (n - i)\n"
+    + "            let cur = i\n"
+    + "            col.[cur] <- f col.[cur]\n"
+    + "            i <- cur + 1\n"
+    + "    let inline mapColumn<'A, 'B> (src: ReadOnlyView<'A>) (dst: View<'B>) ([<InlineIfLambda>] f: 'A -> 'B) : unit =\n"
+    + "        require (src.Length = dst.Length && View.disjoint src dst)\n"
+    + "        let n = src.Length\n"
+    + "        let mutable i = 0\n"
+    + "        while i < n do\n"
+    + "            invariant (0 <= i && i <= n)\n"
+    + "            decreases (n - i)\n"
+    + "            let cur = i\n"
+    + "            dst.[cur] <- f src.[cur]\n"
+    + "            i <- cur + 1\n"
+    + "    let inline zipMapColumns<'A, 'B, 'C> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (dst: View<'C>) ([<InlineIfLambda>] f: 'A -> 'B -> 'C) : unit =\n"
+    + "        require (b.Length = a.Length && dst.Length = a.Length && View.disjoint a b && View.disjoint a dst && View.disjoint b dst)\n"
+    + "        let n = a.Length\n"
+    + "        let mutable i = 0\n"
+    + "        while i < n do\n"
+    + "            invariant (0 <= i && i <= n)\n"
+    + "            decreases (n - i)\n"
+    + "            let cur = i\n"
+    + "            dst.[cur] <- f a.[cur] b.[cur]\n"
+    + "            i <- cur + 1\n"
+    + "    let inline findColumn<'T when 'T : (int | char | bool | string | float)> (col: ReadOnlyView<'T>) (needle: 'T) : int =\n"
+    + "        let n = col.Length\n"
+    + "        let mutable i = 0\n"
+    + "        let mutable hit = -1\n"
+    + "        while i < n && hit < 0 do\n"
+    + "            invariant (0 <= i && i <= n)\n"
+    + "            decreases (n - i)\n"
+    + "            if col.[i] = needle then hit <- i\n"
+    + "            i <- i + 1\n"
+    + "        hit\n"
+    + "    let inline updateWhere<'M, 'T> (maskCol: ReadOnlyView<'M>) (targetCol: View<'T>) ([<InlineIfLambda>] pred: 'M -> bool) ([<InlineIfLambda>] update: 'T -> 'T) : unit =\n"
+    + "        require (maskCol.Length = targetCol.Length && View.disjoint maskCol targetCol)\n"
+    + "        let n = maskCol.Length\n"
+    + "        let mutable i = 0\n"
+    + "        while i < n do\n"
+    + "            invariant (0 <= i && i <= n)\n"
+    + "            decreases (n - i)\n"
+    + "            let cur = i\n"
+    + "            if pred maskCol.[cur] then targetCol.[cur] <- update targetCol.[cur]\n"
+    + "            i <- cur + 1\n"
+
+let maybePrependSoaStdlib (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
+    let curLen = st.[(stSlotIdx StateSlot.SrcLen)]
+    let curFiles = st.[(stSlotIdx StateSlot.FileCnt)]
+    if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || curLen <= 0 || curLen > buf.Length then buf
+    elif (bufContainsAsciiLit buf curLen "View.sameLength" || bufContainsAsciiLit buf curLen "View.disjointAll" || bufContainsAsciiLit buf curLen "StructOfArrays.") && not (bufContainsAsciiLit buf curLen "module StructOfArrays =") then
+        let pre = rfc0007SoaStdlibPrelude ()
+        let preLen = pre.Length
+        let outBuf : int array = Array.zeroCreate (preLen + curLen + 4)
+        let mutable pi = 0
+        while pi < preLen do
+            invariant (0 <= pi && pi <= preLen)
+            decreases (preLen - pi)
+            outBuf.[pi] <- int pre.[pi]
+            pi <- pi + 1
+        outBuf.[preLen] <- 10
+        let shift = preLen + 1
+        Array.blit buf 0 outBuf shift curLen
+        let fc = if curFiles > 0 && curFiles < filePaths.Length then curFiles else 0
+        let mutable fi = fc - 1
+        while fi >= 0 do
+            invariant (-1 <= fi && fi < fc)
+            decreases (fi + 1)
+            if fi + 1 < filePaths.Length && fi + 1 < fileSpans.Start.Length then
+                filePaths.[fi + 1] <- filePaths.[fi]
+                fileSpans.Start.[fi + 1] <- fileSpans.Start.[fi] + shift
+                fileSpans.End.[fi + 1] <- fileSpans.End.[fi] + shift
+            fi <- fi - 1
+        if filePaths.Length > 0 && fileSpans.Start.Length > 0 then
+            filePaths.[0] <- "<std:StructOfArrays.clef>"
+            fileSpans.Start.[0] <- 0
+            fileSpans.End.[0] <- preLen
+        st.[(stSlotIdx StateSlot.SrcLen)] <- shift + curLen
+        st.[(stSlotIdx StateSlot.FileCnt)] <- if fc > 0 then fc + 1 else 1
+        outBuf
+    else buf
+
+let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
     if not (strEndsWith inPath ".fidproj") then
         let buf = readFileBytes inPath st
-        if st.[ST_ERR_CNT] = 0 then
-            stripBomAndShebang buf st.[ST_SRC_LEN]
-            st.[ST_FILE_CNT] <- 1
+        if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+            stripBomAndShebang buf st.[(stSlotIdx StateSlot.SrcLen)]
+            st.[(stSlotIdx StateSlot.FileCnt)] <- 1
             if filePaths.Length > 0 then
                 filePaths.[0] <- inPath
-                fileStarts.[0] <- 0
-                fileEnds.[0] <- st.[ST_SRC_LEN]
-        buf
+                fileSpans.Start.[0] <- 0
+                fileSpans.End.[0] <- st.[(stSlotIdx StateSlot.SrcLen)]
+        maybePrependSoaStdlib buf filePaths fileSpans st
     else
         let visPaths : string array = Array.zeroCreate 256
         let visState : int array = Array.zeroCreate 256
@@ -311,40 +440,40 @@ let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileS
         let meta : int array = Array.zeroCreate 4
         collectFidprojDag inPath visPaths visState srcPaths meta st
         let fileCount = meta.[1]
-        if st.[ST_ERR_CNT] <> 0 || fileCount = 0 then
-            if fileCount = 0 && st.[ST_ERR_CNT] = 0 then
-                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+        if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || fileCount = 0 then
+            if fileCount = 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             let empty : int array = Array.zeroCreate 0
             empty
         else
             // Pass 2a: sum exact byte lengths via lseek(SEEK_END) -> single exact allocation, zero doubling/re-copy!
             let mutable totalBytes = 0
             let mutable fi = 0
-            while fi < fileCount && st.[ST_ERR_CNT] = 0 do
-                let fd = c_open srcPaths.[fi] O_RDONLY 0
+            while fi < fileCount && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
+                let fd = c_open srcPaths.[fi] (int PosixOpenFlag.RdOnly) 0
                 if fd < 0 then
                     Console.ewriteln (String.concat2 "clef: failed to open source file: " srcPaths.[fi])
-                    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                    st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 else
                     let sz = c_lseek fd 0 2
                     let _ = c_close fd
                     if sz > 0 then totalBytes <- totalBytes + sz
                 fi <- fi + 1
-            if st.[ST_ERR_CNT] <> 0 then
+            if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                 let empty : int array = Array.zeroCreate 0
                 empty
             else
                 let combined : int array = Array.zeroCreate (totalBytes + fileCount * 2 + 4)
                 let mutable cLen = 0
                 fi <- 0
-                while fi < fileCount && st.[ST_ERR_CNT] = 0 do
+                while fi < fileCount && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
                     let fSt : int array = Array.zeroCreate 64
                     let fBytes = readFileBytes srcPaths.[fi] fSt
-                    if fSt.[ST_ERR_CNT] <> 0 then
+                    if fSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                         Console.ewriteln (String.concat2 "clef: failed to read source file: " srcPaths.[fi])
-                        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                     else
-                        let flen = fSt.[ST_SRC_LEN]
+                        let flen = fSt.[(stSlotIdx StateSlot.SrcLen)]
                         stripBomAndShebang fBytes flen
                         if fi > 0 then
                             combined.[cLen] <- 10
@@ -355,24 +484,23 @@ let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileS
                             cLen <- cLen + flen
                         if fi < filePaths.Length then
                             filePaths.[fi] <- srcPaths.[fi]
-                            fileStarts.[fi] <- fStart
-                            fileEnds.[fi] <- cLen
+                            fileSpans.Start.[fi] <- fStart
+                            fileSpans.End.[fi] <- cLen
                         combined.[cLen] <- 10
                         cLen <- cLen + 1
                     fi <- fi + 1
-                if st.[ST_ERR_CNT] <> 0 then
+                if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                     let empty : int array = Array.zeroCreate 0
                     empty
                 else
-                    st.[ST_SRC_LEN] <- cLen
-                    st.[ST_FILE_CNT] <- fileCount
-                    combined
+                    st.[(stSlotIdx StateSlot.SrcLen)] <- cLen
+                    st.[(stSlotIdx StateSlot.FileCnt)] <- fileCount
+                    maybePrependSoaStdlib combined filePaths fileSpans st
 
 let loadSingleOrFidproj (inPath: string) (st: int array) : int array =
     let fPaths : string array = Array.zeroCreate 1
-    let fStarts : int array = Array.zeroCreate 1
-    let fEnds : int array = Array.zeroCreate 1
-    loadSingleOrFidprojWithMap inPath fPaths fStarts fEnds st
+    let fSpans = fileSpanSoaCreate 1
+    loadSingleOrFidprojWithMap inPath fPaths fSpans st
 
 // =========================================================================
 // 9. Pure-Clef Native Lowering & Linking Pipeline (ZERO .NET!)
@@ -599,9 +727,9 @@ let emitLlvmCEmitObjDef (out: int array) (pos: int array) (isWin: bool) : unit =
 let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
     let rSt : int array = Array.zeroCreate 64
     let raw = readFileBytes inPath rSt
-    if rSt.[ST_ERR_CNT] <> 0 then -1
+    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then -1
     else
-        let n = rSt.[ST_SRC_LEN]
+        let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
         let patched : int array = Array.zeroCreate (n + 49152)
         let ppos : int array = Array.zeroCreate 1
         if is32 then
@@ -705,9 +833,9 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
 let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
     let rSt : int array = Array.zeroCreate 64
     let raw = readFileBytes inPath rSt
-    if rSt.[ST_ERR_CNT] <> 0 then -1
+    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then -1
     else
-        let n = rSt.[ST_SRC_LEN]
+        let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
         let patched : int array = Array.zeroCreate (n + 49152)
         let ppos : int array = Array.zeroCreate 1
         let dPre = "declare "
@@ -1232,13 +1360,13 @@ let runExec (file: string) (args: string array) (stdinFile: string) (stdoutFile:
         if pid < 0 then -1
         elif pid = 0 then
             if stdinFile.Length > 0 then
-                let inFd = c_open stdinFile O_RDONLY 0
+                let inFd = c_open stdinFile (int PosixOpenFlag.RdOnly) 0
                 if inFd < 0 then c_exit 126
                 let _ = c_dup2 inFd 0
                 let _ = c_close inFd
                 ()
             if stdoutFile.Length > 0 then
-                let outFd = c_open stdoutFile O_WRONLY_CREAT_TRUNC 420
+                let outFd = c_open stdoutFile (int PosixOpenFlag.WrOnlyCreatTrunc) 420
                 if outFd < 0 then c_exit 126
                 let _ = c_dup2 outFd 1
                 let _ = c_close outFd
@@ -1269,7 +1397,7 @@ let runExec (file: string) (args: string array) (stdinFile: string) (stdoutFile:
                 else 128 + (wstatus &&& 127)
 
 let readEnvHome () : string =
-    let fd = c_open "/proc/self/environ" O_RDONLY 0
+    let fd = c_open "/proc/self/environ" (int PosixOpenFlag.RdOnly) 0
     if fd < 0 then ""
     else
         let buf : int array = Array.zeroCreate 32768
@@ -1316,7 +1444,7 @@ let lowerAndLinkLinuxElf (mlirBuf: int array) (mlirLen: int) (outElfPath: string
         let optArgs : string array = Array.zeroCreate 5
         optArgs.[0] <- "mlir-opt"
         optArgs.[1] <- "--mlir-disable-threading"
-        optArgs.[2] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
+        optArgs.[2] <- "--pass-pipeline=builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
         optArgs.[3] <- "--emit-bytecode"
         optArgs.[4] <- mlirPath
         let rcOpt = runExec "mlir-opt" optArgs "" optPath false
@@ -1408,7 +1536,7 @@ let lowerAndLinkWindowsPe (mlirBuf: int array) (mlirLen: int) (outExePath: strin
             let optArgs : string array = Array.zeroCreate 5
             optArgs.[0] <- mlirOpt
             optArgs.[1] <- "--mlir-disable-threading"
-            optArgs.[2] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
+            optArgs.[2] <- "--pass-pipeline=builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
             optArgs.[3] <- "--emit-bytecode"
             optArgs.[4] <- mlirPath
             let rcOpt = runExecWin mlirOpt optArgs "" optPath false
@@ -1491,7 +1619,7 @@ let lowerToArmMcuObj (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (t
         let optArgs : string array = Array.zeroCreate 5
         optArgs.[0] <- "mlir-opt"
         optArgs.[1] <- "--mlir-disable-threading"
-        optArgs.[2] <- "--pass-pipeline=builtin.module(expand-strided-metadata,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=32},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=32},convert-index-to-llvm{index-bitwidth=32},convert-arith-to-llvm{index-bitwidth=32},convert-func-to-llvm{index-bitwidth=32},reconcile-unrealized-casts)"
+        optArgs.[2] <- "--pass-pipeline=builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=32},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=32},convert-index-to-llvm{index-bitwidth=32},convert-arith-to-llvm{index-bitwidth=32},convert-func-to-llvm{index-bitwidth=32},reconcile-unrealized-casts)"
         optArgs.[3] <- "--emit-bytecode"
         optArgs.[4] <- mlirPath
         let rcOpt = runExec "mlir-opt" optArgs "" optPath false
@@ -1593,13 +1721,13 @@ let lowerJsirToJs (jsirBuf: int array) (jsirLen: int) (outPath: string) (tmpPref
             let rdSt : int array = Array.zeroCreate 64
             let jsBytes = readFileBytes tmpJsPath rdSt
             let _ = c_unlink tmpJsPath
-            if rdSt.[ST_ERR_CNT] <> 0 then
+            if rdSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                 Console.ewriteln "clef: failed to read jsir_gen output"
                 1
-            elif jsirLen > 0 && rdSt.[ST_SRC_LEN] = 0 then
+            elif jsirLen > 0 && rdSt.[(stSlotIdx StateSlot.SrcLen)] = 0 then
                 Console.ewriteln "clef: jsir_gen produced empty 0-byte JS output (fail-closed)"
                 1
-            elif writeFileBytes outPath jsBytes rdSt.[ST_SRC_LEN] <> 0 then
+            elif writeFileBytes outPath jsBytes rdSt.[(stSlotIdx StateSlot.SrcLen)] <> 0 then
                 Console.ewriteln "clef: failed to write JS output file"
                 1
             else
@@ -1610,8 +1738,9 @@ let lowerJsirToJs (jsirBuf: int array) (jsirLen: int) (outPath: string) (tmpPref
 ///   unsat   -> OB_ST_SOLVER (guard elided)
 ///   sat     -> OB_ST_VIOLATED + CCS8350 hard front-end trap
 ///   unknown -> retains OB_ST_PENDING (runtime guard kept)
-let runCvc5SmtGate (phgHdr: int array) (phgObs: int array) (st: int array) : unit =
-    let obCnt = phgHdr.[PHG_OB_CNT]
+let runCvc5SmtGate (phgHdr: int array) (phgObs: PhgObsSoA) (st: int array) : unit =
+    let rawObCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
+    let obCnt = if rawObCnt <= 0 then 0 elif rawObCnt <= phgObs.Site.Length then rawObCnt else phgObs.Site.Length
     let smtBuf : int array = Array.zeroCreate 8192
     let smtPos : int array = Array.zeroCreate 1
     let resSt : int array = Array.zeroCreate 64
@@ -1624,13 +1753,14 @@ let runCvc5SmtGate (phgHdr: int array) (phgObs: int array) (st: int array) : uni
     cvcArgs.[3] <- smtPath
     let mutable i = 0
     while i < obCnt do
-        let oo = i * 6
-        let kind = phgObs.[oo + 1]
-        let status = phgObs.[oo + 2]
-        let lo = phgObs.[oo + 3]
-        let hi = phgObs.[oo + 4]
-        let aux = phgObs.[oo + 5]
-        if status = OB_ST_PENDING && (kind = OB_DIV_NONZERO || kind = OB_RANGE_BOUNDS) && lo <= hi then
+        invariant (0 <= i && i <= obCnt)
+        decreases (obCnt - i)
+        let kind = phgObs.Kind.[i]
+        let status = phgObs.Status.[i]
+        let lo = phgObs.Lo.[i]
+        let hi = phgObs.Hi.[i]
+        let aux = phgObs.Aux.[i]
+        if status = (int ObligationStatus.Pending) && (kind = (int ObligationKind.DivNonZero) || kind = (int ObligationKind.RangeBounds)) && lo <= hi then
             smtPos.[0] <- 0
             bufEmitStr smtBuf smtPos "(set-logic QF_LIA)\n(declare-const x Int)\n"
             bufEmitStr smtBuf smtPos "(assert (>= x "
@@ -1639,10 +1769,10 @@ let runCvc5SmtGate (phgHdr: int array) (phgObs: int array) (st: int array) : uni
             bufEmitInt smtBuf smtPos hi
             bufEmitStr smtBuf smtPos "))\n"
             let mutable emitCheck = false
-            if kind = OB_DIV_NONZERO then
+            if kind = (int ObligationKind.DivNonZero) then
                 bufEmitStr smtBuf smtPos "(assert (= x 0))\n(check-sat)\n"
                 emitCheck <- true
-            elif kind = OB_RANGE_BOUNDS then
+            elif kind = (int ObligationKind.RangeBounds) then
                 let bits = aux &&& 255
                 let isSig = (aux &&& 256) <> 0
                 if bits > 0 && bits <= 32 then
@@ -1657,18 +1787,18 @@ let runCvc5SmtGate (phgHdr: int array) (phgObs: int array) (st: int array) : uni
             if emitCheck && writeFileBytes smtPath smtBuf smtPos.[0] = 0 then
                 let rc = runExec "cvc5" cvcArgs "" outPath true
                 if rc = 0 then
-                    resSt.[ST_ERR_CNT] <- 0
+                    resSt.[(stSlotIdx StateSlot.ErrCnt)] <- 0
                     let outB = readFileBytes outPath resSt
-                    if resSt.[ST_ERR_CNT] = 0 && resSt.[ST_SRC_LEN] >= 3 then
-                        let outStr = sliceStr outB 0 resSt.[ST_SRC_LEN]
+                    if resSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && resSt.[(stSlotIdx StateSlot.SrcLen)] >= 3 then
+                        let outStr = sliceStr outB 0 resSt.[(stSlotIdx StateSlot.SrcLen)]
                         if strStartsWith outStr "unsat" then
-                            phgObs.[oo + 2] <- OB_ST_SOLVER
+                            phgObs.Status.[i] <- (int ObligationStatus.Solver)
                         elif strStartsWith outStr "sat" then
-                            phgObs.[oo + 2] <- OB_ST_VIOLATED
-                            let prevSilent = st.[ST_SILENT_DIAGS]
-                            if prevSilent = 2 then st.[ST_SILENT_DIAGS] <- 1
+                            phgObs.Status.[i] <- (int ObligationStatus.Violated)
+                            let prevSilent = st.[(stSlotIdx StateSlot.SilentDiags)]
+                            if prevSilent = 2 then st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
                             reportOblDiag "CCS8350 [SmtObligationCounterexample]: cvc5 found counterexample for safety obligation" st
-                            st.[ST_SILENT_DIAGS] <- prevSilent
+                            st.[(stSlotIdx StateSlot.SilentDiags)] <- prevSilent
         i <- i + 1
     phgRecountObligations phgHdr phgObs
 
@@ -1817,7 +1947,7 @@ let computeCompilerSelfHash () : int =
             "/proc/self/exe"
     if exePath.Length = 0 then 1469598103934665603
     else
-        let fd = c_open exePath O_RDONLY 0
+        let fd = c_open exePath (int PosixOpenFlag.RdOnly) 0
         if fd < 0 then 1469598103934665603
         else
             let chunk : int array = Array.zeroCreate 65536
@@ -1835,18 +1965,18 @@ let computeCompilerSelfHash () : int =
             let _ = c_close fd
             if h = 0 then 1 else h
 
-let computeSourceBundleHash (src: int array) (srcLen: int) (filePaths: string array) (fileStarts: int array) (fileEnds: int array) (fileCnt: int) (wordSize: int) (targetKey: int) : int =
+let computeSourceBundleHash (src: int array) (srcLen: int) (filePaths: string array) (fileSpans: FileSpanSoA) (fileCnt: int) (wordSize: int) (targetKey: int) : int =
     let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
     let mutable h = phg4Fnv1a64 src 0 safeLen
     h <- (h ^^^ (wordSize * 131 + targetKey * 37 + fileCnt * 17)) * 1099511628211
     let mutable fi = 0
-    while fi < fileCnt && fi < filePaths.Length && fi < fileStarts.Length && fi < fileEnds.Length do
+    while fi < fileCnt && fi < filePaths.Length && fi < fileSpans.Start.Length do
         let pb = String.toBytes filePaths.[fi]
         let mutable k = 0
         while k < pb.Length do
             h <- (h ^^^ (pb.[k] &&& 255)) * 1099511628211
             k <- k + 1
-        h <- (h ^^^ (fileStarts.[fi] * 31 + fileEnds.[fi] * 73)) * 1099511628211
+        h <- (h ^^^ (fileSpans.Start.[fi] * 31 + fileSpans.End.[fi] * 73)) * 1099511628211
         fi <- fi + 1
     if h = 0 then 1 else h
 
@@ -1887,7 +2017,7 @@ let readCacheEnvelope (path: string) (compilerHash: int) (sourceHash: int) (targ
     require (metaOut.Length >= 4 && statsOut.Length >= 28)
     let rSt : int array = Array.zeroCreate 64
     let buf = readFileBytes path rSt
-    if rSt.[ST_ERR_CNT] <> 0 || rSt.[ST_SRC_LEN] <> CLEF_CAC_BYTES || buf.Length < CLEF_CAC_BYTES then false
+    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || rSt.[(stSlotIdx StateSlot.SrcLen)] <> CLEF_CAC_BYTES || buf.Length < CLEF_CAC_BYTES then false
     elif buf.[0] <> 67 || buf.[1] <> 76 || buf.[2] <> 69 || buf.[3] <> 70 ||
          buf.[4] <> 67 || buf.[5] <> 65 || buf.[6] <> 67 || buf.[7] <> 49 then false
     else
@@ -1912,9 +2042,9 @@ let copyFileAndHash (srcPath: string) (dstPath: string) (outMeta: int array) : b
     require (outMeta.Length >= 2)
     let rSt : int array = Array.zeroCreate 64
     let buf = readFileBytes srcPath rSt
-    if rSt.[ST_ERR_CNT] <> 0 || rSt.[ST_SRC_LEN] <= 0 then false
+    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || rSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then false
     else
-        let len = rSt.[ST_SRC_LEN]
+        let len = rSt.[(stSlotIdx StateSlot.SrcLen)]
         let h = phg4Fnv1a64 buf 0 len
         if writeFileBytes dstPath buf len = 0 then
             outMeta.[0] <- len
@@ -1925,16 +2055,16 @@ let copyFileAndHash (srcPath: string) (dstPath: string) (outMeta: int array) : b
 let copyFileVerified (srcPath: string) (dstPath: string) (expectedLen: int) (expectedHash: int) : bool =
     let rSt : int array = Array.zeroCreate 64
     let buf = readFileBytes srcPath rSt
-    if rSt.[ST_ERR_CNT] <> 0 || rSt.[ST_SRC_LEN] <> expectedLen || expectedLen <= 0 then false
+    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || rSt.[(stSlotIdx StateSlot.SrcLen)] <> expectedLen || expectedLen <= 0 then false
     elif phg4Fnv1a64 buf 0 expectedLen <> expectedHash then false
     else writeFileBytes dstPath buf expectedLen = 0
 
-let saveFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: int array) (fnCacheObs: int array) (fnCacheCts: int array) (fnCacheHdr: int array) (ccPool: int array) : int =
-    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheMeta.Length >= CC_INC_FN_CAP * CC_INC_META_STRIDE && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheCts.Length >= CC_INC_CTS_CAP * 3 && fnCacheHdr.Length >= 8 && ccPool.Length >= CC_POOL_LEN)
+let saveFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : int =
+    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
     let fnCnt = fnCacheHdr.[0]
     let obsCnt = fnCacheHdr.[1]
     let ctsCnt = fnCacheHdr.[2]
-    if fnCnt < 0 || fnCnt > CC_INC_FN_CAP || obsCnt < 0 || obsCnt > CC_INC_OBS_CAP || ctsCnt < 0 || ctsCnt > CC_INC_CTS_CAP then -1
+    if fnCnt < 0 || fnCnt > CC_INC_FN_CAP || fnCnt > fnCacheMeta.FnKey.Length || obsCnt < 0 || obsCnt > CC_INC_OBS_CAP || ctsCnt < 0 || ctsCnt > CC_INC_CTS_CAP || ctsCnt > fnCacheCts.Packed.Length then -1
     else
         let nInts = fnCnt + fnCnt * CC_INC_META_STRIDE + obsCnt + ctsCnt * 3 + fnCnt * COND_CACHE_STRIDE
         let payloadBytes = nInts * 8
@@ -1955,43 +2085,48 @@ let saveFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCac
             phg4WriteI64LE buf off fnCacheKeys.[i]
             off <- off + 8
             i <- i + 1
-        let mTot = fnCnt * CC_INC_META_STRIDE
         i <- 0
-        while i < mTot do
-            phg4WriteI64LE buf off fnCacheMeta.[i]
-            off <- off + 8
+        while i < fnCnt do
+            phg4WriteI64LE buf off fnCacheMeta.FnKey.[i]; off <- off + 8
+            phg4WriteI64LE buf off fnCacheMeta.BodyDigest.[i]; off <- off + 8
+            phg4WriteI64LE buf off fnCacheMeta.ObsStart.[i]; off <- off + 8
+            phg4WriteI64LE buf off fnCacheMeta.ObCnt.[i]; off <- off + 8
+            phg4WriteI64LE buf off fnCacheMeta.CtsStart.[i]; off <- off + 8
+            phg4WriteI64LE buf off fnCacheMeta.CtsCnt.[i]; off <- off + 8
+            phg4WriteI64LE buf off fnCacheMeta.T4Flags.[i]; off <- off + 8
+            phg4WriteI64LE buf off fnCacheMeta.ExpFlags.[i]; off <- off + 8
             i <- i + 1
         i <- 0
         while i < obsCnt do
             phg4WriteI64LE buf off fnCacheObs.[i]
             off <- off + 8
             i <- i + 1
-        let cTot = ctsCnt * 3
         i <- 0
-        while i < cTot do
-            phg4WriteI64LE buf off fnCacheCts.[i]
-            off <- off + 8
+        while i < ctsCnt do
+            phg4WriteI64LE buf off fnCacheCts.Packed.[i]; off <- off + 8
+            phg4WriteI64LE buf off fnCacheCts.RelCl.[i]; off <- off + 8
+            phg4WriteI64LE buf off fnCacheCts.RelPr.[i]; off <- off + 8
             i <- i + 1
         let condTot = fnCnt * COND_CACHE_STRIDE
         i <- 0
         while i < condTot do
-            phg4WriteI64LE buf off ccPool.[CC_POOL_COND_CACHE + i]
+            phg4WriteI64LE buf off ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondCache) + i]
             off <- off + 8
             i <- i + 1
         let cksum = phg4Fnv1a64 buf 0 off
         phg4WriteI64LE buf off cksum
         writeFileBytes path buf totalBytes
 
-let loadFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: int array) (fnCacheObs: int array) (fnCacheCts: int array) (fnCacheHdr: int array) (ccPool: int array) : bool =
-    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheMeta.Length >= CC_INC_FN_CAP * CC_INC_META_STRIDE && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheCts.Length >= CC_INC_CTS_CAP * 3 && fnCacheHdr.Length >= 8 && ccPool.Length >= CC_POOL_LEN)
+let loadFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : bool =
+    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
     fnCacheHdr.[0] <- 0
     fnCacheHdr.[1] <- 0
     fnCacheHdr.[2] <- 0
     fnCacheHdr.[6] <- 0
     let rSt : int array = Array.zeroCreate 64
     let buf = readFileBytes path rSt
-    let len = rSt.[ST_SRC_LEN]
-    if rSt.[ST_ERR_CNT] <> 0 || len < CLEF_FNC_HDR_BYTES + 8 || len > buf.Length then false
+    let len = rSt.[(stSlotIdx StateSlot.SrcLen)]
+    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || len < CLEF_FNC_HDR_BYTES + 8 || len > buf.Length then false
     elif buf.[0] <> 67 || buf.[1] <> 76 || buf.[2] <> 69 || buf.[3] <> 70 ||
          buf.[4] <> 70 || buf.[5] <> 78 || buf.[6] <> 67 || buf.[7] <> 49 then false
     elif phg4ReadI64LE buf 8 <> compilerHash || phg4ReadI64LE buf 16 <> useSmtFlag then false
@@ -2001,7 +2136,7 @@ let loadFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCac
         let ctsCnt = phg4ReadI64LE buf 40
         let allIfaceDigest = phg4ReadI64LE buf 48
         let payloadBytes = phg4ReadI64LE buf 56
-        if fnCnt < 0 || fnCnt > CC_INC_FN_CAP || obsCnt < 0 || obsCnt > CC_INC_OBS_CAP || ctsCnt < 0 || ctsCnt > CC_INC_CTS_CAP then false
+        if fnCnt < 0 || fnCnt > CC_INC_FN_CAP || fnCnt > fnCacheMeta.FnKey.Length || obsCnt < 0 || obsCnt > CC_INC_OBS_CAP || ctsCnt < 0 || ctsCnt > CC_INC_CTS_CAP || ctsCnt > fnCacheCts.Packed.Length then false
         else
             let expectPayload = (fnCnt + fnCnt * CC_INC_META_STRIDE + obsCnt + ctsCnt * 3 + fnCnt * COND_CACHE_STRIDE) * 8
             if payloadBytes <> expectPayload || CLEF_FNC_HDR_BYTES + payloadBytes + 8 <> len then false
@@ -2015,27 +2150,32 @@ let loadFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCac
                         fnCacheKeys.[i] <- phg4ReadI64LE buf off
                         off <- off + 8
                         i <- i + 1
-                    let mTot = fnCnt * CC_INC_META_STRIDE
                     i <- 0
-                    while i < mTot do
-                        fnCacheMeta.[i] <- phg4ReadI64LE buf off
-                        off <- off + 8
+                    while i < fnCnt do
+                        fnCacheMeta.FnKey.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                        fnCacheMeta.BodyDigest.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                        fnCacheMeta.ObsStart.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                        fnCacheMeta.ObCnt.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                        fnCacheMeta.CtsStart.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                        fnCacheMeta.CtsCnt.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                        fnCacheMeta.T4Flags.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                        fnCacheMeta.ExpFlags.[i] <- phg4ReadI64LE buf off; off <- off + 8
                         i <- i + 1
                     i <- 0
                     while i < obsCnt do
                         fnCacheObs.[i] <- phg4ReadI64LE buf off
                         off <- off + 8
                         i <- i + 1
-                    let cTot = ctsCnt * 3
                     i <- 0
-                    while i < cTot do
-                        fnCacheCts.[i] <- phg4ReadI64LE buf off
-                        off <- off + 8
+                    while i < ctsCnt do
+                        fnCacheCts.Packed.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                        fnCacheCts.RelCl.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                        fnCacheCts.RelPr.[i] <- phg4ReadI64LE buf off; off <- off + 8
                         i <- i + 1
                     let condTot = fnCnt * COND_CACHE_STRIDE
                     i <- 0
                     while i < condTot do
-                        ccPool.[CC_POOL_COND_CACHE + i] <- phg4ReadI64LE buf off
+                        ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondCache) + i] <- phg4ReadI64LE buf off
                         off <- off + 8
                         i <- i + 1
                     fnCacheHdr.[0] <- fnCnt

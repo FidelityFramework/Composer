@@ -3,7 +3,7 @@
 # 2D & loop-preserved quantifier edge cases, bare `prove` decls, short-circuit &&/||, and `check`.
 $ErrorActionPreference = 'Stop'
 
-$clefExe = Join-Path $env:LOCALAPPDATA 'Clef\bin\clef.exe'
+$clefExe = if ($env:CLEF_EXE) { $env:CLEF_EXE } else { Join-Path $env:LOCALAPPDATA 'Clef\bin\clef.exe' }
 if (-not (Test-Path $clefExe)) { throw "clef.exe not found at $clefExe" }
 
 $tmpDir = Join-Path $env:TEMP ("clef_p2b1_rt_" + [guid]::NewGuid().ToString('N'))
@@ -323,9 +323,10 @@ let negDiv (p: int) : int =
     p / 1000000
 
 let checkedPos (x: int) : int =
-    check (x >= 0) else -1
-    prove (x >= 0)
-    x + 1
+    check (x >= 0) then
+        prove (x >= 0)
+        x + 1
+    else -1
 
 [<EntryPoint>]
 let main (_: string array) : int =
@@ -338,8 +339,7 @@ let main (_: string array) : int =
 module Rt2b124
 let badCheck (x: int) : int =
     require (x < 0)
-    check (x >= 0) else -1
-    x
+    check (x >= 0) then x else -1
 '@ "CCS8482"
 
     # 25. Round-2: Snapshot `let x = a.[0]` followed by MAY-ALIAS write `a.[j] <- 999` MUST drop `x = a.[0]`

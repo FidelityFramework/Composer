@@ -41,13 +41,15 @@ let sinkArr (s: Sink) (a: int array) : int =
     s.Saved <- a
     a.[0]
 
-// RT_E1: NK_CHECK predicate itself escapes local array via mutable record field
+// RT_E1: NK_CHECK branch escapes local array via mutable record field
 let rtCheckPredEscape (s: Sink) (x: int) : int =
     let a = Array.zeroCreate 8
     a.[0] <- 777
     a.[1] <- 888
-    check (sinkArr s a > 0) else -1
-    x
+    check (x > 0) then
+        let _ = sinkArr s a
+        x
+    else -1
 
 // RT_E2: Nested NK_CHECK inside if/match arm escapes local array via record
 let rtNestedCheckMatchEscape (k: int) (n: int) : Box =
@@ -56,19 +58,18 @@ let rtNestedCheckMatchEscape (k: int) (n: int) : Box =
     a.[1] <- 402
     match k with
     | 1 ->
-        check (n > 99) else { Tag = 1; Data = a }
-        { Tag = 0; Data = Array.zeroCreate 2 }
+        check (n > 99) then { Tag = 0; Data = Array.zeroCreate 2 }
+        else { Tag = 1; Data = a }
     | _ ->
         if k = 2 then
-            check (n > 99) else { Tag = 2; Data = a }
-            { Tag = 0; Data = Array.zeroCreate 2 }
+            check (n > 99) then { Tag = 0; Data = Array.zeroCreate 2 }
+            else { Tag = 2; Data = a }
         else
             { Tag = 3; Data = Array.zeroCreate 2 }
 
 // RT_E3: 3-hop callee chain ending in NK_CHECK else escape
 let hop3 (arr: int array) (x: int) : int array =
-    check (x > 0) else arr
-    Array.zeroCreate 2
+    check (x > 0) then Array.zeroCreate 2 else arr
 
 let hop2 (arr: int array) (x: int) : int array = hop3 arr x
 let hop1 (arr: int array) (x: int) : int array = hop2 arr x
@@ -206,8 +207,7 @@ let takeDu (d: SmallDu) : int =
 
 let badPred (x: int) : int =
     let d = Leaf 42
-    check (takeDu d > 0) else -1
-    x
+    check (takeDu d > 0) then x else -1
 
 [<EntryPoint>]
 let main () : int = badPred 1

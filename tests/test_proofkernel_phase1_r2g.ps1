@@ -533,12 +533,11 @@ let main (_: string array) : int =
     0
 '@ "CCS8484"
 
-    # PK1_21: check P else errExpr WITH continuation -> ACCEPT
+    # PK1_21: check P then A else B -> ACCEPT
     Test-ProofAccept "PK1_21_check_else_with_continuation" @'
 let goodCheck (x: int) : int =
     require (x >= -1000 && x <= 1000)
-    check (x > 0) else -1
-    x + 1
+    check (x > 0) then x + 1 else -1
 
 [<EntryPoint>]
 let main (_: string array) : int =

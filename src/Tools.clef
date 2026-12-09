@@ -47,11 +47,11 @@ let cmdFarscape (argv: string array) (startIdx: int) : int =
     else
         let rSt : int array = Array.zeroCreate 64
         let src = readFileBytes inPath rSt
-        if rSt.[ST_ERR_CNT] <> 0 then
+        if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
             Console.ewriteln "clef farscape: failed to read overlay file"
             1
         else
-            let n = rSt.[ST_SRC_LEN]
+            let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
             let startPos = if n >= 3 && src.[0] = 239 && src.[1] = 187 && src.[2] = 191 then 3 else 0
             let mutable modName = "Generated.Bindings"
             let mutable libName = "c"
@@ -182,42 +182,43 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
     else
         let st : int array = Array.zeroCreate 64
         let src = loadSingleOrFidproj inPath st
-        if st.[ST_ERR_CNT] <> 0 then
+        if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
             Console.ewriteln "clef phg: failed to read input file"
             1
         else
-            let srcLen = st.[ST_SRC_LEN]
-            let tokCap = if srcLen * 4 > 524288 then srcLen * 4 else 524288
-            let astCap = if srcLen * 4 > 524288 then srcLen * 4 else 524288
+            let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
+            let tokCap = if srcLen > 131072 then srcLen else 131072
+            let astCap = if srcLen > 65536 then srcLen else 65536
             let exCap = if srcLen * 2 > 262144 then srcLen * 2 else 262144
             let stkCap = if srcLen / 4 > 131072 then srcLen / 4 else 131072
-            let symCap = if srcLen > 524288 then srcLen else 524288
+            let symCap = if srcLen > SYM_CAP then srcLen else SYM_CAP
             let strCap = if srcLen > 524288 then srcLen else 524288
-            let tok : int array = Array.zeroCreate tokCap
-            let ast : int array = Array.zeroCreate astCap
+            let tok = tokenSoaCreate tokCap
+            let ast = astSoaCreate astCap
             let ex : int array = Array.zeroCreate exCap
             let stk : int array = Array.zeroCreate stkCap
-            let sym : int array = Array.zeroCreate symCap
+            let sym = symStoreCreate symCap
+            let _sFn = sym.Core.Fn
             let strBuf : int array = Array.zeroCreate strCap
             lexAll src tok st
             parseFile src tok ast ex stk st
             checkFile src tok ast ex sym strBuf st
             if useV4 || strEndsWith outPath ".fphgidx" then
-                let n = st.[ST_AST_CNT] + 1
+                let n = st.[(stSlotIdx StateSlot.AstCnt)] + 1
                 let obsCap = if n > 16384 then n else 16384
                 let ctsCap = if n / 2 > 8192 then n / 2 else 8192
                 let phgHdr : int array = Array.zeroCreate 32
-                let phgNodes : int array = Array.zeroCreate (n * PN_STRIDE + 16)
-                let phgEdges : int array = Array.zeroCreate ((n * 2 + 32) * 4)
-                let phgObs : int array = Array.zeroCreate (obsCap * 6)
-                let phgCts : int array = Array.zeroCreate (ctsCap * 6)
+                let phgNodes = phgNodesSoaCreate (n + 2)
+                let phgEdges = phgEdgesSoaCreate (n * 2 + 32)
+                let phgObs = phgObsSoaCreate obsCap
+                let phgCts = phgCtsSoaCreate ctsCap
                 buildPhgFromAst src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
                 checkContracts src tok ast ex sym st phgHdr phgObs phgCts
                 runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
                 let total = fphg4RequiredBytes phgHdr
                 let dest : int array = Array.zeroCreate total
                 let written = encodeFphgIdx4 phgHdr phgNodes phgEdges phgObs phgCts strBuf dest
-                let okSelf = verifyFphgIdx4 dest written phgHdr.[PHG_FP]
+                let okSelf = verifyFphgIdx4 dest written phgHdr.[(phgHdrSlot PhgHdrSlot.Fp)]
                 if okSelf <> 1 then
                     Console.ewriteln "clef phg: FPHGIDX4 self-verification failed"
                     1
@@ -228,7 +229,7 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
                     Console.writeln (String.concat2 "phg: wrote FPHGIDX4 (" (String.concat2 (Format.int written) " bytes)"))
                     0
             else
-                let astCnt = st.[ST_AST_CNT]
+                let astCnt = st.[(stSlotIdx StateSlot.AstCnt)]
                 let n = astCnt + 1
                 let parent : int array = Array.zeroCreate n
                 let scopeOwner : int array = Array.zeroCreate n
@@ -256,12 +257,12 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
                     eSrcCnt.[edgeCnt] <- 1
                     edgeCnt <- edgeCnt + 1
                     structCnt <- structCnt + 1
-                    let ao = aid * 8
-                    let k = ast.[ao]
-                    if k = NK_CALL && ast.[ao + 4] = CK_USER then
-                        let fi = ast.[ao + 5]
-                        if fi >= 0 && fi < st.[ST_FN_CNT] then
-                            let dn = sym.[SYM_FN_BASE + fi * 8 + 2]
+                    let ao = aid
+                    let k = ast.Kind.[ao]
+                    if k = (int NodeKind.Call) && ast.F4.[ao] = (int CallKind.User) then
+                        let fi = ast.F5.[ao]
+                        if fi >= 0 && fi < st.[(stSlotIdx StateSlot.FnCnt)] then
+                            let dn = _sFn.DeclNode.[fi]
                             if dn >= 0 && dn < astCnt then
                                 refTarget.[nid] <- dn + 1
                                 eCro.[edgeCnt] <- 1 ||| (1 <<< 8)
@@ -299,7 +300,7 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
                     phgWriteI32LE dest (eo + 8) eSrcStart.[j]
                     phgWriteI32LE dest (eo + 12) eSrcCnt.[j]
                     j <- j + 1
-                let srcFp = phgFnv1a64 src 0 st.[ST_SRC_LEN]
+                let srcFp = phgFnv1a64 src 0 st.[(stSlotIdx StateSlot.SrcLen)]
                 let checksum = phgFnv1a64 dest 64 (total - 64)
                 phgWriteU64LE dest 0 0x3158444947485046
                 phgWriteI32LE dest 8 1
@@ -691,4 +692,3 @@ let cmdCache (argv: string array) (startIdx: int) : int =
             totalRemoved <- totalRemoved + wsCleanSingleCacheDir srcCache
         Console.writeln (String.concat2 "cache clean: removed " (String.concat2 (Format.int totalRemoved) " artifact(s)"))
         0
-

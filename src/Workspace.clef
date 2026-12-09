@@ -251,10 +251,10 @@ let wsFileExists (path: string) : bool =
         let attrs = w_get_file_attrs path
         attrs <> -1 && (attrs &&& 16) = 0
     else
-        let fd = c_open path O_RDONLY 0
+        let fd = c_open path (int PosixOpenFlag.RdOnly) 0
         if fd < 0 then false
         else
-            let sz = c_lseek fd 0 SEEK_END
+            let sz = c_lseek fd 0 (int PosixSeekWhence.End)
             let _ = c_close fd
             sz >= 0
 
@@ -446,7 +446,7 @@ let wsReadEnvVar (name: string) : string =
     if isWindowsHost () then
         winGetEnv name
     else
-        let fd = c_open "/proc/self/environ" O_RDONLY 0
+        let fd = c_open "/proc/self/environ" (int PosixOpenFlag.RdOnly) 0
         if fd < 0 then ""
         else
             let buf : int array = Array.zeroCreate 32768
@@ -529,8 +529,8 @@ let wsListDirFidprojsShallow (dir: string) (outProjs: string array) : int =
             let rSt : int array = Array.zeroCreate 64
             let buf = readFileBytes tmpOut rSt
             let _ = c_unlink tmpOut
-            if rSt.[ST_ERR_CNT] = 0 then
-                let n = rSt.[ST_SRC_LEN]
+            if rSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
                 let mutable p = 0
                 while p < n && cnt < outProjs.Length do
                     let ls = p
@@ -636,11 +636,11 @@ let wsReadPackageMeta (projPath: string) (outMeta: string array) : bool =
     outMeta.[2] <- "executable"
     let pSt : int array = Array.zeroCreate 64
     let proj = readFileBytes projPath pSt
-    if pSt.[ST_ERR_CNT] <> 0 || pSt.[ST_SRC_LEN] <= 0 then false
+    if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || pSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then false
     else
-        let projLen = pSt.[ST_SRC_LEN]
+        let projLen = pSt.[(stSlotIdx StateSlot.SrcLen)]
         stripBomAndShebang proj projLen
-        let tNodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+        let tNodes = tomlNodeSoaCreate 2048
         let tPoolCap = if projLen * 2 + 256 > 4096 then projLen * 2 + 256 else 4096
         let tPool : int array = Array.zeroCreate tPoolCap
         let tMeta : int array = Array.zeroCreate 8
@@ -672,14 +672,14 @@ let wsSha256PackageTree (projPath: string) : string =
     let normProj = normalizePath projPath
     let pSt : int array = Array.zeroCreate 64
     let projBytes = readFileBytes normProj pSt
-    if pSt.[ST_ERR_CNT] <> 0 || pSt.[ST_SRC_LEN] <= 0 then ""
+    if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || pSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then ""
     else
-        let projLen = pSt.[ST_SRC_LEN]
+        let projLen = pSt.[(stSlotIdx StateSlot.SrcLen)]
         // Keep exact raw bytes for SHA-256; parse on a copy with BOM stripped
         let parseCopy : int array = Array.zeroCreate projLen
         Array.blit projBytes 0 parseCopy 0 projLen
         stripBomAndShebang parseCopy projLen
-        let tNodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+        let tNodes = tomlNodeSoaCreate 2048
         let tPoolCap = if projLen * 2 + 256 > 4096 then projLen * 2 + 256 else 4096
         let tPool : int array = Array.zeroCreate tPoolCap
         let tMeta : int array = Array.zeroCreate 8
@@ -719,10 +719,10 @@ let wsSha256PackageTree (projPath: string) : string =
                 let fullSrc = joinNormPath baseDir rels.[i]
                 let fSt : int array = Array.zeroCreate 64
                 let fBytes = readFileBytes fullSrc fSt
-                if fSt.[ST_ERR_CNT] <> 0 then
+                if fSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                     ok <- false
                 else
-                    let flen = fSt.[ST_SRC_LEN]
+                    let flen = fSt.[(stSlotIdx StateSlot.SrcLen)]
                     wsSha256UpdateStr ctx kTbl w "src:"
                     wsSha256UpdateStr ctx kTbl w rels.[i]
                     wsSha256UpdateStr ctx kTbl w ":"
@@ -744,11 +744,11 @@ let wsIsWorkspaceManifest (path: string) : bool =
     elif strEndsWith path ".fidproj" then
         let pSt : int array = Array.zeroCreate 64
         let buf = readFileBytes path pSt
-        if pSt.[ST_ERR_CNT] <> 0 || pSt.[ST_SRC_LEN] <= 0 then false
+        if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || pSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then false
         else
-            let len = pSt.[ST_SRC_LEN]
+            let len = pSt.[(stSlotIdx StateSlot.SrcLen)]
             stripBomAndShebang buf len
-            let tNodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+            let tNodes = tomlNodeSoaCreate 2048
             let tPoolCap = if len * 2 + 256 > 4096 then len * 2 + 256 else 4096
             let tPool : int array = Array.zeroCreate tPoolCap
             let tMeta : int array = Array.zeroCreate 8
@@ -807,8 +807,8 @@ let wsGitRevParse (repoDir: string) (revSpec: string) : string =
         let rSt : int array = Array.zeroCreate 64
         let buf = readFileBytes tmpOut rSt
         let _ = c_unlink tmpOut
-        if rSt.[ST_ERR_CNT] <> 0 || rSt.[ST_SRC_LEN] <= 0 then ""
-        else wsTrimStr (sliceStr buf 0 rSt.[ST_SRC_LEN])
+        if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || rSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then ""
+        else wsTrimStr (sliceStr buf 0 rSt.[(stSlotIdx StateSlot.SrcLen)])
 
 let wsIsRemoteGitUrl (u: string) : bool =
     strStartsWith u "http://" || strStartsWith u "https://" || strStartsWith u "ssh://" || strStartsWith u "git@" || strStartsWith u "file://"
@@ -864,7 +864,7 @@ let wsAcquireGitDep (depName: string) (gitUrl: string) (gitRev: string) (baseDir
         let clRc = runExec gitExe clArgs "" "" true
         if clRc <> 0 then
             Console.ewriteln (String.concat2 "CCS8603 [DependencyFetchError]: git clone failed for " (String.concat2 depName (String.concat2 " (" (String.concat2 gitUrl ")"))))
-            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
         else
             let coArgs : string array = Array.zeroCreate 6
             coArgs.[0] <- gitExe
@@ -876,20 +876,20 @@ let wsAcquireGitDep (depName: string) (gitUrl: string) (gitRev: string) (baseDir
             let coRc = runExec gitExe coArgs "" "" true
             if coRc <> 0 then
                 Console.ewriteln (String.concat2 "CCS8603 [DependencyFetchError]: git checkout failed for " (String.concat2 depName (String.concat2 " rev=" gitRev)))
-                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             else
                 ready <- true
     if not ready then
-        if st.[ST_ERR_CNT] = 0 then
+        if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
             Console.ewriteln (String.concat2 "CCS8603 [DependencyFetchError]: unable to verify git checkout for " depName)
-            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
         ""
     else
         let finalHead = wsGitRevParse checkoutDir "HEAD"
         let finalWant = wsGitRevParse checkoutDir revCommitSpec
         if finalHead.Length < 40 || (finalWant.Length >= 40 && finalHead <> finalWant) then
             Console.ewriteln (String.concat2 "CCS8603 [DependencyFetchError]: git rev-parse HEAD verification failed for " depName)
-            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             ""
         else
             let mutable projFile = wsFindFidprojInDir checkoutDir
@@ -897,7 +897,7 @@ let wsAcquireGitDep (depName: string) (gitUrl: string) (gitRev: string) (baseDir
                 projFile <- wsFindFidprojInDir (joinNormPath checkoutDir "src")
             if projFile.Length = 0 then
                 Console.ewriteln (String.concat2 "CCS8603 [DependencyFetchError]: no .fidproj found in git dependency " depName)
-                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 ""
             else
                 if outInfo.Length >= 2 then
@@ -997,8 +997,8 @@ let wsAcquireRegistryDep (depName: string) (verReq: string) (regUrlRaw: string) 
     if wsFileExists pinMarker then
         let mSt : int array = Array.zeroCreate 64
         let mBuf = readFileBytes pinMarker mSt
-        if mSt.[ST_ERR_CNT] = 0 && mSt.[ST_SRC_LEN] > 0 then
-            let pinVer = cpakTrimSpaces (bufToString mBuf mSt.[ST_SRC_LEN])
+        if mSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && mSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then
+            let pinVer = cpakTrimSpaces (bufToString mBuf mSt.[(stSlotIdx StateSlot.SrcLen)])
             if pinVer.Length > 0 then
                 let cDir = joinNormPath regRoot (String.concat2 depName (String.concat2 "-" pinVer))
                 let fp = wsFindFidprojInDir cDir
@@ -1019,21 +1019,21 @@ let wsAcquireRegistryDep (depName: string) (verReq: string) (regUrlRaw: string) 
         if rcIdx <> 0 then
             let _ = c_unlink idxFile
             Console.ewriteln (String.concat2 "CCS8603 [RegistryFetchError]: failed to fetch package index: " idxUrl)
-            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             ""
         else
             let iSt : int array = Array.zeroCreate 64
             let iBuf = readFileBytes idxFile iSt
             let _ = c_unlink idxFile
-            if iSt.[ST_ERR_CNT] <> 0 || iSt.[ST_SRC_LEN] <= 0 then
+            if iSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || iSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then
                 Console.ewriteln (String.concat2 "CCS8603 [RegistryFetchError]: empty package index for " depName)
-                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 ""
             else
-                let jNodes : int array = Array.zeroCreate 32768
+                let jNodes = jsonNodeSoaCreate 8192
                 let jTp : int array = Array.zeroCreate 32768
                 let jMeta : int array = Array.zeroCreate 16
-                let root = jsonParseBytes iBuf iSt.[ST_SRC_LEN] jNodes jTp jMeta
+                let root = jsonParseBytes iBuf iSt.[(stSlotIdx StateSlot.SrcLen)] jNodes jTp jMeta
                 let versArr = if root >= 0 then jsonProp jNodes jTp root "versions" else -1
                 let vCnt = if versArr >= 0 then jsonCount jNodes versArr else 0
                 let mutable bestVerStr = ""
@@ -1062,7 +1062,7 @@ let wsAcquireRegistryDep (depName: string) (verReq: string) (regUrlRaw: string) 
                     vi <- vi + 1
                 if not hasBest then
                     Console.ewriteln (String.concat2 "CCS8603 [RegistryResolveError]: no version of '" (String.concat2 depName (String.concat2 "' satisfies '" (String.concat2 verReq "'"))))
-                    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                    st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                     ""
                 else
                     let destDir = joinNormPath regRoot (String.concat2 depName (String.concat2 "-" bestVerStr))
@@ -1086,7 +1086,7 @@ let wsAcquireRegistryDep (depName: string) (verReq: string) (regUrlRaw: string) 
                             let _ = c_unlink cpakFile
                             let _ = c_unlink dossFile
                             Console.ewriteln (String.concat2 "CCS8603 [RegistryFetchError]: failed to download archive/dossier for " (String.concat2 depName (String.concat2 "@" bestVerStr)))
-                            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                             ""
                         else
                             let aSt : int array = Array.zeroCreate 64
@@ -1095,22 +1095,22 @@ let wsAcquireRegistryDep (depName: string) (verReq: string) (regUrlRaw: string) 
                             let dBuf = readFileBytes dossFile dSt
                             let _ = c_unlink cpakFile
                             let _ = c_unlink dossFile
-                            let dossStr = if dSt.[ST_ERR_CNT] = 0 && dSt.[ST_SRC_LEN] > 0 then bufToString dBuf dSt.[ST_SRC_LEN] else ""
-                            match cpakVerifyPublishBundle depName bestVerStr aBuf aSt.[ST_SRC_LEN] bestSha dossStr with
+                            let dossStr = if dSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && dSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then bufToString dBuf dSt.[(stSlotIdx StateSlot.SrcLen)] else ""
+                            match cpakVerifyPublishBundle depName bestVerStr aBuf aSt.[(stSlotIdx StateSlot.SrcLen)] bestSha dossStr with
                             | Error reason ->
                                 Console.ewriteln (String.concat2 "CCS8604 [RegistryAdmissionFailed]: " reason)
-                                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                                 ""
                             | Ok rep ->
-                                if not (wsExtractCpak1ToDir aBuf aSt.[ST_SRC_LEN] destDir) then
+                                if not (wsExtractCpak1ToDir aBuf aSt.[(stSlotIdx StateSlot.SrcLen)] destDir) then
                                     Console.ewriteln (String.concat2 "CCS8604 [RegistryExtractError]: failed to extract CPAK1 archive for " depName)
-                                    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                                    st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                                     ""
                                 else
                                     let fp = wsFindFidprojInDir destDir
                                     if fp.Length = 0 then
                                         Console.ewriteln (String.concat2 "CCS8604 [RegistryExtractError]: extracted package contains no .fidproj: " depName)
-                                        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                                        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                                         ""
                                     else
                                         let pb = String.toBytes bestVerStr
@@ -1121,7 +1121,7 @@ let wsAcquireRegistryDep (depName: string) (verReq: string) (regUrlRaw: string) 
                                             outInfo.[1] <- String.concat2 "registry:" (String.concat2 regUrl (String.concat2 "#" (String.concat2 depName (String.concat2 "@" bestVerStr))))
                                         normalizePath fp
 
-let wsResolveDepTable (projPath: string) (baseDir: string) (depName: string) (tNodes: int array) (tPool: int array) (depNode: int) (outInfo: string array) (st: int array) (allowWorkspaceRef: bool) : string =
+let wsResolveDepTable (projPath: string) (baseDir: string) (depName: string) (tNodes: TomlNodeSoA) (tPool: int array) (depNode: int) (outInfo: string array) (st: int array) (allowWorkspaceRef: bool) : string =
     let pNode = tomlTryGetPath tNodes tPool depNode "path"
     if pNode >= 0 then
         let rel = tomlAsString tNodes tPool pNode
@@ -1142,7 +1142,7 @@ let wsResolveDepTable (projPath: string) (baseDir: string) (depName: string) (tN
             let gitRev = if tNode >= 0 then tomlAsString tNodes tPool tNode else "HEAD"
             if gitUrl.Length = 0 then
                 Console.ewriteln (String.concat2 "CCS8601 [ManifestParseError]: empty git url for dependency: " depName)
-                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 ""
             else
                 wsAcquireGitDep depName gitUrl gitRev baseDir outInfo st
@@ -1159,38 +1159,38 @@ let wsResolveDepTable (projPath: string) (baseDir: string) (depName: string) (tN
                     let wsPath = wsFindEnclosingWorkspace projPath
                     if wsPath.Length = 0 then
                         Console.ewriteln (String.concat2 "CCS8601 [WorkspaceDependencyError]: dependency specifies workspace = true but no enclosing clef.workspace.toml was found: " depName)
-                        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                         ""
                     else
                         let wSt : int array = Array.zeroCreate 64
                         let wBuf = readFileBytes wsPath wSt
-                        if wSt.[ST_ERR_CNT] <> 0 || wSt.[ST_SRC_LEN] <= 0 then
+                        if wSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || wSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then
                             Console.ewriteln (String.concat2 "CCS8601 [WorkspaceDependencyError]: failed to read workspace manifest: " wsPath)
-                            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                             ""
                         else
-                            let wLen = wSt.[ST_SRC_LEN]
+                            let wLen = wSt.[(stSlotIdx StateSlot.SrcLen)]
                             stripBomAndShebang wBuf wLen
-                            let wNodes : int array = Array.zeroCreate (4096 * TOML_NODE_STRIDE)
+                            let wNodes = tomlNodeSoaCreate 4096
                             let wPoolCap = if wLen * 2 + 256 > 8192 then wLen * 2 + 256 else 8192
                             let wPool : int array = Array.zeroCreate wPoolCap
                             let wMeta : int array = Array.zeroCreate 8
                             if tomlParseFidprojBytes wBuf wLen wNodes wPool wMeta <> FD_OK then
                                 Console.ewriteln (String.concat2 "CCS8601 [ManifestParseError]: invalid workspace TOML: " wsPath)
-                                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                                 ""
                             else
                                 let wsDeps = tomlTryGetPath wNodes wPool wMeta.[4] "workspace.dependencies"
                                 if wsDeps < 0 then
                                     Console.ewriteln (String.concat2 "CCS8601 [WorkspaceDependencyError]: [workspace.dependencies] missing for: " depName)
-                                    st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                                    st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                                     ""
                                 else
                                     let mutable entry = tomlTableFindStr wNodes wPool wsDeps depName
                                     if entry < 0 then entry <- tomlTryGetPath wNodes wPool wsDeps depName
                                     if entry < 0 then
                                         Console.ewriteln (String.concat2 "CCS8601 [WorkspaceDependencyError]: dependency not found in [workspace.dependencies]: " depName)
-                                        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                                        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                                         ""
                                     else
                                         let wsDir = dirOfPath wsPath
@@ -1233,7 +1233,7 @@ let wsResolveDepTable (projPath: string) (baseDir: string) (depName: string) (tN
                 else ""
 
 /// Hook called by `Pipeline.collectFidprojDag` when a `[dependencies]` inline/table entry does not carry `path`.
-let wsResolveExtendedDep (projPath: string) (baseDir: string) (depName: string) (tNodes: int array) (tPool: int array) (depNode: int) (st: int array) : string =
+let wsResolveExtendedDep (projPath: string) (baseDir: string) (depName: string) (tNodes: TomlNodeSoA) (tPool: int array) (depNode: int) (st: int array) : string =
     let dummy : string array = Array.zeroCreate 2
     wsResolveDepTable projPath baseDir depName tNodes tPool depNode dummy st true
 
@@ -1246,16 +1246,16 @@ let rec wsTopoVisitMember (idx: int) (members: string array) (mCnt: int) (state:
     if state.[idx] = 2 then ()
     elif state.[idx] = 1 then
         Console.ewriteln (String.concat2 "CCS8600 [ProjectDependencyCycle]: cyclic workspace member dependency: " members.[idx])
-        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
     else
         state.[idx] <- 1
         let projPath = members.[idx]
         let pSt : int array = Array.zeroCreate 64
         let proj = readFileBytes projPath pSt
-        if pSt.[ST_ERR_CNT] = 0 && pSt.[ST_SRC_LEN] > 0 then
-            let projLen = pSt.[ST_SRC_LEN]
+        if pSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && pSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then
+            let projLen = pSt.[(stSlotIdx StateSlot.SrcLen)]
             stripBomAndShebang proj projLen
-            let tNodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+            let tNodes = tomlNodeSoaCreate 2048
             let tPoolCap = if projLen * 2 + 256 > 4096 then projLen * 2 + 256 else 4096
             let tPool : int array = Array.zeroCreate tPoolCap
             let tMeta : int array = Array.zeroCreate 8
@@ -1266,7 +1266,7 @@ let rec wsTopoVisitMember (idx: int) (members: string array) (mCnt: int) (state:
                     let mutable dc = tomlFirstChild tNodes depsNode
                     let mutable guard = 0
                     let tmpInfo : string array = Array.zeroCreate 2
-                    while dc >= 0 && st.[ST_ERR_CNT] = 0 && guard < 256 do
+                    while dc >= 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && guard < 256 do
                         let dk = tomlKind tNodes dc
                         let depFull =
                             if dk = TOML_TABLE || dk = TOML_INLINE_TABLE then
@@ -1294,20 +1294,20 @@ let wsLoadWorkspaceMembers (wsManifestPath: string) (outMembers: string array) (
     let wsDir = dirOfPath normWs
     let pSt : int array = Array.zeroCreate 64
     let buf = readFileBytes normWs pSt
-    if pSt.[ST_ERR_CNT] <> 0 || pSt.[ST_SRC_LEN] <= 0 then
+    if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || pSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then
         Console.ewriteln (String.concat2 "clef: failed to read workspace manifest: " normWs)
-        st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
         false
     else
-        let len = pSt.[ST_SRC_LEN]
+        let len = pSt.[(stSlotIdx StateSlot.SrcLen)]
         stripBomAndShebang buf len
-        let tNodes : int array = Array.zeroCreate (4096 * TOML_NODE_STRIDE)
+        let tNodes = tomlNodeSoaCreate 4096
         let tPoolCap = if len * 2 + 256 > 8192 then len * 2 + 256 else 8192
         let tPool : int array = Array.zeroCreate tPoolCap
         let tMeta : int array = Array.zeroCreate 8
         if tomlParseFidprojBytes buf len tNodes tPool tMeta <> FD_OK then
             Console.ewriteln (String.concat2 "CCS8601 [ManifestParseError]: invalid workspace TOML: " normWs)
-            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             false
         else
             let rootId = tMeta.[4]
@@ -1344,7 +1344,7 @@ let wsLoadWorkspaceMembers (wsManifestPath: string) (outMembers: string array) (
             ordRef.[0] <- 0
             if mCnt > 0 && mCnt <= WS_MAX_MEMBERS then
                 let mutable i = 0
-                while i < mCnt && st.[ST_ERR_CNT] = 0 do
+                while i < mCnt && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
                     if visitSt.[i] = 0 then
                         wsTopoVisitMember i rawMembers mCnt visitSt outMembers ordRef st
                     i <- i + 1
@@ -1375,7 +1375,7 @@ let wsLoadWorkspaceMembers (wsManifestPath: string) (outMembers: string array) (
                         tCnt <- tCnt + 1
                     mi <- mi + 1
             countsOut.[1] <- tCnt
-            st.[ST_ERR_CNT] = 0
+            st.[(stSlotIdx StateSlot.ErrCnt)] = 0
 
 // =========================================================================
 // 7. Deterministic `clef.lock` (`version = 1`) Generation & Fail-Closed Verification
@@ -1395,12 +1395,12 @@ let rec wsCollectPkgClosure (projPathRaw: string) (lockDir: string) (pkgPaths: s
         let meta : string array = Array.zeroCreate 3
         if not (wsReadPackageMeta normProj meta) then
             Console.ewriteln (String.concat2 "clef restore: failed to read package manifest: " normProj)
-            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
         else
             let sha = wsSha256PackageTree normProj
             if sha.Length <> 64 then
                 Console.ewriteln (String.concat2 "clef restore: failed to compute SHA-256 for package: " normProj)
-                st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             else
                 let srcTag =
                     if sourceOverride.Length > 0 then sourceOverride
@@ -1415,10 +1415,10 @@ let rec wsCollectPkgClosure (projPathRaw: string) (lockDir: string) (pkgPaths: s
                 // Traverse `[dependencies]`
                 let pSt : int array = Array.zeroCreate 64
                 let proj = readFileBytes normProj pSt
-                if pSt.[ST_ERR_CNT] = 0 && pSt.[ST_SRC_LEN] > 0 then
-                    let projLen = pSt.[ST_SRC_LEN]
+                if pSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && pSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then
+                    let projLen = pSt.[(stSlotIdx StateSlot.SrcLen)]
                     stripBomAndShebang proj projLen
-                    let tNodes : int array = Array.zeroCreate (2048 * TOML_NODE_STRIDE)
+                    let tNodes = tomlNodeSoaCreate 2048
                     let tPoolCap = if projLen * 2 + 256 > 4096 then projLen * 2 + 256 else 4096
                     let tPool : int array = Array.zeroCreate tPoolCap
                     let tMeta : int array = Array.zeroCreate 8
@@ -1429,7 +1429,7 @@ let rec wsCollectPkgClosure (projPathRaw: string) (lockDir: string) (pkgPaths: s
                             let mutable dc = tomlFirstChild tNodes depsNode
                             let mutable guard = 0
                             let depInfo : string array = Array.zeroCreate 2
-                            while dc >= 0 && st.[ST_ERR_CNT] = 0 && guard < 256 do
+                            while dc >= 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && guard < 256 do
                                 depInfo.[0] <- ""
                                 depInfo.[1] <- ""
                                 let dk = tomlKind tNodes dc
@@ -1440,7 +1440,7 @@ let rec wsCollectPkgClosure (projPathRaw: string) (lockDir: string) (pkgPaths: s
                                     elif dk = TOML_STRING then
                                         joinNormPath baseDir (tomlAsString tNodes tPool dc)
                                     else ""
-                                if depFull.Length > 0 && st.[ST_ERR_CNT] = 0 then
+                                if depFull.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                                     let childSrc = if depInfo.[0].Length > 0 then depInfo.[1] else ""
                                     wsCollectPkgClosure depFull lockDir pkgPaths pkgNames pkgVers pkgSources pkgRevs pkgShas cntRef childSrc depInfo.[0] st
                                 dc <- tomlNextSibling tNodes dc
@@ -1476,16 +1476,16 @@ let wsResolveRootPackages (targetPath: string) (lockPathOut: string array) (pkgP
         if not (wsLoadWorkspaceMembers targetPath members testMembers mCounts st) then false
         else
             let mutable i = 0
-            while i < mCounts.[0] && st.[ST_ERR_CNT] = 0 do
+            while i < mCounts.[0] && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
                 wsCollectPkgClosure members.[i] lockDir pkgPaths pkgNames pkgVers pkgSources pkgRevs pkgShas cntRef "" "" st
                 i <- i + 1
-            st.[ST_ERR_CNT] = 0
+            st.[(stSlotIdx StateSlot.ErrCnt)] = 0
     else
         let encWs = wsFindEnclosingWorkspace targetPath
         let lockDir = if encWs.Length > 0 then wsDirOfFile encWs else wsDirOfFile targetPath
         lockPathOut.[0] <- joinNormPath lockDir "clef.lock"
         wsCollectPkgClosure targetPath lockDir pkgPaths pkgNames pkgVers pkgSources pkgRevs pkgShas cntRef "" "" st
-        st.[ST_ERR_CNT] = 0
+        st.[(stSlotIdx StateSlot.ErrCnt)] = 0
 
 let wsSortPackageIndices (pkgNames: string array) (pkgPaths: string array) (cnt: int) (order: int array) : unit =
     require (cnt >= 0 && cnt <= pkgNames.Length && cnt <= pkgPaths.Length && cnt <= order.Length)
@@ -1574,13 +1574,13 @@ let wsVerifyLock (targetPath: string) (st: int array) : int =
         let lockPath = lockOut.[0]
         let lSt : int array = Array.zeroCreate 64
         let lBuf = readFileBytes lockPath lSt
-        if lSt.[ST_ERR_CNT] <> 0 || lSt.[ST_SRC_LEN] <= 0 then
+        if lSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || lSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then
             Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: missing or unreadable clef.lock: " lockPath)
             1
         else
-            let lLen = lSt.[ST_SRC_LEN]
+            let lLen = lSt.[(stSlotIdx StateSlot.SrcLen)]
             stripBomAndShebang lBuf lLen
-            let tNodes : int array = Array.zeroCreate (8192 * TOML_NODE_STRIDE)
+            let tNodes = tomlNodeSoaCreate 8192
             let tPoolCap = if lLen * 2 + 256 > 16384 then lLen * 2 + 256 else 16384
             let tPool : int array = Array.zeroCreate tPoolCap
             let tMeta : int array = Array.zeroCreate 8

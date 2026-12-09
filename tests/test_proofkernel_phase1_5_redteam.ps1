@@ -124,10 +124,11 @@ type Box = { mutable n: int }
 
 let bad (xs: Box array) (x: Box) : int =
     require (xs.Length >= 1)
-    check (xs.[0].n > 0)
-    x.n <- -5
-    prove (xs.[0].n > 0)
-    xs.[0].n
+    check (xs.[0].n > 0) then
+        x.n <- -5
+        prove (xs.[0].n > 0)
+        xs.[0].n
+    else 0
 
 [<EntryPoint>]
 let main (_: string array) : int =
@@ -145,10 +146,11 @@ type Inner = { mutable n: int }
 type Outer = { inner: Inner }
 
 let bad (o: Outer) (x: Inner) : int =
-    check (o.inner.n + 1 > 10)
-    x.n <- -5
-    prove (o.inner.n + 1 > 10)
-    o.inner.n
+    check (o.inner.n + 1 > 10) then
+        x.n <- -5
+        prove (o.inner.n + 1 > 10)
+        o.inner.n
+    else 0
 
 [<EntryPoint>]
 let main (_: string array) : int =

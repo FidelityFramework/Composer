@@ -125,10 +125,11 @@ type Inner = { mutable n: int }
 type Outer = { inner: Inner }
 
 let bad (o: Outer) (x: Inner) : int =
-    check (o.inner.n > 0)
-    x.n <- -5
-    prove (o.inner.n > 0)
-    o.inner.n
+    check (o.inner.n > 0) then
+        x.n <- -5
+        prove (o.inner.n > 0)
+        o.inner.n
+    else 0
 
 [<EntryPoint>]
 let main (_: string array) : int =
@@ -148,10 +149,11 @@ type Outer = { inner: Inner }
 let bump (x: Inner) : unit = x.n <- -5
 
 let bad (o: Outer) (x: Inner) : int =
-    check (o.inner.n > 0)
-    bump x
-    prove (o.inner.n > 0)
-    o.inner.n
+    check (o.inner.n > 0) then
+        bump x
+        prove (o.inner.n > 0)
+        o.inner.n
+    else 0
 
 [<EntryPoint>]
 let main (_: string array) : int =
@@ -171,10 +173,11 @@ type Outer = { inner: Inner }
 let bump (x: Inner) : unit = x.n <- 99
 
 let good (o: Outer) (x: Inner) : int =
-    check (o.inner.n = 1 && o.inner.tag = 42)
-    bump x
-    prove (o.inner.tag = 42)
-    o.inner.tag
+    check (o.inner.n = 1 && o.inner.tag = 42) then
+        bump x
+        prove (o.inner.tag = 42)
+        o.inner.tag
+    else 0
 
 [<EntryPoint>]
 let main (_: string array) : int =
