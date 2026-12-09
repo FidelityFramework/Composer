@@ -98,17 +98,17 @@ let normalizePath (raw: string) : string =
             if l = 0 || (l = 1 && bs.[s] = 46) then
                 ()
             elif l = 2 && bs.[s] = 46 && bs.[s + 1] = 46 then
-                if segCnt > 0 && not (segs.Len.[segCnt - 1] = 2 && bs.[segs.Start.[segCnt - 1]] = 46 && bs.[segs.Start.[segCnt - 1] + 1] = 46) then
+                if segCnt > 0 && not (segs.Len.[segCnt - 1].Pos = 2 && bs.[segs.Start.[segCnt - 1].Pos] = 46 && bs.[segs.Start.[segCnt - 1].Pos + 1] = 46) then
                     segCnt <- segCnt - 1
                 elif not hasRoot then
                     if segCnt < 128 then
-                        segs.Start.[segCnt] <- s
-                        segs.Len.[segCnt] <- l
+                        segs.Start.[segCnt] <- sourceOffset s
+                        segs.Len.[segCnt] <- sourceOffset l
                         segCnt <- segCnt + 1
             else
                 if segCnt < 128 then
-                    segs.Start.[segCnt] <- s
-                    segs.Len.[segCnt] <- l
+                    segs.Start.[segCnt] <- sourceOffset s
+                    segs.Len.[segCnt] <- sourceOffset l
                     segCnt <- segCnt + 1
         let out : int array = Array.zeroCreate (n + 16)
         let opos : int array = Array.zeroCreate 1
@@ -121,7 +121,7 @@ let normalizePath (raw: string) : string =
         while k < segCnt do
             if k > 0 then
                 bufEmitOctet out opos 47
-            bufEmitSlice out opos bs segs.Start.[k] segs.Len.[k]
+            bufEmitSlice out opos bs segs.Start.[k].Pos segs.Len.[k].Pos
             k <- k + 1
         bufToString out opos.[0]
 
@@ -410,13 +410,13 @@ let maybePrependSoaStdlib (buf: int array) (filePaths: string array) (fileSpans:
             decreases (fi + 1)
             if fi + 1 < filePaths.Length && fi + 1 < fileSpans.Start.Length then
                 filePaths.[fi + 1] <- filePaths.[fi]
-                fileSpans.Start.[fi + 1] <- fileSpans.Start.[fi] + shift
-                fileSpans.End.[fi + 1] <- fileSpans.End.[fi] + shift
+                fileSpans.Start.[fi + 1] <- sourceOffset (fileSpans.Start.[fi].Pos + shift)
+                fileSpans.End.[fi + 1] <- sourceOffset (fileSpans.End.[fi].Pos + shift)
             fi <- fi - 1
         if filePaths.Length > 0 && fileSpans.Start.Length > 0 then
             filePaths.[0] <- "<std:StructOfArrays.clef>"
-            fileSpans.Start.[0] <- 0
-            fileSpans.End.[0] <- preLen
+            fileSpans.Start.[0] <- { Pos = 0 }
+            fileSpans.End.[0] <- sourceOffset preLen
         st.[(stSlotIdx StateSlot.SrcLen)] <- shift + curLen
         st.[(stSlotIdx StateSlot.FileCnt)] <- if fc > 0 then fc + 1 else 1
         outBuf
@@ -430,8 +430,8 @@ let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileS
             st.[(stSlotIdx StateSlot.FileCnt)] <- 1
             if filePaths.Length > 0 then
                 filePaths.[0] <- inPath
-                fileSpans.Start.[0] <- 0
-                fileSpans.End.[0] <- st.[(stSlotIdx StateSlot.SrcLen)]
+                fileSpans.Start.[0] <- { Pos = 0 }
+                fileSpans.End.[0] <- sourceOffset st.[(stSlotIdx StateSlot.SrcLen)]
         maybePrependSoaStdlib buf filePaths fileSpans st
     else
         let visPaths : string array = Array.zeroCreate 256
@@ -484,8 +484,8 @@ let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileS
                             cLen <- cLen + flen
                         if fi < filePaths.Length then
                             filePaths.[fi] <- srcPaths.[fi]
-                            fileSpans.Start.[fi] <- fStart
-                            fileSpans.End.[fi] <- cLen
+                            fileSpans.Start.[fi] <- sourceOffset fStart
+                            fileSpans.End.[fi] <- sourceOffset cLen
                         combined.[cLen] <- 10
                         cLen <- cLen + 1
                     fi <- fi + 1
@@ -1913,8 +1913,8 @@ let runCvc5SmtGate (phgHdr: int array) (phgObs: PhgObsSoA) (st: int array) : uni
         let status = phgObs.Status.[i]
         let lo = phgObs.Lo.[i]
         let hi = phgObs.Hi.[i]
-        let aux = phgObs.Aux.[i]
-        if status = (int ObligationStatus.Pending) && (kind = (int ObligationKind.DivNonZero) || kind = (int ObligationKind.RangeBounds)) && lo <= hi then
+        let aux = phgObs.Aux.[i].Idx
+        if status = ObligationStatus.Pending && (kind = ObligationKind.DivNonZero || kind = ObligationKind.RangeBounds) && lo <= hi then
             smtPos.[0] <- 0
             bufEmitStr smtBuf smtPos "(set-logic QF_LIA)\n(declare-const x Int)\n"
             bufEmitStr smtBuf smtPos "(assert (>= x "
@@ -1923,10 +1923,10 @@ let runCvc5SmtGate (phgHdr: int array) (phgObs: PhgObsSoA) (st: int array) : uni
             bufEmitInt smtBuf smtPos hi
             bufEmitStr smtBuf smtPos "))\n"
             let mutable emitCheck = false
-            if kind = (int ObligationKind.DivNonZero) then
+            if kind = ObligationKind.DivNonZero then
                 bufEmitStr smtBuf smtPos "(assert (= x 0))\n(check-sat)\n"
                 emitCheck <- true
-            elif kind = (int ObligationKind.RangeBounds) then
+            elif kind = ObligationKind.RangeBounds then
                 let bits = aux &&& 255
                 let isSig = (aux &&& 256) <> 0
                 if bits > 0 && bits <= 32 then
@@ -1946,9 +1946,9 @@ let runCvc5SmtGate (phgHdr: int array) (phgObs: PhgObsSoA) (st: int array) : uni
                     if resSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && resSt.[(stSlotIdx StateSlot.SrcLen)] >= 3 then
                         let outStr = sliceStr outB 0 resSt.[(stSlotIdx StateSlot.SrcLen)]
                         if strStartsWith outStr "unsat" then
-                            phgObs.Status.[i] <- (int ObligationStatus.Solver)
+                            phgObs.Status.[i] <- ObligationStatus.Solver
                         elif strStartsWith outStr "sat" then
-                            phgObs.Status.[i] <- (int ObligationStatus.Violated)
+                            phgObs.Status.[i] <- ObligationStatus.Violated
                             let prevSilent = st.[(stSlotIdx StateSlot.SilentDiags)]
                             if prevSilent = 2 then st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
                             reportOblDiag "CCS8350 [SmtObligationCounterexample]: cvc5 found counterexample for safety obligation" st
@@ -2173,7 +2173,7 @@ let computeSourceBundleHash (src: int array) (srcLen: int) (filePaths: string ar
         while k < pb.Length do
             h <- (h ^^^ (pb.[k] &&& 255)) * 1099511628211
             k <- k + 1
-        h <- (h ^^^ (fileSpans.Start.[fi] * 31 + fileSpans.End.[fi] * 73)) * 1099511628211
+        h <- (h ^^^ (fileSpans.Start.[fi].Pos * 31 + fileSpans.End.[fi].Pos * 73)) * 1099511628211
         fi <- fi + 1
     if h = 0 then 1 else h
 
@@ -2288,12 +2288,12 @@ let saveFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCac
         while i < fnCnt do
             phg4WriteI64LE buf off fnCacheMeta.FnKey.[i]; off <- off + 8
             phg4WriteI64LE buf off fnCacheMeta.BodyDigest.[i]; off <- off + 8
-            phg4WriteI64LE buf off fnCacheMeta.ObsStart.[i]; off <- off + 8
-            phg4WriteI64LE buf off fnCacheMeta.ObCnt.[i]; off <- off + 8
-            phg4WriteI64LE buf off fnCacheMeta.CtsStart.[i]; off <- off + 8
-            phg4WriteI64LE buf off fnCacheMeta.CtsCnt.[i]; off <- off + 8
-            phg4WriteI64LE buf off fnCacheMeta.T4Flags.[i]; off <- off + 8
-            phg4WriteI64LE buf off fnCacheMeta.ExpFlags.[i]; off <- off + 8
+            phg4WriteI64LE buf off fnCacheMeta.ObsStart.[i].Idx; off <- off + 8
+            phg4WriteI64LE buf off fnCacheMeta.ObCnt.[i].Idx; off <- off + 8
+            phg4WriteI64LE buf off fnCacheMeta.CtsStart.[i].Idx; off <- off + 8
+            phg4WriteI64LE buf off fnCacheMeta.CtsCnt.[i].Idx; off <- off + 8
+            phg4WriteI64LE buf off fnCacheMeta.T4Flags.[i].N; off <- off + 8
+            phg4WriteI64LE buf off fnCacheMeta.ExpFlags.[i].N; off <- off + 8
             i <- i + 1
         i <- 0
         while i < obsCnt do
@@ -2302,9 +2302,9 @@ let saveFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCac
             i <- i + 1
         i <- 0
         while i < ctsCnt do
-            phg4WriteI64LE buf off fnCacheCts.Packed.[i]; off <- off + 8
-            phg4WriteI64LE buf off fnCacheCts.RelCl.[i]; off <- off + 8
-            phg4WriteI64LE buf off fnCacheCts.RelPr.[i]; off <- off + 8
+            phg4WriteI64LE buf off fnCacheCts.Packed.[i].Idx; off <- off + 8
+            phg4WriteI64LE buf off fnCacheCts.RelCl.[i].Idx; off <- off + 8
+            phg4WriteI64LE buf off fnCacheCts.RelPr.[i].Idx; off <- off + 8
             i <- i + 1
         let condTot = fnCnt * COND_CACHE_STRIDE
         i <- 0
@@ -2370,12 +2370,12 @@ let loadFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCac
                             while i < fnCnt do
                                 fnCacheMeta.FnKey.[i] <- phg4ReadI64LE buf off; off <- off + 8
                                 fnCacheMeta.BodyDigest.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                                fnCacheMeta.ObsStart.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                                fnCacheMeta.ObCnt.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                                fnCacheMeta.CtsStart.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                                fnCacheMeta.CtsCnt.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                                fnCacheMeta.T4Flags.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                                fnCacheMeta.ExpFlags.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                                fnCacheMeta.ObsStart.[i] <- nodeIndex (phg4ReadI64LE buf off); off <- off + 8
+                                fnCacheMeta.ObCnt.[i] <- nodeIndex (phg4ReadI64LE buf off); off <- off + 8
+                                fnCacheMeta.CtsStart.[i] <- nodeIndex (phg4ReadI64LE buf off); off <- off + 8
+                                fnCacheMeta.CtsCnt.[i] <- nodeIndex (phg4ReadI64LE buf off); off <- off + 8
+                                fnCacheMeta.T4Flags.[i] <- smallCount (phg4ReadI64LE buf off); off <- off + 8
+                                fnCacheMeta.ExpFlags.[i] <- smallCount (phg4ReadI64LE buf off); off <- off + 8
                                 i <- i + 1
                             i <- 0
                             while i < obsCnt do
@@ -2384,9 +2384,9 @@ let loadFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCac
                                 i <- i + 1
                             i <- 0
                             while i < ctsCnt do
-                                fnCacheCts.Packed.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                                fnCacheCts.RelCl.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                                fnCacheCts.RelPr.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                                fnCacheCts.Packed.[i] <- nodeIndex (phg4ReadI64LE buf off); off <- off + 8
+                                fnCacheCts.RelCl.[i] <- nodeIndex (phg4ReadI64LE buf off); off <- off + 8
+                                fnCacheCts.RelPr.[i] <- nodeIndex (phg4ReadI64LE buf off); off <- off + 8
                                 i <- i + 1
                             let condTot = fnCnt * COND_CACHE_STRIDE
                             i <- 0
@@ -2429,8 +2429,8 @@ let saveFileTokCache (path: string) (compilerHash: int) (fileHash: int) (fStart:
             let ti = startTok + k
             let mPacked = (tok.Meta.[ti].Col &&& TOK_COL_MASK) ||| (if tok.Meta.[ti].LineStart then 1 <<< TOK_LINESTART_SHIFT else 0)
             phg4WriteI64LE buf off (int tok.Kind.[ti])
-            phg4WriteI64LE buf (off + 8) (tok.Start.[ti] - fStart)
-            phg4WriteI64LE buf (off + 16) tok.Len.[ti]
+            phg4WriteI64LE buf (off + 8) (tok.Start.[ti].Pos - fStart)
+            phg4WriteI64LE buf (off + 16) tok.Len.[ti].Pos
             phg4WriteI64LE buf (off + 24) mPacked
             off <- off + 32
             k <- k + 1
@@ -2472,8 +2472,8 @@ let tryLoadFileTokCache (path: string) (compilerHash: int) (fileHash: int) (fSta
                         let dst = curTok + k
                         let rawMeta = phg4ReadI64LE buf (off + 24)
                         tok.Kind.[dst] <- toTokenKind (phg4ReadI64LE buf off)
-                        tok.Start.[dst] <- fStart + relStart
-                        tok.Len.[dst] <- tLen
+                        tok.Start.[dst] <- sourceOffset (fStart + relStart)
+                        tok.Len.[dst] <- sourceOffset tLen
                         tok.Meta.[dst] <- { LineStart = ((rawMeta >>> TOK_LINESTART_SHIFT) &&& 1) <> 0; Col = rawMeta &&& TOK_COL_MASK }
                     off <- off + 32
                     k <- k + 1
@@ -2499,8 +2499,8 @@ let lexWithFileCache (src: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (c
         while fi < fileCnt do
             invariant (0 <= fi && fi <= fileCnt && 0 <= cursor && cursor <= safeSrcLen)
             decreases (fileCnt - fi)
-            let fStart = fileSpans.Start.[fi]
-            let fEnd = fileSpans.End.[fi]
+            let fStart = fileSpans.Start.[fi].Pos
+            let fEnd = fileSpans.End.[fi].Pos
             if fStart >= cursor && fStart <= fEnd && fEnd <= safeSrcLen then
                 if fStart > cursor then
                     lexRange src cursor fStart tok st

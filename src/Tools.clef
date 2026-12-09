@@ -258,8 +258,8 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
                     edgeCnt <- edgeCnt + 1
                     structCnt <- structCnt + 1
                     let ao = aid
-                    let k = ast.Kind.[ao]
-                    if k = (int NodeKind.Call) && ast.F4.[ao] = (int CallKind.User) then
+                    let k = (int ast.Kind.[ao])
+                    if k = (int NodeKind.Call) && ast.F4.[ao].Idx = (int CallKind.User) then
                         let fi = ast.F5.[ao]
                         if fi >= 0 && fi < st.[(stSlotIdx StateSlot.FnCnt)] then
                             let dn = _sFn.DeclNode.[fi]

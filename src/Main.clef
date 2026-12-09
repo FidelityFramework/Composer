@@ -123,8 +123,8 @@ let findReplItType (src: int array) (tok: TokenSoA) (ast: AstSoA) (st: int array
     let mutable i = 0
     while i < cnt do
         let o = i
-        if ast.Kind.[o] = (int NodeKind.Let) then
-            let nt = ast.F1.[o]
+        if (int ast.Kind.[o]) = (int NodeKind.Let) then
+            let nt = ast.F1.[o].Idx
             if nt >= 0 && tokEqLit src tok nt "__repl_it" then
                 found <- ast.F5.[o]
         i <- i + 1
@@ -134,8 +134,8 @@ let replRenderProbeError (label: string) (src: int array) (srcLen: int) (tok: To
     let fPaths : string array = Array.zeroCreate 1
     let fSpans = fileSpanSoaCreate 1
     fPaths.[0] <- label
-    fSpans.Start.[0] <- 0
-    fSpans.End.[0] <- srcLen
+    fSpans.Start.[0] <- { Pos = 0 }
+    fSpans.End.[0] <- sourceOffset srcLen
     let stats : int array = Array.zeroCreate 28
     let diags = diagTableSoaCreate 64
     let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 64
@@ -1501,11 +1501,11 @@ let cmdTestDoc (rawPath: string) : int =
                 let dtLim = if dtCnt < dtRows.Mode.Length then dtCnt else dtRows.Mode.Length
                 let mutable di = 0
                 while di < dtLim do
-                    let mode = dtRows.Mode.[di]
-                    let cOff = dtRows.CodeOff.[di]
-                    let cLen = dtRows.CodeLen.[di]
-                    let expOff = dtRows.ExpOff.[di]
-                    let expLen = dtRows.ExpLen.[di]
+                    let mode = int dtRows.Mode.[di]
+                    let cOff = dtRows.CodeOff.[di].Pos
+                    let cLen = dtRows.CodeLen.[di].Pos
+                    let expOff = dtRows.ExpOff.[di].Pos
+                    let expLen = dtRows.ExpLen.[di].Pos
                     let harness : int array = Array.zeroCreate (srcLen + cLen + 4096)
                     let hpos : int array = Array.zeroCreate 1
                     docStripEntryPoint src srcLen harness hpos
