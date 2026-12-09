@@ -1013,6 +1013,27 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
                 bufEmitStr patched ppos "}\n"
         writeFileBytes outPath patched ppos.[0]
 
+let patchLlvmIrCguOnly (inPath: string) (outPath: string) (isWin: bool) : int =
+    let rSt : int array = Array.zeroCreate 64
+    let raw = readFileBytes inPath rSt
+    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then -1
+    else
+        let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
+        if n < 0 || n > raw.Length then -1
+        else
+            let patched : int array = Array.zeroCreate (n + 256)
+            let ppos : int array = Array.zeroCreate 1
+            if isWin then
+                bufEmitStr patched ppos "target triple = \"x86_64-pc-windows-msvc\"\n"
+                bufEmitStr patched ppos "target datalayout = \"e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n"
+            else
+                bufEmitStr patched ppos "target triple = \"x86_64-unknown-linux-gnu\"\n"
+            let hdrLen = ppos.[0]
+            if hdrLen >= 0 && hdrLen + n <= patched.Length then
+                Array.blit raw 0 patched hdrLen n
+                writeFileBytes outPath patched (hdrLen + n)
+            else -1
+
 let winWriteU32LE (buf: int array) (off: int) (v: int) : unit =
     buf.[off] <- v &&& 255
     buf.[off + 1] <- (Bits.shrUnsigned v 8) &&& 255
@@ -1607,6 +1628,139 @@ let lowerAndLinkHostCpu (mlirBuf: int array) (mlirLen: int) (outPath: string) (t
     else
         lowerAndLinkLinuxElf mlirBuf mlirLen outPath tmpPrefix
 
+let cachedObjReady (path: string) : bool =
+    let fd = c_open path (int PosixOpenFlag.RdOnly) 0
+    if fd < 0 then false
+    else
+        let sz = c_lseek fd 0 (int PosixSeekWhence.End)
+        let _ = c_close fd
+        sz > 0
+
+let compileMlirToObjHostCpu (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (tmpPrefix: string) (isRuntimeCgu: bool) : int =
+    let isWin = isWindowsHost ()
+    let mlirPath = String.concat2 tmpPrefix ".mlir"
+    let optPath = String.concat2 tmpPrefix ".opt.bc.mlir"
+    let rawLlPath = String.concat2 tmpPrefix ".raw.ll"
+    let llPath = String.concat2 tmpPrefix ".ll"
+    if writeFileBytes mlirPath mlirBuf mlirLen <> 0 then
+        Console.ewriteln "clef: failed to write intermediate CGU MLIR"
+        1
+    else
+        let mlirOpt = if isWin then findWinTool "mlir-opt.exe" "mlir-" else "mlir-opt"
+        let mlirTr = if isWin then findWinTool "mlir-translate.exe" "mlir-" else "mlir-translate"
+        let optArgs : string array = Array.zeroCreate 5
+        optArgs.[0] <- mlirOpt
+        optArgs.[1] <- "--mlir-disable-threading"
+        optArgs.[2] <- "--pass-pipeline=builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
+        optArgs.[3] <- "--emit-bytecode"
+        optArgs.[4] <- mlirPath
+        let rcOpt = if isWin then runExecWin mlirOpt optArgs "" optPath false else runExec mlirOpt optArgs "" optPath false
+        if rcOpt <> 0 then
+            let _ = c_unlink mlirPath
+            let _ = c_unlink optPath
+            Console.ewriteln "clef: CGU mlir-opt failed"
+            1
+        else
+            let trArgs : string array = Array.zeroCreate 3
+            trArgs.[0] <- mlirTr
+            trArgs.[1] <- "--mlir-to-llvmir"
+            trArgs.[2] <- optPath
+            let rcTr = if isWin then runExecWin mlirTr trArgs "" rawLlPath false else runExec mlirTr trArgs "" rawLlPath false
+            if rcTr <> 0 then
+                let _ = c_unlink mlirPath
+                let _ = c_unlink optPath
+                let _ = c_unlink rawLlPath
+                Console.ewriteln "clef: CGU mlir-translate failed"
+                1
+            else
+                let rcPatch =
+                    if isRuntimeCgu then
+                        if isWin then patchLlvmIrFileWin rawLlPath llPath
+                        else patchLlvmIrFile rawLlPath llPath false
+                    else
+                        patchLlvmIrCguOnly rawLlPath llPath isWin
+                if rcPatch <> 0 then
+                    let _ = c_unlink mlirPath
+                    let _ = c_unlink optPath
+                    let _ = c_unlink rawLlPath
+                    Console.ewriteln "clef: CGU LLVM IR patching failed"
+                    1
+                else
+                    // Spec §2.0 / §7.2: direct LLVM-C object emission at LLVMCodeGenLevelNone (zero opt, zero LTO!)
+                    let llvmLib = if isWin then findWinTool "LLVM-C.dll" "llvm-" else findLinuxLlvmSo ()
+                    let triple = if isWin then "x86_64-pc-windows-msvc" else "x86_64-unknown-linux-gnu"
+                    let rcObj = clef_llvm_emit_obj llvmLib llPath triple "x86-64-v3" outObjPath 0
+                    let _ = c_unlink mlirPath
+                    let _ = c_unlink optPath
+                    let _ = c_unlink rawLlPath
+                    let _ = c_unlink llPath
+                    if rcObj <> 0 then
+                        let _ = c_unlink outObjPath
+                        Console.ewriteln (String.concat2 "clef: CGU LLVM-C object emission failed: " (Format.int rcObj))
+                        1
+                    else
+                        0
+
+let linkHostCpuObjs (objPaths: string array) (objCnt: int) (outPath: string) : int =
+    require (objCnt > 0 && objCnt <= objPaths.Length)
+    if isWindowsHost () then
+        let lldLink = findWinTool "lld-link.exe" "llvm-"
+        let k32 = findWinSdkLib "\\um\\x64\\kernel32.Lib"
+        let ucrt = findWinSdkLib "\\ucrt\\x64\\ucrt.lib"
+        if k32.Length = 0 || ucrt.Length = 0 then
+            Console.ewriteln "clef: Windows SDK kernel32.Lib or ucrt.lib not found"
+            1
+        else
+            let lldArgs : string array = Array.zeroCreate (10 + objCnt)
+            lldArgs.[0] <- lldLink
+            lldArgs.[1] <- "/Brepro"
+            lldArgs.[2] <- "/machine:x64"
+            lldArgs.[3] <- "/entry:_clef_win_entry"
+            lldArgs.[4] <- "/subsystem:console"
+            lldArgs.[5] <- "/nodefaultlib"
+            lldArgs.[6] <- "/stack:8388608,8388608"
+            lldArgs.[7] <- String.concat2 "/out:" outPath
+            let mutable k = 0
+            while k < objCnt do
+                invariant (0 <= k && k <= objCnt)
+                decreases (objCnt - k)
+                lldArgs.[8 + k] <- objPaths.[k]
+                k <- k + 1
+            lldArgs.[8 + objCnt] <- k32
+            lldArgs.[9 + objCnt] <- ucrt
+            let rcLld = runExecWin lldLink lldArgs "" "" false
+            if rcLld <> 0 then
+                Console.ewriteln "clef: lld-link.exe failed"
+                1
+            else 0
+    else
+        let lldArgs : string array = Array.zeroCreate (12 + objCnt)
+        lldArgs.[0] <- "ld.lld"
+        lldArgs.[1] <- "--build-id=none"
+        lldArgs.[2] <- "--dynamic-linker=/lib64/ld-linux-x86-64.so.2"
+        lldArgs.[3] <- "-L/lib/x86_64-linux-gnu"
+        lldArgs.[4] <- "-L/usr/lib/x86_64-linux-gnu"
+        lldArgs.[5] <- "/usr/lib/x86_64-linux-gnu/crt1.o"
+        lldArgs.[6] <- "/usr/lib/x86_64-linux-gnu/crti.o"
+        let mutable k = 0
+        while k < objCnt do
+            invariant (0 <= k && k <= objCnt)
+            decreases (objCnt - k)
+            lldArgs.[7 + k] <- objPaths.[k]
+            k <- k + 1
+        lldArgs.[7 + objCnt] <- "-lc"
+        lldArgs.[8 + objCnt] <- "/usr/lib/x86_64-linux-gnu/crtn.o"
+        lldArgs.[9 + objCnt] <- "-o"
+        lldArgs.[10 + objCnt] <- outPath
+        lldArgs.[11 + objCnt] <- "--no-rosegment"
+        let rcLld = runExec "ld.lld" lldArgs "" "" false
+        if rcLld <> 0 then
+            Console.ewriteln "clef: ld.lld failed"
+            1
+        else
+            let _ = c_chmod outPath 493
+            0
+
 let lowerToArmMcuObj (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (tmpPrefix: string) : int =
     let mlirPath = String.concat2 tmpPrefix ".mlir"
     let optPath = String.concat2 tmpPrefix ".opt.bc.mlir"
@@ -1950,20 +2104,63 @@ let computeCompilerSelfHash () : int =
         let fd = c_open exePath (int PosixOpenFlag.RdOnly) 0
         if fd < 0 then 1469598103934665603
         else
-            let chunk : int array = Array.zeroCreate 65536
-            let mutable h = 1469598103934665603
-            let mutable cont = true
-            while cont do
-                let got = c_read fd chunk 65536
-                if got <= 0 then
-                    cont <- false
-                else
-                    let mutable k = 0
-                    while k < got do
-                        h <- (h ^^^ (chunk.[k] &&& 255)) * 1099511628211
-                        k <- k + 1
+            let sz = c_lseek fd 0 (int PosixSeekWhence.End)
+            let mutable h = (1469598103934665603 ^^^ sz) * 1099511628211
+            if isWindowsHost () then
+                let fdBuf : int array = Array.zeroCreate 320
+                let fh = w_find_first_file exePath fdBuf
+                if fh <> -1 && fh <> 0 then
+                    let mutable mi = 20
+                    while mi < 36 do
+                        invariant (20 <= mi && mi <= 36)
+                        decreases (36 - mi)
+                        h <- (h ^^^ (fdBuf.[mi] &&& 255)) * 1099511628211
+                        mi <- mi + 1
+                    let _ = w_find_close fh
+                    ()
+            // Sample 4 KB head (PE/ELF header + COFF timestamp/checksum), 4 KB middle, and 4 KB tail (12 KB vs 12 MB = 1000x faster!)
+            let chunk : int array = Array.zeroCreate 4096
+            let mutable s = 0
+            while s < 3 do
+                invariant (0 <= s && s <= 3)
+                decreases (3 - s)
+                let off =
+                    if s = 0 then 0
+                    elif s = 1 then (if sz > 4096 then sz / 2 else 0)
+                    else (if sz > 4096 then sz - 4096 else 0)
+                let _ = c_lseek fd off (int PosixSeekWhence.Set)
+                let got = c_read fd chunk 4096
+                let lim = if got < 0 then 0 elif got > 4096 then 4096 else got
+                let mutable k = 0
+                while k < lim do
+                    invariant (0 <= k && k <= lim)
+                    decreases (lim - k)
+                    h <- (h ^^^ (chunk.[k] &&& 255)) * 1099511628211
+                    k <- k + 1
+                s <- s + 1
             let _ = c_close fd
             if h = 0 then 1 else h
+
+/// Fast O(1) header + length verification of a cached `.fphg` file (reads 96 bytes instead of allocating 340 MB!).
+let verifyFphgHeaderFast (path: string) (expectedLen: int) (expectedFp: int) : bool =
+    if expectedLen < FPHG4_HEADER_BYTES then false
+    else
+        let fd = c_open path (int PosixOpenFlag.RdOnly) 0
+        if fd < 0 then false
+        else
+            let sz = c_lseek fd 0 (int PosixSeekWhence.End)
+            let _ = c_lseek fd 0 (int PosixSeekWhence.Set)
+            let hdr : int array = Array.zeroCreate FPHG4_HEADER_BYTES
+            let got = if sz = expectedLen then c_read fd hdr FPHG4_HEADER_BYTES else -1
+            let _ = c_close fd
+            if got <> FPHG4_HEADER_BYTES then false
+            elif hdr.[0] <> 70 || hdr.[1] <> 80 || hdr.[2] <> 72 || hdr.[3] <> 71 ||
+                 hdr.[4] <> 73 || hdr.[5] <> 68 || hdr.[6] <> 88 || hdr.[7] <> 52 then false
+            else
+                let fp = phg4ReadI64LE hdr 16
+                let total = phg4ReadI32LE hdr 52
+                let schemaVer = phg4ReadU16LE hdr 92
+                schemaVer <= FPHG4_SCHEMA_VER && total = expectedLen && (expectedFp = 0 || fp = expectedFp)
 
 let computeSourceBundleHash (src: int array) (srcLen: int) (filePaths: string array) (fileSpans: FileSpanSoA) (fileCnt: int) (wordSize: int) (targetKey: int) : int =
     let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
@@ -2064,14 +2261,16 @@ let saveFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCac
     let fnCnt = fnCacheHdr.[0]
     let obsCnt = fnCacheHdr.[1]
     let ctsCnt = fnCacheHdr.[2]
+    let ceCntRaw = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)]
+    let ceCnt = if ceCntRaw < 0 then 0 elif ceCntRaw > COND_EDGE_CACHE_CAP then COND_EDGE_CACHE_CAP else ceCntRaw
     if fnCnt < 0 || fnCnt > CC_INC_FN_CAP || fnCnt > fnCacheMeta.FnKey.Length || obsCnt < 0 || obsCnt > CC_INC_OBS_CAP || ctsCnt < 0 || ctsCnt > CC_INC_CTS_CAP || ctsCnt > fnCacheCts.Packed.Length then -1
     else
-        let nInts = fnCnt + fnCnt * CC_INC_META_STRIDE + obsCnt + ctsCnt * 3 + fnCnt * COND_CACHE_STRIDE
+        let nInts = fnCnt + fnCnt * CC_INC_META_STRIDE + obsCnt + ctsCnt * 3 + fnCnt * COND_CACHE_STRIDE + 1 + ceCnt * COND_EDGE_CACHE_STRIDE
         let payloadBytes = nInts * 8
         let totalBytes = CLEF_FNC_HDR_BYTES + payloadBytes + 8
         let buf : int array = Array.zeroCreate totalBytes
         buf.[0] <- 67; buf.[1] <- 76; buf.[2] <- 69; buf.[3] <- 70 // "CLEF"
-        buf.[4] <- 70; buf.[5] <- 78; buf.[6] <- 67; buf.[7] <- 49 // "FNC1"
+        buf.[4] <- 70; buf.[5] <- 78; buf.[6] <- 67; buf.[7] <- 50 // "FNC2"
         phg4WriteI64LE buf 8 compilerHash
         phg4WriteI64LE buf 16 useSmtFlag
         phg4WriteI64LE buf 24 fnCnt
@@ -2113,6 +2312,14 @@ let saveFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCac
             phg4WriteI64LE buf off ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondCache) + i]
             off <- off + 8
             i <- i + 1
+        phg4WriteI64LE buf off ceCnt
+        off <- off + 8
+        let ceTotWords = ceCnt * COND_EDGE_CACHE_STRIDE
+        i <- 0
+        while i < ceTotWords do
+            phg4WriteI64LE buf off ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCache) + i]
+            off <- off + 8
+            i <- i + 1
         let cksum = phg4Fnv1a64 buf 0 off
         phg4WriteI64LE buf off cksum
         writeFileBytes path buf totalBytes
@@ -2123,12 +2330,14 @@ let loadFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCac
     fnCacheHdr.[1] <- 0
     fnCacheHdr.[2] <- 0
     fnCacheHdr.[6] <- 0
+    fnCacheHdr.[7] <- 0
+    ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)] <- 0
     let rSt : int array = Array.zeroCreate 64
     let buf = readFileBytes path rSt
     let len = rSt.[(stSlotIdx StateSlot.SrcLen)]
     if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || len < CLEF_FNC_HDR_BYTES + 8 || len > buf.Length then false
     elif buf.[0] <> 67 || buf.[1] <> 76 || buf.[2] <> 69 || buf.[3] <> 70 ||
-         buf.[4] <> 70 || buf.[5] <> 78 || buf.[6] <> 67 || buf.[7] <> 49 then false
+         buf.[4] <> 70 || buf.[5] <> 78 || buf.[6] <> 67 || buf.[7] <> 50 then false
     elif phg4ReadI64LE buf 8 <> compilerHash || phg4ReadI64LE buf 16 <> useSmtFlag then false
     else
         let fnCnt = phg4ReadI64LE buf 24
@@ -2138,51 +2347,179 @@ let loadFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCac
         let payloadBytes = phg4ReadI64LE buf 56
         if fnCnt < 0 || fnCnt > CC_INC_FN_CAP || fnCnt > fnCacheMeta.FnKey.Length || obsCnt < 0 || obsCnt > CC_INC_OBS_CAP || ctsCnt < 0 || ctsCnt > CC_INC_CTS_CAP || ctsCnt > fnCacheCts.Packed.Length then false
         else
-            let expectPayload = (fnCnt + fnCnt * CC_INC_META_STRIDE + obsCnt + ctsCnt * 3 + fnCnt * COND_CACHE_STRIDE) * 8
-            if payloadBytes <> expectPayload || CLEF_FNC_HDR_BYTES + payloadBytes + 8 <> len then false
+            let baseWords = fnCnt + fnCnt * CC_INC_META_STRIDE + obsCnt + ctsCnt * 3 + fnCnt * COND_CACHE_STRIDE
+            let ceCntOff = CLEF_FNC_HDR_BYTES + baseWords * 8
+            if ceCntOff + 16 > len || CLEF_FNC_HDR_BYTES + payloadBytes + 8 <> len then false
             else
-                let cksumOff = CLEF_FNC_HDR_BYTES + payloadBytes
-                if phg4Fnv1a64 buf 0 cksumOff <> phg4ReadI64LE buf cksumOff then false
+                let ceCnt = phg4ReadI64LE buf ceCntOff
+                if ceCnt < 0 || ceCnt > COND_EDGE_CACHE_CAP then false
                 else
-                    let mutable off = CLEF_FNC_HDR_BYTES
-                    let mutable i = 0
-                    while i < fnCnt do
-                        fnCacheKeys.[i] <- phg4ReadI64LE buf off
-                        off <- off + 8
-                        i <- i + 1
-                    i <- 0
-                    while i < fnCnt do
-                        fnCacheMeta.FnKey.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                        fnCacheMeta.BodyDigest.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                        fnCacheMeta.ObsStart.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                        fnCacheMeta.ObCnt.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                        fnCacheMeta.CtsStart.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                        fnCacheMeta.CtsCnt.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                        fnCacheMeta.T4Flags.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                        fnCacheMeta.ExpFlags.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                        i <- i + 1
-                    i <- 0
-                    while i < obsCnt do
-                        fnCacheObs.[i] <- phg4ReadI64LE buf off
-                        off <- off + 8
-                        i <- i + 1
-                    i <- 0
-                    while i < ctsCnt do
-                        fnCacheCts.Packed.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                        fnCacheCts.RelCl.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                        fnCacheCts.RelPr.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                        i <- i + 1
-                    let condTot = fnCnt * COND_CACHE_STRIDE
-                    i <- 0
-                    while i < condTot do
-                        ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondCache) + i] <- phg4ReadI64LE buf off
-                        off <- off + 8
-                        i <- i + 1
-                    fnCacheHdr.[0] <- fnCnt
-                    fnCacheHdr.[1] <- obsCnt
-                    fnCacheHdr.[2] <- ctsCnt
-                    fnCacheHdr.[6] <- allIfaceDigest
+                    let expectPayload = (baseWords + 1 + ceCnt * COND_EDGE_CACHE_STRIDE) * 8
+                    if payloadBytes <> expectPayload then false
+                    else
+                        let cksumOff = CLEF_FNC_HDR_BYTES + payloadBytes
+                        if phg4Fnv1a64 buf 0 cksumOff <> phg4ReadI64LE buf cksumOff then false
+                        else
+                            let mutable off = CLEF_FNC_HDR_BYTES
+                            let mutable i = 0
+                            while i < fnCnt do
+                                fnCacheKeys.[i] <- phg4ReadI64LE buf off
+                                off <- off + 8
+                                i <- i + 1
+                            i <- 0
+                            while i < fnCnt do
+                                fnCacheMeta.FnKey.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                                fnCacheMeta.BodyDigest.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                                fnCacheMeta.ObsStart.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                                fnCacheMeta.ObCnt.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                                fnCacheMeta.CtsStart.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                                fnCacheMeta.CtsCnt.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                                fnCacheMeta.T4Flags.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                                fnCacheMeta.ExpFlags.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                                i <- i + 1
+                            i <- 0
+                            while i < obsCnt do
+                                fnCacheObs.[i] <- phg4ReadI64LE buf off
+                                off <- off + 8
+                                i <- i + 1
+                            i <- 0
+                            while i < ctsCnt do
+                                fnCacheCts.Packed.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                                fnCacheCts.RelCl.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                                fnCacheCts.RelPr.[i] <- phg4ReadI64LE buf off; off <- off + 8
+                                i <- i + 1
+                            let condTot = fnCnt * COND_CACHE_STRIDE
+                            i <- 0
+                            while i < condTot do
+                                ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondCache) + i] <- phg4ReadI64LE buf off
+                                off <- off + 8
+                                i <- i + 1
+                            off <- off + 8 // skip ceCnt already read
+                            let ceTotWords = ceCnt * COND_EDGE_CACHE_STRIDE
+                            i <- 0
+                            while i < ceTotWords do
+                                ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCache) + i] <- phg4ReadI64LE buf off
+                                off <- off + 8
+                                i <- i + 1
+                            ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)] <- ceCnt
+                            fnCacheHdr.[0] <- fnCnt
+                            fnCacheHdr.[1] <- obsCnt
+                            fnCacheHdr.[2] <- ctsCnt
+                            fnCacheHdr.[6] <- allIfaceDigest
+                            true
+
+let [<Literal>] CLEF_TOK_HDR_BYTES = 32
+
+let saveFileTokCache (path: string) (compilerHash: int) (fileHash: int) (fStart: int) (tok: TokenSoA) (startTok: int) (endTok: int) : unit =
+    require (startTok >= 0 && endTok >= startTok && endTok <= tok.Kind.Length && endTok <= tok.Start.Length && endTok <= tok.Len.Length && endTok <= tok.Meta.Length)
+    let cnt = endTok - startTok
+    if cnt >= 0 && cnt <= 1048576 then
+        let totalBytes = CLEF_TOK_HDR_BYTES + cnt * 32 + 8
+        let buf : int array = Array.zeroCreate totalBytes
+        buf.[0] <- 67; buf.[1] <- 76; buf.[2] <- 69; buf.[3] <- 70 // "CLEF"
+        buf.[4] <- 84; buf.[5] <- 79; buf.[6] <- 75; buf.[7] <- 49 // "TOK1"
+        phg4WriteI64LE buf 8 compilerHash
+        phg4WriteI64LE buf 16 fileHash
+        phg4WriteI64LE buf 24 cnt
+        let mutable k = 0
+        let mutable off = CLEF_TOK_HDR_BYTES
+        while k < cnt do
+            invariant (0 <= k && k <= cnt && off = CLEF_TOK_HDR_BYTES + k * 32)
+            decreases (cnt - k)
+            let ti = startTok + k
+            let mPacked = (tok.Meta.[ti].Col &&& TOK_COL_MASK) ||| (if tok.Meta.[ti].LineStart then 1 <<< TOK_LINESTART_SHIFT else 0)
+            phg4WriteI64LE buf off (int tok.Kind.[ti])
+            phg4WriteI64LE buf (off + 8) (tok.Start.[ti] - fStart)
+            phg4WriteI64LE buf (off + 16) tok.Len.[ti]
+            phg4WriteI64LE buf (off + 24) mPacked
+            off <- off + 32
+            k <- k + 1
+        let cksum = phg4Fnv1a64 buf 0 off
+        phg4WriteI64LE buf off cksum
+        let _ = writeFileBytes path buf totalBytes
+        ()
+
+let tryLoadFileTokCache (path: string) (compilerHash: int) (fileHash: int) (fStart: int) (fEnd: int) (tok: TokenSoA) (st: int array) : bool =
+    require (fStart >= 0 && fEnd >= fStart)
+    let rSt : int array = Array.zeroCreate 64
+    let buf = readFileBytes path rSt
+    let len = rSt.[(stSlotIdx StateSlot.SrcLen)]
+    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || len < CLEF_TOK_HDR_BYTES + 8 || len > buf.Length then false
+    elif buf.[0] <> 67 || buf.[1] <> 76 || buf.[2] <> 69 || buf.[3] <> 70 ||
+         buf.[4] <> 84 || buf.[5] <> 79 || buf.[6] <> 75 || buf.[7] <> 49 then false
+    elif phg4ReadI64LE buf 8 <> compilerHash || phg4ReadI64LE buf 16 <> fileHash then false
+    else
+        let cnt = phg4ReadI64LE buf 24
+        let curTok = st.[(stSlotIdx StateSlot.TokCnt)]
+        if cnt < 0 || cnt > 1048576 || CLEF_TOK_HDR_BYTES + cnt * 32 + 8 <> len then false
+        elif curTok < 0 || curTok + cnt + 1 > tok.Kind.Length || curTok + cnt + 1 > tok.Start.Length || curTok + cnt + 1 > tok.Len.Length || curTok + cnt + 1 > tok.Meta.Length then false
+        else
+            let cksumOff = CLEF_TOK_HDR_BYTES + cnt * 32
+            if phg4Fnv1a64 buf 0 cksumOff <> phg4ReadI64LE buf cksumOff then false
+            else
+                // Validate every relative token span before committing (fail-closed against crafted cache payloads)
+                let mutable valid = true
+                let mutable k = 0
+                let mutable off = CLEF_TOK_HDR_BYTES
+                while k < cnt && valid do
+                    invariant (0 <= k && k <= cnt && off = CLEF_TOK_HDR_BYTES + k * 32)
+                    decreases (cnt - k)
+                    let relStart = phg4ReadI64LE buf (off + 8)
+                    let tLen = phg4ReadI64LE buf (off + 16)
+                    if relStart < 0 || tLen < 0 || fStart + relStart + tLen > fEnd then
+                        valid <- false
+                    else
+                        let dst = curTok + k
+                        let rawMeta = phg4ReadI64LE buf (off + 24)
+                        tok.Kind.[dst] <- toTokenKind (phg4ReadI64LE buf off)
+                        tok.Start.[dst] <- fStart + relStart
+                        tok.Len.[dst] <- tLen
+                        tok.Meta.[dst] <- { LineStart = ((rawMeta >>> TOK_LINESTART_SHIFT) &&& 1) <> 0; Col = rawMeta &&& TOK_COL_MASK }
+                    off <- off + 32
+                    k <- k + 1
+                if not valid then false
+                else
+                    st.[(stSlotIdx StateSlot.TokCnt)] <- curTok + cnt
                     true
+
+let lexWithFileCache (src: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (cacheDir: string) (compilerHash: int) (noCache: bool) (tok: TokenSoA) (st: int array) : unit =
+    require (fileCnt >= 0 && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length)
+    let rawSrcLen = st.[(stSlotIdx StateSlot.SrcLen)]
+    let safeSrcLen =
+        if rawSrcLen < 0 then 0
+        elif rawSrcLen <= src.Length then rawSrcLen
+        else src.Length
+    if noCache || fileCnt <= 1 || cacheDir.Length = 0 then
+        lexAll src tok st
+    else
+        ensureDirRecursive cacheDir
+        st.[(stSlotIdx StateSlot.TokCnt)] <- 0
+        let mutable cursor = 0
+        let mutable fi = 0
+        while fi < fileCnt do
+            invariant (0 <= fi && fi <= fileCnt && 0 <= cursor && cursor <= safeSrcLen)
+            decreases (fileCnt - fi)
+            let fStart = fileSpans.Start.[fi]
+            let fEnd = fileSpans.End.[fi]
+            if fStart >= cursor && fStart <= fEnd && fEnd <= safeSrcLen then
+                if fStart > cursor then
+                    lexRange src cursor fStart tok st
+                let fLen = fEnd - fStart
+                let fileHash = phg4Fnv1a64 src fStart fLen
+                let keyHash = ((fileHash ^^^ (compilerHash * 1099511628211)) ^^^ (fLen * 31)) * 1099511628211
+                let tokPath = joinNormPath cacheDir (String.concat2 "tok_" (String.concat2 (phgHex64 keyHash) ".tok"))
+                if not (tryLoadFileTokCache tokPath compilerHash fileHash fStart fEnd tok st) then
+                    let beforeTok = st.[(stSlotIdx StateSlot.TokCnt)]
+                    let beforeErr = st.[(stSlotIdx StateSlot.ErrCnt)]
+                    lexRange src fStart fEnd tok st
+                    let afterTok = st.[(stSlotIdx StateSlot.TokCnt)]
+                    if st.[(stSlotIdx StateSlot.ErrCnt)] = beforeErr && beforeTok >= 0 && afterTok >= beforeTok && afterTok <= tok.Kind.Length && afterTok <= tok.Start.Length && afterTok <= tok.Len.Length && afterTok <= tok.Meta.Length then
+                        saveFileTokCache tokPath compilerHash fileHash fStart tok beforeTok afterTok
+                cursor <- fEnd
+            fi <- fi + 1
+        if cursor < safeSrcLen then
+            lexRange src cursor safeSrcLen tok st
+        pushTok tok st (int TokenKind.Eof) safeSrcLen 0 0 1
 
 
 

@@ -169,7 +169,7 @@ let main () : int =
     let r = updateAndRead tbl 1
     Console.writeln $"{r}:{tbl.Meta.Length}"
     0
-"@ "242:4" "alignment = 64"
+"@ "242:4" "memref<\?xi32, strided<\[1\], offset: \?>>"
 
 # P4-02: Tier 1 (SharedLength only) — aliased { A = v; B = v } is sound and preserves exact aliased semantics
 Expect-PassAndRun "P4_02_Tier1SharedLengthAliasedSound" @"

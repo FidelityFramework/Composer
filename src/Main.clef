@@ -625,10 +625,9 @@ let tryServeTier1Cache (cacheBase: string) (compilerHash: int) (sourceHash: int)
     let cachedStats : int array = Array.zeroCreate 28
     if not (readCacheEnvelope cacPath compilerHash sourceHash targetKey metaOut cachedStats) then -1
     else
-        // Verify `.fphg` binary magic, bounds, fingerprint == sourceHash, and FNV-1a checksum
-        let fSt : int array = Array.zeroCreate 64
-        let fBuf = readFileBytes fphgPath fSt
-        if fSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || fSt.[(stSlotIdx StateSlot.SrcLen)] <> metaOut.[1] || verifyFphgIdx4 fBuf fSt.[(stSlotIdx StateSlot.SrcLen)] sourceHash = 0 then -1
+        // Verify optional `.fphg` header in O(1) (96 bytes) if recorded, without allocating 340 MB on warm hits!
+        let fphgOk = if metaOut.[1] > 0 then verifyFphgHeaderFast fphgPath metaOut.[1] sourceHash else true
+        if not fphgOk then -1
         elif checkOnly then
             if jsonDiag then
                 let emptySym = symStoreCreate SYM_CAP
@@ -661,22 +660,15 @@ let saveCompileCache (cacheDir: string) (cacheBase: string) (compilerHash: int) 
     if phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] = 0 && stats.[6] = 0 && stats.[7] = 0 then
         ensureDirRecursive cacheDir
         let fncPath = String.concat2 cacheBase ".fnproof"
-        let fphgPath = String.concat2 cacheBase ".fphg"
         let binPath = String.concat2 cacheBase ".bin"
         let cacPath = String.concat2 cacheBase ".cac"
         let _ = saveFnProofCache fncPath compilerHash useSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
-        phgHdr.[(phgHdrSlot PhgHdrSlot.Fp)] <- sourceHash
-        let reqBytes = fphg4RequiredBytes phgHdr
-        if reqBytes >= FPHG4_HEADER_BYTES && reqBytes <= 134217728 then
-            let fBuf : int array = Array.zeroCreate reqBytes
-            let writtenFphg = encodeFphgIdx4 phgHdr phgNodes phgEdges phgObs phgCts strBuf fBuf
-            if writeFileBytes fphgPath fBuf writtenFphg = 0 then
-                let binMeta : int array = Array.zeroCreate 2
-                if didWriteOut && outPath.Length > 0 then
-                    let _ = copyFileAndHash outPath binPath binMeta
-                    ()
-                let _ = writeCacheEnvelope cacPath compilerHash sourceHash targetKey fnCacheHdr.[6] writtenFphg binMeta.[0] binMeta.[1] stats
-                ()
+        let binMeta : int array = Array.zeroCreate 2
+        if didWriteOut && outPath.Length > 0 then
+            let _ = copyFileAndHash outPath binPath binMeta
+            ()
+        let _ = writeCacheEnvelope cacPath compilerHash sourceHash targetKey fnCacheHdr.[6] 0 binMeta.[0] binMeta.[1] stats
+        ()
 
 let extractPackageNameVersion (inPath: string) (outMeta: string array) : unit =
     require (outMeta.Length >= 2)
@@ -715,6 +707,20 @@ let writeCompileDossier (dossierPath: string) (inPath: string) (src: int array) 
         let _ = writeFileBytes dossierPath dBuf dLen
         ()
 
+/// Fail-closed authorization gate for `--unsafe-emergency-bootstrap-skip-proofs`:
+/// Returns `0` (inactive), `1` (human-authorized & safe), `-1` (missing/invalid human env), or `-2` (forbidden flag combo).
+let emergencyBootstrapGate (flagSet: int) (envOk: int) (checkOnly: int) (useSmt: int) (lockedMode: int) : int =
+    ensure fun r -> r >= -2 && r <= 1 && (flagSet = 0 || envOk <> 0 || r = -1) && (flagSet = 0 || checkOnly = 0 || r < 0) && (flagSet = 0 || useSmt = 0 || r < 0) && (flagSet = 0 || lockedMode = 0 || r < 0)
+    if flagSet = 0 then 0
+    elif envOk = 0 then -1
+    elif checkOnly <> 0 || useSmt <> 0 || lockedMode <> 0 then -2
+    else 1
+
+prove emergency_bootstrap_gate_fail_closed =
+    ensure (for f in 0 .. 1 -> (for e in 0 .. 1 -> (for c in 0 .. 1 -> (for s in 0 .. 1 -> (for l in 0 .. 1 ->
+        (emergencyBootstrapGate f e c s l <> 1 || (f = 1 && e = 1 && c = 0 && s = 0 && l = 0)) &&
+        (f = 0 || e = 1 || emergencyBootstrapGate f e c s l = -1))))))
+
 let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable inPath = ""
     let mutable outPath = ""
@@ -726,6 +732,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable useSmt = false
     let mutable noCache = false
     let mutable lockedMode = false
+    let mutable emergencySkipProofs = false
     let mutable jsonDiag = false
     let mutable showAnalysis = false
     let mutable colorMode = ColorMode.Auto
@@ -781,6 +788,9 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         elif a = "--smt" then
             useSmt <- true
             i <- i + 1
+        elif a = "--unsafe-emergency-bootstrap-skip-proofs" then
+            emergencySkipProofs <- true
+            i <- i + 1
         elif inPath.Length = 0 then
             inPath <- a
             i <- i + 1
@@ -794,13 +804,24 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             let _ = lspFindDirFidprojsShallow "src" found fcnt
             ()
         if fcnt.[0] > 0 then inPath <- found.[0]
+    let emergEnvOk = if emergencySkipProofs && winGetEnv "CLEF_HUMAN_AUTHORIZED_BOOTSTRAP" = "1" then 1 else 0
+    let emergGate = emergencyBootstrapGate (if emergencySkipProofs then 1 else 0) emergEnvOk (if checkOnly then 1 else 0) (if useSmt then 1 else 0) (if lockedMode then 1 else 0)
     if target = CompileTarget.Invalid then 2
     elif inPath.Length = 0 then
         Console.ewriteln "usage: clef compile <input.clef|input.clefx|project.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--diag-format text|json] [--analysis]"
         2
+    elif emergGate = -1 then
+        Console.ewriteln "clef compile: REFUSED --unsafe-emergency-bootstrap-skip-proofs requires explicit human authorization via CLEF_HUMAN_AUTHORIZED_BOOTSTRAP=1 (preliminary Stage-1 ProofKernel recovery only)"
+        2
+    elif emergGate = -2 then
+        Console.ewriteln "clef compile: REFUSED --unsafe-emergency-bootstrap-skip-proofs cannot be combined with --check-only, --smt, or --locked (forbidden combination)"
+        2
     elif lockedMode && wsVerifyLock inPath (Array.zeroCreate 64) <> 0 then
         1
     else
+        if emergGate = 1 then
+            noCache <- true
+            Console.ewriteln "WARNING: [--unsafe-emergency-bootstrap-skip-proofs] HUMAN-AUTHORIZED PRELIMINARY BOOTSTRAP MODE — ProofKernel/contract discharge SKIPPED. Output binary is UNVERIFIED and strictly for testing ProofKernel fixes!"
         let st : int array = Array.zeroCreate 64
         let filePaths : string array = Array.zeroCreate 2048
         let fileSpans = fileSpanSoaCreate 2048
@@ -848,11 +869,15 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 let stk : int array = Array.zeroCreate stkCap
                 let sym = symStoreCreate symCap
                 let strBuf : int array = Array.zeroCreate strCap
-                lexAll src tok st
+                if fileCnt > 1 && not noCache && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length then
+                    lexWithFileCache src fileSpans fileCnt cacheDir compilerHash noCache tok st
+                else
+                    lexAll src tok st
                 let eLex = st.[(stSlotIdx StateSlot.ErrCnt)]
                 parseFile src tok ast ex stk st
                 let eParse = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex
                 sym.Raw.[tcFlagIdx TcFlagSlot.TargetIsFpga] <- if target = CompileTarget.Fpga then 1 else 0
+                sym.Raw.[tcFlagIdx TcFlagSlot.EmergencySkipProofs] <- if emergencySkipProofs then 1 else 0
                 checkFile src tok ast ex sym strBuf st
                 let phgHdr : int array = Array.zeroCreate 32
                 let mutable phgNodes = phgNodesSoaCreate 1
@@ -880,16 +905,21 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     let modFEnv = fEnvStoreCreate CC_POOL_FENV_LEN
                     let modRelEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
                     let modFMeta : int array = Array.zeroCreate FMETA_LEN
-                    if not noCache then
-                        let _ = loadFnProofCache (String.concat2 cacheBase ".fnproof") compilerHash useSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
-                        ()
-                    checkContractsIncremental src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                    if emergencySkipProofs then
+                        ccSettleStructuralWithoutProofs src tok ast ex sym st phgHdr phgObs ccPool fEnv relEnv fMeta
+                    else
+                        if not noCache then
+                            let _ = loadFnProofCache (String.concat2 cacheBase ".fnproof") compilerHash useSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
+                            ()
+                        checkContractsIncremental src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
                     runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
-                    if useSmt && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                    if not emergencySkipProofs && useSmt && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                         runCvc5SmtGate phgHdr phgObs st
                 let eCheck = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex - eParse
-                let stats : int array = Array.zeroCreate 28
+                let stats : int array = Array.zeroCreate 30
                 diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
+                stats.[28] <- fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.Hits]
+                stats.[29] <- fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.Misses]
                 if dossierPath.Length > 0 then
                     writeCompileDossier dossierPath inPath src tok ast ex sym st phgHdr phgObs phgCts ccPool stats fnCacheHdr.[6]
                 if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
@@ -991,15 +1021,71 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                             else
                                 lowerToArmMcuObj out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_mcu")
                         | _ ->
-                            emitFile src tok ast ex stk sym strBuf st phgNodes out
                             if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
+                                emitFile src tok ast ex stk sym strBuf st phgNodes out
                                 if outPath.Length > 0 then
                                     if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
                                 else
                                     writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                     0
-                            else
+                            elif fileCnt <= 1 || fileCnt > fileSpans.Start.Length || fileCnt > fileSpans.End.Length then
+                                emitFile src tok ast ex stk sym strBuf st phgNodes out
                                 lowerAndLinkHostCpu out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_build")
+                            else
+                                let fnCntNow = st.[(stSlotIdx StateSlot.FnCnt)]
+                                let fnCgu : int array = Array.zeroCreate (if fnCntNow > 0 then fnCntNow else 1)
+                                assignFnCgus tok ast ex sym st fileSpans fileCnt fnCgu
+                                let objPaths : string array = Array.zeroCreate (fileCnt + 1)
+                                let tmpObjFlags : int array = Array.zeroCreate (fileCnt + 1)
+                                if not noCache then ensureDirRecursive cacheDir
+                                let objExt = if isWindowsHost () then ".obj" else ".o"
+                                let mutable objCnt = 0
+                                let mutable cguRc = 0
+                                let mutable cguIdx = 0
+                                while cguIdx <= fileCnt && cguRc = 0 do
+                                    invariant (0 <= cguIdx && cguIdx <= fileCnt + 1 && 0 <= objCnt && objCnt <= cguIdx)
+                                    decreases (fileCnt + 1 - cguIdx)
+                                    let emitted = emitFileCgu cguIdx fileCnt fnCgu src tok ast ex stk sym strBuf st phgNodes out
+                                    if emitted > 0 then
+                                        let rawMlirLen = st.[(stSlotIdx StateSlot.OutLen)]
+                                        let mlirLen =
+                                            if rawMlirLen < 0 then 0
+                                            elif rawMlirLen <= out.Length then rawMlirLen
+                                            else out.Length
+                                        let isRtCgu = cguIdx = fileCnt
+                                        let tmpPrefix = getTempPrefix (String.concat2 "clef_cgu_" (Format.int cguIdx))
+                                        if not noCache then
+                                            let mlirHash = phg4Fnv1a64 out 0 mlirLen
+                                            let rtSalt = if isRtCgu then 918273645 else 135792468
+                                            let cguKey = ((mlirHash ^^^ (compilerHash * 1099511628211)) ^^^ ((tKey * 37 + mlirLen * 131 + rtSalt) * 1099511628211)) * 1099511628211
+                                            let objPath = joinNormPath cacheDir (String.concat2 "cgu_" (String.concat2 (phgHex64 cguKey) objExt))
+                                            if not (cachedObjReady objPath) then
+                                                cguRc <- compileMlirToObjHostCpu out mlirLen objPath tmpPrefix isRtCgu
+                                            if cguRc = 0 && objCnt < objPaths.Length then
+                                                objPaths.[objCnt] <- objPath
+                                                tmpObjFlags.[objCnt] <- 0
+                                                objCnt <- objCnt + 1
+                                        else
+                                            let objPath = String.concat2 tmpPrefix objExt
+                                            cguRc <- compileMlirToObjHostCpu out mlirLen objPath tmpPrefix isRtCgu
+                                            if cguRc = 0 && objCnt < objPaths.Length then
+                                                objPaths.[objCnt] <- objPath
+                                                tmpObjFlags.[objCnt] <- 1
+                                                objCnt <- objCnt + 1
+                                    cguIdx <- cguIdx + 1
+                                let linkRc =
+                                    if cguRc = 0 && objCnt > 0 && objCnt <= objPaths.Length then
+                                        linkHostCpuObjs objPaths objCnt outPath
+                                    else 1
+                                let mutable cleanI = 0
+                                while cleanI < objCnt && cleanI < objPaths.Length do
+                                    invariant (0 <= cleanI && cleanI <= objCnt)
+                                    decreases (objCnt - cleanI)
+                                    if tmpObjFlags.[cleanI] <> 0 then
+                                        let _ = c_unlink objPaths.[cleanI]
+                                        ()
+                                    cleanI <- cleanI + 1
+                                linkRc
                     if rc = 0 && not noCache && st.[(stSlotIdx StateSlot.DiagCnt)] = 0 then
                         saveCompileCache cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats outPath (outPath.Length > 0)
                     rc
