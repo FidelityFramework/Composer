@@ -264,6 +264,18 @@ let hashI64Words (words: int array) (startIdx: int) (cnt: int) : int =
         i <- i + 1
     if h = 0 then 1 else h
 
+let getSelfExePath () : string =
+    let pBuf : int array = Array.zeroCreate 1024
+    let wn = w_get_module_filename 0 pBuf 1024
+    if wn > 0 && wn < 1024 then sliceStr pBuf 0 wn
+    elif wn > 0 then ""
+    else "/proc/self/exe"
+
+let deleteFilePath (path: string) : unit =
+    if path.Length > 0 then
+        let _ = c_unlink path
+        ()
+
 let computeCompilerSelfHashShared () : int =
     let pBuf : int array = Array.zeroCreate 1024
     let wn = w_get_module_filename 0 pBuf 1024

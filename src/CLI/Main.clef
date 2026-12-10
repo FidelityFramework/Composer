@@ -197,6 +197,12 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable noCache = false
     let mutable lockedMode = false
     let mutable emergencySkipProofs = false
+    let mutable auditProofs = false
+    let mutable foldMask = 255
+    let mutable jobs = 1
+    let mutable shardIdx = 0
+    let mutable shardCnt = 1
+    let mutable shardOutPath = ""
     let mutable jsonDiag = false
     let mutable showAnalysis = false
     let mutable showTimings = false
@@ -256,6 +262,74 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         elif a = "--smt" then
             useSmt <- true
             i <- i + 1
+        elif a = "--audit-proofs" then
+            auditProofs <- true
+            i <- i + 1
+        elif a = "--fold-mask" && i + 1 < argv.Length then
+            let ms = argv.[i + 1]
+            let mutable acc = 0
+            let mutable okM = ms.Length > 0
+            let mutable mi = 0
+            while mi < ms.Length && okM do
+                let c = int ms.[mi]
+                if c >= 48 && c <= 57 && acc < 1000000 then
+                    acc <- acc * 10 + (c - 48)
+                else
+                    okM <- false
+                mi <- mi + 1
+            if not okM then
+                Console.ewriteln (String.concat2 "clef compile: invalid --fold-mask integer: " ms)
+                target <- CompileTarget.Invalid
+                i <- argv.Length
+            else
+                foldMask <- acc
+                i <- i + 2
+        elif a = "--jobs" && i + 1 < argv.Length then
+            let js = argv.[i + 1]
+            let mutable accJ = 0
+            let mutable okJ = js.Length > 0
+            let mutable ji = 0
+            while ji < js.Length && okJ do
+                let c = int js.[ji]
+                if c >= 48 && c <= 57 && accJ < 100 then
+                    accJ <- accJ * 10 + (c - 48)
+                else
+                    okJ <- false
+                ji <- ji + 1
+            if not okJ || accJ < 1 || accJ > 16 then
+                Console.ewriteln (String.concat2 "clef compile: invalid --jobs integer (expected 1..16): " js)
+                target <- CompileTarget.Invalid
+                i <- argv.Length
+            else
+                jobs <- accJ
+                i <- i + 2
+        elif a = "--internal-check-shard" && i + 3 < argv.Length then
+            let sIdxS = argv.[i + 1]
+            let sCntS = argv.[i + 2]
+            let mutable accIdx = 0
+            let mutable accCnt = 0
+            let mutable okS = sIdxS.Length > 0 && sCntS.Length > 0
+            let mutable k1 = 0
+            while k1 < sIdxS.Length && okS do
+                let c = int sIdxS.[k1]
+                if c >= 48 && c <= 57 && accIdx < 100 then accIdx <- accIdx * 10 + (c - 48) else okS <- false
+                k1 <- k1 + 1
+            let mutable k2 = 0
+            while k2 < sCntS.Length && okS do
+                let c = int sCntS.[k2]
+                if c >= 48 && c <= 57 && accCnt < 100 then accCnt <- accCnt * 10 + (c - 48) else okS <- false
+                k2 <- k2 + 1
+            if not okS || accCnt < 2 || accCnt > 16 || accIdx < 0 || accIdx >= accCnt then
+                Console.ewriteln "clef compile: invalid --internal-check-shard arguments"
+                target <- CompileTarget.Invalid
+                i <- argv.Length
+            else
+                shardIdx <- accIdx
+                shardCnt <- accCnt
+                shardOutPath <- argv.[i + 3]
+                checkOnly <- true
+                noCache <- true
+                i <- i + 4
         elif a = "--unsafe-emergency-bootstrap-skip-proofs" then
             emergencySkipProofs <- true
             i <- i + 1
@@ -291,12 +365,66 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             noCache <- true
             Console.ewriteln "WARNING: [--unsafe-emergency-bootstrap-skip-proofs] HUMAN-AUTHORIZED PRELIMINARY BOOTSTRAP MODE — ProofKernel/contract discharge SKIPPED. Output binary is UNVERIFIED and strictly for testing ProofKernel fixes!"
         let tStart = if showTimings then nowMs () else 0
+        let wantParallel = jobs > 1 && (foldMask &&& 128) <> 0 && not emergencySkipProofs && shardCnt <= 1
+        let effShardCnt = if shardCnt > 1 then shardCnt elif wantParallel then jobs else 1
+        let shardHandles : int array = Array.zeroCreate (if wantParallel then jobs - 1 else 0)
+        let shardPaths : string array = Array.zeroCreate (if wantParallel then jobs - 1 else 0)
+        let mutable spawnedEarly = false
+        let spawnWorkersNow () : unit =
+            let selfExe = getSelfExePath ()
+            let pfx = getTempPrefix "clef_shard"
+            let fmBuf : int array = Array.zeroCreate 32
+            let fmPos : int array = Array.zeroCreate 1
+            bufEmitInt fmBuf fmPos foldMask
+            let fmStr = sliceStr fmBuf 0 fmPos.[0]
+            let jcBuf : int array = Array.zeroCreate 32
+            let jcPos : int array = Array.zeroCreate 1
+            bufEmitInt jcBuf jcPos jobs
+            let jcStr = sliceStr jcBuf 0 jcPos.[0]
+            let mutable ws = 1
+            while ws < jobs do
+                let siBuf : int array = Array.zeroCreate 32
+                let siPos : int array = Array.zeroCreate 1
+                bufEmitInt siBuf siPos ws
+                let siStr = sliceStr siBuf 0 siPos.[0]
+                let sp = String.concat2 (String.concat2 pfx "_") (String.concat2 siStr ".shard")
+                shardPaths.[ws - 1] <- sp
+                let argcW = if auditProofs then 13 else 12
+                let wArgs : string array = Array.zeroCreate argcW
+                wArgs.[0] <- selfExe
+                wArgs.[1] <- "compile"
+                wArgs.[2] <- inPath
+                wArgs.[3] <- "--check-only"
+                wArgs.[4] <- "--analysis"
+                wArgs.[5] <- "--no-cache"
+                wArgs.[6] <- "--fold-mask"
+                wArgs.[7] <- fmStr
+                wArgs.[8] <- "--internal-check-shard"
+                wArgs.[9] <- siStr
+                wArgs.[10] <- jcStr
+                wArgs.[11] <- sp
+                if auditProofs then
+                    wArgs.[12] <- "--audit-proofs"
+                shardHandles.[ws - 1] <- if selfExe.Length > 0 then spawnExecAsync selfExe wArgs else -1
+                ws <- ws + 1
+        let bypassTier1 = noCache || auditProofs || foldMask <> 255 || dossierPath.Length > 0 || shardCnt > 1
+        if wantParallel && bypassTier1 then
+            spawnWorkersNow ()
+            spawnedEarly <- true
         let st : int array = Array.zeroCreate 64
         let filePaths : string array = Array.zeroCreate 2048
         let fileSpans = fileSpanSoaCreate 2048
         let src = loadSingleOrFidprojWithMap inPath filePaths fileSpans st
         let tLoad = if showTimings then nowMs () else 0
         if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+            if spawnedEarly then
+                let mutable wci = 0
+                while wci < shardHandles.Length do
+                    if shardHandles.[wci] >= 0 then
+                        let _ = waitExecAsync shardHandles.[wci]
+                        ()
+                    if wci < shardPaths.Length then deleteFilePath shardPaths.[wci]
+                    wci <- wci + 1
             if jsonDiag then
                 let jBuf : int array = Array.zeroCreate 2048
                 let jLen = diagRenderIoErrorJson inPath "Failed to read input file or project" jBuf
@@ -316,11 +444,14 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             let compilerHash = if noCache then 0 else computeCompilerSelfHash ()
             let sourceHash = if noCache then 0 else computeSourceBundleHash src srcLen filePaths fileSpans fileCnt st.[(stSlotIdx StateSlot.WordSize)] tKey
             let tier1Rc =
-                if not noCache && dossierPath.Length = 0 then
+                if not bypassTier1 then
                     tryServeTier1Cache cacheBase compilerHash sourceHash tKey checkOnly effEmitIr jsonDiag showAnalysis outPath src st filePaths fileSpans fileCnt
                 else -1
             if tier1Rc = 0 then 0
             else
+                if wantParallel && not spawnedEarly then
+                    spawnWorkersNow ()
+                    spawnedEarly <- true
                 let useColor =
                     match colorMode with
                     | ColorMode.Always -> true
@@ -342,10 +473,19 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                           NoCache = noCache
                           TargetIsFpga = (target = CompileTarget.Fpga)
                           EmergencySkipProofs = emergencySkipProofs
-                          UseProofCache = (not noCache)
+                          UseProofCache = (not noCache && not auditProofs && effShardCnt <= 1)
                           RunSmtGate = (not emergencySkipProofs && useSmt)
+                          AuditProofs = auditProofs
+                          FoldMask = foldMask
                           ShowTimings = showTimings
-                          ComputeStats = true }
+                          ComputeStats = (shardCnt <= 1 || shardIdx = 0)
+                          ShardIdx = shardIdx
+                          ShardCnt = effShardCnt
+                          ShardOutPath = shardOutPath
+                          ShardHandles = shardHandles
+                          ShardPaths = shardPaths }
+                if shardCnt > 1 && shardIdx > 0 then 0
+                else
                 let tok = fe.Tok
                 let ast = fe.Ast
                 let ex = fe.Ex
@@ -1118,8 +1258,15 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                           EmergencySkipProofs = false
                           UseProofCache = false
                           RunSmtGate = false
+                          AuditProofs = false
+                          FoldMask = 255
                           ShowTimings = false
-                          ComputeStats = false }
+                          ComputeStats = false
+                          ShardIdx = 0
+                          ShardCnt = 1
+                          ShardOutPath = ""
+                          ShardHandles = Array.zeroCreate 0
+                          ShardPaths = Array.zeroCreate 0 }
                 let tok = fe.Tok
                 let ast = fe.Ast
                 let ex = fe.Ex

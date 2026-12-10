@@ -253,8 +253,273 @@ type FrontendPipelineOptions =
       EmergencySkipProofs: bool
       UseProofCache: bool
       RunSmtGate: bool
+      AuditProofs: bool
+      FoldMask: int
       ShowTimings: bool
-      ComputeStats: bool }
+      ComputeStats: bool
+      ShardIdx: int
+      ShardCnt: int
+      ShardOutPath: string
+      ShardHandles: int array
+      ShardPaths: string array }
+
+let [<Literal>] SHARD_RESULT_MAGIC = 5995629394452836401
+
+let writeShardResultFile
+    (path: string) (shardIdx: int) (shardCnt: int) (fnCnt: int) (obCntBefore: int) (obStatusBefore: int array)
+    (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) (fnHasCheck: int array) : bool =
+    require (st.Length >= 64 && phgHdr.Length >= 32 && ccPool.Raw.Length >= CC_POOL_LEN)
+    if path.Length = 0 then false
+    else
+        let obTot = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
+        let obLim = if obTot < 0 then 0 elif obTot > phgObs.Status.Length then phgObs.Status.Length else obTot
+        let rawPre = if obCntBefore < 0 then 0 elif obCntBefore > obLim then obLim else obCntBefore
+        let obPreLim = if rawPre > obStatusBefore.Length then obStatusBefore.Length else rawPre
+        let obNewCnt = if obLim > obPreLim then obLim - obPreLim else 0
+        let mutable obUpdCnt = 0
+        let mutable oi = 0
+        while oi < obPreLim do
+            invariant (0 <= oi && oi <= obPreLim && 0 <= obUpdCnt && obUpdCnt <= oi)
+            decreases (obPreLim - oi)
+            let stV = int phgObs.Status.[oi]
+            let lkV = if oi < COND_OB_CAP then ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + oi] else 0
+            if stV <> obStatusBefore.[oi] || lkV <> 0 then obUpdCnt <- obUpdCnt + 1
+            oi <- oi + 1
+        let ctRaw = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]
+        let ctLim = if ctRaw < 0 then 0 elif ctRaw > phgCts.Owner.Length then phgCts.Owner.Length else ctRaw
+        let cMeta = ccPool.CondFnMeta
+        let cPrem = ccPool.CondPrem
+        let cEdge = ccPool.CondEdge
+        let condFnLim = if fnCnt <= 0 then 0 elif fnCnt > COND_FN_CAP then COND_FN_CAP else fnCnt
+        let mutable condFnCnt = 0
+        let mutable fi = 0
+        while fi < condFnLim do
+            invariant (0 <= fi && fi <= condFnLim && 0 <= condFnCnt && condFnCnt <= fi)
+            decreases (condFnLim - fi)
+            if cMeta.PremCnt.[fi] > 0 || cMeta.CovLeafCnt.[fi] > 0 then condFnCnt <- condFnCnt + 1
+            fi <- fi + 1
+        let ceRaw = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCnt)]
+        let ceLim = if ceRaw < 0 then 0 elif ceRaw > COND_EDGE_CAP then COND_EDGE_CAP else ceRaw
+        let diagRaw = st.[(stSlotIdx StateSlot.DiagCnt)]
+        let diagLim = if diagRaw < 0 then 0 elif diagRaw > SYM_DIAG_CAP then SYM_DIAG_CAP else diagRaw
+        let hcLim = if fnCnt <= 0 then 0 elif fnCnt > fnHasCheck.Length then fnHasCheck.Length else fnCnt
+        let mutable hcCnt = 0
+        let mutable hi = 0
+        while hi < hcLim do
+            invariant (0 <= hi && hi <= hcLim && 0 <= hcCnt && hcCnt <= hi)
+            decreases (hcLim - hi)
+            if fnHasCheck.[hi] <> 0 then hcCnt <- hcCnt + 1
+            hi <- hi + 1
+        let totalWords = 18 + obUpdCnt * 3 + obNewCnt * 7 + ctLim * 8 + condFnCnt * 23 + ceLim * 4 + diagLim * 4 + hcCnt
+        let words : int array = Array.zeroCreate totalWords
+        words.[0] <- SHARD_RESULT_MAGIC
+        words.[1] <- shardIdx
+        words.[2] <- shardCnt
+        words.[3] <- st.[(stSlotIdx StateSlot.ErrCnt)]
+        words.[4] <- st.[(stSlotIdx StateSlot.ContractErr)]
+        words.[5] <- phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)]
+        words.[6] <- phgHdr.[(phgHdrSlot PhgHdrSlot.SatMask)]
+        words.[7] <- st.[(stSlotIdx StateSlot.T4Flags)]
+        words.[8] <- phgHdr.[(phgHdrSlot PhgHdrSlot.T3CacheHits)]
+        words.[9] <- sym.Raw.[tcFlagIdx TcFlagSlot.AuditPassed]
+        words.[10] <- sym.Raw.[tcFlagIdx TcFlagSlot.AuditFailed]
+        words.[11] <- obUpdCnt
+        words.[12] <- obNewCnt
+        words.[13] <- ctLim
+        words.[14] <- condFnCnt
+        words.[15] <- ceLim
+        words.[16] <- diagLim
+        words.[17] <- hcCnt
+        let mutable pos = 18
+        oi <- 0
+        while oi < obPreLim do
+            let stV = int phgObs.Status.[oi]
+            let lkV = if oi < COND_OB_CAP then ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + oi] else 0
+            let stChg = stV <> obStatusBefore.[oi]
+            if (stChg || lkV <> 0) && pos + 3 <= totalWords then
+                words.[pos] <- oi
+                words.[pos + 1] <- if stChg then stV else -1
+                words.[pos + 2] <- lkV
+                pos <- pos + 3
+            oi <- oi + 1
+        let mutable ni = obPreLim
+        while ni < obLim do
+            if pos + 7 <= totalWords && ni < phgObs.Site.Length then
+                let lkN = if ni < COND_OB_CAP then ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + ni] else 0
+                words.[pos + 0] <- phgObs.Site.[ni].Idx
+                words.[pos + 1] <- int phgObs.Kind.[ni]
+                words.[pos + 2] <- int phgObs.Status.[ni]
+                words.[pos + 3] <- phgObs.Lo.[ni]
+                words.[pos + 4] <- phgObs.Hi.[ni]
+                words.[pos + 5] <- phgObs.Aux.[ni].Idx
+                words.[pos + 6] <- lkN
+                pos <- pos + 7
+            ni <- ni + 1
+        let mutable ci = 0
+        while ci < ctLim do
+            if pos + 8 <= totalWords then
+                let pk = phgCts.Packed.[ci]
+                words.[pos + 0] <- phgCts.Owner.[ci].Idx
+                words.[pos + 1] <- phgCts.Clause.[ci].Idx
+                words.[pos + 2] <- phgCts.Pred.[ci].Idx
+                words.[pos + 3] <- phgCts.Else.[ci].Idx
+                words.[pos + 4] <- pk.Kind
+                words.[pos + 5] <- pk.Discharge
+                words.[pos + 6] <- pk.Flags
+                words.[pos + 7] <- phgCts.Aux.[ci].Idx
+                pos <- pos + 8
+            ci <- ci + 1
+        fi <- 0
+        while fi < condFnLim do
+            if (cMeta.PremCnt.[fi] > 0 || cMeta.CovLeafCnt.[fi] > 0) && pos + 23 <= totalWords then
+                words.[pos + 0] <- fi
+                words.[pos + 1] <- cMeta.PremCnt.[fi]
+                words.[pos + 2] <- cMeta.CovLeafCnt.[fi]
+                let mutable pki = 0
+                while pki < COND_PREM_PER_FN do
+                    let pIdx = fi * COND_PREM_PER_FN + pki
+                    let bo = pos + 3 + pki * COND_PREM_STRIDE
+                    words.[bo + 0] <- cPrem.Kind.[pIdx]
+                    words.[bo + 1] <- cPrem.ArrParam.[pIdx]
+                    words.[bo + 2] <- cPrem.ParamA.[pIdx]
+                    words.[bo + 3] <- cPrem.ParamB.[pIdx]
+                    words.[bo + 4] <- cPrem.ConstOff.[pIdx]
+                    pki <- pki + 1
+                pos <- pos + 23
+            fi <- fi + 1
+        let mutable ei = 0
+        while ei < ceLim do
+            if pos + 4 <= totalWords then
+                words.[pos + 0] <- cEdge.CallerFi.[ei]
+                words.[pos + 1] <- cEdge.CalleeFi.[ei]
+                words.[pos + 2] <- cEdge.CallSiteNid.[ei]
+                words.[pos + 3] <- cEdge.Status.[ei]
+                pos <- pos + 4
+            ei <- ei + 1
+        let _sDiag = sym.Ext.Diag
+        let mutable di = 0
+        while di < diagLim do
+            if pos + 4 <= totalWords then
+                words.[pos + 0] <- _sDiag.Off.[di]
+                words.[pos + 1] <- _sDiag.Len.[di]
+                words.[pos + 2] <- _sDiag.CodeId.[di]
+                words.[pos + 3] <- _sDiag.Aux.[di]
+                pos <- pos + 4
+            di <- di + 1
+        hi <- 0
+        while hi < hcLim do
+            if fnHasCheck.[hi] <> 0 && pos < totalWords then
+                words.[pos] <- hi
+                pos <- pos + 1
+            hi <- hi + 1
+        writeFileI64Words path words pos = 0
+
+let mergeShardResultFile
+    (path: string) (ast: AstSoA) (sym: SymStore) (st: int array)
+    (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) (fnHasCheck: int array) : bool =
+    require (st.Length >= 64 && phgHdr.Length >= 32 && ccPool.Raw.Length >= CC_POOL_LEN)
+    let wCntOut : int array = Array.zeroCreate 1
+    let words = readFileI64Words path wCntOut
+    let wCnt = wCntOut.[0]
+    if wCnt < 18 || words.Length < 18 || words.[0] <> SHARD_RESULT_MAGIC then false
+    else
+        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + words.[3]
+        st.[(stSlotIdx StateSlot.ContractErr)] <- st.[(stSlotIdx StateSlot.ContractErr)] + words.[4]
+        phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] + words.[5]
+        phgHdr.[(phgHdrSlot PhgHdrSlot.SatMask)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.SatMask)] ||| words.[6]
+        st.[(stSlotIdx StateSlot.T4Flags)] <- st.[(stSlotIdx StateSlot.T4Flags)] ||| words.[7]
+        phgHdr.[(phgHdrSlot PhgHdrSlot.T3CacheHits)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.T3CacheHits)] + words.[8]
+        sym.Raw.[tcFlagIdx TcFlagSlot.AuditPassed] <- sym.Raw.[tcFlagIdx TcFlagSlot.AuditPassed] + words.[9]
+        sym.Raw.[tcFlagIdx TcFlagSlot.AuditFailed] <- sym.Raw.[tcFlagIdx TcFlagSlot.AuditFailed] + words.[10]
+        let obUpdCnt = words.[11]
+        let obNewCnt = words.[12]
+        let ctLim = words.[13]
+        let condFnCnt = words.[14]
+        let ceLim = words.[15]
+        let diagLim = words.[16]
+        let hcCnt = words.[17]
+        let mutable pos = 18
+        let mutable oi = 0
+        while oi < obUpdCnt && pos + 3 <= wCnt do
+            let obIdx = words.[pos]
+            let stV = words.[pos + 1]
+            let lkV = words.[pos + 2]
+            if obIdx >= 0 && obIdx < phgObs.Status.Length && stV >= 0 then
+                phgObs.Status.[obIdx] <- toObligationStatus stV
+            if obIdx >= 0 && obIdx < COND_OB_CAP && lkV <> 0 then
+                ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + obIdx] <- lkV
+            pos <- pos + 3
+            oi <- oi + 1
+        let mutable ni = 0
+        while ni < obNewCnt && pos + 7 <= wCnt do
+            let newObIdx = phgAddObligation phgHdr phgObs words.[pos + 0] words.[pos + 1] words.[pos + 2] words.[pos + 3] words.[pos + 4] words.[pos + 5]
+            let lkN = words.[pos + 6]
+            if newObIdx >= 0 && newObIdx < COND_OB_CAP && lkN <> 0 then
+                ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + newObIdx] <- lkN
+            pos <- pos + 7
+            ni <- ni + 1
+        let astCnt = st.[(stSlotIdx StateSlot.AstCnt)]
+        let mutable ci = 0
+        while ci < ctLim && pos + 8 <= wCnt do
+            let ownerId = words.[pos + 0]
+            let clId = words.[pos + 1]
+            let prId = words.[pos + 2]
+            let elId = words.[pos + 3]
+            let cKind = words.[pos + 4]
+            let cDisch = words.[pos + 5]
+            let cFlags = words.[pos + 6]
+            let cAux = words.[pos + 7]
+            let _ = phgAddContract phgHdr phgCts ownerId clId prId elId cKind cDisch cFlags cAux
+            if cKind = (int ContractKind.Check) && cDisch = (int ContractDischarge.Proved) && clId > 0 then
+                let clNid = clId - 1
+                if clNid >= 0 && clNid < astCnt && clNid < ast.Kind.Length && (int ast.Kind.[clNid]) = (int NodeKind.Check) then
+                    ast.Aux.[clNid] <- 1
+            pos <- pos + 8
+            ci <- ci + 1
+        let cMeta = ccPool.CondFnMeta
+        let cPrem = ccPool.CondPrem
+        let mutable fi = 0
+        while fi < condFnCnt && pos + 23 <= wCnt do
+            let fIdx = words.[pos + 0]
+            if fIdx >= 0 && fIdx < COND_FN_CAP then
+                cMeta.PremCnt.[fIdx] <- words.[pos + 1]
+                cMeta.CovLeafCnt.[fIdx] <- words.[pos + 2]
+                let mutable pki = 0
+                while pki < COND_PREM_PER_FN do
+                    let pIdx = fIdx * COND_PREM_PER_FN + pki
+                    let bo = pos + 3 + pki * COND_PREM_STRIDE
+                    cPrem.Kind.[pIdx] <- words.[bo + 0]
+                    cPrem.ArrParam.[pIdx] <- words.[bo + 1]
+                    cPrem.ParamA.[pIdx] <- words.[bo + 2]
+                    cPrem.ParamB.[pIdx] <- words.[bo + 3]
+                    cPrem.ConstOff.[pIdx] <- words.[bo + 4]
+                    pki <- pki + 1
+            pos <- pos + 23
+            fi <- fi + 1
+        let mutable ei = 0
+        while ei < ceLim && pos + 4 <= wCnt do
+            ccCondRecordEdge ccPool words.[pos + 0] words.[pos + 1] words.[pos + 2] words.[pos + 3]
+            pos <- pos + 4
+            ei <- ei + 1
+        let _sDiag = sym.Ext.Diag
+        let mutable di = 0
+        while di < diagLim && pos + 4 <= wCnt do
+            let curD = st.[(stSlotIdx StateSlot.DiagCnt)]
+            if curD >= 0 && curD < SYM_DIAG_CAP then
+                _sDiag.Off.[curD] <- words.[pos + 0]
+                _sDiag.Len.[curD] <- words.[pos + 1]
+                _sDiag.CodeId.[curD] <- words.[pos + 2]
+                _sDiag.Aux.[curD] <- words.[pos + 3]
+                st.[(stSlotIdx StateSlot.DiagCnt)] <- curD + 1
+            pos <- pos + 4
+            di <- di + 1
+        let mutable hi = 0
+        while hi < hcCnt && pos < wCnt do
+            let hFi = words.[pos]
+            if hFi >= 0 && hFi < fnHasCheck.Length then fnHasCheck.[hFi] <- 1
+            pos <- pos + 1
+            hi <- hi + 1
+        true
 
 [<Struct>]
 type FrontendPipelineResult =
@@ -312,6 +577,10 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let eParse = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex
     sym.Raw.[tcFlagIdx TcFlagSlot.TargetIsFpga] <- if opts.TargetIsFpga then 1 else 0
     sym.Raw.[tcFlagIdx TcFlagSlot.EmergencySkipProofs] <- if opts.EmergencySkipProofs then 1 else 0
+    sym.Raw.[tcFlagIdx TcFlagSlot.AuditProofs] <- if opts.AuditProofs then 1 else 0
+    sym.Raw.[tcFlagIdx TcFlagSlot.AuditPassed] <- 0
+    sym.Raw.[tcFlagIdx TcFlagSlot.AuditFailed] <- 0
+    sym.Raw.[tcFlagIdx TcFlagSlot.FoldMask] <- opts.FoldMask
     checkFile src tok ast ex sym strBuf st
     let tCheck = if opts.ShowTimings then nowMs () else 0
     let phgHdr : int array = Array.zeroCreate 32
@@ -364,18 +633,60 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                         let _ = warmDepFnProofCaches opts.InPath opts.CacheDirOverride opts.CompilerHash opts.UseSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
                         ()
                 tCacheLoad <- if opts.ShowTimings then nowMs () else 0
-                checkContractsIncremental src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                if opts.ShardCnt > 1 then
+                    let fnCntSh = st.[(stSlotIdx StateSlot.FnCnt)]
+                    let fnHasCheckSh : int array = Array.zeroCreate (if fnCntSh > 0 then fnCntSh else 1)
+                    let obCntBeforeSh = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
+                    let obPreCap = if opts.ShardIdx > 0 && obCntBeforeSh > 0 then (if obCntBeforeSh <= phgObs.Status.Length then obCntBeforeSh else phgObs.Status.Length) else 0
+                    let obStatusBeforeSh : int array = Array.zeroCreate obPreCap
+                    let mutable osbi = 0
+                    while osbi < obPreCap do
+                        obStatusBeforeSh.[osbi] <- int phgObs.Status.[osbi]
+                        osbi <- osbi + 1
+                    checkContractsIncrementalSharded src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr opts.ShardIdx opts.ShardCnt fnHasCheckSh
+                    if opts.ShardIdx > 0 then
+                        let okW = writeShardResultFile opts.ShardOutPath opts.ShardIdx opts.ShardCnt fnCntSh obPreCap obStatusBeforeSh sym st phgHdr phgObs phgCts ccPool fnHasCheckSh
+                        if not okW then st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+                    else
+                        let mutable si = 1
+                        while si < opts.ShardCnt do
+                            let hIdx = si - 1
+                            let hProc = if hIdx < opts.ShardHandles.Length then opts.ShardHandles.[hIdx] else -1
+                            let sPath = if hIdx < opts.ShardPaths.Length then opts.ShardPaths.[hIdx] else ""
+                            let rcW = if hProc >= 0 then waitExecAsync hProc else -1
+                            let okM = rcW = 0 && sPath.Length > 0 && mergeShardResultFile sPath ast sym st phgHdr phgObs phgCts ccPool fnHasCheckSh
+                            deleteFilePath sPath
+                            if not okM then
+                                Console.ewriteln "clef compile: parallel verification shard failed (fail-closed)"
+                                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+                            si <- si + 1
+                        ccFinalizeShardedContracts src tok ast ex sym st phgHdr phgObs ccPool fEnv fMeta fnHasCheckSh
+                else
+                    checkContractsIncremental src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
             tContracts <- if opts.ShowTimings then nowMs () else 0
-            runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
+            if opts.ShardCnt <= 1 || opts.ShardIdx = 0 then
+                runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
             tNtu <- if opts.ShowTimings then nowMs () else 0
-            if opts.RunSmtGate && not opts.EmergencySkipProofs && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+            if opts.RunSmtGate && (opts.ShardCnt <= 1 || opts.ShardIdx = 0) && not opts.EmergencySkipProofs && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                 runCvc5SmtGate phgHdr phgObs st
+    elif opts.ShardCnt > 1 && opts.ShardIdx = 0 then
+        let mutable ciW = 0
+        while ciW < opts.ShardHandles.Length do
+            let hW = opts.ShardHandles.[ciW]
+            if hW >= 0 then
+                let _ = waitExecAsync hW
+                ()
+            if ciW < opts.ShardPaths.Length then deleteFilePath opts.ShardPaths.[ciW]
+            ciW <- ciW + 1
     let eCheck = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex - eParse
-    let stats : int array = Array.zeroCreate 30
+    let stats : int array = Array.zeroCreate 33
     if opts.ComputeStats then
         diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
         stats.[28] <- fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.Hits]
         stats.[29] <- fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.Misses]
+        stats.[30] <- sym.Raw.[tcFlagIdx TcFlagSlot.AuditProofs]
+        stats.[31] <- sym.Raw.[tcFlagIdx TcFlagSlot.AuditPassed]
+        stats.[32] <- sym.Raw.[tcFlagIdx TcFlagSlot.AuditFailed]
     { Tok = tok
       Ast = ast
       Ex = ex
