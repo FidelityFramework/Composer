@@ -6,6 +6,7 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Alex.MlirByteWriter
+open MlirByteWriterImpl
 
 // =========================================================================
 // Google JSIR/JSHIR Target-Committing MLIR Backend

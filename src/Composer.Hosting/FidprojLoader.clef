@@ -83,7 +83,8 @@ module FidprojHost : signature
         require (outMeta.Length >= 3)
     val hostReadPackageMeta (projPath: string) (outMeta: string array) : bool
         require (outMeta.Length >= 3)
-    val hostDagStateCreate : unit -> HostDagState
+    val hostDagStateCreate () : HostDagState
+        ensure fun r -> r.Counts.Length >= 8
     val hostDagPush (projPathRaw: string) (visPaths: string array) (visState: int array) (meta: int array) (st: int array) (strictMode: bool) (preserveCase: bool) (onlyFidprojDeps: bool) (onlyClefFs: bool) (dag: HostDagState) : unit
         require (meta.Length >= 2 && dag.Counts.Length >= 8)
     val hostDagStep (visPaths: string array) (visState: int array) (srcPaths: string array) (meta: int array) (st: int array) (strictMode: bool) (preserveCase: bool) (onlyFidprojDeps: bool) (onlyClefFs: bool) (allowExtended: bool) (dag: HostDagState) : int
