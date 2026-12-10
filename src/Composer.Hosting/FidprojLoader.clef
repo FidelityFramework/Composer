@@ -24,684 +24,6 @@ let [<Literal>] HOST_DAG_MAX_PROJS = 256
 let [<Literal>] HOST_DAG_MAX_DEPS = 2048
 let [<Literal>] HOST_DAG_MAX_SRCS = 4096
 
-// =========================================================================
-// 1. Cross-Platform Path Normalization & String Helpers
-// =========================================================================
-
-let isAbsPath (p: string) : bool =
-    let n = p.Length
-    if n >= 1 && (int p.[0] = 47 || int p.[0] = 92) then true
-    elif n >= 2 && int p.[1] = 58 then true
-    else false
-
-let hostToLower (c: int) : int =
-    if c >= 65 && c <= 90 then c + 32 else c
-
-let hostHexVal (c: int) : int =
-    if c >= 48 && c <= 57 then c - 48
-    elif c >= 65 && c <= 70 then c - 55
-    elif c >= 97 && c <= 102 then c - 87
-    else -1
-
-let hostTrimStr (s: string) : string =
-    let bs = String.toBytes s
-    let n = bs.Length
-    let mutable lo = 0
-    while lo < n && (bs.[lo] = 32 || bs.[lo] = 9 || bs.[lo] = 10 || bs.[lo] = 13) do
-        invariant (0 <= lo && lo <= n)
-        decreases (n - lo)
-        lo <- lo + 1
-    let mutable hi = n
-    while hi > lo && (bs.[hi - 1] = 32 || bs.[hi - 1] = 9 || bs.[hi - 1] = 10 || bs.[hi - 1] = 13) do
-        invariant (lo <= hi && hi <= n)
-        decreases (hi - lo)
-        hi <- hi - 1
-    sliceStr bs lo (hi - lo)
-
-let hostStripTrailingSep (p: string) : string =
-    let n = p.Length
-    if n <= 1 then p
-    elif n = 3 && int p.[1] = 58 && (int p.[2] = 47 || int p.[2] = 92) then p
-    elif int p.[n - 1] = 47 || int p.[n - 1] = 92 then
-        let bs = String.toBytes p
-        sliceStr bs 0 (n - 1)
-    else p
-
-let hostStrContainsInsensitive (hay: string) (needle: string) : bool =
-    let hb = String.toBytes hay
-    let nb = String.toBytes needle
-    let hl = hb.Length
-    let nl = nb.Length
-    if nl = 0 then true
-    elif nl > hl then false
-    else
-        let mutable found = false
-        let mutable i = 0
-        while i + nl <= hl && not found do
-            let mutable j = 0
-            let mutable eq = true
-            while j < nl && eq do
-                let ca = hostToLower hb.[i + j]
-                let cb = hostToLower nb.[j]
-                if ca <> cb then eq <- false
-                j <- j + 1
-            if eq then found <- true
-            i <- i + 1
-        found
-
-let hostSortStringRange (arr: string array) (startIdx: int) (cnt: int) : unit =
-    require (startIdx >= 0 && cnt >= 0 && startIdx + cnt <= arr.Length)
-    if cnt > 1 then
-        let mutable i = 1
-        while i < cnt do
-            invariant (1 <= i && i <= cnt)
-            decreases (cnt - i)
-            let key = arr.[startIdx + i]
-            let mutable j = i - 1
-            let mutable keep = true
-            while j >= 0 && keep do
-                if strGt arr.[startIdx + j] key then
-                    arr.[startIdx + j + 1] <- arr.[startIdx + j]
-                    j <- j - 1
-                else
-                    keep <- false
-            arr.[startIdx + j + 1] <- key
-            i <- i + 1
-
-let hostSortStrings (arr: string array) (cnt: int) : unit =
-    require (cnt >= 0 && cnt <= arr.Length)
-    hostSortStringRange arr 0 cnt
-
-let hostStemNoExt (name: string) : string =
-    let bs = String.toBytes name
-    let mutable dot = -1
-    let mutable i = bs.Length - 1
-    while i >= 0 && dot < 0 do
-        if bs.[i] = 46 then dot <- i
-        i <- i - 1
-    if dot > 0 then sliceStr bs 0 dot else name
-
-let normalizePathCore (raw: string) (lowercaseDrive: bool) (emptyAsDot: bool) : string =
-    let n = raw.Length
-    if n = 0 then
-        if emptyAsDot then "." else ""
-    else
-        let bs = String.toBytes raw
-        let mutable i = 0
-        let mutable hasDrive = false
-        let mutable driveChar = 0
-        let mutable hasRoot = false
-        if n >= 2 && bs.[1] = 58 then
-            hasDrive <- true
-            let c0 = bs.[0]
-            driveChar <- if lowercaseDrive then hostToLower c0 else c0
-            i <- 2
-            if i < n && (bs.[i] = 47 || bs.[i] = 92) then
-                hasRoot <- true
-                i <- i + 1
-        elif bs.[0] = 47 || bs.[0] = 92 then
-            hasRoot <- true
-            i <- 1
-        let segs = segSpanSoaCreate 128
-        let mutable segCnt = 0
-        while i < n do
-            while i < n && (bs.[i] = 47 || bs.[i] = 92) do
-                i <- i + 1
-            let s = i
-            while i < n && bs.[i] <> 47 && bs.[i] <> 92 do
-                i <- i + 1
-            let l = i - s
-            if l = 0 || (l = 1 && bs.[s] = 46) then
-                ()
-            elif l = 2 && bs.[s] = 46 && bs.[s + 1] = 46 then
-                if segCnt > 0 && not (segs.Len.[segCnt - 1].Pos = 2 && bs.[segs.Start.[segCnt - 1].Pos] = 46 && bs.[segs.Start.[segCnt - 1].Pos + 1] = 46) then
-                    segCnt <- segCnt - 1
-                elif not hasRoot && segCnt < 128 then
-                    segs.Start.[segCnt] <- sourceOffset s
-                    segs.Len.[segCnt] <- sourceOffset l
-                    segCnt <- segCnt + 1
-            elif segCnt < 128 then
-                segs.Start.[segCnt] <- sourceOffset s
-                segs.Len.[segCnt] <- sourceOffset l
-                segCnt <- segCnt + 1
-        let out : int array = Array.zeroCreate (n + 16)
-        let opos : int array = Array.zeroCreate 1
-        if hasDrive then
-            bufEmitOctet out opos driveChar
-            bufEmitOctet out opos 58
-        if hasRoot || (hasDrive && not lowercaseDrive) then
-            bufEmitOctet out opos 47
-        let mutable k = 0
-        while k < segCnt do
-            if k > 0 then
-                bufEmitOctet out opos 47
-            bufEmitSlice out opos bs segs.Start.[k].Pos segs.Len.[k].Pos
-            k <- k + 1
-        if opos.[0] = 0 && emptyAsDot then "."
-        else bufToString out opos.[0]
-
-let normalizePath (raw: string) : string =
-    normalizePathCore raw true false
-
-let hostNormalizePathPreserve (raw: string) : string =
-    normalizePathCore raw false true
-
-let joinNormPathCore (baseDir: string) (rel: string) (lowercaseDrive: bool) (emptyAsDot: bool) : string =
-    if isAbsPath rel then normalizePathCore rel lowercaseDrive emptyAsDot
-    elif baseDir.Length = 0 || (emptyAsDot && baseDir = ".") then normalizePathCore rel lowercaseDrive emptyAsDot
-    elif strEndsWith baseDir "/" || strEndsWith baseDir "\\" then normalizePathCore (String.concat2 baseDir rel) lowercaseDrive emptyAsDot
-    else normalizePathCore (String.concat2 (String.concat2 baseDir "/") rel) lowercaseDrive emptyAsDot
-
-let joinNormPath (baseDir: string) (rel: string) : string =
-    joinNormPathCore baseDir rel true false
-
-let hostJoinPathPreserve (dir: string) (rel: string) : string =
-    joinNormPathCore dir rel false true
-
-let hostNormKey (path: string) : string =
-    if path.Length = 0 then ""
-    else
-        let norm = hostNormalizePathPreserve path
-        let b = String.toBytes norm
-        let out : int array = Array.zeroCreate (if b.Length > 0 then b.Length else 1)
-        let mutable i = 0
-        while i < b.Length do
-            invariant (0 <= i && i <= b.Length)
-            decreases (b.Length - i)
-            let c = b.[i]
-            out.[i] <- if c = 92 then 47 else (hostToLower c) &&& 255
-            i <- i + 1
-        bufToString out b.Length
-
-let hostToWinPath (path: string) : string =
-    hostToWinSep (hostNormalizePathPreserve path)
-
-let hostToOsExecPath (p: string) : string =
-    if isWindowsHost () then
-        let wp = hostToWinSep p
-        if isAbsPath wp || strStartsWith wp ".\\" || strStartsWith wp "..\\" then wp
-        else String.concat2 ".\\" wp
-    else
-        if isAbsPath p || strStartsWith p "./" || strStartsWith p "../" then p
-        else String.concat2 "./" p
-
-let hostDirOfFile (path: string) : string =
-    let norm = normalizePath path
-    let raw = dirOfPath norm
-    if raw.Length = 0 then "."
-    else hostStripTrailingSep raw
-
-let hostParentDir (dirRaw: string) : string =
-    let d =
-        if dirRaw.Length = 0 || dirRaw = "." then "."
-        else hostStripTrailingSep (normalizePath dirRaw)
-    if d.Length = 0 || d = "." then ".."
-    elif d = "/" || (d.Length = 3 && int d.[1] = 58 && int d.[2] = 47) then ""
-    elif d = ".." || strEndsWith d "/.." then String.concat2 d "/.."
-    else
-        let bs = String.toBytes d
-        let mutable lastSep = -1
-        let mutable i = 0
-        while i < bs.Length do
-            invariant (0 <= i && i <= bs.Length)
-            decreases (bs.Length - i)
-            if bs.[i] = 47 then lastSep <- i
-            i <- i + 1
-        if lastSep < 0 then "."
-        elif lastSep = 0 then "/"
-        elif lastSep = 2 && bs.[1] = 58 then sliceStr bs 0 3
-        else sliceStr bs 0 lastSep
-
-let hostRelPathFrom (baseDirRaw: string) (targetRaw: string) : string =
-    let bd = hostStripTrailingSep (normalizePath baseDirRaw)
-    let tg = normalizePath targetRaw
-    if bd.Length = 0 || bd = "." then tg
-    else
-        let pfx = String.concat2 bd "/"
-        if tg.Length > pfx.Length && strStartsWith tg pfx then
-            let bs = String.toBytes tg
-            sliceStr bs pfx.Length (tg.Length - pfx.Length)
-        else tg
-
-let findPathIdx (arr: string array) (cnt: int) (target: string) : int =
-    let mutable i = 0
-    let mutable found = -1
-    let lim = if cnt < arr.Length then cnt else arr.Length
-    while i < lim && found < 0 do
-        if arr.[i] = target then found <- i
-        i <- i + 1
-    found
-
-let hostFindNormKeyIdx (arr: string array) (cnt: int) (key: string) : int =
-    let mutable i = 0
-    let mutable found = -1
-    let lim = if cnt < arr.Length then cnt else arr.Length
-    while i < lim && found < 0 do
-        if hostNormKey arr.[i] = key then found <- i
-        i <- i + 1
-    found
-
-// =========================================================================
-// 2. Unified Shallow & Recursive `.fidproj` Directory Scanners
-// =========================================================================
-
-let hostShouldSkipScanDir (name: string) (lspExcludes: bool) (skipSamples: bool) (skipBuild: bool) : bool =
-    let baseSkip =
-        name = "." || name = ".." || name = ".git" || name = ".clef"
-        || name = "bin" || name = "obj" || name = "node_modules"
-    let bSkip = skipBuild && name = "build"
-    let lSkip =
-        lspExcludes && (
-            name = ".artifacts" || name = "artifacts" || name = ".vs"
-            || name = ".idea" || name = ".ionide" || name = "dist" || name = "out"
-            || name = "fickl-out" || name = "fable_modules" || name = "packages")
-    let sSkip =
-        skipSamples && (
-            name = "samples" || name = "examples" || name = "benchmarks"
-            || name = "fixtures" || name = "test-data")
-    baseSkip || bSkip || lSkip || sSkip
-
-let hostListDirFidprojsShallowCore (dir: string) (outProjs: string array) (cntRef: int array) (dedupNormKey: bool) (preserveDriveCase: bool) (sortNew: bool) : int =
-    require (cntRef.Length >= 1)
-    if cntRef.[0] < 0 then cntRef.[0] <- 0
-    let before = cntRef.[0]
-    if dir.Length > 0 && isWindowsHost () then
-        let fd : int array = Array.zeroCreate 320
-        let wdir = if preserveDriveCase then hostToWinPath dir else hostToWinSep dir
-        let pat = if strEndsWith wdir "\\" then String.concat2 wdir "*.fidproj" else String.concat2 wdir "\\*.fidproj"
-        let h = w_find_first_file pat fd
-        if h <> -1 then
-            let mutable more = true
-            while more do
-                let attrs = winReadU32LE fd 0
-                let name = winReadCStr fd 44 260
-                if (attrs &&& 16) = 0 && strEndsWith name ".fidproj" && cntRef.[0] < outProjs.Length then
-                    let full = if preserveDriveCase then hostJoinPathPreserve dir name else joinNormPath dir name
-                    let dup =
-                        if dedupNormKey then hostFindNormKeyIdx outProjs cntRef.[0] (hostNormKey full) >= 0
-                        else false
-                    if not dup then
-                        outProjs.[cntRef.[0]] <- full
-                        cntRef.[0] <- cntRef.[0] + 1
-                more <- w_find_next_file h fd <> 0
-            let _ = w_find_close h
-            ()
-    elif dir.Length > 0 then
-        let tmpOut = getTempPrefix "clef_ls_fp.txt"
-        let args : string array = Array.zeroCreate 3
-        args.[0] <- "ls"
-        args.[1] <- "-1"
-        args.[2] <- dir
-        let rc = runExec "ls" args "" tmpOut true
-        if rc = 0 then
-            let rSt : int array = Array.zeroCreate 64
-            let buf = readFileBytes tmpOut rSt
-            let _ = c_unlink tmpOut
-            if rSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-                let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
-                let mutable p = 0
-                while p < n && cntRef.[0] < outProjs.Length do
-                    let ls = p
-                    while p < n && buf.[p] <> 10 do p <- p + 1
-                    let le = if p > ls && buf.[p - 1] = 13 then p - 1 else p
-                    if p < n then p <- p + 1
-                    let nm = sliceStr buf ls (le - ls)
-                    if strEndsWith nm ".fidproj" then
-                        let full = if preserveDriveCase then hostJoinPathPreserve dir nm else joinNormPath dir nm
-                        let dup =
-                            if dedupNormKey then hostFindNormKeyIdx outProjs cntRef.[0] (hostNormKey full) >= 0
-                            else false
-                        if not dup then
-                            outProjs.[cntRef.[0]] <- full
-                            cntRef.[0] <- cntRef.[0] + 1
-        else
-            let _ = c_unlink tmpOut
-            ()
-    let added = cntRef.[0] - before
-    if sortNew && added > 1 && before >= 0 && before + added <= outProjs.Length then
-        hostSortStringRange outProjs before added
-    added
-
-let hostListDirFidprojsShallow (dir: string) (outProjs: string array) : int =
-    let cntRef : int array = Array.zeroCreate 1
-    cntRef.[0] <- 0
-    hostListDirFidprojsShallowCore dir outProjs cntRef false false true
-
-let hostFindDirFidprojsShallow (dir: string) (outProjs: string array) (cntRef: int array) : int =
-    require (cntRef.Length >= 1)
-    hostListDirFidprojsShallowCore dir outProjs cntRef true true false
-
-let hostFindFidprojInDir (dir: string) : string =
-    let normDir = hostStripTrailingSep (normalizePath dir)
-    let effDir = if normDir.Length = 0 then "." else normDir
-    let bname = basenameOfPath effDir
-    if bname.Length > 0 && bname <> "." && bname <> ".." then
-        let exact = joinNormPath effDir (String.concat2 bname ".fidproj")
-        if hostFileExists exact then exact
-        else
-            let found : string array = Array.zeroCreate 32
-            let cnt = hostListDirFidprojsShallow effDir found
-            if cnt = 0 then ""
-            else
-                let mutable pick = found.[0]
-                let mutable i = 0
-                let mutable gotNonTest = false
-                while i < cnt && not gotNonTest do
-                    if not (hostStrContainsInsensitive (basenameOfPath found.[i]) "test") then
-                        pick <- found.[i]
-                        gotNonTest <- true
-                    i <- i + 1
-                pick
-    else
-        let found : string array = Array.zeroCreate 32
-        let cnt = hostListDirFidprojsShallow effDir found
-        if cnt > 0 then found.[0] else ""
-
-let hostScanDirForFidprojsCore
-    (rootDir: string) (maxDepth: int) (onlyTests: bool) (lspExcludes: bool) (skipSamples: bool) (skipBuild: bool)
-    (dedupNormKey: bool) (preserveCase: bool) (sortNew: bool)
-    (outProjs: string array) (cntRef: int array) : int =
-    require (cntRef.Length >= 1)
-    if cntRef.[0] < 0 then cntRef.[0] <- 0
-    let before = cntRef.[0]
-    if isWindowsHost () && rootDir.Length > 0 then
-        let stackCap = 2048
-        let dirStack : string array = Array.zeroCreate stackCap
-        let depthStack : int array = Array.zeroCreate stackCap
-        let fd : int array = Array.zeroCreate 320
-        dirStack.[0] <- if preserveCase then hostNormalizePathPreserve rootDir else rootDir
-        depthStack.[0] <- 0
-        let mutable sp = 1
-        while sp > 0 && cntRef.[0] < outProjs.Length do
-            sp <- sp - 1
-            let curDir = dirStack.[sp]
-            let curDepth = depthStack.[sp]
-            let winDir = if preserveCase then hostToWinPath curDir else hostToWinSep curDir
-            let pat = if strEndsWith winDir "\\" then String.concat2 winDir "*" else String.concat2 winDir "\\*"
-            let h = w_find_first_file pat fd
-            if h <> -1 then
-                let mutable more = true
-                while more do
-                    let attrs = winReadU32LE fd 0
-                    let name = winReadCStr fd 44 260
-                    if name.Length > 0 && name <> "." && name <> ".." then
-                        let full = if preserveCase then hostJoinPathPreserve curDir name else joinNormPath curDir name
-                        if (attrs &&& 16) <> 0 then
-                            if curDepth < maxDepth && sp < stackCap && not (hostShouldSkipScanDir name lspExcludes skipSamples skipBuild) then
-                                dirStack.[sp] <- full
-                                depthStack.[sp] <- curDepth + 1
-                                sp <- sp + 1
-                        elif strEndsWith name ".fidproj" && (not onlyTests || hostStrContainsInsensitive name "test") && cntRef.[0] < outProjs.Length then
-                            let dup =
-                                if dedupNormKey then hostFindNormKeyIdx outProjs cntRef.[0] (hostNormKey full) >= 0
-                                else findPathIdx outProjs cntRef.[0] full >= 0
-                            if not dup then
-                                outProjs.[cntRef.[0]] <- full
-                                cntRef.[0] <- cntRef.[0] + 1
-                    more <- w_find_next_file h fd <> 0
-                let _ = w_find_close h
-                ()
-    elif onlyTests then
-        let shallow : string array = Array.zeroCreate 64
-        let sc = hostListDirFidprojsShallow rootDir shallow
-        let mutable i = 0
-        while i < sc && cntRef.[0] < outProjs.Length do
-            if hostStrContainsInsensitive (basenameOfPath shallow.[i]) "test" then
-                outProjs.[cntRef.[0]] <- shallow.[i]
-                cntRef.[0] <- cntRef.[0] + 1
-            i <- i + 1
-    let added = cntRef.[0] - before
-    if sortNew && added > 1 && before >= 0 && before + added <= outProjs.Length then
-        hostSortStringRange outProjs before added
-    added
-
-let hostScanDirForFidprojs (rootDir: string) (skipSamples: bool) (outProjs: string array) (cntRef: int array) : unit =
-    require (cntRef.Length >= 1)
-    let _ = hostScanDirForFidprojsCore rootDir 6 false true skipSamples false true true false outProjs cntRef
-    ()
-
-let hostScanDirTestFidprojs (rootDir: string) (outProjs: string array) : int =
-    let effRoot = if rootDir.Length = 0 then "." else rootDir
-    let cntRef : int array = Array.zeroCreate 1
-    cntRef.[0] <- 0
-    hostScanDirForFidprojsCore effRoot 4 true false false true false false true outProjs cntRef
-
-// =========================================================================
-// 3. Canonical TOML & `.fidproj` Manifest Parsing
-// =========================================================================
-
-let hostTryParseTomlBytes (buf: int array) (len: int) (tNodes: TomlNodeSoA) (tPool: int array) (tMeta: int array) (allowFlatDeps: bool) : int =
-    require (tMeta.Length >= 8 && len >= 0 && len <= buf.Length)
-    stripBomAndShebang buf len
-    tomlParseBytesEx buf len tNodes tPool tMeta allowFlatDeps
-
-/// Read and parse a TOML file. Returns `HOST_PARSE_OK` (0), `HOST_PARSE_IO_ERR` (1), or `HOST_PARSE_TOML_ERR` (2).
-let hostTryParseTomlFile (path: string) (tNodes: TomlNodeSoA) (tPool: int array) (tMeta: int array) (allowFlatDeps: bool) : int =
-    require (tMeta.Length >= 8)
-    let pSt : int array = Array.zeroCreate 64
-    let buf = readFileBytes path pSt
-    if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || pSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then HOST_PARSE_IO_ERR
-    else
-        let len = pSt.[(stSlotIdx StateSlot.SrcLen)]
-        if len > 0 && len <= buf.Length then
-            if hostTryParseTomlBytes buf len tNodes tPool tMeta allowFlatDeps = FD_OK then HOST_PARSE_OK
-            else HOST_PARSE_TOML_ERR
-        else HOST_PARSE_IO_ERR
-
-let hostResolveDirDep (projDir: string) (relPath: string) (preserveCase: bool) (onlyFidproj: bool) : string =
-    let full = if preserveCase then hostJoinPathPreserve projDir relPath else joinNormPath projDir relPath
-    if strEndsWith full ".fidproj" then full
-    elif preserveCase then
-        if isWindowsHost () then
-            let tmp : string array = Array.zeroCreate 8
-            let c : int array = Array.zeroCreate 1
-            let _ = hostFindDirFidprojsShallow full tmp c
-            if c.[0] > 0 then tmp.[0] else ""
-        else ""
-    else
-        let resolved = hostFindFidprojInDir full
-        if resolved.Length > 0 then resolved
-        elif onlyFidproj then ""
-        else full
-
-/// Parse already-read `.fidproj` bytes into metadata, `[platform].word_size`, `[dependencies]`, and `[build].sources`.
-/// Returns `0` (`FD_OK`) on success or TOML error code (`> 0`).
-let hostParseFidprojBytes
-    (projPath: string) (projBytes: int array) (projLen: int)
-    (outMeta: string array) (defaultVer: string) (wordSizeOut: int array)
-    (depKeys: string array) (depKinds: int array) (depVal1: string array) (depVal2: string array) (depStart: int) (depCntOut: int array)
-    (srcPathsOut: string array) (srcStart: int) (srcCntOut: int array)
-    (preserveCase: bool) (onlyFidprojDeps: bool) (joinSources: bool) (onlyClefFs: bool) (dedupSrcs: bool) : int =
-    require (outMeta.Length >= 3 && depCntOut.Length >= 1 && srcCntOut.Length >= 1 && depStart >= 0 && srcStart >= 0)
-    let normProj = if preserveCase then hostNormalizePathPreserve projPath else normalizePath projPath
-    outMeta.[0] <- hostStemNoExt (basenameOfPath normProj)
-    outMeta.[1] <- defaultVer
-    outMeta.[2] <- "executable"
-    depCntOut.[0] <- 0
-    srcCntOut.[0] <- 0
-    if wordSizeOut.Length >= 1 then wordSizeOut.[0] <- 0
-    let safeLen = if projLen < 0 then 0 elif projLen <= projBytes.Length then projLen else projBytes.Length
-    let tNodes = tomlNodeSoaCreate 2048
-    let tPoolCap = if safeLen * 2 + 256 > 4096 then safeLen * 2 + 256 else 4096
-    let tPool : int array = Array.zeroCreate tPoolCap
-    let tMeta : int array = Array.zeroCreate 8
-    let err = hostTryParseTomlBytes projBytes safeLen tNodes tPool tMeta true
-    if err <> FD_OK then err
-    else
-        let rootId = tMeta.[4]
-        let baseDir = dirOfPath normProj
-        let nNode = tomlTryGetPath tNodes tPool rootId "package.name"
-        if nNode >= 0 then
-            let s = tomlAsString tNodes tPool nNode
-            if s.Length > 0 then outMeta.[0] <- s
-        let vNode = tomlTryGetPath tNodes tPool rootId "package.version"
-        if vNode >= 0 then
-            let s = tomlAsString tNodes tPool vNode
-            if s.Length > 0 then outMeta.[1] <- s
-        let kNode = tomlTryGetPath tNodes tPool rootId "build.output_kind"
-        if kNode >= 0 then
-            let s = tomlAsString tNodes tPool kNode
-            if s.Length > 0 then outMeta.[2] <- s
-        else
-            let cNode = tomlTryGetPath tNodes tPool rootId "compilation.target"
-            if cNode >= 0 then
-                let s = tomlAsString tNodes tPool cNode
-                if s = "library" || s = "executable" then outMeta.[2] <- s
-        if wordSizeOut.Length >= 1 then
-            let wsNode = tomlTryGetPath tNodes tPool rootId "platform.word_size"
-            if wsNode >= 0 then
-                let wsVal = tomlAsInt tNodes wsNode
-                if wsVal > 0 then wordSizeOut.[0] <- wsVal
-        if depKeys.Length > depStart && depKinds.Length > depStart && depVal1.Length > depStart && depVal2.Length > depStart then
-            let depsNode = tomlTryGetPath tNodes tPool rootId "dependencies"
-            if depsNode >= 0 then
-                let mutable depChild = tomlFirstChild tNodes depsNode
-                let mutable depGuard = 0
-                let mutable dc = 0
-                let maxDeps =
-                    let a = depKeys.Length - depStart
-                    let b = depKinds.Length - depStart
-                    let c = depVal1.Length - depStart
-                    let d = depVal2.Length - depStart
-                    let ab = if a < b then a else b
-                    let cd = if c < d then c else d
-                    if ab < cd then ab else cd
-                while depChild >= 0 && depGuard < 1024 && dc < maxDeps do
-                    let dk = tomlKind tNodes depChild
-                    let key = tomlEntryKey tNodes tPool depChild
-                    if dk = TOML_TABLE || dk = TOML_INLINE_TABLE then
-                        let pNode = tomlTryGetPath tNodes tPool depChild "path"
-                        if pNode >= 0 then
-                            let rel = tomlAsString tNodes tPool pNode
-                            let resolved = if rel.Length > 0 then hostResolveDirDep baseDir rel preserveCase onlyFidprojDeps else ""
-                            if not onlyFidprojDeps || resolved.Length > 0 then
-                                depKeys.[depStart + dc] <- key
-                                depKinds.[depStart + dc] <- HOST_DEP_PATH
-                                depVal1.[depStart + dc] <- resolved
-                                depVal2.[depStart + dc] <- ""
-                                dc <- dc + 1
-                        else
-                            let gNode = tomlTryGetPath tNodes tPool depChild "git"
-                            if gNode >= 0 then
-                                let gUrl = tomlAsString tNodes tPool gNode
-                                let rNode = tomlTryGetPath tNodes tPool depChild "rev"
-                                let tNode = if rNode >= 0 then rNode else tomlTryGetPath tNodes tPool depChild "tag"
-                                let gRev = if tNode >= 0 then tomlAsString tNodes tPool tNode else "HEAD"
-                                depKeys.[depStart + dc] <- key
-                                depKinds.[depStart + dc] <- HOST_DEP_GIT
-                                depVal1.[depStart + dc] <- gUrl
-                                depVal2.[depStart + dc] <- gRev
-                                dc <- dc + 1
-                            else
-                                let vNode2 = tomlTryGetPath tNodes tPool depChild "version"
-                                if vNode2 >= 0 then
-                                    let vReq = tomlAsString tNodes tPool vNode2
-                                    let rNode = tomlTryGetPath tNodes tPool depChild "registry"
-                                    let regUrl = if rNode >= 0 then tomlAsString tNodes tPool rNode else ""
-                                    depKeys.[depStart + dc] <- key
-                                    depKinds.[depStart + dc] <- HOST_DEP_VERSION
-                                    depVal1.[depStart + dc] <- vReq
-                                    depVal2.[depStart + dc] <- regUrl
-                                    dc <- dc + 1
-                                else
-                                    let wNode = tomlTryGetPath tNodes tPool depChild "workspace"
-                                    if wNode >= 0 && tomlAsBool tNodes wNode = 1 then
-                                        depKeys.[depStart + dc] <- key
-                                        depKinds.[depStart + dc] <- HOST_DEP_WORKSPACE
-                                        depVal1.[depStart + dc] <- ""
-                                        depVal2.[depStart + dc] <- ""
-                                        dc <- dc + 1
-                    elif dk = TOML_STRING then
-                        let rel = tomlAsString tNodes tPool depChild
-                        let resolved = if rel.Length > 0 then hostResolveDirDep baseDir rel preserveCase onlyFidprojDeps else ""
-                        if not onlyFidprojDeps || resolved.Length > 0 then
-                            depKeys.[depStart + dc] <- key
-                            depKinds.[depStart + dc] <- HOST_DEP_PATH
-                            depVal1.[depStart + dc] <- resolved
-                            depVal2.[depStart + dc] <- ""
-                            dc <- dc + 1
-                    depChild <- tomlNextSibling tNodes depChild
-                    depGuard <- depGuard + 1
-                depCntOut.[0] <- dc
-        if srcPathsOut.Length > srcStart then
-            let mutable srcNode = tomlTryGetPath tNodes tPool rootId "build.sources"
-            if srcNode < 0 then
-                srcNode <- tomlTryGetPath tNodes tPool rootId "sources"
-            if srcNode >= 0 && tomlKind tNodes srcNode = TOML_ARRAY then
-                let mutable sChild = tomlFirstChild tNodes srcNode
-                let mutable sGuard = 0
-                let mutable sc = 0
-                let maxSrcs = srcPathsOut.Length - srcStart
-                while sChild >= 0 && sGuard < 4096 && sc < maxSrcs do
-                    if tomlKind tNodes sChild = TOML_STRING then
-                        let rel = tomlAsString tNodes tPool sChild
-                        if rel.Length > 0 && (not onlyClefFs || strEndsWith rel ".clef" || strEndsWith rel ".fs") then
-                            let sVal =
-                                if not joinSources then normalizePath rel
-                                elif preserveCase then hostJoinPathPreserve baseDir rel
-                                else joinNormPath baseDir rel
-                            let mutable isDup = false
-                            if dedupSrcs then
-                                let mutable k = 0
-                                while k < sc && not isDup do
-                                    if srcPathsOut.[srcStart + k] = sVal then isDup <- true
-                                    k <- k + 1
-                            if not isDup && sVal.Length > 0 then
-                                srcPathsOut.[srcStart + sc] <- sVal
-                                sc <- sc + 1
-                    sChild <- tomlNextSibling tNodes sChild
-                    sGuard <- sGuard + 1
-                srcCntOut.[0] <- sc
-        FD_OK
-
-/// Read and parse a `.fidproj` manifest file once via `Fidelity.Data.Toml`.
-/// Returns `HOST_PARSE_OK` (0), `HOST_PARSE_IO_ERR` (1), or `HOST_PARSE_TOML_ERR` (2).
-let hostParseFidprojManifest
-    (fidprojPath: string) (outMeta: string array) (defaultVer: string) (wordSizeOut: int array)
-    (depKeys: string array) (depKinds: int array) (depVal1: string array) (depVal2: string array) (depStart: int) (depCntOut: int array)
-    (srcPathsOut: string array) (srcStart: int) (srcCntOut: int array)
-    (preserveCase: bool) (onlyFidprojDeps: bool) (joinSources: bool) (onlyClefFs: bool) (dedupSrcs: bool) : int =
-    require (outMeta.Length >= 3 && depCntOut.Length >= 1 && srcCntOut.Length >= 1 && depStart >= 0 && srcStart >= 0)
-    let normProj = if preserveCase then hostNormalizePathPreserve fidprojPath else normalizePath fidprojPath
-    outMeta.[0] <- hostStemNoExt (basenameOfPath normProj)
-    outMeta.[1] <- defaultVer
-    outMeta.[2] <- "executable"
-    depCntOut.[0] <- 0
-    srcCntOut.[0] <- 0
-    if wordSizeOut.Length >= 1 then wordSizeOut.[0] <- 0
-    let pSt : int array = Array.zeroCreate 64
-    let proj = readFileBytes normProj pSt
-    if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then HOST_PARSE_IO_ERR
-    else
-        let projLen = pSt.[(stSlotIdx StateSlot.SrcLen)]
-        if hostParseFidprojBytes normProj proj projLen outMeta defaultVer wordSizeOut depKeys depKinds depVal1 depVal2 depStart depCntOut srcPathsOut srcStart srcCntOut preserveCase onlyFidprojDeps joinSources onlyClefFs dedupSrcs = FD_OK then
-            HOST_PARSE_OK
-        else
-            HOST_PARSE_TOML_ERR
-
-let hostReadPackageMetaWithDefaultVer (projPath: string) (outMeta: string array) (defaultVer: string) : bool =
-    require (outMeta.Length >= 3)
-    outMeta.[0] <- hostStemNoExt (basenameOfPath projPath)
-    outMeta.[1] <- defaultVer
-    outMeta.[2] <- "executable"
-    let pSt : int array = Array.zeroCreate 64
-    let proj = readFileBytes projPath pSt
-    if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || pSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then false
-    else
-        let emptyS : string array = Array.zeroCreate 0
-        let emptyI : int array = Array.zeroCreate 0
-        let dc : int array = Array.zeroCreate 1
-        let sc : int array = Array.zeroCreate 1
-        let err = hostParseFidprojBytes projPath proj pSt.[(stSlotIdx StateSlot.SrcLen)] outMeta defaultVer emptyI emptyS emptyI emptyS emptyS 0 dc emptyS 0 sc false false false false false
-        err = FD_OK
-
-let hostReadPackageMeta (projPath: string) (outMeta: string array) : bool =
-    require (outMeta.Length >= 3)
-    hostReadPackageMetaWithDefaultVer projPath outMeta "0.1.0"
-
-// =========================================================================
-// 4. Iterative Post-Order Topological `.fidproj` DAG Loader
-// =========================================================================
 
 type HostDagState =
     { FrameProj   : string array
@@ -719,141 +41,866 @@ type HostDagState =
       FilePool    : string array
       Counts      : int array } // [0]=visTop(unused), [1]=srcTop(unused), [2]=sp, [3]=depPoolTop, [4]=filePoolTop, [5]=pendingDepIdx, [6]=pendingFrameIdx
 
-let hostDagStateCreate () : HostDagState =
-    ensure fun d -> d.Counts.Length >= 8 && d.FrameProj.Length >= HOST_DAG_MAX_PROJS && d.DepKeys.Length >= HOST_DAG_MAX_DEPS && d.FilePool.Length >= HOST_DAG_MAX_SRCS
-    { FrameProj   = Array.zeroCreate HOST_DAG_MAX_PROJS
-      FrameBase   = Array.zeroCreate HOST_DAG_MAX_PROJS
-      FrameVisIdx = Array.zeroCreate HOST_DAG_MAX_PROJS
-      FrameDepOff = Array.zeroCreate HOST_DAG_MAX_PROJS
-      FrameDepCur = Array.zeroCreate HOST_DAG_MAX_PROJS
-      FrameDepEnd = Array.zeroCreate HOST_DAG_MAX_PROJS
-      FrameSrcOff = Array.zeroCreate HOST_DAG_MAX_PROJS
-      FrameSrcCnt = Array.zeroCreate HOST_DAG_MAX_PROJS
-      DepKeys     = Array.zeroCreate HOST_DAG_MAX_DEPS
-      DepKinds    = Array.zeroCreate HOST_DAG_MAX_DEPS
-      DepVal1     = Array.zeroCreate HOST_DAG_MAX_DEPS
-      DepVal2     = Array.zeroCreate HOST_DAG_MAX_DEPS
-      FilePool    = Array.zeroCreate HOST_DAG_MAX_SRCS
-      Counts      = Array.zeroCreate 8 }
+module FidprojHost : signature
+    val isAbsPath (p: string) : bool
+    val hostToLower (c: int) : int
+    val hostHexVal (c: int) : int
+    val hostTrimStr (s: string) : string
+    val hostStripTrailingSep (p: string) : string
+    val hostStrContainsInsensitive (hay: string) (needle: string) : bool
+    val hostSortStrings (arr: string array) (cnt: int) : unit
+        require (cnt >= 0 && cnt <= arr.Length)
+    val hostStemNoExt (name: string) : string
+    val normalizePath (raw: string) : string
+    val hostNormalizePathPreserve (raw: string) : string
+    val joinNormPath (baseDir: string) (rel: string) : string
+    val hostJoinPathPreserve (dir: string) (rel: string) : string
+    val hostNormKey (path: string) : string
+    val hostToWinPath (path: string) : string
+    val hostToOsExecPath (p: string) : string
+    val hostDirOfFile (path: string) : string
+    val hostParentDir (dirRaw: string) : string
+    val hostRelPathFrom (baseDirRaw: string) (targetRaw: string) : string
+    val findPathIdx (arr: string array) (cnt: int) (target: string) : int
+    val hostFindNormKeyIdx (arr: string array) (cnt: int) (key: string) : int
+    val hostListDirFidprojsShallow (dir: string) (outProjs: string array) : int
+    val hostFindDirFidprojsShallow (dir: string) (outProjs: string array) (cntRef: int array) : int
+        require (cntRef.Length >= 1)
+    val hostFindFidprojInDir (dir: string) : string
+    val hostScanDirForFidprojs (rootDir: string) (skipSamples: bool) (outProjs: string array) (cntRef: int array) : unit
+        require (cntRef.Length >= 1)
+    val hostScanDirTestFidprojs (rootDir: string) (outProjs: string array) : int
+    val hostTryParseTomlBytes (buf: int array) (len: int) (tNodes: TomlNodeSoA) (tPool: int array) (tMeta: int array) (allowFlatDeps: bool) : int
+        require (tMeta.Length >= 8 && len >= 0 && len <= buf.Length)
+    val hostTryParseTomlFile (path: string) (tNodes: TomlNodeSoA) (tPool: int array) (tMeta: int array) (allowFlatDeps: bool) : int
+        require (tMeta.Length >= 8)
+    val hostResolveDirDep (projDir: string) (relPath: string) (preserveCase: bool) (onlyFidproj: bool) : string
+    val hostParseFidprojBytes (projPath: string) (projBytes: int array) (projLen: int) (outMeta: string array) (defaultVer: string) (wordSizeOut: int array) (depKeys: string array) (depKinds: int array) (depVal1: string array) (depVal2: string array) (depStart: int) (depCntOut: int array) (srcPathsOut: string array) (srcStart: int) (srcCntOut: int array) (preserveCase: bool) (onlyFidprojDeps: bool) (joinSources: bool) (onlyClefFs: bool) (dedupSrcs: bool) : int
+        require (outMeta.Length >= 3 && depCntOut.Length >= 1 && srcCntOut.Length >= 1 && depStart >= 0 && srcStart >= 0)
+    val hostParseFidprojManifest (fidprojPath: string) (outMeta: string array) (defaultVer: string) (wordSizeOut: int array) (depKeys: string array) (depKinds: int array) (depVal1: string array) (depVal2: string array) (depStart: int) (depCntOut: int array) (srcPathsOut: string array) (srcStart: int) (srcCntOut: int array) (preserveCase: bool) (onlyFidprojDeps: bool) (joinSources: bool) (onlyClefFs: bool) (dedupSrcs: bool) : int
+        require (outMeta.Length >= 3 && depCntOut.Length >= 1 && srcCntOut.Length >= 1 && depStart >= 0 && srcStart >= 0)
+    val hostReadPackageMetaWithDefaultVer (projPath: string) (outMeta: string array) (defaultVer: string) : bool
+        require (outMeta.Length >= 3)
+    val hostReadPackageMeta (projPath: string) (outMeta: string array) : bool
+        require (outMeta.Length >= 3)
+    val hostDagStateCreate : unit -> HostDagState
+    val hostDagPush (projPathRaw: string) (visPaths: string array) (visState: int array) (meta: int array) (st: int array) (strictMode: bool) (preserveCase: bool) (onlyFidprojDeps: bool) (onlyClefFs: bool) (dag: HostDagState) : unit
+        require (meta.Length >= 2 && dag.Counts.Length >= 8)
+    val hostDagStep (visPaths: string array) (visState: int array) (srcPaths: string array) (meta: int array) (st: int array) (strictMode: bool) (preserveCase: bool) (onlyFidprojDeps: bool) (onlyClefFs: bool) (allowExtended: bool) (dag: HostDagState) : int
+        require (meta.Length >= 2 && dag.Counts.Length >= 8)
+    val collectFidprojDag (projPathRaw: string) (visPaths: string array) (visState: int array) (srcPaths: string array) (meta: int array) (st: int array) (strictMode: bool) (preserveCase: bool) (onlyFidprojDeps: bool) (onlyClefFs: bool) : unit
+        require (meta.Length >= 2)
+end =
+    let isAbsPath (p: string) : bool =
+        let n = p.Length
+        if n >= 1 && (int p.[0] = 47 || int p.[0] = 92) then true
+        elif n >= 2 && int p.[1] = 58 then true
+        else false
 
-let hostDagPush
-    (projPathRaw: string) (visPaths: string array) (visState: int array) (meta: int array) (st: int array)
-    (strictMode: bool) (preserveCase: bool) (onlyFidprojDeps: bool) (onlyClefFs: bool) (dag: HostDagState) : unit =
-    require (meta.Length >= 2 && dag.Counts.Length >= 8)
-    let normProj = if preserveCase then hostNormalizePathPreserve projPathRaw else normalizePath projPathRaw
-    let existIdx =
-        if preserveCase then hostFindNormKeyIdx visPaths meta.[0] (hostNormKey normProj)
-        else findPathIdx visPaths meta.[0] normProj
-    if existIdx >= 0 then
-        if strictMode && existIdx < visState.Length && visState.[existIdx] = 1 then
-            Console.ewriteln (String.concat2 "CCS8600 [ProjectDependencyCycle]: cyclic .fidproj dependency detected: " normProj)
-            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
-    elif meta.[0] < visPaths.Length && meta.[0] < visState.Length then
-        let vIdx = meta.[0]
-        visPaths.[vIdx] <- normProj
-        visState.[vIdx] <- 1
-        meta.[0] <- vIdx + 1
-        let tmpMeta : string array = Array.zeroCreate 3
-        let wsOut : int array = Array.zeroCreate 1
-        let depCntOut : int array = Array.zeroCreate 1
-        let srcCntOut : int array = Array.zeroCreate 1
-        let rawDepOff = dag.Counts.[3]
-        let rawSrcOff = dag.Counts.[4]
-        let depOff = if rawDepOff >= 0 then rawDepOff else 0
-        let srcOff = if rawSrcOff >= 0 then rawSrcOff else 0
-        if depOff >= dag.DepKeys.Length || srcOff >= dag.FilePool.Length then
-            if strictMode then
-                Console.ewriteln (String.concat2 "clef: .fidproj DAG pool capacity exceeded at: " normProj)
-                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
-            visState.[vIdx] <- 2
+    let hostToLower (c: int) : int =
+        if c >= 65 && c <= 90 then c + 32 else c
+
+    let hostHexVal (c: int) : int =
+        if c >= 48 && c <= 57 then c - 48
+        elif c >= 65 && c <= 70 then c - 55
+        elif c >= 97 && c <= 102 then c - 87
+        else -1
+
+    let hostTrimStr (s: string) : string =
+        let bs = String.toBytes s
+        let n = bs.Length
+        let mutable lo = 0
+        while lo < n && (bs.[lo] = 32 || bs.[lo] = 9 || bs.[lo] = 10 || bs.[lo] = 13) do
+            invariant (0 <= lo && lo <= n)
+            decreases (n - lo)
+            lo <- lo + 1
+        let mutable hi = n
+        while hi > lo && (bs.[hi - 1] = 32 || bs.[hi - 1] = 9 || bs.[hi - 1] = 10 || bs.[hi - 1] = 13) do
+            invariant (lo <= hi && hi <= n)
+            decreases (hi - lo)
+            hi <- hi - 1
+        sliceStr bs lo (hi - lo)
+
+    let hostStripTrailingSep (p: string) : string =
+        let n = p.Length
+        if n <= 1 then p
+        elif n = 3 && int p.[1] = 58 && (int p.[2] = 47 || int p.[2] = 92) then p
+        elif int p.[n - 1] = 47 || int p.[n - 1] = 92 then
+            let bs = String.toBytes p
+            sliceStr bs 0 (n - 1)
+        else p
+
+    let hostStrContainsInsensitive (hay: string) (needle: string) : bool =
+        let hb = String.toBytes hay
+        let nb = String.toBytes needle
+        let hl = hb.Length
+        let nl = nb.Length
+        if nl = 0 then true
+        elif nl > hl then false
         else
-            let parseRc =
-                hostParseFidprojManifest normProj tmpMeta "0.1.0" wsOut
-                    dag.DepKeys dag.DepKinds dag.DepVal1 dag.DepVal2 depOff depCntOut
-                    dag.FilePool srcOff srcCntOut
-                    preserveCase onlyFidprojDeps true onlyClefFs false
-            if parseRc = HOST_PARSE_IO_ERR then
+            let mutable found = false
+            let mutable i = 0
+            while i + nl <= hl && not found do
+                let mutable j = 0
+                let mutable eq = true
+                while j < nl && eq do
+                    let ca = hostToLower hb.[i + j]
+                    let cb = hostToLower nb.[j]
+                    if ca <> cb then eq <- false
+                    j <- j + 1
+                if eq then found <- true
+                i <- i + 1
+            found
+
+    let hostSortStringRange (arr: string array) (startIdx: int) (cnt: int) : unit =
+        require (startIdx >= 0 && cnt >= 0 && startIdx + cnt <= arr.Length)
+        if cnt > 1 then
+            let mutable i = 1
+            while i < cnt do
+                invariant (1 <= i && i <= cnt)
+                decreases (cnt - i)
+                let key = arr.[startIdx + i]
+                let mutable j = i - 1
+                let mutable keep = true
+                while j >= 0 && keep do
+                    if strGt arr.[startIdx + j] key then
+                        arr.[startIdx + j + 1] <- arr.[startIdx + j]
+                        j <- j - 1
+                    else
+                        keep <- false
+                arr.[startIdx + j + 1] <- key
+                i <- i + 1
+
+    let hostSortStrings (arr: string array) (cnt: int) : unit =
+        require (cnt >= 0 && cnt <= arr.Length)
+        hostSortStringRange arr 0 cnt
+
+    let hostStemNoExt (name: string) : string =
+        let bs = String.toBytes name
+        let mutable dot = -1
+        let mutable i = bs.Length - 1
+        while i >= 0 && dot < 0 do
+            if bs.[i] = 46 then dot <- i
+            i <- i - 1
+        if dot > 0 then sliceStr bs 0 dot else name
+
+    let normalizePathCore (raw: string) (lowercaseDrive: bool) (emptyAsDot: bool) : string =
+        let n = raw.Length
+        if n = 0 then
+            if emptyAsDot then "." else ""
+        else
+            let bs = String.toBytes raw
+            let mutable i = 0
+            let mutable hasDrive = false
+            let mutable driveChar = 0
+            let mutable hasRoot = false
+            if n >= 2 && bs.[1] = 58 then
+                hasDrive <- true
+                let c0 = bs.[0]
+                driveChar <- if lowercaseDrive then hostToLower c0 else c0
+                i <- 2
+                if i < n && (bs.[i] = 47 || bs.[i] = 92) then
+                    hasRoot <- true
+                    i <- i + 1
+            elif bs.[0] = 47 || bs.[0] = 92 then
+                hasRoot <- true
+                i <- 1
+            let segs = segSpanSoaCreate 128
+            let mutable segCnt = 0
+            while i < n do
+                while i < n && (bs.[i] = 47 || bs.[i] = 92) do
+                    i <- i + 1
+                let s = i
+                while i < n && bs.[i] <> 47 && bs.[i] <> 92 do
+                    i <- i + 1
+                let l = i - s
+                if l = 0 || (l = 1 && bs.[s] = 46) then
+                    ()
+                elif l = 2 && bs.[s] = 46 && bs.[s + 1] = 46 then
+                    if segCnt > 0 && not (segs.Len.[segCnt - 1].Pos = 2 && bs.[segs.Start.[segCnt - 1].Pos] = 46 && bs.[segs.Start.[segCnt - 1].Pos + 1] = 46) then
+                        segCnt <- segCnt - 1
+                    elif not hasRoot && segCnt < 128 then
+                        segs.Start.[segCnt] <- sourceOffset s
+                        segs.Len.[segCnt] <- sourceOffset l
+                        segCnt <- segCnt + 1
+                elif segCnt < 128 then
+                    segs.Start.[segCnt] <- sourceOffset s
+                    segs.Len.[segCnt] <- sourceOffset l
+                    segCnt <- segCnt + 1
+            let out : int array = Array.zeroCreate (n + 16)
+            let opos : int array = Array.zeroCreate 1
+            if hasDrive then
+                bufEmitOctet out opos driveChar
+                bufEmitOctet out opos 58
+            if hasRoot || (hasDrive && not lowercaseDrive) then
+                bufEmitOctet out opos 47
+            let mutable k = 0
+            while k < segCnt do
+                if k > 0 then
+                    bufEmitOctet out opos 47
+                bufEmitSlice out opos bs segs.Start.[k].Pos segs.Len.[k].Pos
+                k <- k + 1
+            if opos.[0] = 0 && emptyAsDot then "."
+            else bufToString out opos.[0]
+
+    let normalizePath (raw: string) : string =
+        normalizePathCore raw true false
+
+    let hostNormalizePathPreserve (raw: string) : string =
+        normalizePathCore raw false true
+
+    let joinNormPathCore (baseDir: string) (rel: string) (lowercaseDrive: bool) (emptyAsDot: bool) : string =
+        if isAbsPath rel then normalizePathCore rel lowercaseDrive emptyAsDot
+        elif baseDir.Length = 0 || (emptyAsDot && baseDir = ".") then normalizePathCore rel lowercaseDrive emptyAsDot
+        elif strEndsWith baseDir "/" || strEndsWith baseDir "\\" then normalizePathCore (String.concat2 baseDir rel) lowercaseDrive emptyAsDot
+        else normalizePathCore (String.concat2 (String.concat2 baseDir "/") rel) lowercaseDrive emptyAsDot
+
+    let joinNormPath (baseDir: string) (rel: string) : string =
+        joinNormPathCore baseDir rel true false
+
+    let hostJoinPathPreserve (dir: string) (rel: string) : string =
+        joinNormPathCore dir rel false true
+
+    let hostNormKey (path: string) : string =
+        if path.Length = 0 then ""
+        else
+            let norm = hostNormalizePathPreserve path
+            let b = String.toBytes norm
+            let out : int array = Array.zeroCreate (if b.Length > 0 then b.Length else 1)
+            let mutable i = 0
+            while i < b.Length do
+                invariant (0 <= i && i <= b.Length)
+                decreases (b.Length - i)
+                let c = b.[i]
+                out.[i] <- if c = 92 then 47 else (hostToLower c) &&& 255
+                i <- i + 1
+            bufToString out b.Length
+
+    let hostToWinPath (path: string) : string =
+        hostToWinSep (hostNormalizePathPreserve path)
+
+    let hostToOsExecPath (p: string) : string =
+        if isWindowsHost () then
+            let wp = hostToWinSep p
+            if isAbsPath wp || strStartsWith wp ".\\" || strStartsWith wp "..\\" then wp
+            else String.concat2 ".\\" wp
+        else
+            if isAbsPath p || strStartsWith p "./" || strStartsWith p "../" then p
+            else String.concat2 "./" p
+
+    let hostDirOfFile (path: string) : string =
+        let norm = normalizePath path
+        let raw = dirOfPath norm
+        if raw.Length = 0 then "."
+        else hostStripTrailingSep raw
+
+    let hostParentDir (dirRaw: string) : string =
+        let d =
+            if dirRaw.Length = 0 || dirRaw = "." then "."
+            else hostStripTrailingSep (normalizePath dirRaw)
+        if d.Length = 0 || d = "." then ".."
+        elif d = "/" || (d.Length = 3 && int d.[1] = 58 && int d.[2] = 47) then ""
+        elif d = ".." || strEndsWith d "/.." then String.concat2 d "/.."
+        else
+            let bs = String.toBytes d
+            let mutable lastSep = -1
+            let mutable i = 0
+            while i < bs.Length do
+                invariant (0 <= i && i <= bs.Length)
+                decreases (bs.Length - i)
+                if bs.[i] = 47 then lastSep <- i
+                i <- i + 1
+            if lastSep < 0 then "."
+            elif lastSep = 0 then "/"
+            elif lastSep = 2 && bs.[1] = 58 then sliceStr bs 0 3
+            else sliceStr bs 0 lastSep
+
+    let hostRelPathFrom (baseDirRaw: string) (targetRaw: string) : string =
+        let bd = hostStripTrailingSep (normalizePath baseDirRaw)
+        let tg = normalizePath targetRaw
+        if bd.Length = 0 || bd = "." then tg
+        else
+            let pfx = String.concat2 bd "/"
+            if tg.Length > pfx.Length && strStartsWith tg pfx then
+                let bs = String.toBytes tg
+                sliceStr bs pfx.Length (tg.Length - pfx.Length)
+            else tg
+
+    let findPathIdx (arr: string array) (cnt: int) (target: string) : int =
+        let mutable i = 0
+        let mutable found = -1
+        let lim = if cnt < arr.Length then cnt else arr.Length
+        while i < lim && found < 0 do
+            if arr.[i] = target then found <- i
+            i <- i + 1
+        found
+
+    let hostFindNormKeyIdx (arr: string array) (cnt: int) (key: string) : int =
+        let mutable i = 0
+        let mutable found = -1
+        let lim = if cnt < arr.Length then cnt else arr.Length
+        while i < lim && found < 0 do
+            if hostNormKey arr.[i] = key then found <- i
+            i <- i + 1
+        found
+
+    // =========================================================================
+    // 2. Unified Shallow & Recursive `.fidproj` Directory Scanners
+    // =========================================================================
+
+    let hostShouldSkipScanDir (name: string) (lspExcludes: bool) (skipSamples: bool) (skipBuild: bool) : bool =
+        let baseSkip =
+            name = "." || name = ".." || name = ".git" || name = ".clef"
+            || name = "bin" || name = "obj" || name = "node_modules"
+        let bSkip = skipBuild && name = "build"
+        let lSkip =
+            lspExcludes && (
+                name = ".artifacts" || name = "artifacts" || name = ".vs"
+                || name = ".idea" || name = ".ionide" || name = "dist" || name = "out"
+                || name = "fickl-out" || name = "fable_modules" || name = "packages")
+        let sSkip =
+            skipSamples && (
+                name = "samples" || name = "examples" || name = "benchmarks"
+                || name = "fixtures" || name = "test-data")
+        baseSkip || bSkip || lSkip || sSkip
+
+    let hostListDirFidprojsShallowCore (dir: string) (outProjs: string array) (cntRef: int array) (dedupNormKey: bool) (preserveDriveCase: bool) (sortNew: bool) : int =
+        require (cntRef.Length >= 1)
+        if cntRef.[0] < 0 then cntRef.[0] <- 0
+        let before = cntRef.[0]
+        if dir.Length > 0 && isWindowsHost () then
+            let fd : int array = Array.zeroCreate 320
+            let wdir = if preserveDriveCase then hostToWinPath dir else hostToWinSep dir
+            let pat = if strEndsWith wdir "\\" then String.concat2 wdir "*.fidproj" else String.concat2 wdir "\\*.fidproj"
+            let h = w_find_first_file pat fd
+            if h <> -1 then
+                let mutable more = true
+                while more do
+                    let attrs = winReadU32LE fd 0
+                    let name = winReadCStr fd 44 260
+                    if (attrs &&& 16) = 0 && strEndsWith name ".fidproj" && cntRef.[0] < outProjs.Length then
+                        let full = if preserveDriveCase then hostJoinPathPreserve dir name else joinNormPath dir name
+                        let dup =
+                            if dedupNormKey then hostFindNormKeyIdx outProjs cntRef.[0] (hostNormKey full) >= 0
+                            else false
+                        if not dup then
+                            outProjs.[cntRef.[0]] <- full
+                            cntRef.[0] <- cntRef.[0] + 1
+                    more <- w_find_next_file h fd <> 0
+                let _ = w_find_close h
+                ()
+        elif dir.Length > 0 then
+            let tmpOut = getTempPrefix "clef_ls_fp.txt"
+            let args : string array = Array.zeroCreate 3
+            args.[0] <- "ls"
+            args.[1] <- "-1"
+            args.[2] <- dir
+            let rc = runExec "ls" args "" tmpOut true
+            if rc = 0 then
+                let rSt : int array = Array.zeroCreate 64
+                let buf = readFileBytes tmpOut rSt
+                let _ = c_unlink tmpOut
+                if rSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                    let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
+                    let mutable p = 0
+                    while p < n && cntRef.[0] < outProjs.Length do
+                        let ls = p
+                        while p < n && buf.[p] <> 10 do p <- p + 1
+                        let le = if p > ls && buf.[p - 1] = 13 then p - 1 else p
+                        if p < n then p <- p + 1
+                        let nm = sliceStr buf ls (le - ls)
+                        if strEndsWith nm ".fidproj" then
+                            let full = if preserveDriveCase then hostJoinPathPreserve dir nm else joinNormPath dir nm
+                            let dup =
+                                if dedupNormKey then hostFindNormKeyIdx outProjs cntRef.[0] (hostNormKey full) >= 0
+                                else false
+                            if not dup then
+                                outProjs.[cntRef.[0]] <- full
+                                cntRef.[0] <- cntRef.[0] + 1
+            else
+                let _ = c_unlink tmpOut
+                ()
+        let added = cntRef.[0] - before
+        if sortNew && added > 1 && before >= 0 && before + added <= outProjs.Length then
+            hostSortStringRange outProjs before added
+        added
+
+    let hostListDirFidprojsShallow (dir: string) (outProjs: string array) : int =
+        let cntRef : int array = Array.zeroCreate 1
+        cntRef.[0] <- 0
+        hostListDirFidprojsShallowCore dir outProjs cntRef false false true
+
+    let hostFindDirFidprojsShallow (dir: string) (outProjs: string array) (cntRef: int array) : int =
+        require (cntRef.Length >= 1)
+        hostListDirFidprojsShallowCore dir outProjs cntRef true true false
+
+    let hostFindFidprojInDir (dir: string) : string =
+        let normDir = hostStripTrailingSep (normalizePath dir)
+        let effDir = if normDir.Length = 0 then "." else normDir
+        let bname = basenameOfPath effDir
+        if bname.Length > 0 && bname <> "." && bname <> ".." then
+            let exact = joinNormPath effDir (String.concat2 bname ".fidproj")
+            if hostFileExists exact then exact
+            else
+                let found : string array = Array.zeroCreate 32
+                let cnt = hostListDirFidprojsShallow effDir found
+                if cnt = 0 then ""
+                else
+                    let mutable pick = found.[0]
+                    let mutable i = 0
+                    let mutable gotNonTest = false
+                    while i < cnt && not gotNonTest do
+                        if not (hostStrContainsInsensitive (basenameOfPath found.[i]) "test") then
+                            pick <- found.[i]
+                            gotNonTest <- true
+                        i <- i + 1
+                    pick
+        else
+            let found : string array = Array.zeroCreate 32
+            let cnt = hostListDirFidprojsShallow effDir found
+            if cnt > 0 then found.[0] else ""
+
+    let hostScanDirForFidprojsCore
+        (rootDir: string) (maxDepth: int) (onlyTests: bool) (lspExcludes: bool) (skipSamples: bool) (skipBuild: bool)
+        (dedupNormKey: bool) (preserveCase: bool) (sortNew: bool)
+        (outProjs: string array) (cntRef: int array) : int =
+        require (cntRef.Length >= 1)
+        if cntRef.[0] < 0 then cntRef.[0] <- 0
+        let before = cntRef.[0]
+        if isWindowsHost () && rootDir.Length > 0 then
+            let stackCap = 2048
+            let dirStack : string array = Array.zeroCreate stackCap
+            let depthStack : int array = Array.zeroCreate stackCap
+            let fd : int array = Array.zeroCreate 320
+            dirStack.[0] <- if preserveCase then hostNormalizePathPreserve rootDir else rootDir
+            depthStack.[0] <- 0
+            let mutable sp = 1
+            while sp > 0 && cntRef.[0] < outProjs.Length do
+                sp <- sp - 1
+                let curDir = dirStack.[sp]
+                let curDepth = depthStack.[sp]
+                let winDir = if preserveCase then hostToWinPath curDir else hostToWinSep curDir
+                let pat = if strEndsWith winDir "\\" then String.concat2 winDir "*" else String.concat2 winDir "\\*"
+                let h = w_find_first_file pat fd
+                if h <> -1 then
+                    let mutable more = true
+                    while more do
+                        let attrs = winReadU32LE fd 0
+                        let name = winReadCStr fd 44 260
+                        if name.Length > 0 && name <> "." && name <> ".." then
+                            let full = if preserveCase then hostJoinPathPreserve curDir name else joinNormPath curDir name
+                            if (attrs &&& 16) <> 0 then
+                                if curDepth < maxDepth && sp < stackCap && not (hostShouldSkipScanDir name lspExcludes skipSamples skipBuild) then
+                                    dirStack.[sp] <- full
+                                    depthStack.[sp] <- curDepth + 1
+                                    sp <- sp + 1
+                            elif strEndsWith name ".fidproj" && (not onlyTests || hostStrContainsInsensitive name "test") && cntRef.[0] < outProjs.Length then
+                                let dup =
+                                    if dedupNormKey then hostFindNormKeyIdx outProjs cntRef.[0] (hostNormKey full) >= 0
+                                    else findPathIdx outProjs cntRef.[0] full >= 0
+                                if not dup then
+                                    outProjs.[cntRef.[0]] <- full
+                                    cntRef.[0] <- cntRef.[0] + 1
+                        more <- w_find_next_file h fd <> 0
+                    let _ = w_find_close h
+                    ()
+        elif onlyTests then
+            let shallow : string array = Array.zeroCreate 64
+            let sc = hostListDirFidprojsShallow rootDir shallow
+            let mutable i = 0
+            while i < sc && cntRef.[0] < outProjs.Length do
+                if hostStrContainsInsensitive (basenameOfPath shallow.[i]) "test" then
+                    outProjs.[cntRef.[0]] <- shallow.[i]
+                    cntRef.[0] <- cntRef.[0] + 1
+                i <- i + 1
+        let added = cntRef.[0] - before
+        if sortNew && added > 1 && before >= 0 && before + added <= outProjs.Length then
+            hostSortStringRange outProjs before added
+        added
+
+    let hostScanDirForFidprojs (rootDir: string) (skipSamples: bool) (outProjs: string array) (cntRef: int array) : unit =
+        require (cntRef.Length >= 1)
+        let _ = hostScanDirForFidprojsCore rootDir 6 false true skipSamples false true true false outProjs cntRef
+        ()
+
+    let hostScanDirTestFidprojs (rootDir: string) (outProjs: string array) : int =
+        let effRoot = if rootDir.Length = 0 then "." else rootDir
+        let cntRef : int array = Array.zeroCreate 1
+        cntRef.[0] <- 0
+        hostScanDirForFidprojsCore effRoot 4 true false false true false false true outProjs cntRef
+
+    // =========================================================================
+    // 3. Canonical TOML & `.fidproj` Manifest Parsing
+    // =========================================================================
+
+    let hostTryParseTomlBytes (buf: int array) (len: int) (tNodes: TomlNodeSoA) (tPool: int array) (tMeta: int array) (allowFlatDeps: bool) : int =
+        require (tMeta.Length >= 8 && len >= 0 && len <= buf.Length)
+        stripBomAndShebang buf len
+        tomlParseBytesEx buf len tNodes tPool tMeta allowFlatDeps
+
+    /// Read and parse a TOML file. Returns `HOST_PARSE_OK` (0), `HOST_PARSE_IO_ERR` (1), or `HOST_PARSE_TOML_ERR` (2).
+    let hostTryParseTomlFile (path: string) (tNodes: TomlNodeSoA) (tPool: int array) (tMeta: int array) (allowFlatDeps: bool) : int =
+        require (tMeta.Length >= 8)
+        let pSt : int array = Array.zeroCreate 64
+        let buf = readFileBytes path pSt
+        if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || pSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then HOST_PARSE_IO_ERR
+        else
+            let len = pSt.[(stSlotIdx StateSlot.SrcLen)]
+            if len > 0 && len <= buf.Length then
+                if hostTryParseTomlBytes buf len tNodes tPool tMeta allowFlatDeps = FD_OK then HOST_PARSE_OK
+                else HOST_PARSE_TOML_ERR
+            else HOST_PARSE_IO_ERR
+
+    let hostResolveDirDep (projDir: string) (relPath: string) (preserveCase: bool) (onlyFidproj: bool) : string =
+        let full = if preserveCase then hostJoinPathPreserve projDir relPath else joinNormPath projDir relPath
+        if strEndsWith full ".fidproj" then full
+        elif preserveCase then
+            if isWindowsHost () then
+                let tmp : string array = Array.zeroCreate 8
+                let c : int array = Array.zeroCreate 1
+                let _ = hostFindDirFidprojsShallow full tmp c
+                if c.[0] > 0 then tmp.[0] else ""
+            else ""
+        else
+            let resolved = hostFindFidprojInDir full
+            if resolved.Length > 0 then resolved
+            elif onlyFidproj then ""
+            else full
+
+    /// Parse already-read `.fidproj` bytes into metadata, `[platform].word_size`, `[dependencies]`, and `[build].sources`.
+    /// Returns `0` (`FD_OK`) on success or TOML error code (`> 0`).
+    let hostParseFidprojBytes
+        (projPath: string) (projBytes: int array) (projLen: int)
+        (outMeta: string array) (defaultVer: string) (wordSizeOut: int array)
+        (depKeys: string array) (depKinds: int array) (depVal1: string array) (depVal2: string array) (depStart: int) (depCntOut: int array)
+        (srcPathsOut: string array) (srcStart: int) (srcCntOut: int array)
+        (preserveCase: bool) (onlyFidprojDeps: bool) (joinSources: bool) (onlyClefFs: bool) (dedupSrcs: bool) : int =
+        require (outMeta.Length >= 3 && depCntOut.Length >= 1 && srcCntOut.Length >= 1 && depStart >= 0 && srcStart >= 0)
+        let normProj = if preserveCase then hostNormalizePathPreserve projPath else normalizePath projPath
+        outMeta.[0] <- hostStemNoExt (basenameOfPath normProj)
+        outMeta.[1] <- defaultVer
+        outMeta.[2] <- "executable"
+        depCntOut.[0] <- 0
+        srcCntOut.[0] <- 0
+        if wordSizeOut.Length >= 1 then wordSizeOut.[0] <- 0
+        let safeLen = if projLen < 0 then 0 elif projLen <= projBytes.Length then projLen else projBytes.Length
+        let tNodes = tomlNodeSoaCreate 2048
+        let tPoolCap = if safeLen * 2 + 256 > 4096 then safeLen * 2 + 256 else 4096
+        let tPool : int array = Array.zeroCreate tPoolCap
+        let tMeta : int array = Array.zeroCreate 8
+        let err = hostTryParseTomlBytes projBytes safeLen tNodes tPool tMeta true
+        if err <> FD_OK then err
+        else
+            let rootId = tMeta.[4]
+            let baseDir = dirOfPath normProj
+            let nNode = tomlTryGetPath tNodes tPool rootId "package.name"
+            if nNode >= 0 then
+                let s = tomlAsString tNodes tPool nNode
+                if s.Length > 0 then outMeta.[0] <- s
+            let vNode = tomlTryGetPath tNodes tPool rootId "package.version"
+            if vNode >= 0 then
+                let s = tomlAsString tNodes tPool vNode
+                if s.Length > 0 then outMeta.[1] <- s
+            let kNode = tomlTryGetPath tNodes tPool rootId "build.output_kind"
+            if kNode >= 0 then
+                let s = tomlAsString tNodes tPool kNode
+                if s.Length > 0 then outMeta.[2] <- s
+            else
+                let cNode = tomlTryGetPath tNodes tPool rootId "compilation.target"
+                if cNode >= 0 then
+                    let s = tomlAsString tNodes tPool cNode
+                    if s = "library" || s = "executable" then outMeta.[2] <- s
+            if wordSizeOut.Length >= 1 then
+                let wsNode = tomlTryGetPath tNodes tPool rootId "platform.word_size"
+                if wsNode >= 0 then
+                    let wsVal = tomlAsInt tNodes wsNode
+                    if wsVal > 0 then wordSizeOut.[0] <- wsVal
+            if depKeys.Length > depStart && depKinds.Length > depStart && depVal1.Length > depStart && depVal2.Length > depStart then
+                let depsNode = tomlTryGetPath tNodes tPool rootId "dependencies"
+                if depsNode >= 0 then
+                    let mutable depChild = tomlFirstChild tNodes depsNode
+                    let mutable depGuard = 0
+                    let mutable dc = 0
+                    let maxDeps =
+                        let a = depKeys.Length - depStart
+                        let b = depKinds.Length - depStart
+                        let c = depVal1.Length - depStart
+                        let d = depVal2.Length - depStart
+                        let ab = if a < b then a else b
+                        let cd = if c < d then c else d
+                        if ab < cd then ab else cd
+                    while depChild >= 0 && depGuard < 1024 && dc < maxDeps do
+                        let dk = tomlKind tNodes depChild
+                        let key = tomlEntryKey tNodes tPool depChild
+                        if dk = TOML_TABLE || dk = TOML_INLINE_TABLE then
+                            let pNode = tomlTryGetPath tNodes tPool depChild "path"
+                            if pNode >= 0 then
+                                let rel = tomlAsString tNodes tPool pNode
+                                let resolved = if rel.Length > 0 then hostResolveDirDep baseDir rel preserveCase onlyFidprojDeps else ""
+                                if not onlyFidprojDeps || resolved.Length > 0 then
+                                    depKeys.[depStart + dc] <- key
+                                    depKinds.[depStart + dc] <- HOST_DEP_PATH
+                                    depVal1.[depStart + dc] <- resolved
+                                    depVal2.[depStart + dc] <- ""
+                                    dc <- dc + 1
+                            else
+                                let gNode = tomlTryGetPath tNodes tPool depChild "git"
+                                if gNode >= 0 then
+                                    let gUrl = tomlAsString tNodes tPool gNode
+                                    let rNode = tomlTryGetPath tNodes tPool depChild "rev"
+                                    let tNode = if rNode >= 0 then rNode else tomlTryGetPath tNodes tPool depChild "tag"
+                                    let gRev = if tNode >= 0 then tomlAsString tNodes tPool tNode else "HEAD"
+                                    depKeys.[depStart + dc] <- key
+                                    depKinds.[depStart + dc] <- HOST_DEP_GIT
+                                    depVal1.[depStart + dc] <- gUrl
+                                    depVal2.[depStart + dc] <- gRev
+                                    dc <- dc + 1
+                                else
+                                    let vNode2 = tomlTryGetPath tNodes tPool depChild "version"
+                                    if vNode2 >= 0 then
+                                        let vReq = tomlAsString tNodes tPool vNode2
+                                        let rNode = tomlTryGetPath tNodes tPool depChild "registry"
+                                        let regUrl = if rNode >= 0 then tomlAsString tNodes tPool rNode else ""
+                                        depKeys.[depStart + dc] <- key
+                                        depKinds.[depStart + dc] <- HOST_DEP_VERSION
+                                        depVal1.[depStart + dc] <- vReq
+                                        depVal2.[depStart + dc] <- regUrl
+                                        dc <- dc + 1
+                                    else
+                                        let wNode = tomlTryGetPath tNodes tPool depChild "workspace"
+                                        if wNode >= 0 && tomlAsBool tNodes wNode = 1 then
+                                            depKeys.[depStart + dc] <- key
+                                            depKinds.[depStart + dc] <- HOST_DEP_WORKSPACE
+                                            depVal1.[depStart + dc] <- ""
+                                            depVal2.[depStart + dc] <- ""
+                                            dc <- dc + 1
+                        elif dk = TOML_STRING then
+                            let rel = tomlAsString tNodes tPool depChild
+                            let resolved = if rel.Length > 0 then hostResolveDirDep baseDir rel preserveCase onlyFidprojDeps else ""
+                            if not onlyFidprojDeps || resolved.Length > 0 then
+                                depKeys.[depStart + dc] <- key
+                                depKinds.[depStart + dc] <- HOST_DEP_PATH
+                                depVal1.[depStart + dc] <- resolved
+                                depVal2.[depStart + dc] <- ""
+                                dc <- dc + 1
+                        depChild <- tomlNextSibling tNodes depChild
+                        depGuard <- depGuard + 1
+                    depCntOut.[0] <- dc
+            if srcPathsOut.Length > srcStart then
+                let mutable srcNode = tomlTryGetPath tNodes tPool rootId "build.sources"
+                if srcNode < 0 then
+                    srcNode <- tomlTryGetPath tNodes tPool rootId "sources"
+                if srcNode >= 0 && tomlKind tNodes srcNode = TOML_ARRAY then
+                    let mutable sChild = tomlFirstChild tNodes srcNode
+                    let mutable sGuard = 0
+                    let mutable sc = 0
+                    let maxSrcs = srcPathsOut.Length - srcStart
+                    while sChild >= 0 && sGuard < 4096 && sc < maxSrcs do
+                        if tomlKind tNodes sChild = TOML_STRING then
+                            let rel = tomlAsString tNodes tPool sChild
+                            if rel.Length > 0 && (not onlyClefFs || strEndsWith rel ".clef" || strEndsWith rel ".fs") then
+                                let sVal =
+                                    if not joinSources then normalizePath rel
+                                    elif preserveCase then hostJoinPathPreserve baseDir rel
+                                    else joinNormPath baseDir rel
+                                let mutable isDup = false
+                                if dedupSrcs then
+                                    let mutable k = 0
+                                    while k < sc && not isDup do
+                                        if srcPathsOut.[srcStart + k] = sVal then isDup <- true
+                                        k <- k + 1
+                                if not isDup && sVal.Length > 0 then
+                                    srcPathsOut.[srcStart + sc] <- sVal
+                                    sc <- sc + 1
+                        sChild <- tomlNextSibling tNodes sChild
+                        sGuard <- sGuard + 1
+                    srcCntOut.[0] <- sc
+            FD_OK
+
+    /// Read and parse a `.fidproj` manifest file once via `Fidelity.Data.Toml`.
+    /// Returns `HOST_PARSE_OK` (0), `HOST_PARSE_IO_ERR` (1), or `HOST_PARSE_TOML_ERR` (2).
+    let hostParseFidprojManifest
+        (fidprojPath: string) (outMeta: string array) (defaultVer: string) (wordSizeOut: int array)
+        (depKeys: string array) (depKinds: int array) (depVal1: string array) (depVal2: string array) (depStart: int) (depCntOut: int array)
+        (srcPathsOut: string array) (srcStart: int) (srcCntOut: int array)
+        (preserveCase: bool) (onlyFidprojDeps: bool) (joinSources: bool) (onlyClefFs: bool) (dedupSrcs: bool) : int =
+        require (outMeta.Length >= 3 && depCntOut.Length >= 1 && srcCntOut.Length >= 1 && depStart >= 0 && srcStart >= 0)
+        let normProj = if preserveCase then hostNormalizePathPreserve fidprojPath else normalizePath fidprojPath
+        outMeta.[0] <- hostStemNoExt (basenameOfPath normProj)
+        outMeta.[1] <- defaultVer
+        outMeta.[2] <- "executable"
+        depCntOut.[0] <- 0
+        srcCntOut.[0] <- 0
+        if wordSizeOut.Length >= 1 then wordSizeOut.[0] <- 0
+        let pSt : int array = Array.zeroCreate 64
+        let proj = readFileBytes normProj pSt
+        if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then HOST_PARSE_IO_ERR
+        else
+            let projLen = pSt.[(stSlotIdx StateSlot.SrcLen)]
+            if hostParseFidprojBytes normProj proj projLen outMeta defaultVer wordSizeOut depKeys depKinds depVal1 depVal2 depStart depCntOut srcPathsOut srcStart srcCntOut preserveCase onlyFidprojDeps joinSources onlyClefFs dedupSrcs = FD_OK then
+                HOST_PARSE_OK
+            else
+                HOST_PARSE_TOML_ERR
+
+    let hostReadPackageMetaWithDefaultVer (projPath: string) (outMeta: string array) (defaultVer: string) : bool =
+        require (outMeta.Length >= 3)
+        outMeta.[0] <- hostStemNoExt (basenameOfPath projPath)
+        outMeta.[1] <- defaultVer
+        outMeta.[2] <- "executable"
+        let pSt : int array = Array.zeroCreate 64
+        let proj = readFileBytes projPath pSt
+        if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || pSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then false
+        else
+            let emptyS : string array = Array.zeroCreate 0
+            let emptyI : int array = Array.zeroCreate 0
+            let dc : int array = Array.zeroCreate 1
+            let sc : int array = Array.zeroCreate 1
+            let err = hostParseFidprojBytes projPath proj pSt.[(stSlotIdx StateSlot.SrcLen)] outMeta defaultVer emptyI emptyS emptyI emptyS emptyS 0 dc emptyS 0 sc false false false false false
+            err = FD_OK
+
+    let hostReadPackageMeta (projPath: string) (outMeta: string array) : bool =
+        require (outMeta.Length >= 3)
+        hostReadPackageMetaWithDefaultVer projPath outMeta "0.1.0"
+
+    // =========================================================================
+    // 4. Iterative Post-Order Topological `.fidproj` DAG Loader
+    // =========================================================================
+
+    let hostDagStateCreate () : HostDagState =
+        ensure fun d -> d.Counts.Length >= 8 && d.FrameProj.Length >= HOST_DAG_MAX_PROJS && d.DepKeys.Length >= HOST_DAG_MAX_DEPS && d.FilePool.Length >= HOST_DAG_MAX_SRCS
+        { FrameProj   = Array.zeroCreate HOST_DAG_MAX_PROJS
+          FrameBase   = Array.zeroCreate HOST_DAG_MAX_PROJS
+          FrameVisIdx = Array.zeroCreate HOST_DAG_MAX_PROJS
+          FrameDepOff = Array.zeroCreate HOST_DAG_MAX_PROJS
+          FrameDepCur = Array.zeroCreate HOST_DAG_MAX_PROJS
+          FrameDepEnd = Array.zeroCreate HOST_DAG_MAX_PROJS
+          FrameSrcOff = Array.zeroCreate HOST_DAG_MAX_PROJS
+          FrameSrcCnt = Array.zeroCreate HOST_DAG_MAX_PROJS
+          DepKeys     = Array.zeroCreate HOST_DAG_MAX_DEPS
+          DepKinds    = Array.zeroCreate HOST_DAG_MAX_DEPS
+          DepVal1     = Array.zeroCreate HOST_DAG_MAX_DEPS
+          DepVal2     = Array.zeroCreate HOST_DAG_MAX_DEPS
+          FilePool    = Array.zeroCreate HOST_DAG_MAX_SRCS
+          Counts      = Array.zeroCreate 8 }
+
+    let hostDagPush
+        (projPathRaw: string) (visPaths: string array) (visState: int array) (meta: int array) (st: int array)
+        (strictMode: bool) (preserveCase: bool) (onlyFidprojDeps: bool) (onlyClefFs: bool) (dag: HostDagState) : unit =
+        require (meta.Length >= 2 && dag.Counts.Length >= 8)
+        let normProj = if preserveCase then hostNormalizePathPreserve projPathRaw else normalizePath projPathRaw
+        let existIdx =
+            if preserveCase then hostFindNormKeyIdx visPaths meta.[0] (hostNormKey normProj)
+            else findPathIdx visPaths meta.[0] normProj
+        if existIdx >= 0 then
+            if strictMode && existIdx < visState.Length && visState.[existIdx] = 1 then
+                Console.ewriteln (String.concat2 "CCS8600 [ProjectDependencyCycle]: cyclic .fidproj dependency detected: " normProj)
+                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+        elif meta.[0] < visPaths.Length && meta.[0] < visState.Length then
+            let vIdx = meta.[0]
+            visPaths.[vIdx] <- normProj
+            visState.[vIdx] <- 1
+            meta.[0] <- vIdx + 1
+            let tmpMeta : string array = Array.zeroCreate 3
+            let wsOut : int array = Array.zeroCreate 1
+            let depCntOut : int array = Array.zeroCreate 1
+            let srcCntOut : int array = Array.zeroCreate 1
+            let rawDepOff = dag.Counts.[3]
+            let rawSrcOff = dag.Counts.[4]
+            let depOff = if rawDepOff >= 0 then rawDepOff else 0
+            let srcOff = if rawSrcOff >= 0 then rawSrcOff else 0
+            if depOff >= dag.DepKeys.Length || srcOff >= dag.FilePool.Length then
                 if strictMode then
-                    Console.ewriteln (String.concat2 "clef: failed to read .fidproj: " normProj)
-                    st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
-                visState.[vIdx] <- 2
-            elif parseRc <> HOST_PARSE_OK then
-                if strictMode then
-                    Console.ewriteln (String.concat2 "CCS8601 [ManifestParseError]: invalid .fidproj TOML manifest: " normProj)
+                    Console.ewriteln (String.concat2 "clef: .fidproj DAG pool capacity exceeded at: " normProj)
                     st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 visState.[vIdx] <- 2
             else
-                if strictMode && wsOut.[0] > 0 && st.[(stSlotIdx StateSlot.WordSize)] = 0 then
-                    st.[(stSlotIdx StateSlot.WordSize)] <- wsOut.[0]
-                dag.Counts.[3] <- depOff + depCntOut.[0]
-                dag.Counts.[4] <- srcOff + srcCntOut.[0]
-                let sp = dag.Counts.[2]
-                if sp < dag.FrameProj.Length then
-                    dag.FrameProj.[sp] <- normProj
-                    dag.FrameBase.[sp] <- dirOfPath normProj
-                    dag.FrameVisIdx.[sp] <- vIdx
-                    dag.FrameDepOff.[sp] <- depOff
-                    dag.FrameDepCur.[sp] <- 0
-                    dag.FrameDepEnd.[sp] <- depCntOut.[0]
-                    dag.FrameSrcOff.[sp] <- srcOff
-                    dag.FrameSrcCnt.[sp] <- srcCntOut.[0]
-                    dag.Counts.[2] <- sp + 1
-                else
+                let parseRc =
+                    hostParseFidprojManifest normProj tmpMeta "0.1.0" wsOut
+                        dag.DepKeys dag.DepKinds dag.DepVal1 dag.DepVal2 depOff depCntOut
+                        dag.FilePool srcOff srcCntOut
+                        preserveCase onlyFidprojDeps true onlyClefFs false
+                if parseRc = HOST_PARSE_IO_ERR then
                     if strictMode then
-                        Console.ewriteln (String.concat2 "clef: .fidproj DAG depth exceeded limit at: " normProj)
+                        Console.ewriteln (String.concat2 "clef: failed to read .fidproj: " normProj)
                         st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                     visState.[vIdx] <- 2
-    elif strictMode then
-        Console.ewriteln (String.concat2 "clef: .fidproj DAG project count exceeded limit at: " normProj)
-        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+                elif parseRc <> HOST_PARSE_OK then
+                    if strictMode then
+                        Console.ewriteln (String.concat2 "CCS8601 [ManifestParseError]: invalid .fidproj TOML manifest: " normProj)
+                        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+                    visState.[vIdx] <- 2
+                else
+                    if strictMode && wsOut.[0] > 0 && st.[(stSlotIdx StateSlot.WordSize)] = 0 then
+                        st.[(stSlotIdx StateSlot.WordSize)] <- wsOut.[0]
+                    dag.Counts.[3] <- depOff + depCntOut.[0]
+                    dag.Counts.[4] <- srcOff + srcCntOut.[0]
+                    let sp = dag.Counts.[2]
+                    if sp < dag.FrameProj.Length then
+                        dag.FrameProj.[sp] <- normProj
+                        dag.FrameBase.[sp] <- dirOfPath normProj
+                        dag.FrameVisIdx.[sp] <- vIdx
+                        dag.FrameDepOff.[sp] <- depOff
+                        dag.FrameDepCur.[sp] <- 0
+                        dag.FrameDepEnd.[sp] <- depCntOut.[0]
+                        dag.FrameSrcOff.[sp] <- srcOff
+                        dag.FrameSrcCnt.[sp] <- srcCntOut.[0]
+                        dag.Counts.[2] <- sp + 1
+                    else
+                        if strictMode then
+                            Console.ewriteln (String.concat2 "clef: .fidproj DAG depth exceeded limit at: " normProj)
+                            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+                        visState.[vIdx] <- 2
+        elif strictMode then
+            Console.ewriteln (String.concat2 "clef: .fidproj DAG project count exceeded limit at: " normProj)
+            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
 
-let hostDagStep
-    (visPaths: string array) (visState: int array) (srcPaths: string array) (meta: int array) (st: int array)
-    (strictMode: bool) (preserveCase: bool) (onlyFidprojDeps: bool) (onlyClefFs: bool) (allowExtended: bool) (dag: HostDagState) : int =
-    require (meta.Length >= 2 && dag.Counts.Length >= 8)
-    let mutable retDep = -1
-    let mutable keep = true
-    while keep && dag.Counts.[2] > 0 && (not strictMode || st.[(stSlotIdx StateSlot.ErrCnt)] = 0) do
-        let f = dag.Counts.[2] - 1
-        let cur = dag.FrameDepCur.[f]
-        let depCnt = dag.FrameDepEnd.[f]
-        if cur < depCnt then
-            let di = dag.FrameDepOff.[f] + cur
-            dag.FrameDepCur.[f] <- cur + 1
-            let dk = dag.DepKinds.[di]
-            if dk = HOST_DEP_PATH then
-                let depFull = dag.DepVal1.[di]
-                if depFull.Length > 0 then
-                    hostDagPush depFull visPaths visState meta st strictMode preserveCase onlyFidprojDeps onlyClefFs dag
-            elif allowExtended then
-                dag.Counts.[5] <- di
-                dag.Counts.[6] <- f
-                retDep <- di
-                keep <- false
-        else
-            let sOff = dag.FrameSrcOff.[f]
-            let sCnt = dag.FrameSrcCnt.[f]
-            let mutable si = 0
-            while si < sCnt do
-                let fullSrc = dag.FilePool.[sOff + si]
-                let dup =
-                    if preserveCase then hostFindNormKeyIdx srcPaths meta.[1] (hostNormKey fullSrc) >= 0
-                    else findPathIdx srcPaths meta.[1] fullSrc >= 0
-                if not dup && meta.[1] < srcPaths.Length then
-                    srcPaths.[meta.[1]] <- fullSrc
-                    meta.[1] <- meta.[1] + 1
-                si <- si + 1
-            let vIdx = dag.FrameVisIdx.[f]
-            if vIdx >= 0 && vIdx < visState.Length then
-                visState.[vIdx] <- 2
-            dag.Counts.[2] <- f
-    retDep
+    let hostDagStep
+        (visPaths: string array) (visState: int array) (srcPaths: string array) (meta: int array) (st: int array)
+        (strictMode: bool) (preserveCase: bool) (onlyFidprojDeps: bool) (onlyClefFs: bool) (allowExtended: bool) (dag: HostDagState) : int =
+        require (meta.Length >= 2 && dag.Counts.Length >= 8)
+        let mutable retDep = -1
+        let mutable keep = true
+        while keep && dag.Counts.[2] > 0 && (not strictMode || st.[(stSlotIdx StateSlot.ErrCnt)] = 0) do
+            let f = dag.Counts.[2] - 1
+            let cur = dag.FrameDepCur.[f]
+            let depCnt = dag.FrameDepEnd.[f]
+            if cur < depCnt then
+                let di = dag.FrameDepOff.[f] + cur
+                dag.FrameDepCur.[f] <- cur + 1
+                let dk = dag.DepKinds.[di]
+                if dk = HOST_DEP_PATH then
+                    let depFull = dag.DepVal1.[di]
+                    if depFull.Length > 0 then
+                        hostDagPush depFull visPaths visState meta st strictMode preserveCase onlyFidprojDeps onlyClefFs dag
+                elif allowExtended then
+                    dag.Counts.[5] <- di
+                    dag.Counts.[6] <- f
+                    retDep <- di
+                    keep <- false
+            else
+                let sOff = dag.FrameSrcOff.[f]
+                let sCnt = dag.FrameSrcCnt.[f]
+                let mutable si = 0
+                while si < sCnt do
+                    let fullSrc = dag.FilePool.[sOff + si]
+                    let dup =
+                        if preserveCase then hostFindNormKeyIdx srcPaths meta.[1] (hostNormKey fullSrc) >= 0
+                        else findPathIdx srcPaths meta.[1] fullSrc >= 0
+                    if not dup && meta.[1] < srcPaths.Length then
+                        srcPaths.[meta.[1]] <- fullSrc
+                        meta.[1] <- meta.[1] + 1
+                    si <- si + 1
+                let vIdx = dag.FrameVisIdx.[f]
+                if vIdx >= 0 && vIdx < visState.Length then
+                    visState.[vIdx] <- 2
+                dag.Counts.[2] <- f
+        retDep
 
-let collectFidprojDag
-    (projPathRaw: string) (visPaths: string array) (visState: int array) (srcPaths: string array) (meta: int array) (st: int array)
-    (strictMode: bool) (preserveCase: bool) (onlyFidprojDeps: bool) (onlyClefFs: bool) : unit =
-    require (meta.Length >= 2)
-    let dag = hostDagStateCreate ()
-    hostDagPush projPathRaw visPaths visState meta st strictMode preserveCase onlyFidprojDeps onlyClefFs dag
-    let _ = hostDagStep visPaths visState srcPaths meta st strictMode preserveCase onlyFidprojDeps onlyClefFs false dag
-    ()
+    let collectFidprojDag
+        (projPathRaw: string) (visPaths: string array) (visState: int array) (srcPaths: string array) (meta: int array) (st: int array)
+        (strictMode: bool) (preserveCase: bool) (onlyFidprojDeps: bool) (onlyClefFs: bool) : unit =
+        require (meta.Length >= 2)
+        let dag = hostDagStateCreate ()
+        hostDagPush projPathRaw visPaths visState meta st strictMode preserveCase onlyFidprojDeps onlyClefFs dag
+        let _ = hostDagStep visPaths visState srcPaths meta st strictMode preserveCase onlyFidprojDeps onlyClefFs false dag
+        ()

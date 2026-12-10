@@ -2,10 +2,12 @@ module Composer.Core.WorkspaceRegistry
 open Clef.Arena.SyntaxKinds
 open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader
+open FidprojHost
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Toml
 open Fidelity.Data.Json
 open ClefPak.Core.Sha256
+open Sha256Impl
 open ClefPak.Core.SemVer
 open ClefPak.Core.Archive
 open ClefPak.Core.Admission
