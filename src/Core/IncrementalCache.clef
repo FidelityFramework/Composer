@@ -222,7 +222,7 @@ let saveFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCac
             w <- w + obsCnt
         i <- 0
         while i < ctsCnt do
-            words.[w] <- (fnCacheCts.Packed.[i].Idx &&& 0xFFFFFFFF) ||| (fnCacheCts.RelCl.[i].Idx <<< 32); w <- w + 1
+            words.[w] <- ((phgCtPackI32 fnCacheCts.Packed.[i]) &&& 0xFFFFFFFF) ||| (fnCacheCts.RelCl.[i].Idx <<< 32); w <- w + 1
             words.[w] <- fnCacheCts.RelPr.[i].Idx; w <- w + 1
             i <- i + 1
         let condTot = fnCnt * COND_CACHE_STRIDE
@@ -299,7 +299,7 @@ let loadFnProofCacheMerge (path: string) (compilerHash: int) (useSmtFlag: int) (
                             while i < ctsCnt do
                                 let c0 = words.[w]; w <- w + 1
                                 let c1 = words.[w]; w <- w + 1
-                                fnCacheCts.Packed.[i] <- nodeIndex ((c0 <<< 32) >>> 32)
+                                fnCacheCts.Packed.[i] <- phgCtUnpackI32 ((c0 <<< 32) >>> 32)
                                 fnCacheCts.RelCl.[i] <- nodeIndex (c0 >>> 32)
                                 fnCacheCts.RelPr.[i] <- nodeIndex c1
                                 i <- i + 1
@@ -376,7 +376,7 @@ let loadFnProofCacheMerge (path: string) (compilerHash: int) (useSmtFlag: int) (
                                             let cw = ctsBase + (sCtsStart + ci) * 2
                                             let c0 = words.[cw]
                                             let c1 = words.[cw + 1]
-                                            fnCacheCts.Packed.[dstCts] <- nodeIndex ((c0 <<< 32) >>> 32)
+                                            fnCacheCts.Packed.[dstCts] <- phgCtUnpackI32 ((c0 <<< 32) >>> 32)
                                             fnCacheCts.RelCl.[dstCts] <- nodeIndex (c0 >>> 32)
                                             fnCacheCts.RelPr.[dstCts] <- nodeIndex c1
                                             dstCts <- dstCts + 1
