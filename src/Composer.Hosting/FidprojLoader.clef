@@ -91,6 +91,8 @@ module FidprojHost : signature
         require (meta.Length >= 2 && dag.Counts.Length >= 8)
     val collectFidprojDag (projPathRaw: string) (visPaths: string array) (visState: int array) (srcPaths: string array) (meta: int array) (st: int array) (strictMode: bool) (preserveCase: bool) (onlyFidprojDeps: bool) (onlyClefFs: bool) : unit
         require (meta.Length >= 2)
+    val hostResolveClefCoreDir () : string
+    val hostIsClefCorePath (rawPath: string) : bool
 end =
     let isAbsPath (p: string) : bool =
         let n = p.Length
@@ -905,3 +907,43 @@ end =
         hostDagPush projPathRaw visPaths visState meta st strictMode preserveCase onlyFidprojDeps onlyClefFs dag
         let _ = hostDagStep visPaths visState srcPaths meta st strictMode preserveCase onlyFidprojDeps onlyClefFs false dag
         ()
+
+    let hostDirHasClefCore (dirRaw: string) : bool =
+        if dirRaw.Length = 0 then false
+        else
+            let d = hostStripTrailingSep (hostNormalizePathPreserve dirRaw)
+            hostFileExists (hostJoinPathPreserve d "Clef.Core.fidproj")
+
+    let hostResolveClefCoreDir () : string =
+        let envDir = hostTrimStr (hostReadEnvVar "CLEF_CORE_DIR")
+        if envDir.Length > 0 && hostDirHasClefCore envDir then
+            hostStripTrailingSep (hostNormalizePathPreserve envDir)
+        else
+            let exePath = readArgv0 ()
+            let exeDir = hostDirOfFile (hostNormalizePathPreserve exePath)
+            let parent1 = hostParentDir exeDir
+            let cand1 = hostJoinPathPreserve parent1 "core"
+            if hostDirHasClefCore cand1 then cand1
+            else
+                let cand2 = hostJoinPathPreserve exeDir "core"
+                if hostDirHasClefCore cand2 then cand2
+                else
+                    let parent2 = hostParentDir parent1
+                    let cand3 = hostJoinPathPreserve parent2 "clef/src/Clef.Core"
+                    if hostDirHasClefCore cand3 then cand3
+                    elif hostDirHasClefCore "clef/src/Clef.Core" then "clef/src/Clef.Core"
+                    else ""
+
+    let hostIsClefCorePath (rawPath: string) : bool =
+        if rawPath.Length = 0 then false
+        else
+            let key = hostNormKey rawPath
+            if strEndsWith key "/clef.core.fidproj" || key = "clef.core.fidproj" then true
+            elif strEndsWith key ".clef" && strContains key "/clef.core/" then true
+            elif strEndsWith key ".clef" then
+                let coreDir = hostResolveClefCoreDir ()
+                if coreDir.Length = 0 then false
+                else
+                    let corePrefix = String.concat2 (hostNormKey coreDir) "/"
+                    strStartsWith key corePrefix
+            else false

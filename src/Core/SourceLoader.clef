@@ -155,17 +155,37 @@ let maybePrependSoaStdlib (buf: int array) (filePaths: string array) (fileSpans:
     let curFiles = st.[(stSlotIdx StateSlot.FileCnt)]
     if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || curLen <= 0 || curLen > buf.Length then buf
     elif (bufContainsAsciiLit buf curLen "View.sameLength" || bufContainsAsciiLit buf curLen "View.disjointAll" || bufContainsAsciiLit buf curLen "StructOfArrays.") && not (bufContainsAsciiLit buf curLen "module StructOfArrays =") then
-        let pre = rfc0007SoaStdlibPrelude ()
-        let preLen = pre.Length
-        let outBuf : int array = Array.zeroCreate (preLen + curLen + 4)
-        let mutable pi = 0
-        while pi < preLen do
-            invariant (0 <= pi && pi <= preLen)
-            decreases (preLen - pi)
-            outBuf.[pi] <- int pre.[pi]
-            pi <- pi + 1
-        outBuf.[preLen] <- 10
-        let shift = preLen + 1
+        let coreDir = hostResolveClefCoreDir ()
+        let soaDiskPath = if coreDir.Length > 0 then hostJoinPathPreserve coreDir "StructOfArrays.clef" else ""
+        let mutable diskBytes : int array = Array.zeroCreate 0
+        let mutable preLen = 0
+        let mutable useDisk = false
+        let mutable srcLabel = "<std:StructOfArrays.clef>"
+        if soaDiskPath.Length > 0 && hostFileExists soaDiskPath then
+            let dSt : int array = Array.zeroCreate 64
+            let loaded = readFileBytes soaDiskPath dSt
+            if dSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && dSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then
+                stripBomAndShebang loaded dSt.[(stSlotIdx StateSlot.SrcLen)]
+                diskBytes <- loaded
+                preLen <- dSt.[(stSlotIdx StateSlot.SrcLen)]
+                useDisk <- true
+                srcLabel <- soaDiskPath
+        let pre = if useDisk then "" else rfc0007SoaStdlibPrelude ()
+        let effPreLen = if useDisk && preLen > 0 then preLen else pre.Length
+        let outBuf : int array = Array.zeroCreate (effPreLen + curLen + 4)
+        if useDisk && effPreLen <= diskBytes.Length then
+            Array.blit diskBytes 0 outBuf 0 effPreLen
+        else
+            let copyLim = if effPreLen < pre.Length then effPreLen else pre.Length
+            if copyLim > 0 then
+                let mutable pi = 0
+                while pi < copyLim do
+                    invariant (0 <= pi && pi <= copyLim)
+                    decreases (copyLim - pi)
+                    outBuf.[pi] <- int pre.[pi]
+                    pi <- pi + 1
+        outBuf.[effPreLen] <- 10
+        let shift = effPreLen + 1
         Array.blit buf 0 outBuf shift curLen
         let fc = if curFiles > 0 && curFiles < filePaths.Length then curFiles else 0
         let mutable fi = fc - 1
@@ -178,9 +198,9 @@ let maybePrependSoaStdlib (buf: int array) (filePaths: string array) (fileSpans:
                 fileSpans.End.[fi + 1] <- sourceOffset (fileSpans.End.[fi].Pos + shift)
             fi <- fi - 1
         if filePaths.Length > 0 && fileSpans.Start.Length > 0 then
-            filePaths.[0] <- "<std:StructOfArrays.clef>"
+            filePaths.[0] <- srcLabel
             fileSpans.Start.[0] <- { Pos = 0 }
-            fileSpans.End.[0] <- sourceOffset preLen
+            fileSpans.End.[0] <- sourceOffset effPreLen
         st.[(stSlotIdx StateSlot.SrcLen)] <- shift + curLen
         st.[(stSlotIdx StateSlot.FileCnt)] <- if fc > 0 then fc + 1 else 1
         outBuf
