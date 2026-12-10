@@ -1,11 +1,11 @@
-module ClefCompiler.ClefPakCli
+module Composer.ClefPakCli
 
-open ClefCompiler.Core
-open ClefCompiler.Dossier
+open Clef.Arena.Core
+open Clef.Compiler.Service.Dossier
 open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader
-open ClefCompiler.Pipeline
-open ClefCompiler.Workspace
+open Composer.Pipeline
+open Composer.Workspace
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Toml
 open Fidelity.Data.Json

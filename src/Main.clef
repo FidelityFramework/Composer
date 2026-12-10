@@ -1,358 +1,67 @@
-module ClefCompiler.Main
-open ClefCompiler.Core
-open ClefCompiler.Lexer
-open ClefCompiler.Parser
-open ClefCompiler.TypeChecker
-open ClefCompiler.PhgStore
-open ClefCompiler.PhgBuilder
-open ClefCompiler.ContractChecker
-open ClefCompiler.Analysis
-open ClefCompiler.Diagnostics
-open ClefCompiler.Dossier
-open ClefCompiler.SourceDocs
-open ClefCompiler.MlirEmitter
+module Composer.Main
+open Fidelity.PHG.PhgIrContract
+open Fidelity.PHG.PhgStore
+open Clef.Arena.Core
+open Clef.Arena.Lexer
+open Clef.Arena.Parser
+open Clef.Compiler.Service.TypeChecker
+open Clef.Compiler.Service.PhgBuilder
+open Clef.Compiler.Service.ContractChecker
+open Clef.Compiler.Service.Analysis
+open Clef.Compiler.Service.Diagnostics
+open Clef.Compiler.Service.Dossier
+open Clef.Compiler.Service.SourceDocs
+open Alex.MlirEmitter
 open Composer.BackEnd.JSIR
 open Composer.BackEnd.GPU
 open Composer.BackEnd.CIRCT
 open Composer.BackEnd.AIE
 open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader
-open ClefCompiler.Pipeline
-open ClefCompiler.Workspace
-open ClefCompiler.Tools
-open ClefCompiler.ClefPakCli
-open ClefCompiler.FidprojWorkspace
-open ClefCompiler.Lsp
+open Composer.Pipeline
+open Composer.Workspace
+open Composer.Tools
+open Composer.ClefPakCli
+open Clef.LSP.FidprojWorkspace
+open Clef.LSP.Lsp
+open Clef.Interactive.ReplSession
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Toml
 
 // =========================================================================
-// 15. Pure-Clef REPL & Script Runner (`clef repl` / `clef x` / `clefx`)
+// 15. Thin Composer Backend Bridge for `Clef.Interactive.ReplSession`
 // =========================================================================
 
-type CompileTarget =
-    | Invalid = -1
-    | Cpu = 0
-    | Jsir = 1
-    | Gpu = 2
-    | Fpga = 3
-    | Npu = 4
-    | Mcu = 5
-
-type ReplInputKind =
-    | Expr = 0
-    | Decl = 1
-    | LetVal = 2
-
-type ColorMode =
-    | Auto = 0
-    | Always = 1
-    | Never = 2
-
-let parseTargetName (t: string) : CompileTarget =
-    if t = "cpu" then CompileTarget.Cpu
-    elif t = "jsir" then CompileTarget.Jsir
-    elif t = "gpu" then CompileTarget.Gpu
-    elif t = "fpga" then CompileTarget.Fpga
-    elif t = "npu" then CompileTarget.Npu
-    elif t = "mcu" then CompileTarget.Mcu
-    else CompileTarget.Invalid
-
-let targetDisplayName (t: CompileTarget) : string =
-    match t with
-    | CompileTarget.Cpu -> "cpu"
-    | CompileTarget.Jsir -> "jsir"
-    | CompileTarget.Gpu -> "gpu"
-    | CompileTarget.Fpga -> "fpga"
-    | CompileTarget.Npu -> "npu"
-    | CompileTarget.Mcu -> "mcu"
-    | _ -> "cpu"
-
-let makeEscStr () : string =
-    let a : int array = Array.zeroCreate 1
-    a.[0] <- 27
-    String.fromBytes a
-
-let trimLineBytes (buf: int array) (len: int) : string =
-    let mutable s = 0
-    while s < len && (buf.[s] = 32 || buf.[s] = 9 || buf.[s] = 13 || buf.[s] = 10) do
-        s <- s + 1
-    let mutable e = len
-    while e > s && (buf.[e - 1] = 32 || buf.[e - 1] = 9 || buf.[e - 1] = 13 || buf.[e - 1] = 10) do
-        e <- e - 1
-    sliceStr buf s (e - s)
-
-let classifyReplInput (line: string) : ReplInputKind =
-    if strStartsWith line "type " || strStartsWith line "module " || strStartsWith line "open " || strStartsWith line "require " || strStartsWith line "prove " then
-        ReplInputKind.Decl
-    elif strStartsWith line "let " then
-        if strContains line " in " then
-            ReplInputKind.Expr
-        else
-            // Check if there are parameter tokens between `let [rec] <name>` and `=`
-            let bs = String.toBytes line
-            let n = bs.Length
-            let mutable i = 4
-            let mutable toksBeforeEq = 0
-            let mutable hitEq = false
-            while i < n && not hitEq do
-                while i < n && (bs.[i] = 32 || bs.[i] = 9) do i <- i + 1
-                if i < n then
-                    if bs.[i] = 61 then
-                        hitEq <- true
-                    elif bs.[i] = 58 then
-                        while i < n && bs.[i] <> 61 do i <- i + 1
-                        hitEq <- true
-                    elif bs.[i] = 40 then
-                        let mutable d = 1
-                        i <- i + 1
-                        while i < n && d > 0 do
-                            if bs.[i] = 40 then d <- d + 1
-                            elif bs.[i] = 41 then d <- d - 1
-                            i <- i + 1
-                        toksBeforeEq <- toksBeforeEq + 1
-                    else
-                        let ts = i
-                        while i < n && bs.[i] <> 32 && bs.[i] <> 9 && bs.[i] <> 61 && bs.[i] <> 58 && bs.[i] <> 40 do
-                            i <- i + 1
-                        if not (bytesEqLit bs ts (i - ts) "rec") && not (bytesEqLit bs ts (i - ts) "mutable") then
-                            toksBeforeEq <- toksBeforeEq + 1
-            if toksBeforeEq >= 2 then ReplInputKind.Decl else ReplInputKind.LetVal
-    else
-        ReplInputKind.Expr
-
-let findReplItType (src: int array) (tok: TokenSoA) (ast: AstSoA) (st: int array) : int =
-    let cnt = st.[(stSlotIdx StateSlot.AstCnt)]
-    let mutable found = (int PrimType.Int)
-    let mutable i = 0
-    while i < cnt do
-        let o = i
-        if (int ast.Kind.[o]) = (int NodeKind.Let) then
-            let nt = ast.F1.[o].Idx
-            if nt >= 0 && tokEqLit src tok nt "__repl_it" then
-                found <- ast.F5.[o]
-        i <- i + 1
-    found
-
-let replRenderProbeError (label: string) (src: int array) (srcLen: int) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (useColor: bool) : unit =
-    let fPaths : string array = Array.zeroCreate 1
-    let fSpans = fileSpanSoaCreate 1
-    fPaths.[0] <- label
-    fSpans.Start.[0] <- { Pos = 0 }
-    fSpans.End.[0] <- sourceOffset srcLen
-    let stats : int array = Array.zeroCreate 28
-    let diags = diagTableSoaCreate 64
-    let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 64
-    if dCnt > 0 then
-        diagRenderCli src sym st fPaths fSpans 1 diags dCnt stats false useColor
-
-let replPrintAnalysis (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) : unit =
-    if defsLen = 0 then
-        Console.writeln "(no definitions in session)"
-    else
-        let probe : int array = Array.zeroCreate (defsLen + 128)
-        let ppos : int array = Array.zeroCreate 1
-        bufEmitStr probe ppos "module ClefRepl.Analysis\n"
-        bufEmitSlice probe ppos defsBuf 0 defsLen
-        let st : int array = Array.zeroCreate 64
-        st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
-        st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
-        lexAll probe tok st
-        parseFile probe tok ast ex stk st
-        checkFile probe tok ast ex sym strBuf st
-        let phgHdr : int array = Array.zeroCreate 32
-        let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
-        let phgNodes = phgNodesSoaCreate (phgN + 2)
-        let phgEdges = phgEdgesSoaCreate (phgN * 2 + 32)
-        let phgObs = phgObsSoaCreate (if phgN > 256 then phgN else 256)
-        let phgCts = phgCtsSoaCreate (if phgN > 256 then phgN else 256)
-        if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-            buildPhgFromAst probe tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-            checkContracts probe tok ast ex sym st phgHdr phgObs phgCts
-            runNtuAnalysis probe tok ast ex sym st phgHdr phgNodes
-        let stats : int array = Array.zeroCreate 28
-        diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
-        let abuf : int array = Array.zeroCreate 512
-        let apos : int array = Array.zeroCreate 1
-        diagFormatAnalysisSummary stats abuf apos
-        Console.writeln (bufToString abuf apos.[0])
-
 let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen: int) (exprStr: string) (target: CompileTarget) (emitIr: bool) (checkOnly: bool) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (out: int array) : int =
-    // Step 1: Probe expression type via pure-Clef compiler
-    let probe : int array = Array.zeroCreate (defsLen + valLen + exprStr.Length + 512)
-    let ppos : int array = Array.zeroCreate 1
-    bufEmitStr probe ppos "module ClefRepl.Eval\n"
-    bufEmitSlice probe ppos defsBuf 0 defsLen
-    bufEmitStr probe ppos "\n[<EntryPoint>]\nlet main (_: string array) : int =\n"
-    bufEmitSlice probe ppos valBuf 0 valLen
-    bufEmitStr probe ppos "    let __repl_it = ("
-    bufEmitStr probe ppos exprStr
-    bufEmitStr probe ppos ")\n    0\n"
-    let st : int array = Array.zeroCreate 64
-    st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
-    st.[(stSlotIdx StateSlot.SilentDiags)] <- 2
-    lexAll probe tok st
-    parseFile probe tok ast ex stk st
-    checkFile probe tok ast ex sym strBuf st
-    let phgHdr1 : int array = Array.zeroCreate 32
-    let phgN1 = st.[(stSlotIdx StateSlot.AstCnt)] + 1
-    let phgNodes1 = phgNodesSoaCreate (phgN1 + 2)
-    let phgEdges1 = phgEdgesSoaCreate (phgN1 * 2 + 32)
-    let phgObs1 = phgObsSoaCreate (if phgN1 > 256 then phgN1 else 256)
-    let phgCts1 = phgCtsSoaCreate (if phgN1 > 256 then phgN1 else 256)
-    if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-        buildPhgFromAst probe tok ast ex sym strBuf st phgHdr1 phgNodes1 phgEdges1 phgObs1 phgCts1
-        checkContracts probe tok ast ex sym st phgHdr1 phgObs1 phgCts1
-    if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || st.[(stSlotIdx StateSlot.ContractErr)] <> 0 then
-        replRenderProbeError "<repl>" probe ppos.[0] tok ast sym st phgHdr1 phgObs1 phgCts1 (c_isatty 2 <> 0)
-        1
+    let stProbe : int array = Array.zeroCreate 64
+    let metaOut : int array = Array.zeroCreate 2
+    let tyNameOut : string array = Array.zeroCreate 1
+    let probe = replEvalProbeExpr defsBuf defsLen valBuf valLen exprStr checkOnly tok ast ex stk sym strBuf stProbe metaOut tyNameOut
+    if metaOut.[0] <> 2 then
+        metaOut.[0]
+    elif target = CompileTarget.Gpu || target = CompileTarget.Fpga || target = CompileTarget.Npu then
+        match target with
+        | CompileTarget.Gpu -> emitGpuFile probe tok ast ex sym stProbe out
+        | CompileTarget.Fpga ->
+            let emptyPhg = phgNodesSoaCreate 1
+            emitFpgaFile probe tok ast ex sym stProbe emptyPhg out
+        | _ -> emitNpuFile probe sym stProbe out
+        writeStdoutBytes out stProbe.[(stSlotIdx StateSlot.OutLen)]
+        0
     else
-        let itTy = findReplItType probe tok ast st
-        let tbuf : int array = Array.zeroCreate 256
-        let tpos : int array = Array.zeroCreate 1
-        formatTypeToBuf itTy probe sym tbuf tpos
-        let tyName = bufToString tbuf tpos.[0]
-        if checkOnly then
-            Console.writeln (String.concat2 "val it : " tyName)
-            0
-        elif target = CompileTarget.Gpu || target = CompileTarget.Fpga || target = CompileTarget.Npu then
-            match target with
-            | CompileTarget.Gpu -> emitGpuFile probe tok ast ex sym st out
-            | CompileTarget.Fpga ->
-                let emptyPhg = phgNodesSoaCreate 1
-                emitFpgaFile probe tok ast ex sym st emptyPhg out
-            | _ -> emitNpuFile probe sym st out
-            writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
-            0
+        let st2 : int array = Array.zeroCreate 64
+        let statusOut : int array = Array.zeroCreate 1
+        let runSrc = replEvalPrepareRun defsBuf defsLen valBuf valLen exprStr metaOut.[1] tyNameOut.[0] target emitIr tok ast ex stk sym strBuf st2 out statusOut
+        if statusOut.[0] = 3 then
+            emitJsirFile true runSrc tok ast ex sym strBuf st2 out
+            replFinishJsir out st2.[(stSlotIdx StateSlot.OutLen)] emitIr "clef_repl_eval.mjs"
+        elif statusOut.[0] = 4 then
+            let exePath = getTempPrefix (if isWindowsHost () then "clef_repl_eval.exe" else "clef_repl_eval.elf")
+            let lrc = lowerAndLinkHostCpu out st2.[(stSlotIdx StateSlot.OutLen)] exePath (getTempPrefix "clef_repl_tmp")
+            if lrc <> 0 then 1
+            else replExecTempExe exePath
         else
-            // Step 2: Build runnable program printing `val it : <ty> = <val>`
-            let runSrc : int array = Array.zeroCreate (defsLen + valLen + exprStr.Length + 1024)
-            let rpos : int array = Array.zeroCreate 1
-            bufEmitStr runSrc rpos "module ClefRepl.Run\n"
-            bufEmitSlice runSrc rpos defsBuf 0 defsLen
-            bufEmitStr runSrc rpos "\n[<EntryPoint>]\nlet main (_: string array) : int =\n"
-            bufEmitSlice runSrc rpos valBuf 0 valLen
-            bufEmitStr runSrc rpos "    let __repl_it = ("
-            bufEmitStr runSrc rpos exprStr
-            bufEmitStr runSrc rpos ")\n"
-            match toPrimType (itTy) with
-            | PrimType.Int ->
-                bufEmitStr runSrc rpos "    Console.writeln (String.concat2 \"val it : int = \" (Format.int __repl_it))\n"
-            | PrimType.Bool ->
-                bufEmitStr runSrc rpos "    Console.writeln (if __repl_it then \"val it : bool = true\" else \"val it : bool = false\")\n"
-            | PrimType.Str ->
-                bufEmitStr runSrc rpos "    Console.writeln (String.concat2 \"val it : string = \\\"\" (String.concat2 __repl_it \"\\\"\"))\n"
-            | PrimType.Unit ->
-                bufEmitStr runSrc rpos "    Console.writeln \"val it : unit = ()\"\n"
-            | _ ->
-                bufEmitStr runSrc rpos "    Console.writeln \"val it : "
-                bufEmitStr runSrc rpos tyName
-                bufEmitStr runSrc rpos "\"\n"
-            bufEmitStr runSrc rpos "    0\n"
-            let st2 : int array = Array.zeroCreate 64
-            st2.[(stSlotIdx StateSlot.SrcLen)] <- rpos.[0]
-            lexAll runSrc tok st2
-            parseFile runSrc tok ast ex stk st2
-            checkFile runSrc tok ast ex sym strBuf st2
-            if st2.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
-                Console.ewriteln "clefx: internal wrap check error"
-                1
-            elif target = CompileTarget.Jsir then
-                let phgHdrJ : int array = Array.zeroCreate 32
-                let phgNJ = st2.[(stSlotIdx StateSlot.AstCnt)] + 1
-                let phgNodesJ = phgNodesSoaCreate (phgNJ + 2)
-                let phgEdgesJ = phgEdgesSoaCreate (phgNJ * 2 + 32)
-                let phgObsJ = phgObsSoaCreate (if phgNJ > 256 then phgNJ else 256)
-                let phgCtsJ = phgCtsSoaCreate (if phgNJ > 256 then phgNJ else 256)
-                buildPhgFromAst runSrc tok ast ex sym strBuf st2 phgHdrJ phgNodesJ phgEdgesJ phgObsJ phgCtsJ
-                checkContracts runSrc tok ast ex sym st2 phgHdrJ phgObsJ phgCtsJ
-                emitJsirFile true runSrc tok ast ex sym strBuf st2 out
-                if emitIr then
-                    writeStdoutBytes out st2.[(stSlotIdx StateSlot.OutLen)]
-                    0
-                else
-                    let jsPath = getTempPrefix "clef_repl_eval.mjs"
-                    if writeFileBytes jsPath out st2.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1
-                    else
-                        let nArgs : string array = Array.zeroCreate 2
-                        let nodeExe = if isWindowsHost () then findWinTool "node.exe" "" else "node"
-                        nArgs.[0] <- nodeExe
-                        nArgs.[1] <- "--input-type=module"
-                        let mutable rc = runExec nodeExe nArgs jsPath "" false
-                        if rc = 127 && not (isWindowsHost ()) then
-                            nArgs.[0] <- "node.exe"
-                            rc <- runExec "node.exe" nArgs jsPath "" false
-                        let _ = c_unlink jsPath
-                        if rc = 0 then 0 else 1
-            elif target = CompileTarget.Mcu then
-                let phgHdr2 : int array = Array.zeroCreate 32
-                let phgN2 = st2.[(stSlotIdx StateSlot.AstCnt)] + 1
-                let phgNodes2 = phgNodesSoaCreate (phgN2 + 2)
-                let phgEdges2 = phgEdgesSoaCreate (phgN2 * 2 + 32)
-                let phgObs2 = phgObsSoaCreate (if phgN2 > 256 then phgN2 else 256)
-                let phgCts2 = phgCtsSoaCreate (if phgN2 > 256 then phgN2 else 256)
-                buildPhgFromAst runSrc tok ast ex sym strBuf st2 phgHdr2 phgNodes2 phgEdges2 phgObs2 phgCts2
-                checkContracts runSrc tok ast ex sym st2 phgHdr2 phgObs2 phgCts2
-                runNtuAnalysis runSrc tok ast ex sym st2 phgHdr2 phgNodes2
-                emitFile runSrc tok ast ex stk sym strBuf st2 phgNodes2 out
-                writeStdoutBytes out st2.[(stSlotIdx StateSlot.OutLen)]
-                0
-            else
-                let phgHdr2 : int array = Array.zeroCreate 32
-                let phgN2 = st2.[(stSlotIdx StateSlot.AstCnt)] + 1
-                let phgNodes2 = phgNodesSoaCreate (phgN2 + 2)
-                let phgEdges2 = phgEdgesSoaCreate (phgN2 * 2 + 32)
-                let phgObs2 = phgObsSoaCreate (if phgN2 > 256 then phgN2 else 256)
-                let phgCts2 = phgCtsSoaCreate (if phgN2 > 256 then phgN2 else 256)
-                buildPhgFromAst runSrc tok ast ex sym strBuf st2 phgHdr2 phgNodes2 phgEdges2 phgObs2 phgCts2
-                checkContracts runSrc tok ast ex sym st2 phgHdr2 phgObs2 phgCts2
-                runNtuAnalysis runSrc tok ast ex sym st2 phgHdr2 phgNodes2
-                emitFile runSrc tok ast ex stk sym strBuf st2 phgNodes2 out
-                if emitIr then
-                    writeStdoutBytes out st2.[(stSlotIdx StateSlot.OutLen)]
-                    0
-                else
-                    let exePath = getTempPrefix (if isWindowsHost () then "clef_repl_eval.exe" else "clef_repl_eval.elf")
-                    let lrc = lowerAndLinkHostCpu out st2.[(stSlotIdx StateSlot.OutLen)] exePath (getTempPrefix "clef_repl_tmp")
-                    if lrc <> 0 then 1
-                    else
-                        let eArgs : string array = Array.zeroCreate 1
-                        eArgs.[0] <- exePath
-                        let rrc = runExec exePath eArgs "" "" false
-                        let _ = c_unlink exePath
-                        if rrc = 0 then 0 else 1
-
-let replPrintTypes (defsBuf: int array) (defsLen: int) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) : unit =
-    let _sFn = sym.Core.Fn
-    if defsLen = 0 then
-        Console.writeln "(no definitions in session)"
-    else
-        let probe : int array = Array.zeroCreate (defsLen + 128)
-        let ppos : int array = Array.zeroCreate 1
-        bufEmitStr probe ppos "module ClefRepl.Types\n"
-        bufEmitSlice probe ppos defsBuf 0 defsLen
-        let st : int array = Array.zeroCreate 64
-        st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
-        st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
-        lexAll probe tok st
-        parseFile probe tok ast ex stk st
-        checkFile probe tok ast ex sym strBuf st
-        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
-        let tbuf : int array = Array.zeroCreate 512
-        let tpos : int array = Array.zeroCreate 1
-        let mutable fi = 0
-        while fi < fnCnt do
-            let fo = fi
-            let flags = _sFn.Flags.[fo]
-            if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.LocalErased) then
-                let fTy = getFnTypeTag fi ast ex sym st
-                tpos.[0] <- 0
-                bufEmitStr tbuf tpos "val "
-                bufEmitSlice tbuf tpos probe _sFn.NameOff.[fo] _sFn.NameLen.[fo]
-                bufEmitStr tbuf tpos " : "
-                formatTypeToBuf fTy probe sym tbuf tpos
-                Console.writeln (bufToString tbuf tpos.[0])
-            fi <- fi + 1
+            statusOut.[0]
 
 let runClefxScript (scriptPath: string) (target: CompileTarget) (emitIr: bool) (checkOnly: bool) : int =
     let st : int array = Array.zeroCreate 64
@@ -363,8 +72,6 @@ let runClefxScript (scriptPath: string) (target: CompileTarget) (emitIr: bool) (
         Console.ewriteln "clefx: failed to read script"
         1
     else
-        let fileCnt = st.[(stSlotIdx StateSlot.FileCnt)]
-        st.[(stSlotIdx StateSlot.SilentDiags)] <- 2
         let tok = tokenSoaCreate 131072
         let ast = astSoaCreate 65536
         let ex : int array = Array.zeroCreate 262144
@@ -372,99 +79,28 @@ let runClefxScript (scriptPath: string) (target: CompileTarget) (emitIr: bool) (
         let sym = symStoreCreate SYM_CAP
         let strBuf : int array = Array.zeroCreate 262144
         let out : int array = Array.zeroCreate 4194304
-        lexAll src tok st
-        parseFile src tok ast ex stk st
-        checkFile src tok ast ex sym strBuf st
-        let phgHdr : int array = Array.zeroCreate 32
-        let mutable phgNodes = phgNodesSoaCreate 1
-        let mutable phgObs = phgObsSoaCreate 1
-        let mutable phgCts = phgCtsSoaCreate 1
-        if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-            let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
-            phgNodes <- phgNodesSoaCreate (phgN + 2)
-            let phgEdges = phgEdgesSoaCreate (phgN * 2 + 32)
-            phgObs <- phgObsSoaCreate (if phgN > 1024 then phgN else 1024)
-            phgCts <- phgCtsSoaCreate (if phgN > 1024 then phgN else 1024)
-            buildPhgFromAst src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-            checkContracts src tok ast ex sym st phgHdr phgObs phgCts
-            runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
-        if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
-            let stats : int array = Array.zeroCreate 28
-            diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
-            let diags = diagTableSoaCreate 256
-            let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
-            diagRenderCli src sym st filePaths fileSpans fileCnt diags dCnt stats false (c_isatty 2 <> 0)
-            Console.ewriteln "clefx: script check failed"
-            1
-        elif checkOnly then
-            Console.writeln "check: OK"
-            0
-        elif target = CompileTarget.Jsir then
+        let rc = replCheckScriptSrc src filePaths fileSpans target emitIr checkOnly tok ast ex stk sym strBuf st out
+        if rc = 3 then
             emitJsirFile true src tok ast ex sym strBuf st out
-            if emitIr then
-                writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
-                0
-            else
-                let jsPath = getTempPrefix "clef_script_run.mjs"
-                if writeFileBytes jsPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1
-                else
-                    let nArgs : string array = Array.zeroCreate 2
-                    let nodeExe = if isWindowsHost () then findWinTool "node.exe" "" else "node"
-                    nArgs.[0] <- nodeExe
-                    nArgs.[1] <- "--input-type=module"
-                    let mutable rc = runExec nodeExe nArgs jsPath "" false
-                    if rc = 127 && not (isWindowsHost ()) then
-                        nArgs.[0] <- "node.exe"
-                        rc <- runExec "node.exe" nArgs jsPath "" false
-                    let _ = c_unlink jsPath
-                    if rc = 0 then 0 else 1
+            replFinishJsir out st.[(stSlotIdx StateSlot.OutLen)] emitIr "clef_script_run.mjs"
+        elif rc = 4 then
+            let exePath = getTempPrefix (if isWindowsHost () then "clef_script_run.exe" else "clef_script_run.elf")
+            let lrc = lowerAndLinkHostCpu out st.[(stSlotIdx StateSlot.OutLen)] exePath (getTempPrefix "clef_script_tmp")
+            if lrc <> 0 then 1
+            else replExecTempExe exePath
         else
-            if st.[(stSlotIdx StateSlot.EntryFn)] < 0 then
-                st.[(stSlotIdx StateSlot.EntryFn)] <- -2
-            emitFile src tok ast ex stk sym strBuf st phgNodes out
-            if emitIr then
-                writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
-                0
-            else
-                let exePath = getTempPrefix (if isWindowsHost () then "clef_script_run.exe" else "clef_script_run.elf")
-                let lrc = lowerAndLinkHostCpu out st.[(stSlotIdx StateSlot.OutLen)] exePath (getTempPrefix "clef_script_tmp")
-                if lrc <> 0 then 1
-                else
-                    let eArgs : string array = Array.zeroCreate 1
-                    eArgs.[0] <- exePath
-                    let rrc = runExec exePath eArgs "" "" false
-                    let _ = c_unlink exePath
-                    if rrc = 0 then 0 else 1
+            rc
 
 let cmdRepl (argv: string array) (startIdx: int) : int =
-    let mutable evalExpr = ""
-    let mutable hasEval = false
-    let mutable scriptPath = ""
-    let mutable target = CompileTarget.Cpu
-    let mutable emitIr = false
-    let mutable checkOnly = false
-    let mutable i = startIdx
-    while i < argv.Length do
-        let a = argv.[i]
-        if (a = "--eval" || a = "-e") && i + 1 < argv.Length then
-            evalExpr <- argv.[i + 1]
-            hasEval <- true
-            i <- i + 2
-        elif a = "--target" && i + 1 < argv.Length then
-            let t = parseTargetName argv.[i + 1]
-            if t <> CompileTarget.Invalid then target <- t
-            i <- i + 2
-        elif a = "--emit-ir" then
-            emitIr <- true
-            i <- i + 1
-        elif a = "--check-only" then
-            checkOnly <- true
-            i <- i + 1
-        elif scriptPath.Length = 0 && not (strStartsWith a "-") then
-            scriptPath <- a
-            i <- i + 1
-        else
-            i <- i + 1
+    let strArgs : string array = Array.zeroCreate 2
+    let intArgs : int array = Array.zeroCreate 4
+    replParseCliArgs argv startIdx strArgs intArgs
+    let evalExpr = strArgs.[0]
+    let scriptPath = strArgs.[1]
+    let hasEval = intArgs.[0] <> 0
+    let target = targetFromCode intArgs.[1]
+    let emitIr = intArgs.[2] <> 0
+    let checkOnly = intArgs.[3] <> 0
     if hasEval then
         let defsBuf : int array = Array.zeroCreate 65536
         let valBuf : int array = Array.zeroCreate 65536
@@ -488,121 +124,28 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
         let ex : int array = Array.zeroCreate 262144
         let stk : int array = Array.zeroCreate 65536
         let sym = symStoreCreate SYM_CAP
-        let _sFn = sym.Core.Fn
         let strBuf : int array = Array.zeroCreate 262144
         let out : int array = Array.zeroCreate 4194304
         let one : int array = Array.zeroCreate 1
         let lineBuf : int array = Array.zeroCreate 16384
-        let mutable useColor = c_isatty 1 <> 0
+        let lineOut : string array = Array.zeroCreate 1
+        let flags : int array = Array.zeroCreate 4
+        flags.[0] <- int target
+        flags.[1] <- if emitIr then 1 else 0
+        flags.[2] <- if checkOnly then 1 else 0
+        flags.[3] <- if c_isatty 1 <> 0 then 1 else 0
         let esc = makeEscStr ()
-        let mutable curTarget = target
-        let mutable showIr = emitIr
-        let mutable chkMode = checkOnly
         let mutable alive = true
         while alive do
-            if useColor then
-                Console.write (String.concat2 esc "[36mclef> ")
-                Console.write (String.concat2 esc "[0m")
-            let mutable llen = 0
-            let mutable eol = false
-            let mutable eof = false
-            while not eol && not eof && llen < 16380 do
-                let b = readStdinByte one
-                if b < 0 then eof <- true
-                elif b = 10 then eol <- true
-                else
-                    lineBuf.[llen] <- b
-                    llen <- llen + 1
-            if eof && llen = 0 then
+            if not (replReadSessionLine one lineBuf (flags.[3] <> 0) esc lineOut) then
                 alive <- false
             else
-                let line = trimLineBytes lineBuf llen
-                if line.Length = 0 then
-                    let _ = 0
-                    ()
-                elif line = "#quit" || line = "#exit" then
+                let stepRc = replStepInputLine lineOut.[0] defsBuf defsPos valBuf valPos tok ast ex stk sym strBuf flags
+                if stepRc < 0 then
                     alive <- false
-                elif line = "#help" then
-                    Console.writeln "Commands: #help #types #analysis #ir #target <cpu|jsir|gpu|fpga|npu|mcu> #check #reset #color [on|off] #quit"
-                elif line = "#types" then
-                    replPrintTypes defsBuf defsPos.[0] tok ast ex stk sym strBuf
-                elif line = "#analysis" then
-                    replPrintAnalysis defsBuf defsPos.[0] tok ast ex stk sym strBuf
-                elif line = "#ir" then
-                    showIr <- not showIr
-                    Console.writeln (if showIr then "ir: on" else "ir: off")
-                elif line = "#check" then
-                    chkMode <- not chkMode
-                    Console.writeln (if chkMode then "check-only: on" else "check-only: off")
-                elif line = "#reset" then
-                    defsPos.[0] <- 0
-                    valPos.[0] <- 0
-                    Console.writeln "Session reset."
-                elif strStartsWith line "#color" then
-                    if line = "#color on" then useColor <- true
-                    elif line = "#color off" then useColor <- false
-                    else useColor <- not useColor
-                    Console.writeln (if useColor then "color: on" else "color: off")
-                elif strStartsWith line "#target " then
-                    let lbs = String.toBytes line
-                    let tname = sliceStr lbs 8 (lbs.Length - 8)
-                    let t = parseTargetName tname
-                    if t <> CompileTarget.Invalid then
-                        curTarget <- t
-                        Console.writeln (String.concat2 "target: " (targetDisplayName curTarget))
-                    else
-                        Console.ewriteln "unknown target"
-                else
-                    match classifyReplInput line with
-                    | ReplInputKind.Decl ->
-                        let savedLen = defsPos.[0]
-                        bufEmitStr defsBuf defsPos line
-                        bufEmitOctet defsBuf defsPos 10
-                        let probe : int array = Array.zeroCreate (defsPos.[0] + 128)
-                        let ppos : int array = Array.zeroCreate 1
-                        bufEmitStr probe ppos "module ClefRepl.Def\n"
-                        bufEmitSlice probe ppos defsBuf 0 defsPos.[0]
-                        let st : int array = Array.zeroCreate 64
-                        st.[(stSlotIdx StateSlot.SrcLen)] <- ppos.[0]
-                        st.[(stSlotIdx StateSlot.SilentDiags)] <- 2
-                        lexAll probe tok st
-                        parseFile probe tok ast ex stk st
-                        checkFile probe tok ast ex sym strBuf st
-                        let phgHdrD : int array = Array.zeroCreate 32
-                        let phgND = st.[(stSlotIdx StateSlot.AstCnt)] + 1
-                        let phgNodesD = phgNodesSoaCreate (phgND + 2)
-                        let phgEdgesD = phgEdgesSoaCreate (phgND * 2 + 32)
-                        let phgObsD = phgObsSoaCreate (if phgND > 256 then phgND else 256)
-                        let phgCtsD = phgCtsSoaCreate (if phgND > 256 then phgND else 256)
-                        if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-                            buildPhgFromAst probe tok ast ex sym strBuf st phgHdrD phgNodesD phgEdgesD phgObsD phgCtsD
-                            checkContracts probe tok ast ex sym st phgHdrD phgObsD phgCtsD
-                        if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || st.[(stSlotIdx StateSlot.ContractErr)] <> 0 then
-                            defsPos.[0] <- savedLen
-                            replRenderProbeError "<repl>" probe ppos.[0] tok ast sym st phgHdrD phgObsD phgCtsD useColor
-                            Console.ewriteln "clefx: definition rejected"
-                        else
-                            let mutable lastFi = st.[(stSlotIdx StateSlot.FnCnt)] - 1
-                            while lastFi >= 0 && (hasFnFlag _sFn.Flags.[lastFi] FnFlag.Lambda || hasFnFlag _sFn.Flags.[lastFi] FnFlag.LocalErased) do
-                                lastFi <- lastFi - 1
-                            if lastFi >= 0 then
-                                let fo = lastFi
-                                let fTy = getFnTypeTag lastFi ast ex sym st
-                                let tbuf : int array = Array.zeroCreate 512
-                                let tpos : int array = Array.zeroCreate 1
-                                bufEmitStr tbuf tpos "val "
-                                bufEmitSlice tbuf tpos probe _sFn.NameOff.[fo] _sFn.NameLen.[fo]
-                                bufEmitStr tbuf tpos " : "
-                                formatTypeToBuf fTy probe sym tbuf tpos
-                                Console.writeln (bufToString tbuf tpos.[0])
-                    | ReplInputKind.LetVal ->
-                        bufEmitStr valBuf valPos "    "
-                        bufEmitStr valBuf valPos line
-                        bufEmitOctet valBuf valPos 10
-                        Console.writeln "bound."
-                    | _ ->
-                        let _ = replEvalExpr defsBuf defsPos.[0] valBuf valPos.[0] line curTarget showIr chkMode tok ast ex stk sym strBuf out
-                        ()
+                elif stepRc > 0 then
+                    let _ = replEvalExpr defsBuf defsPos.[0] valBuf valPos.[0] lineOut.[0] (targetFromCode flags.[0]) (flags.[1] <> 0) (flags.[2] <> 0) tok ast ex stk sym strBuf out
+                    ()
         0
 
 // =========================================================================

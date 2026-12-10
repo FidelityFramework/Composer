@@ -166,7 +166,7 @@ let main () : int =
 
     # T4-05: Per-file relative lexRange token cache in Lexer.clef & CLI cache dir
     Write-Host "`n[T4-05] lexRange relative token cache in Lexer.clef and CLI"
-    $lexSrc = [System.IO.File]::ReadAllText("C:\wk\ClefWorkspace\clef\src\ClefArena\Lexer.clef")
+    $lexSrc = [System.IO.File]::ReadAllText("C:\wk\ClefWorkspace\clef\src\Clef.Arena\Lexer.clef")
     Assert-True ($lexSrc.Contains("let lexRange ")) "T4-05a: Lexer.clef defines lexRange for per-file relative tokenization"
     $tokCacheFiles = @(Get-ChildItem -Path $cacheDir -Filter "tok_*.tok" -ErrorAction SilentlyContinue)
     Assert-True ($tokCacheFiles.Count -ge 4) "T4-05b: Multi-file compile populated >=4 per-file relative token cache entries (found $($tokCacheFiles.Count))"

@@ -1,16 +1,16 @@
-module ClefCompiler.Tools
-open ClefCompiler.Core
-open ClefCompiler.Lexer
-open ClefCompiler.Parser
-open ClefCompiler.TypeChecker
-open ClefCompiler.PhgStore
-open ClefCompiler.PhgBuilder
-open ClefCompiler.ContractChecker
-open ClefCompiler.Analysis
+module Composer.Tools
+open Clef.Arena.Core
+open Clef.Arena.Lexer
+open Clef.Arena.Parser
+open Clef.Compiler.Service.TypeChecker
+open Fidelity.PHG.PhgStore
+open Clef.Compiler.Service.PhgBuilder
+open Clef.Compiler.Service.ContractChecker
+open Clef.Compiler.Service.Analysis
 open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader
-open ClefCompiler.Pipeline
-open ClefCompiler.Workspace
+open Composer.Pipeline
+open Composer.Workspace
 
 // =========================================================================
 // 11. Pure-Clef Farscape Overlay -> .clef Binding Emitter (`clef farscape`)

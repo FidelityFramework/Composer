@@ -11,6 +11,6 @@ Clef native compiler orchestrator and target backend pathways (LLVM with direct 
 ## Build & Verify
 
 ```powershell
-dotnet build src/Composer.fsproj -p:FSharpCoreImplicitPackageVersion=10.1.401
+pwsh -NoProfile -File build.ps1 -VerifyFixedPoint
 & ..\clef-lang-spec\build.ps1 ci
 ```

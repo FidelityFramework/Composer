@@ -1,5 +1,5 @@
 module Composer.BackEnd.AIE
-open ClefCompiler.PhgIrContract
+open Fidelity.PHG.PhgIrContract
 
 // =========================================================================
 // MLIR-AIE/NPU Target-Committing MLIR Backend (`aie.device`, `aie.tile`, `aie.objectfifo`)

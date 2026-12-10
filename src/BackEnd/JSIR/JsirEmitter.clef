@@ -1,7 +1,7 @@
 module Composer.BackEnd.JSIR
-open ClefCompiler.PhgIrContract
-open ClefCompiler.PhgStore
-open ClefCompiler.MlirEmitter
+open Fidelity.PHG.PhgIrContract
+open Fidelity.PHG.PhgStore
+open Alex.MlirEmitter
 
 // =========================================================================
 // Google JSIR/JSHIR Target-Committing MLIR Backend
@@ -23,7 +23,7 @@ prove jsir_interior_skips_erased_and_unreachable =
         && (((int FnFlag.Extern) ||| (int FnFlag.Lambda) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable)) &&& (int FnFlag.GradeZero)) = 0
     )
 
-// Phase 4 JSIR async, export default, host class & bridge flags (mirrored with ClefArena/Core.clef)
+// Phase 4 JSIR async, export default, host class & bridge flags (mirrored with Clef.Arena/Core.clef)
 // JSIR function-flag bits are canonical in `PhgIrContract.FnFlag` (JsAsync, JsExportDefault, JsHostClass, JsBridge).
 
 

@@ -1,6 +1,6 @@
 module Composer.BackEnd.CIRCT
-open ClefCompiler.PhgIrContract
-open ClefCompiler.PhgStore
+open Fidelity.PHG.PhgIrContract
+open Fidelity.PHG.PhgStore
 
 // =========================================================================
 // CIRCT/FPGA Target-Committing MLIR Backend (`hw.module`, `comb`, `seq.firmem`)

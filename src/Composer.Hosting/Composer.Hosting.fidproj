@@ -9,8 +9,8 @@ target = "library"
 word_size = 64
 
 [dependencies]
-Fidelity.PHG = { path = "../../../Fidelity.PHG/src/Fidelity.PHG.fidproj" }
-ClefArena = { path = "../../../clef/src/ClefArena/ClefArena.fidproj" }
+Fidelity.PHG = { path = "../../../Fidelity.PHG/src/Fidelity.PHG/Fidelity.PHG.fidproj" }
+Clef.Arena = { path = "../../../clef/src/Clef.Arena/Clef.Arena.fidproj" }
 Fidelity.Data = { path = "../../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
 
 [build]

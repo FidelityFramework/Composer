@@ -1,12 +1,12 @@
-module ClefCompiler.Pipeline
-open ClefCompiler.Core
-open ClefCompiler.Lexer
-open ClefCompiler.Parser
-open ClefCompiler.TypeChecker
-open ClefCompiler.PhgStore
-open ClefCompiler.PhgBuilder
-open ClefCompiler.ContractChecker
-open ClefCompiler.MlirEmitter
+module Composer.Pipeline
+open Clef.Arena.Core
+open Clef.Arena.Lexer
+open Clef.Arena.Parser
+open Clef.Compiler.Service.TypeChecker
+open Fidelity.PHG.PhgStore
+open Clef.Compiler.Service.PhgBuilder
+open Clef.Compiler.Service.ContractChecker
+open Alex.MlirEmitter
 open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader
 open Fidelity.Data.SpanScanner
@@ -852,56 +852,6 @@ let patchLlvmIrCguOnly (inPath: string) (outPath: string) (isWin: bool) : int =
                 Array.blit raw 0 patched hdrLen n
                 writeFileBytes outPath patched (hdrLen + n)
             else -1
-
-let winFindToolInRoot (root: string) (subPrefix: string) (toolName: string) : string =
-    if root.Length = 0 then ""
-    else
-        let sep = if strEndsWith root "\\" || strEndsWith root "/" then "" else "\\"
-        let pat = String.concat2 (String.concat2 root sep) "*"
-        let fd : int array = Array.zeroCreate 320
-        let h = w_find_first_file pat fd
-        if h = -1 then ""
-        else
-            let mutable bestDir = ""
-            let mutable bestPath = ""
-            let mutable more = true
-            while more do
-                let attrs = winReadU32LE fd 0
-                if (attrs &&& 16) <> 0 then
-                    let name = winReadCStr fd 44 260
-                    if name <> "." && name <> ".." && (subPrefix.Length = 0 || strStartsWith name subPrefix) then
-                        let cand = String.concat2 (String.concat2 (String.concat2 root sep) name) (String.concat2 "\\bin\\" toolName)
-                        if winFileExists cand && (bestDir.Length = 0 || strGt name bestDir) then
-                            bestDir <- name
-                            bestPath <- cand
-                more <- w_find_next_file h fd <> 0
-            let _ = w_find_close h
-            bestPath
-
-let findWinTool (toolName: string) (subPrefix: string) : string =
-    let envDir = winGetEnv "COMPOSER_TOOLCHAIN_DIR"
-    let c0 = winFindToolInRoot envDir subPrefix toolName
-    if c0.Length > 0 then c0
-    else
-        let localApp = winGetEnv "LOCALAPPDATA"
-        let c1 =
-            if localApp.Length > 0 then
-                winFindToolInRoot (String.concat2 localApp "\\Composer\\toolchains") subPrefix toolName
-            else ""
-        if c1.Length > 0 then c1
-        else
-            let c2 =
-                if localApp.Length > 0 then
-                    winFindToolInRoot (String.concat2 localApp "\\Clef\\toolchains") subPrefix toolName
-                else ""
-            if c2.Length > 0 then c2
-            else
-                let c3 = String.concat2 "C:\\Program Files\\LLVM\\bin\\" toolName
-                if winFileExists c3 then c3
-                else
-                    let c4 = findWinToolInPath toolName
-                    if c4.Length > 0 then c4
-                    else toolName
 
 let findWinSdkLib (subRel: string) : string =
     let kitsRoot = "C:\\Program Files (x86)\\Windows Kits\\10\\Lib"
