@@ -149,8 +149,25 @@ let emitJsirAnfIdentRef (synthId: int) (st: int array) (out: int array) : int =
     emitStr out st "\"}> : () -> !jsir.any\n"
     id
 
+let emitJsirBigIntLit (n: int) (st: int array) (out: int array) : int =
+    let sId = emitJsirSsaDef st out
+    emitStr out st "\"jsir.string_literal\"() <{value = \""
+    emitInt out st n
+    emitStr out st "\"}> : () -> !jsir.any\n"
+    let biFn = emitJsirSsaDef st out
+    emitStr out st "\"jsir.identifier\"() <{name = \"BigInt\"}> : () -> !jsir.any\n"
+    let cId = emitJsirSsaDef st out
+    emitStr out st "\"jsir.call_expression\"("
+    emitSsa out st biFn
+    emitStr out st ", "
+    emitSsa out st sId
+    emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
+    cId
+
 let emitJsirNumLit (n: int) (st: int array) (out: int array) : int =
-    if n < 0 then
+    if n < -9007199254740991 || n > 9007199254740991 then
+        emitJsirBigIntLit n st out
+    elif n < 0 then
         let pos = emitJsirSsaDef st out
         emitStr out st "\"jsir.numeric_literal\"() <{value = "
         emitInt out st (-n)
@@ -171,13 +188,20 @@ let emitJsirFloatSlice (src: int array) (off: int) (slen: int) (st: int array) (
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.numeric_literal\"() <{value = "
     let mutable hasDot = false
+    let mutable ePos = -1
     let mutable i = 0
     while i < slen do
         let c = src.[off + i]
-        if c = 46 || c = 101 || c = 69 then hasDot <- true
+        if c = 46 then hasDot <- true
+        elif (c = 101 || c = 69) && ePos < 0 then ePos <- i
         i <- i + 1
-    emitSlice out st src off slen
-    if not hasDot then emitStr out st ".0"
+    if not hasDot && ePos >= 0 then
+        emitSlice out st src off ePos
+        emitStr out st ".0"
+        emitSlice out st src (off + ePos) (slen - ePos)
+    else
+        emitSlice out st src off slen
+        if not hasDot then emitStr out st ".0"
     emitStr out st " : f64}> : () -> !jsir.any\n"
     id
 
@@ -827,8 +851,18 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             if vk = VarKind.OptionNone then
                 emitJsirCall0 "__clef_none" st out
             elif vk = VarKind.ConstLit then
-                if ast.Ty.[o].Idx = (int PrimType.Bool) then emitJsirBoolLit (ast.Aux.[o] <> 0) st out
-                else emitJsirNumLit ast.Aux.[o] st out
+                let cty = ast.Ty.[o].Idx
+                let cval = ast.Aux.[o]
+                if cty = (int PrimType.Bool) then emitJsirBoolLit (cval <> 0) st out
+                elif cty = (int PrimType.Str) then emitJsirStrLitSid cval sym strBuf st out
+                elif cty = (int PrimType.Float) then
+                    if cval < 0 then
+                        let ft = -(cval + 1)
+                        let pos = emitJsirFloatSlice src (tokStart tok ft) (tokLen tok ft) st out
+                        emitJsirUnary "-" pos st out
+                    else
+                        emitJsirFloatSlice src (tokStart tok cval) (tokLen tok cval) st out
+                else emitJsirNumLit cval st out
             elif vk = VarKind.NullaryDu then
                 let dci = ast.F5.[o]
                 let tag = _sDuCase.Tag.[dci]
@@ -865,10 +899,15 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         | NodeKind.Unary ->
             let op = ast.F1.[o].Idx
             let subId = emitJsirExpr ast.F2.[o].Idx src tok ast ex sym strBuf st out
-            if op = (int TokenKind.Minus) then emitJsirUnary "-" subId st out
+            let isIntUn = ast.Ty.[o].Idx = (int PrimType.Int) || ast.Ty.[o].Idx = (int PrimType.Char) || isEnumTy ast.Ty.[o].Idx
+            if op = (int TokenKind.Minus) then
+                if isIntUn then emitJsirCall1 "__clef_i64_neg" subId st out
+                else emitJsirUnary "-" subId st out
             elif op = (int TokenKind.Not) then emitJsirUnary "!" subId st out
             elif op = (int TokenKind.Amp) then subId
-            else emitJsirUnary "~" subId st out
+            else
+                if isIntUn then emitJsirCall1 "__clef_i64_bnot" subId st out
+                else emitJsirUnary "~" subId st out
         | NodeKind.Binop ->
             let op = ast.F1.[o].Idx
             let lhsN = ast.F2.[o].Idx
@@ -903,31 +942,35 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             elif op = (int TokenKind.Slash) && not (isFloatTy ast.Ty.[o].Idx) then
                 let lhsId = emitJsirExpr lhsN src tok ast ex sym strBuf st out
                 let rhsId = emitJsirExpr rhsN src tok ast ex sym strBuf st out
-                let qId = emitJsirBin "/" lhsId rhsId st out
-                let mathId = emitJsirIdent "Math" st out
-                let truncId = emitJsirMember mathId "trunc" st out
-                let args : int array = Array.zeroCreate 1
-                args.[0] <- qId
-                emitJsirCallIds truncId args 1 st out
+                emitJsirCall2 "__clef_i64_div" lhsId rhsId st out
             else
                 let lhsId = emitJsirExpr lhsN src tok ast ex sym strBuf st out
                 let rhsId = emitJsirExpr rhsN src tok ast ex sym strBuf st out
-                if op = (int TokenKind.Plus) then emitJsirBin "+" lhsId rhsId st out
-                elif op = (int TokenKind.Minus) then emitJsirBin "-" lhsId rhsId st out
-                elif op = (int TokenKind.Star) then emitJsirBin "*" lhsId rhsId st out
+                let isIntBin = ast.Ty.[o].Idx = (int PrimType.Int) || ast.Ty.[o].Idx = (int PrimType.Char) || isEnumTy ast.Ty.[o].Idx
+                if op = (int TokenKind.Plus) then
+                    if isIntBin then emitJsirCall2 "__clef_i64_add" lhsId rhsId st out
+                    else emitJsirBin "+" lhsId rhsId st out
+                elif op = (int TokenKind.Minus) then
+                    if isIntBin then emitJsirCall2 "__clef_i64_sub" lhsId rhsId st out
+                    else emitJsirBin "-" lhsId rhsId st out
+                elif op = (int TokenKind.Star) then
+                    if isIntBin then emitJsirCall2 "__clef_i64_mul" lhsId rhsId st out
+                    else emitJsirBin "*" lhsId rhsId st out
                 elif op = (int TokenKind.Slash) then emitJsirBin "/" lhsId rhsId st out
-                elif op = (int TokenKind.Mod) then emitJsirBin "%" lhsId rhsId st out
+                elif op = (int TokenKind.Mod) then
+                    if isIntBin then emitJsirCall2 "__clef_i64_mod" lhsId rhsId st out
+                    else emitJsirBin "%" lhsId rhsId st out
                 elif op = (int TokenKind.Eq) then emitJsirBin "===" lhsId rhsId st out
                 elif op = (int TokenKind.Neq) then emitJsirBin "!==" lhsId rhsId st out
                 elif op = (int TokenKind.Lt) then emitJsirBin "<" lhsId rhsId st out
                 elif op = (int TokenKind.Le) then emitJsirBin "<=" lhsId rhsId st out
                 elif op = (int TokenKind.Gt) then emitJsirBin ">" lhsId rhsId st out
                 elif op = (int TokenKind.Ge) then emitJsirBin ">=" lhsId rhsId st out
-                elif op = (int TokenKind.Band) then emitJsirBin "&" lhsId rhsId st out
-                elif op = (int TokenKind.Bor) then emitJsirBin "|" lhsId rhsId st out
-                elif op = (int TokenKind.Bxor) then emitJsirBin "^" lhsId rhsId st out
-                elif op = (int TokenKind.Shl) then emitJsirBin "<<" lhsId rhsId st out
-                elif op = (int TokenKind.Shr) then emitJsirBin ">>" lhsId rhsId st out
+                elif op = (int TokenKind.Band) then emitJsirCall2 "__clef_i64_and" lhsId rhsId st out
+                elif op = (int TokenKind.Bor) then emitJsirCall2 "__clef_i64_or" lhsId rhsId st out
+                elif op = (int TokenKind.Bxor) then emitJsirCall2 "__clef_i64_xor" lhsId rhsId st out
+                elif op = (int TokenKind.Shl) then emitJsirCall2 "__clef_i64_shl" lhsId rhsId st out
+                elif op = (int TokenKind.Shr) then emitJsirCall2 "__clef_i64_shr" lhsId rhsId st out
                 else emitJsirBin "+" lhsId rhsId st out
         | NodeKind.If ->
             // Google JSHIR `jshir.conditional_expression`: Region 0 = alternate (else), Region 1 = consequent (then)!
@@ -1901,17 +1944,25 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 let o1 = emitJsirNumLit 1 st out
                 emitJsirMemberIdx a0 o1 st out
             | CallKind.CastInt ->
-                let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
-                let n0 = emitJsirCall1 "Number" a0 st out
-                emitJsirMathCall1 "trunc" n0 st out
+                if argCnt >= 1 then
+                    let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                    if ast.Ty.[ex.[argStart]].Idx = (int PrimType.Int) then a0
+                    else
+                        let n0 = emitJsirCall1 "Number" a0 st out
+                        emitJsirMathCall1 "trunc" n0 st out
+                else emitJsirNumLit 0 st out
             | CallKind.CastChar | CallKind.FloatConv ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
                 emitJsirCall1 "Number" a0 st out
             | CallKind.Ignore ->
                 if argCnt >= 1 then
                     let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
-                    emitJsirExprStmt a0 st out
-                emitJsirNumLit 0 st out
+                    emitJsirUnary "void" a0 st out
+                else
+                    emitJsirNumLit 0 st out
+            | CallKind.Id ->
+                if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                else emitJsirNumLit 0 st out
             | CallKind.Abs ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
                 emitJsirMathCall1 "abs" a0 st out
@@ -2061,9 +2112,6 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitJsirExprsEnd pIds (fldCnt + 1) st out
                 emitStr out st "  }) : () -> !jsir.any\n"
                 objId
-            | CallKind.Ignore ->
-                if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
-                else emitJsirNumLit 0 st out
             | CallKind.OptIssome | CallKind.ResIserr ->
                 let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
                 let tg = emitJsirMember a0 "tag" st out
@@ -2818,9 +2866,192 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         | _ ->
             emitJsirNumLit 0 st out
 
+/// Emit one 64-bit exact integer binary helper (`__clef_i64_add`/`sub`/`mul`/`div`/`mod`/`and`/`or`/`xor`/`shl`/`shr`)
+/// in genuine `jsir`/`jshir` MLIR (`spec/width-inference.md §8`: fast SMI path + `BigInt.asIntN(64, ...)` fallback).
+let emitJsirI64BinFn (fnName: string) (opStr: string) (mode: int) (st: int array) (out: int array) : unit =
+    emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
+    emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \""
+    emitStr out st fnName
+    emitStr out st "\">}> ({\n"
+    let pa = emitJsirIdentRef "a" st out
+    let pb = emitJsirIdentRef "b" st out
+    emitStr out st "  \"jsir.exprs_region_end\"("
+    emitSsa out st pa
+    emitStr out st ", "
+    emitSsa out st pb
+    emitStr out st ") : (!jsir.any, !jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
+    if mode = 0 || mode = 1 || mode = 2 then
+        // Fast SMI check: if (typeof a === "number") { if (typeof b === "number") { ... } }
+        let ta = emitJsirUnary "typeof" (emitJsirIdent "a" st out) st out
+        let isNa = emitJsirBin "===" ta (emitJsirStrConst "number" st out) st out
+        emitStr out st "  \"jshir.if_statement\"("
+        emitSsa out st isNa
+        emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+        let tb = emitJsirUnary "typeof" (emitJsirIdent "b" st out) st out
+        let isNb = emitJsirBin "===" tb (emitJsirStrConst "number" st out) st out
+        emitStr out st "  \"jshir.if_statement\"("
+        emitSsa out st isNb
+        emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+        if mode = 0 then
+            // +/-/* safe-int check: const r = a op b; if (r >= -9007199254740991) { if (r <= 9007199254740991) return r; }
+            emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"const\"}> ({\n"
+            let rRef = emitJsirIdentRef "r" st out
+            let rVal = emitJsirBin opStr (emitJsirIdent "a" st out) (emitJsirIdent "b" st out) st out
+            let rDecl = emitJsirSsaDef st out
+            emitStr out st "\"jsir.variable_declarator\"("
+            emitSsa out st rRef
+            emitStr out st ", "
+            emitSsa out st rVal
+            emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n  \"jsir.exprs_region_end\"("
+            emitSsa out st rDecl
+            emitStr out st ") : (!jsir.any) -> ()\n  }) : () -> ()\n"
+            let geLo = emitJsirBin ">=" (emitJsirIdent "r" st out) (emitJsirNumLit (-9007199254740991) st out) st out
+            emitStr out st "  \"jshir.if_statement\"("
+            emitSsa out st geLo
+            emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+            let leHi = emitJsirBin "<=" (emitJsirIdent "r" st out) (emitJsirNumLit 9007199254740991 st out) st out
+            emitStr out st "  \"jshir.if_statement\"("
+            emitSsa out st leHi
+            emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+            emitJsirReturn (emitJsirIdent "r" st out) st out
+            emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+            emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+        elif mode = 1 then
+            // div / mod fast path on JS safe numbers
+            if opStr = "/" then
+                let q = emitJsirBin "/" (emitJsirIdent "a" st out) (emitJsirIdent "b" st out) st out
+                emitJsirReturn (emitJsirMathCall1 "trunc" q st out) st out
+            else
+                emitJsirReturn (emitJsirBin "%" (emitJsirIdent "a" st out) (emitJsirIdent "b" st out) st out) st out
+        else
+            // 32-bit signed range fast path for &, |, ^
+            let aGe = emitJsirBin ">=" (emitJsirIdent "a" st out) (emitJsirNumLit (-2147483648) st out) st out
+            emitStr out st "  \"jshir.if_statement\"("
+            emitSsa out st aGe
+            emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+            let aLe = emitJsirBin "<=" (emitJsirIdent "a" st out) (emitJsirNumLit 2147483647 st out) st out
+            emitStr out st "  \"jshir.if_statement\"("
+            emitSsa out st aLe
+            emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+            let bGe = emitJsirBin ">=" (emitJsirIdent "b" st out) (emitJsirNumLit (-2147483648) st out) st out
+            emitStr out st "  \"jshir.if_statement\"("
+            emitSsa out st bGe
+            emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+            let bLe = emitJsirBin "<=" (emitJsirIdent "b" st out) (emitJsirNumLit 2147483647 st out) st out
+            emitStr out st "  \"jshir.if_statement\"("
+            emitSsa out st bLe
+            emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+            emitJsirReturn (emitJsirBin opStr (emitJsirIdent "a" st out) (emitJsirIdent "b" st out) st out) st out
+            emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+            emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+            emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+            emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+        emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+        emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+    // BigInt exact 64-bit path:
+    if mode = 3 || mode = 4 then
+        // shl / shr: shift amount masked with 63 (`Number(b) & 63`) matching i64 `arith.shli`/`arith.shrsi`
+        let ba0 = emitJsirCall1 "BigInt" (emitJsirIdent "a" st out) st out
+        let ba =
+            if mode = 4 then
+                let asIntN = emitJsirMember (emitJsirIdent "BigInt" st out) "asIntN" st out
+                let sa : int array = Array.zeroCreate 2
+                sa.[0] <- emitJsirNumLit 64 st out
+                sa.[1] <- ba0
+                emitJsirCallIds asIntN sa 2 st out
+            else ba0
+        let nb = emitJsirCall1 "Number" (emitJsirIdent "b" st out) st out
+        let m63 = emitJsirBin "&" nb (emitJsirNumLit 63 st out) st out
+        let bb = emitJsirCall1 "BigInt" m63 st out
+        let res = emitJsirBin opStr ba bb st out
+        emitJsirReturn (emitJsirCall1 "__clef_i64_norm" res st out) st out
+    else
+        let ba = emitJsirCall1 "BigInt" (emitJsirIdent "a" st out) st out
+        let bb = emitJsirCall1 "BigInt" (emitJsirIdent "b" st out) st out
+        let res = emitJsirBin opStr ba bb st out
+        emitJsirReturn (emitJsirCall1 "__clef_i64_norm" res st out) st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
+
+let emitJsirI64Helpers (st: int array) (out: int array) : unit =
+    // export function __clef_i64_norm(v) { const w = BigInt.asIntN(64, v); if (w >= BigInt("-9007199254740991")) { if (w <= BigInt("9007199254740991")) return Number(w); } return w; }
+    emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
+    emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_i64_norm\">}> ({\n"
+    let pv = emitJsirIdentRef "v" st out
+    emitStr out st "  \"jsir.exprs_region_end\"("
+    emitSsa out st pv
+    emitStr out st ") : (!jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
+    emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"const\"}> ({\n"
+    let wRef = emitJsirIdentRef "w" st out
+    let asIntN = emitJsirMember (emitJsirIdent "BigInt" st out) "asIntN" st out
+    let wa : int array = Array.zeroCreate 2
+    wa.[0] <- emitJsirNumLit 64 st out
+    wa.[1] <- emitJsirIdent "v" st out
+    let wVal = emitJsirCallIds asIntN wa 2 st out
+    let wDecl = emitJsirSsaDef st out
+    emitStr out st "\"jsir.variable_declarator\"("
+    emitSsa out st wRef
+    emitStr out st ", "
+    emitSsa out st wVal
+    emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n  \"jsir.exprs_region_end\"("
+    emitSsa out st wDecl
+    emitStr out st ") : (!jsir.any) -> ()\n  }) : () -> ()\n"
+    let loBi = emitJsirBigIntLit (-9007199254740991) st out
+    let hiBi = emitJsirBigIntLit 9007199254740991 st out
+    let geW = emitJsirBin ">=" (emitJsirIdent "w" st out) loBi st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st geW
+    emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+    let leW = emitJsirBin "<=" (emitJsirIdent "w" st out) hiBi st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st leW
+    emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+    emitJsirReturn (emitJsirCall1 "Number" (emitJsirIdent "w" st out) st out) st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+    emitJsirReturn (emitJsirIdent "w" st out) st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
+    // export function __clef_i64_neg(a)
+    emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
+    emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_i64_neg\">}> ({\n"
+    let pn = emitJsirIdentRef "a" st out
+    emitStr out st "  \"jsir.exprs_region_end\"("
+    emitSsa out st pn
+    emitStr out st ") : (!jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
+    let tn = emitJsirUnary "typeof" (emitJsirIdent "a" st out) st out
+    let isNn = emitJsirBin "===" tn (emitJsirStrConst "number" st out) st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st isNn
+    emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+    emitJsirReturn (emitJsirUnary "-" (emitJsirIdent "a" st out) st out) st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+    let negBi = emitJsirUnary "-" (emitJsirCall1 "BigInt" (emitJsirIdent "a" st out) st out) st out
+    emitJsirReturn (emitJsirCall1 "__clef_i64_norm" negBi st out) st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
+    // export function __clef_i64_bnot(a)
+    emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
+    emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_i64_bnot\">}> ({\n"
+    let pbn = emitJsirIdentRef "a" st out
+    emitStr out st "  \"jsir.exprs_region_end\"("
+    emitSsa out st pbn
+    emitStr out st ") : (!jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
+    let bnotBi = emitJsirUnary "~" (emitJsirCall1 "BigInt" (emitJsirIdent "a" st out) st out) st out
+    emitJsirReturn (emitJsirCall1 "__clef_i64_norm" bnotBi st out) st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
+    emitJsirI64BinFn "__clef_i64_add" "+" 0 st out
+    emitJsirI64BinFn "__clef_i64_sub" "-" 0 st out
+    emitJsirI64BinFn "__clef_i64_mul" "*" 0 st out
+    emitJsirI64BinFn "__clef_i64_div" "/" 1 st out
+    emitJsirI64BinFn "__clef_i64_mod" "%" 1 st out
+    emitJsirI64BinFn "__clef_i64_and" "&" 2 st out
+    emitJsirI64BinFn "__clef_i64_or" "|" 2 st out
+    emitJsirI64BinFn "__clef_i64_xor" "^" 2 st out
+    emitJsirI64BinFn "__clef_i64_shl" "<<" 3 st out
+    emitJsirI64BinFn "__clef_i64_shr" ">>" 4 st out
+
 /// Emit the Clef Declared Boundary Preamble in genuine Google `jsir`/`jshir` MLIR (`spec/javascript-boundary.md §3-§8`).
 /// All `jsir.null_literal` and `"undefined"` occurrences are strictly confined inside this preamble!
 let emitJsirPreamble (st: int array) (out: int array) : unit =
+    emitJsirI64Helpers st out
     // export function __clef_ok(value) { return { tag: 0, value }; }
     emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
     emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_ok\">}> ({\n"
@@ -3552,20 +3783,84 @@ let emitJsirPreambleTail (st: int array) (out: int array) : unit =
     emitJsirReturn sfNeg1b st out
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
-    // export function __clef_run_entry(fn) { return fn([]); }
+    // export function __clef_run_entry(fn) {
+    //   let code = fn([]);
+    //   if (typeof code === "number") { if (code !== 0) { if (typeof process !== "undefined") { process.exitCode = code; } } }
+    //   return code;
+    // }
     emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
     emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_run_entry\">}> ({\n"
     let p12 = emitJsirIdentRef "fn" st out
     emitStr out st "  \"jsir.exprs_region_end\"("
     emitSsa out st p12
     emitStr out st ") : (!jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
+    emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"let\"}> ({\n"
+    let cRef12 = emitJsirIdentRef "code" st out
     let fn12 = emitJsirIdent "fn" st out
     let emptyArr = emitJsirSsaDef st out
     emitStr out st "\"jsir.array_expression\"() : () -> !jsir.any\n"
     let a12 : int array = Array.zeroCreate 1
     a12.[0] <- emptyArr
     let r12 = emitJsirCallIds fn12 a12 1 st out
-    emitJsirReturn r12 st out
+    let cDecl12 = emitJsirSsaDef st out
+    emitStr out st "\"jsir.variable_declarator\"("
+    emitSsa out st cRef12
+    emitStr out st ", "
+    emitSsa out st r12
+    emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
+    emitStr out st "  \"jsir.exprs_region_end\"("
+    emitSsa out st cDecl12
+    emitStr out st ") : (!jsir.any) -> ()\n  }) : () -> ()\n"
+    let codeA = emitJsirIdent "code" st out
+    let tyCode = emitJsirUnary "typeof" codeA st out
+    let numStr12 = emitJsirStrConst "number" st out
+    let isNum12 = emitJsirBin "===" tyCode numStr12 st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st isNum12
+    emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+    let codeB = emitJsirIdent "code" st out
+    let zero12 = emitJsirNumLit 0 st out
+    let isNz12 = emitJsirBin "!==" codeB zero12 st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st isNz12
+    emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+    let procIdent = emitJsirIdent "process" st out
+    let tyProc = emitJsirUnary "typeof" procIdent st out
+    let undefStr12 = emitJsirStrConst "undefined" st out
+    let hasProc = emitJsirBin "!==" tyProc undefStr12 st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st hasProc
+    emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+    let procObjA = emitJsirIdent "process" st out
+    let argvProp = emitJsirMember procObjA "argv" st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st argvProp
+    emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+    let procObjB = emitJsirIdent "process" st out
+    let argvPropB = emitJsirMember procObjB "argv" st out
+    let idx1 = emitJsirNumLit 1 st out
+    let argv1 = emitJsirMemberIdx argvPropB idx1 st out
+    let tyArgv1 = emitJsirUnary "typeof" argv1 st out
+    let strLit12 = emitJsirStrConst "string" st out
+    let isStr12 = emitJsirBin "===" tyArgv1 strLit12 st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st isStr12
+    emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+    let procObj = emitJsirIdent "process" st out
+    let exitRef = emitJsirSsaDef st out
+    emitStr out st "\"jsir.member_expression_ref\"("
+    emitSsa out st procObj
+    emitStr out st ") <{literal_property = #jsir.identifier<name = \"exitCode\">}> : (!jsir.any) -> !jsir.any\n"
+    let codeC = emitJsirIdent "code" st out
+    let assignExit = emitJsirAssign exitRef codeC st out
+    emitJsirExprStmt assignExit st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+    let codeRet = emitJsirIdent "code" st out
+    emitJsirReturn codeRet st out
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
 let emitJsirStdlibShims (st: int array) (out: int array) : unit =
@@ -4901,7 +5196,19 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
             emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"const\"}> ({\n"
             let rId = emitJsirIdentRefSlice src _sConst.NameOff.[co] _sConst.NameLen.[co] st out
-            let vId = emitJsirNumLit _sConst.Val.[co] st out
+            let cty = _sConst.Ty.[co]
+            let cval = _sConst.Val.[co]
+            let vId =
+                if cty = (int PrimType.Bool) then emitJsirBoolLit (cval <> 0) st out
+                elif cty = (int PrimType.Str) then emitJsirStrLitSid cval sym strBuf st out
+                elif cty = (int PrimType.Float) then
+                    if cval < 0 then
+                        let ft = -(cval + 1)
+                        let pos = emitJsirFloatSlice src (tokStart tok ft) (tokLen tok ft) st out
+                        emitJsirUnary "-" pos st out
+                    else
+                        emitJsirFloatSlice src (tokStart tok cval) (tokLen tok cval) st out
+                else emitJsirNumLit cval st out
             let dId = emitJsirSsaDef st out
             emitStr out st "\"jsir.variable_declarator\"("
             emitSsa out st rId
