@@ -1,7 +1,7 @@
 module Composer.ClefPakCli
 
 open Clef.Arena.SyntaxKinds
-open Clef.Compiler.Service.Dossier
+open Clef.Compiler.Service.Diagnostics.Dossier
 open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader
 open Composer.Pipeline
