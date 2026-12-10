@@ -1,0 +1,188 @@
+module Composer.BackEnd.GPU
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+
+// =========================================================================
+// GPU Target-Committing MLIR Backend (`gpu.module`, `gpu.func`, `gpu.launch_func`)
+// Spec: `spec/backend-lowering-architecture.md` (§2, §7.11)
+// =========================================================================
+
+let rec emitGpuExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) (out: int array) : int =
+    if nid < 0 then
+        let v = freshSsa st
+        emitStr out st "      "
+        emitSsa out st v
+        emitStr out st " = arith.constant 0 : i64\n"
+        v
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Int ->
+            let v = freshSsa st
+            emitStr out st "      "
+            emitSsa out st v
+            emitStr out st " = arith.constant "
+            emitInt out st (parseIntVal src tok ast.F1.[o].Idx)
+            emitStr out st " : i64\n"
+            v
+        | NodeKind.Var ->
+            let ti = ast.F1.[o].Idx
+            let v = freshSsa st
+            emitStr out st "      "
+            emitSsa out st v
+            emitStr out st " = arith.addi %"
+            if ti <= -2 then
+                emitStr out st "_anf_"
+                emitInt out st (-2 - ti)
+            elif ti >= 0 then
+                emitSlice out st src (tokStart tok ti) (tokLen tok ti)
+            else
+                emitStr out st "c0_gpu"
+            let z = freshSsa st
+            emitStr out st ", %c0_gpu : i64\n"
+            let _ = z
+            v
+        | NodeKind.Binop ->
+            let lv = emitGpuExpr ast.F2.[o].Idx src tok ast ex st out
+            let rv = emitGpuExpr ast.F3.[o].Idx src tok ast ex st out
+            let r = freshSsa st
+            emitStr out st "      "
+            emitSsa out st r
+            match toTokenKind (ast.F1.[o].Idx) with
+            | TokenKind.Minus -> emitStr out st " = arith.subi "
+            | TokenKind.Star -> emitStr out st " = arith.muli "
+            | TokenKind.Slash -> emitStr out st " = arith.divsi "
+            | _ -> emitStr out st " = arith.addi "
+            emitSsa out st lv
+            emitStr out st ", "
+            emitSsa out st rv
+            emitStr out st " : i64\n"
+            r
+        | NodeKind.Block ->
+            let bStart = ast.F1.[o].Idx
+            let bCnt = ast.F2.[o].Idx
+            if bCnt > 0 then emitGpuExpr ex.[bStart + bCnt - 1] src tok ast ex st out
+            else emitGpuExpr (-1) src tok ast ex st out
+        | NodeKind.Check ->
+            if ast.Aux.[o] <> 0 then
+                emitGpuExpr ast.F3.[o].Idx src tok ast ex st out
+            else
+                let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
+                let condV = emitGpuExpr effPred src tok ast ex st out
+                let cmpV = freshSsa st
+                emitStr out st "      "
+                emitSsa out st cmpV
+                emitStr out st " = arith.cmpi ne, "
+                emitSsa out st condV
+                emitStr out st ", %c0_gpu : i64\n"
+                let resV = freshSsa st
+                emitStr out st "      "
+                emitSsa out st resV
+                emitStr out st " = scf.if "
+                emitSsa out st cmpV
+                emitStr out st " -> (i64) {\n"
+                let tv = emitGpuExpr ast.F3.[o].Idx src tok ast ex st out
+                emitStr out st "        scf.yield "
+                emitSsa out st tv
+                emitStr out st " : i64\n"
+                emitStr out st "      } else {\n"
+                let ev = emitGpuExpr ast.F4.[o].Idx src tok ast ex st out
+                emitStr out st "        scf.yield "
+                emitSsa out st ev
+                emitStr out st " : i64\n"
+                emitStr out st "      }\n"
+                resV
+        | _ ->
+            let v = freshSsa st
+            emitStr out st "      "
+            emitSsa out st v
+            emitStr out st " = arith.constant 0 : i64\n"
+            v
+
+let emitGpuFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+    let _sFn = sym.Core.Fn
+    emitStr out st "module attributes {gpu.container_module} {\n"
+    emitStr out st "  gpu.module @clef_kernels {\n"
+    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let mutable fi = 0
+    while fi < fnCnt do
+        let fo = fi
+        let flags = _sFn.Flags.[fo]
+        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.GenericTmpl) && fi <> st.[(stSlotIdx StateSlot.EntryFn)] then
+            let dn = _sFn.DeclNode.[fo]
+            let pStart = _sFn.ParamStart.[fo]
+            let pCnt = _sFn.ParamCnt.[fo]
+            st.[(stSlotIdx StateSlot.Ssa)] <- 0
+            emitStr out st "    gpu.func @"
+            emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+            emitStr out st "(%out_buf: memref<?xi64>"
+            let mutable pi = 0
+            while pi < pCnt do
+                let pn = ex.[pStart + pi]
+                let pnt = ast.F1.[pn].Idx
+                emitStr out st ", %"
+                if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+                else
+                    emitStr out st "p"
+                    emitInt out st pi
+                emitStr out st ": i64"
+                pi <- pi + 1
+            emitStr out st ") kernel {\n"
+            emitStr out st "      %c0_gpu = arith.constant 0 : i64\n"
+            let resS = emitGpuExpr ast.F5.[dn] src tok ast ex st out
+            let tid = freshSsa st
+            emitStr out st "      "
+            emitSsa out st tid
+            emitStr out st " = gpu.thread_id x\n"
+            emitStr out st "      memref.store "
+            emitSsa out st resS
+            emitStr out st ", %out_buf["
+            emitSsa out st tid
+            emitStr out st "] : memref<?xi64>\n"
+            emitStr out st "      gpu.return\n"
+            emitStr out st "    }\n"
+        fi <- fi + 1
+    emitStr out st "  }\n"
+    fi <- 0
+    while fi < fnCnt do
+        let fo = fi
+        let flags = _sFn.Flags.[fo]
+        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.GenericTmpl) && fi <> st.[(stSlotIdx StateSlot.EntryFn)] then
+            let pStart = _sFn.ParamStart.[fo]
+            let pCnt = _sFn.ParamCnt.[fo]
+            emitStr out st "  func.func @launch_"
+            emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+            emitStr out st "(%gridX: index, %blockX: index, %out_buf: memref<?xi64>"
+            let mutable pi = 0
+            while pi < pCnt do
+                let pn = ex.[pStart + pi]
+                let pnt = ast.F1.[pn].Idx
+                emitStr out st ", %"
+                if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+                else
+                    emitStr out st "p"
+                    emitInt out st pi
+                emitStr out st ": i64"
+                pi <- pi + 1
+            emitStr out st ") {\n"
+            emitStr out st "    %c1 = arith.constant 1 : index\n"
+            emitStr out st "    gpu.launch_func @clef_kernels::@"
+            emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+            emitStr out st " blocks in (%gridX, %c1, %c1) threads in (%blockX, %c1, %c1) args(%out_buf : memref<?xi64>"
+            let mutable pi2 = 0
+            while pi2 < pCnt do
+                let pn = ex.[pStart + pi2]
+                let pnt = ast.F1.[pn].Idx
+                emitStr out st ", %"
+                if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+                else
+                    emitStr out st "p"
+                    emitInt out st pi2
+                emitStr out st " : i64"
+                pi2 <- pi2 + 1
+            emitStr out st ")\n"
+            emitStr out st "    func.return\n"
+            emitStr out st "  }\n"
+        fi <- fi + 1
+    emitStr out st "}\n"

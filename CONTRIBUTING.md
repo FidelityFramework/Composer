@@ -25,13 +25,13 @@ builds, runs those checks, and launches the actual CLI's help through
 Keep the working directory at Composer so `global.json` selects .NET 10 rather
 than an installed preview SDK. The driver supplies
 `-p:FSharpCoreImplicitPackageVersion=10.1.401` to the entire build graph, matching
-the explicit references in Composer, CCS and Fidelity.PSG. Without it, newer
+the explicit references in Composer, CCS and Fidelity.PHG. Without it, newer
 SDK patch releases can give sibling projects incompatible implicit versions.
 For manual builds use the same property. Build Windows and Linux checkouts in
 separate directories: sharing `obj`/`bin` between hosts is unsupported.
 
 The maintained source entry point is `src/CLI/Program.fs`. Build dependencies
-are `clef`, `Alex`, `Fidelity.PSG`, `BAREWire`, `Fidelity.Data` and `Thuja`.
+are `clef`, `Alex`, `Fidelity.PHG`, `BAREWire` and `Fidelity.Data`.
 Sample/source checking additionally needs `Fidelity.Platform` and the
 dependencies declared by each `.fidproj`. Bootstrap follows the current default
 branches; its revision output is the record for reproducing a run, not a lockfile.
@@ -67,7 +67,7 @@ a Windows output target. Unsupported hosts and tools fail manifest admission.
 
 ## Downstream tooling checks
 
-Apply the companion clef, Fidelity.PSG and Fidelity.Data portability changes
+Apply the companion clef, Fidelity.PHG and Fidelity.Data portability changes
 before running these checks. clef retains only lowercase `nuget.config`,
 including its vendored incremental-compiler feed; NuGet supplies the package
 root. PSG generated sources use LF checkouts for byte-for-byte drift tests.

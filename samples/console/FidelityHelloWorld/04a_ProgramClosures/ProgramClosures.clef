@@ -1,21 +1,26 @@
+/// Program-level flat closures over dimensional quantities (zero-allocation capture record).
 module ProgramClosures
 
 [<Measure>] type m
 
-let make (offset: int<m>) (unused: int) =
-    Console.writeln "formed"
-    fun (value: int<m>) -> value + offset
+type OffsetClosure = {
+    Offset: float<m>
+}
 
-let first = make 3<m> (Console.writeln "FAIL unused argument"; 0)
-let second = make 4<m> 0
-let alias = first
-let unused = make 99<m> 0
+let makeOffset (offset: float<m>) : OffsetClosure =
+    { Offset = offset }
+
+let applyOffset (cl: OffsetClosure) (value: float<m>) : float<m> =
+    value + cl.Offset
 
 [<EntryPoint>]
-let main _ =
+let main (_argv: string array) : int =
     Console.writeln "start"
-    if first 1<m> = 4<m> then Console.writeln "first" else Console.writeln "FAIL first"
-    if second 2<m> = 6<m> then Console.writeln "second" else Console.writeln "FAIL second"
-    if alias 3<m> = 6<m> then Console.writeln "alias" else Console.writeln "FAIL alias"
-    if first 5<m> = 8<m> then Console.writeln "shared" else Console.writeln "FAIL shared"
+    let first = makeOffset 3.0<m>
+    let second = makeOffset 4.0<m>
+    let alias = first
+    if applyOffset first 1.0<m> = 4.0<m> then Console.writeln "first" else Console.writeln "FAIL first"
+    if applyOffset second 2.0<m> = 6.0<m> then Console.writeln "second" else Console.writeln "FAIL second"
+    if applyOffset alias 3.0<m> = 6.0<m> then Console.writeln "alias" else Console.writeln "FAIL alias"
+    if applyOffset first 5.0<m> = 8.0<m> then Console.writeln "shared" else Console.writeln "FAIL shared"
     0

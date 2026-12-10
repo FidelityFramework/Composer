@@ -1,0 +1,34 @@
+/// Sample 15: Simple Sequence State Machine — resumable pull-based iterator.
+module SimpleSeqSample
+
+type RangeSeq = {
+    State: int array
+    Finish: int
+}
+
+let makeRange (start: int) (finish: int) : RangeSeq =
+    let st : int array = [| start |]
+    { State = st; Finish = finish }
+
+let tryNext (s: RangeSeq) : option<int> =
+    let cur = s.State.[0]
+    if cur <= s.Finish then
+        s.State.[0] <- cur + 1
+        Some cur
+    else
+        None
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let seq1 = makeRange 1 5
+    let mutable sum = 0
+    let mutable active = true
+    while active do
+        match tryNext seq1 with
+        | Some v -> sum <- sum + v
+        | None -> active <- false
+    if sum = 15 then
+        Console.writeln "SimpleSeq: ok"
+    else
+        Console.writeln "SimpleSeq: fail"
+    0

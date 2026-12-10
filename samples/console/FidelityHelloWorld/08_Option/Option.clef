@@ -1,0 +1,15 @@
+/// Sample 08: Option Type
+module OptionSample
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    Console.writeln "=== Option Type Test ==="
+    let someVal : option<int> = Some 42
+    Console.write "Some 42: "
+    match someVal with
+    | Some x -> Console.writeln (Format.int x)
+    | None -> Console.writeln "None"
+    let noneVal : option<int> = None
+    Console.writeln ("defaultValue: " + Format.int (Option.defaultValue 7 noneVal))
+    Console.writeln "Done!"
+    0

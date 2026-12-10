@@ -1,12 +1,11 @@
-/// Independent scalar bodies give Baker two explicit reusable witness regions.
-/// Changing only changeable keeps stable's witness and native object reusable.
+/// Independent scalar bodies for incremental region reuse.
 module IncrementalScalarRegions
 
-let stable () = true
-let changeable () = false
+let stable () : bool = true
+let changeable () : bool = false
 
 [<EntryPoint>]
-let main _ =
+let main (_argv: string array) : int =
     if stable () then Console.writeln "stable" else Console.writeln "FAIL stable"
     if changeable () then Console.writeln "after" else Console.writeln "before"
     0

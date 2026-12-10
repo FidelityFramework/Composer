@@ -1,0 +1,31 @@
+/// Sample 05: Discriminated Union Pattern Matching and Numeric Addition
+module AddNumbers
+
+type Number =
+    | IntVal of int
+    | FloatVal of float
+
+let formatNumber (n: Number) : string =
+    match n with
+    | IntVal x -> Format.int x
+    | FloatVal x -> Format.float x
+
+let addNumbers (a: Number) (b: Number) : Number =
+    match a with
+    | IntVal x ->
+        match b with
+        | IntVal y -> IntVal (x + y)
+        | FloatVal y -> FloatVal (float x + y)
+    | FloatVal x ->
+        match b with
+        | IntVal y -> FloatVal (x + float y)
+        | FloatVal y -> FloatVal (x + y)
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    Console.writeln "=== DU Pattern Match Test ==="
+    let a = IntVal 42
+    let b = FloatVal 3.5
+    let sum = addNumbers a b
+    Console.writeln (formatNumber a + " + " + formatNumber b + " = " + formatNumber sum)
+    0

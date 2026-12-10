@@ -1,0 +1,30 @@
+/// Sample 14: Lazy Values — deferred computation and shared memoization cell.
+module LazySample
+
+type LazyInt = {
+    State: int array
+    Compute: int -> int
+    Arg: int
+}
+
+let makeLazy (f: int -> int) (arg: int) : LazyInt =
+    // State.[0]: 0 = unforced, 1 = forced; State.[1]: cached value; State.[2]: eval count
+    { State = Array.zeroCreate 3; Compute = f; Arg = arg }
+
+let force (cell: LazyInt) : int =
+    if cell.State.[0] = 0 then
+        cell.State.[1] <- cell.Compute cell.Arg
+        cell.State.[0] <- 1
+        cell.State.[2] <- cell.State.[2] + 1
+    cell.State.[1]
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let cell = makeLazy (fun (x: int) -> x * 6) 7
+    let v1 = force cell
+    let v2 = force cell
+    if v1 = 42 && v2 = 42 && cell.State.[2] = 1 then
+        Console.writeln "Lazy: ok"
+    else
+        Console.writeln "Lazy: fail"
+    0

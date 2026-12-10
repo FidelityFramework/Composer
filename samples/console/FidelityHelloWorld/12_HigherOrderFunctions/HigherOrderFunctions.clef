@@ -1,0 +1,28 @@
+/// Sample 12: Higher-Order Functions — functions as values, composition, map/fold over arrays.
+module HigherOrderFunctionsSample
+
+let applyTwice (f: int -> int) (x: int) : int =
+    f (f x)
+
+let compose (f: int -> int) (g: int -> int) (x: int) : int =
+    g (f x)
+
+let foldArray (f: int -> int -> int) (init: int) ([<ReadOnly>] xs: int array) : int =
+    let mutable acc = init
+    for i = 0 to xs.Length - 1 do
+        acc <- f acc xs.[i]
+    acc
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let inc = fun (x: int) -> x + 1
+    let dbl = fun (x: int) -> x * 2
+    let a = applyTwice inc 5
+    let b = compose inc dbl 5
+    let nums : int array = [| 1; 2; 3; 4; 5 |]
+    let sum = foldArray (fun (acc: int) (x: int) -> acc + x) 0 nums
+    if a = 7 && b = 12 && sum = 15 then
+        Console.writeln "HigherOrderFunctions: ok"
+    else
+        Console.writeln "HigherOrderFunctions: fail"
+    0

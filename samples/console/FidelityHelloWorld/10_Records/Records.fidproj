@@ -8,11 +8,7 @@ license = "MIT"
 [compilation]
 target = "cpu"
 
-[dependencies]
-# Types and operations are CCS intrinsics - no external library needed
-platform = { path = "/home/hhh/repos/Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj" }
-
 [build]
-sources = ["Records.fs"]
+sources = ["Records.clef"]
 output = "records"
 output_kind = "console"

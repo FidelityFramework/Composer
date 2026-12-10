@@ -1,0 +1,20 @@
+/// STM32L5 UART Echo - Pure-NTU serial echo demo for NUCLEO-L552ZE-Q.
+module UARTEcho
+open Embedded.Startup.CortexM33
+open STM32L5
+open STM32L5.UART
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let gpioc : int array = Array.zeroCreate 4
+    let usart2 : int array = Array.zeroCreate 4
+    zeroRange usart2 4
+    configureOutput gpioc 7
+    usart2.[UART_ISR] <- ISR_RXNE ||| ISR_TXE
+    usart2.[UART_RDR] <- 65
+    match tryReceiveOctet usart2 with
+    | Some ch ->
+        togglePin gpioc 7
+        transmitOctet usart2 (ch &&& 255)
+        if usart2.[UART_TDR] = 65 then 0 else 1
+    | None -> 1

@@ -11,9 +11,6 @@ description = "UoM-1 reject: addition and subtraction require equal dimensions"
 [compilation]
 target = "cpu"
 
-[dependencies]
-platform = { path = "/home/hhh/repos/Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj" }
-
 [build]
 sources = [
     "Program.clef"

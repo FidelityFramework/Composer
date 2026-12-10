@@ -1,0 +1,472 @@
+module Composer.BackEnd.LLVM.DirectLinker
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Alex.MlirCguEmitter
+open Composer.Hosting.HostPlatform
+open Composer.Hosting.FidprojLoader
+open FidprojHost
+open Composer.Core.WorkspaceRegistry
+open Composer.Core.IncrementalCache
+open Composer.BackEnd.LLVM.LlvmLowering
+
+let lowerAndLinkLinuxElf (mlirBuf: int array) (mlirLen: int) (outElfPath: string) (tmpPrefix: string) : int =
+    let mlirPath = String.concat2 tmpPrefix ".mlir"
+    let optPath = String.concat2 tmpPrefix ".opt.bc.mlir"
+    let rawLlPath = String.concat2 tmpPrefix ".raw.ll"
+    let llPath = String.concat2 tmpPrefix ".ll"
+    let objPath = String.concat2 tmpPrefix ".o"
+    if writeFileBytes mlirPath mlirBuf mlirLen <> 0 then
+        Console.ewriteln "clef: failed to write intermediate MLIR"
+        1
+    else
+        let optArgs : string array = Array.zeroCreate 5
+        optArgs.[0] <- "mlir-opt"
+        optArgs.[1] <- "--mlir-disable-threading"
+        optArgs.[2] <- "--pass-pipeline=builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
+        optArgs.[3] <- "--emit-bytecode"
+        optArgs.[4] <- mlirPath
+        let rcOpt = runExec "mlir-opt" optArgs "" optPath false
+        if rcOpt <> 0 then
+            let _ = c_unlink mlirPath
+            let _ = c_unlink optPath
+            Console.ewriteln "clef: mlir-opt failed"
+            1
+        else
+            let trArgs : string array = Array.zeroCreate 3
+            trArgs.[0] <- "mlir-translate"
+            trArgs.[1] <- "--mlir-to-llvmir"
+            trArgs.[2] <- optPath
+            let rcTr = runExec "mlir-translate" trArgs "" rawLlPath false
+            if rcTr <> 0 then
+                let _ = c_unlink mlirPath
+                let _ = c_unlink optPath
+                let _ = c_unlink rawLlPath
+                Console.ewriteln "clef: mlir-translate failed"
+                1
+            else
+                let rcPatch = patchLlvmIrFile rawLlPath llPath false
+                if rcPatch <> 0 then
+                    let _ = c_unlink mlirPath
+                    let _ = c_unlink optPath
+                    let _ = c_unlink rawLlPath
+                    Console.ewriteln "clef: LLVM IR runtime stub patching failed"
+                    1
+                else
+                    // Spec §2.0 / §7.2: direct LLVM-C object emission at LLVMCodeGenLevelNone (zero opt, zero LTO!)
+                    // Deterministic x86-64-v3 ISA target (AVX2, BMI1/2, POPCNT, SSE4.2) with zero opaque backend passes.
+                    let llvmSo = findLinuxLlvmSo ()
+                    let rcObj = clef_llvm_emit_obj llvmSo llPath "x86_64-unknown-linux-gnu" "x86-64-v3" objPath 0
+                    if rcObj <> 0 then
+                        let _ = c_unlink mlirPath
+                        let _ = c_unlink optPath
+                        let _ = c_unlink rawLlPath
+                        let _ = c_unlink llPath
+                        Console.ewriteln (String.concat2 "clef: LLVM-C object emission failed: " (Format.int rcObj))
+                        1
+                    else
+                        let lldArgs : string array = Array.zeroCreate 13
+                        lldArgs.[0] <- "ld.lld"
+                        lldArgs.[1] <- "--build-id=none"
+                        lldArgs.[2] <- "--dynamic-linker=/lib64/ld-linux-x86-64.so.2"
+                        lldArgs.[3] <- "-L/lib/x86_64-linux-gnu"
+                        lldArgs.[4] <- "-L/usr/lib/x86_64-linux-gnu"
+                        lldArgs.[5] <- "/usr/lib/x86_64-linux-gnu/crt1.o"
+                        lldArgs.[6] <- "/usr/lib/x86_64-linux-gnu/crti.o"
+                        lldArgs.[7] <- objPath
+                        lldArgs.[8] <- "-lc"
+                        lldArgs.[9] <- "/usr/lib/x86_64-linux-gnu/crtn.o"
+                        lldArgs.[10] <- "-o"
+                        lldArgs.[11] <- outElfPath
+                        lldArgs.[12] <- "--no-rosegment"
+                        let rcLld = runExec "ld.lld" lldArgs "" "" false
+                        let _ = c_unlink mlirPath
+                        let _ = c_unlink optPath
+                        let _ = c_unlink rawLlPath
+                        let _ = c_unlink llPath
+                        let _ = c_unlink objPath
+                        if rcLld <> 0 then
+                            Console.ewriteln "clef: ld.lld failed"
+                            1
+                        else
+                            let _ = c_chmod outElfPath 493
+                            0
+
+let lowerAndLinkWindowsPe (mlirBuf: int array) (mlirLen: int) (outExePath: string) (tmpPrefix: string) : int =
+    let mlirOpt = findWinTool "mlir-opt.exe" "mlir-"
+    let mlirTr = findWinTool "mlir-translate.exe" "mlir-"
+    let llvmCDll = findWinTool "LLVM-C.dll" "llvm-"
+    let lldLink = findWinTool "lld-link.exe" "llvm-"
+    let k32 = findWinSdkLib "\\um\\x64\\kernel32.Lib"
+    let ucrt = findWinSdkLib "\\ucrt\\x64\\ucrt.lib"
+    if k32.Length = 0 || ucrt.Length = 0 then
+        Console.ewriteln "clef: Windows SDK kernel32.Lib or ucrt.lib not found"
+        1
+    else
+        let mlirPath = String.concat2 tmpPrefix ".mlir"
+        let optPath = String.concat2 tmpPrefix ".opt.bc.mlir"
+        let rawLlPath = String.concat2 tmpPrefix ".raw.ll"
+        let llPath = String.concat2 tmpPrefix ".ll"
+        let objPath = String.concat2 tmpPrefix ".obj"
+        if writeFileBytes mlirPath mlirBuf mlirLen <> 0 then
+            Console.ewriteln "clef: failed to write intermediate MLIR"
+            1
+        else
+            let optArgs : string array = Array.zeroCreate 5
+            optArgs.[0] <- mlirOpt
+            optArgs.[1] <- "--mlir-disable-threading"
+            optArgs.[2] <- "--pass-pipeline=builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
+            optArgs.[3] <- "--emit-bytecode"
+            optArgs.[4] <- mlirPath
+            let rcOpt = runExecWin mlirOpt optArgs "" optPath false
+            if rcOpt <> 0 then
+                let _ = c_unlink mlirPath
+                let _ = c_unlink optPath
+                Console.ewriteln "clef: mlir-opt.exe failed"
+                1
+            else
+                let trArgs : string array = Array.zeroCreate 3
+                trArgs.[0] <- mlirTr
+                trArgs.[1] <- "--mlir-to-llvmir"
+                trArgs.[2] <- optPath
+                let rcTr = runExecWin mlirTr trArgs "" rawLlPath false
+                if rcTr <> 0 then
+                    let _ = c_unlink mlirPath
+                    let _ = c_unlink optPath
+                    let _ = c_unlink rawLlPath
+                    Console.ewriteln "clef: mlir-translate.exe failed"
+                    1
+                else
+                    let rcPatch = patchLlvmIrFileWin rawLlPath llPath
+                    if rcPatch <> 0 then
+                        let _ = c_unlink mlirPath
+                        let _ = c_unlink optPath
+                        let _ = c_unlink rawLlPath
+                        Console.ewriteln "clef: Windows LLVM IR stub patching failed"
+                        1
+                    else
+                        // Spec §2.0 / §7.2: direct LLVM-C object emission at LLVMCodeGenLevelNone (zero opt, zero LTO!)
+                        // Deterministic x86-64-v3 ISA target (AVX2, BMI1/2, POPCNT, SSE4.2) with zero opaque backend passes.
+                        let rcObj = clef_llvm_emit_obj llvmCDll llPath "x86_64-pc-windows-msvc" "x86-64-v3" objPath 0
+                        if rcObj <> 0 then
+                            let _ = c_unlink mlirPath
+                            let _ = c_unlink optPath
+                            let _ = c_unlink rawLlPath
+                            let _ = c_unlink llPath
+                            Console.ewriteln (String.concat2 "clef: LLVM-C.dll object emission failed: " (Format.int rcObj))
+                            1
+                        else
+                            let lldArgs : string array = Array.zeroCreate 11
+                            lldArgs.[0] <- lldLink
+                            lldArgs.[1] <- "/Brepro"
+                            lldArgs.[2] <- "/machine:x64"
+                            lldArgs.[3] <- "/entry:_clef_win_entry"
+                            lldArgs.[4] <- "/subsystem:console"
+                            lldArgs.[5] <- "/nodefaultlib"
+                            lldArgs.[6] <- "/stack:8388608,8388608"
+                            lldArgs.[7] <- String.concat2 "/out:" outExePath
+                            lldArgs.[8] <- objPath
+                            lldArgs.[9] <- k32
+                            lldArgs.[10] <- ucrt
+                            let rcLld = runExecWin lldLink lldArgs "" "" false
+                            let _ = c_unlink mlirPath
+                            let _ = c_unlink optPath
+                            let _ = c_unlink rawLlPath
+                            let _ = c_unlink llPath
+                            let _ = c_unlink objPath
+                            if rcLld <> 0 then
+                                Console.ewriteln "clef: lld-link.exe failed"
+                                1
+                            else
+                                0
+
+let lowerAndLinkHostCpu (mlirBuf: int array) (mlirLen: int) (outPath: string) (tmpPrefix: string) : int =
+    if isWindowsHost () then
+        lowerAndLinkWindowsPe mlirBuf mlirLen outPath tmpPrefix
+    else
+        lowerAndLinkLinuxElf mlirBuf mlirLen outPath tmpPrefix
+
+let linkHostCpuObjs (objPaths: string array) (objCnt: int) (outPath: string) : int =
+    require (objCnt > 0 && objCnt <= objPaths.Length)
+    if isWindowsHost () then
+        let lldLink = findWinTool "lld-link.exe" "llvm-"
+        let k32 = findWinSdkLib "\\um\\x64\\kernel32.Lib"
+        let ucrt = findWinSdkLib "\\ucrt\\x64\\ucrt.lib"
+        if k32.Length = 0 || ucrt.Length = 0 then
+            Console.ewriteln "clef: Windows SDK kernel32.Lib or ucrt.lib not found"
+            1
+        else
+            let lldArgs : string array = Array.zeroCreate (10 + objCnt)
+            lldArgs.[0] <- lldLink
+            lldArgs.[1] <- "/Brepro"
+            lldArgs.[2] <- "/machine:x64"
+            lldArgs.[3] <- "/entry:_clef_win_entry"
+            lldArgs.[4] <- "/subsystem:console"
+            lldArgs.[5] <- "/nodefaultlib"
+            lldArgs.[6] <- "/stack:8388608,8388608"
+            lldArgs.[7] <- String.concat2 "/out:" outPath
+            let mutable k = 0
+            while k < objCnt do
+                invariant (0 <= k && k <= objCnt)
+                decreases (objCnt - k)
+                lldArgs.[8 + k] <- objPaths.[k]
+                k <- k + 1
+            lldArgs.[8 + objCnt] <- k32
+            lldArgs.[9 + objCnt] <- ucrt
+            let rcLld = runExecWin lldLink lldArgs "" "" false
+            if rcLld <> 0 then
+                Console.ewriteln "clef: lld-link.exe failed"
+                1
+            else 0
+    else
+        let lldArgs : string array = Array.zeroCreate (12 + objCnt)
+        lldArgs.[0] <- "ld.lld"
+        lldArgs.[1] <- "--build-id=none"
+        lldArgs.[2] <- "--dynamic-linker=/lib64/ld-linux-x86-64.so.2"
+        lldArgs.[3] <- "-L/lib/x86_64-linux-gnu"
+        lldArgs.[4] <- "-L/usr/lib/x86_64-linux-gnu"
+        lldArgs.[5] <- "/usr/lib/x86_64-linux-gnu/crt1.o"
+        lldArgs.[6] <- "/usr/lib/x86_64-linux-gnu/crti.o"
+        let mutable k = 0
+        while k < objCnt do
+            invariant (0 <= k && k <= objCnt)
+            decreases (objCnt - k)
+            lldArgs.[7 + k] <- objPaths.[k]
+            k <- k + 1
+        lldArgs.[7 + objCnt] <- "-lc"
+        lldArgs.[8 + objCnt] <- "/usr/lib/x86_64-linux-gnu/crtn.o"
+        lldArgs.[9 + objCnt] <- "-o"
+        lldArgs.[10 + objCnt] <- outPath
+        lldArgs.[11 + objCnt] <- "--no-rosegment"
+        let rcLld = runExec "ld.lld" lldArgs "" "" false
+        if rcLld <> 0 then
+            Console.ewriteln "clef: ld.lld failed"
+            1
+        else
+            let _ = c_chmod outPath 493
+            0
+
+let compileDirtyCgusParallel (jobMlirPaths: string array) (jobObjPaths: string array) (jobTmpPrefixes: string array) (jobIsRt: int array) (jobSizes: int array) (dirtyCnt: int) : int =
+    require (dirtyCnt >= 0 && dirtyCnt <= jobMlirPaths.Length && dirtyCnt <= jobObjPaths.Length && dirtyCnt <= jobTmpPrefixes.Length && dirtyCnt <= jobIsRt.Length && dirtyCnt <= jobSizes.Length)
+    if dirtyCnt = 0 then 0
+    elif dirtyCnt = 1 then
+        compileMlirFileToObjHostCpu jobMlirPaths.[0] jobObjPaths.[0] jobTmpPrefixes.[0] (jobIsRt.[0] <> 0)
+    else
+        // LPT scheduling: sort dirty CGU jobs by MLIR byte length descending so largest CGUs start at t=0!
+        let order : int array = Array.zeroCreate dirtyCnt
+        let mutable oi = 0
+        while oi < dirtyCnt do
+            invariant (0 <= oi && oi <= dirtyCnt)
+            decreases (dirtyCnt - oi)
+            order.[oi] <- oi
+            oi <- oi + 1
+        oi <- 1
+        while oi < dirtyCnt do
+            let keyIdx = order.[oi]
+            let keySz = jobSizes.[keyIdx]
+            let mutable oj = oi - 1
+            while oj >= 0 && jobSizes.[order.[oj]] < keySz do
+                order.[oj + 1] <- order.[oj]
+                oj <- oj - 1
+            order.[oj + 1] <- keyIdx
+            oi <- oi + 1
+        let maxWorkers = 10
+        let selfExe = readArgv0 ()
+        let isWinHost = isWindowsHost ()
+        let activeHandles : int array = Array.zeroCreate maxWorkers
+        let mutable activeCnt = 0
+        let mutable nextJob = 0
+        let mutable cguRc = 0
+        let wArgs : string array = Array.zeroCreate 6
+        wArgs.[0] <- selfExe
+        wArgs.[1] <- "__cgu-worker"
+        let pollCode : int array = Array.zeroCreate 1
+        let stBuf : int array = Array.zeroCreate 4
+        while (nextJob < dirtyCnt && cguRc = 0) || activeCnt > 0 do
+            while nextJob < dirtyCnt && cguRc = 0 && activeCnt < maxWorkers do
+                let ji = order.[nextJob]
+                nextJob <- nextJob + 1
+                wArgs.[2] <- jobMlirPaths.[ji]
+                wArgs.[3] <- jobObjPaths.[ji]
+                wArgs.[4] <- jobTmpPrefixes.[ji]
+                wArgs.[5] <- if jobIsRt.[ji] <> 0 then "1" else "0"
+                let h = spawnExecAsync selfExe wArgs
+                if h >= 0 then
+                    activeHandles.[activeCnt] <- h
+                    activeCnt <- activeCnt + 1
+                else
+                    let frc = compileMlirFileToObjHostCpu jobMlirPaths.[ji] jobObjPaths.[ji] jobTmpPrefixes.[ji] (jobIsRt.[ji] <> 0)
+                    if frc <> 0 then cguRc <- frc
+            if activeCnt > 0 then
+                if isWinHost then
+                    let mutable harvested = false
+                    let mutable si = 0
+                    while si < activeCnt do
+                        if pollExecWin activeHandles.[si] 0 pollCode then
+                            if pollCode.[0] <> 0 && cguRc = 0 then cguRc <- pollCode.[0]
+                            activeHandles.[si] <- activeHandles.[activeCnt - 1]
+                            activeCnt <- activeCnt - 1
+                            harvested <- true
+                        else
+                            si <- si + 1
+                    if not harvested && activeCnt > 0 then
+                        if pollExecWin activeHandles.[0] 10 pollCode then
+                            if pollCode.[0] <> 0 && cguRc = 0 then cguRc <- pollCode.[0]
+                            activeHandles.[0] <- activeHandles.[activeCnt - 1]
+                            activeCnt <- activeCnt - 1
+                else
+                    let donePid = c_waitpid (-1) stBuf 0
+                    if donePid > 0 then
+                        let wstatus = (stBuf.[0] &&& 255) ||| ((stBuf.[1] &&& 255) <<< 8)
+                        let wrc = if (wstatus &&& 127) = 0 then (wstatus >>> 8) &&& 255 else 128 + (wstatus &&& 127)
+                        if wrc <> 0 && cguRc = 0 then cguRc <- wrc
+                        let mutable si = 0
+                        let mutable removed = false
+                        while si < activeCnt && not removed do
+                            if activeHandles.[si] = donePid then
+                                activeHandles.[si] <- activeHandles.[activeCnt - 1]
+                                activeCnt <- activeCnt - 1
+                                removed <- true
+                            else
+                                si <- si + 1
+                    else
+                        let wrc = waitExecAsync activeHandles.[0]
+                        if wrc <> 0 && cguRc = 0 then cguRc <- wrc
+                        activeHandles.[0] <- activeHandles.[activeCnt - 1]
+                        activeCnt <- activeCnt - 1
+        while nextJob < dirtyCnt do
+            let _ = c_unlink jobMlirPaths.[order.[nextJob]]
+            nextJob <- nextJob + 1
+        cguRc
+
+let compileAndLinkMultiFileCgus
+    (fileCnt: int) (fileSpans: FileSpanSoA) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array)
+    (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array)
+    (noCache: bool) (cacheDir: string) (compilerHash: int) (tKey: int) (outPath: string)
+    (showTimings: bool) (tStart: int) (tLoad: int) (tPreLex: int) (tLex: int) (tParse: int) (tCheck: int) (tPhg: int) (tCacheLoad: int) (tContracts: int) (tNtu: int) : int =
+    require (fileCnt > 1 && fileCnt <= 2048 && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length)
+    let maxCgus = fileCnt + 33
+    let fnCntNow = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCap = if fnCntNow > 0 then fnCntNow else 1
+    let fnCgu : int array = Array.zeroCreate fnCap
+    let cguOwnedCnt : int array = Array.zeroCreate maxCgus
+    let cguHead : int array = Array.zeroCreate maxCgus
+    let cguNext : int array = Array.zeroCreate fnCap
+    let externFns : int array = Array.zeroCreate fnCap
+    let externCntOut : int array = Array.zeroCreate 2
+    assignFnCgus tok ast ex sym st fileSpans fileCnt fnCgu cguOwnedCnt cguHead cguNext externFns externCntOut
+    let externCnt = if externCntOut.[0] >= 0 then externCntOut.[0] else 0
+    let rtCgu = if externCntOut.[1] >= 0 && externCntOut.[1] < maxCgus then externCntOut.[1] else fileCnt
+    let strCntNow = st.[(stSlotIdx StateSlot.StrCnt)]
+    let mpCntRaw = sym.Raw.[(symSlot SymRegion.MatchPlanCnt)]
+    let mpCapNow = if mpCntRaw > 0 && mpCntRaw <= SYM_MATCH_PLAN_CAP then mpCntRaw elif mpCntRaw > SYM_MATCH_PLAN_CAP then SYM_MATCH_PLAN_CAP else 1
+    let sigCntNow = st.[(stSlotIdx StateSlot.FnSigCnt)]
+    let usedStr : int array = Array.zeroCreate (if strCntNow > 0 then strCntNow else 1)
+    let usedLut : int array = Array.zeroCreate mpCapNow
+    let usedFn : int array = Array.zeroCreate fnCap
+    let usedSig : int array = Array.zeroCreate (if sigCntNow > 0 then sigCntNow else 1)
+    let objPaths : string array = Array.zeroCreate maxCgus
+    let tmpObjFlags : int array = Array.zeroCreate maxCgus
+    let jobMlirPaths : string array = Array.zeroCreate maxCgus
+    let jobObjPaths : string array = Array.zeroCreate maxCgus
+    let jobTmpPrefixes : string array = Array.zeroCreate maxCgus
+    let jobIsRt : int array = Array.zeroCreate maxCgus
+    let jobSizes : int array = Array.zeroCreate maxCgus
+    if not noCache then ensureDirRecursive cacheDir
+    let objExt = if isWindowsHost () then ".obj" else ".o"
+    let mutable objCnt = 0
+    let mutable dirtyCnt = 0
+    let mutable emitMs = 0
+    let mutable cguRc = 0
+    let mutable cguIdx = 0
+    while cguIdx <= rtCgu && cguRc = 0 do
+        invariant (0 <= cguIdx && cguIdx <= rtCgu + 1 && 0 <= objCnt && objCnt <= cguIdx && 0 <= dirtyCnt && dirtyCnt <= cguIdx)
+        decreases (rtCgu + 1 - cguIdx)
+        let emitted =
+            if cguIdx < rtCgu && cguOwnedCnt.[cguIdx] = 0 then 0
+            else
+                let tEm0 = if showTimings then nowMs () else 0
+                let res = emitFileCgu cguIdx rtCgu fnCgu cguOwnedCnt cguHead cguNext externFns externCnt usedStr usedLut usedFn usedSig src tok ast ex stk sym strBuf st phgNodes out
+                if showTimings then emitMs <- emitMs + (nowMs () - tEm0)
+                res
+        if emitted > 0 then
+            let rawMlirLen = st.[(stSlotIdx StateSlot.OutLen)]
+            let mlirLen =
+                if rawMlirLen < 0 then 0
+                elif rawMlirLen <= out.Length then rawMlirLen
+                else out.Length
+            let isRtCgu = cguIdx = rtCgu
+            let tmpPrefix = getTempPrefix (String.concat2 "clef_cgu_" (Format.int cguIdx))
+            let objPath =
+                if not noCache then
+                    let mlirHash = phg4Fnv1a64 out 0 mlirLen
+                    let rtSalt = if isRtCgu then 918273645 else 135792468
+                    let cguKey = ((mlirHash ^^^ (compilerHash * 1099511628211)) ^^^ ((tKey * 37 + mlirLen * 131 + rtSalt) * 1099511628211)) * 1099511628211
+                    joinNormPath cacheDir (String.concat2 "cgu_" (String.concat2 (phgHex64 cguKey) objExt))
+                else
+                    String.concat2 tmpPrefix objExt
+            let needBuild = noCache || not (cachedObjReady objPath)
+            if needBuild then
+                let mlirPath = String.concat2 tmpPrefix ".mlir"
+                if writeFileBytes mlirPath out mlirLen <> 0 then
+                    Console.ewriteln "clef: failed to write intermediate CGU MLIR"
+                    cguRc <- 1
+                elif dirtyCnt < maxCgus then
+                    jobMlirPaths.[dirtyCnt] <- mlirPath
+                    jobObjPaths.[dirtyCnt] <- objPath
+                    jobTmpPrefixes.[dirtyCnt] <- tmpPrefix
+                    jobIsRt.[dirtyCnt] <- if isRtCgu then 1 else 0
+                    jobSizes.[dirtyCnt] <- mlirLen
+                    dirtyCnt <- dirtyCnt + 1
+            if cguRc = 0 && objCnt < objPaths.Length then
+                objPaths.[objCnt] <- objPath
+                tmpObjFlags.[objCnt] <- if noCache then 1 else 0
+                objCnt <- objCnt + 1
+        cguIdx <- cguIdx + 1
+    let tOb0 = if showTimings then nowMs () else 0
+    if cguRc = 0 && dirtyCnt > 0 && dirtyCnt <= jobMlirPaths.Length && dirtyCnt <= jobObjPaths.Length && dirtyCnt <= jobTmpPrefixes.Length && dirtyCnt <= jobIsRt.Length && dirtyCnt <= jobSizes.Length then
+        cguRc <- compileDirtyCgusParallel jobMlirPaths jobObjPaths jobTmpPrefixes jobIsRt jobSizes dirtyCnt
+    elif cguRc <> 0 then
+        let mutable ui = 0
+        while ui < dirtyCnt do
+            invariant (0 <= ui && ui <= dirtyCnt)
+            decreases (dirtyCnt - ui)
+            let _ = c_unlink jobMlirPaths.[ui]
+            ui <- ui + 1
+    let objMs = if showTimings then nowMs () - tOb0 else 0
+    let tLk0 = if showTimings then nowMs () else 0
+    let linkRc =
+        if cguRc = 0 && objCnt > 0 && objCnt <= objPaths.Length then
+            linkHostCpuObjs objPaths objCnt outPath
+        else 1
+    if showTimings then
+        let tLk1 = nowMs ()
+        let tb : int array = Array.zeroCreate 512
+        let tp : int array = Array.zeroCreate 1
+        bufEmitStr tb tp "timings: load="; bufEmitInt tb tp (tLoad - tStart)
+        bufEmitStr tb tp "ms lex="; bufEmitInt tb tp (tLex - tPreLex)
+        bufEmitStr tb tp "ms parse="; bufEmitInt tb tp (tParse - tLex)
+        bufEmitStr tb tp "ms check="; bufEmitInt tb tp (tCheck - tParse)
+        bufEmitStr tb tp "ms phg="; bufEmitInt tb tp (tPhg - tCheck)
+        bufEmitStr tb tp "ms cacheLoad="; bufEmitInt tb tp (tCacheLoad - tPhg)
+        bufEmitStr tb tp "ms contracts="; bufEmitInt tb tp (tContracts - tCacheLoad)
+        bufEmitStr tb tp "ms ntu="; bufEmitInt tb tp (tNtu - tContracts)
+        bufEmitStr tb tp "ms emitMlir="; bufEmitInt tb tp emitMs
+        bufEmitStr tb tp "ms cguObj="; bufEmitInt tb tp objMs
+        bufEmitStr tb tp "ms (dirty="; bufEmitInt tb tp dirtyCnt
+        bufEmitStr tb tp "/"; bufEmitInt tb tp objCnt
+        bufEmitStr tb tp ") link="; bufEmitInt tb tp (tLk1 - tLk0)
+        bufEmitStr tb tp "ms total="; bufEmitInt tb tp (tLk1 - tStart); bufEmitStr tb tp "ms"
+        Console.ewriteln (bufToString tb tp.[0])
+    let mutable cleanI = 0
+    while cleanI < objCnt && cleanI < objPaths.Length do
+        invariant (0 <= cleanI && cleanI <= objCnt)
+        decreases (objCnt - cleanI)
+        if tmpObjFlags.[cleanI] <> 0 then
+            let _ = c_unlink objPaths.[cleanI]
+            ()
+        cleanI <- cleanI + 1
+    linkRc
+

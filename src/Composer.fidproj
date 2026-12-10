@@ -1,0 +1,39 @@
+[package]
+name = "Composer"
+version = "0.5.0"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.PHG = { path = "../../Fidelity.PHG/src/Fidelity.PHG/Fidelity.PHG.fidproj" }
+Clef.Arena = { path = "../../clef/src/Clef.Arena/Clef.Arena.fidproj" }
+Fidelity.Data = { path = "../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
+ClefPak.Core = { path = "../../ClefPak/packages/ClefPak.Core/ClefPak.Core.fidproj" }
+Clef.Compiler.Service = { path = "../../clef/src/Clef.Compiler.Service/Clef.Compiler.Service.fidproj" }
+Alex = { path = "../../Alex/src/Alex/Alex.fidproj" }
+Composer.Hosting = { path = "./Composer.Hosting/Composer.Hosting.fidproj" }
+Clef.LSP = { path = "../../clef/src/Clef.LSP/Clef.LSP.fidproj" }
+Clef.Interactive = { path = "../../clef/src/Clef.Interactive/Clef.Interactive.fidproj" }
+
+[build]
+output_kind = "executable"
+sources = [
+    "Core/WorkspaceRegistry.clef",
+    "Core/Lockfile.clef",
+    "Core/SourceLoader.clef",
+    "Core/IncrementalCache.clef",
+    "Core/CompilationOrchestrator.clef",
+    "BackEnd/JSIR/JsirEmitter.clef",
+    "BackEnd/GPU/GpuEmitter.clef",
+    "BackEnd/CIRCT/CirctEmitter.clef",
+    "BackEnd/AIE/AieEmitter.clef",
+    "BackEnd/LLVM/LlvmLowering.clef",
+    "BackEnd/LLVM/DirectLinker.clef",
+    "CLI/ToolsCli.clef",
+    "CLI/ClefPakCli.clef",
+    "CLI/Main.clef"
+]

@@ -1,0 +1,28 @@
+/// Sample 13a_BAREWireCollections: Zero-copy BAREWire schema buffer & field-offset validation.
+module BAREWireCollectionsSample
+
+type FieldSchema = {
+    Tag: int
+    Offset: int
+    Size: int
+}
+
+let writeU8 ([<ByRef>] buf: int array) (offset: int) (v: int) : unit =
+    require (0 <= offset && offset < 16 && 0 <= v && v <= 255)
+    buf.[offset] <- v
+
+let validateSchema (f0: FieldSchema) (f1: FieldSchema) : bool =
+    f0.Offset >= 0 && f0.Size > 0 && f1.Offset >= f0.Offset + f0.Size
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let wire : int array = Array.zeroCreate 16
+    writeU8 wire 0 42
+    writeU8 wire 1 99
+    let f0 = { Tag = 1; Offset = 0; Size = 1 }
+    let f1 = { Tag = 2; Offset = 1; Size = 1 }
+    if validateSchema f0 f1 && wire.[0] = 42 && wire.[1] = 99 then
+        Console.writeln "BAREWireCollections: ok"
+    else
+        Console.writeln "BAREWireCollections: fail"
+    0

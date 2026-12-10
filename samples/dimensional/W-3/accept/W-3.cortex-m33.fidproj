@@ -11,9 +11,6 @@ description = "W-3 accept under a Cortex-M33 descriptor (Pointer 32, Register 32
 [compilation]
 target = "mcu"
 
-[dependencies]
-platform = { path = "/home/hhh/repos/Fidelity.Platform/Profiles/EK_RA6M5_HelloBlinky/Fidelity.Platform.fidproj" }
-
 [build]
 sources = [
     "Program.clef"

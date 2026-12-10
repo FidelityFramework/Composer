@@ -1,0 +1,11 @@
+/// Demonstrates saturated function calls with all arguments supplied at once.
+module Examples.HelloWorldSaturated
+
+let hello (name: string) : unit =
+    Console.writeln ("Hello, " + name + "!")
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let name = if argv.Length > 0 then argv.[0] else "Clef"
+    hello name
+    0

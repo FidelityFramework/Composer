@@ -1,0 +1,412 @@
+module Composer.BackEnd.CIRCT
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+
+// =========================================================================
+// CIRCT/FPGA Target-Committing MLIR Backend (`hw.module`, `comb`, `seq.firmem`)
+// Spec: `spec/backend-lowering-architecture.md` (§2, §7.11)
+// =========================================================================
+
+let fpgaTypeBits (sym: SymStore) (ty: int) : int =
+    ensure fun r -> r >= 1
+    let _sDu = sym.Core.Du
+    let _sEnum = sym.Ext.Enum
+    if ty = (int PrimType.Bool) then 1
+    elif isEnumTy ty then
+        let rei = ty - (int TypeRange.EnumBase)
+        if rei >= 0 && rei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && rei < SYM_ENUM_CAP then
+            let eb = enumMetaExactBits _sEnum.MetaWord.[rei]
+            if eb > 0 then eb else 32
+        else 32
+    elif isTagOnlyDuTy sym ty then
+        let rdi = ty - (int TypeRange.DuBase)
+        let rc = _sDu.CaseCnt.[rdi]
+        if rc > 0 then phgExactBitsRange 0 (rc - 1) else 1
+    elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
+        let ri = ty - (int TypeRange.RecBase)
+        if ri >= 0 && ri < SYM_REC_FLAGS_CAP && recLayoutKindOf sym ri = LayoutKind.BitPacked then
+            let tw = recLayoutTotalBits sym ri
+            if tw > 0 then tw else 1
+        else 32
+    else 32
+
+let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : int =
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    let _sRecBitFld = sym.Ext.RecBitFld
+    if nid < 0 then
+        let w = freshSsa st
+        emitStr out st "    %w"
+        emitInt out st w
+        emitStr out st " = hw.constant 0 : i32\n"
+        w
+    else
+        let o = nid
+        match toNodeKind ((int ast.Kind.[o])) with
+        | NodeKind.Int ->
+            let w = freshSsa st
+            emitStr out st "    %w"
+            emitInt out st w
+            emitStr out st " = hw.constant "
+            emitInt out st (parseIntVal src tok ast.F1.[o].Idx)
+            emitStr out st " : i32\n"
+            w
+        | NodeKind.Bool ->
+            let w = freshSsa st
+            emitStr out st "    %w"
+            emitInt out st w
+            emitStr out st (if ast.F1.[o].Idx <> 0 then " = hw.constant 1 : i1\n" else " = hw.constant 0 : i1\n")
+            w
+        | NodeKind.Var ->
+            let ti = ast.F1.[o].Idx
+            let vb = fpgaTypeBits sym ast.Ty.[o].Idx
+            let z = freshSsa st
+            emitStr out st "    %w"
+            emitInt out st z
+            emitStr out st " = hw.constant 0 : i"
+            emitInt out st vb
+            emitStr out st "\n"
+            let w = freshSsa st
+            emitStr out st "    %w"
+            emitInt out st w
+            emitStr out st " = comb.add %"
+            if ti <= -2 then
+                emitStr out st "_anf_"
+                emitInt out st (-2 - ti)
+            elif ti >= 0 then
+                emitSlice out st src (tokStart tok ti) (tokLen tok ti)
+            else
+                emitStr out st "w_zero"
+            emitStr out st ", %w"
+            emitInt out st z
+            emitStr out st " : i"
+            emitInt out st vb
+            emitStr out st "\n"
+            w
+        | NodeKind.Field ->
+            let recvN = ast.F1.[o].Idx
+            let fk = toFieldKind ast.F4.[o].Idx
+            if fk = FieldKind.RecordField && recvN >= 0 && ast.Ty.[recvN].Idx >= (int TypeRange.RecBase) && ast.Ty.[recvN].Idx < (int TypeRange.DuBase) then
+                let ri = ast.Ty.[recvN].Idx - (int TypeRange.RecBase)
+                if ri >= 0 && ri < SYM_REC_FLAGS_CAP && recLayoutKindOf sym ri = LayoutKind.BitPacked then
+                    let rw = emitFpgaExpr recvN src tok ast ex sym st out
+                    let totalW = recLayoutTotalBits sym ri
+                    let effTotalW = if totalW > 0 then totalW else 1
+                    let ro = ri
+                    let gFld = _sRec.FldStart.[ro] + ast.F5.[o]
+                    if gFld >= 0 && gFld < SYM_REC_BITFLD_CAP then
+                        let bfo = gFld
+                        let bitOff = _sRecBitFld.BitOff.[bfo]
+                        let bitW = _sRecBitFld.BitWidth.[bfo]
+                        let bias = _sRecBitFld.Bias.[bfo]
+                        if bitW <= 0 then
+                            let w = freshSsa st
+                            emitStr out st "    %w"
+                            emitInt out st w
+                            emitStr out st " = hw.constant "
+                            emitInt out st bias
+                            emitStr out st " : i32\n"
+                            w
+                        else
+                            let extW = freshSsa st
+                            emitStr out st "    %w"
+                            emitInt out st extW
+                            emitStr out st " = comb.extract %w"
+                            emitInt out st rw
+                            emitStr out st " from "
+                            emitInt out st bitOff
+                            emitStr out st " : (i"
+                            emitInt out st effTotalW
+                            emitStr out st ") -> i"
+                            emitInt out st bitW
+                            emitStr out st "\n"
+                            if bias <> 0 then
+                                let bc = freshSsa st
+                                emitStr out st "    %w"
+                                emitInt out st bc
+                                emitStr out st " = hw.constant "
+                                emitInt out st bias
+                                emitStr out st " : i"
+                                emitInt out st bitW
+                                emitStr out st "\n"
+                                let addW = freshSsa st
+                                emitStr out st "    %w"
+                                emitInt out st addW
+                                emitStr out st " = comb.add %w"
+                                emitInt out st extW
+                                emitStr out st ", %w"
+                                emitInt out st bc
+                                emitStr out st " : i"
+                                emitInt out st bitW
+                                emitStr out st "\n"
+                                addW
+                            else extW
+                    else rw
+                else
+                    let w = freshSsa st
+                    emitStr out st "    %w"
+                    emitInt out st w
+                    emitStr out st " = hw.constant 0 : i32\n"
+                    w
+            else
+                let w = freshSsa st
+                emitStr out st "    %w"
+                emitInt out st w
+                emitStr out st " = hw.constant 0 : i32\n"
+                w
+        | NodeKind.Record ->
+            let rTy = ast.Ty.[o].Idx
+            let ri = rTy - (int TypeRange.RecBase)
+            if rTy >= (int TypeRange.RecBase) && rTy < (int TypeRange.DuBase) && ri >= 0 && ri < SYM_REC_FLAGS_CAP && recLayoutKindOf sym ri = LayoutKind.BitPacked then
+                let ro = ri
+                let fStart = _sRec.FldStart.[ro]
+                let fCnt = _sRec.FldCnt.[ro]
+                let eStart = ast.F2.[o].Idx
+                let eCnt = ast.F3.[o].Idx
+                let fieldWires : int array = Array.zeroCreate (if fCnt > 0 then fCnt else 1)
+                let fieldBits : int array = Array.zeroCreate (if fCnt > 0 then fCnt else 1)
+                let mutable partCnt = 0
+                let mutable fi = 0
+                while fi < fCnt do
+                    let gFld = fStart + fi
+                    if gFld >= 0 && gFld < SYM_REC_BITFLD_CAP then
+                        let bfo = gFld
+                        let bw = _sRecBitFld.BitWidth.[bfo]
+                        if bw > 0 then
+                            let fo = gFld
+                            let mutable exprN = -1
+                            let mutable ei = 0
+                            while ei < eCnt && exprN < 0 do
+                                let fnTok = ex.[eStart + ei * 2]
+                                if bytesEq src _sRecFld.NameOff.[fo] _sRecFld.NameLen.[fo] src (tokStart tok fnTok) (tokLen tok fnTok) then
+                                    exprN <- ex.[eStart + ei * 2 + 1]
+                                ei <- ei + 1
+                            let rawW =
+                                if exprN >= 0 then emitFpgaExpr exprN src tok ast ex sym st out
+                                else
+                                    let z = freshSsa st
+                                    emitStr out st "    %w"
+                                    emitInt out st z
+                                    emitStr out st " = hw.constant 0 : i"
+                                    emitInt out st bw
+                                    emitStr out st "\n"
+                                    z
+                            let exprBits = if exprN >= 0 then fpgaTypeBits sym ast.Ty.[exprN].Idx else bw
+                            let narrowW =
+                                if exprBits > bw then
+                                    let nw = freshSsa st
+                                    emitStr out st "    %w"
+                                    emitInt out st nw
+                                    emitStr out st " = comb.extract %w"
+                                    emitInt out st rawW
+                                    emitStr out st " from 0 : (i"
+                                    emitInt out st exprBits
+                                    emitStr out st ") -> i"
+                                    emitInt out st bw
+                                    emitStr out st "\n"
+                                    nw
+                                else rawW
+                            fieldWires.[partCnt] <- narrowW
+                            fieldBits.[partCnt] <- bw
+                            partCnt <- partCnt + 1
+                    fi <- fi + 1
+                if partCnt = 0 then
+                    let w = freshSsa st
+                    emitStr out st "    %w"
+                    emitInt out st w
+                    emitStr out st " = hw.constant 0 : i1\n"
+                    w
+                elif partCnt = 1 then
+                    fieldWires.[0]
+                else
+                    let cw = freshSsa st
+                    emitStr out st "    %w"
+                    emitInt out st cw
+                    emitStr out st " = comb.concat "
+                    let mutable pi = 0
+                    while pi < partCnt do
+                        if pi > 0 then emitStr out st ", "
+                        emitStr out st "%w"
+                        emitInt out st fieldWires.[pi]
+                        pi <- pi + 1
+                    emitStr out st " : "
+                    let mutable pi2 = 0
+                    while pi2 < partCnt do
+                        if pi2 > 0 then emitStr out st ", "
+                        emitStr out st "i"
+                        emitInt out st fieldBits.[pi2]
+                        pi2 <- pi2 + 1
+                    emitStr out st "\n"
+                    cw
+            else
+                let w = freshSsa st
+                emitStr out st "    %w"
+                emitInt out st w
+                emitStr out st " = hw.constant 0 : i32\n"
+                w
+        | NodeKind.Binop ->
+            let lv = emitFpgaExpr ast.F2.[o].Idx src tok ast ex sym st out
+            let rv = emitFpgaExpr ast.F3.[o].Idx src tok ast ex sym st out
+            let op = ast.F1.[o].Idx
+            let w = freshSsa st
+            emitStr out st "    %w"
+            emitInt out st w
+            let opStr =
+                match toTokenKind (op) with
+                | TokenKind.Minus -> " = comb.sub %w"
+                | TokenKind.Band -> " = comb.and %w"
+                | TokenKind.Bor -> " = comb.or %w"
+                | TokenKind.Bxor -> " = comb.xor %w"
+                | TokenKind.Eq -> " = comb.icmp eq %w"
+                | TokenKind.Lt -> " = comb.icmp slt %w"
+                | TokenKind.Gt -> " = comb.icmp sgt %w"
+                | _ -> " = comb.add %w"
+            emitStr out st opStr
+            emitInt out st lv
+            emitStr out st ", %w"
+            emitInt out st rv
+            emitStr out st " : i32\n"
+            w
+        | NodeKind.If ->
+            let cv = emitFpgaExpr ast.F1.[o].Idx src tok ast ex sym st out
+            let tv = emitFpgaExpr ast.F2.[o].Idx src tok ast ex sym st out
+            let ev = emitFpgaExpr ast.F3.[o].Idx src tok ast ex sym st out
+            let w = freshSsa st
+            emitStr out st "    %w"
+            emitInt out st w
+            emitStr out st " = comb.mux %w"
+            emitInt out st cv
+            emitStr out st ", %w"
+            emitInt out st tv
+            emitStr out st ", %w"
+            emitInt out st ev
+            emitStr out st " : i32\n"
+            w
+        | NodeKind.Check ->
+            if ast.Aux.[o] <> 0 then
+                emitFpgaExpr ast.F3.[o].Idx src tok ast ex sym st out
+            else
+                let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
+                let cv = emitFpgaExpr effPred src tok ast ex sym st out
+                let tv = emitFpgaExpr ast.F3.[o].Idx src tok ast ex sym st out
+                let ev = emitFpgaExpr ast.F4.[o].Idx src tok ast ex sym st out
+                let w = freshSsa st
+                emitStr out st "    %w"
+                emitInt out st w
+                emitStr out st " = comb.mux %w"
+                emitInt out st cv
+                emitStr out st ", %w"
+                emitInt out st tv
+                emitStr out st ", %w"
+                emitInt out st ev
+                emitStr out st " : i32\n"
+                w
+        | NodeKind.Block ->
+            let s = ast.F1.[o].Idx
+            let cnt = ast.F2.[o].Idx
+            let mutable lastW = -1
+            let mutable bi = 0
+            while bi < cnt do
+                let sn = ex.[s + bi]
+                let sk = if sn >= 0 then toNodeKind (int ast.Kind.[sn]) else NodeKind.Int
+                if sk <> NodeKind.Require && sk <> NodeKind.Ensure && sk <> NodeKind.Decreases && sk <> NodeKind.Invariant then
+                    lastW <- emitFpgaExpr sn src tok ast ex sym st out
+                bi <- bi + 1
+            if lastW >= 0 then lastW
+            else
+                let w = freshSsa st
+                emitStr out st "    %w"
+                emitInt out st w
+                emitStr out st " = hw.constant 0 : i32\n"
+                w
+        | _ ->
+            let w = freshSsa st
+            emitStr out st "    %w"
+            emitInt out st w
+            emitStr out st " = hw.constant 0 : i32\n"
+            w
+
+let emitFpgaFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
+    let _sFn = sym.Core.Fn
+    let _sRec = sym.Core.Rec
+    let _sRecFld = sym.Core.RecFld
+    emitStr out st "module {\n"
+    // RFC 0007 §5.2: Emit independent `seq.firmem` BRAM banks per column for settled Tier-2 (`DisjointColumns`) SoA structs!
+    let recCntF = st.[(stSlotIdx StateSlot.RecCnt)]
+    let recLimF = if recCntF <= 0 then 0 elif recCntF > SYM_REC_FLAGS_CAP then SYM_REC_FLAGS_CAP else recCntF
+    let mutable rfi = 0
+    while rfi < recLimF do
+        if recLayoutSoaTier sym rfi = SoaTier.DisjointColumns then
+            let ro = rfi
+            let fStart = _sRec.FldStart.[ro]
+            let fCnt = _sRec.FldCnt.[ro]
+            emitStr out st "  hw.module @soa_bram_"
+            emitSlice out st src _sRec.NameOff.[ro] _sRec.NameLen.[ro]
+            emitStr out st "(in %clk : !seq.clock, out ready : i1) {\n"
+            let mutable cfi = 0
+            while cfi < fCnt do
+                let fo = fStart + cfi
+                let et = contiguousElemTy sym _sRecFld.Ty.[fo]
+                let eb = fpgaTypeBits sym et
+                emitStr out st "    %bank_"
+                emitSlice out st src _sRecFld.NameOff.[fo] _sRecFld.NameLen.[fo]
+                emitStr out st " = seq.firmem 0, 1, undefined, undefined : <256 x "
+                emitInt out st eb
+                emitStr out st ">\n"
+                cfi <- cfi + 1
+            emitStr out st "    %c1 = hw.constant 1 : i1\n"
+            emitStr out st "    hw.output %c1 : i1\n  }\n"
+        rfi <- rfi + 1
+    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let mutable fi = 0
+    while fi < fnCnt do
+        let fo = fi
+        let flags = _sFn.Flags.[fo]
+        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.GenericTmpl) then
+            let dn = _sFn.DeclNode.[fo]
+            let pStart = _sFn.ParamStart.[fo]
+            let pCnt = _sFn.ParamCnt.[fo]
+            let retTy = _sFn.RetTy.[fo]
+            let retBits = fpgaTypeBits sym retTy
+            st.[(stSlotIdx StateSlot.Ssa)] <- 0
+            emitStr out st "  hw.module @"
+            emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+            emitStr out st "("
+            let mutable pi = 0
+            while pi < pCnt do
+                let pn = ex.[pStart + pi]
+                let pnt = ast.F1.[pn].Idx
+                if pnt >= 0 && tokEqLit src tok pnt "clk" then
+                    emitStr out st "in %clk : !seq.clock, "
+                else
+                    let pTy = ast.Ty.[pn].Idx
+                    let eb = phgGetExactBits phgNodes (pn + 1)
+                    let pBits =
+                        if pTy >= (int TypeRange.RecBase) && pTy < (int TypeRange.DuBase) && recLayoutKindOf sym (pTy - (int TypeRange.RecBase)) = LayoutKind.BitPacked then
+                            fpgaTypeBits sym pTy
+                        elif eb > 0 && eb <= 64 then eb
+                        else fpgaTypeBits sym pTy
+                    emitStr out st "in %"
+                    if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+                    else
+                        emitStr out st "p"
+                        emitInt out st pi
+                    emitStr out st " : i"
+                    emitInt out st pBits
+                    emitStr out st ", "
+                pi <- pi + 1
+            emitStr out st "out result : i"
+            emitInt out st retBits
+            emitStr out st ") {\n"
+            emitStr out st "    %w_zero = hw.constant 0 : i32\n"
+            let resW = emitFpgaExpr ast.F5.[dn] src tok ast ex sym st out
+            emitStr out st "    hw.output %w"
+            emitInt out st resW
+            emitStr out st " : i"
+            emitInt out st retBits
+            emitStr out st "\n  }\n"
+        fi <- fi + 1
+    emitStr out st "}\n"

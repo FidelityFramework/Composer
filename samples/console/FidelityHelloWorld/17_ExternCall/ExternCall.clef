@@ -1,27 +1,19 @@
-/// Sample 17: ExternCall — First sample using [<FidelityExtern>] bindings
-///
-/// Exercises the ExternCall pathway end-to-end:
-///   [<FidelityExtern>] declaration → PlatformBindingResolution → ExternCall coeffect
-///   → pExternCallResolved witness → func.call @malloc with "link" = "c"
-///
-/// Also exercises CaseElimination on option-typed ExternCall return:
-///   malloc returns option<nativeint> → match Some/None
+/// Sample 17: ExternCall — Pure-NTU [<FidelityExtern>] binding with option result matching.
 module ExternCallSample
-
 open ExternCallSample.CMemory
 
+let tryAlloc (size: int) : option<int> =
+    require (size > 0)
+    let h = c_malloc size
+    if h <> 0 then Some h else None
+
 [<EntryPoint>]
-let main _ =
+let main (_argv: string array) : int =
     Console.writeln "=== ExternCall Test ==="
-
-    // Call malloc via ExternCall — returns option<nativeint>
-    let result = malloc 64
-
-    match result with
-    | Some ptr ->
+    match tryAlloc 64 with
+    | Some handle ->
         Console.writeln "malloc succeeded"
-        // Free the allocated memory
-        free ptr
+        c_free handle
         Console.writeln "free completed"
         0
     | None ->

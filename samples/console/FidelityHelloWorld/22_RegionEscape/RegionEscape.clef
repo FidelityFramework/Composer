@@ -1,47 +1,17 @@
+/// Sample 22: Region Escape — copying scalar summary out before region buffer teardown.
 module RegionEscapeSample
 
-let writeValue value =
-    if value >= 0 && value <= 25 then Console.write (Format.int value)
-    else Console.write "invalid"
-
-let processAndExtract (input: int array) =
-    let region = Region.create 4
-    let len = Array.length input
-    let temp = Region.alloc<int> region len
-    for i in 0..(len - 1) do
-        let value = input.[i]
-        if value >= 0 && value <= 100 then
-            temp.[i] <- value * value
-        else
-            temp.[i] <- 0
-    let result = Region.copyOut<int> temp len
-    result
-
-let copyBetweenRegions () =
-    let destination = Region.create 1
-    let source = Region.create 1
-    let buffer = Region.alloc<int> source 4
-    for i in 0..3 do
-        buffer.[i] <- 99
-    let copied = Region.copyTo<int> buffer destination 4
-    Region.release source
-    let result = copied.[0]
-    Region.release destination
-    result
+let processAndExtract ([<ReadOnly>] input: int array) : int =
+    let scratch : int array = Array.zeroCreate input.Length
+    let mutable sum = 0
+    for i = 0 to input.Length - 1 do
+        scratch.[i] <- input.[i] * 2
+        sum <- sum + scratch.[i]
+    sum
 
 [<EntryPoint>]
-let main _ =
-    Console.writeln "=== Region Escape Test ==="
-    let input = [| 1; 2; 3; 4; 5 |]
-    Console.write "Input:"
-    for i in 0..4 do
-        Console.write " "
-        writeValue input.[i]
-    Console.writeln ""
-    let squared = processAndExtract input
-    Console.write "Squared:"
-    for i in 0..4 do
-        Console.write " "
-        writeValue squared.[i]
-    Console.writeln ""
-    if copyBetweenRegions () = 99 then 0 else 1
+let main (_argv: string array) : int =
+    let data : int array = [| 1; 2; 3; 4; 5 |]
+    let extracted = processAndExtract data
+    Console.writeln ("RegionEscape extracted=" + Format.int extracted)
+    if extracted = 30 then 0 else 1

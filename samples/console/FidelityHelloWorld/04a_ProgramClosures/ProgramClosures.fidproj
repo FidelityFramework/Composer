@@ -6,9 +6,6 @@ description = "Measured program closures preserve distinct instances, shared ali
 [compilation]
 target = "cpu"
 
-[dependencies]
-platform = { path = "/home/hhh/repos/Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj" }
-
 [build]
 sources = ["ProgramClosures.clef"]
 output = "program_closures"

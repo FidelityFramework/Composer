@@ -28,6 +28,7 @@ project.lock.json
 project.fragment.lock.json
 Directory.Build.local.props
 artifacts/
+.artifacts/
 
 # ASP.NET Scaffolding
 ScaffoldingReadMe.txt
@@ -81,6 +82,8 @@ targets/
 target/
 deps/
 **/build**
+.clef/
+**/.clef/
 # The architecture gate is source. It is imported by src/Composer.fsproj.
 !/build/
 !/build/WitnessArchitecture.targets

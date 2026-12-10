@@ -1,0 +1,41 @@
+/// Sample 06: Structured Number Parsing and Addition
+module AddNumbersInteractive
+
+type Number =
+    | IntVal of int
+    | FloatVal of float
+
+let formatNumber (n: Number) : string =
+    match n with
+    | IntVal x -> Format.int x
+    | FloatVal x -> Format.float x
+
+let addNumbers (a: Number) (b: Number) : Number =
+    match a with
+    | IntVal x ->
+        match b with
+        | IntVal y -> IntVal (x + y)
+        | FloatVal y -> FloatVal (float x + y)
+    | FloatVal x ->
+        match b with
+        | IntVal y -> FloatVal (x + float y)
+        | FloatVal y -> FloatVal (x + y)
+
+let parseSimpleInt (s: string) : int =
+    let bytes = String.toBytes s
+    let mutable acc = 0
+    let mutable i = 0
+    while i < bytes.Length do
+        let b = bytes.[i]
+        if b >= 48 && b <= 57 then
+            acc <- acc * 10 + (b - 48)
+        i <- i + 1
+    acc
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let n1 = if argv.Length >= 1 then IntVal (parseSimpleInt argv.[0]) else IntVal 42
+    let n2 = if argv.Length >= 2 then IntVal (parseSimpleInt argv.[1]) else FloatVal 3.14
+    let res = addNumbers n1 n2
+    Console.writeln (formatNumber n1 + " + " + formatNumber n2 + " = " + formatNumber res)
+    0

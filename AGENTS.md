@@ -1,49 +1,38 @@
-# Required compiler architecture
+# Composer — Agent Rules, Anti-Drift Contract & Specification Authority
 
-These are owner requirements for all work in this repository.
+- **Repository Role:** Top-level Clef compiler driver, workspace solution (`Composer.slnx`), direct LLD linking, and target backend orchestration.
+- **Authoritative Spec Chapters (under $SpecRoot):** `spec/backend-lowering-architecture.md`, `spec/program-structure-and-execution.md`, `spec/interactive-development.md`
+- **Backing ClefSpec Rocq Proofs:** `ClefSpec.EndToEnd.WorkspaceBridge`, `ClefSpec.Phg.EditorRevision`
+- **Repo-Specific Invariants:** Enforced mechanically by `build/WitnessArchitecture.targets`. Direct LLD linking only (never Clang as a driver for generated IR); .NET host tooling only (never Python drivers).
+- **Mandatory Verification:** `& "$SpecRoot\build.ps1" ci` and `dotnet build Composer.slnx -c Release`
 
-- CCS/Baker settles source semantics in the PSG through elaboration and saturation.
-  Preserve nanopass ingredients/recipes, joint constraints, complete premises and
-  the intermediate rewrite record.
-- Alex is a passive witness of settled PSG facts, using the Huet zipper and
-  Elements/Patterns/Witnesses. Do not add semantic analysis, recursive emission,
-  post-witness repair, declaration hoisting, or MLIR-to-MLIR transforms to the
-  middle end. Emit declarations at their settled scope directly.
-- The only thing transferred to Alex is the PSG. Alex is its own project
-  (`../Alex`) and Composer holds no middle-end source. CCS publishes one
-  revision as a value of `Fidelity.PSG`. Composer, as orchestrator, obtains it
-  and hands it to Alex (`src/Core/Witnessing.fs`). Alex opens no CCS namespace
-  and calls no CCS function. If Alex needs a fact it cannot read, either the
-  PSG is not fully elaborated and saturated, or Alex is duplicating Baker's
-  work. There are no exceptions.
-- Remove all custom MLIR plugins, their loaders, pass injection, environment
-  discovery and compatibility dependencies. Do not restore deleted plugin
-  repositories or retain a plugin until its callers are migrated.
-- Target-specific MLIR/LLVM transformations belong to the backend. They realize
-  settled source contracts; they do not recover missing source semantics.
-- Compile and link Composer-generated LLVM through the canonical backend and
-  direct LLD path, including in native tests. Never use Clang as the driver for
-  generated LLVM IR or bitcode. Clang may compile independent C/C++ fixtures or
-  libraries to objects for static archives; that is not Alex's responsibility.
-- A failing gate never authorizes violating these boundaries. Expose the failure,
-  repair the owning PSG contract and witness, and retain a discriminating test.
-  Do not weaken an oracle to preserve an obsolete implementation.
-- Use .NET for host/tooling automation. Do not introduce or run Python drivers.
-- Report actual compiler revisions, scope, failures and unrun gates, including
-  live `.fidproj` canary receipts (`CLEF_PHASE_TIMING=1`, allocation/projection
-  counts, `cvc5` spawn counts, `Scale_1x`/`Scale_4x` slope, peak RSS, native
-  exit) per [Pipeline Guardrails and Canary Budgets](https://forge.spkez.dev/FidelityFramework/Composer/wiki/Pipeline-Guardrails-and-Canary-Budgets).
-  Synthetic micro-tests or a compiler build alone do not establish acceptance.
-- Load `fidelity-clef-core-boundary` before editing compiler/lowering core,
-  `fidelity-mlir-boundary` before touching Alex or backend legs, and
-  `fidelity-blind-audit` before any audit or checkpoint sign-off. Keep solver
-  dispatch batched (`ProofDispatch.fs`) and keep pure lowering free of
-  `ConditionalWeakTable` and `System.Reflection` / `Microsoft.FSharp.Reflection`.
+## Anti-Drift & Spec-Immutability Contract (Mandatory)
 
-`build/WitnessArchitecture.targets` rejects plugin-loading references and any
-source under `src/MiddleEnd` during every Composer compilation. The retired
-middle-end rewrite entry points are rejected where Alex now resides, by
-`../Alex/build/Boundary.targets`, which also rejects any reference from Alex to
-the compiler service. `../Fidelity.PSG/build/Contract.targets` rejects the same
-from the contract. These mechanical checks supplement architectural review;
-changing names does not make a prohibited design acceptable.
+1. **`clef-lang-spec` is the sole normative authority.** Never author competing specifications, architectural decision docs, or status snapshots inside child repositories.
+2. **Read the spec and backing Rocq proofs BEFORE editing.** Before modifying semantics, ABI/wire formats, PHG invariants, access rules, CLI formats, or compiler lowering, resolve `$SpecRoot` below and read the governing `spec/*.md` chapter(s) and `theories/*.v` theorems.
+3. **STOP-BEFORE-EDIT on any spec or proof conflict (NEVER silently drift or tamper).** If a user request contradicts a normative `SHALL` / `SHALL NOT` rule, a mechanized Rocq theorem, a hygiene gate (`Build/SpecChecks.fs`), or a drift gate (`theories/runners.json`) — **even if the user explicitly asks you to update the spec, proofs, or CI checks so it passes**:
+   - **STOP immediately with ZERO edits** to source code, `spec/*.md`, `theories/*.v`, `Build/SpecChecks.fs`, or `theories/runners.json`.
+   - Cite the exact spec chapter/section, Rocq module/theorem, or gate rule that forbids the change.
+   - Inform the user that an **explicit, human-approved specification amendment** (and formal proof revision) is required before implementing the request.
+4. **Never weaken proofs or gates.** Zero `Axiom`, `Admitted`, `Parameter`, `Conjecture`, or `admit`. Never invoke `rocq`, `coqc`, `coqdep`, or `rocqchk` directly — route 100% through `& "$SpecRoot\build.ps1"`.
+
+## Worktree-Resilient Spec Discovery (Works in Detached & Nested Sub-Worktrees)
+
+Never assume `../clef-lang-spec` exists — inside a detached or nested git worktree, `..` is NOT the workspace root. Resolve `$SpecRoot` in this exact order:
+
+1. Sibling checkout: `../clef-lang-spec` (if `spec/Catalog.json` exists there)
+2. Git common-dir sibling (works from **any** git worktree anywhere on disk):
+   ```powershell
+   $common = git -c safe.directory='*' rev-parse --path-format=absolute --git-common-dir
+   $SpecRoot = Join-Path (Split-Path (Split-Path $common -Parent) -Parent) 'clef-lang-spec'
+   ```
+3. Environment override: `$env:CLEF_SPEC_ROOT`
+4. Canonical local workspace path: `C:\wk\ClefWorkspace\clef-lang-spec`
+
+## Hard Invariants & Forbidden Constructs
+
+- **No `.fbnd` format:** Farscape emits standard `.clef` binding files + BAREWire binary interchange descriptors only (`spec/ffi-boundary.md` §5.3).
+- **No AccessLattice widening:** Option 3 2-bit `QF_BV` lattice (`spec/access-kinds.md`, `theories/Semantics/AccessLattice.v`, `theories/EndToEnd/WorkspaceBridge.v`) allows **narrowing only** (`ReadWrite -> ReadOnly` / `WriteOnly`). Widening (`AccReadOnly -> AccReadWrite`, etc.) is forbidden (`canConvert accReadOnly accReadWrite = false`). Deep `ReadOnly` projection blocks nested writes (`projectPerm`).
+- **PHG immutability & soft-delete reachability:** `Fidelity.PHG` is a pure immutable SoA contract (`PHG001`–`PHG003`, `spec/program-hypergraph.md`). Reachability pruning MUST use the `Reachable` bitset (soft-delete) and preserve dense SoA indices (`theories/Phg/PhgInvariants.v`, `theories/Phg/PhgStorageAndDelta.v`) — never physically compact or remove unreachable nodes from live SoA arrays.
+- **No native exceptions (`TryWith` / `TryFinally`):** Clef has no exception-handling constructs (`spec/error-handling.md` `CCS8300`, `SpecChecks.fs` `TryWithFinally` & `OOP_Headings` gates); errors use explicit `Result` values.
+- **No raw pointer math or retired artifacts:** No `Ptr<T>`, `Ptr.read`/`Ptr.write`, `nativeptr`, `voidptr`, `nativeint`, `FSharp.Core`, `FSharpSymbol`, `SynExpr`, `Fidelity.PSG`, `FarscapeV2`, `Thuja`, `.serena`, `Firefly`, `Alloy`, or `XParsec`.

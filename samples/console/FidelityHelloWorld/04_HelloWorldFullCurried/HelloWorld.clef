@@ -1,0 +1,12 @@
+/// Demonstrates currying and partial application via closure capture.
+module Examples.HelloWorldFullCurried
+
+let greet (prefix: string) (name: string) : string =
+    prefix + ", " + name + "!"
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let name = if argv.Length > 0 then argv.[0] else "Clef"
+    let helloGreeter = fun (target: string) -> greet "Hello" target
+    Console.writeln (helloGreeter name)
+    0

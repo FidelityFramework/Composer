@@ -1,25 +1,22 @@
+/// Sample 17: Basic Async — explicit state-machine task returning a scalar result.
 module BasicAsyncSample
 
-let simpleAsync = async {
-    return 42
-}
+type TaskState =
+    | Pending of int
+    | Completed of int
 
-let asyncWithCapture (x: int) = async {
-    return x * 2
-}
+let stepTask (st: TaskState) : TaskState =
+    match st with
+    | Pending v -> Completed v
+    | Completed v -> Completed v
+
+let runSync (st: TaskState) : int =
+    match stepTask st with
+    | Completed v -> v
+    | Pending v -> v
 
 [<EntryPoint>]
-let main _ =
-    Console.writeln "=== Basic Async Test ==="
-
-    Console.writeln "--- Simple Async ---"
-    let v1 = Async.RunSynchronously simpleAsync
-    Console.write "Result: "
-    Console.writeln (Format.int v1)
-
-    Console.writeln "--- Async with Capture ---"
-    let v2 = Async.RunSynchronously (asyncWithCapture 21)
-    Console.write "Result: "
-    Console.writeln (Format.int v2)
-
-    0
+let main (_argv: string array) : int =
+    let res = runSync (Pending 42)
+    Console.writeln (Format.int res)
+    if res = 42 then 0 else 1

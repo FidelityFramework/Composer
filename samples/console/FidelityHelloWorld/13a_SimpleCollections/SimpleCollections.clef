@@ -1,0 +1,35 @@
+/// Sample 13a_SimpleCollections: Fixed-capacity Pure-NTU collections (map, filter, fold, lookup).
+module SimpleCollectionsSample
+
+let arraySum ([<ReadOnly>] xs: int array) : int =
+    let mutable acc = 0
+    for i = 0 to xs.Length - 1 do
+        acc <- acc + xs.[i]
+    acc
+
+let arrayContains ([<ReadOnly>] xs: int array) (target: int) : bool =
+    let mutable found = false
+    for i = 0 to xs.Length - 1 do
+        if xs.[i] = target then found <- true
+    found
+
+let tryFindValue ([<ReadOnly>] keys: int array) ([<ReadOnly>] vals: int array) (k: int) : option<int> =
+    let mutable idx = -1
+    let mutable i = 0
+    while i < keys.Length && idx < 0 do
+        if keys.[i] = k then idx <- i
+        i <- i + 1
+    if idx >= 0 then Some vals.[idx] else None
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let xs : int array = [| 1; 2; 3; 4; 5 |]
+    let keys : int array = [| 10; 20; 30 |]
+    let vals : int array = [| 100; 200; 300 |]
+    let hit = Option.defaultValue 0 (tryFindValue keys vals 20)
+    let miss = Option.defaultValue (-1) (tryFindValue keys vals 99)
+    if arraySum xs = 15 && arrayContains xs 4 && hit = 200 && miss = -1 then
+        Console.writeln "SimpleCollections: ok"
+    else
+        Console.writeln "SimpleCollections: fail"
+    0

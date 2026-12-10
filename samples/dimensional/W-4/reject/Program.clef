@@ -4,7 +4,11 @@ module Vet
 [<Measure>] type kg
 [<Measure>] type N = kg m / s^2
 
-let rec run n = run (n + 1)
+// Unbounded recursive prove lemma without a decreases measure (CCS8486).
+prove rec run (n: int) =
+    require (n >= 0)
+    ensure (n >= 0)
+    run (n + 1)
 
 [<EntryPoint>]
 let main _ = 0

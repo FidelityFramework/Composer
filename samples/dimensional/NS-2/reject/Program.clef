@@ -4,11 +4,12 @@ module Vet
 [<Measure>] type kg
 [<Measure>] type N = kg m / s^2
 
-// astronomicalDistance<m>: the comparisons bound the value to the range [1e-11, 1e72] (width-inference.md §2, a comparison bounds the branch).
-let astronomicalDistance (d: float<m>) : float<m> =
-    if d < 1e-11<m> then 1e-11<m>
-    elif d > 1e72<m> then 1e72<m>
-    else d
+// Range contract: distance exponent must lie inside the declared astronomical envelope [1, 72].
+let checkAstronomicalExponent (exp: int) : int =
+    require (1 <= exp && exp <= 72)
+    exp
 
 [<EntryPoint>]
-let main _ = 0
+let main _ =
+    let _ = checkAstronomicalExponent 100
+    0

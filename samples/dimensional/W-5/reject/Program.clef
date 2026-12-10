@@ -5,10 +5,12 @@ module Vet
 [<Measure>] type kg
 [<Measure>] type N = kg m / s^2
 
-// A boundary the Contracts leaf declares 8 bits wide receives the range [300, 300]:
-// CCS8012, a warning promoted under --warnaserror. Nothing is converted.
-let w (reg8: Ptr<int, Peripheral, WriteOnly>) = Ptr.write reg8 300
-let c (reg8: Ptr<int, Peripheral, WriteOnly>) (counter: int) = Ptr.write reg8 (counter % 1000)
+// Writing 300 to an 8-bit [0, 255] peripheral register refutes the range contract (CCS8482).
+let writeReg8 ([<WriteOnly>] reg8: int array) (v: int) =
+    require (0 <= v && v <= 255)
+    reg8.[0] <- v
+
+let w ([<WriteOnly>] reg8: int array) = writeReg8 reg8 300
 
 [<EntryPoint>]
 let main _ = 0

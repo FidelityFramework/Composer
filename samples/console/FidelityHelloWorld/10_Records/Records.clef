@@ -1,0 +1,20 @@
+/// Sample 10: Records — definition, construction, field access, and functional updates.
+module RecordsSample
+
+type Point = {
+    X: int
+    Y: int
+}
+
+let translate (dx: int) (dy: int) (p: Point) : Point =
+    { X = p.X + dx; Y = p.Y + dy }
+
+let manhattan (p: Point) : int =
+    abs p.X + abs p.Y
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let origin = { X = 0; Y = 0 }
+    let moved = translate 3 4 origin
+    Console.writeln ("moved=(" + Format.int moved.X + "," + Format.int moved.Y + ") dist=" + Format.int (manhattan moved))
+    0

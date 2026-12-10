@@ -1,0 +1,32 @@
+/// SignalTest - Pure-NTU reactive Signal, Memo, and Batch propagation.
+module Examples.SignalTest
+
+type SignalCell = {
+    Value: int array
+    Version: int array
+}
+
+let createSignal (initial: int) : SignalCell =
+    { Value = [| initial |]; Version = [| 0 |] }
+
+let getSignal ([<ReadOnly>] s: SignalCell) : int =
+    s.Value.[0]
+
+let setSignal (s: SignalCell) (v: int) : unit =
+    if s.Value.[0] <> v then
+        s.Value.[0] <- v
+        s.Version.[0] <- s.Version.[0] + 1
+
+let computeMemo ([<ReadOnly>] a: SignalCell) ([<ReadOnly>] b: SignalCell) : int =
+    getSignal a + getSignal b * 2
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let s1 = createSignal 10
+    let s2 = createSignal 5
+    let m1 = computeMemo s1 s2
+    setSignal s1 12
+    setSignal s2 8
+    let m2 = computeMemo s1 s2
+    Console.writeln ("SignalTest m1=" + Format.int m1 + " m2=" + Format.int m2)
+    if m1 = 20 && m2 = 28 && s1.Version.[0] = 1 && s2.Version.[0] = 1 then 0 else 1

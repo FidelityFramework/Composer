@@ -1,0 +1,407 @@
+module Composer.Core.CompilationOrchestrator
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Arena.ClefParser
+open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
+open Clef.Compiler.Service.Frontend.TypeChecker.UnitsAndFloat
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeResolution
+open Clef.Compiler.Service.Frontend.TypeChecker.ClosureEscape
+open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
+open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
+open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Fidelity.PHG.PhgScopeDelta
+open Clef.Compiler.Service.Baker.PhgBuilder
+open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
+open Clef.Compiler.Service.Verification.Contracts.AlgebraAndDivisor
+open Clef.Compiler.Service.Verification.Contracts.QuadSosAndFunext
+open Clef.Compiler.Service.Verification.Contracts.FloatGappa
+open Clef.Compiler.Service.Verification.Contracts.PolyRingAndGroebner
+open Clef.Compiler.Service.Verification.Contracts.EMatchAndAuto
+open Clef.Compiler.Service.Verification.Contracts.TypeInvariants
+open Clef.Compiler.Service.Verification.Contracts.DefinednessAndEnsures
+open Clef.Compiler.Service.Verification.Contracts.HoudiniLoops
+open Clef.Compiler.Service.Verification.Contracts.BoundsModeShift
+open Clef.Compiler.Service.Verification.Contracts.ExprAndPredChecker
+open Clef.Compiler.Service.Verification.Contracts.AnfUnfold
+open Clef.Compiler.Service.Verification.Contracts.IncrementalCache
+open Clef.Compiler.Service.Diagnostics.Analysis
+open Clef.Compiler.Service.Diagnostics.Diagnostics
+open Clef.Compiler.Service.Diagnostics.Dossier
+open Clef.Compiler.Service.Diagnostics.SourceDocs
+open Composer.Hosting.HostPlatform
+open Composer.Hosting.FidprojLoader
+open FidprojHost
+open Composer.Core.WorkspaceRegistry
+open Composer.Core.SourceLoader
+open Composer.Core.IncrementalCache
+
+/// Convert an absolute Windows path (`C:\dir\file` or `c:/dir/file`) to a WSL2 mount path (`/mnt/c/dir/file`).
+let winToWslPath (p: string) : string =
+    let n = p.Length
+    if n >= 2 && int p.[1] = 58 then
+        let bs = String.toBytes p
+        let out : int array = Array.zeroCreate (n + 16)
+        let pos : int array = Array.zeroCreate 1
+        bufEmitStr out pos "/mnt/"
+        let c0 = bs.[0]
+        let drv = if c0 >= 65 && c0 <= 90 then c0 + 32 else c0
+        bufEmitOctet out pos drv
+        let mutable i = 2
+        while i < n do
+            let c = bs.[i]
+            if c = 92 then bufEmitOctet out pos 47
+            else bufEmitOctet out pos c
+            i <- i + 1
+        bufToString out pos.[0]
+    else
+        p
+
+/// Mechanically unparse genuine Google `jsir`/`jshir` MLIR to ES2022 JS via native `jsir_gen --passes=jsir2ast,ast2source`.
+/// Spec: `spec/javascript-boundary.md §7.2`, `spec/backend-lowering-architecture.md §2.0, §7.2` (ZERO opaque optimizers!).
+let lowerJsirToJs (jsirBuf: int array) (jsirLen: int) (outPath: string) (tmpPrefix: string) : int =
+    let mlirPath = String.concat2 tmpPrefix ".jsir.mlir"
+    let tmpJsPath = String.concat2 tmpPrefix ".out.mjs"
+    if writeFileBytes mlirPath jsirBuf jsirLen <> 0 then
+        Console.ewriteln "clef: failed to write intermediate JSIR MLIR"
+        1
+    else
+        let rc =
+            if isWindowsHost () then
+                let wslIn = winToWslPath mlirPath
+                let wslOut = winToWslPath tmpJsPath
+                let cmd1 = String.concat2 "~/.local/bin/jsir_gen --input_file=" wslIn
+                let cmd2 = String.concat2 cmd1 " --passes=jsir2ast,ast2source --output_file="
+                let cmd = String.concat2 cmd2 wslOut
+                let args : string array = Array.zeroCreate 4
+                args.[0] <- "wsl"
+                args.[1] <- "bash"
+                args.[2] <- "-lc"
+                args.[3] <- cmd
+                runExec "wsl" args "" "" false
+            else
+                let args : string array = Array.zeroCreate 4
+                args.[0] <- "jsir_gen"
+                args.[1] <- String.concat2 "--input_file=" mlirPath
+                args.[2] <- "--passes=jsir2ast,ast2source"
+                args.[3] <- String.concat2 "--output_file=" tmpJsPath
+                runExec "jsir_gen" args "" "" false
+        let _ = c_unlink mlirPath
+        if rc <> 0 then
+            let _ = c_unlink tmpJsPath
+            Console.ewriteln "clef: native jsir_gen unparsing failed (expected ~/.local/bin/jsir_gen in WSL2 or jsir_gen on PATH)"
+            1
+        else
+            let rdSt : int array = Array.zeroCreate 64
+            let jsBytes = readFileBytes tmpJsPath rdSt
+            let _ = c_unlink tmpJsPath
+            if rdSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+                Console.ewriteln "clef: failed to read jsir_gen output"
+                1
+            elif jsirLen > 0 && rdSt.[(stSlotIdx StateSlot.SrcLen)] = 0 then
+                Console.ewriteln "clef: jsir_gen produced empty 0-byte JS output (fail-closed)"
+                1
+            elif writeFileBytes outPath jsBytes rdSt.[(stSlotIdx StateSlot.SrcLen)] <> 0 then
+                Console.ewriteln "clef: failed to write JS output file"
+                1
+            else
+                0
+
+/// Pure-NTU cvc5 SMT Elision Gate (`spec/obligation-elision-and-bootstrap.md` §1):
+/// Runs direct `cvc5 --lang smt2` (zero shell, zero .NET) on pending decidable obligations:
+///   unsat   -> OB_ST_SOLVER (guard elided)
+///   sat     -> OB_ST_VIOLATED + CCS8350 hard front-end trap
+///   unknown -> retains OB_ST_PENDING (runtime guard kept)
+let runCvc5SmtGate (phgHdr: int array) (phgObs: PhgObsSoA) (st: int array) : unit =
+    let rawObCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
+    let obCnt = if rawObCnt <= 0 then 0 elif rawObCnt <= phgObs.Site.Length then rawObCnt else phgObs.Site.Length
+    let smtBuf : int array = Array.zeroCreate 8192
+    let smtPos : int array = Array.zeroCreate 1
+    let resSt : int array = Array.zeroCreate 64
+    let smtPath = getTempPrefix "clef_smt_q.smt2"
+    let outPath = getTempPrefix "clef_smt_out.txt"
+    let cvcArgs : string array = Array.zeroCreate 4
+    cvcArgs.[0] <- "cvc5"
+    cvcArgs.[1] <- "--lang"
+    cvcArgs.[2] <- "smt2"
+    cvcArgs.[3] <- smtPath
+    let mutable i = 0
+    while i < obCnt do
+        invariant (0 <= i && i <= obCnt)
+        decreases (obCnt - i)
+        let kind = phgObs.Kind.[i]
+        let status = phgObs.Status.[i]
+        let lo = phgObs.Lo.[i]
+        let hi = phgObs.Hi.[i]
+        let aux = phgObs.Aux.[i].Idx
+        if status = ObligationStatus.Pending && (kind = ObligationKind.DivNonZero || kind = ObligationKind.RangeBounds) && lo <= hi then
+            smtPos.[0] <- 0
+            bufEmitStr smtBuf smtPos "(set-logic QF_LIA)\n(declare-const x Int)\n"
+            bufEmitStr smtBuf smtPos "(assert (>= x "
+            bufEmitInt smtBuf smtPos lo
+            bufEmitStr smtBuf smtPos "))\n(assert (<= x "
+            bufEmitInt smtBuf smtPos hi
+            bufEmitStr smtBuf smtPos "))\n"
+            let mutable emitCheck = false
+            if kind = ObligationKind.DivNonZero then
+                bufEmitStr smtBuf smtPos "(assert (= x 0))\n(check-sat)\n"
+                emitCheck <- true
+            elif kind = ObligationKind.RangeBounds then
+                let bits = aux &&& 255
+                let isSig = (aux &&& 256) <> 0
+                if bits > 0 && bits <= 32 then
+                    let minA = if isSig then -(1 <<< (bits - 1)) else 0
+                    let maxA = if isSig then (1 <<< (bits - 1)) - 1 else (1 <<< bits) - 1
+                    bufEmitStr smtBuf smtPos "(assert (or (< x "
+                    bufEmitInt smtBuf smtPos minA
+                    bufEmitStr smtBuf smtPos ") (> x "
+                    bufEmitInt smtBuf smtPos maxA
+                    bufEmitStr smtBuf smtPos ")))\n(check-sat)\n"
+                    emitCheck <- true
+            if emitCheck && writeFileBytes smtPath smtBuf smtPos.[0] = 0 then
+                let rc = runExec "cvc5" cvcArgs "" outPath true
+                if rc = 0 then
+                    resSt.[(stSlotIdx StateSlot.ErrCnt)] <- 0
+                    let outB = readFileBytes outPath resSt
+                    if resSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && resSt.[(stSlotIdx StateSlot.SrcLen)] >= 3 then
+                        let outStr = sliceStr outB 0 resSt.[(stSlotIdx StateSlot.SrcLen)]
+                        if strStartsWith outStr "unsat" then
+                            phgObs.Status.[i] <- ObligationStatus.Solver
+                        elif strStartsWith outStr "sat" then
+                            phgObs.Status.[i] <- ObligationStatus.Violated
+                            let prevSilent = st.[(stSlotIdx StateSlot.SilentDiags)]
+                            if prevSilent = 2 then st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
+                            reportOblDiag "CCS8350 [SmtObligationCounterexample]: cvc5 found counterexample for safety obligation" st
+                            st.[(stSlotIdx StateSlot.SilentDiags)] <- prevSilent
+        i <- i + 1
+    phgRecountObligations phgHdr phgObs
+
+let extractPackageNameVersion (inPath: string) (outMeta: string array) : unit =
+    require (outMeta.Length >= 2)
+    outMeta.[0] <- hostStemNoExt (basenameOfPath inPath)
+    outMeta.[1] <- "0.0.0"
+    if strEndsWith inPath ".fidproj" then
+        let m3 : string array = Array.zeroCreate 3
+        if hostReadPackageMetaWithDefaultVer inPath m3 "0.0.0" then
+            outMeta.[0] <- m3.[0]
+            outMeta.[1] <- m3.[1]
+
+let writeCompileDossier (dossierPath: string) (inPath: string) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) (stats: int array) (ifaceDigest: int) : unit =
+    require (phgHdr.Length >= 32 && stats.Length >= 28 && ccPool.Raw.Length >= CC_POOL_LEN)
+    if dossierPath.Length > 0 then
+        let pkgMeta : string array = Array.zeroCreate 2
+        extractPackageNameVersion inPath pkgMeta
+        let dBuf : int array = Array.zeroCreate 262144
+        let dLen = dossierEmitJson pkgMeta.[0] pkgMeta.[1] src tok ast ex sym st phgHdr phgObs phgCts ccPool stats ifaceDigest dBuf
+        let dDir = dirOfPath (normalizePath dossierPath)
+        if dDir.Length > 0 && dDir <> "." then ensureDirRecursive dDir
+        let _ = writeFileBytes dossierPath dBuf dLen
+        ()
+
+/// Fail-closed authorization gate for `--unsafe-emergency-bootstrap-skip-proofs`:
+/// Returns `0` (inactive), `1` (human-authorized & safe), `-1` (missing/invalid human env), or `-2` (forbidden flag combo).
+let emergencyBootstrapGate (flagSet: int) (envOk: int) (checkOnly: int) (useSmt: int) (lockedMode: int) : int =
+    ensure fun r -> r >= -2 && r <= 1 && (flagSet = 0 || envOk <> 0 || r = -1) && (flagSet = 0 || checkOnly = 0 || r < 0) && (flagSet = 0 || useSmt = 0 || r < 0) && (flagSet = 0 || lockedMode = 0 || r < 0)
+    if flagSet = 0 then 0
+    elif envOk = 0 then -1
+    elif checkOnly <> 0 || useSmt <> 0 || lockedMode <> 0 then -2
+    else 1
+
+prove emergency_bootstrap_gate_fail_closed =
+    ensure (for f in 0 .. 1 -> (for e in 0 .. 1 -> (for c in 0 .. 1 -> (for s in 0 .. 1 -> (for l in 0 .. 1 ->
+        (emergencyBootstrapGate f e c s l <> 1 || (f = 1 && e = 1 && c = 0 && s = 0 && l = 0)) &&
+        (f = 0 || e = 1 || emergencyBootstrapGate f e c s l = -1))))))
+
+// =========================================================================
+// Unified Compiler Frontend + Baker + ProofKernel Pipeline Orchestrator
+// =========================================================================
+
+[<Struct>]
+type FrontendTimings =
+    { TPreLex: int
+      TLex: int
+      TParse: int
+      TCheck: int
+      TPhg: int
+      TCacheLoad: int
+      TContracts: int
+      TNtu: int
+      ELex: int
+      EParse: int
+      ECheck: int }
+
+[<Struct>]
+type FrontendPipelineOptions =
+    { InPath: string
+      CacheDir: string
+      CacheBase: string
+      CacheDirOverride: string
+      CompilerHash: int
+      UseSmtFlag: int
+      CapMode: int
+      ContractMode: int
+      UseFileLexCache: bool
+      NoCache: bool
+      TargetIsFpga: bool
+      EmergencySkipProofs: bool
+      UseProofCache: bool
+      RunSmtGate: bool
+      ShowTimings: bool
+      ComputeStats: bool }
+
+[<Struct>]
+type FrontendPipelineResult =
+    { Tok: TokenSoA
+      Ast: AstSoA
+      Ex: int array
+      Stk: int array
+      Sym: SymStore
+      StrBuf: int array
+      PhgHdr: int array
+      PhgNodes: PhgNodesSoA
+      PhgEdges: PhgEdgesSoA
+      PhgObs: PhgObsSoA
+      PhgCts: PhgCtsSoA
+      FnCacheKeys: int array
+      FnCacheMeta: IncCacheMetaSoA
+      FnCacheObs: int array
+      FnCacheCts: IncCacheCtsSoA
+      FnCacheHdr: int array
+      Stats: int array
+      Timings: FrontendTimings }
+
+let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (ccPool: CcPoolStore) (opts: FrontendPipelineOptions) : FrontendPipelineResult =
+    require (st.Length >= 64 && ccPool.Raw.Length >= CC_POOL_LEN)
+    ensure fun r -> r.PhgHdr.Length >= 32 && r.Stats.Length >= 30 && r.FnCacheKeys.Length >= CC_INC_FN_CAP && r.FnCacheObs.Length >= CC_INC_OBS_CAP && r.FnCacheHdr.Length >= 8
+    let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
+    let tBase = if opts.CapMode = 2 then 131072 else 32768
+    let tSrc = if opts.CapMode = 0 then srcLen / 3 else srcLen
+    let tokCap = if tSrc > tBase then tSrc else tBase
+    let aBase = if opts.CapMode = 2 then 65536 else 32768
+    let aSrc = if opts.CapMode = 0 then srcLen / 4 else srcLen
+    let astCap = if aSrc > aBase then aSrc else aBase
+    let eBase = if opts.CapMode = 2 then 262144 else 65536
+    let exCap = if srcLen * 2 > eBase then srcLen * 2 else eBase
+    let kBase = if opts.CapMode = 2 then 131072 else 32768
+    let stkCap = if srcLen / 4 > kBase then srcLen / 4 else kBase
+    let symCap = if opts.CapMode <> 0 && srcLen > SYM_CAP then srcLen else SYM_CAP
+    let rBase = if opts.CapMode = 2 then 524288 else 131072
+    let strCap = if srcLen > rBase then srcLen else rBase
+    let tok = tokenSoaCreate tokCap
+    let ast = astSoaCreate astCap
+    let ex : int array = Array.zeroCreate exCap
+    let stk : int array = Array.zeroCreate stkCap
+    let sym = symStoreCreate symCap
+    let strBuf : int array = Array.zeroCreate strCap
+    let tPreLex = if opts.ShowTimings then nowMs () else 0
+    if opts.UseFileLexCache && fileCnt > 1 && not opts.NoCache && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length then
+        lexWithFileCache src fileSpans fileCnt opts.CacheDir opts.CompilerHash opts.NoCache tok st
+    else
+        lexAll src tok st
+    let tLex = if opts.ShowTimings then nowMs () else 0
+    let eLex = st.[(stSlotIdx StateSlot.ErrCnt)]
+    parseFileEx (hostIsClefCorePath opts.InPath) src tok ast ex stk st
+    let tParse = if opts.ShowTimings then nowMs () else 0
+    let eParse = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex
+    sym.Raw.[tcFlagIdx TcFlagSlot.TargetIsFpga] <- if opts.TargetIsFpga then 1 else 0
+    sym.Raw.[tcFlagIdx TcFlagSlot.EmergencySkipProofs] <- if opts.EmergencySkipProofs then 1 else 0
+    checkFile src tok ast ex sym strBuf st
+    let tCheck = if opts.ShowTimings then nowMs () else 0
+    let phgHdr : int array = Array.zeroCreate 32
+    let mutable phgNodes = phgNodesSoaCreate 1
+    let mutable phgEdges = phgEdgesSoaCreate 4
+    let mutable phgObs = phgObsSoaCreate 1
+    let mutable phgCts = phgCtsSoaCreate 1
+    let fnCacheKeys : int array = Array.zeroCreate CC_INC_FN_CAP
+    let fnCacheMeta = incCacheMetaSoaCreate ()
+    let fnCacheObs : int array = Array.zeroCreate CC_INC_OBS_CAP
+    let fnCacheCts = incCacheCtsSoaCreate ()
+    let fnCacheHdr : int array = Array.zeroCreate 8
+    let mutable tPhg = tCheck
+    let mutable tCacheLoad = tCheck
+    let mutable tContracts = tCheck
+    let mutable tNtu = tCheck
+    let runPhgNow = opts.ContractMode = 3 || (opts.ContractMode <> 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0)
+    if runPhgNow then
+        let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
+        let obsMin = if opts.ContractMode = 3 then 16384 else 4096
+        let ctsMin = if opts.ContractMode = 3 then 8192 else 2048
+        let obsCap = if phgN > obsMin then phgN else obsMin
+        let ctsCap = if phgN / 2 > ctsMin then phgN / 2 else ctsMin
+        phgNodes <- phgNodesSoaCreate (phgN + 2)
+        phgEdges <- phgEdgesSoaCreate (phgN * 2 + 32)
+        phgObs <- phgObsSoaCreate obsCap
+        phgCts <- phgCtsSoaCreate ctsCap
+        buildPhgFromAst src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+        tPhg <- if opts.ShowTimings then nowMs () else 0
+        if opts.ContractMode = 3 then
+            checkContracts src tok ast ex sym st phgHdr phgObs phgCts
+            tCacheLoad <- tPhg
+            tContracts <- if opts.ShowTimings then nowMs () else 0
+            runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
+            tNtu <- if opts.ShowTimings then nowMs () else 0
+        else
+            let fEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+            let relEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
+            let fMeta : int array = Array.zeroCreate FMETA_LEN
+            let modFEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+            let modRelEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
+            let modFMeta : int array = Array.zeroCreate FMETA_LEN
+            if opts.ContractMode = 1 || opts.EmergencySkipProofs then
+                tCacheLoad <- tPhg
+                ccSettleStructuralWithoutProofs src tok ast ex sym st phgHdr phgObs ccPool fEnv relEnv fMeta
+            else
+                if opts.UseProofCache && not opts.NoCache then
+                    let loadedOwn = loadFnProofCache (String.concat2 opts.CacheBase ".fnproof") opts.CompilerHash opts.UseSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
+                    if not loadedOwn then
+                        let _ = warmDepFnProofCaches opts.InPath opts.CacheDirOverride opts.CompilerHash opts.UseSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
+                        ()
+                tCacheLoad <- if opts.ShowTimings then nowMs () else 0
+                checkContractsIncremental src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+            tContracts <- if opts.ShowTimings then nowMs () else 0
+            runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
+            tNtu <- if opts.ShowTimings then nowMs () else 0
+            if opts.RunSmtGate && not opts.EmergencySkipProofs && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                runCvc5SmtGate phgHdr phgObs st
+    let eCheck = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex - eParse
+    let stats : int array = Array.zeroCreate 30
+    if opts.ComputeStats then
+        diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
+        stats.[28] <- fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.Hits]
+        stats.[29] <- fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.Misses]
+    { Tok = tok
+      Ast = ast
+      Ex = ex
+      Stk = stk
+      Sym = sym
+      StrBuf = strBuf
+      PhgHdr = phgHdr
+      PhgNodes = phgNodes
+      PhgEdges = phgEdges
+      PhgObs = phgObs
+      PhgCts = phgCts
+      FnCacheKeys = fnCacheKeys
+      FnCacheMeta = fnCacheMeta
+      FnCacheObs = fnCacheObs
+      FnCacheCts = fnCacheCts
+      FnCacheHdr = fnCacheHdr
+      Stats = stats
+      Timings =
+        { TPreLex = tPreLex
+          TLex = tLex
+          TParse = tParse
+          TCheck = tCheck
+          TPhg = tPhg
+          TCacheLoad = tCacheLoad
+          TContracts = tContracts
+          TNtu = tNtu
+          ELex = eLex
+          EParse = eParse
+          ECheck = eCheck } }

@@ -1,0 +1,18 @@
+/// Sample 13: Simple Recursion (factorial and fibonacci).
+module RecursionSimpleSample
+
+let rec factorial (n: int) : int =
+    if n <= 1 then 1
+    else n * factorial (n - 1)
+
+let rec fib (n: int) : int =
+    if n <= 1 then n
+    else fib (n - 1) + fib (n - 2)
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    if factorial 5 = 120 && fib 10 = 55 then
+        Console.writeln "RecursionSimple: ok"
+    else
+        Console.writeln "RecursionSimple: fail"
+    0

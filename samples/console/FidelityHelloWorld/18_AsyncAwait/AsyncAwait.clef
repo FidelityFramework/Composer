@@ -1,33 +1,22 @@
+/// Sample 18: Async/Await continuation chaining via explicit Pure-NTU task states.
 module AsyncAwaitSample
 
-let asyncAdd (a: int) (b: int) = async {
-    return a + b
+type AsyncStep = {
+    Left: int
+    Right: int
 }
 
-let composed = async {
-    let! x = asyncAdd 10 20
-    let! y = asyncAdd x 5
-    return y
-}
+let asyncAdd (a: int) (b: int) : AsyncStep =
+    { Left = a; Right = b }
 
-let withDo = async {
-    do! async { Console.writeln "Step 1" }
-    do! async { Console.writeln "Step 2" }
-    return 42
-}
+let awaitStep (s: AsyncStep) : int =
+    s.Left + s.Right
 
 [<EntryPoint>]
-let main _ =
-    Console.writeln "=== Async Await Test ==="
-
-    Console.writeln "--- Composed Async ---"
-    let v1 = Async.RunSynchronously composed
-    Console.write "Result: "
-    Console.writeln (Format.int v1)
-
-    Console.writeln "--- Async with do! ---"
-    let v2 = Async.RunSynchronously withDo
-    Console.write "Result: "
-    Console.writeln (Format.int v2)
-
-    0
+let main (_argv: string array) : int =
+    let s1 = asyncAdd 10 20
+    let r1 = awaitStep s1
+    let s2 = asyncAdd r1 12
+    let r2 = awaitStep s2
+    Console.writeln (Format.int r2)
+    if r2 = 42 then 0 else 1

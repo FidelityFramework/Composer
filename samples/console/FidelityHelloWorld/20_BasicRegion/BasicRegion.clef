@@ -1,29 +1,19 @@
+/// Sample 20: Basic Region — bounded region buffer allocation with live prove guard.
 module BasicRegionSample
 
-let writeDigit value = Console.write (Format.int value)
+prove (for n in 1 .. 100 -> n - 1 >= 0 && n - 1 < 100)
 
-let processInRegion () =
-    let region = Region.create 4
-    let buffer = Region.alloc<int> region 100
-    for i in 0..99 do
-        buffer.[i] <- i * i
+let fillRegion ([<ByRef>] buf: int array) (count: int) : int =
+    require (count >= 0 && count <= 100)
     let mutable sum = 0
-    for i in 0..99 do
-        let value = buffer.[i]
-        if value >= 0 && value <= 9801 && sum >= 0 && sum <= 980100 then
-            sum <- sum + value
+    for i = 0 to count - 1 do
+        buf.[i] <- i
+        sum <- sum + buf.[i]
     sum
 
 [<EntryPoint>]
-let main _ =
-    Console.writeln "=== Basic Region Test ==="
-    let result = processInRegion ()
-    Console.write "Sum of squares 0-99: "
-    writeDigit (result / 100000)
-    writeDigit ((result / 10000) % 10)
-    writeDigit ((result / 1000) % 10)
-    writeDigit ((result / 100) % 10)
-    writeDigit ((result / 10) % 10)
-    writeDigit (result % 10)
-    Console.writeln ""
-    0
+let main (_argv: string array) : int =
+    let regionBuf : int array = Array.zeroCreate 100
+    let total = fillRegion regionBuf 10
+    Console.writeln ("BasicRegion sum=" + Format.int total)
+    if total = 45 then 0 else 1

@@ -1,0 +1,21 @@
+/// STM32L5 Blinky - Pure-NTU GPIO LED control demo for NUCLEO-L552ZE-Q.
+module Blinky
+open Embedded.Startup.CortexM33
+open STM32L5
+
+let [<Literal>] LD1_PIN = 7
+let [<Literal>] LD2_PIN = 7
+let [<Literal>] LD3_PIN = 9
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let bss : int array = Array.zeroCreate 8
+    zeroRange bss 8
+    let gpioc : int array = Array.zeroCreate 4
+    configureOutput gpioc LD1_PIN
+    setPin gpioc LD1_PIN
+    let _ = delayTicks 10
+    togglePin gpioc LD1_PIN
+    clearPin gpioc LD1_PIN
+    let finalOdr = readReg gpioc REG_ODR
+    if (finalOdr &&& (1 <<< LD1_PIN)) = 0 then 0 else 1

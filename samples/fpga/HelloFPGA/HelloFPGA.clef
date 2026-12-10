@@ -1,0 +1,33 @@
+/// HelloFPGA - Minimal Pure-NTU FPGA target sample (combinational logic + Mealy register step).
+module Examples.HelloFPGA
+
+// Pure-NTU combinational adder & register increment invariants
+prove (for a in 0 .. 15 -> (for b in 0 .. 15 -> a + b = b + a))
+
+let add (a: int) (b: int) : int =
+    a + b
+
+let mux (sel: bool) (a: int) (b: int) : int =
+    if sel then a else b
+
+let nextCounter (c: int) : int =
+    require (0 <= c && c < 1000000)
+    c + 1
+
+type State = { Counter: int; Value: int }
+
+let step (s: State) : State =
+    let c = s.Counter
+    let nextC = if 0 <= c && c < 1000000 then nextCounter c else 0
+    { Counter = nextC; Value = s.Value }
+
+let getCounter (s: State) : int = s.Counter
+
+let makeState (c: int) (v: int) : State = { Counter = c; Value = v }
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let s0 = makeState 0 42
+    let s1 = step s0
+    let picked = mux true (add 3 4) (getCounter s1)
+    if picked = 7 && getCounter s1 = 1 then 0 else 1

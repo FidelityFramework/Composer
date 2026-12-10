@@ -1,0 +1,37 @@
+/// TimeLoop - Pure-NTU millisecond timestamp formatting and monotonic delta tracking.
+module TimeLoop
+
+let pad2 (n: int) : string =
+    require (0 <= n && n <= 99)
+    if n < 10 then "0" + Format.int n else Format.int n
+
+let pad3 (n: int) : string =
+    require (0 <= n && n <= 999)
+    if n < 10 then "00" + Format.int n
+    elif n < 100 then "0" + Format.int n
+    else Format.int n
+
+let formatMs (totalMs: int) : string =
+    require (totalMs >= 0)
+    let ms = totalMs % 1000
+    let totalSec = totalMs / 1000
+    let sec = totalSec % 60
+    let min = (totalSec / 60) % 60
+    let hr = (totalSec / 3600) % 24
+    let hStr = if hr >= 0 && hr <= 99 then pad2 hr else "00"
+    let mStr = if min >= 0 && min <= 99 then pad2 min else "00"
+    let sStr = if sec >= 0 && sec <= 99 then pad2 sec else "00"
+    let msStr = if ms >= 0 && ms <= 999 then pad3 ms else "000"
+    hStr + ":" + mStr + ":" + sStr + "." + msStr
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let ticks : int array = [| 0; 250; 1050; 61250 |]
+    let mutable prev = 0
+    for i = 0 to ticks.Length - 1 do
+        let t = ticks.[i]
+        if t >= 0 then
+            let delta = t - prev
+            Console.writeln (formatMs t + " (+" + Format.int delta + "ms)")
+            prev <- t
+    0

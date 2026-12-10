@@ -48,9 +48,9 @@ ram_size = 256    # KB (SRAM1 + SRAM2)
 [build]
 # Source files in compilation order
 sources = [
-    "../common/startup/CortexM33.fs",
-    "STM32L5.fs",
-    "Main.fs"
+    "../common/startup/CortexM33.clef",
+    "STM32L5.clef",
+    "Main.clef"
 ]
 
 # Linker script

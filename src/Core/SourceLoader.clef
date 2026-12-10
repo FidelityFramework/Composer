@@ -1,0 +1,288 @@
+module Composer.Core.SourceLoader
+open Clef.Arena.SyntaxKinds
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Composer.Hosting.HostPlatform
+open Composer.Hosting.FidprojLoader
+open FidprojHost
+open Composer.Core.WorkspaceRegistry
+open Fidelity.Data.SpanScanner
+open Fidelity.Data.Toml
+
+// =========================================================================
+// 8. Zone B Host Pipeline: .fidproj DAG, Direct LLVM-C Backend & cvc5 Gate
+// =========================================================================
+
+let lineHasKey (src: int array) (ls: int) (le: int) (key: string) : bool =
+    let mutable i = ls
+    while i < le && isSpaceOctet src.[i] do
+        i <- i + 1
+    let kl = key.Length
+    if i + kl > le then false
+    else bytesEqLit src i kl key
+
+let collectCliFidprojDag (projPathRaw: string) (visPaths: string array) (visState: int array) (srcPaths: string array) (meta: int array) (st: int array) : unit =
+    require (meta.Length >= 2)
+    let dag = hostDagStateCreate ()
+    hostDagPush projPathRaw visPaths visState meta st true false false false dag
+    let mutable pending = hostDagStep visPaths visState srcPaths meta st true false false false true dag
+    while pending >= 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
+        let f = dag.Counts.[6]
+        let depFull =
+            if f >= 0 && f < dag.FrameProj.Length && pending < dag.DepKeys.Length then
+                wsResolveExtendedSpec dag.FrameProj.[f] dag.FrameBase.[f] dag.DepKeys.[pending] dag.DepKinds.[pending] dag.DepVal1.[pending] dag.DepVal2.[pending] st
+            else ""
+        if depFull.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+            hostDagPush depFull visPaths visState meta st true false false false dag
+        pending <- hostDagStep visPaths visState srcPaths meta st true false false false true dag
+
+let bufContainsAsciiLit (buf: int array) (len: int) (pat: string) : bool =
+    let pLen = pat.Length
+    if pLen <= 0 || len < pLen || buf.Length < len then false
+    else
+        let c0 = int pat.[0]
+        let lim = len - pLen
+        let mutable i = 0
+        let mutable found = false
+        while i + 3 <= lim && not found do
+            invariant (0 <= i && i <= lim + 1)
+            decreases (lim + 1 - i)
+            let mutable m = Simd.matchEq4 buf i c0
+            while m <> 0 && not found do
+                let lane = Bits.ctz m
+                m <- m &&& (m - 1)
+                let pos = i + lane
+                let mutable j = 1
+                let mutable ok = true
+                while j < pLen && ok do
+                    invariant (1 <= j && j <= pLen)
+                    decreases (pLen - j)
+                    if buf.[pos + j] <> int pat.[j] then ok <- false
+                    j <- j + 1
+                if ok then found <- true
+            i <- i + 4
+        while i <= lim && not found do
+            invariant (0 <= i && i <= lim + 1)
+            decreases (lim + 1 - i)
+            if buf.[i] = c0 then
+                let mutable j = 1
+                let mutable ok = true
+                while j < pLen && ok do
+                    invariant (1 <= j && j <= pLen)
+                    decreases (pLen - j)
+                    if buf.[i + j] <> int pat.[j] then ok <- false
+                    j <- j + 1
+                if ok then found <- true
+            i <- i + 1
+        found
+
+let rfc0007SoaStdlibPrelude () : string =
+    "module View =\n"
+    + "    require let sameLength2<'A, 'B> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) : bool = b.Length = a.Length\n"
+    + "    require let sameLength3<'A, 'B, 'C> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) : bool = b.Length = a.Length && c.Length = a.Length\n"
+    + "    require let sameLength4<'A, 'B, 'C, 'D> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) : bool = b.Length = a.Length && c.Length = a.Length && d.Length = a.Length\n"
+    + "    require let sameLength5<'A, 'B, 'C, 'D, 'E> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) (e: ReadOnlyView<'E>) : bool = b.Length = a.Length && c.Length = a.Length && d.Length = a.Length && e.Length = a.Length\n"
+    + "    require let sameLength6<'A, 'B, 'C, 'D, 'E, 'F> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) (e: ReadOnlyView<'E>) (f: ReadOnlyView<'F>) : bool = b.Length = a.Length && c.Length = a.Length && d.Length = a.Length && e.Length = a.Length && f.Length = a.Length\n"
+    + "    require let disjointAll2<'A, 'B> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) : bool = View.disjoint a b\n"
+    + "    require let disjointAll3<'A, 'B, 'C> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) : bool = View.disjoint a b && View.disjoint a c && View.disjoint b c\n"
+    + "    require let disjointAll4<'A, 'B, 'C, 'D> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) : bool = View.disjoint a b && View.disjoint a c && View.disjoint a d && View.disjoint b c && View.disjoint b d && View.disjoint c d\n"
+    + "    require let disjointAll5<'A, 'B, 'C, 'D, 'E> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) (e: ReadOnlyView<'E>) : bool = View.disjoint a b && View.disjoint a c && View.disjoint a d && View.disjoint a e && View.disjoint b c && View.disjoint b d && View.disjoint b e && View.disjoint c d && View.disjoint c e && View.disjoint d e\n"
+    + "    require let disjointAll6<'A, 'B, 'C, 'D, 'E, 'F> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (c: ReadOnlyView<'C>) (d: ReadOnlyView<'D>) (e: ReadOnlyView<'E>) (f: ReadOnlyView<'F>) : bool = View.disjoint a b && View.disjoint a c && View.disjoint a d && View.disjoint a e && View.disjoint a f && View.disjoint b c && View.disjoint b d && View.disjoint b e && View.disjoint b f && View.disjoint c d && View.disjoint c e && View.disjoint c f && View.disjoint d e && View.disjoint d f && View.disjoint e f\n"
+    + "module StructOfArrays =\n"
+    + "    let inline fillColumn<'T> (col: View<'T>) (value: 'T) : unit =\n"
+    + "        let n = col.Length\n"
+    + "        let mutable i = 0\n"
+    + "        while i < n do\n"
+    + "            invariant (0 <= i && i <= n)\n"
+    + "            decreases (n - i)\n"
+    + "            col.[i] <- value\n"
+    + "            i <- i + 1\n"
+    + "    let inline mapColumnInPlace<'T> (col: View<'T>) ([<InlineIfLambda>] f: 'T -> 'T) : unit =\n"
+    + "        let n = col.Length\n"
+    + "        let mutable i = 0\n"
+    + "        while i < n do\n"
+    + "            invariant (0 <= i && i <= n)\n"
+    + "            decreases (n - i)\n"
+    + "            let cur = i\n"
+    + "            col.[cur] <- f col.[cur]\n"
+    + "            i <- cur + 1\n"
+    + "    let inline mapColumn<'A, 'B> (src: ReadOnlyView<'A>) (dst: View<'B>) ([<InlineIfLambda>] f: 'A -> 'B) : unit =\n"
+    + "        require (src.Length = dst.Length && View.disjoint src dst)\n"
+    + "        let n = src.Length\n"
+    + "        let mutable i = 0\n"
+    + "        while i < n do\n"
+    + "            invariant (0 <= i && i <= n)\n"
+    + "            decreases (n - i)\n"
+    + "            let cur = i\n"
+    + "            dst.[cur] <- f src.[cur]\n"
+    + "            i <- cur + 1\n"
+    + "    let inline zipMapColumns<'A, 'B, 'C> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) (dst: View<'C>) ([<InlineIfLambda>] f: 'A -> 'B -> 'C) : unit =\n"
+    + "        require (b.Length = a.Length && dst.Length = a.Length && View.disjoint a b && View.disjoint a dst && View.disjoint b dst)\n"
+    + "        let n = a.Length\n"
+    + "        let mutable i = 0\n"
+    + "        while i < n do\n"
+    + "            invariant (0 <= i && i <= n)\n"
+    + "            decreases (n - i)\n"
+    + "            let cur = i\n"
+    + "            dst.[cur] <- f a.[cur] b.[cur]\n"
+    + "            i <- cur + 1\n"
+    + "    let inline findColumn<'T when 'T : (int | char | bool | string | float)> (col: ReadOnlyView<'T>) (needle: 'T) : int =\n"
+    + "        let n = col.Length\n"
+    + "        let mutable i = 0\n"
+    + "        let mutable hit = -1\n"
+    + "        while i < n && hit < 0 do\n"
+    + "            invariant (0 <= i && i <= n)\n"
+    + "            decreases (n - i)\n"
+    + "            if col.[i] = needle then hit <- i\n"
+    + "            i <- i + 1\n"
+    + "        hit\n"
+    + "    let inline updateWhere<'M, 'T> (maskCol: ReadOnlyView<'M>) (targetCol: View<'T>) ([<InlineIfLambda>] pred: 'M -> bool) ([<InlineIfLambda>] update: 'T -> 'T) : unit =\n"
+    + "        require (maskCol.Length = targetCol.Length && View.disjoint maskCol targetCol)\n"
+    + "        let n = maskCol.Length\n"
+    + "        let mutable i = 0\n"
+    + "        while i < n do\n"
+    + "            invariant (0 <= i && i <= n)\n"
+    + "            decreases (n - i)\n"
+    + "            let cur = i\n"
+    + "            if pred maskCol.[cur] then targetCol.[cur] <- update targetCol.[cur]\n"
+    + "            i <- cur + 1\n"
+
+let maybePrependSoaStdlib (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
+    let curLen = st.[(stSlotIdx StateSlot.SrcLen)]
+    let curFiles = st.[(stSlotIdx StateSlot.FileCnt)]
+    if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || curLen <= 0 || curLen > buf.Length then buf
+    elif (bufContainsAsciiLit buf curLen "View.sameLength" || bufContainsAsciiLit buf curLen "View.disjointAll" || bufContainsAsciiLit buf curLen "StructOfArrays.") && not (bufContainsAsciiLit buf curLen "module StructOfArrays =") then
+        let coreDir = hostResolveClefCoreDir ()
+        let soaDiskPath = if coreDir.Length > 0 then hostJoinPathPreserve coreDir "StructOfArrays.clef" else ""
+        let mutable diskBytes : int array = Array.zeroCreate 0
+        let mutable preLen = 0
+        let mutable useDisk = false
+        let mutable srcLabel = "<std:StructOfArrays.clef>"
+        if soaDiskPath.Length > 0 && hostFileExists soaDiskPath then
+            let dSt : int array = Array.zeroCreate 64
+            let loaded = readFileBytes soaDiskPath dSt
+            if dSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && dSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then
+                stripBomAndShebang loaded dSt.[(stSlotIdx StateSlot.SrcLen)]
+                diskBytes <- loaded
+                preLen <- dSt.[(stSlotIdx StateSlot.SrcLen)]
+                useDisk <- true
+                srcLabel <- soaDiskPath
+        let pre = if useDisk then "" else rfc0007SoaStdlibPrelude ()
+        let effPreLen = if useDisk && preLen > 0 then preLen else pre.Length
+        let outBuf : int array = Array.zeroCreate (effPreLen + curLen + 4)
+        if useDisk && effPreLen <= diskBytes.Length then
+            Array.blit diskBytes 0 outBuf 0 effPreLen
+        else
+            let copyLim = if effPreLen < pre.Length then effPreLen else pre.Length
+            if copyLim > 0 then
+                let mutable pi = 0
+                while pi < copyLim do
+                    invariant (0 <= pi && pi <= copyLim)
+                    decreases (copyLim - pi)
+                    outBuf.[pi] <- int pre.[pi]
+                    pi <- pi + 1
+        outBuf.[effPreLen] <- 10
+        let shift = effPreLen + 1
+        Array.blit buf 0 outBuf shift curLen
+        let fc = if curFiles > 0 && curFiles < filePaths.Length then curFiles else 0
+        let mutable fi = fc - 1
+        while fi >= 0 do
+            invariant (-1 <= fi && fi < fc)
+            decreases (fi + 1)
+            if fi + 1 < filePaths.Length && fi + 1 < fileSpans.Start.Length then
+                filePaths.[fi + 1] <- filePaths.[fi]
+                fileSpans.Start.[fi + 1] <- sourceOffset (fileSpans.Start.[fi].Pos + shift)
+                fileSpans.End.[fi + 1] <- sourceOffset (fileSpans.End.[fi].Pos + shift)
+            fi <- fi - 1
+        if filePaths.Length > 0 && fileSpans.Start.Length > 0 then
+            filePaths.[0] <- srcLabel
+            fileSpans.Start.[0] <- { Pos = 0 }
+            fileSpans.End.[0] <- sourceOffset effPreLen
+        st.[(stSlotIdx StateSlot.SrcLen)] <- shift + curLen
+        st.[(stSlotIdx StateSlot.FileCnt)] <- if fc > 0 then fc + 1 else 1
+        outBuf
+    else buf
+
+let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
+    if not (strEndsWith inPath ".fidproj") then
+        let buf = readFileBytes inPath st
+        if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+            stripBomAndShebang buf st.[(stSlotIdx StateSlot.SrcLen)]
+            st.[(stSlotIdx StateSlot.FileCnt)] <- 1
+            if filePaths.Length > 0 then
+                filePaths.[0] <- inPath
+                fileSpans.Start.[0] <- { Pos = 0 }
+                fileSpans.End.[0] <- sourceOffset st.[(stSlotIdx StateSlot.SrcLen)]
+        maybePrependSoaStdlib buf filePaths fileSpans st
+    else
+        let visPaths : string array = Array.zeroCreate 256
+        let visState : int array = Array.zeroCreate 256
+        let srcPaths : string array = Array.zeroCreate 2048
+        let meta : int array = Array.zeroCreate 4
+        collectCliFidprojDag inPath visPaths visState srcPaths meta st
+        let fileCount = meta.[1]
+        if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || fileCount = 0 then
+            if fileCount = 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+            let empty : int array = Array.zeroCreate 0
+            empty
+        else
+            // Pass 2a: sum exact byte lengths via lseek(SEEK_END) -> single exact allocation, zero doubling/re-copy!
+            let mutable totalBytes = 0
+            let mutable fi = 0
+            while fi < fileCount && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
+                let fd = c_open srcPaths.[fi] (int PosixOpenFlag.RdOnly) 0
+                if fd < 0 then
+                    Console.ewriteln (String.concat2 "clef: failed to open source file: " srcPaths.[fi])
+                    st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+                else
+                    let sz = c_lseek fd 0 2
+                    let _ = c_close fd
+                    if sz > 0 then totalBytes <- totalBytes + sz
+                fi <- fi + 1
+            if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+                let empty : int array = Array.zeroCreate 0
+                empty
+            else
+                let combined : int array = Array.zeroCreate (totalBytes + fileCount * 2 + 4)
+                let mutable cLen = 0
+                fi <- 0
+                while fi < fileCount && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
+                    let fSt : int array = Array.zeroCreate 64
+                    let fBytes = readFileBytes srcPaths.[fi] fSt
+                    if fSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+                        Console.ewriteln (String.concat2 "clef: failed to read source file: " srcPaths.[fi])
+                        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+                    else
+                        let flen = fSt.[(stSlotIdx StateSlot.SrcLen)]
+                        stripBomAndShebang fBytes flen
+                        if fi > 0 then
+                            combined.[cLen] <- 10
+                            cLen <- cLen + 1
+                        let fStart = cLen
+                        if flen > 0 then
+                            Array.blit fBytes 0 combined cLen flen
+                            cLen <- cLen + flen
+                        if fi < filePaths.Length then
+                            filePaths.[fi] <- srcPaths.[fi]
+                            fileSpans.Start.[fi] <- sourceOffset fStart
+                            fileSpans.End.[fi] <- sourceOffset cLen
+                        combined.[cLen] <- 10
+                        cLen <- cLen + 1
+                    fi <- fi + 1
+                if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+                    let empty : int array = Array.zeroCreate 0
+                    empty
+                else
+                    st.[(stSlotIdx StateSlot.SrcLen)] <- cLen
+                    st.[(stSlotIdx StateSlot.FileCnt)] <- fileCount
+                    maybePrependSoaStdlib combined filePaths fileSpans st
+
+let loadSingleOrFidproj (inPath: string) (st: int array) : int array =
+    let fPaths : string array = Array.zeroCreate 1
+    let fSpans = fileSpanSoaCreate 1
+    loadSingleOrFidprojWithMap inPath fPaths fSpans st
+
