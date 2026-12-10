@@ -1,11 +1,4 @@
-module Composer.Main
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCompilerSlots
-open Fidelity.PHG.PhgSoaLayout
-open Fidelity.PHG.PhgByteHelpers
-open Fidelity.PHG.PhgPhysicalStores
-open Fidelity.PHG.PhgCsrGraph
-open Fidelity.PHG.PhgScopeDelta
+module Composer.CLI.Main
 open Clef.Arena.SyntaxKinds
 open Clef.Arena.Utf8Lexer
 open Clef.Arena.ClefParser
@@ -17,6 +10,13 @@ open Clef.Compiler.Service.Frontend.TypeChecker.ExprChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.DeclAndSigChecker
 open Clef.Compiler.Service.Frontend.TypeChecker.TypeInvariants
 open Clef.Compiler.Service.Frontend.TypeChecker.FileChecker
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Fidelity.PHG.PhgScopeDelta
 open Clef.Compiler.Service.Baker.PhgBuilder
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
 open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
@@ -36,19 +36,26 @@ open Clef.Compiler.Service.Diagnostics.Analysis
 open Clef.Compiler.Service.Diagnostics.Diagnostics
 open Clef.Compiler.Service.Diagnostics.Dossier
 open Clef.Compiler.Service.Diagnostics.SourceDocs
-open Alex.MlirEmitter
+open Alex.MlirCguEmitter
 open Composer.BackEnd.JSIR
 open Composer.BackEnd.GPU
 open Composer.BackEnd.CIRCT
 open Composer.BackEnd.AIE
 open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader
-open Composer.Pipeline
-open Composer.Workspace
-open Composer.Tools
-open Composer.ClefPakCli
-open Clef.LSP.FidprojWorkspace
-open Clef.LSP.Lsp
+open Composer.Core.WorkspaceRegistry
+open Composer.Core.Lockfile
+open Composer.Core.SourceLoader
+open Composer.Core.IncrementalCache
+open Composer.Core.CompilationOrchestrator
+open Composer.BackEnd.LLVM.LlvmLowering
+open Composer.BackEnd.LLVM.DirectLinker
+open Composer.CLI.ToolsCli
+open Composer.CLI.ClefPakCli
+open Clef.LSP.Workspace
+open Clef.LSP.Protocol
+open Clef.LSP.Handlers
+open Clef.LSP.Server
 open Clef.Interactive.ReplSession
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Toml
@@ -176,331 +183,6 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
 // =========================================================================
 // 16. `clef compile`, `clef doctor`, `clef install-shims` & Multi-Call Main
 // =========================================================================
-
-let targetKeyCode (target: CompileTarget) (useSmt: bool) (emitIr: bool) : int =
-    let tNum =
-        match target with
-        | CompileTarget.Cpu -> 1
-        | CompileTarget.Jsir -> 2
-        | CompileTarget.Gpu -> 3
-        | CompileTarget.Fpga -> 4
-        | CompileTarget.Npu -> 5
-        | CompileTarget.Mcu -> 6
-        | _ -> 0
-    tNum ||| (if useSmt then 256 else 0) ||| (if emitIr then 512 else 0)
-
-/// Attempt a Tier-1 warm no-op cache hit (`CUTOFF-SOUNDNESS-D1`).
-/// Returns `0` on verified hit (response already emitted/written), or `-1` on miss (fail-closed).
-let tryServeTier1Cache (cacheBase: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (checkOnly: bool) (emitIr: bool) (jsonDiag: bool) (showAnalysis: bool) (outPath: string) (src: int array) (st: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (fileCnt: int) : int =
-    let cacPath = String.concat2 cacheBase ".cac"
-    let fphgPath = String.concat2 cacheBase ".fphg"
-    let binPath = String.concat2 cacheBase ".bin"
-    let metaOut : int array = Array.zeroCreate 4
-    let cachedStats : int array = Array.zeroCreate 28
-    if not (readCacheEnvelope cacPath compilerHash sourceHash targetKey metaOut cachedStats) then -1
-    else
-        // Verify optional `.fphg` header in O(1) (96 bytes) if recorded, without allocating 340 MB on warm hits!
-        let fphgOk = if metaOut.[1] > 0 then verifyFphgHeaderFast fphgPath metaOut.[1] sourceHash else true
-        if not fphgOk then -1
-        elif checkOnly then
-            if jsonDiag then
-                let emptySym = symStoreCreate SYM_CAP
-                let dEmpty = diagTableSoaCreate 1
-                let jBuf : int array = Array.zeroCreate 4096
-                let jLen = diagRenderJson true src emptySym st filePaths fileSpans fileCnt dEmpty 0 0 cachedStats jBuf
-                writeStdoutBytes jBuf jLen
-            else
-                Console.writeln "check: OK"
-                if showAnalysis then
-                    let abuf : int array = Array.zeroCreate 512
-                    let apos : int array = Array.zeroCreate 1
-                    diagFormatAnalysisSummary cachedStats abuf apos
-                    Console.writeln (bufToString abuf apos.[0])
-            0
-        elif outPath.Length > 0 && metaOut.[2] > 0 then
-            if copyFileVerified binPath outPath metaOut.[2] metaOut.[3] then
-                if showAnalysis && not jsonDiag then
-                    let abuf : int array = Array.zeroCreate 512
-                    let apos : int array = Array.zeroCreate 1
-                    diagFormatAnalysisSummary cachedStats abuf apos
-                    Console.ewriteln (bufToString abuf apos.[0])
-                0
-            else -1
-        else -1
-
-let saveCompileCache (cacheDir: string) (cacheBase: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (useSmtFlag: int) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (strBuf: int array) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) (stats: int array) (outPath: string) (didWriteOut: bool) : unit =
-    require (phgHdr.Length >= 32 && stats.Length >= 28 && fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
-    // stats.[6] = contractsRefuted, stats.[7] = contractsUnsettled
-    if phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] = 0 && stats.[6] = 0 && stats.[7] = 0 then
-        ensureDirRecursive cacheDir
-        let fncPath = String.concat2 cacheBase ".fnproof"
-        let binPath = String.concat2 cacheBase ".bin"
-        let cacPath = String.concat2 cacheBase ".cac"
-        let _ = saveFnProofCache fncPath compilerHash useSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
-        let binMeta : int array = Array.zeroCreate 2
-        if didWriteOut && outPath.Length > 0 then
-            let _ = copyFileAndHash outPath binPath binMeta
-            ()
-        let _ = writeCacheEnvelope cacPath compilerHash sourceHash targetKey fnCacheHdr.[6] 0 binMeta.[0] binMeta.[1] stats
-        ()
-
-let extractPackageNameVersion (inPath: string) (outMeta: string array) : unit =
-    require (outMeta.Length >= 2)
-    outMeta.[0] <- hostStemNoExt (basenameOfPath inPath)
-    outMeta.[1] <- "0.0.0"
-    if strEndsWith inPath ".fidproj" then
-        let m3 : string array = Array.zeroCreate 3
-        if hostReadPackageMetaWithDefaultVer inPath m3 "0.0.0" then
-            outMeta.[0] <- m3.[0]
-            outMeta.[1] <- m3.[1]
-
-let writeCompileDossier (dossierPath: string) (inPath: string) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) (stats: int array) (ifaceDigest: int) : unit =
-    require (phgHdr.Length >= 32 && stats.Length >= 28 && ccPool.Raw.Length >= CC_POOL_LEN)
-    if dossierPath.Length > 0 then
-        let pkgMeta : string array = Array.zeroCreate 2
-        extractPackageNameVersion inPath pkgMeta
-        let dBuf : int array = Array.zeroCreate 262144
-        let dLen = dossierEmitJson pkgMeta.[0] pkgMeta.[1] src tok ast ex sym st phgHdr phgObs phgCts ccPool stats ifaceDigest dBuf
-        let dDir = dirOfPath (normalizePath dossierPath)
-        if dDir.Length > 0 && dDir <> "." then ensureDirRecursive dDir
-        let _ = writeFileBytes dossierPath dBuf dLen
-        ()
-
-/// Fail-closed authorization gate for `--unsafe-emergency-bootstrap-skip-proofs`:
-/// Returns `0` (inactive), `1` (human-authorized & safe), `-1` (missing/invalid human env), or `-2` (forbidden flag combo).
-let emergencyBootstrapGate (flagSet: int) (envOk: int) (checkOnly: int) (useSmt: int) (lockedMode: int) : int =
-    ensure fun r -> r >= -2 && r <= 1 && (flagSet = 0 || envOk <> 0 || r = -1) && (flagSet = 0 || checkOnly = 0 || r < 0) && (flagSet = 0 || useSmt = 0 || r < 0) && (flagSet = 0 || lockedMode = 0 || r < 0)
-    if flagSet = 0 then 0
-    elif envOk = 0 then -1
-    elif checkOnly <> 0 || useSmt <> 0 || lockedMode <> 0 then -2
-    else 1
-
-prove emergency_bootstrap_gate_fail_closed =
-    ensure (for f in 0 .. 1 -> (for e in 0 .. 1 -> (for c in 0 .. 1 -> (for s in 0 .. 1 -> (for l in 0 .. 1 ->
-        (emergencyBootstrapGate f e c s l <> 1 || (f = 1 && e = 1 && c = 0 && s = 0 && l = 0)) &&
-        (f = 0 || e = 1 || emergencyBootstrapGate f e c s l = -1))))))
-
-let compileDirtyCgusParallel (jobMlirPaths: string array) (jobObjPaths: string array) (jobTmpPrefixes: string array) (jobIsRt: int array) (jobSizes: int array) (dirtyCnt: int) : int =
-    require (dirtyCnt >= 0 && dirtyCnt <= jobMlirPaths.Length && dirtyCnt <= jobObjPaths.Length && dirtyCnt <= jobTmpPrefixes.Length && dirtyCnt <= jobIsRt.Length && dirtyCnt <= jobSizes.Length)
-    if dirtyCnt = 0 then 0
-    elif dirtyCnt = 1 then
-        compileMlirFileToObjHostCpu jobMlirPaths.[0] jobObjPaths.[0] jobTmpPrefixes.[0] (jobIsRt.[0] <> 0)
-    else
-        // LPT scheduling: sort dirty CGU jobs by MLIR byte length descending so largest CGUs start at t=0!
-        let order : int array = Array.zeroCreate dirtyCnt
-        let mutable oi = 0
-        while oi < dirtyCnt do
-            invariant (0 <= oi && oi <= dirtyCnt)
-            decreases (dirtyCnt - oi)
-            order.[oi] <- oi
-            oi <- oi + 1
-        oi <- 1
-        while oi < dirtyCnt do
-            let keyIdx = order.[oi]
-            let keySz = jobSizes.[keyIdx]
-            let mutable oj = oi - 1
-            while oj >= 0 && jobSizes.[order.[oj]] < keySz do
-                order.[oj + 1] <- order.[oj]
-                oj <- oj - 1
-            order.[oj + 1] <- keyIdx
-            oi <- oi + 1
-        let maxWorkers = 10
-        let selfExe = readArgv0 ()
-        let isWinHost = isWindowsHost ()
-        let activeHandles : int array = Array.zeroCreate maxWorkers
-        let mutable activeCnt = 0
-        let mutable nextJob = 0
-        let mutable cguRc = 0
-        let wArgs : string array = Array.zeroCreate 6
-        wArgs.[0] <- selfExe
-        wArgs.[1] <- "__cgu-worker"
-        let pollCode : int array = Array.zeroCreate 1
-        let stBuf : int array = Array.zeroCreate 4
-        while (nextJob < dirtyCnt && cguRc = 0) || activeCnt > 0 do
-            while nextJob < dirtyCnt && cguRc = 0 && activeCnt < maxWorkers do
-                let ji = order.[nextJob]
-                nextJob <- nextJob + 1
-                wArgs.[2] <- jobMlirPaths.[ji]
-                wArgs.[3] <- jobObjPaths.[ji]
-                wArgs.[4] <- jobTmpPrefixes.[ji]
-                wArgs.[5] <- if jobIsRt.[ji] <> 0 then "1" else "0"
-                let h = spawnExecAsync selfExe wArgs
-                if h >= 0 then
-                    activeHandles.[activeCnt] <- h
-                    activeCnt <- activeCnt + 1
-                else
-                    let frc = compileMlirFileToObjHostCpu jobMlirPaths.[ji] jobObjPaths.[ji] jobTmpPrefixes.[ji] (jobIsRt.[ji] <> 0)
-                    if frc <> 0 then cguRc <- frc
-            if activeCnt > 0 then
-                if isWinHost then
-                    let mutable harvested = false
-                    let mutable si = 0
-                    while si < activeCnt do
-                        if pollExecWin activeHandles.[si] 0 pollCode then
-                            if pollCode.[0] <> 0 && cguRc = 0 then cguRc <- pollCode.[0]
-                            activeHandles.[si] <- activeHandles.[activeCnt - 1]
-                            activeCnt <- activeCnt - 1
-                            harvested <- true
-                        else
-                            si <- si + 1
-                    if not harvested && activeCnt > 0 then
-                        if pollExecWin activeHandles.[0] 10 pollCode then
-                            if pollCode.[0] <> 0 && cguRc = 0 then cguRc <- pollCode.[0]
-                            activeHandles.[0] <- activeHandles.[activeCnt - 1]
-                            activeCnt <- activeCnt - 1
-                else
-                    let donePid = c_waitpid (-1) stBuf 0
-                    if donePid > 0 then
-                        let wstatus = (stBuf.[0] &&& 255) ||| ((stBuf.[1] &&& 255) <<< 8)
-                        let wrc = if (wstatus &&& 127) = 0 then (wstatus >>> 8) &&& 255 else 128 + (wstatus &&& 127)
-                        if wrc <> 0 && cguRc = 0 then cguRc <- wrc
-                        let mutable si = 0
-                        let mutable removed = false
-                        while si < activeCnt && not removed do
-                            if activeHandles.[si] = donePid then
-                                activeHandles.[si] <- activeHandles.[activeCnt - 1]
-                                activeCnt <- activeCnt - 1
-                                removed <- true
-                            else
-                                si <- si + 1
-                    else
-                        let wrc = waitExecAsync activeHandles.[0]
-                        if wrc <> 0 && cguRc = 0 then cguRc <- wrc
-                        activeHandles.[0] <- activeHandles.[activeCnt - 1]
-                        activeCnt <- activeCnt - 1
-        while nextJob < dirtyCnt do
-            let _ = c_unlink jobMlirPaths.[order.[nextJob]]
-            nextJob <- nextJob + 1
-        cguRc
-
-let compileAndLinkMultiFileCgus
-    (fileCnt: int) (fileSpans: FileSpanSoA) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array)
-    (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array)
-    (noCache: bool) (cacheDir: string) (compilerHash: int) (tKey: int) (outPath: string)
-    (showTimings: bool) (tStart: int) (tLoad: int) (tPreLex: int) (tLex: int) (tParse: int) (tCheck: int) (tPhg: int) (tCacheLoad: int) (tContracts: int) (tNtu: int) : int =
-    require (fileCnt > 1 && fileCnt <= 2048 && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length)
-    let maxCgus = fileCnt + 33
-    let fnCntNow = st.[(stSlotIdx StateSlot.FnCnt)]
-    let fnCap = if fnCntNow > 0 then fnCntNow else 1
-    let fnCgu : int array = Array.zeroCreate fnCap
-    let cguOwnedCnt : int array = Array.zeroCreate maxCgus
-    let cguHead : int array = Array.zeroCreate maxCgus
-    let cguNext : int array = Array.zeroCreate fnCap
-    let externFns : int array = Array.zeroCreate fnCap
-    let externCntOut : int array = Array.zeroCreate 2
-    assignFnCgus tok ast ex sym st fileSpans fileCnt fnCgu cguOwnedCnt cguHead cguNext externFns externCntOut
-    let externCnt = if externCntOut.[0] >= 0 then externCntOut.[0] else 0
-    let rtCgu = if externCntOut.[1] >= 0 && externCntOut.[1] < maxCgus then externCntOut.[1] else fileCnt
-    let strCntNow = st.[(stSlotIdx StateSlot.StrCnt)]
-    let mpCntRaw = sym.Raw.[(symSlot SymRegion.MatchPlanCnt)]
-    let mpCapNow = if mpCntRaw > 0 && mpCntRaw <= SYM_MATCH_PLAN_CAP then mpCntRaw elif mpCntRaw > SYM_MATCH_PLAN_CAP then SYM_MATCH_PLAN_CAP else 1
-    let sigCntNow = st.[(stSlotIdx StateSlot.FnSigCnt)]
-    let usedStr : int array = Array.zeroCreate (if strCntNow > 0 then strCntNow else 1)
-    let usedLut : int array = Array.zeroCreate mpCapNow
-    let usedFn : int array = Array.zeroCreate fnCap
-    let usedSig : int array = Array.zeroCreate (if sigCntNow > 0 then sigCntNow else 1)
-    let objPaths : string array = Array.zeroCreate maxCgus
-    let tmpObjFlags : int array = Array.zeroCreate maxCgus
-    let jobMlirPaths : string array = Array.zeroCreate maxCgus
-    let jobObjPaths : string array = Array.zeroCreate maxCgus
-    let jobTmpPrefixes : string array = Array.zeroCreate maxCgus
-    let jobIsRt : int array = Array.zeroCreate maxCgus
-    let jobSizes : int array = Array.zeroCreate maxCgus
-    if not noCache then ensureDirRecursive cacheDir
-    let objExt = if isWindowsHost () then ".obj" else ".o"
-    let mutable objCnt = 0
-    let mutable dirtyCnt = 0
-    let mutable emitMs = 0
-    let mutable cguRc = 0
-    let mutable cguIdx = 0
-    while cguIdx <= rtCgu && cguRc = 0 do
-        invariant (0 <= cguIdx && cguIdx <= rtCgu + 1 && 0 <= objCnt && objCnt <= cguIdx && 0 <= dirtyCnt && dirtyCnt <= cguIdx)
-        decreases (rtCgu + 1 - cguIdx)
-        let emitted =
-            if cguIdx < rtCgu && cguOwnedCnt.[cguIdx] = 0 then 0
-            else
-                let tEm0 = if showTimings then nowMs () else 0
-                let res = emitFileCgu cguIdx rtCgu fnCgu cguOwnedCnt cguHead cguNext externFns externCnt usedStr usedLut usedFn usedSig src tok ast ex stk sym strBuf st phgNodes out
-                if showTimings then emitMs <- emitMs + (nowMs () - tEm0)
-                res
-        if emitted > 0 then
-            let rawMlirLen = st.[(stSlotIdx StateSlot.OutLen)]
-            let mlirLen =
-                if rawMlirLen < 0 then 0
-                elif rawMlirLen <= out.Length then rawMlirLen
-                else out.Length
-            let isRtCgu = cguIdx = rtCgu
-            let tmpPrefix = getTempPrefix (String.concat2 "clef_cgu_" (Format.int cguIdx))
-            let objPath =
-                if not noCache then
-                    let mlirHash = phg4Fnv1a64 out 0 mlirLen
-                    let rtSalt = if isRtCgu then 918273645 else 135792468
-                    let cguKey = ((mlirHash ^^^ (compilerHash * 1099511628211)) ^^^ ((tKey * 37 + mlirLen * 131 + rtSalt) * 1099511628211)) * 1099511628211
-                    joinNormPath cacheDir (String.concat2 "cgu_" (String.concat2 (phgHex64 cguKey) objExt))
-                else
-                    String.concat2 tmpPrefix objExt
-            let needBuild = noCache || not (cachedObjReady objPath)
-            if needBuild then
-                let mlirPath = String.concat2 tmpPrefix ".mlir"
-                if writeFileBytes mlirPath out mlirLen <> 0 then
-                    Console.ewriteln "clef: failed to write intermediate CGU MLIR"
-                    cguRc <- 1
-                elif dirtyCnt < maxCgus then
-                    jobMlirPaths.[dirtyCnt] <- mlirPath
-                    jobObjPaths.[dirtyCnt] <- objPath
-                    jobTmpPrefixes.[dirtyCnt] <- tmpPrefix
-                    jobIsRt.[dirtyCnt] <- if isRtCgu then 1 else 0
-                    jobSizes.[dirtyCnt] <- mlirLen
-                    dirtyCnt <- dirtyCnt + 1
-            if cguRc = 0 && objCnt < objPaths.Length then
-                objPaths.[objCnt] <- objPath
-                tmpObjFlags.[objCnt] <- if noCache then 1 else 0
-                objCnt <- objCnt + 1
-        cguIdx <- cguIdx + 1
-    let tOb0 = if showTimings then nowMs () else 0
-    if cguRc = 0 && dirtyCnt > 0 && dirtyCnt <= jobMlirPaths.Length && dirtyCnt <= jobObjPaths.Length && dirtyCnt <= jobTmpPrefixes.Length && dirtyCnt <= jobIsRt.Length && dirtyCnt <= jobSizes.Length then
-        cguRc <- compileDirtyCgusParallel jobMlirPaths jobObjPaths jobTmpPrefixes jobIsRt jobSizes dirtyCnt
-    elif cguRc <> 0 then
-        let mutable ui = 0
-        while ui < dirtyCnt do
-            invariant (0 <= ui && ui <= dirtyCnt)
-            decreases (dirtyCnt - ui)
-            let _ = c_unlink jobMlirPaths.[ui]
-            ui <- ui + 1
-    let objMs = if showTimings then nowMs () - tOb0 else 0
-    let tLk0 = if showTimings then nowMs () else 0
-    let linkRc =
-        if cguRc = 0 && objCnt > 0 && objCnt <= objPaths.Length then
-            linkHostCpuObjs objPaths objCnt outPath
-        else 1
-    if showTimings then
-        let tLk1 = nowMs ()
-        let tb : int array = Array.zeroCreate 512
-        let tp : int array = Array.zeroCreate 1
-        bufEmitStr tb tp "timings: load="; bufEmitInt tb tp (tLoad - tStart)
-        bufEmitStr tb tp "ms lex="; bufEmitInt tb tp (tLex - tPreLex)
-        bufEmitStr tb tp "ms parse="; bufEmitInt tb tp (tParse - tLex)
-        bufEmitStr tb tp "ms check="; bufEmitInt tb tp (tCheck - tParse)
-        bufEmitStr tb tp "ms phg="; bufEmitInt tb tp (tPhg - tCheck)
-        bufEmitStr tb tp "ms cacheLoad="; bufEmitInt tb tp (tCacheLoad - tPhg)
-        bufEmitStr tb tp "ms contracts="; bufEmitInt tb tp (tContracts - tCacheLoad)
-        bufEmitStr tb tp "ms ntu="; bufEmitInt tb tp (tNtu - tContracts)
-        bufEmitStr tb tp "ms emitMlir="; bufEmitInt tb tp emitMs
-        bufEmitStr tb tp "ms cguObj="; bufEmitInt tb tp objMs
-        bufEmitStr tb tp "ms (dirty="; bufEmitInt tb tp dirtyCnt
-        bufEmitStr tb tp "/"; bufEmitInt tb tp objCnt
-        bufEmitStr tb tp ") link="; bufEmitInt tb tp (tLk1 - tLk0)
-        bufEmitStr tb tp "ms total="; bufEmitInt tb tp (tLk1 - tStart); bufEmitStr tb tp "ms"
-        Console.ewriteln (bufToString tb tp.[0])
-    let mutable cleanI = 0
-    while cleanI < objCnt && cleanI < objPaths.Length do
-        invariant (0 <= cleanI && cleanI <= objCnt)
-        decreases (objCnt - cleanI)
-        if tmpObjFlags.[cleanI] <> 0 then
-            let _ = c_unlink objPaths.[cleanI]
-            ()
-        cleanI <- cleanI + 1
-    linkRc
 
 let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable inPath = ""
@@ -644,84 +326,54 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     | ColorMode.Never -> false
                     | _ -> c_isatty 2 <> 0
                 st.[(stSlotIdx StateSlot.SilentDiags)] <- if jsonDiag then 1 else 2
-                let tokCap = if srcLen / 3 > 32768 then srcLen / 3 else 32768
-                let astCap = if srcLen / 4 > 32768 then srcLen / 4 else 32768
-                let exCap = if srcLen * 2 > 65536 then srcLen * 2 else 65536
-                let stkCap = if srcLen / 4 > 32768 then srcLen / 4 else 32768
-                let symCap = SYM_CAP
-                let strCap = if srcLen > 131072 then srcLen else 131072
-                let tok = tokenSoaCreate tokCap
-                let ast = astSoaCreate astCap
-                let ex : int array = Array.zeroCreate exCap
-                let stk : int array = Array.zeroCreate stkCap
-                let sym = symStoreCreate symCap
-                let strBuf : int array = Array.zeroCreate strCap
-                let tPreLex = if showTimings then nowMs () else 0
-                if fileCnt > 1 && not noCache && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length then
-                    lexWithFileCache src fileSpans fileCnt cacheDir compilerHash noCache tok st
-                else
-                    lexAll src tok st
-                let tLex = if showTimings then nowMs () else 0
-                let eLex = st.[(stSlotIdx StateSlot.ErrCnt)]
-                parseFile src tok ast ex stk st
-                let tParse = if showTimings then nowMs () else 0
-                let eParse = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex
-                sym.Raw.[tcFlagIdx TcFlagSlot.TargetIsFpga] <- if target = CompileTarget.Fpga then 1 else 0
-                sym.Raw.[tcFlagIdx TcFlagSlot.EmergencySkipProofs] <- if emergencySkipProofs then 1 else 0
-                checkFile src tok ast ex sym strBuf st
-                let tCheck = if showTimings then nowMs () else 0
-                let phgHdr : int array = Array.zeroCreate 32
-                let mutable phgNodes = phgNodesSoaCreate 1
-                let mutable phgEdges = phgEdgesSoaCreate 4
-                let mutable phgObs = phgObsSoaCreate 1
-                let mutable phgCts = phgCtsSoaCreate 1
                 let ccPool = ccPoolStoreCreate ()
-                let fnCacheKeys : int array = Array.zeroCreate CC_INC_FN_CAP
-                let fnCacheMeta = incCacheMetaSoaCreate ()
-                let fnCacheObs : int array = Array.zeroCreate CC_INC_OBS_CAP
-                let fnCacheCts = incCacheCtsSoaCreate ()
-                let fnCacheHdr : int array = Array.zeroCreate 8
-                let mutable tPhg = tCheck
-                let mutable tCacheLoad = tCheck
-                let mutable tContracts = tCheck
-                let mutable tNtu = tCheck
-                if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-                    let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
-                    let obsCap = if phgN > 4096 then phgN else 4096
-                    let ctsCap = if phgN / 2 > 2048 then phgN / 2 else 2048
-                    phgNodes <- phgNodesSoaCreate (phgN + 2)
-                    phgEdges <- phgEdgesSoaCreate (phgN * 2 + 32)
-                    phgObs <- phgObsSoaCreate obsCap
-                    phgCts <- phgCtsSoaCreate ctsCap
-                    buildPhgFromAst src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    tPhg <- if showTimings then nowMs () else 0
-                    let fEnv = fEnvStoreCreate CC_POOL_FENV_LEN
-                    let relEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
-                    let fMeta : int array = Array.zeroCreate FMETA_LEN
-                    let modFEnv = fEnvStoreCreate CC_POOL_FENV_LEN
-                    let modRelEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
-                    let modFMeta : int array = Array.zeroCreate FMETA_LEN
-                    if emergencySkipProofs then
-                        tCacheLoad <- tPhg
-                        ccSettleStructuralWithoutProofs src tok ast ex sym st phgHdr phgObs ccPool fEnv relEnv fMeta
-                    else
-                        if not noCache then
-                            let loadedOwn = loadFnProofCache (String.concat2 cacheBase ".fnproof") compilerHash useSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
-                            if not loadedOwn then
-                                let _ = warmDepFnProofCaches inPath cacheDirOverride compilerHash useSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
-                                ()
-                        tCacheLoad <- if showTimings then nowMs () else 0
-                        checkContractsIncremental src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
-                    tContracts <- if showTimings then nowMs () else 0
-                    runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
-                    tNtu <- if showTimings then nowMs () else 0
-                    if not emergencySkipProofs && useSmt && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-                        runCvc5SmtGate phgHdr phgObs st
-                let eCheck = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex - eParse
-                let stats : int array = Array.zeroCreate 30
-                diagComputeAnalysisStats phgHdr phgObs phgCts sym st stats
-                stats.[28] <- fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.Hits]
-                stats.[29] <- fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.Misses]
+                let fe =
+                    runFrontendPipeline src st fileSpans fileCnt ccPool
+                        { InPath = inPath
+                          CacheDir = cacheDir
+                          CacheBase = cacheBase
+                          CacheDirOverride = cacheDirOverride
+                          CompilerHash = compilerHash
+                          UseSmtFlag = useSmtFlag
+                          CapMode = 0
+                          ContractMode = if emergencySkipProofs then 1 else 2
+                          UseFileLexCache = (fileCnt > 1 && not noCache && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length)
+                          NoCache = noCache
+                          TargetIsFpga = (target = CompileTarget.Fpga)
+                          EmergencySkipProofs = emergencySkipProofs
+                          UseProofCache = (not noCache)
+                          RunSmtGate = (not emergencySkipProofs && useSmt)
+                          ShowTimings = showTimings
+                          ComputeStats = true }
+                let tok = fe.Tok
+                let ast = fe.Ast
+                let ex = fe.Ex
+                let stk = fe.Stk
+                let sym = fe.Sym
+                let strBuf = fe.StrBuf
+                let phgHdr = fe.PhgHdr
+                let phgNodes = fe.PhgNodes
+                let phgEdges = fe.PhgEdges
+                let phgObs = fe.PhgObs
+                let phgCts = fe.PhgCts
+                let fnCacheKeys = fe.FnCacheKeys
+                let fnCacheMeta = fe.FnCacheMeta
+                let fnCacheObs = fe.FnCacheObs
+                let fnCacheCts = fe.FnCacheCts
+                let fnCacheHdr = fe.FnCacheHdr
+                let stats = fe.Stats
+                let timings = fe.Timings
+                let tPreLex = timings.TPreLex
+                let tLex = timings.TLex
+                let tParse = timings.TParse
+                let tCheck = timings.TCheck
+                let tPhg = timings.TPhg
+                let tCacheLoad = timings.TCacheLoad
+                let tContracts = timings.TContracts
+                let tNtu = timings.TNtu
+                let eLex = timings.ELex
+                let eParse = timings.EParse
+                let eCheck = timings.ECheck
                 if dossierPath.Length > 0 then
                     writeCompileDossier dossierPath inPath src tok ast ex sym st phgHdr phgObs phgCts ccPool stats fnCacheHdr.[6]
                 if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
@@ -1447,49 +1099,33 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
             else
                 let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
                 st.[(stSlotIdx StateSlot.SilentDiags)] <- 2
-                let tokCap = if srcLen > 32768 then srcLen else 32768
-                let astCap = if srcLen > 32768 then srcLen else 32768
-                let exCap = if srcLen * 2 > 65536 then srcLen * 2 else 65536
-                let stkCap = if srcLen / 4 > 32768 then srcLen / 4 else 32768
-                let symCap = if srcLen > SYM_CAP then srcLen else SYM_CAP
-                let strCap = if srcLen > 131072 then srcLen else 131072
-                let tok = tokenSoaCreate tokCap
-                let ast = astSoaCreate astCap
-                let ex : int array = Array.zeroCreate exCap
-                let stk : int array = Array.zeroCreate stkCap
-                let sym = symStoreCreate symCap
-                let strBuf : int array = Array.zeroCreate strCap
-                lexAll src tok st
-                parseFile src tok ast ex stk st
-                checkFile src tok ast ex sym strBuf st
-                let phgHdr : int array = Array.zeroCreate 32
-                let mutable phgNodes = phgNodesSoaCreate 1
-                let mutable phgEdges = phgEdgesSoaCreate 4
-                let mutable phgObs = phgObsSoaCreate 1
-                let mutable phgCts = phgCtsSoaCreate 1
-                if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-                    let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
-                    let obsCap = if phgN > 4096 then phgN else 4096
-                    let ctsCap = if phgN / 2 > 2048 then phgN / 2 else 2048
-                    phgNodes <- phgNodesSoaCreate (phgN + 2)
-                    phgEdges <- phgEdgesSoaCreate (phgN * 2 + 32)
-                    phgObs <- phgObsSoaCreate obsCap
-                    phgCts <- phgCtsSoaCreate ctsCap
-                    buildPhgFromAst src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                    let ccPool = ccPoolStoreCreate ()
-                    let fEnv = fEnvStoreCreate CC_POOL_FENV_LEN
-                    let relEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
-                    let fMeta : int array = Array.zeroCreate FMETA_LEN
-                    let modFEnv = fEnvStoreCreate CC_POOL_FENV_LEN
-                    let modRelEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
-                    let modFMeta : int array = Array.zeroCreate FMETA_LEN
-                    let fnCacheKeys : int array = Array.zeroCreate CC_INC_FN_CAP
-                    let fnCacheMeta = incCacheMetaSoaCreate ()
-                    let fnCacheObs : int array = Array.zeroCreate CC_INC_OBS_CAP
-                    let fnCacheCts = incCacheCtsSoaCreate ()
-                    let fnCacheHdr : int array = Array.zeroCreate 8
-                    checkContractsIncremental src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
-                    runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
+                let emptyFileSpansDoc = fileSpanSoaCreate 1
+                let ccPoolDoc = ccPoolStoreCreate ()
+                let fe =
+                    runFrontendPipeline src st emptyFileSpansDoc 1 ccPoolDoc
+                        { InPath = target
+                          CacheDir = ""
+                          CacheBase = ""
+                          CacheDirOverride = ""
+                          CompilerHash = 0
+                          UseSmtFlag = 0
+                          CapMode = 1
+                          ContractMode = 2
+                          UseFileLexCache = false
+                          NoCache = true
+                          TargetIsFpga = false
+                          EmergencySkipProofs = false
+                          UseProofCache = false
+                          RunSmtGate = false
+                          ShowTimings = false
+                          ComputeStats = false }
+                let tok = fe.Tok
+                let ast = fe.Ast
+                let ex = fe.Ex
+                let sym = fe.Sym
+                let phgHdr = fe.PhgHdr
+                let phgObs = fe.PhgObs
+                let phgCts = fe.PhgCts
                 let lintOut : int array = Array.zeroCreate 1
                 let outBuf : int array = Array.zeroCreate 524288
                 let jLen = docEmitJson pkgName pkgVer src srcLen tok ast ex sym st phgHdr phgObs phgCts showPending lintOut outBuf

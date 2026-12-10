@@ -1,8 +1,7 @@
-module Composer.Workspace
+module Composer.Core.WorkspaceRegistry
 open Clef.Arena.SyntaxKinds
 open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader
-open Composer.Pipeline
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Toml
 open Fidelity.Data.Json
@@ -10,6 +9,29 @@ open ClefPak.Core.Sha256
 open ClefPak.Core.SemVer
 open ClefPak.Core.Archive
 open ClefPak.Core.Admission
+
+let ensureDirRecursive (dirPath: string) : unit =
+    let norm = normalizePath dirPath
+    if isWindowsHost () then
+        let b = String.toBytes norm
+        let n = b.Length
+        let mutable i = 0
+        if n >= 3 && b.[1] = 58 && b.[2] = 47 then i <- 3
+        elif n >= 1 && b.[0] = 47 then i <- 1
+        while i < n do
+            while i < n && b.[i] <> 47 do i <- i + 1
+            let sub = sliceStr b 0 i
+            if sub.Length > 0 then
+                let _ = w_create_directory sub 0
+                ()
+            if i < n && b.[i] = 47 then i <- i + 1
+    else
+        let args : string array = Array.zeroCreate 3
+        args.[0] <- "mkdir"
+        args.[1] <- "-p"
+        args.[2] <- norm
+        let _ = runExec "mkdir" args "" "" false
+        ()
 
 // =========================================================================
 // Pure-Clef Workspaces, Offline Package Cache, FIPS 180-4 SHA-256 & clef.lock
@@ -747,317 +769,3 @@ let wsLoadWorkspaceMembers (wsManifestPath: string) (outMembers: string array) (
         countsOut.[1] <- tCnt
         st.[(stSlotIdx StateSlot.ErrCnt)] = 0
 
-// =========================================================================
-// 7. Deterministic `clef.lock` (`version = 1`) Generation & Fail-Closed Verification
-// =========================================================================
-
-let rec wsCollectPkgClosure (projPathRaw: string) (lockDir: string) (pkgPaths: string array) (pkgNames: string array) (pkgVers: string array) (pkgSources: string array) (pkgRevs: string array) (pkgShas: string array) (cntRef: int array) (sourceOverride: string) (revOverride: string) (st: int array) : unit =
-    require (cntRef.Length >= 1 && pkgPaths.Length >= WS_MAX_PACKAGES && pkgNames.Length >= WS_MAX_PACKAGES && pkgVers.Length >= WS_MAX_PACKAGES && pkgSources.Length >= WS_MAX_PACKAGES && pkgRevs.Length >= WS_MAX_PACKAGES && pkgShas.Length >= WS_MAX_PACKAGES)
-    let normProj = normalizePath projPathRaw
-    let existIdx = findPathIdx pkgPaths cntRef.[0] normProj
-    if existIdx >= 0 then
-        // Preserve git source/rev provenance if discovered later via a git edge
-        if revOverride.Length > 0 && pkgRevs.[existIdx].Length = 0 then
-            pkgRevs.[existIdx] <- revOverride
-            pkgSources.[existIdx] <- sourceOverride
-    elif cntRef.[0] < WS_MAX_PACKAGES then
-        let idx = cntRef.[0]
-        let meta : string array = Array.zeroCreate 3
-        let emptyI : int array = Array.zeroCreate 0
-        let emptyS : string array = Array.zeroCreate 0
-        let depKeys : string array = Array.zeroCreate 256
-        let depKinds : int array = Array.zeroCreate 256
-        let depVal1 : string array = Array.zeroCreate 256
-        let depVal2 : string array = Array.zeroCreate 256
-        let depCnt : int array = Array.zeroCreate 1
-        let srcCnt : int array = Array.zeroCreate 1
-        if hostParseFidprojManifest normProj meta "0.1.0" emptyI depKeys depKinds depVal1 depVal2 0 depCnt emptyS 0 srcCnt false false false false false <> HOST_PARSE_OK then
-            Console.ewriteln (String.concat2 "clef restore: failed to read package manifest: " normProj)
-            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
-        else
-            let sha = wsSha256PackageTree normProj
-            if sha.Length <> 64 then
-                Console.ewriteln (String.concat2 "clef restore: failed to compute SHA-256 for package: " normProj)
-                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
-            else
-                let srcTag =
-                    if sourceOverride.Length > 0 then sourceOverride
-                    else String.concat2 "path:" (hostRelPathFrom lockDir normProj)
-                pkgPaths.[idx] <- normProj
-                pkgNames.[idx] <- meta.[0]
-                pkgVers.[idx] <- meta.[1]
-                pkgSources.[idx] <- srcTag
-                pkgRevs.[idx] <- revOverride
-                pkgShas.[idx] <- sha
-                cntRef.[0] <- idx + 1
-                let baseDir = dirOfPath normProj
-                let depInfo : string array = Array.zeroCreate 2
-                let mutable di = 0
-                while di < depCnt.[0] && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
-                    depInfo.[0] <- ""
-                    depInfo.[1] <- ""
-                    let depFull = wsResolveDepSpec normProj baseDir depKeys.[di] depKinds.[di] depVal1.[di] depVal2.[di] depInfo st true
-                    if depFull.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-                        let childSrc = if depInfo.[0].Length > 0 then depInfo.[1] else ""
-                        wsCollectPkgClosure depFull lockDir pkgPaths pkgNames pkgVers pkgSources pkgRevs pkgShas cntRef childSrc depInfo.[0] st
-                    di <- di + 1
-
-let wsEmitTomlEscStr (out: int array) (pos: int array) (s: string) : unit =
-    require (pos.Length >= 1)
-    bufEmitOctet out pos 34
-    let bs = String.toBytes s
-    let mutable i = 0
-    while i < bs.Length do
-        invariant (0 <= i && i <= bs.Length)
-        decreases (bs.Length - i)
-        let b = bs.[i]
-        if b = 34 then bufEmitStr out pos "\\\""
-        elif b = 92 then bufEmitStr out pos "\\\\"
-        elif b = 10 then bufEmitStr out pos "\\n"
-        elif b = 13 then bufEmitStr out pos "\\r"
-        elif b = 9 then bufEmitStr out pos "\\t"
-        else bufEmitOctet out pos b
-        i <- i + 1
-    bufEmitOctet out pos 34
-
-let wsResolveRootPackages (targetPath: string) (lockPathOut: string array) (pkgPaths: string array) (pkgNames: string array) (pkgVers: string array) (pkgSources: string array) (pkgRevs: string array) (pkgShas: string array) (cntRef: int array) (st: int array) : bool =
-    require (lockPathOut.Length >= 1 && cntRef.Length >= 1 && pkgPaths.Length >= WS_MAX_PACKAGES && pkgNames.Length >= WS_MAX_PACKAGES && pkgVers.Length >= WS_MAX_PACKAGES && pkgSources.Length >= WS_MAX_PACKAGES && pkgRevs.Length >= WS_MAX_PACKAGES && pkgShas.Length >= WS_MAX_PACKAGES)
-    cntRef.[0] <- 0
-    if wsIsWorkspaceManifest targetPath then
-        let lockDir = hostDirOfFile targetPath
-        lockPathOut.[0] <- joinNormPath lockDir "clef.lock"
-        let members : string array = Array.zeroCreate WS_MAX_MEMBERS
-        let testMembers : string array = Array.zeroCreate WS_MAX_MEMBERS
-        let mCounts : int array = Array.zeroCreate 2
-        if not (wsLoadWorkspaceMembers targetPath members testMembers mCounts st) then false
-        else
-            let mutable i = 0
-            while i < mCounts.[0] && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
-                wsCollectPkgClosure members.[i] lockDir pkgPaths pkgNames pkgVers pkgSources pkgRevs pkgShas cntRef "" "" st
-                i <- i + 1
-            st.[(stSlotIdx StateSlot.ErrCnt)] = 0
-    else
-        let encWs = wsFindEnclosingWorkspace targetPath
-        let lockDir = if encWs.Length > 0 then hostDirOfFile encWs else hostDirOfFile targetPath
-        lockPathOut.[0] <- joinNormPath lockDir "clef.lock"
-        wsCollectPkgClosure targetPath lockDir pkgPaths pkgNames pkgVers pkgSources pkgRevs pkgShas cntRef "" "" st
-        st.[(stSlotIdx StateSlot.ErrCnt)] = 0
-
-let wsSortPackageIndices (pkgNames: string array) (pkgPaths: string array) (cnt: int) (order: int array) : unit =
-    require (cnt >= 0 && cnt <= pkgNames.Length && cnt <= pkgPaths.Length && cnt <= order.Length)
-    let mutable i = 0
-    while i < cnt do
-        invariant (0 <= i && i <= cnt)
-        decreases (cnt - i)
-        order.[i] <- i
-        i <- i + 1
-    if cnt > 1 then
-        let mutable k = 1
-        while k < cnt do
-            invariant (1 <= k && k <= cnt)
-            decreases (cnt - k)
-            let cur = order.[k]
-            let curName = pkgNames.[cur]
-            let curPath = pkgPaths.[cur]
-            let mutable j = k - 1
-            let mutable keep = true
-            while j >= 0 && keep do
-                let prev = order.[j]
-                let gt =
-                    if pkgNames.[prev] = curName then strGt pkgPaths.[prev] curPath
-                    else strGt pkgNames.[prev] curName
-                if gt then
-                    order.[j + 1] <- prev
-                    j <- j - 1
-                else
-                    keep <- false
-            order.[j + 1] <- cur
-            k <- k + 1
-
-/// Generate deterministic `clef.lock` (`version = 1` TOML) for a project or workspace.
-let wsWriteLock (targetPath: string) (st: int array) : int =
-    let lockOut : string array = Array.zeroCreate 1
-    let pkgPaths : string array = Array.zeroCreate WS_MAX_PACKAGES
-    let pkgNames : string array = Array.zeroCreate WS_MAX_PACKAGES
-    let pkgVers : string array = Array.zeroCreate WS_MAX_PACKAGES
-    let pkgSources : string array = Array.zeroCreate WS_MAX_PACKAGES
-    let pkgRevs : string array = Array.zeroCreate WS_MAX_PACKAGES
-    let pkgShas : string array = Array.zeroCreate WS_MAX_PACKAGES
-    let cntRef : int array = Array.zeroCreate 1
-    if not (wsResolveRootPackages targetPath lockOut pkgPaths pkgNames pkgVers pkgSources pkgRevs pkgShas cntRef st) then 1
-    else
-        let cnt = cntRef.[0]
-        let order : int array = Array.zeroCreate WS_MAX_PACKAGES
-        wsSortPackageIndices pkgNames pkgPaths cnt order
-        let out : int array = Array.zeroCreate (cnt * 512 + 4096)
-        let pos : int array = Array.zeroCreate 1
-        bufEmitStr out pos "# Deterministic Clef lockfile (Pure-Clef, FIPS 180-4 SHA-256)\nversion = 1\n"
-        let mutable i = 0
-        while i < cnt do
-            let idx = order.[i]
-            bufEmitStr out pos "\n[[package]]\nname = "
-            wsEmitTomlEscStr out pos pkgNames.[idx]
-            bufEmitStr out pos "\nversion = "
-            wsEmitTomlEscStr out pos pkgVers.[idx]
-            bufEmitStr out pos "\nsource = "
-            wsEmitTomlEscStr out pos pkgSources.[idx]
-            if pkgRevs.[idx].Length > 0 then
-                bufEmitStr out pos "\nrev = "
-                wsEmitTomlEscStr out pos pkgRevs.[idx]
-            bufEmitStr out pos "\nsha256 = "
-            wsEmitTomlEscStr out pos pkgShas.[idx]
-            bufEmitStr out pos "\n"
-            i <- i + 1
-        if writeFileBytes lockOut.[0] out pos.[0] <> 0 then
-            Console.ewriteln (String.concat2 "clef restore: failed to write lockfile: " lockOut.[0])
-            1
-        else
-            Console.writeln (String.concat2 "restore: wrote " (String.concat2 lockOut.[0] (String.concat2 " (" (String.concat2 (Format.int cnt) " packages)"))))
-            0
-
-/// Fail-closed verification of `clef.lock` (`CCS8602 [LockfileMismatch]`) on `--locked` / `clef restore --frozen`.
-let wsVerifyLock (targetPath: string) (st: int array) : int =
-    let lockOut : string array = Array.zeroCreate 1
-    let pkgPaths : string array = Array.zeroCreate WS_MAX_PACKAGES
-    let pkgNames : string array = Array.zeroCreate WS_MAX_PACKAGES
-    let pkgVers : string array = Array.zeroCreate WS_MAX_PACKAGES
-    let pkgSources : string array = Array.zeroCreate WS_MAX_PACKAGES
-    let pkgRevs : string array = Array.zeroCreate WS_MAX_PACKAGES
-    let pkgShas : string array = Array.zeroCreate WS_MAX_PACKAGES
-    let cntRef : int array = Array.zeroCreate 1
-    if not (wsResolveRootPackages targetPath lockOut pkgPaths pkgNames pkgVers pkgSources pkgRevs pkgShas cntRef st) then 1
-    else
-        let lockPath = lockOut.[0]
-        let tNodes = tomlNodeSoaCreate 8192
-        let tPool : int array = Array.zeroCreate 131072
-        let tMeta : int array = Array.zeroCreate 8
-        let parseRc = hostTryParseTomlFile lockPath tNodes tPool tMeta false
-        if parseRc = HOST_PARSE_IO_ERR then
-            Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: missing or unreadable clef.lock: " lockPath)
-            1
-        elif parseRc <> HOST_PARSE_OK then
-            Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: malformed clef.lock TOML: " lockPath)
-            1
-        else
-            let rootId = tMeta.[4]
-            let vNode = tomlTryGetPath tNodes tPool rootId "version"
-            if vNode < 0 || tomlAsInt tNodes vNode <> 1 then
-                Console.ewriteln "CCS8602 [LockfileMismatch]: unsupported clef.lock version (expected version = 1)"
-                1
-            else
-                let arrNode = tomlTryGetPath tNodes tPool rootId "package"
-                if arrNode < 0 || tomlKind tNodes arrNode <> TOML_ARRAY then
-                    Console.ewriteln "CCS8602 [LockfileMismatch]: clef.lock missing [[package]] entries"
-                    1
-                else
-                    let lNames : string array = Array.zeroCreate WS_MAX_PACKAGES
-                    let lSources : string array = Array.zeroCreate WS_MAX_PACKAGES
-                    let lRevs : string array = Array.zeroCreate WS_MAX_PACKAGES
-                    let lShas : string array = Array.zeroCreate WS_MAX_PACKAGES
-                    let mutable lCnt = 0
-                    let mutable elem = tomlFirstChild tNodes arrNode
-                    let mutable guard = 0
-                    while elem >= 0 && guard < WS_MAX_PACKAGES do
-                        let nn = tomlTryGetPath tNodes tPool elem "name"
-                        let sn = tomlTryGetPath tNodes tPool elem "source"
-                        let rn = tomlTryGetPath tNodes tPool elem "rev"
-                        let hn = tomlTryGetPath tNodes tPool elem "sha256"
-                        lNames.[lCnt] <- if nn >= 0 then tomlAsString tNodes tPool nn else ""
-                        lSources.[lCnt] <- if sn >= 0 then tomlAsString tNodes tPool sn else ""
-                        lRevs.[lCnt] <- if rn >= 0 then tomlAsString tNodes tPool rn else ""
-                        lShas.[lCnt] <- if hn >= 0 then tomlAsString tNodes tPool hn else ""
-                        lCnt <- lCnt + 1
-                        elem <- tomlNextSibling tNodes elem
-                        guard <- guard + 1
-                    let actualCnt = cntRef.[0]
-                    let mutable mismatches = 0
-                    let mutable i = 0
-                    while i < actualCnt do
-                        let nm = pkgNames.[i]
-                        let li = findPathIdx lNames lCnt nm
-                        if li < 0 then
-                            Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: package missing from clef.lock: " nm)
-                            mismatches <- mismatches + 1
-                        else
-                            if lShas.[li] <> pkgShas.[i] then
-                                Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: sha256 mismatch for package '" (String.concat2 nm (String.concat2 "' (locked=" (String.concat2 lShas.[li] (String.concat2 ", actual=" (String.concat2 pkgShas.[i] ")"))))))
-                                mismatches <- mismatches + 1
-                            if (lRevs.[li].Length > 0 || pkgRevs.[i].Length > 0) && lRevs.[li] <> pkgRevs.[i] then
-                                Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: git rev mismatch for package '" (String.concat2 nm (String.concat2 "' (locked=" (String.concat2 lRevs.[li] (String.concat2 ", actual=" (String.concat2 pkgRevs.[i] ")"))))))
-                                mismatches <- mismatches + 1
-                            if lSources.[li] <> pkgSources.[i] then
-                                Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: source mismatch for package '" (String.concat2 nm (String.concat2 "' (locked=" (String.concat2 lSources.[li] (String.concat2 ", actual=" (String.concat2 pkgSources.[i] ")"))))))
-                                mismatches <- mismatches + 1
-                        i <- i + 1
-                    if lCnt <> actualCnt && mismatches = 0 then
-                        Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: locked package count mismatch (locked=" (String.concat2 (Format.int lCnt) (String.concat2 ", actual=" (String.concat2 (Format.int actualCnt) ")"))))
-                        mismatches <- mismatches + 1
-                    if mismatches > 0 then 1 else 0
-
-// =========================================================================
-// 8. Local `.clef/cache/v1/` Cleaner & Target Auto-Discovery
-// =========================================================================
-
-let wsCleanSingleCacheDir (cacheDir: string) : int =
-    let mutable removed = 0
-    if hostDirExists cacheDir then
-        if isWindowsHost () then
-            let fd : int array = Array.zeroCreate 320
-            let wdir = hostToWinSep cacheDir
-            let pat = if strEndsWith wdir "\\" then String.concat2 wdir "*" else String.concat2 wdir "\\*"
-            let h = w_find_first_file pat fd
-            if h <> -1 then
-                let mutable more = true
-                while more do
-                    let attrs = winReadU32LE fd 0
-                    let name = winReadCStr fd 44 260
-                    if name.Length > 0 && name <> "." && name <> ".." && (attrs &&& 16) = 0 then
-                        let fp = joinNormPath cacheDir name
-                        if c_unlink fp = 0 then removed <- removed + 1
-                    more <- w_find_next_file h fd <> 0
-                let _ = w_find_close h
-                ()
-            // Remove the now-empty `.clef/cache/v1` directory cleanly (strict suffix guard!)
-            let normC = normalizePath cacheDir
-            if strEndsWith normC ".clef/cache/v1" then
-                let cmdExe = findWinToolInPath "cmd.exe"
-                let effCmd = if cmdExe.Length > 0 then cmdExe else "C:\\Windows\\System32\\cmd.exe"
-                let rArgs : string array = Array.zeroCreate 6
-                rArgs.[0] <- effCmd
-                rArgs.[1] <- "/c"
-                rArgs.[2] <- "rmdir"
-                rArgs.[3] <- "/s"
-                rArgs.[4] <- "/q"
-                rArgs.[5] <- wdir
-                let _ = runExecWin effCmd rArgs "" "" true
-                ()
-        else
-            let normC = normalizePath cacheDir
-            if strEndsWith normC ".clef/cache/v1" then
-                let args : string array = Array.zeroCreate 3
-                args.[0] <- "rm"
-                args.[1] <- "-rf"
-                args.[2] <- normC
-                let rc = runExec "rm" args "" "" true
-                if rc = 0 then removed <- removed + 1
-    removed
-
-/// Resolve a CLI `[path]` argument into an explicit workspace manifest or `.fidproj` path.
-/// Returns `""` if nothing found.
-let wsResolveCliTarget (rawPath: string) : string =
-    let p = if rawPath.Length = 0 then "." else rawPath
-    if strEndsWith p ".fidproj" || basenameOfPath p = "clef.workspace.toml" then
-        if hostFileExists p then normalizePath p else ""
-    elif hostDirExists p then
-        let wsToml = if p = "." then "clef.workspace.toml" else joinNormPath p "clef.workspace.toml"
-        if hostFileExists wsToml then normalizePath wsToml
-        else
-            let fp1 = hostFindFidprojInDir p
-            if fp1.Length > 0 then normalizePath fp1
-            else
-                let srcDir = if p = "." then "src" else joinNormPath p "src"
-                let fp2 = hostFindFidprojInDir srcDir
-                if fp2.Length > 0 then normalizePath fp2 else ""
-    elif hostFileExists p then
-        normalizePath p
-    else ""

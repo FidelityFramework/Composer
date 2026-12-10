@@ -1,4 +1,4 @@
-module Composer.Tools
+module Composer.CLI.ToolsCli
 open Clef.Arena.SyntaxKinds
 open Clef.Arena.Utf8Lexer
 open Clef.Arena.ClefParser
@@ -33,10 +33,16 @@ open Clef.Compiler.Service.Verification.Contracts.ExprAndPredChecker
 open Clef.Compiler.Service.Verification.Contracts.AnfUnfold
 open Clef.Compiler.Service.Verification.Contracts.IncrementalCache
 open Clef.Compiler.Service.Diagnostics.Analysis
+open Clef.Compiler.Service.Diagnostics.Diagnostics
+open Clef.Compiler.Service.Diagnostics.Dossier
+open Clef.Compiler.Service.Diagnostics.SourceDocs
 open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader
-open Composer.Pipeline
-open Composer.Workspace
+open Composer.Core.WorkspaceRegistry
+open Composer.Core.Lockfile
+open Composer.Core.SourceLoader
+open Composer.Core.IncrementalCache
+open Composer.Core.CompilationOrchestrator
 
 // =========================================================================
 // 11. Pure-Clef Farscape Overlay -> .clef Binding Emitter (`clef farscape`)
@@ -214,34 +220,38 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
             1
         else
             let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
-            let tokCap = if srcLen > 131072 then srcLen else 131072
-            let astCap = if srcLen > 65536 then srcLen else 65536
-            let exCap = if srcLen * 2 > 262144 then srcLen * 2 else 262144
-            let stkCap = if srcLen / 4 > 131072 then srcLen / 4 else 131072
-            let symCap = if srcLen > SYM_CAP then srcLen else SYM_CAP
-            let strCap = if srcLen > 524288 then srcLen else 524288
-            let tok = tokenSoaCreate tokCap
-            let ast = astSoaCreate astCap
-            let ex : int array = Array.zeroCreate exCap
-            let stk : int array = Array.zeroCreate stkCap
-            let sym = symStoreCreate symCap
+            let isV4Mode = useV4 || strEndsWith outPath ".fphgidx"
+            let emptyFileSpans = fileSpanSoaCreate 1
+            let ccPoolPhg = ccPoolStoreCreate ()
+            let fe =
+                runFrontendPipeline src st emptyFileSpans 1 ccPoolPhg
+                    { InPath = inPath
+                      CacheDir = ""
+                      CacheBase = ""
+                      CacheDirOverride = ""
+                      CompilerHash = 0
+                      UseSmtFlag = 0
+                      CapMode = 2
+                      ContractMode = if isV4Mode then 3 else 0
+                      UseFileLexCache = false
+                      NoCache = true
+                      TargetIsFpga = false
+                      EmergencySkipProofs = false
+                      UseProofCache = false
+                      RunSmtGate = false
+                      ShowTimings = false
+                      ComputeStats = false }
+            let ast = fe.Ast
+            let ex = fe.Ex
+            let sym = fe.Sym
             let _sFn = sym.Core.Fn
-            let strBuf : int array = Array.zeroCreate strCap
-            lexAll src tok st
-            parseFile src tok ast ex stk st
-            checkFile src tok ast ex sym strBuf st
-            if useV4 || strEndsWith outPath ".fphgidx" then
-                let n = st.[(stSlotIdx StateSlot.AstCnt)] + 1
-                let obsCap = if n > 16384 then n else 16384
-                let ctsCap = if n / 2 > 8192 then n / 2 else 8192
-                let phgHdr : int array = Array.zeroCreate 32
-                let phgNodes = phgNodesSoaCreate (n + 2)
-                let phgEdges = phgEdgesSoaCreate (n * 2 + 32)
-                let phgObs = phgObsSoaCreate obsCap
-                let phgCts = phgCtsSoaCreate ctsCap
-                buildPhgFromAst src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-                checkContracts src tok ast ex sym st phgHdr phgObs phgCts
-                runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
+            let strBuf = fe.StrBuf
+            if isV4Mode then
+                let phgHdr = fe.PhgHdr
+                let phgNodes = fe.PhgNodes
+                let phgEdges = fe.PhgEdges
+                let phgObs = fe.PhgObs
+                let phgCts = fe.PhgCts
                 let total = fphg4RequiredBytes phgHdr
                 let dest : int array = Array.zeroCreate total
                 let written = encodeFphgIdx4 phgHdr phgNodes phgEdges phgObs phgCts strBuf dest

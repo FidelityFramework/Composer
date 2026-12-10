@@ -22,13 +22,18 @@ Clef.Interactive = { path = "../../clef/src/Clef.Interactive/Clef.Interactive.fi
 [build]
 output_kind = "executable"
 sources = [
-    "Pipeline.clef",
-    "Workspace.clef",
-    "Tools.clef",
-    "ClefPakCli.clef",
+    "Core/WorkspaceRegistry.clef",
+    "Core/Lockfile.clef",
+    "Core/SourceLoader.clef",
+    "Core/IncrementalCache.clef",
+    "Core/CompilationOrchestrator.clef",
     "BackEnd/JSIR/JsirEmitter.clef",
     "BackEnd/GPU/GpuEmitter.clef",
     "BackEnd/CIRCT/CirctEmitter.clef",
     "BackEnd/AIE/AieEmitter.clef",
-    "Main.clef"
+    "BackEnd/LLVM/LlvmLowering.clef",
+    "BackEnd/LLVM/DirectLinker.clef",
+    "CLI/ToolsCli.clef",
+    "CLI/ClefPakCli.clef",
+    "CLI/Main.clef"
 ]
