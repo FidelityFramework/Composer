@@ -25,5 +25,9 @@ sources = [
     "Workspace.clef",
     "Tools.clef",
     "ClefPakCli.clef",
+    "BackEnd/JSIR/JsirEmitter.clef",
+    "BackEnd/GPU/GpuEmitter.clef",
+    "BackEnd/CIRCT/CirctEmitter.clef",
+    "BackEnd/AIE/AieEmitter.clef",
     "Main.clef"
 ]

@@ -11,7 +11,10 @@ open ClefCompiler.Diagnostics
 open ClefCompiler.Dossier
 open ClefCompiler.SourceDocs
 open ClefCompiler.MlirEmitter
-open ClefCompiler.Targets
+open Composer.BackEnd.JSIR
+open Composer.BackEnd.GPU
+open Composer.BackEnd.CIRCT
+open Composer.BackEnd.AIE
 open ClefCompiler.Platform
 open ClefCompiler.Pipeline
 open ClefCompiler.Workspace
