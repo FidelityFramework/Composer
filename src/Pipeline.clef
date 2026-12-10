@@ -764,6 +764,7 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
         let sWFindClose = String.concat2 dPre "i32 @FindClose(i64)"
         let sWPeekPipe = String.concat2 dPre "i32 @PeekNamedPipe(i64, i64, i32, i64, i64, i64)"
         let sWCreateDir = String.concat2 dPre "i32 @CreateDirectoryA(i64, i64)"
+        let sWGetTick = String.concat2 dPre "i64 @GetTickCount64()"
         let mutable i = 0
         while i < n do
             let ls = i
@@ -815,6 +816,8 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
                     bufEmitStr patched ppos "define i32 @PeekNamedPipe(i64 %a, i64 %b, i32 %c, i64 %d, i64 %e, i64 %f) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWCreateDir then
                     bufEmitStr patched ppos "define i32 @CreateDirectoryA(i64 %a, i64 %b) {\n  ret i32 0\n}\n"
+                elif not is32 && bytesEqLit raw ls lineLen sWGetTick then
+                    bufEmitStr patched ppos "define i64 @GetTickCount64() {\n  ret i64 0\n}\n"
                 elif is32 && bytesEqLit raw ls lineLen sMalloc32 then
                     emitBumpMalloc32Stub patched ppos
                 elif is32 && bytesEqLit raw ls lineLen sFree then
@@ -999,6 +1002,9 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
         bufEmitStr patched ppos "\ndeclare void @ExitProcess(i32)\n"
         bufEmitStr patched ppos "@_fltused = global i32 1\n"
         bufEmitStr patched ppos "define void @__chkstk() {\n  ret void\n}\n"
+        bufEmitStr patched ppos "define ptr @memset(ptr %dst, i32 %val, i64 %len) noinline nobuiltin nounwind {\nentry:\n  %z = icmp eq i64 %len, 0\n  br i1 %z, label %done, label %prep\nprep:\n  %b = trunc i32 %val to i8\n  %b64 = zext i8 %b to i64\n  %w = mul i64 %b64, 72340172838076673\n  %v0 = insertelement <4 x i64> undef, i64 %w, i32 0\n  %vw = shufflevector <4 x i64> %v0, <4 x i64> undef, <4 x i32> zeroinitializer\n  %has32 = icmp uge i64 %len, 32\n  br i1 %has32, label %vloop, label %qchk\nvloop:\n  %vi = phi i64 [ 0, %prep ], [ %vi_n, %vloop ]\n  %vp = getelementptr i8, ptr %dst, i64 %vi\n  store <4 x i64> %vw, ptr %vp, align 1\n  %vi_n = add i64 %vi, 32\n  %vrem = sub i64 %len, %vi_n\n  %vmore = icmp uge i64 %vrem, 32\n  br i1 %vmore, label %vloop, label %qchk\nqchk:\n  %qi0 = phi i64 [ 0, %prep ], [ %vi_n, %vloop ]\n  %qrem0 = sub i64 %len, %qi0\n  %has8 = icmp uge i64 %qrem0, 8\n  br i1 %has8, label %qloop, label %bchk\nqloop:\n  %qi = phi i64 [ %qi0, %qchk ], [ %qi_n, %qloop ]\n  %qp = getelementptr i8, ptr %dst, i64 %qi\n  store i64 %w, ptr %qp, align 1\n  %qi_n = add i64 %qi, 8\n  %qrem = sub i64 %len, %qi_n\n  %qmore = icmp uge i64 %qrem, 8\n  br i1 %qmore, label %qloop, label %bchk\nbchk:\n  %bi0 = phi i64 [ %qi0, %qchk ], [ %qi_n, %qloop ]\n  %bmore0 = icmp ult i64 %bi0, %len\n  br i1 %bmore0, label %bloop, label %done\nbloop:\n  %bi = phi i64 [ %bi0, %bchk ], [ %bi_n, %bloop ]\n  %bp = getelementptr i8, ptr %dst, i64 %bi\n  store i8 %b, ptr %bp, align 1\n  %bi_n = add i64 %bi, 1\n  %bmore = icmp ult i64 %bi_n, %len\n  br i1 %bmore, label %bloop, label %done\ndone:\n  ret ptr %dst\n}\n"
+        bufEmitStr patched ppos "define ptr @memcpy(ptr %dst, ptr %src, i64 %len) noinline nobuiltin nounwind {\nentry:\n  %has32 = icmp uge i64 %len, 32\n  br i1 %has32, label %vloop, label %qchk\nvloop:\n  %vi = phi i64 [ 0, %entry ], [ %vi_n, %vloop ]\n  %vsp = getelementptr i8, ptr %src, i64 %vi\n  %vdp = getelementptr i8, ptr %dst, i64 %vi\n  %vv = load <4 x i64>, ptr %vsp, align 1\n  store <4 x i64> %vv, ptr %vdp, align 1\n  %vi_n = add i64 %vi, 32\n  %vrem = sub i64 %len, %vi_n\n  %vmore = icmp uge i64 %vrem, 32\n  br i1 %vmore, label %vloop, label %qchk\nqchk:\n  %qi0 = phi i64 [ 0, %entry ], [ %vi_n, %vloop ]\n  %qrem0 = sub i64 %len, %qi0\n  %has8 = icmp uge i64 %qrem0, 8\n  br i1 %has8, label %qloop, label %bchk\nqloop:\n  %qi = phi i64 [ %qi0, %qchk ], [ %qi_n, %qloop ]\n  %qsp = getelementptr i8, ptr %src, i64 %qi\n  %qdp = getelementptr i8, ptr %dst, i64 %qi\n  %qv = load i64, ptr %qsp, align 1\n  store i64 %qv, ptr %qdp, align 1\n  %qi_n = add i64 %qi, 8\n  %qrem = sub i64 %len, %qi_n\n  %qmore = icmp uge i64 %qrem, 8\n  br i1 %qmore, label %qloop, label %bchk\nbchk:\n  %bi0 = phi i64 [ %qi0, %qchk ], [ %qi_n, %qloop ]\n  %bmore0 = icmp ult i64 %bi0, %len\n  br i1 %bmore0, label %bloop, label %done\nbloop:\n  %bi = phi i64 [ %bi0, %bchk ], [ %bi_n, %bloop ]\n  %bsp = getelementptr i8, ptr %src, i64 %bi\n  %bdp = getelementptr i8, ptr %dst, i64 %bi\n  %bv = load i8, ptr %bsp, align 1\n  store i8 %bv, ptr %bdp, align 1\n  %bi_n = add i64 %bi, 1\n  %bmore = icmp ult i64 %bi_n, %len\n  br i1 %bmore, label %bloop, label %done\ndone:\n  ret ptr %dst\n}\n"
+        bufEmitStr patched ppos "define ptr @memmove(ptr %dst, ptr %src, i64 %len) noinline nobuiltin nounwind {\nentry:\n  %z = icmp eq i64 %len, 0\n  %eq = icmp eq ptr %dst, %src\n  %nop = or i1 %z, %eq\n  br i1 %nop, label %done, label %chk\nchk:\n  %di = ptrtoint ptr %dst to i64\n  %si = ptrtoint ptr %src to i64\n  %gt = icmp ugt i64 %di, %si\n  %diff = sub i64 %di, %si\n  %ov = icmp ult i64 %diff, %len\n  %bwd = and i1 %gt, %ov\n  br i1 %bwd, label %bwd_qchk, label %dofwd\ndofwd:\n  %r = tail call ptr @memcpy(ptr %dst, ptr %src, i64 %len) nobuiltin\n  ret ptr %r\nbwd_qchk:\n  %okq0 = icmp uge i64 %diff, 8\n  %hasq0 = icmp uge i64 %len, 8\n  %doq0 = and i1 %okq0, %hasq0\n  br i1 %doq0, label %bwd_qloop, label %bwd_bchk\nbwd_qloop:\n  %qi = phi i64 [ %len, %bwd_qchk ], [ %qi_n, %bwd_qloop ]\n  %qi_n = sub i64 %qi, 8\n  %qsp = getelementptr i8, ptr %src, i64 %qi_n\n  %qdp = getelementptr i8, ptr %dst, i64 %qi_n\n  %qv = load i64, ptr %qsp, align 1\n  store i64 %qv, ptr %qdp, align 1\n  %qmore = icmp uge i64 %qi_n, 8\n  br i1 %qmore, label %bwd_qloop, label %bwd_bchk\nbwd_bchk:\n  %bi0 = phi i64 [ %len, %bwd_qchk ], [ %qi_n, %bwd_qloop ]\n  %bmore0 = icmp ugt i64 %bi0, 0\n  br i1 %bmore0, label %bwd_bloop, label %done\nbwd_bloop:\n  %bi = phi i64 [ %bi0, %bwd_bchk ], [ %bi_n, %bwd_bloop ]\n  %bi_n = sub i64 %bi, 1\n  %bsp = getelementptr i8, ptr %src, i64 %bi_n\n  %bdp = getelementptr i8, ptr %dst, i64 %bi_n\n  %bv = load i8, ptr %bsp, align 1\n  store i8 %bv, ptr %bdp, align 1\n  %bmore = icmp ugt i64 %bi_n, 0\n  br i1 %bmore, label %bwd_bloop, label %done\ndone:\n  ret ptr %dst\n}\n"
         if hasMain then
             bufEmitStr patched ppos "declare i32 @_setmode(i32, i32)\n"
             if not hasSetConsoleOutputCP then
@@ -1422,6 +1428,74 @@ let runExecWin (file: string) (args: string array) (stdinFile: string) (stdoutFi
             if gotCode = 0 then -1
             else winReadU32LE codeBuf 0
 
+let spawnExecWin (file: string) (args: string array) : int =
+    let cmdBuf : int array = Array.zeroCreate 8192
+    let cmdPos : int array = Array.zeroCreate 1
+    appendWinArg cmdBuf cmdPos file true
+    let mutable ai = 1
+    while ai < args.Length do
+        bufEmitOctet cmdBuf cmdPos 32
+        appendWinArg cmdBuf cmdPos args.[ai] false
+        ai <- ai + 1
+    let exactLen = cmdPos.[0] + 1
+    let exactCmd : int array = Array.zeroCreate exactLen
+    Array.blit cmdBuf 0 exactCmd 0 cmdPos.[0]
+    exactCmd.[cmdPos.[0]] <- 0
+    let si : int array = Array.zeroCreate 104
+    winWriteU32LE si 0 104
+    let pi : int array = Array.zeroCreate 24
+    let ok = w_create_process 0 exactCmd 0 0 0 0 0 0 si pi
+    if ok = 0 then -1
+    else
+        let hProc = winReadU64LE pi 0
+        let hThread = winReadU64LE pi 8
+        let _ = w_close_handle hThread
+        hProc
+
+let pollExecWin (hProc: int) (timeoutMs: int) (exitCodeOut: int array) : bool =
+    require (exitCodeOut.Length >= 1)
+    let w = w_wait_for_single_object hProc timeoutMs
+    if w = 0 then
+        let codeBuf : int array = Array.zeroCreate 4
+        let gotCode = w_get_exit_code_process hProc codeBuf
+        let _ = w_close_handle hProc
+        exitCodeOut.[0] <- if gotCode = 0 then -1 else winReadU32LE codeBuf 0
+        true
+    else false
+
+let spawnExecAsync (file: string) (args: string array) : int =
+    if isWindowsHost () then
+        spawnExecWin file args
+    else
+        let pid = c_fork ()
+        if pid < 0 then -1
+        elif pid = 0 then
+            let argc = args.Length
+            let argvPtrs : int array = Array.zeroCreate (argc + 1)
+            let mutable i = 0
+            while i < argc do
+                argvPtrs.[i] <- c_strdup args.[i]
+                i <- i + 1
+            argvPtrs.[argc] <- 0
+            let _ = c_execvp file argvPtrs
+            c_exit 127
+            -1
+        else pid
+
+let waitExecAsync (hOrPid: int) : int =
+    if isWindowsHost () then
+        let outCode : int array = Array.zeroCreate 1
+        let _ = pollExecWin hOrPid 0xFFFFFFFF outCode
+        outCode.[0]
+    else
+        let stBuf : int array = Array.zeroCreate 4
+        let wr = c_waitpid hOrPid stBuf 0
+        if wr < 0 then -1
+        else
+            let wstatus = (stBuf.[0] &&& 255) ||| ((stBuf.[1] &&& 255) <<< 8)
+            if (wstatus &&& 127) = 0 then (wstatus >>> 8) &&& 255
+            else 128 + (wstatus &&& 127)
+
 let runExec (file: string) (args: string array) (stdinFile: string) (stdoutFile: string) (quietStderr: bool) : int =
     if isWindowsHost () then
         runExecWin file args stdinFile stdoutFile quietStderr
@@ -1685,70 +1759,73 @@ let cachedObjReady (path: string) : bool =
         let _ = c_close fd
         sz > 0
 
-let compileMlirToObjHostCpu (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (tmpPrefix: string) (isRuntimeCgu: bool) : int =
+let compileMlirFileToObjHostCpu (mlirPath: string) (outObjPath: string) (tmpPrefix: string) (isRuntimeCgu: bool) : int =
     let isWin = isWindowsHost ()
-    let mlirPath = String.concat2 tmpPrefix ".mlir"
     let optPath = String.concat2 tmpPrefix ".opt.bc.mlir"
     let rawLlPath = String.concat2 tmpPrefix ".raw.ll"
     let llPath = String.concat2 tmpPrefix ".ll"
+    let mlirOpt = if isWin then findWinTool "mlir-opt.exe" "mlir-" else "mlir-opt"
+    let mlirTr = if isWin then findWinTool "mlir-translate.exe" "mlir-" else "mlir-translate"
+    let optArgs : string array = Array.zeroCreate 5
+    optArgs.[0] <- mlirOpt
+    optArgs.[1] <- "--mlir-disable-threading"
+    optArgs.[2] <- "--pass-pipeline=builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
+    optArgs.[3] <- "--emit-bytecode"
+    optArgs.[4] <- mlirPath
+    let rcOpt = if isWin then runExecWin mlirOpt optArgs "" optPath false else runExec mlirOpt optArgs "" optPath false
+    if rcOpt <> 0 then
+        let _ = c_unlink mlirPath
+        let _ = c_unlink optPath
+        Console.ewriteln "clef: CGU mlir-opt failed"
+        1
+    else
+        let trArgs : string array = Array.zeroCreate 3
+        trArgs.[0] <- mlirTr
+        trArgs.[1] <- "--mlir-to-llvmir"
+        trArgs.[2] <- optPath
+        let rcTr = if isWin then runExecWin mlirTr trArgs "" rawLlPath false else runExec mlirTr trArgs "" rawLlPath false
+        if rcTr <> 0 then
+            let _ = c_unlink mlirPath
+            let _ = c_unlink optPath
+            let _ = c_unlink rawLlPath
+            Console.ewriteln "clef: CGU mlir-translate failed"
+            1
+        else
+            let rcPatch =
+                if isRuntimeCgu then
+                    if isWin then patchLlvmIrFileWin rawLlPath llPath
+                    else patchLlvmIrFile rawLlPath llPath false
+                else
+                    patchLlvmIrCguOnly rawLlPath llPath isWin
+            if rcPatch <> 0 then
+                let _ = c_unlink mlirPath
+                let _ = c_unlink optPath
+                let _ = c_unlink rawLlPath
+                Console.ewriteln "clef: CGU LLVM IR patching failed"
+                1
+            else
+                // Spec §2.0 / §7.2: direct LLVM-C object emission at LLVMCodeGenLevelNone (zero opt, zero LTO!)
+                let llvmLib = if isWin then findWinTool "LLVM-C.dll" "llvm-" else findLinuxLlvmSo ()
+                let triple = if isWin then "x86_64-pc-windows-msvc" else "x86_64-unknown-linux-gnu"
+                let rcObj = clef_llvm_emit_obj llvmLib llPath triple "x86-64-v3" outObjPath 0
+                let _ = c_unlink mlirPath
+                let _ = c_unlink optPath
+                let _ = c_unlink rawLlPath
+                let _ = c_unlink llPath
+                if rcObj <> 0 then
+                    let _ = c_unlink outObjPath
+                    Console.ewriteln (String.concat2 "clef: CGU LLVM-C object emission failed: " (Format.int rcObj))
+                    1
+                else
+                    0
+
+let compileMlirToObjHostCpu (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (tmpPrefix: string) (isRuntimeCgu: bool) : int =
+    let mlirPath = String.concat2 tmpPrefix ".mlir"
     if writeFileBytes mlirPath mlirBuf mlirLen <> 0 then
         Console.ewriteln "clef: failed to write intermediate CGU MLIR"
         1
     else
-        let mlirOpt = if isWin then findWinTool "mlir-opt.exe" "mlir-" else "mlir-opt"
-        let mlirTr = if isWin then findWinTool "mlir-translate.exe" "mlir-" else "mlir-translate"
-        let optArgs : string array = Array.zeroCreate 5
-        optArgs.[0] <- mlirOpt
-        optArgs.[1] <- "--mlir-disable-threading"
-        optArgs.[2] <- "--pass-pipeline=builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
-        optArgs.[3] <- "--emit-bytecode"
-        optArgs.[4] <- mlirPath
-        let rcOpt = if isWin then runExecWin mlirOpt optArgs "" optPath false else runExec mlirOpt optArgs "" optPath false
-        if rcOpt <> 0 then
-            let _ = c_unlink mlirPath
-            let _ = c_unlink optPath
-            Console.ewriteln "clef: CGU mlir-opt failed"
-            1
-        else
-            let trArgs : string array = Array.zeroCreate 3
-            trArgs.[0] <- mlirTr
-            trArgs.[1] <- "--mlir-to-llvmir"
-            trArgs.[2] <- optPath
-            let rcTr = if isWin then runExecWin mlirTr trArgs "" rawLlPath false else runExec mlirTr trArgs "" rawLlPath false
-            if rcTr <> 0 then
-                let _ = c_unlink mlirPath
-                let _ = c_unlink optPath
-                let _ = c_unlink rawLlPath
-                Console.ewriteln "clef: CGU mlir-translate failed"
-                1
-            else
-                let rcPatch =
-                    if isRuntimeCgu then
-                        if isWin then patchLlvmIrFileWin rawLlPath llPath
-                        else patchLlvmIrFile rawLlPath llPath false
-                    else
-                        patchLlvmIrCguOnly rawLlPath llPath isWin
-                if rcPatch <> 0 then
-                    let _ = c_unlink mlirPath
-                    let _ = c_unlink optPath
-                    let _ = c_unlink rawLlPath
-                    Console.ewriteln "clef: CGU LLVM IR patching failed"
-                    1
-                else
-                    // Spec §2.0 / §7.2: direct LLVM-C object emission at LLVMCodeGenLevelNone (zero opt, zero LTO!)
-                    let llvmLib = if isWin then findWinTool "LLVM-C.dll" "llvm-" else findLinuxLlvmSo ()
-                    let triple = if isWin then "x86_64-pc-windows-msvc" else "x86_64-unknown-linux-gnu"
-                    let rcObj = clef_llvm_emit_obj llvmLib llPath triple "x86-64-v3" outObjPath 0
-                    let _ = c_unlink mlirPath
-                    let _ = c_unlink optPath
-                    let _ = c_unlink rawLlPath
-                    let _ = c_unlink llPath
-                    if rcObj <> 0 then
-                        let _ = c_unlink outObjPath
-                        Console.ewriteln (String.concat2 "clef: CGU LLVM-C object emission failed: " (Format.int rcObj))
-                        1
-                    else
-                        0
+        compileMlirFileToObjHostCpu mlirPath outObjPath tmpPrefix isRuntimeCgu
 
 let linkHostCpuObjs (objPaths: string array) (objCnt: int) (outPath: string) : int =
     require (objCnt > 0 && objCnt <= objPaths.Length)
@@ -2141,54 +2218,7 @@ let ensureDirRecursive (dirPath: string) : unit =
         ()
 
 let computeCompilerSelfHash () : int =
-    let pBuf : int array = Array.zeroCreate 1024
-    let exePath =
-        if isWindowsHost () then
-            let n = w_get_module_filename 0 pBuf 1024
-            if n > 0 && n < 1024 then sliceStr pBuf 0 n else ""
-        else
-            "/proc/self/exe"
-    if exePath.Length = 0 then 1469598103934665603
-    else
-        let fd = c_open exePath (int PosixOpenFlag.RdOnly) 0
-        if fd < 0 then 1469598103934665603
-        else
-            let sz = c_lseek fd 0 (int PosixSeekWhence.End)
-            let mutable h = (1469598103934665603 ^^^ sz) * 1099511628211
-            if isWindowsHost () then
-                let fdBuf : int array = Array.zeroCreate 320
-                let fh = w_find_first_file exePath fdBuf
-                if fh <> -1 && fh <> 0 then
-                    let mutable mi = 20
-                    while mi < 36 do
-                        invariant (20 <= mi && mi <= 36)
-                        decreases (36 - mi)
-                        h <- (h ^^^ (fdBuf.[mi] &&& 255)) * 1099511628211
-                        mi <- mi + 1
-                    let _ = w_find_close fh
-                    ()
-            // Sample 4 KB head (PE/ELF header + COFF timestamp/checksum), 4 KB middle, and 4 KB tail (12 KB vs 12 MB = 1000x faster!)
-            let chunk : int array = Array.zeroCreate 4096
-            let mutable s = 0
-            while s < 3 do
-                invariant (0 <= s && s <= 3)
-                decreases (3 - s)
-                let off =
-                    if s = 0 then 0
-                    elif s = 1 then (if sz > 4096 then sz / 2 else 0)
-                    else (if sz > 4096 then sz - 4096 else 0)
-                let _ = c_lseek fd off (int PosixSeekWhence.Set)
-                let got = c_read fd chunk 4096
-                let lim = if got < 0 then 0 elif got > 4096 then 4096 else got
-                let mutable k = 0
-                while k < lim do
-                    invariant (0 <= k && k <= lim)
-                    decreases (lim - k)
-                    h <- (h ^^^ (chunk.[k] &&& 255)) * 1099511628211
-                    k <- k + 1
-                s <- s + 1
-            let _ = c_close fd
-            if h = 0 then 1 else h
+    computeCompilerSelfHashShared ()
 
 /// Fast O(1) header + length verification of a cached `.fphg` file (reads 96 bytes instead of allocating 340 MB!).
 let verifyFphgHeaderFast (path: string) (expectedLen: int) (expectedFp: int) : bool =
@@ -2232,9 +2262,16 @@ let resolveCacheDir (inPath: string) (cacheDirOverride: string) : string =
         let baseDir = dirOfPath (normalizePath inPath)
         joinNormPath baseDir ".clef/cache/v1"
 
-let computeProjectCacheKey (inPath: string) : string =
+let computeProjectCacheKey (inPath: string) (useBasename: bool) : string =
     let norm = normalizePath inPath
-    let b = String.toBytes norm
+    let target = if useBasename then basenameOfPath norm else norm
+    let b = String.toBytes target
+    let mutable i = 0
+    while i < b.Length do
+        let c = b.[i]
+        if c >= 65 && c <= 90 then b.[i] <- c + 32
+        elif c = 92 then b.[i] <- 47
+        i <- i + 1
     let h = phg4Fnv1a64 b 0 b.Length
     phgHex64 h
 
@@ -2305,6 +2342,9 @@ let copyFileVerified (srcPath: string) (dstPath: string) (expectedLen: int) (exp
     elif phg4Fnv1a64 buf 0 expectedLen <> expectedHash then false
     else writeFileBytes dstPath buf expectedLen = 0
 
+let [<Literal>] CLEF_FNC3_MAGIC = 0x33434E4646454C43 // "CLEFFNC3"
+let [<Literal>] CLEF_FNC3_HDR_WORDS = 8
+
 let saveFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : int =
     require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
     let fnCnt = fnCacheHdr.[0]
@@ -2314,148 +2354,242 @@ let saveFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCac
     let ceCnt = if ceCntRaw < 0 then 0 elif ceCntRaw > COND_EDGE_CACHE_CAP then COND_EDGE_CACHE_CAP else ceCntRaw
     if fnCnt < 0 || fnCnt > CC_INC_FN_CAP || fnCnt > fnCacheMeta.FnKey.Length || obsCnt < 0 || obsCnt > CC_INC_OBS_CAP || ctsCnt < 0 || ctsCnt > CC_INC_CTS_CAP || ctsCnt > fnCacheCts.Packed.Length then -1
     else
-        let nInts = fnCnt + fnCnt * CC_INC_META_STRIDE + obsCnt + ctsCnt * 3 + fnCnt * COND_CACHE_STRIDE + 1 + ceCnt * COND_EDGE_CACHE_STRIDE
-        let payloadBytes = nInts * 8
-        let totalBytes = CLEF_FNC_HDR_BYTES + payloadBytes + 8
-        let buf : int array = Array.zeroCreate totalBytes
-        buf.[0] <- 67; buf.[1] <- 76; buf.[2] <- 69; buf.[3] <- 70 // "CLEF"
-        buf.[4] <- 70; buf.[5] <- 78; buf.[6] <- 67; buf.[7] <- 50 // "FNC2"
-        phg4WriteI64LE buf 8 compilerHash
-        phg4WriteI64LE buf 16 useSmtFlag
-        phg4WriteI64LE buf 24 fnCnt
-        phg4WriteI64LE buf 32 obsCnt
-        phg4WriteI64LE buf 40 ctsCnt
-        phg4WriteI64LE buf 48 fnCacheHdr.[6]
-        phg4WriteI64LE buf 56 payloadBytes
-        let mutable off = CLEF_FNC_HDR_BYTES
+        // Packed 64-bit word format (`CLEFFNC3`): zero byte-unpacking, 8x less RAM!
+        // Pack 4 int32/int16 meta fields into 2 words + 3 cts fields into 2 words:
+        // meta: FnKey (1) + BodyDigest (1) + ObsStart|ObCnt (1) + CtsStart|CtsCnt (1) + T4Flags|ExpFlags (1) = 5 words/fn (was 8!)
+        let payloadWords = fnCnt + fnCnt * 5 + obsCnt + ctsCnt * 2 + fnCnt * COND_CACHE_STRIDE + 1 + ceCnt * COND_EDGE_CACHE_STRIDE
+        let totalWords = CLEF_FNC3_HDR_WORDS + payloadWords + 1
+        let words : int array = Array.zeroCreate totalWords
+        words.[0] <- CLEF_FNC3_MAGIC
+        words.[1] <- compilerHash
+        words.[2] <- useSmtFlag
+        words.[3] <- fnCnt
+        words.[4] <- obsCnt
+        words.[5] <- ctsCnt
+        words.[6] <- fnCacheHdr.[6]
+        words.[7] <- payloadWords
+        let mutable w = CLEF_FNC3_HDR_WORDS
+        if fnCnt > 0 then
+            Array.blit fnCacheKeys 0 words w fnCnt
+            w <- w + fnCnt
         let mutable i = 0
         while i < fnCnt do
-            phg4WriteI64LE buf off fnCacheKeys.[i]
-            off <- off + 8
+            words.[w] <- fnCacheMeta.FnKey.[i]; w <- w + 1
+            words.[w] <- fnCacheMeta.BodyDigest.[i]; w <- w + 1
+            words.[w] <- (fnCacheMeta.ObsStart.[i].Idx &&& 0xFFFFFFFF) ||| (fnCacheMeta.ObCnt.[i].Idx <<< 32); w <- w + 1
+            words.[w] <- (fnCacheMeta.CtsStart.[i].Idx &&& 0xFFFFFFFF) ||| (fnCacheMeta.CtsCnt.[i].Idx <<< 32); w <- w + 1
+            words.[w] <- (fnCacheMeta.T4Flags.[i].N &&& 0xFFFFFFFF) ||| (fnCacheMeta.ExpFlags.[i].N <<< 32); w <- w + 1
             i <- i + 1
-        i <- 0
-        while i < fnCnt do
-            phg4WriteI64LE buf off fnCacheMeta.FnKey.[i]; off <- off + 8
-            phg4WriteI64LE buf off fnCacheMeta.BodyDigest.[i]; off <- off + 8
-            phg4WriteI64LE buf off fnCacheMeta.ObsStart.[i].Idx; off <- off + 8
-            phg4WriteI64LE buf off fnCacheMeta.ObCnt.[i].Idx; off <- off + 8
-            phg4WriteI64LE buf off fnCacheMeta.CtsStart.[i].Idx; off <- off + 8
-            phg4WriteI64LE buf off fnCacheMeta.CtsCnt.[i].Idx; off <- off + 8
-            phg4WriteI64LE buf off fnCacheMeta.T4Flags.[i].N; off <- off + 8
-            phg4WriteI64LE buf off fnCacheMeta.ExpFlags.[i].N; off <- off + 8
-            i <- i + 1
-        i <- 0
-        while i < obsCnt do
-            phg4WriteI64LE buf off fnCacheObs.[i]
-            off <- off + 8
-            i <- i + 1
+        if obsCnt > 0 then
+            Array.blit fnCacheObs 0 words w obsCnt
+            w <- w + obsCnt
         i <- 0
         while i < ctsCnt do
-            phg4WriteI64LE buf off fnCacheCts.Packed.[i].Idx; off <- off + 8
-            phg4WriteI64LE buf off fnCacheCts.RelCl.[i].Idx; off <- off + 8
-            phg4WriteI64LE buf off fnCacheCts.RelPr.[i].Idx; off <- off + 8
+            words.[w] <- (fnCacheCts.Packed.[i].Idx &&& 0xFFFFFFFF) ||| (fnCacheCts.RelCl.[i].Idx <<< 32); w <- w + 1
+            words.[w] <- fnCacheCts.RelPr.[i].Idx; w <- w + 1
             i <- i + 1
         let condTot = fnCnt * COND_CACHE_STRIDE
-        i <- 0
-        while i < condTot do
-            phg4WriteI64LE buf off ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondCache) + i]
-            off <- off + 8
-            i <- i + 1
-        phg4WriteI64LE buf off ceCnt
-        off <- off + 8
+        if condTot > 0 then
+            Array.blit ccPool.Raw (ccPoolSlot CcPoolRegion.CondCache) words w condTot
+            w <- w + condTot
+        words.[w] <- ceCnt; w <- w + 1
         let ceTotWords = ceCnt * COND_EDGE_CACHE_STRIDE
-        i <- 0
-        while i < ceTotWords do
-            phg4WriteI64LE buf off ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCache) + i]
-            off <- off + 8
-            i <- i + 1
-        let cksum = phg4Fnv1a64 buf 0 off
-        phg4WriteI64LE buf off cksum
-        writeFileBytes path buf totalBytes
+        if ceTotWords > 0 then
+            Array.blit ccPool.Raw (ccPoolSlot CcPoolRegion.CondEdgeCache) words w ceTotWords
+            w <- w + ceTotWords
+        words.[w] <- hashI64Words words 0 w
+        writeFileI64Words path words totalWords
 
-let loadFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : bool =
+/// Load or merge a `CLEFFNC3` binary proof certificate into `(fnCacheKeys, fnCacheMeta, fnCacheObs, fnCacheCts, fnCacheHdr, ccPool)`.
+/// When `appendMode = false`, replaces the live cache in O(N) via `Array.blit`; when `appendMode = true`, merges non-duplicate
+/// verified dependency/packaged functions with strict rebased `ObsStart`/`CtsStart`/`CondEdge` offsets (fail-closed on capacity).
+let loadFnProofCacheMerge (path: string) (compilerHash: int) (useSmtFlag: int) (appendMode: bool) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : int =
     require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
-    fnCacheHdr.[0] <- 0
-    fnCacheHdr.[1] <- 0
-    fnCacheHdr.[2] <- 0
-    fnCacheHdr.[6] <- 0
-    fnCacheHdr.[7] <- 0
-    ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)] <- 0
-    let rSt : int array = Array.zeroCreate 64
-    let buf = readFileBytes path rSt
-    let len = rSt.[(stSlotIdx StateSlot.SrcLen)]
-    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || len < CLEF_FNC_HDR_BYTES + 8 || len > buf.Length then false
-    elif buf.[0] <> 67 || buf.[1] <> 76 || buf.[2] <> 69 || buf.[3] <> 70 ||
-         buf.[4] <> 70 || buf.[5] <> 78 || buf.[6] <> 67 || buf.[7] <> 50 then false
-    elif phg4ReadI64LE buf 8 <> compilerHash || phg4ReadI64LE buf 16 <> useSmtFlag then false
+    if not appendMode then
+        fnCacheHdr.[0] <- 0
+        fnCacheHdr.[1] <- 0
+        fnCacheHdr.[2] <- 0
+        fnCacheHdr.[6] <- 0
+        fnCacheHdr.[7] <- 0
+        ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)] <- 0
+    let wCntOut : int array = Array.zeroCreate 1
+    let words = readFileI64Words path wCntOut
+    let wLen = wCntOut.[0]
+    if wLen < CLEF_FNC3_HDR_WORDS + 1 || wLen > words.Length then 0
+    elif words.[0] <> CLEF_FNC3_MAGIC || words.[1] <> compilerHash || words.[2] <> useSmtFlag then 0
     else
-        let fnCnt = phg4ReadI64LE buf 24
-        let obsCnt = phg4ReadI64LE buf 32
-        let ctsCnt = phg4ReadI64LE buf 40
-        let allIfaceDigest = phg4ReadI64LE buf 48
-        let payloadBytes = phg4ReadI64LE buf 56
-        if fnCnt < 0 || fnCnt > CC_INC_FN_CAP || fnCnt > fnCacheMeta.FnKey.Length || obsCnt < 0 || obsCnt > CC_INC_OBS_CAP || ctsCnt < 0 || ctsCnt > CC_INC_CTS_CAP || ctsCnt > fnCacheCts.Packed.Length then false
+        let fnCnt = words.[3]
+        let obsCnt = words.[4]
+        let ctsCnt = words.[5]
+        let allIfaceDigest = words.[6]
+        let payloadWords = words.[7]
+        if fnCnt <= 0 || fnCnt > CC_INC_FN_CAP || fnCnt > fnCacheMeta.FnKey.Length || obsCnt < 0 || obsCnt > CC_INC_OBS_CAP || ctsCnt < 0 || ctsCnt > CC_INC_CTS_CAP || ctsCnt > fnCacheCts.Packed.Length then 0
         else
-            let baseWords = fnCnt + fnCnt * CC_INC_META_STRIDE + obsCnt + ctsCnt * 3 + fnCnt * COND_CACHE_STRIDE
-            let ceCntOff = CLEF_FNC_HDR_BYTES + baseWords * 8
-            if ceCntOff + 16 > len || CLEF_FNC_HDR_BYTES + payloadBytes + 8 <> len then false
+            let baseWords = fnCnt + fnCnt * 5 + obsCnt + ctsCnt * 2 + fnCnt * COND_CACHE_STRIDE
+            let ceCntIdx = CLEF_FNC3_HDR_WORDS + baseWords
+            if ceCntIdx + 2 > wLen || CLEF_FNC3_HDR_WORDS + payloadWords + 1 <> wLen then 0
             else
-                let ceCnt = phg4ReadI64LE buf ceCntOff
-                if ceCnt < 0 || ceCnt > COND_EDGE_CACHE_CAP then false
+                let ceCnt = words.[ceCntIdx]
+                if ceCnt < 0 || ceCnt > COND_EDGE_CACHE_CAP then 0
+                elif payloadWords <> baseWords + 1 + ceCnt * COND_EDGE_CACHE_STRIDE then 0
                 else
-                    let expectPayload = (baseWords + 1 + ceCnt * COND_EDGE_CACHE_STRIDE) * 8
-                    if payloadBytes <> expectPayload then false
+                    let cksumIdx = CLEF_FNC3_HDR_WORDS + payloadWords
+                    if hashI64Words words 0 cksumIdx <> words.[cksumIdx] then 0
                     else
-                        let cksumOff = CLEF_FNC_HDR_BYTES + payloadBytes
-                        if phg4Fnv1a64 buf 0 cksumOff <> phg4ReadI64LE buf cksumOff then false
-                        else
-                            let mutable off = CLEF_FNC_HDR_BYTES
+                        let curFn0 = fnCacheHdr.[0]
+                        if not appendMode || curFn0 <= 0 then
+                            let mutable w = CLEF_FNC3_HDR_WORDS
+                            Array.blit words w fnCacheKeys 0 fnCnt
+                            w <- w + fnCnt
                             let mutable i = 0
                             while i < fnCnt do
-                                fnCacheKeys.[i] <- phg4ReadI64LE buf off
-                                off <- off + 8
+                                fnCacheMeta.FnKey.[i] <- words.[w]; w <- w + 1
+                                fnCacheMeta.BodyDigest.[i] <- words.[w]; w <- w + 1
+                                let p0 = words.[w]; w <- w + 1
+                                let p1 = words.[w]; w <- w + 1
+                                let p2 = words.[w]; w <- w + 1
+                                fnCacheMeta.ObsStart.[i] <- nodeIndex ((p0 <<< 32) >>> 32)
+                                fnCacheMeta.ObCnt.[i] <- nodeIndex (p0 >>> 32)
+                                fnCacheMeta.CtsStart.[i] <- nodeIndex ((p1 <<< 32) >>> 32)
+                                fnCacheMeta.CtsCnt.[i] <- nodeIndex (p1 >>> 32)
+                                fnCacheMeta.T4Flags.[i] <- smallCount ((p2 <<< 32) >>> 32)
+                                fnCacheMeta.ExpFlags.[i] <- smallCount (p2 >>> 32)
                                 i <- i + 1
-                            i <- 0
-                            while i < fnCnt do
-                                fnCacheMeta.FnKey.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                                fnCacheMeta.BodyDigest.[i] <- phg4ReadI64LE buf off; off <- off + 8
-                                fnCacheMeta.ObsStart.[i] <- nodeIndex (phg4ReadI64LE buf off); off <- off + 8
-                                fnCacheMeta.ObCnt.[i] <- nodeIndex (phg4ReadI64LE buf off); off <- off + 8
-                                fnCacheMeta.CtsStart.[i] <- nodeIndex (phg4ReadI64LE buf off); off <- off + 8
-                                fnCacheMeta.CtsCnt.[i] <- nodeIndex (phg4ReadI64LE buf off); off <- off + 8
-                                fnCacheMeta.T4Flags.[i] <- smallCount (phg4ReadI64LE buf off); off <- off + 8
-                                fnCacheMeta.ExpFlags.[i] <- smallCount (phg4ReadI64LE buf off); off <- off + 8
-                                i <- i + 1
-                            i <- 0
-                            while i < obsCnt do
-                                fnCacheObs.[i] <- phg4ReadI64LE buf off
-                                off <- off + 8
-                                i <- i + 1
+                            if obsCnt > 0 then
+                                Array.blit words w fnCacheObs 0 obsCnt
+                                w <- w + obsCnt
                             i <- 0
                             while i < ctsCnt do
-                                fnCacheCts.Packed.[i] <- nodeIndex (phg4ReadI64LE buf off); off <- off + 8
-                                fnCacheCts.RelCl.[i] <- nodeIndex (phg4ReadI64LE buf off); off <- off + 8
-                                fnCacheCts.RelPr.[i] <- nodeIndex (phg4ReadI64LE buf off); off <- off + 8
+                                let c0 = words.[w]; w <- w + 1
+                                let c1 = words.[w]; w <- w + 1
+                                fnCacheCts.Packed.[i] <- nodeIndex ((c0 <<< 32) >>> 32)
+                                fnCacheCts.RelCl.[i] <- nodeIndex (c0 >>> 32)
+                                fnCacheCts.RelPr.[i] <- nodeIndex c1
                                 i <- i + 1
                             let condTot = fnCnt * COND_CACHE_STRIDE
-                            i <- 0
-                            while i < condTot do
-                                ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondCache) + i] <- phg4ReadI64LE buf off
-                                off <- off + 8
-                                i <- i + 1
-                            off <- off + 8 // skip ceCnt already read
+                            if condTot > 0 then
+                                Array.blit words w ccPool.Raw (ccPoolSlot CcPoolRegion.CondCache) condTot
+                                w <- w + condTot
+                            w <- w + 1 // skip ceCnt
                             let ceTotWords = ceCnt * COND_EDGE_CACHE_STRIDE
-                            i <- 0
-                            while i < ceTotWords do
-                                ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCache) + i] <- phg4ReadI64LE buf off
-                                off <- off + 8
-                                i <- i + 1
+                            if ceTotWords > 0 then
+                                Array.blit words w ccPool.Raw (ccPoolSlot CcPoolRegion.CondEdgeCache) ceTotWords
+                                w <- w + ceTotWords
                             ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)] <- ceCnt
                             fnCacheHdr.[0] <- fnCnt
                             fnCacheHdr.[1] <- obsCnt
                             fnCacheHdr.[2] <- ctsCnt
                             fnCacheHdr.[6] <- allIfaceDigest
-                            true
+                            fnCnt
+                        else
+                            // Merge mode: index existing `fnCacheKeys.[0..curFn-1]` in O(1) and append non-duplicate entries
+                            let curFn = if curFn0 > CC_INC_FN_CAP then CC_INC_FN_CAP else curFn0
+                            let existHash : int array = Array.create CC_INC_HASH_CAP (-1)
+                            let mutable ei = 0
+                            while ei < curFn do
+                                ccIncKeyHashInsert existHash ei fnCacheKeys.[ei]
+                                ei <- ei + 1
+                            let keysBase = CLEF_FNC3_HDR_WORDS
+                            let metaBase = keysBase + fnCnt
+                            let obsBase = metaBase + fnCnt * 5
+                            let ctsBase = obsBase + obsCnt
+                            let condBase = ctsBase + ctsCnt * 2
+                            let ceBase = ceCntIdx + 1
+                            let mutable dstFn = curFn
+                            let mutable dstObs = fnCacheHdr.[1]
+                            let mutable dstCts = fnCacheHdr.[2]
+                            let mutable dstCe = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)]
+                            if dstObs < 0 then dstObs <- 0
+                            if dstCts < 0 then dstCts <- 0
+                            if dstCe < 0 then dstCe <- 0
+                            let mutable added = 0
+                            let mutable i = 0
+                            while i < fnCnt && dstFn < CC_INC_FN_CAP && dstFn < fnCacheMeta.FnKey.Length do
+                                let fk = words.[keysBase + i]
+                                if fk <> 0 && ccIncKeyHashFind existHash fnCacheKeys dstFn fk < 0 then
+                                    let mw = metaBase + i * 5
+                                    let p0 = words.[mw + 2]
+                                    let p1 = words.[mw + 3]
+                                    let p2 = words.[mw + 4]
+                                    let sObsStart = (p0 <<< 32) >>> 32
+                                    let sObCnt = p0 >>> 32
+                                    let sCtsStart = (p1 <<< 32) >>> 32
+                                    let sCtsCnt = p1 >>> 32
+                                    let cSrc = condBase + i * COND_CACHE_STRIDE
+                                    let sCeStart = words.[cSrc + 22]
+                                    let sCeCnt = words.[cSrc + 23]
+                                    let obsOk = sObCnt >= 0 && sObsStart >= 0 && sObsStart + sObCnt <= obsCnt && dstObs + sObCnt <= CC_INC_OBS_CAP
+                                    let ctsOk = sCtsCnt >= 0 && sCtsStart >= 0 && sCtsStart + sCtsCnt <= ctsCnt && dstCts + sCtsCnt <= CC_INC_CTS_CAP && dstCts + sCtsCnt <= fnCacheCts.Packed.Length
+                                    let ceOk = sCeCnt >= 0 && (sCeCnt = 0 || (sCeStart >= 0 && sCeStart + sCeCnt <= ceCnt && dstCe + sCeCnt <= COND_EDGE_CACHE_CAP))
+                                    if obsOk && ctsOk && ceOk then
+                                        fnCacheKeys.[dstFn] <- fk
+                                        fnCacheMeta.FnKey.[dstFn] <- words.[mw]
+                                        fnCacheMeta.BodyDigest.[dstFn] <- words.[mw + 1]
+                                        fnCacheMeta.ObsStart.[dstFn] <- nodeIndex dstObs
+                                        fnCacheMeta.ObCnt.[dstFn] <- nodeIndex sObCnt
+                                        fnCacheMeta.CtsStart.[dstFn] <- nodeIndex dstCts
+                                        fnCacheMeta.CtsCnt.[dstFn] <- nodeIndex sCtsCnt
+                                        fnCacheMeta.T4Flags.[dstFn] <- smallCount ((p2 <<< 32) >>> 32)
+                                        fnCacheMeta.ExpFlags.[dstFn] <- smallCount (p2 >>> 32)
+                                        if sObCnt > 0 then
+                                            Array.blit words (obsBase + sObsStart) fnCacheObs dstObs sObCnt
+                                            dstObs <- dstObs + sObCnt
+                                        let mutable ci = 0
+                                        while ci < sCtsCnt do
+                                            let cw = ctsBase + (sCtsStart + ci) * 2
+                                            let c0 = words.[cw]
+                                            let c1 = words.[cw + 1]
+                                            fnCacheCts.Packed.[dstCts] <- nodeIndex ((c0 <<< 32) >>> 32)
+                                            fnCacheCts.RelCl.[dstCts] <- nodeIndex (c0 >>> 32)
+                                            fnCacheCts.RelPr.[dstCts] <- nodeIndex c1
+                                            dstCts <- dstCts + 1
+                                            ci <- ci + 1
+                                        let cDst = (ccPoolSlot CcPoolRegion.CondCache) + dstFn * COND_CACHE_STRIDE
+                                        Array.blit words cSrc ccPool.Raw cDst COND_CACHE_STRIDE
+                                        if sCeCnt > 0 then
+                                            ccPool.Raw.[cDst + 22] <- dstCe
+                                            Array.blit words (ceBase + sCeStart * COND_EDGE_CACHE_STRIDE) ccPool.Raw ((ccPoolSlot CcPoolRegion.CondEdgeCache) + dstCe * COND_EDGE_CACHE_STRIDE) (sCeCnt * COND_EDGE_CACHE_STRIDE)
+                                            dstCe <- dstCe + sCeCnt
+                                        else
+                                            ccPool.Raw.[cDst + 22] <- 0
+                                        ccIncKeyHashInsert existHash dstFn fk
+                                        dstFn <- dstFn + 1
+                                        added <- added + 1
+                                i <- i + 1
+                            fnCacheHdr.[0] <- dstFn
+                            fnCacheHdr.[1] <- dstObs
+                            fnCacheHdr.[2] <- dstCts
+                            ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)] <- dstCe
+                            added
+
+let loadFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : bool =
+    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
+    loadFnProofCacheMerge path compilerHash useSmtFlag false fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool > 0
+
+/// Warm `fnCache*` from transitive `[dependencies]` packaged `.fnproof` certificates when the target project itself has no `.fnproof` yet!
+let warmDepFnProofCaches (inPath: string) (cacheDirOverride: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : int =
+    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
+    if not (strEndsWith inPath ".fidproj") then 0
+    else
+        let visPaths : string array = Array.zeroCreate 256
+        let visState : int array = Array.zeroCreate 256
+        let srcPaths : string array = Array.zeroCreate 2048
+        let meta : int array = Array.zeroCreate 4
+        let dSt : int array = Array.zeroCreate 64
+        collectFidprojDag inPath visPaths visState srcPaths meta dSt
+        let projCnt = if meta.[0] > 256 then 256 else meta.[0]
+        let mutable totalAdded = 0
+        let mutable pi = 1 // skip index 0 (the root project itself)
+        while pi < projCnt do
+            let depProj = visPaths.[pi]
+            if depProj.Length > 0 then
+                let depCacheDir = resolveCacheDir depProj cacheDirOverride
+                let depKey = computeProjectCacheKey depProj (cacheDirOverride.Length = 0)
+                let depFnc = String.concat2 (joinNormPath depCacheDir depKey) ".fnproof"
+                let added = loadFnProofCacheMerge depFnc compilerHash useSmtFlag (fnCacheHdr.[0] > 0) fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
+                totalAdded <- totalAdded + added
+            pi <- pi + 1
+        totalAdded
 
 let [<Literal>] CLEF_TOK_HDR_BYTES = 32
 

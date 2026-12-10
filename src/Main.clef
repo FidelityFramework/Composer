@@ -723,6 +723,208 @@ prove emergency_bootstrap_gate_fail_closed =
         (emergencyBootstrapGate f e c s l <> 1 || (f = 1 && e = 1 && c = 0 && s = 0 && l = 0)) &&
         (f = 0 || e = 1 || emergencyBootstrapGate f e c s l = -1))))))
 
+let compileDirtyCgusParallel (jobMlirPaths: string array) (jobObjPaths: string array) (jobTmpPrefixes: string array) (jobIsRt: int array) (jobSizes: int array) (dirtyCnt: int) : int =
+    require (dirtyCnt >= 0 && dirtyCnt <= jobMlirPaths.Length && dirtyCnt <= jobObjPaths.Length && dirtyCnt <= jobTmpPrefixes.Length && dirtyCnt <= jobIsRt.Length && dirtyCnt <= jobSizes.Length)
+    if dirtyCnt = 0 then 0
+    elif dirtyCnt = 1 then
+        compileMlirFileToObjHostCpu jobMlirPaths.[0] jobObjPaths.[0] jobTmpPrefixes.[0] (jobIsRt.[0] <> 0)
+    else
+        // LPT scheduling: sort dirty CGU jobs by MLIR byte length descending so largest CGUs start at t=0!
+        let order : int array = Array.zeroCreate dirtyCnt
+        let mutable oi = 0
+        while oi < dirtyCnt do
+            invariant (0 <= oi && oi <= dirtyCnt)
+            decreases (dirtyCnt - oi)
+            order.[oi] <- oi
+            oi <- oi + 1
+        oi <- 1
+        while oi < dirtyCnt do
+            let keyIdx = order.[oi]
+            let keySz = jobSizes.[keyIdx]
+            let mutable oj = oi - 1
+            while oj >= 0 && jobSizes.[order.[oj]] < keySz do
+                order.[oj + 1] <- order.[oj]
+                oj <- oj - 1
+            order.[oj + 1] <- keyIdx
+            oi <- oi + 1
+        let maxWorkers = 10
+        let selfExe = readArgv0 ()
+        let isWinHost = isWindowsHost ()
+        let activeHandles : int array = Array.zeroCreate maxWorkers
+        let mutable activeCnt = 0
+        let mutable nextJob = 0
+        let mutable cguRc = 0
+        let wArgs : string array = Array.zeroCreate 6
+        wArgs.[0] <- selfExe
+        wArgs.[1] <- "__cgu-worker"
+        let pollCode : int array = Array.zeroCreate 1
+        let stBuf : int array = Array.zeroCreate 4
+        while (nextJob < dirtyCnt && cguRc = 0) || activeCnt > 0 do
+            while nextJob < dirtyCnt && cguRc = 0 && activeCnt < maxWorkers do
+                let ji = order.[nextJob]
+                nextJob <- nextJob + 1
+                wArgs.[2] <- jobMlirPaths.[ji]
+                wArgs.[3] <- jobObjPaths.[ji]
+                wArgs.[4] <- jobTmpPrefixes.[ji]
+                wArgs.[5] <- if jobIsRt.[ji] <> 0 then "1" else "0"
+                let h = spawnExecAsync selfExe wArgs
+                if h >= 0 then
+                    activeHandles.[activeCnt] <- h
+                    activeCnt <- activeCnt + 1
+                else
+                    let frc = compileMlirFileToObjHostCpu jobMlirPaths.[ji] jobObjPaths.[ji] jobTmpPrefixes.[ji] (jobIsRt.[ji] <> 0)
+                    if frc <> 0 then cguRc <- frc
+            if activeCnt > 0 then
+                if isWinHost then
+                    let mutable harvested = false
+                    let mutable si = 0
+                    while si < activeCnt do
+                        if pollExecWin activeHandles.[si] 0 pollCode then
+                            if pollCode.[0] <> 0 && cguRc = 0 then cguRc <- pollCode.[0]
+                            activeHandles.[si] <- activeHandles.[activeCnt - 1]
+                            activeCnt <- activeCnt - 1
+                            harvested <- true
+                        else
+                            si <- si + 1
+                    if not harvested && activeCnt > 0 then
+                        if pollExecWin activeHandles.[0] 10 pollCode then
+                            if pollCode.[0] <> 0 && cguRc = 0 then cguRc <- pollCode.[0]
+                            activeHandles.[0] <- activeHandles.[activeCnt - 1]
+                            activeCnt <- activeCnt - 1
+                else
+                    let donePid = c_waitpid (-1) stBuf 0
+                    if donePid > 0 then
+                        let wstatus = (stBuf.[0] &&& 255) ||| ((stBuf.[1] &&& 255) <<< 8)
+                        let wrc = if (wstatus &&& 127) = 0 then (wstatus >>> 8) &&& 255 else 128 + (wstatus &&& 127)
+                        if wrc <> 0 && cguRc = 0 then cguRc <- wrc
+                        let mutable si = 0
+                        let mutable removed = false
+                        while si < activeCnt && not removed do
+                            if activeHandles.[si] = donePid then
+                                activeHandles.[si] <- activeHandles.[activeCnt - 1]
+                                activeCnt <- activeCnt - 1
+                                removed <- true
+                            else
+                                si <- si + 1
+                    else
+                        let wrc = waitExecAsync activeHandles.[0]
+                        if wrc <> 0 && cguRc = 0 then cguRc <- wrc
+                        activeHandles.[0] <- activeHandles.[activeCnt - 1]
+                        activeCnt <- activeCnt - 1
+        while nextJob < dirtyCnt do
+            let _ = c_unlink jobMlirPaths.[order.[nextJob]]
+            nextJob <- nextJob + 1
+        cguRc
+
+let compileAndLinkMultiFileCgus
+    (fileCnt: int) (fileSpans: FileSpanSoA) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array)
+    (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array)
+    (noCache: bool) (cacheDir: string) (compilerHash: int) (tKey: int) (outPath: string)
+    (showTimings: bool) (tStart: int) (tLoad: int) (tPreLex: int) (tLex: int) (tParse: int) (tCheck: int) (tPhg: int) (tCacheLoad: int) (tContracts: int) (tNtu: int) : int =
+    require (fileCnt > 1 && fileCnt <= 2048 && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length)
+    let fnCntNow = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCgu : int array = Array.zeroCreate (if fnCntNow > 0 then fnCntNow else 1)
+    assignFnCgus tok ast ex sym st fileSpans fileCnt fnCgu
+    let maxCgus = fileCnt + 1
+    let objPaths : string array = Array.zeroCreate maxCgus
+    let tmpObjFlags : int array = Array.zeroCreate maxCgus
+    let jobMlirPaths : string array = Array.zeroCreate maxCgus
+    let jobObjPaths : string array = Array.zeroCreate maxCgus
+    let jobTmpPrefixes : string array = Array.zeroCreate maxCgus
+    let jobIsRt : int array = Array.zeroCreate maxCgus
+    let jobSizes : int array = Array.zeroCreate maxCgus
+    if not noCache then ensureDirRecursive cacheDir
+    let objExt = if isWindowsHost () then ".obj" else ".o"
+    let mutable objCnt = 0
+    let mutable dirtyCnt = 0
+    let mutable emitMs = 0
+    let mutable cguRc = 0
+    let mutable cguIdx = 0
+    while cguIdx <= fileCnt && cguRc = 0 do
+        invariant (0 <= cguIdx && cguIdx <= fileCnt + 1 && 0 <= objCnt && objCnt <= cguIdx && 0 <= dirtyCnt && dirtyCnt <= cguIdx)
+        decreases (fileCnt + 1 - cguIdx)
+        let tEm0 = if showTimings then nowMs () else 0
+        let emitted = emitFileCgu cguIdx fileCnt fnCgu src tok ast ex stk sym strBuf st phgNodes out
+        if showTimings then emitMs <- emitMs + (nowMs () - tEm0)
+        if emitted > 0 then
+            let rawMlirLen = st.[(stSlotIdx StateSlot.OutLen)]
+            let mlirLen =
+                if rawMlirLen < 0 then 0
+                elif rawMlirLen <= out.Length then rawMlirLen
+                else out.Length
+            let isRtCgu = cguIdx = fileCnt
+            let tmpPrefix = getTempPrefix (String.concat2 "clef_cgu_" (Format.int cguIdx))
+            let objPath =
+                if not noCache then
+                    let mlirHash = phg4Fnv1a64 out 0 mlirLen
+                    let rtSalt = if isRtCgu then 918273645 else 135792468
+                    let cguKey = ((mlirHash ^^^ (compilerHash * 1099511628211)) ^^^ ((tKey * 37 + mlirLen * 131 + rtSalt) * 1099511628211)) * 1099511628211
+                    joinNormPath cacheDir (String.concat2 "cgu_" (String.concat2 (phgHex64 cguKey) objExt))
+                else
+                    String.concat2 tmpPrefix objExt
+            let needBuild = noCache || not (cachedObjReady objPath)
+            if needBuild then
+                let mlirPath = String.concat2 tmpPrefix ".mlir"
+                if writeFileBytes mlirPath out mlirLen <> 0 then
+                    Console.ewriteln "clef: failed to write intermediate CGU MLIR"
+                    cguRc <- 1
+                elif dirtyCnt < maxCgus then
+                    jobMlirPaths.[dirtyCnt] <- mlirPath
+                    jobObjPaths.[dirtyCnt] <- objPath
+                    jobTmpPrefixes.[dirtyCnt] <- tmpPrefix
+                    jobIsRt.[dirtyCnt] <- if isRtCgu then 1 else 0
+                    jobSizes.[dirtyCnt] <- mlirLen
+                    dirtyCnt <- dirtyCnt + 1
+            if cguRc = 0 && objCnt < objPaths.Length then
+                objPaths.[objCnt] <- objPath
+                tmpObjFlags.[objCnt] <- if noCache then 1 else 0
+                objCnt <- objCnt + 1
+        cguIdx <- cguIdx + 1
+    let tOb0 = if showTimings then nowMs () else 0
+    if cguRc = 0 && dirtyCnt > 0 && dirtyCnt <= jobMlirPaths.Length && dirtyCnt <= jobObjPaths.Length && dirtyCnt <= jobTmpPrefixes.Length && dirtyCnt <= jobIsRt.Length && dirtyCnt <= jobSizes.Length then
+        cguRc <- compileDirtyCgusParallel jobMlirPaths jobObjPaths jobTmpPrefixes jobIsRt jobSizes dirtyCnt
+    elif cguRc <> 0 then
+        let mutable ui = 0
+        while ui < dirtyCnt do
+            invariant (0 <= ui && ui <= dirtyCnt)
+            decreases (dirtyCnt - ui)
+            let _ = c_unlink jobMlirPaths.[ui]
+            ui <- ui + 1
+    let objMs = if showTimings then nowMs () - tOb0 else 0
+    let tLk0 = if showTimings then nowMs () else 0
+    let linkRc =
+        if cguRc = 0 && objCnt > 0 && objCnt <= objPaths.Length then
+            linkHostCpuObjs objPaths objCnt outPath
+        else 1
+    if showTimings then
+        let tLk1 = nowMs ()
+        let tb : int array = Array.zeroCreate 512
+        let tp : int array = Array.zeroCreate 1
+        bufEmitStr tb tp "timings: load="; bufEmitInt tb tp (tLoad - tStart)
+        bufEmitStr tb tp "ms lex="; bufEmitInt tb tp (tLex - tPreLex)
+        bufEmitStr tb tp "ms parse="; bufEmitInt tb tp (tParse - tLex)
+        bufEmitStr tb tp "ms check="; bufEmitInt tb tp (tCheck - tParse)
+        bufEmitStr tb tp "ms phg="; bufEmitInt tb tp (tPhg - tCheck)
+        bufEmitStr tb tp "ms cacheLoad="; bufEmitInt tb tp (tCacheLoad - tPhg)
+        bufEmitStr tb tp "ms contracts="; bufEmitInt tb tp (tContracts - tCacheLoad)
+        bufEmitStr tb tp "ms ntu="; bufEmitInt tb tp (tNtu - tContracts)
+        bufEmitStr tb tp "ms emitMlir="; bufEmitInt tb tp emitMs
+        bufEmitStr tb tp "ms cguObj="; bufEmitInt tb tp objMs
+        bufEmitStr tb tp "ms (dirty="; bufEmitInt tb tp dirtyCnt
+        bufEmitStr tb tp "/"; bufEmitInt tb tp objCnt
+        bufEmitStr tb tp ") link="; bufEmitInt tb tp (tLk1 - tLk0)
+        bufEmitStr tb tp "ms total="; bufEmitInt tb tp (tLk1 - tStart); bufEmitStr tb tp "ms"
+        Console.ewriteln (bufToString tb tp.[0])
+    let mutable cleanI = 0
+    while cleanI < objCnt && cleanI < objPaths.Length do
+        invariant (0 <= cleanI && cleanI <= objCnt)
+        decreases (objCnt - cleanI)
+        if tmpObjFlags.[cleanI] <> 0 then
+            let _ = c_unlink objPaths.[cleanI]
+            ()
+        cleanI <- cleanI + 1
+    linkRc
+
 let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable inPath = ""
     let mutable outPath = ""
@@ -737,6 +939,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable emergencySkipProofs = false
     let mutable jsonDiag = false
     let mutable showAnalysis = false
+    let mutable showTimings = false
     let mutable colorMode = ColorMode.Auto
     let mutable i = startIdx
     while i < argv.Length do
@@ -781,6 +984,9 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         elif a = "--analysis" then
             showAnalysis <- true
             i <- i + 1
+        elif a = "--timings" then
+            showTimings <- true
+            i <- i + 1
         elif a = "--emit-ir" then
             emitIr <- true
             i <- i + 1
@@ -824,10 +1030,12 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         if emergGate = 1 then
             noCache <- true
             Console.ewriteln "WARNING: [--unsafe-emergency-bootstrap-skip-proofs] HUMAN-AUTHORIZED PRELIMINARY BOOTSTRAP MODE — ProofKernel/contract discharge SKIPPED. Output binary is UNVERIFIED and strictly for testing ProofKernel fixes!"
+        let tStart = if showTimings then nowMs () else 0
         let st : int array = Array.zeroCreate 64
         let filePaths : string array = Array.zeroCreate 2048
         let fileSpans = fileSpanSoaCreate 2048
         let src = loadSingleOrFidprojWithMap inPath filePaths fileSpans st
+        let tLoad = if showTimings then nowMs () else 0
         if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
             if jsonDiag then
                 let jBuf : int array = Array.zeroCreate 2048
@@ -843,7 +1051,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             let tKey = targetKeyCode target useSmt effEmitIr
             let useSmtFlag = if useSmt then 1 else 0
             let cacheDir = resolveCacheDir inPath cacheDirOverride
-            let projKey = computeProjectCacheKey inPath
+            let projKey = computeProjectCacheKey inPath (cacheDirOverride.Length = 0)
             let cacheBase = joinNormPath cacheDir projKey
             let compilerHash = if noCache then 0 else computeCompilerSelfHash ()
             let sourceHash = if noCache then 0 else computeSourceBundleHash src srcLen filePaths fileSpans fileCnt st.[(stSlotIdx StateSlot.WordSize)] tKey
@@ -871,16 +1079,20 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 let stk : int array = Array.zeroCreate stkCap
                 let sym = symStoreCreate symCap
                 let strBuf : int array = Array.zeroCreate strCap
+                let tPreLex = if showTimings then nowMs () else 0
                 if fileCnt > 1 && not noCache && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length then
                     lexWithFileCache src fileSpans fileCnt cacheDir compilerHash noCache tok st
                 else
                     lexAll src tok st
+                let tLex = if showTimings then nowMs () else 0
                 let eLex = st.[(stSlotIdx StateSlot.ErrCnt)]
                 parseFile src tok ast ex stk st
+                let tParse = if showTimings then nowMs () else 0
                 let eParse = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex
                 sym.Raw.[tcFlagIdx TcFlagSlot.TargetIsFpga] <- if target = CompileTarget.Fpga then 1 else 0
                 sym.Raw.[tcFlagIdx TcFlagSlot.EmergencySkipProofs] <- if emergencySkipProofs then 1 else 0
                 checkFile src tok ast ex sym strBuf st
+                let tCheck = if showTimings then nowMs () else 0
                 let phgHdr : int array = Array.zeroCreate 32
                 let mutable phgNodes = phgNodesSoaCreate 1
                 let mutable phgEdges = phgEdgesSoaCreate 4
@@ -892,6 +1104,10 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 let fnCacheObs : int array = Array.zeroCreate CC_INC_OBS_CAP
                 let fnCacheCts = incCacheCtsSoaCreate ()
                 let fnCacheHdr : int array = Array.zeroCreate 8
+                let mutable tPhg = tCheck
+                let mutable tCacheLoad = tCheck
+                let mutable tContracts = tCheck
+                let mutable tNtu = tCheck
                 if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                     let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
                     let obsCap = if phgN > 4096 then phgN else 4096
@@ -901,6 +1117,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     phgObs <- phgObsSoaCreate obsCap
                     phgCts <- phgCtsSoaCreate ctsCap
                     buildPhgFromAst src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+                    tPhg <- if showTimings then nowMs () else 0
                     let fEnv = fEnvStoreCreate CC_POOL_FENV_LEN
                     let relEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
                     let fMeta : int array = Array.zeroCreate FMETA_LEN
@@ -908,13 +1125,19 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     let modRelEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
                     let modFMeta : int array = Array.zeroCreate FMETA_LEN
                     if emergencySkipProofs then
+                        tCacheLoad <- tPhg
                         ccSettleStructuralWithoutProofs src tok ast ex sym st phgHdr phgObs ccPool fEnv relEnv fMeta
                     else
                         if not noCache then
-                            let _ = loadFnProofCache (String.concat2 cacheBase ".fnproof") compilerHash useSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
-                            ()
+                            let loadedOwn = loadFnProofCache (String.concat2 cacheBase ".fnproof") compilerHash useSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
+                            if not loadedOwn then
+                                let _ = warmDepFnProofCaches inPath cacheDirOverride compilerHash useSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
+                                ()
+                        tCacheLoad <- if showTimings then nowMs () else 0
                         checkContractsIncremental src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+                    tContracts <- if showTimings then nowMs () else 0
                     runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
+                    tNtu <- if showTimings then nowMs () else 0
                     if not emergencySkipProofs && useSmt && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                         runCvc5SmtGate phgHdr phgObs st
                 let eCheck = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex - eParse
@@ -948,6 +1171,30 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         else 0
                     if not noCache && dCnt = 0 then
                         saveCompileCache cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats "" false
+                    elif not emergencySkipProofs && dossierPath.Length > 0 && dCnt = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] = 0 && stats.[6] = 0 && stats.[7] = 0 then
+                        // Freshly-verified `--emit-dossier` (e.g. `clef pack`) emits a zero-axiom `.fnproof` certificate for downstream consumers!
+                        let freshCompH = computeCompilerSelfHash ()
+                        ensureDirRecursive cacheDir
+                        let _ = saveFnProofCache (String.concat2 cacheBase ".fnproof") freshCompH useSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
+                        ()
+                    if showTimings then
+                        let tEnd = nowMs ()
+                        let tb : int array = Array.zeroCreate 512
+                        let tp : int array = Array.zeroCreate 1
+                        bufEmitStr tb tp "timings: load="; bufEmitInt tb tp (tLoad - tStart)
+                        bufEmitStr tb tp "ms hashAlloc="; bufEmitInt tb tp (tPreLex - tLoad)
+                        bufEmitStr tb tp "ms lex="; bufEmitInt tb tp (tLex - tPreLex)
+                        bufEmitStr tb tp "ms parse="; bufEmitInt tb tp (tParse - tLex)
+                        bufEmitStr tb tp "ms check="; bufEmitInt tb tp (tCheck - tParse)
+                        bufEmitStr tb tp "ms phg="; bufEmitInt tb tp (tPhg - tCheck)
+                        bufEmitStr tb tp "ms cacheLoad="; bufEmitInt tb tp (tCacheLoad - tPhg)
+                        bufEmitStr tb tp "ms contracts="; bufEmitInt tb tp (tContracts - tCacheLoad)
+                        bufEmitStr tb tp "ms (hits="; bufEmitInt tb tp stats.[28]
+                        bufEmitStr tb tp " misses="; bufEmitInt tb tp stats.[29]
+                        bufEmitStr tb tp ") ntu="; bufEmitInt tb tp (tNtu - tContracts)
+                        bufEmitStr tb tp "ms cacheSave="; bufEmitInt tb tp (tEnd - tNtu)
+                        bufEmitStr tb tp "ms total="; bufEmitInt tb tp (tEnd - tStart); bufEmitStr tb tp "ms"
+                        Console.ewriteln (bufToString tb tp.[0])
                     if jsonDiag then
                         let jBuf : int array = Array.zeroCreate 65536
                         let jLen = diagRenderJson true src sym st filePaths fileSpans fileCnt diags dCnt 0 stats jBuf
@@ -1030,64 +1277,11 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                 else
                                     writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                     0
-                            elif fileCnt <= 1 || fileCnt > fileSpans.Start.Length || fileCnt > fileSpans.End.Length then
+                            elif fileCnt <= 1 || fileCnt > 2048 || fileCnt > fileSpans.Start.Length || fileCnt > fileSpans.End.Length then
                                 emitFile src tok ast ex stk sym strBuf st phgNodes out
                                 lowerAndLinkHostCpu out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_build")
                             else
-                                let fnCntNow = st.[(stSlotIdx StateSlot.FnCnt)]
-                                let fnCgu : int array = Array.zeroCreate (if fnCntNow > 0 then fnCntNow else 1)
-                                assignFnCgus tok ast ex sym st fileSpans fileCnt fnCgu
-                                let objPaths : string array = Array.zeroCreate (fileCnt + 1)
-                                let tmpObjFlags : int array = Array.zeroCreate (fileCnt + 1)
-                                if not noCache then ensureDirRecursive cacheDir
-                                let objExt = if isWindowsHost () then ".obj" else ".o"
-                                let mutable objCnt = 0
-                                let mutable cguRc = 0
-                                let mutable cguIdx = 0
-                                while cguIdx <= fileCnt && cguRc = 0 do
-                                    invariant (0 <= cguIdx && cguIdx <= fileCnt + 1 && 0 <= objCnt && objCnt <= cguIdx)
-                                    decreases (fileCnt + 1 - cguIdx)
-                                    let emitted = emitFileCgu cguIdx fileCnt fnCgu src tok ast ex stk sym strBuf st phgNodes out
-                                    if emitted > 0 then
-                                        let rawMlirLen = st.[(stSlotIdx StateSlot.OutLen)]
-                                        let mlirLen =
-                                            if rawMlirLen < 0 then 0
-                                            elif rawMlirLen <= out.Length then rawMlirLen
-                                            else out.Length
-                                        let isRtCgu = cguIdx = fileCnt
-                                        let tmpPrefix = getTempPrefix (String.concat2 "clef_cgu_" (Format.int cguIdx))
-                                        if not noCache then
-                                            let mlirHash = phg4Fnv1a64 out 0 mlirLen
-                                            let rtSalt = if isRtCgu then 918273645 else 135792468
-                                            let cguKey = ((mlirHash ^^^ (compilerHash * 1099511628211)) ^^^ ((tKey * 37 + mlirLen * 131 + rtSalt) * 1099511628211)) * 1099511628211
-                                            let objPath = joinNormPath cacheDir (String.concat2 "cgu_" (String.concat2 (phgHex64 cguKey) objExt))
-                                            if not (cachedObjReady objPath) then
-                                                cguRc <- compileMlirToObjHostCpu out mlirLen objPath tmpPrefix isRtCgu
-                                            if cguRc = 0 && objCnt < objPaths.Length then
-                                                objPaths.[objCnt] <- objPath
-                                                tmpObjFlags.[objCnt] <- 0
-                                                objCnt <- objCnt + 1
-                                        else
-                                            let objPath = String.concat2 tmpPrefix objExt
-                                            cguRc <- compileMlirToObjHostCpu out mlirLen objPath tmpPrefix isRtCgu
-                                            if cguRc = 0 && objCnt < objPaths.Length then
-                                                objPaths.[objCnt] <- objPath
-                                                tmpObjFlags.[objCnt] <- 1
-                                                objCnt <- objCnt + 1
-                                    cguIdx <- cguIdx + 1
-                                let linkRc =
-                                    if cguRc = 0 && objCnt > 0 && objCnt <= objPaths.Length then
-                                        linkHostCpuObjs objPaths objCnt outPath
-                                    else 1
-                                let mutable cleanI = 0
-                                while cleanI < objCnt && cleanI < objPaths.Length do
-                                    invariant (0 <= cleanI && cleanI <= objCnt)
-                                    decreases (objCnt - cleanI)
-                                    if tmpObjFlags.[cleanI] <> 0 then
-                                        let _ = c_unlink objPaths.[cleanI]
-                                        ()
-                                    cleanI <- cleanI + 1
-                                linkRc
+                                compileAndLinkMultiFileCgus fileCnt fileSpans src tok ast ex stk sym strBuf st phgNodes out noCache cacheDir compilerHash tKey outPath showTimings tStart tLoad tPreLex tLex tParse tCheck tPhg tCacheLoad tContracts tNtu
                     if rc = 0 && not noCache && st.[(stSlotIdx StateSlot.DiagCnt)] = 0 then
                         saveCompileCache cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats outPath (outPath.Length > 0)
                     rc
@@ -1850,6 +2044,11 @@ let printHelp () : unit =
     Console.writeln "  clef doctor"
     Console.writeln "  clef install-shims <dir>"
 
+let cmdCguWorker (argv: string array) (startIdx: int) : int =
+    if startIdx + 3 >= argv.Length then 2
+    else
+        compileMlirFileToObjHostCpu argv.[startIdx] argv.[startIdx + 1] argv.[startIdx + 2] (argv.[startIdx + 3] = "1")
+
 [<EntryPoint>]
 let main (argv: string array) : int =
     let invoked = basenameOfPath (readArgv0 ())
@@ -1862,7 +2061,9 @@ let main (argv: string array) : int =
         0
     else
         let sub = argv.[0]
-        if sub = "--version" || sub = "-V" then
+        if sub = "__cgu-worker" then
+            cmdCguWorker argv 1
+        elif sub = "--version" || sub = "-V" then
             Console.writeln "clef 0.5.0-selfhost (pure-Clef native toolchain, zero-.NET)"
             0
         elif sub = "--help" || sub = "-h" then
