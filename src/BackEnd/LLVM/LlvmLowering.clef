@@ -613,7 +613,9 @@ let findWinSdkLib (subRel: string) : string =
         bestPath
 
 let findLinuxLlvmSo () : string =
-    if c_access "/usr/lib/llvm-22/lib/libLLVM.so" 4 = 0 then "/usr/lib/llvm-22/lib/libLLVM.so"
+    let envSo = hostReadEnvVar "CLEF_LLVM_SO"
+    if envSo.Length > 0 && c_access envSo 4 = 0 then envSo
+    elif c_access "/usr/lib/llvm-22/lib/libLLVM.so" 4 = 0 then "/usr/lib/llvm-22/lib/libLLVM.so"
     elif c_access "/usr/lib/x86_64-linux-gnu/libLLVM.so.22.1" 4 = 0 then "/usr/lib/x86_64-linux-gnu/libLLVM.so.22.1"
     elif c_access "/usr/lib/x86_64-linux-gnu/libLLVM.so.20.1" 4 = 0 then "/usr/lib/x86_64-linux-gnu/libLLVM.so.20.1"
     elif c_access "/usr/lib/llvm-20/lib/libLLVM.so" 4 = 0 then "/usr/lib/llvm-20/lib/libLLVM.so"
