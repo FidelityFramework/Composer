@@ -2,7 +2,8 @@ module ClefCompiler.ClefPakCli
 
 open ClefCompiler.Core
 open ClefCompiler.Dossier
-open ClefCompiler.Platform
+open Composer.Hosting.HostPlatform
+open Composer.Hosting.FidprojLoader
 open ClefCompiler.Pipeline
 open ClefCompiler.Workspace
 open Fidelity.Data.SpanScanner
@@ -18,30 +19,14 @@ open ClefPak.Core.Admission
 // Zero .NET, zero external scripts — shares `ClefPak.Core` directly with `ClefPak.Worker`.
 // =========================================================================
 
-let cpakCliSortStrings (arr: string array) (cnt: int) : unit =
-    require (cnt >= 0 && cnt <= arr.Length)
-    if cnt > 1 then
-        let mutable i = 1
-        while i < cnt do
-            let cur = arr.[i]
-            let mutable j = i - 1
-            let mutable keep = true
-            while j >= 0 && keep do
-                if strGt arr.[j] cur then
-                    arr.[j + 1] <- arr.[j]
-                    j <- j - 1
-                else keep <- false
-            arr.[j + 1] <- cur
-            i <- i + 1
-
 /// Collect `.fidproj` + `[build] sources` relative paths (sorted), run `clef compile --check-only --emit-dossier`
 /// and `clef doc --emit-json --llms`, build deterministic `CPAK1` archive in `archOut`, and return `(archLen, pkgName, pkgVer, sha256, dossierStr, docsStr, llmsStr, ok)`.
 let cpakCliPackProject (projPath: string) (archOut: int array) (metaOut: string array) : int =
     require (metaOut.Length >= 6)
     let normProj = normalizePath projPath
-    let projDir = wsDirOfFile normProj
+    let projDir = hostDirOfFile normProj
     let meta : string array = Array.zeroCreate 3
-    if not (wsReadPackageMeta normProj meta) then
+    if not (hostReadPackageMeta normProj meta) then
         Console.ewriteln (String.concat2 "clef pack: failed to read package metadata from " normProj)
         -1
     else
@@ -92,15 +77,10 @@ let cpakCliPackProject (projPath: string) (archOut: int array) (metaOut: string 
                         let _ = c_unlink docPath
                         let _ = c_unlink llmsPath
                         // 3. Collect `.fidproj` + `[build] sources` relative paths
-                        let pSt : int array = Array.zeroCreate 64
-                        let pBuf = readFileBytes normProj pSt
-                        let pLen = pSt.[(stSlotIdx StateSlot.SrcLen)]
-                        stripBomAndShebang pBuf pLen
                         let tNodes = tomlNodeSoaCreate 2048
-                        let tPoolCap = if pLen * 2 + 256 > 4096 then pLen * 2 + 256 else 4096
-                        let tPool : int array = Array.zeroCreate tPoolCap
+                        let tPool : int array = Array.zeroCreate 32768
                         let tMeta : int array = Array.zeroCreate 8
-                        if tomlParseFidprojBytes pBuf pLen tNodes tPool tMeta <> FD_OK then
+                        if hostTryParseTomlFile normProj tNodes tPool tMeta true <> HOST_PARSE_OK then
                             Console.ewriteln "clef pack: malformed .fidproj TOML"
                             -1
                         else
@@ -121,7 +101,7 @@ let cpakCliPackProject (projPath: string) (archOut: int array) (metaOut: string 
                                     sc <- tomlNextSibling tNodes sc
                                     guard <- guard + 1
                             if fCnt >= 0 && fCnt <= relFiles.Length then
-                                cpakCliSortStrings relFiles fCnt
+                                hostSortStrings relFiles fCnt
                             // Add 3 provenance artifacts (`clef.dossier.v1.json`, `clef.doc.v1.json`, `llms.txt`)
                             let totalFiles = fCnt + 3
                             let pos : int array = Array.zeroCreate 1

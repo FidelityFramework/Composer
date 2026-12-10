@@ -15,7 +15,7 @@ Fidelity.Data = { path = "../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
 ClefPak.Core = { path = "../../ClefPak/packages/ClefPak.Core/ClefPak.Core.fidproj" }
 ClefCompilerService = { path = "../../clef/src/ClefCompilerService/ClefCompilerService.fidproj" }
 Fidelity.PHG.Mlir = { path = "../../Alex/src/Fidelity.PHG.Mlir.fidproj" }
-Composer.Platform = { path = "./Composer.Platform.fidproj" }
+Composer.Hosting = { path = "./Composer.Hosting/Composer.Hosting.fidproj" }
 Clef.LSP = { path = "../../clef/src/Clef.LSP/Clef.LSP.fidproj" }
 
 [build]

@@ -15,7 +15,8 @@ open Composer.BackEnd.JSIR
 open Composer.BackEnd.GPU
 open Composer.BackEnd.CIRCT
 open Composer.BackEnd.AIE
-open ClefCompiler.Platform
+open Composer.Hosting.HostPlatform
+open Composer.Hosting.FidprojLoader
 open ClefCompiler.Pipeline
 open ClefCompiler.Workspace
 open ClefCompiler.Tools
@@ -677,28 +678,13 @@ let saveCompileCache (cacheDir: string) (cacheBase: string) (compilerHash: int) 
 
 let extractPackageNameVersion (inPath: string) (outMeta: string array) : unit =
     require (outMeta.Length >= 2)
-    outMeta.[0] <- lspStemWithoutExt (basenameOfPath inPath)
+    outMeta.[0] <- hostStemNoExt (basenameOfPath inPath)
     outMeta.[1] <- "0.0.0"
     if strEndsWith inPath ".fidproj" then
-        let pSt : int array = Array.zeroCreate 64
-        let proj = readFileBytes inPath pSt
-        if pSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && pSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then
-            let projLen = pSt.[(stSlotIdx StateSlot.SrcLen)]
-            stripBomAndShebang proj projLen
-            let tNodes = tomlNodeSoaCreate 2048
-            let tPoolCap = if projLen * 2 + 256 > 4096 then projLen * 2 + 256 else 4096
-            let tPool : int array = Array.zeroCreate tPoolCap
-            let tMeta : int array = Array.zeroCreate 8
-            if tomlParseFidprojBytes proj projLen tNodes tPool tMeta = FD_OK then
-                let rootId = tMeta.[4]
-                let nNode = tomlTryGetPath tNodes tPool rootId "package.name"
-                let vNode = tomlTryGetPath tNodes tPool rootId "package.version"
-                if nNode >= 0 then
-                    let nm = tomlAsString tNodes tPool nNode
-                    if nm.Length > 0 then outMeta.[0] <- nm
-                if vNode >= 0 then
-                    let vr = tomlAsString tNodes tPool vNode
-                    if vr.Length > 0 then outMeta.[1] <- vr
+        let m3 : string array = Array.zeroCreate 3
+        if hostReadPackageMetaWithDefaultVer inPath m3 "0.0.0" then
+            outMeta.[0] <- m3.[0]
+            outMeta.[1] <- m3.[1]
 
 let writeCompileDossier (dossierPath: string) (inPath: string) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) (stats: int array) (ifaceDigest: int) : unit =
     require (phgHdr.Length >= 32 && stats.Length >= 28 && ccPool.Raw.Length >= CC_POOL_LEN)
@@ -1010,9 +996,9 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     if target <> CompileTarget.Invalid && inPath.Length = 0 then
         let found : string array = Array.zeroCreate 8
         let fcnt : int array = Array.zeroCreate 1
-        let _ = lspFindDirFidprojsShallow "." found fcnt
+        let _ = hostFindDirFidprojsShallow "." found fcnt
         if fcnt.[0] = 0 then
-            let _ = lspFindDirFidprojsShallow "src" found fcnt
+            let _ = hostFindDirFidprojsShallow "src" found fcnt
             ()
         if fcnt.[0] > 0 then inPath <- found.[0]
     let emergEnvOk = if emergencySkipProofs && winGetEnv "CLEF_HUMAN_AUTHORIZED_BOOTSTRAP" = "1" then 1 else 0
@@ -1355,10 +1341,10 @@ let cmdInstallShims (argv: string array) (startIdx: int) : int =
 let buildSingleProject (projPath: string) (targetName: string) (noCache: bool) (cacheDir: string) (outPathOut: string array) : int =
     require (outPathOut.Length >= 1)
     let meta : string array = Array.zeroCreate 3
-    let _ = wsReadPackageMeta projPath meta
+    let _ = hostReadPackageMeta projPath meta
     let pkgName = meta.[0]
     let outKind = meta.[2]
-    let projDir = wsDirOfFile projPath
+    let projDir = hostDirOfFile projPath
     let buildDir = if projDir = "." then "build" else joinNormPath projDir "build"
     if outKind = "library" && targetName = "cpu" then
         outPathOut.[0] <- ""
@@ -1465,7 +1451,7 @@ let cmdBuild (argv: string array) (startIdx: int) : int =
             let st : int array = Array.zeroCreate 64
             if not (wsLoadWorkspaceMembers target members testMembers mCounts st) then 1
             else
-                let wsDir = wsDirOfFile target
+                let wsDir = hostDirOfFile target
                 let effCache =
                     if cacheDirOverride.Length > 0 then cacheDirOverride
                     elif wsDir = "." then ".clef/cache/v1"
@@ -1528,7 +1514,7 @@ let cmdCheck (argv: string array) (startIdx: int) : int =
         let st : int array = Array.zeroCreate 64
         if not (wsLoadWorkspaceMembers target members testMembers mCounts st) then 1
         else
-            let wsDir = wsDirOfFile target
+            let wsDir = hostDirOfFile target
             let effCache =
                 if cacheDirOverride.Length > 0 then cacheDirOverride
                 elif wsDir = "." then ".clef/cache/v1"
@@ -1588,13 +1574,13 @@ let cmdRun (argv: string array) (startIdx: int) : int =
             let st : int array = Array.zeroCreate 64
             projToRun <- ""
             if wsLoadWorkspaceMembers target members testMembers mCounts st then
-                let wsDir = wsDirOfFile target
+                let wsDir = hostDirOfFile target
                 if effCache.Length = 0 then
                     effCache <- if wsDir = "." then ".clef/cache/v1" else joinNormPath wsDir ".clef/cache/v1"
                 let meta : string array = Array.zeroCreate 3
                 let mutable mi = 0
                 while mi < mCounts.[0] && projToRun.Length = 0 do
-                    if wsReadPackageMeta members.[mi] meta && meta.[2] = "executable" then
+                    if hostReadPackageMeta members.[mi] meta && meta.[2] = "executable" then
                         projToRun <- members.[mi]
                     mi <- mi + 1
         if projToRun.Length = 0 then
@@ -1609,7 +1595,7 @@ let cmdRun (argv: string array) (startIdx: int) : int =
                 1
             else
                 let extraCnt = if passThroughIdx < argv.Length then argv.Length - passThroughIdx else 0
-                let exeOs = wsToOsExecPath outHolder.[0]
+                let exeOs = hostToOsExecPath outHolder.[0]
                 let eArgs : string array = Array.zeroCreate (1 + extraCnt)
                 eArgs.[0] <- exeOs
                 let mutable k = 0
@@ -1666,7 +1652,7 @@ let docSnippetHasEntryPoint (codeBuf: int array) (off: int) (len: int) : bool =
 let cmdTestDoc (rawPath: string) : int =
     let effInput = if rawPath.Length = 0 then "." else rawPath
     let target =
-        if strEndsWith effInput ".clef" && wsFileExists effInput then effInput
+        if strEndsWith effInput ".clef" && hostFileExists effInput then effInput
         else wsResolveCliTarget effInput
     if target.Length = 0 then
         Console.ewriteln "clef test --doc: no .clef or .fidproj target found"
@@ -1850,7 +1836,7 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
     else
         let effInput = if rawPath.Length = 0 then "." else rawPath
         let target =
-            if strEndsWith effInput ".clef" && wsFileExists effInput then effInput
+            if strEndsWith effInput ".clef" && hostFileExists effInput then effInput
             else wsResolveCliTarget effInput
         if target.Length = 0 then
             Console.ewriteln "clef doc: no .clef or .fidproj target found"
@@ -1860,7 +1846,7 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
             let mutable pkgVer = "0.1.0"
             if strEndsWith target ".fidproj" then
                 let meta : string array = Array.zeroCreate 3
-                if wsReadPackageMeta target meta then
+                if hostReadPackageMeta target meta then
                     if meta.[0].Length > 0 then pkgName <- meta.[0]
                     if meta.[1].Length > 0 then pkgVer <- meta.[1]
             let st : int array = Array.zeroCreate 64
@@ -1972,7 +1958,7 @@ let cmdTest (argv: string array) (startIdx: int) : int =
             let testProjs : string array = Array.zeroCreate WS_MAX_MEMBERS
             let mutable testCnt = 0
             let mutable effCache = cacheDirOverride
-            if strEndsWith effInput ".fidproj" && wsFileExists effInput then
+            if strEndsWith effInput ".fidproj" && hostFileExists effInput then
                 testProjs.[0] <- normalizePath effInput
                 testCnt <- 1
             elif target.Length > 0 && wsIsWorkspaceManifest target then
@@ -1981,11 +1967,11 @@ let cmdTest (argv: string array) (startIdx: int) : int =
                 let st : int array = Array.zeroCreate 64
                 if wsLoadWorkspaceMembers target members testProjs mCounts st then
                     testCnt <- mCounts.[1]
-                    let wsDir = wsDirOfFile target
+                    let wsDir = hostDirOfFile target
                     if effCache.Length = 0 then
                         effCache <- if wsDir = "." then ".clef/cache/v1" else joinNormPath wsDir ".clef/cache/v1"
             else
-                testCnt <- wsScanDirTestFidprojs effInput testProjs
+                testCnt <- hostScanDirTestFidprojs effInput testProjs
                 if testCnt = 0 && target.Length > 0 && strEndsWith target ".fidproj" then
                     testProjs.[0] <- target
                     testCnt <- 1
@@ -2000,14 +1986,14 @@ let cmdTest (argv: string array) (startIdx: int) : int =
                 let mutable ti = 0
                 while ti < testCnt do
                     let tp = testProjs.[ti]
-                    let _ = wsReadPackageMeta tp meta
+                    let _ = hostReadPackageMeta tp meta
                     let tName = meta.[0]
                     let brc = buildSingleProject tp "cpu" noCache effCache outHolder
                     if brc <> 0 || outHolder.[0].Length = 0 then
                         Console.ewriteln (String.concat2 "[FAIL] " (String.concat2 tName " (build failed)"))
                         failed <- failed + 1
                     else
-                        let exeOs = wsToOsExecPath outHolder.[0]
+                        let exeOs = hostToOsExecPath outHolder.[0]
                         let eArgs : string array = Array.zeroCreate 1
                         eArgs.[0] <- exeOs
                         let rrc = runExec exeOs eArgs "" "" false

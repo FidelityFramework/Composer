@@ -1,0 +1,21 @@
+[package]
+name = "Composer.Hosting"
+version = "0.5.0"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.PHG = { path = "../../../Fidelity.PHG/src/Fidelity.PHG.fidproj" }
+ClefArena = { path = "../../../clef/src/ClefArena/ClefArena.fidproj" }
+Fidelity.Data = { path = "../../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
+
+[build]
+output_kind = "library"
+sources = [
+    "HostPlatform.clef",
+    "FidprojLoader.clef"
+]

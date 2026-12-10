@@ -7,50 +7,14 @@ open ClefCompiler.PhgStore
 open ClefCompiler.PhgBuilder
 open ClefCompiler.ContractChecker
 open ClefCompiler.MlirEmitter
-open ClefCompiler.Platform
+open Composer.Hosting.HostPlatform
+open Composer.Hosting.FidprojLoader
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Toml
 
 // =========================================================================
 // 8. Zone B Host Pipeline: .fidproj DAG, Direct LLVM-C Backend & cvc5 Gate
 // =========================================================================
-
-let isWindowsHost () : bool =
-    let buf : int array = Array.zeroCreate 512
-    let n = w_get_module_filename 0 buf 512
-    n > 0
-
-let getTempPrefix (tag: string) : string =
-    if isWindowsHost () then
-        let buf : int array = Array.zeroCreate 512
-        let n = w_get_temp_path 512 buf
-        let pid = w_get_current_process_id ()
-        let tagged = String.concat2 tag (String.concat2 "_" (Format.int pid))
-        if n > 0 && n < 512 then
-            String.concat2 (sliceStr buf 0 n) tagged
-        else
-            String.concat2 ".\\" tagged
-    else
-        String.concat2 "/tmp/" tag
-
-let readArgv0 () : string =
-    let wbuf : int array = Array.zeroCreate 1024
-    let wn = w_get_module_filename 0 wbuf 1024
-    if wn > 0 && wn < 1024 then
-        sliceStr wbuf 0 wn
-    else
-        let fd = c_open "/proc/self/cmdline" (int PosixOpenFlag.RdOnly) 0
-        if fd < 0 then "clef"
-        else
-            let buf : int array = Array.zeroCreate 1024
-            let n = c_read fd buf 1024
-            let _ = c_close fd
-            if n <= 0 then "clef"
-            else
-                let mutable len = 0
-                while len < n && buf.[len] <> 0 do
-                    len <- len + 1
-                sliceStr buf 0 len
 
 let lineHasKey (src: int array) (ls: int) (le: int) (key: string) : bool =
     let mutable i = ls
@@ -60,237 +24,20 @@ let lineHasKey (src: int array) (ls: int) (le: int) (key: string) : bool =
     if i + kl > le then false
     else bytesEqLit src i kl key
 
-let isAbsPath (p: string) : bool =
-    let n = p.Length
-    if n >= 1 && (int p.[0] = 47 || int p.[0] = 92) then true
-    elif n >= 2 && int p.[1] = 58 then true
-    else false
-
-let normalizePath (raw: string) : string =
-    let n = raw.Length
-    if n = 0 then ""
-    else
-        let bs = String.toBytes raw
-        let mutable i = 0
-        let mutable hasDrive = false
-        let mutable driveChar = 0
-        let mutable hasRoot = false
-        if n >= 2 && bs.[1] = 58 then
-            hasDrive <- true
-            let c0 = bs.[0]
-            driveChar <- if c0 >= 65 && c0 <= 90 then c0 + 32 else c0
-            i <- 2
-            if i < n && (bs.[i] = 47 || bs.[i] = 92) then
-                hasRoot <- true
-                i <- i + 1
-        elif bs.[0] = 47 || bs.[0] = 92 then
-            hasRoot <- true
-            i <- 1
-        let segs = segSpanSoaCreate 128
-        let mutable segCnt = 0
-        while i < n do
-            while i < n && (bs.[i] = 47 || bs.[i] = 92) do
-                i <- i + 1
-            let s = i
-            while i < n && bs.[i] <> 47 && bs.[i] <> 92 do
-                i <- i + 1
-            let l = i - s
-            if l = 0 || (l = 1 && bs.[s] = 46) then
-                ()
-            elif l = 2 && bs.[s] = 46 && bs.[s + 1] = 46 then
-                if segCnt > 0 && not (segs.Len.[segCnt - 1].Pos = 2 && bs.[segs.Start.[segCnt - 1].Pos] = 46 && bs.[segs.Start.[segCnt - 1].Pos + 1] = 46) then
-                    segCnt <- segCnt - 1
-                elif not hasRoot then
-                    if segCnt < 128 then
-                        segs.Start.[segCnt] <- sourceOffset s
-                        segs.Len.[segCnt] <- sourceOffset l
-                        segCnt <- segCnt + 1
-            else
-                if segCnt < 128 then
-                    segs.Start.[segCnt] <- sourceOffset s
-                    segs.Len.[segCnt] <- sourceOffset l
-                    segCnt <- segCnt + 1
-        let out : int array = Array.zeroCreate (n + 16)
-        let opos : int array = Array.zeroCreate 1
-        if hasDrive then
-            bufEmitOctet out opos driveChar
-            bufEmitOctet out opos 58
-        if hasRoot then
-            bufEmitOctet out opos 47
-        let mutable k = 0
-        while k < segCnt do
-            if k > 0 then
-                bufEmitOctet out opos 47
-            bufEmitSlice out opos bs segs.Start.[k].Pos segs.Len.[k].Pos
-            k <- k + 1
-        bufToString out opos.[0]
-
-let joinNormPath (baseDir: string) (rel: string) : string =
-    if isAbsPath rel then normalizePath rel
-    elif baseDir.Length = 0 then normalizePath rel
-    elif strEndsWith baseDir "/" || strEndsWith baseDir "\\" then normalizePath (String.concat2 baseDir rel)
-    else normalizePath (String.concat2 (String.concat2 baseDir "/") rel)
-
-let parseLineSection (src: int array) (ls: int) (le: int) : int =
-    // Returns: -1 (not a section header), 1 ([build]), 2 ([dependencies] / [dependencies.*]), 3 ([platform]), 4 (other [...])
-    let mutable i = ls
-    while i < le && isSpaceOctet src.[i] do
-        i <- i + 1
-    if i >= le || src.[i] <> 91 then -1
-    else
-        i <- i + 1
-        while i < le && isSpaceOctet src.[i] do
-            i <- i + 1
-        let hs = i
-        while i < le && src.[i] <> 93 && src.[i] <> 46 && not (isSpaceOctet src.[i]) do
-            i <- i + 1
-        let hl = i - hs
-        if bytesEqLit src hs hl "build" then 1
-        elif bytesEqLit src hs hl "dependencies" then 2
-        elif bytesEqLit src hs hl "platform" then 3
-        else 4
-
-let extractDepPathOnLine (src: int array) (ls: int) (le: int) : string =
-    // Matches either `alias = { path = "..." }` or `path = "..."` inside `[dependencies]`
-    let mutable i = ls
-    let mutable found = ""
-    let mutable stop = false
-    while i < le && not stop do
-        let c = src.[i]
-        if c = 35 then
-            stop <- true
-        elif c = 34 then
-            // Skip unrelated quoted string unless preceded by `path =`
-            i <- i + 1
-            while i < le && src.[i] <> 34 do i <- i + 1
-            if i < le then i <- i + 1
-        elif i + 4 <= le && bytesEqLit src i 4 "path" then
-            let prevOk = i = ls || not (isIdentCont src.[i - 1])
-            let nextOk = i + 4 = le || not (isIdentCont src.[i + 4])
-            if prevOk && nextOk then
-                let mutable j = i + 4
-                while j < le && isSpaceOctet src.[j] do j <- j + 1
-                if j < le && src.[j] = 61 then
-                    j <- j + 1
-                    while j < le && isSpaceOctet src.[j] do j <- j + 1
-                    if j < le && src.[j] = 34 then
-                        let qs = j + 1
-                        j <- qs
-                        while j < le && src.[j] <> 34 do j <- j + 1
-                        if j > qs then
-                            found <- sliceStr src qs (j - qs)
-                        stop <- true
-            i <- i + 4
-        else
-            i <- i + 1
-    found
-
-let parseDecimalAfterEq (src: int array) (ls: int) (le: int) : int =
-    let mutable i = ls
-    while i < le && src.[i] <> 61 do
-        i <- i + 1
-    if i >= le then 0
-    else
-        i <- i + 1
-        while i < le && isSpaceOctet src.[i] do
-            i <- i + 1
-        let mutable v = 0
-        while i < le && src.[i] >= 48 && src.[i] <= 57 do
-            v <- v * 10 + (src.[i] - 48)
-            i <- i + 1
-        v
-
-let findPathIdx (arr: string array) (cnt: int) (target: string) : int =
-    let mutable i = 0
-    let mutable found = -1
-    while i < cnt && found < 0 do
-        if arr.[i] = target then found <- i
-        i <- i + 1
-    found
-
-let rec collectFidprojDag (projPathRaw: string) (visPaths: string array) (visState: int array) (srcPaths: string array) (meta: int array) (st: int array) : unit =
-    // meta.[0] = visCnt, meta.[1] = srcCnt
-    let normProj = normalizePath projPathRaw
-    let existIdx = findPathIdx visPaths meta.[0] normProj
-    if existIdx >= 0 then
-        if visState.[existIdx] = 1 then
-            Console.ewriteln (String.concat2 "CCS8600 [ProjectDependencyCycle]: cyclic .fidproj dependency detected: " normProj)
-            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
-    else
-        let vIdx = meta.[0]
-        if vIdx < visPaths.Length then
-            visPaths.[vIdx] <- normProj
-            visState.[vIdx] <- 1
-            meta.[0] <- vIdx + 1
-        let pSt : int array = Array.zeroCreate 64
-        let proj = readFileBytes normProj pSt
-        if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
-            Console.ewriteln (String.concat2 "clef: failed to read .fidproj: " normProj)
-            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
-        else
-            let projLen = pSt.[(stSlotIdx StateSlot.SrcLen)]
-            stripBomAndShebang proj projLen
-            let baseDir = dirOfPath normProj
-            let tNodes = tomlNodeSoaCreate 2048
-            let tPoolCap = if projLen * 2 + 256 > 4096 then projLen * 2 + 256 else 4096
-            let tPool : int array = Array.zeroCreate tPoolCap
-            let tMeta : int array = Array.zeroCreate 8
-            let err = tomlParseFidprojBytes proj projLen tNodes tPool tMeta
-            if err <> FD_OK then
-                Console.ewriteln (String.concat2 "CCS8601 [ManifestParseError]: invalid .fidproj TOML manifest: " normProj)
-                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
-            else
-                let rootId = tMeta.[4]
-                // 1. Resolve [platform].word_size
-                let wsNode = tomlTryGetPath tNodes tPool rootId "platform.word_size"
-                if wsNode >= 0 then
-                    let wsVal = tomlAsInt tNodes wsNode
-                    if wsVal > 0 && st.[(stSlotIdx StateSlot.WordSize)] = 0 then
-                        st.[(stSlotIdx StateSlot.WordSize)] <- wsVal
-                // 2. Resolve [dependencies] recursively in declared order (postorder topological sort!)
-                let depsNode = tomlTryGetPath tNodes tPool rootId "dependencies"
-                if depsNode >= 0 then
-                    let mutable depChild = tomlFirstChild tNodes depsNode
-                    let mutable depGuard = 0
-                    while depChild >= 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && depGuard < 1024 do
-                        let dk = tomlKind tNodes depChild
-                        let depFull =
-                            if dk = TOML_TABLE || dk = TOML_INLINE_TABLE then
-                                let pNode = tomlTryGetPath tNodes tPool depChild "path"
-                                if pNode >= 0 then
-                                    let depRel = tomlAsString tNodes tPool pNode
-                                    if depRel.Length > 0 then joinNormPath baseDir depRel else ""
-                                else
-                                    let depKey = tomlEntryKey tNodes tPool depChild
-                                    wsResolveExtendedDep normProj baseDir depKey tNodes tPool depChild st
-                            elif dk = TOML_STRING then
-                                let depRel = tomlAsString tNodes tPool depChild
-                                if depRel.Length > 0 then joinNormPath baseDir depRel else ""
-                            else ""
-                        if depFull.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-                            collectFidprojDag depFull visPaths visState srcPaths meta st
-                        depChild <- tomlNextSibling tNodes depChild
-                        depGuard <- depGuard + 1
-                // 3. Collect own [build].sources = [...] in declared order, deduplicating shared views
-                if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-                    let mutable srcNode = tomlTryGetPath tNodes tPool rootId "build.sources"
-                    if srcNode < 0 then
-                        srcNode <- tomlTryGetPath tNodes tPool rootId "sources"
-                    if srcNode >= 0 && tomlKind tNodes srcNode = TOML_ARRAY then
-                        let mutable sChild = tomlFirstChild tNodes srcNode
-                        let mutable sGuard = 0
-                        while sChild >= 0 && sGuard < 4096 do
-                            if tomlKind tNodes sChild = TOML_STRING then
-                                let relPath = tomlAsString tNodes tPool sChild
-                                if relPath.Length > 0 then
-                                    let fullSrc = joinNormPath baseDir relPath
-                                    if findPathIdx srcPaths meta.[1] fullSrc < 0 && meta.[1] < srcPaths.Length then
-                                        srcPaths.[meta.[1]] <- fullSrc
-                                        meta.[1] <- meta.[1] + 1
-                            sChild <- tomlNextSibling tNodes sChild
-                            sGuard <- sGuard + 1
-        if vIdx < visPaths.Length then
-            visState.[vIdx] <- 2
+let collectCliFidprojDag (projPathRaw: string) (visPaths: string array) (visState: int array) (srcPaths: string array) (meta: int array) (st: int array) : unit =
+    require (meta.Length >= 2)
+    let dag = hostDagStateCreate ()
+    hostDagPush projPathRaw visPaths visState meta st true false false false dag
+    let mutable pending = hostDagStep visPaths visState srcPaths meta st true false false false true dag
+    while pending >= 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
+        let f = dag.Counts.[6]
+        let depFull =
+            if f >= 0 && f < dag.FrameProj.Length && pending < dag.DepKeys.Length then
+                wsResolveExtendedSpec dag.FrameProj.[f] dag.FrameBase.[f] dag.DepKeys.[pending] dag.DepKinds.[pending] dag.DepVal1.[pending] dag.DepVal2.[pending] st
+            else ""
+        if depFull.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+            hostDagPush depFull visPaths visState meta st true false false false dag
+        pending <- hostDagStep visPaths visState srcPaths meta st true false false false true dag
 
 let bufContainsAsciiLit (buf: int array) (len: int) (pat: string) : bool =
     let pLen = pat.Length
@@ -455,7 +202,7 @@ let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileS
         let visState : int array = Array.zeroCreate 256
         let srcPaths : string array = Array.zeroCreate 2048
         let meta : int array = Array.zeroCreate 4
-        collectFidprojDag inPath visPaths visState srcPaths meta st
+        collectCliFidprojDag inPath visPaths visState srcPaths meta st
         let fileCount = meta.[1]
         if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || fileCount = 0 then
             if fileCount = 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
@@ -1106,51 +853,6 @@ let patchLlvmIrCguOnly (inPath: string) (outPath: string) (isWin: bool) : int =
                 writeFileBytes outPath patched (hdrLen + n)
             else -1
 
-let winWriteU32LE (buf: int array) (off: int) (v: int) : unit =
-    buf.[off] <- v &&& 255
-    buf.[off + 1] <- (Bits.shrUnsigned v 8) &&& 255
-    buf.[off + 2] <- (Bits.shrUnsigned v 16) &&& 255
-    buf.[off + 3] <- (Bits.shrUnsigned v 24) &&& 255
-
-let winWriteU64LE (buf: int array) (off: int) (v: int) : unit =
-    winWriteU32LE buf off (v &&& 0xFFFFFFFF)
-    winWriteU32LE buf (off + 4) (Bits.shrUnsigned v 32)
-
-let winReadU32LE (buf: int array) (off: int) : int =
-    (buf.[off] &&& 255) ||| ((buf.[off + 1] &&& 255) <<< 8) ||| ((buf.[off + 2] &&& 255) <<< 16) ||| ((buf.[off + 3] &&& 255) <<< 24)
-
-let winReadU64LE (buf: int array) (off: int) : int =
-    let lo = winReadU32LE buf off
-    let hi = winReadU32LE buf (off + 4)
-    lo ||| (hi <<< 32)
-
-let strGt (a: string) (b: string) : bool =
-    let la = a.Length
-    let lb = b.Length
-    let lim = if la < lb then la else lb
-    let mutable i = 0
-    let mutable cmp = 0
-    while i < lim && cmp = 0 do
-        let ca = int a.[i]
-        let cb = int b.[i]
-        if ca > cb then cmp <- 1
-        elif ca < cb then cmp <- -1
-        i <- i + 1
-    if cmp <> 0 then cmp > 0
-    else la > lb
-
-let winGetEnv (name: string) : string =
-    let buf : int array = Array.zeroCreate 8192
-    let n = w_get_env_var name buf 8192
-    if n > 0 && n < 8192 then sliceStr buf 0 n
-    else ""
-
-let winFileExists (path: string) : bool =
-    if path.Length = 0 then false
-    else
-        let attrs = w_get_file_attrs path
-        attrs <> -1 && (attrs &&& 16) = 0
-
 let winFindToolInRoot (root: string) (subPrefix: string) (toolName: string) : string =
     if root.Length = 0 then ""
     else
@@ -1166,9 +868,7 @@ let winFindToolInRoot (root: string) (subPrefix: string) (toolName: string) : st
             while more do
                 let attrs = winReadU32LE fd 0
                 if (attrs &&& 16) <> 0 then
-                    let mutable nl = 0
-                    while nl < 260 && fd.[44 + nl] <> 0 do nl <- nl + 1
-                    let name = sliceStr fd 44 nl
+                    let name = winReadCStr fd 44 260
                     if name <> "." && name <> ".." && (subPrefix.Length = 0 || strStartsWith name subPrefix) then
                         let cand = String.concat2 (String.concat2 (String.concat2 root sep) name) (String.concat2 "\\bin\\" toolName)
                         if winFileExists cand && (bestDir.Length = 0 || strGt name bestDir) then
@@ -1177,25 +877,6 @@ let winFindToolInRoot (root: string) (subPrefix: string) (toolName: string) : st
                 more <- w_find_next_file h fd <> 0
             let _ = w_find_close h
             bestPath
-
-let findWinToolInPath (toolName: string) : string =
-    let pathVal = winGetEnv "PATH"
-    if pathVal.Length = 0 then ""
-    else
-        let bs = String.toBytes pathVal
-        let n = bs.Length
-        let mutable i = 0
-        let mutable found = ""
-        while i < n && found.Length = 0 do
-            let s = i
-            while i < n && bs.[i] <> 59 do i <- i + 1
-            let dir = sliceStr bs s (i - s)
-            if i < n then i <- i + 1
-            if dir.Length > 0 then
-                let sep = if strEndsWith dir "\\" || strEndsWith dir "/" then "" else "\\"
-                let cand = String.concat2 (String.concat2 dir sep) toolName
-                if winFileExists cand then found <- cand
-        found
 
 let findWinTool (toolName: string) (subPrefix: string) : string =
     let envDir = winGetEnv "COMPOSER_TOOLCHAIN_DIR"
@@ -1235,9 +916,7 @@ let findWinSdkLib (subRel: string) : string =
         while more do
             let attrs = winReadU32LE fd 0
             if (attrs &&& 16) <> 0 then
-                let mutable nl = 0
-                while nl < 260 && fd.[44 + nl] <> 0 do nl <- nl + 1
-                let ver = sliceStr fd 44 nl
+                let ver = winReadCStr fd 44 260
                 if ver <> "." && ver <> ".." then
                     let cand = String.concat2 (String.concat2 kitsRoot "\\") (String.concat2 ver subRel)
                     if winFileExists cand && (bestVer.Length = 0 || strGt ver bestVer) then
@@ -1246,272 +925,6 @@ let findWinSdkLib (subRel: string) : string =
             more <- w_find_next_file h fd <> 0
         let _ = w_find_close h
         bestPath
-
-let appendWinArg (buf: int array) (pos: int array) (arg: string) (forceQuote: bool) : unit =
-    let n = arg.Length
-    let mutable needQ = forceQuote || n = 0
-    let mutable i = 0
-    while i < n && not needQ do
-        let c = int arg.[i]
-        if c = 32 || c = 9 || c = 34 then needQ <- true
-        i <- i + 1
-    if not needQ then
-        bufEmitStr buf pos arg
-    else
-        bufEmitOctet buf pos 34
-        let mutable j = 0
-        let mutable bs = 0
-        while j < n do
-            let c = int arg.[j]
-            if c = 92 then
-                bs <- bs + 1
-            elif c = 34 then
-                let mutable k = 0
-                while k < bs * 2 + 1 do
-                    bufEmitOctet buf pos 92
-                    k <- k + 1
-                bufEmitOctet buf pos 34
-                bs <- 0
-            else
-                let mutable k = 0
-                while k < bs do
-                    bufEmitOctet buf pos 92
-                    k <- k + 1
-                bufEmitOctet buf pos c
-                bs <- 0
-            j <- j + 1
-        let mutable k2 = 0
-        while k2 < bs * 2 do
-            bufEmitOctet buf pos 92
-            k2 <- k2 + 1
-        bufEmitOctet buf pos 34
-
-let runExecWin (file: string) (args: string array) (stdinFile: string) (stdoutFile: string) (quietStderr: bool) : int =
-    let cmdBuf : int array = Array.zeroCreate 8192
-    let cmdPos : int array = Array.zeroCreate 1
-    appendWinArg cmdBuf cmdPos file true
-    let mutable ai = 1
-    while ai < args.Length do
-        bufEmitOctet cmdBuf cmdPos 32
-        appendWinArg cmdBuf cmdPos args.[ai] false
-        ai <- ai + 1
-    let exactLen = cmdPos.[0] + 1
-    let exactCmd : int array = Array.zeroCreate exactLen
-    Array.blit cmdBuf 0 exactCmd 0 cmdPos.[0]
-    exactCmd.[cmdPos.[0]] <- 0
-    let si : int array = Array.zeroCreate 104
-    winWriteU32LE si 0 104
-    let pi : int array = Array.zeroCreate 24
-    let sa : int array = Array.zeroCreate 24
-    winWriteU32LE sa 0 24
-    winWriteU32LE sa 16 1
-    let needRedir = stdinFile.Length > 0 || stdoutFile.Length > 0 || quietStderr
-    let mutable hIn = -1
-    let mutable hOut = -1
-    let mutable hErr = -1
-    let mutable closeIn = false
-    let mutable closeOut = false
-    let mutable closeErr = false
-    let mutable openOk = true
-    if needRedir then
-        if stdinFile.Length > 0 then
-            hIn <- w_create_file stdinFile 2147483648 1 sa 3 128 0
-            if hIn = -1 then openOk <- false
-            else closeIn <- true
-        else
-            hIn <- w_get_std_handle (-10)
-        if openOk && stdoutFile.Length > 0 then
-            hOut <- w_create_file stdoutFile 1073741824 1 sa 2 128 0
-            if hOut = -1 then openOk <- false
-            else closeOut <- true
-        elif openOk then
-            hOut <- w_get_std_handle (-11)
-        if openOk && quietStderr then
-            hErr <- w_create_file "NUL" 1073741824 3 sa 3 128 0
-            if hErr = -1 then openOk <- false
-            else closeErr <- true
-        elif openOk then
-            hErr <- w_get_std_handle (-12)
-        if openOk then
-            winWriteU32LE si 60 256
-            winWriteU64LE si 80 hIn
-            winWriteU64LE si 88 hOut
-            winWriteU64LE si 96 hErr
-    if not openOk then
-        if closeIn then
-            let _ = w_close_handle hIn
-            ()
-        if closeOut then
-            let _ = w_close_handle hOut
-            ()
-        if closeErr then
-            let _ = w_close_handle hErr
-            ()
-        126
-    else
-        let inh = if needRedir then 1 else 0
-        let ok = w_create_process 0 exactCmd 0 0 inh 0 0 0 si pi
-        if closeIn then
-            let _ = w_close_handle hIn
-            ()
-        if closeOut then
-            let _ = w_close_handle hOut
-            ()
-        if closeErr then
-            let _ = w_close_handle hErr
-            ()
-        if ok = 0 then
-            127
-        else
-            let hProc = winReadU64LE pi 0
-            let hThread = winReadU64LE pi 8
-            let _ = w_close_handle hThread
-            let _ = w_wait_for_single_object hProc 0xFFFFFFFF
-            let codeBuf : int array = Array.zeroCreate 4
-            let gotCode = w_get_exit_code_process hProc codeBuf
-            let _ = w_close_handle hProc
-            if gotCode = 0 then -1
-            else winReadU32LE codeBuf 0
-
-let spawnExecWin (file: string) (args: string array) : int =
-    let cmdBuf : int array = Array.zeroCreate 8192
-    let cmdPos : int array = Array.zeroCreate 1
-    appendWinArg cmdBuf cmdPos file true
-    let mutable ai = 1
-    while ai < args.Length do
-        bufEmitOctet cmdBuf cmdPos 32
-        appendWinArg cmdBuf cmdPos args.[ai] false
-        ai <- ai + 1
-    let exactLen = cmdPos.[0] + 1
-    let exactCmd : int array = Array.zeroCreate exactLen
-    Array.blit cmdBuf 0 exactCmd 0 cmdPos.[0]
-    exactCmd.[cmdPos.[0]] <- 0
-    let si : int array = Array.zeroCreate 104
-    winWriteU32LE si 0 104
-    let pi : int array = Array.zeroCreate 24
-    let ok = w_create_process 0 exactCmd 0 0 0 0 0 0 si pi
-    if ok = 0 then -1
-    else
-        let hProc = winReadU64LE pi 0
-        let hThread = winReadU64LE pi 8
-        let _ = w_close_handle hThread
-        hProc
-
-let pollExecWin (hProc: int) (timeoutMs: int) (exitCodeOut: int array) : bool =
-    require (exitCodeOut.Length >= 1)
-    let w = w_wait_for_single_object hProc timeoutMs
-    if w = 0 then
-        let codeBuf : int array = Array.zeroCreate 4
-        let gotCode = w_get_exit_code_process hProc codeBuf
-        let _ = w_close_handle hProc
-        exitCodeOut.[0] <- if gotCode = 0 then -1 else winReadU32LE codeBuf 0
-        true
-    else false
-
-let spawnExecAsync (file: string) (args: string array) : int =
-    if isWindowsHost () then
-        spawnExecWin file args
-    else
-        let pid = c_fork ()
-        if pid < 0 then -1
-        elif pid = 0 then
-            let argc = args.Length
-            let argvPtrs : int array = Array.zeroCreate (argc + 1)
-            let mutable i = 0
-            while i < argc do
-                argvPtrs.[i] <- c_strdup args.[i]
-                i <- i + 1
-            argvPtrs.[argc] <- 0
-            let _ = c_execvp file argvPtrs
-            c_exit 127
-            -1
-        else pid
-
-let waitExecAsync (hOrPid: int) : int =
-    if isWindowsHost () then
-        let outCode : int array = Array.zeroCreate 1
-        let _ = pollExecWin hOrPid 0xFFFFFFFF outCode
-        outCode.[0]
-    else
-        let stBuf : int array = Array.zeroCreate 4
-        let wr = c_waitpid hOrPid stBuf 0
-        if wr < 0 then -1
-        else
-            let wstatus = (stBuf.[0] &&& 255) ||| ((stBuf.[1] &&& 255) <<< 8)
-            if (wstatus &&& 127) = 0 then (wstatus >>> 8) &&& 255
-            else 128 + (wstatus &&& 127)
-
-let runExec (file: string) (args: string array) (stdinFile: string) (stdoutFile: string) (quietStderr: bool) : int =
-    if isWindowsHost () then
-        runExecWin file args stdinFile stdoutFile quietStderr
-    else
-        let pid = c_fork ()
-        if pid < 0 then -1
-        elif pid = 0 then
-            if stdinFile.Length > 0 then
-                let inFd = c_open stdinFile (int PosixOpenFlag.RdOnly) 0
-                if inFd < 0 then c_exit 126
-                let _ = c_dup2 inFd 0
-                let _ = c_close inFd
-                ()
-            if stdoutFile.Length > 0 then
-                let outFd = c_open stdoutFile (int PosixOpenFlag.WrOnlyCreatTrunc) 420
-                if outFd < 0 then c_exit 126
-                let _ = c_dup2 outFd 1
-                let _ = c_close outFd
-                ()
-            if quietStderr then
-                let devNull = c_open "/dev/null" 1 0
-                if devNull >= 0 then
-                    let _ = c_dup2 devNull 2
-                    let _ = c_close devNull
-                    ()
-            let argc = args.Length
-            let argvPtrs : int array = Array.zeroCreate (argc + 1)
-            let mutable i = 0
-            while i < argc do
-                argvPtrs.[i] <- c_strdup args.[i]
-                i <- i + 1
-            argvPtrs.[argc] <- 0
-            let _ = c_execvp file argvPtrs
-            c_exit 127
-            127
-        else
-            let stBuf : int array = Array.zeroCreate 4
-            let wr = c_waitpid pid stBuf 0
-            if wr < 0 then -1
-            else
-                let wstatus = (stBuf.[0] &&& 255) ||| ((stBuf.[1] &&& 255) <<< 8)
-                if (wstatus &&& 127) = 0 then (wstatus >>> 8) &&& 255
-                else 128 + (wstatus &&& 127)
-
-let readEnvHome () : string =
-    let fd = c_open "/proc/self/environ" (int PosixOpenFlag.RdOnly) 0
-    if fd < 0 then ""
-    else
-        let buf : int array = Array.zeroCreate 32768
-        let chunk : int array = Array.zeroCreate 4096
-        let mutable total = 0
-        let mutable keep = true
-        while keep && total < 28672 do
-            let n = c_read fd chunk 4096
-            if n <= 0 then keep <- false
-            else
-                Array.blit chunk 0 buf total n
-                total <- total + n
-        let _ = c_close fd
-        let mutable i = 0
-        let mutable res = ""
-        let mutable found = false
-        while i < total && not found do
-            let es = i
-            while i < total && buf.[i] <> 0 do i <- i + 1
-            let el = i - es
-            if el > 5 && bytesEqLit buf es 5 "HOME=" then
-                res <- sliceStr buf (es + 5) (el - 5)
-                found <- true
-            if i < total then i <- i + 1
-        res
 
 let findLinuxLlvmSo () : string =
     if c_access "/usr/lib/llvm-22/lib/libLLVM.so" 4 = 0 then "/usr/lib/llvm-22/lib/libLLVM.so"
@@ -2420,7 +1833,7 @@ let warmDepFnProofCaches (inPath: string) (cacheDirOverride: string) (compilerHa
         let srcPaths : string array = Array.zeroCreate 2048
         let meta : int array = Array.zeroCreate 4
         let dSt : int array = Array.zeroCreate 64
-        collectFidprojDag inPath visPaths visState srcPaths meta dSt
+        collectCliFidprojDag inPath visPaths visState srcPaths meta dSt
         let projCnt = if meta.[0] > 256 then 256 else meta.[0]
         let mutable totalAdded = 0
         let mutable pi = 1 // skip index 0 (the root project itself)

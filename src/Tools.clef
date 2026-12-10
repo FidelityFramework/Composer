@@ -7,7 +7,8 @@ open ClefCompiler.PhgStore
 open ClefCompiler.PhgBuilder
 open ClefCompiler.ContractChecker
 open ClefCompiler.Analysis
-open ClefCompiler.Platform
+open Composer.Hosting.HostPlatform
+open Composer.Hosting.FidprojLoader
 open ClefCompiler.Pipeline
 open ClefCompiler.Workspace
 
@@ -589,7 +590,7 @@ let cmdNew (argv: string array) (startIdx: int) : int =
         Console.ewriteln "usage: clef new [--lib|--bin] <name>"
         2
     else
-        let normDir = wsStripTrailingSep (normalizePath rawTarget)
+        let normDir = hostStripTrailingSep (normalizePath rawTarget)
         let pkgName = basenameOfPath normDir
         if pkgName.Length = 0 || pkgName = "." || pkgName = ".." then
             Console.ewriteln "clef new: invalid package name"
@@ -621,7 +622,7 @@ let cmdInit (argv: string array) (startIdx: int) : int =
     let pkgName =
         if nameOverride.Length > 0 then nameOverride
         elif dirArg <> "." then
-            let bn = basenameOfPath (wsStripTrailingSep (normalizePath dirArg))
+            let bn = basenameOfPath (hostStripTrailingSep (normalizePath dirArg))
             if bn.Length > 0 && bn <> "." && bn <> ".." then bn
             elif isLib then "Lib" else "App"
         elif isLib then "Lib"
@@ -666,7 +667,7 @@ let cmdCache (argv: string array) (startIdx: int) : int =
         let mutable totalRemoved = 0
         let target = wsResolveCliTarget effPath
         if target.Length > 0 && wsIsWorkspaceManifest target then
-            let wsDir = wsDirOfFile target
+            let wsDir = hostDirOfFile target
             let wsCache = if wsDir = "." then ".clef/cache/v1" else joinNormPath wsDir ".clef/cache/v1"
             totalRemoved <- totalRemoved + wsCleanSingleCacheDir wsCache
             let members : string array = Array.zeroCreate WS_MAX_MEMBERS
@@ -676,16 +677,16 @@ let cmdCache (argv: string array) (startIdx: int) : int =
             if wsLoadWorkspaceMembers target members testMembers mCounts st then
                 let mutable mi = 0
                 while mi < mCounts.[0] do
-                    let md = wsDirOfFile members.[mi]
+                    let md = hostDirOfFile members.[mi]
                     let mc = if md = "." then ".clef/cache/v1" else joinNormPath md ".clef/cache/v1"
                     totalRemoved <- totalRemoved + wsCleanSingleCacheDir mc
                     mi <- mi + 1
         else
             let baseDir =
                 if strEndsWith effPath ".fidproj" || basenameOfPath effPath = "clef.workspace.toml" then
-                    wsDirOfFile effPath
+                    hostDirOfFile effPath
                 elif effPath = "." then "."
-                else wsStripTrailingSep (normalizePath effPath)
+                else hostStripTrailingSep (normalizePath effPath)
             let c1 = if baseDir = "." then ".clef/cache/v1" else joinNormPath baseDir ".clef/cache/v1"
             totalRemoved <- totalRemoved + wsCleanSingleCacheDir c1
             let srcCache = if baseDir = "." then "src/.clef/cache/v1" else joinNormPath baseDir "src/.clef/cache/v1"
