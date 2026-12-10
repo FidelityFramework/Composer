@@ -1,6 +1,6 @@
 module Composer.ClefPakCli
 
-open Clef.Arena.Core
+open Clef.Arena.SyntaxKinds
 open Clef.Compiler.Service.Dossier
 open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader

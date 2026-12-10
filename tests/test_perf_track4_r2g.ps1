@@ -164,10 +164,10 @@ let main () : int =
     # memoVal = (21+31+41+51) = 144; computeA 2 = 41; extra = 200 => 385
     Assert-True ($rc3 -eq 0 -and $run3 -eq "385") "T4-04: Editing ModA.clef invalidates ModA CGU & linked exe outputs 385 (rc=$rc3, got '$run3')"
 
-    # T4-05: Per-file relative lexRange token cache in Lexer.clef & CLI cache dir
-    Write-Host "`n[T4-05] lexRange relative token cache in Lexer.clef and CLI"
-    $lexSrc = [System.IO.File]::ReadAllText("C:\wk\ClefWorkspace\clef\src\Clef.Arena\Lexer.clef")
-    Assert-True ($lexSrc.Contains("let lexRange ")) "T4-05a: Lexer.clef defines lexRange for per-file relative tokenization"
+    # T4-05: Per-file relative lexRange token cache in Utf8Lexer.clef & CLI cache dir
+    Write-Host "`n[T4-05] lexRange relative token cache in Utf8Lexer.clef and CLI"
+    $lexSrc = [System.IO.File]::ReadAllText("C:\wk\ClefWorkspace\clef\src\Clef.Arena\Utf8Lexer.clef")
+    Assert-True ($lexSrc.Contains("let lexRange ")) "T4-05a: Utf8Lexer.clef defines lexRange for per-file relative tokenization"
     $tokCacheFiles = @(Get-ChildItem -Path $cacheDir -Filter "tok_*.tok" -ErrorAction SilentlyContinue)
     Assert-True ($tokCacheFiles.Count -ge 4) "T4-05b: Multi-file compile populated >=4 per-file relative token cache entries (found $($tokCacheFiles.Count))"
 

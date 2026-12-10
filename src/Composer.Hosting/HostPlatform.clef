@@ -1,5 +1,5 @@
 module Composer.Hosting.HostPlatform
-open Clef.Arena.Core
+open Clef.Arena.SyntaxKinds
 
 // =========================================================================
 // 1. Zone B Host POSIX / Win32 Farscape Externs & Flat File I/O

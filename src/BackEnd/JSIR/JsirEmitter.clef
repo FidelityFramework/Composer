@@ -1,6 +1,10 @@
 module Composer.BackEnd.JSIR
-open Fidelity.PHG.PhgIrContract
-open Fidelity.PHG.PhgStore
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
 open Alex.MlirEmitter
 
 // =========================================================================
@@ -23,8 +27,8 @@ prove jsir_interior_skips_erased_and_unreachable =
         && (((int FnFlag.Extern) ||| (int FnFlag.Lambda) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable)) &&& (int FnFlag.GradeZero)) = 0
     )
 
-// Phase 4 JSIR async, export default, host class & bridge flags (mirrored with Clef.Arena/Core.clef)
-// JSIR function-flag bits are canonical in `PhgIrContract.FnFlag` (JsAsync, JsExportDefault, JsHostClass, JsBridge).
+// Phase 4 JSIR async, export default, host class & bridge flags (mirrored with Clef.Arena/SyntaxKinds.clef)
+// JSIR function-flag bits are canonical in `PhgTypes.FnFlag` (JsAsync, JsExportDefault, JsHostClass, JsBridge).
 
 
 prove jsir_phase4_flags_disjoint =

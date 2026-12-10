@@ -1,9 +1,14 @@
 module Composer.Main
-open Fidelity.PHG.PhgIrContract
-open Fidelity.PHG.PhgStore
-open Clef.Arena.Core
-open Clef.Arena.Lexer
-open Clef.Arena.Parser
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Fidelity.PHG.PhgScopeDelta
+open Clef.Arena.SyntaxKinds
+open Clef.Arena.Utf8Lexer
+open Clef.Arena.ClefParser
 open Clef.Compiler.Service.TypeChecker
 open Clef.Compiler.Service.PhgBuilder
 open Clef.Compiler.Service.ContractChecker
@@ -354,10 +359,26 @@ let compileAndLinkMultiFileCgus
     (noCache: bool) (cacheDir: string) (compilerHash: int) (tKey: int) (outPath: string)
     (showTimings: bool) (tStart: int) (tLoad: int) (tPreLex: int) (tLex: int) (tParse: int) (tCheck: int) (tPhg: int) (tCacheLoad: int) (tContracts: int) (tNtu: int) : int =
     require (fileCnt > 1 && fileCnt <= 2048 && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length)
+    let maxCgus = fileCnt + 33
     let fnCntNow = st.[(stSlotIdx StateSlot.FnCnt)]
-    let fnCgu : int array = Array.zeroCreate (if fnCntNow > 0 then fnCntNow else 1)
-    assignFnCgus tok ast ex sym st fileSpans fileCnt fnCgu
-    let maxCgus = fileCnt + 1
+    let fnCap = if fnCntNow > 0 then fnCntNow else 1
+    let fnCgu : int array = Array.zeroCreate fnCap
+    let cguOwnedCnt : int array = Array.zeroCreate maxCgus
+    let cguHead : int array = Array.zeroCreate maxCgus
+    let cguNext : int array = Array.zeroCreate fnCap
+    let externFns : int array = Array.zeroCreate fnCap
+    let externCntOut : int array = Array.zeroCreate 2
+    assignFnCgus tok ast ex sym st fileSpans fileCnt fnCgu cguOwnedCnt cguHead cguNext externFns externCntOut
+    let externCnt = if externCntOut.[0] >= 0 then externCntOut.[0] else 0
+    let rtCgu = if externCntOut.[1] >= 0 && externCntOut.[1] < maxCgus then externCntOut.[1] else fileCnt
+    let strCntNow = st.[(stSlotIdx StateSlot.StrCnt)]
+    let mpCntRaw = sym.Raw.[(symSlot SymRegion.MatchPlanCnt)]
+    let mpCapNow = if mpCntRaw > 0 && mpCntRaw <= SYM_MATCH_PLAN_CAP then mpCntRaw elif mpCntRaw > SYM_MATCH_PLAN_CAP then SYM_MATCH_PLAN_CAP else 1
+    let sigCntNow = st.[(stSlotIdx StateSlot.FnSigCnt)]
+    let usedStr : int array = Array.zeroCreate (if strCntNow > 0 then strCntNow else 1)
+    let usedLut : int array = Array.zeroCreate mpCapNow
+    let usedFn : int array = Array.zeroCreate fnCap
+    let usedSig : int array = Array.zeroCreate (if sigCntNow > 0 then sigCntNow else 1)
     let objPaths : string array = Array.zeroCreate maxCgus
     let tmpObjFlags : int array = Array.zeroCreate maxCgus
     let jobMlirPaths : string array = Array.zeroCreate maxCgus
@@ -372,19 +393,23 @@ let compileAndLinkMultiFileCgus
     let mutable emitMs = 0
     let mutable cguRc = 0
     let mutable cguIdx = 0
-    while cguIdx <= fileCnt && cguRc = 0 do
-        invariant (0 <= cguIdx && cguIdx <= fileCnt + 1 && 0 <= objCnt && objCnt <= cguIdx && 0 <= dirtyCnt && dirtyCnt <= cguIdx)
-        decreases (fileCnt + 1 - cguIdx)
-        let tEm0 = if showTimings then nowMs () else 0
-        let emitted = emitFileCgu cguIdx fileCnt fnCgu src tok ast ex stk sym strBuf st phgNodes out
-        if showTimings then emitMs <- emitMs + (nowMs () - tEm0)
+    while cguIdx <= rtCgu && cguRc = 0 do
+        invariant (0 <= cguIdx && cguIdx <= rtCgu + 1 && 0 <= objCnt && objCnt <= cguIdx && 0 <= dirtyCnt && dirtyCnt <= cguIdx)
+        decreases (rtCgu + 1 - cguIdx)
+        let emitted =
+            if cguIdx < rtCgu && cguOwnedCnt.[cguIdx] = 0 then 0
+            else
+                let tEm0 = if showTimings then nowMs () else 0
+                let res = emitFileCgu cguIdx rtCgu fnCgu cguOwnedCnt cguHead cguNext externFns externCnt usedStr usedLut usedFn usedSig src tok ast ex stk sym strBuf st phgNodes out
+                if showTimings then emitMs <- emitMs + (nowMs () - tEm0)
+                res
         if emitted > 0 then
             let rawMlirLen = st.[(stSlotIdx StateSlot.OutLen)]
             let mlirLen =
                 if rawMlirLen < 0 then 0
                 elif rawMlirLen <= out.Length then rawMlirLen
                 else out.Length
-            let isRtCgu = cguIdx = fileCnt
+            let isRtCgu = cguIdx = rtCgu
             let tmpPrefix = getTempPrefix (String.concat2 "clef_cgu_" (Format.int cguIdx))
             let objPath =
                 if not noCache then

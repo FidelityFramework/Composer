@@ -1,6 +1,6 @@
 module Composer.Hosting.FidprojLoader
-open Fidelity.PHG.PhgIrContract
-open Clef.Arena.Core
+open Fidelity.PHG.PhgTypes
+open Clef.Arena.SyntaxKinds
 open Composer.Hosting.HostPlatform
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Toml

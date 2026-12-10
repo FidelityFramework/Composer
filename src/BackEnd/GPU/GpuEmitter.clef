@@ -1,6 +1,7 @@
 module Composer.BackEnd.GPU
-open Fidelity.PHG.PhgIrContract
-open Fidelity.PHG.PhgStore
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
 
 // =========================================================================
 // GPU Target-Committing MLIR Backend (`gpu.module`, `gpu.func`, `gpu.launch_func`)
