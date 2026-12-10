@@ -1,1 +1,4 @@
 *.clef linguist-language=F# linguist-detectable=false
+*.sh text eol=lf
+*.mlir.gz binary
+

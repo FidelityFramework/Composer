@@ -27,8 +27,13 @@ bld/
 project.lock.json
 project.fragment.lock.json
 Directory.Build.local.props
-artifacts/
 .artifacts/
+artifacts/*
+!artifacts/clef.mlir.gz
+!artifacts/clef.mlir.sha256
+!artifacts/compile-mlir.ps1
+!artifacts/compile-mlir.sh
+!artifacts/README.md
 
 # ASP.NET Scaffolding
 ScaffoldingReadMe.txt
