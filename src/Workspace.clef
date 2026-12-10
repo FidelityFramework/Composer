@@ -20,229 +20,13 @@ open ClefPak.Core.Admission
 let [<Literal>] WS_MAX_MEMBERS = 256
 let [<Literal>] WS_MAX_PACKAGES = 256
 let [<Literal>] WS_MAX_SOURCES = 2048
-let [<Literal>] SHA256_MASK32 = 4294967295
 
 // Compile-time layout invariants (0 runtime cost)
 prove ws_layout_sound =
-    ensure (WS_MAX_MEMBERS = 256 && WS_MAX_PACKAGES = 256 && WS_MAX_SOURCES = 2048 && SHA256_MASK32 = 4294967295)
+    ensure (WS_MAX_MEMBERS = 256 && WS_MAX_PACKAGES = 256 && WS_MAX_SOURCES = 2048)
 
 // =========================================================================
-// 1. Pure-Clef FIPS 180-4 SHA-256 (Streaming, Zero External Tools)
-// =========================================================================
-
-let shaRotr32 (x: int) (n: int) : int =
-    require (n >= 1 && n <= 31)
-    let u = x &&& 0xFFFFFFFF
-    ((Bits.shrUnsigned u n) ||| (u <<< (32 - n))) &&& 0xFFFFFFFF
-
-let shaShr32 (x: int) (n: int) : int =
-    require (n >= 0 && n <= 31)
-    Bits.shrUnsigned (x &&& 0xFFFFFFFF) n
-
-let shaFillK (k: int array) : unit =
-    require (k.Length >= 64)
-    k.[0] <- 0x428a2f98; k.[1] <- 0x71374491; k.[2] <- 0xb5c0fbcf; k.[3] <- 0xe9b5dba5
-    k.[4] <- 0x3956c25b; k.[5] <- 0x59f111f1; k.[6] <- 0x923f82a4; k.[7] <- 0xab1c5ed5
-    k.[8] <- 0xd807aa98; k.[9] <- 0x12835b01; k.[10] <- 0x243185be; k.[11] <- 0x550c7dc3
-    k.[12] <- 0x72be5d74; k.[13] <- 0x80deb1fe; k.[14] <- 0x9bdc06a7; k.[15] <- 0xc19bf174
-    k.[16] <- 0xe49b69c1; k.[17] <- 0xefbe4786; k.[18] <- 0x0fc19dc6; k.[19] <- 0x240ca1cc
-    k.[20] <- 0x2de92c6f; k.[21] <- 0x4a7484aa; k.[22] <- 0x5cb0a9dc; k.[23] <- 0x76f988da
-    k.[24] <- 0x983e5152; k.[25] <- 0xa831c66d; k.[26] <- 0xb00327c8; k.[27] <- 0xbf597fc7
-    k.[28] <- 0xc6e00bf3; k.[29] <- 0xd5a79147; k.[30] <- 0x06ca6351; k.[31] <- 0x14292967
-    k.[32] <- 0x27b70a85; k.[33] <- 0x2e1b2138; k.[34] <- 0x4d2c6dfc; k.[35] <- 0x53380d13
-    k.[36] <- 0x650a7354; k.[37] <- 0x766a0abb; k.[38] <- 0x81c2c92e; k.[39] <- 0x92722c85
-    k.[40] <- 0xa2bfe8a1; k.[41] <- 0xa81a664b; k.[42] <- 0xc24b8b70; k.[43] <- 0xc76c51a3
-    k.[44] <- 0xd192e819; k.[45] <- 0xd6990624; k.[46] <- 0xf40e3585; k.[47] <- 0x106aa070
-    k.[48] <- 0x19a4c116; k.[49] <- 0x1e376c08; k.[50] <- 0x2748774c; k.[51] <- 0x34b0bcb5
-    k.[52] <- 0x391c0cb3; k.[53] <- 0x4ed8aa4a; k.[54] <- 0x5b9cca4f; k.[55] <- 0x682e6ff3
-    k.[56] <- 0x748f82ee; k.[57] <- 0x78a5636f; k.[58] <- 0x84c87814; k.[59] <- 0x8cc70208
-    k.[60] <- 0x90befffa; k.[61] <- 0xa4506ceb; k.[62] <- 0xbef9a3f7; k.[63] <- 0xc67178f2
-
-let shaCompressBlock (ctx: int array) (block: int array) (off: int) (kTbl: int array) (w: int array) : unit =
-    require (ctx.Length >= 80 && kTbl.Length >= 64 && w.Length >= 64 && off >= 0 && off + 64 <= block.Length)
-    let mutable t = 0
-    while t < 16 do
-        invariant (0 <= t && t <= 16)
-        decreases (16 - t)
-        let bo = off + t * 4
-        let b0 = block.[bo] &&& 255
-        let b1 = block.[bo + 1] &&& 255
-        let b2 = block.[bo + 2] &&& 255
-        let b3 = block.[bo + 3] &&& 255
-        w.[t] <- ((b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3) &&& 0xFFFFFFFF
-        t <- t + 1
-    while t < 64 do
-        invariant (16 <= t && t <= 64)
-        decreases (64 - t)
-        let w15 = w.[t - 15]
-        let w2 = w.[t - 2]
-        let s0 = (shaRotr32 w15 7) ^^^ (shaRotr32 w15 18) ^^^ (shaShr32 w15 3)
-        let s1 = (shaRotr32 w2 17) ^^^ (shaRotr32 w2 19) ^^^ (shaShr32 w2 10)
-        let sum0 = ((w.[t - 16] &&& 0xFFFFFFFF) + (s0 &&& 0xFFFFFFFF)) &&& 0xFFFFFFFF
-        let sum1 = ((w.[t - 7] &&& 0xFFFFFFFF) + (s1 &&& 0xFFFFFFFF)) &&& 0xFFFFFFFF
-        w.[t] <- (sum0 + sum1) &&& 0xFFFFFFFF
-        t <- t + 1
-    let mutable a = ctx.[0] &&& 0xFFFFFFFF
-    let mutable b = ctx.[1] &&& 0xFFFFFFFF
-    let mutable c = ctx.[2] &&& 0xFFFFFFFF
-    let mutable d = ctx.[3] &&& 0xFFFFFFFF
-    let mutable e = ctx.[4] &&& 0xFFFFFFFF
-    let mutable f = ctx.[5] &&& 0xFFFFFFFF
-    let mutable g = ctx.[6] &&& 0xFFFFFFFF
-    let mutable h = ctx.[7] &&& 0xFFFFFFFF
-    t <- 0
-    while t < 64 do
-        invariant (0 <= t && t <= 64)
-        decreases (64 - t)
-        let s1 = (shaRotr32 e 6) ^^^ (shaRotr32 e 11) ^^^ (shaRotr32 e 25)
-        let ch = (e &&& f) ^^^ (((~~~e) &&& 0xFFFFFFFF) &&& g)
-        let t1a = ((h &&& 0xFFFFFFFF) + (s1 &&& 0xFFFFFFFF)) &&& 0xFFFFFFFF
-        let t1b = ((ch &&& 0xFFFFFFFF) + (kTbl.[t] &&& 0xFFFFFFFF)) &&& 0xFFFFFFFF
-        let t1c = (t1a + t1b) &&& 0xFFFFFFFF
-        let temp1 = (t1c + (w.[t] &&& 0xFFFFFFFF)) &&& 0xFFFFFFFF
-        let s0 = (shaRotr32 a 2) ^^^ (shaRotr32 a 13) ^^^ (shaRotr32 a 22)
-        let maj = (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
-        let temp2 = ((s0 &&& 0xFFFFFFFF) + (maj &&& 0xFFFFFFFF)) &&& 0xFFFFFFFF
-        h <- g
-        g <- f
-        f <- e
-        e <- ((d &&& 0xFFFFFFFF) + temp1) &&& 0xFFFFFFFF
-        d <- c
-        c <- b
-        b <- a
-        a <- (temp1 + temp2) &&& 0xFFFFFFFF
-        t <- t + 1
-    ctx.[0] <- ((ctx.[0] &&& 0xFFFFFFFF) + a) &&& 0xFFFFFFFF
-    ctx.[1] <- ((ctx.[1] &&& 0xFFFFFFFF) + b) &&& 0xFFFFFFFF
-    ctx.[2] <- ((ctx.[2] &&& 0xFFFFFFFF) + c) &&& 0xFFFFFFFF
-    ctx.[3] <- ((ctx.[3] &&& 0xFFFFFFFF) + d) &&& 0xFFFFFFFF
-    ctx.[4] <- ((ctx.[4] &&& 0xFFFFFFFF) + e) &&& 0xFFFFFFFF
-    ctx.[5] <- ((ctx.[5] &&& 0xFFFFFFFF) + f) &&& 0xFFFFFFFF
-    ctx.[6] <- ((ctx.[6] &&& 0xFFFFFFFF) + g) &&& 0xFFFFFFFF
-    ctx.[7] <- ((ctx.[7] &&& 0xFFFFFFFF) + h) &&& 0xFFFFFFFF
-
-let wsSha256Init (ctx: int array) (kTbl: int array) : unit =
-    require (ctx.Length >= 80 && kTbl.Length >= 64)
-    ctx.[0] <- 0x6a09e667
-    ctx.[1] <- 0xbb67ae85
-    ctx.[2] <- 0x3c6ef372
-    ctx.[3] <- 0xa54ff53a
-    ctx.[4] <- 0x510e527f
-    ctx.[5] <- 0x9b05688c
-    ctx.[6] <- 0x1f83d9ab
-    ctx.[7] <- 0x5be0cd19
-    ctx.[8] <- 0
-    ctx.[9] <- 0
-    shaFillK kTbl
-
-let wsSha256Update (ctx: int array) (kTbl: int array) (w: int array) (data: int array) (off: int) (len: int) : unit =
-    require (ctx.Length >= 80 && kTbl.Length >= 64 && w.Length >= 64 && off >= 0 && len >= 0 && off + len <= data.Length)
-    let b0 = ctx.[9]
-    let mutable blen = 0
-    if b0 >= 0 && b0 <= 63 then blen <- b0
-    ctx.[8] <- ctx.[8] + len
-    let mutable i = 0
-    // Phase 1: finish any partial buffered block
-    if blen > 0 then
-        while i < len && blen < 64 do
-            invariant (0 <= i && i <= len && 0 <= blen && blen <= 64)
-            decreases (len - i)
-            ctx.[10 + blen] <- data.[off + i] &&& 255
-            blen <- blen + 1
-            i <- i + 1
-        if blen = 64 then
-            shaCompressBlock ctx ctx 10 kTbl w
-            blen <- 0
-    // Phase 2: hot zero-copy 64-byte full-block loop (only when blen = 0)
-    if blen = 0 && i >= 0 && i <= len then
-        while i + 64 <= len do
-            invariant (0 <= i && i <= len)
-            decreases (len - i)
-            if off + i >= 0 && off + i + 64 <= data.Length then
-                shaCompressBlock ctx data (off + i) kTbl w
-            i <- i + 64
-        // Phase 3: buffer trailing < 64 bytes
-        while i < len && blen < 63 do
-            invariant (0 <= i && i <= len && 0 <= blen && blen <= 63)
-            decreases (len - i)
-            ctx.[10 + blen] <- data.[off + i] &&& 255
-            blen <- blen + 1
-            i <- i + 1
-    ctx.[9] <- blen
-
-let wsSha256UpdateStr (ctx: int array) (kTbl: int array) (w: int array) (s: string) : unit =
-    require (ctx.Length >= 80 && kTbl.Length >= 64 && w.Length >= 64)
-    let bs = String.toBytes s
-    if bs.Length > 0 then
-        wsSha256Update ctx kTbl w bs 0 bs.Length
-
-let wsHexNibble (v: int) : int =
-    let d = v &&& 15
-    if d < 10 then 48 + d else 87 + d
-
-let wsSha256FinalHex (ctx: int array) (kTbl: int array) (w: int array) : string =
-    require (ctx.Length >= 80 && kTbl.Length >= 64 && w.Length >= 64)
-    let totalBits = ctx.[8] * 8
-    let mutable blen = if ctx.[9] >= 0 && ctx.[9] <= 63 then ctx.[9] else 0
-    ctx.[10 + blen] <- 0x80
-    blen <- blen + 1
-    if blen > 56 then
-        while blen < 64 do
-            invariant (0 <= blen && blen <= 64)
-            decreases (64 - blen)
-            ctx.[10 + blen] <- 0
-            blen <- blen + 1
-        shaCompressBlock ctx ctx 10 kTbl w
-        blen <- 0
-    if blen >= 0 && blen <= 56 then
-        while blen < 56 do
-            invariant (0 <= blen && blen <= 56)
-            decreases (56 - blen)
-            ctx.[10 + blen] <- 0
-            blen <- blen + 1
-    ctx.[66] <- (Bits.shrUnsigned totalBits 56) &&& 255
-    ctx.[67] <- (Bits.shrUnsigned totalBits 48) &&& 255
-    ctx.[68] <- (Bits.shrUnsigned totalBits 40) &&& 255
-    ctx.[69] <- (Bits.shrUnsigned totalBits 32) &&& 255
-    ctx.[70] <- (Bits.shrUnsigned totalBits 24) &&& 255
-    ctx.[71] <- (Bits.shrUnsigned totalBits 16) &&& 255
-    ctx.[72] <- (Bits.shrUnsigned totalBits 8) &&& 255
-    ctx.[73] <- totalBits &&& 255
-    shaCompressBlock ctx ctx 10 kTbl w
-    let out : int array = Array.zeroCreate 64
-    let mutable hi = 0
-    while hi < 8 do
-        invariant (0 <= hi && hi <= 8)
-        decreases (8 - hi)
-        let word = ctx.[hi] &&& 0xFFFFFFFF
-        let o = hi * 8
-        out.[o] <- wsHexNibble (Bits.shrUnsigned word 28)
-        out.[o + 1] <- wsHexNibble (Bits.shrUnsigned word 24)
-        out.[o + 2] <- wsHexNibble (Bits.shrUnsigned word 20)
-        out.[o + 3] <- wsHexNibble (Bits.shrUnsigned word 16)
-        out.[o + 4] <- wsHexNibble (Bits.shrUnsigned word 12)
-        out.[o + 5] <- wsHexNibble (Bits.shrUnsigned word 8)
-        out.[o + 6] <- wsHexNibble (Bits.shrUnsigned word 4)
-        out.[o + 7] <- wsHexNibble word
-        hi <- hi + 1
-    bufToString out 64
-
-let wsSha256Hex (data: int array) (len: int) : string =
-    let safeLen = if len < 0 then 0 elif len <= data.Length then len else data.Length
-    let ctx : int array = Array.zeroCreate 80
-    let kTbl : int array = Array.zeroCreate 64
-    let w : int array = Array.zeroCreate 64
-    wsSha256Init ctx kTbl
-    if safeLen > 0 then
-        wsSha256Update ctx kTbl w data 0 safeLen
-    wsSha256FinalHex ctx kTbl w
-
-let wsSha256StrHex (s: string) : string =
-    let bs = String.toBytes s
-    wsSha256Hex bs bs.Length
-
-// =========================================================================
-// 2. Cross-Platform Path, Filesystem & Sorting Helpers
+// 1. Cross-Platform Path, Filesystem & Sorting Helpers
 // =========================================================================
 
 let wsFileExists (path: string) : bool =
@@ -706,13 +490,13 @@ let wsSha256PackageTree (projPath: string) : string =
             let ctx : int array = Array.zeroCreate 80
             let kTbl : int array = Array.zeroCreate 64
             let w : int array = Array.zeroCreate 64
-            wsSha256Init ctx kTbl
-            wsSha256UpdateStr ctx kTbl w "clef-pkg-v1\nfidproj:"
-            wsSha256UpdateStr ctx kTbl w (basenameOfPath normProj)
-            wsSha256UpdateStr ctx kTbl w "\n"
+            cpakSha256Init ctx kTbl
+            cpakSha256UpdateStr ctx kTbl w "clef-pkg-v1\nfidproj:"
+            cpakSha256UpdateStr ctx kTbl w (basenameOfPath normProj)
+            cpakSha256UpdateStr ctx kTbl w "\n"
             if projLen <= projBytes.Length then
-                wsSha256Update ctx kTbl w projBytes 0 projLen
-            wsSha256UpdateStr ctx kTbl w "\n"
+                cpakSha256Update ctx kTbl w projBytes 0 projLen
+            cpakSha256UpdateStr ctx kTbl w "\n"
             let mutable ok = true
             let mutable i = 0
             while i < relCnt && ok do
@@ -723,16 +507,16 @@ let wsSha256PackageTree (projPath: string) : string =
                     ok <- false
                 else
                     let flen = fSt.[(stSlotIdx StateSlot.SrcLen)]
-                    wsSha256UpdateStr ctx kTbl w "src:"
-                    wsSha256UpdateStr ctx kTbl w rels.[i]
-                    wsSha256UpdateStr ctx kTbl w ":"
-                    wsSha256UpdateStr ctx kTbl w (Format.int flen)
-                    wsSha256UpdateStr ctx kTbl w "\n"
+                    cpakSha256UpdateStr ctx kTbl w "src:"
+                    cpakSha256UpdateStr ctx kTbl w rels.[i]
+                    cpakSha256UpdateStr ctx kTbl w ":"
+                    cpakSha256UpdateStr ctx kTbl w (Format.int flen)
+                    cpakSha256UpdateStr ctx kTbl w "\n"
                     if flen > 0 && flen <= fBytes.Length then
-                        wsSha256Update ctx kTbl w fBytes 0 flen
-                    wsSha256UpdateStr ctx kTbl w "\n"
+                        cpakSha256Update ctx kTbl w fBytes 0 flen
+                    cpakSha256UpdateStr ctx kTbl w "\n"
                 i <- i + 1
-            if ok then wsSha256FinalHex ctx kTbl w else ""
+            if ok then cpakSha256FinalHex ctx kTbl w else ""
 
 // =========================================================================
 // 4. `[workspace]` Manifest Discovery, Member Loading & Topo-Sort
@@ -988,7 +772,7 @@ let wsAcquireRegistryDep (depName: string) (verReq: string) (regUrlRaw: string) 
     let regRoot = joinNormPath (wsGetPkgCacheRoot ()) "registry"
     ensureDirRecursive regRoot
     let keyStr = String.concat2 depName (String.concat2 "|" (String.concat2 verReq (String.concat2 "|" regUrl)))
-    let keySha = wsSha256StrHex keyStr
+    let keySha = cpakSha256Str keyStr
     let keyTag = if keySha.Length >= 12 then sliceStr (String.toBytes keySha) 0 12 else "000000000000"
     let pinMarker = joinNormPath regRoot (String.concat2 depName (String.concat2 "-" (String.concat2 keyTag ".pin")))
     // 1. Offline cache check: if pinMarker exists and points to a cached extracted package directory, reuse offline!
