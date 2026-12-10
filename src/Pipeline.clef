@@ -300,6 +300,23 @@ let bufContainsAsciiLit (buf: int array) (len: int) (pat: string) : bool =
         let lim = len - pLen
         let mutable i = 0
         let mutable found = false
+        while i + 3 <= lim && not found do
+            invariant (0 <= i && i <= lim + 1)
+            decreases (lim + 1 - i)
+            let mutable m = Simd.matchEq4 buf i c0
+            while m <> 0 && not found do
+                let lane = Bits.ctz m
+                m <- m &&& (m - 1)
+                let pos = i + lane
+                let mutable j = 1
+                let mutable ok = true
+                while j < pLen && ok do
+                    invariant (1 <= j && j <= pLen)
+                    decreases (pLen - j)
+                    if buf.[pos + j] <> int pat.[j] then ok <- false
+                    j <- j + 1
+                if ok then found <- true
+            i <- i + 4
         while i <= lim && not found do
             invariant (0 <= i && i <= lim + 1)
             decreases (lim + 1 - i)

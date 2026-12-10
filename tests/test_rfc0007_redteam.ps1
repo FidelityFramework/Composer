@@ -535,6 +535,22 @@ let bad () : OuterBP array =
     Array.zeroCreate 4
 '@ "CCS8530"
 
+# RT19: Settled SoA length-mismatch constructor MUST NOT circularly prove B.Length = A.Length
+Assert-NegDiag "RT19_Neg_SoaLengthMismatchRejected" @'
+module M
+[<Struct>]
+type LenPair = {
+    A : View<int>
+    B : View<int>
+} invariant (B.Length = A.Length && View.disjoint A B)
+
+let badLen () : LenPair =
+    let ar = Arena.create 256
+    let a : View<int> = Arena.alloc ar 8
+    let b : View<int> = Arena.alloc ar 4
+    { A = a; B = b }
+'@ "CCS848[23]"
+
 Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "Red-Team Summary: $passed passed, $failed failed"
 if ($failed -gt 0) { exit 1 } else { exit 0 }
