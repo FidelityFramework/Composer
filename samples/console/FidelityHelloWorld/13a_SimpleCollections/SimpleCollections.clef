@@ -1,19 +1,19 @@
 /// Sample 13a_SimpleCollections: Fixed-capacity Pure-NTU collections (map, filter, fold, lookup).
 module SimpleCollectionsSample
 
-let arraySum ([<ReadOnly>] xs: int array) : int =
+let arraySum (xs: inref<int array>) : int =
     let mutable acc = 0
     for i = 0 to xs.Length - 1 do
         acc <- acc + xs.[i]
     acc
 
-let arrayContains ([<ReadOnly>] xs: int array) (target: int) : bool =
+let arrayContains (xs: inref<int array>) (target: int) : bool =
     let mutable found = false
     for i = 0 to xs.Length - 1 do
         if xs.[i] = target then found <- true
     found
 
-let tryFindValue ([<ReadOnly>] keys: int array) ([<ReadOnly>] vals: int array) (k: int) : option<int> =
+let tryFindValue (keys: inref<int array>) (vals: inref<int array>) (k: int) : option<int> =
     let mutable idx = -1
     let mutable i = 0
     while i < keys.Length && idx < 0 do

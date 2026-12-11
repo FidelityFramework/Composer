@@ -110,7 +110,7 @@ type S8Enum =
     | Zero = 0
     | Max = 127
 
-[<Struct>] type S16Box = { V: int } invariant (-32768 <= V && V <= 32767)
+type S16Box : struct = { V: int } invariant (-32768 <= V && V <= 32767)
 
 [<EntryPoint>]
 let main () : int =
@@ -141,7 +141,7 @@ type U8Enum =
     | Mid = 128
     | Max = 255
 
-[<Struct>] type U16Box = { U: int } invariant (0 <= U && U <= 65535)
+type U16Box : struct = { U: int } invariant (0 <= U && U <= 65535)
 
 [<EntryPoint>]
 let main () : int =
@@ -162,9 +162,8 @@ let main () : int =
 # RT5-03: Array.blit, Array.copy, View.slice, View.toArray across i8/i16/i32 with odd vector tails & empty views!
 Expect-PassAndMlir "RT5_03_BlitCopySliceEmptyNarrow" @"
 module M
-[<Struct>] type ModId = { M: int } invariant (1 <= M && M <= 4095)
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type BP32 = { Flag: bool; Id: ModId; Id2: ModId }
+type ModId : struct = { M: int } invariant (1 <= M && M <= 4095)
+type BP32 : struct(layout = BitPacked) = { Flag: bool; Id: ModId; Id2: ModId }
 
 [<EntryPoint>]
 let main () : int =
@@ -201,9 +200,8 @@ let main () : int =
 Expect-PassAndMlir "RT5_04_MixedWidthArenaNonOverlapAndReset" @"
 module M
 type TokK = | Eof = 0 | Plus = 5 | Semi = 99
-[<Struct>] type ModId = { M: int } invariant (1 <= M && M <= 4095)
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type BP32 = { Flag: bool; Id: ModId }
+type ModId : struct = { M: int } invariant (1 <= M && M <= 4095)
+type BP32 : struct(layout = BitPacked) = { Flag: bool; Id: ModId }
 
 [<EntryPoint>]
 let main () : int =
@@ -236,9 +234,8 @@ let main () : int =
 # RT5-05: Narrow views/arrays boxed inside tuples, Option, and closures!
 Expect-PassAndMlir "RT5_05_BoxNarrowInTuplesOptionClosures" @"
 module M
-[<Struct>] type ModId = { M: int } invariant (1 <= M && M <= 4095)
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type BP32 = { Flag: bool; Id: ModId; Id2: ModId }
+type ModId : struct = { M: int } invariant (1 <= M && M <= 4095)
+type BP32 : struct(layout = BitPacked) = { Flag: bool; Id: ModId; Id2: ModId }
 
 let makePair (vm: View<ModId>) (vp: View<BP32>) : (View<ModId> * View<BP32>) = (vm, vp)
 
@@ -307,9 +304,8 @@ let main () : int =
 # RT5-08: Arena.allocInit across mixed narrow widths (bool i8, ModId i16, BP32 i32) + non-overlap!
 Expect-PassAndMlir "RT5_08_ArenaAllocInitMixedNarrow" @"
 module M
-[<Struct>] type ModId = { M: int } invariant (1 <= M && M <= 4095)
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type BP32 = { Flag: bool; Id: ModId; Id2: ModId }
+type ModId : struct = { M: int } invariant (1 <= M && M <= 4095)
+type BP32 : struct(layout = BitPacked) = { Flag: bool; Id: ModId; Id2: ModId }
 
 [<EntryPoint>]
 let main () : int =
@@ -329,7 +325,7 @@ let main () : int =
 # RT5-09: View.slice (non-zero base offset) + View.asReadOnly + Simd.matchEq16 (i16) & Simd.matchEq4 (i32)!
 Expect-PassAndMlir "RT5_09_SlicedNarrowSimdMatchEq16And4" @"
 module M
-[<Struct>] type ModId = { M: int } invariant (1 <= M && M <= 4095)
+type ModId : struct = { M: int } invariant (1 <= M && M <= 4095)
 
 let scan16 (v: ReadOnlyView<ModId>) (off: int) (needle: int) : int =
     require (off >= 0 && off + 16 <= v.Length)
@@ -364,9 +360,8 @@ let main () : int =
 # RT5-10: Array.zeroCreate vectorized ArrZero on narrow ZeroInhabited types (bool i8, ZMod i16, ZBP i32) with odd tails!
 Expect-PassAndMlir "RT5_10_ArrayZeroCreateNarrowVectorized" @"
 module M
-[<Struct>] type Z16 = { V: int } invariant (0 <= V && V <= 4095)
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type ZBP32 = { Flag: bool; A: Z16; B: Z16 }
+type Z16 : struct = { V: int } invariant (0 <= V && V <= 4095)
+type ZBP32 : struct(layout = BitPacked) = { Flag: bool; A: Z16; B: Z16 }
 
 [<EntryPoint>]
 let main () : int =
@@ -386,7 +381,7 @@ let main () : int =
 Expect-PassAndMlir "RT5_11_NarrowSignedArrayLiterals" @"
 module M
 type S8 = | Min = -128 | Neg1 = -1 | Max = 127
-[<Struct>] type S16 = { X: int } invariant (-32768 <= X && X <= 32767)
+type S16 : struct = { X: int } invariant (-32768 <= X && X <= 32767)
 
 [<EntryPoint>]
 let main () : int =
@@ -419,7 +414,7 @@ let main () : int =
 # RT5-13: Array comprehension [| for i in 0 .. n - 1 -> ... |] producing narrow bool & ModId!
 Expect-PassAndMlir "RT5_13_NarrowArrayComprehension" @"
 module M
-[<Struct>] type ModId = { M: int } invariant (1 <= M && M <= 4095)
+type ModId : struct = { M: int } invariant (1 <= M && M <= 4095)
 
 [<EntryPoint>]
 let main () : int =
@@ -436,7 +431,7 @@ let main () : int =
 # RT5-14: Arena.alloc zero-init (bool + Z16) + value equality (= / <>) on bounded structs (Native + JSIR)!
 Expect-PassAndMlir "RT5_14_ArenaAllocZeroAndBoundedEq" @"
 module M
-[<Struct>] type Z16 = { V: int } invariant (0 <= V && V <= 4095)
+type Z16 : struct = { V: int } invariant (0 <= V && V <= 4095)
 
 [<EntryPoint>]
 let main () : int =
@@ -456,9 +451,8 @@ let main () : int =
 # RT5-15 (Round 3): Arena.fromArray byte-strided mixed narrow views + Arena.remaining + nested BitPacked copy-update!
 Expect-PassAndMlir "RT5_15_ArenaFromArrayAndBitPackedCopyUpdate" @"
 module M
-[<Struct>] type ModId = { M: int } invariant (1 <= M && M <= 4095)
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type BP32 = { Flag: bool; Id: ModId; Id2: ModId }
+type ModId : struct = { M: int } invariant (1 <= M && M <= 4095)
+type BP32 : struct(layout = BitPacked) = { Flag: bool; Id: ModId; Id2: ModId }
 
 [<EntryPoint>]
 let main () : int =

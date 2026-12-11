@@ -121,7 +121,7 @@ function Test-NegDiag([string]$Name, [string]$Code, [string]$MustMatchRegex, [st
 
 Write-Host "=== Backlog R2G Suite (16 Open Bugs) using $ClefExe ==="
 
-# BUG-047: Generic Run<'Tag> returning concrete ViewNode inside [<CeBuilder; CeFlatYield; CeImplicitYield>] + [<CeExtends>]
+# BUG-047: Generic Run<'Tag> returning concrete ViewNode inside `ceBuilder, ceFlatYield, ceImplicitYield` + `ceExtends`
 Test-NativeRun "BUG047_GenericRunImplicitYield" @'
 module Bug047
 
@@ -130,19 +130,16 @@ type BtnTag = | BtnTag
 type ViewNode = { TagId: int; ChildSum: int }
 type ElAcc<'Tag> = { TagId: int; mutable Sum: int }
 
-[<CeBuilder; CeFlatYield; CeImplicitYield>]
-module ElementBase =
+module ElementBase : ceBuilder, ceFlatYield, ceImplicitYield =
     let Yield (acc: ElAcc<'Tag>) (child: ViewNode) : unit =
         acc.Sum <- acc.Sum + child.TagId + child.ChildSum
     let Run<'Tag> (acc: ElAcc<'Tag>) : ViewNode =
         { TagId = acc.TagId; ChildSum = acc.Sum }
 
-[<CeBuilder; CeFlatYield; CeImplicitYield; CeExtends(ElementBase)>]
-module div =
+module div : ceBuilder, ceFlatYield, ceImplicitYield, ceExtends(ElementBase) =
     let Init () : ElAcc<DivTag> = { TagId = 10; Sum = 0 }
 
-[<CeBuilder; CeFlatYield; CeImplicitYield; CeExtends(ElementBase)>]
-module button =
+module button : ceBuilder, ceFlatYield, ceImplicitYield, ceExtends(ElementBase) =
     let Init () : ElAcc<BtnTag> = { TagId = 3; Sum = 0 }
 
 let build () : ViewNode =
@@ -173,8 +170,7 @@ let score<'V when 'V : (int | string)> (v: 'V) : int =
 let applyPart<'Tag, 'V when 'V : (int | string)> (acc: ElAcc<'Tag>) (v: 'V) : unit =
     acc.Acc <- acc.Acc + score<'V> v
 
-[<CeBuilder; CeFlatYield>]
-module btn =
+module btn : ceBuilder, ceFlatYield =
     let Init () : ElAcc<BtnTag> = { Acc = 0 }
     [<CustomOperation("addVal")>]
     let AddVal<'Tag, 'V when 'V : (int | string)> (acc: ElAcc<'Tag>) (v: 'V) : unit =
@@ -228,8 +224,7 @@ let show<'T when 'T : (ViewNode | int)> (cond: bool) (v: 'T) : ViewNode =
     | ViewNode -> if cond then v else { Score = 0 }
     | int -> if cond then { Score = v } else { Score = 0 }
 
-[<CeBuilder; CeFlatYield; CeImplicitYield>]
-module button =
+module button : ceBuilder, ceFlatYield, ceImplicitYield =
     let Init (parts: Part<ButtonTag> array) : ElAcc =
         let mutable s = 0
         let mutable i = 0
@@ -256,8 +251,7 @@ let main (_: string array) : int =
 Test-NativeRun "BUG050_BetaInlineReturnResultErrTy" @'
 module Bug050
 
-[<CeBuilder>]
-module ResultCe =
+module ResultCe : ceBuilder =
     let Bind (m: Result<'A, string>) (f: 'A -> Result<'B, string>) : Result<'B, string> =
         match m with
         | Ok a -> f a
@@ -282,20 +276,19 @@ let main (_: string array) : int =
     0
 '@ "42"
 
-# BUG-051: [<CeExtends>] with > 1024 total inherited ops (35 builders x 35 ops = 1225 > SYM_CE_OP_CAP)
+# BUG-051: `ceExtends` with > 1024 total inherited ops (35 builders x 35 ops = 1225 > SYM_CE_OP_CAP)
 $sb51 = New-Object System.Text.StringBuilder
 [void]$sb51.AppendLine("module Bug051")
 [void]$sb51.AppendLine("type Acc = { mutable V: int }")
-[void]$sb51.AppendLine("[<CeBuilder; CeFlatYield>]")
-[void]$sb51.AppendLine("module BaseEl =")
+[void]$sb51.AppendLine("module BaseEl : ceBuilder, ceFlatYield =")
 for ($k = 1; $k -le 35; $k++) {
     [void]$sb51.AppendLine("    [<CustomOperation(`"op$k`")>]")
     [void]$sb51.AppendLine("    let Op$k (a: Acc) (x: int) : unit = a.V <- a.V + x")
 }
 [void]$sb51.AppendLine("    let Run (a: Acc) : int = a.V")
 for ($b = 1; $b -le 35; $b++) {
-    [void]$sb51.AppendLine("[<CeBuilder; CeFlatYield; CeExtends(BaseEl)>]")
-    [void]$sb51.AppendLine("module tag$b =")
+    [void]$sb51.AppendLine("")
+    [void]$sb51.AppendLine("module tag$b : ceBuilder, ceFlatYield, ceExtends(BaseEl) =")
     [void]$sb51.AppendLine("    let Init () : Acc = { V = $b }")
 }
 [void]$sb51.AppendLine("[<EntryPoint>]")
@@ -311,8 +304,7 @@ module Bug052
 
 type Report = { Code: int }
 
-[<CeBuilder>]
-module ResultCe =
+module ResultCe : ceBuilder =
     let Bind (m: Result<'A, string>) (f: 'A -> Result<'B, string>) : Result<'B, string> =
         match m with
         | Ok a -> f a
@@ -394,12 +386,12 @@ for ($f = 1; $f -le 60; $f++) {
 [void]$sb56.AppendLine("    0")
 Test-NativeRun "BUG056_LargeClosedSetAliasComposition" ($sb56.ToString()) "62"
 
-# BUG-057: `[<Literal>]` float & string constants
+# BUG-057: `let literal` float & string constants
 Test-DualRun "BUG057_LiteralFloatAndString" @'
 module Bug057
 
-let [<Literal>] PI = 3.14159265358979323846
-let [<Literal>] GREET = "hello"
+let literal PI = 3.14159265358979323846
+let literal GREET = "hello"
 
 let area (r: float) : float = PI * r * r
 
@@ -459,8 +451,7 @@ let main (_: string array) : int =
 Test-NativeRun "BUG066_UnparenPipeFun" @'
 module Bug066
 
-[<Struct>]
-type Bolder =
+type Bolder : struct =
     {
         P1: array<int>
         P2: array<int>
@@ -499,8 +490,7 @@ let main (_: string array) : int =
 Test-NegDiag "BUG068_CalleeLambdaTypeInvariant" @'
 module Bug068
 
-[<Struct>]
-type Bolder =
+type Bolder : struct =
     {
         P1: array<int>
         P2: array<int>

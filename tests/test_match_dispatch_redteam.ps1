@@ -419,11 +419,11 @@ let okDiv (x: int) : int =
 let main (_: string array) : int = okDiv 4 - 25
 '@ $true
 
-    # RT_15: [<Literal>] bool pattern on CPU + JSIR
+    # RT_15: literal bool pattern on CPU + JSIR
     Test-CpuJsir "RT_15_LiteralBoolPatternCpuVsJsir" @'
 module Rt15
-let [<Literal>] YES = true
-let [<Literal>] NO = false
+let literal YES = true
+let literal NO = false
 let toInt (b: bool) : int =
     match b with
     | YES -> 42

@@ -126,17 +126,15 @@ type AbiKind =
     | Void = 0
     | I32 = 1
     | I64 = 2
-[<Struct>] type ModId = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
-[<Struct>] type Arity = { Raw: int } invariant (0 <= Raw && Raw <= 255)
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type FnMeta = {
+type ModId : struct = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
+type Arity : struct = { Raw: int } invariant (0 <= Raw && Raw <= 255)
+type FnMeta : struct(layout = BitPacked) = {
     AbiRet    : AbiKind
     Owner     : ModId
     IsGeneric : bool
     Arity     : Arity
 }
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type FnTable = {
+type FnTable : struct(alignment = CacheLine) = {
     NameHash : View<int>
     DeclNode : View<int>
     Flags    : View<int>
@@ -174,8 +172,7 @@ let main () : int =
 # P4-02: Tier 1 (SharedLength only) — aliased { A = v; B = v } is sound and preserves exact aliased semantics
 Expect-PassAndRun "P4_02_Tier1SharedLengthAliasedSound" @"
 module M
-[<Struct>]
-type SharedPair = {
+type SharedPair : struct = {
     A : View<int>
     B : View<int>
 } invariant (View.sameLength2 A B)
@@ -198,8 +195,7 @@ let main () : int =
 # P4-03: Negative — Tier 2 rejects aliased { A = v; B = v }
 Expect-Fail "P4_03_Neg_Tier2AliasedRejected" @"
 module M
-[<Struct>]
-type DisjointPair = {
+type DisjointPair : struct = {
     A : View<int>
     B : View<int>
 } invariant (View.sameLength2 A B && View.disjoint A B)
@@ -213,8 +209,7 @@ let bad () : DisjointPair =
 # P4-04: Negative — mutable column handle disqualifies invariant (CCS8489)
 Expect-Fail "P4_04_Neg_MutableColumnHandle" @"
 module M
-[<Struct>]
-type MutCols = {
+type MutCols : struct = {
     mutable A : View<int>
     B : View<int>
 } invariant (A.Length = B.Length)
@@ -223,8 +218,7 @@ type MutCols = {
 # P4-05a: Positive — All 4 View.disjoint ghost discharge rules
 Expect-PassAndRun "P4_05a_ViewDisjointAll4Rules" @"
 module M
-[<Struct>]
-type Disj2 = {
+type Disj2 : struct = {
     X : View<int>
     Y : View<int>
 } invariant (X.Length = Y.Length && View.disjoint X Y)
@@ -274,8 +268,7 @@ let bad () : int =
 # P4-06: Negative — Arena.fromArray wrapping unaligned external array for CacheLine-aligned SoA -> CCS8534
 Expect-Fail "P4_06_Neg_ArenaFromArrayUnderAligned" @"
 module M
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type AlignedPair = {
+type AlignedPair : struct(alignment = CacheLine) = {
     A : View<int>
     B : View<int>
 } invariant (View.sameLength2 A B && View.disjoint A B)
@@ -291,8 +284,7 @@ let bad (ext: int array) : AlignedPair =
 # P4-07: Wide K=10 SoA struct across non-inlined call, closure capture, Option, and column escape to Simd.matchEq4
 Expect-PassAndRun "P4_07_WideK10SoaEscapeOptionClosure" @"
 module M
-[<Struct>]
-type Wide10 = {
+type Wide10 : struct = {
     C0 : View<int>; C1 : View<int>; C2 : View<int>; C3 : View<int>; C4 : View<int>
     C5 : View<int>; C6 : View<int>; C7 : View<int>; C8 : View<int>; C9 : View<int>
 } invariant (
@@ -338,8 +330,7 @@ let main () : int =
 # P4-08: Pure-Clef StructOfArrays stdlib module (fillColumn, mapColumnInPlace, mapColumn, zipMapColumns, findColumn, updateWhere)
 Expect-PassAndRun "P4_08_StdlibStructOfArraysHelpers" @"
 module M
-[<Struct>]
-type StatsTable = {
+type StatsTable : struct = {
     A : View<int>
     B : View<int>
     C : View<int>
@@ -366,8 +357,7 @@ let main () : int =
 # P4-09: Cardinal Sin #9 — permuted sameLength equations settle Tier 1 identically
 Expect-PassAndRun "P4_09_CardinalSin9PermutedSameLength" @"
 module M
-[<Struct>]
-type Perm3 = {
+type Perm3 : struct = {
     A : View<int>
     B : View<int>
     C : View<int>
@@ -393,8 +383,7 @@ $fpgaFile = Join-Path $tmpRoot "P4_10_FpgaTier2Bram.clef"
 $fpgaOut = Join-Path $tmpRoot "P4_10_FpgaTier2Bram.mlir"
 [System.IO.File]::WriteAllText($fpgaFile, @"
 module M
-[<Struct>]
-type BramTable = {
+type BramTable : struct = {
     ColA : View<int>
     ColB : View<int>
 } invariant (View.sameLength2 ColA ColB && View.disjoint ColA ColB)

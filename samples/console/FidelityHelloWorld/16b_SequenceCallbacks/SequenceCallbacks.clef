@@ -1,7 +1,7 @@
 /// Sample 16b: Sequence callbacks over immutable arrays.
 module SequenceCallbacks
 
-let mapAndSum (f: int -> int) ([<ReadOnly>] xs: int array) : int =
+let mapAndSum (f: int -> int) (xs: inref<int array>) : int =
     let mutable total = 0
     for i = 0 to xs.Length - 1 do
         total <- total + f xs.[i]

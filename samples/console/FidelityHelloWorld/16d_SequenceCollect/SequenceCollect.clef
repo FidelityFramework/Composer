@@ -1,7 +1,7 @@
 /// Sample 16d: Flat-map (collect) expansion over bounded sequences.
 module SequenceCollect
 
-let collectPairs ([<ReadOnly>] xs: int array) (calls: int array) : int =
+let collectPairs (xs: inref<int array>) (calls: int array) : int =
     let mutable sum = 0
     for i = 0 to xs.Length - 1 do
         calls.[0] <- calls.[0] + 1

@@ -118,7 +118,7 @@ module M
 type Slot =
     | A = 0
     | B = 1
-let [<Literal>] IDX_THREE = 3
+let literal IDX_THREE = 3
 let usePos (x: int) : int =
     require (x > 0)
     x
@@ -214,8 +214,7 @@ let test (arr: int array) (other: int array) : int =
 # P1-10: Negative — indexed record field read `xs.[i].Val > 0` MUST be invalidated by `xs.[i] <- z`!
 Expect-Fail "P1_10_Neg_IndexedRecordFieldWriteInvalidates" @"
 module M
-[<Struct>]
-type Box = { Val: int }
+type Box : struct = { Val: int }
 let usePos (x: int) : int =
     require (x > 0)
     x

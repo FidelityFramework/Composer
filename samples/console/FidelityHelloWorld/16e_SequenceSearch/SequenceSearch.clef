@@ -4,7 +4,7 @@ module SequenceSearch
 [<Measure>] type m
 [<Measure>] type s
 
-let tryFindFirst (pred: int -> bool) ([<ReadOnly>] xs: int array) (visited: int array) : option<int> =
+let tryFindFirst (pred: int -> bool) (xs: inref<int array>) (visited: int array) : option<int> =
     let mutable found : option<int> = None
     let mutable i = 0
     while i < xs.Length && Option.isNone found do

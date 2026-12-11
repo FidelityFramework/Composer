@@ -6,11 +6,11 @@ module Vet
 [<Measure>] type N = kg m / s^2
 
 // Writing 300 to an 8-bit [0, 255] peripheral register refutes the range contract (CCS8482).
-let writeReg8 ([<WriteOnly>] reg8: int array) (v: int) =
+let writeReg8 (reg8: outref<int array>) (v: int) =
     require (0 <= v && v <= 255)
     reg8.[0] <- v
 
-let w ([<WriteOnly>] reg8: int array) = writeReg8 reg8 300
+let w (reg8: outref<int array>) = writeReg8 reg8 300
 
 [<EntryPoint>]
 let main _ = 0

@@ -3,7 +3,7 @@ module SequenceOptions
 
 [<Measure>] type s
 
-let chooseSum (f: int -> option<int>) ([<ReadOnly>] xs: int array) : int =
+let chooseSum (f: int -> option<int>) (xs: inref<int array>) : int =
     let mutable acc = 0
     for i = 0 to xs.Length - 1 do
         match f xs.[i] with

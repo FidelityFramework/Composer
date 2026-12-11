@@ -347,11 +347,10 @@ let main (_: string array) : int =
     0
 '@ "4211"
 
-    # ES_11: [<Struct>] payload DU (0 memref.alloc local; rejects escaping by-ref)
+    # ES_11: struct payload DU (0 memref.alloc local; rejects escaping by-ref)
     Test-NativeAndIr "ES_11a_StructPayloadDu_LocalZeroAlloc" @'
 module Es11a
-[<Struct>]
-type Small =
+type Small : struct =
     | A of int
     | B of int * int
 
@@ -368,7 +367,7 @@ let main (_: string array) : int =
 '@ "910" {
         param($ir, $an)
         $fnIr = Extract-FnIr $ir "evalSmall"
-        if ($fnIr -match "memref\.alloc\b") { return "[<Struct>] DU must not heap-allocate: $fnIr" }
+        if ($fnIr -match "memref\.alloc\b") { return "struct DU must not heap-allocate: $fnIr" }
         return $null
     }
 

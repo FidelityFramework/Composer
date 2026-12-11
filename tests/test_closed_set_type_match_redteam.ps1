@@ -284,8 +284,7 @@ let bad<'T when 'T : (int | string)> (x: 'T) : int =
     RT-PosNative "RT14_CeFiveLevelStrictOrdering" @'
 module RT14
 type Acc = { mutable Total: int }
-[<CeFlatYield; CeImplicitYield>]
-module OrderUi =
+module OrderUi : ceFlatYield, ceImplicitYield =
     let Init () : Acc = { Total = 0 }
     let Run (a: Acc) : int = a.Total
     [<CeOp("YieldInto")>]
@@ -490,8 +489,7 @@ let bad () : int =
 module RT25
 type Box<'T> = { Val: 'T }
 type Acc = { mutable Sum: int }
-[<CeFlatYield; CeImplicitYield>]
-module BoxUi =
+module BoxUi : ceFlatYield, ceImplicitYield =
     let Init () : Acc = { Sum = 0 }
     let Run (a: Acc) : int = a.Sum
     [<CeOp("YieldInto")>]
@@ -1159,8 +1157,7 @@ let main (_: string array) : int =
     RT-PosNative "RT59a_CeExprInsideGenericClosedSetCloned" @'
 module RT59a
 
-[<CeBuilder>]
-module Id =
+module Id : ceBuilder =
     let Return (x: int) : int = x
 
 let f<'T when 'T : (int | string)> (x: 'T) : int =
@@ -1176,8 +1173,7 @@ let main (_: string array) : int =
     RT-NegDiag "RT59b_CeExprNonExhaustiveDefSiteCaught" @'
 module RT59b
 
-[<CeBuilder>]
-module Id =
+module Id : ceBuilder =
     let Return (x: int) : int = x
 
 let bad<'T when 'T : (int | string)> (x: 'T) : int =
@@ -1212,11 +1208,11 @@ type Bad = Num<string>
 let main () : int = 0
 '@ "CCS8502"
 
-    # RT61 (Audit R5 P1-2): `bool` / `char` `[<Literal>]` constant compared against `int` in `when` guard rejected -> CCS8503!
+    # RT61 (Audit R5 P1-2): `bool` / `char` `literal` constant compared against `int` in `when` guard rejected -> CCS8503!
     RT-NegDiag "RT61_BoolLiteralInIntGuardRejected" @'
 module RT61
 
-let [<Literal>] Flag = true
+let literal Flag = true
 
 let bad<'T when 'T : (int | string)> (x: 'T) : int =
     match 'T with
@@ -1231,8 +1227,7 @@ module RT62
 
 type Opt<'A> = Option<'A>
 
-[<CeBuilder>]
-module Pick =
+module Pick : ceBuilder =
     let Yield (x: Opt<int>) : int =
         match x with
         | Some n -> n + 100
@@ -1286,8 +1281,7 @@ let main (_: string array) : int =
     RT-PosNative "RT64a_CeLetBangGenericClone" @'
 module RT64a
 
-[<CeBuilder>]
-module Res =
+module Res : ceBuilder =
     let Bind (m: Result<int, int>) (f: int -> Result<int, int>) : Result<int, int> =
         match m with
         | Ok v -> f v
@@ -1313,8 +1307,7 @@ let main (_: string array) : int =
     RT-NegDiag "RT64b_CeUseNonExhaustiveDefSite" @'
 module RT64b
 
-[<CeBuilder>]
-module Res =
+module Res : ceBuilder =
     let Using (x: int) (f: int -> int) : int = f x
     let Return (x: int) : int = x
 
@@ -1332,8 +1325,7 @@ module RT65
 [<Measure>]
 type m
 
-[<CeBuilder>]
-module Id =
+module Id : ceBuilder =
     let Yield (x: float<m>) : int = 7
     let Yield (x: int) : int = x
     let Combine (a: int) (b: int) : int = a + b
@@ -1364,8 +1356,7 @@ let main (_: string array) : int =
     RT-PosNative "RT66a_CeConstructedPatUsesTsub" @'
 module RT66a
 
-[<CeBuilder>]
-module Pick =
+module Pick : ceBuilder =
     let Yield (x: string) : int = String.length x + 100
     let Yield (x: int) : int = x
     let Combine (a: int) (b: int) : int = a + b
@@ -1388,8 +1379,7 @@ let main (_: string array) : int =
     RT-PosNative "RT66b_FnSigDistinguishedInCeAndTypeMatch" @'
 module RT66b
 
-[<CeBuilder>]
-module FnPick =
+module FnPick : ceBuilder =
     let Yield (f: int -> string) : int = String.length (f 1) + 100
     let Yield (f: int -> int) : int = f 5
     let Combine (a: int) (b: int) : int = a + b
@@ -1456,8 +1446,7 @@ let main (_: string array) : int =
     RT-PosNative "RT68_NestedTypeMatchGuardInsideCe" @'
 module RT68
 
-[<CeBuilder>]
-module Pick =
+module Pick : ceBuilder =
     let Yield (x: string) : int = String.length x + 100
     let Yield (x: int) : int = x
     let Combine (a: int) (b: int) : int = a + b
@@ -1564,8 +1553,7 @@ let main (_: string array) : int =
     RT-PosNative "RT72a_YieldInsideTypeMatchInCe" @'
 module RT72a
 
-[<CeBuilder>]
-module Sum =
+module Sum : ceBuilder =
     let Yield (x: int) : int = x
     let Combine (a: int) (b: int) : int = a + b
     let Delay (f: unit -> int) : int = f ()
@@ -1588,8 +1576,7 @@ let main (_: string array) : int =
     RT-NegDiag "RT72b_AndBangWriteConflictInTypeMatch" @'
 module RT72b
 
-[<CeBuilder>]
-module Par =
+module Par : ceBuilder =
     let Bind2Return (a: int) (b: int) (f: int -> int -> int) : int = f a b
     let Return (x: int) : int = x
 
@@ -1635,7 +1622,7 @@ let bad<'T when 'T : (int | string)> (x: 'T) : int =
     RT-PosNative "RT74b_BoolEqInStaticGuard" @'
 module RT74b
 
-let [<Literal>] Want64 = true
+let literal Want64 = true
 
 let f<'T when 'T : (int | string)> (x: 'T) : int =
     match 'T with
@@ -1688,8 +1675,7 @@ let bad<'A, 'T when 'A : (int | float) with assocAdd(*) and 'T : (Option<AssocNu
     RT-PosNative "RT76_UnannotatedLambdaInCeZeroFnSigs" @'
 module RT76
 
-[<CeBuilder>]
-module Elem =
+module Elem : ceBuilder =
     let Yield<'T when 'T : ((int -> string) | int)> (x: 'T) : int =
         match 'T with
         | (int -> string) -> String.length (x 7) + 30
@@ -1761,8 +1747,7 @@ module RT79
 
 let idG<'T> (x: 'T) : 'T = x
 
-[<CeBuilder>]
-module Id =
+module Id : ceBuilder =
     let Return (x: int) : int = x
 
 [<EntryPoint>]
@@ -1924,8 +1909,7 @@ module RT86
 type Inner<'X> = Option<'X>
 type Outer<'Y> = Inner<Option<'Y>>
 
-[<CeBuilder>]
-module Pick =
+module Pick : ceBuilder =
     let Yield (x: Outer<int>) : int =
         match x with
         | Some (Some n) -> n + 30
@@ -1953,8 +1937,7 @@ let main (_: string array) : int =
     RT-PosNative "RT87_AnnotatedLambdaShadowsOuterVarInCe" @'
 module RT87
 
-[<CeBuilder>]
-module FnPick =
+module FnPick : ceBuilder =
     let Yield (f: int -> int) : int = f 40
     let Yield (f: int -> string) : int = String.length (f 1)
     let Combine (a: int) (b: int) : int = a + b
@@ -2004,8 +1987,7 @@ module RT89a
 type Inner<'X> = Option<'X>
 type Outer<'X> = Inner<Option<'X>>
 
-[<CeBuilder>]
-module Pick =
+module Pick : ceBuilder =
     let Yield (x: Outer<int>) : int = 10
     let Yield (x: Outer<string>) : int = 42
     let Combine (a: int) (b: int) : int = a + b
@@ -2026,8 +2008,7 @@ module RT89b
 type Inner<'A, 'B> = 'A * 'B
 type Outer<'A, 'B> = Inner<Option<'B>, 'A>
 
-[<CeBuilder>]
-module Pick =
+module Pick : ceBuilder =
     let Yield (x: Outer<int, string>) : int = 42
     let Yield (x: Outer<string, int>) : int = 10
     let Combine (a: int) (b: int) : int = a + b
@@ -2365,8 +2346,7 @@ module RT100a
 type Inner<'A, 'B> = 'A * 'B
 type Outer<'A, 'B> = Inner<Option<'B>, 'A>
 
-[<CeBuilder>]
-module Pick =
+module Pick : ceBuilder =
     let Yield<'T when 'T : (int | string)> (x: Outer<'T, string>) : int =
         match 'T with
         | int -> 42
@@ -2389,8 +2369,7 @@ module RT100b
 type Inner<'A, 'B> = 'A * 'B
 type Outer<'A, 'B> = Inner<Option<'B>, 'A>
 
-[<CeBuilder>]
-module Pick =
+module Pick : ceBuilder =
     let Yield<'T when 'T : (int | string)> (x: Outer<'T, string>) : int = 42
     let Combine (a: int) (b: int) : int = a + b
     let Delay (f: unit -> int) : int = f ()
@@ -2557,7 +2536,7 @@ let bad<'T when 'T : (int | string)> (x: 'T) : int =
 '@ "CCS8502"
 
     # RT106a (Audit R11 P0-5a): Chained unconstrained wrapper abbrev `Id2<'X> = Id1<'X>` scores 1 (< 2),
-    # so `[<CeImplicitYield>]` refuses to implicitly yield `42` (total stays 0; explicit `yield 42` adds 1 -> 1, NOT 2)!
+    # so `ceImplicitYield` refuses to implicitly yield `42` (total stays 0; explicit `yield 42` adds 1 -> 1, NOT 2)!
     RT-PosNative "RT106a_CeChainedUnconstrainedAbbrevNotImplicitlyYielded" @'
 module RT106a
 
@@ -2566,8 +2545,7 @@ type Id2<'X> = Id1<'X>
 
 type Acc = { mutable Total: int }
 
-[<CeFlatYield; CeImplicitYield>]
-module Flat =
+module Flat : ceFlatYield, ceImplicitYield =
     let Init () : Acc = { Total = 0 }
     let Run (a: Acc) : int = a.Total
     [<CeOp("YieldInto")>]
@@ -2583,7 +2561,7 @@ let main (_: string array) : int =
     0
 '@ "1"
 
-    # RT106a2 (Audit R11 P0-5a): Because `Id2<'X>` scores 1 (< 2), `[<MustUse>]` call inside `[<CeImplicitYield>]` still emits CCS8900!
+    # RT106a2 (Audit R11 P0-5a): Because `Id2<'X>` scores 1 (< 2), `[<MustUse>]` call inside `ceImplicitYield` still emits CCS8900!
     RT-WarnDiag "RT106a2_CeChainedUnconstrainedAbbrevPreservesMustUseCCS8900" @'
 module RT106a2
 
@@ -2592,8 +2570,7 @@ type Id2<'X> = Id1<'X>
 
 type Acc = { mutable Total: int }
 
-[<CeFlatYield; CeImplicitYield>]
-module Flat =
+module Flat : ceFlatYield, ceImplicitYield =
     let Init () : Acc = { Total = 0 }
     let Run (a: Acc) : int = a.Total
     [<CeOp("YieldInto")>]
@@ -2615,8 +2592,7 @@ module RT106b
 type StrInt<'V when 'V : (int | string)> = 'V
 type WrapStrInt<'V> = StrInt<'V>
 
-[<CeBuilder>]
-module Pick =
+module Pick : ceBuilder =
     let Yield<'V when 'V : (int | string)> (v: 'V) : int = 1
     let Yield<'V> (v: WrapStrInt<'V>) : int = 2
     let Combine (a: int) (b: int) : int = a + b
@@ -2632,8 +2608,7 @@ let bad () : int =
     RT-PosNative "RT106c_CeDependentClosedSetRespectsOwnerConstraintOk" @'
 module RT106c
 
-[<CeBuilder>]
-module Pick =
+module Pick : ceBuilder =
     let Yield<'A, 'Child when 'A : (int | string) and 'Child : (Option<'A> | int)> (v: 'Child) : int = 10
     let Yield<'Child when 'Child : (Option<bool> | string)> (v: 'Child) : int = 42
     let Combine (a: int) (b: int) : int = a + b
@@ -2675,11 +2650,12 @@ let main (_: string array) : int =
     RT-PosNative "RT108a_SealedSigConstrainedAbbrevAndGenericRecOk" @'
 module RT108a
 
-module Impl : signature
+signature
     type Num<'T when 'T : (int | string)> = 'T
     type Box<'T> = { V: 'T }
     val f<'T> (x: Num<'T>) : int
-end =
+end
+module Impl =
     type Num<'T when 'T : (int | string)> = 'T
     type Box<'T> = { V: 'T }
     let f<'T> (x: Num<'T>) : int =
@@ -2697,10 +2673,11 @@ let main (_: string array) : int =
     RT-NegDiag "RT108b_SealedSigAbbrevRhsMismatchRejected" @'
 module RT108b
 
-module Impl : signature
+signature
     type Pair<'T> = 'T * int
     val id (x: int) : int
-end =
+end
+module Impl =
     type Pair<'T> = 'T * string
     let id (x: int) : int = x
 '@ "CCS8460"
@@ -2761,11 +2738,11 @@ let main (_: string array) : int =
     0
 '@ "42"
 
-    # RT112a (Audit R11 P1-1a): `[<Obsolete("use v2")>]` on generic closed-set function emits `CCS8902`!
+    # RT112a (Audit R11 P1-1a): `@deprecated` on generic closed-set function emits `CCS8902`!
     RT-WarnDiag "RT112a_ObsoleteOnGenericClosedSetFnEmitsCCS8902" @'
 module RT112a
 
-[<Obsolete("use v2")>]
+/// @deprecated: use v2
 let oldFn<'T when 'T : (int | string)> (x: 'T) : int = 0
 
 let useIt () : int = oldFn 1
@@ -2907,10 +2884,11 @@ let bad (a: Point) (b: Point) : bool = a = b
     RT-NegDiag "RT118a_SigAbbrevConstraintMismatchRejected" @'
 module RT118a
 
-module Impl : signature
+signature
     type OnlyInt<'T when 'T : (int)> = 'T
     val f<'T> : OnlyInt<'T> -> int
-end =
+end
+module Impl =
     type OnlyInt<'T when 'T : (int | string)> = 'T
     let f<'T> (x: OnlyInt<'T>) : int = 0
 '@ "CCS8460"
@@ -2919,9 +2897,10 @@ end =
     RT-NegDiag "RT118b_SigGenericRecordNarrowingRejected" @'
 module RT118b
 
-module Impl : signature
+signature
     type Box<'T when 'T : (int | string)> = { V: 'T }
-end =
+end
+module Impl =
     type Box<'T when 'T : (int)> = { V: 'T }
 '@ "CCS8460"
 
@@ -2929,9 +2908,10 @@ end =
     RT-NegDiag "RT118c_SigTransparentAbbrevImplementedByRecordRejected" @'
 module RT118c
 
-module Impl : signature
+signature
     type MyInt = int
-end =
+end
+module Impl =
     type MyInt = { V: int }
 '@ "CCS8460"
 
@@ -3040,9 +3020,10 @@ module RT123
 type C = { Val: int }
 type D = { Name: string }
 
-module M : signature
+signature
     val mk<'T when 'T : (C -> int)> : 'T -> int
-end =
+end
+module M =
     let mk<'T when 'T : ((C -> int) | (D -> int))> (f: 'T) : int =
         match 'T with
         | (C -> int) -> f { Val = 42 }
@@ -3054,15 +3035,14 @@ let main (_: string array) : int =
     0
 '@ "42"
 
-    # RT124a (Audit R12 P1-4a): Tail `[<MustUse>]` expression in `[<CeFlatYield; CeImplicitYield>]` emits `CCS8900`!
+    # RT124a (Audit R12 P1-4a): Tail `[<MustUse>]` expression in `ceFlatYield, ceImplicitYield` emits `CCS8900`!
     RT-WarnDiag "RT124a_TailMustUseInCeFlatYieldWarnsCCS8900" @'
 module RT124a
 
 [<MustUse("do not discard")>]
 let important () : int = 7
 
-[<CeBuilder; CeFlatYield; CeImplicitYield>]
-module MiniCe =
+module MiniCe : ceBuilder, ceFlatYield, ceImplicitYield =
     let Init () : int = 0
     let YieldInto (acc: int) (s: string) : unit = ()
     let Run (acc: int) : int = acc
@@ -3080,8 +3060,7 @@ module RT124b
 
 type Acc = { mutable Sum: int }
 
-[<CeBuilder; CeFlatYield; CeImplicitYield>]
-module TupCe =
+module TupCe : ceBuilder, ceFlatYield, ceImplicitYield =
     let Init () : Acc = { Sum = 0 }
     let YieldInto (acc: Acc) (p: struct (int * int)) : unit =
         let (a, b) = p
@@ -3265,9 +3244,10 @@ let bad<'T when 'T : (int | string) with ConcreteTriv(totallyBogus123)> (x: 'T) 
     RT-NegDiag "RT133_SigProveLawNarrowingRejected" @'
 module RT133
 
-module M : signature
+signature
     prove Law<'T when 'T : (int | string)> : 'T -> unit
-end =
+end
+module M =
     prove Law<'T when 'T : (int)> (x: 'T) = ensure (x = x); ()
 '@ "CCS8460"
 
@@ -3275,9 +3255,10 @@ end =
     RT-NegDiag "RT134_SealedModulePrivateAbbrevDoesNotLeak" @'
 module RT134
 
-module M : signature
+signature
     val ok : int -> int
-end =
+end
+module M =
     type Secret<'T when 'T : (int)> = 'T
     let ok (x: int) : int = x
 
@@ -3696,8 +3677,7 @@ module RT151
 
 type Acc = { mutable Sum: int }
 
-[<CeBuilder; CeFlatYield; CeImplicitYield>]
-module B1 =
+module B1 : ceBuilder, ceFlatYield, ceImplicitYield =
     type Item<'T when 'T : (int)> = 'T
     let Init () : Acc = { Sum = 0 }
     let YieldInto<'T> (acc: Acc) (v: Item<'T>) : unit =
@@ -3705,8 +3685,7 @@ module B1 =
         | int -> acc.Sum <- acc.Sum + v
     let Run (acc: Acc) : int = acc.Sum
 
-[<CeBuilder; CeFlatYield; CeImplicitYield>]
-module B2 =
+module B2 : ceBuilder, ceFlatYield, ceImplicitYield =
     type Item<'T when 'T : (string)> = 'T
     let Init () : Acc = { Sum = 0 }
     let YieldInto<'T> (acc: Acc) (v: Item<'T>) : unit =
@@ -3758,8 +3737,7 @@ module M1 : S1 =
     type Local = string
     type OptWrap<'T> = Option<'T>
 
-[<CeBuilder; CeFlatYield; CeImplicitYield>]
-module B =
+module B : ceBuilder, ceFlatYield, ceImplicitYield =
     type Local = int
     let Init () : Acc = { Sum = 0 }
     let YieldInto (acc: Acc) (x: OptWrap<Local>) : unit =
@@ -3995,8 +3973,7 @@ module M1 : S1 =
     type ConstInt<'A> = int
     type OptConst<'A> = Option<ConstInt<'A>>
 
-[<CeBuilder; CeFlatYield; CeImplicitYield>]
-module B =
+module B : ceBuilder, ceFlatYield, ceImplicitYield =
     let Init () : Acc = { Sum = 0 }
     let YieldInto<'A> (acc: Acc) (x: OptConst<'A>) : unit =
         acc.Sum <- acc.Sum + 10
@@ -4010,25 +3987,25 @@ let main (_: string array) : int =
     0
 '@ "10"
 
-    # RT159a (Audit R16 P1-4a): Runtime param shadowing `[<Literal>] Flag` inside `when Flag` rejected -> `CCS8503`!
+    # RT159a (Audit R16 P1-4a): Runtime param shadowing `literal Flag` inside `when Flag` rejected -> `CCS8503`!
     RT-NegDiag "RT159a_RuntimeParamShadowingLiteralInGuardRejected" @'
 module RT159a
 
-let [<Literal>] Flag = true
+let literal Flag = true
 
 let f<'T when 'T : (int)> (Flag: bool) (x: 'T) : int =
     match 'T with
     | int when Flag -> x + 1
 '@ "CCS8503"
 
-    # RT159b (Audit R16 P1-4b): Module-shadowed `[<Literal>] Flag = false` in `module M` evaluated accurately in `when not Flag`!
+    # RT159b (Audit R16 P1-4b): Module-shadowed `literal Flag = false` in `module M` evaluated accurately in `when not Flag`!
     RT-PosNative "RT159b_ModuleShadowedLiteralInGuardOk" @'
 module RT159b
 
-let [<Literal>] Flag = true
+let literal Flag = true
 
 module M =
-    let [<Literal>] Flag = false
+    let literal Flag = false
     let f<'T when 'T : (int)> (x: 'T) : int =
         match 'T with
         | int when not Flag -> x + 1
@@ -4157,11 +4134,11 @@ module M : S =
 let bad () : int = M.zero + 1
 '@ "CCS0001"
 
-    # RT162 (Audit R17 P0-3): Value-match pattern binder shadowing `[<Literal>] flag` in `when flag` rejected -> `CCS8503`!
+    # RT162 (Audit R17 P0-3): Value-match pattern binder shadowing `literal flag` in `when flag` rejected -> `CCS8503`!
     RT-NegDiag "RT162_MatchPatBinderShadowingLiteralRejected" @'
 module RT162
 
-let [<Literal>] flag = true
+let literal flag = true
 
 let f<'T when 'T : (int | string)> (p: bool * int) (x: 'T) : int =
     match p with
@@ -4171,16 +4148,16 @@ let f<'T when 'T : (int | string)> (p: bool * int) (x: 'T) : int =
         | string -> 2
 '@ "CCS8503"
 
-    # RT163 (Audit R17 P0-4): Module-scoped `[<Literal>] K` returns exact per-module value on BOTH native MLIR and JSIR!
+    # RT163 (Audit R17 P0-4): Module-scoped `literal K` returns exact per-module value on BOTH native MLIR and JSIR!
     RT-PosNative "RT163_ModuleScopedLiteralMlirAndJsirExactOk" @'
 module RT163
 
 module M1 =
-    let [<Literal>] K = 10
+    let literal K = 10
     let getK () : int = K
 
 module M2 =
-    let [<Literal>] K = 32
+    let literal K = 32
     let getK () : int = K
 
 [<EntryPoint>]
@@ -4253,7 +4230,7 @@ let bad () : int =
     0
 '@ "CCS8461"
 
-    # RT165a (Audit R17 P1-1a): Sealed-module private `[<Literal>] SECRET` cannot leak into external `when SECRET` guard -> `CCS8503`!
+    # RT165a (Audit R17 P1-1a): Sealed-module private `literal SECRET` cannot leak into external `when SECRET` guard -> `CCS8503`!
     RT-NegDiag "RT165a_SealedModPrivateLiteralNoLeakInGuard" @'
 module RT165a
 
@@ -4262,7 +4239,7 @@ signature S =
 end
 
 module M : S =
-    let [<Literal>] SECRET = true
+    let literal SECRET = true
     let id (x: int) : int = x
 
 let f<'T when 'T : (int | string)> (x: 'T) : int =
@@ -4621,19 +4598,19 @@ let main (_: string array) : int =
     0
 '@ "42"
 
-    # RT177a (Audit R18 P1-3a): Module-scoped `[<Literal>] K` pattern matching uses exact per-module value!
+    # RT177a (Audit R18 P1-3a): Module-scoped `literal K` pattern matching uses exact per-module value!
     RT-PosNative "RT177a_ModuleScopedLiteralPatternExactOk" @'
 module RT177a
 
 module A =
-    let [<Literal>] K = 10
+    let literal K = 10
     let checkA (x: int) : int =
         match x with
         | K -> 40
         | _ -> 0
 
 module B =
-    let [<Literal>] K = 20
+    let literal K = 20
     let checkB (x: int) : int =
         match x with
         | K -> 2
@@ -4645,12 +4622,12 @@ let main (_: string array) : int =
     0
 '@ "42"
 
-    # RT177b (Audit R18 P1-3c): Signature `val FOO : int` NOT satisfied by unrelated `module Other = let [<Literal>] FOO = 1` -> `CCS8460`!
+    # RT177b (Audit R18 P1-3c): Signature `val FOO : int` NOT satisfied by unrelated `module Other = let literal FOO = 1` -> `CCS8460`!
     RT-NegDiag "RT177b_SigValNotSatisfiedByOtherModLiteral" @'
 module RT177b
 
 module Other =
-    let [<Literal>] FOO = 1
+    let literal FOO = 1
 
 signature S =
     val FOO : int
@@ -4714,7 +4691,7 @@ let f<'T when 'T : (int | string)> (x: 'T) : int =
     RT-NegDiag "RT180_NestedTypeMatchLetShadowGuardRejected" @'
 module RT180
 
-let [<Literal>] FLAG = true
+let literal FLAG = true
 
 let f<'T, 'U when 'T : (int | string) and 'U : (int | bool)> (x: 'T) (y: 'U) (b: bool) : int =
     match 'T with
@@ -4736,8 +4713,7 @@ module A =
 
 type T = { b: string }
 
-[<CeBuilder; CeImplicitYield>]
-module MyCe =
+module MyCe : ceBuilder, ceImplicitYield =
     let Zero () : int = 0
     let Combine (a: int) (b: int) : int = a + b
     let Yield (x: int) : int = x
@@ -4766,8 +4742,7 @@ module A =
 
 type T = { b: string }
 
-[<CeBuilder; CeImplicitYield>]
-module MyCe =
+module MyCe : ceBuilder, ceImplicitYield =
     let Zero () : int = 0
     let Combine (a: int) (b: int) : int = a + b
     [<CeOp("Yield")>]
@@ -5587,7 +5562,7 @@ signature S =
     val k : string
 end
 module M : S =
-    let [<Literal>] k = 42
+    let literal k = 42
 '@ "CCS8460"
 
     # RT200a-c (Audit R22 P0-2): Abstract `enum` rejects arithmetic/eq/ordering, int coercion/forging, literal pattern match, and indexing -> `CCS8461`!
@@ -5926,8 +5901,7 @@ module M : S =
     # RT209a-c (Audit R23 P1-1): `CeElaborator` arbitrary-arity `>= 5` tuples & fn-sigs + `TY_FN_BASE` vs `TY_INT` rejection!
     RT-PosNative "RT209a_CeImplicitYield5TupleAnd5ArgLambdaExecBoth" @'
 module RT209a
-[<CeBuilder; CeImplicitYield>]
-module B =
+module B : ceBuilder, ceImplicitYield =
     let Yield<'T when 'T : ((int * int * int * int * string) | (int -> int -> int -> int -> int -> int))> (x: 'T) : int =
         match 'T with
         | (int * int * int * int * string) ->
@@ -5954,8 +5928,7 @@ let bad () : int = fun (a: int) (b: int) (c: int) (d: int) (e: int) -> a + b + c
 
     RT-PosNative "RT209c_CeExplicitYieldDisjoint5TupleOverloads" @'
 module RT209c
-[<CeBuilder>]
-module B =
+module B : ceBuilder =
     let Yield<'T when 'T : ((int * int * int * int * string) | bool)> (x: 'T) : int =
         match 'T with
         | (int * int * int * int * string) ->
@@ -6214,8 +6187,7 @@ let bad<'T when 'T : (int | M.PrivRec)> (x: 'T) : int =
     # RT215 (Audit R24 P1-1): `CeElaborator` interns `bool array` properly (not `TY_INT_ARR`)!
     RT-PosNative "RT215_CeBoolArrayVsIntArrayOverloadExecBoth" @'
 module RT215
-[<CeBuilder; CeImplicitYield>]
-module B =
+module B : ceBuilder, ceImplicitYield =
     let Yield<'V when 'V : (bool array | string)> (x: 'V) : int =
         match 'V with
         | bool array -> x.Length * 10
@@ -6311,11 +6283,10 @@ module M : S =
 let bad () : int * int = M.mk ()
 '@ "CCS8461"
 
-    # RT218 (Audit R24 P2-2): 11-param unannotated lambda in `[<CeImplicitYield>]` CE!
+    # RT218 (Audit R24 P2-2): 11-param unannotated lambda in `ceImplicitYield` CE!
     RT-PosNative "RT218_Ce11ParamUnannotatedLambdaExecBoth" @'
 module RT218
-[<CeBuilder; CeImplicitYield>]
-module B =
+module B : ceBuilder, ceImplicitYield =
     let Yield (f: int -> int -> int -> int -> int -> int -> int -> int -> int -> int -> int -> int) : int =
         f 1 2 3 4 5 6 7 8 9 10 11
     let Run (x: int) : int = x
@@ -6417,8 +6388,7 @@ let main (_: string array) : int =
     RT-PosNative "RT221_CeFiveTupleLetDestructuringExecBoth" @'
 module RT221
 let mkTup5 () : int * int * int * int * string = (1, 2, 3, 4, "hello")
-[<CeBuilder; CeImplicitYield>]
-module B =
+module B : ceBuilder, ceImplicitYield =
     let Zero () : int = 0
     [<CeOp("Yield")>]
     let YieldInt (n: int) : int = n

@@ -42,9 +42,9 @@ let ensureDirRecursive (dirPath: string) : unit =
 //   - Fail-closed CCS8602 [LockfileMismatch] verification
 // =========================================================================
 
-let [<Literal>] WS_MAX_MEMBERS = 256
-let [<Literal>] WS_MAX_PACKAGES = 256
-let [<Literal>] WS_MAX_SOURCES = 2048
+let literal WS_MAX_MEMBERS = 256
+let literal WS_MAX_PACKAGES = 256
+let literal WS_MAX_SOURCES = 2048
 
 // Compile-time layout invariants (0 runtime cost)
 prove ws_layout_sound =

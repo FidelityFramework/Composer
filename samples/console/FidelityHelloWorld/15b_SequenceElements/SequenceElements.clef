@@ -4,7 +4,7 @@ module SequenceElements
 [<Measure>] type distance
 [<Measure>] type duration
 
-let sumDistances ([<ReadOnly>] xs: float<distance> array) : float<distance> =
+let sumDistances (xs: inref<float<distance> array>) : float<distance> =
     let mutable total : float<distance> = 0.0<distance>
     for i = 0 to xs.Length - 1 do
         total <- total + xs.[i]

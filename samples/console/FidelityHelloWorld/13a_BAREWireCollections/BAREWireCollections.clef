@@ -7,7 +7,7 @@ type FieldSchema = {
     Size: int
 }
 
-let writeU8 ([<ByRef>] buf: int array) (offset: int) (v: int) : unit =
+let writeU8 (buf: byref<int array>) (offset: int) (v: int) : unit =
     require (0 <= offset && offset < 16 && 0 <= v && v <= 255)
     buf.[offset] <- v
 

@@ -1,19 +1,19 @@
 /// Sample 16: Sequence Operations — map, filter, take, fold over Pure-NTU arrays.
 module SeqOperationsSample
 
-let seqMap (f: int -> int) ([<ReadOnly>] src: int array) : int array =
+let seqMap (f: int -> int) (src: inref<int array>) : int array =
     let dst : int array = Array.zeroCreate src.Length
     for i = 0 to src.Length - 1 do
         dst.[i] <- f src.[i]
     dst
 
-let seqFilterSum (pred: int -> bool) ([<ReadOnly>] src: int array) : int =
+let seqFilterSum (pred: int -> bool) (src: inref<int array>) : int =
     let mutable acc = 0
     for i = 0 to src.Length - 1 do
         if pred src.[i] then acc <- acc + src.[i]
     acc
 
-let seqTakeSum (n: int) ([<ReadOnly>] src: int array) : int =
+let seqTakeSum (n: int) (src: inref<int array>) : int =
     let mutable acc = 0
     let lim = min n src.Length
     for i = 0 to lim - 1 do

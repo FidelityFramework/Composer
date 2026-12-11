@@ -4,7 +4,7 @@ module Vet
 [<Measure>] type kg
 [<Measure>] type N = kg m / s^2
 
-let readPeripheral ([<ByRef(ReadOnly)>] reg: int array) : int = reg.[0]
+let readPeripheral (reg: inref<int array>) : int = reg.[0]
 
 let readGpio () =
     let gpioReg : int array = [| 0; 0; 0; 0 |]

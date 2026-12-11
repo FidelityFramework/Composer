@@ -5,7 +5,7 @@
 #   2. Mechanical unparsing via native jsir_gen --passes=jsir2ast,ast2source (ZERO opaque optimizers)
 #   3. Live ES2022 module execution in Node.js (pure interior, nested option<option<'T>>,
 #      total schema narrowing, sync & async host exception/Promise rejection interception)
-#   4. Transitive [<GradeZero>] boundary-grade negative trap (CCS8090)
+#   4. Transitive gradeZero boundary-grade negative trap (CCS8090)
 #   5. Real jsir_gen --passes=source2ast,ast2jsir -> Farscape.Jsir Tier 0 / Tier 2 / Tier 3 saturation
 
 $ErrorActionPreference = 'Stop'
@@ -53,8 +53,7 @@ type Shape =
     | Dot
     | Box of int
 
-[<GradeZero>]
-let addScaled (a: int) (b: int) : int =
+let gradeZero addScaled (a: int) (b: int) : int =
     let p = { x = a; y = b }
     let p2 = { p with x = p.x + 10 }
     let mutable acc = 0
@@ -67,8 +66,7 @@ let addScaled (a: int) (b: int) : int =
         | Box v -> v
     bonus + acc
 
-[<GradeZero>]
-let unwrapOrZero (o: option<int>) : int =
+let gradeZero unwrapOrZero (o: option<int>) : int =
     match o with
     | None -> 0
     | Some v -> v
@@ -254,7 +252,7 @@ else { console.error("FAIL", { sOk, sErr, sMiss, aOk, aErr }); process.exit(1); 
     }
 
     # -------------------------------------------------------------------------
-    # Test 5: Transitive [<GradeZero>] Boundary Violation Negative Test (CCS8090)
+    # Test 5: Transitive gradeZero Boundary Violation Negative Test (CCS8090)
     # -------------------------------------------------------------------------
     $src5 = @'
 module JsirE2EGradeZeroNeg
@@ -264,8 +262,7 @@ val hostMutate (x: int) : int
 
 let hop1 (x: int) : int = hostMutate x
 
-[<GradeZero>]
-let forbiddenPure (x: int) : int = hop1 x
+let gradeZero forbiddenPure (x: int) : int = hop1 x
 
 [<EntryPoint>]
 let main (args: string array) : int = forbiddenPure 1

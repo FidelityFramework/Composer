@@ -51,8 +51,8 @@ open Clef.Interactive.ReplSession
 //    - Fail-closed on any magic, compilerHash, sourceHash, bounds, or checksum mismatch
 // =========================================================================
 
-let [<Literal>] CLEF_CAC_BYTES = 320
-let [<Literal>] CLEF_FNC_HDR_BYTES = 64
+let literal CLEF_CAC_BYTES = 320
+let literal CLEF_FNC_HDR_BYTES = 64
 
 let computeCompilerSelfHash () : int =
     computeCompilerSelfHashShared ()
@@ -179,8 +179,8 @@ let copyFileVerified (srcPath: string) (dstPath: string) (expectedLen: int) (exp
     elif phg4Fnv1a64 buf 0 expectedLen <> expectedHash then false
     else writeFileBytes dstPath buf expectedLen = 0
 
-let [<Literal>] CLEF_FNC3_MAGIC = 0x33434E4646454C43 // "CLEFFNC3"
-let [<Literal>] CLEF_FNC3_HDR_WORDS = 8
+let literal CLEF_FNC3_MAGIC = 0x33434E4646454C43 // "CLEFFNC3"
+let literal CLEF_FNC3_HDR_WORDS = 8
 
 let saveFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : int =
     require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
@@ -428,7 +428,7 @@ let warmDepFnProofCaches (inPath: string) (cacheDirOverride: string) (compilerHa
             pi <- pi + 1
         totalAdded
 
-let [<Literal>] CLEF_TOK_HDR_BYTES = 32
+let literal CLEF_TOK_HDR_BYTES = 32
 
 let saveFileTokCache (path: string) (compilerHash: int) (fileHash: int) (fStart: int) (tok: TokenSoA) (startTok: int) (endTok: int) : unit =
     require (startTok >= 0 && endTok >= startTok && endTok <= tok.Kind.Length && endTok <= tok.Start.Length && endTok <= tok.Len.Length && endTok <= tok.Meta.Length)

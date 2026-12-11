@@ -119,10 +119,9 @@ type AbiKind =
     | Void = 0
     | I32 = 1
     | I64 = 2
-[<Struct>] type ModId = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
-[<Struct>] type Arity = { Raw: int } invariant (0 <= Raw && Raw <= 255)
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type FnMeta = {
+type ModId : struct = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
+type Arity : struct = { Raw: int } invariant (0 <= Raw && Raw <= 255)
+type FnMeta : struct(layout = BitPacked) = {
     AbiRet    : AbiKind
     Owner     : ModId
     IsGeneric : bool
@@ -151,8 +150,7 @@ let main () : int =
 # P3-02: Negative biased range [-8, 7] (4b biased +8): lexicographic `<` matches exact signed order on CPU & JSIR!
 Expect-PassAndRun "P3_02_NegativeBiasedLexOrder" @"
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type SignedPair = {
+type SignedPair : struct(layout = BitPacked) = {
     X : int
     Y : int
 } invariant (-8 <= X && X <= 7 && -4 <= Y && Y <= 3)
@@ -173,14 +171,12 @@ let main () : int =
 # P3-03: Singleton 0-bit field + W=32 (exact 32-bit unsigned) + W=48 (i64 / BigInt on JSIR!)
 Expect-PassAndRun "P3_03_WidthBoundaries32And48AndSingleton" @"
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type Packed32 = {
+type Packed32 : struct(layout = BitPacked) = {
     Hi  : int
     Pin : int
     Lo  : int
 } invariant (0 <= Hi && Hi <= 65535 && 5 <= Pin && Pin <= 5 && 0 <= Lo && Lo <= 65535)
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type Packed48 = {
+type Packed48 : struct(layout = BitPacked) = {
     A : int
     B : int
     C : int
@@ -200,12 +196,9 @@ let main () : int =
 # P3-04: Cardinal Sin #9 equivalent bound spellings settle identically (`1 <= X && X <= 255` vs `X >= 1 && 255 >= X` vs `0 < X && X < 256`)
 Expect-PassAndRun "P3_04_CardinalSin9EquivalentBoundSpellings" @"
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type SpA = { V: int } invariant (1 <= V && V <= 255)
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type SpB = { V: int } invariant (V >= 1 && 255 >= V)
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type SpC = { V: int } invariant (0 < V && V < 256)
+type SpA : struct(layout = BitPacked) = { V: int } invariant (1 <= V && V <= 255)
+type SpB : struct(layout = BitPacked) = { V: int } invariant (V >= 1 && 255 >= V)
+type SpC : struct(layout = BitPacked) = { V: int } invariant (0 < V && V < 256)
 [<EntryPoint>]
 let main () : int =
     let a = { V = 1 }
@@ -218,8 +211,7 @@ let main () : int =
 # P3-05: Negative — unbounded int field fails closed with CCS8531 even when all callers pass small constants!
 Expect-Fail "P3_05_Neg_UnboundedFieldLocalOnly" @"
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type BadUnbounded = {
+type BadUnbounded : struct(layout = BitPacked) = {
     Flag : bool
     Open : int
 }
@@ -229,8 +221,7 @@ let mk () : BadUnbounded = { Flag = true; Open = 3 }
 # P3-06: Negative — W > 64 on CPU/JSIR rejected with CCS8532
 Expect-Fail "P3_06_Neg_BitPackedWidthOverflow65" @"
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type TooWide = {
+type TooWide : struct(layout = BitPacked) = {
     A : int
     B : int
     C : int
@@ -239,18 +230,16 @@ type TooWide = {
 } invariant (0 <= A && A <= 65535 && 0 <= B && B <= 65535 && 0 <= C && C <= 65535 && 0 <= D && D <= 65535)
 "@ "CCS8532"
 
-# P3-07: Negative — LayoutKind.BitPacked on non-[<Struct>] record rejected with CCS8533
+# P3-07: Negative — pack = 1 on a non-Sequential (BitPacked) layout rejected with CCS8533 (RFC 0008: `struct(...)` always implies a struct record)
 Expect-Fail "P3_07_Neg_BitPackedOnRefRecord" @"
 module M
-[<StructLayout(LayoutKind.BitPacked)>]
-type NotStruct = { Flag: bool }
+type NotSeq : struct(layout = BitPacked, pack = 1) = { Flag: bool }
 "@ "CCS8533"
 
 # P3-08: Negative — taking byref to sub-byte field `&m.IsGeneric` rejected with CCS8533
 Expect-Fail "P3_08_Neg_SubByteFieldByref" @"
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type Bits = { Flag: bool; Code: int } invariant (0 <= Code && Code <= 7)
+type Bits : struct(layout = BitPacked) = { Flag: bool; Code: int } invariant (0 <= Code && Code <= 7)
 let take (x: bool) : bool = x
 let bad () : bool =
     let mutable b = { Flag = true; Code = 3 }
@@ -261,16 +250,14 @@ let bad () : bool =
 # P3-09: Negative — Array.zeroCreate on biased BitPacked excluding logical 0 rejected with CCS8530
 Expect-Fail "P3_09_Neg_ZeroCreateBiasedBitPacked" @"
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type CompactMonth = { Month: int } invariant (1 <= Month && Month <= 12)
+type CompactMonth : struct(layout = BitPacked) = { Month: int } invariant (1 <= Month && Month <= 12)
 let bad () : CompactMonth array = Array.zeroCreate<CompactMonth> 4
 "@ "CCS8530"
 
 # P3-10: Negative — out-of-range copy-and-update on BitPacked rejected with CCS8482
 Expect-Fail "P3_10_Neg_BitPackedCopyUpdateOutOfRange" @"
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type CompactMonth = { Month: int } invariant (1 <= Month && Month <= 12)
+type CompactMonth : struct(layout = BitPacked) = { Month: int } invariant (1 <= Month && Month <= 12)
 let bad (m: CompactMonth) : CompactMonth = { m with Month = 13 }
 "@ "CCS8482"
 
@@ -306,17 +293,15 @@ type AbiKind =
     | Void = 0
     | I32 = 1
     | I64 = 2
-[<Struct>] type ModId = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
-[<Struct>] type Arity = { Raw: int } invariant (0 <= Raw && Raw <= 255)
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type FnMeta = {
+type ModId : struct = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
+type Arity : struct = { Raw: int } invariant (0 <= Raw && Raw <= 255)
+type FnMeta : struct(layout = BitPacked) = {
     AbiRet    : AbiKind
     Owner     : ModId
     IsGeneric : bool
     Arity     : Arity
 }
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type WideBus72 = {
+type WideBus72 : struct(layout = BitPacked) = {
     A : int
     B : int
     C : int

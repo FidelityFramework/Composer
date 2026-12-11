@@ -6,14 +6,14 @@ module Vet
 [<Measure>] type N = kg m / s^2
 
 // Intended narrowing is arithmetic: counter &&& 255 and bounded clamp both prove [0, 255].
-let writeReg8 ([<ByRef(WriteOnly)>] reg8: int array) (v: int) =
+let writeReg8 (reg8: outref<int array>) (v: int) =
     require (0 <= v && v <= 255)
     reg8.[0] <- v
 
-let w ([<ByRef>] reg8: int array) (counter: int) =
+let w (reg8: byref<int array>) (counter: int) =
     writeReg8 reg8 (counter &&& 255)
 
-let s ([<ByRef>] reg8: int array) (v: int) =
+let s (reg8: byref<int array>) (v: int) =
     let _ = clamp 0 255 v
     if v < 0 then writeReg8 reg8 0
     elif v > 255 then writeReg8 reg8 255

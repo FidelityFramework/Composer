@@ -3,9 +3,9 @@ module Blinky
 open Embedded.Startup.CortexM33
 open STM32L5
 
-let [<Literal>] LD1_PIN = 7
-let [<Literal>] LD2_PIN = 7
-let [<Literal>] LD3_PIN = 9
+let literal LD1_PIN = 7
+let literal LD2_PIN = 7
+let literal LD3_PIN = 9
 
 [<EntryPoint>]
 let main (_argv: string array) : int =

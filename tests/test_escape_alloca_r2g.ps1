@@ -160,12 +160,11 @@ let main (_: string array) : int =
     if ($got -ne "999:555") { throw "Expected '999:555', got '$got'" }
 }
 
-# E4: [<Struct>] payload DU escaping via `check (...) else d` MUST be rejected with CCS8023!
+# E4: struct payload DU escaping via `check (...) else d` MUST be rejected with CCS8023!
 Run-Test "E4_check_else_struct_du_escape_ccs8023" {
     $src = @'
 module E4
-[<Struct>]
-type Small =
+type Small : struct =
     | Empty
     | Leaf of int
 let badEscape (x: int) (defVal: Small) : Small =
@@ -181,7 +180,7 @@ let main (_: string array) : int =
     $exit = $LASTEXITCODE
     $txt = $out -join "`n"
     if ($exit -eq 0 -or ($txt -notmatch 'CCS8023')) {
-        throw "Expected CCS8023 [StructDuEscape] for [<Struct>] DU escaping via check-else, got exit=$exit out=$txt"
+        throw "Expected CCS8023 [StructDuEscape] for struct DU escaping via check-else, got exit=$exit out=$txt"
     }
 }
 

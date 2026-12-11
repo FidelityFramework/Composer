@@ -5,9 +5,9 @@ module Vet
 [<Measure>] type N = kg m / s^2
 
 // Widening ReadOnly -> ReadWrite at a call boundary is forbidden (CCS8021).
-let writeHead ([<ByRef>] rw: int array) = rw.[0] <- 1
+let writeHead (rw: byref<int array>) = rw.[0] <- 1
 
-let coerce ([<ByRef(ReadOnly)>] ro: int array) =
+let coerce (ro: inref<int array>) =
     writeHead ro
 
 [<EntryPoint>]

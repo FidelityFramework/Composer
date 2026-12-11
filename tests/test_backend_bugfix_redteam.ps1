@@ -188,7 +188,7 @@ module Rt061B
 open Rt061A
 
 [<FidelityExtern("libfoo", "c_multi", Ret = Uint8)>]
-val multiB (h: int) ([<ByRef>] r: int array) : int
+val multiB (h: int) (r: byref<int array>) : int
 
 [<FidelityExtern("libfoo", "c_multi", Ret = Uint8)>]
 val multiC (h: int) (p: int) : int

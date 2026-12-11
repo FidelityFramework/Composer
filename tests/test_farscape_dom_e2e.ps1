@@ -337,14 +337,11 @@ open Dom
 open Reactive
 open View
 
-[<GradeZero>]
-let nextCount (cur: int) (step: int) : int = cur + step
+let gradeZero nextCount (cur: int) (step: int) : int = cur + step
 
-[<GradeZero>]
-let isEven (n: int) : bool = (n % 2) = 0
+let gradeZero isEven (n: int) : bool = (n % 2) = 0
 
-[<GradeZero>]
-let formatCount (n: int) : string = String.concat2 "Count: " (Format.int n)
+let gradeZero formatCount (n: int) : string = String.concat2 "Count: " (Format.int n)
 
 let mountCounter (rootId: string) : bool =
     let count = createIntSignal 0
@@ -588,7 +585,7 @@ let badPass (t: JsRef<Text>) : unit =
     }
 
     # -------------------------------------------------------------------------
-    # DOM_05: Negative Test — CCS8090 [<GradeZero>] touching JsRef<'T> or global document
+    # DOM_05: Negative Test — CCS8090 gradeZero touching JsRef<'T> or global document
     # -------------------------------------------------------------------------
     $negGradeSrc = @'
 module NegForeignGrade
@@ -597,8 +594,7 @@ type Document = | Document
 [<JsExtern("dom", "document", Tier = 0)>]
 val document : JsRef<Document>
 
-[<GradeZero>]
-let forbiddenDomTouch () : JsRef<Document> = document
+let gradeZero forbiddenDomTouch () : JsRef<Document> = document
 '@
     $negGradeFile = Join-Path $tmpDir 'neg_foreign_grade.clef'
     [System.IO.File]::WriteAllText($negGradeFile, $negGradeSrc, [System.Text.UTF8Encoding]::new($false))

@@ -139,8 +139,8 @@ try {
     function Make-InvDoc([int]$bonus, [bool]$addUnused) {
         $sb = [System.Text.StringBuilder]::new()
         [void]$sb.AppendLine("module InvIsolationTest")
-        [void]$sb.AppendLine("[<Struct>]")
-        [void]$sb.AppendLine("type Box = { N: int } invariant (0 <= N && N <= 100)")
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("type Box : struct = { N: int } invariant (0 <= N && N <= 100)")
         [void]$sb.AppendLine("")
         [void]$sb.AppendLine("let readBox (b: Box) : int =")
         [void]$sb.AppendLine("    ensure fun r -> r >= 0 && r <= 100")
@@ -432,8 +432,7 @@ let caller (x: int) : int =
     $t8v1 = @"
 module NegTypeInvHelper
 require isStrongInv (x: int) = x >= 10
-[<Struct>]
-type Clamp = { V: int } invariant (isStrongInv V)
+type Clamp : struct = { V: int } invariant (isStrongInv V)
 let useClamp (c: Clamp) : int =
     ensure fun r -> r >= 10
     c.V
@@ -441,8 +440,7 @@ let useClamp (c: Clamp) : int =
     $t8v2 = @"
 module NegTypeInvHelper
 require isStrongInv (x: int) = x >= 1
-[<Struct>]
-type Clamp = { V: int } invariant (isStrongInv V)
+type Clamp : struct = { V: int } invariant (isStrongInv V)
 let useClamp (c: Clamp) : int =
     ensure fun r -> r >= 10
     c.V

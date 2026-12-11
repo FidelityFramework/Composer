@@ -97,20 +97,19 @@ module BadGrade
 [<JsExtern("Math.abs")>]
 val jsAbs (x: int) : int
 
-[<GradeZero>]
-let pureCaller (x: int) : int = jsAbs x
+let gradeZero pureCaller (x: int) : int = jsAbs x
 
 [<EntryPoint>]
 let main (_: string array) : int = pureCaller 5
 "@
     $r2a = Run-Proc $ClefExe @("compile", $fGrade, "--check-only")
-    Assert-Check "DIAG_02a GradeZero boundary CCS8090" ($r2a.ExitCode -ne 0 -and ($r2a.Stderr -match "error\[CCS8090\] \[BoundaryGradeViolation\]:") -and ($r2a.Stderr -match "bad_grade\.clef:7:") -and ($r2a.Stderr -match "= hint:")) "rc=$($r2a.ExitCode)`n$($r2a.Stderr)"
+    Assert-Check "DIAG_02a GradeZero boundary CCS8090" ($r2a.ExitCode -ne 0 -and ($r2a.Stderr -match "error\[CCS8090\] \[BoundaryGradeViolation\]:") -and ($r2a.Stderr -match "bad_grade\.clef:6:") -and ($r2a.Stderr -match "= hint:")) "rc=$($r2a.ExitCode)`n$($r2a.Stderr)"
 
     $fAccess = Join-Path $tmp "bad_access.clef"
     Set-Content -Path $fAccess -NoNewline -Value @"
 module BadAccess
 
-let mutateRo ([<ReadOnly>] a: int array) : unit =
+let mutateRo (a: inref<int array>) : unit =
     a.[0] <- 99
 
 [<EntryPoint>]
@@ -222,7 +221,7 @@ let main (_: string array) : int = x
     # DIAG_08: clef-lsp unified diagnostics (CCS8090 + hint) & Boundary hover
     # -----------------------------------------------------------------
     $lspFile = Join-Path $tmp "lsp_boundary.clef"
-    $lspText = "module LspBoundary`n`n[<JsExtern(`"Math.abs`")>]`nval jsAbs (x: int) : int`n`n[<GradeZero>]`nlet pureFn (x: int) : int = x + 1`n`n[<GradeZero>]`nlet badPure (x: int) : int = jsAbs x`n`n[<EntryPoint>]`nlet main (_: string array) : int = pureFn 1`n"
+    $lspText = "module LspBoundary`n`n[<JsExtern(`"Math.abs`")>]`nval jsAbs (x: int) : int`n`n`nlet gradeZero pureFn (x: int) : int = x + 1`n`n`nlet gradeZero badPure (x: int) : int = jsAbs x`n`n[<EntryPoint>]`nlet main (_: string array) : int = pureFn 1`n"
     Set-Content -Path $lspFile -NoNewline -Value $lspText
     $lspUri = "file:///" + ($lspFile -replace '\\', '/')
 
@@ -235,16 +234,16 @@ let main (_: string array) : int = x
     $lspPayload += Make-LspMsg '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"rootUri":null,"capabilities":{}}}'
     $lspPayload += Make-LspMsg '{"jsonrpc":"2.0","method":"initialized","params":{}}'
     $lspPayload += Make-LspMsg "{`"jsonrpc`":`"2.0`",`"method`":`"textDocument/didOpen`",`"params`":{`"textDocument`":{`"uri`":`"$lspUri`",`"languageId`":`"clef`",`"version`":1,`"text`":`"$escText`"}}}"
-    # Hover over jsAbs on line 3 col 5 and pureFn on line 6 col 5
+    # Hover over jsAbs on line 3 col 5 and pureFn on line 6 col 16
     $lspPayload += Make-LspMsg "{`"jsonrpc`":`"2.0`",`"id`":2,`"method`":`"textDocument/hover`",`"params`":{`"textDocument`":{`"uri`":`"$lspUri`"},`"position`":{`"line`":3,`"character`":5}}}"
-    $lspPayload += Make-LspMsg "{`"jsonrpc`":`"2.0`",`"id`":3,`"method`":`"textDocument/hover`",`"params`":{`"textDocument`":{`"uri`":`"$lspUri`"},`"position`":{`"line`":6,`"character`":5}}}"
+    $lspPayload += Make-LspMsg "{`"jsonrpc`":`"2.0`",`"id`":3,`"method`":`"textDocument/hover`",`"params`":{`"textDocument`":{`"uri`":`"$lspUri`"},`"position`":{`"line`":6,`"character`":16}}}"
     $lspPayload += Make-LspMsg '{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}'
     $lspPayload += Make-LspMsg '{"jsonrpc":"2.0","method":"exit","params":null}'
 
     $r8 = Run-Proc $ClefLspExe @() $lspPayload
     $hasLsp8090 = ($r8.Stdout -match '"code":"CCS8090"') -and ($r8.Stdout -match 'badPure') -and ($r8.Stdout -match 'hint:')
     $hasHoverJsExt = $r8.Stdout -match '\*\*Boundary:\*\* `\[<JsExtern>\]`'
-    $hasHoverGrade0 = $r8.Stdout -match '\*\*Boundary:\*\* `\[<GradeZero>\]`'
+    $hasHoverGrade0 = $r8.Stdout -match '\*\*Boundary:\*\* `gradeZero`'
     Assert-Check "DIAG_08 clef-lsp unified CCS8090 + Boundary hover" ($hasLsp8090 -and $hasHoverJsExt -and $hasHoverGrade0) "has8090=$hasLsp8090 jsExt=$hasHoverJsExt g0=$hasHoverGrade0`n$($r8.Stdout)"
 
     # -----------------------------------------------------------------

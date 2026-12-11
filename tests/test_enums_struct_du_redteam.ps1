@@ -224,21 +224,19 @@ let main (_: string array) : int =
     0
 '@ "-1"
 
-    # RT_M2_08: Escaping [<Struct>] payload DU via return -> CCS8023
+    # RT_M2_08: Escaping struct payload DU via return -> CCS8023
     Test-Reject "RT_M2_08_Neg_StructPayloadDu_EscapeReturn" @'
 module Rt08
-[<Struct>]
-type Small = | A of int | B of int * int
+type Small : struct = | A of int | B of int * int
 let bad (x: int) : Small = A x
 [<EntryPoint>]
 let main (_: string array) : int = 0
 '@ "CCS8023"
 
-    # RT_M2_09: Escaping [<Struct>] payload DU via array store -> CCS8023
+    # RT_M2_09: Escaping struct payload DU via array store -> CCS8023
     Test-Reject "RT_M2_09_Neg_StructPayloadDu_EscapeArray" @'
 module Rt09
-[<Struct>]
-type Small = | A of int | B of int
+type Small : struct = | A of int | B of int
 let bad (x: int) : int =
     let arr = [| A x |]
     match arr.[0] with | A v -> v | B v -> v
@@ -246,11 +244,10 @@ let bad (x: int) : int =
 let main (_: string array) : int = 0
 '@ "CCS8023"
 
-    # RT_M2_10: Escaping [<Struct>] payload DU via closure capture -> CCS8023
+    # RT_M2_10: Escaping struct payload DU via closure capture -> CCS8023
     Test-Reject "RT_M2_10_Neg_StructPayloadDu_EscapeClosure" @'
 module Rt10
-[<Struct>]
-type Small = | A of int | B of int
+type Small : struct = | A of int | B of int
 let bad (x: int) : int -> int =
     let s = A x
     fun y -> match s with | A v -> v + y | B v -> v - y
@@ -258,11 +255,10 @@ let bad (x: int) : int -> int =
 let main (_: string array) : int = 0
 '@ "CCS8023"
 
-    # RT_M2_11: [<Struct>] tag-only DU return IS allowed (unboxed scalar, 0 memref.alloc)
+    # RT_M2_11: struct tag-only DU return IS allowed (unboxed scalar, 0 memref.alloc)
     Test-NativeAndIr "RT_M2_11_StructTagOnlyDu_ReturnAllowed" @'
 module Rt11
-[<Struct>]
-type Flag = | Off | On
+type Flag : struct = | Off | On
 let mkFlag (k: int) : Flag = if k > 0 then On else Off
 [<EntryPoint>]
 let main (_: string array) : int =
@@ -273,7 +269,7 @@ let main (_: string array) : int =
 '@ "72" {
         param($ir, $an)
         $fnIr = Extract-FnIr $ir "mkFlag"
-        if ($fnIr -match "memref\.alloc\b") { return "tag-only [<Struct>] DU must not allocate: $fnIr" }
+        if ($fnIr -match "memref\.alloc\b") { return "tag-only struct DU must not allocate: $fnIr" }
         return $null
     }
 

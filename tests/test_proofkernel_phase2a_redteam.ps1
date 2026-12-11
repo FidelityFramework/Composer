@@ -197,7 +197,7 @@ let main (_: string array) : int = 0
 
     Test-Pass "RT2A_12_all_8_sin9_bound_spellings" @'
 module Rt2a12
-let [<Literal>] CAP = 2048
+let literal CAP = 2048
 
 let f1 (x: int) : int =
     ensure fun r -> r >= -1 && r < CAP
@@ -259,8 +259,8 @@ let main (_: string array) : int = 0
 
     Test-Pass "RT2A_14_compound_lit_neg_div_shr" @'
 module Rt2a14
-let [<Literal>] NEG_SHIFT = -(1 <<< 4)
-let [<Literal>] QUOT_SHR = (100 / 4) >>> 1
+let literal NEG_SHIFT = -(1 <<< 4)
+let literal QUOT_SHR = (100 / 4) >>> 1
 prove neg_and_quot =
     ensure (NEG_SHIFT = -16 && QUOT_SHR = 12)
 [<EntryPoint>]
@@ -269,7 +269,7 @@ let main (_: string array) : int = 0
 
     Test-Reject "RT2A_15_neg_lit_div_zero_no_bogus_proof" @'
 module Rt2a15
-let [<Literal>] BAD_DIV = 10 / 0
+let literal BAD_DIV = 10 / 0
 prove bogus =
     ensure (BAD_DIV = 10)
 [<EntryPoint>]

@@ -185,13 +185,13 @@ function Test-CpuVsJsir([string]$Name, [string]$Code, [string]$ExpectedOut) {
 
 try {
     # =========================================================================
-    # MD_01..MD_03: [<Literal>] pattern matching, OR-group, & precedence
+    # MD_01..MD_03: literal pattern matching, OR-group, & precedence
     # =========================================================================
     Test-NativeAndIr "MD_01_LiteralPatternMatch" @'
 module Md01
-let [<Literal>] NK_A = 10
-let [<Literal>] NK_B = 20
-let [<Literal>] NK_C = 30
+let literal NK_A = 10
+let literal NK_B = 20
+let literal NK_C = 30
 let classify (k: int) : int =
     match k with
     | NK_A -> 1
@@ -206,10 +206,10 @@ let main (_: string array) : int =
 
     Test-NativeAndIr "MD_02_LiteralOrGroup" @'
 module Md02
-let [<Literal>] NK_A = 3
-let [<Literal>] NK_B = 7
-let [<Literal>] NK_C = 19
-let [<Literal>] NK_D = 42
+let literal NK_A = 3
+let literal NK_B = 7
+let literal NK_C = 19
+let literal NK_D = 42
 let isHot (k: int) : int =
     match k with
     | NK_A | NK_B | NK_C | NK_D -> 1
@@ -223,7 +223,7 @@ let main (_: string array) : int =
 
     Test-NativeAndIr "MD_03_LiteralPrecedenceVsDuAndVar" @'
 module Md03
-let [<Literal>] TAG_RED = 77
+let literal TAG_RED = 77
 type Color =
     | Green
     | Blue
@@ -452,8 +452,8 @@ let main (_: string array) : int =
     # =========================================================================
     Test-CheckOnly "MD_11_ProofKernelLiteralAndOrEnsure" @'
 module Md11
-let [<Literal>] TAG_A = 4
-let [<Literal>] TAG_B = 8
+let literal TAG_A = 4
+let literal TAG_B = 8
 let f (x: int) : int =
     ensure fun r -> r >= 4 && r <= 8
     match x with
@@ -479,7 +479,7 @@ let main (_: string array) : int =
 
     Test-CheckOnly "MD_13_ProofKernelRefuteFalseMatchArm" @'
 module Md13
-let [<Literal>] TAG_FIVE = 5
+let literal TAG_FIVE = 5
 let bad (x: int) : int =
     match x with
     | TAG_FIVE ->
@@ -492,13 +492,13 @@ let main (_: string array) : int =
 '@ $false "CCS8482"
 
     # =========================================================================
-    # MD_14..MD_15: JSIR parity ([<Literal>], NK_PAT_OR, guarded arms)
+    # MD_14..MD_15: JSIR parity (literal, NK_PAT_OR, guarded arms)
     # =========================================================================
     Test-CpuVsJsir "MD_14_JsirLiteralAndOrParity" @'
 module Md14
-let [<Literal>] K1 = 3
-let [<Literal>] K2 = 9
-let [<Literal>] K3 = 27
+let literal K1 = 3
+let literal K2 = 9
+let literal K3 = 27
 let classify (x: int) : int =
     match x with
     | K1 | K2 -> 10
@@ -512,7 +512,7 @@ let main (_: string array) : int =
 
     Test-CpuVsJsir "MD_15_JsirGuardedMatchParity" @'
 module Md15
-let [<Literal>] TAG = 7
+let literal TAG = 7
 let evalCheck (x: int) (flag: int) : int =
     match x with
     | TAG when flag > 0 -> 100

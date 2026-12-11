@@ -223,8 +223,7 @@ prove emergency_bootstrap_gate_fail_closed =
 // Unified Compiler Frontend + Baker + ProofKernel Pipeline Orchestrator
 // =========================================================================
 
-[<Struct>]
-type FrontendTimings =
+type FrontendTimings : struct =
     { TPreLex: int
       TLex: int
       TParse: int
@@ -237,8 +236,7 @@ type FrontendTimings =
       EParse: int
       ECheck: int }
 
-[<Struct>]
-type FrontendPipelineOptions =
+type FrontendPipelineOptions : struct =
     { InPath: string
       CacheDir: string
       CacheBase: string
@@ -263,7 +261,7 @@ type FrontendPipelineOptions =
       ShardHandles: int array
       ShardPaths: string array }
 
-let [<Literal>] SHARD_RESULT_MAGIC = 5995629394452836401
+let literal SHARD_RESULT_MAGIC = 5995629394452836401
 
 let writeShardResultFile
     (path: string) (shardIdx: int) (shardCnt: int) (fnCnt: int) (obCntBefore: int) (obStatusBefore: int array)
@@ -521,8 +519,7 @@ let mergeShardResultFile
             hi <- hi + 1
         true
 
-[<Struct>]
-type FrontendPipelineResult =
+type FrontendPipelineResult : struct =
     { Tok: TokenSoA
       Ast: AstSoA
       Ex: int array
