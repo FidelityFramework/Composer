@@ -2949,6 +2949,622 @@ let bad (o: Outer2) =
     ReplyToken.reply o.Inner.Tok1 1
 '@
 
+    # =====================================================================
+    # Round-8 Adversarial Red-Team Probes (R8-BUG-01 .. R8-BUG-05)
+    # =====================================================================
+
+    # R8-BUG-01: PatOr / PatAnd in acPatTokenBindersAt and top-level wildcard check
+    RunNegativeCode 'R8_A01_PatOrResultWildcards_CCS8368' 'CCS8368' @'
+module R8A01
+open Clef.Core.Actors
+
+let bad (r: Result<ReplyToken<int>, ReplyToken<int>>) =
+    match r with
+    | Ok _ | Error _ -> ()
+'@
+
+    RunNegativeCode 'R8_A02_PatOrTupleWildcards_CCS8368' 'CCS8368' @'
+module R8A02
+open Clef.Core.Actors
+
+let bad (p: int * ReplyToken<int>) =
+    match p with
+    | (0, _) | (_, _) -> ()
+'@
+
+    RunNegativeCode 'R8_A03_PatOrSharedBinderDropped_CCS8368' 'CCS8368' @'
+module R8A03
+open Clef.Core.Actors
+
+type Msg =
+    | Ask1 of ReplyToken<int>
+    | Ask2 of ReplyToken<int>
+    | Ping of int
+
+let bad (m: Msg) =
+    match m with
+    | Ask1 t | Ask2 t -> ()
+    | Ping _ -> ()
+'@
+
+    RunNegativeCode 'R8_A04_PatOrSharedBinderDoubleReply_CCS8369' 'CCS8369' @'
+module R8A04
+open Clef.Core.Actors
+
+type Msg =
+    | Ask1 of ReplyToken<int>
+    | Ask2 of ReplyToken<int>
+    | Ping of int
+
+let bad (m: Msg) =
+    match m with
+    | Ask1 t | Ask2 t ->
+        ReplyToken.reply t 1
+        ReplyToken.reply t 2
+    | Ping _ -> ()
+'@
+
+    RunNegativeCode 'R8_A05_PatOrNoneOrWildcardUncovered_CCS8368' 'CCS8368' @'
+module R8A05
+open Clef.Core.Actors
+
+let bad (o: ReplyToken<int> option) =
+    match o with
+    | None | _ -> ()
+'@
+
+    RunPositiveCheck 'R8_A08_PatOrSharedBinderConsumedOnce_Clean' @'
+module R8A08
+open Clef.Core.Actors
+
+type Msg =
+    | Ask1 of ReplyToken<int>
+    | Ask2 of ReplyToken<int>
+    | Ping of int
+
+let good (m: Msg) =
+    match m with
+    | Ask1 t | Ask2 t -> ReplyToken.reply t 1
+    | Ping _ -> ()
+'@
+
+    RunNegativeCode 'R8_A01b_PatAndNestedWildcard_CCS8368' 'CCS8368' @'
+module R8A01b
+open Clef.Core.Actors
+
+let bad (o: ReplyToken<int> option) =
+    match o with
+    | Some _ & _ -> ()
+    | None -> ()
+'@
+
+    RunPositiveCheck 'R8_A08b_PatAndBoundWithWildcard_Clean' @'
+module R8A08b
+open Clef.Core.Actors
+
+let good (o: ReplyToken<int> option) =
+    match o with
+    | Some t & _ -> ReplyToken.reply t 1
+    | None -> ()
+'@
+
+    RunPositiveCheck 'R8_A08c_PatOrSomeCoveredThenNoneOrWildcard_Clean' @'
+module R8A08c
+open Clef.Core.Actors
+
+let good (o: ReplyToken<int> option) =
+    match o with
+    | Some t -> ReplyToken.reply t 1
+    | None | _ -> ()
+'@
+
+    # R8-BUG-02: Branch-valued (If/Match/Block) and let mutable callees
+    RunNegativeCode 'R8_P17_IfClosureCalleeSelfWait_CCS8361' 'CCS8361' @'
+module R8P17
+open Clef.Core.Actors
+
+let bad (c: bool) : Result<int, RpcFault> =
+    let h = if c then (fun (r: ActorRef<int>) -> Actor.postAndReply r 1) else (fun (_: ActorRef<int>) -> Ok 0)
+    h (Actor.self ())
+'@
+
+    RunNegativeCode 'R8_P17b_BlockBoundCalleeSelfWait_CCS8361' 'CCS8361' @'
+module R8P17b
+open Clef.Core.Actors
+
+let waitOn (r: ActorRef<int>) : Result<int, RpcFault> =
+    Actor.postAndReply r 1
+
+let bad () : Result<int, RpcFault> =
+    let h = (let _k = 1 in waitOn)
+    h (Actor.self ())
+'@
+
+    RunNegativeCode 'R8_B01_IfBoundCalleeSelfWait_CCS8361' 'CCS8361' @'
+module R8B01
+open Clef.Core.Actors
+
+let waitOn (r: ActorRef<int>) : Result<int, RpcFault> =
+    Actor.postAndReply r 1
+
+let noop (r: ActorRef<int>) : Result<int, RpcFault> =
+    let _ = r
+    Ok 0
+
+let bad (c: bool) : Result<int, RpcFault> =
+    let h = if c then waitOn else noop
+    h (Actor.self ())
+'@
+
+    RunNegativeCode 'R8_B02_MatchBoundCalleeSelfWait_CCS8361' 'CCS8361' @'
+module R8B02
+open Clef.Core.Actors
+
+let waitOn (r: ActorRef<int>) : Result<int, RpcFault> =
+    Actor.postAndReply r 1
+
+let noop (r: ActorRef<int>) : Result<int, RpcFault> =
+    let _ = r
+    Ok 0
+
+let bad (x: int) : Result<int, RpcFault> =
+    let h = match x with | 0 -> noop | _ -> waitOn
+    h (Actor.self ())
+'@
+
+    RunNegativeCode 'R8_B06_MutableCalleeSelfWait_CCS8361' 'CCS8361' @'
+module R8B06
+open Clef.Core.Actors
+
+let waitOn (r: ActorRef<int>) : Result<int, RpcFault> =
+    Actor.postAndReply r 1
+
+let noop (r: ActorRef<int>) : Result<int, RpcFault> =
+    let _ = r
+    Ok 0
+
+let bad (c: bool) : Result<int, RpcFault> =
+    let mutable h = noop
+    if c then h <- waitOn
+    h (Actor.self ())
+'@
+
+    RunNegativeCode 'R8_B10_TransitiveBranchDispatchSelfWait_CCS8361' 'CCS8361' @'
+module R8B10
+open Clef.Core.Actors
+
+let waitOn (r: ActorRef<int>) : Result<int, RpcFault> =
+    Actor.postAndReply r 1
+
+let noop (r: ActorRef<int>) : Result<int, RpcFault> =
+    let _ = r
+    Ok 0
+
+let dispatch (c: bool) (r: ActorRef<int>) : Result<int, RpcFault> =
+    let h = if c then waitOn else noop
+    h r
+
+let bad (c: bool) : Result<int, RpcFault> =
+    dispatch c (Actor.self ())
+'@
+
+    RunNegativeCode 'R8_B04_BranchCalleeDoubleReply_CCS8369' 'CCS8369' @'
+module R8B04
+open Clef.Core.Actors
+
+let consume (t: ReplyToken<int>) =
+    ReplyToken.reply t 1
+
+let bad (tok: ReplyToken<int>) (cb: ReplyToken<int> -> unit) (c: bool) =
+    let h = if c then consume else cb
+    h tok
+    ReplyToken.reply tok 2
+'@
+
+    RunNegativeCode 'R8_B04b_MutableCalleeDoubleReply_CCS8369' 'CCS8369' @'
+module R8B04b
+open Clef.Core.Actors
+
+let consume (t: ReplyToken<int>) =
+    ReplyToken.reply t 1
+
+let bad (tok: ReplyToken<int>) (cb: ReplyToken<int> -> unit) (c: bool) =
+    let mutable h = cb
+    if c then h <- consume
+    h tok
+    ReplyToken.reply tok 2
+'@
+
+    RunPositiveCheck 'R8_B05_BranchBothConsumeReply_Clean' @'
+module R8B05
+open Clef.Core.Actors
+
+let consumeA (t: ReplyToken<int>) =
+    ReplyToken.reply t 1
+
+let consumeB (t: ReplyToken<int>) =
+    ReplyToken.reply t 2
+
+let good (tok: ReplyToken<int>) (c: bool) =
+    let h = if c then consumeA else consumeB
+    h tok
+'@
+
+    RunNegativeCode 'R8_B07_BranchCalleeOpaqueFfiFuel_CCS8372' 'CCS8372' @'
+module R8B07
+open Clef.Core.Actors
+
+[<FidelityExtern("c", "getchar", Ret = Sint32)>]
+val readChar () : int
+
+let pureZero () : int = 0
+
+let bad (c: bool) : Result<int, RpcFault> =
+    Actor.turnStrictFuel 8 (fun () ->
+        let f = if c then readChar else pureZero
+        f ())
+'@
+
+    RunNegativeCode 'R8_B08_BranchCalleeActorPlaneInClonedFrame_CCS8366' 'CCS8366' @'
+module R8B08
+open Clef.Core.Actors
+
+let actorHelper (x: int) : int =
+    let _me : ActorRef<int> = Actor.self ()
+    x + 1
+
+let pureHelper (x: int) : int = x + 1
+
+let bad (c: bool) =
+    let h = if c then actorHelper else pureHelper
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (h i))
+    DCont.cloneFrame f
+'@
+
+    # R8-BUG-03: acFrameBadCaptureAt branch-valued composites + opaque fn-bearing params
+    RunPositiveCheck 'R8_P25_CopyUpdateOverridesBranchBaseClosure_Clean' @'
+module R8P25
+open Clef.Core.Actors
+
+type FR = { F : unit -> int; N : int }
+
+let good (v: View<int>) (c: bool) =
+    let r1 = if c then { F = (fun () -> v.[0]); N = 1 } else { F = (fun () -> 0); N = 2 }
+    let r2 = { r1 with F = (fun () -> 0) }
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (r2.F () + r2.N + i))
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'R8_F02_BranchRecordBadClosureCapture_CCS8366' 'CCS8366' @'
+module R8F02
+open Clef.Core.Actors
+
+type FR = { F : unit -> int; N : int }
+
+let bad (v: View<int>) (c: bool) =
+    let r = if c then { F = (fun () -> v.[0]); N = 1 } else { F = (fun () -> 0); N = 2 }
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (r.F () + i))
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'R8_F03_MatchRecordBadClosureCapture_CCS8366' 'CCS8366' @'
+module R8F03
+open Clef.Core.Actors
+
+type FR = { F : unit -> int; N : int }
+
+let bad (v: View<int>) (x: int) =
+    let r = match x with | 0 -> { F = (fun () -> v.[0]); N = 1 } | _ -> { F = (fun () -> 0); N = 2 }
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (r.F () + i))
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'R8_F04_LetTupIfBadClosureCapture_CCS8366' 'CCS8366' @'
+module R8F04
+open Clef.Core.Actors
+
+let bad (v: View<int>) (c: bool) =
+    let (g, _) = if c then ((fun () -> v.[0]), 1) else ((fun () -> 0), 2)
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (g () + i))
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'R8_F06_OpaqueFnRecordParamCapture_CCS8366' 'CCS8366' @'
+module R8F06
+open Clef.Core.Actors
+
+type Box = { F : unit -> int; N : int }
+
+let bad (b: Box) =
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (b.F () + i))
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'R8_F07_OpaqueFnTupleParamCapture_CCS8366' 'CCS8366' @'
+module R8F07
+open Clef.Core.Actors
+
+let bad (p: (unit -> int) * int) =
+    let f = DCont.frame 1 (fun i ->
+        let (g, n) = p
+        DCont.suspend 1 (g () + n + i))
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'R8_F08_OpaqueFnOptionParamCapture_CCS8366' 'CCS8366' @'
+module R8F08
+open Clef.Core.Actors
+
+let bad (o: (unit -> int) option) =
+    let f = DCont.frame 1 (fun i ->
+        let v = match o with | Some g -> g () | None -> 0
+        DCont.suspend 1 (v + i))
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'R8_F09_OpaqueFnUnionParamCapture_CCS8366' 'CCS8366' @'
+module R8F09
+open Clef.Core.Actors
+
+type FnBox =
+    | Wrap of (unit -> int)
+    | Empty
+
+let bad (u: FnBox) =
+    let f = DCont.frame 1 (fun i ->
+        let v = match u with | Wrap g -> g () | Empty -> 0
+        DCont.suspend 1 (v + i))
+    DCont.cloneFrame f
+'@
+
+    RunPositiveCheck 'R8_F10_PureDataRecordParamCapture_Clean' @'
+module R8F10
+open Clef.Core.Actors
+
+type Pt = { A : int; B : int }
+
+let good (p: Pt) =
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (p.A + p.B + i))
+    DCont.cloneFrame f
+'@
+
+    # R8-BUG-04: Bounded projection stack across If/Match/Block/let mutable
+    RunNegativeCode 'R8_E01_IfNestedInnerRetireThenSend_CCS8374' 'CCS8374' @'
+module R8E01
+open Clef.Core.Actors
+
+type InnerRec = { T : IncarnationToken }
+type OuterRec = { Inner : InnerRec }
+
+let bad (o1: OuterRec) (o2: OuterRec) (c: bool) =
+    let x = if c then o1.Inner else o2.Inner
+    Prospero.retireToken o1.Inner.T
+    Actor.sendWithToken x.T 1
+'@
+
+    RunNegativeCode 'R8_E02_MutableNestedInnerRetireThenSend_CCS8374' 'CCS8374' @'
+module R8E02
+open Clef.Core.Actors
+
+type InnerRec = { T : IncarnationToken }
+type OuterRec = { Inner : InnerRec }
+
+let bad (o1: OuterRec) (o2: OuterRec) =
+    let mutable x = o1.Inner
+    x <- o2.Inner
+    Prospero.retireToken o1.Inner.T
+    Actor.sendWithToken x.T 1
+'@
+
+    RunNegativeCode 'R8_E03_MatchNestedInnerRetireThenSend_CCS8374' 'CCS8374' @'
+module R8E03
+open Clef.Core.Actors
+
+type InnerRec = { T : IncarnationToken }
+type OuterRec = { Inner : InnerRec }
+
+let bad (o1: OuterRec) (o2: OuterRec) (k: int) =
+    let x = match k with | 0 -> o1.Inner | _ -> o2.Inner
+    Prospero.retireToken o1.Inner.T
+    Actor.sendWithToken x.T 1
+'@
+
+    RunNegativeCode 'R8_G03_IfRecordFieldFrameDoubleResume_CCS8365' 'CCS8365' @'
+module R8G03
+open Clef.Core.Actors
+
+type FBox = { F : int -> int }
+
+let bad (c: bool) =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i -> DCont.suspend 1 (i + 1))
+    let b = if c then { F = f1 } else { F = f2 }
+    let a = DCont.resume b.F 1
+    a + DCont.resume f1 2
+'@
+
+    RunNegativeCode 'R8_G04_IfLetTupFrameDoubleResume_CCS8365' 'CCS8365' @'
+module R8G04
+open Clef.Core.Actors
+
+let bad (c: bool) =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i -> DCont.suspend 1 (i + 1))
+    let (g, _) = if c then (f1, 1) else (f2, 2)
+    let a = DCont.resume g 1
+    a + DCont.resume f1 2
+'@
+
+    RunNegativeCode 'R8_G06b_IfRecordFieldTokenDoubleReply_CCS8369' 'CCS8369' @'
+module R8G06b
+open Clef.Core.Actors
+
+type TBox = { T : ReplyToken<int> }
+
+let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
+    let b = if c then { T = tok1 } else { T = tok2 }
+    ReplyToken.reply b.T 1
+    ReplyToken.reply tok1 2
+    ReplyToken.reply tok2 3
+'@
+
+    RunNegativeCode 'R8_G07_IfLetTupTokenDoubleReply_CCS8369' 'CCS8369' @'
+module R8G07
+open Clef.Core.Actors
+
+let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
+    let (t, _) = if c then (tok1, 1) else (tok2, 2)
+    ReplyToken.reply t 1
+    ReplyToken.reply tok1 2
+    ReplyToken.reply tok2 3
+'@
+
+    RunNegativeCode 'R8_G08_IfMatchArmTokenDoubleReply_CCS8369' 'CCS8369' @'
+module R8G08
+open Clef.Core.Actors
+
+let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
+    let opt = if c then Some tok1 else Some tok2
+    match opt with
+    | Some t -> ReplyToken.reply t 1
+    | None -> ()
+    ReplyToken.reply tok1 2
+    ReplyToken.reply tok2 3
+'@
+
+    RunNegativeCode 'R8_G09_IfRecordFieldRetiredTokenSend_CCS8374' 'CCS8374' @'
+module R8G09
+open Clef.Core.Actors
+
+type IncBox = { T : IncarnationToken }
+
+let bad (tok1: IncarnationToken) (tok2: IncarnationToken) (c: bool) =
+    let b = if c then { T = tok1 } else { T = tok2 }
+    Prospero.retireToken tok1
+    Actor.sendWithToken b.T 1
+'@
+
+    RunNegativeCode 'R8_G10_IfLetTupRetiredTokenSend_CCS8374' 'CCS8374' @'
+module R8G10
+open Clef.Core.Actors
+
+let bad (tok1: IncarnationToken) (tok2: IncarnationToken) (c: bool) =
+    let (t, _) = if c then (tok1, 1) else (tok2, 2)
+    Prospero.retireToken tok1
+    Actor.sendWithToken t 1
+'@
+
+    RunNegativeCode 'R8_G11_IfMatchArmRetiredTokenSend_CCS8374' 'CCS8374' @'
+module R8G11
+open Clef.Core.Actors
+
+let bad (tok1: IncarnationToken) (tok2: IncarnationToken) (c: bool) =
+    let opt = if c then Some tok1 else Some tok2
+    Prospero.retireToken tok1
+    match opt with
+    | Some t -> Actor.sendWithToken t 1
+    | None -> Ok ()
+'@
+
+    RunNegativeCode 'R8_G12_IfRecordFieldSelfWait_CCS8361' 'CCS8361' @'
+module R8G12
+open Clef.Core.Actors
+
+type RBox = { Target : ActorRef<int> }
+
+let bad (other: ActorRef<int>) (c: bool) : Result<int, RpcFault> =
+    let b = if c then { Target = Actor.self () } else { Target = other }
+    Actor.postAndReply b.Target 1
+'@
+
+    RunNegativeCode 'R8_G13_IfLetTupSelfWait_CCS8361' 'CCS8361' @'
+module R8G13
+open Clef.Core.Actors
+
+let bad (other: ActorRef<int>) (c: bool) : Result<int, RpcFault> =
+    let (t, _) = if c then (Actor.self (), 1) else (other, 2)
+    Actor.postAndReply t 1
+'@
+
+    # R8-BUG-05: acForeignAt projection composition, type early-out, and branch with-override masking
+    RunPositiveCheck 'R8_D01_TellIfNestedSafeField_Clean' @'
+module R8D01
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+type Inner = { Safe : unit -> int; Bad : unit -> int }
+type Outer = { Inner : Inner }
+
+let good (r: ActorRef<unit -> int>) (h: CHandle) (c: bool) : Result<unit, RpcFault> =
+    let o = if c then { Inner = { Safe = (fun () -> 0); Bad = (fun () -> h.Ptr) } } else { Inner = { Safe = (fun () -> 1); Bad = (fun () -> 2) } }
+    Actor.tell r o.Inner.Safe
+'@
+
+    RunPositiveCheck 'R8_D02_TellIfLetTupInnerSafeField_Clean' @'
+module R8D02
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+type Inner = { Safe : unit -> int; Bad : unit -> int }
+
+let good (r: ActorRef<unit -> int>) (h: CHandle) (c: bool) : Result<unit, RpcFault> =
+    let (inner, _) = if c then ({ Safe = (fun () -> 0); Bad = (fun () -> h.Ptr) }, 1) else ({ Safe = (fun () -> 1); Bad = (fun () -> 2) }, 2)
+    Actor.tell r inner.Safe
+'@
+
+    RunPositiveCheck 'R8_D03_TellIfMatchArmInnerSafeField_Clean' @'
+module R8D03
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+type Inner = { Safe : unit -> int; Bad : unit -> int }
+
+let good (r: ActorRef<unit -> int>) (h: CHandle) (c: bool) : Result<unit, RpcFault> =
+    let opt = if c then Some { Safe = (fun () -> 0); Bad = (fun () -> h.Ptr) } else None
+    match opt with
+    | Some x -> Actor.tell r x.Safe
+    | None -> Ok ()
+'@
+
+    RunPositiveCheck 'R8_D04_TellBranchBaseCopyUpdateOverridesHandle_Clean' @'
+module R8D04
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+type FR = { F : unit -> int; N : int }
+
+let good (r: ActorRef<FR>) (h: CHandle) (c: bool) : Result<unit, RpcFault> =
+    let r1 = if c then { F = (fun () -> h.Ptr); N = 1 } else { F = (fun () -> 0); N = 2 }
+    let r2 = { r1 with F = (fun () -> 0) }
+    Actor.tell r r2
+'@
+
+    RunNegativeCode 'R8_D05_TellBranchBaseCopyUpdateLeavesBadSibling_CCS8371' 'CCS8371' @'
+module R8D05
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+type FR2 = { F : unit -> int; G : unit -> int }
+
+let bad (r: ActorRef<FR2>) (h: CHandle) (c: bool) : Result<unit, RpcFault> =
+    let r1 = if c then { F = (fun () -> h.Ptr); G = (fun () -> h.Ptr) } else { F = (fun () -> 0); G = (fun () -> 0) }
+    let r2 = { r1 with F = (fun () -> 0) }
+    Actor.tell r r2
+'@
+
+    RunNegativeCode 'R8_P21_TellIfNestedBadField_CCS8371' 'CCS8371' @'
+module R8P21
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+type Inner = { Safe : unit -> int; Bad : unit -> int }
+type Outer = { Inner : Inner }
+
+let bad (r: ActorRef<unit -> int>) (h: CHandle) (c: bool) : Result<unit, RpcFault> =
+    let o = if c then { Inner = { Safe = (fun () -> 0); Bad = (fun () -> h.Ptr) } } else { Inner = { Safe = (fun () -> 1); Bad = (fun () -> 2) } }
+    Actor.tell r o.Inner.Bad
+'@
+
     $green = @($results.Values | Where-Object { $_ }).Count
     $total = $results.Count
     $lifted = $total - $green
