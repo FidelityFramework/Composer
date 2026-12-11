@@ -1,0 +1,357 @@
+# Locked Red-to-Green Test Suite for BUG-087 .. BUG-091
+# BUG-087: First-class CHandle<'T>, Option<CHandle<'T>>, FnPtr<'F>, Option<FnPtr<'F>> (spec/ffi-boundary.md)
+#          + Farscape RFC 0008 conformant .clef emission that actually compiles cleanly with clef.exe
+# BUG-088: ProofKernel disjunctive callee `ensure` postconditions eliminated on branch guards (r >= 0 vs r < 0)
+# BUG-089: ProofKernel immutable `let endIdx = off + len` linear alias propagation & non-negative dominated sum safety
+# BUG-090: ProofKernel `for`-loop monotonic accumulator synthesis (countUtf8Codepoints) + bounded constant-multiplier while invariant + unbounded overflow rejection
+# BUG-091: Octet-array promotion (`memref<?xi8>`) preserved through record fields and `View.ofArray` / `View.slice` subviews
+param(
+    [string]$ClefExe = "$env:LOCALAPPDATA\Clef\bin\clef.exe",
+    [switch]$Strict
+)
+
+$ErrorActionPreference = 'Stop'
+$script:pass = 0
+$script:fail = 0
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("clef_bug087_091_" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+
+function Assert-Test {
+    param([string]$Name, [scriptblock]$Body)
+    try {
+        $err = & $Body
+        if ($null -eq $err -or $err -eq "") {
+            Write-Host "  [PASS] $Name" -ForegroundColor Green
+            $script:pass++
+        } else {
+            Write-Host "  [FAIL] $Name :: $err" -ForegroundColor Red
+            $script:fail++
+        }
+    } catch {
+        Write-Host "  [FAIL] $Name :: EXCEPTION $($_.Exception.Message)" -ForegroundColor Red
+        $script:fail++
+    }
+}
+
+function Run-Clef {
+    param([string]$Tag, [string]$Src, [string[]]$CliArgs)
+    $f = Join-Path $tmpDir "$Tag.clef"
+    [System.IO.File]::WriteAllText($f, $Src, [System.Text.UTF8Encoding]::new($false))
+    $out = (& $ClefExe compile $f @CliArgs 2>&1) -join "`n"
+    return @{ Exit = $LASTEXITCODE; Text = $out; Path = $f }
+}
+
+Write-Host "=== Locked R2G Suite (BUG-087 .. BUG-091) ===" -ForegroundColor Cyan
+
+# 1. BUG-087a: First-class CHandle<'T>, Option<CHandle<'T>>, FnPtr<'F>, Option<FnPtr<'F>> check & emit clean MLIR
+Assert-Test "BUG087a_CHandle_FnPtr_CheckAndEmitMlir" {
+    $src = @'
+module TestBug087a
+
+type SqliteDb = { Dummy: int }
+type SqliteStmt = { Dummy: int }
+
+[<FidelityExtern("sqlite3", "sqlite3_open_v2")>]
+val sqlite3_open_handle ([<NullTerminated>] path: string) : Option<CHandle<SqliteDb>>
+
+[<FidelityExtern("sqlite3", "sqlite3_close_v2", Ret = Sint32)>]
+val sqlite3_close_handle (db: CHandle<SqliteDb>) : int
+
+[<FidelityExtern("sqlite3", "sqlite3_trace_v2", Ret = Sint32)>]
+val sqlite3_set_cb (db: CHandle<SqliteDb>) (cb: Option<FnPtr<CHandle<unit> -> int>>) : int
+
+let roundTrip (h: Option<CHandle<SqliteDb>>) : int =
+    match h with
+    | Some db ->
+        let _ = sqlite3_set_cb db None
+        sqlite3_close_handle db
+    | None -> -1
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let h = sqlite3_open_handle ":memory:"
+    let _ = roundTrip h
+    0
+'@
+    $mlir = Join-Path $tmpDir "bug087a.mlir"
+    $r = Run-Clef "bug087a" $src @("--emit-mlir", "-o", $mlir, "--no-cache")
+    if ($r.Exit -ne 0) { return "CHandle/FnPtr compile failed: $($r.Text)" }
+    $txt = [System.IO.File]::ReadAllText($mlir)
+    if ($txt -match 'unrealized_conversion_cast') { return "MLIR contains unrealized_conversion_cast" }
+    if ($txt -notmatch 'func.func private @sqlite3_open_v2\([^)]*\) -> i64') { return "Expected i64 C boundary carrier for Option<CHandle<T>> return" }
+    return ""
+}
+
+# 1b. BUG-087c: Farscape-emitted RFC 0008 .clef bindings compile cleanly with clef.exe (with structs, handles, callbacks, require)
+Assert-Test "BUG087c_Farscape_Generated_Rfc0008_Compiles" {
+    $src = @'
+module FarscapeGeneratedSample
+
+type SqliteDb = | SqliteDb
+
+/// @farscape-abi AbiStruct(Size = 16, Align = 8)
+type TimeSpec : struct(layout = Sequential) = {
+    TvSec: int // AbiField(Offset = 0, Size = 8, Align = 8, Carrier = Sint64)
+    TvNsec: int // AbiField(Offset = 8, Size = 8, Align = 8, Carrier = Sint64)
+}
+
+[<FidelityExtern("c", "clock_gettime", Ret = Sint32)>]
+val clock_gettime ([<Abi(Sint32)>] clkId: int) ([<Abi(Struct("TimeSpec"))>] tp: outref<TimeSpec>) : int
+
+[<FidelityExtern("sqlite3", "sqlite3_exec", Ret = Sint32)>]
+/// @farscape-meta Fixed(4, OpaqueHandle, 0)
+val sqlite3_exec (db: CHandle<SqliteDb>) ([<NullTerminated>] sql: string) ([<Callback(OpaqueHandle, OpaqueHandle, OpaqueHandle, Ret = Sint32)>] callback: option<FnPtr<CHandle<unit> -> CHandle<unit> -> CHandle<unit> -> int>>) (ctx: option<CHandle<unit>>) : int
+
+[<FidelityExtern("c", "read", Ret = Sint64)>]
+val c_read ([<Abi(Sint32)>] fd: int) ([<CountedBy("count"); Abi(Uint8)>] buf: outref<int array>) ([<Abi(Uint64)>] count: int) : int
+    require (count >= 0)
+
+[<EntryPoint>]
+let main (argv: string array) : int = 0
+'@
+    $r = Run-Clef "bug087c" $src @("--check-only", "--analysis", "--no-cache")
+    if ($r.Exit -ne 0) { return "Farscape-generated RFC 0008 .clef failed to compile: $($r.Text)" }
+    return ""
+}
+
+# 2. BUG-087b: CHandle<'T> type safety & non-arithmetic / non-dereferenceable enforcement (negative checks)
+Assert-Test "BUG087b_CHandle_TypeMismatch_And_NoArith_Rejected" {
+    $badMismatch = @'
+module TestBug087bMismatch
+type DbA = { A: int }
+type DbB = { B: int }
+[<FidelityExtern("lib", "close_b", Ret = Sint32)>]
+val closeB (h: CHandle<DbB>) : int
+let bad (a: CHandle<DbA>) : int = closeB a
+[<EntryPoint>]
+let main (argv: string array) : int = 0
+'@
+    $r1 = Run-Clef "bug087b_mismatch" $badMismatch @("--check-only", "--no-cache")
+    if ($r1.Exit -eq 0) { return "CHandle<DbA> was silently accepted as CHandle<DbB>!" }
+    if ($r1.Text -match 'CCS0039') { return "Failed with CCS0039 UndefinedIdent instead of type mismatch!" }
+
+    $badArith = @'
+module TestBug087bArith
+type DbA = { A: int }
+let bad (a: CHandle<DbA>) : int = a + 1
+[<EntryPoint>]
+let main (argv: string array) : int = 0
+'@
+    $r2 = Run-Clef "bug087b_arith" $badArith @("--check-only", "--no-cache")
+    if ($r2.Exit -eq 0) { return "Arithmetic on CHandle<DbA> was silently accepted!" }
+    if ($r2.Text -match 'CCS0039') { return "Failed with CCS0039 UndefinedIdent instead of arithmetic type error!" }
+    return ""
+}
+
+# 3. BUG-088: Disjunctive callee `ensure` postcondition eliminated on branch guard (`r >= 0` vs `r < 0`)
+Assert-Test "BUG088_DisjunctiveCalleeEnsure_BranchElimination" {
+    $src = @'
+module TestBug088
+
+let skipWs (buf: int array) (startPos: int) (srcLen: int) : int =
+    require (srcLen >= 0 && srcLen <= buf.Length)
+    ensure fun r -> 0 <= r && r <= srcLen
+    let mutable p = if startPos < 0 then 0 elif startPos > srcLen then srcLen else startPos
+    while p < srcLen && buf.[p] = 32 do
+        invariant (0 <= p && p <= srcLen)
+        decreases (srcLen - p)
+        p <- p + 1
+    p
+
+let findByte (buf: int array) (fromIdx: int) (limit: int) (target: int) : int =
+    ensure fun r -> r >= -1 && (r < 0 || (r >= fromIdx && r < limit))
+    if fromIdx < 0 || fromIdx >= limit || limit > buf.Length then -1
+    else
+        let mutable p = fromIdx
+        let mutable found = -1
+        while p < limit && found < 0 do
+            invariant (fromIdx <= p && p <= limit && (found = -1 || (found >= fromIdx && found < limit)))
+            decreases (limit - p)
+            if buf.[p] = target then found <- p
+            p <- p + 1
+        found
+
+let scanComma (buf: int array) (vs: int) (ve: int) : int =
+    if vs < 0 || vs >= ve || ve > buf.Length then 0
+    else
+        let comma = findByte buf vs ve 44
+        let segEnd = if comma >= 0 then comma else ve
+        skipWs buf vs segEnd
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let a : int array = [ 32; 65; 44; 66 ]
+    let r = scanComma a 0 4
+    Console.writeln (Format.int r)
+    0
+'@
+    $r = Run-Clef "bug088" $src @("--check-only", "--analysis", "--no-cache")
+    if ($r.Exit -ne 0) { return "Disjunctive callee ensure failed to discharge: $($r.Text)" }
+    return ""
+}
+
+# 4. BUG-089: Immutable `let endIdx = off + len` linear alias + dominated non-negative sum `off + len <= src.Length`
+Assert-Test "BUG089_ImmutableLetLinearAlias_And_DominatedSum" {
+    $src = @'
+module TestBug089
+
+let scanPlain (buf: int array) (startPos: int) (srcLen: int) : int =
+    require (srcLen >= 0 && srcLen <= buf.Length)
+    ensure fun r -> 0 <= r && r <= srcLen
+    let mutable p = if startPos < 0 then 0 elif startPos > srcLen then srcLen else startPos
+    while p < srcLen && buf.[p] >= 32 do
+        invariant (0 <= p && p <= srcLen)
+        decreases (srcLen - p)
+        p <- p + 1
+    p
+
+let countPlain (src: int array) (off: int) (len: int) : int =
+    if off < 0 || len < 0 || off + len > src.Length then -1
+    else
+        let endIdx = off + len
+        let mutable i = off
+        let mutable total = 0
+        while i < endIdx do
+            invariant (off <= i && i <= endIdx)
+            let safeEnd = scanPlain src i endIdx
+            let runLen = safeEnd - i
+            if runLen > 0 then
+                i <- safeEnd
+                total <- total + runLen
+            else
+                i <- i + 1
+        total
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let a : int array = [ 65; 66; 10; 67 ]
+    let r = countPlain a 0 4
+    Console.writeln (Format.int r)
+    0
+'@
+    $r = Run-Clef "bug089" $src @("--check-only", "--analysis", "--no-cache")
+    if ($r.Exit -ne 0) { return "Immutable let linear alias failed to discharge: $($r.Text)" }
+    return ""
+}
+
+# 5. BUG-090: `for`-loop monotonic accumulator (`countUtf8Codepoints`) + bounded mul while invariant + unbounded mul rejection
+Assert-Test "BUG090_ForLoopMonotonicAccumulator_And_BoundedMul" {
+    $okSrc = @'
+module TestBug090Ok
+
+let countUtf8Codepoints (buf: int array) (off: int) (len: int) : int =
+    ensure fun r -> r >= 0
+    if off < 0 || len <= 0 || off + len > buf.Length then 0
+    else
+        let mutable cps = 0
+        for i in off .. off + len - 1 do
+            if (buf.[i] &&& 192) <> 128 then
+                cps <- cps + 1
+        cps
+
+let parseBoundedDecimal (buf: int array) (s: int) (e: int) : int =
+    ensure fun r -> r >= -1
+    if s < 0 || s >= e || e > buf.Length then -1
+    else
+        let mutable i = s
+        let mutable v = 0
+        let mutable ok = true
+        while i < e && ok && v <= 100000000 do
+            invariant (s <= i && i <= e && v >= 0 && v <= 1000000009)
+            decreases (e - i)
+            let d = buf.[i] - 48
+            if d < 0 || d > 9 then ok <- false
+            else v <- v * 10 + d
+            i <- i + 1
+        if ok then v else -1
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let a : int array = [ 49; 50; 51 ]
+    let c = countUtf8Codepoints a 0 3
+    let v = parseBoundedDecimal a 0 3
+    Console.writeln (Format.int (c + v))
+    0
+'@
+    $rOk = Run-Clef "bug090_ok" $okSrc @("--check-only", "--analysis", "--no-cache")
+    if ($rOk.Exit -ne 0) { return "Valid for-loop accumulator / bounded mul failed: $($rOk.Text)" }
+
+    # Soundness check (Cardinal Sin #7): unbounded `v >= 0` with `v <- v * 10 + d` CAN overflow i64 and MUST stay rejected!
+    $badOverflow = @'
+module TestBug090Bad
+let badUnboundedMul (v0: int) (n: int) : int =
+    require (v0 >= 0 && n >= 0)
+    ensure fun r -> r >= 0
+    let mutable v = v0
+    let mutable i = 0
+    while i < n do
+        invariant (0 <= i && i <= n && v >= 0)
+        v <- v * 10 + 1
+        i <- i + 1
+    v
+[<EntryPoint>]
+let main (argv: string array) : int = 0
+'@
+    $rBad = Run-Clef "bug090_bad" $badOverflow @("--check-only", "--analysis", "--no-cache")
+    if ($rBad.Exit -eq 0) { return "SOUNDNESS REGRESSION: unbounded i64 v*10+1 was falsely proved >= 0!" }
+    return ""
+}
+
+# 6. BUG-091: Octet-array promotion (`memref<?xi8>`) preserved in record fields AND View<int> subviews!
+Assert-Test "BUG091_OctetPromotion_RecordField_And_ViewSubview" {
+    $src = @'
+module TestBug091
+
+type SlabHolder = {
+    Data: int array
+}
+
+let writeByte (h: SlabHolder) (i: int) (b: int) : unit =
+    if i >= 0 && i < h.Data.Length then
+        h.Data.[i] <- b &&& 255
+
+let sumView (v: ReadOnlyView<int>) : int =
+    let mutable s = 0
+    for i in 0 .. v.Length - 1 do
+        s <- s + v.[i]
+    s
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let buf : int array = Array.zeroCreate 16
+    let h : SlabHolder = { Data = buf }
+    writeByte h 0 65
+    writeByte h 1 66
+    let v = View.ofArray h.Data
+    let sub = View.slice 0 1 v
+    let total = sumView (View.asReadOnly sub)
+    Console.writeln (Format.int total)
+    0
+'@
+    $mlir = Join-Path $tmpDir "bug091.mlir"
+    $r = Run-Clef "bug091" $src @("--emit-mlir", "-o", $mlir, "--no-cache")
+    if ($r.Exit -ne 0) { return "BUG091 compile failed: $($r.Text)" }
+    $txt = [System.IO.File]::ReadAllText($mlir)
+    if ($txt -notmatch 'func\.func @clef_sumView\(%v0: memref<\?xi8, strided<\[1\], offset: \?>>\)') {
+        return "Expected ReadOnlyView<int> parameter in sumView to promote to memref<?xi8, strided<[1], offset: ?>>!"
+    }
+    if ($txt -notmatch 'memref\.cast %v\d+ : memref<\?xi8> to memref<\?xi8, strided<\[1\], offset: \?>>') {
+        return "Expected record field h.Data and View.ofArray h.Data to promote to memref<?xi8> -> memref<?xi8, strided<[1], offset: ?>>!"
+    }
+    if ($txt -match 'memref<\?xi64, strided') {
+        return "Octet view was demoted to memref<?xi64, strided<...>>!"
+    }
+    # Also run native executable to verify runtime output = 65 + 66 = 131
+    $exe = Join-Path $tmpDir "bug091.exe"
+    $rExe = Run-Clef "bug091_exe" $src @("-o", $exe, "--no-cache")
+    if ($rExe.Exit -ne 0) { return "BUG091 native build failed: $($rExe.Text)" }
+    $out = ((& $exe 2>&1) -join "`n").Trim()
+    if ($out -ne "131") { return "Expected runtime output 131, got '$out'" }
+    return ""
+}
+
+Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+Write-Host ""
+Write-Host "R2G Summary: pass=$script:pass fail=$script:fail" -ForegroundColor Cyan
+if ($Strict -and $script:fail -gt 0) { exit 1 }
+exit 0
