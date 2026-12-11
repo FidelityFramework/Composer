@@ -2398,6 +2398,557 @@ let good (tok: IncarnationToken) (n: int) =
     Prospero.retireToken tok
 '@
 
+    # =====================================================================
+    # Round-7 Adversarial Red-Team Regression Probes (R7-BUG-01..07)
+    # =====================================================================
+
+    # R7-BUG-07: with-override masking in AC_EV_ESCAPE (no FP CCS8365)
+    RunPositiveCheck 'R7_A01_CopyUpdateOverridesFrameField_Clean' @'
+module R7A01
+open Clef.Core.Actors
+
+type FB = { F : unit -> int; N : int }
+
+let good () : FB =
+    let f = DCont.frame 1 (fun () -> 1)
+    let b1 = { F = f; N = 1 }
+    let _ = DCont.resume f ()
+    let b2 = { b1 with F = (fun () -> 2) }
+    b2
+'@
+
+    # R7-BUG-01: multi-hop nested record ReplyToken double-use -> CCS8369
+    RunNegativeCode 'R7_A02_NestedRecordDoubleReply_CCS8369' 'CCS8369' @'
+module R7A02
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int> }
+type Outer = { Tag : int; Inner : TokBox }
+
+let bad (o: Outer) =
+    ReplyToken.reply o.Inner.Tok 1
+    ReplyToken.reply o.Inner.Tok 2
+'@
+
+    # R7-BUG-01: nested record ReplyToken dropped via bare field read -> CCS8368
+    RunNegativeCode 'R7_A03_NestedRecordIgnoreInner_CCS8368' 'CCS8368' @'
+module R7A03
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int> }
+type Outer = { Tag : int; Inner : TokBox }
+
+let bad (o: Outer) =
+    ignore o.Inner
+'@
+
+    # R7-BUG-01: nested record ReplyToken dropped via ignore o.Inner.Tok -> CCS8368
+    RunNegativeCode 'R7_A04c_NestedRecordIgnoreLeafTok_CCS8368' 'CCS8368' @'
+module R7A04c
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int> }
+type Outer = { Tag : int; Inner : TokBox }
+
+let bad (o: Outer) =
+    ignore o.Inner.Tok
+'@
+
+    # R7-BUG-01: nested record ReplyToken dropped via let _ = o.Inner -> CCS8368
+    RunNegativeCode 'R7_A04d_NestedRecordLetDiscardInner_CCS8368' 'CCS8368' @'
+module R7A04d
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int> }
+type Outer = { Tag : int; Inner : TokBox }
+
+let bad (o: Outer) =
+    let _ = o.Inner
+    ()
+'@
+
+    # R7-BUG-01: bare Field credit removed from AC_USE_DESTRUCT -> ignore m.OptTok fires CCS8368
+    RunNegativeCode 'R7_A04f_MixedRecordIgnoreOptTok_CCS8368' 'CCS8368' @'
+module R7A04f
+open Clef.Core.Actors
+
+type Mixed = { Tok1 : ReplyToken<int>; OptTok : ReplyToken<int> option }
+
+let bad (m: Mixed) =
+    ReplyToken.reply m.Tok1 1
+    ignore m.OptTok
+'@
+
+    # R7-BUG-02: top-level wildcard match arm on Option dropping ReplyToken -> CCS8368
+    RunNegativeCode 'R7_A05_OptionWildcardArmDropsToken_CCS8368' 'CCS8368' @'
+module R7A05
+open Clef.Core.Actors
+
+let bad (o: ReplyToken<int> option) =
+    match o with
+    | _ -> ()
+'@
+
+    # R7-BUG-02: top-level wildcard match arm on Union with uncovered token-carrying case -> CCS8368
+    RunNegativeCode 'R7_A05b_UnionWildcardArmDropsUncoveredCase_CCS8368' 'CCS8368' @'
+module R7A05b
+open Clef.Core.Actors
+
+type Msg =
+    | Ask1 of ReplyToken<int>
+    | Ask2 of ReplyToken<int>
+    | Ping of int
+
+let bad (m: Msg) =
+    match m with
+    | Ask1 t -> ReplyToken.reply t 1
+    | _ -> ()
+'@
+
+    # R7-BUG-02: top-level wildcard match arm on Tuple carrying ReplyToken -> CCS8368
+    RunNegativeCode 'R7_A05c_TupleWildcardArmDropsToken_CCS8368' 'CCS8368' @'
+module R7A05c
+open Clef.Core.Actors
+
+let bad (p: int * ReplyToken<int>) =
+    match p with
+    | _ -> ()
+'@
+
+    # R7-BUG-02: top-level wildcard match arm on Result with uncovered token-carrying side -> CCS8368
+    RunNegativeCode 'R7_A14_ResultWildcardArmDropsToken_CCS8368' 'CCS8368' @'
+module R7A14
+open Clef.Core.Actors
+
+let bad (r: Result<ReplyToken<int>, ReplyToken<int>>) =
+    match r with
+    | Ok t -> ReplyToken.reply t 1
+    | _ -> ()
+'@
+
+    # R7-BUG-03: acArgClassCountAt for If/Match/Block
+    RunNegativeCode 'R7_A07_ArgCountIfDuplicateToken_CCS8369' 'CCS8369' @'
+module R7A07
+open Clef.Core.Actors
+
+let consume2 (p: ReplyToken<int> * ReplyToken<int>) =
+    let (a, b) = p
+    ReplyToken.reply a 1
+    ReplyToken.reply b 2
+
+let bad (tok: ReplyToken<int>) (c: bool) =
+    consume2 (if c then (tok, tok) else (tok, tok))
+'@
+
+    RunPositiveCheck 'R7_A07b_ArgCountIfBalanced_Clean' @'
+module R7A07b
+open Clef.Core.Actors
+
+let consume (p: ReplyToken<int> * int) =
+    let (t, n) = p
+    ReplyToken.reply t n
+
+let good (tok: ReplyToken<int>) (c: bool) =
+    consume (if c then (tok, 1) else (tok, 2))
+'@
+
+    RunNegativeCode 'R7_A07c_ArgCountMatchDuplicateToken_CCS8369' 'CCS8369' @'
+module R7A07c
+open Clef.Core.Actors
+
+let consume2 (p: ReplyToken<int> * ReplyToken<int>) =
+    let (a, b) = p
+    ReplyToken.reply a 1
+    ReplyToken.reply b 2
+
+let bad (tok: ReplyToken<int>) (x: int) =
+    consume2 (match x with | 0 -> (tok, tok) | _ -> (tok, tok))
+'@
+
+    RunPositiveCheck 'R7_A07d_ArgCountMatchBalanced_Clean' @'
+module R7A07d
+open Clef.Core.Actors
+
+let consume (p: ReplyToken<int> * int) =
+    let (t, n) = p
+    ReplyToken.reply t n
+
+let good (tok: ReplyToken<int>) (x: int) =
+    consume (match x with | 0 -> (tok, 1) | _ -> (tok, 2))
+'@
+
+    RunNegativeCode 'R7_A07e_ArgCountBlockDuplicateToken_CCS8369' 'CCS8369' @'
+module R7A07e
+open Clef.Core.Actors
+
+let consume2 (p: ReplyToken<int> * ReplyToken<int>) =
+    let (a, b) = p
+    ReplyToken.reply a 1
+    ReplyToken.reply b 2
+
+let bad (tok: ReplyToken<int>) =
+    consume2 (let _k = 1 in (tok, tok))
+'@
+
+    RunNegativeCode 'R7_A07f_ArgCountIfPlusSeqDoubleReply_CCS8369' 'CCS8369' @'
+module R7A07f
+open Clef.Core.Actors
+
+let consume (p: ReplyToken<int> * int) =
+    let (t, n) = p
+    ReplyToken.reply t n
+
+let bad (tok: ReplyToken<int>) (c: bool) =
+    consume (if c then (tok, 1) else (tok, 2))
+    ReplyToken.reply tok 3
+'@
+
+    # R7-BUG-05: acForeignAt across branch-valued Field / LetTup / MatchArm projections -> CCS8371
+    RunNegativeCode 'R7_A08_TellIfRecordFieldHandleClosure_CCS8371' 'CCS8371' @'
+module R7A08
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+type FR = { F : unit -> int; N : int }
+
+let bad (r: ActorRef<unit -> int>) (h: CHandle) (c: bool) : Result<unit, RpcFault> =
+    let rec1 = if c then { F = (fun () -> h.Ptr); N = 1 } else { F = (fun () -> 0); N = 2 }
+    Actor.tell r rec1.F
+'@
+
+    RunNegativeCode 'R7_A08b_TellIfLetTupHandleClosure_CCS8371' 'CCS8371' @'
+module R7A08b
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+
+let bad (r: ActorRef<unit -> int>) (h: CHandle) (c: bool) : Result<unit, RpcFault> =
+    let (g, _) = if c then ((fun () -> h.Ptr), 1) else ((fun () -> 0), 2)
+    Actor.tell r g
+'@
+
+    RunNegativeCode 'R7_A08c_TellIfMatchArmHandleClosure_CCS8371' 'CCS8371' @'
+module R7A08c
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+
+let bad (r: ActorRef<unit -> int>) (h: CHandle) (c: bool) : Result<unit, RpcFault> =
+    let opt = if c then Some (fun () -> h.Ptr) else None
+    match opt with
+    | Some g -> Actor.tell r g
+    | None -> Ok ()
+'@
+
+    # R7-BUG-06: multi-hop nested record IncarnationToken retire -> send -> CCS8374
+    RunNegativeCode 'R7_A09_NestedRecordRetireThenSend_CCS8374' 'CCS8374' @'
+module R7A09
+open Clef.Core.Actors
+
+type InnerRec = { T : IncarnationToken }
+type OuterRec = { Inner : InnerRec }
+
+let bad (o: OuterRec) =
+    Prospero.retireToken o.Inner.T
+    Actor.sendWithToken o.Inner.T 1
+'@
+
+    RunNegativeCode 'R7_A24_NestedRecordAliasRetireThenSend_CCS8374' 'CCS8374' @'
+module R7A24
+open Clef.Core.Actors
+
+type InnerRec = { T : IncarnationToken }
+type OuterRec = { Inner : InnerRec }
+
+let bad (o: OuterRec) =
+    let x = o.Inner
+    Prospero.retireToken x.T
+    Actor.sendWithToken o.Inner.T 1
+'@
+
+    # R7-BUG-04: unified resolved module-level callee (acCallTargetFnIn & Fn-var actor-plane check)
+    RunNegativeCode 'R7_A10_AliasedModuleFnSelfWait_CCS8361' 'CCS8361' @'
+module R7A10
+open Clef.Core.Actors
+
+let waitOn (r: ActorRef<int>) : Result<int, RpcFault> =
+    Actor.postAndReply r 1
+
+let bad () : Result<int, RpcFault> =
+    let h = waitOn
+    h (Actor.self ())
+'@
+
+    RunNegativeCode 'R7_A20_RecordHeldModuleFnSelfWait_CCS8361' 'CCS8361' @'
+module R7A20
+open Clef.Core.Actors
+
+type WB = { F : ActorRef<int> -> Result<int, RpcFault> }
+
+let waitOn (r: ActorRef<int>) : Result<int, RpcFault> =
+    Actor.postAndReply r 1
+
+let bad () : Result<int, RpcFault> =
+    let b = { F = waitOn }
+    b.F (Actor.self ())
+'@
+
+    RunNegativeCode 'R7_A10b_AliasedModuleFnDoubleConsume_CCS8369' 'CCS8369' @'
+module R7A10b
+open Clef.Core.Actors
+
+let consume (t: ReplyToken<int>) =
+    ReplyToken.reply t 1
+
+let bad (tok: ReplyToken<int>) =
+    let h = consume
+    h tok
+    h tok
+'@
+
+    RunPositiveCheck 'R7_A10c_AliasedModuleFnSingleConsume_Clean' @'
+module R7A10c
+open Clef.Core.Actors
+
+let consume (t: ReplyToken<int>) =
+    ReplyToken.reply t 1
+
+let good (tok: ReplyToken<int>) =
+    let h = consume
+    h tok
+'@
+
+    RunNegativeCode 'R7_A10d_AliasedActorHelperInClonedFrame_CCS8366' 'CCS8366' @'
+module R7A10d
+open Clef.Core.Actors
+
+let actorHelper (x: int) : int =
+    let _me : ActorRef<int> = Actor.self ()
+    x + 1
+
+let bad () =
+    let h = actorHelper
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (h i))
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'R7_A10e_RecordHeldActorHelperInClonedFrame_CCS8366' 'CCS8366' @'
+module R7A10e
+open Clef.Core.Actors
+
+type HB = { F : int -> int }
+
+let actorHelper (x: int) : int =
+    let _me : ActorRef<int> = Actor.self ()
+    x + 1
+
+let bad () =
+    let b = { F = actorHelper }
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (b.F i))
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'R7_A10f_CapturedActorHelperPassedInClonedFrame_CCS8366' 'CCS8366' @'
+module R7A10f
+open Clef.Core.Actors
+
+let actorHelper (x: int) : int =
+    let _me : ActorRef<int> = Actor.self ()
+    x + 1
+
+let apply (fn: int -> int) (x: int) : int = fn x
+
+let bad () =
+    let h = actorHelper
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (apply h i))
+    DCont.cloneFrame f
+'@
+
+    # R7-BUG-07: with-override masking in acFrameBadCaptureAt (no FP CCS8366)
+    RunPositiveCheck 'R7_A11_CopyUpdateOverridesNonCopyableClosure_Clean' @'
+module R7A11
+open Clef.Core.Actors
+
+type FR = { F : unit -> int; N : int }
+
+let good (v: View<int>) =
+    let r1 = { F = (fun () -> v.[0]); N = 1 }
+    let r2 = { r1 with F = (fun () -> 0) }
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (r2.F () + r2.N + i))
+    DCont.cloneFrame f
+'@
+
+    # R7-BUG-05: branch-valued If/Match/Block across acInAliasClassAt, acMayBeIntrinsicAt, acRetiredBefore
+    RunNegativeCode 'R7_A12_IfSelectedFrameDoubleResume_CCS8365' 'CCS8365' @'
+module R7A12
+open Clef.Core.Actors
+
+let bad (c: bool) =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i -> DCont.suspend 1 (i + 1))
+    let g = if c then f1 else f2
+    let a = DCont.resume g 1
+    a + DCont.resume f1 2
+'@
+
+    RunNegativeCode 'R7_A13_IfSelectedTokenDoubleReply_CCS8369' 'CCS8369' @'
+module R7A13
+open Clef.Core.Actors
+
+let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
+    let t = if c then tok1 else tok2
+    ReplyToken.reply t 1
+    ReplyToken.reply tok1 2
+    ReplyToken.reply tok2 3
+'@
+
+    RunNegativeCode 'R7_A21_IfSelectedSelfWait_CCS8361' 'CCS8361' @'
+module R7A21
+open Clef.Core.Actors
+
+let bad (other: ActorRef<int>) (c: bool) : Result<int, RpcFault> =
+    let t = if c then Actor.self () else other
+    Actor.postAndReply t 1
+'@
+
+    RunNegativeCode 'R7_A22_MatchSelectedSelfWait_CCS8361' 'CCS8361' @'
+module R7A22
+open Clef.Core.Actors
+
+let bad (other: ActorRef<int>) (x: int) : Result<int, RpcFault> =
+    let t = match x with | 0 -> other | _ -> Actor.self ()
+    Actor.postAndReply t 1
+'@
+
+    RunNegativeCode 'R7_A23_IfSelectedRetiredTokenSend_CCS8374' 'CCS8374' @'
+module R7A23
+open Clef.Core.Actors
+
+let bad (tok1: IncarnationToken) (tok2: IncarnationToken) (c: bool) =
+    let t = if c then tok1 else tok2
+    Prospero.retireToken tok1
+    Actor.sendWithToken t 1
+'@
+
+    # R7-BUG-01: nested record alias precision & double-use without spurious CCS8368
+    RunPositiveCheck 'R7_A15b_NestedRecordInnerAliasReply_Clean' @'
+module R7A15b
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int> }
+type Outer = { Tag : int; Inner : TokBox }
+
+let good (o: Outer) =
+    let x = o.Inner
+    ReplyToken.reply x.Tok 1
+'@
+
+    RunPositiveCheck 'R7_A15c_NestedRecordLeafAliasReply_Clean' @'
+module R7A15c
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int> }
+type Outer = { Tag : int; Inner : TokBox }
+
+let good (o: Outer) =
+    let t = o.Inner.Tok
+    ReplyToken.reply t 1
+'@
+
+    RunPositiveCheck 'R7_A15d_NestedRecordInnerAliasHandoff_Clean' @'
+module R7A15d
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int> }
+type Outer = { Tag : int; Inner : TokBox }
+
+let consumeBox (b: TokBox) =
+    ReplyToken.reply b.Tok 1
+
+let good (o: Outer) =
+    let x = o.Inner
+    consumeBox x
+'@
+
+    RunNegativeCode 'R7_A15e_NestedRecordAliasDoubleReplyOnlyCCS8369' 'CCS8369' @'
+module R7A15e
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int> }
+type Outer = { Tag : int; Inner : TokBox }
+
+let bad (o: Outer) =
+    let t = o.Inner.Tok
+    ReplyToken.reply t 1
+    ReplyToken.reply o.Inner.Tok 2
+'@
+
+    # R7 precision guards
+    RunPositiveCheck 'R7_G01_OptionSomeThenWildcard_Clean' @'
+module R7G01
+open Clef.Core.Actors
+
+let good (o: ReplyToken<int> option) =
+    match o with
+    | Some t -> ReplyToken.reply t 1
+    | _ -> ()
+'@
+
+    RunPositiveCheck 'R7_G02_ResultOkTokenErrIntWildcard_Clean' @'
+module R7G02
+open Clef.Core.Actors
+
+let good (r: Result<ReplyToken<int>, int>) =
+    match r with
+    | Ok t -> ReplyToken.reply t 1
+    | _ -> ()
+'@
+
+    RunNegativeCode 'R7_G03_GuardedSomeThenWildcard_CCS8368' 'CCS8368' @'
+module R7G03
+open Clef.Core.Actors
+
+let bad (o: ReplyToken<int> option) (c: bool) =
+    match o with
+    | Some t when c -> ReplyToken.reply t 1
+    | _ -> ()
+'@
+
+    RunPositiveCheck 'R7_G04_TellIfPureSiblingField_Clean' @'
+module R7G04
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+type FR2 = { F : unit -> int; G : unit -> int }
+
+let good (r: ActorRef<unit -> int>) (h: CHandle) (c: bool) : Result<unit, RpcFault> =
+    let rec1 = if c then { F = (fun () -> 0); G = (fun () -> h.Ptr) } else { F = (fun () -> 0); G = (fun () -> 0) }
+    Actor.tell r rec1.F
+'@
+
+    RunPositiveCheck 'R7_G05_NestedRecordMultiTokenBothConsumed_Clean' @'
+module R7G05
+open Clef.Core.Actors
+
+type TokBox2 = { Tok1 : ReplyToken<int>; Tok2 : ReplyToken<int> }
+type Outer2 = { Inner : TokBox2 }
+
+let good (o: Outer2) =
+    ReplyToken.reply o.Inner.Tok1 1
+    ReplyToken.reply o.Inner.Tok2 2
+'@
+
+    RunNegativeCode 'R7_G06_NestedRecordMultiTokenDropSecond_CCS8368' 'CCS8368' @'
+module R7G06
+open Clef.Core.Actors
+
+type TokBox2 = { Tok1 : ReplyToken<int>; Tok2 : ReplyToken<int> }
+type Outer2 = { Inner : TokBox2 }
+
+let bad (o: Outer2) =
+    ReplyToken.reply o.Inner.Tok1 1
+'@
+
     $green = @($results.Values | Where-Object { $_ }).Count
     $total = $results.Count
     $lifted = $total - $green
