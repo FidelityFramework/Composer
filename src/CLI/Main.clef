@@ -62,6 +62,155 @@ open Fidelity.Data.SpanScanner
 open Fidelity.Data.Toml
 
 // =========================================================================
+// 14b. Freestanding No-Heap Target (`--target mcu`) Lifetime Obligation Gate
+//      `spec/memory-regions.md` §3.4 — `CCS8030` (`TargetRegionUnavailable`)
+// =========================================================================
+
+let rec mcuFindHeapAllocInExpr (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgNodes: PhgNodesSoA) (depth: int) : int =
+    require (0 <= depth && depth <= 96)
+    decreases (96 - depth)
+    if nid < 0 || depth >= 96 then -1
+    else
+        let pnid = nid + 1
+        let k = (int ast.Kind.[nid])
+        let isAllocNode =
+            phgIsOwnedHeapProducer nid ast sym ||
+            k = (int NodeKind.Record) || k = (int NodeKind.Tuple) ||
+            (k = (int NodeKind.Call) &&
+             (ast.F4.[nid].Idx = (int CallKind.CtorDu) || ast.F4.[nid].Idx = (int CallKind.CtorSome) ||
+              ast.F4.[nid].Idx = (int CallKind.CtorOk) || ast.F4.[nid].Idx = (int CallKind.CtorErr)))
+        if isAllocNode && pnid >= 0 && pnid < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[pnid] = PlacementKind.Heap then
+            nid
+        else
+            match toNodeKind k with
+            | NodeKind.Block ->
+                let bStart = ast.F1.[nid].Idx
+                let bCnt = ast.F2.[nid].Idx
+                let mutable hit = -1
+                let mutable i = 0
+                while i < bCnt && hit < 0 do
+                    hit <- mcuFindHeapAllocInExpr ex.[bStart + i] ast ex sym phgNodes (depth + 1)
+                    i <- i + 1
+                hit
+            | NodeKind.Let ->
+                mcuFindHeapAllocInExpr ast.F4.[nid].Idx ast ex sym phgNodes (depth + 1)
+            | NodeKind.LetTup | NodeKind.EnumCast ->
+                mcuFindHeapAllocInExpr ast.F3.[nid].Idx ast ex sym phgNodes (depth + 1)
+            | NodeKind.If ->
+                let h1 = mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
+                if h1 >= 0 then h1
+                else
+                    let h2 = mcuFindHeapAllocInExpr ast.F2.[nid].Idx ast ex sym phgNodes (depth + 1)
+                    if h2 >= 0 then h2
+                    else mcuFindHeapAllocInExpr ast.F3.[nid].Idx ast ex sym phgNodes (depth + 1)
+            | NodeKind.While | NodeKind.Index ->
+                let h1 = mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
+                if h1 >= 0 then h1 else mcuFindHeapAllocInExpr ast.F2.[nid].Idx ast ex sym phgNodes (depth + 1)
+            | NodeKind.For ->
+                let h1 = mcuFindHeapAllocInExpr ast.F2.[nid].Idx ast ex sym phgNodes (depth + 1)
+                if h1 >= 0 then h1
+                else
+                    let h2 = mcuFindHeapAllocInExpr ast.F3.[nid].Idx ast ex sym phgNodes (depth + 1)
+                    if h2 >= 0 then h2 else mcuFindHeapAllocInExpr ast.F5.[nid] ast ex sym phgNodes (depth + 1)
+            | NodeKind.Match ->
+                let h0 = mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
+                if h0 >= 0 then h0
+                else
+                    let aStart = ast.F2.[nid].Idx
+                    let aCnt = ast.F3.[nid].Idx
+                    let mutable hit = -1
+                    let mutable i = 0
+                    while i < aCnt && hit < 0 do
+                        let armN = ex.[aStart + i]
+                        let hg = mcuFindHeapAllocInExpr ast.F2.[armN].Idx ast ex sym phgNodes (depth + 1)
+                        if hg >= 0 then hit <- hg
+                        else hit <- mcuFindHeapAllocInExpr ast.F3.[armN].Idx ast ex sym phgNodes (depth + 1)
+                        i <- i + 1
+                    hit
+            | NodeKind.Call ->
+                let h0 = mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
+                if h0 >= 0 then h0
+                else
+                    let aStart = ast.F2.[nid].Idx
+                    let aCnt = ast.F3.[nid].Idx
+                    let mutable hit = -1
+                    let mutable i = 0
+                    while i < aCnt && hit < 0 do
+                        hit <- mcuFindHeapAllocInExpr ex.[aStart + i] ast ex sym phgNodes (depth + 1)
+                        i <- i + 1
+                    hit
+            | NodeKind.Binop ->
+                let h1 = mcuFindHeapAllocInExpr ast.F2.[nid].Idx ast ex sym phgNodes (depth + 1)
+                if h1 >= 0 then h1 else mcuFindHeapAllocInExpr ast.F3.[nid].Idx ast ex sym phgNodes (depth + 1)
+            | NodeKind.Unary | NodeKind.AssignVar ->
+                mcuFindHeapAllocInExpr ast.F2.[nid].Idx ast ex sym phgNodes (depth + 1)
+            | NodeKind.AssignField ->
+                let h1 = mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
+                if h1 >= 0 then h1 else mcuFindHeapAllocInExpr ast.F3.[nid].Idx ast ex sym phgNodes (depth + 1)
+            | NodeKind.AssignIdx | NodeKind.Slice ->
+                let h1 = mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
+                if h1 >= 0 then h1
+                else
+                    let h2 = mcuFindHeapAllocInExpr ast.F2.[nid].Idx ast ex sym phgNodes (depth + 1)
+                    if h2 >= 0 then h2 else mcuFindHeapAllocInExpr ast.F3.[nid].Idx ast ex sym phgNodes (depth + 1)
+            | NodeKind.Field | NodeKind.ArrLength | NodeKind.CeYield ->
+                mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
+            | NodeKind.Record ->
+                let h0 = mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
+                if h0 >= 0 then h0
+                else
+                    let fStart = ast.F2.[nid].Idx
+                    let fCnt = ast.F3.[nid].Idx
+                    let mutable hit = -1
+                    let mutable i = 0
+                    while i < fCnt && hit < 0 do
+                        hit <- mcuFindHeapAllocInExpr ex.[fStart + i * 2 + 1] ast ex sym phgNodes (depth + 1)
+                        i <- i + 1
+                    hit
+            | NodeKind.ArrLit | NodeKind.Tuple ->
+                let eStart = ast.F1.[nid].Idx
+                let eCnt = ast.F2.[nid].Idx
+                let mutable hit = -1
+                let mutable i = 0
+                while i < eCnt && hit < 0 do
+                    hit <- mcuFindHeapAllocInExpr ex.[eStart + i] ast ex sym phgNodes (depth + 1)
+                    i <- i + 1
+                hit
+            | NodeKind.ArrComp ->
+                let h0 = mcuFindHeapAllocInExpr ast.F5.[nid] ast ex sym phgNodes (depth + 1)
+                if h0 >= 0 then h0
+                else
+                    let eStart = ast.F1.[nid].Idx
+                    let eCnt = arrCompExCount (toArrCompKind ast.F2.[nid].Idx) ast.F4.[nid].Idx
+                    let mutable hit = -1
+                    let mutable i = 0
+                    while i < eCnt && hit < 0 do
+                        hit <- mcuFindHeapAllocInExpr ex.[eStart + i] ast ex sym phgNodes (depth + 1)
+                        i <- i + 1
+                    hit
+            | NodeKind.Check ->
+                let h1 = mcuFindHeapAllocInExpr ast.F2.[nid].Idx ast ex sym phgNodes (depth + 1)
+                if h1 >= 0 then h1
+                else
+                    let h2 = mcuFindHeapAllocInExpr ast.F3.[nid].Idx ast ex sym phgNodes (depth + 1)
+                    if h2 >= 0 then h2 else mcuFindHeapAllocInExpr ast.F4.[nid].Idx ast ex sym phgNodes (depth + 1)
+            | _ -> -1
+
+let checkMcuNoHeap (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) : int =
+    let _sFn = sym.Core.Fn
+    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let mutable badN = -1
+    let mutable fi = 0
+    while fi < fnCnt && badN < 0 do
+        let dn = _sFn.DeclNode.[fi]
+        let fl = _sFn.Flags.[fi]
+        if dn >= 0 && not (hasFnFlag fl FnFlag.Extern) && not (hasFnFlag fl FnFlag.Erased) && not (hasFnFlag fl FnFlag.GenericTmpl) &&
+           dn + 1 < phgNodes.Ana.Reach.Length && phgNodes.Ana.Reach.[dn + 1] then
+            badN <- mcuFindHeapAllocInExpr ast.F5.[dn] ast ex sym phgNodes 0
+        fi <- fi + 1
+    badN
+
+// =========================================================================
 // 15. Thin Composer Backend Bridge for `Clef.Interactive.ReplSession`
 // =========================================================================
 
@@ -515,6 +664,11 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 let eLex = timings.ELex
                 let eParse = timings.EParse
                 let eCheck = timings.ECheck
+                if target = CompileTarget.Mcu && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+                    let badMcuN = checkMcuNoHeap ast ex sym st phgNodes
+                    if badMcuN >= 0 then
+                        Console.ewriteln "error[CCS8030] [TargetRegionUnavailable]: dynamic heap allocation is unavailable on freestanding no-heap target 'mcu'; use a stack-promoted fixed-size buffer or an explicit Arena."
+                        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 if dossierPath.Length > 0 then
                     writeCompileDossier dossierPath inPath src tok ast ex sym st phgHdr phgObs phgCts ccPool stats fnCacheHdr.[6]
                 if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
