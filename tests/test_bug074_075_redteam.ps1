@@ -1,7 +1,7 @@
 ﻿# Adversarial Red-Team Suite for BUG-074 & BUG-075
 # Attacks every shallow-copy / element-escape / self-blit / loop-alloc / multi-CGU [<Literal>] edge case.
 param(
-    [string]$ClefExe = "C:\wk\ClefWorkspace-bug074-075\Composer\.artifacts\clef.exe",
+    [string]$ClefExe = "$env:LOCALAPPDATA\Clef\bin\clef.exe",
     [switch]$Strict
 )
 
@@ -299,14 +299,14 @@ Assert-Test "RT06_MultiCguLiteralStringAllContexts" {
     $f1 = @'
 module Consts
 
-let [<Literal>] TOP_OK = "OK"
-let [<Literal>] TOP_EMPTY = ""
-let [<Literal>] TOP_ESC = "a\tb"
+let literal TOP_OK = "OK"
+let literal TOP_EMPTY = ""
+let literal TOP_ESC = "a\tb"
 
 module Icons =
-    let [<Literal>] PASS = "[P]"
-    let [<Literal>] FAIL = "[F]"
-    let [<Literal>] SEP = "/"
+    let literal PASS = "[P]"
+    let literal FAIL = "[F]"
+    let literal SEP = "/"
 '@
     $f2 = @'
 module Worker
@@ -367,11 +367,11 @@ Assert-Test "RT07_MultiCguModQualifiedNonStringLiteralsAndContracts" {
 module Limits
 
 module Cfg =
-    let [<Literal>] MAX_N = 100
-    let [<Literal>] PI = 3.5
-    let [<Literal>] NEG_EPS = -0.5
-    let [<Literal>] ENABLED = true
-    let [<Literal>] CH_A = 'A'
+    let literal MAX_N = 100
+    let literal PI = 3.5
+    let literal NEG_EPS = -0.5
+    let literal ENABLED = true
+    let literal CH_A = 'A'
 '@
     $f2 = @'
 module Checker
@@ -464,9 +464,9 @@ let main (_argv: string array) : int =
 Assert-Test "RT10_MultiCguForAndArrCompLiteralStrings" {
     $f1 = @'
 module Tags
-let [<Literal>] PREFIX = "T:"
+let literal PREFIX = "T:"
 module Sub =
-    let [<Literal>] SUFFIX = "!"
+    let literal SUFFIX = "!"
 '@
     $f2 = @'
 module CompMod

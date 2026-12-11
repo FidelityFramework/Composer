@@ -146,8 +146,7 @@ let withAlias (a: string) (o: Opt) : Opt =
 let withDefault (v: string) (o: Opt) : Opt =
     { o with DefaultVal = v }
 
-[<CeBuilder; CeFlatYield>]
-module opt =
+module opt : ceBuilder, ceFlatYield =
     let Init (name: string) : OptAcc = { Val = makeOpt name }
 
     [<CustomOperation("choices")>]
@@ -298,9 +297,9 @@ Assert-Test "BUG075a_MultiCguUnqualifiedLiteralStrings" {
     $f1 = @'
 module Glyphs
 
-let [<Literal>] GLYPH_PASS = "[OK] "
-let [<Literal>] GLYPH_FAIL = "[NO] "
-let [<Literal>] GLYPH_SEP = "::"
+let literal GLYPH_PASS = "[OK] "
+let literal GLYPH_FAIL = "[NO] "
+let literal GLYPH_SEP = "::"
 
 let formatStatus (ok: bool) (msg: string) : string =
     let prefix = if ok then GLYPH_PASS else GLYPH_FAIL
@@ -346,14 +345,15 @@ Assert-Test "BUG075b_MultiCguModuleQualifiedLiteralStrings" {
 module IconLib
 
 module Icons =
-    let [<Literal>] GLYPH_PASS = "PASS:"
-    let [<Literal>] GLYPH_WARN = "WARN:"
+    let literal GLYPH_PASS = "PASS:"
+    let literal GLYPH_WARN = "WARN:"
 
-module SealedIcons : signature
+signature
     val PUBLIC_TAG : string
-end =
-    let [<Literal>] PUBLIC_TAG = "PUB"
-    let [<Literal>] PRIVATE_TAG = "SECRET"
+end
+module SealedIcons =
+    let literal PUBLIC_TAG = "PUB"
+    let literal PRIVATE_TAG = "SECRET"
 '@
     $f2 = @'
 module UseIcons
@@ -406,11 +406,11 @@ Assert-Test "BUG075c_MultiCguThreeFileUnicodeLiteral" {
     $f1 = @'
 module ThemeGlyphs
 
-let [<Literal>] GLYPH_PASS = "\u2713 "
-let [<Literal>] GLYPH_FAIL = "\u2717 "
+let literal GLYPH_PASS = "\u2713 "
+let literal GLYPH_FAIL = "\u2717 "
 
 module BoxChars =
-    let [<Literal>] ARROW = "->"
+    let literal ARROW = "->"
 '@
     $f2 = @'
 module Formatter
