@@ -660,7 +660,12 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                         ccFinalizeShardedContracts src tok ast ex sym st phgHdr phgObs ccPool fEnv fMeta fnHasCheckSh
                 else
                     checkContractsIncremental src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
-            tContracts <- if opts.ShowTimings then nowMs () else 0
+            // Per-compile FactEnv/RelEnv reservations are dead once contracts settle: retire them exactly once.
+            relEnvStoreRelease modRelEnv
+            fEnvStoreRelease modFEnv
+            relEnvStoreRelease relEnv
+            fEnvStoreRelease fEnv
+            tContracts <-if opts.ShowTimings then nowMs () else 0
             if opts.ShardCnt <= 1 || opts.ShardIdx = 0 then
                 runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
             tNtu <- if opts.ShowTimings then nowMs () else 0

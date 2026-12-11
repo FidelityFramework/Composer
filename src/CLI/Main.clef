@@ -633,7 +633,9 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                           ShardOutPath = shardOutPath
                           ShardHandles = shardHandles
                           ShardPaths = shardPaths }
-                if shardCnt > 1 && shardIdx > 0 then 0
+                if shardCnt > 1 && shardIdx > 0 then
+                    ccPoolStoreRelease ccPool
+                    0
                 else
                 let tok = fe.Tok
                 let ast = fe.Ast
@@ -687,6 +689,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                         (String.concat2 (Format.int eParse)
                                             (String.concat2 " parse, "
                                                 (String.concat2 (Format.int eCheck) " check/proof error(s))"))))))
+                    ccPoolStoreRelease ccPool
                     1
                 elif checkOnly then
                     let diags = diagTableSoaCreate 256
@@ -701,6 +704,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         ensureDirRecursive cacheDir
                         let _ = saveFnProofCache (String.concat2 cacheBase ".fnproof") freshCompH useSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
                         ()
+                    ccPoolStoreRelease ccPool
                     if showTimings then
                         let tEnd = nowMs ()
                         let tb : int array = Array.zeroCreate 512
@@ -808,6 +812,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                 compileAndLinkMultiFileCgus fileCnt fileSpans src tok ast ex stk sym strBuf st phgNodes out noCache cacheDir compilerHash tKey outPath showTimings tStart tLoad tPreLex tLex tParse tCheck tPhg tCacheLoad tContracts tNtu
                     if rc = 0 && not noCache && st.[(stSlotIdx StateSlot.DiagCnt)] = 0 then
                         saveCompileCache cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats outPath (outPath.Length > 0)
+                    ccPoolStoreRelease ccPool
                     rc
 
 let probeDirectTool (tool: string) : bool =
@@ -1421,6 +1426,7 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                           ShardOutPath = ""
                           ShardHandles = Array.zeroCreate 0
                           ShardPaths = Array.zeroCreate 0 }
+                ccPoolStoreRelease ccPoolDoc
                 let tok = fe.Tok
                 let ast = fe.Ast
                 let ex = fe.Ex
