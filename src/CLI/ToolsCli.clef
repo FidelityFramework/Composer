@@ -215,7 +215,9 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
         2
     else
         let st : int array = Array.zeroCreate 64
-        let src = loadSingleOrFidproj inPath st
+        let phgFilePaths : string array = Array.zeroCreate 2048
+        let phgFileSpans = fileSpanSoaCreate 2048
+        let src = loadSingleOrFidprojWithMap inPath phgFilePaths phgFileSpans st
         if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
             Console.ewriteln "clef phg: failed to read input file"
             1
@@ -227,6 +229,7 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
             let fe =
                 runFrontendPipeline src st emptyFileSpans 1 ccPoolPhg
                     { InPath = inPath
+                      CorePreludeLimit = corePreludeSliceLimit phgFilePaths phgFileSpans
                       CacheDir = ""
                       CacheBase = ""
                       CacheDirOverride = ""

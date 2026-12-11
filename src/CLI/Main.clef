@@ -681,6 +681,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 let fe =
                     runFrontendPipeline src st fileSpans fileCnt ccPool
                         { InPath = inPath
+                          CorePreludeLimit = corePreludeSliceLimit filePaths fileSpans
                           CacheDir = cacheDir
                           CacheBase = cacheBase
                           CacheDirOverride = cacheDirOverride
@@ -1549,6 +1550,7 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                 let fe =
                     runFrontendPipeline src st fileSpans docFileCnt ccPoolDoc
                         { InPath = target
+                          CorePreludeLimit = corePreludeSliceLimit filePaths fileSpans
                           CacheDir = ""
                           CacheBase = ""
                           CacheDirOverride = ""
