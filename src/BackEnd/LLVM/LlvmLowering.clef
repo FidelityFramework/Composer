@@ -224,13 +224,177 @@ let emitLlvmCEmitObjDef (out: int array) (pos: int array) (isWin: bool) : unit =
     bufEmitStr out pos "  ret i32 %rc5\n"
     bufEmitStr out pos "}\n"
 
+// -------------------------------------------------------------------------
+// VM arena runtime ABI (64-bit hosts only; never emitted for `is32` MCU targets).
+// Each `@__clef_vm_*` definition is emitted only when its exact `declare` line is
+// present, so modules that do not use VM arenas pay zero bytes. Host OS imports
+// (`VirtualAlloc`/`VirtualFree`, `mmap`/`mprotect`/`madvise`/`munmap`) are declared
+// at most once per module via the `seen` slots (indexed by `vmDeclLine`).
+// -------------------------------------------------------------------------
+
+let vmDeclLine (k: int) : string =
+    if k = 0 then "declare ptr @VirtualAlloc(ptr, i64, i32, i32)"
+    elif k = 1 then "declare i32 @VirtualFree(ptr, i64, i32)"
+    elif k = 2 then "declare ptr @mmap(ptr, i64, i32, i32, i32, i64)"
+    elif k = 3 then "declare i32 @mprotect(ptr, i64, i32)"
+    elif k = 4 then "declare i32 @madvise(ptr, i64, i32)"
+    else "declare i32 @munmap(ptr, i64)"
+
+/// Index of the host VM import declared by this line (`vmDeclLine`), or -1.
+let vmDeclKindOf (raw: int array) (ls: int) (lineLen: int) : int =
+    let mutable k = 0
+    let mutable found = -1
+    while found < 0 && k < 6 do
+        if bytesEqLit raw ls lineLen (vmDeclLine k) then found <- k
+        k <- k + 1
+    found
+
+let emitVmDeclOnce (out: int array) (pos: int array) (seen: int array) (k: int) : unit =
+    if seen.[k] = 0 then
+        bufEmitStr out pos (vmDeclLine k)
+        bufEmitOctet out pos 10
+        seen.[k] <- 1
+
+/// Passes an input `declare` line through unless the same host VM import was already declared.
+let emitVmPassthroughDecl (out: int array) (pos: int array) (seen: int array) (k: int) (raw: int array) (ls: int) (lineLen: int) : unit =
+    if seen.[k] = 0 then
+        bufEmitSlice out pos raw ls lineLen
+        bufEmitOctet out pos 10
+        seen.[k] <- 1
+
+/// Slot in the VM `seen` array (after the 6 host-import slots) guarding `@__clef_vm_empty`.
+let vmEmptySlot : int = 6
+
+/// Emits the internal non-null 0-length sentinel backing failed/empty VM reservations, once per module.
+let emitVmEmptyOnce (out: int array) (pos: int array) (seen: int array) : unit =
+    if seen.[vmEmptySlot] = 0 then
+        bufEmitStr out pos "@__clef_vm_empty = internal global i64 0, align 8\n"
+        seen.[vmEmptySlot] <- 1
+
+/// Emits `ok:`/`empty:` return blocks for `@__clef_vm_reserve_i64`: a rank-1 `memref<?xi64>` over `%p`, or the sentinel.
+let emitVmReserveTail (out: int array) (pos: int array) : unit =
+    bufEmitStr out pos "ok:\n"
+    bufEmitStr out pos "  %v0 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } poison, ptr %p, 0\n"
+    bufEmitStr out pos "  %v1 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %v0, ptr %p, 1\n"
+    bufEmitStr out pos "  %v2 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %v1, i64 0, 2\n"
+    bufEmitStr out pos "  %v3 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %v2, i64 %elemLen, 3, 0\n"
+    bufEmitStr out pos "  %v4 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %v3, i64 1, 4, 0\n"
+    bufEmitStr out pos "  ret { ptr, ptr, i64, [1 x i64], [1 x i64] } %v4\n"
+    bufEmitStr out pos "empty:\n"
+    bufEmitStr out pos "  ret { ptr, ptr, i64, [1 x i64], [1 x i64] } { ptr @__clef_vm_empty, ptr @__clef_vm_empty, i64 0, [1 x i64] [i64 0], [1 x i64] [i64 1] }\n"
+    bufEmitStr out pos "}\n"
+
+let emitVmReserveDef (out: int array) (pos: int array) (seen: int array) (isWin: bool) : unit =
+    emitVmEmptyOnce out pos seen
+    if isWin then emitVmDeclOnce out pos seen 0 else emitVmDeclOnce out pos seen 2
+    bufEmitStr out pos "define { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_vm_reserve_i64(i64 %elemLen) {\n"
+    bufEmitStr out pos "entry:\n"
+    bufEmitStr out pos "  %bytes = mul i64 %elemLen, 8\n"
+    bufEmitStr out pos "  %nonPos = icmp sle i64 %elemLen, 0\n"
+    bufEmitStr out pos "  br i1 %nonPos, label %empty, label %doReserve\n"
+    bufEmitStr out pos "doReserve:\n"
+    if isWin then
+        bufEmitStr out pos "  %p = call ptr @VirtualAlloc(ptr null, i64 %bytes, i32 8192, i32 1)\n"
+        bufEmitStr out pos "  %failed = icmp eq ptr %p, null\n"
+    else
+        bufEmitStr out pos "  %p = call ptr @mmap(ptr null, i64 %bytes, i32 0, i32 34, i32 -1, i64 0)\n"
+        bufEmitStr out pos "  %a = ptrtoint ptr %p to i64\n"
+        bufEmitStr out pos "  %isMapFailed = icmp eq i64 %a, -1\n"
+        bufEmitStr out pos "  %isNull = icmp eq i64 %a, 0\n"
+        bufEmitStr out pos "  %failed = or i1 %isMapFailed, %isNull\n"
+    bufEmitStr out pos "  br i1 %failed, label %empty, label %ok\n"
+    emitVmReserveTail out pos
+
+/// Emits the shared `(alloc, aligned, off, sz, stride, elemOff, elemCnt)` range guard for commit/decommit:
+/// rejects (`ret i32 0`) unless `0 <= elemOff`, `0 < elemCnt <= sz - elemOff`, and `aligned` is non-null;
+/// otherwise falls into `go:` with `%p` (element address) and `%bytes` defined.
+let emitVmRangeGuard (out: int array) (pos: int array) : unit =
+    bufEmitStr out pos "entry:\n"
+    bufEmitStr out pos "  %offNeg = icmp slt i64 %elemOff, 0\n"
+    bufEmitStr out pos "  %cntNonPos = icmp sle i64 %elemCnt, 0\n"
+    bufEmitStr out pos "  %room = sub i64 %sz, %elemOff\n"
+    bufEmitStr out pos "  %tooLong = icmp sgt i64 %elemCnt, %room\n"
+    bufEmitStr out pos "  %nullBase = icmp eq ptr %aligned, null\n"
+    bufEmitStr out pos "  %bad0 = or i1 %offNeg, %cntNonPos\n"
+    bufEmitStr out pos "  %bad1 = or i1 %bad0, %tooLong\n"
+    bufEmitStr out pos "  %bad = or i1 %bad1, %nullBase\n"
+    bufEmitStr out pos "  br i1 %bad, label %reject, label %go\n"
+    bufEmitStr out pos "reject:\n"
+    bufEmitStr out pos "  ret i32 0\n"
+    bufEmitStr out pos "go:\n"
+    bufEmitStr out pos "  %idx = add i64 %off, %elemOff\n"
+    bufEmitStr out pos "  %p = getelementptr i64, ptr %aligned, i64 %idx\n"
+    bufEmitStr out pos "  %bytes = mul i64 %elemCnt, 8\n"
+
+let emitVmCommitDef (out: int array) (pos: int array) (seen: int array) (isWin: bool) : unit =
+    emitVmEmptyOnce out pos seen
+    if isWin then emitVmDeclOnce out pos seen 0 else emitVmDeclOnce out pos seen 3
+    bufEmitStr out pos "define i32 @__clef_vm_commit_i64(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride, i64 %elemOff, i64 %elemCnt) {\n"
+    emitVmRangeGuard out pos
+    if isWin then
+        bufEmitStr out pos "  %q = call ptr @VirtualAlloc(ptr %p, i64 %bytes, i32 4096, i32 4)\n"
+        bufEmitStr out pos "  %ok = icmp ne ptr %q, null\n"
+    else
+        bufEmitStr out pos "  %rc = call i32 @mprotect(ptr %p, i64 %bytes, i32 3)\n"
+        bufEmitStr out pos "  %ok = icmp eq i32 %rc, 0\n"
+    bufEmitStr out pos "  %r = zext i1 %ok to i32\n"
+    bufEmitStr out pos "  ret i32 %r\n"
+    bufEmitStr out pos "}\n"
+
+let emitVmDecommitDef (out: int array) (pos: int array) (seen: int array) (isWin: bool) : unit =
+    emitVmEmptyOnce out pos seen
+    if isWin then
+        emitVmDeclOnce out pos seen 1
+    else
+        emitVmDeclOnce out pos seen 4
+        emitVmDeclOnce out pos seen 3
+    bufEmitStr out pos "define i32 @__clef_vm_decommit_i64(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride, i64 %elemOff, i64 %elemCnt) {\n"
+    emitVmRangeGuard out pos
+    if isWin then
+        bufEmitStr out pos "  %rc = call i32 @VirtualFree(ptr %p, i64 %bytes, i32 16384)\n"
+        bufEmitStr out pos "  %ok = icmp ne i32 %rc, 0\n"
+    else
+        bufEmitStr out pos "  %rcA = call i32 @madvise(ptr %p, i64 %bytes, i32 4)\n"
+        bufEmitStr out pos "  %rcP = call i32 @mprotect(ptr %p, i64 %bytes, i32 0)\n"
+        bufEmitStr out pos "  %okA = icmp eq i32 %rcA, 0\n"
+        bufEmitStr out pos "  %okP = icmp eq i32 %rcP, 0\n"
+        bufEmitStr out pos "  %ok = and i1 %okA, %okP\n"
+    bufEmitStr out pos "  %r = zext i1 %ok to i32\n"
+    bufEmitStr out pos "  ret i32 %r\n"
+    bufEmitStr out pos "}\n"
+
+let emitVmReleaseDef (out: int array) (pos: int array) (seen: int array) (isWin: bool) : unit =
+    emitVmEmptyOnce out pos seen
+    if isWin then emitVmDeclOnce out pos seen 1 else emitVmDeclOnce out pos seen 5
+    bufEmitStr out pos "define i32 @__clef_vm_release_i64(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride) {\n"
+    bufEmitStr out pos "entry:\n"
+    bufEmitStr out pos "  %szNonPos = icmp sle i64 %sz, 0\n"
+    bufEmitStr out pos "  %allocNull = icmp eq ptr %alloc, null\n"
+    bufEmitStr out pos "  %isEmpty = icmp eq ptr %alloc, @__clef_vm_empty\n"
+    bufEmitStr out pos "  %skip0 = or i1 %szNonPos, %allocNull\n"
+    bufEmitStr out pos "  %skip = or i1 %skip0, %isEmpty\n"
+    bufEmitStr out pos "  br i1 %skip, label %noop, label %doRelease\n"
+    bufEmitStr out pos "noop:\n"
+    bufEmitStr out pos "  ret i32 1\n"
+    bufEmitStr out pos "doRelease:\n"
+    bufEmitStr out pos "  %bytes = mul i64 %sz, 8\n"
+    if isWin then
+        bufEmitStr out pos "  %rc = call i32 @VirtualFree(ptr %alloc, i64 0, i32 32768)\n"
+        bufEmitStr out pos "  %ok = icmp ne i32 %rc, 0\n"
+    else
+        bufEmitStr out pos "  %rc = call i32 @munmap(ptr %alloc, i64 %bytes)\n"
+        bufEmitStr out pos "  %ok = icmp eq i32 %rc, 0\n"
+    bufEmitStr out pos "  %r = zext i1 %ok to i32\n"
+    bufEmitStr out pos "  ret i32 %r\n"
+    bufEmitStr out pos "}\n"
+
 let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
     let rSt : int array = Array.zeroCreate 64
     let raw = readFileBytes inPath rSt
     if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then -1
     else
         let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
-        let patched : int array = Array.zeroCreate (n + 49152)
+        let patched : int array = Array.zeroCreate (n + 65536)
         let ppos : int array = Array.zeroCreate 1
         if is32 then
             bufEmitStr patched ppos "target triple = \"thumbv8m.main-none-eabihf\"\n"
@@ -243,6 +407,11 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
         let sArgv64 = String.concat2 dPre "{ ptr, ptr, i64, [1 x i64], [1 x i64] } @__phg_c_argv_at(i64, i64)"
         let sCstr64 = String.concat2 dPre "i64 @__phg_cstr_try_zero_copy(ptr, ptr, i64, i64, i64)"
         let sLlvmEmit = String.concat2 dPre "i32 @__clef_llvm_emit_obj(i64, i64, i64, i64, i64, i32)"
+        let sVmReserve = String.concat2 dPre "{ ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_vm_reserve_i64(i64)"
+        let sVmCommit = String.concat2 dPre "i32 @__clef_vm_commit_i64(ptr, ptr, i64, i64, i64, i64, i64)"
+        let sVmDecommit = String.concat2 dPre "i32 @__clef_vm_decommit_i64(ptr, ptr, i64, i64, i64, i64, i64)"
+        let sVmRelease = String.concat2 dPre "i32 @__clef_vm_release_i64(ptr, ptr, i64, i64, i64)"
+        let vmSeen : int array = Array.zeroCreate 7
         let sMalloc32 = String.concat2 dPre "ptr @malloc(i32)"
         let sFree = String.concat2 dPre "void @free(ptr)"
         let sAbort = String.concat2 dPre "void @abort()"
@@ -284,6 +453,16 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
                     emitCstrZeroCopyDef64 patched ppos
                 elif not is32 && bytesEqLit raw ls lineLen sLlvmEmit then
                     emitLlvmCEmitObjDef patched ppos false
+                elif not is32 && bytesEqLit raw ls lineLen sVmReserve then
+                    emitVmReserveDef patched ppos vmSeen false
+                elif not is32 && bytesEqLit raw ls lineLen sVmCommit then
+                    emitVmCommitDef patched ppos vmSeen false
+                elif not is32 && bytesEqLit raw ls lineLen sVmDecommit then
+                    emitVmDecommitDef patched ppos vmSeen false
+                elif not is32 && bytesEqLit raw ls lineLen sVmRelease then
+                    emitVmReleaseDef patched ppos vmSeen false
+                elif not is32 && vmDeclKindOf raw ls lineLen >= 0 then
+                    emitVmPassthroughDecl patched ppos vmSeen (vmDeclKindOf raw ls lineLen) raw ls lineLen
                 elif not is32 && bytesEqLit raw ls lineLen sWCreateProc then
                     bufEmitStr patched ppos "define i32 @CreateProcessA(i64 %a, i64 %b, i64 %c, i64 %d, i32 %e, i32 %f, i64 %g, i64 %h, i64 %i, i64 %j) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWWaitObj then
@@ -342,7 +521,7 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
     if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then -1
     else
         let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
-        let patched : int array = Array.zeroCreate (n + 49152)
+        let patched : int array = Array.zeroCreate (n + 65536)
         let ppos : int array = Array.zeroCreate 1
         let dPre = "declare "
         let sStdout64 = String.concat2 dPre "i32 @__phg_write_stdout(ptr, ptr, i64, i64, i64, i64)"
@@ -350,6 +529,11 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
         let sArgv64 = String.concat2 dPre "{ ptr, ptr, i64, [1 x i64], [1 x i64] } @__phg_c_argv_at(i64, i64)"
         let sCstr64 = String.concat2 dPre "i64 @__phg_cstr_try_zero_copy(ptr, ptr, i64, i64, i64)"
         let sLlvmEmit = String.concat2 dPre "i32 @__clef_llvm_emit_obj(i64, i64, i64, i64, i64, i32)"
+        let sVmReserve = String.concat2 dPre "{ ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_vm_reserve_i64(i64)"
+        let sVmCommit = String.concat2 dPre "i32 @__clef_vm_commit_i64(ptr, ptr, i64, i64, i64, i64, i64)"
+        let sVmDecommit = String.concat2 dPre "i32 @__clef_vm_decommit_i64(ptr, ptr, i64, i64, i64, i64, i64)"
+        let sVmRelease = String.concat2 dPre "i32 @__clef_vm_release_i64(ptr, ptr, i64, i64, i64)"
+        let vmSeen : int array = Array.zeroCreate 7
         let sWGetStdH = String.concat2 dPre "i64 @GetStdHandle(i32)"
         let sOpen = String.concat2 dPre "i32 @open(i64, i32, i32)"
         let sClose = String.concat2 dPre "i32 @close(i32)"
@@ -446,6 +630,16 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
                     emitCstrZeroCopyDef64 patched ppos
                 elif bytesEqLit raw ls lineLen sLlvmEmit then
                     emitLlvmCEmitObjDef patched ppos true
+                elif bytesEqLit raw ls lineLen sVmReserve then
+                    emitVmReserveDef patched ppos vmSeen true
+                elif bytesEqLit raw ls lineLen sVmCommit then
+                    emitVmCommitDef patched ppos vmSeen true
+                elif bytesEqLit raw ls lineLen sVmDecommit then
+                    emitVmDecommitDef patched ppos vmSeen true
+                elif bytesEqLit raw ls lineLen sVmRelease then
+                    emitVmReleaseDef patched ppos vmSeen true
+                elif vmDeclKindOf raw ls lineLen >= 0 then
+                    emitVmPassthroughDecl patched ppos vmSeen (vmDeclKindOf raw ls lineLen) raw ls lineLen
                 elif bytesEqLit raw ls lineLen sOpen then
                     bufEmitStr patched ppos "declare i32 @_open(ptr, i32, i32)\n"
                     bufEmitStr patched ppos "define i32 @open(i64 %p, i32 %f, i32 %m) {\n"

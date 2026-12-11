@@ -333,6 +333,101 @@ reject:
 }
 '@
 
+    # VM arena runtime ABI: mirrors LlvmLowering.clef emitVm*Def with isWin = true.
+    # Host imports are declared at most once (slots 0-5); slot 6 guards @__clef_vm_empty.
+    $vmDeclLines = @(
+        'declare ptr @VirtualAlloc(ptr, i64, i32, i32)',
+        'declare i32 @VirtualFree(ptr, i64, i32)',
+        'declare ptr @mmap(ptr, i64, i32, i32, i32, i64)',
+        'declare i32 @mprotect(ptr, i64, i32)',
+        'declare i32 @madvise(ptr, i64, i32)',
+        'declare i32 @munmap(ptr, i64)'
+    )
+    $vmSeen = @{}
+    function Write-VmDeclOnce([int]$k) {
+        if (-not $vmSeen.ContainsKey($k)) { $sw.WriteLine($vmDeclLines[$k]); $vmSeen[$k] = $true }
+    }
+    function Write-VmEmptyOnce {
+        if (-not $vmSeen.ContainsKey(6)) { $sw.WriteLine('@__clef_vm_empty = internal global i64 0, align 8'); $vmSeen[6] = $true }
+    }
+
+    $vmRangeGuard = @'
+entry:
+  %offNeg = icmp slt i64 %elemOff, 0
+  %cntNonPos = icmp sle i64 %elemCnt, 0
+  %room = sub i64 %sz, %elemOff
+  %tooLong = icmp sgt i64 %elemCnt, %room
+  %nullBase = icmp eq ptr %aligned, null
+  %bad0 = or i1 %offNeg, %cntNonPos
+  %bad1 = or i1 %bad0, %tooLong
+  %bad = or i1 %bad1, %nullBase
+  br i1 %bad, label %reject, label %go
+reject:
+  ret i32 0
+go:
+  %idx = add i64 %off, %elemOff
+  %p = getelementptr i64, ptr %aligned, i64 %idx
+  %bytes = mul i64 %elemCnt, 8
+'@
+
+    $vmReserveDef = @'
+define { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_vm_reserve_i64(i64 %elemLen) {
+entry:
+  %bytes = mul i64 %elemLen, 8
+  %nonPos = icmp sle i64 %elemLen, 0
+  br i1 %nonPos, label %empty, label %doReserve
+doReserve:
+  %p = call ptr @VirtualAlloc(ptr null, i64 %bytes, i32 8192, i32 1)
+  %failed = icmp eq ptr %p, null
+  br i1 %failed, label %empty, label %ok
+ok:
+  %v0 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } poison, ptr %p, 0
+  %v1 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %v0, ptr %p, 1
+  %v2 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %v1, i64 0, 2
+  %v3 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %v2, i64 %elemLen, 3, 0
+  %v4 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %v3, i64 1, 4, 0
+  ret { ptr, ptr, i64, [1 x i64], [1 x i64] } %v4
+empty:
+  ret { ptr, ptr, i64, [1 x i64], [1 x i64] } { ptr @__clef_vm_empty, ptr @__clef_vm_empty, i64 0, [1 x i64] [i64 0], [1 x i64] [i64 1] }
+}
+'@
+
+    $vmCommitDef = "define i32 @__clef_vm_commit_i64(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride, i64 %elemOff, i64 %elemCnt) {`n" + $vmRangeGuard + "`n" + @'
+  %q = call ptr @VirtualAlloc(ptr %p, i64 %bytes, i32 4096, i32 4)
+  %ok = icmp ne ptr %q, null
+  %r = zext i1 %ok to i32
+  ret i32 %r
+}
+'@
+
+    $vmDecommitDef = "define i32 @__clef_vm_decommit_i64(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride, i64 %elemOff, i64 %elemCnt) {`n" + $vmRangeGuard + "`n" + @'
+  %rc = call i32 @VirtualFree(ptr %p, i64 %bytes, i32 16384)
+  %ok = icmp ne i32 %rc, 0
+  %r = zext i1 %ok to i32
+  ret i32 %r
+}
+'@
+
+    $vmReleaseDef = @'
+define i32 @__clef_vm_release_i64(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride) {
+entry:
+  %szNonPos = icmp sle i64 %sz, 0
+  %allocNull = icmp eq ptr %alloc, null
+  %isEmpty = icmp eq ptr %alloc, @__clef_vm_empty
+  %skip0 = or i1 %szNonPos, %allocNull
+  %skip = or i1 %skip0, %isEmpty
+  br i1 %skip, label %noop, label %doRelease
+noop:
+  ret i32 1
+doRelease:
+  %bytes = mul i64 %sz, 8
+  %rc = call i32 @VirtualFree(ptr %alloc, i64 0, i32 32768)
+  %ok = icmp ne i32 %rc, 0
+  %r = zext i1 %ok to i32
+  ret i32 %r
+}
+'@
+
     $emittedWinIoDecls = $false
     $sr = [System.IO.StreamReader]::new($InPath, [System.Text.Encoding]::ASCII)
     $sw = [System.IO.StreamWriter]::new($OutPath, $false, [System.Text.Encoding]::ASCII)
@@ -362,6 +457,10 @@ reject:
                     'declare { ptr, ptr, i64, [1 x i64], [1 x i64] } @__phg_c_argv_at(i64, i64)' { $sw.WriteLine($argvDef64) }
                     'declare i64 @__phg_cstr_try_zero_copy(ptr, ptr, i64, i64, i64)' { $sw.WriteLine($cstrDef64) }
                     'declare i32 @__clef_llvm_emit_obj(i64, i64, i64, i64, i64, i32)' { $sw.WriteLine($llvmCEmitDef) }
+                    'declare { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_vm_reserve_i64(i64)' { Write-VmEmptyOnce; Write-VmDeclOnce 0; $sw.WriteLine($vmReserveDef) }
+                    'declare i32 @__clef_vm_commit_i64(ptr, ptr, i64, i64, i64, i64, i64)' { Write-VmEmptyOnce; Write-VmDeclOnce 0; $sw.WriteLine($vmCommitDef) }
+                    'declare i32 @__clef_vm_decommit_i64(ptr, ptr, i64, i64, i64, i64, i64)' { Write-VmEmptyOnce; Write-VmDeclOnce 1; $sw.WriteLine($vmDecommitDef) }
+                    'declare i32 @__clef_vm_release_i64(ptr, ptr, i64, i64, i64)' { Write-VmEmptyOnce; Write-VmDeclOnce 1; $sw.WriteLine($vmReleaseDef) }
                     'declare i32 @open(i64, i32, i32)' {
                         $sw.WriteLine("declare i32 @_open(ptr, i32, i32)`ndefine i32 @open(i64 %p, i32 %f, i32 %m) {`n  %ptr = inttoptr i64 %p to ptr`n  %acc = and i32 %f, 3`n  %cbit = and i32 %f, 64`n  %hasC = icmp ne i32 %cbit, 0`n  %wc = select i1 %hasC, i32 256, i32 0`n  %tbit = and i32 %f, 512`n  %hasT = icmp ne i32 %tbit, 0`n  %wt = select i1 %hasT, i32 512, i32 0`n  %f1 = or i32 %acc, %wc`n  %f2 = or i32 %f1, %wt`n  %wf = or i32 %f2, 32768`n  %r = call i32 @_open(ptr %ptr, i32 %wf, i32 384)`n  ret i32 %r`n}")
                     }
@@ -380,7 +479,10 @@ reject:
                     'declare void @_exit(i32)' { $sw.WriteLine("define void @_exit(i32 %c) {`n  call void @ExitProcess(i32 %c)`n  unreachable`n}") }
                     'declare i32 @chmod(i64, i32)' { $sw.WriteLine("declare i32 @_chmod(ptr, i32)`ndefine i32 @chmod(i64 %p, i32 %m) {`n  %ptr = inttoptr i64 %p to ptr`n  %r = call i32 @_chmod(ptr %ptr, i32 %m)`n  ret i32 %r`n}") }
                     'declare i32 @access(i64, i32)' { $sw.WriteLine("declare i32 @_access(ptr, i32)`ndefine i32 @access(i64 %p, i32 %m) {`n  %ptr = inttoptr i64 %p to ptr`n  %r = call i32 @_access(ptr %ptr, i32 %m)`n  ret i32 %r`n}") }
-                    default { $sw.WriteLine($line) }
+                    default {
+                        $vmK = [System.Array]::IndexOf($vmDeclLines, $line)
+                        if ($vmK -ge 0) { Write-VmDeclOnce $vmK } else { $sw.WriteLine($line) }
+                    }
                 }
             } else {
                 $sw.WriteLine($line)

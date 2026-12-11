@@ -174,12 +174,134 @@ patch_llvm_ir_posix() {
         has_write=1
     fi
 
-    awk -v triple="$triple" -v is_arm64="$is_arm64" -v has_write="$has_write" '
+    # VM arena host constants: Linux matches LlvmLowering.clef isWin = false
+    # (MAP_PRIVATE|MAP_ANONYMOUS = 34, MADV_DONTNEED = 4); macOS uses
+    # MAP_PRIVATE|MAP_ANON = 4098 and MADV_FREE = 5.
+    local vm_map_flags=34
+    local vm_madv=4
+    if [ "$OS_NAME" = "Darwin" ]; then
+        vm_map_flags=4098
+        vm_madv=5
+    fi
+
+    awk -v triple="$triple" -v is_arm64="$is_arm64" -v has_write="$has_write" -v vm_map_flags="$vm_map_flags" -v vm_madv="$vm_madv" '
+    function vm_decl_once(k) {
+        if (!(k in vm_seen)) { print vm_decl_line[k]; vm_seen[k] = 1 }
+    }
+    function vm_empty_once() {
+        if (!(6 in vm_seen)) { print "@__clef_vm_empty = internal global i64 0, align 8"; vm_seen[6] = 1 }
+    }
+    function vm_range_guard() {
+        print "entry:"
+        print "  %offNeg = icmp slt i64 %elemOff, 0"
+        print "  %cntNonPos = icmp sle i64 %elemCnt, 0"
+        print "  %room = sub i64 %sz, %elemOff"
+        print "  %tooLong = icmp sgt i64 %elemCnt, %room"
+        print "  %nullBase = icmp eq ptr %aligned, null"
+        print "  %bad0 = or i1 %offNeg, %cntNonPos"
+        print "  %bad1 = or i1 %bad0, %tooLong"
+        print "  %bad = or i1 %bad1, %nullBase"
+        print "  br i1 %bad, label %reject, label %go"
+        print "reject:"
+        print "  ret i32 0"
+        print "go:"
+        print "  %idx = add i64 %off, %elemOff"
+        print "  %p = getelementptr i64, ptr %aligned, i64 %idx"
+        print "  %bytes = mul i64 %elemCnt, 8"
+    }
     BEGIN {
         print "target triple = \"" triple "\""
         if (has_write == 0) {
             print "declare i64 @write(i32, i64, i64)"
         }
+        vm_decl_line[0] = "declare ptr @VirtualAlloc(ptr, i64, i32, i32)"
+        vm_decl_line[1] = "declare i32 @VirtualFree(ptr, i64, i32)"
+        vm_decl_line[2] = "declare ptr @mmap(ptr, i64, i32, i32, i32, i64)"
+        vm_decl_line[3] = "declare i32 @mprotect(ptr, i64, i32)"
+        vm_decl_line[4] = "declare i32 @madvise(ptr, i64, i32)"
+        vm_decl_line[5] = "declare i32 @munmap(ptr, i64)"
+        for (k = 0; k < 6; k++) vm_decl_kind[vm_decl_line[k]] = k
+    }
+    $0 == "declare { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_vm_reserve_i64(i64)" {
+        vm_empty_once()
+        vm_decl_once(2)
+        print "define { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_vm_reserve_i64(i64 %elemLen) {"
+        print "entry:"
+        print "  %bytes = mul i64 %elemLen, 8"
+        print "  %nonPos = icmp sle i64 %elemLen, 0"
+        print "  br i1 %nonPos, label %empty, label %doReserve"
+        print "doReserve:"
+        print "  %p = call ptr @mmap(ptr null, i64 %bytes, i32 0, i32 " vm_map_flags ", i32 -1, i64 0)"
+        print "  %a = ptrtoint ptr %p to i64"
+        print "  %isMapFailed = icmp eq i64 %a, -1"
+        print "  %isNull = icmp eq i64 %a, 0"
+        print "  %failed = or i1 %isMapFailed, %isNull"
+        print "  br i1 %failed, label %empty, label %ok"
+        print "ok:"
+        print "  %v0 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } poison, ptr %p, 0"
+        print "  %v1 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %v0, ptr %p, 1"
+        print "  %v2 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %v1, i64 0, 2"
+        print "  %v3 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %v2, i64 %elemLen, 3, 0"
+        print "  %v4 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %v3, i64 1, 4, 0"
+        print "  ret { ptr, ptr, i64, [1 x i64], [1 x i64] } %v4"
+        print "empty:"
+        print "  ret { ptr, ptr, i64, [1 x i64], [1 x i64] } { ptr @__clef_vm_empty, ptr @__clef_vm_empty, i64 0, [1 x i64] [i64 0], [1 x i64] [i64 1] }"
+        print "}"
+        next
+    }
+    $0 == "declare i32 @__clef_vm_commit_i64(ptr, ptr, i64, i64, i64, i64, i64)" {
+        vm_empty_once()
+        vm_decl_once(3)
+        print "define i32 @__clef_vm_commit_i64(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride, i64 %elemOff, i64 %elemCnt) {"
+        vm_range_guard()
+        print "  %rc = call i32 @mprotect(ptr %p, i64 %bytes, i32 3)"
+        print "  %ok = icmp eq i32 %rc, 0"
+        print "  %r = zext i1 %ok to i32"
+        print "  ret i32 %r"
+        print "}"
+        next
+    }
+    $0 == "declare i32 @__clef_vm_decommit_i64(ptr, ptr, i64, i64, i64, i64, i64)" {
+        vm_empty_once()
+        vm_decl_once(4)
+        vm_decl_once(3)
+        print "define i32 @__clef_vm_decommit_i64(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride, i64 %elemOff, i64 %elemCnt) {"
+        vm_range_guard()
+        print "  %rcA = call i32 @madvise(ptr %p, i64 %bytes, i32 " vm_madv ")"
+        print "  %rcP = call i32 @mprotect(ptr %p, i64 %bytes, i32 0)"
+        print "  %okA = icmp eq i32 %rcA, 0"
+        print "  %okP = icmp eq i32 %rcP, 0"
+        print "  %ok = and i1 %okA, %okP"
+        print "  %r = zext i1 %ok to i32"
+        print "  ret i32 %r"
+        print "}"
+        next
+    }
+    $0 == "declare i32 @__clef_vm_release_i64(ptr, ptr, i64, i64, i64)" {
+        vm_empty_once()
+        vm_decl_once(5)
+        print "define i32 @__clef_vm_release_i64(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride) {"
+        print "entry:"
+        print "  %szNonPos = icmp sle i64 %sz, 0"
+        print "  %allocNull = icmp eq ptr %alloc, null"
+        print "  %isEmpty = icmp eq ptr %alloc, @__clef_vm_empty"
+        print "  %skip0 = or i1 %szNonPos, %allocNull"
+        print "  %skip = or i1 %skip0, %isEmpty"
+        print "  br i1 %skip, label %noop, label %doRelease"
+        print "noop:"
+        print "  ret i32 1"
+        print "doRelease:"
+        print "  %bytes = mul i64 %sz, 8"
+        print "  %rc = call i32 @munmap(ptr %alloc, i64 %bytes)"
+        print "  %ok = icmp eq i32 %rc, 0"
+        print "  %r = zext i1 %ok to i32"
+        print "  ret i32 %r"
+        print "}"
+        next
+    }
+    ($0 in vm_decl_kind) {
+        vm_decl_once(vm_decl_kind[$0])
+        next
     }
     $0 == "declare i32 @__phg_write_stdout(ptr, ptr, i64, i64, i64, i64)" {
         print "define i32 @__phg_write_stdout(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride, i64 %len) {"
