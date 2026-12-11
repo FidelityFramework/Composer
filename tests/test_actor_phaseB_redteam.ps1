@@ -1049,6 +1049,69 @@ let bad () =
         }
     )
 
+    # -------------------------------------------------------------------------
+    # 7. Wave-5 Audit Regression Pins (RT_B24 - RT_B26)
+    # -------------------------------------------------------------------------
+
+    # RT_B24 (F3-01): `prove let` Reactor.combine false must still be rejected with CCS8379
+    RunNegativeCases 'RT_B24_ProveLetReactorCombineFalse' 'CCS8379' @(
+        @{
+            label = 'proveLetCombineFalse'
+            src = @'
+module RtB24
+open Clef.Core.Reactors
+
+let bad () =
+    prove let g = Reactor.combine false 1 2
+    0
+'@
+        }
+    )
+
+    # RT_B25 (F2-16): Incremental.map1 & Incremental.map2 with impure cutoff predicate -> CCS8379
+    RunNegativeCases 'RT_B25_IncrementalMapImpureCutoff' 'CCS8379' @(
+        @{
+            label = 'map1ImpureCutoff'
+            src = @'
+module RtB25a
+open Clef.Core.Reactors
+
+let bad () =
+    let mutable c = 0
+    let x = Incremental.var 1
+    Incremental.map1 (fun a b -> c <- c + 1; a = b) x (fun v -> v + 1)
+'@
+        },
+        @{
+            label = 'map2ImpureCutoff'
+            src = @'
+module RtB25b
+open Clef.Core.Reactors
+
+let bad () =
+    let mutable c = 0
+    let x = Incremental.var 1
+    let y = Incremental.var 2
+    Incremental.map2 (fun a b -> c <- c + 1; a = b) x y (fun a b -> a + b)
+'@
+        }
+    )
+
+    # RT_B26 (F3-08): Pat.step with recvs > sends -> CCS8377
+    RunNegativeCases 'RT_B26_PatStepRecvsGtSends' 'CCS8377' @(
+        @{
+            label = 'recvsExceedSends'
+            src = @'
+module RtB26
+open Clef.Core.Actors
+
+let bad () =
+    let proto = Pat.protocol 4 4 true
+    Pat.step proto 1 2 true
+'@
+        }
+    )
+
     $green = @($results.Values | Where-Object { $_ }).Count
     $total = $results.Count
     Write-Host "`nRed-Team Summary: $green/$total GREEN ($($total - $green) LIFTED)"

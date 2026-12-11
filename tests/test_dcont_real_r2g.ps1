@@ -86,6 +86,55 @@ function RunNegativeCode([string]$name, [string]$expectedCode, [string]$src) {
     }
 }
 
+function TestNegCodeBool([string]$tag, [string]$expectedCode, [string]$src) {
+    $file = Join-Path $work "$tag.clef"
+    [IO.File]::WriteAllText($file, $src, [Text.UTF8Encoding]::new($false))
+    $res = CheckJson $file
+    $errors = @($res.diagnostics | Where-Object severity -eq error)
+    return (!$res.ok -and $res.rc -ne 0 -and $errors.Count -gt 0 -and
+        @($errors | Where-Object code -cne $expectedCode).Count -eq 0)
+}
+
+function TestPosCheckBool([string]$tag, [string]$src) {
+    $file = Join-Path $work "$tag.clef"
+    [IO.File]::WriteAllText($file, $src, [Text.UTF8Encoding]::new($false))
+    $res = CheckJson $file
+    $errors = @($res.diagnostics | Where-Object severity -eq error)
+    return ($res.ok -and $res.rc -eq 0 -and $errors.Count -eq 0)
+}
+
+function TestNegCompileMsgBool([string]$tag, [string]$pattern, [string]$forbidPattern, [string]$src) {
+    $file = Join-Path $work "$tag.clef"
+    $exe = Join-Path $work "$tag.exe"
+    [IO.File]::WriteAllText($file, $src, [Text.UTF8Encoding]::new($false))
+    $cOut = & $ClefExe compile $file --no-cache -o $exe 2>&1
+    $rc = $LASTEXITCODE
+    $raw = ($cOut -join ' | ')
+    $hasPat = $raw -match $pattern
+    $hasForbid = if ($forbidPattern) { $raw -match $forbidPattern } else { $false }
+    return ($rc -ne 0 -and $hasPat -and (-not $hasForbid))
+}
+
+function TestNativeStdoutBool([string]$tag, [string]$src, [string]$expectedStdout) {
+    $file = Join-Path $work "$tag.clef"
+    $exe = Join-Path $work "$tag.exe"
+    [IO.File]::WriteAllText($file, $src, [Text.UTF8Encoding]::new($false))
+    $cOut = & $ClefExe compile $file --no-cache -o $exe 2>&1
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $false }
+    $start = [Diagnostics.ProcessStartInfo]::new($exe)
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $proc = [Diagnostics.Process]::Start($start)
+    try {
+        $stdout = $proc.StandardOutput.ReadToEndAsync()
+        $stderr = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit(15000)) { $proc.Kill(); $proc.WaitForExit(); return $false }
+        $out = $stdout.Result.Replace([Environment]::NewLine, [string][char]10).TrimEnd([char]10)
+        return ($proc.ExitCode -eq 0 -and $out -ceq $expectedStdout)
+    } finally { $proc.Dispose() }
+}
+
 $header = @'
 module DContBattery
 open Clef.Core.Actors
@@ -289,9 +338,296 @@ let invalid (seed: int) =
         $intrinsics = [regex]::Matches($ir, '\bDCont\.').Count
         Record $name ($switches -gt 0 -and $casts -eq 0 -and $intrinsics -eq 0) "index_switch=$switches casts=$casts DCont=$intrinsics"
     }
+
+    # --- Wave-5 Audit Regression Pins (DC13..DC22) ---
+
+    $fmtDriver = @'
+let advance (h: DContHandle<int,int,int>) (n: int) = DCont.step h n
+
+let stepFmt (step: DContStep<int,int>) =
+    match step with
+    | DContSuspended v ->
+        Console.write "S("
+        Console.write (Format.int v)
+        Console.write ");"
+    | DContCompleted v ->
+        Console.write "C("
+        Console.write (Format.int v)
+        Console.write ");"
+    | DContAborted -> Console.write "A;"
+
+'@
+
+    # DC13 (F1-01): LetTup with outer shadowing (both across cut and cut-free)
+    RunNativeStdout 'DC13_LetTupOuterShadowingNative' ($header + $fmtDriver + @'
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    let p1 = 900
+    let p2 = 800
+    let h1 = DCont.create 1 (fun () ->
+        let (p1, p2) = (10, 20)
+        let r = DCont.yieldCut 1 p1
+        p1 + p2 + r)
+    stepFmt (advance h1 0)
+    stepFmt (advance h1 5)
+    let a = 900
+    let b = 800
+    let h2 = DCont.create 1 (fun () ->
+        let r = DCont.yieldCut 1 1
+        let (a, b) = (10, 20)
+        a + b + r)
+    stepFmt (advance h2 0)
+    stepFmt (advance h2 5)
+    0
+'@) 'S(10);C(35);S(1);C(35);'
+
+    # DC14 (F1-02): Match binding across cut + inner for/lambda shadowing live let
+    RunNativeStdout 'DC14_MatchAndInnerForLambdaShadowNative' ($header + $fmtDriver + @'
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    let mv = 999
+    let h1 = DCont.create 1 (fun () ->
+        match Some 42 with
+        | Some mv ->
+            let r = DCont.yieldCut 1 mv
+            mv + r
+        | None -> 0)
+    stepFmt (advance h1 0)
+    stepFmt (advance h1 8)
+    let x = 777
+    let h2 = DCont.create 1 (fun () ->
+        let x = 100
+        let r = DCont.yieldCut 1 x
+        let mutable s = 0
+        for x = 1 to 3 do
+            s <- s + x
+        x + s + r)
+    stepFmt (advance h2 0)
+    stepFmt (advance h2 5)
+    let h3 = DCont.create 1 (fun () ->
+        let x = 10
+        let r = DCont.yieldCut 1 x
+        let f = fun (x: int) -> x * 2
+        let _ = f 3
+        x + 10 + r)
+    stepFmt (advance h3 0)
+    stepFmt (advance h3 1)
+    0
+'@) 'S(42);C(50);S(100);C(111);S(10);C(21);'
+
+    # DC15 (F1-03): Lexical shadowing in branch & outer capture before inner shadow
+    RunNativeStdout 'DC15_LexicalShadowAndOuterCaptureNative' ($header + $fmtDriver + @'
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    let h1 = DCont.create 1 (fun () ->
+        let x = 10
+        if true then
+            let x = 99
+            let _ = DCont.yieldCut 1 x
+            ()
+        else ()
+        x)
+    stepFmt (advance h1 0)
+    stepFmt (advance h1 0)
+    let x = 100
+    let h2 = DCont.create 1 (fun () ->
+        let y = x
+        let _ = DCont.yieldCut 1 y
+        let x = 5
+        x + y)
+    stepFmt (advance h2 0)
+    stepFmt (advance h2 0)
+    0
+'@) 'S(99);C(10);S(100);C(105);'
+
+    # DC16 (F1-05): CCS8366 on : struct, noCopy in BOTH DCont.cloneFrame and DCont.clone
+    $dc16a = TestNegCodeBool 'DC16a_CloneFrameNoCopy' 'CCS8366' ($header + @'
+type OwnedHandle : struct, noCopy = { Fd: int }
+let invalid (oh: OwnedHandle) =
+    let f = DCont.frame 1 (fun (x: int) -> oh.Fd + x)
+    let g = DCont.cloneFrame f
+    DCont.resume g 1
+'@)
+    $dc16b = TestNegCodeBool 'DC16b_CloneNoCopy' 'CCS8366' ($header + @'
+type OwnedHandle : struct, noCopy = { Fd: int }
+let invalid (oh: OwnedHandle) =
+    let h : DContHandle<int,int,int> = DCont.create 1 (fun () ->
+        let r = DCont.yieldCut 1 oh.Fd
+        oh.Fd + r)
+    DCont.clone h
+'@)
+    Record 'DC16_Neg_NoCopyStructCloneFrameAndClone_CCS8366' ($dc16a -and $dc16b) "cloneFrame=$dc16a clone=$dc16b"
+
+    # DC17 (F1-06): CCS8365 alias/loop double-step + mutable reassign clean
+    $dc17a = TestNegCodeBool 'DC17a_AliasDoubleStep' 'CCS8365' ($header + @'
+let invalid () =
+    let h : DContHandle<int,int,int> = DCont.create 1 (fun () -> DCont.yieldCut 1 1)
+    let h2 = h
+    let _ = DCont.step h 0
+    DCont.step h2 0
+'@)
+    $dc17b = TestNegCodeBool 'DC17b_LoopDoubleStep' 'CCS8365' ($header + @'
+let invalid () =
+    let h : DContHandle<int,int,int> = DCont.create 1 (fun () -> DCont.yieldCut 1 1)
+    for i = 1 to 2 do
+        let _ = DCont.step h i
+        ()
+'@)
+    $dc17c = TestPosCheckBool 'DC17c_MutReassignClean' ($header + @'
+let valid () =
+    let mutable h : DContHandle<int,int,int> = DCont.create 0 (fun () -> 1)
+    let _ = DCont.step h 0
+    h <- DCont.create 0 (fun () -> 2)
+    let _ = DCont.step h 0
+    0
+'@)
+    Record 'DC17_LinearAliasLoop_CCS8365_AndMutReassignClean' ($dc17a -and $dc17b -and $dc17c) "alias=$dc17a loop=$dc17b mutClean=$dc17c"
+
+    # DC18 (F1-07): Pool reclamation > 4096 frames + stale handle ABA returns DContAborted
+    RunNativeStdout 'DC18_PoolReclaim4200AndAbaNative' ($header + $fmtDriver + @'
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    let mutable ok = 0
+    let mutable fail = 0
+    let mutable stale : DContHandle<int,int,int> = { Id = 0; State = 0; CutClaim = 0 }
+    for i = 1 to 4200 do
+        let h = DCont.create 1 (fun () ->
+            let r = DCont.yieldCut 1 i
+            r + i)
+        if i = 1 then stale <- h
+        match advance h 0 with
+        | DContSuspended v ->
+            if v = i then
+                match advance h 10 with
+                | DContCompleted c ->
+                    if c = i + 10 then ok <- ok + 1 else fail <- fail + 1
+                | _ -> fail <- fail + 1
+            else fail <- fail + 1
+        | _ -> fail <- fail + 1
+    let aba =
+        match advance stale 0 with
+        | DContAborted -> "ABA_OK"
+        | _ -> "ABA_BAD"
+    Console.write "ok="
+    Console.write (Format.int ok)
+    Console.write ",fail="
+    Console.write (Format.int fail)
+    Console.write ","
+    Console.write aba
+    0
+'@) 'ok=4200,fail=0,ABA_OK'
+
+    # DC19 (F1-08): 40 distinct DCont.create sites of same handle type (zero CCS8488)
+    $dc19Lines = New-Object System.Collections.Generic.List[string]
+    $dc19Exp = 0
+    for ($i = 1; $i -le 40; $i++) {
+        $dc19Lines.Add("    let h$i = DCont.create 1 (fun () -> let r = DCont.yieldCut 1 $i; r + $i)")
+        $dc19Lines.Add("    match advance h$i 0 with | DContSuspended v -> sum <- sum + v | _ -> ()")
+        $dc19Lines.Add("    match advance h$i 1 with | DContCompleted v -> sum <- sum + v | _ -> ()")
+        $dc19Exp += $i + ($i + 1)
+    }
+    $dc19Src = $header + $fmtDriver + @"
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    let mutable sum = 0
+$($dc19Lines -join "`n")
+    Console.write (Format.int sum)
+    0
+"@
+    RunNativeStdout 'DC19_FortyCreateSitesSameHandleTypeNative' $dc19Src "$dc19Exp"
+
+    # DC20 (F1-09 + F1-11 + F1-14 + F1-15): unit param, clone(if), literal cut expr + type annot
+    RunNativeStdout 'DC20_UnitParamCloneIfAndLiteralCutNative' ($header + $fmtDriver + @'
+let literal CUT1 = 1
+
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    let hUnit = DCont.create 1 (fun (u: unit) ->
+        let r = DCont.yieldCut 1 10
+        let _ = u
+        r + 1)
+    stepFmt (advance hUnit 0)
+    stepFmt (advance hUnit 10)
+    let cond = true
+    let h1 = DCont.create 1 (fun () -> let r = DCont.yieldCut 1 10; r + 100)
+    let h2 = DCont.create 1 (fun () -> let r = DCont.yieldCut 1 20; r + 200)
+    stepFmt (advance h1 0)
+    stepFmt (advance h2 0)
+    let c = DCont.clone (if cond then h1 else h2)
+    stepFmt (advance c 7)
+    stepFmt (advance h1 3)
+    let hLit = DCont.create 1 (fun () ->
+        let r = (DCont.yieldCut (CUT1 + 0) 10 : int)
+        r + 5)
+    stepFmt (advance hLit 0)
+    stepFmt (advance hLit 7)
+    0
+'@) 'S(10);C(11);S(10);S(20);C(107);C(103);S(10);C(12);'
+
+    # DC21 (F1-10 / F3-02): Unsupported DCont.create shape diagnostic message accuracy
+    $dc21a = TestNegCompileMsgBool 'DC21a_NonLambdaCreate' 'Delimited continuation' 'Turn fuel' ($header + @'
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    let f () = 1
+    let h : DContHandle<int,int,int> = DCont.create 0 f
+    match DCont.step h 0 with
+    | DContSuspended v -> v
+    | DContCompleted v -> v
+    | DContAborted -> 0
+'@)
+    $dc21b = TestNegCompileMsgBool 'DC21b_LiveStringAcrossCut' 'Delimited continuation' 'Turn fuel' ($header + @'
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    let h : DContHandle<int,int,int> = DCont.create 1 (fun () ->
+        let s = "hello"
+        let r = DCont.yieldCut 1 10
+        r + s.Length)
+    match DCont.step h 0 with
+    | DContSuspended v -> v
+    | DContCompleted v -> v
+    | DContAborted -> 0
+'@)
+    Record 'DC21_Neg_UnsupportedShapeDiagMessage' ($dc21a -and $dc21b) "nonLambda=$dc21a liveString=$dc21b"
+
+    # DC22 (F1-12 + F1-13): DCont.abort on noCopy -> CCS8367 + nested create & flat struct/tuple across cut
+    $dc22a = TestNegCodeBool 'DC22a_AbortNoCopy' 'CCS8367' ($header + @'
+type OwnedHandle : struct, noCopy = { Fd: int }
+let invalid (oh: OwnedHandle) =
+    let h : DContHandle<int,int,int> = DCont.create 1 (fun () ->
+        let r = DCont.yieldCut 1 oh.Fd
+        oh.Fd + r)
+    DCont.abort h
+'@)
+    $dc22b = TestNativeStdoutBool 'DC22b_NestedStructTuple' ($header + $fmtDriver + @'
+type PairRec : struct = { A: int; B: int }
+
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    let hOuter = DCont.create 1 (fun () ->
+        let recVal : PairRec = { A = 12; B = 30 }
+        let tupVal = (7, true)
+        let hInner = DCont.create 1 (fun () ->
+            let iv = DCont.yieldCut 1 3
+            iv + 1)
+        let innerOut =
+            match advance hInner 0 with
+            | DContSuspended y ->
+                match advance hInner (y + 2) with
+                | DContCompleted c -> c
+                | _ -> 0
+            | _ -> 0
+        let r = DCont.yieldCut 1 innerOut
+        let (tn, tb) = tupVal
+        recVal.A + recVal.B + (if tb then tn else 0) + r)
+    stepFmt (advance hOuter 0)
+    stepFmt (advance hOuter 10)
+    0
+'@) 'S(6);C(59);'
+    Record 'DC22_AbortNoCopy_CCS8367_AndNestedStructTupleNative' ($dc22a -and $dc22b) "abortNoCopy=$dc22a nestedStructTuple=$dc22b"
+
     $green = @($results.Values | Where-Object { $_ }).Count
     $total = $results.Count
-    if ($total -ne 12) { throw "Expected 12 cases, ran $total" }
+    if ($total -ne 22) { throw "Expected 22 cases, ran $total" }
     Write-Host "Summary: $green/$total GREEN"
     if ($ExpectRed) {
         if ($green -ne 0) { exit 1 }
