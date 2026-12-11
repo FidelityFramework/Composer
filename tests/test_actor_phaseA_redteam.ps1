@@ -1507,6 +1507,409 @@ let bad () : Result<int, RpcFault> =
     | (s, _) -> Actor.postAndReply s 1
 '@
 
+    # R5: Round-5 red-team pins (lambda / closure token params, frame escapes and field invocations, record
+    # copy-and-update, LetTup / record-bound frames, closure captures, path-aware retirement, composite token params)
+    RunNegativeCode 'R5_01c_RecordUpdateReplyAlias_CCS8369' 'CCS8369' @'
+module R501c
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int>; N : int }
+
+let bad (tok: ReplyToken<int>) =
+    let b1 = { Tok = tok; N = 1 }
+    let b2 = { b1 with N = 2 }
+    ReplyToken.reply b2.Tok 1
+    ReplyToken.reply tok 2
+'@
+
+    RunNegativeCode 'R5_01d_RecordUpdateSelfWait_CCS8361' 'CCS8361' @'
+module R501d
+open Clef.Core.Actors
+
+type RefBox = { R : ActorRef<int>; N : int }
+
+let bad () : Result<int, RpcFault> =
+    let b1 = { R = Actor.self (); N = 1 }
+    let b2 = { b1 with N = 2 }
+    Actor.postAndReply b2.R 42
+'@
+
+    RunNegativeCode 'R5_01e_RecordUpdateFrameAlias_CCS8365' 'CCS8365' @'
+module R501e
+open Clef.Core.Actors
+
+type FrameBox = { F : int -> int; N : int }
+
+let bad () =
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let b1 = { F = f; N = 1 }
+    let b2 = { b1 with N = 2 }
+    DCont.resume b2.F 1 + DCont.resume f 2
+'@
+
+    RunNegativeCode 'R5_01f_RecordUpdateChainSelfWait_CCS8361' 'CCS8361' @'
+module R501f
+open Clef.Core.Actors
+
+type RefBox = { R : ActorRef<int>; N : int }
+
+let bad () : Result<int, RpcFault> =
+    let b1 = { R = Actor.self (); N = 1 }
+    let b2 = { b1 with N = 2 }
+    let b3 = { b2 with N = 3 }
+    Actor.postAndReply b3.R 42
+'@
+
+    RunNegativeCodes 'R5_02a_SpentFrameReturned_CCS8365_CCS8369' @('CCS8365', 'CCS8369') @'
+module R502a
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    let f = DCont.frame 1 (fun () -> ReplyToken.reply tok 1)
+    f ()
+    f
+'@
+
+    RunNegativeCode 'R5_02b_FrameIgnoredDrop_CCS8368' 'CCS8368' @'
+module R502b
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    let f = DCont.frame 1 (fun () -> ReplyToken.reply tok 1)
+    ignore f
+'@
+
+    RunNegativeCode 'R5_02c_FrameTupleDiscardDrop_CCS8368' 'CCS8368' @'
+module R502c
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    let f = DCont.frame 1 (fun () -> ReplyToken.reply tok 1)
+    let _ = (f, 0)
+    ()
+'@
+
+    RunNegativeCode 'R5_02d_FrameRecordDiscardDrop_CCS8368' 'CCS8368' @'
+module R502d
+open Clef.Core.Actors
+
+type FBox = { F : unit -> unit }
+
+let bad (tok: ReplyToken<int>) =
+    let f = DCont.frame 1 (fun () -> ReplyToken.reply tok 1)
+    let _b = { F = f }
+    ()
+'@
+
+    RunNegativeCode 'R5_02e_InlineFrameIgnoredDrop_CCS8368' 'CCS8368' @'
+module R502e
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    ignore (DCont.frame 1 (fun () -> ReplyToken.reply tok 1))
+'@
+
+    RunPositiveCheck 'R5_02f_RecordFieldFrameInvokedOnce_Clean' @'
+module R502f
+open Clef.Core.Actors
+
+type FBox = { F : unit -> unit }
+
+let good (tok: ReplyToken<int>) =
+    let f = DCont.frame 1 (fun () -> ReplyToken.reply tok 1)
+    let b = { F = f }
+    b.F ()
+'@
+
+    RunNegativeCode 'R5_02g_LetTupBoundFrameDoubleCall_CCS8365' 'CCS8365' @'
+module R502g
+open Clef.Core.Actors
+
+let bad () =
+    let (f, _) = (DCont.frame 1 (fun i -> DCont.suspend 1 i), 0)
+    f 1 + f 2
+'@
+
+    RunNegativeCode 'R5_02h_RecordBoundFrameDoubleResume_CCS8365' 'CCS8365' @'
+module R502h
+open Clef.Core.Actors
+
+type FBox = { F : int -> int }
+
+let bad () =
+    let b = { F = DCont.frame 1 (fun i -> DCont.suspend 1 i) }
+    DCont.resume b.F 1 + DCont.resume b.F 2
+'@
+
+    RunNegativeCode 'R5_02i_CloneClosureCapturesCHandle_CCS8366' 'CCS8366' @'
+module R502i
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+
+let bad (h: CHandle) =
+    let g () = h.Ptr
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (i + g ()))
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'R5_02j_CloneClosureCallsActorSelf_CCS8366' 'CCS8366' @'
+module R502j
+open Clef.Core.Actors
+
+let bad () =
+    let g () =
+        let _me : ActorRef<int> = Actor.self ()
+        1
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (i + g ()))
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'R5_02k_CloneClosureMutatesCell_CCS8366' 'CCS8366' @'
+module R502k
+open Clef.Core.Actors
+
+let bad () =
+    let mutable cnt = 0
+    let g () = cnt <- 1
+    let f = DCont.frame 1 (fun i ->
+        g ()
+        DCont.suspend 1 i)
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'R5_06d_TupledClosureCapturedByClosureTell_CCS8371' 'CCS8371' @'
+module R506d
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+
+let bad (r: ActorRef<unit -> int>) (h: CHandle) : Result<unit, RpcFault> =
+    let g () = h.Ptr
+    let pair = (g, 1)
+    let f () =
+        let (k, _) = pair
+        k ()
+    Actor.tell r f
+'@
+
+    RunNegativeCode 'R5_06e_MutableClosureReassignedTell_CCS8371' 'CCS8371' @'
+module R506e
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+
+let bad (r: ActorRef<unit -> int>) (h: CHandle) : Result<unit, RpcFault> =
+    let mutable g = fun () -> 0
+    g <- fun () -> h.Ptr
+    Actor.tell r g
+'@
+
+    RunNegativeCode 'R5_08a_LambdaReplyTokenParamDropped_CCS8368' 'CCS8368' @'
+module R508a
+open Clef.Core.Actors
+
+let bad () =
+    let f = fun (t: ReplyToken<int>) -> ()
+    ()
+'@
+
+    RunNegativeCode 'R5_08b_LambdaReplyTokenParamTwice_CCS8369' 'CCS8369' @'
+module R508b
+open Clef.Core.Actors
+
+let bad () =
+    let f = fun (t: ReplyToken<int>) ->
+        ReplyToken.reply t 1
+        ReplyToken.reply t 2
+    ()
+'@
+
+    RunNegativeCode 'R5_08c_LocalClosureTokenHandoffThenReply_CCS8369' 'CCS8369' @'
+module R508c
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    let f (t: ReplyToken<int>) =
+        ReplyToken.reply t 1
+        ReplyToken.reply t 2
+    f tok
+    ReplyToken.reply tok 3
+'@
+
+    RunPositiveCheck 'R5_08d_LocalClosureTokenHandoffOnce_Clean' @'
+module R508d
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) =
+    let f (t: ReplyToken<int>) = ReplyToken.reply t 1
+    f tok
+'@
+
+    RunNegativeCode 'R5_11a_RecordParamTokenFieldTwice_CCS8369' 'CCS8369' @'
+module R511a
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int>; N : int }
+
+let bad (b: TokBox) =
+    ReplyToken.reply b.Tok 1
+    ReplyToken.reply b.Tok 2
+'@
+
+    RunNegativeCode 'R5_11b_RecordParamTokenFieldDropped_CCS8368' 'CCS8368' @'
+module R511b
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int>; N : int }
+
+let bad (b: TokBox) : int =
+    b.N
+'@
+
+    RunNegativeCode 'R5_11c_TupleParamTokenUndestructured_CCS8368' 'CCS8368' @'
+module R511c
+open Clef.Core.Actors
+
+let bad (p: ReplyToken<int> * int) =
+    ()
+'@
+
+    RunNegativeCode 'R5_13a_RecordBoundInlineFrameDropped_CCS8368' 'CCS8368' @'
+module R513a
+open Clef.Core.Actors
+
+type FBox = { F : unit -> unit }
+
+let bad (tok: ReplyToken<int>) =
+    let _b = { F = DCont.frame 1 (fun () -> ReplyToken.reply tok 1) }
+    ()
+'@
+
+    RunNegativeCode 'R5_13b_FieldInvokedAndDirectCalledFrame_CCS8365' 'CCS8365' @'
+module R513b
+open Clef.Core.Actors
+
+type FBox = { F : unit -> unit }
+
+let bad () =
+    let f = DCont.frame 1 (fun () -> ())
+    let b = { F = f }
+    b.F ()
+    f ()
+'@
+
+    RunNegativeCodes 'R5_13c_RecordBoundFrameFieldCalledTwice_CCS8365_CCS8369' @('CCS8365', 'CCS8369') @'
+module R513c
+open Clef.Core.Actors
+
+type FBox = { F : unit -> unit }
+
+let bad (tok: ReplyToken<int>) =
+    let b = { F = DCont.frame 1 (fun () -> ReplyToken.reply tok 1) }
+    b.F ()
+    b.F ()
+'@
+
+    RunNegativeCodes 'R5_13d_RecordBoundFrameFieldResumedTwice_CCS8365_CCS8369' @('CCS8365', 'CCS8369') @'
+module R513d
+open Clef.Core.Actors
+
+type FBox = { F : unit -> unit }
+
+let bad (tok: ReplyToken<int>) =
+    let b = { F = DCont.frame 1 (fun () -> ReplyToken.reply tok 1) }
+    DCont.resume b.F ()
+    DCont.resume b.F ()
+'@
+
+    RunNegativeCode 'R5_13e_FieldInvokedThenFieldResumed_CCS8365' 'CCS8365' @'
+module R513e
+open Clef.Core.Actors
+
+type FBox = { F : unit -> unit }
+
+let bad () =
+    let f = DCont.frame 1 (fun () -> ())
+    let b = { F = f }
+    b.F ()
+    DCont.resume b.F ()
+'@
+
+    RunNegativeCode 'R5_14a_RecordFieldTokenSendAfterRetire_CCS8374' 'CCS8374' @'
+module R514a
+open Clef.Core.Actors
+
+type TokRec = { T : IncarnationToken }
+
+let bad (tok: IncarnationToken) =
+    let b = { T = tok }
+    Prospero.retireToken tok
+    Actor.sendWithToken b.T 1
+'@
+
+    RunPositiveCheck 'R5_14b_RetireAndSendOnSiblingBranches_Clean' @'
+module R514b
+open Clef.Core.Actors
+
+let good (flag: bool) (tok: IncarnationToken) : Result<unit, RpcFault> =
+    if flag then
+        Prospero.retireToken tok
+        Ok ()
+    else Actor.sendWithToken tok 1
+'@
+
+    RunNegativeCode 'R5_14c_MutableAliasSendAfterRetire_CCS8374' 'CCS8374' @'
+module R514c
+open Clef.Core.Actors
+
+let bad (tok: IncarnationToken) =
+    let mutable t = tok
+    Prospero.retireToken tok
+    Actor.sendWithToken t 1
+'@
+
+    RunNegativeCode 'R5_16a_LocalClosureSelfWait_CCS8361' 'CCS8361' @'
+module R516a
+open Clef.Core.Actors
+
+let bad () : Result<int, RpcFault> =
+    let g (r: ActorRef<int>) : Result<int, RpcFault> = Actor.postAndReply r 1
+    g (Actor.self ())
+'@
+
+    RunPositiveCheck 'R5_19c_PureLocalClosureInClonedFrame_Clean' @'
+module R519c
+open Clef.Core.Actors
+
+let good () =
+    let g = fun (x: int) -> x + 1
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (g i))
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'R5_20a_OptionParamTokenUnmatched_CCS8368' 'CCS8368' @'
+module R520a
+open Clef.Core.Actors
+
+let bad (o: ReplyToken<int> option) =
+    ()
+'@
+
+    RunPositiveCheck 'R5_20d_DuAskTokenMatchedOnce_Clean' @'
+module R520d
+open Clef.Core.Actors
+
+type Msg =
+    | Ask of ReplyToken<int>
+    | Ping of int
+
+let good (m: Msg) =
+    match m with
+    | Ask t -> ReplyToken.reply t 1
+    | Ping _ -> ()
+'@
+
     $green = @($results.Values | Where-Object { $_ }).Count
     $total = $results.Count
     $lifted = $total - $green

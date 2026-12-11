@@ -861,6 +861,41 @@ let bad<'T when 'T : (ActorRef<int> | int)> (x: 'T) : int =
         }
     )
 
+    # R5: affine Pat sessions bound through a LetTup slot or a record field (CCS8377 keyed on the producing call)
+    RunNegativeCases 'R5_05g_LetTupBoundProtocolFork' 'CCS8377' @(
+        @{
+            label = 'LetTupBoundProtocolFork'
+            src = @'
+module R505g
+open Clef.Core.Actors
+
+let bad () =
+    let (p, _) = (Pat.protocol 4 4 true, 0)
+    let a = Pat.step p 4 0 true
+    let b = Pat.step p 4 0 true
+    (a, b)
+'@
+        }
+    )
+
+    RunNegativeCases 'R5_05h_RecordBoundProtocolFork' 'CCS8377' @(
+        @{
+            label = 'RecordBoundProtocolFork'
+            src = @'
+module R505h
+open Clef.Core.Actors
+
+type PBox = { P : PatSession }
+
+let bad () =
+    let r = { P = Pat.protocol 4 4 true }
+    let a = Pat.step r.P 4 0 true
+    let b = Pat.step r.P 4 0 true
+    (a, b)
+'@
+        }
+    )
+
     $green = @($results.Values | Where-Object { $_ }).Count
     $total = $results.Count
     Write-Host "`nRed-Team Summary: $green/$total GREEN ($($total - $green) LIFTED)"
