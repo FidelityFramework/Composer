@@ -82,6 +82,20 @@ function RunNegativeCode([string]$name, [string]$expectedCode, [string]$src) {
     Record $name $ok $msg
 }
 
+# Like `RunNegativeCode`, but additionally requires an `$expectedCode` error anchored at every `line:col` in `$anchors`.
+function RunNegativeCodeAt([string]$name, [string]$expectedCode, [string[]]$anchors, [string]$src) {
+    $file = Join-Path $work "$name.clef"
+    [IO.File]::WriteAllText($file, $src, [Text.UTF8Encoding]::new($false))
+    $res = CheckJson $file
+    $errs = @($res.diagnostics | Where-Object { $_.severity -eq 'error' })
+    $hits = @($errs | Where-Object { $_.code -ceq $expectedCode } | ForEach-Object { "$($_.line):$($_.col)" })
+    $missing = @($anchors | Where-Object { $hits -notcontains $_ })
+    $hasWrong = @($errs | Where-Object { $_.code -cne $expectedCode }).Count -gt 0
+    $ok = ((!$res.ok) -and $hits.Count -gt 0 -and $missing.Count -eq 0 -and (!$hasWrong))
+    $msg = if ($ok) { "expected $expectedCode@$($anchors -join ','), got $(Codes $res)@$($hits -join ',')" } else { "expected $expectedCode@$($anchors -join ','), got $(Codes $res) missing [$($missing -join ',')] :: $(DiagSummary $res)" }
+    Record $name $ok $msg
+}
+
 # Verifies that `ccTryElideTurnFuel` refuses to elide fuel on a well-typed turn:
 # `bakeDContAndActors` (invoked during both --check-only PHG build and --emit-ir) reports CCS0001
 # anchored specifically on `turnStrictFuel` (length 14) with zero other errors, and emits no MLIR.
@@ -887,6 +901,152 @@ type CHandle : struct = { Raw : int }
 let bad (target: ActorRef<CHandle>) : Result<unit, RpcFault> =
     let h : CHandle = { Raw = 1 }
     Actor.tell target h
+'@
+
+    # =====================================================================
+    # 8. RT_A36 - RT_A39: Round-3 structural probes (R3-BUG-01..04)
+    # =====================================================================
+
+    # RT_A36a: R3-BUG-01 FP - `match` arm `Some t` shadows outer `let t`; retiring the arm's `t` must not taint outer `t` -> clean
+    RunPositiveCheck 'RT_A36a_MatchArmShadowRetire_Clean' @'
+module RtA36a
+open Clef.Core.Actors
+
+let good (tok1: IncarnationToken) (tok2: IncarnationToken) =
+    let t = tok1
+    let r =
+        match Some tok2 with
+        | Some t ->
+            Prospero.retireToken t
+            0
+        | None -> 1
+    Actor.sendWithToken t 1
+'@
+
+    # RT_A36b: R3-BUG-01 FN - `match b with | TokBox tok` shadows parameter `tok`; outer `tok` (6:10) and `tok2` (6:33) both outstanding -> CCS8368 on each
+    RunNegativeCodeAt 'RT_A36b_MatchArmShadowReply_CCS8368' 'CCS8368' @('6:10', '6:33') @'
+module RtA36b
+open Clef.Core.Actors
+
+type TokBox = TokBox of ReplyToken<int>
+
+let bad (tok: ReplyToken<int>) (tok2: ReplyToken<int>) =
+    let b = TokBox tok2
+    match b with
+    | TokBox tok -> ReplyToken.reply tok 1
+'@
+
+    # RT_A37a: R3-BUG-02 - ReplyToken consumed only inside a never-invoked closure -> CCS8368
+    RunNegativeCode 'RT_A37a_ReplyTokenUncalledClosure_CCS8368' 'CCS8368' @'
+module RtA37a
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    let _neverCalled = fun () -> ReplyToken.reply tok 1
+    ()
+'@
+
+    # RT_A37b: R3-BUG-02 - ReplyToken consumed inside a closure invoked twice -> CCS8369
+    RunNegativeCode 'RT_A37b_ReplyTokenClosureCalledTwice_CCS8369' 'CCS8369' @'
+module RtA37b
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    let g = fun () -> ReplyToken.reply tok 1
+    g ()
+    g ()
+'@
+
+    # RT_A37c: R3-BUG-02 - single-shot DCont frame resumed inside a closure invoked twice -> CCS8365
+    RunNegativeCode 'RT_A37c_FrameResumeClosureCalledTwice_CCS8365' 'CCS8365' @'
+module RtA37c
+open Clef.Core.Actors
+
+let bad () =
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let g = fun () -> DCont.resume f 1
+    g () + g ()
+'@
+
+    # RT_A38a: R3-BUG-03 - CHandle wrapped in Option sent via Actor.tell -> CCS8371
+    RunNegativeCode 'RT_A38a_OptionCHandleTell_CCS8371' 'CCS8371' @'
+module RtA38a
+open Clef.Core.Actors
+
+type CHandle : struct = { Raw : int }
+
+let bad (target: ActorRef<CHandle option>) (h: CHandle) : Result<unit, RpcFault> =
+    Actor.tell target (Some h)
+'@
+
+    # RT_A38b: R3-BUG-03 - CHandle wrapped in a user DU case sent via Actor.tell -> CCS8371
+    RunNegativeCode 'RT_A38b_DuWrapCHandleTell_CCS8371' 'CCS8371' @'
+module RtA38b
+open Clef.Core.Actors
+
+type CHandle : struct = { Raw : int }
+
+type HandleMsg =
+    | Wrap of CHandle
+    | Empty
+
+let bad (target: ActorRef<HandleMsg>) (h: CHandle) : Result<unit, RpcFault> =
+    Actor.tell target (Wrap h)
+'@
+
+    # RT_A38c: R3-BUG-03 - CHandle inside an array literal sent via Actor.tell -> CCS8371
+    RunNegativeCode 'RT_A38c_ArrayCHandleTell_CCS8371' 'CCS8371' @'
+module RtA38c
+open Clef.Core.Actors
+
+type CHandle : struct = { Raw : int }
+
+let bad (target: ActorRef<CHandle array>) (h: CHandle) : Result<unit, RpcFault> =
+    Actor.tell target [ h ]
+'@
+
+    # RT_A39a: R3-BUG-04 - ReplyToken aliased through a `LetTup` destructure, replied through both -> CCS8369
+    RunNegativeCode 'RT_A39a_LetTupReplyTokenAlias_CCS8369' 'CCS8369' @'
+module RtA39a
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    let (a, _) = (tok, 1)
+    ReplyToken.reply a 1
+    ReplyToken.reply tok 2
+'@
+
+    # RT_A39b: R3-BUG-04 - single-shot frame aliased through `LetTup`, resumed through both -> CCS8365
+    RunNegativeCode 'RT_A39b_LetTupFrameAlias_CCS8365' 'CCS8365' @'
+module RtA39b
+open Clef.Core.Actors
+
+let bad () =
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let (g, _) = (f, 0)
+    DCont.resume f 1 + DCont.resume g 2
+'@
+
+    # RT_A39c: R3-BUG-04 - Actor.self () aliased through `LetTup` then postAndReply -> CCS8361
+    RunNegativeCode 'RT_A39c_LetTupSelfWaitAlias_CCS8361' 'CCS8361' @'
+module RtA39c
+open Clef.Core.Actors
+
+let handle (req: int) : Result<int, RpcFault> =
+    let s : ActorRef<int> = Actor.self ()
+    let (s2, _) = (s, 0)
+    Actor.postAndReply s2 req
+'@
+
+    # RT_A39d: R3-BUG-04 - token retired through `LetTup` alias then sent through original -> CCS8374
+    RunNegativeCode 'RT_A39d_LetTupRetiredTokenSend_CCS8374' 'CCS8374' @'
+module RtA39d
+open Clef.Core.Actors
+
+let bad (tok: IncarnationToken) =
+    let (a, _) = (tok, 0)
+    Prospero.retireToken a
+    Actor.sendWithToken tok 1
 '@
 
     $green = @($results.Values | Where-Object { $_ }).Count
