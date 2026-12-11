@@ -337,8 +337,8 @@ let main (_: string array) : int =
         param($ir, $an)
         $fnIr = Extract-FnIr $ir "run100k"
         if ($fnIr -match "memref\.alloc\b") { return "run100k must NOT heap-allocate: $fnIr" }
-        if ($fnIr -notmatch "llvm\.intr\.stacksave") { return "run100k MUST reclaim stack per iteration via llvm.intr.stacksave: $fnIr" }
-        if ($fnIr -notmatch "llvm\.intr\.stackrestore") { return "run100k MUST reclaim stack per iteration via llvm.intr.stackrestore: $fnIr" }
+        if ($fnIr -notmatch "memref\.alloca_scope") { return "run100k MUST reclaim stack per iteration via portable memref.alloca_scope: $fnIr" }
+        if ($fnIr -match "llvm\.|!llvm\.ptr") { return "run100k leaked forbidden llvm dialect: $fnIr" }
         if ($fnIr -notmatch "memref\.alloca\b") { return "run100k expected memref.alloca: $fnIr" }
         return $null
     }
@@ -441,8 +441,8 @@ let main (_: string array) : int =
         param($ir, $an)
         $fnIr = Extract-FnIr $ir "runWhile50k"
         if ($fnIr -match "memref\.alloc\b") { return "runWhile50k must NOT heap-allocate: $fnIr" }
-        if ($fnIr -notmatch "llvm\.intr\.stacksave") { return "runWhile50k MUST emit llvm.intr.stacksave: $fnIr" }
-        if ($fnIr -notmatch "llvm\.intr\.stackrestore") { return "runWhile50k MUST emit llvm.intr.stackrestore: $fnIr" }
+        if ($fnIr -notmatch "memref\.alloca_scope") { return "runWhile50k MUST emit portable memref.alloca_scope: $fnIr" }
+        if ($fnIr -match "llvm\.|!llvm\.ptr") { return "runWhile50k leaked forbidden llvm dialect: $fnIr" }
         return $null
     }
 

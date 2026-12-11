@@ -8,8 +8,19 @@ open Fidelity.PHG.PhgByteHelpers
 // Spec: `spec/backend-lowering-architecture.md` (§2, §7.11)
 // =========================================================================
 
+let gpuFailUnsupported (msg: string) (st: int array) : unit =
+    let ec = st.[(stSlotIdx StateSlot.ErrCnt)]
+    if ec < 8 then Console.ewriteln msg
+    st.[(stSlotIdx StateSlot.ErrCnt)] <- ec + 1
+
+let gpuIsErasedNodeKind (k: NodeKind) : bool =
+    k = NodeKind.Require || k = NodeKind.Ensure || k = NodeKind.Prove || k = NodeKind.Invariant || k = NodeKind.Decreases ||
+    k = NodeKind.ProveLet || k = NodeKind.RequireLet || k = NodeKind.RequireLetTup || k = NodeKind.ProveLetTup ||
+    k = NodeKind.DeclRequireLet || k = NodeKind.DeclProveLet
+
 let rec emitGpuExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) (out: int array) : int =
     if nid < 0 then
+        gpuFailUnsupported "error[CCS8030] [TargetUnsupported]: --target gpu encountered an empty or invalid expression" st
         let v = freshSsa st
         emitStr out st "      "
         emitSsa out st v
@@ -50,10 +61,13 @@ let rec emitGpuExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
             emitStr out st "      "
             emitSsa out st r
             match toTokenKind (ast.F1.[o].Idx) with
+            | TokenKind.Plus -> emitStr out st " = arith.addi "
             | TokenKind.Minus -> emitStr out st " = arith.subi "
             | TokenKind.Star -> emitStr out st " = arith.muli "
             | TokenKind.Slash -> emitStr out st " = arith.divsi "
-            | _ -> emitStr out st " = arith.addi "
+            | _ ->
+                gpuFailUnsupported "error[CCS8030] [TargetUnsupported]: --target gpu does not support this binary operator" st
+                emitStr out st " = arith.addi "
             emitSsa out st lv
             emitStr out st ", "
             emitSsa out st rv
@@ -62,7 +76,18 @@ let rec emitGpuExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
         | NodeKind.Block ->
             let bStart = ast.F1.[o].Idx
             let bCnt = ast.F2.[o].Idx
-            if bCnt > 0 then emitGpuExpr ex.[bStart + bCnt - 1] src tok ast ex st out
+            let mutable execCnt = 0
+            let mutable lastExec = -1
+            let mutable bi = 0
+            while bi < bCnt do
+                let sn = ex.[bStart + bi]
+                if sn >= 0 && not (gpuIsErasedNodeKind (toNodeKind (int ast.Kind.[sn]))) then
+                    execCnt <- execCnt + 1
+                    lastExec <- sn
+                bi <- bi + 1
+            if execCnt > 1 then
+                gpuFailUnsupported "error[CCS8030] [TargetUnsupported]: --target gpu does not support multi-statement blocks" st
+            if lastExec >= 0 then emitGpuExpr lastExec src tok ast ex st out
             else emitGpuExpr (-1) src tok ast ex st out
         | NodeKind.Check ->
             if ast.Aux.[o] <> 0 then
@@ -94,6 +119,7 @@ let rec emitGpuExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
                 emitStr out st "      }\n"
                 resV
         | _ ->
+            gpuFailUnsupported "error[CCS8030] [TargetUnsupported]: --target gpu does not support this expression kind" st
             let v = freshSsa st
             emitStr out st "      "
             emitSsa out st v
@@ -109,7 +135,7 @@ let emitGpuFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (
     while fi < fnCnt do
         let fo = fi
         let flags = _sFn.Flags.[fo]
-        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.GenericTmpl) && fi <> st.[(stSlotIdx StateSlot.EntryFn)] then
+        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) && fi <> st.[(stSlotIdx StateSlot.EntryFn)] then
             let dn = _sFn.DeclNode.[fo]
             let pStart = _sFn.ParamStart.[fo]
             let pCnt = _sFn.ParamCnt.[fo]
@@ -148,7 +174,7 @@ let emitGpuFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (
     while fi < fnCnt do
         let fo = fi
         let flags = _sFn.Flags.[fo]
-        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.GenericTmpl) && fi <> st.[(stSlotIdx StateSlot.EntryFn)] then
+        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) && fi <> st.[(stSlotIdx StateSlot.EntryFn)] then
             let pStart = _sFn.ParamStart.[fo]
             let pCnt = _sFn.ParamCnt.[fo]
             emitStr out st "  func.func @launch_"

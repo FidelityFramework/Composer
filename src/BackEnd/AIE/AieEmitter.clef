@@ -9,69 +9,9 @@ open Fidelity.PHG.PhgByteHelpers
 // =========================================================================
 
 let emitNpuFile (src: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
-    let _sFn = sym.Core.Fn
-    emitStr out st "module {\n"
-    emitStr out st "  aie.device(npu1) {\n"
-    emitStr out st "    %tile_0_0 = aie.tile(0, 0)\n"
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
-    let mutable tileRow = 2
-    let mutable fi = 0
-    while fi < fnCnt do
-        let fo = fi
-        let flags = _sFn.Flags.[fo]
-        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.GenericTmpl) && fi <> st.[(stSlotIdx StateSlot.EntryFn)] then
-            let ns = _sFn.NameOff.[fo]
-            let nl = _sFn.NameLen.[fo]
-            let arity = _sFn.ParamCnt.[fo]
-            emitStr out st "    %tile_0_"
-            emitInt out st tileRow
-            emitStr out st " = aie.tile(0, "
-            emitInt out st tileRow
-            emitStr out st ")\n"
-            emitStr out st "    aie.objectfifo @fifo_in_"
-            emitSlice out st src ns nl
-            emitStr out st "(%tile_0_0, {%tile_0_"
-            emitInt out st tileRow
-            emitStr out st "}, 2 : i32) : !aie.objectfifo<memref<64xi32>>\n"
-            emitStr out st "    aie.objectfifo @fifo_out_"
-            emitSlice out st src ns nl
-            emitStr out st "(%tile_0_"
-            emitInt out st tileRow
-            emitStr out st ", {%tile_0_0}, 2 : i32) : !aie.objectfifo<memref<64xi32>>\n"
-            emitStr out st "    %core_"
-            emitSlice out st src ns nl
-            emitStr out st " = aie.core(%tile_0_"
-            emitInt out st tileRow
-            emitStr out st ") {\n"
-            emitStr out st "      // Clef NPU tile kernel '"
-            emitSlice out st src ns nl
-            emitStr out st "' (arity="
-            emitInt out st arity
-            emitStr out st ")\n"
-            emitStr out st "      %c0 = arith.constant 0 : index\n"
-            emitStr out st "      %c64 = arith.constant 64 : index\n"
-            emitStr out st "      %c1 = arith.constant 1 : index\n"
-            emitStr out st "      %sub_in = aie.objectfifo.acquire @fifo_in_"
-            emitSlice out st src ns nl
-            emitStr out st "(Consume, 1) : !aie.objectfifosubview<memref<64xi32>>\n"
-            emitStr out st "      %buf_in = aie.objectfifo.subview.access %sub_in[0] : !aie.objectfifosubview<memref<64xi32>> -> memref<64xi32>\n"
-            emitStr out st "      %sub_out = aie.objectfifo.acquire @fifo_out_"
-            emitSlice out st src ns nl
-            emitStr out st "(Produce, 1) : !aie.objectfifosubview<memref<64xi32>>\n"
-            emitStr out st "      %buf_out = aie.objectfifo.subview.access %sub_out[0] : !aie.objectfifosubview<memref<64xi32>> -> memref<64xi32>\n"
-            emitStr out st "      scf.for %i = %c0 to %c64 step %c1 {\n"
-            emitStr out st "        %v = memref.load %buf_in[%i] : memref<64xi32>\n"
-            emitStr out st "        memref.store %v, %buf_out[%i] : memref<64xi32>\n"
-            emitStr out st "      }\n"
-            emitStr out st "      aie.objectfifo.release @fifo_in_"
-            emitSlice out st src ns nl
-            emitStr out st "(Consume, 1)\n"
-            emitStr out st "      aie.objectfifo.release @fifo_out_"
-            emitSlice out st src ns nl
-            emitStr out st "(Produce, 1)\n"
-            emitStr out st "      aie.end\n"
-            emitStr out st "    }\n"
-            tileRow <- tileRow + 1
-        fi <- fi + 1
-    emitStr out st "  }\n"
-    emitStr out st "}\n"
+    // BUG-085: Fail closed instead of silently emitting a hardcoded 64-element copy stub and exiting 0.
+    let _ = src
+    let _ = sym
+    let _ = out
+    Console.ewriteln "error[CCS8030] [TargetUnsupported]: --target npu (MLIR-AIE) function-body codegen is not yet implemented; use --check-only to validate NPU axis pins"
+    st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1

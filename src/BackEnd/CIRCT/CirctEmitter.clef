@@ -33,6 +33,16 @@ let fpgaTypeBits (sym: SymStore) (ty: int) : int =
         else 32
     else 32
 
+let fpgaFailUnsupported (msg: string) (st: int array) : unit =
+    let ec = st.[(stSlotIdx StateSlot.ErrCnt)]
+    if ec < 8 then Console.ewriteln msg
+    st.[(stSlotIdx StateSlot.ErrCnt)] <- ec + 1
+
+let fpgaIsErasedNodeKind (k: NodeKind) : bool =
+    k = NodeKind.Require || k = NodeKind.Ensure || k = NodeKind.Prove || k = NodeKind.Invariant || k = NodeKind.Decreases ||
+    k = NodeKind.ProveLet || k = NodeKind.RequireLet || k = NodeKind.RequireLetTup || k = NodeKind.ProveLetTup ||
+    k = NodeKind.DeclRequireLet || k = NodeKind.DeclProveLet
+
 let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : int =
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
@@ -146,12 +156,14 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                             else extW
                     else rw
                 else
+                    fpgaFailUnsupported "error[CCS8030] [TargetUnsupported]: --target fpga only supports BitPacked record field reads" st
                     let w = freshSsa st
                     emitStr out st "    %w"
                     emitInt out st w
                     emitStr out st " = hw.constant 0 : i32\n"
                     w
             else
+                fpgaFailUnsupported "error[CCS8030] [TargetUnsupported]: --target fpga only supports BitPacked record field reads" st
                 let w = freshSsa st
                 emitStr out st "    %w"
                 emitInt out st w
@@ -242,6 +254,7 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     emitStr out st "\n"
                     cw
             else
+                fpgaFailUnsupported "error[CCS8030] [TargetUnsupported]: --target fpga only supports BitPacked record literals" st
                 let w = freshSsa st
                 emitStr out st "    %w"
                 emitInt out st w
@@ -256,6 +269,7 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitInt out st w
             let opStr =
                 match toTokenKind (op) with
+                | TokenKind.Plus -> " = comb.add %w"
                 | TokenKind.Minus -> " = comb.sub %w"
                 | TokenKind.Band -> " = comb.and %w"
                 | TokenKind.Bor -> " = comb.or %w"
@@ -263,7 +277,9 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 | TokenKind.Eq -> " = comb.icmp eq %w"
                 | TokenKind.Lt -> " = comb.icmp slt %w"
                 | TokenKind.Gt -> " = comb.icmp sgt %w"
-                | _ -> " = comb.add %w"
+                | _ ->
+                    fpgaFailUnsupported "error[CCS8030] [TargetUnsupported]: --target fpga does not support this binary operator" st
+                    " = comb.add %w"
             emitStr out st opStr
             emitInt out st lv
             emitStr out st ", %w"
@@ -308,13 +324,17 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             let s = ast.F1.[o].Idx
             let cnt = ast.F2.[o].Idx
             let mutable lastW = -1
+            let mutable execCnt = 0
             let mutable bi = 0
             while bi < cnt do
                 let sn = ex.[s + bi]
                 let sk = if sn >= 0 then toNodeKind (int ast.Kind.[sn]) else NodeKind.Int
-                if sk <> NodeKind.Require && sk <> NodeKind.Ensure && sk <> NodeKind.Decreases && sk <> NodeKind.Invariant then
+                if not (fpgaIsErasedNodeKind sk) then
+                    execCnt <- execCnt + 1
                     lastW <- emitFpgaExpr sn src tok ast ex sym st out
                 bi <- bi + 1
+            if execCnt > 1 then
+                fpgaFailUnsupported "error[CCS8030] [TargetUnsupported]: --target fpga does not support multi-statement blocks" st
             if lastW >= 0 then lastW
             else
                 let w = freshSsa st
@@ -323,6 +343,7 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitStr out st " = hw.constant 0 : i32\n"
                 w
         | _ ->
+            fpgaFailUnsupported "error[CCS8030] [TargetUnsupported]: --target fpga does not support this expression kind" st
             let w = freshSsa st
             emitStr out st "    %w"
             emitInt out st w
@@ -365,7 +386,7 @@ let emitFpgaFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) 
     while fi < fnCnt do
         let fo = fi
         let flags = _sFn.Flags.[fo]
-        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.GenericTmpl) then
+        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) then
             let dn = _sFn.DeclNode.[fo]
             let pStart = _sFn.ParamStart.[fo]
             let pCnt = _sFn.ParamCnt.[fo]

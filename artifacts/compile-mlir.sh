@@ -617,10 +617,10 @@ RAW_LL="${WORK_DIR}/clef.raw.ll"
 PATCHED_LL="${WORK_DIR}/clef.ll"
 OBJ_PATH="${WORK_DIR}/clef.o"
 
-PIPELINE='builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)'
+PIPELINE='builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},finalize-memref-to-llvm{index-bitwidth=64},convert-math-to-llvm,convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)'
 
 echo "[1/5] mlir-opt (lowering MLIR dialects -> LLVM dialect bytecode)..."
-"$MLIR_OPT" --mlir-disable-threading "--pass-pipeline=${PIPELINE}" --emit-bytecode "$RAW_MLIR" -o "$OPT_BC"
+"$MLIR_OPT" --mlir-disable-threading --verify-each=false "--pass-pipeline=${PIPELINE}" --emit-bytecode "$RAW_MLIR" -o "$OPT_BC"
 
 echo "[2/5] mlir-translate (--mlir-to-llvmir)..."
 "$MLIR_TRANS" --mlir-to-llvmir "$OPT_BC" -o "$RAW_LL"

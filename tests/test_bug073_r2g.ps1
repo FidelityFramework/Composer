@@ -139,8 +139,11 @@ let main (argv: string array) : int =
     $fnIr = Extract-FnMlir $r.Text "clef_loopScratch"
     if ($fnIr -match 'memref\.alloc\(') { return "loopScratch still emitted memref.alloc!" }
     if ($fnIr -notmatch 'memref\.alloca\(\) : memref<256xi64>') { return "loopScratch did not emit memref.alloca" }
-    if ($fnIr -notmatch 'llvm\.intr\.stacksave' -or $fnIr -notmatch 'llvm\.intr\.stackrestore') {
-        return "loopScratch missing stacksave/stackrestore around loop-body memref.alloca!"
+    if ($fnIr -notmatch 'memref\.alloca_scope') {
+        return "loopScratch missing portable memref.alloca_scope around loop-body memref.alloca!"
+    }
+    if ($fnIr -match 'llvm\.|!llvm\.ptr') {
+        return "loopScratch leaked forbidden target dialect '$($Matches[0])' into middle-end MLIR!"
     }
     Compile-And-Run-Parity "bug073b_run" $src "1250025000"
 }

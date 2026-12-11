@@ -228,8 +228,10 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
             let emptyPhg = phgNodesSoaCreate 1
             emitFpgaFile probe tok ast ex sym stProbe emptyPhg out
         | _ -> emitNpuFile probe sym stProbe out
-        writeStdoutBytes out stProbe.[(stSlotIdx StateSlot.OutLen)]
-        0
+        if stProbe.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then 1
+        else
+            writeStdoutBytes out stProbe.[(stSlotIdx StateSlot.OutLen)]
+            0
     else
         let st2 : int array = Array.zeroCreate 64
         let statusOut : int array = Array.zeroCreate 1
@@ -621,6 +623,12 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                           UseFileLexCache = (fileCnt > 1 && not noCache && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length)
                           NoCache = noCache
                           TargetIsFpga = (target = CompileTarget.Fpga)
+                          TargetPlat =
+                              match target with
+                              | CompileTarget.Gpu -> 1
+                              | CompileTarget.Npu -> 2
+                              | CompileTarget.Fpga -> 3
+                              | _ -> 0
                           EmergencySkipProofs = emergencySkipProofs
                           UseProofCache = (not noCache && not auditProofs && effShardCnt <= 1)
                           RunSmtGate = (not emergencySkipProofs && useSmt)
@@ -768,28 +776,34 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                 lowerJsirToJs out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_jsir")
                         | CompileTarget.Gpu ->
                             emitGpuFile src tok ast ex sym st out
-                            if outPath.Length > 0 then
+                            if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then 1
+                            elif outPath.Length > 0 then
                                 if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
                             else
                                 writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                 0
                         | CompileTarget.Fpga ->
                             emitFpgaFile src tok ast ex sym st phgNodes out
-                            if outPath.Length > 0 then
+                            if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then 1
+                            elif outPath.Length > 0 then
                                 if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
                             else
                                 writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                 0
                         | CompileTarget.Npu ->
                             emitNpuFile src sym st out
-                            if outPath.Length > 0 then
+                            if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then 1
+                            elif outPath.Length > 0 then
                                 if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
                             else
                                 writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                 0
                         | CompileTarget.Mcu ->
                             emitFile src tok ast ex stk sym strBuf st phgNodes out
-                            if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
+                            if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+                                Console.ewriteln "error[CCS8030] [TargetUnsupported]: Alex lowering encountered an unsupported expression or call kind for --target mcu"
+                                1
+                            elif emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                                 if outPath.Length > 0 then
                                     if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
                                 else
@@ -800,14 +814,21 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         | _ ->
                             if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                                 emitFile src tok ast ex stk sym strBuf st phgNodes out
-                                if outPath.Length > 0 then
+                                if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+                                    Console.ewriteln "error[CCS8030] [TargetUnsupported]: Alex lowering encountered an unsupported expression or call kind"
+                                    1
+                                elif outPath.Length > 0 then
                                     if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
                                 else
                                     writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                     0
                             elif fileCnt <= 1 || fileCnt > 2048 || fileCnt > fileSpans.Start.Length || fileCnt > fileSpans.End.Length then
                                 emitFile src tok ast ex stk sym strBuf st phgNodes out
-                                lowerAndLinkHostCpu out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_build")
+                                if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+                                    Console.ewriteln "error[CCS8030] [TargetUnsupported]: Alex lowering encountered an unsupported expression or call kind"
+                                    1
+                                else
+                                    lowerAndLinkHostCpu out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_build")
                             else
                                 compileAndLinkMultiFileCgus fileCnt fileSpans src tok ast ex stk sym strBuf st phgNodes out noCache cacheDir compilerHash tKey outPath showTimings tStart tLoad tPreLex tLex tParse tCheck tPhg tCacheLoad tContracts tNtu
                     if rc = 0 && not noCache && st.[(stSlotIdx StateSlot.DiagCnt)] = 0 then
@@ -1414,6 +1435,7 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                           UseFileLexCache = false
                           NoCache = true
                           TargetIsFpga = false
+                          TargetPlat = 0
                           EmergencySkipProofs = false
                           UseProofCache = false
                           RunSmtGate = false

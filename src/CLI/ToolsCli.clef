@@ -237,6 +237,7 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
                       UseFileLexCache = false
                       NoCache = true
                       TargetIsFpga = false
+                      TargetPlat = 0
                       EmergencySkipProofs = false
                       UseProofCache = false
                       RunSmtGate = false

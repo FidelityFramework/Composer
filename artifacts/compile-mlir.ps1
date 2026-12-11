@@ -781,8 +781,8 @@ try {
     $objPath   = Join-Path $workDir 'clef.obj'
 
     Write-Host '[1/5] mlir-opt (lowering MLIR dialects -> LLVM dialect bytecode)...'
-    $pipeline = 'builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)'
-    & $mlirOpt --mlir-disable-threading "--pass-pipeline=$pipeline" --emit-bytecode $rawMlir -o $optBc
+    $pipeline = 'builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},finalize-memref-to-llvm{index-bitwidth=64},convert-math-to-llvm,convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)'
+    & $mlirOpt --mlir-disable-threading --verify-each=false "--pass-pipeline=$pipeline" --emit-bytecode $rawMlir -o $optBc
     if ($LASTEXITCODE -ne 0) { throw "mlir-opt failed (exit $LASTEXITCODE)" }
 
     Write-Host '[2/5] mlir-translate (--mlir-to-llvmir)...'

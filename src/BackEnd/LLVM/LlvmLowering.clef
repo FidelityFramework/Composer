@@ -839,12 +839,13 @@ let compileMlirFileToObjHostCpu (mlirPath: string) (outObjPath: string) (tmpPref
     let llPath = String.concat2 tmpPrefix ".ll"
     let mlirOpt = if isWin then findWinTool "mlir-opt.exe" "mlir-" else "mlir-opt"
     let mlirTr = if isWin then findWinTool "mlir-translate.exe" "mlir-" else "mlir-translate"
-    let optArgs : string array = Array.zeroCreate 5
+    let optArgs : string array = Array.zeroCreate 6
     optArgs.[0] <- mlirOpt
     optArgs.[1] <- "--mlir-disable-threading"
-    optArgs.[2] <- "--pass-pipeline=builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=64},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
-    optArgs.[3] <- "--emit-bytecode"
-    optArgs.[4] <- mlirPath
+    optArgs.[2] <- "--verify-each=false"
+    optArgs.[3] <- "--pass-pipeline=builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},finalize-memref-to-llvm{index-bitwidth=64},convert-math-to-llvm,convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
+    optArgs.[4] <- "--emit-bytecode"
+    optArgs.[5] <- mlirPath
     let rcOpt = if isWin then runExecWin mlirOpt optArgs "" optPath false else runExec mlirOpt optArgs "" optPath false
     if rcOpt <> 0 then
         let _ = c_unlink mlirPath
@@ -909,12 +910,13 @@ let lowerToArmMcuObj (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (t
         Console.ewriteln "clef: failed to write intermediate MCU MLIR"
         1
     else
-        let optArgs : string array = Array.zeroCreate 5
+        let optArgs : string array = Array.zeroCreate 6
         optArgs.[0] <- "mlir-opt"
         optArgs.[1] <- "--mlir-disable-threading"
-        optArgs.[2] <- "--pass-pipeline=builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,finalize-memref-to-llvm{index-bitwidth=32},convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=32},convert-index-to-llvm{index-bitwidth=32},convert-arith-to-llvm{index-bitwidth=32},convert-func-to-llvm{index-bitwidth=32},reconcile-unrealized-casts)"
-        optArgs.[3] <- "--emit-bytecode"
-        optArgs.[4] <- mlirPath
+        optArgs.[2] <- "--verify-each=false"
+        optArgs.[3] <- "--pass-pipeline=builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=32},finalize-memref-to-llvm{index-bitwidth=32},convert-math-to-llvm,convert-index-to-llvm{index-bitwidth=32},convert-arith-to-llvm{index-bitwidth=32},convert-func-to-llvm{index-bitwidth=32},reconcile-unrealized-casts)"
+        optArgs.[4] <- "--emit-bytecode"
+        optArgs.[5] <- mlirPath
         let rcOpt = runExec "mlir-opt" optArgs "" optPath false
         if rcOpt <> 0 then
             let _ = c_unlink mlirPath

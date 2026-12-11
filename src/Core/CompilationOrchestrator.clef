@@ -248,6 +248,7 @@ type FrontendPipelineOptions : struct =
       UseFileLexCache: bool
       NoCache: bool
       TargetIsFpga: bool
+      TargetPlat: int
       EmergencySkipProofs: bool
       UseProofCache: bool
       RunSmtGate: bool
@@ -573,6 +574,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let tParse = if opts.ShowTimings then nowMs () else 0
     let eParse = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex
     sym.Raw.[tcFlagIdx TcFlagSlot.TargetIsFpga] <- if opts.TargetIsFpga then 1 else 0
+    sym.Raw.[tcFlagIdx TcFlagSlot.TargetPlat] <- opts.TargetPlat
     sym.Raw.[tcFlagIdx TcFlagSlot.EmergencySkipProofs] <- if opts.EmergencySkipProofs then 1 else 0
     sym.Raw.[tcFlagIdx TcFlagSlot.AuditProofs] <- if opts.AuditProofs then 1 else 0
     sym.Raw.[tcFlagIdx TcFlagSlot.AuditPassed] <- 0
