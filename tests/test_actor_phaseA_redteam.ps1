@@ -4177,6 +4177,404 @@ let bad (c: bool) =
     a + DCont.resume f 2
 '@
 
+    # R10-BUG-01: acArgClassCountAt projection stack + acCheckLocalCompositeBinding alias/literal projection check
+    RunNegativeCodes 'R10_ADV_A1_LetTupIfRecordWithBaseDoubleToken_CCS8368_CCS8369' @('CCS8368', 'CCS8369') @'
+module R10AdvA1
+open Clef.Core.Actors
+
+type Pair = { A : ReplyToken<int>; B : ReplyToken<int> }
+
+let consumePair (p: Pair) =
+    ReplyToken.reply p.A 1
+    ReplyToken.reply p.B 2
+
+let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
+    let (r, _) = if c then ({ A = tok1; B = tok2 }, 0) else ({ A = tok2; B = tok1 }, 0)
+    consumePair { r with A = tok1 }
+'@
+
+    RunNegativeCodes 'R10_ADV_A2_FieldIfRecordWithBaseDoubleToken_CCS8368_CCS8369' @('CCS8368', 'CCS8369') @'
+module R10AdvA2
+open Clef.Core.Actors
+
+type Pair = { A : ReplyToken<int>; B : ReplyToken<int> }
+type Outer = { Inner : Pair }
+
+let consumePair (p: Pair) =
+    ReplyToken.reply p.A 1
+    ReplyToken.reply p.B 2
+
+let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
+    let b = if c then { Inner = { A = tok1; B = tok2 } } else { Inner = { A = tok2; B = tok1 } }
+    consumePair { b.Inner with A = tok1 }
+'@
+
+    RunNegativeCodes 'R10_ADV_A3_MatchIfRecordWithBaseDoubleToken_CCS8368_CCS8369' @('CCS8368', 'CCS8369') @'
+module R10AdvA3
+open Clef.Core.Actors
+
+type Pair = { A : ReplyToken<int>; B : ReplyToken<int> }
+
+let consumePair (p: Pair) =
+    ReplyToken.reply p.A 1
+    ReplyToken.reply p.B 2
+
+let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
+    let o = if c then Some { A = tok1; B = tok2 } else Some { A = tok2; B = tok1 }
+    match o with
+    | Some r -> consumePair { r with A = tok1 }
+    | None ->
+        ReplyToken.reply tok1 1
+        ReplyToken.reply tok2 2
+'@
+
+    RunNegativeCode 'R10_ADV_A4_LetTupIfRecordDoubleReply_CCS8369' 'CCS8369' @'
+module R10AdvA4
+open Clef.Core.Actors
+
+type Pair = { A : ReplyToken<int>; B : ReplyToken<int> }
+
+let consumePair (p: Pair) =
+    ReplyToken.reply p.A 1
+    ReplyToken.reply p.B 2
+
+let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
+    let (r, _) = if c then ({ A = tok1; B = tok2 }, 0) else ({ A = tok2; B = tok1 }, 0)
+    consumePair r
+    ReplyToken.reply tok1 9
+'@
+
+    RunPositiveCheck 'R10_ADV_A5_LetTupIfRecordConsumedOnce_Clean' @'
+module R10AdvA5
+open Clef.Core.Actors
+
+type Pair = { A : ReplyToken<int>; B : ReplyToken<int> }
+
+let consumePair (p: Pair) =
+    ReplyToken.reply p.A 1
+    ReplyToken.reply p.B 2
+
+let good (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
+    let (r, _) = if c then ({ A = tok1; B = tok2 }, 0) else ({ A = tok2; B = tok1 }, 0)
+    consumePair r
+'@
+
+    RunPositiveCheck 'R10_ADV_A6_FieldIfRecordOverrideUnique_Clean' @'
+module R10AdvA6
+open Clef.Core.Actors
+
+type Pair = { A : ReplyToken<int>; B : ReplyToken<int> }
+type Outer = { Inner : Pair }
+
+let consumePair (p: Pair) =
+    ReplyToken.reply p.A 1
+    ReplyToken.reply p.B 2
+
+let good (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
+    let b = if c then { Inner = { A = tok1; B = tok2 } } else { Inner = { A = tok1; B = tok2 } }
+    consumePair { b.Inner with A = tok1 }
+'@
+
+    # R10-BUG-02: Projection-stack-aware AC_EV_ESCAPE walker
+    RunNegativeCode 'R10_ADV_C1_LetTupIfRecordUpdateFrameEscape_CCS8365' 'CCS8365' @'
+module R10AdvC1
+open Clef.Core.Actors
+
+type FRec = { F : int -> int; N : int }
+
+let sink (_r: FRec) : unit = ()
+
+let bad (c: bool) =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i -> DCont.suspend 1 (i + 1))
+    let (r, _) = if c then ({ F = f1; N = 1 }, 0) else ({ F = f2; N = 2 }, 0)
+    sink { r with N = 9 }
+    DCont.resume f1 10
+'@
+
+    RunNegativeCode 'R10_ADV_C2_FieldIfRecordUpdateFrameEscape_CCS8365' 'CCS8365' @'
+module R10AdvC2
+open Clef.Core.Actors
+
+type FRec = { F : int -> int; N : int }
+type Outer = { Inner : FRec }
+
+let sink (_r: FRec) : unit = ()
+
+let bad (c: bool) =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i -> DCont.suspend 1 (i + 1))
+    let b = if c then { Inner = { F = f1; N = 1 } } else { Inner = { F = f2; N = 2 } }
+    sink { b.Inner with N = 9 }
+    DCont.resume f1 10
+'@
+
+    RunNegativeCode 'R10_ADV_C3_MatchIfRecordUpdateFrameEscape_CCS8365' 'CCS8365' @'
+module R10AdvC3
+open Clef.Core.Actors
+
+type FRec = { F : int -> int; N : int }
+
+let sink (_r: FRec) : unit = ()
+
+let bad (c: bool) =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i -> DCont.suspend 1 (i + 1))
+    let o = if c then Some { F = f1; N = 1 } else Some { F = f2; N = 2 }
+    match o with
+    | Some r -> sink { r with N = 9 }
+    | None -> ()
+    DCont.resume f1 10
+'@
+
+    RunNegativeCodes 'R10_ADV_C4_LetTupIfRecordUpdateTokenFrameEscape_CCS8365_CCS8369' @('CCS8365', 'CCS8369') @'
+module R10AdvC4
+open Clef.Core.Actors
+
+type FRec = { F : int -> int; N : int }
+
+let sink (_r: FRec) : unit = ()
+
+let bad (tok: ReplyToken<int>) (c: bool) =
+    let f1 = DCont.frame 1 (fun i ->
+        ReplyToken.reply tok i
+        DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i -> DCont.suspend 1 (i + 1))
+    let (r, _) = if c then ({ F = f1; N = 1 }, 0) else ({ F = f2; N = 2 }, 0)
+    sink { r with N = 9 }
+    DCont.resume f1 10
+'@
+
+    RunPositiveCheck 'R10_ADV_C5_LetTupIfRecordOverridePureEscapesSafe_Clean' @'
+module R10AdvC5
+open Clef.Core.Actors
+
+type FRec = { F : int -> int; N : int }
+
+let sink (_r: FRec) : unit = ()
+
+let good (c: bool) =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let pureFn : int -> int = fun x -> x + 1
+    let (r, _) = if c then ({ F = f1; N = 1 }, 0) else ({ F = pureFn; N = 2 }, 0)
+    sink { r with F = pureFn }
+    DCont.resume f1 10
+'@
+
+    RunPositiveCheck 'R10_ADV_E6_NestedTupleProjectedFrameReturnedOnce_Clean' @'
+module R10AdvE6
+open Clef.Core.Actors
+
+let good (c: bool) =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i -> DCont.suspend 1 (i + 1))
+    let (p, _) = if c then ((f1, 0), 0) else ((f2, 0), 0)
+    p
+'@
+
+    RunNegativeCode 'R10_ADV_E7_NestedTupleProjectedFrameEscapedAndResumed_CCS8365' 'CCS8365' @'
+module R10AdvE7
+open Clef.Core.Actors
+
+let sink (_p: (int -> int) * int) : unit = ()
+
+let bad (c: bool) =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i -> DCont.suspend 1 (i + 1))
+    let (p, _) = if c then ((f1, 0), 0) else ((f2, 0), 0)
+    sink p
+    DCont.resume f1 10
+'@
+
+    # R10-BUG-03: Composite NodeKind.Let bindings & discarded fresh token-producing calls
+    RunNegativeCode 'R10_ADV_D1b_LetCompositeRecordCallDropped_CCS8368' 'CCS8368' @'
+module R10AdvD1b
+open Clef.Core.Actors
+
+type Pair = { A : ReplyToken<int>; B : ReplyToken<int> }
+
+let bad (makePair: unit -> Pair) =
+    let r = makePair ()
+    ()
+'@
+
+    RunNegativeCode 'R10_ADV_D2b_LetCompositeRecordCallDoubleReply_CCS8369' 'CCS8369' @'
+module R10AdvD2b
+open Clef.Core.Actors
+
+type Pair = { A : ReplyToken<int>; B : ReplyToken<int> }
+
+let bad (makePair: unit -> Pair) =
+    let r = makePair ()
+    ReplyToken.reply r.A 1
+    ReplyToken.reply r.A 2
+    ReplyToken.reply r.B 3
+'@
+
+    RunNegativeCode 'R10_ADV_D3b_LetCompositeTupleCallDropped_CCS8368' 'CCS8368' @'
+module R10AdvD3b
+open Clef.Core.Actors
+
+let bad (makeTup: unit -> ReplyToken<int> * int) =
+    let p = makeTup ()
+    ()
+'@
+
+    RunNegativeCode 'R10_ADV_D4b_LetCompositeRecordCallPartialDrop_CCS8368' 'CCS8368' @'
+module R10AdvD4b
+open Clef.Core.Actors
+
+type Pair = { A : ReplyToken<int>; B : ReplyToken<int> }
+
+let bad (makePair: unit -> Pair) =
+    let r = makePair ()
+    ReplyToken.reply r.A 1
+'@
+
+    RunPositiveCheck 'R10_ADV_D5b_LetCompositeRecordCallBothReplied_Clean' @'
+module R10AdvD5b
+open Clef.Core.Actors
+
+type Pair = { A : ReplyToken<int>; B : ReplyToken<int> }
+
+let good (makePair: unit -> Pair) =
+    let r = makePair ()
+    ReplyToken.reply r.A 1
+    ReplyToken.reply r.B 2
+'@
+
+    RunNegativeCode 'R10_ADV_D6_WildcardLetFreshTokenCall_CCS8368' 'CCS8368' @'
+module R10AdvD6
+open Clef.Core.Actors
+
+let bad (makeTok: unit -> ReplyToken<int>) =
+    let _ = makeTok ()
+    ()
+'@
+
+    RunNegativeCode 'R10_ADV_D7_DiscardedBlockStmtFreshTokenCall_CCS8368' 'CCS8368' @'
+module R10AdvD7
+open Clef.Core.Actors
+
+let bad (makeTok: unit -> ReplyToken<int>) =
+    makeTok ()
+    ()
+'@
+
+    RunNegativeCode 'R10_ADV_D8_IgnoreFreshTokenCall_CCS8368' 'CCS8368' @'
+module R10AdvD8
+open Clef.Core.Actors
+
+let bad (makeTok: unit -> ReplyToken<int>) =
+    ignore (makeTok ())
+'@
+
+    # R10-BUG-04: acCollectFrameBodiesAt depth-17 / rem=0 fail-closed overflow
+    RunPositiveCheck 'R10_ADV_F1_OpaqueParamResumeThenReply_Clean' @'
+module R10AdvF1
+open Clef.Core.Actors
+
+let good (g: int -> int) (tok: ReplyToken<int>) =
+    let _ = DCont.resume g 1
+    ReplyToken.reply tok 99
+'@
+
+    RunNegativeCode 'R10_ADV_F2_Depth17FrameResumeAndReply_CCS8369' 'CCS8369' @'
+module R10AdvF2
+open Clef.Core.Actors
+
+type L1 = { F1 : int -> int }
+type L2 = { F2 : L1 }
+type L3 = { F3 : L2 }
+type L4 = { F4 : L3 }
+type L5 = { F5 : L4 }
+type L6 = { F6 : L5 }
+type L7 = { F7 : L6 }
+type L8 = { F8 : L7 }
+type L9 = { F9 : L8 }
+type L10 = { F10 : L9 }
+type L11 = { F11 : L10 }
+type L12 = { F12 : L11 }
+type L13 = { F13 : L12 }
+type L14 = { F14 : L13 }
+type L15 = { F15 : L14 }
+type L16 = { F16 : L15 }
+type L17 = { F17 : L16 }
+
+let bad (tok: ReplyToken<int>) (c: bool) =
+    let f = DCont.frame 1 (fun i ->
+        ReplyToken.reply tok i
+        DCont.suspend 1 i)
+    let pureFn : int -> int = fun x -> x + 1
+    let r =
+        if c then
+            { F17 = { F16 = { F15 = { F14 = { F13 = { F12 = { F11 = { F10 = { F9 = { F8 = { F7 = { F6 = { F5 = { F4 = { F3 = { F2 = { F1 = f } } } } } } } } } } } } } } } } }
+        else
+            { F17 = { F16 = { F15 = { F14 = { F13 = { F12 = { F11 = { F10 = { F9 = { F8 = { F7 = { F6 = { F5 = { F4 = { F3 = { F2 = { F1 = pureFn } } } } } } } } } } } } } } } } }
+    let g = r.F17.F16.F15.F14.F13.F12.F11.F10.F9.F8.F7.F6.F5.F4.F3.F2.F1
+    let _ = DCont.resume g 1
+    ReplyToken.reply tok 99
+'@
+
+    # R10-BUG-05: Arbitrary N-way PatAnd conjunction flattening + deterministic must-alias projection
+    RunPositiveCheck 'R10_ADV_B1_PatAndThreeWayTupleAllSlotsBound_Clean' @'
+module R10AdvB1
+open Clef.Core.Actors
+
+let good (p: ReplyToken<int> * ReplyToken<int>) =
+    match p with
+    | ((a, _) & (_, b) & (c, _)) ->
+        ReplyToken.reply a 1
+        ReplyToken.reply b 2
+'@
+
+    RunPositiveCheck 'R10_ADV_B2_PatAndWholeCarrierLetTupMustAlias_Clean' @'
+module R10AdvB2
+open Clef.Core.Actors
+
+let good (p: ReplyToken<int> * int) =
+    match p with
+    | ((t, _) & x) ->
+        let (u, _) = x
+        ReplyToken.reply u 1
+'@
+
+    RunNegativeCode 'R10_ADV_B3_PatAndWrapDoubleReply_CCS8369' 'CCS8369' @'
+module R10AdvB3
+open Clef.Core.Actors
+
+type Wrap = W of ReplyToken<int>
+
+let bad (w: Wrap) =
+    match w with
+    | W (r1 & r2) ->
+        ReplyToken.reply r1 1
+        ReplyToken.reply r2 2
+'@
+
+    RunNegativeCode 'R10_ADV_E4_PatAndBothWildcardSecondSlot_CCS8368' 'CCS8368' @'
+module R10AdvE4
+open Clef.Core.Actors
+
+let bad (p: ReplyToken<int> * ReplyToken<int>) =
+    match p with
+    | ((a, _) & (b, _)) ->
+        ReplyToken.reply a 1
+'@
+
+    RunPositiveCheck 'R10_ADV_E5_PatAndSingleCaseMatchMustAlias_Clean' @'
+module R10AdvE5
+open Clef.Core.Actors
+
+type Box = Only of ReplyToken<int>
+
+let good (b: Box) =
+    match b with
+    | (Only t & x) ->
+        match x with
+        | Only u -> ReplyToken.reply u 1
+'@
+
     $green = @($results.Values | Where-Object { $_ }).Count
     $total = $results.Count
     $lifted = $total - $green
