@@ -498,13 +498,117 @@ let tryEmitAtomicLlvmDef (raw: int array) (ls: int) (lineLen: int) (out: int arr
         true
     else tryEmitFnPtrLlvmDef raw ls lineLen out pos
 
+/// Count `@__clef_ffi_view_i*` occurrences in `raw[0..n-1]` so patched output buffers never starve or truncate.
+let countFfiViewCalls (raw: int array) (n: int) : int =
+    let mutable cnt = 0
+    let mutable k = 0
+    while k + 18 <= n do
+        if raw.[k] = 64 && raw.[k + 1] = 95 && bytesEqLit raw k 18 "@__clef_ffi_view_i" then
+            cnt <- cnt + 1
+            k <- k + 18
+        else
+            k <- k + 1
+    cnt
+
+/// Inline LLVM backend realization for `@__clef_ffi_view_i8/16/32/64(i64, i64)` call sites.
+/// Eliminates call/ret/sret descriptor copy overhead at `LLVMCodeGenLevelNone` without running `-O`/`opt`.
+let tryInlineFfiViewCall (raw: int array) (ls: int) (lineLen: int) (out: int array) (pos: int array) (tailReserve: int) : bool =
+    let le = ls + lineLen
+    if lineLen < 80 || le > raw.Length then false
+    elif raw.[ls] <> 32 || raw.[ls + 1] <> 32 || raw.[ls + 2] <> 37 || raw.[le - 1] <> 41 then false
+    else
+        let idOff = ls + 3
+        let mutable sp = idOff
+        let mutable idSafe = true
+        while sp < le && raw.[sp] <> 32 do
+            let ch = raw.[sp]
+            let okCh =
+                (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch = 95 || ch = 46
+            if not okCh then idSafe <- false
+            sp <- sp + 1
+        let idLen = sp - idOff
+        let mid = " = call { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_ffi_view_i"
+        let midLen = mid.Length
+        if not idSafe || idLen <= 0 || idLen > 32 || sp + midLen + 14 > le then false
+        elif not (bytesEqLit raw sp midLen mid) then false
+        else
+            let wPos = sp + midLen
+            let arg0Off =
+                if wPos + 6 <= le && bytesEqLit raw wPos 6 "8(i64 " then wPos + 6
+                elif wPos + 7 <= le && (bytesEqLit raw wPos 7 "16(i64 " || bytesEqLit raw wPos 7 "32(i64 " || bytesEqLit raw wPos 7 "64(i64 ") then wPos + 7
+                else -1
+            if arg0Off < 0 || arg0Off >= le - 1 then false
+            else
+                let mutable cm = arg0Off
+                let mutable arg0Safe = true
+                while cm < le - 1 && raw.[cm] <> 44 do
+                    let c0 = raw.[cm]
+                    if c0 = 40 || c0 = 41 || c0 <= 32 then arg0Safe <- false
+                    cm <- cm + 1
+                let arg0Len = cm - arg0Off
+                if not arg0Safe || arg0Len <= 0 || cm + 6 >= le - 1 || not (bytesEqLit raw cm 6 ", i64 ") then false
+                else
+                    let arg1Off = cm + 6
+                    let arg1Len = (le - 1) - arg1Off
+                    let mutable arg1Safe = arg1Len > 0
+                    let mutable k = arg1Off
+                    while k < le - 1 && arg1Safe do
+                        let c = raw.[k]
+                        if c = 44 || c = 40 || c = 41 || c <= 32 then arg1Safe <- false
+                        k <- k + 1
+                    let need = 475 + 12 * idLen + arg0Len + arg1Len
+                    if not arg1Safe || pos.[0] + need + tailReserve > out.Length then false
+                    else
+                        let tyStr = "{ ptr, ptr, i64, [1 x i64], [1 x i64] }"
+                        bufEmitStr out pos "  %__cfv_p_"
+                        bufEmitSlice out pos raw idOff idLen
+                        bufEmitStr out pos " = inttoptr i64 "
+                        bufEmitSlice out pos raw arg0Off arg0Len
+                        bufEmitStr out pos " to ptr\n  %__cfv_0_"
+                        bufEmitSlice out pos raw idOff idLen
+                        bufEmitStr out pos " = insertvalue "
+                        bufEmitStr out pos tyStr
+                        bufEmitStr out pos " poison, ptr %__cfv_p_"
+                        bufEmitSlice out pos raw idOff idLen
+                        bufEmitStr out pos ", 0\n  %__cfv_1_"
+                        bufEmitSlice out pos raw idOff idLen
+                        bufEmitStr out pos " = insertvalue "
+                        bufEmitStr out pos tyStr
+                        bufEmitStr out pos " %__cfv_0_"
+                        bufEmitSlice out pos raw idOff idLen
+                        bufEmitStr out pos ", ptr %__cfv_p_"
+                        bufEmitSlice out pos raw idOff idLen
+                        bufEmitStr out pos ", 1\n  %__cfv_2_"
+                        bufEmitSlice out pos raw idOff idLen
+                        bufEmitStr out pos " = insertvalue "
+                        bufEmitStr out pos tyStr
+                        bufEmitStr out pos " %__cfv_1_"
+                        bufEmitSlice out pos raw idOff idLen
+                        bufEmitStr out pos ", i64 0, 2\n  %__cfv_3_"
+                        bufEmitSlice out pos raw idOff idLen
+                        bufEmitStr out pos " = insertvalue "
+                        bufEmitStr out pos tyStr
+                        bufEmitStr out pos " %__cfv_2_"
+                        bufEmitSlice out pos raw idOff idLen
+                        bufEmitStr out pos ", i64 "
+                        bufEmitSlice out pos raw arg1Off arg1Len
+                        bufEmitStr out pos ", 3, 0\n  %"
+                        bufEmitSlice out pos raw idOff idLen
+                        bufEmitStr out pos " = insertvalue "
+                        bufEmitStr out pos tyStr
+                        bufEmitStr out pos " %__cfv_3_"
+                        bufEmitSlice out pos raw idOff idLen
+                        bufEmitStr out pos ", i64 1, 4, 0\n"
+                        true
+
 let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
     let rSt : int array = Array.zeroCreate 64
     let raw = readFileBytes inPath rSt
     if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then -1
     else
         let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
-        let patched : int array = Array.zeroCreate (n + 65536)
+        let viewCalls = if is32 then 0 else countFfiViewCalls raw n
+        let patched : int array = Array.zeroCreate (n + 65536 + viewCalls * 1024)
         let ppos : int array = Array.zeroCreate 1
         if is32 then
             bufEmitStr patched ppos "target triple = \"thumbv8m.main-none-eabihf\"\n"
@@ -627,6 +731,8 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
                 else
                     bufEmitSlice patched ppos raw ls lineLen
                     bufEmitOctet patched ppos 10
+            elif not is32 && tryInlineFfiViewCall raw ls lineLen patched ppos ((n - i) + 32768) then
+                ()
             else
                 bufEmitSlice patched ppos raw ls lineLen
                 bufEmitOctet patched ppos 10
@@ -638,7 +744,8 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
     if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then -1
     else
         let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
-        let patched : int array = Array.zeroCreate (n + 65536)
+        let viewCalls = countFfiViewCalls raw n
+        let patched : int array = Array.zeroCreate (n + 65536 + viewCalls * 1024)
         let ppos : int array = Array.zeroCreate 1
         let dPre = "declare "
         let sStdout64 = String.concat2 dPre "i32 @__phg_write_stdout(ptr, ptr, i64, i64, i64, i64)"
@@ -815,6 +922,8 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
                 else
                     bufEmitSlice patched ppos raw ls lineLen
                     bufEmitOctet patched ppos 10
+            elif tryInlineFfiViewCall raw ls lineLen patched ppos ((n - i) + 32768) then
+                ()
             else
                 bufEmitSlice patched ppos raw ls lineLen
                 bufEmitOctet patched ppos 10
@@ -915,7 +1024,8 @@ let patchLlvmIrCguOnly (inPath: string) (outPath: string) (isWin: bool) : int =
                     writeFileBytes outPath patched (hdrLen + n)
                 else -1
             else
-                let patched : int array = Array.zeroCreate (n + 65536)
+                let viewCalls = countFfiViewCalls raw n
+                let patched : int array = Array.zeroCreate (n + 65536 + viewCalls * 1024)
                 let ppos : int array = Array.zeroCreate 1
                 if isWin then
                     bufEmitStr patched ppos "target triple = \"x86_64-pc-windows-msvc\"\n"
@@ -931,6 +1041,8 @@ let patchLlvmIrCguOnly (inPath: string) (outPath: string) (isWin: bool) : int =
                     let lineLen = le - ls
                     if i < n then i <- i + 1
                     if lineLen >= 32 && raw.[ls] = 100 && raw.[ls + 1] = 101 && raw.[ls + 7] = 32 && tryEmitAtomicLlvmDef raw ls lineLen patched ppos then
+                        ()
+                    elif tryInlineFfiViewCall raw ls lineLen patched ppos ((n - i) + 16384) then
                         ()
                     else
                         bufEmitSlice patched ppos raw ls lineLen
