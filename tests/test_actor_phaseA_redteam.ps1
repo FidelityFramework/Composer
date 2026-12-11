@@ -3565,6 +3565,618 @@ let bad (r: ActorRef<unit -> int>) (h: CHandle) (c: bool) : Result<unit, RpcFaul
     Actor.tell r o.Inner.Bad
 '@
 
+    # =====================================================================
+    # Round-9 Adversarial Red-Team Regression Pins (R9-BUG-01 .. R9-BUG-05)
+    # =====================================================================
+
+    # R9-BUG-01: Fail-Closed Parity on pDepth >= AC_FLD_PATH_MAX in acScanActorPlaneAt, acScanOpaqueAt, acWaitMaskAt, acParamMaskOfAt
+    RunNegativeCode 'R9_B3_01_Depth17CalleeActorPlaneClone_CCS8366' 'CCS8366' @'
+module R9B301
+open Clef.Core.Actors
+
+type L1 = { F1 : unit -> int }
+type L2 = { F2 : L1 }
+type L3 = { F3 : L2 }
+type L4 = { F4 : L3 }
+type L5 = { F5 : L4 }
+type L6 = { F6 : L5 }
+type L7 = { F7 : L6 }
+type L8 = { F8 : L7 }
+type L9 = { F9 : L8 }
+type L10 = { F10 : L9 }
+type L11 = { F11 : L10 }
+type L12 = { F12 : L11 }
+type L13 = { F13 : L12 }
+type L14 = { F14 : L13 }
+type L15 = { F15 : L14 }
+type L16 = { F16 : L15 }
+type L17 = { F17 : L16 }
+
+let actorOp () : int =
+    let _ : ActorRef<int> = Actor.self ()
+    0
+
+let pureOp () : int = 1
+
+let bad (c: bool) =
+    let r =
+        if c then
+            { F17 = { F16 = { F15 = { F14 = { F13 = { F12 = { F11 = { F10 = { F9 = { F8 = { F7 = { F6 = { F5 = { F4 = { F3 = { F2 = { F1 = actorOp } } } } } } } } } } } } } } } } }
+        else
+            { F17 = { F16 = { F15 = { F14 = { F13 = { F12 = { F11 = { F10 = { F9 = { F8 = { F7 = { F6 = { F5 = { F4 = { F3 = { F2 = { F1 = pureOp } } } } } } } } } } } } } } } } }
+    let f = DCont.frame 1 (fun i ->
+        let _ = r.F17.F16.F15.F14.F13.F12.F11.F10.F9.F8.F7.F6.F5.F4.F3.F2.F1 ()
+        DCont.suspend 1 i)
+    DCont.cloneFrame f
+'@
+
+    RunPositiveCheck 'R9_B3_01_Depth16PureCalleeClone_Clean' @'
+module R9B301Pos
+open Clef.Core.Actors
+
+type L1 = { F1 : unit -> int }
+type L2 = { F2 : L1 }
+type L3 = { F3 : L2 }
+type L4 = { F4 : L3 }
+type L5 = { F5 : L4 }
+type L6 = { F6 : L5 }
+type L7 = { F7 : L6 }
+type L8 = { F8 : L7 }
+type L9 = { F9 : L8 }
+type L10 = { F10 : L9 }
+type L11 = { F11 : L10 }
+type L12 = { F12 : L11 }
+type L13 = { F13 : L12 }
+type L14 = { F14 : L13 }
+type L15 = { F15 : L14 }
+type L16 = { F16 : L15 }
+
+let pureOp1 () : int = 1
+let pureOp2 () : int = 2
+
+let good (c: bool) =
+    let r =
+        if c then
+            { F16 = { F15 = { F14 = { F13 = { F12 = { F11 = { F10 = { F9 = { F8 = { F7 = { F6 = { F5 = { F4 = { F3 = { F2 = { F1 = pureOp1 } } } } } } } } } } } } } } } }
+        else
+            { F16 = { F15 = { F14 = { F13 = { F12 = { F11 = { F10 = { F9 = { F8 = { F7 = { F6 = { F5 = { F4 = { F3 = { F2 = { F1 = pureOp2 } } } } } } } } } } } } } } } }
+    let f = DCont.frame 1 (fun i ->
+        let _ = r.F16.F15.F14.F13.F12.F11.F10.F9.F8.F7.F6.F5.F4.F3.F2.F1 ()
+        DCont.suspend 1 i)
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'R9_B2_04_Depth17SelfWaitCallee_CCS8361' 'CCS8361' @'
+module R9B204
+open Clef.Core.Actors
+
+type L1 = { F1 : ActorRef<int> -> Result<int, RpcFault> }
+type L2 = { F2 : L1 }
+type L3 = { F3 : L2 }
+type L4 = { F4 : L3 }
+type L5 = { F5 : L4 }
+type L6 = { F6 : L5 }
+type L7 = { F7 : L6 }
+type L8 = { F8 : L7 }
+type L9 = { F9 : L8 }
+type L10 = { F10 : L9 }
+type L11 = { F11 : L10 }
+type L12 = { F12 : L11 }
+type L13 = { F13 : L12 }
+type L14 = { F14 : L13 }
+type L15 = { F15 : L14 }
+type L16 = { F16 : L15 }
+type L17 = { F17 : L16 }
+
+let waitOn (t: ActorRef<int>) : Result<int, RpcFault> = Actor.postAndReply t 1
+let noWait (_t: ActorRef<int>) : Result<int, RpcFault> = Ok 0
+
+let bad (c: bool) : Result<int, RpcFault> =
+    let r =
+        if c then
+            { F17 = { F16 = { F15 = { F14 = { F13 = { F12 = { F11 = { F10 = { F9 = { F8 = { F7 = { F6 = { F5 = { F4 = { F3 = { F2 = { F1 = waitOn } } } } } } } } } } } } } } } } }
+        else
+            { F17 = { F16 = { F15 = { F14 = { F13 = { F12 = { F11 = { F10 = { F9 = { F8 = { F7 = { F6 = { F5 = { F4 = { F3 = { F2 = { F1 = noWait } } } } } } } } } } } } } } } } }
+    let me : ActorRef<int> = Actor.self ()
+    r.F17.F16.F15.F14.F13.F12.F11.F10.F9.F8.F7.F6.F5.F4.F3.F2.F1 me
+'@
+
+    RunNegativeCode 'R9_B2_04b_Depth17SelfWaitParam_CCS8361' 'CCS8361' @'
+module R9B204b
+open Clef.Core.Actors
+
+type R1 = { F1 : ActorRef<int> }
+type R2 = { F2 : R1 }
+type R3 = { F3 : R2 }
+type R4 = { F4 : R3 }
+type R5 = { F5 : R4 }
+type R6 = { F6 : R5 }
+type R7 = { F7 : R6 }
+type R8 = { F8 : R7 }
+type R9 = { F9 : R8 }
+type R10 = { F10 : R9 }
+type R11 = { F11 : R10 }
+type R12 = { F12 : R11 }
+type R13 = { F13 : R12 }
+type R14 = { F14 : R13 }
+type R15 = { F15 : R14 }
+type R16 = { F16 : R15 }
+type R17 = { F17 : R16 }
+
+let waitDeep (t: ActorRef<int>) (other: ActorRef<int>) (c: bool) : Result<int, RpcFault> =
+    let r =
+        if c then
+            { F17 = { F16 = { F15 = { F14 = { F13 = { F12 = { F11 = { F10 = { F9 = { F8 = { F7 = { F6 = { F5 = { F4 = { F3 = { F2 = { F1 = t } } } } } } } } } } } } } } } } }
+        else
+            { F17 = { F16 = { F15 = { F14 = { F13 = { F12 = { F11 = { F10 = { F9 = { F8 = { F7 = { F6 = { F5 = { F4 = { F3 = { F2 = { F1 = other } } } } } } } } } } } } } } } } }
+    Actor.postAndReply r.F17.F16.F15.F14.F13.F12.F11.F10.F9.F8.F7.F6.F5.F4.F3.F2.F1 1
+
+let bad (other: ActorRef<int>) (c: bool) : Result<int, RpcFault> =
+    let me : ActorRef<int> = Actor.self ()
+    waitDeep me other c
+'@
+
+    RunPositiveCheck 'R9_B2_04_Depth16PureCalleeSelfArg_Clean' @'
+module R9B204Pos
+open Clef.Core.Actors
+
+type L1 = { F1 : ActorRef<int> -> Result<int, RpcFault> }
+type L2 = { F2 : L1 }
+type L3 = { F3 : L2 }
+type L4 = { F4 : L3 }
+type L5 = { F5 : L4 }
+type L6 = { F6 : L5 }
+type L7 = { F7 : L6 }
+type L8 = { F8 : L7 }
+type L9 = { F9 : L8 }
+type L10 = { F10 : L9 }
+type L11 = { F11 : L10 }
+type L12 = { F12 : L11 }
+type L13 = { F13 : L12 }
+type L14 = { F14 : L13 }
+type L15 = { F15 : L14 }
+type L16 = { F16 : L15 }
+
+let noWait1 (_t: ActorRef<int>) : Result<int, RpcFault> = Ok 1
+let noWait2 (_t: ActorRef<int>) : Result<int, RpcFault> = Ok 2
+
+let good (c: bool) : Result<int, RpcFault> =
+    let r =
+        if c then
+            { F16 = { F15 = { F14 = { F13 = { F12 = { F11 = { F10 = { F9 = { F8 = { F7 = { F6 = { F5 = { F4 = { F3 = { F2 = { F1 = noWait1 } } } } } } } } } } } } } } } }
+        else
+            { F16 = { F15 = { F14 = { F13 = { F12 = { F11 = { F10 = { F9 = { F8 = { F7 = { F6 = { F5 = { F4 = { F3 = { F2 = { F1 = noWait2 } } } } } } } } } } } } } } } }
+    let me : ActorRef<int> = Actor.self ()
+    r.F16.F15.F14.F13.F12.F11.F10.F9.F8.F7.F6.F5.F4.F3.F2.F1 me
+'@
+
+    RunNegativeCode 'R9_B5_01a_Depth17OpaqueFfiTurnFuel_CCS8372' 'CCS8372' @'
+module R9B501a
+open Clef.Core.Actors
+
+[<FidelityExtern("c", "getchar", Ret = Sint32)>]
+val readChar () : int
+
+type L1 = { F1 : int -> int }
+type L2 = { F2 : L1 }
+type L3 = { F3 : L2 }
+type L4 = { F4 : L3 }
+type L5 = { F5 : L4 }
+type L6 = { F6 : L5 }
+type L7 = { F7 : L6 }
+type L8 = { F8 : L7 }
+type L9 = { F9 : L8 }
+type L10 = { F10 : L9 }
+type L11 = { F11 : L10 }
+type L12 = { F12 : L11 }
+type L13 = { F13 : L12 }
+type L14 = { F14 : L13 }
+type L15 = { F15 : L14 }
+type L16 = { F16 : L15 }
+type L17 = { F17 : L16 }
+
+let opaqueWrap (x: int) : int = readChar () + x
+let pureFn (x: int) : int = x + 1
+
+let bad (c: bool) : Result<int, RpcFault> =
+    let r =
+        if c then
+            { F17 = { F16 = { F15 = { F14 = { F13 = { F12 = { F11 = { F10 = { F9 = { F8 = { F7 = { F6 = { F5 = { F4 = { F3 = { F2 = { F1 = opaqueWrap } } } } } } } } } } } } } } } } }
+        else
+            { F17 = { F16 = { F15 = { F14 = { F13 = { F12 = { F11 = { F10 = { F9 = { F8 = { F7 = { F6 = { F5 = { F4 = { F3 = { F2 = { F1 = pureFn } } } } } } } } } } } } } } } } }
+    Actor.turnStrictFuel 100 (fun () -> r.F17.F16.F15.F14.F13.F12.F11.F10.F9.F8.F7.F6.F5.F4.F3.F2.F1 1)
+'@
+
+    RunFuelNotElided 'R9_B5_01b_Depth16PureTurnFuel_NoCCS8372' @'
+module R9B501b
+open Clef.Core.Actors
+
+type L1 = { F1 : int -> int }
+type L2 = { F2 : L1 }
+type L3 = { F3 : L2 }
+type L4 = { F4 : L3 }
+type L5 = { F5 : L4 }
+type L6 = { F6 : L5 }
+type L7 = { F7 : L6 }
+type L8 = { F8 : L7 }
+type L9 = { F9 : L8 }
+type L10 = { F10 : L9 }
+type L11 = { F11 : L10 }
+type L12 = { F12 : L11 }
+type L13 = { F13 : L12 }
+type L14 = { F14 : L13 }
+type L15 = { F15 : L14 }
+type L16 = { F16 : L15 }
+
+let pureFn1 (x: int) : int = x + 1
+let pureFn2 (x: int) : int = x + 2
+
+let good (c: bool) : Result<int, RpcFault> =
+    let r =
+        if c then
+            { F16 = { F15 = { F14 = { F13 = { F12 = { F11 = { F10 = { F9 = { F8 = { F7 = { F6 = { F5 = { F4 = { F3 = { F2 = { F1 = pureFn1 } } } } } } } } } } } } } } } }
+        else
+            { F16 = { F15 = { F14 = { F13 = { F12 = { F11 = { F10 = { F9 = { F8 = { F7 = { F6 = { F5 = { F4 = { F3 = { F2 = { F1 = pureFn2 } } } } } } } } } } } } } } } }
+    Actor.turnStrictFuel 100 (fun () -> r.F16.F15.F14.F13.F12.F11.F10.F9.F8.F7.F6.F5.F4.F3.F2.F1 1)
+'@
+
+    # R9-BUG-02: NodeKind.PatArr support in pattern token/alias/projection walkers
+    RunNegativeCode 'R9_B4_02a_PatArrDropBoundToken_CCS8368' 'CCS8368' @'
+module R9B402a
+open Clef.Core.Actors
+
+let rec drain (xs: array<ReplyToken<int>>) =
+    match xs with
+    | [ t ] -> ReplyToken.reply t 1
+    | other -> drain other
+
+let bad (xs: array<ReplyToken<int>>) =
+    match xs with
+    | [ t ] -> ()
+    | other -> drain other
+'@
+
+    RunNegativeCode 'R9_B4_02b_PatArrDoubleReply_CCS8369' 'CCS8369' @'
+module R9B402b
+open Clef.Core.Actors
+
+let rec drain (xs: array<ReplyToken<int>>) =
+    match xs with
+    | [ t ] -> ReplyToken.reply t 1
+    | other -> drain other
+
+let bad (xs: array<ReplyToken<int>>) =
+    match xs with
+    | [ t ] ->
+        ReplyToken.reply t 1
+        ReplyToken.reply t 2
+    | other -> drain other
+'@
+
+    RunNegativeCode 'R9_B4_02c_PatArrWildcardDrop_CCS8368' 'CCS8368' @'
+module R9B402c
+open Clef.Core.Actors
+
+let rec drain (xs: array<ReplyToken<int>>) =
+    match xs with
+    | [ t ] -> ReplyToken.reply t 1
+    | other -> drain other
+
+let bad (xs: array<ReplyToken<int>>) =
+    match xs with
+    | [ _ ] -> ()
+    | other -> drain other
+'@
+
+    RunNegativeCode 'R9_B4_02d_PatArrLiteralAliasDoubleReply_CCS8369' 'CCS8369' @'
+module R9B402d
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    match [ tok ] with
+    | [ t ] ->
+        ReplyToken.reply t 1
+        ReplyToken.reply tok 2
+    | _ -> ReplyToken.reply tok 3
+'@
+
+    RunNegativeCode 'R9_B4_02e_PatArrIfLitAliasDoubleReply_CCS8369' 'CCS8369' @'
+module R9B402e
+open Clef.Core.Actors
+
+let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
+    let xs = if c then [ tok1 ] else [ tok2 ]
+    match xs with
+    | [ t ] -> ReplyToken.reply t 1
+    | [] -> ()
+    ReplyToken.reply tok1 2
+    ReplyToken.reply tok2 3
+'@
+
+    RunPositiveCheck 'R9_B4_02_Pos_PatArrReplyOnce_Clean' @'
+module R9B402Pos
+open Clef.Core.Actors
+
+let rec drain (xs: array<ReplyToken<int>>) =
+    match xs with
+    | [ t ] -> ReplyToken.reply t 1
+    | other -> drain other
+
+let good (xs: array<ReplyToken<int>>) =
+    match xs with
+    | [ t ] -> ReplyToken.reply t 1
+    | other -> drain other
+'@
+
+    # R9-BUG-03: PatAnd structural path aliasing & single canonical obligation inside same MatchArm
+    RunNegativeCode 'R9_P07f_PatAndCtorPayloadDoubleReply_CCS8369' 'CCS8369' @'
+module R9P07f
+open Clef.Core.Actors
+
+type Msg = Ask1 of ReplyToken<int> | NoTok
+
+let bad (m: Msg) =
+    match m with
+    | Ask1 (t & u) ->
+        ReplyToken.reply t 1
+        ReplyToken.reply u 2
+    | NoTok -> ()
+'@
+
+    RunPositiveCheck 'R9_P07g_PatAndWholeUnusedBindingReplyOnce_Clean' @'
+module R9P07g
+open Clef.Core.Actors
+
+type Msg = Ask1 of ReplyToken<int> | NoTok
+
+let good (m: Msg) =
+    match m with
+    | (Ask1 t & x) ->
+        let _ = x
+        ReplyToken.reply t 1
+    | NoTok -> ()
+'@
+
+    RunNegativeCode 'R9_P07h_PatAndTupleSameSlotDoubleReply_CCS8369' 'CCS8369' @'
+module R9P07h
+open Clef.Core.Actors
+
+let bad (p: ReplyToken<int> * int) =
+    match p with
+    | ((t, _) & (u, _)) ->
+        ReplyToken.reply t 1
+        ReplyToken.reply u 2
+'@
+
+    RunNegativeCode 'R9_B3_14_PatAndWholeCarrierDoubleConsume_CCS8369' 'CCS8369' @'
+module R9B314
+open Clef.Core.Actors
+
+type Msg = Ask1 of ReplyToken<int> | NoTok
+
+let consume (m: Msg) =
+    match m with
+    | Ask1 t -> ReplyToken.reply t 1
+    | NoTok -> ()
+
+let bad (m: Msg) =
+    match m with
+    | (Ask1 t & x) ->
+        ReplyToken.reply t 1
+        consume x
+    | NoTok -> ()
+'@
+
+    RunNegativeCode 'R9_B2_11b_PatAndRetiredTokenAliasSend_CCS8374' 'CCS8374' @'
+module R9B211b
+open Clef.Core.Actors
+
+type Wrap = W of IncarnationToken
+
+let bad (w: Wrap) =
+    match w with
+    | W (t & u) ->
+        Prospero.retireToken t
+        Actor.sendWithToken u 1
+'@
+
+    RunPositiveCheck 'R9_B3_12_PatAndDisjointTupleSlots_Clean' @'
+module R9B312
+open Clef.Core.Actors
+
+let good (p: ReplyToken<int> * ReplyToken<int>) =
+    match p with
+    | ((t, _) & (_, u)) ->
+        ReplyToken.reply t 1
+        ReplyToken.reply u 2
+'@
+
+    RunPositiveCheck 'R9_B3_13_PatAndWholeCarrierOnlyConsume_Clean' @'
+module R9B313
+open Clef.Core.Actors
+
+type Msg = Ask1 of ReplyToken<int> | NoTok
+
+let consume (m: Msg) =
+    match m with
+    | Ask1 t -> ReplyToken.reply t 1
+    | NoTok -> ()
+
+let good (m: Msg) =
+    match m with
+    | (Ask1 t & x) ->
+        consume x
+    | NoTok -> ()
+'@
+
+    # R9-BUG-04: acArgClassCountAt override masking for branch-valued Record with-bases
+    RunNegativeCodes 'R9_B2_08a_IfRecordWithBaseDoubleToken_CCS8368_CCS8369' @('CCS8368', 'CCS8369') @'
+module R9B208a
+open Clef.Core.Actors
+
+type Pair = { A : ReplyToken<int>; B : ReplyToken<int> }
+
+let consumePair (p: Pair) =
+    ReplyToken.reply p.A 1
+    ReplyToken.reply p.B 2
+
+let bad (t1: ReplyToken<int>) (t2: ReplyToken<int>) (c: bool) =
+    let baseRec = if c then { A = t1; B = t2 } else { A = t2; B = t1 }
+    consumePair { baseRec with A = t1 }
+'@
+
+    RunNegativeCodes 'R9_B4_04_MatchRecordWithBaseDoubleToken_CCS8368_CCS8369' @('CCS8368', 'CCS8369') @'
+module R9B404
+open Clef.Core.Actors
+
+type Pair = { A : ReplyToken<int>; B : ReplyToken<int> }
+
+let consumePair (p: Pair) =
+    ReplyToken.reply p.A 1
+    ReplyToken.reply p.B 2
+
+let bad (t1: ReplyToken<int>) (t2: ReplyToken<int>) (k: int) =
+    let baseRec = match k with | 0 -> { A = t1; B = t2 } | _ -> { A = t2; B = t1 }
+    let r = { baseRec with A = t1 }
+    consumePair r
+'@
+
+    RunPositiveCheck 'R9_B4_04_Pos_IfRecordWithBaseOverridesDup_Clean' @'
+module R9B404Pos
+open Clef.Core.Actors
+
+type Pair = { A : ReplyToken<int>; B : ReplyToken<int> }
+
+let consumePair (p: Pair) =
+    ReplyToken.reply p.A 1
+    ReplyToken.reply p.B 2
+
+let good (t1: ReplyToken<int>) (t2: ReplyToken<int>) (c: bool) =
+    let baseRec = if c then { A = t1; B = t2 } else { A = t1; B = t2 }
+    consumePair { baseRec with A = t1 }
+'@
+
+    # R9-BUG-05: acUseCntAt AC_EV_BIND propagation + AC_EV_ESCAPE override masking + branch-valued DCont.resume frame bodies
+    RunPositiveCheck 'R9_P03b_IfBoundFrameSingleResume_Clean' @'
+module R9P03b
+open Clef.Core.Actors
+
+let good (c: bool) =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i -> DCont.suspend 1 (i + 1))
+    let f = if c then f1 else f2
+    DCont.resume f 10
+'@
+
+    RunPositiveCheck 'R9_B2_07a_IfBoundRecordFrameSingleResume_Clean' @'
+module R9B207a
+open Clef.Core.Actors
+
+type FBox = { F : int -> int }
+
+let good (c: bool) =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i -> DCont.suspend 1 (i + 1))
+    let b = if c then { F = f1 } else { F = f2 }
+    DCont.resume b.F 10
+'@
+
+    RunPositiveCheck 'R9_B2_07b_MatchBoundFrameSingleResume_Clean' @'
+module R9B207b
+open Clef.Core.Actors
+
+let good (k: int) =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i -> DCont.suspend 1 (i + 1))
+    let f = match k with | 0 -> f1 | _ -> f2
+    DCont.resume f 10
+'@
+
+    RunPositiveCheck 'R9_B2_07c_BlockBoundFrameSingleResume_Clean' @'
+module R9B207c
+open Clef.Core.Actors
+
+let good () =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let f =
+        let _ = 0
+        f1
+    DCont.resume f 10
+'@
+
+    RunPositiveCheck 'R9_B3_10_IfRecordWithBaseOverrideEscapesSafe_Clean' @'
+module R9B310
+open Clef.Core.Actors
+
+type FRec = { F : int -> int; N : int }
+
+let sink (_r: FRec) : unit = ()
+
+let good (c: bool) =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let pureFn : int -> int = fun x -> x + 1
+    let b = if c then { F = f1; N = 1 } else { F = pureFn; N = 2 }
+    sink { b with F = pureFn }
+    DCont.resume f1 10
+'@
+
+    RunPositiveCheck 'R9_B4_05_IfBoundFramesBothReplyToken_Clean' @'
+module R9B405
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) (c: bool) =
+    let f1 = DCont.frame 1 (fun i ->
+        ReplyToken.reply tok i
+        DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i ->
+        ReplyToken.reply tok (i + 1)
+        DCont.suspend 1 (i + 1))
+    let f = if c then f1 else f2
+    DCont.resume f 10
+'@
+
+    RunNegativeCode 'R9_B4_05_NegMissingReply_CCS8368' 'CCS8368' @'
+module R9B405Neg1
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) (c: bool) =
+    let f1 = DCont.frame 1 (fun i ->
+        ReplyToken.reply tok i
+        DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i ->
+        DCont.suspend 1 (i + 1))
+    let f = if c then f1 else f2
+    DCont.resume f 10
+'@
+
+    RunNegativeCodes 'R9_B4_05_NegDoubleResume_CCS8365_CCS8369' @('CCS8365', 'CCS8369') @'
+module R9B405Neg2
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) (c: bool) =
+    let f1 = DCont.frame 1 (fun i ->
+        ReplyToken.reply tok i
+        DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i ->
+        ReplyToken.reply tok (i + 1)
+        DCont.suspend 1 (i + 1))
+    let f = if c then f1 else f2
+    let a = DCont.resume f 10
+    a + DCont.resume f 20
+'@
+
+    RunNegativeCode 'R9_P03a_IfBoundFrameDoubleResume_CCS8365' 'CCS8365' @'
+module R9P03a
+open Clef.Core.Actors
+
+let bad (c: bool) =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i -> DCont.suspend 1 (i + 1))
+    let f = if c then f1 else f2
+    let a = DCont.resume f 1
+    a + DCont.resume f 2
+'@
+
     $green = @($results.Values | Where-Object { $_ }).Count
     $total = $results.Count
     $lifted = $total - $green
