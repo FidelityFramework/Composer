@@ -788,6 +788,107 @@ let bad () : Result<int, RpcFault> =
     r
 '@
 
+    # =====================================================================
+    # 8. RT_A32 - RT_A35: Round-2 Red-Team Structural Reproducers
+    # =====================================================================
+
+    # RT_A32a: ReplyToken silently dropped through `ignore tok` -> must fire CCS8368
+    RunNegativeCode 'RT_A32a_ReplyTokenIgnoreDrop_CCS8368' 'CCS8368' @'
+module RtA32a
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    ignore tok
+'@
+
+    # RT_A32b: ReplyToken dropped through a local alias passed to `ignore` -> must fire CCS8368
+    RunNegativeCode 'RT_A32b_ReplyTokenAliasIgnoreDrop_CCS8368' 'CCS8368' @'
+module RtA32b
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    let a = tok
+    ignore a
+'@
+
+    # RT_A32c: ReplyToken dropped through an unconstrained generic helper `dropAny<'T>` -> must fire CCS8368
+    RunNegativeCode 'RT_A32c_ReplyTokenGenericDropAny_CCS8368' 'CCS8368' @'
+module RtA32c
+open Clef.Core.Actors
+
+let dropAny<'T> (x: 'T) = ()
+
+let bad (tok: ReplyToken<int>) =
+    dropAny tok
+'@
+
+    # RT_A32d: Positive control - alias handed to a callee whose parameter is a checked ReplyToken -> clean
+    RunPositiveCheck 'RT_A32d_ReplyTokenAliasHandoffToLinearCallee_Clean' @'
+module RtA32d
+open Clef.Core.Actors
+
+let finish (tok: ReplyToken<int>) (v: int) =
+    ReplyToken.reply tok v
+
+let good (tok: ReplyToken<int>) =
+    let a = tok
+    finish a 3
+'@
+
+    # RT_A33: Nested `let f = 99` shadow before `let f = DCont.frame ...; cloneFrame f` -> clean (no CCS8366 FP)
+    RunPositiveCheck 'RT_A33_NestedShadowBeforeFrameClone_Clean' @'
+module RtA33
+open Clef.Core.Actors
+
+let good (flag: bool) =
+    let r =
+        if flag then
+            let f = 99
+            f
+        else 0
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (i + r))
+    DCont.cloneFrame f
+'@
+
+    # RT_A34: Sibling `let s = other` shadow before `let s = Actor.self (); Actor.postAndReply s _` -> must fire CCS8361
+    RunNegativeCode 'RT_A34_SiblingShadowSelfWaitBypass_CCS8361' 'CCS8361' @'
+module RtA34
+open Clef.Core.Actors
+
+let bad (other: ActorRef<int>) (flag: bool) : Result<int, RpcFault> =
+    let r =
+        if flag then
+            let s = other
+            0
+        else 1
+    let s : ActorRef<int> = Actor.self ()
+    Actor.postAndReply s r
+'@
+
+    # RT_A35a: Foreign CHandle parameter sent through a local alias via Actor.tell -> must fire CCS8371
+    RunNegativeCode 'RT_A35a_AliasedCHandleTell_CCS8371' 'CCS8371' @'
+module RtA35a
+open Clef.Core.Actors
+
+type CHandle : struct = { Raw : int }
+
+let bad (target: ActorRef<CHandle>) (h: CHandle) : Result<unit, RpcFault> =
+    let alias = h
+    Actor.tell target alias
+'@
+
+    # RT_A35b: Locally constructed `let h : CHandle = { Raw = 1 }` sent via Actor.tell -> must fire CCS8371
+    RunNegativeCode 'RT_A35b_LocalCHandleTell_CCS8371' 'CCS8371' @'
+module RtA35b
+open Clef.Core.Actors
+
+type CHandle : struct = { Raw : int }
+
+let bad (target: ActorRef<CHandle>) : Result<unit, RpcFault> =
+    let h : CHandle = { Raw = 1 }
+    Actor.tell target h
+'@
+
     $green = @($results.Values | Where-Object { $_ }).Count
     $total = $results.Count
     $lifted = $total - $green

@@ -783,6 +783,21 @@ let bad () =
         }
     )
 
+    # RT_B23: Sibling `let p = 123` shadow before `let p = Pat.protocol 4 4 true; Pat.step p 2 2 true` -> clean (no CCS8377 FP)
+    RunPositiveCheck 'RT_B23_SiblingShadowBeforePatStep_Clean' @'
+module RtB23
+open Clef.Core.Actors
+
+let good (flag: bool) =
+    let r =
+        if flag then
+            let p = 123
+            p
+        else 0
+    let p = Pat.protocol 4 4 true
+    Pat.step p 2 2 true
+'@
+
     $green = @($results.Values | Where-Object { $_ }).Count
     $total = $results.Count
     Write-Host "`nRed-Team Summary: $green/$total GREEN ($($total - $green) LIFTED)"
