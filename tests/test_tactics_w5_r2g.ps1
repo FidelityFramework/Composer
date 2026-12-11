@@ -302,8 +302,8 @@ prove badGoal (a: int) =
     ensure (f a > 0)
 "@ "CCS8483"
 
-# 20. NEGATIVE CAP TEST: 3-hop chain exceeds depth-2 cap -> fails closed cleanly (`CCS8483`) in < 250ms!
-Test-Rejected "W5_20_auto_neg_depth3_chain_fail_closed_fast" @"
+# 20. POSITIVE UNCAP TEST: 3-hop chain now PROVES cleanly (Category 1 artificial CC_AUTO_MAX_DEPTH=2 cap removed; cycles still rejected in RTW5_15)!
+Test-Proved "W5_20_auto_pos_depth3_chain_proved" @"
 module W5_20
 let f1 (x: int) : int = if x > 0 then x + 1 else -1
 let f2 (x: int) : int = if x > 0 then x + 1 else -1
@@ -317,10 +317,10 @@ prove c2 (x: int) =
 prove c3 (x: int) =
     require (x > 0)
     ensure (f3 x > 0)
-prove tooDeep (a: int) =
+prove depth3 (a: int) =
     require (a > 0)
     ensure (f3 (f2 (f1 a)) > 0)
-"@ "CCS8483" 250
+"@ 250
 
 try { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
 
