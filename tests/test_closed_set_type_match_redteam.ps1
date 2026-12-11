@@ -1322,8 +1322,7 @@ let bad<'T when 'T : (int | string)> (x: 'T) : int =
     RT-PosNative "RT65_MeasuredFloatInOverlapAndCe" @'
 module RT65
 
-[<Measure>]
-type m
+measure m
 
 module Id : ceBuilder =
     let Yield (x: float<m>) : int = 7

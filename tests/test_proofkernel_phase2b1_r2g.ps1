@@ -122,8 +122,8 @@ let main (_: string array) : int =
     Test-Pass "P2B1_02_float_uom_physics_div" @'
 module P2b102
 
-[<Measure>] type m
-[<Measure>] type s
+measure m
+measure s
 
 let avgSpeed (d: float<m>) (t: float<s>) : float<m/s> =
     require (d >= 0.0<m> && t > 0.0<s>)
