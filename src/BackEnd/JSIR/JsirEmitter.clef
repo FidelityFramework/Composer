@@ -1429,7 +1429,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     elif isBoundedSingleIntStructTy sym fTy then
                         rawNum
                     elif fTy >= (int TypeRange.RecBase) && fTy < (int TypeRange.DuBase) then
-                        // Wrap single-field [<Struct>] domain wrapper as `{ FieldName: rawNum }`
+                        // Wrap single-field struct domain wrapper as `{ FieldName: rawNum }`
                         let sRi = fTy - (int TypeRange.RecBase)
                         let sRo = sRi
                         let sFo = _sRec.FldStart.[sRo]
@@ -5172,7 +5172,7 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     emitJsirPreambleTail st out
     emitJsirStdlibShims st out
     // Cloudflare `workerd` forbids primitive named exports (`export const X = 4`) on Worker entrypoints
-    // carrying `export default`. Keep `[<Literal>]` constants module-private when `[<JsExportDefault>]` is present.
+    // carrying `export default`. Keep `literal` constants module-private when `[<JsExportDefault>]` is present.
     let mutable hasExportDefault = false
     let mutable edi = 0
     while edi < fnCnt && not hasExportDefault do

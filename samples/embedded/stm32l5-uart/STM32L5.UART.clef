@@ -1,22 +1,22 @@
 /// STM32L5.UART - Pure-NTU USART2 register driver with octet [0, 255] proof guards.
 module STM32L5.UART
 
-let [<Literal>] UART_ISR = 0
-let [<Literal>] UART_RDR = 1
-let [<Literal>] UART_TDR = 2
-let [<Literal>] ISR_RXNE = 32
-let [<Literal>] ISR_TXE  = 128
+let literal UART_ISR = 0
+let literal UART_RDR = 1
+let literal UART_TDR = 2
+let literal ISR_RXNE = 32
+let literal ISR_TXE  = 128
 
 // Octet mask invariant: any masked transmit payload lies strictly inside [0, 255].
 prove (for x in 0 .. 511 -> (x &&& 255) >= 0 && (x &&& 255) <= 255)
 
-let transmitOctet ([<ByRef(WriteOnly)>] uart: int array) (octet: int) : unit =
+let transmitOctet (uart: outref<int array>) (octet: int) : unit =
     require (0 <= octet && octet <= 255)
     uart.[UART_TDR] <- octet
 
-let hasData ([<ByRef(ReadOnly)>] uart: int array) : bool =
+let hasData (uart: inref<int array>) : bool =
     (uart.[UART_ISR] &&& ISR_RXNE) <> 0
 
-let tryReceiveOctet ([<ByRef(ReadOnly)>] uart: int array) : option<int> =
+let tryReceiveOctet (uart: inref<int array>) : option<int> =
     if hasData uart then Some (uart.[UART_RDR] &&& 255)
     else None

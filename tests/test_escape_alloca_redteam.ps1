@@ -191,12 +191,11 @@ let main () : int =
         else { Fail "RT_E8_native_runtime_survives_clobber" "exited with code $LASTEXITCODE" }
     }
 
-    # RT_E6: [<Struct>] payload DU escaping via NK_CHECK predicate must emit exact CCS8023
+    # RT_E6: struct payload DU escaping via NK_CHECK predicate must emit exact CCS8023
     $srcDuPred = @'
 module StructDuPredEscape
 
-[<Struct>]
-type SmallDu =
+type SmallDu : struct =
     | Empty
     | Leaf of int
 

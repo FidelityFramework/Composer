@@ -370,7 +370,7 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
 // 13. Pure-Clef BAREWire Codec & Self-Test (`clef barewire`)
 // =========================================================================
 
-let [<Literal>] BW_FAULT = -1
+let literal BW_FAULT = -1
 
 let bwFits (data: int array) (off: int) (cnt: int) : bool =
     off >= 0 && cnt >= 0 && cnt <= data.Length - off

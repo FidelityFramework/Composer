@@ -15,10 +15,10 @@ val c_close ([<Abi(Sint32)>] fd: int) : int
 val c_lseek ([<Abi(Sint32)>] fd: int) ([<Abi(Sint64)>] offset: int) ([<Abi(Sint32)>] whence: int) : int
 
 [<FidelityExtern("c", "read", Ret = Sint64)>]
-val c_read ([<Abi(Sint32)>] fd: int) ([<ByRef(WriteOnly); Abi(Uint8)>] buf: int array) ([<Abi(Uint64)>] count: int) : int
+val c_read ([<Abi(Sint32)>] fd: int) ([<Abi(Uint8)>] buf: outref<int array>) ([<Abi(Uint64)>] count: int) : int
 
 [<FidelityExtern("c", "write", Ret = Sint64)>]
-val c_write ([<Abi(Sint32)>] fd: int) ([<ByRef(ReadOnly); Abi(Uint8)>] buf: int array) ([<Abi(Uint64)>] count: int) : int
+val c_write ([<Abi(Sint32)>] fd: int) ([<Abi(Uint8)>] buf: inref<int array>) ([<Abi(Uint64)>] count: int) : int
 
 [<FidelityExtern("c", "fopen", Ret = Sint64)>]
 val c_fopen ([<NullTerminated>] path: string) ([<NullTerminated>] mode: string) : int
@@ -27,10 +27,10 @@ val c_fopen ([<NullTerminated>] path: string) ([<NullTerminated>] mode: string) 
 val c_fclose ([<Abi(Uint64)>] fp: int) : int
 
 [<FidelityExtern("c", "fread", Ret = Sint64)>]
-val c_fread_i64 ([<ByRef(WriteOnly); Abi(Uint64)>] buf: int array) ([<Abi(Uint64)>] elemSz: int) ([<Abi(Uint64)>] count: int) ([<Abi(Uint64)>] fp: int) : int
+val c_fread_i64 ([<Abi(Uint64)>] buf: outref<int array>) ([<Abi(Uint64)>] elemSz: int) ([<Abi(Uint64)>] count: int) ([<Abi(Uint64)>] fp: int) : int
 
 [<FidelityExtern("c", "fwrite", Ret = Sint64)>]
-val c_fwrite_i64 ([<ByRef(ReadOnly); Abi(Uint64)>] buf: int array) ([<Abi(Uint64)>] elemSz: int) ([<Abi(Uint64)>] count: int) ([<Abi(Uint64)>] fp: int) : int
+val c_fwrite_i64 ([<Abi(Uint64)>] buf: inref<int array>) ([<Abi(Uint64)>] elemSz: int) ([<Abi(Uint64)>] count: int) ([<Abi(Uint64)>] fp: int) : int
 
 [<FidelityExtern("c", "unlink", Ret = Sint32)>]
 val c_unlink ([<NullTerminated>] path: string) : int
@@ -45,7 +45,7 @@ val c_symlink ([<NullTerminated>] target: string) ([<NullTerminated>] linkpath: 
 val c_fork () : int
 
 [<FidelityExtern("c", "waitpid", Ret = Sint32)>]
-val c_waitpid ([<Abi(Sint32)>] pid: int) ([<ByRef(WriteOnly); Abi(Uint8)>] status: int array) ([<Abi(Sint32)>] options: int) : int
+val c_waitpid ([<Abi(Sint32)>] pid: int) ([<Abi(Uint8)>] status: outref<int array>) ([<Abi(Sint32)>] options: int) : int
 
 [<FidelityExtern("c", "dup2", Ret = Sint32)>]
 val c_dup2 ([<Abi(Sint32)>] oldfd: int) ([<Abi(Sint32)>] newfd: int) : int
@@ -54,7 +54,7 @@ val c_dup2 ([<Abi(Sint32)>] oldfd: int) ([<Abi(Sint32)>] newfd: int) : int
 val c_strdup ([<NullTerminated>] s: string) : int
 
 [<FidelityExtern("c", "execvp", Ret = Sint32)>]
-val c_execvp ([<NullTerminated>] file: string) ([<ByRef(ReadOnly); Abi(Uint64)>] argv: int array) : int
+val c_execvp ([<NullTerminated>] file: string) ([<Abi(Uint64)>] argv: inref<int array>) : int
 
 [<FidelityExtern("c", "_exit", Ret = Void)>]
 val c_exit ([<Abi(Sint32)>] code: int) : unit
@@ -81,31 +81,31 @@ type PosixSeekWhence =
 // =========================================================================
 
 [<FidelityExtern("kernel32", "CreateProcessA", Ret = Sint32)>]
-val w_create_process ([<Abi(Uint64)>] appName: int) ([<ByRef(ReadWrite); Abi(Uint8)>] cmdLine: int array) ([<Abi(Uint64)>] procAttrs: int) ([<Abi(Uint64)>] threadAttrs: int) ([<Abi(Sint32)>] inheritHandles: int) ([<Abi(Uint32)>] creationFlags: int) ([<Abi(Uint64)>] env: int) ([<Abi(Uint64)>] curDir: int) ([<ByRef(ReadOnly); Abi(Uint8)>] startupInfo: int array) ([<ByRef(WriteOnly); Abi(Uint8)>] procInfo: int array) : int
+val w_create_process ([<Abi(Uint64)>] appName: int) ([<Abi(Uint8)>] cmdLine: byref<int array>) ([<Abi(Uint64)>] procAttrs: int) ([<Abi(Uint64)>] threadAttrs: int) ([<Abi(Sint32)>] inheritHandles: int) ([<Abi(Uint32)>] creationFlags: int) ([<Abi(Uint64)>] env: int) ([<Abi(Uint64)>] curDir: int) ([<Abi(Uint8)>] startupInfo: inref<int array>) ([<Abi(Uint8)>] procInfo: outref<int array>) : int
 
 [<FidelityExtern("kernel32", "WaitForSingleObject", Ret = Sint32)>]
 val w_wait_for_single_object ([<Abi(Uint64)>] handle: int) ([<Abi(Uint32)>] ms: int) : int
 
 [<FidelityExtern("kernel32", "GetExitCodeProcess", Ret = Sint32)>]
-val w_get_exit_code_process ([<Abi(Uint64)>] handle: int) ([<ByRef(WriteOnly); Abi(Uint8)>] exitCode: int array) : int
+val w_get_exit_code_process ([<Abi(Uint64)>] handle: int) ([<Abi(Uint8)>] exitCode: outref<int array>) : int
 
 [<FidelityExtern("kernel32", "CloseHandle", Ret = Sint32)>]
 val w_close_handle ([<Abi(Uint64)>] handle: int) : int
 
 [<FidelityExtern("kernel32", "CreateFileA", Ret = Sint64)>]
-val w_create_file ([<NullTerminated>] path: string) ([<Abi(Uint32)>] access: int) ([<Abi(Uint32)>] shareMode: int) ([<ByRef(ReadOnly); Abi(Uint8)>] secAttrs: int array) ([<Abi(Uint32)>] creationDisp: int) ([<Abi(Uint32)>] flagsAndAttrs: int) ([<Abi(Uint64)>] templateFile: int) : int
+val w_create_file ([<NullTerminated>] path: string) ([<Abi(Uint32)>] access: int) ([<Abi(Uint32)>] shareMode: int) ([<Abi(Uint8)>] secAttrs: inref<int array>) ([<Abi(Uint32)>] creationDisp: int) ([<Abi(Uint32)>] flagsAndAttrs: int) ([<Abi(Uint64)>] templateFile: int) : int
 
 [<FidelityExtern("kernel32", "GetStdHandle", Ret = Sint64)>]
 val w_get_std_handle ([<Abi(Sint32)>] nStdHandle: int) : int
 
 [<FidelityExtern("kernel32", "GetModuleFileNameA", Ret = Sint32)>]
-val w_get_module_filename ([<Abi(Uint64)>] hModule: int) ([<ByRef(WriteOnly); Abi(Uint8)>] buf: int array) ([<Abi(Uint32)>] size: int) : int
+val w_get_module_filename ([<Abi(Uint64)>] hModule: int) ([<Abi(Uint8)>] buf: outref<int array>) ([<Abi(Uint32)>] size: int) : int
 
 [<FidelityExtern("kernel32", "GetEnvironmentVariableA", Ret = Sint32)>]
-val w_get_env_var ([<NullTerminated>] name: string) ([<ByRef(WriteOnly); Abi(Uint8)>] buf: int array) ([<Abi(Uint32)>] size: int) : int
+val w_get_env_var ([<NullTerminated>] name: string) ([<Abi(Uint8)>] buf: outref<int array>) ([<Abi(Uint32)>] size: int) : int
 
 [<FidelityExtern("kernel32", "GetTempPathA", Ret = Sint32)>]
-val w_get_temp_path ([<Abi(Uint32)>] bufLen: int) ([<ByRef(WriteOnly); Abi(Uint8)>] buf: int array) : int
+val w_get_temp_path ([<Abi(Uint32)>] bufLen: int) ([<Abi(Uint8)>] buf: outref<int array>) : int
 
 [<FidelityExtern("kernel32", "GetCurrentProcessId", Ret = Sint32)>]
 val w_get_current_process_id () : int
@@ -117,16 +117,16 @@ val w_get_file_attrs ([<NullTerminated>] path: string) : int
 val w_create_directory ([<NullTerminated>] path: string) ([<Abi(Uint64)>] secAttrs: int) : int
 
 [<FidelityExtern("kernel32", "FindFirstFileA", Ret = Sint64)>]
-val w_find_first_file ([<NullTerminated>] pattern: string) ([<ByRef(WriteOnly); Abi(Uint8)>] findData: int array) : int
+val w_find_first_file ([<NullTerminated>] pattern: string) ([<Abi(Uint8)>] findData: outref<int array>) : int
 
 [<FidelityExtern("kernel32", "FindNextFileA", Ret = Sint32)>]
-val w_find_next_file ([<Abi(Uint64)>] handle: int) ([<ByRef(WriteOnly); Abi(Uint8)>] findData: int array) : int
+val w_find_next_file ([<Abi(Uint64)>] handle: int) ([<Abi(Uint8)>] findData: outref<int array>) : int
 
 [<FidelityExtern("kernel32", "FindClose", Ret = Sint32)>]
 val w_find_close ([<Abi(Uint64)>] handle: int) : int
 
 [<FidelityExtern("kernel32", "PeekNamedPipe", Ret = Sint32)>]
-val w_peek_named_pipe ([<Abi(Uint64)>] hNamedPipe: int) ([<Abi(Uint64)>] lpBuffer: int) ([<Abi(Uint32)>] nBufferSize: int) ([<Abi(Uint64)>] lpBytesRead: int) ([<ByRef(WriteOnly); Abi(Uint8)>] lpTotalBytesAvail: int array) ([<Abi(Uint64)>] lpBytesLeftThisMessage: int) : int
+val w_peek_named_pipe ([<Abi(Uint64)>] hNamedPipe: int) ([<Abi(Uint64)>] lpBuffer: int) ([<Abi(Uint32)>] nBufferSize: int) ([<Abi(Uint64)>] lpBytesRead: int) ([<Abi(Uint8)>] lpTotalBytesAvail: outref<int array>) ([<Abi(Uint64)>] lpBytesLeftThisMessage: int) : int
 
 [<FidelityExtern("kernel32", "GetTickCount64", Ret = Sint64)>]
 val w_get_tick_count64 () : int

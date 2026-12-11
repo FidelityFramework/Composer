@@ -11,18 +11,18 @@ open Fidelity.Data.Toml
 //   - Single source of truth shared by Composer CLI, Workspace, and Clef.LSP
 // =========================================================================
 
-let [<Literal>] HOST_DEP_PATH = 0
-let [<Literal>] HOST_DEP_GIT = 1
-let [<Literal>] HOST_DEP_VERSION = 2
-let [<Literal>] HOST_DEP_WORKSPACE = 3
+let literal HOST_DEP_PATH = 0
+let literal HOST_DEP_GIT = 1
+let literal HOST_DEP_VERSION = 2
+let literal HOST_DEP_WORKSPACE = 3
 
-let [<Literal>] HOST_PARSE_OK = 0
-let [<Literal>] HOST_PARSE_IO_ERR = 1
-let [<Literal>] HOST_PARSE_TOML_ERR = 2
+let literal HOST_PARSE_OK = 0
+let literal HOST_PARSE_IO_ERR = 1
+let literal HOST_PARSE_TOML_ERR = 2
 
-let [<Literal>] HOST_DAG_MAX_PROJS = 256
-let [<Literal>] HOST_DAG_MAX_DEPS = 2048
-let [<Literal>] HOST_DAG_MAX_SRCS = 4096
+let literal HOST_DAG_MAX_PROJS = 256
+let literal HOST_DAG_MAX_DEPS = 2048
+let literal HOST_DAG_MAX_SRCS = 4096
 
 
 type HostDagState =
@@ -41,7 +41,7 @@ type HostDagState =
       FilePool    : string array
       Counts      : int array } // [0]=visTop(unused), [1]=srcTop(unused), [2]=sp, [3]=depPoolTop, [4]=filePoolTop, [5]=pendingDepIdx, [6]=pendingFrameIdx
 
-module FidprojHost : signature
+signature
     val isAbsPath (p: string) : bool
     val hostToLower (c: int) : int
     val hostHexVal (c: int) : int
@@ -93,7 +93,8 @@ module FidprojHost : signature
         require (meta.Length >= 2)
     val hostResolveClefCoreDir () : string
     val hostIsClefCorePath (rawPath: string) : bool
-end =
+end
+module FidprojHost =
     let isAbsPath (p: string) : bool =
         let n = p.Length
         if n >= 1 && (int p.[0] = 47 || int p.[0] = 92) then true

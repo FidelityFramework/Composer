@@ -5,9 +5,9 @@ module Vet
 [<Measure>] type N = kg m / s^2
 
 // Passing a ReadOnly peripheral view to a ReadWrite mutator widens access (CCS8021).
-let writePeripheral ([<ByRef>] reg: int array) (v: int) = reg.[0] <- v
+let writePeripheral (reg: byref<int array>) (v: int) = reg.[0] <- v
 
-let call ([<ReadOnly>] roReg: int array) =
+let call (roReg: inref<int array>) =
     writePeripheral roReg 1
 
 [<EntryPoint>]

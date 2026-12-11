@@ -7,7 +7,7 @@ module Vet
 
 // Pure-NTU struct carrying an opaque platform handle word and a bounded tag [1, 1].
 type Pair = { Addr: int; Tag: int }
-let p ([<ReadOnly>] buf: int array) = { Addr = buf.[0]; Tag = 1 }
+let p (buf: inref<int array>) = { Addr = buf.[0]; Tag = 1 }
 
 [<EntryPoint>]
 let main _ =

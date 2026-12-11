@@ -121,7 +121,7 @@ let main () : int =
         $f0Ens = if ($breakF0) { "ensure fun r -> r < 0" } else { "ensure fun r -> r >= 10" }
         $sb = [System.Text.StringBuilder]::new()
         [void]$sb.AppendLine("module LspIncTest")
-        [void]$sb.AppendLine("let [<Literal>] MAX_LIM = $limVal")
+        [void]$sb.AppendLine("let literal MAX_LIM = $limVal")
         [void]$sb.AppendLine("")
         [void]$sb.AppendLine("let callee (x: int) : int =")
         [void]$sb.AppendLine("    require (x >= $calleeMin)")
@@ -278,7 +278,7 @@ let main () : int =
     $mEdit4 = Read-UntilMethod "clef/workspaceUpdated"
     $upd4 = $mEdit4[-1].params
     $diag4 = ($mEdit4 | Where-Object { $_.method -eq "textDocument/publishDiagnostics" })[-1].params
-    Assert-True ($diag4.diagnostics.Count -ge 1 -and ($diag4.diagnostics[0].code -eq "CCS8482" -or $diag4.diagnostics[0].code -eq "CCS8483")) "T3.7: Editing [<Literal>] MAX_LIM invalidates limUser & catches broken ensure ($($diag4.diagnostics[0].code))"
+    Assert-True ($diag4.diagnostics.Count -ge 1 -and ($diag4.diagnostics[0].code -eq "CCS8482" -or $diag4.diagnostics[0].code -eq "CCS8483")) "T3.7: Editing literal MAX_LIM invalidates limUser & catches broken ensure ($($diag4.diagnostics[0].code))"
 
     # 8. EditorRevision -32801 stale generation rejection!
     Send-Lsp (@{ jsonrpc="2.0"; id=9; method="clef/obligations"; params=@{ uri=$lspUri; revision=1 } } | ConvertTo-Json -Depth 5 -Compress)

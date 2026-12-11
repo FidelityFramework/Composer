@@ -108,30 +108,26 @@ Write-Host "=== RFC 0007 Phase 2: StructLayout Attrs, ZeroInhabited('T), Arena.a
 # P2-01: StructLayout(LayoutKind.Sequential, Pack = 1, Alignment = AlignmentKind.CacheLine) parses cleanly
 Expect-Pass "P2_01_StructLayoutSequentialPackAlign" @"
 module M
-[<Struct; StructLayout(LayoutKind.Sequential, Pack = 1, Alignment = AlignmentKind.CacheLine)>]
-type Header = { Tag: int; Size: int }
+type Header : struct(layout = Sequential, pack = 1, alignment = CacheLine) = { Tag: int; Size: int }
 let mk (t: int) (s: int) : Header = { Tag = t; Size = s }
 "@
 
 # P2-02: Invalid StructLayout argument -> CCS8535
 Expect-Fail "P2_02_Neg_StructLayoutInvalidArg" @"
 module M
-[<Struct; StructLayout(LayoutKind.BogusKind)>]
-type Bad = { A: int }
+type Bad : struct(layout = BogusKind) = { A: int }
 "@ "CCS8535"
 
 # P2-03: Pack = 1 on LayoutKind.BitPacked -> CCS8533
 Expect-Fail "P2_03_Neg_PackOnBitPackedRejected" @"
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked, Pack = 1)>]
-type BadPack = { Flag: bool }
+type BadPack : struct(layout = BitPacked, pack = 1) = { Flag: bool }
 "@ "CCS8533"
 
 # P2-04: Bare-field shorthand invariant `invariant (1 <= Raw && Raw <= 4095)` works identically to `invariant fun`
 Expect-PassAndRun "P2_04_BareFieldInvariantShorthand" @"
 module M
-[<Struct>]
-type ModId = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
+type ModId : struct = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
 let getRaw (m: ModId) : int =
     ensure fun r -> 1 <= r && r <= 4095
     m.Raw
@@ -166,8 +162,7 @@ module M
 type NonZeroTag =
     | Alpha = 1
     | Beta = 2
-[<Struct>]
-type Entry = { Kind: NonZeroTag; Value: int }
+type Entry : struct = { Kind: NonZeroTag; Value: int }
 let bad () : Entry array = Array.zeroCreate<Entry> 4
 "@ "CCS8530"
 
@@ -177,8 +172,7 @@ module M
 type NonZeroTag =
     | Alpha = 1
     | Beta = 2
-[<Struct>]
-type ModId = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
+type ModId : struct = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
 [<EntryPoint>]
 let main () : int =
     let tags = Array.create 4 NonZeroTag.Alpha
@@ -190,8 +184,7 @@ let main () : int =
 # P2-09: Arena.allocFill & Arena.allocInit on non-ZeroInhabited type (native + JSIR execution!)
 Expect-PassAndRun "P2_09_ArenaAllocFillAndAllocInit" @"
 module M
-[<Struct>]
-type ModId = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
+type ModId : struct = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
 [<EntryPoint>]
 let main () : int =
     let mutable arena = Arena.create 256

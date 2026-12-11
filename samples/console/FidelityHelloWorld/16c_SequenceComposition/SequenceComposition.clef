@@ -1,7 +1,7 @@
 /// Sample 16c: Composed sequence pipeline (map |> filter |> fold).
 module SequenceComposition
 
-let pipeline ([<ReadOnly>] xs: int array) (f: int -> int) (pred: int -> bool) : int =
+let pipeline (xs: inref<int array>) (f: int -> int) (pred: int -> bool) : int =
     let mutable acc = 0
     for i = 0 to xs.Length - 1 do
         let v = f xs.[i]

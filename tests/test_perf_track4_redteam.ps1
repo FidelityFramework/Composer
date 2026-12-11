@@ -41,7 +41,7 @@ type Pair =
     { A: int
       B: int }
 
-let [<Literal>] FACTOR = 7
+let literal FACTOR = 7
 "@)
     [System.IO.File]::WriteAllText((Join-Path $rt1Dir "Ops.clef"), @"
 module Ops

@@ -1,7 +1,7 @@
 /// Sample 15c: ReadOnly borrowed template array traversed by multiple consumers.
 module SequenceTemplateBorrows
 
-let pullSum ([<ByRef(ReadOnly)>] tmpl: int array) (pulls: int array) : int =
+let pullSum (tmpl: inref<int array>) (pulls: int array) : int =
     let mutable acc = 0
     for i = 0 to tmpl.Length - 1 do
         pulls.[0] <- pulls.[0] + 1

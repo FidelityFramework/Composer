@@ -234,14 +234,14 @@ let main (_: string array) : int = 0
 '@ "CCS848[23]"
 
     # =========================================================================
-    # Group 3: Compound Bitwise & Arithmetic [<Literal>] Folding (P2A_09..P2A_12)
+    # Group 3: Compound Bitwise & Arithmetic literal Folding (P2A_09..P2A_12)
     # =========================================================================
 
     Test-Pass "P2A_09_compound_literal_bitmask" @'
 module P2a09
-let [<Literal>] BASE_OFF = 16
-let [<Literal>] FLAG_MASK = (1 <<< 28) ||| 15
-let [<Literal>] DERIVED_CAP = (BASE_OFF + 4) * 2
+let literal BASE_OFF = 16
+let literal FLAG_MASK = (1 <<< 28) ||| 15
+let literal DERIVED_CAP = (BASE_OFF + 4) * 2
 
 prove lit_fold_ok =
     ensure (FLAG_MASK = 268435471 && DERIVED_CAP = 40)
@@ -259,9 +259,9 @@ let main (_: string array) : int =
 
     Test-Pass "P2A_10_compound_literal_in_match_pattern" @'
 module P2a10
-let [<Literal>] M_LOW = (1 <<< 4) - 1
-let [<Literal>] M_NEXT = (M_LOW &&& 7) ^^^ 8
-let [<Literal>] M_HI = (M_LOW + M_NEXT) % 25
+let literal M_LOW = (1 <<< 4) - 1
+let literal M_NEXT = (M_LOW &&& 7) ^^^ 8
+let literal M_HI = (M_LOW + M_NEXT) % 25
 
 let classify (x: int) : int =
     match x with
@@ -277,10 +277,10 @@ let main (_: string array) : int =
 
     Test-Pass "P2A_11_chained_literal_exprs" @'
 module P2a11
-let [<Literal>] A = 16
-let [<Literal>] B = A <<< 2
-let [<Literal>] C = B ||| (A - 1)
-let [<Literal>] D = (~~~0) &&& C
+let literal A = 16
+let literal B = A <<< 2
+let literal C = B ||| (A - 1)
+let literal D = (~~~0) &&& C
 
 prove chained_lit_eq =
     ensure (A = 16 && B = 64 && C = 79 && D = 79)
@@ -293,7 +293,7 @@ let main (_: string array) : int =
 
     Test-Reject "P2A_12_neg_wrong_compound_literal_prove" @'
 module P2a12
-let [<Literal>] FLAG_MASK = (1 <<< 28) ||| 15
+let literal FLAG_MASK = (1 <<< 28) ||| 15
 
 prove wrong_lit =
     ensure (FLAG_MASK = 15)
@@ -308,7 +308,7 @@ let main (_: string array) : int = 0
 
     Test-Pass "P2A_13_literal_strict_bound_invariance" @'
 module P2a13
-let [<Literal>] SYM_CAP = 2048
+let literal SYM_CAP = 2048
 
 let allocA (sym: int array) : int =
     require (sym.Length >= 1)
@@ -356,7 +356,7 @@ let main (_: string array) : int =
 
     Test-Pass "P2A_14_callee_ensure_conj_and_flipped_inline" @'
 module P2a14
-let [<Literal>] CAP = 100
+let literal CAP = 100
 
 let boundedFn (x: int) : int =
     ensure fun r -> -1 <= r && CAP > r
@@ -450,7 +450,7 @@ let main (_: string array) : int = 0
 
     Test-Reject "P2A_22_neg_off_by_one_literal_cap" @'
 module P2a22
-let [<Literal>] SYM_CAP = 2048
+let literal SYM_CAP = 2048
 
 let badAlloc (sym: int array) : int =
     require (sym.Length >= 1)

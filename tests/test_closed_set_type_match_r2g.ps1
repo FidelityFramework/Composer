@@ -279,7 +279,7 @@ let main (_: string array) : int =
     Test-PositiveNative "R2G_10_StaticWhenGuardPriorityAndNestedRowRestricted" @'
 module R2G10
 
-let [<Literal>] USE_FAST = true
+let literal USE_FAST = true
 
 let guarded<'T when 'T : (int | string)> (x: 'T) : int =
     match 'T with
@@ -348,9 +348,10 @@ let main (_: string array) : int =
     Test-PositiveNative "R2G_13_SignatureContravariantWidening" @'
 module R2G13
 
-module Impl : signature
+signature
     val score<'T when 'T : (int | bool)> : 'T -> int
-end =
+end
+module Impl =
     let score<'T when 'T : (int | bool | string)> (x: 'T) : int =
         match 'T with
         | int -> x + 1
@@ -373,8 +374,7 @@ type StrAttr<'Inst, 'V when 'V : (string | ('Inst -> string))> = 'V
 
 type Acc = { mutable Total: int }
 
-[<CeFlatYield; CeImplicitYield>]
-module Ui =
+module Ui : ceFlatYield, ceImplicitYield =
     let Init () : Acc = { Total = 0 }
     let Run (a: Acc) : int = a.Total
 
@@ -562,9 +562,10 @@ let bad<'T when 'T : (int32 | string)> (x: 'T) : int = 0
 
     Test-NegativeDiag "R2G_N22_SignatureNarrowingRejected" @'
 module N22
-module Impl : signature
+signature
     val f<'T when 'T : (int | string | bool)> : 'T -> int
-end =
+end
+module Impl =
     let f<'T when 'T : (int | string)> (x: 'T) : int =
         match 'T with
         | int -> x
@@ -574,8 +575,7 @@ end =
     Test-NegativeDiag "R2G_N23_CeAmbiguousClosedSetOverloads" @'
 module N23
 type Acc = { mutable Total: int }
-[<CeFlatYield; CeImplicitYield>]
-module BadUi =
+module BadUi : ceFlatYield, ceImplicitYield =
     let Init () : Acc = { Total = 0 }
     let Run (a: Acc) : int = a.Total
     [<CeOp("YieldInto")>]

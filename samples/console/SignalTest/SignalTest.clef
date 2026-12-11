@@ -9,7 +9,7 @@ type SignalCell = {
 let createSignal (initial: int) : SignalCell =
     { Value = [| initial |]; Version = [| 0 |] }
 
-let getSignal ([<ReadOnly>] s: SignalCell) : int =
+let getSignal (s: SignalCell) : int =
     s.Value.[0]
 
 let setSignal (s: SignalCell) (v: int) : unit =
@@ -17,7 +17,7 @@ let setSignal (s: SignalCell) (v: int) : unit =
         s.Value.[0] <- v
         s.Version.[0] <- s.Version.[0] + 1
 
-let computeMemo ([<ReadOnly>] a: SignalCell) ([<ReadOnly>] b: SignalCell) : int =
+let computeMemo (a: SignalCell) (b: SignalCell) : int =
     getSignal a + getSignal b * 2
 
 [<EntryPoint>]

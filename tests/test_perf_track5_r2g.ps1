@@ -126,17 +126,15 @@ type AbiKind =
     | Void = 0
     | I32 = 1
     | I64 = 2
-[<Struct>] type ModId = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
-[<Struct>] type Arity = { Raw: int } invariant (0 <= Raw && Raw <= 255)
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type FnMeta = {
+type ModId : struct = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
+type Arity : struct = { Raw: int } invariant (0 <= Raw && Raw <= 255)
+type FnMeta : struct(layout = BitPacked) = {
     AbiRet    : AbiKind
     Owner     : ModId
     IsGeneric : bool
     Arity     : Arity
 }
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type FnTable = {
+type FnTable : struct(alignment = CacheLine) = {
     NameHash : View<int>
     Meta     : View<FnMeta>
 } invariant (View.sameLength2 NameHash Meta && View.disjoint NameHash Meta)
@@ -260,9 +258,9 @@ let main () : int =
 # T5-04: Single-field NTU invariant-bounded structs — Arity (0..255 -> i8) & ModId (1..4095 -> i16) & SignedDelta (-30000..30000 -> i16 extsi)!
 Expect-PassAndMlir "T5_04_BoundedStructViewI8I16" @"
 module M
-[<Struct>] type Arity = { AVal: int } invariant (0 <= AVal && AVal <= 255)
-[<Struct>] type ModId = { MVal: int } invariant (1 <= MVal && MVal <= 4095)
-[<Struct>] type Delta16 = { DVal: int } invariant (-30000 <= DVal && DVal <= 30000)
+type Arity : struct = { AVal: int } invariant (0 <= AVal && AVal <= 255)
+type ModId : struct = { MVal: int } invariant (1 <= MVal && MVal <= 4095)
+type Delta16 : struct = { DVal: int } invariant (-30000 <= DVal && DVal <= 30000)
 
 let sumArity (xs: View<Arity>) : int =
     require (xs.Length >= 2)
@@ -379,9 +377,8 @@ let main () : int =
 # T5-08: Boxing narrow views & arrays inside records (tests @__phg_box_oview, @__phg_box_v16, @__phg_box_v32, @__phg_box_i16ref, @__phg_box_i32ref)!
 Expect-PassAndMlir "T5_08_BoxUnboxAllNarrowWidthsInRecords" @"
 module M
-[<Struct>] type ModId = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type TinyMeta = { Flag: bool; Code: ModId }
+type ModId : struct = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
+type TinyMeta : struct(layout = BitPacked) = { Flag: bool; Code: ModId }
 
 type MixedHolder = {
     Bools : bool array
@@ -445,14 +442,14 @@ let f (x: int32) : int = x
 # T5-11: Negative — out-of-range construction of bounded struct ModId rejected with CCS8482/CCS8483!
 Expect-Fail "T5_11_Neg_BoundedStructOutOfRange" @"
 module M
-[<Struct>] type ModId = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
+type ModId : struct = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
 let bad () : ModId = { Raw = 5000 }
 "@ "CCS848[23]"
 
 # T5-12: Negative — non-ZeroInhabited Arena.alloc on ModId (0 violates 1 <= Raw) rejected with CCS8530!
 Expect-Fail "T5_12_Neg_NonZeroInhabitedArenaAlloc" @"
 module M
-[<Struct>] type ModId = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
+type ModId : struct = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
 let bad () : View<ModId> =
     let mutable a = Arena.create 16
     let v : View<ModId> = Arena.alloc a 4

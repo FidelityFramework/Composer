@@ -4,7 +4,7 @@ module SequenceOperations
 [<Measure>] type m
 [<Measure>] type s
 
-let scaleAll (k: float) ([<ReadOnly>] xs: float<m> array) : float<m> =
+let scaleAll (k: float) (xs: inref<float<m> array>) : float<m> =
     let mutable acc : float<m> = 0.0<m>
     for i = 0 to xs.Length - 1 do
         acc <- acc + xs.[i] * k

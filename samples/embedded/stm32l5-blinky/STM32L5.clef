@@ -4,38 +4,38 @@ module STM32L5
 // GPIO pin index invariant: every STM32 GPIO bank has 16 pins [0, 15].
 prove (for pin in 0 .. 15 -> (1 <<< pin) > 0 && pin >= 0 && pin < 16)
 
-let [<Literal>] REG_MODER = 0
-let [<Literal>] REG_ODR   = 1
-let [<Literal>] REG_BSRR  = 2
+let literal REG_MODER = 0
+let literal REG_ODR   = 1
+let literal REG_BSRR  = 2
 
-let writeReg ([<ByRef(WriteOnly)>] mmio: int array) (regIdx: int) (value: int) : unit =
+let writeReg (mmio: outref<int array>) (regIdx: int) (value: int) : unit =
     require (0 <= regIdx && regIdx < 4)
     mmio.[regIdx] <- value
 
-let readReg ([<ByRef(ReadOnly)>] mmio: int array) (regIdx: int) : int =
+let readReg (mmio: inref<int array>) (regIdx: int) : int =
     require (0 <= regIdx && regIdx < 4)
     mmio.[regIdx]
 
-let configureOutput ([<ByRef>] gpio: int array) (pin: int) : unit =
+let configureOutput (gpio: byref<int array>) (pin: int) : unit =
     require (0 <= pin && pin < 16)
     let cur = readReg gpio REG_MODER
     let shift = pin * 2
     let cleared = cur &&& (0xFFFFFFFF ^^^ (3 <<< shift))
     writeReg gpio REG_MODER (cleared ||| (1 <<< shift))
 
-let setPin ([<ByRef>] gpio: int array) (pin: int) : unit =
+let setPin (gpio: byref<int array>) (pin: int) : unit =
     require (0 <= pin && pin < 16)
     writeReg gpio REG_BSRR (1 <<< pin)
     let odr = readReg gpio REG_ODR
     writeReg gpio REG_ODR (odr ||| (1 <<< pin))
 
-let clearPin ([<ByRef>] gpio: int array) (pin: int) : unit =
+let clearPin (gpio: byref<int array>) (pin: int) : unit =
     require (0 <= pin && pin < 16)
     writeReg gpio REG_BSRR (1 <<< (pin + 16))
     let odr = readReg gpio REG_ODR
     writeReg gpio REG_ODR (odr &&& (0xFFFFFFFF ^^^ (1 <<< pin)))
 
-let togglePin ([<ByRef>] gpio: int array) (pin: int) : unit =
+let togglePin (gpio: byref<int array>) (pin: int) : unit =
     require (0 <= pin && pin < 16)
     let odr = readReg gpio REG_ODR
     writeReg gpio REG_ODR (odr ^^^ (1 <<< pin))

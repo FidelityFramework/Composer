@@ -34,15 +34,13 @@ type Expr =
     | Add of int * int
     | Neg of int
 
-[<GradeZero>]
-let evalExpr (e: Expr) : int =
+let gradeZero evalExpr (e: Expr) : int =
     match e with
     | Lit v -> v
     | Add (x, y) -> x + y
     | Neg v -> -v
 
-[<GradeZero>]
-let testShortCircuit (arr: int array) (idx: int) (d: int) : int =
+let gradeZero testShortCircuit (arr: int array) (idx: int) (d: int) : int =
     // Must short-circuit (NOT trap when idx >= arr.Length or d = 0!)
     let okIdx = idx >= 0 && idx < arr.Length && arr.[idx] > 10
     let okDiv = d <> 0 && (100 / d) > 5
@@ -50,8 +48,7 @@ let testShortCircuit (arr: int array) (idx: int) (d: int) : int =
     let pureBoth = (idx >= 0 && idx <= 10) || (d >= 1 && d <= 20)
     (if okIdx then 100 else 0) + (if okDiv then 10 else 0) + (if pureBoth then 1 else 0)
 
-[<GradeZero>]
-let testLoopsAndArith (n: int) : int =
+let gradeZero testLoopsAndArith (n: int) : int =
     let mutable s = 0
     for i = 1 to n do
         s <- s + (i * 4) / 2 + (i % 4)
@@ -66,8 +63,7 @@ let testLoopsAndArith (n: int) : int =
     let posR = 19 % 4
     p2.a + p2.b + negQ * 10 + negR + posQ * 10 + posR
 
-[<GradeZero>]
-let testOptions (x: int) : int =
+let gradeZero testOptions (x: int) : int =
     let o1 : option<int> = if x > 0 then Some (x * 3) else None
     let o2 : option<int> = None
     let v1 = match o1 with | Some k -> k | None -> -1
@@ -154,34 +150,29 @@ type Tok =
     | Pair of int * int
     | Eof
 
-[<GradeZero>]
-let evalTok (t: Tok) : int =
+let gradeZero evalTok (t: Tok) : int =
     match t with
     | Num n -> n * 3
     | Pair (a, b) -> a * 10 + b
     | _ -> -7
 
-[<GradeZero>]
-let evalOpt (o: option<int>) : int =
+let gradeZero evalOpt (o: option<int>) : int =
     match o with
     | Some v -> v + 5
     | None -> -2
 
-[<GradeZero>]
-let evalRes (r: Result<int, int>) : int =
+let gradeZero evalRes (r: Result<int, int>) : int =
     match r with
     | Ok v -> v * 4
     | Error e -> -e
 
-[<GradeZero>]
-let evalGuarded (n: int) : int =
+let gradeZero evalGuarded (n: int) : int =
     match n with
     | x when x > 20 -> x + 100
     | x when x > 0 -> x + 10
     | _ -> 0
 
-[<GradeZero>]
-let evalNotCmp (a: int) (b: int) : int =
+let gradeZero evalNotCmp (a: int) (b: int) : int =
     let c1 = if not (a = b) then 1 else 0
     let c2 = if not (a <> b) then 2 else 0
     let c3 = if not (a < b) then 4 else 0
@@ -260,8 +251,8 @@ let main (args: string array) : int =
         $cmpOps = @('<', '<=', '>', '>=', '=', '<>')
         $op1 = $cmpOps[(NextRand 6)]
         $op2 = $cmpOps[(NextRand 6)]
-        [void]$sb.AppendLine("[<GradeZero>]")
-        [void]$sb.AppendLine("let fuzz_$i (x: int) (y: int) : int =")
+        [void]$sb.AppendLine("")
+        [void]$sb.AppendLine("let gradeZero fuzz_$i (x: int) (y: int) : int =")
         [void]$sb.AppendLine("    let t1 = (x * $c + y) - ($a * 2)")
         [void]$sb.AppendLine("    let t2 = ((t1 &&& 255) ||| ($b &&& 31)) ^^^ ($i + 3)")
         [void]$sb.AppendLine("    let cond = (not (x $op1 y)) || (t1 $op2 t2)")
@@ -309,15 +300,13 @@ let main (args: string array) : int =
     $licmClef = @'
 module SelfAndLicmDiff
 
-[<GradeZero>]
-let evalSelf (x: int) : int =
+let gradeZero evalSelf (x: int) : int =
     let a = (x - x) + (x ^^^ x)
     let b = (x &&& x) + (x ||| x)
     let c = (if x = x then 1 else 0) + (if x <> x then 2 else 0) + (if x <= x then 4 else 0) + (if x < x then 8 else 0)
     a + b + c
 
-[<GradeZero>]
-let evalLicm (n: int) : int =
+let gradeZero evalLicm (n: int) : int =
     let buf = [| 3; 5; 7; 11; 13; 17; 19; 23 |]
     let mutable acc = 0
     for i = 0 to n do

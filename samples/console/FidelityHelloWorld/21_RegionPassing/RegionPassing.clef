@@ -1,12 +1,12 @@
 /// Sample 21: Region Passing — AccessLattice ReadWrite -> ReadOnly narrowing across functions.
 module RegionPassingSample
 
-let allocateAndFill ([<ByRef>] regionBuf: int array) (size: int) (value: int) : unit =
+let allocateAndFill (regionBuf: byref<int array>) (size: int) (value: int) : unit =
     require (size >= 0 && size <= 16)
     for i = 0 to size - 1 do
         regionBuf.[i] <- value
 
-let readRegionSum ([<ByRef(ReadOnly)>] regionBuf: int array) (size: int) : int =
+let readRegionSum (regionBuf: inref<int array>) (size: int) : int =
     require (size >= 0 && size <= 16)
     let mutable acc = 0
     for i = 0 to size - 1 do

@@ -5,7 +5,7 @@ module Vet
 [<Measure>] type N = kg m / s^2
 
 // Narrowing ReadWrite -> ReadOnly is permitted by the 2-bit AccessLattice.
-let readHead ([<ByRef(ReadOnly)>] ro: int array) : int = ro.[0]
+let readHead (ro: inref<int array>) : int = ro.[0]
 
 let coerce () =
     let buffer : int array = [| 0; 0; 0; 0 |]

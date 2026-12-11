@@ -4,7 +4,7 @@ module Vet
 [<Measure>] type kg
 [<Measure>] type N = kg m / s^2
 
-let r ([<ByRef>] reg: int array) = reg.[0]
+let r (reg: byref<int array>) = reg.[0]
 
 [<EntryPoint>]
 let main _ =

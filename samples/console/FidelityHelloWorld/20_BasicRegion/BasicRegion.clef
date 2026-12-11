@@ -3,7 +3,7 @@ module BasicRegionSample
 
 prove (for n in 1 .. 100 -> n - 1 >= 0 && n - 1 < 100)
 
-let fillRegion ([<ByRef>] buf: int array) (count: int) : int =
+let fillRegion (buf: byref<int array>) (count: int) : int =
     require (count >= 0 && count <= 100)
     let mutable sum = 0
     for i = 0 to count - 1 do

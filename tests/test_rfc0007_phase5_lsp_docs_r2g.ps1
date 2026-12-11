@@ -29,19 +29,17 @@ type AbiKind =
     | I32 = 1
     | I64 = 2
 
-[<Struct>] type ModId = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
-[<Struct>] type Arity = { Raw: int } invariant (0 <= Raw && Raw <= 255)
+type ModId : struct = { Raw: int } invariant (1 <= Raw && Raw <= 4095)
+type Arity : struct = { Raw: int } invariant (0 <= Raw && Raw <= 255)
 
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type FnMeta = {
+type FnMeta : struct(layout = BitPacked) = {
     AbiRet    : AbiKind
     Owner     : ModId
     IsGeneric : bool
     Arity     : Arity
 }
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type FnTable = {
+type FnTable : struct(alignment = CacheLine) = {
     NameHash : View<int>
     DeclNode : View<int>
     Flags    : View<int>
@@ -54,14 +52,12 @@ type FnTable = {
     View.disjoint Flags Meta && View.disjoint Flags BindPose && View.disjoint Meta BindPose
 )
 
-[<Struct>]
-type SharedTable = {
+type SharedTable : struct = {
     A : View<int>
     B : View<int>
 } invariant (B.Length = A.Length)
 
-[<Struct>]
-type Packet = {
+type Packet : struct = {
     Header  : View<int>
     Payload : View<int>
 }
@@ -205,7 +201,7 @@ try {
     $dos1Path = Join-Path $tmpDir "dos1.json"
     $dos2Path = Join-Path $tmpDir "dos2.json"
     $sample2File = Join-Path $tmpDir "LayoutDemo2.clef"
-    $sampleDoc2 = $sampleDoc -replace 'LayoutKind\.BitPacked', 'LayoutKind.Sequential'
+    $sampleDoc2 = $sampleDoc -replace 'layout = BitPacked', 'layout = Sequential'
     [System.IO.File]::WriteAllText($sample2File, $sampleDoc2, (New-Object System.Text.UTF8Encoding($false)))
     & $ClefExe compile $sampleFile --check-only --emit-dossier $dos1Path --no-cache 2>&1 | Out-Null
     & $ClefExe compile $sample2File --check-only --emit-dossier $dos2Path --no-cache 2>&1 | Out-Null

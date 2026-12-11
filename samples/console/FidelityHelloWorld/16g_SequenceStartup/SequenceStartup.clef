@@ -2,7 +2,7 @@
 module SequenceStartup
 open StartupFirst
 
-let runStages ([<ReadOnly>] deltas: int array) : int =
+let runStages (deltas: inref<int array>) : int =
     let mutable st = initialStage ()
     for i = 0 to deltas.Length - 1 do
         let d = deltas.[i]

@@ -108,27 +108,24 @@ function Test-NegDiag([string]$Name, [string]$Code, [string]$MustMatchRegex, [st
 
 Write-Host "=== Backlog Adversarial Red-Team Suite using $ClefExe ==="
 
-# RT01a: 3-level transitive [<CeExtends>] + direct override priority (+1 beats inherited)
+# RT01a: 3-level transitive ceExtends + direct override priority (+1 beats inherited)
 Test-NativeRun "RT01a_CeExtendsTransitiveAndOverride" @'
 module Rt01a
 
 type Acc = { mutable V: int }
 
-[<CeBuilder; CeFlatYield>]
-module GrandBase =
+module GrandBase : ceBuilder, ceFlatYield =
     [<CustomOperation("add")>]
     let Add (a: Acc) (x: int) : unit = a.V <- a.V + x
     [<CustomOperation("bump")>]
     let Bump (a: Acc) (x: int) : unit = a.V <- a.V + x
     let Run (a: Acc) : int = a.V
 
-[<CeBuilder; CeFlatYield; CeExtends(GrandBase)>]
-module MidBase =
+module MidBase : ceBuilder, ceFlatYield, ceExtends(GrandBase) =
     [<CustomOperation("mul")>]
     let Mul (a: Acc) (x: int) : unit = a.V <- a.V * x
 
-[<CeBuilder; CeFlatYield; CeExtends(MidBase)>]
-module Leaf =
+module Leaf : ceBuilder, ceFlatYield, ceExtends(MidBase) =
     let Init () : Acc = { V = 1 }
     [<CustomOperation("bump")>]
     let Bump (a: Acc) (x: int) : unit = a.V <- a.V + x * 10
@@ -147,26 +144,23 @@ let main (_: string array) : int =
     0
 '@ "40"
 
-# RT01b: Diamond [<CeExtends>] conflicting distinct ops MUST tie -> CCS8493
+# RT01b: Diamond ceExtends conflicting distinct ops MUST tie -> CCS8493
 Test-NegDiag "RT01b_CeExtendsDiamondAmbiguity" @'
 module Rt01b
 
 type Acc = { mutable V: int }
 
-[<CeBuilder; CeFlatYield>]
-module LeftB =
+module LeftB : ceBuilder, ceFlatYield =
     [<CustomOperation("poke")>]
     let Poke (a: Acc) (x: int) : unit = a.V <- a.V + x
     let Run (a: Acc) : int = a.V
 
-[<CeBuilder; CeFlatYield>]
-module RightB =
+module RightB : ceBuilder, ceFlatYield =
     [<CustomOperation("poke")>]
     let Poke (a: Acc) (x: int) : unit = a.V <- a.V + x * 2
     let Run (a: Acc) : int = a.V
 
-[<CeBuilder; CeFlatYield; CeExtends(LeftB, RightB)>]
-module ChildB =
+module ChildB : ceBuilder, ceFlatYield, ceExtends(LeftB, RightB) =
     let Init () : Acc = { V = 0 }
 
 let f () : int = ChildB { poke 5 }
@@ -184,8 +178,7 @@ let applyPart<'Tag, 'V when 'V : (int | string)> (acc: ElAcc<'Tag>) (v: 'V) : un
     | int -> acc.Acc <- acc.Acc + v
     | string -> acc.Acc <- acc.Acc + v.Length
 
-[<CeBuilder; CeFlatYield>]
-module btn =
+module btn : ceBuilder, ceFlatYield =
     let Init () : ElAcc<BtnTag> = { Acc = 0 }
     [<CustomOperation("addVal")>]
     let AddVal<'Tag, 'V when 'V : (int | string)> (acc: ElAcc<'Tag>) (v: 'V) : unit =
@@ -301,8 +294,7 @@ module Rt04
 
 type Report = { Code: int }
 
-[<CeBuilder>]
-module ResultCe =
+module ResultCe : ceBuilder =
     let Bind (m: Result<'A, string>) (f: 'A -> Result<'B, string>) : Result<'B, string> =
         match m with
         | Ok a -> f a
@@ -410,9 +402,9 @@ let badAttr<'T when 'T : (Tag1 | Tag2)> () : PosPart<'T> =
 Test-DualRun "RT08_LiteralNegSciAndEscStr" @'
 module Rt08
 
-let [<Literal>] NEG_PI = -3.14159
-let [<Literal>] EPS = 1e-3
-let [<Literal>] ESC = "a\"b"
+let literal NEG_PI = -3.14159
+let literal EPS = 1e-3
+let literal ESC = "a\"b"
 
 [<EntryPoint>]
 let main (_: string array) : int =

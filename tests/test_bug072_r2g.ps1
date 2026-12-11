@@ -1,5 +1,5 @@
 ﻿# Locked Red-to-Green + Adversarial Test Suite for BUG-072
-# (CeElaborator [<CeImplicitYield>] unqualified sibling / opened module function calls)
+# (CeElaborator ceImplicitYield unqualified sibling / opened module function calls)
 param(
     [string]$ClefExe = "$env:LOCALAPPDATA\Clef\bin\clef.exe",
     [switch]$Strict
@@ -60,7 +60,7 @@ function Run-CheckNoWarnAndParity {
 
 Write-Host "=== BUG-072 R2G Suite using $ClefExe ==="
 
-# 1. BUG072a: Exact repro — nested module sibling function called unqualified inside [<CeImplicitYield>] CE
+# 1. BUG072a: Exact repro — nested module sibling function called unqualified inside ceImplicitYield CE
 Assert-Test "BUG072a_NestedModSiblingImplicitYield" {
     $src = @'
 module TestBug072a
@@ -68,8 +68,7 @@ module TestBug072a
 type ViewNode = { Tag: int; Sum: int }
 type NavAcc = { Data: int array }
 
-[<CeFlatYield; CeImplicitYield>]
-module nav =
+module nav : ceFlatYield, ceImplicitYield =
     let Init () : NavAcc = { Data = Array.zeroCreate 2 }
     let YieldInto (acc: NavAcc) (child: ViewNode) : unit =
         acc.Data.[0] <- acc.Data.[0] + 1
@@ -96,7 +95,7 @@ let main (argv: string array) : int =
     Run-CheckNoWarnAndParity "bug072a" $src "3:60"
 }
 
-# 2. BUG072b: Opened module helper called unqualified inside [<CeImplicitYield>] CE (both top-level & nested module)
+# 2. BUG072b: Opened module helper called unqualified inside ceImplicitYield CE (both top-level & nested module)
 Assert-Test "BUG072b_OpenedModHelperImplicitYield" {
     $src = @'
 module TestBug072b
@@ -104,8 +103,7 @@ module TestBug072b
 type ViewNode = { Tag: int; Sum: int }
 type NavAcc = { Data: int array }
 
-[<CeFlatYield; CeImplicitYield>]
-module nav =
+module nav : ceFlatYield, ceImplicitYield =
     let Init () : NavAcc = { Data = Array.zeroCreate 2 }
     let YieldInto (acc: NavAcc) (child: ViewNode) : unit =
         acc.Data.[0] <- acc.Data.[0] + 1
@@ -140,8 +138,7 @@ module TestBug072c
 type ViewNode = { Tag: int; Sum: int }
 type NavAcc = { Data: int array }
 
-[<CeFlatYield; CeImplicitYield>]
-module nav =
+module nav : ceFlatYield, ceImplicitYield =
     let Init () : NavAcc = { Data = Array.zeroCreate 2 }
     let YieldInto (acc: NavAcc) (child: ViewNode) : unit =
         acc.Data.[0] <- acc.Data.[0] + 1
@@ -178,8 +175,7 @@ module TestBug072d
 type ViewNode = { Tag: int; Sum: int }
 type NavAcc = { Data: int array }
 
-[<CeFlatYield; CeImplicitYield>]
-module nav =
+module nav : ceFlatYield, ceImplicitYield =
     let Init () : NavAcc = { Data = Array.zeroCreate 2 }
     let YieldInto (acc: NavAcc) (child: ViewNode) : unit =
         acc.Data.[0] <- acc.Data.[0] + 1

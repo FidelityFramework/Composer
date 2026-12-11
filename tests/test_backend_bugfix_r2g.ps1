@@ -188,7 +188,7 @@ sources = ["bug060.clef"]
 module Bug061
 
 [<FidelityExtern("testlib", "c_set_clip", Ret = Uint8)>]
-val set_clip_buf ([<Abi(Sint64)>] ren: int) ([<ByRef(ReadOnly); Abi(Uint8)>] rectBuf: int array) : int
+val set_clip_buf ([<Abi(Sint64)>] ren: int) ([<Abi(Uint8)>] rectBuf: inref<int array>) : int
 
 [<FidelityExtern("testlib", "c_set_clip", Ret = Uint8)>]
 val set_clip_ptr ([<Abi(Sint64)>] ren: int) ([<Abi(Sint64)>] rectPtr: int) : int

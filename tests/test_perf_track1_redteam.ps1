@@ -256,7 +256,7 @@ let useReq (x: int) : int =
     function Make-SlabDoc([int]$k) {
         $sb = New-Object System.Text.StringBuilder
         [void]$sb.AppendLine("module RtSlab")
-        [void]$sb.AppendLine("let [<Literal>] BASE_LIM = 10")
+        [void]$sb.AppendLine("let literal BASE_LIM = 10")
         [void]$sb.AppendLine("let targetFn (a: int) : int =")
         [void]$sb.AppendLine("    require (a >= 10 && a <= 10000)")
         [void]$sb.AppendLine("    ensure fun r -> r >= 10")

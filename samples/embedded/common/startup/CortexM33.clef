@@ -4,13 +4,13 @@ module Embedded.Startup.CortexM33
 // Pure-NTU stack alignment proof: every 8-byte aligned stack word has low 3 bits zero.
 prove (for w in 0 .. 15 -> ((w * 8) &&& 7) = 0)
 
-let zeroRange ([<ByRef>] bss: int array) (count: int) : unit =
+let zeroRange (bss: byref<int array>) (count: int) : unit =
     require (count >= 0 && count <= 256)
     let lim = min count bss.Length
     for i = 0 to lim - 1 do
         bss.[i] <- 0
 
-let copySection ([<ByRef(ReadOnly)>] flashData: int array) ([<ByRef>] sramData: int array) (count: int) : unit =
+let copySection (flashData: inref<int array>) (sramData: byref<int array>) (count: int) : unit =
     require (count >= 0 && count <= 256)
     let lim = min count (min flashData.Length sramData.Length)
     for i = 0 to lim - 1 do

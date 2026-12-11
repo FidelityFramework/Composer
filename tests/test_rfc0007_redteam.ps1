@@ -68,8 +68,7 @@ Write-Host "=== RFC 0007 Adversarial Red-Team Suite ==="
 # RT01: BitPacked edge widths (0-bit singleton + 1-bit + 16-bit biased + 15-bit + 32-bit = 64 bits exact!)
 Assert-Native "RT01_BitPacked64ExactAndSingleton" @'
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type Edge64 = {
+type Edge64 : struct(layout = BitPacked) = {
     Zero : int
     Flag : int
     Signed16 : int
@@ -94,8 +93,7 @@ let main () : int =
 # RT02a: Negative-only biased range roundtrip
 Assert-Native "RT02a_BitPackedNegOnlyBiasRoundtrip" @'
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type NegBias = {
+type NegBias : struct(layout = BitPacked) = {
     Temp : int
     Delta : int
 } invariant (-1000 <= Temp && Temp <= -500 && -5 <= Delta && Delta <= 5)
@@ -112,8 +110,7 @@ let main () : int =
 # RT02b: Negative-only biased range is NOT ZeroInhabited (CCS8530)
 Assert-NegDiag "RT02b_Neg_BitPackedNegOnlyZeroCreate" @'
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type NegBias = {
+type NegBias : struct(layout = BitPacked) = {
     Temp : int
 } invariant (-1000 <= Temp && Temp <= -500)
 
@@ -124,8 +121,7 @@ let bad () : NegBias array =
 # RT02c: Crossing-zero biased range (`lo = -5 <> 0`) MUST NOT be ZeroInhabited (raw zero-bits decode to -5, not 0 — zero_inhabited_sound!)
 Assert-NegDiag "RT02c_Neg_BitPackedNegBiasCrossingZeroRejected" @'
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type CrossZero = {
+type CrossZero : struct(layout = BitPacked) = {
     Delta : int
     Off : int
 } invariant (-5 <= Delta && Delta <= 5 && -10 <= Off && Off <= 10)
@@ -137,8 +133,7 @@ let bad () : CrossZero array =
 # RT02d: Crossing-zero biased range uses Array.create / Arena.allocFill to initialize logical zero (0:0)
 Assert-Native "RT02d_BitPackedCrossingZeroAllocFill" @'
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type CrossZero = {
+type CrossZero : struct(layout = BitPacked) = {
     Delta : int
     Off : int
 } invariant (-5 <= Delta && Delta <= 5 && -10 <= Off && Off <= 10)
@@ -156,8 +151,7 @@ let main () : int =
 # RT03: BitPacked struct across FidelityExtern C FFI boundary rejected
 Assert-NegDiag "RT03_Neg_BitPackedFfiRejected" @'
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type PackedHdr = {
+type PackedHdr : struct(layout = BitPacked) = {
     Tag : int
 } invariant (0 <= Tag && Tag <= 7)
 
@@ -172,12 +166,9 @@ type NonZeroTag =
     | One = 1
     | Two = 2
 
-[<Struct>]
-type Inner = { Tag: NonZeroTag; X: int }
-[<Struct>]
-type Mid = { In: Inner; Y: int }
-[<Struct>]
-type Outer = { M: Mid; Z: int }
+type Inner : struct = { Tag: NonZeroTag; X: int }
+type Mid : struct = { In: Inner; Y: int }
+type Outer : struct = { M: Mid; Z: int }
 
 let bad () : Outer array =
     Array.zeroCreate 4
@@ -190,10 +181,8 @@ type NonZeroTag =
     | One = 1
     | Two = 2
 
-[<Struct>]
-type Inner = { Tag: NonZeroTag; X: int }
-[<Struct>]
-type Mid = { In: Inner; Y: int }
+type Inner : struct = { Tag: NonZeroTag; X: int }
+type Mid : struct = { In: Inner; Y: int }
 
 [<EntryPoint>]
 let main () : int =
@@ -208,8 +197,7 @@ let main () : int =
 # RT05: Record-return Arena.alloc postcondition propagation (both let-bound and direct record literal, Cardinal Sin #9!)
 Assert-Native "RT05_RecordReturnArenaAllocPostcondition" @'
 module M
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type PairSoA = {
+type PairSoA : struct(alignment = CacheLine) = {
     A : View<int>
     B : View<int>
 } invariant (B.Length = A.Length && View.disjoint A B)
@@ -243,8 +231,7 @@ let main () : int =
 # RT06: Cardinal Sin #9 equivalent permutations (commutativity of +, reversed comparisons, View.disjoint symmetry, elif vs nested if)
 Assert-Native "RT06_CardinalSin9Permutations" @'
 module M
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type SymmSoA = {
+type SymmSoA : struct(alignment = CacheLine) = {
     X : View<int>
     Y : View<int>
 } invariant (X.Length = Y.Length && View.disjoint Y X)
@@ -282,8 +269,7 @@ let main () : int =
 # RT07: Arena.reset invalidates prior disjointness provenance!
 Assert-NegDiag "RT07_Neg_ArenaResetInvalidatesDisjoint" @'
 module M
-[<Struct>]
-type TwoV = {
+type TwoV : struct = {
     A : View<int>
     B : View<int>
 } invariant (B.Length = A.Length && View.disjoint A B)
@@ -299,8 +285,7 @@ let unsoundReset () : TwoV =
 # RT08a: Adjacent inclusive slices touching at index 10 MUST NOT prove disjoint
 Assert-NegDiag "RT08a_Neg_BoundaryTouchSliceOverlap" @'
 module M
-[<Struct>]
-type DisjPair = {
+type DisjPair : struct = {
     A : View<int>
     B : View<int>
 } invariant (B.Length = A.Length && View.disjoint A B)
@@ -315,8 +300,7 @@ let badTouch (buf: int array) : DisjPair =
 # RT08b: Adjacent inclusive slices [0..9] and [10..19] ARE disjoint
 Assert-CheckOk "RT08b_AdjacentNonOverlappingSlicesDisjoint" @'
 module M
-[<Struct>]
-type DisjPair = {
+type DisjPair : struct = {
     A : View<int>
     B : View<int>
 } invariant (B.Length = A.Length && View.disjoint A B)
@@ -359,8 +343,7 @@ let main () : int =
 # RT10: Negative BitPacked mutable field rejected
 Assert-NegDiag "RT10_Neg_BitPackedMutableFieldRejected" @'
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type BadMut = {
+type BadMut : struct(layout = BitPacked) = {
     mutable Tag : int
 } invariant (0 <= Tag && Tag <= 7)
 '@ "CCS8489|CCS8533"
@@ -368,8 +351,7 @@ type BadMut = {
 # RT11: Simd.matchEq4 and Simd.findEq4 directly on View<int> columns at native runtime
 Assert-Native "RT11_SimdOnTier2ViewColumns" @'
 module M
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type KeyValSoA = {
+type KeyValSoA : struct(alignment = CacheLine) = {
     Keys : View<int>
     Vals : View<int>
 } invariant (Vals.Length = Keys.Length && View.disjoint Keys Vals)
@@ -393,14 +375,12 @@ let main () : int =
 # RT12: BitPacked struct nested inside regular struct + array + Arena.allocFill
 Assert-Native "RT12_BitPackedNestedInStructAndArena" @'
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type SmallHdr = {
+type SmallHdr : struct(layout = BitPacked) = {
     Kind : int
     Bias : int
 } invariant (0 <= Kind && Kind <= 15 && -8 <= Bias && Bias <= 7)
 
-[<Struct>]
-type Entry = {
+type Entry : struct = {
     Hdr : SmallHdr
     Payload : int
 }
@@ -418,8 +398,7 @@ let main () : int =
 # RT13: BitPacked contradictory / uninhabited range (10 <= X && X <= 5) MUST be rejected!
 Assert-NegDiag "RT13_Neg_BitPackedEmptyRangeRejected" @'
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type EmptyRng = {
+type EmptyRng : struct(layout = BitPacked) = {
     X : int
 } invariant (10 <= X && X <= 5)
 '@ "CCS8531|CCS8532|CCS8533|CCS8482"
@@ -427,8 +406,7 @@ type EmptyRng = {
 # RT14: ZeroInhabited rejects struct with positive-only invariant (X > 0)
 Assert-NegDiag "RT14_Neg_ZeroInhabitedPositiveInvariant" @'
 module M
-[<Struct>]
-type Pos = {
+type Pos : struct = {
     X : int
 } invariant (X > 0)
 
@@ -439,14 +417,12 @@ let bad () : Pos array =
 # RT15: Nested BitPacked inside BitPacked (roundtrip + copy-update)
 Assert-Native "RT15_NestedBitPackedInsideBitPacked" @'
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type InnerBP = {
+type InnerBP : struct(layout = BitPacked) = {
     A : int
     B : int
 } invariant (0 <= A && A <= 7 && -4 <= B && B <= 3)
 
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type OuterBP = {
+type OuterBP : struct(layout = BitPacked) = {
     Tag : int
     Inner : InnerBP
 } invariant (0 <= Tag && Tag <= 3)
@@ -462,15 +438,13 @@ let main () : int =
 # RT16: Rule 4 projection inheritance of View.disjoint from Tier-2 SoA into a new Tier-2 SoA
 Assert-Native "RT16_Tier2ProjectionDisjointInheritance" @'
 module M
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type TripleSoA = {
+type TripleSoA : struct(alignment = CacheLine) = {
     A : View<int>
     B : View<int>
     C : View<int>
 } invariant (B.Length = A.Length && C.Length = A.Length && View.disjoint A B && View.disjoint A C && View.disjoint B C)
 
-[<Struct; StructLayout(Alignment = AlignmentKind.CacheLine)>]
-type PairSoA = {
+type PairSoA : struct(alignment = CacheLine) = {
     X : View<int>
     Y : View<int>
 } invariant (Y.Length = X.Length && View.disjoint X Y)
@@ -492,8 +466,7 @@ let main () : int =
 # RT17: Arena.alloc rejects biased BitPacked (CCS8530), Arena.allocInit succeeds and runs natively
 Assert-NegDiag "RT17a_Neg_ArenaAllocBiasedBitPacked" @'
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type OffsetBP = {
+type OffsetBP : struct(layout = BitPacked) = {
     V : int
 } invariant (-3 <= V && V <= 4)
 
@@ -504,8 +477,7 @@ let bad () : View<OffsetBP> =
 
 Assert-Native "RT17b_ArenaAllocInitBiasedBitPacked" @'
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type OffsetBP = {
+type OffsetBP : struct(layout = BitPacked) = {
     V : int
 } invariant (-3 <= V && V <= 4)
 
@@ -520,13 +492,11 @@ let main () : int =
 # RT18: Transitive ZeroInhabited rejects OuterBP containing biased InnerBP
 Assert-NegDiag "RT18_Neg_NestedBiasedBitPackedZeroCreate" @'
 module M
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type InnerBP = {
+type InnerBP : struct(layout = BitPacked) = {
     B : int
 } invariant (-4 <= B && B <= 3)
 
-[<Struct; StructLayout(LayoutKind.BitPacked)>]
-type OuterBP = {
+type OuterBP : struct(layout = BitPacked) = {
     Tag : int
     Inner : InnerBP
 } invariant (0 <= Tag && Tag <= 3)
@@ -538,8 +508,7 @@ let bad () : OuterBP array =
 # RT19: Settled SoA length-mismatch constructor MUST NOT circularly prove B.Length = A.Length
 Assert-NegDiag "RT19_Neg_SoaLengthMismatchRejected" @'
 module M
-[<Struct>]
-type LenPair = {
+type LenPair : struct = {
     A : View<int>
     B : View<int>
 } invariant (B.Length = A.Length && View.disjoint A B)

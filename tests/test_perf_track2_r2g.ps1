@@ -31,13 +31,13 @@ try {
     # T2-01: Structural & Memory Footprint Targets (ContractChecker + ProofKernel)
     # ------------------------------------------------------------------
     Write-Host "`n[T2-01] CcPoolStore LIFO slab <= 1M ints & FeVarSoA 6-col packing"
-    $ccSrc = (Get-ChildItem "C:\wk\ClefWorkspace\clef\src\Clef.Compiler.Service\Verification\Contracts\*.clef" | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n"
-    $pkSrc = (Get-ChildItem "C:\wk\ClefWorkspace\clef\src\Clef.Compiler.Service\Verification\ProofKernel\*.clef" | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n"
-    $poolLenMatch = [regex]::Match($ccSrc, 'let \[<Literal>\] CC_POOL_LEN\s*=\s*(\d+)')
+    $ccSrc = (Get-ChildItem (Join-Path $PSScriptRoot '..\..\clef\src\Clef.Compiler.Service\Verification\Contracts\*.clef') | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n"
+    $pkSrc = (Get-ChildItem (Join-Path $PSScriptRoot '..\..\clef\src\Clef.Compiler.Service\Verification\ProofKernel\*.clef') | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName) }) -join "`n"
+    $poolLenMatch = [regex]::Match($ccSrc, 'let literal CC_POOL_LEN\s*=\s*(\d+)')
     $poolLen = if ($poolLenMatch.Success) { [int]$poolLenMatch.Groups[1].Value } else { 99999999 }
     Assert-True ($poolLen -le 1048576) "T2-01a: CC_POOL_LEN <= 1,048,576 ints (<=8 MB) via compact LIFO slab (actual=$poolLen)"
     Assert-True ($ccSrc.Contains("SlabTop") -and $ccSrc.Contains("SlabBase") -and $ccSrc.Contains("FrameOff")) "T2-01b: CcPoolRegion defines compact LIFO slab slots (SlabTop, FrameOff, SlabBase)"
-    $feStrideMatch = [regex]::Match($pkSrc, 'let \[<Literal>\] FE_STRIDE\s*=\s*(\d+)')
+    $feStrideMatch = [regex]::Match($pkSrc, 'let literal FE_STRIDE\s*=\s*(\d+)')
     $feStride = if ($feStrideMatch.Success) { [int]$feStrideMatch.Groups[1].Value } else { 99 }
     Assert-True ($feStride -eq 6) "T2-01c: FE_STRIDE packed from 8 to 6 columns (actual=$feStride)"
     Assert-True ($pkSrc.Contains("fe_flags_pack_roundtrip") -and $pkSrc.Contains("Flags  : View<int>")) "T2-01d: FeVarSoA packs HasLo/HasHi/Neq0 into Flags with static roundtrip proof"
