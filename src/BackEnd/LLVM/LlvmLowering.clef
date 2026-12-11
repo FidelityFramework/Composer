@@ -434,6 +434,7 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
         let sWPeekPipe = String.concat2 dPre "i32 @PeekNamedPipe(i64, i64, i32, i64, i64, i64)"
         let sWCreateDir = String.concat2 dPre "i32 @CreateDirectoryA(i64, i64)"
         let sWGetTick = String.concat2 dPre "i64 @GetTickCount64()"
+        let sWSleep = String.concat2 dPre "void @Sleep(i32)"
         let mutable i = 0
         while i < n do
             let ls = i
@@ -497,6 +498,8 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
                     bufEmitStr patched ppos "define i32 @CreateDirectoryA(i64 %a, i64 %b) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWGetTick then
                     bufEmitStr patched ppos "define i64 @GetTickCount64() {\n  ret i64 0\n}\n"
+                elif not is32 && bytesEqLit raw ls lineLen sWSleep then
+                    bufEmitStr patched ppos "define void @Sleep(i32 %ms) {\n  ret void\n}\n"
                 elif is32 && bytesEqLit raw ls lineLen sMalloc32 then
                     emitBumpMalloc32Stub patched ppos
                 elif is32 && bytesEqLit raw ls lineLen sFree then
@@ -551,6 +554,8 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
         let sExit = String.concat2 dPre "void @_exit(i32)"
         let sChmod = String.concat2 dPre "i32 @chmod(i64, i32)"
         let sAccess = String.concat2 dPre "i32 @access(i64, i32)"
+        let sPoll = String.concat2 dPre "i32 @poll(i64, i64, i32)"
+        let sClockGettime = String.concat2 dPre "i32 @clock_gettime(i32, i64)"
         // Pass 1: inspect whether Win32 console/stdio decls already exist and check @main signature
         let mutable hasGetStdHandle = false
         let mutable hasSetConsoleOutputCP = false
@@ -687,6 +692,10 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
                     bufEmitStr patched ppos "declare i32 @_chmod(ptr, i32)\ndefine i32 @chmod(i64 %p, i32 %m) {\n  %ptr = inttoptr i64 %p to ptr\n  %r = call i32 @_chmod(ptr %ptr, i32 %m)\n  ret i32 %r\n}\n"
                 elif bytesEqLit raw ls lineLen sAccess then
                     bufEmitStr patched ppos "declare i32 @_access(ptr, i32)\ndefine i32 @access(i64 %p, i32 %m) {\n  %ptr = inttoptr i64 %p to ptr\n  %r = call i32 @_access(ptr %ptr, i32 %m)\n  ret i32 %r\n}\n"
+                elif bytesEqLit raw ls lineLen sPoll then
+                    bufEmitStr patched ppos "define i32 @poll(i64 %fds, i64 %nfds, i32 %t) {\n  ret i32 0\n}\n"
+                elif bytesEqLit raw ls lineLen sClockGettime then
+                    bufEmitStr patched ppos "define i32 @clock_gettime(i32 %clk, i64 %ts) {\n  ret i32 -1\n}\n"
                 else
                     bufEmitSlice patched ppos raw ls lineLen
                     bufEmitOctet patched ppos 10

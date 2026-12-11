@@ -68,6 +68,12 @@ val c_access ([<NullTerminated>] path: string) ([<Abi(Sint32)>] mode: int) : int
 [<FidelityExtern("c", "clock", Ret = Sint64)>]
 val c_clock () : int
 
+[<FidelityExtern("c", "poll", Ret = Sint32)>]
+val c_poll ([<Abi(Uint8)>] fds: byref<int array>) ([<Abi(Uint64)>] nfds: int) ([<Abi(Sint32)>] timeoutMs: int) : int
+
+[<FidelityExtern("c", "clock_gettime", Ret = Sint32)>]
+val c_clock_gettime ([<Abi(Sint32)>] clkId: int) ([<Abi(Uint8)>] tp: outref<int array>) : int
+
 type PosixOpenFlag =
     | RdOnly = 0
     | WrOnlyCreatTrunc = 577
@@ -131,19 +137,62 @@ val w_peek_named_pipe ([<Abi(Uint64)>] hNamedPipe: int) ([<Abi(Uint64)>] lpBuffe
 [<FidelityExtern("kernel32", "GetTickCount64", Ret = Sint64)>]
 val w_get_tick_count64 () : int
 
+[<FidelityExtern("kernel32", "Sleep", Ret = Void)>]
+val w_sleep ([<Abi(Uint32)>] ms: int) : unit
+
 let nowMs () : int =
     let t = w_get_tick_count64 ()
-    if t > 0 then t else c_clock () / 1000
+    if t > 0 then t
+    else
+        let ts : int array = Array.zeroCreate 16
+        let rc = c_clock_gettime 1 ts
+        if rc = 0 then
+            let sLo = (ts.[0] &&& 255) ||| ((ts.[1] &&& 255) <<< 8) ||| ((ts.[2] &&& 255) <<< 16) ||| ((ts.[3] &&& 255) <<< 24)
+            let sHi = (ts.[4] &&& 255) ||| ((ts.[5] &&& 255) <<< 8) ||| ((ts.[6] &&& 255) <<< 16) ||| ((ts.[7] &&& 255) <<< 24)
+            let sec = sLo ||| (sHi <<< 32)
+            let nLo = (ts.[8] &&& 255) ||| ((ts.[9] &&& 255) <<< 8) ||| ((ts.[10] &&& 255) <<< 16) ||| ((ts.[11] &&& 255) <<< 24)
+            let nHi = (ts.[12] &&& 255) ||| ((ts.[13] &&& 255) <<< 8) ||| ((ts.[14] &&& 255) <<< 16) ||| ((ts.[15] &&& 255) <<< 24)
+            let nsec = nLo ||| (nHi <<< 32)
+            sec * 1000 + nsec / 1000000
+        else
+            c_clock () / 1000
 
-/// Non-blocking check whether stdin pipe already has queued bytes (enables cooperative LSP didChange coalescing).
+/// Cross-platform non-blocking check whether stdin pipe already has queued bytes (Windows PeekNamedPipe, POSIX poll).
 let stdinHasPendingBytes () : bool =
     let hIn = w_get_std_handle (-10)
-    if hIn = 0 || hIn = -1 then false
-    else
+    if hIn <> 0 && hIn <> -1 then
         let avail : int array = Array.zeroCreate 8
         let ok = w_peek_named_pipe hIn 0 0 0 avail 0
         if ok = 0 then false
         else (avail.[0] ||| avail.[1] ||| avail.[2] ||| avail.[3]) <> 0
+    else
+        let pfd : int array = Array.zeroCreate 8
+        pfd.[4] <- 1
+        c_poll pfd 1 0 > 0
+
+/// Cross-platform wait up to `timeoutMs` for stdin bytes to arrive (returns `true` if bytes/EOF ready, `false` on timeout).
+let stdinWaitBytes (timeoutMs: int) : bool =
+    if stdinHasPendingBytes () then true
+    elif timeoutMs <= 0 then false
+    else
+        let hIn = w_get_std_handle (-10)
+        if hIn <> 0 && hIn <> -1 then
+            let deadline = nowMs () + timeoutMs
+            let mutable ready = false
+            let mutable keep = true
+            while keep && not ready do
+                let rem = deadline - nowMs ()
+                if rem <= 0 then
+                    keep <- false
+                else
+                    let step = if rem < 5 then rem else 5
+                    w_sleep step
+                    if stdinHasPendingBytes () then ready <- true
+            ready
+        else
+            let pfd : int array = Array.zeroCreate 8
+            pfd.[4] <- 1
+            c_poll pfd 1 timeoutMs > 0
 
 // Direct LLVM-C object emission runtime hook (`spec/backend-lowering-architecture.md` §2.0: LLVMCodeGenLevelNone, zero opt, zero LTO)
 [<FidelityExtern("clef_rt", "__clef_llvm_emit_obj", Ret = Sint32)>]
