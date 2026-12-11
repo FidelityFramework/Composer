@@ -3876,6 +3876,12 @@ let emitJsirStdlibShims (st: int array) (out: int array) : unit =
     bps.[0] <- bp0; bps.[1] <- bp1; bps.[2] <- bp2; bps.[3] <- bp3; bps.[4] <- bp4
     emitJsirExprsEnd bps 5 st out
     emitStr out st "  }, {\n  \"jshir.block_statement\"() ({\n"
+    emitJsirVarDeclInit "const" "sv" (emitJsirCall1 "__clef_view_of" (emitJsirIdent "s" st out) st out) st out
+    emitJsirVarDeclInit "const" "dv" (emitJsirCall1 "__clef_view_of" (emitJsirIdent "d" st out) st out) st out
+    emitJsirVarDeclInit "const" "sb" (emitJsirMember (emitJsirIdent "sv" st out) "b" st out) st out
+    emitJsirVarDeclInit "const" "db" (emitJsirMember (emitJsirIdent "dv" st out) "b" st out) st out
+    emitJsirVarDeclInit "const" "sBase" (emitJsirBin "+" (emitJsirMember (emitJsirIdent "sv" st out) "o" st out) (emitJsirIdent "so" st out) st out) st out
+    emitJsirVarDeclInit "const" "dBase" (emitJsirBin "+" (emitJsirMember (emitJsirIdent "dv" st out) "o" st out) (emitJsirIdent "doff" st out) st out) st out
     emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"let\"}> ({\n"
     let biRef = emitJsirIdentRef "i" st out
     let biZ = emitJsirNumLit 0 st out
@@ -3895,8 +3901,8 @@ let emitJsirStdlibShims (st: int array) (out: int array) : unit =
     emitStr out st "  \"jsir.expr_region_end\"("
     emitSsa out st bCond
     emitStr out st ") : (!jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
-    let bdR = emitJsirIdent "d" st out
-    let bdoR = emitJsirIdent "doff" st out
+    let bdR = emitJsirIdent "db" st out
+    let bdoR = emitJsirIdent "dBase" st out
     let bi1 = emitJsirIdent "i" st out
     let bDstIdx = emitJsirBin "+" bdoR bi1 st out
     let bLhs = emitJsirSsaDef st out
@@ -3905,8 +3911,8 @@ let emitJsirStdlibShims (st: int array) (out: int array) : unit =
     emitStr out st ", "
     emitSsa out st bDstIdx
     emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
-    let bsR = emitJsirIdent "s" st out
-    let bsoR = emitJsirIdent "so" st out
+    let bsR = emitJsirIdent "sb" st out
+    let bsoR = emitJsirIdent "sBase" st out
     let bi2 = emitJsirIdent "i" st out
     let bSrcIdx = emitJsirBin "+" bsoR bi2 st out
     let bRhs = emitJsirMemberIdx bsR bSrcIdx st out
