@@ -1426,7 +1426,8 @@ let good (tok: ReplyToken<int>) =
     f
 '@
 
-    RunNegativeCode 'R4X_03_FrameResumedAndEscaped_CCS8369' 'CCS8369' @'
+    # A spent frame that escapes is a second resumable claim (VC-ONE) as well as a second reply (linearity).
+    RunNegativeCodes 'R4X_03_FrameResumedAndEscaped_CCS8365_CCS8369' @('CCS8365', 'CCS8369') @'
 module R4X03
 open Clef.Core.Actors
 
@@ -1908,6 +1909,493 @@ let good (m: Msg) =
     match m with
     | Ask t -> ReplyToken.reply t 1
     | Ping _ -> ()
+'@
+
+    # R6: Round-6 structural fixes (frame escapes, composite / wildcard token drops, structural argument counting,
+    # branch-aware foreign closures, stale incarnations on guards / fields / loop back-edges, resolved local closures,
+    # transitive actor-plane helpers in cloned frames)
+    RunPositiveCheck 'R6_P04_LocalClosureTupleLitTokenHandoff_Clean' @'
+module R6P04
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) =
+    let f (p: int * ReplyToken<int>) =
+        let (_, t) = p
+        ReplyToken.reply t 1
+    f (1, tok)
+'@
+
+    RunPositiveCheck 'R6_P04d_RecordLitTokenHandoff_Clean' @'
+module R6P04d
+open Clef.Core.Actors
+
+type TB = { Tok : ReplyToken<int>; X : int }
+
+let consume (b: TB) = ReplyToken.reply b.Tok b.X
+
+let good (tok: ReplyToken<int>) =
+    consume { Tok = tok; X = 1 }
+'@
+
+    RunPositiveCheck 'R6_P04e_TupleLitTokenHandoff_Clean' @'
+module R6P04e
+open Clef.Core.Actors
+
+let consume (p: int * ReplyToken<int>) =
+    let (x, t) = p
+    ReplyToken.reply t x
+
+let good (tok: ReplyToken<int>) =
+    consume (1, tok)
+'@
+
+    RunPositiveCheck 'R6_P04f_SomeTokenHandoff_Clean' @'
+module R6P04f
+open Clef.Core.Actors
+
+let consume (o: ReplyToken<int> option) =
+    match o with
+    | Some t -> ReplyToken.reply t 1
+    | None -> ()
+
+let good (tok: ReplyToken<int>) =
+    consume (Some tok)
+'@
+
+    RunNegativeCode 'R6_P04g_TupleLitSameTokenTwice_CCS8369' 'CCS8369' @'
+module R6P04g
+open Clef.Core.Actors
+
+let consumePair (p: ReplyToken<int> * ReplyToken<int>) =
+    let (a, b) = p
+    ReplyToken.reply a 1
+    ReplyToken.reply b 2
+
+let bad (tok: ReplyToken<int>) =
+    consumePair (tok, tok)
+'@
+
+    RunPositiveCheck 'R6_P05c_AliasedLocalClosureTokenHandoff_Clean' @'
+module R6P05c
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) =
+    let f (t: ReplyToken<int>) = ReplyToken.reply t 1
+    let g = f
+    g tok
+'@
+
+    RunNegativeCode 'R6_P10_ResumedThenPassedFrame_CCS8365' 'CCS8365' @'
+module R6P10
+open Clef.Core.Actors
+
+let sink (f: unit -> unit) = ()
+
+let bad () =
+    let f = DCont.frame 1 (fun () -> ())
+    DCont.resume f ()
+    sink f
+'@
+
+    RunNegativeCodes 'R6_P10b_TokenFramePassedTwice_CCS8365_CCS8369' @('CCS8365', 'CCS8369') @'
+module R6P10b
+open Clef.Core.Actors
+
+let sink (f: unit -> unit) = ()
+
+let bad (tok: ReplyToken<int>) =
+    let f = DCont.frame 1 (fun () -> ReplyToken.reply tok 1)
+    sink f
+    sink f
+'@
+
+    RunNegativeCode 'R6_P10c_FrameInRecordLitTwice_CCS8365' 'CCS8365' @'
+module R6P10c
+open Clef.Core.Actors
+
+type FB2 = { A : unit -> unit; B : unit -> unit }
+
+let bad () : FB2 =
+    let f = DCont.frame 1 (fun () -> ())
+    { A = f; B = f }
+'@
+
+    RunNegativeCode 'R6_P11_FrameInTupleLitTwice_CCS8365' 'CCS8365' @'
+module R6P11
+open Clef.Core.Actors
+
+let bad () =
+    let f = DCont.frame 1 (fun () -> ())
+    (f, f)
+'@
+
+    RunNegativeCode 'R6_P12_ResumedFrameReturnedInTuple_CCS8365' 'CCS8365' @'
+module R6P12
+open Clef.Core.Actors
+
+let bad () =
+    let f = DCont.frame 1 (fun () -> 1)
+    let v = DCont.resume f ()
+    (f, v)
+'@
+
+    RunNegativeCode 'R6_P13_FramePassedTwice_CCS8365' 'CCS8365' @'
+module R6P13
+open Clef.Core.Actors
+
+let sink (f: unit -> unit) = ()
+
+let bad () =
+    let f = DCont.frame 1 (fun () -> ())
+    sink f
+    sink f
+'@
+
+    RunNegativeCode 'R6_P27b_CloneFrameCallsActorPlaneHelper_CCS8366' 'CCS8366' @'
+module R6P27b
+open Clef.Core.Actors
+
+let helper (x: int) : int =
+    let _me : ActorRef<int> = Actor.self ()
+    x + 1
+
+let bad () =
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (helper i))
+    DCont.cloneFrame f
+'@
+
+    RunPositiveCheck 'R6_P31b_CloneFrameRecordTupleLambda_Clean' @'
+module R6P31b
+open Clef.Core.Actors
+
+type GB = { P : ((int -> int) -> int) * int }
+
+let good () =
+    let b = { P = ((fun (k: int -> int) -> k 1), 2) }
+    let f = DCont.frame 1 (fun i ->
+        let (g, n) = b.P
+        DCont.suspend 1 (g (fun y -> y + i) + n))
+    DCont.cloneFrame f
+'@
+
+    RunPositiveCheck 'R6_P31c_CloneFrameNestedRecordLambda_Clean' @'
+module R6P31c
+open Clef.Core.Actors
+
+type GB = { G : (int -> int) -> int }
+type Outer = { In : GB; N : int }
+
+let good () =
+    let o = { In = { G = fun (k: int -> int) -> k 1 }; N = 2 }
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (o.In.G (fun y -> y + i) + o.N))
+    DCont.cloneFrame f
+'@
+
+    RunPositiveCheck 'R6_P33_TellCopyUpdateOverridesHandleClosure_Clean' @'
+module R6P33
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+type FR = { F : unit -> int; N : int }
+
+let good (r: ActorRef<FR>) (h: CHandle) : Result<unit, RpcFault> =
+    let r1 = { F = (fun () -> h.Ptr); N = 1 }
+    Actor.tell r { r1 with F = (fun () -> 0) }
+'@
+
+    RunNegativeCode 'R6_P35_TellIfBoundHandleClosure_CCS8371' 'CCS8371' @'
+module R6P35
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+
+let bad (r: ActorRef<unit -> int>) (h: CHandle) (c: bool) : Result<unit, RpcFault> =
+    let g = if c then (fun () -> h.Ptr) else (fun () -> 0)
+    Actor.tell r g
+'@
+
+    RunNegativeCode 'R6_P35b_TellInlineIfHandleClosure_CCS8371' 'CCS8371' @'
+module R6P35b
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+
+let bad (r: ActorRef<unit -> int>) (h: CHandle) (c: bool) : Result<unit, RpcFault> =
+    Actor.tell r (if c then (fun () -> 0) else (fun () -> h.Ptr))
+'@
+
+    RunNegativeCode 'R6_P36_TellMatchBoundHandleClosure_CCS8371' 'CCS8371' @'
+module R6P36
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+
+let bad (r: ActorRef<unit -> int>) (h: CHandle) (x: int) : Result<unit, RpcFault> =
+    let g =
+        match x with
+        | 0 -> (fun () -> 0)
+        | _ -> (fun () -> h.Ptr)
+    Actor.tell r g
+'@
+
+    RunNegativeCode 'R6_P37_TellBlockBoundHandleClosure_CCS8371' 'CCS8371' @'
+module R6P37
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+
+let bad (r: ActorRef<unit -> int>) (h: CHandle) : Result<unit, RpcFault> =
+    let g =
+        let k = 1
+        fun () -> h.Ptr + k
+    Actor.tell r g
+'@
+
+    RunNegativeCode 'R6_P41_RetireInEarlierArmGuard_CCS8374' 'CCS8374' @'
+module R6P41
+open Clef.Core.Actors
+
+let bad (tok: IncarnationToken) (x: int) : Result<unit, RpcFault> =
+    match x with
+    | 0 when (Prospero.retireToken tok; false) -> Ok ()
+    | _ -> Actor.sendWithToken tok 1
+'@
+
+    RunNegativeCode 'R6_P41b_RetireInEarlierArmGuardLetIn_CCS8374' 'CCS8374' @'
+module R6P41b
+open Clef.Core.Actors
+
+let retireFalse (t: IncarnationToken) : bool =
+    Prospero.retireToken t
+    false
+
+let bad (tok: IncarnationToken) (x: int) : Result<unit, RpcFault> =
+    match x with
+    | 0 when (let _ = Prospero.retireToken tok in false) -> Ok ()
+    | 1 -> Ok ()
+    | _ -> Actor.sendWithToken tok 1
+'@
+
+    RunNegativeCode 'R6_P44_RecordParamFieldRetireThenSend_CCS8374' 'CCS8374' @'
+module R6P44
+open Clef.Core.Actors
+
+type TokRec = { T : IncarnationToken }
+
+let bad (b: TokRec) =
+    Prospero.retireToken b.T
+    Actor.sendWithToken b.T 1
+'@
+
+    RunNegativeCode 'R6_P44b_RecordParamAliasFieldRetireThenSend_CCS8374' 'CCS8374' @'
+module R6P44b
+open Clef.Core.Actors
+
+type TokRec = { T : IncarnationToken }
+
+let bad (b: TokRec) =
+    let c = b
+    Prospero.retireToken c.T
+    Actor.sendWithToken b.T 1
+'@
+
+    RunNegativeCode 'R6_P45_RetireOnLoopBackEdge_CCS8374' 'CCS8374' @'
+module R6P45
+open Clef.Core.Actors
+
+let bad (tok: IncarnationToken) (n: int) =
+    let mutable i = 0
+    while i < n do
+        let _ = Actor.sendWithToken tok 1
+        Prospero.retireToken tok
+        i <- i + 1
+'@
+
+    RunNegativeCode 'R6_P50_MixedRecordNestedTokenFieldDropped_CCS8368' 'CCS8368' @'
+module R6P50
+open Clef.Core.Actors
+
+type Mixed = { Tok1 : ReplyToken<int>; OptTok : ReplyToken<int> option }
+
+let bad (m: Mixed) =
+    ReplyToken.reply m.Tok1 1
+'@
+
+    RunNegativeCode 'R6_P51_UnrelatedFieldReadDropsNestedToken_CCS8368' 'CCS8368' @'
+module R6P51
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int> }
+type Outer = { Tag : int; Inner : TokBox }
+
+let bad (o: Outer) : int =
+    o.Tag
+'@
+
+    RunNegativeCode 'R6_P52_LetTupWildcardDropsToken_CCS8368' 'CCS8368' @'
+module R6P52
+open Clef.Core.Actors
+
+let bad (p: int * ReplyToken<int>) : int =
+    let (a, _) = p
+    a
+'@
+
+    RunNegativeCode 'R6_P52b_MatchTupleWildcardDropsToken_CCS8368' 'CCS8368' @'
+module R6P52b
+open Clef.Core.Actors
+
+let bad (p: int * ReplyToken<int>) : int =
+    match p with
+    | (a, _) -> a
+'@
+
+    RunNegativeCode 'R6_P53_SomeWildcardDropsToken_CCS8368' 'CCS8368' @'
+module R6P53
+open Clef.Core.Actors
+
+let bad (o: ReplyToken<int> option) =
+    match o with
+    | Some _ -> ()
+    | None -> ()
+'@
+
+    RunNegativeCode 'R6_P53b_UnionCaseWildcardDropsToken_CCS8368' 'CCS8368' @'
+module R6P53b
+open Clef.Core.Actors
+
+type Msg =
+    | Ask of ReplyToken<int>
+    | Ping of int
+
+let bad (m: Msg) =
+    match m with
+    | Ask _ -> ()
+    | Ping _ -> ()
+'@
+
+    RunNegativeCode 'R6_P54_CopyUpdateDuplicatesTokenField_CCS8369' 'CCS8369' @'
+module R6P54
+open Clef.Core.Actors
+
+type B2 = { Tok1 : ReplyToken<int>; Tok2 : ReplyToken<int> }
+
+let consume2 (b: B2) =
+    ReplyToken.reply b.Tok1 1
+    ReplyToken.reply b.Tok2 2
+
+let bad (b: B2) =
+    let b2 = { b with Tok1 = b.Tok2 }
+    ReplyToken.reply b.Tok1 1
+    consume2 b2
+'@
+
+    RunNegativeCode 'R6_P58_AliasedLocalClosureSelfWait_CCS8361' 'CCS8361' @'
+module R6P58
+open Clef.Core.Actors
+
+let bad () : Result<int, RpcFault> =
+    let g (r: ActorRef<int>) : Result<int, RpcFault> = Actor.postAndReply r 1
+    let h = g
+    h (Actor.self ())
+'@
+
+    RunNegativeCode 'R6_P59_RecordFieldClosureSelfWait_CCS8361' 'CCS8361' @'
+module R6P59
+open Clef.Core.Actors
+
+type GB = { F : ActorRef<int> -> Result<int, RpcFault> }
+
+let bad () : Result<int, RpcFault> =
+    let g (r: ActorRef<int>) : Result<int, RpcFault> = Actor.postAndReply r 1
+    let b = { F = g }
+    b.F (Actor.self ())
+'@
+
+    RunPositiveCheck 'R6_P60_CrossFeatureAliasClosureFrameRecordHandoff_Clean' @'
+module R6P60
+open Clef.Core.Actors
+
+type TB = { Tok : ReplyToken<int>; X : int }
+
+let consume (b: TB) = ReplyToken.reply b.Tok b.X
+
+let good (tok: ReplyToken<int>) (c: bool) =
+    let f (t: ReplyToken<int>) = consume { Tok = t; X = 2 }
+    let g = f
+    let fr = DCont.frame 1 (fun () -> if c then g tok else consume { Tok = tok; X = 1 })
+    fr
+'@
+
+    # R6 precision guards: the new checks never fire on these.
+    RunPositiveCheck 'R6_G50_MixedRecordBothTokensConsumed_Clean' @'
+module R6G50
+open Clef.Core.Actors
+
+type Mixed = { Tok1 : ReplyToken<int>; OptTok : ReplyToken<int> option }
+
+let good (m: Mixed) =
+    ReplyToken.reply m.Tok1 1
+    match m.OptTok with
+    | Some t -> ReplyToken.reply t 2
+    | None -> ()
+'@
+
+    RunPositiveCheck 'R6_G51_NestedTokenProjectedAndReplied_Clean' @'
+module R6G51
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int> }
+type Outer = { Tag : int; Inner : TokBox }
+
+let good (o: Outer) =
+    ReplyToken.reply o.Inner.Tok o.Tag
+'@
+
+    RunPositiveCheck 'R6_G52_LetTupWildcardOverTupleLit_Clean' @'
+module R6G52
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) =
+    let (_, b) = (tok, 1)
+    ReplyToken.reply tok b
+'@
+
+    RunPositiveCheck 'R6_G53_UnionWildcardArmAfterTokenArm_Clean' @'
+module R6G53
+open Clef.Core.Actors
+
+type Msg =
+    | Ask of ReplyToken<int>
+    | Ping of int
+
+let good (m: Msg) =
+    match m with
+    | Ask t -> ReplyToken.reply t 1
+    | _ -> ()
+'@
+
+    RunPositiveCheck 'R6_G44_RetireSiblingFieldThenSend_Clean' @'
+module R6G44
+open Clef.Core.Actors
+
+type TokRec = { T : IncarnationToken; U : IncarnationToken }
+
+let good (b: TokRec) =
+    Prospero.retireToken b.U
+    Actor.sendWithToken b.T 1
+'@
+
+    RunPositiveCheck 'R6_G45_RetireAfterLoop_Clean' @'
+module R6G45
+open Clef.Core.Actors
+
+let good (tok: IncarnationToken) (n: int) =
+    let mutable i = 0
+    while i < n do
+        let _ = Actor.sendWithToken tok 1
+        i <- i + 1
+    Prospero.retireToken tok
 '@
 
     $green = @($results.Values | Where-Object { $_ }).Count
