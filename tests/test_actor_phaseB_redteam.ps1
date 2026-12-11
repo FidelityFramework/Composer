@@ -58,8 +58,11 @@ function RunNegativeCases([string]$name, [string]$expectedCode, [object[]]$cases
         [IO.File]::WriteAllText($file, $c.src, [Text.UTF8Encoding]::new($false))
         $res = CheckJson $file $target
         $errs = @($res.diagnostics | Where-Object { $_.severity -eq 'error' })
-        $hasExpected = @($errs | Where-Object { $_.code -ceq $expectedCode }).Count -gt 0
-        $hasWrong = @($errs | Where-Object { $_.code -cne $expectedCode }).Count -gt 0
+        # `alsoExpected`: further codes the case must ALSO report (each required, none other allowed).
+        $required = @($expectedCode) + @(if ($c.ContainsKey('alsoExpected')) { $c.alsoExpected })
+        $errCodes = @($errs | ForEach-Object { $_.code })
+        $hasExpected = @($required | Where-Object { $errCodes -cnotcontains $_ }).Count -eq 0
+        $hasWrong = @($errs | Where-Object { $required -cnotcontains $_.code }).Count -gt 0
         $okCase = (!$res.ok) -and $hasExpected -and (!$hasWrong)
         if (-not $okCase) { $pass = $false }
         "${label}[$target]=$(Codes $res)"
@@ -797,6 +800,66 @@ let good (flag: bool) =
     let p = Pat.protocol 4 4 true
     Pat.step p 2 2 true
 '@
+
+    # -------------------------------------------------------------------------
+    # 6. Round-4 structural probes (R4-BUG-06, R4-BUG-08, R4-BUG-11)
+    # -------------------------------------------------------------------------
+
+    # P5_3 / R_P5_4c: R4-BUG-08 - an unrelated, nested `prove let p0` must not hide an over-budget runtime step -> CCS8377
+    RunNegativeCases 'P5_3_R_P5_4c_UnrelatedProveLetGhostBypass' 'CCS8377' @(
+        @{
+            label = 'unrelatedNestedProveLet'
+            src = @'
+module P53
+open Clef.Core.Actors
+let bad () =
+    let p0 = Pat.protocol 1 0 true
+    let _ = Pat.step p0 999 999 true
+    let _ = (prove let p0 = 0; ())
+    ()
+'@
+        }
+    )
+
+    # R_P5_4b: R4-BUG-06 positive - protocol reached through a `LetTup` tuple-literal destructure -> clean
+    RunPositiveCheck 'R_P5_4b_LetTupProtoStep_Clean' @'
+module RP54b
+open Clef.Core.Actors
+
+let good () =
+    let p0 = Pat.protocol 4 4 true
+    let (q, _) = (p0, 1)
+    Pat.step q 1 0 true
+'@
+
+    # R_P5_4d: R4-BUG-06 positive - protocol projected out of a matched tuple and stepped once -> clean
+    RunPositiveCheck 'R_P5_4d_MatchTupleProtoStep_Clean' @'
+module RP54d
+open Clef.Core.Actors
+
+let good () =
+    let p0 = Pat.protocol 4 4 true
+    match (p0, 1) with
+    | (q, _) -> Pat.step q 1 0 true
+'@
+
+    # CS6: R4-BUG-11 - `PatProtocol` coeffect hidden behind a type abbreviation in `match 'T with` -> CCS8503 at the arm.
+    # `PatProtocol` is a coeffect, not a declared type, so the abbreviation itself is also CCS0039 (undefined type name).
+    RunNegativeCases 'CS6_AbbrevPatProtocolTypeMatch' 'CCS8503' @(
+        @{
+            label = 'abbrevPatProtocol'
+            alsoExpected = @('CCS0039')
+            src = @'
+module Cs6
+open Clef.Core.Actors
+type MyProto = PatProtocol
+let bad<'T when 'T : (ActorRef<int> | int)> (x: 'T) : int =
+    match 'T with
+    | MyProto -> 1
+    | _ -> 0
+'@
+        }
+    )
 
     $green = @($results.Values | Where-Object { $_ }).Count
     $total = $results.Count

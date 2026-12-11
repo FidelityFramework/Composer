@@ -96,6 +96,20 @@ function RunNegativeCodeAt([string]$name, [string]$expectedCode, [string[]]$anch
     Record $name $ok $msg
 }
 
+# Like `RunNegativeCode`, but requires every code in `$expectedCodes` among the errors and no error with any other code.
+function RunNegativeCodes([string]$name, [string[]]$expectedCodes, [string]$src) {
+    $file = Join-Path $work "$name.clef"
+    [IO.File]::WriteAllText($file, $src, [Text.UTF8Encoding]::new($false))
+    $res = CheckJson $file
+    $errs = @($res.diagnostics | Where-Object { $_.severity -eq 'error' })
+    $errCodes = @($errs | ForEach-Object { $_.code })
+    $missing = @($expectedCodes | Where-Object { $errCodes -cnotcontains $_ })
+    $hasWrong = @($errs | Where-Object { $expectedCodes -cnotcontains $_.code }).Count -gt 0
+    $ok = ((!$res.ok) -and $missing.Count -eq 0 -and (!$hasWrong))
+    $msg = if ($ok) { "expected $($expectedCodes -join '+'), got $(Codes $res)" } else { "expected $($expectedCodes -join '+'), got $(Codes $res) missing [$($missing -join ',')] :: $(DiagSummary $res)" }
+    Record $name $ok $msg
+}
+
 # Verifies that `ccTryElideTurnFuel` refuses to elide fuel on a well-typed turn:
 # `bakeDContAndActors` (invoked during both --check-only PHG build and --emit-ir) reports CCS0001
 # anchored specifically on `turnStrictFuel` (length 14) with zero other errors, and emits no MLIR.
@@ -923,8 +937,9 @@ let good (tok1: IncarnationToken) (tok2: IncarnationToken) =
     Actor.sendWithToken t 1
 '@
 
-    # RT_A36b: R3-BUG-01 FN - `match b with | TokBox tok` shadows parameter `tok`; outer `tok` (6:10) and `tok2` (6:33) both outstanding -> CCS8368 on each
-    RunNegativeCodeAt 'RT_A36b_MatchArmShadowReply_CCS8368' 'CCS8368' @('6:10', '6:33') @'
+    # RT_A36b: R3-BUG-01 FN - `match b with | TokBox tok` shadows parameter `tok`, so the outer `tok` (6:10) is outstanding -> CCS8368.
+    # Since R4-BUG-06 the arm's `tok` is projected through `b = TokBox tok2` back to `tok2`, so replying it consumes `tok2` (6:33 is no longer reported).
+    RunNegativeCodeAt 'RT_A36b_MatchArmShadowReply_CCS8368' 'CCS8368' @('6:10') @'
 module RtA36b
 open Clef.Core.Actors
 
@@ -1047,6 +1062,449 @@ let bad (tok: IncarnationToken) =
     let (a, _) = (tok, 0)
     Prospero.retireToken a
     Actor.sendWithToken tok 1
+'@
+
+    # =====================================================================
+    # 9. Round-4 structural probes (R4-BUG-01 .. R4-BUG-11)
+    # =====================================================================
+
+    # P1_6: R4-BUG-01 - frame body replies, but the frame is bound and never resumed -> CCS8368
+    RunNegativeCode 'P1_6_UnresumedFrameReplyDrop_CCS8368' 'CCS8368' @'
+module P16
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    let f = DCont.frame 1 (fun () -> ReplyToken.reply tok 1)
+    ()
+'@
+
+    # P1_8a: R4-BUG-01 - single-shot frame invoked directly twice (`f (); f ()`) -> CCS8365
+    RunNegativeCode 'P1_8a_FrameDirectCallTwice_CCS8365' 'CCS8365' @'
+module P18a
+open Clef.Core.Actors
+
+let bad () =
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    f 1 + f 2
+'@
+
+    # P1_8b: R4-BUG-01 - frame capturing a reply token invoked directly twice -> CCS8365 + CCS8369
+    RunNegativeCodes 'P1_8b_FrameDirectCallTwiceReply_CCS8365_CCS8369' @('CCS8365', 'CCS8369') @'
+module P18b
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    let f = DCont.frame 1 (fun () -> ReplyToken.reply tok 1)
+    f ()
+    f ()
+'@
+
+    # P1_9: R4-BUG-06 - reply token aliased through a tuple bound to a name, then destructured -> CCS8369
+    RunNegativeCode 'P1_9_AliasedTupleLetTupReply_CCS8369' 'CCS8369' @'
+module P19
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    let pair = (tok, 1)
+    let (t, _) = pair
+    ReplyToken.reply t 1
+    ReplyToken.reply tok 2
+'@
+
+    # P1_10: R4-BUG-06 - reply token reached through a 2-step nested `LetTup` -> CCS8369
+    RunNegativeCode 'P1_10_NestedLetTupReply_CCS8369' 'CCS8369' @'
+module P110
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    let (_, inner) = (1, (tok, 2))
+    let (b, _) = inner
+    ReplyToken.reply b 1
+    ReplyToken.reply tok 2
+'@
+
+    # P2_9: R4-BUG-02 - local `let rec` replies on every iteration -> CCS8369
+    RunNegativeCode 'P2_9_LetRecDoubleReply_CCS8369' 'CCS8369' @'
+module P29
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    let rec go (n: int) : unit =
+        if n > 0 then
+            ReplyToken.reply tok n
+            go (n - 1)
+        else ()
+    go 2
+'@
+
+    # P2_10: R4-BUG-02 - local `let rec` resumes one single-shot frame on every iteration -> CCS8365
+    RunNegativeCode 'P2_10_LetRecDoubleResume_CCS8365' 'CCS8365' @'
+module P210
+open Clef.Core.Actors
+
+let bad () =
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let rec go (n: int) : int =
+        if n > 0 then DCont.resume f n + go (n - 1) else 0
+    go 2
+'@
+
+    # P2_11: R4-BUG-02 - local `let rec` steps one Pat session on every iteration -> CCS8377
+    RunNegativeCode 'P2_11_LetRecDoubleStep_CCS8377' 'CCS8377' @'
+module P211
+open Clef.Core.Actors
+
+let bad () =
+    let p0 = Pat.protocol 4 4 true
+    let rec go (n: int) : int =
+        if n > 0 then
+            let _ = Pat.step p0 1 0 true
+            go (n - 1)
+        else 0
+    go 2
+'@
+
+    # P2_12: R4-BUG-03 - `let mutable a = tok; a <- other`: `tok` may be overwritten (CCS8368), `other` replied twice (CCS8369)
+    RunNegativeCodes 'P2_12_MutableTokenReassign_CCS8368_CCS8369' @('CCS8368', 'CCS8369') @'
+module P212
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) (other: ReplyToken<int>) =
+    let mutable a = tok
+    a <- other
+    ReplyToken.reply a 1
+    ReplyToken.reply other 2
+'@
+
+    # P2_14: R4-BUG-03 - a `let mutable` closure capturing the token is not a static closure -> CCS8369
+    RunNegativeCode 'P2_14_MutableClosureReply_CCS8369' 'CCS8369' @'
+module P214
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    let mutable g = fun () -> ReplyToken.reply tok 1
+    g ()
+'@
+
+    # P2_15: R4-BUG-03 - `let mutable r = other; r <- Actor.self ()` then a blocking wait on `r` -> CCS8361
+    RunNegativeCode 'P2_15_MutableSelfReassignWait_CCS8361' 'CCS8361' @'
+module P215
+open Clef.Core.Actors
+
+let bad (other: ActorRef<int>) : Result<int, RpcFault> =
+    let mutable r = other
+    r <- Actor.self ()
+    Actor.postAndReply r 1
+'@
+
+    # P2_16: R4-BUG-04 - a failing `when` guard consumes the token, then the fallthrough arm consumes it again -> CCS8369
+    RunNegativeCode 'P2_16_GuardFallthroughDoubleReply_CCS8369' 'CCS8369' @'
+module P216
+open Clef.Core.Actors
+
+let replyFalse (t: ReplyToken<int>) : bool =
+    ReplyToken.reply t 1
+    false
+
+let bad (tok: ReplyToken<int>) (x: int) =
+    match x with
+    | 1 when replyFalse tok -> ()
+    | _ -> ReplyToken.reply tok 2
+'@
+
+    # P2_17: R4-BUG-05 - token consumed only on the right of a short-circuiting `&&` -> CCS8368
+    RunNegativeCode 'P2_17_ShortCircuitAndReply_CCS8368' 'CCS8368' @'
+module P217
+open Clef.Core.Actors
+
+let replyTrue (t: ReplyToken<int>) : bool =
+    ReplyToken.reply t 1
+    true
+
+let bad (tok: ReplyToken<int>) (flag: bool) : bool =
+    flag && replyTrue tok
+'@
+
+    # P2_18: R4-BUG-05 - token consumed only on the right of a short-circuiting `||` -> CCS8368
+    RunNegativeCode 'P2_18_ShortCircuitOrReply_CCS8368' 'CCS8368' @'
+module P218
+open Clef.Core.Actors
+
+let replyTrue (t: ReplyToken<int>) : bool =
+    ReplyToken.reply t 1
+    true
+
+let bad (tok: ReplyToken<int>) (flag: bool) : bool =
+    flag || replyTrue tok
+'@
+
+    # P3_7: R4-BUG-10 - a closure capturing a foreign CHandle sent via Actor.tell -> CCS8371
+    RunNegativeCode 'P3_7_ClosureCapturedCHandleTell_CCS8371' 'CCS8371' @'
+module P37
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+
+let bad (r: ActorRef<unit -> int>) (h: CHandle) : Result<unit, RpcFault> =
+    let f () = h.Ptr
+    Actor.tell r f
+'@
+
+    # P3_7b: R4-BUG-10 positive control - a pure closure (no CHandle capture) sent via Actor.tell -> clean
+    RunPositiveCheck 'P3_7b_PureClosureTell_Clean' @'
+module P37b
+open Clef.Core.Actors
+
+let good (r: ActorRef<unit -> int>) (n: int) : Result<unit, RpcFault> =
+    let f () = n + 1
+    Actor.tell r f
+'@
+
+    # P3_8: R4-BUG-09 - 3-hop clone chain of a PureCopyable frame -> clean (no CCS8366 FP)
+    RunPositiveCheck 'P3_8_ThreeHopCloneChain_Clean' @'
+module P38
+open Clef.Core.Actors
+
+let good () =
+    let f0 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let f1 = DCont.cloneFrame f0
+    let f2 = DCont.cloneFrame f1
+    let f3 = DCont.cloneFrame f2
+    DCont.resume f3 1
+'@
+
+    # P4_1b: R4-BUG-06 - token stored in a record field, replied through the field and the original -> CCS8369
+    RunNegativeCode 'P4_1b_RecordFieldReplyAlias_CCS8369' 'CCS8369' @'
+module P41b
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int> }
+
+let bad (tok: ReplyToken<int>) =
+    let box = { Tok = tok }
+    ReplyToken.reply box.Tok 1
+    ReplyToken.reply tok 2
+'@
+
+    # P4_1c: R4-BUG-06 positive - token replied exactly once through a record field -> clean
+    RunPositiveCheck 'P4_1c_RecordFieldReplyOnce_Clean' @'
+module P41c
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int> }
+
+let good (tok: ReplyToken<int>) =
+    let box = { Tok = tok }
+    ReplyToken.reply box.Tok 1
+'@
+
+    # P4_2: R4-BUG-06 - `Actor.self ()` stored in a record field, blocking wait through the field -> CCS8361
+    RunNegativeCode 'P4_2_RecordFieldSelfWait_CCS8361' 'CCS8361' @'
+module P42
+open Clef.Core.Actors
+
+type RefBox = { R : ActorRef<int> }
+
+let bad () : Result<int, RpcFault> =
+    let box = { R = Actor.self () }
+    Actor.postAndReply box.R 42
+'@
+
+    # P4_3: R4-BUG-06 positive - token projected out of a matched tuple and replied once -> clean
+    RunPositiveCheck 'P4_3_MatchTupleReplyOnce_Clean' @'
+module P43
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) =
+    match (tok, 1) with
+    | (t, _) -> ReplyToken.reply t 1
+'@
+
+    # P4_5: R4-BUG-06 - token projected out of a matched tuple, replied through both names -> CCS8369
+    RunNegativeCode 'P4_5_MatchTupleReplyAlias_CCS8369' 'CCS8369' @'
+module P45
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    match (tok, 1) with
+    | (t, _) ->
+        ReplyToken.reply t 1
+        ReplyToken.reply tok 2
+'@
+
+    # P4_7: R4-BUG-06 - token projected through `Some t` on `Some tok`, replied through both names -> CCS8369
+    RunNegativeCode 'P4_7_MatchSomeReplyAlias_CCS8369' 'CCS8369' @'
+module P47
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    match Some tok with
+    | Some t ->
+        ReplyToken.reply t 1
+        ReplyToken.reply tok 2
+    | None -> ReplyToken.reply tok 3
+'@
+
+    # P4_8: R4-BUG-07 - token carried inside an `option` parameter, replied twice in the `Some` arm -> CCS8369
+    RunNegativeCode 'P4_8_OptionParamReplyTwice_CCS8369' 'CCS8369' @'
+module P48
+open Clef.Core.Actors
+
+let bad (optTok: ReplyToken<int> option) =
+    match optTok with
+    | Some t ->
+        ReplyToken.reply t 1
+        ReplyToken.reply t 2
+    | None -> ()
+'@
+
+    # R_P4_9: R4-BUG-06/07 - `Some` arm binder aliased again by `let`, replied through both -> CCS8369
+    RunNegativeCode 'R_P4_9_OptionArmLetAliasReply_CCS8369' 'CCS8369' @'
+module RP49
+open Clef.Core.Actors
+
+let bad (optTok: ReplyToken<int> option) =
+    match optTok with
+    | Some t ->
+        let u = t
+        ReplyToken.reply u 1
+        ReplyToken.reply t 2
+    | None -> ()
+'@
+
+    # R_P4_10: R4-BUG-07 - token carried inside an `option` parameter, dropped in the `Some` arm -> CCS8368
+    RunNegativeCode 'R_P4_10_OptionParamReplyDrop_CCS8368' 'CCS8368' @'
+module RP410
+open Clef.Core.Actors
+
+let bad (optTok: ReplyToken<int> option) =
+    match optTok with
+    | Some t -> ()
+    | None -> ()
+'@
+
+    # R_P4_10b: R4-BUG-07 positive - token carried inside an `option` parameter, replied once in the `Some` arm -> clean
+    RunPositiveCheck 'R_P4_10b_OptionParamReplyOnce_Clean' @'
+module RP410b
+open Clef.Core.Actors
+
+let good (optTok: ReplyToken<int> option) =
+    match optTok with
+    | Some t -> ReplyToken.reply t 1
+    | None -> ()
+'@
+
+    # CS5: R4-BUG-11 - `WaitClass` coeffect hidden behind a type abbreviation in `match 'T with` -> CCS8503 at the arm.
+    # `WaitClass` is a coeffect, not a declared type, so the abbreviation itself is also CCS0039 (undefined type name).
+    RunNegativeCodes 'CS5_AbbrevWaitClassTypeMatch_CCS8503' @('CCS8503', 'CCS0039') @'
+module Cs5
+open Clef.Core.Actors
+
+type MyWC = WaitClass
+
+let classify<'T when 'T : (int | string)> (x: 'T) : int =
+    match 'T with
+    | MyWC -> 1
+    | _ -> 0
+'@
+
+    # R4X: event-counted frames, guards, short-circuits, record / LetTup / match projections (soundness pins)
+    RunPositiveCheck 'R4X_01_InlineResumedFrameReplyOnce_Clean' @'
+module R4X01
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) =
+    DCont.resume (DCont.frame 1 (fun () -> ReplyToken.reply tok 1)) ()
+'@
+
+    RunPositiveCheck 'R4X_02_ReturnedFrameHandoff_Clean' @'
+module R4X02
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) =
+    let f = DCont.frame 1 (fun () -> ReplyToken.reply tok 1)
+    f
+'@
+
+    RunNegativeCode 'R4X_03_FrameResumedAndEscaped_CCS8369' 'CCS8369' @'
+module R4X03
+open Clef.Core.Actors
+
+let sink (f: unit -> unit) = ()
+
+let bad (tok: ReplyToken<int>) =
+    let f = DCont.frame 1 (fun () -> ReplyToken.reply tok 1)
+    DCont.resume f ()
+    sink f
+'@
+
+    RunNegativeCode 'R4X_04_DiscardedFrameStatement_CCS8368' 'CCS8368' @'
+module R4X04
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    DCont.frame 1 (fun () -> ReplyToken.reply tok 1)
+    ()
+'@
+
+    RunPositiveCheck 'R4X_05_PureGuardThenReply_Clean' @'
+module R4X05
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) (x: int) (c: bool) =
+    match x with
+    | 1 when c -> ReplyToken.reply tok 1
+    | _ -> ReplyToken.reply tok 2
+'@
+
+    RunPositiveCheck 'R4X_06_ShortCircuitLhsReply_Clean' @'
+module R4X06
+open Clef.Core.Actors
+
+let replyTrue (t: ReplyToken<int>) : bool =
+    ReplyToken.reply t 1
+    true
+
+let good (tok: ReplyToken<int>) (flag: bool) : bool =
+    replyTrue tok && flag
+'@
+
+    RunNegativeCode 'R4X_07_TupleOfCHandleClosureTell_CCS8371' 'CCS8371' @'
+module R4X07
+open Clef.Core.Actors
+
+type CHandle : struct = { Ptr : int }
+
+let bad (r: ActorRef<(unit -> int) * int>) (h: CHandle) : Result<unit, RpcFault> =
+    let f () = h.Ptr
+    Actor.tell r (f, 1)
+'@
+
+    RunNegativeCode 'R4X_08_TokenInTupleParamDropped_CCS8368' 'CCS8368' @'
+module R4X08
+open Clef.Core.Actors
+
+let bad (p: ReplyToken<int> * int) =
+    let (t, _) = p
+    ()
+'@
+
+    RunPositiveCheck 'R4X_09_TokenInTupleParamRepliedOnce_Clean' @'
+module R4X09
+open Clef.Core.Actors
+
+let good (p: ReplyToken<int> * int) =
+    let (t, _) = p
+    ReplyToken.reply t 1
+'@
+
+    RunNegativeCode 'R4X_10_SelfViaMatchProjectionWait_CCS8361' 'CCS8361' @'
+module R4X10
+open Clef.Core.Actors
+
+let bad () : Result<int, RpcFault> =
+    match (Actor.self (), 1) with
+    | (s, _) -> Actor.postAndReply s 1
 '@
 
     $green = @($results.Values | Where-Object { $_ }).Count
