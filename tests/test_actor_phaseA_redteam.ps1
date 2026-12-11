@@ -192,8 +192,8 @@ let run () : Result<int, RpcFault> =
     Actor.turnStrictFuel 100 (fun () -> h1 3)
 '@
 
-    # RT_A02: Indirect closure / lambda call looping inside Actor.turnStrictFuel MUST NOT elide fuel
-    RunFuelNotElided 'RT_A02_FuelElision_IndirectClosureLoop' @'
+    # RT_A02: Indirect closure / callback parameter inside Actor.turnStrictFuel is rejected directly with CCS8372 (MA1-07)
+    RunNegativeCode 'RT_A02_FuelElision_IndirectClosureLoop' 'CCS8372' @'
 module RtA02
 open Clef.Core.Actors
 
@@ -4573,6 +4573,998 @@ let good (b: Box) =
     | (Only t & x) ->
         match x with
         | Only u -> ReplyToken.reply u 1
+'@
+
+    # =====================================================================
+    # 13. Mega-Audit 1 (MA1-01..20) & Phase-A Mega-Audit 2 (MA2-01..22)
+    # =====================================================================
+
+    # MA1-01: Generic specialization bypasses (CCS8371, CCS8366, CCS8361)
+    RunNegativeCode 'MA1_01a_GenericSendAnyCHandle_CCS8371' 'CCS8371' @'
+module Ma101a
+open Clef.Core.Actors
+
+type CHandle : struct = { Raw : int }
+
+let sendAny<'T> (t: ActorRef<'T>) (x: 'T) =
+    Actor.tell t x
+
+let bad (ti: ActorRef<int>) (th: ActorRef<CHandle>) (h: CHandle) =
+    let _ = sendAny ti 1
+    sendAny th h
+'@
+
+    RunNegativeCode 'MA1_01b_GenericCloneAnyCHandle_CCS8366' 'CCS8366' @'
+module Ma101b
+open Clef.Core.Actors
+
+type CHandle : struct = { Raw : int }
+
+let cloneAny<'T> (x: 'T) =
+    let f = DCont.frame 1 (fun i ->
+        let _ = x
+        DCont.suspend 1 i)
+    DCont.cloneFrame f
+
+let bad (h: CHandle) =
+    let _ = cloneAny 1
+    cloneAny h
+'@
+
+    RunNegativeCode 'MA1_01c_GenericWaitSelf_CCS8361' 'CCS8361' @'
+module Ma101c
+open Clef.Core.Actors
+
+let waitGen<'T> (target: ActorRef<'T>) (req: 'T) : Result<int, RpcFault> =
+    Actor.postAndReply target req
+
+let bad () : Result<int, RpcFault> =
+    let me : ActorRef<int> = Actor.self ()
+    waitGen me 1
+'@
+
+    # MA1-02: Mutable record field AssignField across all 7 invariants
+    RunNegativeCode 'MA1_02a_AssignFieldSelfWait_CCS8361' 'CCS8361' @'
+module Ma102a
+open Clef.Core.Actors
+
+type RefCell = { mutable R : ActorRef<int> }
+
+let bad (other: ActorRef<int>) : Result<int, RpcFault> =
+    let c = { R = other }
+    c.R <- Actor.self ()
+    Actor.postAndReply c.R 1
+'@
+
+    RunNegativeCode 'MA1_02b_AssignFieldForeignHandle_CCS8371' 'CCS8371' @'
+module Ma102b
+open Clef.Core.Actors
+
+type CHandle : struct = { Raw : int }
+type HCell = { mutable H : CHandle option }
+
+let bad (target: ActorRef<CHandle option>) (h: CHandle) =
+    let c = { H = None }
+    c.H <- Some h
+    Actor.tell target c.H
+'@
+
+    RunNegativeCode 'MA1_02c_AssignFieldFreshTokenDrop_CCS8368' 'CCS8368' @'
+module Ma102c
+open Clef.Core.Actors
+
+type TCell = { mutable T : ReplyToken<int> }
+
+let makeTok (tok: ReplyToken<int>) : ReplyToken<int> = tok
+
+let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) =
+    let c = { T = tok1 }
+    c.T <- makeTok tok2
+    ReplyToken.reply tok1 1
+'@
+
+    RunNegativeCode 'MA1_02d_AssignFieldDoubleReply_CCS8369' 'CCS8369' @'
+module Ma102d
+open Clef.Core.Actors
+
+type TCell = { mutable T : ReplyToken<int> }
+
+let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) =
+    let c = { T = tok1 }
+    ReplyToken.reply tok1 0
+    c.T <- tok2
+    ReplyToken.reply c.T 1
+    ReplyToken.reply tok2 2
+'@
+
+    RunNegativeCode 'MA1_02e_AssignFieldRetiredToken_CCS8374' 'CCS8374' @'
+module Ma102e
+open Clef.Core.Actors
+
+type ICell = { mutable Tok : IncarnationToken }
+
+let bad (t1: IncarnationToken) (t2: IncarnationToken) =
+    let c = { Tok = t1 }
+    c.Tok <- t2
+    Prospero.retireToken t2
+    Actor.sendWithToken c.Tok 1
+'@
+
+    RunNegativeCode 'MA1_02f_AssignFieldCloneNonCopyable_CCS8366' 'CCS8366' @'
+module Ma102f
+open Clef.Core.Actors
+
+type CHandle : struct = { Raw : int }
+type HCell = { mutable H : CHandle option }
+
+let bad (h: CHandle) =
+    let c = { H = None }
+    c.H <- Some h
+    let f = DCont.frame 1 (fun i ->
+        let _ = c.H
+        DCont.suspend 1 i)
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'MA1_02g_AssignFieldFrameDoubleResume_CCS8365' 'CCS8365' @'
+module Ma102g
+open Clef.Core.Actors
+
+type FCell = { mutable F : int -> int }
+
+let bad () =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i -> DCont.suspend 1 (i + 1))
+    let c = { F = f1 }
+    c.F <- f2
+    let a = DCont.resume c.F 1
+    let b = DCont.resume f2 2
+    a + b
+'@
+
+    # MA1-03 & MA1-17: Array Index/AssignIdx & for-in over [ Actor.self () ]
+    RunNegativeCode 'MA1_03a_ForInSelfWait_CCS8361' 'CCS8361' @'
+module Ma103a
+open Clef.Core.Actors
+
+let bad () =
+    for r in [ Actor.self () ] do
+        let _ = Actor.postAndReply r 1
+        ()
+'@
+
+    RunNegativeCode 'MA1_03b_AssignIdxForeignHandle_CCS8371' 'CCS8371' @'
+module Ma103b
+open Clef.Core.Actors
+
+type CHandle : struct = { Raw : int }
+
+let bad (target: ActorRef<CHandle option>) (h: CHandle) =
+    let arr = Array.create 1 (None : CHandle option)
+    arr.[0] <- Some h
+    Actor.tell target arr.[0]
+'@
+
+    RunNegativeCode 'MA1_03c_AssignIdxRetiredToken_CCS8374' 'CCS8374' @'
+module Ma103c
+open Clef.Core.Actors
+
+let bad (t1: IncarnationToken) (t2: IncarnationToken) =
+    let arr = Array.create 1 t1
+    arr.[0] <- t2
+    Prospero.retireToken t2
+    Actor.sendWithToken arr.[0] 1
+'@
+
+    RunNegativeCode 'MA1_03d_AssignIdxCloneNonCopyable_CCS8366' 'CCS8366' @'
+module Ma103d
+open Clef.Core.Actors
+
+type CHandle : struct = { Raw : int }
+
+let bad (h: CHandle) =
+    let arr = Array.create 1 (None : CHandle option)
+    arr.[0] <- Some h
+    let f = DCont.frame 1 (fun i ->
+        let _ = arr.[0]
+        DCont.suspend 1 i)
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'MA1_03e_AssignIdxFrameDoubleResume_CCS8365' 'CCS8365' @'
+module Ma103e
+open Clef.Core.Actors
+
+let bad () =
+    let f1 = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i -> DCont.suspend 1 (i + 1))
+    let arr = Array.create 1 f1
+    arr.[0] <- f2
+    let a = DCont.resume arr.[0] 1
+    let b = DCont.resume f2 2
+    a + b
+'@
+
+    # MA1-04: Non-record composite ReplyToken double-use -> CCS8369
+    RunNegativeCode 'MA1_04a_TupleDoubleDestructure_CCS8369' 'CCS8369' @'
+module Ma104a
+open Clef.Core.Actors
+
+let bad (p: ReplyToken<int> * int) =
+    let (t1, _) = p
+    let (t2, _) = p
+    ReplyToken.reply t1 1
+    ReplyToken.reply t2 2
+'@
+
+    RunNegativeCode 'MA1_04b_OptionDoubleMatch_CCS8369' 'CCS8369' @'
+module Ma104b
+open Clef.Core.Actors
+
+let bad (opt: ReplyToken<int> option) =
+    match opt with
+    | Some t -> ReplyToken.reply t 1
+    | None -> ()
+    match opt with
+    | Some u -> ReplyToken.reply u 2
+    | None -> ()
+'@
+
+    RunNegativeCode 'MA1_04c_DuDoubleConsume_CCS8369' 'CCS8369' @'
+module Ma104c
+open Clef.Core.Actors
+
+type Msg = Ask of ReplyToken<int> | Ping
+
+let consume (m: Msg) =
+    match m with
+    | Ask t -> ReplyToken.reply t 1
+    | Ping -> ()
+
+let bad (m: Msg) =
+    match m with
+    | Ask t ->
+        ReplyToken.reply t 1
+        consume m
+    | Ping -> ()
+'@
+
+    RunNegativeCode 'MA1_04d_ResultDoubleMatch_CCS8369' 'CCS8369' @'
+module Ma104d
+open Clef.Core.Actors
+
+let bad (res: Result<ReplyToken<int>, int>) =
+    match res with
+    | Ok t -> ReplyToken.reply t 1
+    | Error _ -> ()
+    match res with
+    | Ok u -> ReplyToken.reply u 2
+    | Error _ -> ()
+'@
+
+    RunNegativeCode 'MA1_04e_NestedRecordOptionDoubleMatch_CCS8369' 'CCS8369' @'
+module Ma104e
+open Clef.Core.Actors
+
+type Env = { Opt : ReplyToken<int> option }
+
+let bad (e: Env) =
+    match e.Opt with
+    | Some t -> ReplyToken.reply t 1
+    | None -> ()
+    match e.Opt with
+    | Some u -> ReplyToken.reply u 2
+    | None -> ()
+'@
+
+    # MA1-05: :: list cons & PatCons
+    RunNegativeCode 'MA1_05a_ConsForeignHandle_CCS8371' 'CCS8371' @'
+module Ma105a
+open Clef.Core.Actors
+
+type CHandle : struct = { Raw : int }
+
+let bad (target: ActorRef<list<CHandle>>) (h: CHandle) =
+    let xs : list<CHandle> = h :: Empty
+    Actor.tell target xs
+'@
+
+    RunNegativeCode 'MA1_05b_PatConsSelfWait_CCS8361' 'CCS8361' @'
+module Ma105b
+open Clef.Core.Actors
+
+let bad () : Result<int, RpcFault> =
+    let xs : list<ActorRef<int>> = Actor.self () :: Empty
+    match xs with
+    | h :: _ -> Actor.postAndReply h 1
+    | Empty -> Error RpcAdmissionRefused
+'@
+
+    RunNegativeCode 'MA1_05c_PatConsFrameDoubleResume_CCS8365' 'CCS8365' @'
+module Ma105c
+open Clef.Core.Actors
+
+let bad () =
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    let xs = f :: Empty
+    match xs with
+    | h :: _ ->
+        let a = DCont.resume h 1
+        let b = DCont.resume f 2
+        a + b
+    | Empty -> 0
+'@
+
+    RunNegativeCode 'MA1_05d_PatConsRetiredToken_CCS8374' 'CCS8374' @'
+module Ma105d
+open Clef.Core.Actors
+
+let bad (tok: IncarnationToken) =
+    let xs = tok :: Empty
+    Prospero.retireToken tok
+    match xs with
+    | h :: _ -> Actor.sendWithToken h 1
+    | Empty -> Error RpcAdmissionRefused
+'@
+
+    RunPositiveCheck 'MA1_05e_PatConsReplyTokenValid_Clean' @'
+module Ma105e
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) =
+    let xs = tok :: Empty
+    match xs with
+    | h :: _ -> ReplyToken.reply h 1
+    | Empty -> ReplyToken.reply tok 2
+'@
+
+    # MA1-06: Local let rec closure
+    RunNegativeCode 'MA1_06a_LocalLetRecSelfWait_CCS8361' 'CCS8361' @'
+module Ma106a
+open Clef.Core.Actors
+
+let bad () : Result<int, RpcFault> =
+    let me : ActorRef<int> = Actor.self ()
+    let rec go (n: int) : Result<int, RpcFault> =
+        if n <= 0 then Actor.postAndReply me 1
+        else go (n - 1)
+    go 2
+'@
+
+    RunNegativeCode 'MA1_06b_LocalLetRecDoubleReply_CCS8369' 'CCS8369' @'
+module Ma106b
+open Clef.Core.Actors
+
+let bad (tok: ReplyToken<int>) =
+    let rec go (n: int) =
+        if n <= 0 then ReplyToken.reply tok 1
+        else go (n - 1)
+    go 1
+'@
+
+    RunPositiveCheck 'MA1_06c_LocalLetRecSingleReply_Clean' @'
+module Ma106c
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) =
+    let rec sumDown (n: int) : int =
+        if n <= 0 then 0
+        else n + sumDown (n - 1)
+    ReplyToken.reply tok (sumDown 3)
+'@
+
+    # MA1-07: Opaque callables across CCS8369, CCS8371, CCS8361, CCS8366, CCS8365
+    RunNegativeCode 'MA1_07a_HofParamDoubleReply_CCS8369' 'CCS8369' @'
+module Ma107a
+open Clef.Core.Actors
+
+let bad (run: (unit -> unit) -> unit) (tok: ReplyToken<int>) =
+    run (fun () -> ReplyToken.reply tok 1)
+'@
+
+    RunNegativeCode 'MA1_07b_OpaqueClosureHandle_CCS8371' 'CCS8371' @'
+module Ma107b
+open Clef.Core.Actors
+
+type CHandle : struct = { Raw : int }
+
+let bad (target: ActorRef<unit -> int>) (h: CHandle) =
+    let f () =
+        let _ = h
+        1
+    Actor.tell target f
+'@
+
+    RunNegativeCode 'MA1_07c_FactoryMakeWaiter_CCS8361' 'CCS8361' @'
+module Ma107c
+open Clef.Core.Actors
+
+let makeWaiter (r: ActorRef<int>) : unit -> Result<int, RpcFault> =
+    fun () -> Actor.postAndReply r 1
+
+let bad () : Result<int, RpcFault> =
+    let w = makeWaiter (Actor.self ())
+    w ()
+'@
+
+    RunNegativeCode 'MA1_07d_OpaqueParamCbInCloneFrame_CCS8366' 'CCS8366' @'
+module Ma107d
+open Clef.Core.Actors
+
+let bad (cb: int -> int) =
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 (cb i))
+    DCont.cloneFrame f
+'@
+
+    RunNegativeCode 'MA1_07e_HelperReturnedFrameDoubleResume_CCS8365' 'CCS8365' @'
+module Ma107e
+open Clef.Core.Actors
+
+let mkFrame () = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+
+let bad () =
+    let f = mkFrame ()
+    let a = DCont.resume f 1
+    let b = DCont.resume f 2
+    a + b
+'@
+
+    # MA1-08: inref<CHandle> -> CCS8371, byref<ReplyToken<int>> -> CCS8368
+    RunNegativeCode 'MA1_08a_InRefCHandleTell_CCS8371' 'CCS8371' @'
+module Ma108a
+open Clef.Core.Actors
+
+type CHandle : struct = { Raw : int }
+
+let bad (target: ActorRef<inref<CHandle>>) (h: inref<CHandle>) =
+    Actor.tell target h
+'@
+
+    RunNegativeCode 'MA1_08b_ByRefReplyTokenDrop_CCS8368' 'CCS8368' @'
+module Ma108b
+open Clef.Core.Actors
+
+let bad (tok: byref<ReplyToken<int>>) =
+    ()
+'@
+
+    # MA1-09 & MA1-15: ArrComp loops + shadow positive; check ... then ... else ...
+    RunNegativeCode 'MA1_09a_ArrCompDoubleReply_CCS8369' 'CCS8369' @'
+module Ma109a
+open Clef.Core.Actors
+
+let sendAndRet (tok: ReplyToken<int>) (i: int) : int =
+    ReplyToken.reply tok i
+    i
+
+let bad (tok: ReplyToken<int>) =
+    let _ = [ for i in 0 .. 2 -> sendAndRet tok i ]
+    ()
+'@
+
+    RunNegativeCode 'MA1_09b_ArrCompDropFreshToken_CCS8368' 'CCS8368' @'
+module Ma109b
+open Clef.Core.Actors
+
+let bad (makeTok: unit -> ReplyToken<int>) =
+    let _ = [ for i in 0 .. 2 -> ignore (makeTok ()) ]
+    ()
+'@
+
+    RunNegativeCode 'MA1_09c_ArrCompFrameDoubleResume_CCS8365' 'CCS8365' @'
+module Ma109c
+open Clef.Core.Actors
+
+let bad () =
+    let f = DCont.frame 1 (fun i -> DCont.suspend 1 i)
+    [ for i in 0 .. 2 -> DCont.resume f i ]
+'@
+
+    RunNegativeCode 'MA1_09d_ArrCompRetiredToken_CCS8374' 'CCS8374' @'
+module Ma109d
+open Clef.Core.Actors
+
+let retireAndSend (tok: IncarnationToken) (i: int) =
+    Prospero.retireToken tok
+    Actor.sendWithToken tok i
+
+let bad (tok: IncarnationToken) =
+    [ for i in 0 .. 2 ->
+        if i = 0 then Prospero.retireToken tok
+        else ignore (Actor.sendWithToken tok i) ]
+'@
+
+    RunNegativeCode 'MA1_09e_ArrCompForeignHandle_CCS8371' 'CCS8371' @'
+module Ma109e
+open Clef.Core.Actors
+
+type CHandle : struct = { Raw : int }
+
+let bad (target: ActorRef<CHandle>) (h: CHandle) =
+    [ for i in [ h ] -> Actor.tell target i ]
+'@
+
+    RunPositiveCheck 'MA1_09f_ArrCompShadowedName_Clean' @'
+module Ma109f
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) =
+    let _ = [ for tok in 0 .. 2 -> tok + 1 ]
+    ReplyToken.reply tok 42
+'@
+
+    RunNegativeCode 'MA1_15a_CheckThenElseDropToken_CCS8368' 'CCS8368' @'
+module Ma115a
+open Clef.Core.Actors
+
+let bad (x: int) (tok: ReplyToken<int>) =
+    check (x > 0) then
+        ReplyToken.reply tok 1
+        1
+    else
+        0
+'@
+
+    RunPositiveCheck 'MA1_15b_CheckThenElseBothReply_Clean' @'
+module Ma115b
+open Clef.Core.Actors
+
+let good (x: int) (tok: ReplyToken<int>) =
+    check (x > 0) then
+        ReplyToken.reply tok 1
+        1
+    else
+        ReplyToken.reply tok 2
+        2
+'@
+
+    # MA1-10: DeclDo top-level do block -> CCS8361
+    RunNegativeCode 'MA1_10_TopLevelDeclDoSelfWait_CCS8361' 'CCS8361' @'
+module Ma110
+open Clef.Core.Actors
+
+do
+    let me : ActorRef<int> = Actor.self ()
+    let _ = Actor.postAndReply me 1
+    ()
+'@
+
+    # MA1-11: Shadowed local ReplyToken / QuiescedNow / Actor
+    RunNegativeCode 'MA1_11a_ShadowedReplyTokenDrop_CCS8368' 'CCS8368' @'
+module Ma111a
+open Clef.Core.Actors
+
+type FakeReply = { reply : ReplyToken<int> -> int -> unit }
+
+let bad (tok: ReplyToken<int>) =
+    let ReplyToken = { reply = fun _ _ -> () }
+    ReplyToken.reply tok 1
+'@
+
+    RunNegativeCode 'MA1_11b_ShadowedQuiescedNow_CCS8373' 'CCS8373' @'
+module Ma111b
+open Clef.Core.Actors
+
+let bad () =
+    let QuiescedNow = CancelPending
+    Prospero.resetFrame QuiescedNow 0
+'@
+
+    RunPositiveCheck 'MA1_11c_ShadowedActorNotIntrinsic_Clean' @'
+module Ma111c
+open Clef.Core.Actors
+
+type FakeActor = { postAndReply : ActorRef<int> -> int -> int }
+
+let good () =
+    let me : ActorRef<int> = Actor.self ()
+    let Actor = { postAndReply = fun _ x -> x }
+    Actor.postAndReply me 42
+'@
+
+    # MA1-12: Prospero.resetFrame if-branch / uncalled lambda onComplete -> CCS8373
+    RunNegativeCode 'MA1_12a_ResetFrameIfBranchCancel_CCS8373' 'CCS8373' @'
+module Ma112a
+open Clef.Core.Actors
+
+let bad (c: bool) (tok: IncarnationToken) =
+    if c then
+        PlatformAsync.onComplete tok 0
+    Prospero.resetFrame CancelPending 0
+'@
+
+    RunNegativeCode 'MA1_12b_ResetFrameUncalledLambdaOnComplete_CCS8373' 'CCS8373' @'
+module Ma112b
+open Clef.Core.Actors
+
+let bad (tok: IncarnationToken) =
+    let _ = fun () -> PlatformAsync.onComplete tok 0
+    Prospero.resetFrame CancelPending 0
+'@
+
+    # MA1-13: AssignVar fresh token overwrite leak -> CCS8368
+    RunNegativeCode 'MA1_13_AssignVarFreshTokenOverwrite_CCS8368' 'CCS8368' @'
+module Ma113
+open Clef.Core.Actors
+
+let makeTok (t: ReplyToken<int>) : ReplyToken<int> = t
+
+let bad (t1: ReplyToken<int>) (t2: ReplyToken<int>) =
+    let mutable cur = t1
+    cur <- makeTok t2
+    ReplyToken.reply t1 1
+'@
+
+    # MA1-14: Cross-arm when guard consuming pattern-bound ReplyToken -> CCS8369
+    RunNegativeCode 'MA1_14_WhenGuardConsumesPatternToken_CCS8369' 'CCS8369' @'
+module Ma114
+open Clef.Core.Actors
+
+let consumeAndFalse (t: ReplyToken<int>) : bool =
+    ReplyToken.reply t 1
+    false
+
+let bad (opt: ReplyToken<int> option) =
+    match opt with
+    | Some t when consumeAndFalse t -> ReplyToken.reply t 99
+    | Some u -> ReplyToken.reply u 2
+    | None -> ()
+'@
+
+    # MA1-16: Shadowed require param CCS8363/CCS8362, negative priority CCS8362, valid alias positives
+    RunNegativeCode 'MA1_16a_ShadowedRequireTimeout_CCS8363' 'CCS8363' @'
+module Ma116a
+open Clef.Core.Actors
+
+let bad (ms: int<ms>) (target: ActorRef<int>) =
+    require (ms > 0<ms>)
+    let ms = 0<ms>
+    Actor.postAndReplySupervised ms target 1
+'@
+
+    RunNegativeCode 'MA1_16b_ShadowedRequirePriority_CCS8362' 'CCS8362' @'
+module Ma116b
+open Clef.Core.Actors
+
+let bad (prio: int) (unproved: int) (target: ActorRef<int>) =
+    require (prio >= 0)
+    let prio = unproved
+    Actor.postAndReplyWithPriority prio target 1
+'@
+
+    RunNegativeCode 'MA1_16c_NegativePriority_CCS8362' 'CCS8362' @'
+module Ma116c
+open Clef.Core.Actors
+
+let bad (target: ActorRef<int>) =
+    Actor.postAndReplyWithPriority (-1) target 1
+'@
+
+    RunPositiveCheck 'MA1_16d_AliasedProvedTimeoutAndPriority_Clean' @'
+module Ma116d
+open Clef.Core.Actors
+
+let good (ms: int<ms>) (prio: int) (target: ActorRef<int>) =
+    require (ms > 0<ms> && prio >= 0 && prio <= 7)
+    let d = ms
+    let p = prio
+    let _ = Actor.postAndReplySupervised d target 1
+    Actor.postAndReplyWithPriority p target 2
+'@
+
+    # MA1-18: Closure-order & helper-retire CCS8374 + uncalled lambda positive
+    RunNegativeCode 'MA1_18a_ClosureOrderRetireSend_CCS8374' 'CCS8374' @'
+module Ma118a
+open Clef.Core.Actors
+
+let bad (tok: IncarnationToken) =
+    let kill () = Prospero.retireToken tok
+    kill ()
+    Actor.sendWithToken tok 1
+'@
+
+    RunNegativeCode 'MA1_18b_HelperRetireSend_CCS8374' 'CCS8374' @'
+module Ma118b
+open Clef.Core.Actors
+
+let doRetire (t: IncarnationToken) = Prospero.retireToken t
+
+let bad (tok: IncarnationToken) =
+    doRetire tok
+    Actor.sendWithToken tok 1
+'@
+
+    RunPositiveCheck 'MA1_18c_UncalledRetireLambdaThenSend_Clean' @'
+module Ma118c
+open Clef.Core.Actors
+
+let good (tok: IncarnationToken) =
+    let _ = fun () -> Prospero.retireToken tok
+    Actor.sendWithToken tok 1
+'@
+
+    # MA1-19: DCont.suspend OOB / outside frame & DCont.frame (-1) -> CCS8364
+    RunNegativeCode 'MA1_19a_SuspendCutOutOfBounds_CCS8364' 'CCS8364' @'
+module Ma119a
+open Clef.Core.Actors
+
+let bad () =
+    DCont.frame 1 (fun i -> DCont.suspend 2 i)
+'@
+
+    RunNegativeCode 'MA1_19b_SuspendOutsideFrame_CCS8364' 'CCS8364' @'
+module Ma119b
+open Clef.Core.Actors
+
+let bad (x: int) =
+    DCont.suspend 1 x
+'@
+
+    RunNegativeCode 'MA1_19c_NegativeFrameCuts_CCS8364' 'CCS8364' @'
+module Ma119c
+open Clef.Core.Actors
+
+let bad () =
+    DCont.frame (-1) (fun i -> i)
+'@
+
+    # MA1-20: Valid loop/closure fresh frames, branched pure cloneFrame, named closure turnStrictFuel, aliased QuiescedNow
+    RunPositiveCheck 'MA1_20a_PositiveControls_Clean' @'
+module Ma120a
+open Clef.Core.Actors
+
+let pureWork () = 10 + 5
+
+let good (c: bool) =
+    let mutable acc = 0
+    for i in 0 .. 2 do
+        let f = DCont.frame 1 (fun x -> DCont.suspend 1 (x + 1))
+        acc <- acc + DCont.resume f i
+    let pf =
+        if c then DCont.frame 1 (fun x -> DCont.suspend 1 (x * 2))
+        else DCont.frame 1 (fun x -> DCont.suspend 1 (x * 3))
+    let cf = DCont.cloneFrame pf
+    let r1 = DCont.resume pf 2
+    let r2 = DCont.resume cf 3
+    let _ = Actor.turnStrictFuel 10 pureWork
+    let q = QuiescedNow
+    let _ = Prospero.resetFrame q 0
+    acc + r1 + r2
+'@
+
+    RunFuelNotElided 'MA1_20b_NamedLocalClosureTurnStrictFuel_NoCCS8372' @'
+module Ma120b
+open Clef.Core.Actors
+
+let ok () =
+    let work () = 10 + 5
+    Actor.turnStrictFuel 10 work
+'@
+
+    # MA2-01: Intrinsic arity & arg type checks -> CCS0001
+    RunNegativeCode 'MA2_01a_ActorTellBadTargetType_CCS0001' 'CCS0001' @'
+module Ma201a
+open Clef.Core.Actors
+
+let bad () = Actor.tell 42 99
+'@
+
+    RunNegativeCode 'MA2_01b_ReplyTokenBadArgType_CCS0001' 'CCS0001' @'
+module Ma201b
+open Clef.Core.Actors
+
+let bad () = ReplyToken.reply 42 99
+'@
+
+    RunNegativeCode 'MA2_01c_PatProtocolExtraArgs_CCS0001' 'CCS0001' @'
+module Ma201c
+open Clef.Core.Actors
+
+let bad () = Pat.protocol 1 1 true 999 888
+'@
+
+    # MA2-02..05, MA2-13, MA2-18: Fuel elision soundness & positives
+    RunFuelNotElided 'MA2_02_ForDowntoExceedsBudget' @'
+module Ma202
+open Clef.Core.Actors
+
+let run () : Result<int, RpcFault> =
+    Actor.turnStrictFuel 3 (fun () ->
+        let mutable s = 0
+        for i = 10 downto 0 do
+            s <- s + i
+        s)
+'@
+
+    RunFuelNotElided 'MA2_03_DeadBranchShadowMeasure' @'
+module Ma203
+open Clef.Core.Actors
+
+let run (k: int) : Result<int, RpcFault> =
+    require (k >= 0)
+    Actor.turnStrictFuel 10 (fun () ->
+        if false then
+            let k = 1
+            ()
+        let mutable i = 0
+        while i < k do
+            invariant (0 <= i && i <= k)
+            decreases (k - i)
+            i <- i + 1
+        i)
+'@
+
+    RunFuelNotElided 'MA2_04_ByRefMutatedCounter' @'
+module Ma204
+open Clef.Core.Actors
+
+let bump (r: byref<int>) = ()
+
+let run () : Result<int, RpcFault> =
+    Actor.turnStrictFuel 100 (fun () ->
+        let mutable i = 0
+        while i < 5 do
+            invariant (0 <= i && i <= 5)
+            decreases (5 - i)
+            bump (&i)
+            i <- i + 1
+        i)
+'@
+
+    RunFuelNotElided 'MA2_05_ZeroArgFnLoop' @'
+module Ma205
+open Clef.Core.Actors
+
+let loopyVal : int =
+    let mutable i = 0
+    while i < 10 do
+        invariant (0 <= i && i <= 10)
+        decreases (10 - i)
+        i <- i + 1
+    i
+
+let run () : Result<int, RpcFault> =
+    Actor.turnStrictFuel 100 (fun () -> loopyVal)
+'@
+
+    RunFuelNotElided 'MA2_13_BulkArrayCreateUnbounded' @'
+module Ma213
+open Clef.Core.Actors
+
+let run (n: int) : Result<int, RpcFault> =
+    require (n >= 0)
+    Actor.turnStrictFuel 10 (fun () ->
+        let a = Array.create n 0
+        a.Length)
+'@
+
+    RunNativeAndCleanMlir 'MA2_18_NegativeForBoundsAndDirectFnRef_Clean' @'
+module Ma218
+open Clef.Core.Actors
+
+let pureStep () : int = 7
+
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    let r1 =
+        Actor.turnStrictFuel 20 (fun () ->
+            let mutable s = 0
+            for i in -3 .. 2 do
+                s <- s + 1
+            s)
+    let r2 = Actor.turnStrictFuel 10 pureStep
+    match r1, r2 with
+    | Ok a, Ok b ->
+        Console.writeln (Format.int (a + b))
+        0
+    | _ -> 1
+'@ '13'
+
+    # MA2-06: [<ClefIntrinsic; FidelityExtern>] in user code -> CCS0039
+    RunNegativeCode 'MA2_06_UserClefIntrinsicFidelityExtern_CCS0039' 'CCS0039' @'
+module Ma206
+
+[<ClefIntrinsic; FidelityExtern("c", "getchar", Ret = Sint32)>]
+val fakeGetChar () : int
+'@
+
+    # MA2-12: Baker native side-effect preservation (side-effecting arg to Actor.tell / Pat.step runs)
+    RunNativeAndCleanMlir 'MA2_12_BakerSideEffectPreservationNative' @'
+module Ma212
+open Clef.Core.Actors
+
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    let mutable hits = 0
+    let bump (v: int) : int =
+        hits <- hits + v
+        v
+    let self : ActorRef<int> = Actor.self ()
+    let _ = Actor.tell self (bump 10)
+    let p0 = Pat.protocol 2 2 true
+    let _ = Pat.step p0 1 0 (bump 32 > 0)
+    Console.writeln (Format.int hits)
+    0
+'@ '42'
+
+    # MA2-14: Depth-8 Wrap<...<ActorRef<string>>...>, 1-field Pos1, Result<ActorRef<int>, int> -> CCS8530
+    RunNegativeCode 'MA2_14a_Depth8WrapActorRefZeroCreate_CCS8530' 'CCS8530' @'
+module Ma214a
+open Clef.Core.Actors
+
+type W1 = { A : ActorRef<string> }
+type W2 = { A : W1 }
+type W3 = { A : W2 }
+type W4 = { A : W3 }
+type W5 = { A : W4 }
+type W6 = { A : W5 }
+type W7 = { A : W6 }
+type W8 = { A : W7 }
+
+let bad () : array<W8> = Array.zeroCreate 1
+'@
+
+    RunNegativeCode 'MA2_14b_Pos1StructInvariantZeroCreate_CCS8530' 'CCS8530' @'
+module Ma214b
+
+type Pos1 : struct = { V : int } invariant (V > 0)
+
+let bad () : array<Pos1> = Array.zeroCreate 1
+'@
+
+    RunNegativeCode 'MA2_14c_ResultActorRefZeroCreate_CCS8530' 'CCS8530' @'
+module Ma214c
+open Clef.Core.Actors
+
+let bad () : array<Result<ActorRef<int>, int>> = Array.zeroCreate 1
+'@
+
+    # MA2-16: User type Unresolved in match 'T with -> clean; depth-16 WaitClass -> CCS8503
+    RunPositiveCheck 'MA2_16a_UserTypeUnresolvedInTypeMatch_Clean' @'
+module Ma216a
+open Clef.Core.Actors
+
+type Unresolved = { Code : int }
+
+let ok<'T when 'T : (Unresolved | int)> (x: 'T) : int =
+    match 'T with
+    | Unresolved -> 1
+    | int -> 2
+'@
+
+    RunNegativeCode 'MA2_16b_Depth16WaitClassTypeMatch_CCS8503' 'CCS8503' @'
+module Ma216b
+open Clef.Core.Actors
+
+let bad<'T when 'T : (int | string)> (x: 'T) : int =
+    match 'T with
+    | (int -> int -> int -> int -> int -> int -> int -> int -> int -> int -> int -> int -> int -> int -> int -> int -> WaitClass) -> 1
+    | _ -> 0
+'@
+
+    # MA2-17: Comment mentioning Clef.Core.Actors does NOT hijack user module Actor or suppress open
+    RunPositiveCheck 'MA2_17a_CommentDoesNotHijackUserModuleActor_Clean' @'
+// Note: this file mentions Clef.Core.Actors only in a comment.
+module Actor
+
+let tell (x: int) (y: int) : int = x + y
+let test () : int = tell 1 2
+'@
+
+    RunPositiveCheck 'MA2_17b_CommentBeforeOpenClefCoreActors_Clean' @'
+// Mentions Clef.Core.Actors in comment before real open
+module Ma217b
+open Clef.Core.Actors
+
+let test () : ActorRef<int> = Actor.self ()
+'@
+
+    # MA2-22: Qualified retired attribute [<Clef.Core.RpcPriority(1)>] -> CCS0040
+    RunNegativeCode 'MA2_22_QualifiedRpcPriorityAttr_CCS0040' 'CCS0040' @'
+module Ma222
+
+[<Clef.Core.RpcPriority(1)>]
+let bad (x: int) : int = x
 '@
 
     $green = @($results.Values | Where-Object { $_ }).Count

@@ -896,6 +896,159 @@ let bad () =
         }
     )
 
+    # -------------------------------------------------------------------------
+    # 6. Mega-Audit 2 (MA2-07..20) & MA3-05 Phase-B Regression Pins
+    # -------------------------------------------------------------------------
+
+    # MA2-07: Generic `match 'T with` second specialization checked for CCS8376 and CCS8379
+    RunNegativeCases 'MA2_07a_GenericTypeMatchSecondSpecPatProtocol' 'CCS8376' @(
+        @{
+            label = 'secondSpecUnboundedStar'
+            src = @'
+module Ma207a
+open Clef.Core.Actors
+
+let pick<'T when 'T : (int | string)> (x: 'T) =
+    match 'T with
+    | int -> Pat.protocol 1 1 true
+    | string -> Pat.protocol 1 1 false
+
+let bad () =
+    let _ = pick 1
+    pick "boom"
+'@
+        }
+    )
+
+    RunNegativeCases 'MA2_07b_GenericTypeMatchSecondSpecReactorCombine' 'CCS8379' @(
+        @{
+            label = 'secondSpecUnprovedCombine'
+            src = @'
+module Ma207b
+open Clef.Core.Reactors
+
+let pick<'T when 'T : (int | string)> (x: 'T) =
+    match 'T with
+    | int -> Reactor.combine true 1 2
+    | string -> Reactor.combine false 1 2
+
+let bad () =
+    let _ = pick 1
+    pick "boom"
+'@
+        }
+    )
+
+    # MA2-08 & MA2-09: `prove let` ghost Pat.step violation -> CCS8377; top-level `prove let` Pat.protocol -> CCS8376
+    RunNegativeCases 'MA2_08_ProveLetGhostPatStepViolation' 'CCS8377' @(
+        @{
+            label = 'ghostPatStepOverflow'
+            src = @'
+module Ma208
+open Clef.Core.Actors
+
+let bad () =
+    let p0 = Pat.protocol 2 2 true
+    prove let _g = Pat.step p0 999 999 true
+    Pat.step p0 1 1 true
+'@
+        }
+    )
+
+    RunNegativeCases 'MA2_09_TopLevelProveLetPatProtocolUnbounded' 'CCS8376' @(
+        @{
+            label = 'topLevelProveLetUnbounded'
+            src = @'
+module Ma209
+open Clef.Core.Actors
+
+prove let bad () = Pat.protocol 1 1 false
+'@
+        }
+    )
+
+    # MA2-10: Large multiset sum overflow (4e18 + 4e18 > 5e18 without i64 wraparound) -> CCS8377
+    RunNegativeCases 'MA2_10_PatMultisetOverflowNoWrap' 'CCS8377' @(
+        @{
+            label = 'largeSumOverflow'
+            src = @'
+module Ma210
+open Clef.Core.Actors
+
+let bad () =
+    let p0 = Pat.protocol 5000000000000000000 5000000000000000000 true
+    let p1 = Pat.step p0 4000000000000000000 0 true
+    Pat.step p1 4000000000000000000 0 true
+'@
+        }
+    )
+
+    # MA2-11 / MA3-05: Reactor.tieBreak out-of-range alias & unproved runtime var -> CCS0001
+    RunNegativeCases 'MA2_11_ReactorTieBreakBoundsAndRuntimeVar' 'CCS0001' @(
+        @{
+            label = 'aliasSlotOutOfRange'
+            src = @'
+module Ma211a
+open Clef.Core.Reactors
+
+let bad () =
+    let badSlot = 70000
+    Reactor.tieBreak 0 0 0 badSlot
+'@
+        },
+        @{
+            label = 'unprovedRuntimeVar'
+            src = @'
+module Ma211b
+open Clef.Core.Reactors
+
+let bad (slot: int) =
+    Reactor.tieBreak 0 0 0 slot
+'@
+        }
+    )
+
+    # MA2-15: Impure Incremental.withCutoff mutating counter -> CCS8379; aliased `let ok = true; Reactor.combine ok 1 2` -> clean
+    RunNegativeCases 'MA2_15a_ImpureIncrementalCutoffMutates' 'CCS8379' @(
+        @{
+            label = 'mutatingCutoff'
+            src = @'
+module Ma215a
+open Clef.Core.Reactors
+
+let bad (x: int) =
+    let mutable hits = 0
+    Incremental.withCutoff (fun (a: int) (b: int) ->
+        hits <- hits + 1
+        a = b) x
+'@
+        }
+    )
+
+    RunPositiveCheck 'MA2_15b_AliasedTrueReactorCombine_Clean' @'
+module Ma215b
+open Clef.Core.Reactors
+
+let good () =
+    let ok = true
+    Reactor.combine ok 1 2
+'@
+
+    # MA2-20: Aliased out-of-table tag in Pat.selectiveReceive -> CCS8378
+    RunNegativeCases 'MA2_20_SelectiveReceiveAliasedOutOfRangeTag' 'CCS8378' @(
+        @{
+            label = 'aliasedTagOutOfTable'
+            src = @'
+module Ma220
+open Clef.Core.Actors
+
+let bad () =
+    let t = 2
+    Pat.selectiveReceive 0 1 t
+'@
+        }
+    )
+
     $green = @($results.Values | Where-Object { $_ }).Count
     $total = $results.Count
     Write-Host "`nRed-Team Summary: $green/$total GREEN ($($total - $green) LIFTED)"

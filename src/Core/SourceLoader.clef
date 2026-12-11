@@ -209,10 +209,110 @@ let readClefCoreFile (fileName: string) (lenOut: int array) : int array =
         let empty : int array = Array.zeroCreate 0
         empty
 
+let srcIsIdentByte (c: int) : bool =
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c = 95 || c = 39
+
+/// Advance past a `//` line comment, nested `(* ... *)` block comment, `"..."` string literal, or `'x'` char literal
+/// starting at `pos`; returns `pos` unchanged when `buf.[pos]` is ordinary code.
+let srcSkipNonCode (buf: int array) (len: int) (pos: int) : int =
+    require (0 <= pos && pos <= len && len <= buf.Length)
+    ensure fun r -> pos <= r && r <= len
+    if pos >= len then pos
+    elif pos + 1 < len && buf.[pos] = 47 && buf.[pos + 1] = 47 then
+        let mutable i = pos + 2
+        while i < len && buf.[i] <> 10 do
+            invariant (pos + 2 <= i && i <= len)
+            decreases (len - i)
+            i <- i + 1
+        i
+    elif pos + 2 <= len && buf.[pos] = 40 && buf.[pos + 1] = 42 then
+        let mutable i = pos + 2
+        let mutable depth = 1
+        while i < len && depth > 0 do
+            invariant (pos + 2 <= i && i <= len)
+            decreases (len - i)
+            if i + 2 <= len && buf.[i] = 40 && buf.[i + 1] = 42 then
+                depth <- depth + 1
+                i <- i + 2
+            elif i + 2 <= len && buf.[i] = 42 && buf.[i + 1] = 41 then
+                depth <- depth - 1
+                i <- i + 2
+            else
+                i <- i + 1
+        i
+    elif buf.[pos] = 34 then
+        let mutable i = pos + 1
+        let mutable closed = false
+        while i < len && not closed do
+            invariant (pos + 1 <= i && i <= len)
+            decreases (len - i)
+            if buf.[i] = 92 && i + 1 < len then
+                i <- i + 2
+            elif buf.[i] = 34 then
+                closed <- true
+                i <- i + 1
+            else
+                i <- i + 1
+        i
+    elif buf.[pos] = 39 then
+        if pos + 2 < len && buf.[pos + 1] <> 92 && buf.[pos + 2] = 39 then pos + 3
+        elif pos + 3 < len && buf.[pos + 1] = 92 && buf.[pos + 3] = 39 then pos + 4
+        else pos
+    else pos
+
+/// Comment- and string-aware ASCII literal search in `buf.[0..len-1]`. When `wordBound` is true, requires
+/// non-identifier characters immediately before and after the match.
+let bufContainsCodeAsciiLit (buf: int array) (len: int) (pat: string) (wordBound: bool) : bool =
+    let pLen = pat.Length
+    if pLen <= 0 || len < pLen || buf.Length < len then false
+    else
+        let c0 = int pat.[0]
+        let mutable i = 0
+        let mutable found = false
+        while i < len && not found do
+            invariant (0 <= i && i <= len)
+            decreases (len - i)
+            let next = srcSkipNonCode buf len i
+            if next > i then
+                i <- next
+            else
+                if buf.[i] = c0 && i + pLen <= len then
+                    let prevOk = not wordBound || i = 0 || not (srcIsIdentByte buf.[i - 1])
+                    let nextOk = not wordBound || i + pLen = len || not (srcIsIdentByte buf.[i + pLen])
+                    if prevOk && nextOk && bytesEqLit buf i pLen pat then found <- true
+                i <- i + 1
+        found
+
+/// True iff `buf.[0..len-1]` contains a non-comment, non-string `module <modName>` declaration.
+let bufDeclaresModule (buf: int array) (len: int) (modName: string) : bool =
+    let mLen = modName.Length
+    if mLen <= 0 || len < 7 + mLen || buf.Length < len then false
+    else
+        let mutable i = 0
+        let mutable found = false
+        while i < len && not found do
+            invariant (0 <= i && i <= len)
+            decreases (len - i)
+            let next = srcSkipNonCode buf len i
+            if next > i then
+                i <- next
+            else
+                if buf.[i] = 109 && i + 6 < len && (i = 0 || not (srcIsIdentByte buf.[i - 1])) && bytesEqLit buf i 6 "module" then
+                    let mutable j = i + 6
+                    if j < len && (buf.[j] = 32 || buf.[j] = 9) then
+                        while j < len && (buf.[j] = 32 || buf.[j] = 9) do
+                            invariant (i + 6 <= j && j <= len)
+                            decreases (len - j)
+                            j <- j + 1
+                        if j + mLen <= len && bytesEqLit buf j mLen modName && (j + mLen = len || not (srcIsIdentByte buf.[j + mLen])) then
+                            found <- true
+                i <- i + 1
+        found
+
 let maybePrependSoaStdlib (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
     let curLen = st.[(stSlotIdx StateSlot.SrcLen)]
     if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || curLen <= 0 || curLen > buf.Length then buf
-    elif (bufContainsAsciiLit buf curLen "View.sameLength" || bufContainsAsciiLit buf curLen "View.disjointAll" || bufContainsAsciiLit buf curLen "StructOfArrays.") && not (bufContainsAsciiLit buf curLen "module StructOfArrays =") then
+    elif (bufContainsCodeAsciiLit buf curLen "View.sameLength" false || bufContainsCodeAsciiLit buf curLen "View.disjointAll" false || bufContainsCodeAsciiLit buf curLen "StructOfArrays." false) && not (bufDeclaresModule buf curLen "StructOfArrays") then
         let lenOut : int array = Array.zeroCreate 1
         let diskBytes = readClefCoreFile "StructOfArrays.clef" lenOut
         let useDisk = lenOut.[0] > 0
@@ -227,13 +327,14 @@ let actorsPreludeFile () : string = "Actors.clef"
 /// File name of the reactor standard prelude inside the `Clef.Core` directory.
 let reactorsPreludeFile () : string = "Reactors.clef"
 
-/// Prepends `Clef.Core/<fileName>` when the source names prelude module `Clef.Core.<modLeaf>` and does not itself
-/// define it. The module-name probes are assembled at runtime so this loader's own source never matches them.
+/// Prepends `Clef.Core/<fileName>` when the source names prelude module `Clef.Core.<modLeaf>` in code (ignoring
+/// comments and string literals) and does not itself define it. The module-name probes are assembled at runtime so
+/// this loader's own source never matches them.
 let maybePrependCoreModule (modLeaf: string) (fileName: string) (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
     let curLen = st.[(stSlotIdx StateSlot.SrcLen)]
     let modName = String.concat2 "Clef.Core." modLeaf
     if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || curLen <= 0 || curLen > buf.Length then buf
-    elif bufContainsAsciiLit buf curLen modName && not (bufContainsAsciiLit buf curLen (String.concat2 "module " modName)) then
+    elif bufContainsCodeAsciiLit buf curLen modName true && not (bufDeclaresModule buf curLen modName) then
         let lenOut : int array = Array.zeroCreate 1
         let diskBytes = readClefCoreFile fileName lenOut
         if lenOut.[0] <= 0 then buf
