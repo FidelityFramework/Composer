@@ -555,6 +555,7 @@ patch_llvm_ir_posix() {
     $0 == "declare i32 @PeekNamedPipe(i64, i64, i32, i64, i64, i64)" { print "define i32 @PeekNamedPipe(i64 %a, i64 %b, i32 %c, i64 %d, i64 %e, i64 %f) { ret i32 0 }"; next }
     $0 == "declare i32 @CreateDirectoryA(i64, i64)" { print "define i32 @CreateDirectoryA(i64 %a, i64 %b) { ret i32 0 }"; next }
     $0 == "declare i64 @GetTickCount64()" { print "define i64 @GetTickCount64() { ret i64 0 }"; next }
+    $0 == "declare void @Sleep(i32)" { print "define void @Sleep(i32 %a) { ret void }"; next }
     { print }
     ' "$in_ll" > "$out_ll"
 }

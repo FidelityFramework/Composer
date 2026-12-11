@@ -583,6 +583,9 @@ let tryServeTier1Cache (cacheBase: string) (compilerHash: int) (sourceHash: int)
             0
         elif outPath.Length > 0 && metaOut.[2] > 0 then
             if copyFileVerified binPath outPath metaOut.[2] metaOut.[3] then
+                if not emitIr && (targetKey &&& 255) = 1 then
+                    let _ = c_chmod outPath 493
+                    ()
                 if showAnalysis && not jsonDiag then
                     let abuf : int array = Array.zeroCreate 512
                     let apos : int array = Array.zeroCreate 1

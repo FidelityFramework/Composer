@@ -93,6 +93,11 @@ signature
         require (meta.Length >= 2)
     val hostResolveClefCoreDir () : string
     val hostIsClefCorePath (rawPath: string) : bool
+    val hostRuntimeTrustLevel (rawPath: string) : int
+    val hostFillRuntimeTrust (filePaths: string array) (fileCnt: int) (outTrust: int array) : unit
+        require (fileCnt >= 0 && fileCnt <= filePaths.Length && fileCnt <= outTrust.Length)
+    val hostReadFidprojLinkAndCpu (fidprojPath: string) (outLibs: string array) (outArchs: string array) (outCounts: int array) (outCpu: string array) : unit
+        require (outCounts.Length >= 2 && outCpu.Length >= 1)
 end
 module FidprojHost =
     let isAbsPath (p: string) : bool =
@@ -948,3 +953,96 @@ module FidprojHost =
                     let corePrefix = String.concat2 (hostNormKey coreDir) "/"
                     strStartsWith key corePrefix
             else false
+
+    /// Compiler-internal runtime extern trust level per source path:
+    ///   1 = `Clef.Arena/VmSoaArena.clef` (VM SoA reservation hooks only)
+    ///   2 = `Composer.Hosting/HostPlatform.clef` (LLVM-C emit hook only)
+    ///   0 = untrusted (all user/library/benchmark code)
+    let hostRuntimeTrustLevel (rawPath: string) : int =
+        if rawPath.Length = 0 then 0
+        else
+            let key = hostNormKey rawPath
+            let normPath = hostNormalizePathPreserve rawPath
+            let dir = hostDirOfFile normPath
+            let parentDir = hostParentDir dir
+            if strEndsWith key "/clef.arena/vmsoaarena.clef" || key = "clef.arena/vmsoaarena.clef" then
+                if hostFileExists (hostJoinPathPreserve dir "Clef.Arena.fidproj")
+                   && hostFileExists (hostJoinPathPreserve parentDir "Clef.Core/Clef.Core.fidproj") then 1
+                else 0
+            elif strEndsWith key "/composer.hosting/hostplatform.clef" || key = "composer.hosting/hostplatform.clef" then
+                if hostFileExists (hostJoinPathPreserve dir "Composer.Hosting.fidproj")
+                   && hostFileExists (hostJoinPathPreserve parentDir "Composer.fidproj") then 2
+                else 0
+            else 0
+
+    let hostFillRuntimeTrust (filePaths: string array) (fileCnt: int) (outTrust: int array) : unit =
+        require (fileCnt >= 0 && fileCnt <= filePaths.Length && fileCnt <= outTrust.Length)
+        let mutable i = 0
+        while i < fileCnt do
+            invariant (0 <= i && i <= fileCnt)
+            decreases (fileCnt - i)
+            outTrust.[i] <- hostRuntimeTrustLevel filePaths.[i]
+            i <- i + 1
+
+    /// Collect `[link].libraries`, `[link].archives` (joined relative to each manifest dir), and `[platform].cpu`
+    /// across a `.fidproj` and its transitive path dependencies.
+    /// `outCounts.[0]` = library count, `outCounts.[1]` = archive count; `outCpu.[0]` = cpu (empty if unset).
+    let hostReadFidprojLinkAndCpu (fidprojPath: string) (outLibs: string array) (outArchs: string array) (outCounts: int array) (outCpu: string array) : unit =
+        require (outCounts.Length >= 2 && outCpu.Length >= 1)
+        outCounts.[0] <- 0
+        outCounts.[1] <- 0
+        outCpu.[0] <- ""
+        if strEndsWith fidprojPath ".fidproj" then
+            let visPaths : string array = Array.zeroCreate HOST_DAG_MAX_PROJS
+            let visState : int array = Array.zeroCreate HOST_DAG_MAX_PROJS
+            let dummySrcs : string array = Array.zeroCreate HOST_DAG_MAX_SRCS
+            let dagMeta : int array = Array.zeroCreate 2
+            let dagSt : int array = Array.zeroCreate 64
+            collectFidprojDag fidprojPath visPaths visState dummySrcs dagMeta dagSt false false true true
+            let visCnt =
+                if dagMeta.[0] <= 0 then 0
+                elif dagMeta.[0] <= visPaths.Length then dagMeta.[0]
+                else visPaths.Length
+            let tNodes = tomlNodeSoaCreate 2048
+            let tPool : int array = Array.zeroCreate 65536
+            let tMeta : int array = Array.zeroCreate 8
+            let mutable vi = 0
+            while vi < visCnt do
+                invariant (0 <= vi && vi <= visCnt)
+                decreases (visCnt - vi)
+                let mp = visPaths.[vi]
+                if hostTryParseTomlFile mp tNodes tPool tMeta true = HOST_PARSE_OK then
+                    let rootId = tMeta.[4]
+                    let baseDir = dirOfPath mp
+                    if outCpu.[0].Length = 0 then
+                        let cpuNode = tomlTryGetPath tNodes tPool rootId "platform.cpu"
+                        if cpuNode >= 0 && tomlKind tNodes cpuNode = TOML_STRING then
+                            let cpuVal = hostTrimStr (tomlAsString tNodes tPool cpuNode)
+                            if cpuVal.Length > 0 then outCpu.[0] <- cpuVal
+                    let libsNode = tomlTryGetPath tNodes tPool rootId "link.libraries"
+                    if libsNode >= 0 && tomlKind tNodes libsNode = TOML_ARRAY then
+                        let mutable lc = tomlFirstChild tNodes libsNode
+                        let mutable lGuard = 0
+                        while lc >= 0 && lGuard < 256 do
+                            if tomlKind tNodes lc = TOML_STRING then
+                                let libName = hostTrimStr (tomlAsString tNodes tPool lc)
+                                if libName.Length > 0 && findPathIdx outLibs outCounts.[0] libName < 0 && outCounts.[0] < outLibs.Length then
+                                    outLibs.[outCounts.[0]] <- libName
+                                    outCounts.[0] <- outCounts.[0] + 1
+                            lc <- tomlNextSibling tNodes lc
+                            lGuard <- lGuard + 1
+                    let archNode = tomlTryGetPath tNodes tPool rootId "link.archives"
+                    if archNode >= 0 && tomlKind tNodes archNode = TOML_ARRAY then
+                        let mutable ac = tomlFirstChild tNodes archNode
+                        let mutable aGuard = 0
+                        while ac >= 0 && aGuard < 256 do
+                            if tomlKind tNodes ac = TOML_STRING then
+                                let relA = hostTrimStr (tomlAsString tNodes tPool ac)
+                                if relA.Length > 0 then
+                                    let fullA = joinNormPath baseDir relA
+                                    if fullA.Length > 0 && findPathIdx outArchs outCounts.[1] fullA < 0 && outCounts.[1] < outArchs.Length then
+                                        outArchs.[outCounts.[1]] <- fullA
+                                        outCounts.[1] <- outCounts.[1] + 1
+                            ac <- tomlNextSibling tNodes ac
+                            aGuard <- aGuard + 1
+                vi <- vi + 1

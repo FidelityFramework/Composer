@@ -388,6 +388,116 @@ let emitVmReleaseDef (out: int array) (pos: int array) (seen: int array) (isWin:
     bufEmitStr out pos "  ret i32 %r\n"
     bufEmitStr out pos "}\n"
 
+let tryEmitFnPtrLlvmDef (raw: int array) (ls: int) (lineLen: int) (out: int array) (pos: int array) : bool =
+    require (pos.Length >= 1 && ls >= 0 && lineLen >= 0)
+    if lineLen < 34 || ls + lineLen > raw.Length then false
+    elif bytesEqLit raw ls 28 "declare i64 @__clef_fnptr_c_" && bytesEqLit raw (ls + lineLen - 5) 5 "(ptr)" then
+        let digStart = ls + 28
+        let digLen = lineLen - 33
+        let mutable okDig = digLen > 0
+        let mutable k = 0
+        while k < digLen && okDig do
+            invariant (0 <= k && k <= digLen)
+            decreases (digLen - k)
+            let ch = raw.[digStart + k]
+            if ch < 48 || ch > 57 then okDig <- false
+            k <- k + 1
+        if okDig then
+            bufEmitStr out pos "define internal i64 @__clef_fnptr_c_"
+            bufEmitSlice out pos raw digStart digLen
+            bufEmitStr out pos "(ptr %f) alwaysinline {\n  %v = ptrtoint ptr %f to i64\n  ret i64 %v\n}\n"
+            true
+        else false
+    else false
+
+/// Realize Alex's portable `@__clef_atomic_*`, `@__clef_ffi_*`, and `@__clef_fnptr_*` declarations into target LLVM IR
+/// with `internal` + `alwaysinline` linkage. Returns `true` iff the declare line was realized.
+let tryEmitAtomicLlvmDef (raw: int array) (ls: int) (lineLen: int) (out: int array) (pos: int array) : bool =
+    require (pos.Length >= 1 && ls >= 0 && lineLen >= 0)
+    if lineLen < 32 || ls + lineLen > raw.Length then false
+    elif bytesEqLit raw ls lineLen "declare i64 @__clef_atomic_load_relaxed_ref_i64(ptr, ptr, i64)" then
+        bufEmitStr out pos "define internal i64 @__clef_atomic_load_relaxed_ref_i64(ptr %a, ptr %p, i64 %off) alwaysinline {\n  %ep = getelementptr i64, ptr %p, i64 %off\n  %v = load atomic i64, ptr %ep monotonic, align 8\n  ret i64 %v\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare i64 @__clef_atomic_load_acquire_ref_i64(ptr, ptr, i64)" then
+        bufEmitStr out pos "define internal i64 @__clef_atomic_load_acquire_ref_i64(ptr %a, ptr %p, i64 %off) alwaysinline {\n  %ep = getelementptr i64, ptr %p, i64 %off\n  %v = load atomic i64, ptr %ep acquire, align 8\n  ret i64 %v\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare i64 @__clef_atomic_load_seqcst_ref_i64(ptr, ptr, i64)" then
+        bufEmitStr out pos "define internal i64 @__clef_atomic_load_seqcst_ref_i64(ptr %a, ptr %p, i64 %off) alwaysinline {\n  %ep = getelementptr i64, ptr %p, i64 %off\n  %v = load atomic i64, ptr %ep seq_cst, align 8\n  ret i64 %v\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare void @__clef_atomic_store_relaxed_ref_i64(ptr, ptr, i64, i64)" then
+        bufEmitStr out pos "define internal void @__clef_atomic_store_relaxed_ref_i64(ptr %a, ptr %p, i64 %off, i64 %v) alwaysinline {\n  %ep = getelementptr i64, ptr %p, i64 %off\n  store atomic i64 %v, ptr %ep monotonic, align 8\n  ret void\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare void @__clef_atomic_store_release_ref_i64(ptr, ptr, i64, i64)" then
+        bufEmitStr out pos "define internal void @__clef_atomic_store_release_ref_i64(ptr %a, ptr %p, i64 %off, i64 %v) alwaysinline {\n  %ep = getelementptr i64, ptr %p, i64 %off\n  store atomic i64 %v, ptr %ep release, align 8\n  ret void\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare void @__clef_atomic_store_seqcst_ref_i64(ptr, ptr, i64, i64)" then
+        bufEmitStr out pos "define internal void @__clef_atomic_store_seqcst_ref_i64(ptr %a, ptr %p, i64 %off, i64 %v) alwaysinline {\n  %ep = getelementptr i64, ptr %p, i64 %off\n  store atomic i64 %v, ptr %ep seq_cst, align 8\n  ret void\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare i64 @__clef_atomic_fetch_add_relaxed_ref_i64(ptr, ptr, i64, i64)" then
+        bufEmitStr out pos "define internal i64 @__clef_atomic_fetch_add_relaxed_ref_i64(ptr %a, ptr %p, i64 %off, i64 %v) alwaysinline {\n  %ep = getelementptr i64, ptr %p, i64 %off\n  %old = atomicrmw add ptr %ep, i64 %v monotonic, align 8\n  ret i64 %old\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare i64 @__clef_atomic_fetch_add_acqrel_ref_i64(ptr, ptr, i64, i64)" then
+        bufEmitStr out pos "define internal i64 @__clef_atomic_fetch_add_acqrel_ref_i64(ptr %a, ptr %p, i64 %off, i64 %v) alwaysinline {\n  %ep = getelementptr i64, ptr %p, i64 %off\n  %old = atomicrmw add ptr %ep, i64 %v acq_rel, align 8\n  ret i64 %old\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare i64 @__clef_atomic_fetch_add_seqcst_ref_i64(ptr, ptr, i64, i64)" then
+        bufEmitStr out pos "define internal i64 @__clef_atomic_fetch_add_seqcst_ref_i64(ptr %a, ptr %p, i64 %off, i64 %v) alwaysinline {\n  %ep = getelementptr i64, ptr %p, i64 %off\n  %old = atomicrmw add ptr %ep, i64 %v seq_cst, align 8\n  ret i64 %old\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare i64 @__clef_atomic_xchg_relaxed_ref_i64(ptr, ptr, i64, i64)" then
+        bufEmitStr out pos "define internal i64 @__clef_atomic_xchg_relaxed_ref_i64(ptr %a, ptr %p, i64 %off, i64 %v) alwaysinline {\n  %ep = getelementptr i64, ptr %p, i64 %off\n  %old = atomicrmw xchg ptr %ep, i64 %v monotonic, align 8\n  ret i64 %old\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare i64 @__clef_atomic_xchg_acqrel_ref_i64(ptr, ptr, i64, i64)" then
+        bufEmitStr out pos "define internal i64 @__clef_atomic_xchg_acqrel_ref_i64(ptr %a, ptr %p, i64 %off, i64 %v) alwaysinline {\n  %ep = getelementptr i64, ptr %p, i64 %off\n  %old = atomicrmw xchg ptr %ep, i64 %v acq_rel, align 8\n  ret i64 %old\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare i64 @__clef_atomic_xchg_seqcst_ref_i64(ptr, ptr, i64, i64)" then
+        bufEmitStr out pos "define internal i64 @__clef_atomic_xchg_seqcst_ref_i64(ptr %a, ptr %p, i64 %off, i64 %v) alwaysinline {\n  %ep = getelementptr i64, ptr %p, i64 %off\n  %old = atomicrmw xchg ptr %ep, i64 %v seq_cst, align 8\n  ret i64 %old\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare void @__clef_atomic_fence_acquire()" then
+        bufEmitStr out pos "define internal void @__clef_atomic_fence_acquire() alwaysinline {\n  fence acquire\n  ret void\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare void @__clef_atomic_fence_release()" then
+        bufEmitStr out pos "define internal void @__clef_atomic_fence_release() alwaysinline {\n  fence release\n  ret void\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare void @__clef_atomic_fence_seqcst()" then
+        bufEmitStr out pos "define internal void @__clef_atomic_fence_seqcst() alwaysinline {\n  fence seq_cst\n  ret void\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare i64 @__clef_atomic_load_relaxed_at_i64(ptr, ptr, i64, i64, i64, i64)" then
+        bufEmitStr out pos "define internal i64 @__clef_atomic_load_relaxed_at_i64(ptr %a, ptr %p, i64 %off, i64 %sz, i64 %st, i64 %idx) alwaysinline {\n  %eff = add i64 %off, %idx\n  %ep = getelementptr i64, ptr %p, i64 %eff\n  %v = load atomic i64, ptr %ep monotonic, align 8\n  ret i64 %v\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare i64 @__clef_atomic_load_acquire_at_i64(ptr, ptr, i64, i64, i64, i64)" then
+        bufEmitStr out pos "define internal i64 @__clef_atomic_load_acquire_at_i64(ptr %a, ptr %p, i64 %off, i64 %sz, i64 %st, i64 %idx) alwaysinline {\n  %eff = add i64 %off, %idx\n  %ep = getelementptr i64, ptr %p, i64 %eff\n  %v = load atomic i64, ptr %ep acquire, align 8\n  ret i64 %v\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare i64 @__clef_atomic_load_seqcst_at_i64(ptr, ptr, i64, i64, i64, i64)" then
+        bufEmitStr out pos "define internal i64 @__clef_atomic_load_seqcst_at_i64(ptr %a, ptr %p, i64 %off, i64 %sz, i64 %st, i64 %idx) alwaysinline {\n  %eff = add i64 %off, %idx\n  %ep = getelementptr i64, ptr %p, i64 %eff\n  %v = load atomic i64, ptr %ep seq_cst, align 8\n  ret i64 %v\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare void @__clef_atomic_store_relaxed_at_i64(ptr, ptr, i64, i64, i64, i64, i64)" then
+        bufEmitStr out pos "define internal void @__clef_atomic_store_relaxed_at_i64(ptr %a, ptr %p, i64 %off, i64 %sz, i64 %st, i64 %idx, i64 %v) alwaysinline {\n  %eff = add i64 %off, %idx\n  %ep = getelementptr i64, ptr %p, i64 %eff\n  store atomic i64 %v, ptr %ep monotonic, align 8\n  ret void\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare void @__clef_atomic_store_release_at_i64(ptr, ptr, i64, i64, i64, i64, i64)" then
+        bufEmitStr out pos "define internal void @__clef_atomic_store_release_at_i64(ptr %a, ptr %p, i64 %off, i64 %sz, i64 %st, i64 %idx, i64 %v) alwaysinline {\n  %eff = add i64 %off, %idx\n  %ep = getelementptr i64, ptr %p, i64 %eff\n  store atomic i64 %v, ptr %ep release, align 8\n  ret void\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare void @__clef_atomic_store_seqcst_at_i64(ptr, ptr, i64, i64, i64, i64, i64)" then
+        bufEmitStr out pos "define internal void @__clef_atomic_store_seqcst_at_i64(ptr %a, ptr %p, i64 %off, i64 %sz, i64 %st, i64 %idx, i64 %v) alwaysinline {\n  %eff = add i64 %off, %idx\n  %ep = getelementptr i64, ptr %p, i64 %eff\n  store atomic i64 %v, ptr %ep seq_cst, align 8\n  ret void\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_ffi_view_i8(i64, i64)" then
+        bufEmitStr out pos "define internal { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_ffi_view_i8(i64 %p, i64 %len) alwaysinline {\n  %cp = inttoptr i64 %p to ptr\n  %s0 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } poison, ptr %cp, 0\n  %s1 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s0, ptr %cp, 1\n  %s2 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s1, i64 0, 2\n  %s3 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s2, i64 %len, 3, 0\n  %s4 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s3, i64 1, 4, 0\n  ret { ptr, ptr, i64, [1 x i64], [1 x i64] } %s4\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_ffi_view_i16(i64, i64)" then
+        bufEmitStr out pos "define internal { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_ffi_view_i16(i64 %p, i64 %len) alwaysinline {\n  %cp = inttoptr i64 %p to ptr\n  %s0 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } poison, ptr %cp, 0\n  %s1 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s0, ptr %cp, 1\n  %s2 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s1, i64 0, 2\n  %s3 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s2, i64 %len, 3, 0\n  %s4 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s3, i64 1, 4, 0\n  ret { ptr, ptr, i64, [1 x i64], [1 x i64] } %s4\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_ffi_view_i32(i64, i64)" then
+        bufEmitStr out pos "define internal { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_ffi_view_i32(i64 %p, i64 %len) alwaysinline {\n  %cp = inttoptr i64 %p to ptr\n  %s0 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } poison, ptr %cp, 0\n  %s1 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s0, ptr %cp, 1\n  %s2 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s1, i64 0, 2\n  %s3 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s2, i64 %len, 3, 0\n  %s4 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s3, i64 1, 4, 0\n  ret { ptr, ptr, i64, [1 x i64], [1 x i64] } %s4\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_ffi_view_i64(i64, i64)" then
+        bufEmitStr out pos "define internal { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_ffi_view_i64(i64 %p, i64 %len) alwaysinline {\n  %cp = inttoptr i64 %p to ptr\n  %s0 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } poison, ptr %cp, 0\n  %s1 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s0, ptr %cp, 1\n  %s2 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s1, i64 0, 2\n  %s3 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s2, i64 %len, 3, 0\n  %s4 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s3, i64 1, 4, 0\n  ret { ptr, ptr, i64, [1 x i64], [1 x i64] } %s4\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_ffi_view_cstr(i64)" then
+        bufEmitStr out pos "define internal { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_ffi_view_cstr(i64 %p) alwaysinline {\nentry:\n  %cstr = inttoptr i64 %p to ptr\n  br label %scan\nscan:\n  %len = phi i64 [ 0, %entry ], [ %lenNext, %cont ]\n  %cp = getelementptr i8, ptr %cstr, i64 %len\n  %ch = load i8, ptr %cp, align 1\n  %done = icmp eq i8 %ch, 0\n  br i1 %done, label %retBlk, label %cont\ncont:\n  %lenNext = add i64 %len, 1\n  br label %scan\nretBlk:\n  %s0 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } poison, ptr %cstr, 0\n  %s1 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s0, ptr %cstr, 1\n  %s2 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s1, i64 0, 2\n  %s3 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s2, i64 %len, 3, 0\n  %s4 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s3, i64 1, 4, 0\n  ret { ptr, ptr, i64, [1 x i64], [1 x i64] } %s4\n}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_ffi_str_cstr(i64)" then
+        bufEmitStr out pos "define internal { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_ffi_str_cstr(i64 %p) alwaysinline {\nentry:\n  %cstr = inttoptr i64 %p to ptr\n  br label %scan\nscan:\n  %len = phi i64 [ 0, %entry ], [ %lenNext, %cont ]\n  %cp = getelementptr i8, ptr %cstr, i64 %len\n  %ch = load i8, ptr %cp, align 1\n  %done = icmp eq i8 %ch, 0\n  br i1 %done, label %retBlk, label %cont\ncont:\n  %lenNext = add i64 %len, 1\n  br label %scan\nretBlk:\n  %s0 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } poison, ptr %cstr, 0\n  %s1 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s0, ptr %cstr, 1\n  %s2 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s1, i64 0, 2\n  %s3 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s2, i64 %len, 3, 0\n  %s4 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s3, i64 1, 4, 0\n  ret { ptr, ptr, i64, [1 x i64], [1 x i64] } %s4\n}\n"
+        true
+    else tryEmitFnPtrLlvmDef raw ls lineLen out pos
+
 let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
     let rSt : int array = Array.zeroCreate 64
     let raw = readFileBytes inPath rSt
@@ -462,6 +572,10 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
                     emitVmDecommitDef patched ppos vmSeen false
                 elif not is32 && bytesEqLit raw ls lineLen sVmRelease then
                     emitVmReleaseDef patched ppos vmSeen false
+                elif not is32 && tryEmitAtomicLlvmDef raw ls lineLen patched ppos then
+                    ()
+                elif is32 && tryEmitFnPtrLlvmDef raw ls lineLen patched ppos then
+                    ()
                 elif not is32 && vmDeclKindOf raw ls lineLen >= 0 then
                     emitVmPassthroughDecl patched ppos vmSeen (vmDeclKindOf raw ls lineLen) raw ls lineLen
                 elif not is32 && bytesEqLit raw ls lineLen sWCreateProc then
@@ -643,6 +757,8 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
                     emitVmDecommitDef patched ppos vmSeen true
                 elif bytesEqLit raw ls lineLen sVmRelease then
                     emitVmReleaseDef patched ppos vmSeen true
+                elif tryEmitAtomicLlvmDef raw ls lineLen patched ppos then
+                    ()
                 elif vmDeclKindOf raw ls lineLen >= 0 then
                     emitVmPassthroughDecl patched ppos vmSeen (vmDeclKindOf raw ls lineLen) raw ls lineLen
                 elif bytesEqLit raw ls lineLen sOpen then
@@ -779,18 +895,47 @@ let patchLlvmIrCguOnly (inPath: string) (outPath: string) (isWin: bool) : int =
         let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
         if n < 0 || n > raw.Length then -1
         else
-            let patched : int array = Array.zeroCreate (n + 256)
-            let ppos : int array = Array.zeroCreate 1
-            if isWin then
-                bufEmitStr patched ppos "target triple = \"x86_64-pc-windows-msvc\"\n"
-                bufEmitStr patched ppos "target datalayout = \"e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n"
+            let mutable hasAtomics = false
+            let mutable si = 0
+            while si + 21 <= n && not hasAtomics do
+                if raw.[si] = 64 && raw.[si + 1] = 95 && (bytesEqLit raw si 15 "@__clef_atomic_" || bytesEqLit raw si 12 "@__clef_ffi_" || bytesEqLit raw si 14 "@__clef_fnptr_") then
+                    hasAtomics <- true
+                si <- si + 1
+            if not hasAtomics then
+                let patched : int array = Array.zeroCreate (n + 256)
+                let ppos : int array = Array.zeroCreate 1
+                if isWin then
+                    bufEmitStr patched ppos "target triple = \"x86_64-pc-windows-msvc\"\n"
+                    bufEmitStr patched ppos "target datalayout = \"e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n"
+                else
+                    bufEmitStr patched ppos "target triple = \"x86_64-unknown-linux-gnu\"\n"
+                let hdrLen = ppos.[0]
+                if hdrLen >= 0 && hdrLen + n <= patched.Length then
+                    Array.blit raw 0 patched hdrLen n
+                    writeFileBytes outPath patched (hdrLen + n)
+                else -1
             else
-                bufEmitStr patched ppos "target triple = \"x86_64-unknown-linux-gnu\"\n"
-            let hdrLen = ppos.[0]
-            if hdrLen >= 0 && hdrLen + n <= patched.Length then
-                Array.blit raw 0 patched hdrLen n
-                writeFileBytes outPath patched (hdrLen + n)
-            else -1
+                let patched : int array = Array.zeroCreate (n + 65536)
+                let ppos : int array = Array.zeroCreate 1
+                if isWin then
+                    bufEmitStr patched ppos "target triple = \"x86_64-pc-windows-msvc\"\n"
+                    bufEmitStr patched ppos "target datalayout = \"e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n"
+                else
+                    bufEmitStr patched ppos "target triple = \"x86_64-unknown-linux-gnu\"\n"
+                let mutable i = 0
+                while i < n do
+                    let ls = i
+                    while i < n && raw.[i] <> 10 do
+                        i <- i + 1
+                    let le = if i > ls && raw.[i - 1] = 13 then i - 1 else i
+                    let lineLen = le - ls
+                    if i < n then i <- i + 1
+                    if lineLen >= 32 && raw.[ls] = 100 && raw.[ls + 1] = 101 && raw.[ls + 7] = 32 && tryEmitAtomicLlvmDef raw ls lineLen patched ppos then
+                        ()
+                    else
+                        bufEmitSlice patched ppos raw ls lineLen
+                        bufEmitOctet patched ppos 10
+                writeFileBytes outPath patched ppos.[0]
 
 let findWinSdkLib (subRel: string) : string =
     let kitsRoot = "C:\\Program Files (x86)\\Windows Kits\\10\\Lib"
@@ -832,7 +977,8 @@ let cachedObjReady (path: string) : bool =
         let _ = c_close fd
         sz > 0
 
-let compileMlirFileToObjHostCpu (mlirPath: string) (outObjPath: string) (tmpPrefix: string) (isRuntimeCgu: bool) : int =
+let compileMlirFileToObjHostCpu (mlirPath: string) (outObjPath: string) (tmpPrefix: string) (isRuntimeCgu: bool) (targetCpu: string) : int =
+    let effCpu = if targetCpu.Length > 0 then targetCpu else "x86-64-v3"
     let isWin = isWindowsHost ()
     let optPath = String.concat2 tmpPrefix ".opt.bc.mlir"
     let rawLlPath = String.concat2 tmpPrefix ".raw.ll"
@@ -881,7 +1027,7 @@ let compileMlirFileToObjHostCpu (mlirPath: string) (outObjPath: string) (tmpPref
                 // Spec §2.0 / §7.2: direct LLVM-C object emission at LLVMCodeGenLevelNone (zero opt, zero LTO!)
                 let llvmLib = if isWin then findWinTool "LLVM-C.dll" "llvm-" else findLinuxLlvmSo ()
                 let triple = if isWin then "x86_64-pc-windows-msvc" else "x86_64-unknown-linux-gnu"
-                let rcObj = clef_llvm_emit_obj llvmLib llPath triple "x86-64-v3" outObjPath 0
+                let rcObj = clef_llvm_emit_obj llvmLib llPath triple effCpu outObjPath 0
                 let _ = c_unlink mlirPath
                 let _ = c_unlink optPath
                 let _ = c_unlink rawLlPath
@@ -893,13 +1039,13 @@ let compileMlirFileToObjHostCpu (mlirPath: string) (outObjPath: string) (tmpPref
                 else
                     0
 
-let compileMlirToObjHostCpu (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (tmpPrefix: string) (isRuntimeCgu: bool) : int =
+let compileMlirToObjHostCpu (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (tmpPrefix: string) (isRuntimeCgu: bool) (targetCpu: string) : int =
     let mlirPath = String.concat2 tmpPrefix ".mlir"
     if writeFileBytes mlirPath mlirBuf mlirLen <> 0 then
         Console.ewriteln "clef: failed to write intermediate CGU MLIR"
         1
     else
-        compileMlirFileToObjHostCpu mlirPath outObjPath tmpPrefix isRuntimeCgu
+        compileMlirFileToObjHostCpu mlirPath outObjPath tmpPrefix isRuntimeCgu targetCpu
 
 let lowerToArmMcuObj (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (tmpPrefix: string) : int =
     let mlirPath = String.concat2 tmpPrefix ".mlir"

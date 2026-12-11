@@ -260,7 +260,8 @@ type FrontendPipelineOptions : struct =
       ShardCnt: int
       ShardOutPath: string
       ShardHandles: int array
-      ShardPaths: string array }
+      ShardPaths: string array
+      TrustedRt: int array }
 
 let literal SHARD_RESULT_MAGIC = 5995629394452836401
 
@@ -570,7 +571,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         lexAll src tok st
     let tLex = if opts.ShowTimings then nowMs () else 0
     let eLex = st.[(stSlotIdx StateSlot.ErrCnt)]
-    parseFileEx (hostIsClefCorePath opts.InPath) src tok ast ex stk st
+    parseFileWithSpans (hostIsClefCorePath opts.InPath) fileSpans opts.TrustedRt fileCnt src tok ast ex stk st
     let tParse = if opts.ShowTimings then nowMs () else 0
     let eParse = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex
     sym.Raw.[tcFlagIdx TcFlagSlot.TargetIsFpga] <- if opts.TargetIsFpga then 1 else 0

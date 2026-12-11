@@ -90,8 +90,8 @@ if [ "$VERIFY_FIXED_POINT" -eq 1 ]; then
     OUT_DIR="$(dirname "$OUT_EXE")"
     STAGE2="${OUT_DIR}/clef-stage2"
     STAGE3="${OUT_DIR}/clef-stage3"
-    "$OUT_EXE" compile "$FIDPROJ" -o "$STAGE2"
-    "$STAGE2" compile "$FIDPROJ" -o "$STAGE3"
+    "$OUT_EXE" compile "$FIDPROJ" --no-cache -o "$STAGE2"
+    "$STAGE2" compile "$FIDPROJ" --no-cache -o "$STAGE3"
     H2="$(sha256_file "$STAGE2")"
     H3="$(sha256_file "$STAGE3")"
     if [ "$H2" != "$H3" ]; then
