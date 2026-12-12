@@ -171,8 +171,9 @@ try {
     # 1. RT_A01 - RT_A04: Fuel Elision (ccTryElideTurnFuel) Attacks
     # =====================================================================
 
-    # RT_A01: Transitive 3-hop helper loop (turn -> h1 -> h2 -> loop) MUST NOT elide fuel
-    RunFuelNotElided 'RT_A01_FuelElision_Transitive3HopLoop' @'
+    # RT_A01: Transitive 3-hop helper loop (turn -> h1 -> h2 -> loop) keeps its fuel check: its 5 iterations fit a
+    # budget of 100 or 5, and fault with RpcBudgetFault on a budget of 4
+    RunNativeAndCleanMlir 'RT_A01_FuelElision_Transitive3HopLoop' @'
 module RtA01
 open Clef.Core.Actors
 
@@ -190,7 +191,25 @@ let h1 (x: int) : int = h2 (x + 1)
 
 let run () : Result<int, RpcFault> =
     Actor.turnStrictFuel 100 (fun () -> h1 3)
-'@
+
+let runWith (budget: int) : Result<int, RpcFault> =
+    Actor.turnStrictFuel budget (fun () -> h1 3)
+
+let show (r: Result<int, RpcFault>) : unit =
+    match r with
+    | Ok v -> Console.write (Format.int v)
+    | Error RpcBudgetFault -> Console.write "BudgetFault"
+    | Error _ -> Console.write "other"
+
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    show (run ())
+    Console.write ","
+    show (runWith 5)
+    Console.write ","
+    show (runWith 4)
+    0
+'@ '20,20,BudgetFault'
 
     # RT_A02: Indirect closure / callback parameter inside Actor.turnStrictFuel is rejected directly with CCS8372 (MA1-07)
     RunNegativeCode 'RT_A02_FuelElision_IndirectClosureLoop' 'CCS8372' @'
@@ -211,8 +230,8 @@ let caller () : Result<int, RpcFault> =
     runWithCallback work
 '@
 
-    # RT_A03a: Mutable loop bound reassigned before loop MUST NOT elide fuel
-    RunFuelNotElided 'RT_A03a_FuelElision_ReassignedCounterBeforeLoop' @'
+    # RT_A03a: Mutable loop bound reassigned before loop keeps its fuel check: 100 iterations fault on a budget of 10
+    RunNativeAndCleanMlir 'RT_A03a_FuelElision_ReassignedCounterBeforeLoop' @'
 module RtA03a
 open Clef.Core.Actors
 
@@ -226,10 +245,18 @@ let run () : Result<int, RpcFault> =
             decreases (limit - i)
             i <- i + 1
         i)
-'@
 
-    # RT_A03b: Counted while loop whose trip count (100) exceeds turnStrictFuel budget (8) MUST NOT elide fuel
-    RunFuelNotElided 'RT_A03b_FuelElision_TripCountExceedsBudget' @'
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    match run () with
+    | Ok v -> Console.write (Format.int v)
+    | Error RpcBudgetFault -> Console.write "BudgetFault"
+    | Error _ -> Console.write "other"
+    0
+'@ 'BudgetFault'
+
+    # RT_A03b: Counted while loop whose trip count (100) exceeds its turnStrictFuel budget (8) faults at run time
+    RunNativeAndCleanMlir 'RT_A03b_FuelElision_TripCountExceedsBudget' @'
 module RtA03b
 open Clef.Core.Actors
 
@@ -241,7 +268,15 @@ let run () : Result<int, RpcFault> =
             decreases (100 - i)
             i <- i + 1
         i)
-'@
+
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    match run () with
+    | Ok v -> Console.write (Format.int v)
+    | Error RpcBudgetFault -> Console.write "BudgetFault"
+    | Error _ -> Console.write "other"
+    0
+'@ 'BudgetFault'
 
     # RT_A04: Positive control - counted while loop (10 iterations) inside turnStrictFuel 100 compiles to native .exe with clean MLIR
     RunNativeAndCleanMlir 'RT_A04_FuelElision_PositiveBoundedWhileNative' @'
@@ -785,8 +820,8 @@ let bad () : Result<int, RpcFault> =
         x)
 '@
 
-    # RT_A30: AssignVar RHS blindness - 1000-iteration helper loop called on RHS of `x <- hLoop ()` inside turnStrictFuel 2 MUST NOT elide fuel
-    RunFuelNotElided 'RT_A30_AssignRhsFuelElisionLoopBypass' @'
+    # RT_A30: AssignVar RHS blindness - 1000-iteration helper loop called on RHS of `x <- hLoop ()` inside turnStrictFuel 2 MUST NOT elide fuel (dynamically faults with RpcBudgetFault)
+    RunNativeAndCleanMlir 'RT_A30_AssignRhsFuelElisionLoopBypass' @'
 module RtA30
 open Clef.Core.Actors
 
@@ -803,7 +838,15 @@ let bad () : Result<int, RpcFault> =
         let mutable x = 0
         x <- hLoop ()
         x)
-'@
+
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    match bad () with
+    | Ok v -> Console.write (Format.int v)
+    | Error RpcBudgetFault -> Console.write "BudgetFault"
+    | Error _ -> Console.write "other"
+    0
+'@ 'BudgetFault'
 
     # RT_A31: AssignVar RHS blindness - self-wait RPC on RHS of `r <- Actor.postAndReply (Actor.self ()) 1` -> must fire CCS8361
     RunNegativeCode 'RT_A31_AssignRhsSelfWaitBypass_CCS8361' 'CCS8361' @'
@@ -5363,8 +5406,8 @@ open Clef.Core.Actors
 let bad () = Pat.protocol 1 1 true 999 888
 '@
 
-    # MA2-02..05, MA2-13, MA2-18: Fuel elision soundness & positives
-    RunFuelNotElided 'MA2_02_ForDowntoExceedsBudget' @'
+    # MA2-02..05, MA2-13, MA2-18: Fuel elision soundness & dynamic fuel enforcement
+    RunNativeAndCleanMlir 'MA2_02_ForDowntoExceedsBudget' @'
 module Ma202
 open Clef.Core.Actors
 
@@ -5374,9 +5417,17 @@ let run () : Result<int, RpcFault> =
         for i = 10 downto 0 do
             s <- s + i
         s)
-'@
 
-    RunFuelNotElided 'MA2_03_DeadBranchShadowMeasure' @'
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    match run () with
+    | Ok v -> Console.write (Format.int v)
+    | Error RpcBudgetFault -> Console.write "BudgetFault"
+    | Error _ -> Console.write "other"
+    0
+'@ 'BudgetFault'
+
+    RunNativeAndCleanMlir 'MA2_03_DeadBranchShadowMeasure' @'
 module Ma203
 open Clef.Core.Actors
 
@@ -5392,16 +5443,29 @@ let run (k: int) : Result<int, RpcFault> =
             decreases (k - i)
             i <- i + 1
         i)
-'@
 
-    RunFuelNotElided 'MA2_04_ByRefMutatedCounter' @'
+let show (r: Result<int, RpcFault>) : unit =
+    match r with
+    | Ok v -> Console.write (Format.int v)
+    | Error RpcBudgetFault -> Console.write "BudgetFault"
+    | Error _ -> Console.write "other"
+
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    show (run 10)
+    Console.write ","
+    show (run 11)
+    0
+'@ '10,BudgetFault'
+
+    RunNativeAndCleanMlir 'MA2_04_ByRefMutatedCounter' @'
 module Ma204
 open Clef.Core.Actors
 
 let bump (r: byref<int>) = ()
 
-let run () : Result<int, RpcFault> =
-    Actor.turnStrictFuel 100 (fun () ->
+let runWith (budget: int) : Result<int, RpcFault> =
+    Actor.turnStrictFuel budget (fun () ->
         let mutable i = 0
         while i < 5 do
             invariant (0 <= i && i <= 5)
@@ -5409,7 +5473,20 @@ let run () : Result<int, RpcFault> =
             bump (&i)
             i <- i + 1
         i)
-'@
+
+let show (r: Result<int, RpcFault>) : unit =
+    match r with
+    | Ok v -> Console.write (Format.int v)
+    | Error RpcBudgetFault -> Console.write "BudgetFault"
+    | Error _ -> Console.write "other"
+
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    show (runWith 100)
+    Console.write ","
+    show (runWith 4)
+    0
+'@ '5,BudgetFault'
 
     RunFuelNotElided 'MA2_05_ZeroArgFnLoop' @'
 module Ma205
