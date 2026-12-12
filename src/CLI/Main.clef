@@ -338,6 +338,65 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
 // 16. `clef compile`, `clef doctor`, `clef install-shims` & Multi-Call Main
 // =========================================================================
 
+/// `--dump-rpc-wait`: one `RpcWait: <WaitClass> at <file>:<line>:<col>` line per synchronous actor call. Copies of one
+/// source call (generic instances) print once, with their weakest class. Goes to stderr under `--diag-format json`.
+let dumpRpcWait (src: int array) (tok: TokenSoA) (sym: SymStore) (filePaths: string array) (fileSpans: FileSpanSoA) (fileCnt: int) (toStderr: bool) : unit =
+    let rows = rpcWaitCnt sym
+    let buf : int array = Array.zeroCreate 2048
+    let pos : int array = Array.zeroCreate 1
+    let emit () : unit =
+        let line = bufToString buf pos.[0]
+        if toStderr then Console.ewriteln line else Console.writeln line
+        pos.[0] <- 0
+    let mutable r = 0
+    while r < rows do
+        invariant (0 <= r && r <= rows)
+        decreases (rows - r)
+        let t = rpcWaitAnchorAt sym r
+        let mutable first = true
+        let mutable weakest = r
+        let mutable j = 0
+        while j < rows do
+            invariant (0 <= j && j <= rows && 0 <= weakest && weakest < rows)
+            decreases (rows - j)
+            if rpcWaitAnchorAt sym j = t then
+                if j < r then first <- false
+                if (int (rpcWaitClassAt sym j)) > (int (rpcWaitClassAt sym weakest)) then weakest <- j
+            j <- j + 1
+        if first then
+            let payload = rpcWaitPayloadAt sym weakest
+            bufEmitStr buf pos "RpcWait: "
+            match rpcWaitClassAt sym weakest with
+            | RpcWaitClass.AcyclicStatic -> bufEmitStr buf pos "AcyclicStatic"
+            | RpcWaitClass.OrderedCyclic ->
+                bufEmitStr buf pos "OrderedCyclic("
+                if payload >= 0 then bufEmitInt buf pos payload else bufEmitStr buf pos "priority >= 0"
+                bufEmitStr buf pos ")"
+            | _ ->
+                bufEmitStr buf pos "Unresolved("
+                bufEmitStr buf pos
+                    (if payload = (int RpcWaitReason.RequestedSupervision) then "RequestedSupervision"
+                     elif payload = (int RpcWaitReason.DynamicHandle) then "UnresolvedRouting(DynamicHandle)"
+                     else "UnprovedWaitOrder")
+                bufEmitStr buf pos ")"
+            let off = if t >= 0 then tokStart tok t else 0
+            let fIdx = if fileCnt > 0 then diagFindFileIdx off fileSpans fileCnt else 0
+            let (ln, col) = diagLineCol src (if fileCnt > 0 then fileSpans.Start.[fIdx].Pos else 0) off
+            bufEmitStr buf pos " at "
+            let path = if fileCnt > 0 then filePaths.[fIdx] else ""
+            bufEmitStr buf pos (if path.Length = 0 || path.Length > 1024 then "<input>" else path)
+            bufEmitStr buf pos ":"
+            bufEmitInt buf pos ln
+            bufEmitStr buf pos ":"
+            bufEmitInt buf pos col
+            emit ()
+        r <- r + 1
+    if rpcWaitTotal sym > rows then
+        bufEmitStr buf pos "RpcWait: table full, "
+        bufEmitInt buf pos (rpcWaitTotal sym - rows)
+        bufEmitStr buf pos " more call(s) not listed"
+        emit ()
+
 let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable inPath = ""
     let mutable outPath = ""
@@ -360,6 +419,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable jsonDiag = false
     let mutable showAnalysis = false
     let mutable showTimings = false
+    let mutable showRpcWait = false
     let mutable colorMode = ColorMode.Auto
     let mutable i = startIdx
     while i < argv.Length do
@@ -421,6 +481,9 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             i <- i + 1
         elif a = "--analysis" then
             showAnalysis <- true
+            i <- i + 1
+        elif a = "--dump-rpc-wait" then
+            showRpcWait <- true
             i <- i + 1
         elif a = "--timings" then
             showTimings <- true
@@ -522,7 +585,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let emergGate = emergencyBootstrapGate (if emergencySkipProofs then 1 else 0) emergEnvOk (if checkOnly then 1 else 0) (if useSmt then 1 else 0) (if lockedMode then 1 else 0)
     if target = CompileTarget.Invalid then 2
     elif inPath.Length = 0 then
-        Console.ewriteln "usage: clef compile <input.clef|input.clefx|project.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--diag-format text|json] [--analysis]"
+        Console.ewriteln "usage: clef compile <input.clef|input.clefx|project.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--diag-format text|json] [--analysis] [--dump-rpc-wait]"
         2
     elif emergGate = -1 then
         Console.ewriteln "clef compile: REFUSED --unsafe-emergency-bootstrap-skip-proofs requires explicit human authorization via CLEF_HUMAN_AUTHORIZED_BOOTSTRAP=1 (preliminary Stage-1 ProofKernel recovery only)"
@@ -579,7 +642,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     wArgs.[12] <- "--audit-proofs"
                 shardHandles.[ws - 1] <- if selfExe.Length > 0 then spawnExecAsync selfExe wArgs else -1
                 ws <- ws + 1
-        let bypassTier1 = noCache || auditProofs || foldMask <> 255 || dossierPath.Length > 0 || shardCnt > 1
+        let bypassTier1 = noCache || auditProofs || foldMask <> 255 || dossierPath.Length > 0 || shardCnt > 1 || showRpcWait
         if wantParallel && bypassTier1 then
             spawnWorkersNow ()
             spawnedEarly <- true
@@ -769,7 +832,9 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                                 (String.concat2 (Format.int eCheck) " check/proof error(s))"))))))
                     ccPoolStoreRelease ccPool
                     1
-                elif checkOnly then
+                else
+                if showRpcWait then dumpRpcWait src tok sym filePaths fileSpans fileCnt jsonDiag
+                if checkOnly then
                     let diags = diagTableSoaCreate 256
                     let dCnt =
                         if st.[(stSlotIdx StateSlot.DiagCnt)] > 0 then diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
@@ -1726,7 +1791,7 @@ let printHelp () : unit =
     Console.writeln "  clef add <pkg>[@<verReq>] [--registry <url>] [--project <path.fidproj>]"
     Console.writeln "  clef restore [path] [--frozen]"
     Console.writeln "  clef cache clean [path]"
-    Console.writeln "  clef compile <input.clef|.clefx|.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--diag-format text|json] [--analysis] [--color auto|always|never]"
+    Console.writeln "  clef compile <input.clef|.clefx|.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--diag-format text|json] [--analysis] [--dump-rpc-wait] [--color auto|always|never]"
     Console.writeln "  clef repl | x | clefx [--eval \"<expr>\"] [<script.clefx>] [--target <t>] [--emit-ir] [--check-only]"
     Console.writeln "  clef farscape <overlay.farscape.toml> [-o <out.clef>]"
     Console.writeln "  clef phg <input.clef> -o <out.fphg>"
