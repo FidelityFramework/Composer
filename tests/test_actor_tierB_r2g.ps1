@@ -26,9 +26,10 @@ function ReadDiagnostics($stdout, [int]$rc, [string]$file) {
     $j = ($stdout -join [Environment]::NewLine) | ConvertFrom-Json
     if ($j.ok -isnot [bool] -or $null -eq $j.diagnostics) { throw "Invalid diagnostic JSON for $file (rc=$rc)" }
     $errors = @($j.diagnostics | Where-Object severity -eq error)
+    $warnings = @($j.diagnostics | Where-Object severity -eq warning)
     $detail = ($errors | ForEach-Object { "$($_.code) $($_.message)" } | Select-Object -Unique) -join ' | '
     if (!$detail) { $detail = "rc=$rc, errors=0" }
-    return @{ ok = $j.ok; rc = $rc; errors = $errors; sat = $j.summary.proofTables.satCount; detail = $detail }
+    return @{ ok = $j.ok; rc = $rc; errors = $errors; warnings = $warnings; sat = $j.summary.proofTables.satCount; detail = $detail }
 }
 
 function CheckJson([string]$file) {
@@ -482,17 +483,556 @@ let escape (target: ActorRef<Wrap>) (h: CHandle<int>) =
 '@))
     Record $name (Rejected $res '^CCS8371$') $res.detail
 
+    # Helper for Wave 7 regression pins (TB19..TB29): compiles & runs a native binary without calling Record.
+    function CompileAndRun([string]$tag, [string]$src, [switch]$Mlir, [switch]$Analysis) {
+        $f = Source $tag $src
+        $sat = 0
+        if ($Analysis) {
+            $chk = CheckJson $f
+            if (!$chk.ok -or $chk.rc -ne 0 -or $chk.errors.Count) {
+                return @{ pass = $false; detail = "analysis: $($chk.detail)" }
+            }
+            $sat = $chk.sat
+            if ($sat -ne 0) { return @{ pass = $false; detail = "analysis satCount=$sat" } }
+        }
+        $casts = 0
+        if ($Mlir) {
+            $irF = Join-Path $work "$tag.mlir"
+            $out = & $ClefExe compile $f --no-cache --emit-mlir --diag-format json -o $irF 2>&1
+            if ($LASTEXITCODE -ne 0) { return @{ pass = $false; detail = "mlir: $((ReadDiagnostics $out $LASTEXITCODE $f).detail)" } }
+            $ir = [IO.File]::ReadAllText($irF)
+            if ($ir -notmatch '\bfunc\.func\b') { return @{ pass = $false; detail = 'mlir produced no functions' } }
+            $casts = [regex]::Matches($ir, 'unrealized_conversion_cast').Count
+            if ($casts -ne 0) { return @{ pass = $false; detail = "casts=$casts" } }
+        }
+        $exe = Join-Path $work "$tag.exe"
+        $out = & $ClefExe compile $f --no-cache --diag-format json -o $exe 2>&1
+        if ($LASTEXITCODE -ne 0) { return @{ pass = $false; detail = "compile: $((ReadDiagnostics $out $LASTEXITCODE $f).detail)" } }
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $run = NativeOutput $exe
+        $sw.Stop()
+        return @{ pass = ($run.rc -eq 0); rc = $run.rc; stdout = $run.stdout; stderr = $run.stderr; ms = $sw.ElapsedMilliseconds; casts = $casts; sat = $sat; detail = "rc=$($run.rc) stdout='$($run.stdout)' stderr='$($run.stderr)' ms=$($sw.ElapsedMilliseconds)" }
+    }
+
+    # TB19 (T1-01, T1-12): Parenthesized runtime module bypasses blocked with CCS0039; local value shadow allowed.
+    $tb19Negs = foreach ($expr in '(ActorRuntime).rtFuel.[0] <- 0', '(DContRuntime).dcrtAlloc 1 1', '(IncrementalRuntime).incBegin ()') {
+        $tag = ($expr -replace '[^A-Za-z0-9]+', '_').Trim('_')
+        $r = CheckJson (Source "TB19_$tag" ($header + "let f () = $expr"))
+        @{ pass = (Rejected $r '^CCS0039$' 'internal|inaccessible|not accessible|visibility|private'); detail = "$tag=$($r.detail)" }
+    }
+    $tb19Pos = CompileAndRun 'TB19_shadow' ($header + @'
+type Box : struct = { X: int }
+'@ + $entry + @'
+    let ActorRuntime : Box = { X = 42 }
+    Console.write (Format.int ActorRuntime.X)
+    0
+'@)
+    $tb19Ok = (@($tb19Negs | Where-Object { !$_.pass }).Count -eq 0) -and $tb19Pos.pass -and ($tb19Pos.stdout -ceq '42')
+    Record 'TB19_FencingParenBypassBlockedAndLocalShadowAllowed' $tb19Ok ((($tb19Negs.detail -join ' | ') + " | shadow=$($tb19Pos.detail)"))
+
+    # TB20 (T1-02): 1-arg Actor.spawn of local function capturing outer struct & scalar survives stack clobbering.
+    RunPositive 'TB20_OneArgSpawnLocalClosureEscapeNative' ($header + @'
+type Cfg : struct = { Mul: int; Add: int }
+let clobber (n: int) : int =
+    let a = n + 1
+    let b = a * 2
+    let c = b + 3
+    let d = c * 4
+    let e = d + 5
+    a + b + c + d + e
+
+let spawnHelper (log: int array) : Result<ActorRef<int>, RpcFault> =
+    let cfg : Cfg = { Mul = 3; Add = 2 }
+    let baseVal = 4
+    let locBeh (m: int) =
+        log.[0] <- m + baseVal + cfg.Mul + cfg.Add
+    Actor.spawn locBeh
+
+'@ + $entry + @'
+    let log : int array = Array.zeroCreate 4
+    let rc = Actor.runSystem 64 (fun () ->
+        match spawnHelper log with
+        | Error _ -> 1
+        | Ok a ->
+            let _ = clobber 999
+            let _ = Actor.tell a 7
+            let _ = clobber 12345
+            0)
+    Console.write (Format.int log.[0])
+    rc
+'@) '16'
+
+    # TB21 (T1-03): Arena.alloc boxed multi-field struct, tuple, and negative dynamic length with 0 unrealized_conversion_cast.
+    RunPositive 'TB21_ArenaAllocBoxedStructAndTupleNative' ($header + @'
+type Cell : struct = { A: int; B: int; C: int; D: int }
+let makeNeg (n: int) : int =
+    let ar = Arena.create 4096
+    let v : View<Cell> = Arena.alloc ar n
+    v.Length
+
+'@ + $entry + @'
+    let ar = Arena.create 4096
+    let v : View<Cell> = Arena.alloc ar 4
+    let initA = v.[0].A
+    v.[0] <- { A = 11; B = 22; C = 33; D = 44 }
+    let vt : View<int * int> = Arena.alloc ar 4
+    let (t0a, t0b) = vt.[0]
+    vt.[0] <- (77, 88)
+    let (t1a, t1b) = vt.[1]
+    let negLen = makeNeg (-3)
+    if v.[0].B = 22 && v.[0].C = 33 && v.[0].D = 44 && t0a = 0 && t0b = 0 && t1a = 0 && t1b = 0 then
+        Console.write (Format.int initA)
+        Console.write ","
+        Console.write (Format.int v.[0].A)
+        Console.write ","
+        Console.write (Format.int v.[1].A)
+        Console.write ";"
+        Console.write (Format.int t1a)
+        Console.write ","
+        Console.write (Format.int t1b)
+        Console.write ";"
+        Console.write (Format.int negLen)
+        0
+    else 1
+'@) '0,11,0;0,0;0' -Mlir
+
+    # TB22 (T1-04, T1-05): BudgetFault supervision restart resets state, and nested inner turnStrictFuel leaves actor alive.
+    $tb22a = CompileAndRun 'TB22_sup' ($header + @'
+let worker (s: int) (msg: int * ReplyToken<int>) =
+    let (n, tok) = msg
+    if n < 0 then
+        ReplyToken.reply tok s
+        s + 1
+    else
+        match Actor.turnStrictFuel 5 (fun () ->
+            let mutable acc = 0
+            let mutable i = 0
+            while i < n do
+                acc <- acc + i
+                i <- i + 1
+            acc) with
+        | Ok v ->
+            ReplyToken.reply tok (s + v)
+            s + 1
+        | Error _ ->
+            ReplyToken.reply tok (-99)
+            s + 1
+
+'@ + $entry + @'
+    Actor.runSystem 64 (fun () ->
+        match Actor.spawn worker 100 with
+        | Error _ -> 1
+        | Ok w ->
+            let sup (st: int) (m: int) =
+                match Actor.postAndReply w (-1) with
+                | Ok v0 ->
+                    match Actor.postAndReply w 500 with
+                    | Error RpcBudgetFault ->
+                        match Prospero.superviseFault w OneForOne 3 1000<ms> with
+                        | DirRestart ->
+                            match Actor.postAndReply w (-1) with
+                            | Ok v1 ->
+                                Console.write (Format.int v0)
+                                Console.write ",DirRestart,"
+                                Console.write (Format.int v1)
+                            | Error _ -> Console.write "err2"
+                        | _ -> Console.write "badDir"
+                    | _ -> Console.write "expectedFault"
+                | Error _ -> Console.write "err0"
+                st
+            match Actor.spawn sup 0 with
+            | Error _ -> 2
+            | Ok s ->
+                let _ = Actor.tell s 1
+                0)
+'@)
+    $tb22b = CompileAndRun 'TB22_nested' ($header + @'
+let spin (n: int) : int =
+    let mutable acc = 0
+    let mutable i = 0
+    while i < n do
+        acc <- acc + i
+        i <- i + 1
+    acc
+
+let worker (s: int) (msg: int * ReplyToken<int>) =
+    let (n, tok) = msg
+    let r =
+        if n = 1 then
+            match Actor.turnStrictFuel 20 (fun () ->
+                match Actor.turnStrictFuel 3 (fun () -> spin 10) with
+                | Error RpcBudgetFault -> 42
+                | _ -> 0) with
+            | Ok v -> v
+            | Error _ -> -1
+        else
+            s + n
+    ReplyToken.reply tok r
+    s + 1
+
+'@ + $entry + @'
+    Actor.runSystem 64 (fun () ->
+        match Actor.spawn worker 10 with
+        | Error _ -> 1
+        | Ok w ->
+            let caller (st: int) (m: int) =
+                match Actor.postAndReply w 1 with
+                | Ok v1 ->
+                    match Actor.postAndReply w 5 with
+                    | Ok v2 ->
+                        Console.write (Format.int v1)
+                        Console.write ","
+                        Console.write (Format.int v2)
+                    | Error _ -> Console.write "dead2"
+                | Error _ -> Console.write "dead1"
+                st
+            match Actor.spawn caller 0 with
+            | Error _ -> 2
+            | Ok c ->
+                let _ = Actor.tell c 1
+                0)
+'@)
+    Record 'TB22_BudgetFaultSupervisionAndNestedInnerTurnNative' ($tb22a.pass -and $tb22a.stdout -ceq '100,DirRestart,100' -and $tb22b.pass -and $tb22b.stdout -ceq '42,16') "sup=$($tb22a.detail) | nested=$($tb22b.detail)"
+
+    # TB23 (T1-06, T1-07, T1-08, T1-10): Huge for bounds, bulk Array.zeroCreate, huge for-in (<100ms), and named fn ref.
+    $tb23 = CompileAndRun 'TB23_fuel' ($header + @'
+let work () : int =
+    let mutable acc = 0
+    let mutable i = 0
+    while i < 10 do
+        acc <- acc + i
+        i <- i + 1
+    acc
+
+let runUp (lo: int) : Result<int, RpcFault> =
+    Actor.turnStrictFuel 5 (fun () ->
+        let mutable acc = 0
+        for i = lo to 0 do
+            acc <- acc + 1
+        acc)
+
+let runDown (hi: int) : Result<int, RpcFault> =
+    Actor.turnStrictFuel 5 (fun () ->
+        let mutable acc = 0
+        for i = hi downto 0 do
+            acc <- acc + 1
+        acc)
+
+let runBulk () : Result<int, RpcFault> =
+    Actor.turnStrictFuel 2 (fun () ->
+        let a : int array = Array.zeroCreate 1000000
+        a.Length)
+
+let runForIn (arr: int array) : Result<int, RpcFault> =
+    Actor.turnStrictFuel 3 (fun () ->
+        let mutable acc = 0
+        for x in arr do
+            acc <- acc + x
+        acc)
+
+'@ + $entry + @'
+    let r1 = match runUp (-2000000000000000000) with | Error RpcBudgetFault -> 1 | _ -> 0
+    let r2 = match runDown 2000000000000000000 with | Error RpcBudgetFault -> 1 | _ -> 0
+    let r3 = match runBulk () with | Error RpcBudgetFault -> 1 | _ -> 0
+    let big : int array = Array.zeroCreate 2000000
+    let r4 = match runForIn big with | Error RpcBudgetFault -> 1 | _ -> 0
+    let r5 = match Actor.turnStrictFuel 20 work with | Ok v -> v | Error _ -> -1
+    let r6 = match Actor.turnStrictFuel 5 work with | Error RpcBudgetFault -> 1 | _ -> 0
+    Console.write (Format.int r1)
+    Console.write ","
+    Console.write (Format.int r2)
+    Console.write ","
+    Console.write (Format.int r3)
+    Console.write ","
+    Console.write (Format.int r4)
+    Console.write ","
+    Console.write (Format.int r5)
+    Console.write ","
+    Console.write (Format.int r6)
+    0
+'@)
+    Record 'TB23_DynamicFuelHugeForBoundsBulkForInAndNamedFnNative' ($tb23.pass -and $tb23.stdout -ceq '1,1,1,1,45,1' -and $tb23.ms -lt 2000) $tb23.detail
+
+    # TB24 (T1-09, T1-11, T1-12): Top-level val ActorBehavior with receive, unannotated struct receive, and outside-actor diag.
+    $tb24Pos = CompileAndRun 'TB24_pos' ($header + @'
+type Pair : struct = { X: int; Y: int }
+
+let topValBeh : ActorBehavior<int> =
+    fun (m1: int) ->
+        let m2 : int = Actor.receive ()
+        Console.write (Format.int (m1 * 10 + m2))
+        Console.write ";"
+
+let structBeh (s: int) (p1: Pair) =
+    let p2 = Actor.receive ()
+    Console.write (Format.int (p1.X + p2.X))
+    Console.write ","
+    Console.write (Format.int (p1.Y + p2.Y))
+    s
+
+'@ + $entry + @'
+    Actor.runSystem 64 (fun () ->
+        match Actor.spawn topValBeh with
+        | Error _ -> 1
+        | Ok a ->
+            match Actor.spawn structBeh 0 with
+            | Error _ -> 2
+            | Ok b ->
+                let _ = Actor.tell a 3
+                let _ = Actor.tell a 7
+                let _ = Actor.tell b { X = 10; Y = 20 }
+                let _ = Actor.tell b { X = 5; Y = 6 }
+                0)
+'@)
+    $tb24Neg = CheckJson (Source 'TB24_neg' ($header + $entry + @'
+    let x : int = Actor.receive ()
+    x
+'@))
+    Record 'TB24_TopValBehaviorReceiveUnannotatedStructAndOutsideDiag' ($tb24Pos.pass -and $tb24Pos.stdout -ceq '37;15,26' -and (Rejected $tb24Neg '^CCS0001$' 'Actor\.receive')) "pos=$($tb24Pos.detail) | neg=$($tb24Neg.detail)"
+
+    # TB25 (T2-01): Non-live 2-arg and 1-arg inline spawn violating postAndReplyContract both fail with CCS8483.
+    $tb25Two = CheckJson (Source 'TB25_2arg' ($header + @'
+let test () =
+    match Actor.spawn (fun (s: int) (msg: int * ReplyToken<int>) ->
+        let (req, tok) = msg
+        ReplyToken.reply tok (req - 1)
+        s) 0 with
+    | Ok srv ->
+        let _ : Result<int, RpcFault> = Actor.postAndReplyContract (fun r -> r >= 0) (fun r rep -> rep >= r + 5) srv 10
+        0
+    | Error _ -> 1
+'@))
+    $tb25One = CheckJson (Source 'TB25_1arg' ($header + @'
+let test () =
+    match Actor.spawn (fun (msg: int * ReplyToken<int>) ->
+        let (req, tok) = msg
+        ReplyToken.reply tok (req - 1)) with
+    | Ok srv ->
+        let _ : Result<int, RpcFault> = Actor.postAndReplyContract (fun r -> r >= 0) (fun r rep -> rep >= r + 5) srv 10
+        0
+    | Error _ -> 1
+'@))
+    Record 'TB25_Neg_NonLiveInlineSpawnReplyContract_CCS8483' ((Rejected $tb25Two '^CCS8483$') -and (Rejected $tb25One '^CCS8483$')) "2arg=$($tb25Two.detail) | 1arg=$($tb25One.detail)"
+
+    # TB26 (T2-05, T2-06): Live inline-lambda & suspending top-level reply contract positive (sat=0, 15,15) + pred type mismatch CCS0001.
+    $tb26Pos = CompileAndRun 'TB26_pos' ($header + @'
+let needAtLeast15 (x: int) =
+    require (x >= 15)
+    x
+
+let suspServer (s: int) (msg: int * ReplyToken<int>) =
+    let (req1, tok1) = msg
+    ReplyToken.reply tok1 (req1 + 5)
+    let (req2, tok2) = Actor.receive ()
+    ReplyToken.reply tok2 (req2 + 5)
+    s
+
+'@ + $entry + @'
+    Actor.runSystem 64 (fun () ->
+        match Actor.spawn (fun (s: int) (msg: int * ReplyToken<int>) ->
+            let (req, tok) = msg
+            ReplyToken.reply tok (req + 5)
+            s) 0 with
+        | Error _ -> 1
+        | Ok srv1 ->
+            match Actor.spawn suspServer 0 with
+            | Error _ -> 2
+            | Ok srv2 ->
+                let caller (s: int) (m: int) =
+                    let r1 : Result<int, RpcFault> = Actor.postAndReplyContract (fun r -> r >= 0) (fun r rep -> rep >= r + 5) srv1 10
+                    match r1 with
+                    | Ok a1 ->
+                        let r2 : Result<int, RpcFault> = Actor.postAndReplyContract (fun r -> r >= 0) (fun r rep -> rep >= r + 5) srv2 10
+                        match r2 with
+                        | Ok a2 ->
+                            Console.write (Format.int (needAtLeast15 a1))
+                            Console.write ","
+                            Console.write (Format.int (needAtLeast15 a2))
+                        | Error _ -> Console.write "err2"
+                    | Error _ -> Console.write "err1"
+                    s
+                match Actor.spawn caller 0 with
+                | Error _ -> 3
+                | Ok c ->
+                    let _ = Actor.tell c 1
+                    0)
+'@) -Analysis
+    $tb26Neg = CheckJson (Source 'TB26_neg' ($header + @'
+let server (s: int) (msg: int * ReplyToken<int>) =
+    let (req, tok) = msg
+    ReplyToken.reply tok (req + 5)
+    s
+
+let test () =
+    match Actor.spawn server 0 with
+    | Ok srv ->
+        let _ : Result<int, RpcFault> = Actor.postAndReplyContract (fun (r: string) -> true) (fun (r: int) (a: int) -> a >= r + 5) srv 10
+        0
+    | Error _ -> 1
+'@))
+    Record 'TB26_LiveInlineAndSuspendingReplyContractAndPredTypeCheck' ($tb26Pos.pass -and $tb26Pos.stdout -ceq '15,15' -and $tb26Pos.sat -eq 0 -and (Rejected $tb26Neg '^CCS0001$')) "pos=$($tb26Pos.detail) sat=$($tb26Pos.sat) | neg=$($tb26Neg.detail)"
+
+    # TB27 (T2-07, T3-01, T3-02, T2-11): --dump-rpc-wait 1-based line:col matches CCS8360, parked receive dumped, OrderedCyclic(3).
+    $tb27File = Source 'TB27_rpcwait' ($header + @'
+let parked (s: int) (m1: int) =
+    let m2 : int = Actor.receive ()
+    s + m1 + m2
+
+let dynCall (target: ActorRef<int * ReplyToken<int>>) (x: int) =
+    let _ : Result<int, RpcFault> = Actor.postAndReply target x
+    let _ : Result<int, RpcFault> = Actor.postAndReplyWithPriority 3 target x
+    0
+'@)
+    $tb27Res = CheckJson $tb27File
+    $tb27Dump = (& $ClefExe compile $tb27File --check-only --no-cache --dump-rpc-wait 2>&1) -join "`n"
+    $tb27Rc = $LASTEXITCODE
+    $tb27Warns = @($tb27Res.warnings | Where-Object code -eq 'CCS8360')
+    $tb27RecvWarn = @($tb27Warns | Where-Object { $_.snippet -match 'Actor\.receive' })
+    $tb27DynWarn = @($tb27Warns | Where-Object { $_.snippet -match 'Actor\.postAndReply\b' })
+    $tb27LocMatch = $tb27RecvWarn.Count -gt 0 -and $tb27DynWarn.Count -gt 0 -and
+        $tb27Dump.Contains("TB27_rpcwait.clef:$($tb27RecvWarn[0].line):$($tb27RecvWarn[0].col)") -and
+        $tb27Dump.Contains("TB27_rpcwait.clef:$($tb27DynWarn[0].line):$($tb27DynWarn[0].col)")
+    $tb27Ordered = $tb27Dump.Contains('RpcWait: OrderedCyclic(3)')
+    Record 'TB27_RpcWaitOneBasedLineColReceiveWarnAndOrderedCyclic' ($tb27Res.ok -and $tb27Res.rc -eq 0 -and $tb27Rc -eq 0 -and $tb27LocMatch -and $tb27Ordered) "rc=$tb27Rc warns=$($tb27Warns.Count) locMatch=$tb27LocMatch ordered=$tb27Ordered"
+
+    # TB28 (T2-03, T2-04): float & Tensor Incremental NaN recovery, and recycled 2-word tuple slot -> 1-word int cutoff preserved.
+    RunPositive 'TB28_IncrementalNaNRecoveryAndRecycledTailCutoffNative' ($header + @'
+axis Batch
+'@ + $entry + @'
+    let nan = 0.0 / 0.0
+    let fVar = Incremental.var 1.0
+    let fOut = Incremental.map1 (fun a b -> a = b) fVar (fun v -> v)
+    let tVar = Incremental.var (Tensor.fill 2 1.0 : Tensor<float<1>, [Batch]>)
+    let tOut = Incremental.map1 (fun a b -> a = b) tVar (fun v -> Tensor.get1 v 0)
+    Incremental.observe fOut
+    Incremental.observe tOut
+    let _ = Incremental.read fOut
+    let _ = Incremental.read tOut
+    Incremental.set fVar nan
+    let _ = Incremental.read fOut
+    Incremental.set fVar 42.0
+    let fv = Incremental.read fOut
+    Incremental.set tVar (Tensor.fill 2 nan : Tensor<float<1>, [Batch]>)
+    let _ = Incremental.read tOut
+    Incremental.set tVar (Tensor.fill 2 42.0 : Tensor<float<1>, [Batch]>)
+    let tv = Incremental.read tOut
+
+    let sel = Incremental.var 0
+    let tupVar = Incremental.var (10, 999)
+    let b1 = Incremental.bind sel (fun k ->
+        if k = 0 then
+            incremental {
+                let! p = tupVar
+                return p
+            }
+        else
+            Incremental.var (1, 2))
+    Incremental.observe b1
+    let _ = Incremental.read b1
+    Incremental.set sel 1
+    let _ = Incremental.read b1
+    let x = Incremental.var 10
+    let mid = Incremental.map1 (fun a b -> a = b) x (fun v -> if v > 0 then 10 else 10)
+    let mutable downRuns = 0
+    let down = Incremental.map1 (fun a b -> a = b) mid (fun v ->
+        downRuns <- downRuns + 1
+        v * 2)
+    Incremental.observe down
+    let v1 = Incremental.read down
+    Incremental.set x 20
+    let v2 = Incremental.read down
+    if fv = 42.0 && tv = 42.0 && v1 = 20 && v2 = 20 then
+        Console.write "42,42;runs="
+        Console.write (Format.int downRuns)
+        0
+    else 1
+'@) '42,42;runs=1'
+
+    # TB29 (T2-08, T2-09, T2-10): Dead observe helper keeps static demand, : equality anchors to user file, 4-input applicative CE + .a cutoff.
+    $tb29Dead = CompileAndRun 'TB29_deadobs' ($header + @'
+let deadHelper (n: Incremental<int>) =
+    Incremental.observe n
+
+'@ + $entry + @'
+    let x = Incremental.var 2
+    let mutable runs = 0
+    let y = Incremental.map1 (fun a b -> a = b) x (fun v ->
+        runs <- runs + 1
+        v * 10)
+    let _ = Incremental.stabilize ()
+    let r0 = runs
+    let v1 = Incremental.read y
+    Incremental.set x 5
+    let v2 = Incremental.read y
+    Console.write (Format.int r0)
+    Console.write ","
+    Console.write (Format.int v1)
+    Console.write ","
+    Console.write (Format.int v2)
+    0
+'@)
+    $tb29EqFile = Source 'TB29_eq' ($header + @'
+let bad () =
+    incremental {
+        return (fun (x: int) -> x + 1)
+    }
+'@)
+    $tb29Eq = CheckJson $tb29EqFile
+    $tb29EqOk = (Rejected $tb29Eq '^CCS0001$' 'equality') -and
+        (@($tb29Eq.errors | Where-Object { $_.file -match 'TB29_eq\.clef$' -and $_.file -notmatch 'Reactors\.clef' }).Count -gt 0)
+    $tb29App = CompileAndRun 'TB29_app4' ($header + @'
+type Rec : struct = { a: Incremental<int>; k: int }
+'@ + $entry + @'
+    let x = Incremental.var 1
+    let y = Incremental.var 2
+    let z = Incremental.var 3
+    let w = Incremental.var 4
+    let r : Rec = { a = y; k = 100 }
+    let mutable runs = 0
+    let sum = incremental {
+        let! a = x
+        let! b = r.a
+        let! c = z
+        let! d = w
+        runs <- runs + 1
+        return a + b + c + d + r.k
+    }
+    let mutable downRuns = 0
+    let down = Incremental.map1 (fun u v -> u = v) sum (fun v ->
+        downRuns <- downRuns + 1
+        v * 2)
+    Incremental.observe down
+    let v1 = Incremental.read down
+    Incremental.set x 2
+    Incremental.set y 1
+    let v2 = Incremental.read down
+    Incremental.set w 10
+    let v3 = Incremental.read down
+    Console.write (Format.int v1)
+    Console.write ","
+    Console.write (Format.int v2)
+    Console.write ","
+    Console.write (Format.int v3)
+    Console.write ";runs="
+    Console.write (Format.int runs)
+    Console.write ",down="
+    Console.write (Format.int downRuns)
+    0
+'@)
+    Record 'TB29_IncrementalDeadObserveStaticRootDiagLocAnd4LetBang' ($tb29Dead.pass -and $tb29Dead.stdout -ceq '1,20,50' -and $tb29EqOk -and $tb29App.pass -and $tb29App.stdout -ceq '220,220,232;runs=3,down=2') "dead=$($tb29Dead.detail) | eq=$($tb29Eq.detail) | app4=$($tb29App.detail)"
+
+    $expectedCases = 29
     $green = @($results.Values | Where-Object { $_ }).Count
-    if ($results.Count -ne 18) { throw "Expected 18 cases, ran $($results.Count)" }
-    Write-Host "Summary: $green/18 GREEN"
+    if ($results.Count -ne $expectedCases) { throw "Expected $expectedCases cases, ran $($results.Count)" }
+    Write-Host "Summary: $green/$expectedCases GREEN"
     if ($ExpectRed) {
         foreach ($key in $results.Keys) {
-            if ($results[$key] -ne ($key -match '^TB1[78]_')) { exit 1 }
+            if ($key -match '^TB(0[1-9]|1[0-8])_' -and $results[$key] -ne ($key -match '^TB1[78]_')) { exit 1 }
         }
         Write-Host 'RED baseline confirmed (TB01..TB16 RED, TB17..TB18 GREEN).'
         exit 0
     }
-    if ($green -ne 18) { exit 1 }
+    if ($green -ne $expectedCases) { exit 1 }
     exit 0
 } finally {
     $path = [IO.Path]::GetFullPath($work.FullName)

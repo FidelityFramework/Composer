@@ -386,9 +386,9 @@ let dumpRpcWait (src: int array) (tok: TokenSoA) (sym: SymStore) (filePaths: str
             let path = if fileCnt > 0 then filePaths.[fIdx] else ""
             bufEmitStr buf pos (if path.Length = 0 || path.Length > 1024 then "<input>" else path)
             bufEmitStr buf pos ":"
-            bufEmitInt buf pos ln
+            bufEmitInt buf pos (ln + 1)
             bufEmitStr buf pos ":"
-            bufEmitInt buf pos col
+            bufEmitInt buf pos (col + 1)
             emit ()
         r <- r + 1
     if rpcWaitTotal sym > rows then
