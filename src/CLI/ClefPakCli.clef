@@ -221,7 +221,7 @@ let cmdPublish (argv: string array) (startIdx: int) : int =
             let dossStr = metaOut.[3]
             let docsStr = metaOut.[4]
             let llmsStr = metaOut.[5]
-            // Build JSON publish envelope using UTF-8-lossless `jsonEmitEscapedBytes`
+            // Build JSON publish envelope using UTF-8-lossless fail-closed `jsonTryEmitEscapedBytes`
             let envBuf : int array = Array.zeroCreate (archLen * 2 + dossStr.Length * 2 + docsStr.Length * 2 + llmsStr.Length * 2 + 16384)
             let epos : int array = Array.zeroCreate 1
             let nb = String.toBytes pkgName
@@ -230,56 +230,60 @@ let cmdPublish (argv: string array) (startIdx: int) : int =
             let db = String.toBytes dossStr
             let jb = String.toBytes docsStr
             let lb = String.toBytes llmsStr
-            fdEmitStr envBuf epos "{\"name\":"
-            jsonEmitEscapedBytes envBuf epos nb 0 nb.Length
-            fdEmitStr envBuf epos ",\"version\":"
-            jsonEmitEscapedBytes envBuf epos vb 0 vb.Length
-            fdEmitStr envBuf epos ",\"sha256\":"
-            jsonEmitEscapedBytes envBuf epos sb 0 sb.Length
-            fdEmitStr envBuf epos ",\"archive\":"
-            jsonEmitEscapedBytes envBuf epos archBuf 0 archLen
-            fdEmitStr envBuf epos ",\"dossier\":"
-            jsonEmitEscapedBytes envBuf epos db 0 db.Length
-            fdEmitStr envBuf epos ",\"docs\":"
-            jsonEmitEscapedBytes envBuf epos jb 0 jb.Length
-            fdEmitStr envBuf epos ",\"llms\":"
-            jsonEmitEscapedBytes envBuf epos lb 0 lb.Length
-            fdEmitStr envBuf epos "}"
-            let tmpPre = getTempPrefix "clef_pub"
-            let bodyPath = String.concat2 tmpPre "_body.json"
-            let respPath = String.concat2 tmpPre "_resp.txt"
-            let _ = writeFileBytes bodyPath envBuf epos.[0]
-            let curl = wsFindCurlExe ()
-            let pubUrl = String.concat2 regUrl (String.concat2 "/api/v1/packages/" (String.concat2 pkgName (String.concat2 "/" pkgVer)))
-            let hasTok = token.Length > 0
-            let args : string array = Array.zeroCreate (if hasTok then 13 else 11)
-            let mutable k = 0
-            args.[k] <- curl; k <- k + 1
-            args.[k] <- "-sS"; k <- k + 1
-            args.[k] <- "-X"; k <- k + 1
-            args.[k] <- "PUT"; k <- k + 1
-            args.[k] <- "-H"; k <- k + 1
-            args.[k] <- "Content-Type: application/json"; k <- k + 1
-            if hasTok then
-                args.[k] <- "-H"; k <- k + 1
-                args.[k] <- String.concat2 "Authorization: Bearer " token; k <- k + 1
-            args.[k] <- "--data-binary"; k <- k + 1
-            args.[k] <- String.concat2 "@" bodyPath; k <- k + 1
-            args.[k] <- "-w"; k <- k + 1
-            args.[k] <- "\nHTTP_STATUS:%{http_code}"; k <- k + 1
-            args.[k] <- pubUrl
-            let rc = runExec curl args "" respPath true
-            let rSt : int array = Array.zeroCreate 64
-            let rBuf = readFileBytes respPath rSt
-            let rStr = if rSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && rSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then bufToString rBuf rSt.[(stSlotIdx StateSlot.SrcLen)] else ""
-            let _ = c_unlink bodyPath
-            let _ = c_unlink respPath
-            if rc = 0 && (strContains rStr "HTTP_STATUS:200" || strContains rStr "HTTP_STATUS:201") then
-                Console.writeln (String.concat2 "published: " (String.concat2 pkgName (String.concat2 "@" (String.concat2 pkgVer (String.concat2 " -> " (String.concat2 regUrl (String.concat2 " (sha256=" (String.concat2 sha ")"))))))))
-                0
-            else
-                Console.ewriteln (String.concat2 "clef publish: registry rejected publish -> " rStr)
+            let mutable envRc = fdTryEmitStr envBuf epos "{\"name\":"
+            if envRc = FD_OK then envRc <- jsonTryEmitEscapedBytes envBuf epos nb 0 nb.Length
+            if envRc = FD_OK then envRc <- fdTryEmitStr envBuf epos ",\"version\":"
+            if envRc = FD_OK then envRc <- jsonTryEmitEscapedBytes envBuf epos vb 0 vb.Length
+            if envRc = FD_OK then envRc <- fdTryEmitStr envBuf epos ",\"sha256\":"
+            if envRc = FD_OK then envRc <- jsonTryEmitEscapedBytes envBuf epos sb 0 sb.Length
+            if envRc = FD_OK then envRc <- fdTryEmitStr envBuf epos ",\"archive\":"
+            if envRc = FD_OK then envRc <- jsonTryEmitEscapedBytes envBuf epos archBuf 0 archLen
+            if envRc = FD_OK then envRc <- fdTryEmitStr envBuf epos ",\"dossier\":"
+            if envRc = FD_OK then envRc <- jsonTryEmitEscapedBytes envBuf epos db 0 db.Length
+            if envRc = FD_OK then envRc <- fdTryEmitStr envBuf epos ",\"docs\":"
+            if envRc = FD_OK then envRc <- jsonTryEmitEscapedBytes envBuf epos jb 0 jb.Length
+            if envRc = FD_OK then envRc <- fdTryEmitStr envBuf epos ",\"llms\":"
+            if envRc = FD_OK then envRc <- jsonTryEmitEscapedBytes envBuf epos lb 0 lb.Length
+            if envRc = FD_OK then envRc <- fdTryEmitStr envBuf epos "}"
+            if envRc <> FD_OK then
+                Console.ewriteln "clef publish: failed to serialize publish envelope (buffer overflow)"
                 1
+            else
+                let tmpPre = getTempPrefix "clef_pub"
+                let bodyPath = String.concat2 tmpPre "_body.json"
+                let respPath = String.concat2 tmpPre "_resp.txt"
+                let _ = writeFileBytes bodyPath envBuf epos.[0]
+                let curl = wsFindCurlExe ()
+                let pubUrl = String.concat2 regUrl (String.concat2 "/api/v1/packages/" (String.concat2 pkgName (String.concat2 "/" pkgVer)))
+                let hasTok = token.Length > 0
+                let args : string array = Array.zeroCreate (if hasTok then 13 else 11)
+                let mutable k = 0
+                args.[k] <- curl; k <- k + 1
+                args.[k] <- "-sS"; k <- k + 1
+                args.[k] <- "-X"; k <- k + 1
+                args.[k] <- "PUT"; k <- k + 1
+                args.[k] <- "-H"; k <- k + 1
+                args.[k] <- "Content-Type: application/json"; k <- k + 1
+                if hasTok then
+                    args.[k] <- "-H"; k <- k + 1
+                    args.[k] <- String.concat2 "Authorization: Bearer " token; k <- k + 1
+                args.[k] <- "--data-binary"; k <- k + 1
+                args.[k] <- String.concat2 "@" bodyPath; k <- k + 1
+                args.[k] <- "-w"; k <- k + 1
+                args.[k] <- "\nHTTP_STATUS:%{http_code}"; k <- k + 1
+                args.[k] <- pubUrl
+                let rc = runExec curl args "" respPath true
+                let rSt : int array = Array.zeroCreate 64
+                let rBuf = readFileBytes respPath rSt
+                let rStr = if rSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && rSt.[(stSlotIdx StateSlot.SrcLen)] > 0 then bufToString rBuf rSt.[(stSlotIdx StateSlot.SrcLen)] else ""
+                let _ = c_unlink bodyPath
+                let _ = c_unlink respPath
+                if rc = 0 && (strContains rStr "HTTP_STATUS:200" || strContains rStr "HTTP_STATUS:201") then
+                    Console.writeln (String.concat2 "published: " (String.concat2 pkgName (String.concat2 "@" (String.concat2 pkgVer (String.concat2 " -> " (String.concat2 regUrl (String.concat2 " (sha256=" (String.concat2 sha ")"))))))))
+                    0
+                else
+                    Console.ewriteln (String.concat2 "clef publish: registry rejected publish -> " rStr)
+                    1
 
 let cmdSearch (argv: string array) (startIdx: int) : int =
     let mutable query = ""
