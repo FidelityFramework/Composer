@@ -96,6 +96,29 @@ let emitBumpMalloc32Stub (out: int array) (pos: int array) : unit =
     bufEmitStr out pos "  ret ptr %ptr\n"
     bufEmitStr out pos "}\n"
 
+let emitBumpMalloc64Stub (out: int array) (pos: int array) : unit =
+    bufEmitStr out pos "@__phg_bump_buf = internal global [16384 x i8] zeroinitializer, align 8\n"
+    bufEmitStr out pos "@__phg_bump_pos = internal global i32 0, align 4\n"
+    bufEmitStr out pos "define ptr @malloc(i64 %n64) {\n"
+    bufEmitStr out pos "entry:\n"
+    bufEmitStr out pos "  %tooBig = icmp ugt i64 %n64, 16384\n"
+    bufEmitStr out pos "  br i1 %tooBig, label %oom, label %okLen\n"
+    bufEmitStr out pos "okLen:\n"
+    bufEmitStr out pos "  %n = trunc i64 %n64 to i32\n"
+    bufEmitStr out pos "  %cur = load i32, ptr @__phg_bump_pos\n"
+    bufEmitStr out pos "  %n7 = add i32 %n, 7\n"
+    bufEmitStr out pos "  %aligned = and i32 %n7, -8\n"
+    bufEmitStr out pos "  %next = add i32 %cur, %aligned\n"
+    bufEmitStr out pos "  %oob = icmp ugt i32 %next, 16384\n"
+    bufEmitStr out pos "  br i1 %oob, label %oom, label %allocOk\n"
+    bufEmitStr out pos "allocOk:\n"
+    bufEmitStr out pos "  store i32 %next, ptr @__phg_bump_pos\n"
+    bufEmitStr out pos "  %ptr = getelementptr inbounds [16384 x i8], ptr @__phg_bump_buf, i32 0, i32 %cur\n"
+    bufEmitStr out pos "  ret ptr %ptr\n"
+    bufEmitStr out pos "oom:\n"
+    bufEmitStr out pos "  unreachable\n"
+    bufEmitStr out pos "}\n"
+
 let emitLlvmCEmitObjDef (out: int array) (pos: int array) (isWin: bool) : unit =
     bufEmitStr out pos "@__clef_llvmc_h = internal global ptr null, align 8\n"
     bufEmitStr out pos "@__clef_llvmc_x86 = internal global i32 0, align 4\n"
@@ -627,6 +650,7 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
         let sVmRelease = String.concat2 dPre "i32 @__clef_vm_release_i64(ptr, ptr, i64, i64, i64)"
         let vmSeen : int array = Array.zeroCreate 7
         let sMalloc32 = String.concat2 dPre "ptr @malloc(i32)"
+        let sMalloc64 = String.concat2 dPre "ptr @malloc(i64)"
         let sFree = String.concat2 dPre "void @free(ptr)"
         let sAbort = String.concat2 dPre "void @abort()"
         let sStdout32 = String.concat2 dPre "i32 @__phg_write_stdout(ptr, ptr, i32, i32, i32, i64)"
@@ -720,14 +744,20 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
                     bufEmitStr patched ppos "define void @Sleep(i32 %ms) {\n  ret void\n}\n"
                 elif is32 && bytesEqLit raw ls lineLen sMalloc32 then
                     emitBumpMalloc32Stub patched ppos
+                elif is32 && bytesEqLit raw ls lineLen sMalloc64 then
+                    emitBumpMalloc64Stub patched ppos
                 elif is32 && bytesEqLit raw ls lineLen sFree then
                     bufEmitStr patched ppos "define void @free(ptr %p) {\n  ret void\n}\n"
                 elif is32 && bytesEqLit raw ls lineLen sAbort then
                     bufEmitStr patched ppos "define void @abort() {\n  unreachable\n}\n"
                 elif is32 && bytesEqLit raw ls lineLen sStdout32 then
                     bufEmitStr patched ppos "define i32 @__phg_write_stdout(ptr %a, ptr %b, i32 %c, i32 %d, i32 %e, i64 %f) {\n  ret i32 0\n}\n"
+                elif is32 && bytesEqLit raw ls lineLen sStdout64 then
+                    bufEmitStr patched ppos "define i32 @__phg_write_stdout(ptr %a, ptr %b, i64 %c, i64 %d, i64 %e, i64 %f) {\n  ret i32 0\n}\n"
                 elif is32 && bytesEqLit raw ls lineLen sStderr32 then
                     bufEmitStr patched ppos "define i32 @__phg_write_stderr(ptr %a, ptr %b, i32 %c, i32 %d, i32 %e, i64 %f) {\n  ret i32 0\n}\n"
+                elif is32 && bytesEqLit raw ls lineLen sStderr64 then
+                    bufEmitStr patched ppos "define i32 @__phg_write_stderr(ptr %a, ptr %b, i64 %c, i64 %d, i64 %e, i64 %f) {\n  ret i32 0\n}\n"
                 else
                     bufEmitSlice patched ppos raw ls lineLen
                     bufEmitOctet patched ppos 10
@@ -1159,12 +1189,42 @@ let compileMlirToObjHostCpu (mlirBuf: int array) (mlirLen: int) (outObjPath: str
     else
         compileMlirFileToObjHostCpu mlirPath outObjPath tmpPrefix isRuntimeCgu targetCpu
 
+let writeArmMcuMlirWithDlSpec (mlirPath: string) (mlirBuf: int array) (mlirLen: int) : int =
+    // ARM Cortex-M33 MCU backend leg owns 32-bit index DataLayout so unified convert-to-llvm
+    // lowers vector/memref/scf/cf/arith/func descriptors uniformly to i32 (Fidelity.Cryptography#22).
+    if mlirLen >= 19 && bytesEqLit mlirBuf 0 19 "module attributes {" then
+        let mutable rest = 19
+        while rest < mlirLen && mlirBuf.[rest] = 32 do
+            rest <- rest + 1
+        let isEmptyAttrs = rest < mlirLen && mlirBuf.[rest] = 125
+        let out : int array = Array.zeroCreate (mlirLen + 128)
+        let pos : int array = Array.zeroCreate 1
+        if isEmptyAttrs then
+            bufEmitStr out pos "module attributes { dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 32 : i32>> "
+        else
+            bufEmitStr out pos "module attributes { dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 32 : i32>>, "
+        let hdrLen = pos.[0]
+        let rem = mlirLen - rest
+        Array.blit mlirBuf rest out hdrLen rem
+        writeFileBytes mlirPath out (hdrLen + rem)
+    elif mlirLen >= 8 && bytesEqLit mlirBuf 0 8 "module {" then
+        let out : int array = Array.zeroCreate (mlirLen + 128)
+        let pos : int array = Array.zeroCreate 1
+        bufEmitStr out pos "module attributes { dlti.dl_spec = #dlti.dl_spec<#dlti.dl_entry<index, 32 : i32>> } {"
+        let hdrLen = pos.[0]
+        let rem = mlirLen - 8
+        Array.blit mlirBuf 8 out hdrLen rem
+        writeFileBytes mlirPath out (hdrLen + rem)
+    else
+        Console.ewriteln "clef: MCU MLIR module header missing expected 'module {' or 'module attributes {' prefix"
+        1
+
 let lowerToArmMcuObj (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (tmpPrefix: string) : int =
     let mlirPath = String.concat2 tmpPrefix ".mlir"
     let optPath = String.concat2 tmpPrefix ".opt.bc.mlir"
     let rawLlPath = String.concat2 tmpPrefix ".raw.ll"
     let llPath = String.concat2 tmpPrefix ".ll"
-    if writeFileBytes mlirPath mlirBuf mlirLen <> 0 then
+    if writeArmMcuMlirWithDlSpec mlirPath mlirBuf mlirLen <> 0 then
         Console.ewriteln "clef: failed to write intermediate MCU MLIR"
         1
     else
@@ -1172,7 +1232,7 @@ let lowerToArmMcuObj (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (t
         optArgs.[0] <- "mlir-opt"
         optArgs.[1] <- "--mlir-disable-threading"
         optArgs.[2] <- "--verify-each=false"
-        optArgs.[3] <- "--pass-pipeline=builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=32},finalize-memref-to-llvm{index-bitwidth=32},convert-math-to-llvm,convert-index-to-llvm{index-bitwidth=32},convert-arith-to-llvm{index-bitwidth=32},convert-func-to-llvm{index-bitwidth=32},reconcile-unrealized-casts)"
+        optArgs.[3] <- "--pass-pipeline=builtin.module(symbol-dce,expand-strided-metadata,lower-affine,convert-scf-to-cf,convert-to-llvm,reconcile-unrealized-casts)"
         optArgs.[4] <- "--emit-bytecode"
         optArgs.[5] <- mlirPath
         let rcOpt = runExec "mlir-opt" optArgs "" optPath false
