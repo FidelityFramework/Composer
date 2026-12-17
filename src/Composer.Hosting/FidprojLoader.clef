@@ -728,6 +728,7 @@ module FidprojHost =
 
     /// Read and parse a `.fidproj` manifest file once via `Fidelity.Data.Toml`.
     /// Returns `HOST_PARSE_OK` (0), `HOST_PARSE_IO_ERR` (1), or `HOST_PARSE_TOML_ERR` (2).
+    /// @spec-rule: rule.setting.word-size.agrees-with-platform@0006, rule.module.strict-file-order@0160
     let hostParseFidprojManifest
         (fidprojPath: string) (outMeta: string array) (defaultVer: string) (wordSizeOut: int array)
         (depKeys: string array) (depKinds: int array) (depVal1: string array) (depVal2: string array) (depStart: int) (depCntOut: int array)
@@ -958,6 +959,7 @@ module FidprojHost =
     ///   1 = `Clef.Arena/VmSoaArena.clef` (VM SoA reservation hooks only)
     ///   2 = `Composer.Hosting/HostPlatform.clef` (LLVM-C emit hook only)
     ///   0 = untrusted (all user/library/benchmark code)
+    /// @spec-rule: rule.runtime.internal-carrier-confinement@0231
     let hostRuntimeTrustLevel (rawPath: string) : int =
         if rawPath.Length = 0 then 0
         else

@@ -40,6 +40,7 @@ let findLinuxCrtDir () : string =
     elif c_access "/usr/lib/crt1.o" 4 = 0 then "/usr/lib"
     else "/usr/lib/x86_64-linux-gnu"
 
+/// @spec-rule: rule.entry.stated-by-platform-description@0007, rule.section.per-target-context@0233
 let lowerAndLinkLinuxElf (mlirBuf: int array) (mlirLen: int) (outElfPath: string) (tmpPrefix: string) (targetCpu: string) (linkLibs: string array) (linkLibCnt: int) (linkArchs: string array) (linkArchCnt: int) : int =
     require (linkLibCnt >= 0 && linkLibCnt <= linkLibs.Length && linkArchCnt >= 0 && linkArchCnt <= linkArchs.Length)
     let effCpu = if targetCpu.Length > 0 then targetCpu else "x86-64-v3"
@@ -140,6 +141,7 @@ let lowerAndLinkLinuxElf (mlirBuf: int array) (mlirLen: int) (outElfPath: string
                             let _ = c_chmod outElfPath 493
                             0
 
+/// @spec-rule: rule.entry.stated-by-platform-description@0007, rule.section.per-target-context@0233
 let lowerAndLinkWindowsPe (mlirBuf: int array) (mlirLen: int) (outExePath: string) (tmpPrefix: string) (targetCpu: string) (linkLibs: string array) (linkLibCnt: int) (linkArchs: string array) (linkArchCnt: int) : int =
     require (linkLibCnt >= 0 && linkLibCnt <= linkLibs.Length && linkArchCnt >= 0 && linkArchCnt <= linkArchs.Length)
     let effCpu = if targetCpu.Length > 0 then targetCpu else "x86-64-v3"
@@ -341,6 +343,7 @@ let linkHostCpuObjs (objPaths: string array) (objCnt: int) (outPath: string) (li
             let _ = c_chmod outPath 493
             0
 
+/// @spec-rule: rule.entry-point.library-conflict@0206, rule.entry.stated-by-platform-description@0007
 let linkHostCpuObjsWithConfig (objPaths: string array) (objCnt: int) (outPath: string) (linkCfg: HostLinkConfig) : int =
     require (objCnt > 0 && objCnt <= objPaths.Length && linkCfg.LibCnt >= 0 && linkCfg.LibCnt <= linkCfg.Libs.Length && linkCfg.ArchCnt >= 0 && linkCfg.ArchCnt <= linkCfg.Archs.Length)
     if linkCfg.LinkMode = 2 then

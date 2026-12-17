@@ -79,6 +79,7 @@ let bufContainsAsciiLit (buf: int array) (len: int) (pat: string) : bool =
             i <- i + 1
         found
 
+/// @spec-rule: rule.view.soa5-predicates-supplied@0231, rule.view.disjoint.supplied@0154
 let rfc0007SoaStdlibPrelude () : string =
     "module View =\n"
     + "    require let sameLength2<'A, 'B> (a: ReadOnlyView<'A>) (b: ReadOnlyView<'B>) : bool = b.Length = a.Length\n"
@@ -206,6 +207,7 @@ let maybePrependSoaStdlib (buf: int array) (filePaths: string array) (fileSpans:
         outBuf
     else buf
 
+/// @spec-rule: rule.module.strict-file-order@0160, rule.comment.shebang@0018
 let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
     if not (strEndsWith inPath ".fidproj") then
         let buf = readFileBytes inPath st

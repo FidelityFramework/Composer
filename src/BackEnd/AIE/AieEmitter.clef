@@ -8,6 +8,8 @@ open Fidelity.PHG.PhgByteHelpers
 // Spec: `spec/backend-lowering-architecture.md` (§2, §7.11)
 // =========================================================================
 
+/// @spec-rule: rule.severity.error-is-not-accepted@0004
+/// @spec-diag: CLEF7020@0201
 let emitNpuFile (src: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     // BUG-085: Fail closed instead of silently emitting a hardcoded 64-element copy stub and exiting 0.
     let _ = src

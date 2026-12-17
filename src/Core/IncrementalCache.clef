@@ -555,6 +555,7 @@ let targetKeyCode (target: CompileTarget) (useSmt: bool) (emitIr: bool) : int =
 
 /// Attempt a Tier-1 warm no-op cache hit (`CUTOFF-SOUNDNESS-D1`).
 /// Returns `0` on verified hit (response already emitted/written), or `-1` on miss (fail-closed).
+/// @spec-rule: rule.phase.design-time-fact-not-recomputed@0008
 let tryServeTier1Cache (cacheBase: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (checkOnly: bool) (emitIr: bool) (jsonDiag: bool) (showAnalysis: bool) (outPath: string) (src: int array) (st: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (fileCnt: int) : int =
     let cacPath = String.concat2 cacheBase ".cac"
     let fphgPath = String.concat2 cacheBase ".fphg"
@@ -595,6 +596,7 @@ let tryServeTier1Cache (cacheBase: string) (compilerHash: int) (sourceHash: int)
             else -1
         else -1
 
+/// @spec-rule: rule.severity.error-is-not-accepted@0004, rule.phase.design-time-fact-not-recomputed@0008
 let saveCompileCache (cacheDir: string) (cacheBase: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (useSmtFlag: int) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (strBuf: int array) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) (stats: int array) (outPath: string) (didWriteOut: bool) : unit =
     require (phgHdr.Length >= 32 && stats.Length >= 28 && fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
     // stats.[6] = contractsRefuted, stats.[7] = contractsUnsettled

@@ -8,16 +8,20 @@ open Fidelity.PHG.PhgByteHelpers
 // Spec: `spec/backend-lowering-architecture.md` (§2, §7.11)
 // =========================================================================
 
+/// @spec-rule: rule.severity.error-is-not-accepted@0004
+/// @spec-diag: CLEF7020@0201
 let gpuFailUnsupported (msg: string) (st: int array) : unit =
     let ec = st.[(stSlotIdx StateSlot.ErrCnt)]
     if ec < 8 then Console.ewriteln msg
     st.[(stSlotIdx StateSlot.ErrCnt)] <- ec + 1
 
+/// @spec-rule: rule.contracts.erased-clauses-proof-only@0038
 let gpuIsErasedNodeKind (k: NodeKind) : bool =
     k = NodeKind.Require || k = NodeKind.Ensure || k = NodeKind.Prove || k = NodeKind.Invariant || k = NodeKind.Decreases ||
     k = NodeKind.ProveLet || k = NodeKind.RequireLet || k = NodeKind.RequireLetTup || k = NodeKind.ProveLetTup ||
     k = NodeKind.DeclRequireLet || k = NodeKind.DeclProveLet
 
+/// @spec-rule: rule.check.elided-gives-then-branch@0034, rule.enforcement.hybrid.proved.guard-elided@0013
 let rec emitGpuExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (st: int array) (out: int array) : int =
     if nid < 0 then
         gpuFailUnsupported "error[CCS8030] [TargetUnsupported]: --target gpu encountered an empty or invalid expression" st
@@ -126,6 +130,7 @@ let rec emitGpuExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
             emitStr out st " = arith.constant 0 : i64\n"
             v
 
+/// @spec-rule: rule.contracts.erased-clauses-proof-only@0038, rule.section.per-target-context@0233
 let emitGpuFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     emitStr out st "module attributes {gpu.container_module} {\n"

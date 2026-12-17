@@ -14,13 +14,16 @@ open MlirByteWriterImpl
 // Emits 100% genuine Google `jsir`/`jshir` MLIR ops (unparsed mechanically via `jsir_gen --passes=jsir2ast,ast2source`).
 // =========================================================================
 
-// Live Clef proof guards for JSIR boundary encoding & interior confinement (zero runtime MLIR ops).
+/// Live Clef proof guards for JSIR boundary encoding & interior confinement (zero runtime MLIR ops).
+/// @spec-rule: rule.js-boundary.absence-mapping@0180, rule.js-boundary.no-interior-null-or-undefined@0180
 prove jsir_nested_opt_null_bijection =
     ensure (for s1 in 0 .. 2 -> (for s2 in 0 .. 2 -> not (s1 = s2) || ((s1 = 0 && s2 = 0) || (s1 = 1 && s2 = 1) || (s1 = 2 && s2 = 2))))
 
 prove jsir_result_and_option_tags_binary =
     ensure (for t in 0 .. 1 -> (t = 0 || t = 1) && (0 <> 1))
 
+/// @spec-rule: rule.js-boundary.grade-isolation@0180
+/// @spec-diag: CLEF7015@0180
 prove jsir_interior_skips_erased_and_unreachable =
     ensure (
         (((int FnFlag.Extern) ||| (int FnFlag.Lambda) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable)) &&& (int FnFlag.Erased)) <> 0
@@ -462,12 +465,14 @@ let emitJsirExternNameLit (cfi: int) (src: int array) (tok: TokenSoA) (sym: SymS
 let isJsirOptTy (ty: int) : bool =
     ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase)
 
+/// @spec-rule: rule.option.jsir-erasure-sound@0187, rule.js-boundary.absence-mapping@0180
 let isJsirNestedOptTy (ty: int) (sym: SymStore) : bool =
     if ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
         let inner = sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))]
         inner >= (int TypeRange.OptBase) && inner < (int TypeRange.ResBase)
     else false
 
+/// @spec-rule: rule.js-boundary.absence-mapping@0180, rule.js-boundary.no-interior-null-or-undefined@0180, rule.js-boundary.narrowing-only@0180
 let wrapJsirOutboundArg (valId: int) (paramTy: int) (sym: SymStore) (st: int array) (out: int array) : int =
     let _sFnSig = sym.Core.FnSig
     if isJsirNestedOptTy paramTy sym then emitJsirCall1 "__clef_out_opt_null" valId st out
@@ -491,6 +496,7 @@ let wrapJsirOutboundArg (valId: int) (paramTy: int) (sym: SymStore) (st: int arr
         else valId
     else valId
 
+/// @spec-rule: rule.js-boundary.absence-mapping@0180, rule.js-boundary.no-interior-null-or-undefined@0180, rule.option.jsir-erasure-sound@0187
 let wrapJsirInboundRet (valId: int) (retTy: int) (isTier0: bool) (sym: SymStore) (st: int array) (out: int array) : int =
     let _sRes = sym.Core.Res
     if isTier0 then
@@ -3050,6 +3056,7 @@ let emitJsirI64Helpers (st: int array) (out: int array) : unit =
 
 /// Emit the Clef Declared Boundary Preamble in genuine Google `jsir`/`jshir` MLIR (`spec/javascript-boundary.md §3-§8`).
 /// All `jsir.null_literal` and `"undefined"` occurrences are strictly confined inside this preamble!
+/// @spec-rule: rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.narrowing-only@0180, rule.js-boundary.absence-mapping@0180, rule.js-boundary.no-interior-null-or-undefined@0180
 let emitJsirPreamble (st: int array) (out: int array) : unit =
     emitJsirI64Helpers st out
     // export function __clef_ok(value) { return { tag: 0, value }; }
@@ -3712,6 +3719,7 @@ let emitJsirPreamble (st: int array) (out: int array) : unit =
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : (!jsir.any) -> ()\n  }, {\n  }) : () -> ()\n"
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
+/// @spec-rule: rule.entry.jsir.module-export@0007
 let emitJsirPreambleTail (st: int array) (out: int array) : unit =
     // export function __clef_simd_find_eq4(a, s, n, v)
     emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
@@ -5116,6 +5124,8 @@ let emitJsirHostClass (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         emitStr out st "  }) : () -> ()\n"
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
+/// @spec-rule: rule.entry.jsir.module-export@0007, rule.js-boundary.profile-scoped@0180, rule.startup.lazy-by-default@0206, rule.startup.eager-frontiers-ordered@0206, rule.width-inference.boundary-coverage@0170, rule.contracts.erased-clauses-proof-only@0038
+/// @spec-diag: CLEF3064@0170
 let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) : unit =
     // JSIR exact IEEE-754 integer envelope check: reject enums exceeding 53 exact bits (`CCS8012`)
     let _sConst = sym.Core.Const

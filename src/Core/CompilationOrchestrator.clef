@@ -66,6 +66,7 @@ let winToWslPath (p: string) : string =
 
 /// Mechanically unparse genuine Google `jsir`/`jshir` MLIR to ES2022 JS via native `jsir_gen --passes=jsir2ast,ast2source`.
 /// Spec: `spec/javascript-boundary.md §7.2`, `spec/backend-lowering-architecture.md §2.0, §7.2` (ZERO opaque optimizers!).
+/// @spec-rule: rule.entry.jsir.module-export@0007, rule.severity.error-is-not-accepted@0004
 let lowerJsirToJs (jsirBuf: int array) (jsirLen: int) (outPath: string) (tmpPrefix: string) : int =
     let mlirPath = String.concat2 tmpPrefix ".jsir.mlir"
     let tmpJsPath = String.concat2 tmpPrefix ".out.mjs"
@@ -119,6 +120,7 @@ let lowerJsirToJs (jsirBuf: int array) (jsirLen: int) (outPath: string) (tmpPref
 ///   unsat   -> OB_ST_SOLVER (guard elided)
 ///   sat     -> OB_ST_VIOLATED + CCS8350 hard front-end trap
 ///   unknown -> retains OB_ST_PENDING (runtime guard kept)
+/// @spec-rule: rule.standing.exactly-one@0009, rule.enforcement.hybrid.proved.guard-elided@0013, rule.enforcement.hybrid.backstopped.unknown.guard-retained@0013, rule.enforcement.hybrid.refuted.rejected@0013, rule.disposition.rejected-is-diagnosed@0010
 let runCvc5SmtGate (phgHdr: int array) (phgObs: PhgObsSoA) (st: int array) : unit =
     let rawObCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
     let obCnt = if rawObCnt <= 0 then 0 elif rawObCnt <= phgObs.Site.Length then rawObCnt else phgObs.Site.Length
@@ -643,6 +645,8 @@ let bareRetAbiKind (carrier: int) (width: int) (extentTag: int) : int =
         else -1
     else -1
 
+/// @spec-rule: rule.barewire.untagged-and-sticky@0172, rule.ffi.buffer-extent@0172, rule.ffi.buffer-access@0172
+/// @spec-diag: CLEF7004@0172
 let applyCExportBareManifest
     (barePath: string) (exportModName: string) (src: int array) (ast: AstSoA) (ex: int array)
     (sym: SymStore) (st: int array) : int =
@@ -874,6 +878,7 @@ let applyCExportBareManifest
         else
             0
 
+/// @spec-rule: rule.phase.diagnosed-at-compile-time@0008, rule.module.strict-file-order@0160
 let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (ccPool: CcPoolStore) (opts: FrontendPipelineOptions) : FrontendPipelineResult =
     require (st.Length >= 64 && ccPool.Raw.Length >= CC_POOL_LEN)
     ensure fun r -> r.PhgHdr.Length >= 32 && r.Stats.Length >= 30 && r.FnCacheKeys.Length >= CC_INC_FN_CAP && r.FnCacheObs.Length >= CC_INC_OBS_CAP && r.FnCacheHdr.Length >= 8

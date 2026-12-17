@@ -415,6 +415,7 @@ let emitVmReleaseDef (out: int array) (pos: int array) (seen: int array) (isWin:
     bufEmitStr out pos "  ret i32 %r\n"
     bufEmitStr out pos "}\n"
 
+/// @spec-rule: rule.ffi.fn-ptr-requires-function@0172, rule.ffi.null-confined-to-boundary@0172
 let tryEmitFnPtrLlvmDef (raw: int array) (ls: int) (lineLen: int) (out: int array) (pos: int array) : bool =
     require (pos.Length >= 1 && ls >= 0 && lineLen >= 0)
     if lineLen < 34 || ls + lineLen > raw.Length then false
@@ -439,6 +440,7 @@ let tryEmitFnPtrLlvmDef (raw: int array) (ls: int) (lineLen: int) (out: int arra
 
 /// Realize Alex's portable `@__clef_atomic_*`, `@__clef_ffi_*`, and `@__clef_fnptr_*` declarations into target LLVM IR
 /// with `internal` + `alwaysinline` linkage. Returns `true` iff the declare line was realized.
+/// @spec-rule: rule.atomic.supplied@0177, rule.atomic.portable-ordering@0177, rule.atomic.fetch-add-sub-modular@0234, rule.ffi.uncounted-string-staging@0172
 let tryEmitAtomicLlvmDef (raw: int array) (ls: int) (lineLen: int) (out: int array) (pos: int array) : bool =
     require (pos.Length >= 1 && ls >= 0 && lineLen >= 0)
     if lineLen < 32 || ls + lineLen > raw.Length then false
@@ -1254,6 +1256,7 @@ let writeArmMcuMlirWithDlSpec (mlirPath: string) (mlirBuf: int array) (mlirLen: 
         Console.ewriteln "clef: MCU MLIR module header missing expected 'module {' or 'module attributes {' prefix"
         1
 
+/// @spec-rule: rule.entry.mcu.reset-vector@0007, rule.section.per-target-context@0233
 let lowerToArmMcuObj (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (tmpPrefix: string) : int =
     let mlirPath = String.concat2 tmpPrefix ".mlir"
     let optPath = String.concat2 tmpPrefix ".opt.bc.mlir"
