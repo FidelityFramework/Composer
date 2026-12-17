@@ -174,7 +174,8 @@ let emitLlvmCEmitObjDef (out: int array) (pos: int array) (isWin: bool) : unit =
     bufEmitStr out pos "  br i1 %hNull, label %failLoad, label %initChk\n"
     bufEmitStr out pos "failLoad:\n  ret i32 10\n"
     bufEmitStr out pos "initChk:\n"
-    bufEmitStr out pos "  %wantArm = icmp ne i32 %isArm, 0\n"
+    bufEmitStr out pos "  %armBit = and i32 %isArm, 1\n"
+    bufEmitStr out pos "  %wantArm = icmp ne i32 %armBit, 0\n"
     bufEmitStr out pos "  br i1 %wantArm, label %chkArm, label %chkX86\n"
     bufEmitStr out pos "chkX86:\n"
     bufEmitStr out pos "  %ix = load i32, ptr @__clef_llvmc_x86, align 4\n"
@@ -235,7 +236,10 @@ let emitLlvmCEmitObjDef (out: int array) (pos: int array) (isWin: bool) : unit =
     bufEmitStr out pos "fail3:\n  call void %fDmd(ptr %mod)\n  call void %fDct(ptr %ctx)\n  ret i32 13\n"
     bufEmitStr out pos "s4:\n"
     bufEmitStr out pos "  %tgt = load ptr, ptr %pTgt, align 8\n"
-    bufEmitStr out pos "  %tm = call ptr %fTm(ptr %tgt, ptr %triP, ptr %cpuP, ptr @__lc_empty, i32 0, i32 0, i32 0)\n"
+    bufEmitStr out pos "  %picBit = and i32 %isArm, 2\n"
+    bufEmitStr out pos "  %wantPic = icmp ne i32 %picBit, 0\n"
+    bufEmitStr out pos "  %relocMode = select i1 %wantPic, i32 2, i32 0\n"
+    bufEmitStr out pos "  %tm = call ptr %fTm(ptr %tgt, ptr %triP, ptr %cpuP, ptr @__lc_empty, i32 0, i32 %relocMode, i32 0)\n"
     bufEmitStr out pos "  %tmNull = icmp eq ptr %tm, null\n"
     bufEmitStr out pos "  br i1 %tmNull, label %fail4, label %s5\n"
     bufEmitStr out pos "fail4:\n  call void %fDmd(ptr %mod)\n  call void %fDct(ptr %ctx)\n  ret i32 14\n"
@@ -1146,7 +1150,7 @@ let cachedObjReady (path: string) : bool =
         let _ = c_close fd
         sz > 0
 
-let compileMlirFileToObjHostCpu (mlirPath: string) (outObjPath: string) (tmpPrefix: string) (isRuntimeCgu: bool) (targetCpu: string) : int =
+let compileMlirFileToObjHostCpuWithPic (mlirPath: string) (outObjPath: string) (tmpPrefix: string) (isRuntimeCgu: bool) (isPic: bool) (targetCpu: string) : int =
     let effCpu = if targetCpu.Length > 0 then targetCpu else "x86-64-v3"
     let isWin = isWindowsHost ()
     let optPath = String.concat2 tmpPrefix ".opt.bc.mlir"
@@ -1196,7 +1200,8 @@ let compileMlirFileToObjHostCpu (mlirPath: string) (outObjPath: string) (tmpPref
                 // Spec §2.0 / §7.2: direct LLVM-C object emission at LLVMCodeGenLevelNone (zero opt, zero LTO!)
                 let llvmLib = if isWin then findWinTool "LLVM-C.dll" "llvm-" else findLinuxLlvmSo ()
                 let triple = if isWin then "x86_64-pc-windows-msvc" else "x86_64-unknown-linux-gnu"
-                let rcObj = clef_llvm_emit_obj llvmLib llPath triple effCpu outObjPath 0
+                let emitFlags = if isPic then 2 else 0
+                let rcObj = clef_llvm_emit_obj llvmLib llPath triple effCpu outObjPath emitFlags
                 let _ = c_unlink mlirPath
                 let _ = c_unlink optPath
                 let _ = c_unlink rawLlPath
@@ -1207,6 +1212,9 @@ let compileMlirFileToObjHostCpu (mlirPath: string) (outObjPath: string) (tmpPref
                     1
                 else
                     0
+
+let compileMlirFileToObjHostCpu (mlirPath: string) (outObjPath: string) (tmpPrefix: string) (isRuntimeCgu: bool) (targetCpu: string) : int =
+    compileMlirFileToObjHostCpuWithPic mlirPath outObjPath tmpPrefix isRuntimeCgu false targetCpu
 
 let compileMlirToObjHostCpu (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (tmpPrefix: string) (isRuntimeCgu: bool) (targetCpu: string) : int =
     let mlirPath = String.concat2 tmpPrefix ".mlir"

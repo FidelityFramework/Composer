@@ -261,7 +261,9 @@ type FrontendPipelineOptions : struct =
       ShardOutPath: string
       ShardHandles: int array
       ShardPaths: string array
-      TrustedRt: int array }
+      TrustedRt: int array
+      ExportBarePath: string
+      ExportModName: string }
 
 let literal SHARD_RESULT_MAGIC = 5995629394452836401
 
@@ -541,6 +543,337 @@ type FrontendPipelineResult : struct =
       Stats: int array
       Timings: FrontendTimings }
 
+// =========================================================================
+// Farscape BAREWire C-ABI Export Manifest Binding (`ClefSpec.Boundary.FarscapeBoundary`)
+// Decodes `.fbare` (magic `0x47485046`, format version 2), validates exact
+// arity/type/ABI conformance against the settled PHG, and marks matched Clef
+// functions with `FnFlag.CExport` + parameter/return ABI widths (fail-closed).
+// =========================================================================
+
+let bareReadU8 (data: int array) (dataLen: int) (off: int) : int * int =
+    if off >= 0 && off + 1 <= dataLen && off < data.Length then (data.[off] &&& 255, off + 1)
+    else (0, -1)
+
+let bareReadU32 (data: int array) (dataLen: int) (off: int) : int * int =
+    if off >= 0 && off + 4 <= dataLen && off + 3 < data.Length then
+        let b0 = data.[off] &&& 255
+        let b1 = data.[off + 1] &&& 255
+        let b2 = data.[off + 2] &&& 255
+        let b3 = data.[off + 3] &&& 255
+        (b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24), off + 4)
+    else (0, -1)
+
+let bareReadUInt (data: int array) (dataLen: int) (off: int) : int * int =
+    let mutable res = 0
+    let mutable sh = 0
+    let mutable pos = off
+    let mutable fin = off < 0
+    while not fin do
+        if pos < 0 || pos >= dataLen || pos >= data.Length then
+            pos <- -1
+            fin <- true
+        else
+            let b = data.[pos] &&& 255
+            let more = (b &&& 128) <> 0
+            let ov = sh >= 63 && (more || (b &&& 126) <> 0)
+            if ov then
+                pos <- -1
+                fin <- true
+            else
+                res <- res ||| ((b &&& 127) <<< sh)
+                sh <- sh + 7
+                pos <- pos + 1
+                if not more then fin <- true
+    if pos >= 0 then (res, pos) else (0, -1)
+
+let bareReadInt (data: int array) (dataLen: int) (off: int) : int * int =
+    let (u, nxt) = bareReadUInt data dataLen off
+    if nxt < 0 then (0, -1)
+    else
+        let half = (u >>> 1) &&& 9223372036854775807
+        let signMask = -(u &&& 1)
+        (half ^^^ signMask, nxt)
+
+let bareReadString (data: int array) (dataLen: int) (off: int) : string * int =
+    let (slen, nxt) = bareReadUInt data dataLen off
+    if nxt < 0 || slen < 0 || slen > dataLen - nxt || nxt + slen > data.Length then ("", -1)
+    else (sliceStr data nxt slen, nxt + slen)
+
+let bareParamAbiTag (carrier: int) (width: int) (role: int) : int =
+    // Validate carrier & width domain strictly BEFORE applying byref/pointer role (fail-closed)
+    let carrierOk =
+        if carrier = 0 || carrier = 1 then width >= 0 && width <= 3
+        elif carrier = 3 || carrier = 4 || carrier = 5 then true
+        else false
+    if not carrierOk then -1
+    elif role = 1 then 4
+    elif role <> 0 then -1
+    elif carrier = 3 || carrier = 4 then 4
+    elif carrier = 5 then 5
+    elif carrier = 0 then
+        if width = 0 then 6
+        elif width = 1 then 7
+        elif width = 2 then 1
+        else 3
+    else
+        if width = 0 then 5
+        elif width = 1 then 8
+        elif width = 2 then 2
+        else 4
+
+let bareRetAbiKind (carrier: int) (width: int) (extentTag: int) : int =
+    if extentTag < 0 || extentTag > 3 then -1
+    elif extentTag <> 0 then
+        if carrier = 0 || carrier = 1 || carrier = 3 || carrier = 4 then (int AbiRetKind.I64)
+        else -1
+    elif carrier = 6 then (int AbiRetKind.Void)
+    elif carrier = 3 || carrier = 4 then (int AbiRetKind.I64)
+    elif carrier = 5 then (int AbiRetKind.U8)
+    elif carrier = 0 then
+        if width = 0 then (int AbiRetKind.I8)
+        elif width = 1 then (int AbiRetKind.I16)
+        elif width = 2 then (int AbiRetKind.I32)
+        elif width = 3 then (int AbiRetKind.I64)
+        else -1
+    elif carrier = 1 then
+        if width = 0 then (int AbiRetKind.U8)
+        elif width = 1 then (int AbiRetKind.U16)
+        elif width = 2 then (int AbiRetKind.U32)
+        elif width = 3 then (int AbiRetKind.I64)
+        else -1
+    else -1
+
+let applyCExportBareManifest
+    (barePath: string) (exportModName: string) (src: int array) (ast: AstSoA) (ex: int array)
+    (sym: SymStore) (st: int array) : int =
+    let rdSt : int array = Array.zeroCreate 64
+    let data = readFileBytes barePath rdSt
+    let dataLen = rdSt.[(stSlotIdx StateSlot.SrcLen)]
+    if rdSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || dataLen < 8 then
+        Console.ewriteln (String.concat2 "clef compile: failed to read --export-bare descriptor: " barePath)
+        1
+    else
+        let mutable off = 0
+        let mutable errMsg = ""
+        let (magic, o1) = bareReadU32 data dataLen off
+        off <- o1
+        if off < 0 || magic <> 0x47485046 then
+            errMsg <- "invalid .fbare magic (expected FPHG 0x47485046)"
+        let (ver, o2) = if errMsg.Length = 0 then bareReadU32 data dataLen off else (0, -1)
+        off <- o2
+        if errMsg.Length = 0 && (off < 0 || ver <> 2) then
+            errMsg <- "unsupported .fbare format version (expected 2)"
+        // Skip hypotheses section
+        let (hc, o3) = if errMsg.Length = 0 then bareReadUInt data dataLen off else (0, -1)
+        off <- o3
+        let mutable hi = 0
+        while errMsg.Length = 0 && off >= 0 && hi < hc do
+            let (_, oa) = bareReadString data dataLen off
+            let (_, ob) = bareReadString data dataLen oa
+            let (_, oc) = bareReadString data dataLen ob
+            off <- oc
+            hi <- hi + 1
+        // Skip structs section
+        let (sc, o4) = if errMsg.Length = 0 && off >= 0 then bareReadUInt data dataLen off else (0, -1)
+        off <- o4
+        let mutable si = 0
+        while errMsg.Length = 0 && off >= 0 && si < sc do
+            let (_, oa) = bareReadString data dataLen off
+            let (_, ob) = bareReadUInt data dataLen oa
+            let (_, oc) = bareReadUInt data dataLen ob
+            let (_, od) = bareReadU8 data dataLen oc
+            let (_, oe) = bareReadU8 data dataLen od
+            let (fc, of1) = bareReadUInt data dataLen oe
+            off <- of1
+            let mutable fiS = 0
+            while off >= 0 && fiS < fc do
+                let (_, f1) = bareReadString data dataLen off
+                let (_, f2) = bareReadUInt data dataLen f1
+                let (_, f3) = bareReadUInt data dataLen f2
+                let (_, f4) = bareReadUInt data dataLen f3
+                let (_, f5) = bareReadU8 data dataLen f4
+                let (_, f6) = bareReadInt data dataLen f5
+                let (_, f7) = bareReadU8 data dataLen f6
+                off <- f7
+                fiS <- fiS + 1
+            si <- si + 1
+        // Skip callbacks section
+        let (cbc, o5) = if errMsg.Length = 0 && off >= 0 then bareReadUInt data dataLen off else (0, -1)
+        off <- o5
+        let mutable ci = 0
+        while errMsg.Length = 0 && off >= 0 && ci < cbc do
+            let (pc, c1) = bareReadUInt data dataLen off
+            off <- c1
+            let mutable piC = 0
+            while off >= 0 && piC < pc do
+                let (_, p1) = bareReadU8 data dataLen off
+                let (_, p2) = bareReadInt data dataLen p1
+                off <- p2
+                piC <- piC + 1
+            let (_, r1) = bareReadU8 data dataLen off
+            let (_, r2) = bareReadInt data dataLen r1
+            off <- r2
+            ci <- ci + 1
+        // Read exported functions section (`Externs` table in BoundaryStore)
+        let (ec, o6) = if errMsg.Length = 0 && off >= 0 then bareReadUInt data dataLen off else (0, -1)
+        off <- o6
+        if errMsg.Length = 0 && off < 0 then
+            errMsg <- "truncated .fbare descriptor before exports table"
+        elif errMsg.Length = 0 && ec <= 0 then
+            errMsg <- ".fbare export descriptor contains 0 functions"
+        let _sFn = sym.Core.Fn
+        let _sMod = sym.Core.Mod
+        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let skipBits = (int FnFlag.Extern) ||| (int FnFlag.Lambda) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl) ||| (int FnFlag.JsExtern) ||| (int FnFlag.JsBridge)
+        let mutable ei = 0
+        while errMsg.Length = 0 && off >= 0 && ei < ec do
+            let (_, e1) = bareReadInt data dataLen off
+            let (_, e2) = bareReadString data dataLen e1
+            let (cName, e3) = bareReadString data dataLen e2
+            let (_, e4) = bareReadUInt data dataLen e3
+            let (pCnt, e5) = bareReadUInt data dataLen e4
+            off <- e5
+            if off < 0 || pCnt < 0 || pCnt > 32 then
+                errMsg <- String.concat2 "invalid or excessive parameter count in .fbare for " cName
+            let pArrCap = if pCnt > 0 && pCnt <= 32 then pCnt else 1
+            let pTags : int array = Array.zeroCreate pArrCap
+            let pCarriers : int array = Array.zeroCreate pArrCap
+            let pExtTags : int array = Array.zeroCreate pArrCap
+            let pExtAuxs : int array = Array.zeroCreate pArrCap
+            let mutable pi = 0
+            while errMsg.Length = 0 && off >= 0 && pi < pCnt do
+                let (ct, p1) = bareReadU8 data dataLen off
+                let (aux, p2) = bareReadInt data dataLen p1
+                let (rt, p3) = bareReadU8 data dataLen p2
+                let (at, p4) = bareReadU8 data dataLen p3
+                let (et, p5) = bareReadU8 data dataLen p4
+                let (ea, p6) = bareReadInt data dataLen p5
+                let (nt, p7) = bareReadU8 data dataLen p6
+                let (_, p8) = bareReadInt data dataLen p7
+                let (_, p9) = bareReadInt data dataLen p8
+                let (_, p10) = bareReadInt data dataLen p9
+                off <- p10
+                if off < 0 then
+                    errMsg <- String.concat2 "truncated parameter entry for export " cName
+                elif at < 0 || at > 2 then
+                    errMsg <- String.concat2 "invalid boundary access tag in .fbare for export " cName
+                elif et < 0 || et > 3 then
+                    errMsg <- String.concat2 "invalid boundary extent tag in .fbare for export " cName
+                elif nt < 0 || nt > 1 then
+                    errMsg <- String.concat2 "invalid boundary nullability tag in .fbare for export " cName
+                else
+                    let tag = bareParamAbiTag ct aux rt
+                    if tag < 0 then
+                        errMsg <- String.concat2 "unsupported C-ABI parameter carrier/width for export " cName
+                    else
+                        pTags.[pi] <- tag
+                        pCarriers.[pi] <- ct
+                        pExtTags.[pi] <- et
+                        pExtAuxs.[pi] <- ea
+                pi <- pi + 1
+            let mutable vi = 0
+            while errMsg.Length = 0 && vi < pCnt do
+                if pExtTags.[vi] = 2 then
+                    let ea = pExtAuxs.[vi]
+                    if ea < 0 || ea >= pCnt || ea = vi then
+                        errMsg <- String.concat2 "invalid CountedBy target ordinal in .fbare for export " cName
+                    elif pCarriers.[ea] <> 0 && pCarriers.[ea] <> 1 then
+                        errMsg <- String.concat2 "CountedBy target parameter is not an integer carrier in .fbare for export " cName
+                vi <- vi + 1
+            let (rc, r1) = if errMsg.Length = 0 && off >= 0 then bareReadU8 data dataLen off else (0, -1)
+            let (ra, r2) = bareReadInt data dataLen r1
+            let (retExt, r3) = bareReadU8 data dataLen r2
+            let (_, r4) = bareReadInt data dataLen r3
+            let (cac, r5) = bareReadUInt data dataLen r4
+            off <- r5
+            let mutable aiC = 0
+            while off >= 0 && aiC < cac do
+                let (_, caNext) = bareReadUInt data dataLen off
+                off <- caNext
+                aiC <- aiC + 1
+            let (_, l1) = bareReadU8 data dataLen off
+            let (_, l2) = bareReadInt data dataLen l1
+            let (_, l3) = bareReadInt data dataLen l2
+            let (_, l4) = bareReadU8 data dataLen l3
+            let (_, l5) = bareReadInt data dataLen l4
+            let (invc, l6) = bareReadUInt data dataLen l5
+            off <- l6
+            let mutable ii = 0
+            while off >= 0 && ii < invc do
+                let (_, i1) = bareReadUInt data dataLen off
+                let (_, i2) = bareReadUInt data dataLen i1
+                off <- i2
+                ii <- ii + 1
+            if errMsg.Length = 0 && off < 0 then
+                errMsg <- String.concat2 "truncated .fbare record for export " cName
+            elif errMsg.Length = 0 then
+                let retAbi = bareRetAbiKind rc ra retExt
+                if retAbi < 0 then
+                    errMsg <- String.concat2 "unsupported C-ABI return carrier/width for export " cName
+                else
+                    let mutable matchFi = -1
+                    let mutable matchCnt = 0
+                    let mutable fi = 0
+                    while fi < fnCnt do
+                        let fl = _sFn.Flags.[fi]
+                        if (fl &&& skipBits) = 0 && bytesEqLit src _sFn.NameOff.[fi] _sFn.NameLen.[fi] cName then
+                            let mutable modOk = true
+                            if exportModName.Length > 0 then
+                                let ownerTag = (fl >>> 16) &&& 4095
+                                if ownerTag <= 0 then modOk <- false
+                                else
+                                    let mIdx = ownerTag - 1
+                                    modOk <- mIdx < _sMod.NameOff.Length && bytesEqLit src _sMod.NameOff.[mIdx] _sMod.NameLen.[mIdx] exportModName
+                            if modOk then
+                                matchFi <- fi
+                                matchCnt <- matchCnt + 1
+                        fi <- fi + 1
+                    if matchCnt = 0 then
+                        errMsg <- String.concat2 "export symbol not found in Clef module: " cName
+                    elif matchCnt > 1 then
+                        errMsg <- String.concat2 "ambiguous export symbol across multiple modules (specify --export-module): " cName
+                    else
+                        let fl0 = _sFn.Flags.[matchFi]
+                        if hasFnFlag fl0 FnFlag.CExport then
+                            errMsg <- String.concat2 "duplicate export symbol in .fbare manifest: " cName
+                        else
+                            let fnPCnt = _sFn.ParamCnt.[matchFi]
+                            let fnPStart = _sFn.ParamStart.[matchFi]
+                            let fnRetTy = _sFn.RetTy.[matchFi]
+                            let isUnitZero = pCnt = 0 && fnPCnt = 1 && ast.Ty.[ex.[fnPStart]].Idx = (int PrimType.Unit)
+                            if not isUnitZero && fnPCnt <> pCnt then
+                                errMsg <- String.concat2 "C-ABI export arity mismatch for " cName
+                            elif retAbi = (int AbiRetKind.Void) && fnRetTy <> (int PrimType.Unit) then
+                                errMsg <- String.concat2 "C-ABI void export must return unit: " cName
+                            elif retAbi <> (int AbiRetKind.Void) && fnRetTy <> (int PrimType.Int) then
+                                errMsg <- String.concat2 "C-ABI non-void export must return int: " cName
+                            else
+                                if not isUnitZero then
+                                    let mutable pj = 0
+                                    while errMsg.Length = 0 && pj < pCnt do
+                                        let pn = ex.[fnPStart + pj]
+                                        if ast.Ty.[pn].Idx <> (int PrimType.Int) then
+                                            errMsg <- String.concat2 "C-ABI export parameter must have Clef type int: " cName
+                                        else
+                                            let curF3 = ast.F3.[pn].Idx
+                                            let curTag = (curF3 >>> 4) &&& 15
+                                            if curTag <> 0 && curTag <> pTags.[pj] then
+                                                errMsg <- String.concat2 "C-ABI export [<Abi(...)>] mismatch against .fbare for " cName
+                                            else
+                                                ast.F3.[pn] <- nodeIndex ((curF3 &&& (~~~(15 <<< 4))) ||| ((pTags.[pj] &&& 15) <<< 4))
+                                        pj <- pj + 1
+                                if errMsg.Length = 0 then
+                                    let cleared = fl0 &&& (~~~((int FnFlag.Unreachable) ||| (15 <<< 8)))
+                                    _sFn.Flags.[matchFi] <- cleared ||| (int FnFlag.CExport) ||| ((retAbi &&& 15) <<< 8)
+            ei <- ei + 1
+        if errMsg.Length = 0 && off <> dataLen then
+            errMsg <- ".fbare export descriptor has trailing bytes"
+        if errMsg.Length > 0 then
+            Console.ewriteln (String.concat2 "error[CCS8424] [CExportManifestError]: " errMsg)
+            1
+        else
+            0
+
 let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (ccPool: CcPoolStore) (opts: FrontendPipelineOptions) : FrontendPipelineResult =
     require (st.Length >= 64 && ccPool.Raw.Length >= CC_POOL_LEN)
     ensure fun r -> r.PhgHdr.Length >= 32 && r.Stats.Length >= 30 && r.FnCacheKeys.Length >= CC_INC_FN_CAP && r.FnCacheObs.Length >= CC_INC_OBS_CAP && r.FnCacheHdr.Length >= 8
@@ -582,6 +915,9 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     sym.Raw.[tcFlagIdx TcFlagSlot.AuditFailed] <- 0
     sym.Raw.[tcFlagIdx TcFlagSlot.FoldMask] <- opts.FoldMask
     checkFile src tok ast ex sym strBuf st
+    if opts.ExportBarePath.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+        let expRc = applyCExportBareManifest opts.ExportBarePath opts.ExportModName src ast ex sym st
+        if expRc <> 0 then st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
     let tCheck = if opts.ShowTimings then nowMs () else 0
     let phgHdr : int array = Array.zeroCreate 32
     let mutable phgNodes = phgNodesSoaCreate 1

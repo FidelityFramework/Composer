@@ -360,6 +360,12 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable jsonDiag = false
     let mutable showAnalysis = false
     let mutable showTimings = false
+    let mutable linkMode = 0
+    let mutable soname = ""
+    let mutable versionScript = ""
+    let mutable defFile = ""
+    let mutable exportBarePath = ""
+    let mutable exportModName = ""
     let mutable colorMode = ColorMode.Auto
     let mutable i = startIdx
     while i < argv.Length do
@@ -505,6 +511,52 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         elif a = "--unsafe-emergency-bootstrap-skip-proofs" then
             emergencySkipProofs <- true
             i <- i + 1
+        elif a = "--shared" then
+            linkMode <- 1
+            i <- i + 1
+        elif a = "--static" then
+            linkMode <- 2
+            i <- i + 1
+        elif a = "--soname" then
+            if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
+                soname <- argv.[i + 1]
+                i <- i + 2
+            else
+                Console.ewriteln "clef compile: missing value for --soname"
+                target <- CompileTarget.Invalid
+                i <- argv.Length
+        elif a = "--version-script" then
+            if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
+                versionScript <- argv.[i + 1]
+                i <- i + 2
+            else
+                Console.ewriteln "clef compile: missing value for --version-script"
+                target <- CompileTarget.Invalid
+                i <- argv.Length
+        elif a = "--def-file" then
+            if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
+                defFile <- argv.[i + 1]
+                i <- i + 2
+            else
+                Console.ewriteln "clef compile: missing value for --def-file"
+                target <- CompileTarget.Invalid
+                i <- argv.Length
+        elif a = "--export-bare" then
+            if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
+                exportBarePath <- argv.[i + 1]
+                i <- i + 2
+            else
+                Console.ewriteln "clef compile: missing value for --export-bare"
+                target <- CompileTarget.Invalid
+                i <- argv.Length
+        elif a = "--export-module" then
+            if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
+                exportModName <- argv.[i + 1]
+                i <- i + 2
+            else
+                Console.ewriteln "clef compile: missing value for --export-module"
+                target <- CompileTarget.Invalid
+                i <- argv.Length
         elif inPath.Length = 0 then
             inPath <- a
             i <- i + 1
@@ -561,7 +613,8 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 let siStr = sliceStr siBuf 0 siPos.[0]
                 let sp = String.concat2 (String.concat2 pfx "_") (String.concat2 siStr ".shard")
                 shardPaths.[ws - 1] <- sp
-                let argcW = if auditProofs then 13 else 12
+                let extraExpW = (if exportBarePath.Length > 0 then 2 else 0) + (if exportModName.Length > 0 then 2 else 0)
+                let argcW = (if auditProofs then 13 else 12) + extraExpW
                 let wArgs : string array = Array.zeroCreate argcW
                 wArgs.[0] <- selfExe
                 wArgs.[1] <- "compile"
@@ -575,11 +628,20 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 wArgs.[9] <- siStr
                 wArgs.[10] <- jcStr
                 wArgs.[11] <- sp
+                let mutable wi = 12
                 if auditProofs then
-                    wArgs.[12] <- "--audit-proofs"
+                    wArgs.[wi] <- "--audit-proofs"
+                    wi <- wi + 1
+                if exportBarePath.Length > 0 then
+                    wArgs.[wi] <- "--export-bare"
+                    wArgs.[wi + 1] <- exportBarePath
+                    wi <- wi + 2
+                if exportModName.Length > 0 then
+                    wArgs.[wi] <- "--export-module"
+                    wArgs.[wi + 1] <- exportModName
                 shardHandles.[ws - 1] <- if selfExe.Length > 0 then spawnExecAsync selfExe wArgs else -1
                 ws <- ws + 1
-        let bypassTier1 = noCache || auditProofs || foldMask <> 255 || dossierPath.Length > 0 || shardCnt > 1
+        let bypassTier1 = noCache || auditProofs || foldMask <> 255 || dossierPath.Length > 0 || shardCnt > 1 || linkMode <> 0 || exportBarePath.Length > 0
         if wantParallel && bypassTier1 then
             spawnWorkersNow ()
             spawnedEarly <- true
@@ -657,6 +719,30 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         let safeALen = if aLen < 0 then 0 elif aLen <= aBytes.Length then aLen else aBytes.Length
                         linkCpuSalt <- ((linkCpuSalt ^^^ safeALen) ^^^ phg4Fnv1a64 aBytes 0 safeALen) * 1099511628211
                     aiH <- aiH + 1
+                linkCpuSalt <- (linkCpuSalt ^^^ linkMode ^^^ 1280134980) * 1099511628211
+                if soname.Length > 0 then
+                    let sb = String.toBytes soname
+                    linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 sb 0 sb.Length) * 1099511628211
+                if versionScript.Length > 0 then
+                    let vb = String.toBytes versionScript
+                    linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 vb 0 vb.Length) * 1099511628211
+                if defFile.Length > 0 then
+                    let db = String.toBytes defFile
+                    linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 db 0 db.Length) * 1099511628211
+                if exportBarePath.Length > 0 then
+                    let eb = String.toBytes exportBarePath
+                    linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 eb 0 eb.Length) * 1099511628211
+                    let em = String.toBytes exportModName
+                    linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 em 0 em.Length) * 1099511628211
+                    aSt.[(stSlotIdx StateSlot.ErrCnt)] <- 0
+                    aSt.[(stSlotIdx StateSlot.SrcLen)] <- 0
+                    let eBytes = readFileBytes exportBarePath aSt
+                    if aSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+                        linkArchMissing <- true
+                    else
+                        let eLen = aSt.[(stSlotIdx StateSlot.SrcLen)]
+                        let safeELen = if eLen < 0 then 0 elif eLen <= eBytes.Length then eLen else eBytes.Length
+                        linkCpuSalt <- ((linkCpuSalt ^^^ safeELen) ^^^ phg4Fnv1a64 eBytes 0 safeELen) * 1099511628211
             let rawSourceHash = if noCache then 0 else computeSourceBundleHash src srcLen filePaths fileSpans fileCnt st.[(stSlotIdx StateSlot.WordSize)] tKey
             let sourceHash = if noCache then 0 else (rawSourceHash ^^^ linkCpuSalt) * 1099511628211
             let tier1Rc =
@@ -709,7 +795,9 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                           ShardOutPath = shardOutPath
                           ShardHandles = shardHandles
                           ShardPaths = shardPaths
-                          TrustedRt = rtTrust }
+                          TrustedRt = rtTrust
+                          ExportBarePath = exportBarePath
+                          ExportModName = exportModName }
                 if shardCnt > 1 && shardIdx > 0 then
                     ccPoolStoreRelease ccPool
                     0
@@ -773,7 +861,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     let dCnt =
                         if st.[(stSlotIdx StateSlot.DiagCnt)] > 0 then diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
                         else 0
-                    if not noCache && dCnt = 0 then
+                    if not noCache && linkMode = 0 && exportBarePath.Length = 0 && dCnt = 0 then
                         saveCompileCache cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats "" false
                     elif not emergencySkipProofs && dossierPath.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] = 0 && stats.[6] = 0 && stats.[7] = 0 then
                         // Freshly-verified `--emit-dossier` (e.g. `clef pack`) emits a zero-axiom `.fnproof` certificate for downstream consumers!
@@ -897,16 +985,30 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                     Console.ewriteln "error[CCS8030] [TargetUnsupported]: Alex lowering encountered an unsupported expression or call kind"
                                     1
                                 else
-                                    lowerAndLinkHostCpu out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_build") effCpu linkLibs linkLibCnt linkArchs linkArchCnt
+                                    let linkCfg1 : HostLinkConfig =
+                                        { TargetCpu = effCpu
+                                          Libs = linkLibs
+                                          LibCnt = linkLibCnt
+                                          Archs = linkArchs
+                                          ArchCnt = linkArchCnt
+                                          LinkMode = linkMode
+                                          Soname = soname
+                                          VersionScript = versionScript
+                                          DefFile = defFile }
+                                    lowerAndLinkHostCpuWithConfig out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_build") linkCfg1
                             else
                                 let linkCfg : HostLinkConfig =
                                     { TargetCpu = effCpu
                                       Libs = linkLibs
                                       LibCnt = linkLibCnt
                                       Archs = linkArchs
-                                      ArchCnt = linkArchCnt }
+                                      ArchCnt = linkArchCnt
+                                      LinkMode = linkMode
+                                      Soname = soname
+                                      VersionScript = versionScript
+                                      DefFile = defFile }
                                 compileAndLinkMultiFileCgus fileCnt fileSpans src tok ast ex stk sym strBuf st phgNodes out noCache cacheDir compilerHash tKey outPath linkCfg showTimings tStart tLoad tPreLex tLex tParse tCheck tPhg tCacheLoad tContracts tNtu
-                    if rc = 0 && not noCache && st.[(stSlotIdx StateSlot.DiagCnt)] = 0 then
+                    if rc = 0 && not noCache && linkMode = 0 && exportBarePath.Length = 0 && st.[(stSlotIdx StateSlot.DiagCnt)] = 0 then
                         saveCompileCache cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats outPath (outPath.Length > 0)
                     ccPoolStoreRelease ccPool
                     rc
@@ -1572,7 +1674,9 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                           ShardOutPath = ""
                           ShardHandles = Array.zeroCreate 0
                           ShardPaths = Array.zeroCreate 0
-                          TrustedRt = docRtTrust }
+                          TrustedRt = docRtTrust
+                          ExportBarePath = ""
+                          ExportModName = "" }
                 ccPoolStoreRelease ccPoolDoc
                 let tok = fe.Tok
                 let ast = fe.Ast
@@ -1737,7 +1841,10 @@ let cmdCguWorker (argv: string array) (startIdx: int) : int =
     if startIdx + 3 >= argv.Length then 2
     else
         let targetCpu = if startIdx + 4 < argv.Length then argv.[startIdx + 4] else "x86-64-v3"
-        compileMlirFileToObjHostCpu argv.[startIdx] argv.[startIdx + 1] argv.[startIdx + 2] (argv.[startIdx + 3] = "1") targetCpu
+        let modeStr = argv.[startIdx + 3]
+        let isRt = modeStr = "1" || modeStr = "3"
+        let isPic = modeStr = "2" || modeStr = "3"
+        compileMlirFileToObjHostCpuWithPic argv.[startIdx] argv.[startIdx + 1] argv.[startIdx + 2] isRt isPic targetCpu
 
 [<EntryPoint>]
 let main (argv: string array) : int =
