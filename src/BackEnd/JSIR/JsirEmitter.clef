@@ -112,17 +112,24 @@ let emitJsirIdent (name: string) (st: int array) (out: int array) : int =
 
 let emitJsirSafeIdentBytes (src: int array) (off: int) (slen: int) (st: int array) (out: int array) : unit =
     if slen > 0 && off >= 0 && off + slen <= src.Length then
-        let c0 = src.[off]
-        if c0 = 62 || c0 = 60 || c0 = 124 || c0 = 42 then
+        let mutable hasSym = false
+        let mutable k = 0
+        while k < slen && not hasSym do
+            let c = src.[off + k]
+            let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 95
+            if not ok then hasSym <- true
+            k <- k + 1
+        if hasSym then
             emitStr out st "__op_"
             let mutable i = 0
             while i < slen do
                 let c = src.[off + i]
-                if c = 62 then emitStr out st "g"
-                elif c = 60 then emitStr out st "l"
-                elif c = 124 then emitStr out st "b"
-                elif c = 42 then emitStr out st "m"
-                else emitOctet out st c
+                let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                if ok then emitOctet out st c
+                else
+                    emitStr out st "_c"
+                    emitInt out st c
+                    emitStr out st "_"
                 i <- i + 1
         elif slen = 3 && bytesEqLit src off slen "not" then
             emitStr out st "__kw_not"
@@ -460,7 +467,7 @@ let emitJsirFnNameRaw (fi: int) (src: int array) (sym: SymStore) (st: int array)
         let mo = ownerTag - 1
         emitSlice out st src _sMod.NameOff.[mo] _sMod.NameLen.[mo]
         emitStr out st "__"
-        emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+        emitJsirSafeIdentBytes src _sFn.NameOff.[fo] _sFn.NameLen.[fo] st out
     else
         emitJsirSafeIdentBytes src _sFn.NameOff.[fo] _sFn.NameLen.[fo] st out
     if _sFn.Aux.[fo] >= 0 && (_sFn.Aux.[fo] &&& (int FnAuxFlag.MonoTag)) <> 0 then

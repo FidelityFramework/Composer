@@ -251,7 +251,7 @@ let bad (r: ref<int>) : int =
 Run-CheckNeg "T2e_Neg_RefBangRedefineForbidden" @'
 module Test
 let (!) (x: int) : int = x + 1
-'@ "CCS0010"
+'@ "CLEF4034"
 
 Run-CheckPos "T2f_Pos_LocalRefStackPromotesOnMcu" @'
 module Test
