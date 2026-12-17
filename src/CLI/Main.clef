@@ -155,6 +155,8 @@ let rec mcuFindHeapAllocInExpr (nid: int) (ast: AstSoA) (ex: int array) (sym: Sy
                     if h2 >= 0 then h2 else mcuFindHeapAllocInExpr ast.F3.[nid].Idx ast ex sym phgNodes (depth + 1)
             | NodeKind.Field | NodeKind.ArrLength | NodeKind.CeYield ->
                 mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
+            | NodeKind.CeUse ->
+                mcuFindHeapAllocInExpr ast.F2.[nid].Idx ast ex sym phgNodes (depth + 1)
             | NodeKind.Record ->
                 let h0 = mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
                 if h0 >= 0 then h0

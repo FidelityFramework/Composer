@@ -126,6 +126,8 @@ let emitJsirSafeIdentBytes (src: int array) (off: int) (slen: int) (st: int arra
                 i <- i + 1
         elif slen = 3 && bytesEqLit src off slen "not" then
             emitStr out st "__kw_not"
+        elif slen = 4 && bytesEqLit src off slen "this" then
+            emitStr out st "__kw_this"
         else
             emitSlice out st src off slen
     else
@@ -465,6 +467,54 @@ let emitJsirFnIdent (fi: int) (src: int array) (sym: SymStore) (st: int array) (
     emitJsirFnNameRaw fi src sym st out
     emitStr out st "\"}> : () -> !jsir.any\n"
     id
+
+/// Shallow-clone a `struct` record containing mutable fields (`RecFlag.Struct | RecFlag.HasMutFld`, not `NoCopy`)
+/// on value copy so mutations to one binding never alias another (`rule.struct.copied-by-value@0139`).
+let emitJsirMaybeCloneStruct (vId0: int) (ty: int) (rhsNode: int) (ast: AstSoA) (sym: SymStore) (st: int array) (out: int array) : int =
+    if ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase)
+       && (rhsNode < 0 || (int ast.Kind.[rhsNode]) <> (int NodeKind.Record))
+       && not (isPassingRefTy ty) then
+        let riJ = ty - (int TypeRange.RecBase)
+        let rFlJ = if riJ >= 0 && riJ < SYM_REC_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.RecFlagsBase) + riJ] else 0
+        if (rFlJ &&& (int RecFlag.Struct)) <> 0 && (rFlJ &&& (int RecFlag.HasMutFld)) <> 0 && (rFlJ &&& (int RecFlag.NoCopy)) = 0
+           && not (isBoundedSingleIntStructRec sym riJ) && not (isBitPackedRec sym riJ) then
+            let cpObj = emitJsirSsaDef st out
+            emitStr out st "\"jsir.object_expression\"() ({\n"
+            let spJ = emitJsirSsaDef st out
+            emitStr out st "\"jsir.spread_element\"("; emitSsa out st vId0; emitStr out st ") : (!jsir.any) -> !jsir.any\n"
+            let psJ : int array = Array.zeroCreate 1
+            psJ.[0] <- spJ
+            emitJsirExprsEnd psJ 1 st out
+            emitStr out st "  }) : () -> !jsir.any\n"
+            cpObj
+        else vId0
+    else vId0
+
+let emitJsirUseAnonIdent (idx: int) (isRef: bool) (st: int array) (out: int array) : int =
+    let id = emitJsirSsaDef st out
+    if isRef then emitStr out st "\"jsir.identifier_ref\"() <{name = \"__use_anon_"
+    else emitStr out st "\"jsir.identifier\"() <{name = \"__use_anon_"
+    emitInt out st idx
+    emitStr out st "\"}> : () -> !jsir.any\n"
+    id
+
+/// Emit LIFO deterministic `Dispose ()` calls for `use`-bound resources in a block (`rule.use.demand-and-dispose@0144`).
+let emitJsirUseDisposals (useToks: int array) (useDisps: int array) (useCnt: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) (out: int array) : unit =
+    let n1 = if useCnt < useToks.Length then useCnt else useToks.Length
+    let n2 = if n1 < useDisps.Length then n1 else useDisps.Length
+    let mutable ui = n2 - 1
+    while ui >= 0 && ui < useToks.Length && ui < useDisps.Length do
+        decreases (ui + 1)
+        if useDisps.[ui] > 0 then
+            let fnU = emitJsirFnIdent (useDisps.[ui] - 1) src sym st out
+            let argU : int array = Array.zeroCreate 1
+            let ut = useToks.[ui]
+            argU.[0] <-
+                if ut >= 0 then emitJsirIdentSlice src (tokStart tok ut) (tokLen tok ut) st out
+                else emitJsirUseAnonIdent (-1 - ut) false st out
+            let cU = emitJsirCallIds fnU argU 1 st out
+            emitJsirExprStmt cU st out
+        ui <- ui - 1
 
 let emitJsirExternNameLit (cfi: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) (out: int array) : int =
     let _sFn = sym.Core.Fn
@@ -1312,59 +1362,111 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitStr out st "  \"jsir.exprs_region_end\"() : () -> ()\n"
                 emitStr out st "  }, {\n"
                 emitStr out st "  \"jshir.block_statement\"() ({\n"
-                emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"const\"}> ({\n"
-                let hiRef = emitJsirIdentRef "__hi" st out
-                let hiVal = emitJsirExpr ast.F3.[o].Idx src tok ast ex sym strBuf st out
-                let hiDecl = emitJsirSsaDef st out
-                emitStr out st "\"jsir.variable_declarator\"("
-                emitSsa out st hiRef
-                emitStr out st ", "
-                emitSsa out st hiVal
-                emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
-                emitStr out st "  \"jsir.exprs_region_end\"("
-                emitSsa out st hiDecl
-                emitStr out st ") : (!jsir.any) -> ()\n"
-                emitStr out st "  }) : () -> ()\n"
-                emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"let\"}> ({\n"
-                let ivRef =
-                    if varTok >= 0 then emitJsirIdentRefSlice src (tokStart tok varTok) (tokLen tok varTok) st out
-                    else emitJsirIdentRef "__iv" st out
-                let loVal = emitJsirExpr ast.F2.[o].Idx src tok ast ex sym strBuf st out
-                let ivDecl = emitJsirSsaDef st out
-                emitStr out st "\"jsir.variable_declarator\"("
-                emitSsa out st ivRef
-                emitStr out st ", "
-                emitSsa out st loVal
-                emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
-                emitStr out st "  \"jsir.exprs_region_end\"("
-                emitSsa out st ivDecl
-                emitStr out st ") : (!jsir.any) -> ()\n"
-                emitStr out st "  }) : () -> ()\n"
-                emitStr out st "  \"jshir.while_statement\"() ({\n"
-                let ivRead =
-                    if varTok >= 0 then emitJsirIdentSlice src (tokStart tok varTok) (tokLen tok varTok) st out
-                    else emitJsirIdent "__iv" st out
-                let hiRead = emitJsirIdent "__hi" st out
-                let cmpId = if fMode = ForLoopMode.RangeDown then emitJsirBin ">=" ivRead hiRead st out else emitJsirBin "<=" ivRead hiRead st out
-                emitStr out st "  \"jsir.expr_region_end\"("
-                emitSsa out st cmpId
-                emitStr out st ") : (!jsir.any) -> ()\n"
-                emitStr out st "  }, {\n"
-                emitStr out st "  \"jshir.block_statement\"() ({\n"
-                let bodyId = emitJsirExpr ast.F5.[o] src tok ast ex sym strBuf st out
-                emitJsirExprStmt bodyId st out
-                let ivWRef =
-                    if varTok >= 0 then emitJsirIdentRefSlice src (tokStart tok varTok) (tokLen tok varTok) st out
-                    else emitJsirIdentRef "__iv" st out
-                let ivCur =
-                    if varTok >= 0 then emitJsirIdentSlice src (tokStart tok varTok) (tokLen tok varTok) st out
-                    else emitJsirIdent "__iv" st out
-                let oneId = emitJsirNumLit 1 st out
-                let nextId = if fMode = ForLoopMode.RangeDown then emitJsirBin "-" ivCur oneId st out else emitJsirBin "+" ivCur oneId st out
-                let stepAsgn = emitJsirAssign ivWRef nextId st out
-                emitJsirExprStmt stepAsgn st out
-                emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n"
-                emitStr out st "  }) : () -> ()\n"
+                if fMode = ForLoopMode.RangeStepped then
+                    let loValS = emitJsirExpr ast.F2.[o].Idx src tok ast ex sym strBuf st out
+                    emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"let\"}> ({\n"
+                    let ivRefS =
+                        if varTok >= 0 then emitJsirIdentRefSlice src (tokStart tok varTok) (tokLen tok varTok) st out
+                        else emitJsirIdentRef "__iv" st out
+                    let ivDeclS = emitJsirSsaDef st out
+                    emitStr out st "\"jsir.variable_declarator\"("; emitSsa out st ivRefS; emitStr out st ", "; emitSsa out st loValS; emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
+                    emitStr out st "  \"jsir.exprs_region_end\"("; emitSsa out st ivDeclS; emitStr out st ") : (!jsir.any) -> ()\n"
+                    emitStr out st "  }) : () -> ()\n"
+                    let stepN = forLoopStepNode rawForMode
+                    let stepVal = emitJsirExpr stepN src tok ast ex sym strBuf st out
+                    emitJsirVarDeclInit "const" "__step" stepVal st out
+                    let hiValS = emitJsirExpr ast.F3.[o].Idx src tok ast ex sym strBuf st out
+                    emitJsirVarDeclInit "const" "__hi" hiValS st out
+                    emitStr out st "  \"jshir.while_statement\"() ({\n"
+                    let stR = emitJsirIdent "__step" st out
+                    let z0 = emitJsirNumLit 0 st out
+                    let stPos = emitJsirBin ">" stR z0 st out
+                    let cmpCond = emitJsirSsaDef st out
+                    // Google JSHIR `jshir.conditional_expression`: Region 0 = alternate (else, step < 0), Region 1 = consequent (then, step > 0)
+                    emitStr out st "\"jshir.conditional_expression\"("; emitSsa out st stPos; emitStr out st ") ({\n"
+                    let ivR1 =
+                        if varTok >= 0 then emitJsirIdentSlice src (tokStart tok varTok) (tokLen tok varTok) st out
+                        else emitJsirIdent "__iv" st out
+                    let hiR1 = emitJsirIdent "__hi" st out
+                    let cGe = emitJsirBin ">=" ivR1 hiR1 st out
+                    emitStr out st "  \"jsir.expr_region_end\"("; emitSsa out st cGe; emitStr out st ") : (!jsir.any) -> ()\n  }, {\n"
+                    let ivR2 =
+                        if varTok >= 0 then emitJsirIdentSlice src (tokStart tok varTok) (tokLen tok varTok) st out
+                        else emitJsirIdent "__iv" st out
+                    let hiR2 = emitJsirIdent "__hi" st out
+                    let cLe = emitJsirBin "<=" ivR2 hiR2 st out
+                    emitStr out st "  \"jsir.expr_region_end\"("; emitSsa out st cLe; emitStr out st ") : (!jsir.any) -> ()\n  }) : (!jsir.any) -> !jsir.any\n"
+                    emitStr out st "  \"jsir.expr_region_end\"("; emitSsa out st cmpCond; emitStr out st ") : (!jsir.any) -> ()\n"
+                    emitStr out st "  }, {\n"
+                    emitStr out st "  \"jshir.block_statement\"() ({\n"
+                    let bodyIdS = emitJsirExpr ast.F5.[o] src tok ast ex sym strBuf st out
+                    emitJsirExprStmt bodyIdS st out
+                    let ivWRefS =
+                        if varTok >= 0 then emitJsirIdentRefSlice src (tokStart tok varTok) (tokLen tok varTok) st out
+                        else emitJsirIdentRef "__iv" st out
+                    let ivCurS =
+                        if varTok >= 0 then emitJsirIdentSlice src (tokStart tok varTok) (tokLen tok varTok) st out
+                        else emitJsirIdent "__iv" st out
+                    let stR2 = emitJsirIdent "__step" st out
+                    let nextIdS = emitJsirBin "+" ivCurS stR2 st out
+                    let stepAsgnS = emitJsirAssign ivWRefS nextIdS st out
+                    emitJsirExprStmt stepAsgnS st out
+                    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n"
+                    emitStr out st "  }) : () -> ()\n"
+                else
+                    emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"const\"}> ({\n"
+                    let hiRef = emitJsirIdentRef "__hi" st out
+                    let hiVal = emitJsirExpr ast.F3.[o].Idx src tok ast ex sym strBuf st out
+                    let hiDecl = emitJsirSsaDef st out
+                    emitStr out st "\"jsir.variable_declarator\"("
+                    emitSsa out st hiRef
+                    emitStr out st ", "
+                    emitSsa out st hiVal
+                    emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
+                    emitStr out st "  \"jsir.exprs_region_end\"("
+                    emitSsa out st hiDecl
+                    emitStr out st ") : (!jsir.any) -> ()\n"
+                    emitStr out st "  }) : () -> ()\n"
+                    emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"let\"}> ({\n"
+                    let ivRef =
+                        if varTok >= 0 then emitJsirIdentRefSlice src (tokStart tok varTok) (tokLen tok varTok) st out
+                        else emitJsirIdentRef "__iv" st out
+                    let loVal = emitJsirExpr ast.F2.[o].Idx src tok ast ex sym strBuf st out
+                    let ivDecl = emitJsirSsaDef st out
+                    emitStr out st "\"jsir.variable_declarator\"("
+                    emitSsa out st ivRef
+                    emitStr out st ", "
+                    emitSsa out st loVal
+                    emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
+                    emitStr out st "  \"jsir.exprs_region_end\"("
+                    emitSsa out st ivDecl
+                    emitStr out st ") : (!jsir.any) -> ()\n"
+                    emitStr out st "  }) : () -> ()\n"
+                    emitStr out st "  \"jshir.while_statement\"() ({\n"
+                    let ivRead =
+                        if varTok >= 0 then emitJsirIdentSlice src (tokStart tok varTok) (tokLen tok varTok) st out
+                        else emitJsirIdent "__iv" st out
+                    let hiRead = emitJsirIdent "__hi" st out
+                    let cmpId = if fMode = ForLoopMode.RangeDown then emitJsirBin ">=" ivRead hiRead st out else emitJsirBin "<=" ivRead hiRead st out
+                    emitStr out st "  \"jsir.expr_region_end\"("
+                    emitSsa out st cmpId
+                    emitStr out st ") : (!jsir.any) -> ()\n"
+                    emitStr out st "  }, {\n"
+                    emitStr out st "  \"jshir.block_statement\"() ({\n"
+                    let bodyId = emitJsirExpr ast.F5.[o] src tok ast ex sym strBuf st out
+                    emitJsirExprStmt bodyId st out
+                    let ivWRef =
+                        if varTok >= 0 then emitJsirIdentRefSlice src (tokStart tok varTok) (tokLen tok varTok) st out
+                        else emitJsirIdentRef "__iv" st out
+                    let ivCur =
+                        if varTok >= 0 then emitJsirIdentSlice src (tokStart tok varTok) (tokLen tok varTok) st out
+                        else emitJsirIdent "__iv" st out
+                    let oneId = emitJsirNumLit 1 st out
+                    let nextId = if fMode = ForLoopMode.RangeDown then emitJsirBin "-" ivCur oneId st out else emitJsirBin "+" ivCur oneId st out
+                    let stepAsgn = emitJsirAssign ivWRef nextId st out
+                    emitJsirExprStmt stepAsgn st out
+                    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n"
+                    emitStr out st "  }) : () -> ()\n"
                 let zId = emitJsirNumLit 0 st out
                 emitJsirReturn zId st out
                 emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n"
@@ -1400,7 +1502,12 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         | NodeKind.AssignField ->
             let objId = emitJsirExpr ast.F1.[o].Idx src tok ast ex sym strBuf st out
             let fTok = ast.F2.[o].Idx
-            let mRef = emitJsirMemberRefSlice objId src (tokStart tok fTok) (tokLen tok fTok) st out
+            let mRef =
+                if fTok < 0 then
+                    let mrId = emitJsirSsaDef st out
+                    emitStr out st "\"jsir.member_expression_ref\"("; emitSsa out st objId; emitStr out st ") <{literal_property = #jsir.identifier<name = \"contents\">}> : (!jsir.any) -> !jsir.any\n"
+                    mrId
+                else emitJsirMemberRefSlice objId src (tokStart tok fTok) (tokLen tok fTok) st out
             let vId = emitJsirExpr ast.F3.[o].Idx src tok ast ex sym strBuf st out
             emitJsirAssign mRef vId st out
         | NodeKind.AssignVar ->
@@ -1524,7 +1631,8 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                         wObj
                     else rawNum
                 else
-                    emitJsirMemberSlice objId src (tokStart tok fTok) (tokLen tok fTok) st out
+                    if fTok < 0 then emitJsirMember objId "contents" st out
+                    else emitJsirMemberSlice objId src (tokStart tok fTok) (tokLen tok fTok) st out
         | NodeKind.EnumCast ->
             emitJsirExpr ast.F3.[o].Idx src tok ast ex sym strBuf st out
         | NodeKind.Record ->
@@ -1636,7 +1744,8 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     emitStr out st "\"jsir.object_property\"("
                     emitSsa out st fvId
                     emitStr out st ") <{literal_key = #jsir.identifier<name = \""
-                    emitSlice out st src (tokStart tok fTok) (tokLen tok fTok)
+                    if fTok < 0 then emitStr out st "contents"
+                    else emitSlice out st src (tokStart tok fTok) (tokLen tok fTok)
                     emitStr out st "\">, shorthand = false}> : (!jsir.any) -> !jsir.any\n"
                     pIds.[pi] <- opId
                     pi <- pi + 1
@@ -1681,6 +1790,9 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitStr out st "  \"jsir.exprs_region_end\"() : () -> ()\n"
             emitStr out st "  }, {\n"
             emitStr out st "  \"jshir.block_statement\"() ({\n"
+            let useToks : int array = Array.zeroCreate 16
+            let useDisps : int array = Array.zeroCreate 16
+            let mutable useCnt = 0
             let mutable i = 0
             while i < bCnt do
                 let sn = ex.[bStart + i]
@@ -1692,19 +1804,50 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     sk = (int NodeKind.DeclRequireLet) || sk = (int NodeKind.DeclProveLet)
                 if isErasedStmt then
                     if i = bCnt - 1 then
+                        emitJsirUseDisposals useToks useDisps useCnt src tok sym st out
+                        let zId = emitJsirNumLit 0 st out
+                        emitJsirReturn zId st out
+                elif sk = (int NodeKind.CeUse) then
+                    let uTok = ast.F1.[sn].Idx
+                    let rhsU = ast.F2.[sn].Idx
+                    let dispTag = ast.F5.[sn]
+                    let vIdU = emitJsirExpr rhsU src tok ast ex sym strBuf st out
+                    emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"const\"}> ({\n"
+                    let rIdU =
+                        if uTok >= 0 then emitJsirIdentRefSlice src (tokStart tok uTok) (tokLen tok uTok) st out
+                        else emitJsirUseAnonIdent useCnt true st out
+                    let dIdU = emitJsirSsaDef st out
+                    emitStr out st "\"jsir.variable_declarator\"("; emitSsa out st rIdU; emitStr out st ", "; emitSsa out st vIdU; emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
+                    emitStr out st "  \"jsir.exprs_region_end\"("; emitSsa out st dIdU; emitStr out st ") : (!jsir.any) -> ()\n"
+                    emitStr out st "  }) : () -> ()\n"
+                    if useCnt < 16 then
+                        useToks.[useCnt] <- if uTok >= 0 then uTok else -1 - useCnt
+                        useDisps.[useCnt] <- dispTag
+                        useCnt <- useCnt + 1
+                    if i = bCnt - 1 then
+                        emitJsirUseDisposals useToks useDisps useCnt src tok sym st out
                         let zId = emitJsirNumLit 0 st out
                         emitJsirReturn zId st out
                 elif i = bCnt - 1 && sk <> (int NodeKind.Let) && sk <> (int NodeKind.LetTup) then
                     let vId = emitJsirExpr sn src tok ast ex sym strBuf st out
-                    emitJsirReturn vId st out
+                    if useCnt > 0 then
+                        emitJsirVarDeclInit "const" "__use_res" vId st out
+                        emitJsirUseDisposals useToks useDisps useCnt src tok sym st out
+                        let resU = emitJsirIdent "__use_res" st out
+                        emitJsirReturn resU st out
+                    else
+                        emitJsirReturn vId st out
                 elif sk = (int NodeKind.Let) then
                     let nt = ast.F1.[sn].Idx
+                    let rhsL = ast.F4.[sn].Idx
+                    let varTyL = ast.F5.[sn]
                     if nt <> -1 then
+                        let vId0 = emitJsirExpr rhsL src tok ast ex sym strBuf st out
+                        let vId = emitJsirMaybeCloneStruct vId0 varTyL rhsL ast sym st out
                         emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"let\"}> ({\n"
                         let rId =
                             if nt <= -2 then emitJsirAnfIdentRef (-2 - nt) st out
                             else emitJsirIdentRefSlice src (tokStart tok nt) (tokLen tok nt) st out
-                        let vId = emitJsirExpr ast.F4.[sn].Idx src tok ast ex sym strBuf st out
                         let dId = emitJsirSsaDef st out
                         emitStr out st "\"jsir.variable_declarator\"("
                         emitSsa out st rId
@@ -1716,9 +1859,10 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                         emitStr out st ") : (!jsir.any) -> ()\n"
                         emitStr out st "  }) : () -> ()\n"
                     else
-                        let vId = emitJsirExpr ast.F4.[sn].Idx src tok ast ex sym strBuf st out
+                        let vId = emitJsirExpr rhsL src tok ast ex sym strBuf st out
                         emitJsirExprStmt vId st out
                     if i = bCnt - 1 then
+                        emitJsirUseDisposals useToks useDisps useCnt src tok sym st out
                         let zId = emitJsirNumLit 0 st out
                         emitJsirReturn zId st out
                 elif sk = (int NodeKind.LetTup) then
@@ -6183,6 +6327,9 @@ let emitJsirBodyExpr (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
         let o = bodyN
         let bStart = ast.F1.[o].Idx
         let bCnt = ast.F2.[o].Idx
+        let useToks : int array = Array.zeroCreate 16
+        let useDisps : int array = Array.zeroCreate 16
+        let mutable useCnt = 0
         let mutable i = 0
         while i < bCnt do
             let sn = ex.[bStart + i]
@@ -6194,19 +6341,50 @@ let emitJsirBodyExpr (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 sk = (int NodeKind.DeclRequireLet) || sk = (int NodeKind.DeclProveLet)
             if isErasedStmt then
                 if i = bCnt - 1 then
+                    emitJsirUseDisposals useToks useDisps useCnt src tok sym st out
+                    let zId = emitJsirNumLit 0 st out
+                    emitJsirReturn zId st out
+            elif sk = (int NodeKind.CeUse) then
+                let uTok = ast.F1.[sn].Idx
+                let rhsU = ast.F2.[sn].Idx
+                let dispTag = ast.F5.[sn]
+                let vIdU = emitJsirExpr rhsU src tok ast ex sym strBuf st out
+                emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"const\"}> ({\n"
+                let rIdU =
+                    if uTok >= 0 then emitJsirIdentRefSlice src (tokStart tok uTok) (tokLen tok uTok) st out
+                    else emitJsirUseAnonIdent useCnt true st out
+                let dIdU = emitJsirSsaDef st out
+                emitStr out st "\"jsir.variable_declarator\"("; emitSsa out st rIdU; emitStr out st ", "; emitSsa out st vIdU; emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
+                emitStr out st "  \"jsir.exprs_region_end\"("; emitSsa out st dIdU; emitStr out st ") : (!jsir.any) -> ()\n"
+                emitStr out st "  }) : () -> ()\n"
+                if useCnt < 16 then
+                    useToks.[useCnt] <- if uTok >= 0 then uTok else -1 - useCnt
+                    useDisps.[useCnt] <- dispTag
+                    useCnt <- useCnt + 1
+                if i = bCnt - 1 then
+                    emitJsirUseDisposals useToks useDisps useCnt src tok sym st out
                     let zId = emitJsirNumLit 0 st out
                     emitJsirReturn zId st out
             elif i = bCnt - 1 && sk <> (int NodeKind.Let) && sk <> (int NodeKind.LetTup) then
                 let vId = emitJsirExpr sn src tok ast ex sym strBuf st out
-                emitJsirReturn vId st out
+                if useCnt > 0 then
+                    emitJsirVarDeclInit "const" "__use_res" vId st out
+                    emitJsirUseDisposals useToks useDisps useCnt src tok sym st out
+                    let resU = emitJsirIdent "__use_res" st out
+                    emitJsirReturn resU st out
+                else
+                    emitJsirReturn vId st out
             elif sk = (int NodeKind.Let) then
                 let nt = ast.F1.[sn].Idx
+                let rhsL = ast.F4.[sn].Idx
+                let varTyL = ast.F5.[sn]
                 if nt <> -1 then
+                    let vId0 = emitJsirExpr rhsL src tok ast ex sym strBuf st out
+                    let vId = emitJsirMaybeCloneStruct vId0 varTyL rhsL ast sym st out
                     emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"let\"}> ({\n"
                     let rId =
                         if nt <= -2 then emitJsirAnfIdentRef (-2 - nt) st out
                         else emitJsirIdentRefSlice src (tokStart tok nt) (tokLen tok nt) st out
-                    let vId = emitJsirExpr ast.F4.[sn].Idx src tok ast ex sym strBuf st out
                     let dId = emitJsirSsaDef st out
                     emitStr out st "\"jsir.variable_declarator\"("
                     emitSsa out st rId
@@ -6218,9 +6396,10 @@ let emitJsirBodyExpr (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                     emitStr out st ") : (!jsir.any) -> ()\n"
                     emitStr out st "  }) : () -> ()\n"
                 else
-                    let vId = emitJsirExpr ast.F4.[sn].Idx src tok ast ex sym strBuf st out
+                    let vId = emitJsirExpr rhsL src tok ast ex sym strBuf st out
                     emitJsirExprStmt vId st out
                 if i = bCnt - 1 then
+                    emitJsirUseDisposals useToks useDisps useCnt src tok sym st out
                     let zId = emitJsirNumLit 0 st out
                     emitJsirReturn zId st out
             elif sk = (int NodeKind.LetTup) then
@@ -6309,6 +6488,9 @@ let emitJsirMemoBodyAssign (fi: int) (bodyN: int) (src: int array) (tok: TokenSo
         let o = bodyN
         let bStart = ast.F1.[o].Idx
         let bCnt = ast.F2.[o].Idx
+        let useToks : int array = Array.zeroCreate 16
+        let useDisps : int array = Array.zeroCreate 16
+        let mutable useCnt = 0
         let mutable i = 0
         while i < bCnt do
             let sn = ex.[bStart + i]
@@ -6320,19 +6502,50 @@ let emitJsirMemoBodyAssign (fi: int) (bodyN: int) (src: int array) (tok: TokenSo
                 sk = (int NodeKind.DeclRequireLet) || sk = (int NodeKind.DeclProveLet)
             if isErasedStmt then
                 if i = bCnt - 1 then
+                    emitJsirUseDisposals useToks useDisps useCnt src tok sym st out
+                    let zId = emitJsirNumLit 0 st out
+                    emitJsirMemoStore fi zId st out
+            elif sk = (int NodeKind.CeUse) then
+                let uTok = ast.F1.[sn].Idx
+                let rhsU = ast.F2.[sn].Idx
+                let dispTag = ast.F5.[sn]
+                let vIdU = emitJsirExpr rhsU src tok ast ex sym strBuf st out
+                emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"const\"}> ({\n"
+                let rIdU =
+                    if uTok >= 0 then emitJsirIdentRefSlice src (tokStart tok uTok) (tokLen tok uTok) st out
+                    else emitJsirUseAnonIdent useCnt true st out
+                let dIdU = emitJsirSsaDef st out
+                emitStr out st "\"jsir.variable_declarator\"("; emitSsa out st rIdU; emitStr out st ", "; emitSsa out st vIdU; emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
+                emitStr out st "  \"jsir.exprs_region_end\"("; emitSsa out st dIdU; emitStr out st ") : (!jsir.any) -> ()\n"
+                emitStr out st "  }) : () -> ()\n"
+                if useCnt < 16 then
+                    useToks.[useCnt] <- if uTok >= 0 then uTok else -1 - useCnt
+                    useDisps.[useCnt] <- dispTag
+                    useCnt <- useCnt + 1
+                if i = bCnt - 1 then
+                    emitJsirUseDisposals useToks useDisps useCnt src tok sym st out
                     let zId = emitJsirNumLit 0 st out
                     emitJsirMemoStore fi zId st out
             elif i = bCnt - 1 && sk <> (int NodeKind.Let) && sk <> (int NodeKind.LetTup) then
                 let vId = emitJsirExpr sn src tok ast ex sym strBuf st out
-                emitJsirMemoStore fi vId st out
+                if useCnt > 0 then
+                    emitJsirVarDeclInit "const" "__use_res" vId st out
+                    emitJsirUseDisposals useToks useDisps useCnt src tok sym st out
+                    let resU = emitJsirIdent "__use_res" st out
+                    emitJsirMemoStore fi resU st out
+                else
+                    emitJsirMemoStore fi vId st out
             elif sk = (int NodeKind.Let) then
                 let nt = ast.F1.[sn].Idx
+                let rhsL = ast.F4.[sn].Idx
+                let varTyL = ast.F5.[sn]
                 if nt <> -1 then
+                    let vId0 = emitJsirExpr rhsL src tok ast ex sym strBuf st out
+                    let vId = emitJsirMaybeCloneStruct vId0 varTyL rhsL ast sym st out
                     emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"let\"}> ({\n"
                     let rId =
                         if nt <= -2 then emitJsirAnfIdentRef (-2 - nt) st out
                         else emitJsirIdentRefSlice src (tokStart tok nt) (tokLen tok nt) st out
-                    let vId = emitJsirExpr ast.F4.[sn].Idx src tok ast ex sym strBuf st out
                     let dId = emitJsirSsaDef st out
                     emitStr out st "\"jsir.variable_declarator\"("
                     emitSsa out st rId
@@ -6344,9 +6557,10 @@ let emitJsirMemoBodyAssign (fi: int) (bodyN: int) (src: int array) (tok: TokenSo
                     emitStr out st ") : (!jsir.any) -> ()\n"
                     emitStr out st "  }) : () -> ()\n"
                 else
-                    let vId = emitJsirExpr ast.F4.[sn].Idx src tok ast ex sym strBuf st out
+                    let vId = emitJsirExpr rhsL src tok ast ex sym strBuf st out
                     emitJsirExprStmt vId st out
                 if i = bCnt - 1 then
+                    emitJsirUseDisposals useToks useDisps useCnt src tok sym st out
                     let zId = emitJsirNumLit 0 st out
                     emitJsirMemoStore fi zId st out
             elif sk = (int NodeKind.LetTup) then
