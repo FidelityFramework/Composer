@@ -1,8 +1,8 @@
 module Vet
-[<Measure>] type m
-[<Measure>] type s
-[<Measure>] type kg
-[<Measure>] type N = kg m / s^2
+measure m
+measure s
+measure kg
+measure N = kg m / s^2
 
 // Narrowing ReadWrite -> ReadOnly is permitted by the 2-bit AccessLattice.
 let readHead (ro: inref<int array>) : int = ro.[0]

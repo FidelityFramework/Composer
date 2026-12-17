@@ -1,7 +1,7 @@
 /// Sample 14a: Demanded typed scalar results with dimensional quantities and exact effect counts.
 module LazyScalarResults
 
-[<Measure>] type m
+measure m
 
 type LazyLength = {
     Flags: int array

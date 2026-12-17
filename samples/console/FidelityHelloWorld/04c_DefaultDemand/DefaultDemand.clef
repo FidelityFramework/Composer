@@ -1,7 +1,7 @@
 /// Demand evaluation and shared thunk bindings over dimensional quantities.
 module DefaultDemand
 
-[<Measure>] type m
+measure m
 
 type Thunk = {
     Value: float<m>

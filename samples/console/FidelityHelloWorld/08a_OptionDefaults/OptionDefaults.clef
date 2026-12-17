@@ -1,7 +1,7 @@
 /// Sample 08a: Option.defaultValue with dimensional and scalar payloads.
 module OptionDefaultsSample
 
-[<Measure>] type m
+measure m
 
 let defaultMeter (fallback: float<m>) (opt: option<float<m>>) : float<m> =
     match opt with

@@ -1,8 +1,8 @@
 /// Sample 16h: Application forms preserving dimensional signatures across sequence helpers.
 module SequenceApplications
 
-[<Measure>] type m
-[<Measure>] type s
+measure m
+measure s
 
 let applyPipeline (x: int) (f: int -> int) (g: int -> int) : int =
     x |> f |> g

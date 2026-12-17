@@ -1,8 +1,8 @@
 module Vet
-[<Measure>] type m
-[<Measure>] type s
-[<Measure>] type kg
-[<Measure>] type N = kg m / s^2
+measure m
+measure s
+measure kg
+measure N = kg m / s^2
 
 // Reading from a WriteOnly parameter is forbidden (CCS8022).
 let r (q: outref<int>) = q + 1

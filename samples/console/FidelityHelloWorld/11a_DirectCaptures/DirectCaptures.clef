@@ -1,7 +1,7 @@
 /// Sample 11a: Direct named captures with dimensional duration values.
 module DirectCapturesSample
 
-[<Measure>] type s
+measure s
 
 let repeated (offset: float<s>) : float<s> =
     let a = offset + 10.0<s>

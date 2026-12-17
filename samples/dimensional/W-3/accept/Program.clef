@@ -1,16 +1,18 @@
 module Vet
 
-[<Measure>] type m
-[<Measure>] type s
-[<Measure>] type kg
-[<Measure>] type N = kg m / s^2
+measure m
+measure s
+measure kg
+measure N = kg m / s^2
 
 // Pure-NTU struct carrying an opaque platform handle word and a bounded tag [1, 1].
-type Pair = { Addr: int; Tag: int }
-let p (buf: inref<int array>) = { Addr = buf.[0]; Tag = 1 }
+type Pair : struct = { Addr: int; Tag: int }
+let p (buf: inref<int array>) : int =
+    let pair : Pair = { Addr = buf.[0]; Tag = 1 }
+    pair.Addr + pair.Tag
 
 [<EntryPoint>]
 let main _ =
-    let buf : int array = [| 0; 0 |]
+    let buf : int array = [ 0; 0 ]
     let _ = p buf
     0

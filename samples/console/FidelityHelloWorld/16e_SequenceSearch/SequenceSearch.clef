@@ -1,8 +1,8 @@
 /// Sample 16e: Early-exit sequence search returning native option<int>.
 module SequenceSearch
 
-[<Measure>] type m
-[<Measure>] type s
+measure m
+measure s
 
 let tryFindFirst (pred: int -> bool) (xs: inref<int array>) (visited: int array) : option<int> =
     let mutable found : option<int> = None

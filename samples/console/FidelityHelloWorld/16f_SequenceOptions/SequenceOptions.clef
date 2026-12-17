@@ -1,7 +1,7 @@
 /// Sample 16f: Optional sequence elements (choose/filter-map) remain independent values.
 module SequenceOptions
 
-[<Measure>] type s
+measure s
 
 let chooseSum (f: int -> option<int>) (xs: inref<int array>) : int =
     let mutable acc = 0
