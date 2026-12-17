@@ -197,6 +197,7 @@ let rec mcuFindHeapAllocInExpr (nid: int) (ast: AstSoA) (ex: int array) (sym: Sy
             | _ -> -1
 
 /// @spec-rule: rule.memory.no-dynamic-on-heap-free@0222, rule.region.target-reachability@0167
+/// @spec-diag: CLEF7028@0167
 let checkMcuNoHeap (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) : int =
     let _sFn = sym.Core.Fn
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
@@ -342,7 +343,7 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
 // =========================================================================
 
 /// @spec-rule: rule.setting.target.on-command-line@0006, rule.severity.error-is-not-accepted@0004, rule.memory.no-dynamic-on-heap-free@0222
-/// @spec-diag: CLEF7020@0201
+/// @spec-diag: CLEF7020@0201, CLEF7028@0167
 let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable inPath = ""
     let mutable outPath = ""

@@ -554,6 +554,7 @@ let rec jsirPatIsSimpleVarOrWild (pid: int) (ast: AstSoA) : bool =
         let pk = (int ast.Kind.[pid])
         pk = (int NodeKind.PatWild) || (pk = (int NodeKind.PatVar) && ast.F4.[pid].Idx = 0)
 
+/// @spec-rule: rule.pattern.wildcard.matches@0042, rule.pattern.constant.matches@0042, rule.pattern.tuple.matches@0042, rule.pattern.or.matches@0042, rule.pattern.union-case.matches@0053, rule.pattern.enumeration-constant@0057, rule.pattern.array.matches@0060, rule.pattern.cons.on-array@0068, rule.pattern.cons.on-string@0068, rule.pattern.name-is-literal@0087, rule.pattern.constant.negative@0102
 let rec emitJsirPatCond (patN: int) (valId: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) (depth: int) : int =
     require (0 <= depth && depth <= 64)
     decreases (64 - depth)
@@ -828,6 +829,9 @@ let rec emitJsirPatAndBinds (pid: int) (valId: int) (src: int array) (tok: Token
                     let tVal = emitJsirCall1 "__clef_view_tail" valId st out
                     emitJsirPatAndBinds tPat tVal src tok ast ex st out (depth + 1)
 
+/// @spec-rule: rule.check.elided-gives-then-branch@0034, rule.enforcement.hybrid.proved.guard-elided@0013, rule.conditional.is-match@0030, rule.conditional.no-else-is-unit@0030, rule.shortcut.and@0030, rule.shortcut.or@0030, rule.not.value@0080
+/// @spec-rule: rule.arithmetic.demand@0044, rule.arithmetic.integer-exact@0044, rule.division.integer-value@0044, rule.remainder.integer-value@0044, rule.remainder.real-value@0086, rule.comparison.integer-value@0044, rule.bitwise.demand@0050
+/// @spec-rule: rule.assignment.demand@0040, rule.field-assignment.demand@0055, rule.field-access.demand@0051, rule.while.is-conditional@0041, rule.for.range.demand@0041, rule.for.sequence@0090, rule.array-expression.makes@0060, rule.cons.is-case-expression@0059, rule.cons.tail-evaluated@0065, rule.string.treated-as-array@0068, rule.concatenation.value@0078
 let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) : int =
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
@@ -5124,8 +5128,8 @@ let emitJsirHostClass (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         emitStr out st "  }) : () -> ()\n"
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
-/// @spec-rule: rule.entry.jsir.module-export@0007, rule.js-boundary.profile-scoped@0180, rule.startup.lazy-by-default@0206, rule.startup.eager-frontiers-ordered@0206, rule.width-inference.boundary-coverage@0170, rule.contracts.erased-clauses-proof-only@0038
-/// @spec-diag: CLEF3064@0170
+/// @spec-rule: rule.entry.jsir.module-export@0007, rule.js-boundary.profile-scoped@0180, rule.startup.lazy-by-default@0206, rule.startup.eager-frontiers-ordered@0206, rule.demand.eager@0029, rule.width-inference.boundary-coverage@0170, rule.contracts.erased-clauses-proof-only@0038
+/// @spec-diag: CLEF3064@0233
 let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) : unit =
     // JSIR exact IEEE-754 integer envelope check: reject enums exceeding 53 exact bits (`CCS8012`)
     let _sConst = sym.Core.Const

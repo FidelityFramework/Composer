@@ -120,7 +120,7 @@ let lowerJsirToJs (jsirBuf: int array) (jsirLen: int) (outPath: string) (tmpPref
 ///   unsat   -> OB_ST_SOLVER (guard elided)
 ///   sat     -> OB_ST_VIOLATED + CCS8350 hard front-end trap
 ///   unknown -> retains OB_ST_PENDING (runtime guard kept)
-/// @spec-rule: rule.standing.exactly-one@0009, rule.enforcement.hybrid.proved.guard-elided@0013, rule.enforcement.hybrid.backstopped.unknown.guard-retained@0013, rule.enforcement.hybrid.refuted.rejected@0013, rule.disposition.rejected-is-diagnosed@0010
+/// @spec-rule: rule.standing.exactly-one@0009, rule.enforcement.hybrid.proved.accepted@0013, rule.enforcement.hybrid.proved.guard-elided@0013, rule.enforcement.hybrid.backstopped.unknown.accepted@0013, rule.enforcement.hybrid.backstopped.unknown.guard-retained@0013, rule.enforcement.hybrid.refuted.rejected@0013, rule.enforcement.static.falsifiable.rejected@0013, rule.disposition.rejected-is-diagnosed@0010
 let runCvc5SmtGate (phgHdr: int array) (phgObs: PhgObsSoA) (st: int array) : unit =
     let rawObCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
     let obCnt = if rawObCnt <= 0 then 0 elif rawObCnt <= phgObs.Site.Length then rawObCnt else phgObs.Site.Length
