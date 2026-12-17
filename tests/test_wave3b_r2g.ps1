@@ -723,7 +723,7 @@ let bad (x: int) : (int * (inline int -> int)) =
 
 $rtMultiDispose = @'
 module TestRtMultiDispose
-type HandleA : struct, noCopy =
+type HandleA =
     { Id: int; Log: ref<int> }
     member this.Dispose () : unit =
         this.Log := !(this.Log) * 10 + this.Id
