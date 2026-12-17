@@ -311,6 +311,42 @@ entry:
 }
 '@
 
+    $explicitBzeroDef64 = @'
+define internal void @__phg_explicit_bzero_bytes(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride, i64 %len) noinline nounwind {
+entry:
+  %empty = icmp sle i64 %len, 0
+  br i1 %empty, label %done, label %prep
+prep:
+  %base = getelementptr i8, ptr %aligned, i64 %off
+  %has8 = icmp sge i64 %len, 8
+  br i1 %has8, label %wloop, label %bchk
+wloop:
+  %wi = phi i64 [ 0, %prep ], [ %wi_n, %wloop ]
+  %wp = getelementptr i8, ptr %base, i64 %wi
+  store volatile i64 0, ptr %wp, align 1
+  %wi_n = add i64 %wi, 8
+  %wrem = sub i64 %len, %wi_n
+  %wmore = icmp sge i64 %wrem, 8
+  br i1 %wmore, label %wloop, label %bchk
+bchk:
+  %bi0 = phi i64 [ 0, %prep ], [ %wi_n, %wloop ]
+  %bmore0 = icmp slt i64 %bi0, %len
+  br i1 %bmore0, label %bloop, label %done
+bloop:
+  %bi = phi i64 [ %bi0, %bchk ], [ %bi_n, %bloop ]
+  %bp = getelementptr i8, ptr %base, i64 %bi
+  store volatile i8 0, ptr %bp, align 1
+  %bi_n = add i64 %bi, 1
+  %bmore = icmp slt i64 %bi_n, %len
+  br i1 %bmore, label %bloop, label %done
+done:
+  ret void
+}
+'@
+
+    $seenFreeDecl = $false
+    $seenMallocDecl = $false
+
     # VM arena runtime ABI: mirrors LlvmLowering.clef emitVm*Def with isWin = true.
     # Host imports are declared at most once (slots 0-5); slot 6 guards @__clef_vm_empty.
     $vmDeclLines = @(
@@ -434,6 +470,25 @@ doRelease:
                     }
                     'declare { ptr, ptr, i64, [1 x i64], [1 x i64] } @__phg_c_argv_at(i64, i64)' { $sw.WriteLine($argvDef64) }
                     'declare i64 @__phg_cstr_try_zero_copy(ptr, ptr, i64, i64, i64)' { $sw.WriteLine($cstrDef64) }
+                    'declare void @__phg_explicit_bzero_bytes(ptr, ptr, i64, i64, i64, i64)' { $sw.WriteLine($explicitBzeroDef64) }
+                    'declare void @__phg_c_free(i64)' {
+                        if (-not $seenFreeDecl) { $sw.WriteLine('declare void @free(ptr)'); $seenFreeDecl = $true }
+                        $sw.WriteLine("define internal void @__phg_c_free(i64 %p) nounwind {`n  %ptr = inttoptr i64 %p to ptr`n  call void @free(ptr %ptr)`n  ret void`n}")
+                    }
+                    'declare i64 @__phg_c_free_u(i64)' {
+                        if (-not $seenFreeDecl) { $sw.WriteLine('declare void @free(ptr)'); $seenFreeDecl = $true }
+                        $sw.WriteLine("define internal i64 @__phg_c_free_u(i64 %p) nounwind {`n  %ptr = inttoptr i64 %p to ptr`n  call void @free(ptr %ptr)`n  ret i64 0`n}")
+                    }
+                    'declare i64 @__phg_c_malloc(i64)' {
+                        if (-not $seenMallocDecl) { $sw.WriteLine('declare ptr @malloc(i64)'); $seenMallocDecl = $true }
+                        $sw.WriteLine("define internal i64 @__phg_c_malloc(i64 %n) nounwind {`n  %ptr = call ptr @malloc(i64 %n)`n  %r = ptrtoint ptr %ptr to i64`n  ret i64 %r`n}")
+                    }
+                    'declare void @free(ptr)' {
+                        if (-not $seenFreeDecl) { $sw.WriteLine('declare void @free(ptr)'); $seenFreeDecl = $true }
+                    }
+                    'declare ptr @malloc(i64)' {
+                        if (-not $seenMallocDecl) { $sw.WriteLine('declare ptr @malloc(i64)'); $seenMallocDecl = $true }
+                    }
                     'declare i32 @__clef_llvm_emit_obj(i64, i64, i64, i64, i64, i32)' { $sw.WriteLine($llvmCEmitDef) }
                     'declare { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_vm_reserve_i64(i64)' { Write-VmEmptyOnce; Write-VmDeclOnce 0; $sw.WriteLine($vmReserveDef) }
                     'declare i32 @__clef_vm_commit_i64(ptr, ptr, i64, i64, i64, i64, i64)' { Write-VmEmptyOnce; Write-VmDeclOnce 0; $sw.WriteLine($vmCommitDef) }

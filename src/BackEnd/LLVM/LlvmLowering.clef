@@ -64,6 +64,107 @@ let emitCstrZeroCopyDef64 (out: int array) (pos: int array) : unit =
     bufEmitStr out pos "  ret i64 0\n"
     bufEmitStr out pos "}\n"
 
+let emitExplicitBzeroDef64 (out: int array) (pos: int array) : unit =
+    // Alex#80: volatile word+byte zeroization of transient Abi(Uint8|Sint8) FFI staging buffers
+    // before memref.dealloc; never dead-store-eliminated and requires no external libc symbol.
+    bufEmitStr out pos "define internal void @__phg_explicit_bzero_bytes(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride, i64 %len) noinline nounwind {\n"
+    bufEmitStr out pos "entry:\n"
+    bufEmitStr out pos "  %empty = icmp sle i64 %len, 0\n"
+    bufEmitStr out pos "  br i1 %empty, label %done, label %prep\n"
+    bufEmitStr out pos "prep:\n"
+    bufEmitStr out pos "  %base = getelementptr i8, ptr %aligned, i64 %off\n"
+    bufEmitStr out pos "  %has8 = icmp sge i64 %len, 8\n"
+    bufEmitStr out pos "  br i1 %has8, label %wloop, label %bchk\n"
+    bufEmitStr out pos "wloop:\n"
+    bufEmitStr out pos "  %wi = phi i64 [ 0, %prep ], [ %wi_n, %wloop ]\n"
+    bufEmitStr out pos "  %wp = getelementptr i8, ptr %base, i64 %wi\n"
+    bufEmitStr out pos "  store volatile i64 0, ptr %wp, align 1\n"
+    bufEmitStr out pos "  %wi_n = add i64 %wi, 8\n"
+    bufEmitStr out pos "  %wrem = sub i64 %len, %wi_n\n"
+    bufEmitStr out pos "  %wmore = icmp sge i64 %wrem, 8\n"
+    bufEmitStr out pos "  br i1 %wmore, label %wloop, label %bchk\n"
+    bufEmitStr out pos "bchk:\n"
+    bufEmitStr out pos "  %bi0 = phi i64 [ 0, %prep ], [ %wi_n, %wloop ]\n"
+    bufEmitStr out pos "  %bmore0 = icmp slt i64 %bi0, %len\n"
+    bufEmitStr out pos "  br i1 %bmore0, label %bloop, label %done\n"
+    bufEmitStr out pos "bloop:\n"
+    bufEmitStr out pos "  %bi = phi i64 [ %bi0, %bchk ], [ %bi_n, %bloop ]\n"
+    bufEmitStr out pos "  %bp = getelementptr i8, ptr %base, i64 %bi\n"
+    bufEmitStr out pos "  store volatile i8 0, ptr %bp, align 1\n"
+    bufEmitStr out pos "  %bi_n = add i64 %bi, 1\n"
+    bufEmitStr out pos "  %bmore = icmp slt i64 %bi_n, %len\n"
+    bufEmitStr out pos "  br i1 %bmore, label %bloop, label %done\n"
+    bufEmitStr out pos "done:\n"
+    bufEmitStr out pos "  ret void\n"
+    bufEmitStr out pos "}\n"
+
+let emitExplicitBzeroDef32 (out: int array) (pos: int array) : unit =
+    bufEmitStr out pos "define internal void @__phg_explicit_bzero_bytes(ptr %alloc, ptr %aligned, i32 %off, i32 %sz, i32 %stride, i32 %len) noinline nounwind {\n"
+    bufEmitStr out pos "entry:\n"
+    bufEmitStr out pos "  %empty = icmp sle i32 %len, 0\n"
+    bufEmitStr out pos "  br i1 %empty, label %done, label %prep\n"
+    bufEmitStr out pos "prep:\n"
+    bufEmitStr out pos "  %base = getelementptr i8, ptr %aligned, i32 %off\n"
+    bufEmitStr out pos "  br label %bloop\n"
+    bufEmitStr out pos "bloop:\n"
+    bufEmitStr out pos "  %bi = phi i32 [ 0, %prep ], [ %bi_n, %bloop ]\n"
+    bufEmitStr out pos "  %bp = getelementptr i8, ptr %base, i32 %bi\n"
+    bufEmitStr out pos "  store volatile i8 0, ptr %bp, align 1\n"
+    bufEmitStr out pos "  %bi_n = add i32 %bi, 1\n"
+    bufEmitStr out pos "  %bmore = icmp slt i32 %bi_n, %len\n"
+    bufEmitStr out pos "  br i1 %bmore, label %bloop, label %done\n"
+    bufEmitStr out pos "done:\n"
+    bufEmitStr out pos "  ret void\n"
+    bufEmitStr out pos "}\n"
+
+let tryEmitRuntimeAllocOrBzeroDef64 (raw: int array) (ls: int) (lineLen: int) (out: int array) (pos: int array) (allocSeen: int array) : bool =
+    require (allocSeen.Length >= 2)
+    if bytesEqLit raw ls lineLen "declare void @__phg_explicit_bzero_bytes(ptr, ptr, i64, i64, i64, i64)" then
+        emitExplicitBzeroDef64 out pos
+        true
+    elif bytesEqLit raw ls lineLen "declare void @__phg_c_free(i64)" then
+        if allocSeen.[0] = 0 then
+            bufEmitStr out pos "declare void @free(ptr)\n"
+            allocSeen.[0] <- 1
+        bufEmitStr out pos "define internal void @__phg_c_free(i64 %p) nounwind {\n"
+        bufEmitStr out pos "  %ptr = inttoptr i64 %p to ptr\n"
+        bufEmitStr out pos "  call void @free(ptr %ptr)\n"
+        bufEmitStr out pos "  ret void\n"
+        bufEmitStr out pos "}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare i64 @__phg_c_free_u(i64)" then
+        if allocSeen.[0] = 0 then
+            bufEmitStr out pos "declare void @free(ptr)\n"
+            allocSeen.[0] <- 1
+        bufEmitStr out pos "define internal i64 @__phg_c_free_u(i64 %p) nounwind {\n"
+        bufEmitStr out pos "  %ptr = inttoptr i64 %p to ptr\n"
+        bufEmitStr out pos "  call void @free(ptr %ptr)\n"
+        bufEmitStr out pos "  ret i64 0\n"
+        bufEmitStr out pos "}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare i64 @__phg_c_malloc(i64)" then
+        if allocSeen.[1] = 0 then
+            bufEmitStr out pos "declare ptr @malloc(i64)\n"
+            allocSeen.[1] <- 1
+        bufEmitStr out pos "define internal i64 @__phg_c_malloc(i64 %n) nounwind {\n"
+        bufEmitStr out pos "  %ptr = call ptr @malloc(i64 %n)\n"
+        bufEmitStr out pos "  %r = ptrtoint ptr %ptr to i64\n"
+        bufEmitStr out pos "  ret i64 %r\n"
+        bufEmitStr out pos "}\n"
+        true
+    elif bytesEqLit raw ls lineLen "declare void @free(ptr)" then
+        if allocSeen.[0] = 0 then
+            bufEmitStr out pos "declare void @free(ptr)\n"
+            allocSeen.[0] <- 1
+        true
+    elif bytesEqLit raw ls lineLen "declare ptr @malloc(i64)" then
+        if allocSeen.[1] = 0 then
+            bufEmitStr out pos "declare ptr @malloc(i64)\n"
+            allocSeen.[1] <- 1
+        true
+    else
+        false
+
 let emitBumpMalloc32Stub (out: int array) (pos: int array) : unit =
     bufEmitStr out pos "@__phg_bump_buf = internal global [16384 x i8] zeroinitializer, align 8\n"
     bufEmitStr out pos "@__phg_bump_pos = internal global i32 0, align 4\n"
@@ -663,6 +764,9 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
         let sVmDecommit = String.concat2 dPre "i32 @__clef_vm_decommit_i64(ptr, ptr, i64, i64, i64, i64, i64)"
         let sVmRelease = String.concat2 dPre "i32 @__clef_vm_release_i64(ptr, ptr, i64, i64, i64)"
         let vmSeen : int array = Array.zeroCreate 7
+        let allocSeen : int array = Array.zeroCreate 2
+        let sBzero32 = String.concat2 dPre "void @__phg_explicit_bzero_bytes(ptr, ptr, i32, i32, i32, i32)"
+        let sBzero64 = String.concat2 dPre "void @__phg_explicit_bzero_bytes(ptr, ptr, i64, i64, i64, i64)"
         let sMalloc32 = String.concat2 dPre "ptr @malloc(i32)"
         let sMalloc64 = String.concat2 dPre "ptr @malloc(i64)"
         let sFree = String.concat2 dPre "void @free(ptr)"
@@ -714,6 +818,8 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
                     emitVmDecommitDef patched ppos vmSeen false
                 elif not is32 && bytesEqLit raw ls lineLen sVmRelease then
                     emitVmReleaseDef patched ppos vmSeen false
+                elif not is32 && tryEmitRuntimeAllocOrBzeroDef64 raw ls lineLen patched ppos allocSeen then
+                    ()
                 elif not is32 && tryEmitAtomicLlvmDef raw ls lineLen patched ppos then
                     ()
                 elif is32 && tryEmitFnPtrLlvmDef raw ls lineLen patched ppos then
@@ -756,6 +862,10 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
                     bufEmitStr patched ppos "define i64 @GetTickCount64() {\n  ret i64 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWSleep then
                     bufEmitStr patched ppos "define void @Sleep(i32 %ms) {\n  ret void\n}\n"
+                elif is32 && bytesEqLit raw ls lineLen sBzero32 then
+                    emitExplicitBzeroDef32 patched ppos
+                elif is32 && bytesEqLit raw ls lineLen sBzero64 then
+                    emitExplicitBzeroDef64 patched ppos
                 elif is32 && bytesEqLit raw ls lineLen sMalloc32 then
                     emitBumpMalloc32Stub patched ppos
                 elif is32 && bytesEqLit raw ls lineLen sMalloc64 then
@@ -802,6 +912,7 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
         let sVmDecommit = String.concat2 dPre "i32 @__clef_vm_decommit_i64(ptr, ptr, i64, i64, i64, i64, i64)"
         let sVmRelease = String.concat2 dPre "i32 @__clef_vm_release_i64(ptr, ptr, i64, i64, i64)"
         let vmSeen : int array = Array.zeroCreate 7
+        let allocSeen : int array = Array.zeroCreate 2
         let sWGetStdH = String.concat2 dPre "i64 @GetStdHandle(i32)"
         let sOpen = String.concat2 dPre "i32 @open(i64, i32, i32)"
         let sClose = String.concat2 dPre "i32 @close(i32)"
@@ -908,6 +1019,8 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
                     emitVmDecommitDef patched ppos vmSeen true
                 elif bytesEqLit raw ls lineLen sVmRelease then
                     emitVmReleaseDef patched ppos vmSeen true
+                elif tryEmitRuntimeAllocOrBzeroDef64 raw ls lineLen patched ppos allocSeen then
+                    ()
                 elif tryEmitAtomicLlvmDef raw ls lineLen patched ppos then
                     ()
                 elif vmDeclKindOf raw ls lineLen >= 0 then
@@ -1050,9 +1163,15 @@ let patchLlvmIrCguOnly (inPath: string) (outPath: string) (isWin: bool) : int =
         else
             let mutable hasAtomics = false
             let mutable si = 0
-            while si + 21 <= n && not hasAtomics do
-                if raw.[si] = 64 && raw.[si + 1] = 95 && (bytesEqLit raw si 15 "@__clef_atomic_" || bytesEqLit raw si 12 "@__clef_ffi_" || bytesEqLit raw si 14 "@__clef_fnptr_") then
-                    hasAtomics <- true
+            while si + 12 <= n && not hasAtomics do
+                if raw.[si] = 64 && raw.[si + 1] = 95 then
+                    if (si + 15 <= n && bytesEqLit raw si 15 "@__clef_atomic_")
+                        || bytesEqLit raw si 12 "@__clef_ffi_"
+                        || (si + 14 <= n && bytesEqLit raw si 14 "@__clef_fnptr_")
+                        || (si + 27 <= n && bytesEqLit raw si 27 "@__phg_explicit_bzero_bytes")
+                        || (si + 13 <= n && bytesEqLit raw si 13 "@__phg_c_free")
+                        || (si + 15 <= n && bytesEqLit raw si 15 "@__phg_c_malloc") then
+                        hasAtomics <- true
                 si <- si + 1
             if not hasAtomics then
                 let patched : int array = Array.zeroCreate (n + 256)
@@ -1076,6 +1195,7 @@ let patchLlvmIrCguOnly (inPath: string) (outPath: string) (isWin: bool) : int =
                     bufEmitStr patched ppos "target datalayout = \"e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n"
                 else
                     bufEmitStr patched ppos "target triple = \"x86_64-unknown-linux-gnu\"\n"
+                let allocSeen : int array = Array.zeroCreate 2
                 let mutable i = 0
                 while i < n do
                     let ls = i
@@ -1084,7 +1204,9 @@ let patchLlvmIrCguOnly (inPath: string) (outPath: string) (isWin: bool) : int =
                     let le = if i > ls && raw.[i - 1] = 13 then i - 1 else i
                     let lineLen = le - ls
                     if i < n then i <- i + 1
-                    if lineLen >= 32 && raw.[ls] = 100 && raw.[ls + 1] = 101 && raw.[ls + 7] = 32 && tryEmitAtomicLlvmDef raw ls lineLen patched ppos then
+                    if lineLen >= 8 && raw.[ls] = 100 && raw.[ls + 1] = 101 && raw.[ls + 7] = 32 && tryEmitRuntimeAllocOrBzeroDef64 raw ls lineLen patched ppos allocSeen then
+                        ()
+                    elif lineLen >= 32 && raw.[ls] = 100 && raw.[ls + 1] = 101 && raw.[ls + 7] = 32 && tryEmitAtomicLlvmDef raw ls lineLen patched ppos then
                         ()
                     elif tryInlineFfiViewCall raw ls lineLen patched ppos ((n - i) + 16384) then
                         ()

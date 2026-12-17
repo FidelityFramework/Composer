@@ -364,6 +364,74 @@ patch_llvm_ir_posix() {
         print "}"
         next
     }
+    $0 == "declare void @__phg_explicit_bzero_bytes(ptr, ptr, i64, i64, i64, i64)" {
+        print "define internal void @__phg_explicit_bzero_bytes(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride, i64 %len) noinline nounwind {"
+        print "entry:"
+        print "  %empty = icmp sle i64 %len, 0"
+        print "  br i1 %empty, label %done, label %prep"
+        print "prep:"
+        print "  %base = getelementptr i8, ptr %aligned, i64 %off"
+        print "  %has8 = icmp sge i64 %len, 8"
+        print "  br i1 %has8, label %wloop, label %bchk"
+        print "wloop:"
+        print "  %wi = phi i64 [ 0, %prep ], [ %wi_n, %wloop ]"
+        print "  %wp = getelementptr i8, ptr %base, i64 %wi"
+        print "  store volatile i64 0, ptr %wp, align 1"
+        print "  %wi_n = add i64 %wi, 8"
+        print "  %wrem = sub i64 %len, %wi_n"
+        print "  %wmore = icmp sge i64 %wrem, 8"
+        print "  br i1 %wmore, label %wloop, label %bchk"
+        print "bchk:"
+        print "  %bi0 = phi i64 [ 0, %prep ], [ %wi_n, %wloop ]"
+        print "  %bmore0 = icmp slt i64 %bi0, %len"
+        print "  br i1 %bmore0, label %bloop, label %done"
+        print "bloop:"
+        print "  %bi = phi i64 [ %bi0, %bchk ], [ %bi_n, %bloop ]"
+        print "  %bp = getelementptr i8, ptr %base, i64 %bi"
+        print "  store volatile i8 0, ptr %bp, align 1"
+        print "  %bi_n = add i64 %bi, 1"
+        print "  %bmore = icmp slt i64 %bi_n, %len"
+        print "  br i1 %bmore, label %bloop, label %done"
+        print "done:"
+        print "  ret void"
+        print "}"
+        next
+    }
+    $0 == "declare void @__phg_c_free(i64)" {
+        if (!seen_free) { print "declare void @free(ptr)"; seen_free = 1 }
+        print "define internal void @__phg_c_free(i64 %p) nounwind {"
+        print "  %ptr = inttoptr i64 %p to ptr"
+        print "  call void @free(ptr %ptr)"
+        print "  ret void"
+        print "}"
+        next
+    }
+    $0 == "declare i64 @__phg_c_free_u(i64)" {
+        if (!seen_free) { print "declare void @free(ptr)"; seen_free = 1 }
+        print "define internal i64 @__phg_c_free_u(i64 %p) nounwind {"
+        print "  %ptr = inttoptr i64 %p to ptr"
+        print "  call void @free(ptr %ptr)"
+        print "  ret i64 0"
+        print "}"
+        next
+    }
+    $0 == "declare i64 @__phg_c_malloc(i64)" {
+        if (!seen_malloc) { print "declare ptr @malloc(i64)"; seen_malloc = 1 }
+        print "define internal i64 @__phg_c_malloc(i64 %n) nounwind {"
+        print "  %ptr = call ptr @malloc(i64 %n)"
+        print "  %r = ptrtoint ptr %ptr to i64"
+        print "  ret i64 %r"
+        print "}"
+        next
+    }
+    $0 == "declare void @free(ptr)" {
+        if (!seen_free) { print "declare void @free(ptr)"; seen_free = 1 }
+        next
+    }
+    $0 == "declare ptr @malloc(i64)" {
+        if (!seen_malloc) { print "declare ptr @malloc(i64)"; seen_malloc = 1 }
+        next
+    }
     $0 == "declare i32 @__clef_llvm_emit_obj(i64, i64, i64, i64, i64, i32)" {
         print "@__clef_llvmc_h = internal global ptr null, align 8"
         print "@__clef_llvmc_x86 = internal global i32 0, align 4"
