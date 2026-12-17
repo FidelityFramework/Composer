@@ -128,6 +128,10 @@ let emitJsirSafeIdentBytes (src: int array) (off: int) (slen: int) (st: int arra
             emitStr out st "__kw_not"
         elif slen = 4 && bytesEqLit src off slen "this" then
             emitStr out st "__kw_this"
+        elif slen = 4 && bytesEqLit src off slen "eval" then
+            emitStr out st "__kw_eval"
+        elif slen = 9 && bytesEqLit src off slen "arguments" then
+            emitStr out st "__kw_arguments"
         else
             emitSlice out st src off slen
     else
@@ -456,7 +460,9 @@ let emitJsirFnNameRaw (fi: int) (src: int array) (sym: SymStore) (st: int array)
         let mo = ownerTag - 1
         emitSlice out st src _sMod.NameOff.[mo] _sMod.NameLen.[mo]
         emitStr out st "__"
-    emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+        emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+    else
+        emitJsirSafeIdentBytes src _sFn.NameOff.[fo] _sFn.NameLen.[fo] st out
     if _sFn.Aux.[fo] >= 0 && (_sFn.Aux.[fo] &&& (int FnAuxFlag.MonoTag)) <> 0 then
         emitStr out st "_m"
         emitInt out st (_sFn.Aux.[fo] &&& 65535)
@@ -1072,16 +1078,6 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 let hId = emitJsirExpr lhsN src tok ast ex sym strBuf st out
                 let tId = emitJsirExpr rhsN src tok ast ex sym strBuf st out
                 emitJsirCall2 "__clef_list_cons" hId tId st out
-            elif (op = (int TokenKind.Eq) || op = (int TokenKind.Neq)) && (isBuiltinListTy ast.Ty.[lhsN].Idx || isBuiltinListTy ast.Ty.[rhsN].Idx) then
-                let lhsIsEmpty = lhsN >= 0 && (int ast.Kind.[lhsN]) = (int NodeKind.Var) && toVarKind ast.F4.[lhsN].Idx = VarKind.ListEmpty
-                let rhsIsEmpty = rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Var) && toVarKind ast.F4.[rhsN].Idx = VarKind.ListEmpty
-                let targetId =
-                    if lhsIsEmpty && not rhsIsEmpty then emitJsirExpr rhsN src tok ast ex sym strBuf st out
-                    else emitJsirExpr lhsN src tok ast ex sym strBuf st out
-                let tg = emitJsirMember targetId "tag" st out
-                let z0 = emitJsirNumLit 0 st out
-                if op = (int TokenKind.Eq) then emitJsirBin "===" tg z0 st out
-                else emitJsirBin "!==" tg z0 st out
             elif op = (int TokenKind.And) || op = (int TokenKind.Or) then
                 let lhsId = emitJsirExpr lhsN src tok ast ex sym strBuf st out
                 let logId = emitJsirSsaDef st out
@@ -1121,28 +1117,29 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 elif op = (int TokenKind.Mod) then
                     if isIntBin then emitJsirCall2 "__clef_i64_mod" lhsId rhsId st out
                     else emitJsirBin "%" lhsId rhsId st out
-                elif op = (int TokenKind.Eq) then
+                elif op = (int TokenKind.Eq) || op = (int TokenKind.Neq) || op = (int TokenKind.Lt) || op = (int TokenKind.Le) || op = (int TokenKind.Gt) || op = (int TokenKind.Ge) then
                     let ltE = mlirRepTy sym ast.Ty.[lhsN].Idx
-                    let needsStructEq =
-                        (ltE >= (int TypeRange.TupBase) && ltE < (int TypeRange.OptBase)) ||
-                        (ltE >= (int TypeRange.DuBase) && ltE < (int TypeRange.TupBase) && not (isTagOnlyDuTy sym ltE))
-                    if needsStructEq then
-                        emitJsirBin "===" (emitJsirCall2 "__clef_compare" lhsId rhsId st out) (emitJsirNumLit 1 st out) st out
-                    else
-                        emitJsirBin "===" lhsId rhsId st out
-                elif op = (int TokenKind.Neq) then
-                    let ltE = mlirRepTy sym ast.Ty.[lhsN].Idx
-                    let needsStructEq =
-                        (ltE >= (int TypeRange.TupBase) && ltE < (int TypeRange.OptBase)) ||
-                        (ltE >= (int TypeRange.DuBase) && ltE < (int TypeRange.TupBase) && not (isTagOnlyDuTy sym ltE))
-                    if needsStructEq then
-                        emitJsirBin "!==" (emitJsirCall2 "__clef_compare" lhsId rhsId st out) (emitJsirNumLit 1 st out) st out
-                    else
-                        emitJsirBin "!==" lhsId rhsId st out
-                elif op = (int TokenKind.Lt) then emitJsirBin "<" lhsId rhsId st out
-                elif op = (int TokenKind.Le) then emitJsirBin "<=" lhsId rhsId st out
-                elif op = (int TokenKind.Gt) then emitJsirBin ">" lhsId rhsId st out
-                elif op = (int TokenKind.Ge) then emitJsirBin ">=" lhsId rhsId st out
+                    let needsStructCmp =
+                        isAnyArrTyPhg ltE
+                        || isAnyViewTy ltE
+                        || isBuiltinListTy ltE
+                        || (ltE >= (int TypeRange.TupBase) && ltE < (int TypeRange.FnBase))
+                        || (ltE >= (int TypeRange.RecBase) && ltE < (int TypeRange.DuBase) && not (isBitPackedTy sym ltE) && not (isBoundedSingleIntStructTy sym ltE))
+                        || (ltE >= (int TypeRange.DuBase) && ltE < (int TypeRange.TupBase) && not (isTagOnlyDuTy sym ltE))
+                    if needsStructCmp then
+                        let cmpId = emitJsirCall2 "__clef_compare" lhsId rhsId st out
+                        if op = (int TokenKind.Eq) then emitJsirBin "===" cmpId (emitJsirNumLit 1 st out) st out
+                        elif op = (int TokenKind.Neq) then emitJsirBin "!==" cmpId (emitJsirNumLit 1 st out) st out
+                        elif op = (int TokenKind.Lt) then emitJsirBin "===" cmpId (emitJsirNumLit 0 st out) st out
+                        elif op = (int TokenKind.Le) then emitJsirBin "<=" cmpId (emitJsirNumLit 1 st out) st out
+                        elif op = (int TokenKind.Gt) then emitJsirBin "===" cmpId (emitJsirNumLit 2 st out) st out
+                        else emitJsirBin ">=" cmpId (emitJsirNumLit 1 st out) st out
+                    elif op = (int TokenKind.Eq) then emitJsirBin "===" lhsId rhsId st out
+                    elif op = (int TokenKind.Neq) then emitJsirBin "!==" lhsId rhsId st out
+                    elif op = (int TokenKind.Lt) then emitJsirBin "<" lhsId rhsId st out
+                    elif op = (int TokenKind.Le) then emitJsirBin "<=" lhsId rhsId st out
+                    elif op = (int TokenKind.Gt) then emitJsirBin ">" lhsId rhsId st out
+                    else emitJsirBin ">=" lhsId rhsId st out
                 elif op = (int TokenKind.Band) then emitJsirCall2 "__clef_i64_and" lhsId rhsId st out
                 elif op = (int TokenKind.Bor) then emitJsirCall2 "__clef_i64_or" lhsId rhsId st out
                 elif op = (int TokenKind.Bxor) then emitJsirCall2 "__clef_i64_xor" lhsId rhsId st out
@@ -1771,6 +1768,60 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                                 acc <- emitJsirBin "|" acc placed st out
                     i <- i + 1
                 if totalW = 32 then emitJsirBin ">>>" acc (emitJsirNumLit 0 st out) st out else acc
+            elif baseN >= 0 && recId >= 0 && hasRecFlag sym recId RecFlag.Anon then
+                // Anonymous copy-and-update `{| b with ... |}`: evaluate `baseN` once and emit ALL fields in canonical lexicographical `RecFld` order!
+                let bArgId = emitJsirExpr baseN src tok ast ex sym strBuf st out
+                let fnId = emitJsirSsaDef st out
+                emitStr out st "\"jsir.arrow_function_expression\"() <{async = false, generator = false}> ({\n"
+                let bp = emitJsirIdentRef "__ab" st out
+                emitStr out st "  \"jsir.exprs_region_end\"("
+                emitSsa out st bp
+                emitStr out st ") : (!jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
+                let objId = emitJsirSsaDef st out
+                emitStr out st "\"jsir.object_expression\"() ({\n"
+                let rfStartA = _sRec.FldStart.[recId]
+                let totFldsA = _sRec.FldCnt.[recId]
+                let pIdsA : int array = Array.zeroCreate (if totFldsA > 0 then totFldsA else 1)
+                let mutable dfi = 0
+                while dfi < totFldsA do
+                    let dfoA = rfStartA + dfi
+                    let dNsA = _sRecFld.NameOff.[dfoA]
+                    let dNlA = _sRecFld.NameLen.[dfoA]
+                    let mutable ovIdx = -1
+                    let mutable sfi = 0
+                    while sfi < fCnt && ovIdx < 0 do
+                        let ftA = ex.[fStart + sfi * 2]
+                        if ftA >= 0 && bytesEq src (tokStart tok ftA) (tokLen tok ftA) src dNsA dNlA then
+                            ovIdx <- sfi
+                        sfi <- sfi + 1
+                    let fvId =
+                        if ovIdx >= 0 then
+                            emitJsirExpr ex.[fStart + ovIdx * 2 + 1] src tok ast ex sym strBuf st out
+                        else
+                            let bTyA = ast.Ty.[baseN].Idx
+                            if bTyA >= (int TypeRange.RecBase) && bTyA < (int TypeRange.DuBase) && isBoundedSingleIntStructRec sym (bTyA - (int TypeRange.RecBase)) then
+                                emitJsirIdent "__ab" st out
+                            else
+                                emitJsirMemberSlice (emitJsirIdent "__ab" st out) src dNsA dNlA st out
+                    let opId = emitJsirSsaDef st out
+                    emitStr out st "\"jsir.object_property\"("
+                    emitSsa out st fvId
+                    emitStr out st ") <{literal_key = #jsir.identifier<name = \""
+                    emitSlice out st src dNsA dNlA
+                    emitStr out st "\">, shorthand = false}> : (!jsir.any) -> !jsir.any\n"
+                    pIdsA.[dfi] <- opId
+                    dfi <- dfi + 1
+                emitJsirExprsEnd pIdsA totFldsA st out
+                emitStr out st "  }) : () -> !jsir.any\n"
+                emitJsirReturn objId st out
+                emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : () -> !jsir.any\n"
+                let pFnId = emitJsirSsaDef st out
+                emitStr out st "\"jsir.parenthesized_expression\"("
+                emitSsa out st fnId
+                emitStr out st ") : (!jsir.any) -> !jsir.any\n"
+                let cArgs : int array = Array.zeroCreate 1
+                cArgs.[0] <- bArgId
+                emitJsirCallIds pFnId cArgs 1 st out
             else
                 let objId = emitJsirSsaDef st out
                 emitStr out st "\"jsir.object_expression\"() ({\n"
@@ -6432,10 +6483,17 @@ let emitJsirWave2cShims (st: int array) (out: int array) : unit =
     let isArrA : int array = Array.zeroCreate 1
     isArrA.[0] <- emitJsirIdent "a" st out
     let isArrCall = emitJsirCallIds isArrFn isArrA 1 st out
-    let isSeqLog = emitJsirSsaDef st out
+    let isSeqLog0 = emitJsirSsaDef st out
     emitStr out st "\"jshir.logical_expression\"("; emitSsa out st isArrCall; emitStr out st ") <{operator_ = \"||\"}> ({\n"
     let isViewA = emitJsirBin "===" (emitJsirMember (emitJsirIdent "a" st out) "__v" st out) (emitJsirNumLit 1 st out) st out
     emitStr out st "  \"jsir.expr_region_end\"("; emitSsa out st isViewA; emitStr out st ") : (!jsir.any) -> ()\n  }) : (!jsir.any) -> !jsir.any\n"
+    let isSeqLog = emitJsirSsaDef st out
+    emitStr out st "\"jshir.logical_expression\"("; emitSsa out st isSeqLog0; emitStr out st ") <{operator_ = \"||\"}> ({\n"
+    let isAbvFn = emitJsirMember (emitJsirIdent "ArrayBuffer" st out) "isView" st out
+    let isAbvA : int array = Array.zeroCreate 1
+    isAbvA.[0] <- emitJsirIdent "a" st out
+    let isAbvCall = emitJsirCallIds isAbvFn isAbvA 1 st out
+    emitStr out st "  \"jsir.expr_region_end\"("; emitSsa out st isAbvCall; emitStr out st ") : (!jsir.any) -> ()\n  }) : (!jsir.any) -> !jsir.any\n"
     emitStr out st "  \"jshir.if_statement\"("; emitSsa out st isSeqLog; emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
     emitJsirVarDeclInit "const" "la" (emitJsirCall1 "__clef_view_len" (emitJsirIdent "a" st out) st out) st out
     emitJsirVarDeclInit "const" "lb" (emitJsirCall1 "__clef_view_len" (emitJsirIdent "b" st out) st out) st out
