@@ -1995,16 +1995,16 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitJsirMathCall2 "min" hiId mLo st out
             | CallKind.FloatFloor ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
-                emitJsirMathCall1 "floor" a0 st out
+                emitJsirBin "+" (emitJsirMathCall1 "floor" a0 st out) (emitJsirNumLit 0 st out) st out
             | CallKind.FloatCeil ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
-                emitJsirMathCall1 "ceil" a0 st out
+                emitJsirBin "+" (emitJsirMathCall1 "ceil" a0 st out) (emitJsirNumLit 0 st out) st out
             | CallKind.FloatRound ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
-                emitJsirMathCall1 "round" a0 st out
+                emitJsirCall1 "__clef_round_even" a0 st out
             | CallKind.FloatTrunc ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
-                emitJsirMathCall1 "trunc" a0 st out
+                emitJsirBin "+" (emitJsirMathCall1 "trunc" a0 st out) (emitJsirNumLit 0 st out) st out
             | CallKind.Sin ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
                 emitJsirMathCall1 "sin" a0 st out
@@ -4295,6 +4295,40 @@ let emitJsirStdlibShims (st: int array) (out: int array) : unit =
     vtArgs.[0] <- emitJsirIdent "x" st out; vtArgs.[1] <- emitJsirNumLit 1 st out; vtArgs.[2] <- emitJsirNumLit 0 st out
     vtArgs.[3] <- emitJsirNumLit 1 st out; vtArgs.[4] <- emitJsirNumLit 0 st out
     emitJsirReturn (emitJsirCallIds (emitJsirIdent "__clef_view_slice" st out) vtArgs 5 st out) st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
+
+    // __clef_round_even(x): IEEE-754 round-to-nearest ties-to-even (Set 0049)
+    emitStr out st "  \"jsir.export_named_declaration\"() ({\n  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_round_even\">}> ({\n"
+    let rep0 = emitJsirIdentRef "x" st out
+    emitStr out st "  \"jsir.exprs_region_end\"("
+    emitSsa out st rep0
+    emitStr out st ") : (!jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
+    emitJsirVarDeclInit "const" "f" (emitJsirMathCall1 "floor" (emitJsirIdent "x" st out) st out) st out
+    emitJsirVarDeclInit "const" "d" (emitJsirBin "-" (emitJsirIdent "x" st out) (emitJsirIdent "f" st out) st out) st out
+    let reHalf = emitJsirSsaDef st out
+    emitStr out st "\"jsir.numeric_literal\"() <{value = 0.5 : f64}> : () -> !jsir.any\n"
+    let reGt = emitJsirBin ">" (emitJsirIdent "d" st out) reHalf st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st reGt
+    emitStr out st ") ({\n"
+    emitJsirReturn (emitJsirBin "+" (emitJsirIdent "f" st out) (emitJsirNumLit 1 st out) st out) st out
+    emitStr out st "  }, {\n  }) : (!jsir.any) -> ()\n"
+    let reHalf2 = emitJsirSsaDef st out
+    emitStr out st "\"jsir.numeric_literal\"() <{value = 0.5 : f64}> : () -> !jsir.any\n"
+    let reLt = emitJsirBin "<" (emitJsirIdent "d" st out) reHalf2 st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st reLt
+    emitStr out st ") ({\n"
+    emitJsirReturn (emitJsirBin "+" (emitJsirIdent "f" st out) (emitJsirNumLit 0 st out) st out) st out
+    emitStr out st "  }, {\n  }) : (!jsir.any) -> ()\n"
+    let reMod = emitJsirBin "%" (emitJsirIdent "f" st out) (emitJsirNumLit 2 st out) st out
+    let reEven = emitJsirBin "===" reMod (emitJsirNumLit 0 st out) st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st reEven
+    emitStr out st ") ({\n"
+    emitJsirReturn (emitJsirBin "+" (emitJsirIdent "f" st out) (emitJsirNumLit 0 st out) st out) st out
+    emitStr out st "  }, {\n  }) : (!jsir.any) -> ()\n"
+    emitJsirReturn (emitJsirBin "+" (emitJsirIdent "f" st out) (emitJsirNumLit 1 st out) st out) st out
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
     // __clef_view_to_arr(x)
