@@ -373,6 +373,13 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable exportBarePath = ""
     let mutable exportModName = ""
     let mutable colorMode = ColorMode.Auto
+    let mutable cliHasTarget = false
+    let mutable cliHasWarnAsErr = false
+    let mutable cliWarnAsErr = false
+    let mutable cliOverride = false
+    let cliDefs : string array = Array.create 64 ""
+    let mutable cliDefCnt = 0
+    let mutable cliHasDefines = false
     let mutable i = startIdx
     while i < argv.Length do
         let a = argv.[i]
@@ -387,6 +394,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 target <- CompileTarget.Invalid
             else
                 target <- t
+                cliHasTarget <- true
                 i <- i + 2
         elif a = "--diag-format" && i + 1 < argv.Length then
             if argv.[i + 1] = "json" then jsonDiag <- true
@@ -555,6 +563,42 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 Console.ewriteln "clef compile: missing value for --export-bare"
                 target <- CompileTarget.Invalid
                 i <- argv.Length
+        elif a = "--warnaserror" || a = "--deny-warnings" || a = "--warnaserror=on" || a = "--warnaserror=true" then
+            cliHasWarnAsErr <- true
+            cliWarnAsErr <- true
+            i <- i + 1
+        elif a = "--warnaserror=off" || a = "--warnaserror=false" then
+            cliHasWarnAsErr <- true
+            cliWarnAsErr <- false
+            i <- i + 1
+        elif a = "--override" then
+            cliOverride <- true
+            i <- i + 1
+        elif (a = "--define" || a = "-D") && i + 1 < argv.Length then
+            let dv = hostTrimStr argv.[i + 1]
+            if dv.Length > 0 then
+                cliHasDefines <- true
+                if findPathIdx cliDefs cliDefCnt dv < 0 && cliDefCnt < cliDefs.Length then
+                    cliDefs.[cliDefCnt] <- dv
+                    cliDefCnt <- cliDefCnt + 1
+                i <- i + 2
+            else
+                Console.ewriteln "clef compile: --define requires a compilation symbol name"
+                target <- CompileTarget.Invalid
+                i <- argv.Length
+        elif strStartsWith a "--define=" then
+            let ab = String.toBytes a
+            let dv = if ab.Length > 9 then hostTrimStr (sliceStr ab 9 (ab.Length - 9)) else ""
+            if dv.Length > 0 then
+                cliHasDefines <- true
+                if findPathIdx cliDefs cliDefCnt dv < 0 && cliDefCnt < cliDefs.Length then
+                    cliDefs.[cliDefCnt] <- dv
+                    cliDefCnt <- cliDefCnt + 1
+                i <- i + 1
+            else
+                Console.ewriteln "clef compile: --define= requires a compilation symbol name"
+                target <- CompileTarget.Invalid
+                i <- argv.Length
         elif a = "--export-module" then
             if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
                 exportModName <- argv.[i + 1]
@@ -578,7 +622,113 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         if fcnt.[0] > 0 then inPath <- found.[0]
     let emergEnvOk = if emergencySkipProofs && winGetEnv "CLEF_HUMAN_AUTHORIZED_BOOTSTRAP" = "1" then 1 else 0
     let emergGate = emergencyBootstrapGate (if emergencySkipProofs then 1 else 0) emergEnvOk (if checkOnly then 1 else 0) (if useSmt then 1 else 0) (if lockedMode then 1 else 0)
-    if target = CompileTarget.Invalid then 2
+    // Reconcile `.fidproj` `[compilation]` settings (`target`, `warnings_as_errors`, `defines`, `known_defines`) with CLI options (Sets 0006 & 0221)
+    let projDefs : string array = Array.create 64 ""
+    let projKnown : string array = Array.create 64 ""
+    let projCompCnts : int array = Array.zeroCreate 2
+    let projTW : string array = Array.create 2 ""
+    let mutable settingErr = false
+    let mutable effWarnAsErr = cliWarnAsErr
+    let effDefs : string array = Array.create 128 ""
+    let mutable effDefCnt = 0
+    let effKnown : string array = Array.create 128 ""
+    let mutable effKnownCnt = 0
+    if target <> CompileTarget.Invalid && inPath.Length > 0 then
+        hostReadFidprojCompSettings inPath projDefs projKnown projCompCnts projTW
+        let projTargetStr = projTW.[0]
+        let projWarnStr = projTW.[1]
+        if projTargetStr.Length > 0 then
+            let projT = parseTargetName projTargetStr
+            if projT <> CompileTarget.Invalid then
+                if not cliHasTarget then
+                    target <- projT
+                elif target <> projT then
+                    let cliTStr =
+                        match target with
+                        | CompileTarget.Jsir -> "jsir"
+                        | CompileTarget.Gpu -> "gpu"
+                        | CompileTarget.Fpga -> "fpga"
+                        | CompileTarget.Npu -> "npu"
+                        | CompileTarget.Mcu -> "mcu"
+                        | _ -> "cpu"
+                    if cliOverride then
+                        Console.ewriteln (String.concat2 "note: --override set aside [compilation] target = \"" (String.concat2 projTargetStr (String.concat2 "\", using command-line --target \"" (String.concat2 cliTStr "\""))))
+                    else
+                        Console.ewriteln (String.concat2 "error[CCS0001] [SettingDisagreement]: command-line --target \"" (String.concat2 cliTStr (String.concat2 "\" disagrees with .fidproj [compilation] target = \"" (String.concat2 projTargetStr "\" (pass --override to use the command-line value)"))))
+                        settingErr <- true
+        if projWarnStr.Length > 0 then
+            let projW = projWarnStr = "on"
+            if not cliHasWarnAsErr then
+                effWarnAsErr <- projW
+            elif cliWarnAsErr <> projW then
+                let cliWStr = if cliWarnAsErr then "on" else "off"
+                if cliOverride then
+                    Console.ewriteln (String.concat2 "note: --override set aside [compilation] warnings_as_errors = \"" (String.concat2 projWarnStr (String.concat2 "\", using command-line --warnaserror \"" (String.concat2 cliWStr "\""))))
+                    effWarnAsErr <- cliWarnAsErr
+                else
+                    Console.ewriteln (String.concat2 "error[CCS0001] [SettingDisagreement]: command-line --warnaserror \"" (String.concat2 cliWStr (String.concat2 "\" disagrees with .fidproj [compilation] warnings_as_errors = \"" (String.concat2 projWarnStr "\" (pass --override to use the command-line value)"))))
+                    settingErr <- true
+        let projDefCnt = if projCompCnts.[0] >= 0 && projCompCnts.[0] <= projDefs.Length then projCompCnts.[0] else 0
+        let projKnownCnt = if projCompCnts.[1] >= 0 && projCompCnts.[1] <= projKnown.Length then projCompCnts.[1] else 0
+        let mutable defsDisagree = false
+        if projDefCnt > 0 && cliHasDefines then
+            if projDefCnt <> cliDefCnt then defsDisagree <- true
+            else
+                let mutable di0 = 0
+                while di0 < projDefCnt && not defsDisagree do
+                    if findPathIdx cliDefs cliDefCnt projDefs.[di0] < 0 then defsDisagree <- true
+                    di0 <- di0 + 1
+        if defsDisagree then
+            let joinList (arr: string array) (cnt: int) : string =
+                let mutable acc = "["
+                let mutable ji = 0
+                while ji < cnt && ji < arr.Length do
+                    if ji > 0 then acc <- String.concat2 acc ", "
+                    acc <- String.concat2 acc arr.[ji]
+                    ji <- ji + 1
+                String.concat2 acc "]"
+            let projDStr = joinList projDefs projDefCnt
+            let cliDStr = joinList cliDefs cliDefCnt
+            if cliOverride then
+                Console.ewriteln (String.concat2 "note: --override set aside [compilation] defines = " (String.concat2 projDStr (String.concat2 ", using command-line --define = " cliDStr)))
+            else
+                Console.ewriteln (String.concat2 "error[CCS0001] [SettingDisagreement]: command-line --define = " (String.concat2 cliDStr (String.concat2 " disagrees with .fidproj [compilation] defines = " (String.concat2 projDStr " (pass --override to use the command-line value)"))))
+                settingErr <- true
+        // Build active defines + declared known_defines vocabulary (including built-ins FIDELITY, COMPILED)
+        let useCliDefs = cliHasDefines
+        let srcDefArr = if useCliDefs then cliDefs else projDefs
+        let srcDefCnt = if useCliDefs then cliDefCnt else projDefCnt
+        let mutable dci = 0
+        while dci < srcDefCnt && effDefCnt < effDefs.Length do
+            effDefs.[effDefCnt] <- srcDefArr.[dci]
+            effDefCnt <- effDefCnt + 1
+            dci <- dci + 1
+        if target <> CompileTarget.Jsir && findPathIdx effDefs effDefCnt "FIDELITY" < 0 && effDefCnt < effDefs.Length then
+            effDefs.[effDefCnt] <- "FIDELITY"
+            effDefCnt <- effDefCnt + 1
+        if not (strEndsWith inPath ".clefx") && findPathIdx effDefs effDefCnt "COMPILED" < 0 && effDefCnt < effDefs.Length then
+            effDefs.[effDefCnt] <- "COMPILED"
+            effDefCnt <- effDefCnt + 1
+        let mutable kci = 0
+        while kci < projKnownCnt && effKnownCnt < effKnown.Length do
+            effKnown.[effKnownCnt] <- projKnown.[kci]
+            effKnownCnt <- effKnownCnt + 1
+            kci <- kci + 1
+        // Symbols declared in `.fidproj` `defines` remain in the declared vocabulary even when overridden on CLI.
+        let mutable pdi = 0
+        while pdi < projDefCnt && effKnownCnt < effKnown.Length do
+            if findPathIdx effKnown effKnownCnt projDefs.[pdi] < 0 then
+                effKnown.[effKnownCnt] <- projDefs.[pdi]
+                effKnownCnt <- effKnownCnt + 1
+            pdi <- pdi + 1
+        if findPathIdx effKnown effKnownCnt "FIDELITY" < 0 && effKnownCnt < effKnown.Length then
+            effKnown.[effKnownCnt] <- "FIDELITY"
+            effKnownCnt <- effKnownCnt + 1
+        if findPathIdx effKnown effKnownCnt "COMPILED" < 0 && effKnownCnt < effKnown.Length then
+            effKnown.[effKnownCnt] <- "COMPILED"
+            effKnownCnt <- effKnownCnt + 1
+    if settingErr then 1
+    elif target = CompileTarget.Invalid then 2
     elif inPath.Length = 0 then
         Console.ewriteln "usage: clef compile <input.clef|input.clefx|project.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--diag-format text|json] [--analysis]"
         2
@@ -595,7 +745,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             noCache <- true
             Console.ewriteln "WARNING: [--unsafe-emergency-bootstrap-skip-proofs] HUMAN-AUTHORIZED PRELIMINARY BOOTSTRAP MODE — ProofKernel/contract discharge SKIPPED. Output binary is UNVERIFIED and strictly for testing ProofKernel fixes!"
         let tStart = if showTimings then nowMs () else 0
-        let wantParallel = jobs > 1 && (foldMask &&& 128) <> 0 && not emergencySkipProofs && shardCnt <= 1
+        let wantParallel = jobs > 1 && (foldMask &&& 128) <> 0 && not emergencySkipProofs && shardCnt <= 1 && not cliHasDefines
         let effShardCnt = if shardCnt > 1 then shardCnt elif wantParallel then jobs else 1
         let shardHandles : int array = Array.zeroCreate (if wantParallel then jobs - 1 else 0)
         let shardPaths : string array = Array.zeroCreate (if wantParallel then jobs - 1 else 0)
@@ -647,7 +797,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     wArgs.[wi + 1] <- exportModName
                 shardHandles.[ws - 1] <- if selfExe.Length > 0 then spawnExecAsync selfExe wArgs else -1
                 ws <- ws + 1
-        let bypassTier1 = noCache || auditProofs || foldMask <> 255 || dossierPath.Length > 0 || shardCnt > 1 || linkMode <> 0 || exportBarePath.Length > 0
+        let bypassTier1 = noCache || auditProofs || foldMask <> 255 || dossierPath.Length > 0 || shardCnt > 1 || linkMode <> 0 || exportBarePath.Length > 0 || effWarnAsErr || cliHasDefines
         if wantParallel && bypassTier1 then
             spawnWorkersNow ()
             spawnedEarly <- true
@@ -726,6 +876,24 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         linkCpuSalt <- ((linkCpuSalt ^^^ safeALen) ^^^ phg4Fnv1a64 aBytes 0 safeALen) * 1099511628211
                     aiH <- aiH + 1
                 linkCpuSalt <- (linkCpuSalt ^^^ linkMode ^^^ 1280134980) * 1099511628211
+                linkCpuSalt <- (linkCpuSalt ^^^ (if effWarnAsErr then 7717 else 3313)) * 1099511628211
+                let dsLim = if effDefCnt <= 0 then 0 elif effDefCnt <= effDefs.Length then effDefCnt else effDefs.Length
+                let mutable dsH = 0
+                while dsH < dsLim do
+                    invariant (0 <= dsH && dsH <= dsLim)
+                    decreases (dsLim - dsH)
+                    let db0 = String.toBytes effDefs.[dsH]
+                    linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 db0 0 db0.Length) * 1099511628211
+                    dsH <- dsH + 1
+                linkCpuSalt <- (linkCpuSalt ^^^ 919393) * 1099511628211
+                let ksLim = if effKnownCnt <= 0 then 0 elif effKnownCnt <= effKnown.Length then effKnownCnt else effKnown.Length
+                let mutable ksH = 0
+                while ksH < ksLim do
+                    invariant (0 <= ksH && ksH <= ksLim)
+                    decreases (ksLim - ksH)
+                    let kb0 = String.toBytes effKnown.[ksH]
+                    linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 kb0 0 kb0.Length) * 1099511628211
+                    ksH <- ksH + 1
                 if soname.Length > 0 then
                     let sb = String.toBytes soname
                     linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 sb 0 sb.Length) * 1099511628211
@@ -803,7 +971,12 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                           ShardPaths = shardPaths
                           TrustedRt = rtTrust
                           ExportBarePath = exportBarePath
-                          ExportModName = exportModName }
+                          ExportModName = exportModName
+                          FilePaths = filePaths
+                          Defines = effDefs
+                          DefCnt = effDefCnt
+                          KnownDefines = effKnown
+                          KnownCnt = effKnownCnt }
                 if shardCnt > 1 && shardIdx > 0 then
                     ccPoolStoreRelease ccPool
                     0
@@ -867,9 +1040,11 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     let dCnt =
                         if st.[(stSlotIdx StateSlot.DiagCnt)] > 0 then diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
                         else 0
-                    if not noCache && linkMode = 0 && exportBarePath.Length = 0 && dCnt = 0 then
+                    let warnCnt = if dCnt > 0 then diagCountWarnings diags dCnt else 0
+                    let warnFail = effWarnAsErr && warnCnt > 0
+                    if not warnFail && not noCache && linkMode = 0 && exportBarePath.Length = 0 && dCnt = 0 then
                         saveCompileCache cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats "" false
-                    elif not emergencySkipProofs && dossierPath.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] = 0 && stats.[6] = 0 && stats.[7] = 0 then
+                    elif not warnFail && not emergencySkipProofs && dossierPath.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] = 0 && stats.[6] = 0 && stats.[7] = 0 then
                         // Freshly-verified `--emit-dossier` (e.g. `clef pack`) emits a zero-axiom `.fnproof` certificate for downstream consumers!
                         let freshCompH = computeCompilerSelfHash ()
                         ensureDirRecursive cacheDir
@@ -896,24 +1071,42 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         Console.ewriteln (bufToString tb tp.[0])
                     if jsonDiag then
                         let jBuf : int array = Array.zeroCreate 65536
-                        let jLen = diagRenderJson true src sym st filePaths fileSpans fileCnt diags dCnt 0 stats jBuf
+                        let jLen = diagRenderJson (not warnFail) src sym st filePaths fileSpans fileCnt diags dCnt 0 stats jBuf
                         writeStdoutBytes jBuf jLen
                     else
                         if dCnt > 0 then
                             diagRenderCli src sym st filePaths fileSpans fileCnt diags dCnt stats false useColor
-                        Console.writeln "check: OK"
-                        if showAnalysis then
-                            let abuf : int array = Array.zeroCreate 512
-                            let apos : int array = Array.zeroCreate 1
-                            diagFormatAnalysisSummary stats abuf apos
-                            Console.writeln (bufToString abuf apos.[0])
-                    0
+                        if warnFail then
+                            Console.ewriteln (String.concat2 "clef compile: failed under --warnaserror (" (String.concat2 (Format.int warnCnt) " warning(s))"))
+                        else
+                            Console.writeln "check: OK"
+                            if showAnalysis then
+                                let abuf : int array = Array.zeroCreate 512
+                                let apos : int array = Array.zeroCreate 1
+                                diagFormatAnalysisSummary stats abuf apos
+                                Console.writeln (bufToString abuf apos.[0])
+                    if warnFail then 1 else 0
                 else
-                    if st.[(stSlotIdx StateSlot.DiagCnt)] > 0 && not jsonDiag then
+                    let mutable warnFailBuild = false
+                    if st.[(stSlotIdx StateSlot.DiagCnt)] > 0 then
                         let diags = diagTableSoaCreate 256
                         let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
-                        if dCnt > 0 then
+                        let warnCnt = if dCnt > 0 then diagCountWarnings diags dCnt else 0
+                        if effWarnAsErr && warnCnt > 0 then
+                            warnFailBuild <- true
+                            if jsonDiag then
+                                let jBuf : int array = Array.zeroCreate 65536
+                                let jLen = diagRenderJson false src sym st filePaths fileSpans fileCnt diags dCnt 0 stats jBuf
+                                writeStdoutBytes jBuf jLen
+                            else
+                                diagRenderCli src sym st filePaths fileSpans fileCnt diags dCnt stats false useColor
+                                Console.ewriteln (String.concat2 "clef compile: failed under --warnaserror (" (String.concat2 (Format.int warnCnt) " warning(s))"))
+                        elif dCnt > 0 && not jsonDiag then
                             diagRenderCli src sym st filePaths fileSpans fileCnt diags dCnt stats false useColor
+                    if warnFailBuild then
+                        ccPoolStoreRelease ccPool
+                        1
+                    else
                     if showAnalysis && not jsonDiag then
                         let abuf : int array = Array.zeroCreate 512
                         let apos : int array = Array.zeroCreate 1
@@ -1682,7 +1875,12 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                           ShardPaths = Array.zeroCreate 0
                           TrustedRt = docRtTrust
                           ExportBarePath = ""
-                          ExportModName = "" }
+                          ExportModName = ""
+                          FilePaths = filePaths
+                          Defines = [ "FIDELITY"; "COMPILED" ]
+                          DefCnt = 2
+                          KnownDefines = [ "FIDELITY"; "COMPILED" ]
+                          KnownCnt = 2 }
                 ccPoolStoreRelease ccPoolDoc
                 let tok = fe.Tok
                 let ast = fe.Ast

@@ -1,5 +1,6 @@
 module Composer.Core.CompilationOrchestrator
 open Clef.Arena.SyntaxKinds
+open Clef.Arena.Directives
 open Clef.Arena.Utf8Lexer
 open Clef.Arena.ClefParser
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
@@ -265,7 +266,12 @@ type FrontendPipelineOptions : struct =
       ShardPaths: string array
       TrustedRt: int array
       ExportBarePath: string
-      ExportModName: string }
+      ExportModName: string
+      FilePaths: string array
+      Defines: string array
+      DefCnt: int
+      KnownDefines: string array
+      KnownCnt: int }
 
 let literal SHARD_RESULT_MAGIC = 5995629394452836401
 
@@ -903,6 +909,34 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let sym = symStoreCreate symCap
     let strBuf : int array = Array.zeroCreate strCap
     let tPreLex = if opts.ShowTimings then nowMs () else 0
+    // Populate DirState file table and run byte-preserving lexical directive pass (#if/#else/#endif/#line/#nowarn)
+    let dirFileCnt = if fileCnt <= 0 then 0 elif fileCnt <= DIR_FILE_CAP && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length then fileCnt else 0
+    sym.Dir.FileCnt.[0] <- dirFileCnt
+    let dirErrOff : int array = Array.zeroCreate DIR_ERR_CAP
+    let dirErrLen : int array = Array.zeroCreate DIR_ERR_CAP
+    let dirErrCode : int array = Array.zeroCreate DIR_ERR_CAP
+    let dirErrCnt : int array = Array.zeroCreate 1
+    let effDefCnt = if opts.DefCnt >= 0 && opts.DefCnt <= opts.Defines.Length then opts.DefCnt else 0
+    let effKnownCnt = if opts.KnownCnt >= 0 && opts.KnownCnt <= opts.KnownDefines.Length then opts.KnownCnt else 0
+    let mutable dfi = 0
+    while dfi < dirFileCnt do
+        invariant (0 <= dfi && dfi <= dirFileCnt)
+        decreases (dirFileCnt - dfi)
+        let fStart = fileSpans.Start.[dfi].Pos
+        let fEnd = fileSpans.End.[dfi].Pos
+        sym.Dir.FileStart.[dfi] <- fStart
+        sym.Dir.FileEnd.[dfi] <- fEnd
+        sym.Dir.FilePaths.[dfi] <- if dfi < opts.FilePaths.Length then opts.FilePaths.[dfi] else opts.InPath
+        if fStart >= 0 && fEnd >= fStart && fEnd <= src.Length && effDefCnt >= 0 && effDefCnt <= opts.Defines.Length && effKnownCnt >= 0 && effKnownCnt <= opts.KnownDefines.Length then
+            preprocessFileDirectives src dfi fStart fEnd sym.Dir opts.Defines effDefCnt opts.KnownDefines effKnownCnt dirErrOff dirErrLen dirErrCode dirErrCnt
+        dfi <- dfi + 1
+    let dErrLim = if dirErrCnt.[0] <= 0 then 0 elif dirErrCnt.[0] <= DIR_ERR_CAP then dirErrCnt.[0] else DIR_ERR_CAP
+    let mutable dei = 0
+    while dei < dErrLim do
+        invariant (0 <= dei && dei <= dErrLim)
+        decreases (dErrLim - dei)
+        recordTypeDiag dirErrOff.[dei] dirErrLen.[dei] dirErrCode.[dei] sym st
+        dei <- dei + 1
     if opts.UseFileLexCache && fileCnt > 1 && not opts.NoCache && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length then
         lexWithFileCache src fileSpans fileCnt opts.CacheDir opts.CompilerHash opts.NoCache tok st
     else

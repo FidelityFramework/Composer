@@ -98,6 +98,8 @@ signature
         require (fileCnt >= 0 && fileCnt <= filePaths.Length && fileCnt <= outTrust.Length)
     val hostReadFidprojLinkAndCpu (fidprojPath: string) (outLibs: string array) (outArchs: string array) (outCounts: int array) (outCpu: string array) : unit
         require (outCounts.Length >= 2 && outCpu.Length >= 1)
+    val hostReadFidprojCompSettings (fidprojPath: string) (outDefines: string array) (outKnown: string array) (outCounts: int array) (outTargetAndWarn: string array) : unit
+        require (outCounts.Length >= 2 && outTargetAndWarn.Length >= 2)
 end
 module FidprojHost =
     let isAbsPath (p: string) : bool =
@@ -1048,3 +1050,61 @@ module FidprojHost =
                             ac <- tomlNextSibling tNodes ac
                             aGuard <- aGuard + 1
                 vi <- vi + 1
+
+    /// Read root `.fidproj` `[compilation]` settings: `target` (machine class only), `warnings_as_errors`, `defines`, and `known_defines` (Sets 0006 & 0221).
+    /// `outCounts.[0]` = defines count, `outCounts.[1]` = known_defines count;
+    /// `outTargetAndWarn.[0]` = target ("cpu"|"jsir"|"gpu"|"fpga"|"npu"|"mcu" or ""), `outTargetAndWarn.[1]` = "on"|"off"|"".
+    /// @spec-rule: rule.setting.command-line.fills-in@0006, rule.setting.defines.on-command-line@0221
+    let hostReadFidprojCompSettings (fidprojPath: string) (outDefines: string array) (outKnown: string array) (outCounts: int array) (outTargetAndWarn: string array) : unit =
+        require (outCounts.Length >= 2 && outTargetAndWarn.Length >= 2)
+        outCounts.[0] <- 0
+        outCounts.[1] <- 0
+        outTargetAndWarn.[0] <- ""
+        outTargetAndWarn.[1] <- ""
+        if strEndsWith fidprojPath ".fidproj" then
+            let tNodes = tomlNodeSoaCreate 2048
+            let tPool : int array = Array.zeroCreate 65536
+            let tMeta : int array = Array.zeroCreate 8
+            if hostTryParseTomlFile fidprojPath tNodes tPool tMeta true = HOST_PARSE_OK then
+                let rootId = tMeta.[4]
+                let tNode = tomlTryGetPath tNodes tPool rootId "compilation.target"
+                if tNode >= 0 && tomlKind tNodes tNode = TOML_STRING then
+                    let tv = hostTrimStr (tomlAsString tNodes tPool tNode)
+                    if tv = "cpu" || tv = "jsir" || tv = "gpu" || tv = "fpga" || tv = "npu" || tv = "mcu" then
+                        outTargetAndWarn.[0] <- tv
+                let wNode = tomlTryGetPath tNodes tPool rootId "compilation.warnings_as_errors"
+                if wNode >= 0 then
+                    if tomlKind tNodes wNode = TOML_BOOL then
+                        outTargetAndWarn.[1] <- if tomlAsBool tNodes wNode = 1 then "on" else "off"
+                    elif tomlKind tNodes wNode = TOML_STRING then
+                        let wv = hostTrimStr (tomlAsString tNodes tPool wNode)
+                        if wv = "on" || wv = "true" then outTargetAndWarn.[1] <- "on"
+                        elif wv = "off" || wv = "false" then outTargetAndWarn.[1] <- "off"
+                let dNode = tomlTryGetPath tNodes tPool rootId "compilation.defines"
+                if dNode >= 0 && tomlKind tNodes dNode = TOML_ARRAY then
+                    let mutable dc = tomlFirstChild tNodes dNode
+                    let mutable dGuard = 0
+                    while dc >= 0 && dGuard < 256 do
+                        invariant (0 <= dGuard && dGuard <= 256)
+                        decreases (256 - dGuard)
+                        if tomlKind tNodes dc = TOML_STRING then
+                            let symName = hostTrimStr (tomlAsString tNodes tPool dc)
+                            if symName.Length > 0 && findPathIdx outDefines outCounts.[0] symName < 0 && outCounts.[0] < outDefines.Length then
+                                outDefines.[outCounts.[0]] <- symName
+                                outCounts.[0] <- outCounts.[0] + 1
+                        dc <- tomlNextSibling tNodes dc
+                        dGuard <- dGuard + 1
+                let kNode = tomlTryGetPath tNodes tPool rootId "compilation.known_defines"
+                if kNode >= 0 && tomlKind tNodes kNode = TOML_ARRAY then
+                    let mutable kc = tomlFirstChild tNodes kNode
+                    let mutable kGuard = 0
+                    while kc >= 0 && kGuard < 256 do
+                        invariant (0 <= kGuard && kGuard <= 256)
+                        decreases (256 - kGuard)
+                        if tomlKind tNodes kc = TOML_STRING then
+                            let symName = hostTrimStr (tomlAsString tNodes tPool kc)
+                            if symName.Length > 0 && findPathIdx outKnown outCounts.[1] symName < 0 && outCounts.[1] < outKnown.Length then
+                                outKnown.[outCounts.[1]] <- symName
+                                outCounts.[1] <- outCounts.[1] + 1
+                        kc <- tomlNextSibling tNodes kc
+                        kGuard <- kGuard + 1
