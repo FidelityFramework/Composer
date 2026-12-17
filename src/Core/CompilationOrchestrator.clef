@@ -918,15 +918,46 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let dirErrCnt : int array = Array.zeroCreate 1
     let effDefCnt = if opts.DefCnt >= 0 && opts.DefCnt <= opts.Defines.Length then opts.DefCnt else 0
     let effKnownCnt = if opts.KnownCnt >= 0 && opts.KnownCnt <= opts.KnownDefines.Length then opts.KnownCnt else 0
+    // Map each source file to its owning `.fidproj` project ID (`1..projCnt`) for `internal` accessibility (`Set 0161`).
+    let projDirs : string array = Array.create 256 ""
+    let mutable projCnt = 0
+    if strEndsWith opts.InPath ".fidproj" then
+        let visPaths : string array = Array.create 256 ""
+        let visState : int array = Array.zeroCreate 256
+        let srcPathsTmp : string array = Array.create 2048 ""
+        let metaTmp : int array = Array.zeroCreate 4
+        let dagSt : int array = Array.zeroCreate 64
+        collectCliFidprojDag opts.InPath visPaths visState srcPathsTmp metaTmp dagSt
+        let rawPc = metaTmp.[0]
+        projCnt <- if rawPc <= 0 then 0 elif rawPc <= 256 then rawPc else 256
+        let mutable pi = 0
+        while pi < projCnt do
+            invariant (0 <= pi && pi <= projCnt)
+            decreases (projCnt - pi)
+            projDirs.[pi] <- dirPathDirectory visPaths.[pi]
+            pi <- pi + 1
     let mutable dfi = 0
     while dfi < dirFileCnt do
         invariant (0 <= dfi && dfi <= dirFileCnt)
         decreases (dirFileCnt - dfi)
         let fStart = fileSpans.Start.[dfi].Pos
         let fEnd = fileSpans.End.[dfi].Pos
+        let fPathCur = if dfi < opts.FilePaths.Length then opts.FilePaths.[dfi] else opts.InPath
         sym.Dir.FileStart.[dfi] <- fStart
         sym.Dir.FileEnd.[dfi] <- fEnd
-        sym.Dir.FilePaths.[dfi] <- if dfi < opts.FilePaths.Length then opts.FilePaths.[dfi] else opts.InPath
+        sym.Dir.FilePaths.[dfi] <- fPathCur
+        let mutable bestProj = 0
+        let mutable bestLen = 0
+        let mutable pi2 = 0
+        while pi2 < projCnt do
+            invariant (0 <= pi2 && pi2 <= projCnt)
+            decreases (projCnt - pi2)
+            let pDir = projDirs.[pi2]
+            if pDir.Length > bestLen && dirPathHasDirPrefix fPathCur pDir then
+                bestLen <- pDir.Length
+                bestProj <- pi2 + 1
+            pi2 <- pi2 + 1
+        sym.Dir.FileProjId.[dfi] <- bestProj
         if fStart >= 0 && fEnd >= fStart && fEnd <= src.Length && effDefCnt >= 0 && effDefCnt <= opts.Defines.Length && effKnownCnt >= 0 && effKnownCnt <= opts.KnownDefines.Length then
             preprocessFileDirectives src dfi fStart fEnd sym.Dir opts.Defines effDefCnt opts.KnownDefines effKnownCnt dirErrOff dirErrLen dirErrCode dirErrCnt
         dfi <- dfi + 1
