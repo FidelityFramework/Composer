@@ -201,7 +201,8 @@ let writeCompileDossier (dossierPath: string) (inPath: string) (src: int array) 
     if dossierPath.Length > 0 then
         let pkgMeta : string array = Array.zeroCreate 2
         extractPackageNameVersion inPath pkgMeta
-        let dBuf : int array = Array.zeroCreate 262144
+        let dBufCap = dossierRecommendedBufSize phgHdr st src.Length
+        let dBuf : int array = Array.zeroCreate dBufCap
         let dLen = dossierEmitJson pkgMeta.[0] pkgMeta.[1] src tok ast ex sym st phgHdr phgObs phgCts ccPool stats ifaceDigest dBuf
         let dDir = dirOfPath (normalizePath dossierPath)
         if dDir.Length > 0 && dDir <> "." then ensureDirRecursive dDir
