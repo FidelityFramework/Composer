@@ -307,28 +307,6 @@ retBlk:
     $cstrDef64 = @'
 define i64 @__phg_cstr_try_zero_copy(ptr %alloc, ptr %aligned, i64 %off, i64 %len, i64 %stride) {
 entry:
-  %base = getelementptr i8, ptr %aligned, i64 %off
-  br label %scan
-scan:
-  %i = phi i64 [ 0, %entry ], [ %inext, %cont ]
-  %atEnd = icmp sge i64 %i, %len
-  br i1 %atEnd, label %checkTerm, label %checkByte
-checkByte:
-  %bp = getelementptr i8, ptr %base, i64 %i
-  %bv = load i8, ptr %bp, align 1
-  %hasInnerNul = icmp eq i8 %bv, 0
-  br i1 %hasInnerNul, label %reject, label %cont
-cont:
-  %inext = add i64 %i, 1
-  br label %scan
-checkTerm:
-  %endp = getelementptr i8, ptr %base, i64 %len
-  %term = load i8, ptr %endp, align 1
-  %isNul = icmp eq i8 %term, 0
-  %addr = ptrtoint ptr %base to i64
-  %res = select i1 %isNul, i64 %addr, i64 0
-  ret i64 %res
-reject:
   ret i64 0
 }
 '@

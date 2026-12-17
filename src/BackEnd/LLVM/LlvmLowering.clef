@@ -56,30 +56,11 @@ let emitArgvDef64 (out: int array) (pos: int array) : unit =
     bufEmitStr out pos "}\n"
 
 let emitCstrZeroCopyDef64 (out: int array) (pos: int array) : unit =
+    // Composer#220: memref<?xi8> carries no backing capacity, so probing %base[%len] is an
+    // unsound 1-byte out-of-bounds read on dynamically allocated or sliced Clef strings.
+    // Always return 0 so the extern wrapper copies into its stack alloca(%len + 1) with trailing NUL.
     bufEmitStr out pos "define i64 @__phg_cstr_try_zero_copy(ptr %alloc, ptr %aligned, i64 %off, i64 %len, i64 %stride) {\n"
     bufEmitStr out pos "entry:\n"
-    bufEmitStr out pos "  %base = getelementptr i8, ptr %aligned, i64 %off\n"
-    bufEmitStr out pos "  br label %scan\n"
-    bufEmitStr out pos "scan:\n"
-    bufEmitStr out pos "  %i = phi i64 [ 0, %entry ], [ %inext, %cont ]\n"
-    bufEmitStr out pos "  %atEnd = icmp sge i64 %i, %len\n"
-    bufEmitStr out pos "  br i1 %atEnd, label %checkTerm, label %checkByte\n"
-    bufEmitStr out pos "checkByte:\n"
-    bufEmitStr out pos "  %bp = getelementptr i8, ptr %base, i64 %i\n"
-    bufEmitStr out pos "  %bv = load i8, ptr %bp, align 1\n"
-    bufEmitStr out pos "  %hasInnerNul = icmp eq i8 %bv, 0\n"
-    bufEmitStr out pos "  br i1 %hasInnerNul, label %reject, label %cont\n"
-    bufEmitStr out pos "cont:\n"
-    bufEmitStr out pos "  %inext = add i64 %i, 1\n"
-    bufEmitStr out pos "  br label %scan\n"
-    bufEmitStr out pos "checkTerm:\n"
-    bufEmitStr out pos "  %endp = getelementptr i8, ptr %base, i64 %len\n"
-    bufEmitStr out pos "  %term = load i8, ptr %endp, align 1\n"
-    bufEmitStr out pos "  %isNul = icmp eq i8 %term, 0\n"
-    bufEmitStr out pos "  %addr = ptrtoint ptr %base to i64\n"
-    bufEmitStr out pos "  %res = select i1 %isNul, i64 %addr, i64 0\n"
-    bufEmitStr out pos "  ret i64 %res\n"
-    bufEmitStr out pos "reject:\n"
     bufEmitStr out pos "  ret i64 0\n"
     bufEmitStr out pos "}\n"
 
