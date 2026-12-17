@@ -554,7 +554,7 @@ type FrontendPipelineResult : struct =
 
 // =========================================================================
 // Farscape BAREWire C-ABI Export Manifest Binding (`ClefSpec.Boundary.FarscapeBoundary`)
-// Decodes `.fbare` (magic `0x47485046`, format version 2), validates exact
+// Decodes `.fbare` (magic `0x47485046`, format version 2 or 3), validates exact
 // arity/type/ABI conformance against the settled PHG, and marks matched Clef
 // functions with `FnFlag.CExport` + parameter/return ABI widths (fail-closed).
 // =========================================================================
@@ -672,8 +672,8 @@ let applyCExportBareManifest
             errMsg <- "invalid .fbare magic (expected FPHG 0x47485046)"
         let (ver, o2) = if errMsg.Length = 0 then bareReadU32 data dataLen off else (0, -1)
         off <- o2
-        if errMsg.Length = 0 && (off < 0 || ver <> 2) then
-            errMsg <- "unsupported .fbare format version (expected 2)"
+        if errMsg.Length = 0 && (off < 0 || (ver <> 2 && ver <> 3)) then
+            errMsg <- "unsupported .fbare format version (expected 2 or 3)"
         // Skip hypotheses section
         let (hc, o3) = if errMsg.Length = 0 then bareReadUInt data dataLen off else (0, -1)
         off <- o3
@@ -730,12 +730,16 @@ let applyCExportBareManifest
         off <- o6
         if errMsg.Length = 0 && off < 0 then
             errMsg <- "truncated .fbare descriptor before exports table"
-        elif errMsg.Length = 0 && ec <= 0 then
-            errMsg <- ".fbare export descriptor contains 0 functions"
+        elif errMsg.Length = 0 && (ec <= 0 || ec > 65536) then
+            errMsg <- ".fbare export descriptor contains invalid or excessive function count"
         let _sFn = sym.Core.Fn
         let _sMod = sym.Core.Mod
         let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
         let skipBits = (int FnFlag.Extern) ||| (int FnFlag.Lambda) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl) ||| (int FnFlag.JsExtern) ||| (int FnFlag.JsBridge)
+        let extRelCap = if ec > 0 && ec <= 65536 then ec else 1
+        let extRelRefsIdx : int array = Array.zeroCreate extRelCap
+        let extRelRefsOrd : int array = Array.zeroCreate extRelCap
+        let mutable extRelRefCnt = 0
         let mutable ei = 0
         while errMsg.Length = 0 && off >= 0 && ei < ec do
             let (_, e1) = bareReadInt data dataLen off
@@ -802,13 +806,27 @@ let applyCExportBareManifest
                 let (_, caNext) = bareReadUInt data dataLen off
                 off <- caNext
                 aiC <- aiC + 1
-            let (_, l1) = bareReadU8 data dataLen off
-            let (_, l2) = bareReadInt data dataLen l1
-            let (_, l3) = bareReadInt data dataLen l2
+            let (rlt, l1) = bareReadU8 data dataLen off
+            let (row, l2) = bareReadInt data dataLen l1
+            let (rro, l3) = bareReadInt data dataLen l2
             let (_, l4) = bareReadU8 data dataLen l3
             let (_, l5) = bareReadInt data dataLen l4
             let (invc, l6) = bareReadUInt data dataLen l5
             off <- l6
+            if errMsg.Length = 0 && off >= 0 then
+                if rlt < 0 || rlt > 6 then
+                    errMsg <- String.concat2 "invalid boundary lifetime tag in .fbare for export " cName
+                elif rlt = 2 && (row < 0 || row >= ec || rro < 0) then
+                    errMsg <- String.concat2 "CCS8425: .fbare OwnedReturn release target out of bounds for export " cName
+                elif rlt = 6 && ver < 3 then
+                    errMsg <- String.concat2 "cross-library owned_return requires .fbare format version 3 for export " cName
+                elif rlt = 6 then
+                    if extRelRefCnt >= extRelCap then
+                        errMsg <- "CCS8425: .fbare OwnedReturnExt reference table capacity exceeded"
+                    else
+                        extRelRefsIdx.[extRelRefCnt] <- row
+                        extRelRefsOrd.[extRelRefCnt] <- rro
+                        extRelRefCnt <- extRelRefCnt + 1
             let mutable ii = 0
             while off >= 0 && ii < invc do
                 let (_, i1) = bareReadUInt data dataLen off
@@ -877,6 +895,67 @@ let applyCExportBareManifest
                                     let cleared = fl0 &&& (~~~((int FnFlag.Unreachable) ||| (15 <<< 8)))
                                     _sFn.Flags.[matchFi] <- cleared ||| (int FnFlag.CExport) ||| ((retAbi &&& 15) <<< 8)
             ei <- ei + 1
+        if errMsg.Length = 0 && ver = 3 then
+            let (erc, o7) = bareReadUInt data dataLen off
+            off <- o7
+            if off < 0 || erc < 0 || erc > 65536 then
+                errMsg <- "invalid or truncated .fbare external release table"
+            else
+                let erLibs : string array = Array.create (if erc > 0 then erc else 1) ""
+                let erSyms : string array = Array.create (if erc > 0 then erc else 1) ""
+                let erParamCnts : int array = Array.zeroCreate (if erc > 0 then erc else 1)
+                let mutable eri = 0
+                while errMsg.Length = 0 && off >= 0 && eri < erc do
+                    let (erLib, r1) = bareReadString data dataLen off
+                    let (erSym, r2) = bareReadString data dataLen r1
+                    let (erPc, r3) = bareReadUInt data dataLen r2
+                    off <- r3
+                    if off < 0 then
+                        errMsg <- "truncated .fbare external release entry"
+                    elif erLib.Length = 0 || erLib.Length > 128 || erSym.Length = 0 || erSym.Length > 256 || erPc <= 0 then
+                        errMsg <- "invalid .fbare external release target (empty/oversized library/symbol or non-positive arity)"
+                    else
+                        let lb = String.toBytes erLib
+                        let sb = String.toBytes erSym
+                        let mutable nmOk =
+                            let c0 = lb.[0] &&& 255
+                            let s0 = sb.[0] &&& 255
+                            ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || (c0 >= 48 && c0 <= 57) || c0 = 95) &&
+                            ((s0 >= 65 && s0 <= 90) || (s0 >= 97 && s0 <= 122) || s0 = 95)
+                        let mutable li = 1
+                        while li < lb.Length && nmOk do
+                            let c = lb.[li] &&& 255
+                            if not ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c = 95 || c = 45 || c = 46 || c = 43) then nmOk <- false
+                            li <- li + 1
+                        let mutable si2 = 1
+                        while si2 < sb.Length && nmOk do
+                            let c = sb.[si2] &&& 255
+                            if not ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c = 95) then nmOk <- false
+                            si2 <- si2 + 1
+                        if not nmOk then
+                            errMsg <- "CCS8425: invalid .fbare external release library or symbol identifier"
+                        else
+                            let mutable dup = false
+                            let mutable dj = 0
+                            while dj < eri && not dup do
+                                if erLibs.[dj] = erLib && erSyms.[dj] = erSym then dup <- true
+                                dj <- dj + 1
+                            if dup then
+                                errMsg <- "CCS8425: duplicate .fbare external release target"
+                            else
+                                erLibs.[eri] <- erLib
+                                erSyms.[eri] <- erSym
+                                erParamCnts.[eri] <- erPc
+                    eri <- eri + 1
+                let mutable rfi = 0
+                while errMsg.Length = 0 && rfi < extRelRefCnt do
+                    let rIdx = extRelRefsIdx.[rfi]
+                    let rOrd = extRelRefsOrd.[rfi]
+                    if rIdx < 0 || rIdx >= erc then
+                        errMsg <- "CCS8425: .fbare OwnedReturnExt external release index out of bounds"
+                    elif rOrd < 0 || rOrd >= erParamCnts.[rIdx] then
+                        errMsg <- "CCS8425: .fbare OwnedReturnExt release parameter ordinal out of bounds"
+                    rfi <- rfi + 1
         if errMsg.Length = 0 && off <> dataLen then
             errMsg <- ".fbare export descriptor has trailing bytes"
         if errMsg.Length > 0 then
