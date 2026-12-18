@@ -1005,7 +1005,20 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitJsirNumLit (parseIntVal src tok ast.F1.[o].Idx) st out
         | NodeKind.Float ->
             let ft = ast.F1.[o].Idx
-            emitJsirFloatSlice src (tokStart tok ft) (tokLen tok ft) st out
+            if ft <= -2 then
+                let sid = -2 - ft
+                let _sStrF = sym.Core.Str
+                if sid >= 0 && sid < _sStrF.Off.Length then
+                    let sOff = _sStrF.Off.[sid]
+                    let sLen = _sStrF.Len.[sid]
+                    if sLen > 0 && strBuf.[sOff] = 45 then
+                        let pos = emitJsirFloatSlice strBuf (sOff + 1) (sLen - 1) st out
+                        emitJsirUnary "-" pos st out
+                    else
+                        emitJsirFloatSlice strBuf sOff sLen st out
+                else emitJsirNumLit 0 st out
+            else
+                emitJsirFloatSlice src (tokStart tok ft) (tokLen tok ft) st out
         | NodeKind.Bool ->
             emitJsirBoolLit (ast.F1.[o].Idx <> 0) st out
         | NodeKind.Unit ->
@@ -1025,7 +1038,19 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 if cty = (int PrimType.Bool) then emitJsirBoolLit (cval <> 0) st out
                 elif cty = (int PrimType.Str) then emitJsirStrLitSid cval sym strBuf st out
                 elif cty = (int PrimType.Float) then
-                    if cval < 0 then
+                    if cval <= -1000000 then
+                        let sid = -1000000 - cval
+                        let _sStrF = sym.Core.Str
+                        if sid >= 0 && sid < _sStrF.Off.Length then
+                            let sOff = _sStrF.Off.[sid]
+                            let sLen = _sStrF.Len.[sid]
+                            if sLen > 0 && strBuf.[sOff] = 45 then
+                                let pos = emitJsirFloatSlice strBuf (sOff + 1) (sLen - 1) st out
+                                emitJsirUnary "-" pos st out
+                            else
+                                emitJsirFloatSlice strBuf sOff sLen st out
+                        else emitJsirNumLit 0 st out
+                    elif cval < 0 then
                         let ft = -(cval + 1)
                         let pos = emitJsirFloatSlice src (tokStart tok ft) (tokLen tok ft) st out
                         emitJsirUnary "-" pos st out
@@ -7099,7 +7124,19 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 if cty = (int PrimType.Bool) then emitJsirBoolLit (cval <> 0) st out
                 elif cty = (int PrimType.Str) then emitJsirStrLitSid cval sym strBuf st out
                 elif cty = (int PrimType.Float) then
-                    if cval < 0 then
+                    if cval <= -1000000 then
+                        let sid = -1000000 - cval
+                        let _sStrF = sym.Core.Str
+                        if sid >= 0 && sid < _sStrF.Off.Length then
+                            let sOff = _sStrF.Off.[sid]
+                            let sLen = _sStrF.Len.[sid]
+                            if sLen > 0 && strBuf.[sOff] = 45 then
+                                let pos = emitJsirFloatSlice strBuf (sOff + 1) (sLen - 1) st out
+                                emitJsirUnary "-" pos st out
+                            else
+                                emitJsirFloatSlice strBuf sOff sLen st out
+                        else emitJsirNumLit 0 st out
+                    elif cval < 0 then
                         let ft = -(cval + 1)
                         let pos = emitJsirFloatSlice src (tokStart tok ft) (tokLen tok ft) st out
                         emitJsirUnary "-" pos st out
