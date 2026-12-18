@@ -632,5 +632,168 @@ let main () : int =
     let r = Option.defaultValue { A = 0; B = 0 } (mkO 5)
     r.A'
 
+echo "=== Section 6: Closed-World Higher-Order Parameter Non-Escape (hoEsc) + Match-Owned Box Reclamation ==="
+cat > "$WORK_DIR/sec6_ho_zero.clef" <<'EOF'
+module Sec6HoZero
+
+type BoxErr = | ErrA | ErrCode of int
+
+let wipeSafe (buf: int array) : unit =
+    let mutable i = 0
+    while i < buf.Length do
+        buf.[i] <- 0
+        i <- i + 1
+
+let innerWithWipe (wipe: int array -> unit) (n: int) : int =
+    let tmp : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        tmp.[i] <- i + 3
+        i <- i + 1
+    let sum = tmp.[0] + tmp.[n - 1]
+    wipe tmp
+    sum
+
+let outerWithWipe (wipe: int array -> unit) (n: int) : int =
+    let buf : int array = Array.zeroCreate n
+    buf.[0] <- innerWithWipe wipe n
+    let v = buf.[0]
+    wipe buf
+    v
+
+let checkMatchBox (k: int) : int =
+    let opt : Option<BoxErr> =
+        match k &&& 3 with
+        | 0 -> Some ErrA
+        | 1 -> Some (ErrCode k)
+        | _ -> None
+    match opt with
+    | Some ErrA -> 1
+    | Some (ErrCode c) -> c
+    | None -> 0
+
+let runSec6Zero () : int =
+    let mutable acc = 0
+    let mutable i = 0
+    while i < 50 do
+        acc <- acc + outerWithWipe wipeSafe (16 + (i &&& 7))
+        acc <- acc + outerWithWipe (fun b -> wipeSafe b) (12 + (i &&& 7))
+        acc <- acc + checkMatchBox i
+        i <- i + 1
+    if acc > 0 then 0 else 1
+EOF
+
+BIN6Z="$(build_asan_driver "$WORK_DIR/sec6_ho_zero.clef" sec6_ho_zero clef_runSec6Zero)"
+if ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 "$BIN6Z"; then
+    pass "Sec6: forwarded higher-order wipe param + Match-owned box pass ASan+LSan with 0 bytes leaked"
+else
+    fail "Sec6: forwarded higher-order wipe param + Match-owned box leaked or crashed"
+fi
+
+cat > "$WORK_DIR/sec6_ho_neg.clef" <<'EOF'
+module Sec6HoNeg
+
+let retained : int array array = Array.create 2 (Array.zeroCreate 0)
+
+let wipeSafeNeg (buf: int array) : unit =
+    if buf.Length > 0 then buf.[0] <- 0
+
+let storeBuf (buf: int array) : unit =
+    retained.[0] <- buf
+
+let mixedHo (cb: int array -> unit) (n: int) : int =
+    let tmp : int array = Array.zeroCreate n
+    tmp.[0] <- 42
+    cb tmp
+    tmp.Length
+
+let addrTakenHo (cb: int array -> unit) (n: int) : int =
+    let tmp : int array = Array.zeroCreate n
+    tmp.[0] <- 77
+    cb tmp
+    tmp.Length
+
+let invokeIndirect (f: (int array -> unit) -> int -> int) (cb: int array -> unit) (n: int) : int =
+    f cb n
+
+type BoxPair = { A: int; B: int }
+
+let matchAliasBox (flag: int) (existing: BoxPair) : int =
+    let b =
+        match flag with
+        | 0 -> { A = 11; B = 22 }
+        | _ -> existing
+    b.A + b.B
+
+let blockVarBox (existing: BoxPair) : int =
+    let b =
+        let _ = existing.A
+        existing
+    b.A + b.B
+
+let runSec6Neg () : int =
+    let a = mixedHo wipeSafeNeg 8
+    let b = mixedHo storeBuf 8
+    let vMixed = retained.[0].[0]
+    let d = addrTakenHo wipeSafeNeg 8
+    let c = invokeIndirect addrTakenHo storeBuf 8
+    let vAddr = retained.[0].[0]
+    let shared : BoxPair = { A = 5; B = 6 }
+    let m0 = matchAliasBox 0 shared
+    let m1 = matchAliasBox 1 shared
+    let blk = blockVarBox shared
+    let post = shared.A + shared.B
+    if a = 8 && b = 8 && vMixed = 42 && d = 8 && c = 8 && vAddr = 77 && m0 = 33 && m1 = 11 && blk = 11 && post = 11 then 0 else 1
+EOF
+
+BIN6N="$(build_asan_driver "$WORK_DIR/sec6_ho_neg.clef" sec6_ho_neg clef_runSec6Neg)"
+IR6N="$WORK_DIR/sec6_ho_neg/sec6_ho_neg.mlir"
+extract_fn_op_strict() {
+    local ir="$1"
+    local sym="$2"
+    local op="$3"
+    if [ ! -s "$ir" ]; then
+        echo "MISSING_IR"
+        return 1
+    fi
+    local def_cnt
+    def_cnt="$(grep -cE "^[[:space:]]*func\.func[[:space:]].*@${sym}\(" "$ir" || true)"
+    if [ "$def_cnt" -ne 1 ]; then
+        echo "BAD_DEF_COUNT_${def_cnt}"
+        return 1
+    fi
+    local body
+    body="$(awk -v needle="@${sym}(" 'index($0, "func.func ") > 0 && index($0, needle) > 0 { p=1 } p { print } p && /^  }/ { exit }' "$ir")"
+    if [ -z "$body" ]; then
+        echo "EMPTY_BODY"
+        return 1
+    fi
+    printf '%s\n' "$body" | grep -c "$op" || true
+}
+
+MIXED_DEALLOC="$(extract_fn_op_strict "$IR6N" clef_mixedHo 'memref\.dealloc')" || MIXED_DEALLOC="ERR"
+ADDR_DEALLOC="$(extract_fn_op_strict "$IR6N" clef_addrTakenHo 'memref\.dealloc')" || ADDR_DEALLOC="ERR"
+MATCH_ALIAS_DEALLOC="$(extract_fn_op_strict "$IR6N" clef_matchAliasBox 'memref\.dealloc')" || MATCH_ALIAS_DEALLOC="ERR"
+BLOCK_VAR_DEALLOC="$(extract_fn_op_strict "$IR6N" clef_blockVarBox 'memref\.dealloc')" || BLOCK_VAR_DEALLOC="ERR"
+MIXED_ALLOC="$(extract_fn_op_strict "$IR6N" clef_mixedHo 'memref\.alloc')" || MIXED_ALLOC="ERR"
+ADDR_ALLOC="$(extract_fn_op_strict "$IR6N" clef_addrTakenHo 'memref\.alloc')" || ADDR_ALLOC="ERR"
+MATCH_ALIAS_ALLOC="$(extract_fn_op_strict "$IR6N" clef_matchAliasBox 'memref\.alloc')" || MATCH_ALIAS_ALLOC="ERR"
+# Self-check negative: nonexistent symbol MUST fail strict extraction (cannot pass vacuously as 0)
+MISSING_RC=0
+extract_fn_op_strict "$IR6N" clef_nonexistent_sentinel 'memref\.dealloc' >/dev/null || MISSING_RC=$?
+if [ -n "${DMM_1C2_SAVE_SEC6_IR:-}" ]; then
+    cp "$IR6N" "$DMM_1C2_SAVE_SEC6_IR"
+fi
+if ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 "$BIN6N" \
+    && [ "$MIXED_DEALLOC" = "0" ] && [ "$MIXED_ALLOC" -ge 1 ] \
+    && [ "$ADDR_DEALLOC" = "0" ] && [ "$ADDR_ALLOC" -ge 1 ] \
+    && [ "$MATCH_ALIAS_DEALLOC" = "0" ] && [ "$MATCH_ALIAS_ALLOC" -ge 1 ] \
+    && [ "$BLOCK_VAR_DEALLOC" = "0" ] \
+    && [ "$MISSING_RC" -ne 0 ]; then
+    pass "Sec6 negatives: mixed escaping callback + direct-called address-taken HO fn + Match alias + Block Var fail closed (mixed=${MIXED_DEALLOC}/${MIXED_ALLOC} addr=${ADDR_DEALLOC}/${ADDR_ALLOC} match_alias=${MATCH_ALIAS_DEALLOC}/${MATCH_ALIAS_ALLOC} block_var=${BLOCK_VAR_DEALLOC} missing_sym_rc=$MISSING_RC, ASan OK)"
+else
+    fail "Sec6 negatives: failed (mixed=${MIXED_DEALLOC}/${MIXED_ALLOC} addr=${ADDR_DEALLOC}/${ADDR_ALLOC} match_alias=${MATCH_ALIAS_DEALLOC}/${MATCH_ALIAS_ALLOC} block_var=${BLOCK_VAR_DEALLOC} missing_sym_rc=$MISSING_RC)"
+fi
+
 echo "=== Tranche 1C-2 DMM Suite Summary: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
