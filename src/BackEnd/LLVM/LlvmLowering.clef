@@ -1329,9 +1329,9 @@ let compileMlirToObjHostCpu (mlirBuf: int array) (mlirLen: int) (outObjPath: str
     else
         compileMlirFileToObjHostCpu mlirPath outObjPath tmpPrefix isRuntimeCgu targetCpu
 
-let writeArmMcuMlirWithDlSpec (mlirPath: string) (mlirBuf: int array) (mlirLen: int) : int =
-    // ARM Cortex-M33 MCU backend leg owns 32-bit index DataLayout so unified convert-to-llvm
-    // lowers vector/memref/scf/cf/arith/func descriptors uniformly to i32 (Fidelity.Cryptography#22).
+let writeIndex32Mlir (mlirPath: string) (mlirBuf: int array) (mlirLen: int) : int =
+    // Both Cortex-M and wasm32 need 32-bit indices before conversion of memrefs and calls.
+    require (mlirLen >= 0 && mlirLen <= mlirBuf.Length)
     if mlirLen >= 19 && bytesEqLit mlirBuf 0 19 "module attributes {" then
         let mutable rest = 19
         while rest < mlirLen && mlirBuf.[rest] = 32 do
@@ -1356,31 +1356,32 @@ let writeArmMcuMlirWithDlSpec (mlirPath: string) (mlirBuf: int array) (mlirLen: 
         Array.blit mlirBuf 8 out hdrLen rem
         writeFileBytes mlirPath out (hdrLen + rem)
     else
-        Console.ewriteln "clef: MCU MLIR module header missing expected 'module {' or 'module attributes {' prefix"
+        Console.ewriteln "clef: 32-bit MLIR module header missing expected 'module {' or 'module attributes {' prefix"
         1
 
-/// @spec-rule: rule.entry.mcu.reset-vector@0007, rule.section.per-target-context@0233
-let lowerToArmMcuObj (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (tmpPrefix: string) : int =
+let lowerIndex32Mlir (mlirBuf: int array) (mlirLen: int) (rawLlPath: string) (tmpPrefix: string) (dynamicLayout: bool) : int =
+    require (mlirLen >= 0 && mlirLen <= mlirBuf.Length)
     let mlirPath = String.concat2 tmpPrefix ".mlir"
     let optPath = String.concat2 tmpPrefix ".opt.bc.mlir"
-    let rawLlPath = String.concat2 tmpPrefix ".raw.ll"
-    let llPath = String.concat2 tmpPrefix ".ll"
-    if writeArmMcuMlirWithDlSpec mlirPath mlirBuf mlirLen <> 0 then
-        Console.ewriteln "clef: failed to write intermediate MCU MLIR"
+    if writeIndex32Mlir mlirPath mlirBuf mlirLen <> 0 then
+        Console.ewriteln "clef: failed to write intermediate 32-bit MLIR"
         1
     else
         let optArgs : string array = Array.zeroCreate 6
         optArgs.[0] <- "mlir-opt"
         optArgs.[1] <- "--mlir-disable-threading"
         optArgs.[2] <- "--verify-each=false"
-        optArgs.[3] <- "--pass-pipeline=builtin.module(symbol-dce,expand-strided-metadata,lower-affine,convert-scf-to-cf,convert-to-llvm,reconcile-unrealized-casts)"
+        // MLIR 23's default converter ignores DLTI. WebAssembly requires the
+        // dynamic converter for i32 index, argument and descriptor widths.
+        let conversion = if dynamicLayout then "convert-to-llvm{dynamic}" else "convert-to-llvm"
+        optArgs.[3] <- String.concat2 "--pass-pipeline=builtin.module(symbol-dce,expand-strided-metadata,lower-affine,convert-scf-to-cf," (String.concat2 conversion ",reconcile-unrealized-casts)")
         optArgs.[4] <- "--emit-bytecode"
         optArgs.[5] <- mlirPath
         let rcOpt = runExec "mlir-opt" optArgs "" optPath false
         if rcOpt <> 0 then
             let _ = c_unlink mlirPath
             let _ = c_unlink optPath
-            Console.ewriteln "clef: MCU mlir-opt failed"
+            Console.ewriteln "clef: 32-bit mlir-opt failed"
             1
         else
             let trArgs : string array = Array.zeroCreate 3
@@ -1388,31 +1389,33 @@ let lowerToArmMcuObj (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (t
             trArgs.[1] <- "--mlir-to-llvmir"
             trArgs.[2] <- optPath
             let rcTr = runExec "mlir-translate" trArgs "" rawLlPath false
+            let _ = c_unlink mlirPath
+            let _ = c_unlink optPath
             if rcTr <> 0 then
-                let _ = c_unlink mlirPath
-                let _ = c_unlink optPath
                 let _ = c_unlink rawLlPath
-                Console.ewriteln "clef: MCU mlir-translate failed"
+                Console.ewriteln "clef: 32-bit mlir-translate failed"
+                1
+            else 0
+
+/// @spec-rule: rule.entry.mcu.reset-vector@0007, rule.section.per-target-context@0233
+let lowerToArmMcuObj (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (tmpPrefix: string) : int =
+    require (mlirLen >= 0 && mlirLen <= mlirBuf.Length)
+    let rawLlPath = String.concat2 tmpPrefix ".raw.ll"
+    let llPath = String.concat2 tmpPrefix ".ll"
+    if lowerIndex32Mlir mlirBuf mlirLen rawLlPath tmpPrefix false <> 0 then 1
+    else
+        let rcPatch = patchLlvmIrFile rawLlPath llPath true
+        let _ = c_unlink rawLlPath
+        if rcPatch <> 0 then
+            Console.ewriteln "clef: MCU LLVM IR stub patching failed"
+            1
+        else
+            let llvmLib = if isWindowsHost () then findWinTool "LLVM-C.dll" "llvm-" else findLinuxLlvmSo ()
+            let rcObj = clef_llvm_emit_obj llvmLib llPath "thumbv8m.main-none-eabihf" "cortex-m33" outObjPath 1
+            let _ = c_unlink llPath
+            if rcObj <> 0 then
+                Console.ewriteln (String.concat2 "clef: MCU LLVM-C object emission failed: " (Format.int rcObj))
                 1
             else
-                let rcPatch = patchLlvmIrFile rawLlPath llPath true
-                if rcPatch <> 0 then
-                    let _ = c_unlink mlirPath
-                    let _ = c_unlink optPath
-                    let _ = c_unlink rawLlPath
-                    Console.ewriteln "clef: MCU LLVM IR stub patching failed"
-                    1
-                else
-                    // Spec §2.0 / §7.2: direct LLVM-C ARM Cortex-M33 object emission at LLVMCodeGenLevelNone (zero opt, zero LTO!)
-                    let llvmLib = if isWindowsHost () then findWinTool "LLVM-C.dll" "llvm-" else findLinuxLlvmSo ()
-                    let rcObj = clef_llvm_emit_obj llvmLib llPath "thumbv8m.main-none-eabihf" "cortex-m33" outObjPath 1
-                    let _ = c_unlink mlirPath
-                    let _ = c_unlink optPath
-                    let _ = c_unlink rawLlPath
-                    let _ = c_unlink llPath
-                    if rcObj <> 0 then
-                        Console.ewriteln (String.concat2 "clef: MCU LLVM-C object emission failed: " (Format.int rcObj))
-                        1
-                    else
-                        0
+                0
 

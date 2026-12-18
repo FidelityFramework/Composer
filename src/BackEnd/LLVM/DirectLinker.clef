@@ -11,6 +11,99 @@ open FidprojHost
 open Composer.Core.WorkspaceRegistry
 open Composer.Core.IncrementalCache
 open Composer.BackEnd.LLVM.LlvmLowering
+open Fidelity.Platform.Environments.Browser.Wasm32
+
+// The host calls main and C exports explicitly. Internal Clef functions, lifted
+// closures and compiler runtime symbols must not become browser API by accident.
+let wasmPublicExport (flags: int) : bool =
+    hasFnFlag flags FnFlag.CExport && not (hasFnFlag flags FnFlag.Unreachable)
+    && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.GenericTmpl)
+
+/// @spec-rule: rule.entry.stated-by-platform-description@0007
+let linkWasmModule (bc: string) (path: string) (src: int array) (sym: SymStore) (count: int) : int =
+    require (count >= 0 && count <= sym.Core.Fn.Flags.Length)
+    ensure (fun rc -> rc = 0 || rc = 1)
+    let fns = sym.Core.Fn
+    let mutable extra = 0
+    let mutable i = 0
+    while i < count do
+        invariant (0 <= extra && extra <= i && i <= count)
+        decreases (count - i)
+        if wasmPublicExport fns.Flags.[i] then extra <- extra + 1
+        i <- i + 1
+    let link : string array = Array.zeroCreate (17 + extra)
+    link.[0] <- "wasm-ld"
+    link.[1] <- "--no-entry"
+    link.[2] <- "--export=main"
+    link.[3] <- String.concat2 "--export-memory=" (wasmMemory ())
+    link.[4] <- "--export=__heap_base"
+    link.[5] <- "--import-undefined"
+    link.[6] <- "--fatal-warnings"
+    link.[7] <- "--lto-O0"
+    link.[8] <- "--lto-CGO0"
+    link.[9] <- String.concat2 "--thinlto-cache-dir=" (String.concat2 path ".lto")
+    link.[10] <- "-z"
+    link.[11] <- "stack-size=1048576"
+    link.[12] <- bc
+    link.[13] <- "-o"
+    link.[14] <- path
+    // Expose the bounds of module data without making any internal symbols public.
+    link.[15] <- "--export=__global_base"
+    link.[16] <- "--export=__data_end"
+    let mutable j = 0
+    let mutable k = 17
+    let mutable valid = true
+    while j < count && valid do
+        invariant (0 <= j && j <= count)
+        decreases (count - j)
+        if wasmPublicExport fns.Flags.[j] then
+            let off = fns.NameOff.[j]
+            let len = fns.NameLen.[j]
+            if off < 0 || len <= 0 || off > src.Length - len || k >= link.Length then valid <- false
+            else
+                let bytes : int array = Array.zeroCreate len
+                Array.blit src off bytes 0 len
+                link.[k] <- String.concat2 "--export=" (String.fromBytes bytes)
+                k <- k + 1
+        j <- j + 1
+    if not valid || k <> link.Length then
+        Console.ewriteln "clef: invalid WebAssembly export name span"
+        1
+    elif runExec "wasm-ld" link "" "" false <> 0 then
+        Console.ewriteln "clef: wasm-ld failed"
+        1
+    else 0
+
+/// @spec-rule: rule.setting.word-size.agrees-with-platform@0006
+let lowerToWasm (buf: int array) (len: int) (path: string) (prefix: string) (src: int array) (sym: SymStore) (st: int array) : int =
+    require (len >= 0 && len <= buf.Length)
+    ensure (fun rc -> rc = 0 || rc = 1)
+    let ll = String.concat2 prefix ".ll"
+    let bc = String.concat2 prefix ".bc"
+    let count = st.[stSlotIdx StateSlot.FnCnt]
+    if count < 0 || count > sym.Core.Fn.Flags.Length || not (wasmReady ()) then
+        Console.ewriteln "clef: inconsistent wasm32 platform or function table"
+        1
+    elif lowerIndex32Mlir buf len ll prefix true <> 0 then 1
+    else
+        // Keep explicit i64 data. Only addresses and MLIR index values are i32.
+        // No desktop runtime substitutions are valid for a freestanding module.
+        let verify : string array = Array.zeroCreate 8
+        verify.[0] <- "opt"
+        verify.[1] <- String.concat2 "--mtriple=" (wasmTriple ())
+        verify.[2] <- String.concat2 "--data-layout=" (wasmLayout ())
+        verify.[3] <- "--passes=verify"
+        verify.[4] <- "--module-summary"
+        verify.[5] <- ll
+        verify.[6] <- "-o"
+        verify.[7] <- bc
+        let rc = runExec "opt" verify "" "" false
+        let _ = c_unlink ll
+        let mutable result = 1
+        if rc <> 0 then Console.ewriteln "clef: WebAssembly LLVM verification failed"
+        else result <- linkWasmModule bc path src sym count
+        let _ = c_unlink bc
+        result
 
 type HostLinkConfig : struct =
     { TargetCpu: string

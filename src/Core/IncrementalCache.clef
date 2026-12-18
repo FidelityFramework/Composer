@@ -542,15 +542,8 @@ let lexWithFileCache (src: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (c
         pushTok tok st (int TokenKind.Eof) safeSrcLen 0 0 1
 
 let targetKeyCode (target: CompileTarget) (useSmt: bool) (emitIr: bool) : int =
-    let tNum =
-        match target with
-        | CompileTarget.Cpu -> 1
-        | CompileTarget.Jsir -> 2
-        | CompileTarget.Gpu -> 3
-        | CompileTarget.Fpga -> 4
-        | CompileTarget.Npu -> 5
-        | CompileTarget.Mcu -> 6
-        | _ -> 0
+    // Keep zero for invalid targets and preserve the existing one-based cache ABI.
+    let tNum = (targetToCode target) + 1
     tNum ||| (if useSmt then 256 else 0) ||| (if emitIr then 512 else 0)
 
 /// Attempt a Tier-1 warm no-op cache hit (`CUTOFF-SOUNDNESS-D1`).

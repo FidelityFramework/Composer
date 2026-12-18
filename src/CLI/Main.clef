@@ -58,6 +58,7 @@ open Clef.LSP.Protocol
 open Clef.LSP.Handlers
 open Clef.LSP.Server
 open Clef.Interactive.ReplSession
+open Fidelity.Platform.Environments.Browser.Wasm32
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Toml
 
@@ -288,6 +289,19 @@ let runClefxScript (scriptPath: string) (target: CompileTarget) (emitIr: bool) (
         else
             rc
 
+let projectTargetName (path: string) : string =
+    let empty : string array = Array.zeroCreate 0
+    let settings : string array = Array.zeroCreate 2
+    let counts : int array = Array.zeroCreate 2
+    hostReadFidprojCompSettings path empty empty counts settings
+    settings.[0]
+
+let invalidProjectTarget (declared: string) : bool =
+    if declared.Length > 0 && parseTargetName declared = CompileTarget.Invalid then
+        Console.ewriteln (String.concat2 "clef: unknown [compilation] target: " declared)
+        true
+    else false
+
 let cmdRepl (argv: string array) (startIdx: int) : int =
     let strArgs : string array = Array.zeroCreate 2
     let intArgs : int array = Array.zeroCreate 4
@@ -298,7 +312,15 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
     let target = targetFromCode intArgs.[1]
     let emitIr = intArgs.[2] <> 0
     let checkOnly = intArgs.[3] <> 0
-    if hasEval then
+    let declared = projectTargetName scriptPath
+    if invalidProjectTarget declared then 2
+    elif target = CompileTarget.Invalid then
+        Console.ewriteln "clef repl: unknown or missing target"
+        2
+    elif target = CompileTarget.Wasm || declared = "wasm" then
+        Console.ewriteln "clef repl: wasm requires a browser host. Use clef build --target wasm."
+        2
+    elif hasEval then
         let defsBuf : int array = Array.zeroCreate 65536
         let valBuf : int array = Array.zeroCreate 65536
         let tok = tokenSoaCreate 131072
@@ -327,7 +349,7 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
         let lineBuf : int array = Array.zeroCreate 16384
         let lineOut : string array = Array.zeroCreate 1
         let flags : int array = Array.zeroCreate 4
-        flags.[0] <- int target
+        flags.[0] <- targetToCode target
         flags.[1] <- if emitIr then 1 else 0
         flags.[2] <- if checkOnly then 1 else 0
         flags.[3] <- if c_isatty 1 <> 0 then 1 else 0
@@ -349,6 +371,7 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
 // 16. `clef compile`, `clef doctor`, `clef install-shims` & Multi-Call Main
 // =========================================================================
 
+/// @spec-rule: rule.setting.command-line.fills-in@0006, rule.setting.command-line.disagreement-diagnosed@0006, rule.setting.command-line.override-uses-option@0006, rule.setting.command-line.override-is-reported@0006, rule.setting.word-size.agrees-with-platform@0006
 /// @spec-rule: rule.setting.target.on-command-line@0006, rule.severity.error-is-not-accepted@0004, rule.memory.no-dynamic-on-heap-free@0222
 /// @spec-diag: CLEF7020@0201, CLEF7028@0167
 let cmdCompile (argv: string array) (startIdx: int) : int =
@@ -393,16 +416,17 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         if a = "-o" && i + 1 < argv.Length then
             outPath <- argv.[i + 1]
             i <- i + 2
-        elif a = "--target" && i + 1 < argv.Length then
-            let t = parseTargetName argv.[i + 1]
+        elif a = "--target" || strStartsWith a "--target=" then
+            let targetArg = cliTargetValue argv i
+            let t = parseTargetName targetArg
             if t = CompileTarget.Invalid then
-                Console.ewriteln (String.concat2 "clef compile: unknown target: " argv.[i + 1])
+                Console.ewriteln (String.concat2 "clef compile: unknown target: " targetArg)
                 i <- argv.Length
                 target <- CompileTarget.Invalid
             else
                 target <- t
                 cliHasTarget <- true
-                i <- i + 2
+                i <- i + (if a = "--target" then 2 else 1)
         elif a = "--diag-format" && i + 1 < argv.Length then
             if argv.[i + 1] = "json" then jsonDiag <- true
             elif argv.[i + 1] = "text" then jsonDiag <- false
@@ -632,7 +656,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     // Reconcile `.fidproj` `[compilation]` settings (`target`, `warnings_as_errors`, `defines`, `known_defines`) with CLI options (Sets 0006 & 0221)
     let projDefs : string array = Array.create 64 ""
     let projKnown : string array = Array.create 64 ""
-    let projCompCnts : int array = Array.zeroCreate 2
+    let projCompCnts : int array = Array.zeroCreate 3
     let projTW : string array = Array.create 2 ""
     let mutable settingErr = false
     let mutable effWarnAsErr = cliWarnAsErr
@@ -650,19 +674,15 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 if not cliHasTarget then
                     target <- projT
                 elif target <> projT then
-                    let cliTStr =
-                        match target with
-                        | CompileTarget.Jsir -> "jsir"
-                        | CompileTarget.Gpu -> "gpu"
-                        | CompileTarget.Fpga -> "fpga"
-                        | CompileTarget.Npu -> "npu"
-                        | CompileTarget.Mcu -> "mcu"
-                        | _ -> "cpu"
+                    let cliTStr = targetDisplayName target
                     if cliOverride then
                         Console.ewriteln (String.concat2 "note: --override set aside [compilation] target = \"" (String.concat2 projTargetStr (String.concat2 "\", using command-line --target \"" (String.concat2 cliTStr "\""))))
                     else
                         Console.ewriteln (String.concat2 "error[CCS0001] [SettingDisagreement]: command-line --target \"" (String.concat2 cliTStr (String.concat2 "\" disagrees with .fidproj [compilation] target = \"" (String.concat2 projTargetStr "\" (pass --override to use the command-line value)"))))
                         settingErr <- true
+            else
+                Console.ewriteln (String.concat2 "clef compile: unknown [compilation] target: " projTargetStr)
+                settingErr <- true
         if projWarnStr.Length > 0 then
             let projW = projWarnStr = "on"
             if not cliHasWarnAsErr then
@@ -734,10 +754,25 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         if findPathIdx effKnown effKnownCnt "COMPILED" < 0 && effKnownCnt < effKnown.Length then
             effKnown.[effKnownCnt] <- "COMPILED"
             effKnownCnt <- effKnownCnt + 1
+    let linkLibs : string array = Array.zeroCreate 64
+    let linkArchs : string array = Array.zeroCreate 64
+    let linkCounts : int array = Array.zeroCreate 2
+    let fidprojCpu : string array = Array.zeroCreate 1
+    hostReadFidprojLinkAndCpu inPath linkLibs linkArchs linkCounts fidprojCpu
+    if target = CompileTarget.Wasm then
+        if projCompCnts.[2] <> 0 && projCompCnts.[2] <> wasmWidth () then
+            Console.ewriteln (String.concat2 "error[CCS8205] [WordSizeMismatch]: [platform] word_size must be " (String.concat2 (Format.int (wasmWidth ())) " for target wasm"))
+            settingErr <- true
+        if cliCpu.Length > 0 || fidprojCpu.[0].Length > 0 then
+            Console.ewriteln "error[CCS8030] [TargetUnsupported]: --mcpu and [platform] cpu are unsupported for target wasm"
+            settingErr <- true
+        if linkMode <> 0 || soname.Length > 0 || versionScript.Length > 0 || defFile.Length > 0 || exportBarePath.Length > 0 || exportModName.Length > 0 || linkCounts.[0] > 0 || linkCounts.[1] > 0 then
+            Console.ewriteln "error[CCS8030] [TargetUnsupported]: native link options, libraries and archives are unsupported for target wasm"
+            settingErr <- true
     if settingErr then 1
     elif target = CompileTarget.Invalid then 2
     elif inPath.Length = 0 then
-        Console.ewriteln "usage: clef compile <input.clef|input.clefx|project.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--diag-format text|json] [--analysis]"
+        Console.ewriteln "usage: clef compile <input.clef|input.clefx|project.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu|wasm] [--override] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--diag-format text|json] [--analysis]"
         2
     elif emergGate = -1 then
         Console.ewriteln "clef compile: REFUSED --unsafe-emergency-bootstrap-skip-proofs requires explicit human authorization via CLEF_HUMAN_AUTHORIZED_BOOTSTRAP=1 (preliminary Stage-1 ProofKernel recovery only)"
@@ -777,7 +812,8 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 let sp = String.concat2 (String.concat2 pfx "_") (String.concat2 siStr ".shard")
                 shardPaths.[ws - 1] <- sp
                 let extraExpW = (if exportBarePath.Length > 0 then 2 else 0) + (if exportModName.Length > 0 then 2 else 0)
-                let argcW = (if auditProofs then 13 else 12) + extraExpW
+                let extraTarget = (if cliHasTarget then 2 else 0) + (if cliOverride then 1 else 0)
+                let argcW = (if auditProofs then 13 else 12) + extraExpW + extraTarget
                 let wArgs : string array = Array.zeroCreate argcW
                 wArgs.[0] <- selfExe
                 wArgs.[1] <- "compile"
@@ -792,6 +828,13 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 wArgs.[10] <- jcStr
                 wArgs.[11] <- sp
                 let mutable wi = 12
+                if cliHasTarget then
+                    wArgs.[wi] <- "--target"
+                    wArgs.[wi + 1] <- targetDisplayName target
+                    wi <- wi + 2
+                if cliOverride then
+                    wArgs.[wi] <- "--override"
+                    wi <- wi + 1
                 if auditProofs then
                     wArgs.[wi] <- "--audit-proofs"
                     wi <- wi + 1
@@ -812,6 +855,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         let filePaths : string array = Array.zeroCreate 2048
         let fileSpans = fileSpanSoaCreate 2048
         let src = loadSingleOrFidprojWithMap inPath filePaths fileSpans st
+        if target = CompileTarget.Wasm then st.[(stSlotIdx StateSlot.WordSize)] <- wasmWidth ()
         let tLoad = if showTimings then nowMs () else 0
         if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
             if spawnedEarly then
@@ -832,22 +876,22 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         else
             let fileCnt = st.[(stSlotIdx StateSlot.FileCnt)]
             let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
-            let linkLibs : string array = Array.zeroCreate 64
-            let linkArchs : string array = Array.zeroCreate 64
-            let linkCounts : int array = Array.zeroCreate 2
-            let fidprojCpu : string array = Array.zeroCreate 1
-            hostReadFidprojLinkAndCpu inPath linkLibs linkArchs linkCounts fidprojCpu
             let linkLibCnt = if linkCounts.[0] >= 0 && linkCounts.[0] <= linkLibs.Length then linkCounts.[0] else 0
             let linkArchCnt = if linkCounts.[1] >= 0 && linkCounts.[1] <= linkArchs.Length then linkCounts.[1] else 0
             let effCpu =
-                if cliCpu.Length > 0 then cliCpu
+                if target = CompileTarget.Wasm then ""
+                elif cliCpu.Length > 0 then cliCpu
                 elif fidprojCpu.[0].Length > 0 then fidprojCpu.[0]
                 else "x86-64-v3"
             let effEmitIr = emitIr || (not checkOnly && (outPath.Length = 0 || strEndsWith outPath ".mlir"))
             let tKey = targetKeyCode target useSmt effEmitIr
             let useSmtFlag = if useSmt then 1 else 0
-            let cacheDir = resolveCacheDir inPath cacheDirOverride
-            let projKey = computeProjectCacheKey inPath (cacheDirOverride.Length = 0)
+            // Tier 2 proof files lack a target header. Scope both project and
+            // dependency lookups to the same wasm-specific cache directory.
+            let cacheRoot = resolveCacheDir inPath cacheDirOverride
+            let cacheDir = if target = CompileTarget.Wasm then joinNormPath cacheRoot "wasm" else cacheRoot
+            let proofDir = if target = CompileTarget.Wasm then cacheDir else cacheDirOverride
+            let projKey = computeProjectCacheKey inPath (proofDir.Length = 0)
             let cacheBase = joinNormPath cacheDir projKey
             let compilerHash = if noCache then 0 else computeCompilerSelfHash ()
             let mutable linkCpuSalt = 0
@@ -950,7 +994,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         { InPath = inPath
                           CacheDir = cacheDir
                           CacheBase = cacheBase
-                          CacheDirOverride = cacheDirOverride
+                          CacheDirOverride = proofDir
                           CompilerHash = compilerHash
                           UseSmtFlag = useSmtFlag
                           CapMode = 0
@@ -1161,10 +1205,11 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                             else
                                 writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                 0
-                        | CompileTarget.Mcu ->
+                        | CompileTarget.Invalid -> 2
+                        | CompileTarget.Mcu | CompileTarget.Wasm ->
                             emitFile src tok ast ex stk sym strBuf st phgNodes out
                             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
-                                Console.ewriteln "error[CCS8030] [TargetUnsupported]: Alex lowering encountered an unsupported expression or call kind for --target mcu"
+                                Console.ewriteln (String.concat2 "error[CCS8030] [TargetUnsupported]: Alex lowering encountered an unsupported expression or call kind for --target " (targetDisplayName target))
                                 1
                             elif emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                                 if outPath.Length > 0 then
@@ -1173,8 +1218,15 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                     writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                     0
                             else
-                                lowerToArmMcuObj out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_mcu")
-                        | _ ->
+                                let len = st.[(stSlotIdx StateSlot.OutLen)]
+                                if len < 0 || len > out.Length then
+                                    Console.ewriteln "clef compile: invalid Alex output length"
+                                    1
+                                elif target = CompileTarget.Wasm then
+                                    lowerToWasm out len outPath (getTempPrefix "clef_wasm") src sym st
+                                else
+                                    lowerToArmMcuObj out len outPath (getTempPrefix "clef_mcu")
+                        | CompileTarget.Cpu ->
                             if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                                 emitFile src tok ast ex stk sym strBuf st phgNodes out
                                 if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
@@ -1282,61 +1334,58 @@ let cmdInstallShims (argv: string array) (startIdx: int) : int =
             Console.writeln (String.concat2 "installed shim: " (String.concat2 linkPath (String.concat2 " -> " selfPath)))
             0
 
-let buildSingleProject (projPath: string) (targetName: string) (mcpu: string) (noCache: bool) (cacheDir: string) (outPathOut: string array) : int =
+let buildSingleProject (projPath: string) (requested: string) (overrideTarget: bool) (mcpu: string) (noCache: bool) (cacheDir: string) (outPathOut: string array) : int =
     require (outPathOut.Length >= 1)
     let meta : string array = Array.zeroCreate 3
     let _ = hostReadPackageMeta projPath meta
     let pkgName = meta.[0]
     let outKind = meta.[2]
+    let declared = projectTargetName projPath
+    let targetName = if requested.Length > 0 then requested elif declared.Length > 0 then declared else "cpu"
     let projDir = hostDirOfFile projPath
     let buildDir = if projDir = "." then "build" else joinNormPath projDir "build"
-    if outKind = "library" && targetName = "cpu" then
-        outPathOut.[0] <- ""
-        let extra = (if noCache then 1 else 0) + (if cacheDir.Length > 0 then 2 else 0)
-        let cArgs : string array = Array.zeroCreate (2 + extra)
-        let mutable k = 0
-        cArgs.[k] <- projPath; k <- k + 1
+    let library = outKind = "library" && targetName = "cpu"
+    let ext =
+        if targetName = "jsir" then ".mjs"
+        elif targetName = "gpu" || targetName = "fpga" || targetName = "npu" then ".mlir"
+        elif targetName = "mcu" then ".o"
+        elif targetName = "wasm" then ".wasm"
+        elif isWindowsHost () then ".exe"
+        else ""
+    let outFile = if library then "" else joinNormPath buildDir (String.concat2 pkgName ext)
+    outPathOut.[0] <- outFile
+    let extra = (if mcpu.Length > 0 then 2 else 0) + (if noCache then 1 else 0) + (if cacheDir.Length > 0 then 2 else 0)
+    let opts = (if requested.Length > 0 then 2 else 0) + (if overrideTarget then 1 else 0)
+    let cArgs : string array = Array.zeroCreate ((if library then 2 else 3) + extra + opts)
+    let mutable k = 0
+    cArgs.[k] <- projPath; k <- k + 1
+    if library then
         cArgs.[k] <- "--check-only"; k <- k + 1
-        if noCache then cArgs.[k] <- "--no-cache"; k <- k + 1
-        if cacheDir.Length > 0 then
-            cArgs.[k] <- "--cache-dir"; k <- k + 1
-            cArgs.[k] <- cacheDir; k <- k + 1
-        let rc = cmdCompile cArgs 0
-        if rc = 0 then
-            Console.writeln (String.concat2 "built library: " pkgName)
-        rc
     else
         ensureDirRecursive buildDir
-        let ext =
-            if targetName = "jsir" then ".mjs"
-            elif targetName = "gpu" || targetName = "fpga" || targetName = "npu" then ".mlir"
-            elif targetName = "mcu" then ".o"
-            elif isWindowsHost () then ".exe"
-            else ""
-        let outFile = joinNormPath buildDir (String.concat2 pkgName ext)
-        outPathOut.[0] <- outFile
-        let extra = (if mcpu.Length > 0 then 2 else 0) + (if noCache then 1 else 0) + (if cacheDir.Length > 0 then 2 else 0)
-        let cArgs : string array = Array.zeroCreate (5 + extra)
-        let mutable k = 0
-        cArgs.[k] <- projPath; k <- k + 1
         cArgs.[k] <- "-o"; k <- k + 1
         cArgs.[k] <- outFile; k <- k + 1
+    if requested.Length > 0 then
         cArgs.[k] <- "--target"; k <- k + 1
-        cArgs.[k] <- targetName; k <- k + 1
-        if mcpu.Length > 0 then
-            cArgs.[k] <- "--mcpu"; k <- k + 1
-            cArgs.[k] <- mcpu; k <- k + 1
-        if noCache then cArgs.[k] <- "--no-cache"; k <- k + 1
-        if cacheDir.Length > 0 then
-            cArgs.[k] <- "--cache-dir"; k <- k + 1
-            cArgs.[k] <- cacheDir; k <- k + 1
-        let rc = cmdCompile cArgs 0
-        if rc = 0 then
-            Console.writeln (String.concat2 "built: " outFile)
-        rc
+        cArgs.[k] <- requested; k <- k + 1
+    if overrideTarget then cArgs.[k] <- "--override"; k <- k + 1
+    if mcpu.Length > 0 then
+        cArgs.[k] <- "--mcpu"; k <- k + 1
+        cArgs.[k] <- mcpu; k <- k + 1
+    if noCache then cArgs.[k] <- "--no-cache"; k <- k + 1
+    if cacheDir.Length > 0 then
+        cArgs.[k] <- "--cache-dir"; k <- k + 1
+        cArgs.[k] <- cacheDir; k <- k + 1
+    let rc = cmdCompile cArgs 0
+    if rc = 0 then
+        if library then Console.writeln (String.concat2 "built library: " pkgName)
+        else Console.writeln (String.concat2 "built: " outFile)
+    rc
 
-let checkSingleProject (projPath: string) (showAnalysis: bool) (noCache: bool) (cacheDir: string) (diagFmt: string) : int =
+let checkSingleProject (projPath: string) (requested: string) (overrideTarget: bool) (showAnalysis: bool) (noCache: bool) (cacheDir: string) (diagFmt: string) : int =
     let extra =
+        (if requested.Length > 0 then 2 else 0) +
+        (if overrideTarget then 1 else 0) +
         (if showAnalysis then 1 else 0) +
         (if noCache then 1 else 0) +
         (if cacheDir.Length > 0 then 2 else 0) +
@@ -1345,6 +1394,10 @@ let checkSingleProject (projPath: string) (showAnalysis: bool) (noCache: bool) (
     let mutable k = 0
     cArgs.[k] <- projPath; k <- k + 1
     cArgs.[k] <- "--check-only"; k <- k + 1
+    if requested.Length > 0 then
+        cArgs.[k] <- "--target"; k <- k + 1
+        cArgs.[k] <- requested; k <- k + 1
+    if overrideTarget then cArgs.[k] <- "--override"; k <- k + 1
     if showAnalysis then cArgs.[k] <- "--analysis"; k <- k + 1
     if noCache then cArgs.[k] <- "--no-cache"; k <- k + 1
     if cacheDir.Length > 0 then
@@ -1357,7 +1410,8 @@ let checkSingleProject (projPath: string) (showAnalysis: bool) (noCache: bool) (
 
 let cmdBuild (argv: string array) (startIdx: int) : int =
     let mutable rawPath = ""
-    let mutable targetName = "cpu"
+    let mutable targetName = ""
+    let mutable overrideTarget = false
     let mutable mcpu = ""
     let mutable badArg = false
     let mutable noCache = false
@@ -1366,9 +1420,21 @@ let cmdBuild (argv: string array) (startIdx: int) : int =
     let mutable i = startIdx
     while i < argv.Length do
         let a = argv.[i]
-        if a = "--target" && i + 1 < argv.Length then
-            targetName <- argv.[i + 1]
-            i <- i + 2
+        if a = "--target" || strStartsWith a "--target=" then
+            targetName <- cliTargetValue argv i
+            if parseTargetName targetName = CompileTarget.Invalid then
+                Console.ewriteln (String.concat2 "clef: unknown target: " targetName)
+                badArg <- true
+                i <- argv.Length
+            else
+                i <- i + (if a = "--target" then 2 else 1)
+        elif a = "--override" then
+            overrideTarget <- true
+            i <- i + 1
+        elif a = "--shared" || a = "--static" || a = "--soname" || a = "--version-script" || a = "--def-file" || a = "--export-bare" || a = "--export-module" then
+            Console.ewriteln (String.concat2 "clef: native link option requires clef compile: " a)
+            badArg <- true
+            i <- argv.Length
         elif a = "--mcpu" then
             if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
                 mcpu <- argv.[i + 1]
@@ -1402,9 +1468,6 @@ let cmdBuild (argv: string array) (startIdx: int) : int =
         else
             i <- i + 1
     if badArg then 2
-    elif parseTargetName targetName = CompileTarget.Invalid then
-        Console.ewriteln (String.concat2 "clef build: unknown target: " targetName)
-        2
     else
         let target = wsResolveCliTarget rawPath
         if target.Length = 0 then
@@ -1429,7 +1492,7 @@ let cmdBuild (argv: string array) (startIdx: int) : int =
                 let mutable failCnt = 0
                 let mutable mi = 0
                 while mi < mCounts.[0] do
-                    let rc = buildSingleProject members.[mi] targetName mcpu noCache effCache outHolder
+                    let rc = buildSingleProject members.[mi] targetName overrideTarget mcpu noCache effCache outHolder
                     if rc = 0 then okCnt <- okCnt + 1
                     else failCnt <- failCnt + 1
                     mi <- mi + 1
@@ -1437,10 +1500,13 @@ let cmdBuild (argv: string array) (startIdx: int) : int =
                 if failCnt = 0 then 0 else 1
         else
             let outHolder : string array = Array.zeroCreate 1
-            buildSingleProject target targetName mcpu noCache cacheDirOverride outHolder
+            buildSingleProject target targetName overrideTarget mcpu noCache cacheDirOverride outHolder
 
 let cmdCheck (argv: string array) (startIdx: int) : int =
     let mutable rawPath = ""
+    let mutable targetName = ""
+    let mutable overrideTarget = false
+    let mutable badArg = false
     let mutable showAnalysis = false
     let mutable noCache = false
     let mutable cacheDirOverride = ""
@@ -1449,7 +1515,22 @@ let cmdCheck (argv: string array) (startIdx: int) : int =
     let mutable i = startIdx
     while i < argv.Length do
         let a = argv.[i]
-        if a = "--analysis" then
+        if a = "--target" || strStartsWith a "--target=" then
+            targetName <- cliTargetValue argv i
+            if parseTargetName targetName = CompileTarget.Invalid then
+                Console.ewriteln (String.concat2 "clef: unknown target: " targetName)
+                badArg <- true
+                i <- argv.Length
+            else
+                i <- i + (if a = "--target" then 2 else 1)
+        elif a = "--override" then
+            overrideTarget <- true
+            i <- i + 1
+        elif a = "--mcpu" || strStartsWith a "--mcpu=" || a = "--shared" || a = "--static" || a = "--soname" || a = "--version-script" || a = "--def-file" || a = "--export-bare" || a = "--export-module" then
+            Console.ewriteln (String.concat2 "clef: native link option requires clef compile: " a)
+            badArg <- true
+            i <- argv.Length
+        elif a = "--analysis" then
             showAnalysis <- true
             i <- i + 1
         elif a = "--no-cache" then
@@ -1470,7 +1551,8 @@ let cmdCheck (argv: string array) (startIdx: int) : int =
         else
             i <- i + 1
     let target = wsResolveCliTarget rawPath
-    if target.Length = 0 then
+    if badArg then 2
+    elif target.Length = 0 then
         Console.ewriteln "clef check: no .fidproj or clef.workspace.toml found"
         1
     elif lockedMode && wsVerifyLock target (Array.zeroCreate 64) <> 0 then
@@ -1491,14 +1573,14 @@ let cmdCheck (argv: string array) (startIdx: int) : int =
             let mutable failCnt = 0
             let mutable mi = 0
             while mi < mCounts.[0] do
-                let rc = checkSingleProject members.[mi] showAnalysis noCache effCache diagFmt
+                let rc = checkSingleProject members.[mi] targetName overrideTarget showAnalysis noCache effCache diagFmt
                 if rc = 0 then okCnt <- okCnt + 1
                 else failCnt <- failCnt + 1
                 mi <- mi + 1
             Console.writeln (String.concat2 "workspace check: " (String.concat2 (Format.int okCnt) (String.concat2 "/" (String.concat2 (Format.int mCounts.[0]) " passed"))))
             if failCnt = 0 then 0 else 1
     else
-        checkSingleProject target showAnalysis noCache cacheDirOverride diagFmt
+        checkSingleProject target targetName overrideTarget showAnalysis noCache cacheDirOverride diagFmt
 
 let cmdRun (argv: string array) (startIdx: int) : int =
     let mutable rawPath = ""
@@ -1514,6 +1596,13 @@ let cmdRun (argv: string array) (startIdx: int) : int =
         if a = "--" then
             passThroughIdx <- i + 1
             i <- argv.Length
+        elif a = "--target" || strStartsWith a "--target=" then
+            if parseTargetName (cliTargetValue argv i) <> CompileTarget.Cpu then
+                Console.ewriteln "clef: local execution requires target cpu. Use clef build --target wasm for a browser module."
+                badArg <- true
+                i <- argv.Length
+            else
+                i <- i + (if a = "--target" then 2 else 1)
         elif a = "--mcpu" then
             if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
                 mcpu <- argv.[i + 1]
@@ -1578,7 +1667,7 @@ let cmdRun (argv: string array) (startIdx: int) : int =
             1
         else
             let outHolder : string array = Array.zeroCreate 1
-            let brc = buildSingleProject projToRun "cpu" mcpu noCache effCache outHolder
+            let brc = buildSingleProject projToRun "cpu" false mcpu noCache effCache outHolder
             if brc <> 0 then brc
             elif outHolder.[0].Length = 0 then
                 Console.ewriteln "clef run: target package is a library (cannot execute)"
@@ -1644,9 +1733,14 @@ let cmdTestDoc (rawPath: string) : int =
     let target =
         if strEndsWith effInput ".clef" && hostFileExists effInput then effInput
         else wsResolveCliTarget effInput
-    if target.Length = 0 then
+    let declared = projectTargetName target
+    if invalidProjectTarget declared then 2
+    elif target.Length = 0 then
         Console.ewriteln "clef test --doc: no .clef or .fidproj target found"
         1
+    elif declared = "wasm" then
+        Console.ewriteln "clef test --doc: wasm requires a browser host"
+        2
     else
         let st : int array = Array.zeroCreate 64
         let filePaths : string array = Array.zeroCreate 2048
@@ -1780,6 +1874,7 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
     let mutable htmlOut = ""
     let mutable diffOld = ""
     let mutable diffNew = ""
+    let mutable unsupportedTarget = false
     let mutable showPending = false
     let mutable denyWarnings = false
     let mutable i = startIdx
@@ -1798,6 +1893,9 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
             diffOld <- argv.[i + 1]
             diffNew <- argv.[i + 2]
             i <- i + 3
+        elif a = "--target" || strStartsWith a "--target=" then
+            unsupportedTarget <- true
+            i <- argv.Length
         elif a = "--show-pending" then
             showPending <- true
             i <- i + 1
@@ -1809,7 +1907,10 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
             i <- i + 1
         else
             i <- i + 1
-    if diffOld.Length > 0 && diffNew.Length > 0 then
+    if unsupportedTarget then
+        Console.ewriteln "clef doc: --target is unsupported. Use clef check for target-specific validation."
+        2
+    elif diffOld.Length > 0 && diffNew.Length > 0 then
         let st1 : int array = Array.zeroCreate 64
         let st2 : int array = Array.zeroCreate 64
         let b1 = readFileBytes diffOld st1
@@ -1828,7 +1929,9 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
         let target =
             if strEndsWith effInput ".clef" && hostFileExists effInput then effInput
             else wsResolveCliTarget effInput
-        if target.Length = 0 then
+        let declared = projectTargetName target
+        if invalidProjectTarget declared then 2
+        elif target.Length = 0 then
             Console.ewriteln "clef doc: no .clef or .fidproj target found"
             1
         else
@@ -1843,6 +1946,7 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
             let filePaths : string array = Array.zeroCreate 2048
             let fileSpans = fileSpanSoaCreate 2048
             let src = loadSingleOrFidprojWithMap target filePaths fileSpans st
+            if declared = "wasm" then st.[(stSlotIdx StateSlot.WordSize)] <- wasmWidth ()
             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                 Console.ewriteln (String.concat2 "clef doc: failed to read " target)
                 1
@@ -1932,6 +2036,13 @@ let cmdTest (argv: string array) (startIdx: int) : int =
         elif a = "--doc" then
             docMode <- true
             i <- i + 1
+        elif a = "--target" || strStartsWith a "--target=" then
+            if parseTargetName (cliTargetValue argv i) <> CompileTarget.Cpu then
+                Console.ewriteln "clef: local execution requires target cpu. Use clef build --target wasm for a browser module."
+                badArg <- true
+                i <- argv.Length
+            else
+                i <- i + (if a = "--target" then 2 else 1)
         elif a = "--mcpu" then
             if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
                 mcpu <- argv.[i + 1]
@@ -2003,7 +2114,7 @@ let cmdTest (argv: string array) (startIdx: int) : int =
                     let tp = testProjs.[ti]
                     let _ = hostReadPackageMeta tp meta
                     let tName = meta.[0]
-                    let brc = buildSingleProject tp "cpu" mcpu noCache effCache outHolder
+                    let brc = buildSingleProject tp "cpu" false mcpu noCache effCache outHolder
                     if brc <> 0 || outHolder.[0].Length = 0 then
                         Console.ewriteln (String.concat2 "[FAIL] " (String.concat2 tName " (build failed)"))
                         failed <- failed + 1
@@ -2028,8 +2139,8 @@ let printHelp () : unit =
     Console.writeln "  clef --version | --help"
     Console.writeln "  clef new [--lib|--bin] <name>"
     Console.writeln "  clef init [--lib|--bin] [--name <name>]"
-    Console.writeln "  clef build [path] [--target cpu|jsir|gpu|fpga|npu|mcu] [--no-cache] [--cache-dir <dir>] [--locked]"
-    Console.writeln "  clef check [path] [--analysis] [--no-cache] [--cache-dir <dir>] [--locked] [--diag-format text|json]"
+    Console.writeln "  clef build [path] [--target cpu|jsir|gpu|fpga|npu|mcu|wasm] [--override] [--no-cache] [--cache-dir <dir>] [--locked]"
+    Console.writeln "  clef check [path] [--target <t>] [--override] [--analysis] [--no-cache] [--cache-dir <dir>] [--locked] [--diag-format text|json]"
     Console.writeln "  clef run [path] [--no-cache] [--cache-dir <dir>] [--locked] [-- <args...>]"
     Console.writeln "  clef test [path] [--doc] [--no-cache] [--cache-dir <dir>] [--locked]"
     Console.writeln "  clef doc [path] [--emit-json <out.json>] [--llms <out.md>] [--html <out.html>] [--diff <v1.json> <v2.json>] [--show-pending] [--deny-warnings]"
@@ -2039,7 +2150,7 @@ let printHelp () : unit =
     Console.writeln "  clef add <pkg>[@<verReq>] [--registry <url>] [--project <path.fidproj>]"
     Console.writeln "  clef restore [path] [--frozen]"
     Console.writeln "  clef cache clean [path]"
-    Console.writeln "  clef compile <input.clef|.clefx|.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--diag-format text|json] [--analysis] [--color auto|always|never]"
+    Console.writeln "  clef compile <input.clef|.clefx|.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu|wasm] [--override] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--diag-format text|json] [--analysis] [--color auto|always|never]"
     Console.writeln "  clef repl | x | clefx [--eval \"<expr>\"] [<script.clefx>] [--target <t>] [--emit-ir] [--check-only]"
     Console.writeln "  clef farscape <overlay.farscape.toml> [-o <out.clef>]"
     Console.writeln "  clef phg <input.clef> -o <out.fphg>"
@@ -2120,7 +2231,7 @@ let main (argv: string array) : int =
         elif sub = "install-shims" then
             cmdInstallShims argv 1
         elif strEndsWith sub ".clefx" then
-            runClefxScript sub CompileTarget.Cpu false false
+            cmdRepl argv 0
         else
             Console.ewriteln (String.concat2 "clef: unknown command: " sub)
             2

@@ -1,0 +1,13 @@
+module WasmCounter
+
+[<FidelityExtern("env", "observe", Ret = Sint32)>]
+val observe ([<Abi(Sint32)>] value: int) : int
+
+// The second input would be zero if the i64 multiply were lowered as i32.
+[<EntryPoint>]
+let main (args: string array) : int =
+    let data : int array = Array.zeroCreate 3
+    data.[0] <- observe 6
+    data.[1] <- (data.[0] * 4294967296) >>> 32
+    data.[2] <- data.[1] + 7
+    observe data.[2]

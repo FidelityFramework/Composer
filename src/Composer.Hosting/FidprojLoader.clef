@@ -1053,12 +1053,14 @@ module FidprojHost =
 
     /// Read root `.fidproj` `[compilation]` settings: `target` (machine class only), `warnings_as_errors`, `defines`, and `known_defines` (Sets 0006 & 0221).
     /// `outCounts.[0]` = defines count, `outCounts.[1]` = known_defines count;
-    /// `outTargetAndWarn.[0]` = target ("cpu"|"jsir"|"gpu"|"fpga"|"npu"|"mcu" or ""), `outTargetAndWarn.[1]` = "on"|"off"|"".
+    /// Optional `outCounts.[2]` = declared platform word size (0 absent, -1 malformed).
+    /// `outTargetAndWarn.[0]` = raw machine target for validation by the compiler, `outTargetAndWarn.[1]` = "on"|"off"|"".
     /// @spec-rule: rule.setting.command-line.fills-in@0006, rule.setting.defines.on-command-line@0221
     let hostReadFidprojCompSettings (fidprojPath: string) (outDefines: string array) (outKnown: string array) (outCounts: int array) (outTargetAndWarn: string array) : unit =
         require (outCounts.Length >= 2 && outTargetAndWarn.Length >= 2)
         outCounts.[0] <- 0
         outCounts.[1] <- 0
+        if outCounts.Length > 2 then outCounts.[2] <- 0
         outTargetAndWarn.[0] <- ""
         outTargetAndWarn.[1] <- ""
         if strEndsWith fidprojPath ".fidproj" then
@@ -1068,10 +1070,16 @@ module FidprojHost =
             if hostTryParseTomlFile fidprojPath tNodes tPool tMeta true = HOST_PARSE_OK then
                 let rootId = tMeta.[4]
                 let tNode = tomlTryGetPath tNodes tPool rootId "compilation.target"
-                if tNode >= 0 && tomlKind tNodes tNode = TOML_STRING then
-                    let tv = hostTrimStr (tomlAsString tNodes tPool tNode)
-                    if tv = "cpu" || tv = "jsir" || tv = "gpu" || tv = "fpga" || tv = "npu" || tv = "mcu" then
-                        outTargetAndWarn.[0] <- tv
+                if tNode >= 0 then
+                    let tv = if tomlKind tNodes tNode = TOML_STRING then hostTrimStr (tomlAsString tNodes tPool tNode) else ""
+                    // Legacy output kinds belong to package metadata, never to machine selection.
+                    if tv <> "library" && tv <> "executable" then
+                        outTargetAndWarn.[0] <- if tv.Length = 0 then "invalid" else tv
+                if outCounts.Length > 2 then
+                    let wsNode = tomlTryGetPath tNodes tPool rootId "platform.word_size"
+                    if wsNode >= 0 then
+                        let ws = tomlAsInt tNodes wsNode
+                        outCounts.[2] <- if ws > 0 then ws else -1
                 let wNode = tomlTryGetPath tNodes tPool rootId "compilation.warnings_as_errors"
                 if wNode >= 0 then
                     if tomlKind tNodes wNode = TOML_BOOL then
