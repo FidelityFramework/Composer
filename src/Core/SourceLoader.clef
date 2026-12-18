@@ -207,6 +207,139 @@ let maybePrependSoaStdlib (buf: int array) (filePaths: string array) (fileSpans:
         outBuf
     else buf
 
+let needsWave4APrelude (buf: int array) (curLen: int) : bool =
+    if bufContainsAsciiLit buf curLen "module Clef.Core.Wave4APrelude"
+       || bufContainsAsciiLit buf curLen "module Fidelity.PHG."
+       || bufContainsAsciiLit buf curLen "module Clef.Arena."
+       || bufContainsAsciiLit buf curLen "module Clef.Compiler.Service."
+       || bufContainsAsciiLit buf curLen "module Alex."
+       || bufContainsAsciiLit buf curLen "module Composer."
+       || bufContainsAsciiLit buf curLen "module Seq : ceSeq" then false
+    else
+        bufContainsAsciiLit buf curLen "lazy "
+        || bufContainsAsciiLit buf curLen "lazy("
+        || bufContainsAsciiLit buf curLen "Lazy."
+        || bufContainsAsciiLit buf curLen "Lazy<"
+        || bufContainsAsciiLit buf curLen "seq {"
+        || bufContainsAsciiLit buf curLen "seq{"
+        || bufContainsAsciiLit buf curLen "Seq."
+        || bufContainsAsciiLit buf curLen "Seq<"
+        || bufContainsAsciiLit buf curLen "seq<"
+        || bufContainsAsciiLit buf curLen "Map."
+        || bufContainsAsciiLit buf curLen "Map<"
+        || bufContainsAsciiLit buf curLen "Set."
+        || bufContainsAsciiLit buf curLen "Set<"
+        || bufContainsAsciiLit buf curLen "List.head"
+        || bufContainsAsciiLit buf curLen "List.tail"
+        || bufContainsAsciiLit buf curLen "List.last"
+        || bufContainsAsciiLit buf curLen "List.cons"
+        || bufContainsAsciiLit buf curLen "List.tryHead"
+        || bufContainsAsciiLit buf curLen "List.tryTail"
+        || bufContainsAsciiLit buf curLen "List.tryLast"
+        || bufContainsAsciiLit buf curLen "List.tryItem"
+        || bufContainsAsciiLit buf curLen "List.tryPick"
+        || bufContainsAsciiLit buf curLen "List.tryFind"
+        || bufContainsAsciiLit buf curLen "List.isEmpty"
+        || bufContainsAsciiLit buf curLen "List.map"
+        || bufContainsAsciiLit buf curLen "List.filter"
+        || bufContainsAsciiLit buf curLen "List.fold"
+        || bufContainsAsciiLit buf curLen "List.rev"
+        || bufContainsAsciiLit buf curLen "List.append"
+        || bufContainsAsciiLit buf curLen "List.concat"
+        || bufContainsAsciiLit buf curLen "List.collect"
+        || bufContainsAsciiLit buf curLen "List.exists"
+        || bufContainsAsciiLit buf curLen "List.forall"
+        || bufContainsAsciiLit buf curLen "List.contains"
+        || bufContainsAsciiLit buf curLen "List.reduce"
+        || bufContainsAsciiLit buf curLen "List.min"
+        || bufContainsAsciiLit buf curLen "List.max"
+        || bufContainsAsciiLit buf curLen "List.sum"
+        || bufContainsAsciiLit buf curLen "List.average"
+        || bufContainsAsciiLit buf curLen "List.sort"
+        || bufContainsAsciiLit buf curLen "List.zip"
+        || bufContainsAsciiLit buf curLen "List.iter"
+        || bufContainsAsciiLit buf curLen "List.ofArray"
+        || bufContainsAsciiLit buf curLen "List.toArray"
+        || bufContainsAsciiLit buf curLen "List.empty"
+        || bufContainsAsciiLit buf curLen "List.singleton"
+        || bufContainsAsciiLit buf curLen "Array.head"
+        || bufContainsAsciiLit buf curLen "Array.tail"
+        || bufContainsAsciiLit buf curLen "Array.last"
+        || bufContainsAsciiLit buf curLen "Array.tryHead"
+        || bufContainsAsciiLit buf curLen "Array.tryLast"
+        || bufContainsAsciiLit buf curLen "Array.tryItem"
+        || bufContainsAsciiLit buf curLen "Array.tryFind"
+        || bufContainsAsciiLit buf curLen "Array.isEmpty"
+        || bufContainsAsciiLit buf curLen "Array.mapi"
+        || bufContainsAsciiLit buf curLen "Array.map2"
+        || bufContainsAsciiLit buf curLen "Array.zip"
+        || bufContainsAsciiLit buf curLen "Array.rev"
+        || bufContainsAsciiLit buf curLen "Array.append"
+        || bufContainsAsciiLit buf curLen "Array.concat"
+        || bufContainsAsciiLit buf curLen "Array.collect"
+        || bufContainsAsciiLit buf curLen "Array.exists"
+        || bufContainsAsciiLit buf curLen "Array.forall"
+        || bufContainsAsciiLit buf curLen "Array.contains"
+        || bufContainsAsciiLit buf curLen "Array.reduce"
+        || bufContainsAsciiLit buf curLen "Array.min"
+        || bufContainsAsciiLit buf curLen "Array.max"
+        || bufContainsAsciiLit buf curLen "Array.fold"
+        || bufContainsAsciiLit buf curLen "Array.iter"
+        || bufContainsAsciiLit buf curLen "Array.sortInPlace"
+        || bufContainsAsciiLit buf curLen "Array.sortByInPlace"
+        || bufContainsAsciiLit buf curLen "Array.ofList"
+        || bufContainsAsciiLit buf curLen "Array.toList"
+        || bufContainsAsciiLit buf curLen "Array.ofSeq"
+        || bufContainsAsciiLit buf curLen "Array.toSeq"
+        || bufContainsAsciiLit buf curLen "View.isEmpty"
+        || bufContainsAsciiLit buf curLen "View.head"
+        || bufContainsAsciiLit buf curLen "View.tryHead"
+        || bufContainsAsciiLit buf curLen "View.copyTo"
+        || bufContainsAsciiLit buf curLen "View.toArray"
+        || bufContainsAsciiLit buf curLen "View.iter"
+        || bufContainsAsciiLit buf curLen "View.fold"
+        || bufContainsAsciiLit buf curLen "View.exists"
+        || bufContainsAsciiLit buf curLen "View.forall"
+
+let maybePrependWave4APrelude (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
+    let curLen = st.[(stSlotIdx StateSlot.SrcLen)]
+    let curFiles = st.[(stSlotIdx StateSlot.FileCnt)]
+    if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || curLen <= 0 || curLen > buf.Length then buf
+    elif needsWave4APrelude buf curLen then
+        let coreDir = hostResolveClefCoreDir ()
+        let diskPath = if coreDir.Length > 0 then hostJoinPathPreserve coreDir "Wave4APrelude.clef" else ""
+        if diskPath.Length > 0 && hostFileExists diskPath then
+            let dSt : int array = Array.zeroCreate 64
+            let loaded = readFileBytes diskPath dSt
+            let preLen = dSt.[(stSlotIdx StateSlot.SrcLen)]
+            if dSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && preLen > 0 && preLen <= loaded.Length then
+                stripBomAndShebang loaded preLen
+                let outBuf : int array = Array.zeroCreate (preLen + curLen + 4)
+                Array.blit loaded 0 outBuf 0 preLen
+                outBuf.[preLen] <- 10
+                let shift = preLen + 1
+                Array.blit buf 0 outBuf shift curLen
+                let fc = if curFiles > 0 && curFiles < filePaths.Length then curFiles else 0
+                let mutable fi = fc - 1
+                while fi >= 0 do
+                    invariant (-1 <= fi && fi < fc)
+                    decreases (fi + 1)
+                    if fi + 1 < filePaths.Length && fi + 1 < fileSpans.Start.Length then
+                        filePaths.[fi + 1] <- filePaths.[fi]
+                        fileSpans.Start.[fi + 1] <- sourceOffset (fileSpans.Start.[fi].Pos + shift)
+                        fileSpans.End.[fi + 1] <- sourceOffset (fileSpans.End.[fi].Pos + shift)
+                    fi <- fi - 1
+                if filePaths.Length > 0 && fileSpans.Start.Length > 0 then
+                    filePaths.[0] <- diskPath
+                    fileSpans.Start.[0] <- { Pos = 0 }
+                    fileSpans.End.[0] <- sourceOffset preLen
+                st.[(stSlotIdx StateSlot.SrcLen)] <- shift + curLen
+                st.[(stSlotIdx StateSlot.FileCnt)] <- if fc > 0 then fc + 1 else 1
+                outBuf
+            else buf
+        else buf
+    else buf
+
 /// @spec-rule: rule.module.strict-file-order@0160, rule.comment.shebang@0018
 let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
     if not (strEndsWith inPath ".fidproj") then
@@ -218,7 +351,8 @@ let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileS
                 filePaths.[0] <- inPath
                 fileSpans.Start.[0] <- { Pos = 0 }
                 fileSpans.End.[0] <- sourceOffset st.[(stSlotIdx StateSlot.SrcLen)]
-        maybePrependSoaStdlib buf filePaths fileSpans st
+        let buf1 = maybePrependSoaStdlib buf filePaths fileSpans st
+        maybePrependWave4APrelude buf1 filePaths fileSpans st
     else
         let visPaths : string array = Array.zeroCreate 256
         let visState : int array = Array.zeroCreate 256
@@ -281,7 +415,8 @@ let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileS
                 else
                     st.[(stSlotIdx StateSlot.SrcLen)] <- cLen
                     st.[(stSlotIdx StateSlot.FileCnt)] <- fileCount
-                    maybePrependSoaStdlib combined filePaths fileSpans st
+                    let buf1 = maybePrependSoaStdlib combined filePaths fileSpans st
+                    maybePrependWave4APrelude buf1 filePaths fileSpans st
 
 let loadSingleOrFidproj (inPath: string) (st: int array) : int array =
     let fPaths : string array = Array.zeroCreate 1

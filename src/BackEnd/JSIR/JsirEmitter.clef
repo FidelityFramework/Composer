@@ -1565,7 +1565,9 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitJsirAssign mRef vId st out
         | NodeKind.AssignVar ->
             let ti = ast.F1.[o].Idx
-            let vRef = emitJsirIdentRefSlice src (tokStart tok ti) (tokLen tok ti) st out
+            let vRef =
+                if ti <= -2 then emitJsirAnfIdentRef (-2 - ti) st out
+                else emitJsirIdentRefSlice src (tokStart tok ti) (tokLen tok ti) st out
             let vId = emitJsirExpr ast.F2.[o].Idx src tok ast ex sym strBuf st out
             emitJsirAssign vRef vId st out
         | NodeKind.AssignIdx ->
@@ -1906,6 +1908,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 let pnt = ast.F1.[pn].Idx
                 pIds.[i] <-
                     if pnt >= 0 then emitJsirIdentRefSlice src (tokStart tok pnt) (tokLen tok pnt) st out
+                    elif pnt <= -2 then emitJsirAnfIdentRef (-2 - pnt) st out
                     else emitJsirFreshWildRef st out
                 i <- i + 1
             emitJsirExprsEnd pIds pCnt st out
