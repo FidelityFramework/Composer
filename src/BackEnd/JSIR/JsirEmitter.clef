@@ -2202,6 +2202,26 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             | CallKind.ViewOfArray | CallKind.ViewAsRo ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
                 emitJsirCall1 "__clef_view_of" a0 st out
+            | CallKind.AtomicLoad ->
+                let a0N = if argCnt >= 1 then ex.[argStart] else -1
+                let tgtN = if a0N >= 0 && (int ast.Kind.[a0N]) = (int NodeKind.Unary) && ast.F1.[a0N].Idx = (int TokenKind.Amp) then ast.F2.[a0N].Idx else a0N
+                if tgtN >= 0 then emitJsirExpr tgtN src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
+            | CallKind.AtomicStore ->
+                let a0N = if argCnt >= 1 then ex.[argStart] else -1
+                let tgtN = if a0N >= 0 && (int ast.Kind.[a0N]) = (int NodeKind.Unary) && ast.F1.[a0N].Idx = (int TokenKind.Amp) then ast.F2.[a0N].Idx else a0N
+                let vId = if argCnt >= 2 then emitJsirExpr ex.[argStart + 1] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
+                if tgtN >= 0 && (int ast.Kind.[tgtN]) = (int NodeKind.Field) then
+                    let objId = emitJsirExpr ast.F1.[tgtN].Idx src tok ast ex sym strBuf st out
+                    let fTok = ast.F2.[tgtN].Idx
+                    let mRef = emitJsirMemberRefSlice objId src (tokStart tok fTok) (tokLen tok fTok) st out
+                    emitJsirAssign mRef vId st out
+                elif tgtN >= 0 && (int ast.Kind.[tgtN]) = (int NodeKind.Var) && ast.F1.[tgtN].Idx >= 0 then
+                    let ti = ast.F1.[tgtN].Idx
+                    let vRef = emitJsirIdentRefSlice src (tokStart tok ti) (tokLen tok ti) st out
+                    emitJsirAssign vRef vId st out
+                else emitJsirNumLit 0 st out
+            | CallKind.AtomicFence ->
+                emitJsirNumLit 0 st out
             | CallKind.ViewSlice ->
                 let loId = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
                 let hiId = if argCnt >= 2 then emitJsirExpr ex.[argStart + 1] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
