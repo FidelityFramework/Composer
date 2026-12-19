@@ -1,50 +1,11 @@
-#load "../../clef-lang-spec/tests/phg-saturation/Gates.fs"
+#load "PlacementChecks.fsx"
 
+open PlacementChecks
 open System
 open System.IO
-open System.Diagnostics
 open System.Text.Json
 open System.Text.RegularExpressions
 open PhgSaturation
-
-let work = Directory.CreateTempSubdirectory("clef-loops-").FullName
-let mutable failures = 0
-let test name run =
-    try
-        run ()
-        printfn "PASS %s" name
-    with ex ->
-        failures <- failures + 1
-        eprintfn "FAIL %s %s" name ex.Message
-
-let build args file =
-    let rc, stdout, stderr = invoke work (["compile"; "Probe.clef"; "--no-cache"; "-o"; file] @ args)
-    require (rc = 0) (stdout + stderr)
-    stdout + stderr
-
-let checkProgram (program: string) inspect =
-    let result, _ = compile work program
-    require (result.Accepted && result.Violated = 0 && result.Contracts = result.Proved) $"check failed {result}"
-    if not (program.Contains "Array.exists") then accepted 0 0 result
-    let report = build ["--emit-ir"; "--analysis"] "probe.mlir"
-    let ir = File.ReadAllText(Path.Combine(work, "probe.mlir"))
-    require (not (ir.Contains "unrealized_conversion_cast")) "unresolved MLIR cast"
-    let fn name =
-        let m = Regex.Match(ir, $@"(?ms)^  func.func @clef_{name}\(.*?^  }}")
-        require m.Success $"missing function {name}"
-        m.Value
-    inspect report fn
-    build [] "probe.exe" |> ignore
-    use child = Process.Start(ProcessStartInfo(Path.Combine(work, "probe.exe"), UseShellExecute = false))
-    child.WaitForExit()
-    require (child.ExitCode = 0) $"unexpected native exit {child.ExitCode}"
-    let js = program.Replace("[<EntryPoint>]", "").Replace("let main (args: string array)", "let run ()")
-    File.WriteAllText(Path.Combine(work, "Probe.clef"), js)
-    build ["--target"; "jsir"; "--emit-ir"] "probe.jsir" |> ignore
-    require (File.ReadAllText(Path.Combine(work, "probe.jsir")).Contains "jsir.program") "missing JSIR"
-
-let check body main inspect =
-    checkProgram $"module Probe\n{body}\n[<EntryPoint>]\nlet main (args: string array) : int =\n    {main}\n" inspect
 
 /// @spec-test: rule.pattern.variable.binds@0061, rule.placement.general-four-point-lattice@0225
 let unionReturn boxed direct =
@@ -93,10 +54,23 @@ let f (n: int) : int =
     test name (fun () ->
         check body $"if f 10000000 = {expected} then 0 else 1" (fun _ fn ->
             let f = fn "f"
-            let region = f.Substring(f.IndexOf("scf.", StringComparison.Ordinal))
-            let slot = region.IndexOf("memref.alloca()", StringComparison.Ordinal)
-            let scope = region.IndexOf("memref.alloca_scope ", StringComparison.Ordinal)
-            require (slot < 0 || (scope >= 0 && scope < slot)) "unscoped loop allocation"))
+            let mutable regions = []
+            let mutable sawLoop = false
+            for line in f.Split('\n') do
+                let s = line.Trim()
+                if s.StartsWith "}" && not regions.IsEmpty then regions <- regions.Tail
+                if s.Contains "memref.alloca()" && List.contains "loop" regions then
+                    let scopes = List.takeWhile ((<>) "loop") regions
+                    require (List.contains "scope" scopes) $"unscoped loop allocation {s}"
+                if s.EndsWith "{" then
+                    let kind =
+                        if s.Contains "scf.while" || s.Contains "scf.for" || s.StartsWith "} do {" then
+                            sawLoop <- true
+                            "loop"
+                        elif s.Contains "memref.alloca_scope" then "scope"
+                        else "other"
+                    regions <- kind :: regions
+            require sawLoop "missing loop"))
 
 /// @spec-test: rule.saturation.projection@0239, rule.for.range.demand@0041
 let viewWrites () =
