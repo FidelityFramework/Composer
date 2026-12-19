@@ -142,6 +142,19 @@ let main (args: string array) : int =
              label "category" errors.[0] = "ArrayBoundsUnsettled" && number "line" errors.[0] = 5) stdout
 
 try
+    let tailSource = File.ReadAllText(Path.Combine(__SOURCE_DIRECTORY__, "../../clef/tests/loop_placement/SelfTail.clef"))
+    test "130 refuted postcondition" (fun () ->
+        let invalid = tailSource.Replace("ensure fun r -> r = 0", "ensure fun r -> r > 0")
+        let line = invalid.Split('\n') |> Array.findIndex (fun s -> s.Contains "ensure fun r -> r > 0")
+        let result, _ = compile work invalid
+        require (result.Refuted = 1 && result.Errors = [("CCS8482", line + 1)]) $"incorrect rejection {result}")
+    test "130 self-tail calls" (fun () ->
+        checkProgram tailSource (fun _ fn ->
+            for name in ["sumTo"; "swap"; "alternate"; "withProof"; "countdown"; "mixed"] do
+                let body = fn name
+                require (not (body.Contains $"func.call @clef_{name}(")) $"recursive call remains in {name}"
+                require (body.Contains "cf.br ^tail" || body.Contains "scf.while") $"missing back edge in {name}"
+            require ((fn "nonTail").Contains "func.call @clef_nonTail(") "non-tail call lost its continuation"))
     test "combined placement and scan" (fun () ->
         let path = Path.Combine(__SOURCE_DIRECTORY__, "../../clef/tests/loop_placement/LoopPlacement.clef")
         checkProgram (File.ReadAllText path) (fun report fn ->
