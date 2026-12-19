@@ -46,7 +46,7 @@ open Clef.Interactive.ReplSession
 // =========================================================================
 // 9. Local `.fphg` + `.fnproof` Disk Cache (`CUTOFF-SOUNDNESS-D1`)
 //    - Strictly local build artifact cache under `.clef/cache/v1/`
-//    - Tier-1 (`CLEFCAC1`): warm no-op hit (verified `.fphg` + cached `.bin`)
+//    - Tier-1 (`CLEFCAC2`): warm no-op hit (verified `.fphg` + cached `.bin`)
 //    - Tier-2 (`CLEFFNC1`): per-function proof summary + conditional mode-shift cache
 //    - Fail-closed on any magic, compilerHash, sourceHash, bounds, or checksum mismatch
 // =========================================================================
@@ -57,26 +57,65 @@ let literal CLEF_FNC_HDR_BYTES = 64
 let computeCompilerSelfHash () : int =
     computeCompilerSelfHashShared ()
 
-/// Fast O(1) header + length verification of a cached `.fphg` file (reads 96 bytes instead of allocating 340 MB!).
-let verifyFphgHeaderFast (path: string) (expectedLen: int) (expectedFp: int) : bool =
-    if expectedLen < FPHG4_HEADER_BYTES then false
+/// Hashes locate candidates. The envelope tail records the exact invocation before
+/// preprocessing can mutate the source. Each variable-length field has a length.
+/// @spec-rule: rule.saturation.identity@0239, rule.saturation.revision@0239
+let cacheInput (src: int array) (srcLen: int) (paths: string array) (spans: FileSpanSoA) (count: int) (wordSize: int) (cpu: string) (defs: string array) (nd: int) (known: string array) (nk: int) (libs: string array) (nl: int) : int array =
+    if srcLen < 0 || srcLen > src.Length || count < 0 || count > paths.Length || count > spans.Start.Length || count > spans.End.Length || nd < 0 || nd > defs.Length || nk < 0 || nk > known.Length || nl < 0 || nl > libs.Length then
+        Array.zeroCreate 0
     else
-        let fd = c_open path (int PosixOpenFlag.RdOnly) 0
-        if fd < 0 then false
+        let fields : string array = Array.create (1 + nd + nk + nl + count) ""
+        fields.[0] <- cpu
+        Array.blit defs 0 fields 1 nd
+        Array.blit known 0 fields (1 + nd) nk
+        Array.blit libs 0 fields (1 + nd + nk) nl
+        Array.blit paths 0 fields (1 + nd + nk + nl) count
+        let mutable size = CLEF_CAC_BYTES + 48 + count * 16 + srcLen
+        let mutable i = 0
+        while i < fields.Length do
+            size <- size + 8 + fields.[i].Length
+            i <- i + 1
+        let buf : int array = Array.zeroCreate (max 0 size)
+        let mutable pos = CLEF_CAC_BYTES
+        phg4WriteI64LE buf pos wordSize
+        phg4WriteI64LE buf (pos + 8) nd
+        phg4WriteI64LE buf (pos + 16) nk
+        phg4WriteI64LE buf (pos + 24) nl
+        phg4WriteI64LE buf (pos + 32) count
+        phg4WriteI64LE buf (pos + 40) srcLen
+        pos <- pos + 48
+        i <- 0
+        while i < count do
+            phg4WriteI64LE buf pos spans.Start.[i].Pos
+            phg4WriteI64LE buf (pos + 8) spans.End.[i].Pos
+            pos <- pos + 16
+            i <- i + 1
+        i <- 0
+        while i < fields.Length do
+            let b = String.toBytes fields.[i]
+            phg4WriteI64LE buf pos b.Length
+            Array.blit b 0 buf (pos + 8) b.Length
+            pos <- pos + 8 + b.Length
+            i <- i + 1
+        if pos < 0 || pos + srcLen <> buf.Length then Array.zeroCreate 0
         else
-            let sz = c_lseek fd 0 (int PosixSeekWhence.End)
-            let _ = c_lseek fd 0 (int PosixSeekWhence.Set)
-            let hdr : int array = Array.zeroCreate FPHG4_HEADER_BYTES
-            let got = if sz = expectedLen then c_read fd hdr FPHG4_HEADER_BYTES else -1
-            let _ = c_close fd
-            if got <> FPHG4_HEADER_BYTES then false
-            elif hdr.[0] <> 70 || hdr.[1] <> 80 || hdr.[2] <> 72 || hdr.[3] <> 71 ||
-                 hdr.[4] <> 73 || hdr.[5] <> 68 || hdr.[6] <> 88 || hdr.[7] <> 52 then false
-            else
-                let fp = phg4ReadI64LE hdr 16
-                let total = phg4ReadI32LE hdr 52
-                let schemaVer = phg4ReadU16LE hdr 92
-                schemaVer <= FPHG4_SCHEMA_VER && total = expectedLen && (expectedFp = 0 || fp = expectedFp)
+            Array.blit src 0 buf pos srcLen
+            buf
+
+let cacheBytesEqual (a: int array) (offset: int) (b: int array) (start: int) (count: int) : bool =
+    if count < 0 || offset < 0 || start < 0 || offset > a.Length - count || start > b.Length - count then false
+    else
+        let mutable i = 0
+        while i < count && a.[offset + i] = b.[start + i] do
+            i <- i + 1
+        i = count
+
+let verifyCachedGraph (path: string) (size: int) (fp: int) (digest: int) : bool =
+    let rSt : int array = Array.zeroCreate 64
+    let buf = readFileBytes path rSt
+    rSt.[stSlotIdx StateSlot.ErrCnt] = 0 && rSt.[stSlotIdx StateSlot.SrcLen] = size &&
+    size >= FPHG4_HEADER_BYTES && size <= buf.Length && phg4ReadI32LE buf 52 = size &&
+    phg4Fnv1a64 buf 0 size = digest && verifyFphgIdx4 buf size fp = 1
 
 let computeSourceBundleHash (src: int array) (srcLen: int) (filePaths: string array) (fileSpans: FileSpanSoA) (fileCnt: int) (wordSize: int) (targetKey: int) : int =
     let safeLen = if srcLen < 0 then 0 elif srcLen <= src.Length then srcLen else src.Length
@@ -112,11 +151,10 @@ let computeProjectCacheKey (inPath: string) (useBasename: bool) : string =
     let h = phg4Fnv1a64 b 0 b.Length
     phgHex64 h
 
-let writeCacheEnvelope (path: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (ifaceDigest: int) (fphgLen: int) (outBinLen: int) (outBinHash: int) (stats: int array) : int =
-    require (stats.Length >= 28)
-    let buf : int array = Array.zeroCreate CLEF_CAC_BYTES
+let writeCacheEnvelope (buf: int array) (fp: int) (digest: int) (path: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (ifaceDigest: int) (fphgLen: int) (outBinLen: int) (outBinHash: int) (stats: int array) : int =
+    require (stats.Length >= 28 && buf.Length >= CLEF_CAC_BYTES)
     buf.[0] <- 67; buf.[1] <- 76; buf.[2] <- 69; buf.[3] <- 70 // "CLEF"
-    buf.[4] <- 67; buf.[5] <- 65; buf.[6] <- 67; buf.[7] <- 49 // "CAC1"
+    buf.[4] <- 67; buf.[5] <- 65; buf.[6] <- 67; buf.[7] <- 50 // "CAC2"
     phg4WriteI64LE buf 8 compilerHash
     phg4WriteI64LE buf 16 sourceHash
     phg4WriteI64LE buf 24 targetKey
@@ -128,18 +166,20 @@ let writeCacheEnvelope (path: string) (compilerHash: int) (sourceHash: int) (tar
     while si < 28 do
         phg4WriteI64LE buf (64 + si * 8) stats.[si]
         si <- si + 1
+    phg4WriteI64LE buf 288 fp
+    phg4WriteI64LE buf 296 digest
     let cksum = phg4Fnv1a64 buf 0 312
     phg4WriteI64LE buf 312 cksum
-    writeFileBytes path buf CLEF_CAC_BYTES
+    writeFileBytes path buf buf.Length
 
-/// Verify and read a `CLEFCAC1` envelope. Outputs `[0]=ifaceDigest, [1]=fphgLen, [2]=outBinLen, [3]=outBinHash` into `metaOut` and `stats.[0..27]` into `statsOut`.
-let readCacheEnvelope (path: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (metaOut: int array) (statsOut: int array) : bool =
-    require (metaOut.Length >= 4 && statsOut.Length >= 28)
+/// Verify and read a `CLEFCAC2` envelope. Outputs `[0]=ifaceDigest, [1]=fphgLen, [2]=outBinLen, [3]=outBinHash, [4]=fp, [5]=graphDigest` into `metaOut` and `stats.[0..27]` into `statsOut`.
+let readCacheEnvelope (input: int array) (path: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (metaOut: int array) (statsOut: int array) : bool =
+    require (metaOut.Length >= 6 && statsOut.Length >= 28)
     let rSt : int array = Array.zeroCreate 64
     let buf = readFileBytes path rSt
-    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || rSt.[(stSlotIdx StateSlot.SrcLen)] <> CLEF_CAC_BYTES || buf.Length < CLEF_CAC_BYTES then false
+    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || rSt.[(stSlotIdx StateSlot.SrcLen)] <> input.Length || input.Length < CLEF_CAC_BYTES || buf.Length < input.Length then false
     elif buf.[0] <> 67 || buf.[1] <> 76 || buf.[2] <> 69 || buf.[3] <> 70 ||
-         buf.[4] <> 67 || buf.[5] <> 65 || buf.[6] <> 67 || buf.[7] <> 49 then false
+         buf.[4] <> 67 || buf.[5] <> 65 || buf.[6] <> 67 || buf.[7] <> 50 then false
     else
         let expectCksum = phg4ReadI64LE buf 312
         let actualCksum = phg4Fnv1a64 buf 0 312
@@ -147,11 +187,14 @@ let readCacheEnvelope (path: string) (compilerHash: int) (sourceHash: int) (targ
         elif phg4ReadI64LE buf 8 <> compilerHash then false
         elif phg4ReadI64LE buf 16 <> sourceHash then false
         elif phg4ReadI64LE buf 24 <> targetKey then false
+        elif not (cacheBytesEqual buf CLEF_CAC_BYTES input CLEF_CAC_BYTES (input.Length - CLEF_CAC_BYTES)) then false
         else
             metaOut.[0] <- phg4ReadI64LE buf 32
             metaOut.[1] <- phg4ReadI64LE buf 40
             metaOut.[2] <- phg4ReadI64LE buf 48
             metaOut.[3] <- phg4ReadI64LE buf 56
+            metaOut.[4] <- phg4ReadI64LE buf 288
+            metaOut.[5] <- phg4ReadI64LE buf 296
             let mutable si = 0
             while si < 28 do
                 statsOut.[si] <- phg4ReadI64LE buf (64 + si * 8)
@@ -179,11 +222,8 @@ let copyFileVerified (srcPath: string) (dstPath: string) (expectedLen: int) (exp
     elif phg4Fnv1a64 buf 0 expectedLen <> expectedHash then false
     else writeFileBytes dstPath buf expectedLen = 0
 
-let literal CLEF_FNC3_MAGIC = 0x33434E4646454C43 // "CLEFFNC3"
-let literal CLEF_FNC3_HDR_WORDS = 8
-
 let saveFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : int =
-    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
+    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= 2 * CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
     let fnCnt = fnCacheHdr.[0]
     let obsCnt = fnCacheHdr.[1]
     let ctsCnt = fnCacheHdr.[2]
@@ -191,57 +231,71 @@ let saveFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCac
     let ceCnt = if ceCntRaw < 0 then 0 elif ceCntRaw > COND_EDGE_CACHE_CAP then COND_EDGE_CACHE_CAP else ceCntRaw
     if fnCnt < 0 || fnCnt > CC_INC_FN_CAP || fnCnt > fnCacheMeta.FnKey.Length || obsCnt < 0 || obsCnt > CC_INC_OBS_CAP || ctsCnt < 0 || ctsCnt > CC_INC_CTS_CAP || ctsCnt > fnCacheCts.Packed.Length then -1
     else
-        // Packed 64-bit word format (`CLEFFNC3`): zero byte-unpacking, 8x less RAM!
+        // Packed 64-bit word format (`CLEFFNC5`): zero byte-unpacking, 8x less RAM!
         // Pack 4 int32/int16 meta fields into 2 words + 3 cts fields into 2 words:
         // meta: FnKey (1) + BodyDigest (1) + ObsStart|ObCnt (1) + CtsStart|CtsCnt (1) + T4Flags|ExpFlags (1) = 5 words/fn (was 8!)
-        let payloadWords = fnCnt + fnCnt * 5 + obsCnt + ctsCnt * 2 + fnCnt * COND_CACHE_STRIDE + 1 + ceCnt * COND_EDGE_CACHE_STRIDE
-        let totalWords = CLEF_FNC3_HDR_WORDS + payloadWords + 1
-        let words : int array = Array.zeroCreate totalWords
-        words.[0] <- CLEF_FNC3_MAGIC
-        words.[1] <- compilerHash
-        words.[2] <- useSmtFlag
-        words.[3] <- fnCnt
-        words.[4] <- obsCnt
-        words.[5] <- ctsCnt
-        words.[6] <- fnCacheHdr.[6]
-        words.[7] <- payloadWords
-        let mutable w = CLEF_FNC3_HDR_WORDS
-        if fnCnt > 0 then
-            Array.blit fnCacheKeys 0 words w fnCnt
-            w <- w + fnCnt
-        let mutable i = 0
-        while i < fnCnt do
-            words.[w] <- fnCacheMeta.FnKey.[i]; w <- w + 1
-            words.[w] <- fnCacheMeta.BodyDigest.[i]; w <- w + 1
-            words.[w] <- (fnCacheMeta.ObsStart.[i].Idx &&& 0xFFFFFFFF) ||| (fnCacheMeta.ObCnt.[i].Idx <<< 32); w <- w + 1
-            words.[w] <- (fnCacheMeta.CtsStart.[i].Idx &&& 0xFFFFFFFF) ||| (fnCacheMeta.CtsCnt.[i].Idx <<< 32); w <- w + 1
-            words.[w] <- (fnCacheMeta.T4Flags.[i].N &&& 0xFFFFFFFF) ||| (fnCacheMeta.ExpFlags.[i].N <<< 32); w <- w + 1
-            i <- i + 1
-        if obsCnt > 0 then
-            Array.blit fnCacheObs 0 words w obsCnt
-            w <- w + obsCnt
-        i <- 0
-        while i < ctsCnt do
-            words.[w] <- ((phgCtPackI32 fnCacheCts.Packed.[i]) &&& 0xFFFFFFFF) ||| (fnCacheCts.RelCl.[i].Idx <<< 32); w <- w + 1
-            words.[w] <- fnCacheCts.RelPr.[i].Idx; w <- w + 1
-            i <- i + 1
-        let condTot = fnCnt * COND_CACHE_STRIDE
-        if condTot > 0 then
-            Array.blit ccPool.Raw (ccPoolSlot CcPoolRegion.CondCache) words w condTot
-            w <- w + condTot
-        words.[w] <- ceCnt; w <- w + 1
-        let ceTotWords = ceCnt * COND_EDGE_CACHE_STRIDE
-        if ceTotWords > 0 then
-            Array.blit ccPool.Raw (ccPoolSlot CcPoolRegion.CondEdgeCache) words w ceTotWords
-            w <- w + ceTotWords
-        words.[w] <- hashI64Words words 0 w
-        writeFileI64Words path words totalWords
+        let mutable inputWords = 0
+        let mutable entry = 0
+        while entry < fnCnt do
+            inputWords <- inputWords + max 1 (phgInputLength fnCacheMeta.Inputs.[entry])
+            entry <- entry + 1
+        let payloadWords = inputWords + fnCnt + fnCnt * 5 + 2 * obsCnt + ctsCnt * 2 + fnCnt * COND_CACHE_STRIDE + 1 + ceCnt * COND_EDGE_CACHE_STRIDE
+        let totalWords = CLEF_FNC5_HDR_WORDS + payloadWords + 1
+        if inputWords < fnCnt || totalWords < inputWords || totalWords < CLEF_FNC5_HDR_WORDS + 1 then -1
+        else
+            let words : int array = Array.zeroCreate totalWords
+            words.[0] <- CLEF_FNC5_MAGIC
+            words.[1] <- compilerHash
+            words.[2] <- useSmtFlag
+            words.[3] <- fnCnt
+            words.[4] <- obsCnt
+            words.[5] <- ctsCnt
+            words.[6] <- fnCacheHdr.[6]
+            words.[7] <- payloadWords
+            let mutable w = CLEF_FNC5_HDR_WORDS
+            if fnCnt > 0 then
+                Array.blit fnCacheKeys 0 words w fnCnt
+                w <- w + fnCnt
+            let mutable i = 0
+            while i < fnCnt do
+                words.[w] <- fnCacheMeta.FnKey.[i]; w <- w + 1
+                words.[w] <- fnCacheMeta.BodyDigest.[i]; w <- w + 1
+                words.[w] <- (fnCacheMeta.ObsStart.[i].Idx &&& 0xFFFFFFFF) ||| (fnCacheMeta.ObCnt.[i].Idx <<< 32); w <- w + 1
+                words.[w] <- (fnCacheMeta.CtsStart.[i].Idx &&& 0xFFFFFFFF) ||| (fnCacheMeta.CtsCnt.[i].Idx <<< 32); w <- w + 1
+                words.[w] <- (fnCacheMeta.T4Flags.[i].N &&& 0xFFFFFFFF) ||| (fnCacheMeta.ExpFlags.[i].N <<< 32); w <- w + 1
+                i <- i + 1
+            if obsCnt > 0 then
+                Array.blit fnCacheObs 0 words w (2 * obsCnt)
+                w <- w + 2 * obsCnt
+            i <- 0
+            while i < ctsCnt do
+                words.[w] <- ((phgCtPackI32 fnCacheCts.Packed.[i]) &&& 0xFFFFFFFF) ||| (fnCacheCts.RelCl.[i].Idx <<< 32); w <- w + 1
+                words.[w] <- fnCacheCts.PredPath.[i]; w <- w + 1
+                i <- i + 1
+            let condTot = fnCnt * COND_CACHE_STRIDE
+            if condTot > 0 then
+                Array.blit ccPool.Raw (ccPoolSlot CcPoolRegion.CondCache) words w condTot
+                w <- w + condTot
+            words.[w] <- ceCnt; w <- w + 1
+            let ceTotWords = ceCnt * COND_EDGE_CACHE_STRIDE
+            if ceTotWords > 0 then
+                Array.blit ccPool.Raw (ccPoolSlot CcPoolRegion.CondEdgeCache) words w ceTotWords
+                w <- w + ceTotWords
+            entry <- 0
+            while entry < fnCnt do
+                let row = fnCacheMeta.Inputs.[entry]
+                let count = phgInputLength row
+                if count > 0 then Array.blit row.ProofWords 0 words w count
+                w <- w + max 1 count
+                entry <- entry + 1
+            words.[w] <- hashI64Words words 0 w
+            writeFileI64Words path words totalWords
 
-/// Load or merge a `CLEFFNC3` binary proof certificate into `(fnCacheKeys, fnCacheMeta, fnCacheObs, fnCacheCts, fnCacheHdr, ccPool)`.
+/// Load or merge a `CLEFFNC5` binary proof certificate into `(fnCacheKeys, fnCacheMeta, fnCacheObs, fnCacheCts, fnCacheHdr, ccPool)`.
 /// When `appendMode = false`, replaces the live cache in O(N) via `Array.blit`; when `appendMode = true`, merges non-duplicate
 /// verified dependency/packaged functions with strict rebased `ObsStart`/`CtsStart`/`CondEdge` offsets (fail-closed on capacity).
 let loadFnProofCacheMerge (path: string) (compilerHash: int) (useSmtFlag: int) (appendMode: bool) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : int =
-    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
+    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= 2 * CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
     if not appendMode then
         fnCacheHdr.[0] <- 0
         fnCacheHdr.[1] <- 0
@@ -252,8 +306,8 @@ let loadFnProofCacheMerge (path: string) (compilerHash: int) (useSmtFlag: int) (
     let wCntOut : int array = Array.zeroCreate 1
     let words = readFileI64Words path wCntOut
     let wLen = wCntOut.[0]
-    if wLen < CLEF_FNC3_HDR_WORDS + 1 || wLen > words.Length then 0
-    elif words.[0] <> CLEF_FNC3_MAGIC || words.[1] <> compilerHash || words.[2] <> useSmtFlag then 0
+    if wLen < CLEF_FNC5_HDR_WORDS + 1 || wLen > words.Length then 0
+    elif words.[0] <> CLEF_FNC5_MAGIC || words.[1] <> compilerHash || words.[2] <> useSmtFlag then 0
     else
         let fnCnt = words.[3]
         let obsCnt = words.[4]
@@ -262,24 +316,30 @@ let loadFnProofCacheMerge (path: string) (compilerHash: int) (useSmtFlag: int) (
         let payloadWords = words.[7]
         if fnCnt <= 0 || fnCnt > CC_INC_FN_CAP || fnCnt > fnCacheMeta.FnKey.Length || obsCnt < 0 || obsCnt > CC_INC_OBS_CAP || ctsCnt < 0 || ctsCnt > CC_INC_CTS_CAP || ctsCnt > fnCacheCts.Packed.Length then 0
         else
-            let baseWords = fnCnt + fnCnt * 5 + obsCnt + ctsCnt * 2 + fnCnt * COND_CACHE_STRIDE
-            let ceCntIdx = CLEF_FNC3_HDR_WORDS + baseWords
-            if ceCntIdx + 2 > wLen || CLEF_FNC3_HDR_WORDS + payloadWords + 1 <> wLen then 0
+            let baseWords = fnCnt + fnCnt * 5 + 2 * obsCnt + ctsCnt * 2 + fnCnt * COND_CACHE_STRIDE
+            let ceCntIdx = CLEF_FNC5_HDR_WORDS + baseWords
+            if ceCntIdx + 2 > wLen || CLEF_FNC5_HDR_WORDS + payloadWords + 1 <> wLen then 0
             else
                 let ceCnt = words.[ceCntIdx]
                 if ceCnt < 0 || ceCnt > COND_EDGE_CACHE_CAP then 0
-                elif payloadWords <> baseWords + 1 + ceCnt * COND_EDGE_CACHE_STRIDE then 0
+                elif payloadWords < baseWords + 1 + ceCnt * COND_EDGE_CACHE_STRIDE + fnCnt then 0
                 else
-                    let cksumIdx = CLEF_FNC3_HDR_WORDS + payloadWords
-                    if hashI64Words words 0 cksumIdx <> words.[cksumIdx] then 0
+                    let cksumIdx = CLEF_FNC5_HDR_WORDS + payloadWords
+                    let firstInput = ceCntIdx + 1 + ceCnt * COND_EDGE_CACHE_STRIDE
+                    let batch = fnCacheMeta.ImportSeq.[0] + 1
+                    let rows = phgDecodeInputs words firstInput cksumIdx fnCnt batch
+                    if rows.Length <> fnCnt || hashI64Words words 0 cksumIdx <> words.[cksumIdx] ||
+                       not (ccIncValidSlices words fnCnt obsCnt ctsCnt ceCnt) then 0
                     else
+                        fnCacheMeta.ImportSeq.[0] <- batch
                         let curFn0 = fnCacheHdr.[0]
                         if not appendMode || curFn0 <= 0 then
-                            let mutable w = CLEF_FNC3_HDR_WORDS
+                            let mutable w = CLEF_FNC5_HDR_WORDS
                             Array.blit words w fnCacheKeys 0 fnCnt
                             w <- w + fnCnt
                             let mutable i = 0
                             while i < fnCnt do
+                                fnCacheMeta.Inputs.[i] <- rows.[i]
                                 fnCacheMeta.FnKey.[i] <- words.[w]; w <- w + 1
                                 fnCacheMeta.BodyDigest.[i] <- words.[w]; w <- w + 1
                                 let p0 = words.[w]; w <- w + 1
@@ -293,15 +353,15 @@ let loadFnProofCacheMerge (path: string) (compilerHash: int) (useSmtFlag: int) (
                                 fnCacheMeta.ExpFlags.[i] <- smallCount (p2 >>> 32)
                                 i <- i + 1
                             if obsCnt > 0 then
-                                Array.blit words w fnCacheObs 0 obsCnt
-                                w <- w + obsCnt
+                                Array.blit words w fnCacheObs 0 (2 * obsCnt)
+                                w <- w + 2 * obsCnt
                             i <- 0
                             while i < ctsCnt do
                                 let c0 = words.[w]; w <- w + 1
                                 let c1 = words.[w]; w <- w + 1
                                 fnCacheCts.Packed.[i] <- phgCtUnpackI32 ((c0 <<< 32) >>> 32)
                                 fnCacheCts.RelCl.[i] <- nodeIndex (c0 >>> 32)
-                                fnCacheCts.RelPr.[i] <- nodeIndex c1
+                                fnCacheCts.PredPath.[i] <- c1
                                 i <- i + 1
                             let condTot = fnCnt * COND_CACHE_STRIDE
                             if condTot > 0 then
@@ -326,10 +386,10 @@ let loadFnProofCacheMerge (path: string) (compilerHash: int) (useSmtFlag: int) (
                             while ei < curFn do
                                 ccIncKeyHashInsert existHash ei fnCacheKeys.[ei]
                                 ei <- ei + 1
-                            let keysBase = CLEF_FNC3_HDR_WORDS
+                            let keysBase = CLEF_FNC5_HDR_WORDS
                             let metaBase = keysBase + fnCnt
                             let obsBase = metaBase + fnCnt * 5
-                            let ctsBase = obsBase + obsCnt
+                            let ctsBase = obsBase + 2 * obsCnt
                             let condBase = ctsBase + ctsCnt * 2
                             let ceBase = ceCntIdx + 1
                             let mutable dstFn = curFn
@@ -360,6 +420,7 @@ let loadFnProofCacheMerge (path: string) (compilerHash: int) (useSmtFlag: int) (
                                     let ceOk = sCeCnt >= 0 && (sCeCnt = 0 || (sCeStart >= 0 && sCeStart + sCeCnt <= ceCnt && dstCe + sCeCnt <= COND_EDGE_CACHE_CAP))
                                     if obsOk && ctsOk && ceOk then
                                         fnCacheKeys.[dstFn] <- fk
+                                        fnCacheMeta.Inputs.[dstFn] <- rows.[i]
                                         fnCacheMeta.FnKey.[dstFn] <- words.[mw]
                                         fnCacheMeta.BodyDigest.[dstFn] <- words.[mw + 1]
                                         fnCacheMeta.ObsStart.[dstFn] <- nodeIndex dstObs
@@ -369,7 +430,7 @@ let loadFnProofCacheMerge (path: string) (compilerHash: int) (useSmtFlag: int) (
                                         fnCacheMeta.T4Flags.[dstFn] <- smallCount ((p2 <<< 32) >>> 32)
                                         fnCacheMeta.ExpFlags.[dstFn] <- smallCount (p2 >>> 32)
                                         if sObCnt > 0 then
-                                            Array.blit words (obsBase + sObsStart) fnCacheObs dstObs sObCnt
+                                            Array.blit words (obsBase + 2 * sObsStart) fnCacheObs (2 * dstObs) (2 * sObCnt)
                                             dstObs <- dstObs + sObCnt
                                         let mutable ci = 0
                                         while ci < sCtsCnt do
@@ -378,7 +439,7 @@ let loadFnProofCacheMerge (path: string) (compilerHash: int) (useSmtFlag: int) (
                                             let c1 = words.[cw + 1]
                                             fnCacheCts.Packed.[dstCts] <- phgCtUnpackI32 ((c0 <<< 32) >>> 32)
                                             fnCacheCts.RelCl.[dstCts] <- nodeIndex (c0 >>> 32)
-                                            fnCacheCts.RelPr.[dstCts] <- nodeIndex c1
+                                            fnCacheCts.PredPath.[dstCts] <- c1
                                             dstCts <- dstCts + 1
                                             ci <- ci + 1
                                         let cDst = (ccPoolSlot CcPoolRegion.CondCache) + dstFn * COND_CACHE_STRIDE
@@ -400,12 +461,12 @@ let loadFnProofCacheMerge (path: string) (compilerHash: int) (useSmtFlag: int) (
                             added
 
 let loadFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : bool =
-    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
+    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= 2 * CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
     loadFnProofCacheMerge path compilerHash useSmtFlag false fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool > 0
 
 /// Warm `fnCache*` from transitive `[dependencies]` packaged `.fnproof` certificates when the target project itself has no `.fnproof` yet!
 let warmDepFnProofCaches (inPath: string) (cacheDirOverride: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : int =
-    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
+    require (fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= 2 * CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
     if not (strEndsWith inPath ".fidproj") then 0
     else
         let visPaths : string array = Array.zeroCreate 256
@@ -430,48 +491,51 @@ let warmDepFnProofCaches (inPath: string) (cacheDirOverride: string) (compilerHa
 
 let literal CLEF_TOK_HDR_BYTES = 32
 
-let saveFileTokCache (path: string) (compilerHash: int) (fileHash: int) (fStart: int) (tok: TokenSoA) (startTok: int) (endTok: int) : unit =
+let saveFileTokCache (src: int array) (fEnd: int) (path: string) (compilerHash: int) (fileHash: int) (fStart: int) (tok: TokenSoA) (startTok: int) (endTok: int) : unit =
     require (startTok >= 0 && endTok >= startTok && endTok <= tok.Kind.Length && endTok <= tok.Start.Length && endTok <= tok.Len.Length && endTok <= tok.Meta.Length)
     let cnt = endTok - startTok
-    if cnt >= 0 && cnt <= 1048576 then
-        let totalBytes = CLEF_TOK_HDR_BYTES + cnt * 32 + 8
-        let buf : int array = Array.zeroCreate totalBytes
+    // Allow space for the header, relative token records, checksum and source.
+    if cnt >= 0 && cnt <= (9223372036854775807 - 40) / 32 && fStart >= 0 && fEnd >= fStart && fEnd <= src.Length && fEnd - fStart <= 9223372036854775807 - 40 - cnt * 32 then
+        let totalBytes = CLEF_TOK_HDR_BYTES + cnt * 32 + 8 + (fEnd - fStart)
+        let buf : int array = Array.zeroCreate (max 0 totalBytes)
         buf.[0] <- 67; buf.[1] <- 76; buf.[2] <- 69; buf.[3] <- 70 // "CLEF"
-        buf.[4] <- 84; buf.[5] <- 79; buf.[6] <- 75; buf.[7] <- 49 // "TOK1"
+        buf.[4] <- 84; buf.[5] <- 79; buf.[6] <- 75; buf.[7] <- 50 // "TOK2"
         phg4WriteI64LE buf 8 compilerHash
         phg4WriteI64LE buf 16 fileHash
         phg4WriteI64LE buf 24 cnt
         let mutable k = 0
-        let mutable off = CLEF_TOK_HDR_BYTES
         while k < cnt do
-            invariant (0 <= k && k <= cnt && off = CLEF_TOK_HDR_BYTES + k * 32)
+            invariant (0 <= k && k <= cnt)
             decreases (cnt - k)
+            let off = CLEF_TOK_HDR_BYTES + k * 32
             let ti = startTok + k
             let mPacked = (tok.Meta.[ti].Col &&& TOK_COL_MASK) ||| (if tok.Meta.[ti].LineStart then 1 <<< TOK_LINESTART_SHIFT else 0)
             phg4WriteI64LE buf off (int tok.Kind.[ti])
             phg4WriteI64LE buf (off + 8) (tok.Start.[ti].Pos - fStart)
             phg4WriteI64LE buf (off + 16) tok.Len.[ti].Pos
             phg4WriteI64LE buf (off + 24) mPacked
-            off <- off + 32
             k <- k + 1
+        let off = CLEF_TOK_HDR_BYTES + cnt * 32
         let cksum = phg4Fnv1a64 buf 0 off
         phg4WriteI64LE buf off cksum
+        Array.blit src fStart buf (off + 8) (fEnd - fStart)
         let _ = writeFileBytes path buf totalBytes
         ()
 
-let tryLoadFileTokCache (path: string) (compilerHash: int) (fileHash: int) (fStart: int) (fEnd: int) (tok: TokenSoA) (st: int array) : bool =
+let tryLoadFileTokCache (src: int array) (path: string) (compilerHash: int) (fileHash: int) (fStart: int) (fEnd: int) (tok: TokenSoA) (st: int array) : bool =
     require (fStart >= 0 && fEnd >= fStart)
     let rSt : int array = Array.zeroCreate 64
     let buf = readFileBytes path rSt
     let len = rSt.[(stSlotIdx StateSlot.SrcLen)]
     if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || len < CLEF_TOK_HDR_BYTES + 8 || len > buf.Length then false
     elif buf.[0] <> 67 || buf.[1] <> 76 || buf.[2] <> 69 || buf.[3] <> 70 ||
-         buf.[4] <> 84 || buf.[5] <> 79 || buf.[6] <> 75 || buf.[7] <> 49 then false
+         buf.[4] <> 84 || buf.[5] <> 79 || buf.[6] <> 75 || buf.[7] <> 50 then false
     elif phg4ReadI64LE buf 8 <> compilerHash || phg4ReadI64LE buf 16 <> fileHash then false
     else
         let cnt = phg4ReadI64LE buf 24
         let curTok = st.[(stSlotIdx StateSlot.TokCnt)]
-        if cnt < 0 || cnt > 1048576 || CLEF_TOK_HDR_BYTES + cnt * 32 + 8 <> len then false
+        if cnt < 0 || cnt > (len - 40) / 32 || CLEF_TOK_HDR_BYTES + cnt * 32 + 8 + (fEnd - fStart) <> len then false
+        elif not (cacheBytesEqual buf (CLEF_TOK_HDR_BYTES + cnt * 32 + 8) src fStart (fEnd - fStart)) then false
         elif curTok < 0 || curTok + cnt + 1 > tok.Kind.Length || curTok + cnt + 1 > tok.Start.Length || curTok + cnt + 1 > tok.Len.Length || curTok + cnt + 1 > tok.Meta.Length then false
         else
             let cksumOff = CLEF_TOK_HDR_BYTES + cnt * 32
@@ -480,13 +544,13 @@ let tryLoadFileTokCache (path: string) (compilerHash: int) (fileHash: int) (fSta
                 // Validate every relative token span before committing (fail-closed against crafted cache payloads)
                 let mutable valid = true
                 let mutable k = 0
-                let mutable off = CLEF_TOK_HDR_BYTES
                 while k < cnt && valid do
-                    invariant (0 <= k && k <= cnt && off = CLEF_TOK_HDR_BYTES + k * 32)
+                    invariant (0 <= k && k <= cnt)
                     decreases (cnt - k)
+                    let off = CLEF_TOK_HDR_BYTES + k * 32
                     let relStart = phg4ReadI64LE buf (off + 8)
                     let tLen = phg4ReadI64LE buf (off + 16)
-                    if relStart < 0 || tLen < 0 || fStart + relStart + tLen > fEnd then
+                    if relStart < 0 || tLen < 0 || relStart > fEnd - fStart || tLen > fEnd - fStart - relStart then
                         valid <- false
                     else
                         let dst = curTok + k
@@ -495,7 +559,6 @@ let tryLoadFileTokCache (path: string) (compilerHash: int) (fileHash: int) (fSta
                         tok.Start.[dst] <- sourceOffset (fStart + relStart)
                         tok.Len.[dst] <- sourceOffset tLen
                         tok.Meta.[dst] <- { LineStart = ((rawMeta >>> TOK_LINESTART_SHIFT) &&& 1) <> 0; Col = rawMeta &&& TOK_COL_MASK }
-                    off <- off + 32
                     k <- k + 1
                 if not valid then false
                 else
@@ -528,13 +591,13 @@ let lexWithFileCache (src: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (c
                 let fileHash = phg4Fnv1a64 src fStart fLen
                 let keyHash = ((fileHash ^^^ (compilerHash * 1099511628211)) ^^^ (fLen * 31)) * 1099511628211
                 let tokPath = joinNormPath cacheDir (String.concat2 "tok_" (String.concat2 (phgHex64 keyHash) ".tok"))
-                if not (tryLoadFileTokCache tokPath compilerHash fileHash fStart fEnd tok st) then
+                if not (tryLoadFileTokCache src tokPath compilerHash fileHash fStart fEnd tok st) then
                     let beforeTok = st.[(stSlotIdx StateSlot.TokCnt)]
                     let beforeErr = st.[(stSlotIdx StateSlot.ErrCnt)]
                     lexRange src fStart fEnd tok st
                     let afterTok = st.[(stSlotIdx StateSlot.TokCnt)]
                     if st.[(stSlotIdx StateSlot.ErrCnt)] = beforeErr && beforeTok >= 0 && afterTok >= beforeTok && afterTok <= tok.Kind.Length && afterTok <= tok.Start.Length && afterTok <= tok.Len.Length && afterTok <= tok.Meta.Length then
-                        saveFileTokCache tokPath compilerHash fileHash fStart tok beforeTok afterTok
+                        saveFileTokCache src fEnd tokPath compilerHash fileHash fStart tok beforeTok afterTok
                 cursor <- fEnd
             fi <- fi + 1
         if cursor < safeSrcLen then
@@ -549,16 +612,17 @@ let targetKeyCode (target: CompileTarget) (useSmt: bool) (emitIr: bool) : int =
 /// Attempt a Tier-1 warm no-op cache hit (`CUTOFF-SOUNDNESS-D1`).
 /// Returns `0` on verified hit (response already emitted/written), or `-1` on miss (fail-closed).
 /// @spec-rule: rule.phase.design-time-fact-not-recomputed@0008
-let tryServeTier1Cache (cacheBase: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (checkOnly: bool) (emitIr: bool) (jsonDiag: bool) (showAnalysis: bool) (outPath: string) (src: int array) (st: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (fileCnt: int) : int =
+let tryServeTier1Cache (input: int array) (cacheBase: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (checkOnly: bool) (emitIr: bool) (jsonDiag: bool) (showAnalysis: bool) (outPath: string) (src: int array) (st: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (fileCnt: int) : int =
     let cacPath = String.concat2 cacheBase ".cac"
     let fphgPath = String.concat2 cacheBase ".fphg"
     let binPath = String.concat2 cacheBase ".bin"
-    let metaOut : int array = Array.zeroCreate 4
+    let metaOut : int array = Array.zeroCreate 6
     let cachedStats : int array = Array.zeroCreate 28
-    if not (readCacheEnvelope cacPath compilerHash sourceHash targetKey metaOut cachedStats) then -1
+    if not (readCacheEnvelope input cacPath compilerHash sourceHash targetKey metaOut cachedStats) then -1
     else
-        // Verify optional `.fphg` header in O(1) (96 bytes) if recorded, without allocating 340 MB on warm hits!
-        let fphgOk = if metaOut.[1] > 0 then verifyFphgHeaderFast fphgPath metaOut.[1] sourceHash else true
+        let fphgOk =
+            if metaOut.[1] = 0 then metaOut.[2] = 0
+            else verifyCachedGraph fphgPath metaOut.[1] metaOut.[4] metaOut.[5]
         if not fphgOk then -1
         elif checkOnly then
             if jsonDiag then
@@ -590,8 +654,8 @@ let tryServeTier1Cache (cacheBase: string) (compilerHash: int) (sourceHash: int)
         else -1
 
 /// @spec-rule: rule.severity.error-is-not-accepted@0004, rule.phase.design-time-fact-not-recomputed@0008
-let saveCompileCache (cacheDir: string) (cacheBase: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (useSmtFlag: int) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (strBuf: int array) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) (stats: int array) (outPath: string) (didWriteOut: bool) : unit =
-    require (phgHdr.Length >= 32 && stats.Length >= 28 && fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
+let saveCompileCache (input: int array) (cacheDir: string) (cacheBase: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (useSmtFlag: int) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (strBuf: int array) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) (stats: int array) (outPath: string) (didWriteOut: bool) : unit =
+    require (phgHdr.Length >= 32 && stats.Length >= 28 && fnCacheKeys.Length >= CC_INC_FN_CAP && fnCacheObs.Length >= 2 * CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
     // stats.[6] = contractsRefuted, stats.[7] = contractsUnsettled
     if phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] = 0 && stats.[6] = 0 && stats.[7] = 0 then
         ensureDirRecursive cacheDir
@@ -600,9 +664,16 @@ let saveCompileCache (cacheDir: string) (cacheBase: string) (compilerHash: int) 
         let cacPath = String.concat2 cacheBase ".cac"
         let _ = saveFnProofCache fncPath compilerHash useSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
         let binMeta : int array = Array.zeroCreate 2
-        if didWriteOut && outPath.Length > 0 then
-            let _ = copyFileAndHash outPath binPath binMeta
-            ()
-        let _ = writeCacheEnvelope cacPath compilerHash sourceHash targetKey fnCacheHdr.[6] 0 binMeta.[0] binMeta.[1] stats
-        ()
+        if input.Length >= CLEF_CAC_BYTES then
+            let fp = phgHdr.[phgHdrSlot PhgHdrSlot.Fp]
+            if didWriteOut && outPath.Length > 0 then
+                let size = fphg4RequiredBytes phgHdr
+                let graph : int array = Array.zeroCreate (max 0 size)
+                let n = encodeFphgIdx4 phgHdr phgNodes phgEdges phgObs phgCts strBuf graph
+                if n = size && verifyFphgIdx4 graph n fp = 1 && writeFileBytes (String.concat2 cacheBase ".fphg") graph n = 0 && copyFileAndHash outPath binPath binMeta then
+                    let _ = writeCacheEnvelope input fp (phg4Fnv1a64 graph 0 n) cacPath compilerHash sourceHash targetKey fnCacheHdr.[6] n binMeta.[0] binMeta.[1] stats
+                    ()
+            else
+                let _ = writeCacheEnvelope input fp 0 cacPath compilerHash sourceHash targetKey fnCacheHdr.[6] 0 0 0 stats
+                ()
 

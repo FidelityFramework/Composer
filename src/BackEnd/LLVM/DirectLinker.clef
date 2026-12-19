@@ -54,7 +54,7 @@ let linkWasmModule (bc: string) (path: string) (src: int array) (sym: SymStore) 
     let mutable k = 17
     let mutable valid = true
     while j < count && valid do
-        invariant (0 <= j && j <= count)
+        invariant (0 <= j && j <= count && 17 <= k && k <= link.Length)
         decreases (count - j)
         if wasmPublicExport fns.Flags.[j] then
             let off = fns.NameOff.[j]
@@ -516,7 +516,7 @@ let linkHostCpuObjsWithConfig (objPaths: string array) (objCnt: int) (outPath: s
             let hasSoname = linkCfg.Soname.Length > 0
             let hasVer = linkCfg.VersionScript.Length > 0
             let extraFlags = (if hasSoname then 1 else 0) + (if hasVer then 1 else 0)
-            let lldArgs : string array = Array.zeroCreate (12 + extraFlags + objCnt + linkCfg.ArchCnt + linkCfg.LibCnt)
+            let lldArgs : string array = Array.zeroCreate (max 0 (12 + extraFlags + objCnt + linkCfg.ArchCnt + linkCfg.LibCnt))
             lldArgs.[0] <- "ld.lld"
             lldArgs.[1] <- "--build-id=none"
             lldArgs.[2] <- "-shared"
@@ -618,7 +618,7 @@ let compileDirtyCgusParallelWithPic (jobMlirPaths: string array) (jobObjPaths: s
                 oj <- oj - 1
             order.[oj + 1] <- keyIdx
             oi <- oi + 1
-        let maxWorkers = 10
+        let maxWorkers = if dirtyCnt < 10 then dirtyCnt else 10
         let selfExe = readArgv0 ()
         let isWinHost = isWindowsHost ()
         let activeHandles : int array = Array.zeroCreate maxWorkers

@@ -346,6 +346,13 @@ module FidprojHost =
             i <- i + 1
         found
 
+    /// @spec-rule: rule.index.required@0062
+    let appendUniquePath (paths: string array) (count: int) (path: string) : int =
+        if path.Length > 0 && count >= 0 && count < paths.Length && findPathIdx paths count path < 0 then
+            paths.[count] <- path
+            count + 1
+        else count
+
     let hostFindNormKeyIdx (arr: string array) (cnt: int) (key: string) : int =
         let mutable i = 0
         let mutable found = -1
@@ -394,9 +401,10 @@ module FidprojHost =
                         let dup =
                             if dedupNormKey then hostFindNormKeyIdx outProjs cntRef.[0] (hostNormKey full) >= 0
                             else false
-                        if not dup then
-                            outProjs.[cntRef.[0]] <- full
-                            cntRef.[0] <- cntRef.[0] + 1
+                        let index = cntRef.[0]
+                        if not dup && index >= 0 && index < outProjs.Length then
+                            outProjs.[index] <- full
+                            cntRef.[0] <- index + 1
                     more <- w_find_next_file h fd <> 0
                 let _ = w_find_close h
                 ()
@@ -425,9 +433,10 @@ module FidprojHost =
                             let dup =
                                 if dedupNormKey then hostFindNormKeyIdx outProjs cntRef.[0] (hostNormKey full) >= 0
                                 else false
-                            if not dup then
-                                outProjs.[cntRef.[0]] <- full
-                                cntRef.[0] <- cntRef.[0] + 1
+                            let index = cntRef.[0]
+                            if not dup && index >= 0 && index < outProjs.Length then
+                                outProjs.[index] <- full
+                                cntRef.[0] <- index + 1
             else
                 let _ = c_unlink tmpOut
                 ()
@@ -460,9 +469,10 @@ module FidprojHost =
                     let mutable pick = found.[0]
                     let mutable i = 0
                     let mutable gotNonTest = false
-                    while i < cnt && not gotNonTest do
-                        if not (hostStrContainsInsensitive (basenameOfPath found.[i]) "test") then
-                            pick <- found.[i]
+                    while i >= 0 && i < found.Length && i < cnt && not gotNonTest do
+                        let nameAt = found.[i]
+                        if not (hostStrContainsInsensitive (basenameOfPath nameAt) "test") then
+                            pick <- nameAt
                             gotNonTest <- true
                         i <- i + 1
                     pick
@@ -480,16 +490,16 @@ module FidprojHost =
         let before = cntRef.[0]
         if isWindowsHost () && rootDir.Length > 0 then
             let stackCap = 2048
-            let dirStack : string array = Array.zeroCreate stackCap
-            let depthStack : int array = Array.zeroCreate stackCap
+            let mutable dirStack : string array = Array.zeroCreate stackCap
+            let mutable depthStack : int array = Array.zeroCreate stackCap
             let fd : int array = Array.zeroCreate 320
             dirStack.[0] <- if preserveCase then hostNormalizePathPreserve rootDir else rootDir
             depthStack.[0] <- 0
             let mutable sp = 1
-            while sp > 0 && cntRef.[0] < outProjs.Length do
+            while sp > 0 && sp <= dirStack.Length && sp <= depthStack.Length && cntRef.[0] < outProjs.Length do
+                let curDir = dirStack.[sp - 1]
+                let curDepth = depthStack.[sp - 1]
                 sp <- sp - 1
-                let curDir = dirStack.[sp]
-                let curDepth = depthStack.[sp]
                 let winDir = if preserveCase then hostToWinPath curDir else hostToWinSep curDir
                 let pat = if strEndsWith winDir "\\" then String.concat2 winDir "*" else String.concat2 winDir "\\*"
                 let h = w_find_first_file pat fd
@@ -501,10 +511,18 @@ module FidprojHost =
                         if name.Length > 0 && name <> "." && name <> ".." then
                             let full = if preserveCase then hostJoinPathPreserve curDir name else joinNormPath curDir name
                             if (attrs &&& 16) <> 0 then
-                                if curDepth < maxDepth && sp < stackCap && not (hostShouldSkipScanDir name lspExcludes skipSamples skipBuild) then
-                                    dirStack.[sp] <- full
-                                    depthStack.[sp] <- curDepth + 1
-                                    sp <- sp + 1
+                                if curDepth < maxDepth && not (hostShouldSkipScanDir name lspExcludes skipSamples skipBuild) then
+                                    if sp = dirStack.Length then
+                                        let dirs : string array = Array.zeroCreate (sp * 2)
+                                        let depths : int array = Array.zeroCreate (sp * 2)
+                                        Array.blit dirStack 0 dirs 0 sp
+                                        Array.blit depthStack 0 depths 0 sp
+                                        dirStack <- dirs
+                                        depthStack <- depths
+                                    if sp >= 0 && sp < dirStack.Length && sp < depthStack.Length then
+                                        dirStack.[sp] <- full
+                                        depthStack.[sp] <- curDepth + 1
+                                        sp <- sp + 1
                             elif strEndsWith name ".fidproj" && (not onlyTests || hostStrContainsInsensitive name "test") && cntRef.[0] < outProjs.Length then
                                 let dup =
                                     if dedupNormKey then hostFindNormKeyIdx outProjs cntRef.[0] (hostNormKey full) >= 0
@@ -519,7 +537,7 @@ module FidprojHost =
             let shallow : string array = Array.zeroCreate 64
             let sc = hostListDirFidprojsShallow rootDir shallow
             let mutable i = 0
-            while i < sc && cntRef.[0] < outProjs.Length do
+            while i >= 0 && i < shallow.Length && i < sc && cntRef.[0] < outProjs.Length do
                 if hostStrContainsInsensitive (basenameOfPath shallow.[i]) "test" then
                     outProjs.[cntRef.[0]] <- shallow.[i]
                     cntRef.[0] <- cntRef.[0] + 1
@@ -1030,9 +1048,7 @@ module FidprojHost =
                         while lc >= 0 && lGuard < 256 do
                             if tomlKind tNodes lc = TOML_STRING then
                                 let libName = hostTrimStr (tomlAsString tNodes tPool lc)
-                                if libName.Length > 0 && findPathIdx outLibs outCounts.[0] libName < 0 && outCounts.[0] < outLibs.Length then
-                                    outLibs.[outCounts.[0]] <- libName
-                                    outCounts.[0] <- outCounts.[0] + 1
+                                outCounts.[0] <- appendUniquePath outLibs outCounts.[0] libName
                             lc <- tomlNextSibling tNodes lc
                             lGuard <- lGuard + 1
                     let archNode = tomlTryGetPath tNodes tPool rootId "link.archives"
@@ -1044,9 +1060,7 @@ module FidprojHost =
                                 let relA = hostTrimStr (tomlAsString tNodes tPool ac)
                                 if relA.Length > 0 then
                                     let fullA = joinNormPath baseDir relA
-                                    if fullA.Length > 0 && findPathIdx outArchs outCounts.[1] fullA < 0 && outCounts.[1] < outArchs.Length then
-                                        outArchs.[outCounts.[1]] <- fullA
-                                        outCounts.[1] <- outCounts.[1] + 1
+                                    outCounts.[1] <- appendUniquePath outArchs outCounts.[1] fullA
                             ac <- tomlNextSibling tNodes ac
                             aGuard <- aGuard + 1
                 vi <- vi + 1
@@ -1097,9 +1111,7 @@ module FidprojHost =
                         decreases (256 - dGuard)
                         if tomlKind tNodes dc = TOML_STRING then
                             let symName = hostTrimStr (tomlAsString tNodes tPool dc)
-                            if symName.Length > 0 && findPathIdx outDefines outCounts.[0] symName < 0 && outCounts.[0] < outDefines.Length then
-                                outDefines.[outCounts.[0]] <- symName
-                                outCounts.[0] <- outCounts.[0] + 1
+                            outCounts.[0] <- appendUniquePath outDefines outCounts.[0] symName
                         dc <- tomlNextSibling tNodes dc
                         dGuard <- dGuard + 1
                 let kNode = tomlTryGetPath tNodes tPool rootId "compilation.known_defines"
@@ -1111,8 +1123,6 @@ module FidprojHost =
                         decreases (256 - kGuard)
                         if tomlKind tNodes kc = TOML_STRING then
                             let symName = hostTrimStr (tomlAsString tNodes tPool kc)
-                            if symName.Length > 0 && findPathIdx outKnown outCounts.[1] symName < 0 && outCounts.[1] < outKnown.Length then
-                                outKnown.[outCounts.[1]] <- symName
-                                outCounts.[1] <- outCounts.[1] + 1
+                            outCounts.[1] <- appendUniquePath outKnown outCounts.[1] symName
                         kc <- tomlNextSibling tNodes kc
                         kGuard <- kGuard + 1

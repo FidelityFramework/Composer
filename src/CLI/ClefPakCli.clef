@@ -152,6 +152,7 @@ let cpakCliPackProject (projPath: string) (archOut: int array) (metaOut: string 
                                         archLen
 
 let cmdPack (argv: string array) (startIdx: int) : int =
+    require (startIdx >= 0)
     let mutable rawPath = ""
     let mutable outFile = ""
     let mutable i = startIdx
@@ -188,6 +189,7 @@ let cmdPack (argv: string array) (startIdx: int) : int =
                 0
 
 let cmdPublish (argv: string array) (startIdx: int) : int =
+    require (startIdx >= 0)
     let mutable rawPath = ""
     let mutable regUrlRaw = ""
     let mutable token = ""
@@ -256,22 +258,14 @@ let cmdPublish (argv: string array) (startIdx: int) : int =
                 let curl = wsFindCurlExe ()
                 let pubUrl = String.concat2 regUrl (String.concat2 "/api/v1/packages/" (String.concat2 pkgName (String.concat2 "/" pkgVer)))
                 let hasTok = token.Length > 0
-                let args : string array = Array.zeroCreate (if hasTok then 13 else 11)
-                let mutable k = 0
-                args.[k] <- curl; k <- k + 1
-                args.[k] <- "-sS"; k <- k + 1
-                args.[k] <- "-X"; k <- k + 1
-                args.[k] <- "PUT"; k <- k + 1
-                args.[k] <- "-H"; k <- k + 1
-                args.[k] <- "Content-Type: application/json"; k <- k + 1
-                if hasTok then
-                    args.[k] <- "-H"; k <- k + 1
-                    args.[k] <- String.concat2 "Authorization: Bearer " token; k <- k + 1
-                args.[k] <- "--data-binary"; k <- k + 1
-                args.[k] <- String.concat2 "@" bodyPath; k <- k + 1
-                args.[k] <- "-w"; k <- k + 1
-                args.[k] <- "\nHTTP_STATUS:%{http_code}"; k <- k + 1
-                args.[k] <- pubUrl
+                let data = String.concat2 "@" bodyPath
+                let status = "\nHTTP_STATUS:%{http_code}"
+                let args =
+                    if hasTok then
+                        let auth = String.concat2 "Authorization: Bearer " token
+                        [curl; "-sS"; "-X"; "PUT"; "-H"; "Content-Type: application/json"; "-H"; auth; "--data-binary"; data; "-w"; status; pubUrl]
+                    else
+                        [curl; "-sS"; "-X"; "PUT"; "-H"; "Content-Type: application/json"; "--data-binary"; data; "-w"; status; pubUrl]
                 let rc = runExec curl args "" respPath true
                 let rSt : int array = Array.zeroCreate 64
                 let rBuf = readFileBytes respPath rSt
@@ -286,6 +280,7 @@ let cmdPublish (argv: string array) (startIdx: int) : int =
                     1
 
 let cmdSearch (argv: string array) (startIdx: int) : int =
+    require (startIdx >= 0)
     let mutable query = ""
     let mutable regUrlRaw = ""
     let mutable i = startIdx
@@ -334,6 +329,7 @@ let cmdSearch (argv: string array) (startIdx: int) : int =
             0
 
 let cmdAdd (argv: string array) (startIdx: int) : int =
+    require (startIdx >= 0)
     let mutable pkgSpec = ""
     let mutable regUrlRaw = ""
     let mutable projRaw = ""

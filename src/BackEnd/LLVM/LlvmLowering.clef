@@ -349,34 +349,37 @@ let vmDeclLine (k: int) : string =
     elif k = 4 then "declare i32 @madvise(ptr, i64, i32)"
     else "declare i32 @munmap(ptr, i64)"
 
-/// Index of the host VM import declared by this line (`vmDeclLine`), or -1.
-let vmDeclKindOf (raw: int array) (ls: int) (lineLen: int) : int =
-    let mutable k = 0
-    let mutable found = -1
-    while found < 0 && k < 6 do
-        if bytesEqLit raw ls lineLen (vmDeclLine k) then found <- k
-        k <- k + 1
-    found
-
 let emitVmDeclOnce (out: int array) (pos: int array) (seen: int array) (k: int) : unit =
-    if seen.[k] = 0 then
+    if k >= 0 && k < seen.Length && seen.[k] = 0 then
         bufEmitStr out pos (vmDeclLine k)
         bufEmitOctet out pos 10
         seen.[k] <- 1
 
-/// Passes an input `declare` line through unless the same host VM import was already declared.
-let emitVmPassthroughDecl (out: int array) (pos: int array) (seen: int array) (k: int) (raw: int array) (ls: int) (lineLen: int) : unit =
-    if seen.[k] = 0 then
-        bufEmitSlice out pos raw ls lineLen
-        bufEmitOctet out pos 10
-        seen.[k] <- 1
+/// Match the six VM imports once, keeping the successful index in scope for
+/// both accesses. A repeated declaration is handled without copying it again.
+/// @spec-rule: rule.index.required@0062, rule.saturation.identity@0239
+let tryEmitVmPassthroughDecl (out: int array) (pos: int array) (seen: int array) (raw: int array) (ls: int) (lineLen: int) : bool =
+    require (seen.Length >= 6)
+    let mutable k = 0
+    let mutable matched = false
+    while k < 6 && not matched do
+        invariant (0 <= k && k <= 6)
+        decreases (6 - k)
+        if bytesEqLit raw ls lineLen (vmDeclLine k) then
+            matched <- true
+            if seen.[k] = 0 then
+                bufEmitSlice out pos raw ls lineLen
+                bufEmitOctet out pos 10
+                seen.[k] <- 1
+        k <- k + 1
+    matched
 
 /// Slot in the VM `seen` array (after the 6 host-import slots) guarding `@__clef_vm_empty`.
-let vmEmptySlot : int = 6
+let literal vmEmptySlot = 6
 
 /// Emits the internal non-null 0-length sentinel backing failed/empty VM reservations, once per module.
 let emitVmEmptyOnce (out: int array) (pos: int array) (seen: int array) : unit =
-    if seen.[vmEmptySlot] = 0 then
+    if vmEmptySlot < seen.Length && seen.[vmEmptySlot] = 0 then
         bufEmitStr out pos "@__clef_vm_empty = internal global i64 0, align 8\n"
         seen.[vmEmptySlot] <- 1
 
@@ -746,7 +749,7 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
     else
         let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
         let viewCalls = if is32 then 0 else countFfiViewCalls raw n
-        let patched : int array = Array.zeroCreate (n + 65536 + viewCalls * 1024)
+        let patched : int array = Array.zeroCreate (max 0 (n + 65536 + viewCalls * 1024))
         let ppos : int array = Array.zeroCreate 1
         if is32 then
             bufEmitStr patched ppos "target triple = \"thumbv8m.main-none-eabihf\"\n"
@@ -824,8 +827,8 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
                     ()
                 elif is32 && tryEmitFnPtrLlvmDef raw ls lineLen patched ppos then
                     ()
-                elif not is32 && vmDeclKindOf raw ls lineLen >= 0 then
-                    emitVmPassthroughDecl patched ppos vmSeen (vmDeclKindOf raw ls lineLen) raw ls lineLen
+                elif not is32 && tryEmitVmPassthroughDecl patched ppos vmSeen raw ls lineLen then
+                    ()
                 elif not is32 && bytesEqLit raw ls lineLen sWCreateProc then
                     bufEmitStr patched ppos "define i32 @CreateProcessA(i64 %a, i64 %b, i64 %c, i64 %d, i32 %e, i32 %f, i64 %g, i64 %h, i64 %i, i64 %j) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWWaitObj then
@@ -899,7 +902,7 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
     else
         let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
         let viewCalls = countFfiViewCalls raw n
-        let patched : int array = Array.zeroCreate (n + 65536 + viewCalls * 1024)
+        let patched : int array = Array.zeroCreate (max 0 (n + 65536 + viewCalls * 1024))
         let ppos : int array = Array.zeroCreate 1
         let dPre = "declare "
         let sStdout64 = String.concat2 dPre "i32 @__phg_write_stdout(ptr, ptr, i64, i64, i64, i64)"
@@ -1023,8 +1026,8 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
                     ()
                 elif tryEmitAtomicLlvmDef raw ls lineLen patched ppos then
                     ()
-                elif vmDeclKindOf raw ls lineLen >= 0 then
-                    emitVmPassthroughDecl patched ppos vmSeen (vmDeclKindOf raw ls lineLen) raw ls lineLen
+                elif tryEmitVmPassthroughDecl patched ppos vmSeen raw ls lineLen then
+                    ()
                 elif bytesEqLit raw ls lineLen sOpen then
                     bufEmitStr patched ppos "declare i32 @_open(ptr, i32, i32)\n"
                     bufEmitStr patched ppos "define i32 @open(i64 %p, i32 %f, i32 %m) {\n"
@@ -1188,7 +1191,7 @@ let patchLlvmIrCguOnly (inPath: string) (outPath: string) (isWin: bool) : int =
                 else -1
             else
                 let viewCalls = countFfiViewCalls raw n
-                let patched : int array = Array.zeroCreate (n + 65536 + viewCalls * 1024)
+                let patched : int array = Array.zeroCreate (max 0 (n + 65536 + viewCalls * 1024))
                 let ppos : int array = Array.zeroCreate 1
                 if isWin then
                     bufEmitStr patched ppos "target triple = \"x86_64-pc-windows-msvc\"\n"

@@ -1957,8 +1957,8 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitStr out st "  \"jsir.exprs_region_end\"() : () -> ()\n"
             emitStr out st "  }, {\n"
             emitStr out st "  \"jshir.block_statement\"() ({\n"
-            let useToks : int array = Array.zeroCreate 16
-            let useDisps : int array = Array.zeroCreate 16
+            let useToks : int array = Array.zeroCreate (max 0 bCnt)
+            let useDisps : int array = Array.zeroCreate (max 0 bCnt)
             let mutable useCnt = 0
             let mutable i = 0
             while i < bCnt do
@@ -1987,10 +1987,9 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     emitStr out st "\"jsir.variable_declarator\"("; emitSsa out st rIdU; emitStr out st ", "; emitSsa out st vIdU; emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
                     emitStr out st "  \"jsir.exprs_region_end\"("; emitSsa out st dIdU; emitStr out st ") : (!jsir.any) -> ()\n"
                     emitStr out st "  }) : () -> ()\n"
-                    if useCnt < 16 then
-                        useToks.[useCnt] <- if uTok >= 0 then uTok else -1 - useCnt
-                        useDisps.[useCnt] <- dispTag
-                        useCnt <- useCnt + 1
+                    useToks.[useCnt] <- if uTok >= 0 then uTok else -1 - useCnt
+                    useDisps.[useCnt] <- dispTag
+                    useCnt <- useCnt + 1
                     if i = bCnt - 1 then
                         emitJsirUseDisposals useToks useDisps useCnt src tok sym st out
                         let zId = emitJsirNumLit 0 st out
@@ -2106,7 +2105,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     let nameId = emitJsirExternNameLit cfi src tok sym st out
                     let dropUnit = argCnt = 1 && pCnt = 1 && ast.Ty.[ex.[pStart]].Idx = (int PrimType.Unit)
                     let realArgCnt = if dropUnit then 0 else argCnt
-                    let callArgs : int array = Array.zeroCreate (1 + realArgCnt)
+                    let callArgs : int array = Array.zeroCreate (max 0 (1 + realArgCnt))
                     callArgs.[0] <- nameId
                     let mutable ai = 0
                     while ai < realArgCnt do
@@ -2606,7 +2605,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 let fldCnt = if unpackTup then payCnt else argCnt
                 let objId = emitJsirSsaDef st out
                 emitStr out st "\"jsir.object_expression\"() ({\n"
-                let pIds : int array = Array.zeroCreate (fldCnt + 1)
+                let pIds : int array = Array.zeroCreate (max 0 (fldCnt + 1))
                 let tVal = emitJsirNumLit tag st out
                 let tpId = emitJsirSsaDef st out
                 emitStr out st "\"jsir.object_property\"("
@@ -6616,8 +6615,8 @@ let emitJsirBodyExpr (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
         let o = bodyN
         let bStart = ast.F1.[o].Idx
         let bCnt = ast.F2.[o].Idx
-        let useToks : int array = Array.zeroCreate 16
-        let useDisps : int array = Array.zeroCreate 16
+        let useToks : int array = Array.zeroCreate (max 0 bCnt)
+        let useDisps : int array = Array.zeroCreate (max 0 bCnt)
         let mutable useCnt = 0
         let mutable i = 0
         while i < bCnt do
@@ -6646,10 +6645,9 @@ let emitJsirBodyExpr (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 emitStr out st "\"jsir.variable_declarator\"("; emitSsa out st rIdU; emitStr out st ", "; emitSsa out st vIdU; emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
                 emitStr out st "  \"jsir.exprs_region_end\"("; emitSsa out st dIdU; emitStr out st ") : (!jsir.any) -> ()\n"
                 emitStr out st "  }) : () -> ()\n"
-                if useCnt < 16 then
-                    useToks.[useCnt] <- if uTok >= 0 then uTok else -1 - useCnt
-                    useDisps.[useCnt] <- dispTag
-                    useCnt <- useCnt + 1
+                useToks.[useCnt] <- if uTok >= 0 then uTok else -1 - useCnt
+                useDisps.[useCnt] <- dispTag
+                useCnt <- useCnt + 1
                 if i = bCnt - 1 then
                     emitJsirUseDisposals useToks useDisps useCnt src tok sym st out
                     let zId = emitJsirNumLit 0 st out
@@ -6777,8 +6775,8 @@ let emitJsirMemoBodyAssign (fi: int) (bodyN: int) (src: int array) (tok: TokenSo
         let o = bodyN
         let bStart = ast.F1.[o].Idx
         let bCnt = ast.F2.[o].Idx
-        let useToks : int array = Array.zeroCreate 16
-        let useDisps : int array = Array.zeroCreate 16
+        let useToks : int array = Array.zeroCreate (max 0 bCnt)
+        let useDisps : int array = Array.zeroCreate (max 0 bCnt)
         let mutable useCnt = 0
         let mutable i = 0
         while i < bCnt do
@@ -6807,10 +6805,9 @@ let emitJsirMemoBodyAssign (fi: int) (bodyN: int) (src: int array) (tok: TokenSo
                 emitStr out st "\"jsir.variable_declarator\"("; emitSsa out st rIdU; emitStr out st ", "; emitSsa out st vIdU; emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
                 emitStr out st "  \"jsir.exprs_region_end\"("; emitSsa out st dIdU; emitStr out st ") : (!jsir.any) -> ()\n"
                 emitStr out st "  }) : () -> ()\n"
-                if useCnt < 16 then
-                    useToks.[useCnt] <- if uTok >= 0 then uTok else -1 - useCnt
-                    useDisps.[useCnt] <- dispTag
-                    useCnt <- useCnt + 1
+                useToks.[useCnt] <- if uTok >= 0 then uTok else -1 - useCnt
+                useDisps.[useCnt] <- dispTag
+                useCnt <- useCnt + 1
                 if i = bCnt - 1 then
                     emitJsirUseDisposals useToks useDisps useCnt src tok sym st out
                     let zId = emitJsirNumLit 0 st out

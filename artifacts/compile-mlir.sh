@@ -222,6 +222,25 @@ patch_llvm_ir_posix() {
         vm_decl_line[5] = "declare i32 @munmap(ptr, i64)"
         for (k = 0; k < 6; k++) vm_decl_kind[vm_decl_line[k]] = k
     }
+    # The parallel proof worklist uses strided<[1], offset: ?> atomic cells.
+    $0 == "declare i64 @__clef_atomic_xchg_acqrel_at_i64(ptr, ptr, i64, i64, i64, i64, i64)" {
+        print "define internal i64 @__clef_atomic_xchg_acqrel_at_i64(ptr %a, ptr %p, i64 %off, i64 %sz, i64 %st, i64 %idx, i64 %v) alwaysinline {"
+        print "  %eff = add i64 %off, %idx"
+        print "  %ep = getelementptr i64, ptr %p, i64 %eff"
+        print "  %old = atomicrmw xchg ptr %ep, i64 %v acq_rel, align 8"
+        print "  ret i64 %old"
+        print "}"
+        next
+    }
+    $0 == "declare void @__clef_atomic_store_release_at_i64(ptr, ptr, i64, i64, i64, i64, i64)" {
+        print "define internal void @__clef_atomic_store_release_at_i64(ptr %a, ptr %p, i64 %off, i64 %sz, i64 %st, i64 %idx, i64 %v) alwaysinline {"
+        print "  %eff = add i64 %off, %idx"
+        print "  %ep = getelementptr i64, ptr %p, i64 %eff"
+        print "  store atomic i64 %v, ptr %ep release, align 8"
+        print "  ret void"
+        print "}"
+        next
+    }
     $0 == "declare { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_vm_reserve_i64(i64)" {
         vm_empty_once()
         vm_decl_once(2)

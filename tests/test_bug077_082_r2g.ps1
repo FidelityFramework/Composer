@@ -224,9 +224,11 @@ Assert-Test "BUG081_WitnessAuditor_RejectsForgedBaseEdges" {
     $src = @'
 module TestBug081
 open Fidelity.PHG.PhgTypes
+open Clef.Arena.SyntaxKinds
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
 
 [<EntryPoint>]
 let main (argv: string array) : int =
@@ -256,6 +258,76 @@ let main (argv: string array) : int =
     wEdges.[0] <- nA; wEdges.[1] <- nB; wEdges.[2] <- 1
     wEdges.[3] <- nB; wEdges.[4] <- nC; wEdges.[5] <- 1
     if not (pkAuditCongruenceWitness relEnv nA nC wEdges 2) then fails <- fails + 8
+    // @spec-test: rule.saturation.unbounded@0239, rule.saturation.delta@0239
+    // Intern both chains before joining their leaves so all 301 edges are necessary.
+    egReset relEnv
+    let depth = 300
+    let left : int array = Array.zeroCreate (depth + 1)
+    let right : int array = Array.zeroCreate (depth + 1)
+    left.[0] <- egInternRaw relEnv (int EgNodeKind.Var) 11 0 (-1) (-1) (-1) (-1) (-1)
+    right.[0] <- egInternRaw relEnv (int EgNodeKind.Var) 22 0 (-1) (-1) (-1) (-1) (-1)
+    let mutable i = 1
+    while i <= depth do
+        left.[i] <- egInternRaw relEnv (int EgNodeKind.App) (77 + i) 1 left.[i-1] (-1) (-1) (-1) (-1)
+        right.[i] <- egInternRaw relEnv (int EgNodeKind.App) (77 + i) 1 right.[i-1] (-1) (-1) (-1) (-1)
+        i <- i + 1
+    i <- 0
+    while i <= depth do
+        egUnionCoreWithReason relEnv left.[i] right.[i] (if i = 0 then 1 else 2)
+        i <- i + 1
+    let proof : int array = Array.zeroCreate ((depth + 1) * 3)
+    let length : int array = Array.zeroCreate 1
+    let a = left.[depth]
+    let b = right.[depth]
+    if not (egExplainLca relEnv a b proof length) || length.[0] <> depth + 1 then fails <- fails + 16
+    if not (pkAuditCongruenceWitness relEnv a b proof length.[0]) then fails <- fails + 32
+    if pkAuditCongruenceWitness relEnv a b proof depth then fails <- fails + 64
+    if pkAuditCongruenceWitness relEnv a a proof (depth + 2) then fails <- fails + 128
+    proof.[depth * 3 + 2] <- 2
+    if pkAuditCongruenceWitness relEnv a b proof length.[0] then fails <- fails + 256
+    // A satisfiable row (-2^63)*x <= -1 must not become 0 <= -2
+    // when a malicious witness doubles its coefficient.
+    let rows : int array = Array.zeroCreate 16
+    let rhs = [| -1; 0 |]
+    let op : int array = Array.zeroCreate PK_AUDIT_CP_CAP
+    let left : int array = Array.zeroCreate PK_AUDIT_CP_CAP
+    let right : int array = Array.zeroCreate PK_AUDIT_CP_CAP
+    let m : int array = Array.zeroCreate PK_AUDIT_CP_CAP
+    rows.[0] <- -9223372036854775807 - 1
+    op.[0] <- 1
+    op.[1] <- 2
+    m.[1] <- 1
+    if pkAuditVerifyCuttingPlaneChain rows 0 rhs 0 1 1 op left right m m 2 then fails <- fails + 512
+    // A genuine contradiction with the same multipliers still verifies.
+    rows.[0] <- -1
+    rows.[8] <- 1
+    op.[1] <- 1
+    left.[1] <- 1
+    op.[2] <- 2
+    right.[2] <- 1
+    m.[2] <- 1
+    if not (pkAuditVerifyCuttingPlaneChain rows 0 rhs 0 2 1 op left right m m 3) then fails <- fails + 1024
+    // Previous byte-sized generation keys merged writes 1 and 257.
+    if pkSkolemKey 1 = pkSkolemKey 257 then fails <- fails + 2048
+    if not (egBumpVarGen relEnv 77) then fails <- fails + 4096
+    let oldValue = egInternVar relEnv 77 (-1)
+    let mutable writes = 0
+    while writes < 256 do
+        if not (egBumpVarGen relEnv 77) then fails <- fails + 8192
+        writes <- writes + 1
+    let newValue = egInternVar relEnv 77 (-1)
+    if oldValue < 0 || newValue < 0 || oldValue = newValue || egLookupVar relEnv 77 <> newValue then fails <- fails + 16384
+    let mutable sumLeft = egInternVar relEnv 900 (-1)
+    let mutable sumRight = egInternVar relEnv 964 (-1)
+    let mutable term = 1
+    while term <= 64 do
+        let fwd = egInternVar relEnv (900 + term) (-1)
+        let rev = egInternVar relEnv (964 - term) (-1)
+        sumLeft <- egInternRaw relEnv (int EgNodeKind.BinOp) (int TokenKind.Plus) 2 sumLeft fwd (-1) (-1) (-1)
+        sumRight <- egInternRaw relEnv (int EgNodeKind.BinOp) (int TokenKind.Plus) 2 sumRight rev (-1) (-1) (-1)
+        term <- term + 1
+    if not (egCheckLinearEq relEnv sumLeft sumRight) then fails <- fails + 32768
+    if egCheckLinearEq relEnv sumLeft newValue then fails <- fails + 65536
     Console.writeln (Format.int fails)
     0
 '@

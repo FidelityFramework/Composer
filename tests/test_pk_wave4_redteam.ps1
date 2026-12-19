@@ -166,13 +166,20 @@ let ok (a: int) (b: int) : int =
 "@
 
     # 10. Nelson-Oppen tnum contradiction (`(a &&& 1) = 1 && a = 0 => ex falso`)
-    Test-PassZeroSat "rt4_no_tnum_contradiction" @"
+    Test-FailClosed "rt4_no_tnum_contradiction" @"
 module Rt4NoTnumContra
 
 let ok (a: int) (x: int) : int =
     require ((a &&& 1) = 1 && a = 0)
     prove (x = x + 1)
     0
+"@ "CLEF1002"
+    Test-PassZeroSat "rt4_tnum_excludes_zero" @"
+module Rt4NoTnumLive
+let odd (a: int) : int =
+    require ((a &&& 1) = 1)
+    prove (a <> 0)
+    a
 "@
 
     # 11. Regression (lifted by Stage-2 dogfooding!): E-graph proof in earlier fn MUST NOT poison theorem cache for later unconstrained `0 <= fi && fi <= fnCnt`!

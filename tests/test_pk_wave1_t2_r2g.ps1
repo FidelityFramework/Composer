@@ -160,11 +160,19 @@ let testCtorInjectivity (a: int) (b: int) (c: int) (d: int) : int =
     prove (a = d && h a = h d)
     a
 
+let disjoint (a: int) : int =
+    prove (MkBox a <> EmptyBox)
+    a
+'@
+Test-FailClosed "t2_egraph_vacuous_disjoint" @'
+type Box =
+    | MkBox of int
+    | EmptyBox
 let testCtorDisjoint (a: int) (x: int) : int =
     require (MkBox a = EmptyBox)
     prove (x > 9999)
     a
-'@
+'@ 'CLEF1002'
 
 # 4. Commutative binop congruence & linear combination over ClassNext ring
 Test-PassZeroSat "t2_egraph_comm_and_linear_ring" @'

@@ -148,12 +148,28 @@ let main (_: string array) : int = 0
     $ccs8482Lines = @($r3a.Stderr -split "`r?`n" | Where-Object { $_ -match "CCS8482" })
     Assert-Check "DIAG_03a Proof refuted CCS8482 (single formatted line)" ($r3a.ExitCode -ne 0 -and $ccs8482Lines.Count -eq 1 -and ($r3a.Stderr -match "error\[CCS8482\] \[PostconditionRefuted\]:") -and ($r3a.Stderr -match "bad_proof_refuted\.clef:5:") -and ($r3a.Stderr -match "= hint:")) "rc=$($r3a.ExitCode) cnt=$($ccs8482Lines.Count)`n$($r3a.Stderr)"
 
+    # An unconstrained integer has a concrete counterexample. Keep its diagnostic
+    # distinct from an unsupported proof for which the kernel found no witness.
+    $fFalse = Join-Path $tmp "bad_proof_falsifiable.clef"
+    Set-Content -Path $fFalse -NoNewline -Value @"
+module BadProofFalse
+
+prove openBound (x: int) =
+    ensure (x > 10)
+
+[<EntryPoint>]
+let main (_: string array) : int = 0
+"@
+    $r3c = Run-Proc $ClefExe @("compile", $fFalse, "--check-only")
+    $falsifiableLines = @($r3c.Stderr -split "`r?`n" | Where-Object { $_ -match "CCS8483" })
+    Assert-Check "DIAG_03c Falsifiable CCS8483 (single formatted line)" ($r3c.ExitCode -ne 0 -and $falsifiableLines.Count -eq 1 -and ($r3c.Stderr -match "error\[CCS8483\] \[ContractFalsifiable\]:") -and ($r3c.Stderr -match "bad_proof_falsifiable\.clef:4:") -and ($r3c.Stderr -match "= hint:")) "rc=$($r3c.ExitCode) cnt=$($falsifiableLines.Count)`n$($r3c.Stderr)"
+
     $fUns = Join-Path $tmp "bad_proof_unsettled.clef"
     Set-Content -Path $fUns -NoNewline -Value @"
 module BadProofUns
 
-prove openBound (x: int) =
-    ensure (x > 10)
+prove openBound (a: int array) =
+    ensure (a.Length > 10)
 
 [<EntryPoint>]
 let main (_: string array) : int = 0

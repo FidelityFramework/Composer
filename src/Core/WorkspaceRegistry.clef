@@ -125,9 +125,9 @@ let wsSha256PackageTree (projPath: string) : string =
     let normProj = normalizePath projPath
     let pSt : int array = Array.zeroCreate 64
     let projBytes = readFileBytes normProj pSt
-    if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || pSt.[(stSlotIdx StateSlot.SrcLen)] <= 0 then ""
+    let projLen = pSt.[stSlotIdx StateSlot.SrcLen]
+    if pSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || projLen <= 0 || projLen > projBytes.Length then ""
     else
-        let projLen = pSt.[(stSlotIdx StateSlot.SrcLen)]
         // Keep exact raw bytes for SHA-256; parse on a copy with BOM stripped
         let parseCopy : int array = Array.zeroCreate projLen
         if projLen <= projBytes.Length then
@@ -150,7 +150,7 @@ let wsSha256PackageTree (projPath: string) : string =
             cpakSha256UpdateStr ctx kTbl w "clef-pkg-v1\nfidproj:"
             cpakSha256UpdateStr ctx kTbl w (basenameOfPath normProj)
             cpakSha256UpdateStr ctx kTbl w "\n"
-            if projLen <= projBytes.Length then
+            if projLen >= 0 && projLen <= projBytes.Length then
                 cpakSha256Update ctx kTbl w projBytes 0 projLen
             cpakSha256UpdateStr ctx kTbl w "\n"
             let mutable ok = true
@@ -209,7 +209,7 @@ let wsFindEnclosingWorkspace (startPath: string) : string =
                 let shallow : string array = Array.zeroCreate 16
                 let sc = hostListDirFidprojsShallow curDir shallow
                 let mutable si = 0
-                while si < sc && found.Length = 0 do
+                while si >= 0 && si < shallow.Length && si < sc && found.Length = 0 do
                     if wsIsWorkspaceManifest shallow.[si] then
                         found <- normalizePath shallow.[si]
                     si <- si + 1
@@ -673,7 +673,7 @@ let rec wsTopoVisitMember (idx: int) (members: string array) (mCnt: int) (state:
         if hostParseFidprojManifest projPath tmpMeta "0.1.0" emptyI depKeys depKinds depVal1 depVal2 0 depCnt emptyS 0 srcCnt false false false false false = HOST_PARSE_OK then
             let tmpInfo : string array = Array.zeroCreate 2
             let mutable di = 0
-            while di < depCnt.[0] && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
+            while di >= 0 && di < depKeys.Length && di < depKinds.Length && di < depVal1.Length && di < depVal2.Length && di < depCnt.[0] && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
                 let depFull = wsResolveDepSpec projPath baseDir depKeys.[di] depKinds.[di] depVal1.[di] depVal2.[di] tmpInfo st true
                 if depFull.Length > 0 then
                     let mIdx = findPathIdx members mCnt (normalizePath depFull)
@@ -724,7 +724,7 @@ let wsLoadWorkspaceMembers (wsManifestPath: string) (outMembers: string array) (
                             let subProjs : string array = Array.zeroCreate 32
                             let sc = hostListDirFidprojsShallow cand subProjs
                             let mutable si = 0
-                            while si < sc do
+                            while si >= 0 && si < subProjs.Length && si < sc do
                                 let np = normalizePath subProjs.[si]
                                 if findPathIdx rawMembers mCnt np < 0 && mCnt < WS_MAX_MEMBERS then
                                     rawMembers.[mCnt] <- np

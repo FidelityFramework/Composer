@@ -580,8 +580,8 @@ let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileS
         let meta : int array = Array.zeroCreate 4
         collectCliFidprojDag inPath visPaths visState srcPaths meta st
         let fileCount = meta.[1]
-        if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || fileCount = 0 then
-            if fileCount = 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+        if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || fileCount <= 0 || fileCount > srcPaths.Length then
+            if (fileCount <= 0 || fileCount > srcPaths.Length) && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                 st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             let empty : int array = Array.zeroCreate 0
             empty
@@ -589,7 +589,7 @@ let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileS
             // Pass 2a: sum exact byte lengths via lseek(SEEK_END) -> single exact allocation, zero doubling/re-copy!
             let mutable totalBytes = 0
             let mutable fi = 0
-            while fi < fileCount && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
+            while fi >= 0 && fi < srcPaths.Length && fi < fileCount && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
                 let fd = c_open srcPaths.[fi] (int PosixOpenFlag.RdOnly) 0
                 if fd < 0 then
                     Console.ewriteln (String.concat2 "clef: failed to open source file: " srcPaths.[fi])
@@ -603,10 +603,10 @@ let loadSingleOrFidprojWithMap (inPath: string) (filePaths: string array) (fileS
                 let empty : int array = Array.zeroCreate 0
                 empty
             else
-                let combined : int array = Array.zeroCreate (totalBytes + fileCount * 2 + 4)
+                let combined : int array = Array.zeroCreate (max 0 (totalBytes + fileCount * 2 + 4))
                 let mutable cLen = 0
                 fi <- 0
-                while fi < fileCount && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
+                while fi >= 0 && fi < srcPaths.Length && fi < fileCount && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
                     let fSt : int array = Array.zeroCreate 64
                     let fBytes = readFileBytes srcPaths.[fi] fSt
                     if fSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then

@@ -157,12 +157,18 @@ prove satSystem (x0: int) (x1: int) (x2: int) (x3: int) (x4: int) (x5: int) =
     ensure (x0 = 99999)
 '@ "CCS848[23]" 1000
 
-# 7. Unbounded-integer CutSAT parity UNSAT (2*x - 2*y = 1) MUST prove cleanly!
-Test-PassZeroSat "rt_c1_cutsat_parity_unsat" @'
+# 7. Reject contradictory parity premises and prove the integer parity exclusion without them.
+Test-FailClosed "rt_c1_cutsat_parity_unsat" @'
 module RT_C1_CutSatUnsat
 prove parityUnsat (x0: int) (x1: int) (x2: int) (x3: int) (x4: int) (x5: int) =
     require (x0 = x1 && x1 = x2 && x2 = x3 && x3 = x4 && 2 * x4 - 2 * x5 = 1)
     ensure (x0 > 1000)
+'@ 'CLEF1002'
+Test-PassZeroSat "rt_c1_cutsat_parity_exclusion" @'
+module RT_C1_CutSatParity
+prove parity (x0: int) (x1: int) (x2: int) (x3: int) (x4: int) (x5: int) =
+    require (x0 = x1 && x1 = x2 && x2 = x3 && x3 = x4)
+    ensure (2 * x0 - 2 * x5 <> 1)
 '@
 
 # 8. DPLL(T) with `--audit-proofs` ON (verifies CDCL_NO_REDUCE preserves RUP audit soundness!)
