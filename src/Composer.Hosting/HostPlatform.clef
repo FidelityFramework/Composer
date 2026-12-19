@@ -140,6 +140,9 @@ val w_get_tick_count64 () : int
 [<FidelityExtern("kernel32", "Sleep", Ret = Void)>]
 val w_sleep ([<Abi(Uint32)>] ms: int) : unit
 
+let winCloseHandle (handle: int) : int =
+    if handle > 0 && handle <= 9223372036854775807 then w_close_handle handle else 0
+
 let nowMs () : int =
     let t = w_get_tick_count64 ()
     if t > 0 then t
@@ -160,7 +163,7 @@ let nowMs () : int =
 /// Cross-platform non-blocking check whether stdin pipe already has queued bytes (Windows PeekNamedPipe, POSIX poll).
 let stdinHasPendingBytes () : bool =
     let hIn = w_get_std_handle (-10)
-    if hIn <> 0 && hIn <> -1 then
+    if hIn > 0 then
         let avail : int array = Array.zeroCreate 8
         let ok = w_peek_named_pipe hIn 0 0 0 avail 0
         if ok = 0 then false
@@ -192,7 +195,7 @@ let stdinWaitBytes (timeoutMs: int) : bool =
         else
             let pfd : int array = Array.zeroCreate 8
             pfd.[4] <- 1
-            c_poll pfd 1 timeoutMs > 0
+            timeoutMs >= 0 && timeoutMs <= 2147483647 && c_poll pfd 1 timeoutMs > 0
 
 // Direct LLVM-C object emission runtime hook (`spec/backend-lowering-architecture.md` §2.0: LLVMCodeGenLevelNone, zero opt, zero LTO)
 [<FidelityExtern("clef_rt", "__clef_llvm_emit_obj", Ret = Sint32)>]
@@ -225,7 +228,7 @@ let readFileBytes (path: string) (st: int array) : int array =
                 while total < sz && ok do
                     let rem = sz - total
                     let want = if rem < 65536 then rem else 65536
-                    let got = c_read fd chunk want
+                    let got = if want > 0 && want <= 65536 then c_read fd chunk want else -1
                     if got <= 0 then
                         ok <- false
                     else
@@ -255,7 +258,7 @@ let writeFileBytes (path: string) (data: int array) (len: int) : int =
             let rem = len - written
             let want = if rem < chunkCap then rem else chunkCap
             Array.blit data written chunk 0 want
-            let n = c_write fd chunk want
+            let n = if want > 0 && want <= 262144 then c_write fd chunk want else -1
             if n <= 0 then ok <- false
             else written <- written + n
         let _ = c_close fd
@@ -265,12 +268,12 @@ let writeFileI64Words (path: string) (words: int array) (wordCnt: int) : int =
     if wordCnt < 0 || wordCnt > words.Length then -1
     else
         let fp = c_fopen path "wb"
-        if fp = 0 then -1
+        if fp <= 0 then -1
         elif wordCnt = 0 then
             let _ = c_fclose fp
             0
         else
-            let n = c_fwrite_i64 words 8 wordCnt fp
+            let n = if wordCnt > 0 && wordCnt <= 9223372036854775807 then c_fwrite_i64 words 8 wordCnt fp else -1
             let _ = c_fclose fp
             if n = wordCnt then 0 else -1
 
@@ -289,13 +292,13 @@ let readFileI64Words (path: string) (outWordCnt: int array) : int array =
             empty
         else
             let fp = c_fopen path "rb"
-            if fp = 0 then
+            if fp <= 0 then
                 let empty : int array = Array.zeroCreate 0
                 empty
             else
                 let wCnt = sz / 8
                 let buf : int array = Array.zeroCreate wCnt
-                let got = c_fread_i64 buf 8 wCnt fp
+                let got = if wCnt > 0 && wCnt <= 8388608 then c_fread_i64 buf 8 wCnt fp else -1
                 let _ = c_fclose fp
                 if got = wCnt then
                     outWordCnt.[0] <- wCnt
@@ -343,7 +346,7 @@ let computeCompilerSelfHashShared () : int =
             if isWin then
                 let fdBuf : int array = Array.zeroCreate 320
                 let fh = w_find_first_file exePath fdBuf
-                if fh <> -1 && fh <> 0 then
+                if fh > 0 then
                     let mutable mi = 20
                     while mi < 36 do
                         invariant (20 <= mi && mi <= 36)
@@ -384,7 +387,7 @@ let writeStdoutBytes (data: int array) (len: int) : unit =
             let rem = len - written
             let want = if rem < chunkCap then rem else chunkCap
             Array.blit data written chunk 0 want
-            let n = c_write 1 chunk want
+            let n = if want > 0 && want <= 65536 then c_write 1 chunk want else -1
             if n <= 0 then ok <- false
             else written <- written + n
 
@@ -413,7 +416,9 @@ let getTempPrefix (tag: string) : string =
         else
             String.concat2 ".\\" tagged
     else
-        String.concat2 "/tmp/" tag
+        // The POSIX host adapter lowers this process query to getpid.
+        let prefix = String.concat2 "/tmp/clef_" (Format.int (w_get_current_process_id ()))
+        String.concat2 (String.concat2 prefix "_") tag
 
 let readArgv0 () : string =
     let wbuf : int array = Array.zeroCreate 1024
@@ -588,7 +593,7 @@ let winFindToolInRoot (root: string) (subPrefix: string) (toolName: string) : st
         let pat = String.concat2 (String.concat2 root sep) "*"
         let fd : int array = Array.zeroCreate 320
         let h = w_find_first_file pat fd
-        if h = -1 then ""
+        if h < 0 then ""
         else
             let mutable bestDir = ""
             let mutable bestPath = ""
@@ -723,37 +728,37 @@ let runExecWin (file: string) (args: string array) (stdinFile: string) (stdoutFi
             winWriteU64LE si 96 hErr
     if not openOk then
         if closeIn then
-            let _ = w_close_handle hIn
+            let _ = winCloseHandle hIn
             ()
         if closeOut then
-            let _ = w_close_handle hOut
+            let _ = winCloseHandle hOut
             ()
         if closeErr then
-            let _ = w_close_handle hErr
+            let _ = winCloseHandle hErr
             ()
         126
     else
         let inh = if needRedir then 1 else 0
         let ok = w_create_process 0 exactCmd 0 0 inh 0 0 0 si pi
         if closeIn then
-            let _ = w_close_handle hIn
+            let _ = winCloseHandle hIn
             ()
         if closeOut then
-            let _ = w_close_handle hOut
+            let _ = winCloseHandle hOut
             ()
         if closeErr then
-            let _ = w_close_handle hErr
+            let _ = winCloseHandle hErr
             ()
         if ok = 0 then
             127
         else
             let hProc = winReadU64LE pi 0
             let hThread = winReadU64LE pi 8
-            let _ = w_close_handle hThread
-            let _ = w_wait_for_single_object hProc 0xFFFFFFFF
+            let _ = winCloseHandle hThread
+            let _ = if hProc > 0 && hProc <= 9223372036854775807 then w_wait_for_single_object hProc 0xFFFFFFFF else -1
             let codeBuf : int array = Array.zeroCreate 4
-            let gotCode = w_get_exit_code_process hProc codeBuf
-            let _ = w_close_handle hProc
+            let gotCode = if hProc > 0 && hProc <= 9223372036854775807 then w_get_exit_code_process hProc codeBuf else 0
+            let _ = winCloseHandle hProc
             if gotCode = 0 then -1
             else winReadU32LE codeBuf 0
 
@@ -778,16 +783,16 @@ let spawnExecWin (file: string) (args: string array) : int =
     else
         let hProc = winReadU64LE pi 0
         let hThread = winReadU64LE pi 8
-        let _ = w_close_handle hThread
+        let _ = winCloseHandle hThread
         hProc
 
 let pollExecWin (hProc: int) (timeoutMs: int) (exitCodeOut: int array) : bool =
     require (exitCodeOut.Length >= 1)
-    let w = w_wait_for_single_object hProc timeoutMs
+    let w = if hProc > 0 && hProc <= 9223372036854775807 && timeoutMs >= 0 && timeoutMs <= 4294967295 then w_wait_for_single_object hProc timeoutMs else -1
     if w = 0 then
         let codeBuf : int array = Array.zeroCreate 4
-        let gotCode = w_get_exit_code_process hProc codeBuf
-        let _ = w_close_handle hProc
+        let gotCode = if hProc > 0 && hProc <= 9223372036854775807 then w_get_exit_code_process hProc codeBuf else 0
+        let _ = winCloseHandle hProc
         exitCodeOut.[0] <- if gotCode = 0 then -1 else winReadU32LE codeBuf 0
         true
     else false
@@ -818,7 +823,7 @@ let waitExecAsync (hOrPid: int) : int =
         outCode.[0]
     else
         let stBuf : int array = Array.zeroCreate 4
-        let wr = c_waitpid hOrPid stBuf 0
+        let wr = if hOrPid > 0 && hOrPid <= 2147483647 then c_waitpid hOrPid stBuf 0 else -1
         if wr < 0 then -1
         else
             let wstatus = (stBuf.[0] &&& 255) ||| ((stBuf.[1] &&& 255) <<< 8)

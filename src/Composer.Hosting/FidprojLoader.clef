@@ -391,7 +391,7 @@ module FidprojHost =
             let wdir = if preserveDriveCase then hostToWinPath dir else hostToWinSep dir
             let pat = if strEndsWith wdir "\\" then String.concat2 wdir "*.fidproj" else String.concat2 wdir "\\*.fidproj"
             let h = w_find_first_file pat fd
-            if h <> -1 then
+            if h >= 0 then
                 let mutable more = true
                 while more do
                     let attrs = winReadU32LE fd 0
@@ -503,7 +503,7 @@ module FidprojHost =
                 let winDir = if preserveCase then hostToWinPath curDir else hostToWinSep curDir
                 let pat = if strEndsWith winDir "\\" then String.concat2 winDir "*" else String.concat2 winDir "\\*"
                 let h = w_find_first_file pat fd
-                if h <> -1 then
+                if h >= 0 then
                     let mutable more = true
                     while more do
                         let attrs = winReadU32LE fd 0

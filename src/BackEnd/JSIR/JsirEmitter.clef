@@ -2187,7 +2187,10 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 let args : int array = Array.zeroCreate 1
                 args.[0] <- a0
                 emitJsirCallIds errId args 1 st out
-            | CallKind.FmtInt | CallKind.FmtFloat ->
+            | CallKind.FmtFloat ->
+                let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
+                emitJsirCall1 "__clef_real_text" a0 st out
+            | CallKind.FmtInt ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
                 emitJsirCall1 "String" a0 st out
             | CallKind.FmtChar ->
@@ -3528,6 +3531,36 @@ let emitJsirI64BinFn (fnName: string) (opStr: string) (mode: int) (st: int array
         emitJsirReturn (emitJsirCall1 "__clef_i64_norm" res st out) st out
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
+/// @spec-rule: rule.interpolated-string.real-form@0079, rule.interpolated-string.real-exponent-bounds@0195, rule.string.numeric-format-supplied@0237
+let emitJsirRealText (st: int array) (out: int array) : unit =
+    // String(v) already chooses the shortest digits and exponent bounds.
+    // Integral values in plain notation also need a fractional digit.
+    emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_real_text\">}> ({\n"
+    let param = emitJsirIdentRef "v" st out
+    emitStr out st "  \"jsir.exprs_region_end\"("
+    emitSsa out st param
+    emitStr out st ") : (!jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
+    let args : int array = Array.zeroCreate 1
+    args.[0] <- emitJsirIdent "v" st out
+    let test = emitJsirMember (emitJsirIdent "Number" st out) "isInteger" st out
+    let whole = emitJsirCallIds test args 1 st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st whole
+    emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+    args.[0] <- emitJsirIdent "v" st out
+    let absolute = emitJsirMember (emitJsirIdent "Math" st out) "abs" st out
+    let magnitude = emitJsirCallIds absolute args 1 st out
+    let limit = emitJsirCall1 "Number" (emitJsirStrConst "1e21" st out) st out
+    let plain = emitJsirBin "<" magnitude limit st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st plain
+    emitStr out st ") ({\n"
+    let text = emitJsirCall1 "String" (emitJsirIdent "v" st out) st out
+    emitJsirReturn (emitJsirBin "+" text (emitJsirStrConst ".0" st out) st out) st out
+    emitStr out st "  }, {\n  }) : (!jsir.any) -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+    emitJsirReturn (emitJsirCall1 "String" (emitJsirIdent "v" st out) st out) st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n"
+
 let emitJsirI64Helpers (st: int array) (out: int array) : unit =
     // export function __clef_i64_norm(v) { const w = BigInt.asIntN(64, v); if (w >= BigInt("-9007199254740991")) { if (w <= BigInt("9007199254740991")) return Number(w); } return w; }
     emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
@@ -3609,6 +3642,7 @@ let emitJsirI64Helpers (st: int array) (out: int array) : unit =
 /// @spec-rule: rule.js-boundary.exceptions-intercepted@0180, rule.js-boundary.narrowing-only@0180, rule.js-boundary.absence-mapping@0180, rule.js-boundary.no-interior-null-or-undefined@0180
 let emitJsirPreamble (st: int array) (out: int array) : unit =
     emitJsirI64Helpers st out
+    emitJsirRealText st out
     // export function __clef_ok(value) { return { tag: 0, value }; }
     emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
     emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_ok\">}> ({\n"

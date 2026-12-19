@@ -276,7 +276,7 @@ let wsCleanSingleCacheDir (cacheDir: string) : int =
             let wdir = hostToWinSep cacheDir
             let pat = if strEndsWith wdir "\\" then String.concat2 wdir "*" else String.concat2 wdir "\\*"
             let h = w_find_first_file pat fd
-            if h <> -1 then
+            if h >= 0 then
                 let mutable more = true
                 while more do
                     let attrs = winReadU32LE fd 0

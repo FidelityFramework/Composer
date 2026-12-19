@@ -353,6 +353,71 @@ let main (argv: string array) : int =
     return ""
 }
 
+# @spec-test: rule.width-inference.boundary-coverage@0170, rule.width-inference.unbounded-refused@0170
+# BUG-112/113. Synthetic external declarations are never linked or run.
+$carriers = [ordered]@{ Uint8=@(0,255); Sint8=@(-128,127); Uint16=@(0,65535); Sint16=@(-32768,32767); Uint32=@(0,4294967295); Sint32=@(-2147483648,2147483647) }
+foreach ($carrier in $carriers.Keys) {
+    Assert-Test "BUG113_$carrier" {
+        $lo, $hi = $carriers[$carrier]
+        $header = @"
+module Bounds
+[<FidelityExtern("c", "take_value", Ret = Sint32)>]
+val take ([<Abi($carrier)>] value: int) : int
+let call (x: int) : int =
+"@
+        $check = @("--check-only", "--analysis", "--no-cache")
+        foreach ($v in @($lo, $hi, ($lo - 1), ($hi + 1))) {
+            $r = Run-Clef "boundary" "$header`n    take ($v)" $check
+            if ($v -lt $lo -or $v -gt $hi) {
+                if ($r.Exit -eq 0 -or $r.Text -notmatch "CLEF3064" -or $r.Text -match "ArrayIndexBounds" -or $r.Text -notmatch "1 violated") { return "value $v should fail $($r.Text)" }
+            } elseif ($r.Exit -ne 0 -or $r.Text -notmatch "1/1 discharged") { return "endpoint $v should fit $($r.Text)" }
+        }
+        foreach ($body in @("    require (x >= $lo && x <= $hi)`n    take x", "    take (x &&& $hi)")) {
+            $r = Run-Clef "bounded" "$header`n$body" $check
+            if ($r.Exit -ne 0 -or $r.Text -notmatch "1/1 discharged") { return "bounded argument $($r.Text)" }
+        }
+        foreach ($premise in @("", "    require (x >= $lo)", "    require (x <= $hi)")) {
+            $src = "$header`n$premise`n    take x"
+            $r = Run-Clef "partial" $src $check
+            if ($r.Exit -ne 0 -or $r.Text -notmatch "0/1 discharged \(0 violated, 1 pending\)") { return "missing endpoint $($r.Text)" }
+            $ir = Join-Path $tmpDir "partial.mlir"
+            $r = Run-Clef "partial" $src @("--emit-ir","--no-cache","-o",$ir)
+            if ($r.Exit -eq 0 -or $r.Text -notmatch "CLEF3065" -or (Test-Path $ir)) { return "unbounded emission $($r.Text)" }
+        }
+        return ""
+    }
+}
+
+Assert-Test "BUG112_113_external_evidence" {
+    $header = @'
+module Two
+[<FidelityExtern("c", "read_byte", Ret = Uint8)>]
+val read ([<Abi(Sint64)>] a: int) : int
+[<FidelityExtern("c", "takes_bytes", Ret = Sint32)>]
+val take ([<Abi(Uint8)>] a: int) ([<Abi(Uint8)>] b: int) : int
+let invoke (x: int) : int =
+'@
+    $cases = @(
+        @{ Name="alias"; Body="let y = read x`n    let z = y`n    take z 255"; Error="" }
+        @{ Name="mutated"; Body="let mutable y = read x`n    y <- x`n    take y 255"; Error="CLEF3065" }
+        @{ Name="mutatedOverflow"; Body="let mutable y = read x`n    y <- 256`n    take y 255"; Error="CLEF3064" }
+        @{ Name="second"; Body="take 1 300"; Error="CLEF3064" }
+        @{ Name="first"; Body="take (-1) 255"; Error="CLEF3064" }
+        @{ Name="mixed"; Body="take (x &&& 255) x"; Error="CLEF3065" }
+        @{ Name="both"; Body="take (read x) (x &&& 255)"; Error="" }
+    )
+    foreach ($case in $cases) {
+        $ir = Join-Path $tmpDir "$($case.Name).mlir"
+        $r = Run-Clef "two" "$header`n    $($case.Body)" @("--emit-ir","--no-cache","--smt","--analysis","-o",$ir)
+        if ($case.Error) {
+            if ($r.Exit -eq 0 -or $r.Text -notmatch $case.Error -or (Test-Path $ir)) { return "$($case.Name) $($r.Text)" }
+        } elseif ($r.Exit -ne 0 -or !(Test-Path $ir) -or $r.Text -notmatch "2/2 discharged" -or $r.Text -notmatch "clef --smt: cvc5 (checked 2 of 2|unavailable or failed)") {
+            return "$($case.Name) $($r.Text)"
+        }
+    }
+    return ""
+}
+
 Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
 Write-Host ""
 Write-Host "R2G Summary: pass=$script:pass fail=$script:fail" -ForegroundColor Cyan

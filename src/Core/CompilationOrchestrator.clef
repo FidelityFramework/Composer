@@ -116,75 +116,108 @@ let lowerJsirToJs (jsirBuf: int array) (jsirLen: int) (outPath: string) (tmpPref
             else
                 0
 
-/// Pure-NTU cvc5 SMT Elision Gate (`spec/obligation-elision-and-bootstrap.md` §1):
-/// Runs direct `cvc5 --lang smt2` (zero shell, zero .NET) on pending decidable obligations:
-///   unsat   -> OB_ST_SOLVER (guard elided)
-///   sat     -> OB_ST_VIOLATED + CCS8350 hard front-end trap
-///   unknown -> retains OB_ST_PENDING (runtime guard kept)
-/// @spec-rule: rule.standing.exactly-one@0009, rule.enforcement.hybrid.proved.accepted@0013, rule.enforcement.hybrid.proved.guard-elided@0013, rule.enforcement.hybrid.backstopped.unknown.accepted@0013, rule.enforcement.hybrid.backstopped.unknown.guard-retained@0013, rule.enforcement.hybrid.refuted.rejected@0013, rule.enforcement.static.falsifiable.rejected@0013, rule.disposition.rejected-is-diagnosed@0010
+/// SMT-LIB numeral syntax uses unary negation, including the signed minimum.
+let smtEmitInteger (buf: int array) (pos: int array) (v: int) : unit =
+    if v >= 0 then bufEmitInt buf pos v
+    elif v < -9223372036854775807 then bufEmitStr buf pos "(- 9223372036854775808)"
+    else
+        bufEmitStr buf pos "(- "
+        bufEmitInt buf pos (0 - v)
+        bufEmitStr buf pos ")"
+
+/// Cross-check the exact ABI interval rows. Array length operands and divisor
+/// placeholders do not describe ranges. Missing endpoints contribute no assertion.
+/// A model of an overapproximation need not be reachable. No external answer
+/// can change a kernel standing or authorize emission.
+/// @spec-rule: rule.standing.exactly-one@0009, rule.enforcement.static.unknown.rejected@0013, rule.width-inference.boundary-coverage@0170
 let runCvc5SmtGate (phgHdr: int array) (phgObs: PhgObsSoA) (st: int array) : unit =
-    let rawObCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
-    let obCnt = if rawObCnt <= 0 then 0 elif rawObCnt <= phgObs.Site.Length then rawObCnt else phgObs.Site.Length
-    let smtBuf : int array = Array.zeroCreate 8192
-    let smtPos : int array = Array.zeroCreate 1
-    let resSt : int array = Array.zeroCreate 64
-    let smtPath = getTempPrefix "clef_smt_q.smt2"
-    let outPath = getTempPrefix "clef_smt_out.txt"
-    let cvcArgs : string array = Array.zeroCreate 4
-    cvcArgs.[0] <- "cvc5"
-    cvcArgs.[1] <- "--lang"
-    cvcArgs.[2] <- "smt2"
-    cvcArgs.[3] <- smtPath
+    let obCnt = min (max 0 phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]) phgObs.Site.Length
+    let mutable rows = 0
     let mutable i = 0
     while i < obCnt do
-        invariant (0 <= i && i <= obCnt)
-        decreases (obCnt - i)
-        let kind = phgObs.Kind.[i]
-        let status = phgObs.Status.[i]
-        let lo = phgObs.Lo.[i]
-        let hi = phgObs.Hi.[i]
-        let aux = phgObs.Aux.[i].Idx
-        if status = ObligationStatus.Pending && (kind = ObligationKind.DivNonZero || kind = ObligationKind.RangeBounds) && lo <= hi then
-            smtPos.[0] <- 0
-            bufEmitStr smtBuf smtPos "(set-logic QF_LIA)\n(declare-const x Int)\n"
-            bufEmitStr smtBuf smtPos "(assert (>= x "
-            bufEmitInt smtBuf smtPos lo
-            bufEmitStr smtBuf smtPos "))\n(assert (<= x "
-            bufEmitInt smtBuf smtPos hi
-            bufEmitStr smtBuf smtPos "))\n"
-            let mutable emitCheck = false
-            if kind = ObligationKind.DivNonZero then
-                bufEmitStr smtBuf smtPos "(assert (= x 0))\n(check-sat)\n"
-                emitCheck <- true
-            elif kind = ObligationKind.RangeBounds then
-                let bits = aux &&& 255
-                let isSig = (aux &&& 256) <> 0
-                if bits > 0 && bits <= 32 then
-                    let minA = if isSig then -(1 <<< (bits - 1)) else 0
-                    let maxA = if isSig then (1 <<< (bits - 1)) - 1 else (1 <<< bits) - 1
-                    bufEmitStr smtBuf smtPos "(assert (or (< x "
-                    bufEmitInt smtBuf smtPos minA
-                    bufEmitStr smtBuf smtPos ") (> x "
-                    bufEmitInt smtBuf smtPos maxA
-                    bufEmitStr smtBuf smtPos ")))\n(check-sat)\n"
-                    emitCheck <- true
-            if emitCheck && writeFileBytes smtPath smtBuf smtPos.[0] = 0 then
-                let rc = runExec "cvc5" cvcArgs "" outPath true
-                if rc = 0 then
-                    resSt.[(stSlotIdx StateSlot.ErrCnt)] <- 0
-                    let outB = readFileBytes outPath resSt
-                    if resSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 && resSt.[(stSlotIdx StateSlot.SrcLen)] >= 3 then
-                        let outStr = sliceStr outB 0 resSt.[(stSlotIdx StateSlot.SrcLen)]
-                        if strStartsWith outStr "unsat" then
-                            phgObs.Status.[i] <- ObligationStatus.Solver
-                        elif strStartsWith outStr "sat" then
-                            phgObs.Status.[i] <- ObligationStatus.Violated
-                            let prevSilent = st.[(stSlotIdx StateSlot.SilentDiags)]
-                            if prevSilent = 2 then st.[(stSlotIdx StateSlot.SilentDiags)] <- 1
-                            reportOblDiag "CCS8350 [SmtObligationCounterexample]: cvc5 found counterexample for safety obligation" st
-                            st.[(stSlotIdx StateSlot.SilentDiags)] <- prevSilent
+        if phgObs.Kind.[i] = ObligationKind.AbiArgument then rows <- rows + 1
         i <- i + 1
-    phgRecountObligations phgHdr phgObs
+    if rows = 0 then
+        Console.ewriteln "clef --smt: no ABI interval queries. Other obligations require their original proof context."
+    elif rows < 0 || rows > 1000000 then
+        Console.ewriteln "clef --smt: interval batch exceeds the query buffer. Kernel results unchanged."
+    else
+        let smtBuf : int array = Array.zeroCreate (rows * 256 + 128)
+        let pos : int array = Array.zeroCreate 1
+        let smtPath = getTempPrefix "clef_smt_q.smt2"
+        let outPath = getTempPrefix "clef_smt_out.txt"
+        let solver =
+            if isWindowsHost () then findWinTool "cvc5.exe" "cvc5-"
+            else
+                let home = readEnvHome ()
+                let localTool = String.concat2 home "/.local/toolchains/cvc5-1.3.0/bin/cvc5"
+                if home.Length > 0 && c_access localTool 1 = 0 then localTool else "cvc5"
+        let args : string array = Array.zeroCreate 5
+        args.[0] <- solver
+        args.[1] <- "--incremental"
+        args.[2] <- "--lang"
+        args.[3] <- "smt2"
+        args.[4] <- smtPath
+        bufEmitStr smtBuf pos "(set-logic QF_LIA)\n(declare-const x Int)\n"
+        let mutable valid = true
+        let bounds : int array = Array.zeroCreate 2
+        i <- 0
+        while i < obCnt do
+            if phgObs.Kind.[i] = ObligationKind.AbiArgument then
+                let meta = phgObs.Aux.[i].Idx
+                if not (ccAbiBoundsForFlag (meta &&& 15) bounds) then valid <- false
+                else
+                    let lo = bounds.[0]
+                    let hi = bounds.[1]
+                    bufEmitStr smtBuf pos "(push 1)\n"
+                    if (meta &&& ABI_HAS_LO) <> 0 then
+                        bufEmitStr smtBuf pos "(assert (>= x "
+                        smtEmitInteger smtBuf pos phgObs.Lo.[i]
+                        bufEmitStr smtBuf pos "))\n"
+                    if (meta &&& ABI_HAS_HI) <> 0 then
+                        bufEmitStr smtBuf pos "(assert (<= x "
+                        smtEmitInteger smtBuf pos phgObs.Hi.[i]
+                        bufEmitStr smtBuf pos "))\n"
+                    bufEmitStr smtBuf pos "(assert (or (< x "
+                    smtEmitInteger smtBuf pos lo
+                    bufEmitStr smtBuf pos ") (> x "
+                    smtEmitInteger smtBuf pos hi
+                    bufEmitStr smtBuf pos ")))\n(check-sat)\n(pop 1)\n"
+            i <- i + 1
+        deleteFilePath outPath
+        if not valid || pos.[0] >= smtBuf.Length || writeFileBytes smtPath smtBuf pos.[0] <> 0 then
+            Console.ewriteln "clef --smt: could not write the ABI interval queries. Kernel results unchanged."
+        elif runExec solver args "" outPath true <> 0 then
+            Console.ewriteln "clef --smt: cvc5 unavailable or failed. Kernel results unchanged."
+        else
+            let rs : int array = Array.zeroCreate 64
+            let answers = readFileBytes outPath rs
+            let mutable cur = 0
+            let mutable checked = 0
+            let mutable mismatch = false
+            i <- 0
+            while valid && i < obCnt do
+                if phgObs.Kind.[i] = ObligationKind.AbiArgument then
+                    let start = cur
+                    while cur < answers.Length && answers.[cur] <> 10 && answers.[cur] <> 13 do
+                        cur <- cur + 1
+                    let answer = sliceStr answers start (cur - start)
+                    if answer = "unsat" || answer = "sat" then
+                        checked <- checked + 1
+                        if answer = "sat" && phgObs.Status.[i] = ObligationStatus.Static then mismatch <- true
+                    elif answer <> "unknown" then valid <- false
+                    while cur < answers.Length && (answers.[cur] = 10 || answers.[cur] = 13) do
+                        cur <- cur + 1
+                i <- i + 1
+            if not valid || cur <> answers.Length || rs.[stSlotIdx StateSlot.ErrCnt] <> 0 then
+                Console.ewriteln "clef --smt: incomplete or invalid cvc5 response. Kernel results unchanged."
+            elif mismatch then
+                Console.ewriteln "clef --smt: cvc5 disagrees with a proved ABI range. Compilation refused."
+                st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+            else
+                Console.ewriteln (String.concat2 "clef --smt: cvc5 checked " (String.concat2 (Format.int checked) (String.concat2 " of " (String.concat2 (Format.int rows) " ABI intervals. Kernel results unchanged."))))
+        deleteFilePath smtPath
+        deleteFilePath outPath
 
 let extractPackageNameVersion (inPath: string) (outMeta: string array) : unit =
     require (outMeta.Length >= 2)
@@ -904,11 +937,11 @@ let applyCExportBareManifest
                                             errMsg <- String.concat2 "C-ABI export parameter must have Clef type int: " cName
                                         else
                                             let curF3 = ast.F3.[pn].Idx
-                                            let curTag = (curF3 >>> 4) &&& 15
+                                            let curTag = paramAbiTag curF3
                                             if curTag <> 0 && curTag <> pTags.[pj] then
                                                 errMsg <- String.concat2 "C-ABI export [<Abi(...)>] mismatch against .fbare for " cName
                                             else
-                                                ast.F3.[pn] <- nodeIndex ((curF3 &&& (~~~(15 <<< 4))) ||| ((pTags.[pj] &&& 15) <<< 4))
+                                                ast.F3.[pn] <- nodeIndex (setParamAbiTag curF3 pTags.[pj])
                                         pj <- pj + 1
                                 if errMsg.Length = 0 then
                                     let cleared = fl0 &&& (~~~((int FnFlag.Unreachable) ||| (15 <<< 8)))

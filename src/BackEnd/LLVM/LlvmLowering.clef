@@ -848,7 +848,7 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
                 elif not is32 && bytesEqLit raw ls lineLen sWGetTmp then
                     bufEmitStr patched ppos "define i32 @GetTempPathA(i32 %a, i64 %b) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWGetPid then
-                    bufEmitStr patched ppos "define i32 @GetCurrentProcessId() {\n  ret i32 0\n}\n"
+                    bufEmitStr patched ppos "declare i32 @getpid()\ndefine i32 @GetCurrentProcessId() {\n  %pid = call i32 @getpid()\n  ret i32 %pid\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWGetAttr then
                     bufEmitStr patched ppos "define i32 @GetFileAttributesA(i64 %a) {\n  ret i32 -1\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWFindFirst then
@@ -1223,7 +1223,7 @@ let findWinSdkLib (subRel: string) : string =
     let pat = "C:\\Program Files (x86)\\Windows Kits\\10\\Lib\\*"
     let fd : int array = Array.zeroCreate 320
     let h = w_find_first_file pat fd
-    if h = -1 then ""
+    if h < 0 then ""
     else
         let mutable bestVer = ""
         let mutable bestPath = ""

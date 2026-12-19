@@ -93,6 +93,10 @@ sources = ["bug054.clef"]
     @'
 module Bug059
 
+// Use libc's IEEE inputs so formatting does not depend on undefined real constants.
+[<FidelityExtern("c", "atof", Ret = Float64)>]
+val parseSpecial ([<NullTerminated>] value: string) : float
+
 [<EntryPoint>]
 let main () : int =
     let a = 3.85
@@ -103,12 +107,16 @@ let main () : int =
     let nz = -0.0
     let big = 6.022e23
     let tiny = 1.5e-6
-    let nanV = 0.0 / 0.0
-    let posInf = 1.0 / 0.0
-    let negInf = -1.0 / 0.0
+    let nanV = parseSpecial "NAN"
+    let posInf = parseSpecial "INF"
+    let negInf = parseSpecial "-INF"
     Console.writeln $"a={a} b={Format.float b} c={c} d={d} z={z} nz={nz}"
     Console.writeln $"big={big} tiny={tiny}"
     Console.writeln $"spec={nanV},{posInf},{negInf}"
+    let least = parseSpecial "4.9406564584124654e-324"
+    let greatest = parseSpecial "1.7976931348623157e308"
+    let next = parseSpecial "1.0000000000000002"
+    Console.writeln $"extremes={least},{greatest},{next}"
     0
 '@ | Set-Content -Path $f59 -Encoding UTF8
     @'
@@ -123,9 +131,18 @@ output_kind = "executable"
 sources = ["bug059.clef"]
 '@ | Set-Content -Path $p59 -Encoding UTF8
 
+    # @spec-test: rule.real-constant.must-have-value@0134
+    $bad59 = Join-Path $tmpDir "bad059.clef"
+    foreach ($numerator in @("0.0", "1.0", "-1.0")) {
+        "module InvalidReal`nlet invalid () : float = $numerator / 0.0" | Set-Content -Path $bad59 -Encoding UTF8
+        $reject59 = (& $ClefExe compile $bad59 --check-only --no-cache 2>&1) -join "`n"
+        Assert-Ok "BUG-059 reject $numerator / 0.0" ($LASTEXITCODE -ne 0 -and $reject59 -match 'CLEF4036') $reject59
+    }
     $natOut59 = (& $ClefExe run $p59 2>&1) -join "`n"
-    Assert-Ok "BUG-059 decimals (3.85, -0.25, 0.001, 42, 0)" ($LASTEXITCODE -eq 0 -and $natOut59 -match "a=3\.85 b=-0\.25 c=0\.001 d=42 z=0 nz=0") $natOut59
-    Assert-Ok "BUG-059 scientific (6.022e+23 / 1.5e-6)" ($natOut59 -match "big=6\.022e\+23 tiny=1\.5e-6") $natOut59
+    # @spec-test: rule.interpolated-string.real-text@0079, rule.interpolated-string.real-form@0079
+    Assert-Ok "BUG-059 decimal point and signed zero" ($LASTEXITCODE -eq 0 -and $natOut59 -cmatch '(?m)^a=3\.85 b=-0\.25 c=0\.001 d=42\.0 z=0\.0 nz=0\.0\r?$') $natOut59
+    Assert-Ok "BUG-059 scientific and plain decimal" ($natOut59 -cmatch '(?m)^big=6\.022e\+23 tiny=0\.0000015\r?$') $natOut59
+    Assert-Ok "BUG-059 smallest subnormal, largest finite and successor of one" ($natOut59 -cmatch '(?m)^extremes=5e-324,1\.7976931348623157e\+308,1\.0000000000000002\r?$') $natOut59
     Assert-Ok "BUG-059 special (NaN,Infinity,-Infinity)" ($natOut59 -match "spec=NaN,Infinity,-Infinity") $natOut59
 
     Write-Host "=== BUG-060: FidelityExtern sub-64-bit Ret = Uint8/Sint8/Uint16/Sint16/Uint32 ==="

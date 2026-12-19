@@ -200,6 +200,32 @@ let main () : int =
     0
 "@
 
+    # @spec-test: rule.string.numeric-format-supplied@0237, rule.interpolated-string.real-exponent-bounds@0195
+    $realText = @'
+module RealText
+let exact (v: float) (expected: string) : bool =
+    String.ofFloat v = expected && $"{v}" = expected
+
+[<EntryPoint>]
+let main () : int =
+    let ok =
+        exact 0.0 "0.0" &&
+        exact (-0.0) "0.0" &&
+        exact (-42.0) "-42.0" &&
+        exact 1.0e-7 "1e-7" &&
+        exact 1.0e-6 "0.000001" &&
+        exact 1.5e-6 "0.0000015" &&
+        exact 1.0e20 "100000000000000000000.0" &&
+        exact 1.0e21 "1e+21" &&
+        exact 1.2345678901234567 "1.2345678901234567"
+    if ok then
+        Console.writeln "REAL_OK"
+        0
+    else 1
+'@
+    Run-Native "T2b_RealTextNative" $realText
+    Run-Jsir "T2b_RealTextJsir" $realText "REAL_OK"
+
     Run-Native "T2c_E2E_IntParseNative" @"
 module T2c
 let checkRes (r: Result<int, ParseError>) (expectTag: int) (expectVal: int) : bool =
