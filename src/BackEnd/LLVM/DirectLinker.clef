@@ -157,13 +157,13 @@ let lowerAndLinkLinuxElf (mlirBuf: int array) (mlirLen: int) (outElfPath: string
         1
     else
         let optArgs : string array = Array.zeroCreate 6
-        optArgs.[0] <- "mlir-opt"
+        optArgs.[0] <- findPosixTool "mlir-opt"
         optArgs.[1] <- "--mlir-disable-threading"
         optArgs.[2] <- "--verify-each=false"
         optArgs.[3] <- "--pass-pipeline=builtin.module(expand-strided-metadata,lower-affine,convert-vector-to-llvm,convert-scf-to-cf,convert-cf-to-llvm{index-bitwidth=64},finalize-memref-to-llvm{index-bitwidth=64},convert-math-to-llvm,convert-index-to-llvm{index-bitwidth=64},convert-arith-to-llvm{index-bitwidth=64},convert-func-to-llvm{index-bitwidth=64},reconcile-unrealized-casts)"
         optArgs.[4] <- "--emit-bytecode"
         optArgs.[5] <- mlirPath
-        let rcOpt = runExec "mlir-opt" optArgs "" optPath false
+        let rcOpt = runExec optArgs.[0] optArgs "" optPath false
         if rcOpt <> 0 then
             let _ = c_unlink mlirPath
             let _ = c_unlink optPath
@@ -171,10 +171,10 @@ let lowerAndLinkLinuxElf (mlirBuf: int array) (mlirLen: int) (outElfPath: string
             1
         else
             let trArgs : string array = Array.zeroCreate 3
-            trArgs.[0] <- "mlir-translate"
+            trArgs.[0] <- findPosixTool "mlir-translate"
             trArgs.[1] <- "--mlir-to-llvmir"
             trArgs.[2] <- optPath
-            let rcTr = runExec "mlir-translate" trArgs "" rawLlPath false
+            let rcTr = runExec trArgs.[0] trArgs "" rawLlPath false
             if rcTr <> 0 then
                 let _ = c_unlink mlirPath
                 let _ = c_unlink optPath
@@ -204,7 +204,7 @@ let lowerAndLinkLinuxElf (mlirBuf: int array) (mlirLen: int) (outElfPath: string
                     else
                         let crtDir = findLinuxCrtDir ()
                         let lldArgs : string array = Array.zeroCreate (13 + linkArchCnt + linkLibCnt)
-                        lldArgs.[0] <- "ld.lld"
+                        lldArgs.[0] <- findPosixTool "ld.lld"
                         lldArgs.[1] <- "--build-id=none"
                         lldArgs.[2] <- "--dynamic-linker=/lib64/ld-linux-x86-64.so.2"
                         lldArgs.[3] <- "-L/lib/x86_64-linux-gnu"
@@ -231,7 +231,7 @@ let lowerAndLinkLinuxElf (mlirBuf: int array) (mlirLen: int) (outElfPath: string
                         lldArgs.[tailOff + 2] <- "-o"
                         lldArgs.[tailOff + 3] <- outElfPath
                         lldArgs.[tailOff + 4] <- "--no-rosegment"
-                        let rcLld = runExec "ld.lld" lldArgs "" "" false
+                        let rcLld = runExec lldArgs.[0] lldArgs "" "" false
                         let _ = c_unlink mlirPath
                         let _ = c_unlink optPath
                         let _ = c_unlink rawLlPath
@@ -406,7 +406,7 @@ let linkHostCpuObjs (objPaths: string array) (objCnt: int) (outPath: string) (li
     else
         let crtDir = findLinuxCrtDir ()
         let lldArgs : string array = Array.zeroCreate (12 + objCnt + linkArchCnt + linkLibCnt)
-        lldArgs.[0] <- "ld.lld"
+        lldArgs.[0] <- findPosixTool "ld.lld"
         lldArgs.[1] <- "--build-id=none"
         lldArgs.[2] <- "--dynamic-linker=/lib64/ld-linux-x86-64.so.2"
         lldArgs.[3] <- "-L/lib/x86_64-linux-gnu"
@@ -438,7 +438,7 @@ let linkHostCpuObjs (objPaths: string array) (objCnt: int) (outPath: string) (li
         lldArgs.[tailOff + 2] <- "-o"
         lldArgs.[tailOff + 3] <- outPath
         lldArgs.[tailOff + 4] <- "--no-rosegment"
-        let rcLld = runExec "ld.lld" lldArgs "" "" false
+        let rcLld = runExec lldArgs.[0] lldArgs "" "" false
         if rcLld <> 0 then
             Console.ewriteln "clef: ld.lld failed"
             1
@@ -527,7 +527,7 @@ let linkHostCpuObjsWithConfig (objPaths: string array) (objCnt: int) (outPath: s
             let hasVer = linkCfg.VersionScript.Length > 0
             let extraFlags = (if hasSoname then 1 else 0) + (if hasVer then 1 else 0)
             let lldArgs : string array = Array.zeroCreate (max 0 (12 + extraFlags + objCnt + linkCfg.ArchCnt + linkCfg.LibCnt))
-            lldArgs.[0] <- "ld.lld"
+            lldArgs.[0] <- findPosixTool "ld.lld"
             lldArgs.[1] <- "--build-id=none"
             lldArgs.[2] <- "-shared"
             lldArgs.[3] <- "-z"
@@ -568,7 +568,7 @@ let linkHostCpuObjsWithConfig (objPaths: string array) (objCnt: int) (outPath: s
             lldArgs.[idx] <- "-lc"
             lldArgs.[idx + 1] <- "-o"
             lldArgs.[idx + 2] <- outPath
-            let rcLld = runExec "ld.lld" lldArgs "" "" false
+            let rcLld = runExec lldArgs.[0] lldArgs "" "" false
             if rcLld <> 0 then
                 Console.ewriteln "clef: ld.lld -shared failed"
                 1

@@ -115,7 +115,7 @@ function Patch-LlvmIrWindows([string]$InPath, [string]$OutPath, [string]$TargetT
     try {
         while ($null -ne ($line = $sr.ReadLine())) {
             if ($line.Length -ge 18 -and $line.StartsWith('de', [System.StringComparison]::Ordinal)) {
-                if ($line -eq 'declare i64 @GetStdHandle(i32)') { $hasGetStdHandle = $true }
+                if ($line -eq 'declare i64 @GetStdHandle(i32)' -or $line -eq 'declare i64 @__composer_win_GetStdHandle(i32)') { $hasGetStdHandle = $true }
                 elseif ($line -eq 'declare i32 @SetConsoleOutputCP(i32)') { $hasSetConsoleOutputCP = $true }
                 elseif ($line -eq 'declare i32 @SetConsoleCP(i32)') { $hasSetConsoleCP = $true }
                 elseif ($line -eq 'declare i32 @GetConsoleMode(ptr, ptr)') { $hasGetConsoleMode = $true }
@@ -173,7 +173,16 @@ doLoad:
 haveH:
   %h = phi ptr [ %h0, %entry ], [ %hNew, %doLoad ]
   %hNull = icmp eq ptr %h, null
-  br i1 %hNull, label %failLoad, label %initChk
+  br i1 %hNull, label %failLoad, label %probeChk
+probeChk:
+  %probe = icmp eq i32 %isArm, 4
+  br i1 %probe, label %probeLibrary, label %initChk
+probeLibrary:
+  %emit = call ptr @__lc_sym(ptr %h, ptr @__lc_emt)
+  %missing = icmp eq ptr %emit, null
+  br i1 %missing, label %failLoad, label %probeOk
+probeOk:
+  ret i32 0
 failLoad:
   ret i32 10
 initChk:
@@ -450,6 +459,9 @@ doRelease:
         $sw.WriteLine("target triple = `"$TargetTriple`"")
         $sw.WriteLine('target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"')
         while ($null -ne ($line = $sr.ReadLine())) {
+            if ($line.Contains('@__composer_win_') -and $line -match '^(declare | +[^"@;]*call )') {
+                $line = $line.Replace('@__composer_win_', '@')
+            }
             if ($line.Length -ge 8 -and $line.StartsWith('declare ', [System.StringComparison]::Ordinal)) {
                 switch -Exact ($line) {
                     'declare i32 @__phg_write_stdout(ptr, ptr, i64, i64, i64, i64)' {
@@ -489,6 +501,26 @@ doRelease:
                     'declare ptr @malloc(i64)' {
                         if (-not $seenMallocDecl) { $sw.WriteLine('declare ptr @malloc(i64)'); $seenMallocDecl = $true }
                     }
+                    'declare void @__clef_atomic_store_release_at_i64(ptr, ptr, i64, i64, i64, i64, i64)' {
+                        $sw.WriteLine(@'
+define internal void @__clef_atomic_store_release_at_i64(ptr %a, ptr %p, i64 %off, i64 %sz, i64 %st, i64 %idx, i64 %v) alwaysinline {
+  %eff = add i64 %off, %idx
+  %ep = getelementptr i64, ptr %p, i64 %eff
+  store atomic i64 %v, ptr %ep release, align 8
+  ret void
+}
+'@)
+                    }
+                    'declare i64 @__clef_atomic_xchg_acqrel_at_i64(ptr, ptr, i64, i64, i64, i64, i64)' {
+                        $sw.WriteLine(@'
+define internal i64 @__clef_atomic_xchg_acqrel_at_i64(ptr %a, ptr %p, i64 %off, i64 %sz, i64 %st, i64 %idx, i64 %v) alwaysinline {
+  %eff = add i64 %off, %idx
+  %ep = getelementptr i64, ptr %p, i64 %eff
+  %old = atomicrmw xchg ptr %ep, i64 %v acq_rel, align 8
+  ret i64 %old
+}
+'@)
+                    }
                     'declare i32 @__clef_llvm_emit_obj(i64, i64, i64, i64, i64, i32)' { $sw.WriteLine($llvmCEmitDef) }
                     'declare { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_vm_reserve_i64(i64)' { Write-VmEmptyOnce; Write-VmDeclOnce 0; $sw.WriteLine($vmReserveDef) }
                     'declare i32 @__clef_vm_commit_i64(ptr, ptr, i64, i64, i64, i64, i64)' { Write-VmEmptyOnce; Write-VmDeclOnce 0; $sw.WriteLine($vmCommitDef) }
@@ -503,12 +535,17 @@ doRelease:
                     'declare i64 @write(i32, i64, i64)' { $sw.WriteLine("declare i32 @_write(i32, ptr, i32)`ndefine i64 @write(i32 %fd, i64 %buf, i64 %cnt) {`n  %ptr = inttoptr i64 %buf to ptr`n  %c32 = trunc i64 %cnt to i32`n  %r32 = call i32 @_write(i32 %fd, ptr %ptr, i32 %c32)`n  %r64 = sext i32 %r32 to i64`n  ret i64 %r64`n}") }
                     'declare i32 @unlink(i64)' { $sw.WriteLine("declare i32 @_unlink(ptr)`ndefine i32 @unlink(i64 %p) {`n  %ptr = inttoptr i64 %p to ptr`n  %r = call i32 @_unlink(ptr %ptr)`n  ret i32 %r`n}") }
                     'declare i32 @isatty(i32)' { $sw.WriteLine("declare i32 @_isatty(i32)`ndefine i32 @isatty(i32 %fd) {`n  %r = call i32 @_isatty(i32 %fd)`n  ret i32 %r`n}") }
-                    'declare i32 @symlink(i64, i64)' { $sw.WriteLine("define i32 @symlink(i64 %t, i64 %l) {`n  ret i32 -1`n}") }
-                    'declare i32 @fork()' { $sw.WriteLine("define i32 @fork() {`n  ret i32 -1`n}") }
-                    'declare i32 @waitpid(i32, i64, i32)' { $sw.WriteLine("define i32 @waitpid(i32 %pid, i64 %st, i32 %opt) {`n  ret i32 -1`n}") }
+                    'declare i32 @__composer_posix_poll(i64, i64, i32)' { $sw.WriteLine('define i32 @__composer_posix_poll(i64 %a, i64 %b, i32 %c) { ret i32 0 }') }
+                    'declare i32 @__composer_posix_clock_gettime(i32, i64)' { $sw.WriteLine('define i32 @__composer_posix_clock_gettime(i32 %a, i64 %b) { ret i32 -1 }') }
+                    'declare i64 @__composer_posix_readlink(i64, i64, i64)' { $sw.WriteLine('define i64 @__composer_posix_readlink(i64 %a, i64 %b, i64 %c) { ret i64 -1 }') }
+                    'declare i32 @__composer_posix_mkdir(i64, i32)' { $sw.WriteLine('define i32 @__composer_posix_mkdir(i64 %a, i32 %b) { ret i32 -1 }') }
+                    'declare i32 @__composer_posix_rmdir(i64)' { $sw.WriteLine('define i32 @__composer_posix_rmdir(i64 %a) { ret i32 -1 }') }
+                    'declare i32 @__composer_posix_symlink(i64, i64)' { $sw.WriteLine("define i32 @__composer_posix_symlink(i64 %t, i64 %l) {`n  ret i32 -1`n}") }
+                    'declare i32 @__composer_posix_fork()' { $sw.WriteLine("define i32 @__composer_posix_fork() {`n  ret i32 -1`n}") }
+                    'declare i32 @__composer_posix_waitpid(i32, i64, i32)' { $sw.WriteLine("define i32 @__composer_posix_waitpid(i32 %pid, i64 %st, i32 %opt) {`n  ret i32 -1`n}") }
                     'declare i32 @dup2(i32, i32)' { $sw.WriteLine("declare i32 @_dup2(i32, i32)`ndefine i32 @dup2(i32 %a, i32 %b) {`n  %r = call i32 @_dup2(i32 %a, i32 %b)`n  ret i32 %r`n}") }
                     'declare i64 @strdup(i64)' { $sw.WriteLine("declare ptr @_strdup(ptr)`ndefine i64 @strdup(i64 %p) {`n  %ptr = inttoptr i64 %p to ptr`n  %dup = call ptr @_strdup(ptr %ptr)`n  %r = ptrtoint ptr %dup to i64`n  ret i64 %r`n}") }
-                    'declare i32 @execvp(i64, i64)' { $sw.WriteLine("define i32 @execvp(i64 %f, i64 %a) {`n  ret i32 -1`n}") }
+                    'declare i32 @__composer_posix_execvp(i64, i64)' { $sw.WriteLine("define i32 @__composer_posix_execvp(i64 %f, i64 %a) {`n  ret i32 -1`n}") }
                     'declare void @_exit(i32)' { $sw.WriteLine("define void @_exit(i32 %c) {`n  call void @ExitProcess(i32 %c)`n  unreachable`n}") }
                     'declare i32 @chmod(i64, i32)' { $sw.WriteLine("declare i32 @_chmod(ptr, i32)`ndefine i32 @chmod(i64 %p, i32 %m) {`n  %ptr = inttoptr i64 %p to ptr`n  %r = call i32 @_chmod(ptr %ptr, i32 %m)`n  ret i32 %r`n}") }
                     'declare i32 @access(i64, i32)' { $sw.WriteLine("declare i32 @_access(ptr, i32)`ndefine i32 @access(i64 %p, i32 %m) {`n  %ptr = inttoptr i64 %p to ptr`n  %r = call i32 @_access(ptr %ptr, i32 %m)`n  ret i32 %r`n}") }

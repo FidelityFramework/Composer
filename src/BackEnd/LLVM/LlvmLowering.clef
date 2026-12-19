@@ -253,7 +253,9 @@ let emitLlvmCEmitObjDef (out: int array) (pos: int array) (isWin: bool) : unit =
     bufEmitStr out pos "haveH:\n"
     bufEmitStr out pos "  %h = phi ptr [ %h0, %entry ], [ %hNew, %doLoad ]\n"
     bufEmitStr out pos "  %hNull = icmp eq ptr %h, null\n"
-    bufEmitStr out pos "  br i1 %hNull, label %failLoad, label %initChk\n"
+    bufEmitStr out pos "  br i1 %hNull, label %failLoad, label %probeChk\n"
+    bufEmitStr out pos "probeChk:\n  %probe = icmp eq i32 %isArm, 4\n  br i1 %probe, label %probeLibrary, label %initChk\n"
+    bufEmitStr out pos "probeLibrary:\n  %emit = call ptr @__lc_sym(ptr %h, ptr @__lc_emt)\n  %missing = icmp eq ptr %emit, null\n  br i1 %missing, label %failLoad, label %probeOk\nprobeOk:\n  ret i32 0\n"
     bufEmitStr out pos "failLoad:\n  ret i32 10\n"
     bufEmitStr out pos "initChk:\n"
     bufEmitStr out pos "  %armBit = and i32 %isArm, 1\n"
@@ -742,13 +744,40 @@ let tryInlineFfiViewCall (raw: int array) (ls: int) (lineLen: int) (out: int arr
                         bufEmitStr out pos ", i64 1, 4, 0\n"
                         true
 
+// Only the portable hosting library uses these private imports. Ordinary foreign
+// declarations keep their link names and must resolve against the target libraries.
+let bindHostImports (raw: int array) (len: int) (isWin: bool) : int =
+    require (0 <= len && len <= raw.Length)
+    let prefix = if isWin then "@__composer_win_" else "@__composer_posix_"
+    let plen = prefix.Length
+    let mutable i = 0
+    let mutable write = 0
+    let mutable eligible = false
+    let mutable resume = 0
+    while i < len do
+        invariant (0 <= i && i <= len)
+        decreases (len - i)
+        let b = raw.[i]
+        if i = 0 || raw.[i - 1] = 10 then eligible <- b = 32 || b = 100
+        if b = 34 || b = 59 then eligible <- false
+        if b = 64 && eligible then
+            eligible <- false
+            if plen > 1 && plen <= len - i && bytesEqLit raw i plen prefix then
+                resume <- i + plen
+        if i >= resume || b = 64 then
+            if write >= 0 && write < raw.Length then raw.[write] <- b
+            write <- write + 1
+        i <- i + 1
+    write
+
 let patchLlvmIrFile (inPath: string) (outPath: string) (armTriple: string) : int =
     let is32 = armTriple.Length > 0
     let rSt : int array = Array.zeroCreate 64
     let raw = readFileBytes inPath rSt
-    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then -1
+    let size = rSt.[stSlotIdx StateSlot.SrcLen]
+    if rSt.[stSlotIdx StateSlot.ErrCnt] <> 0 || size < 0 || size > raw.Length then -1
     else
-        let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
+        let n = bindHostImports raw size false
         let viewCalls = if is32 then 0 else countFfiViewCalls raw n
         let patched : int array = Array.zeroCreate (max 0 (n + 65536 + viewCalls * 1024))
         let ppos : int array = Array.zeroCreate 1
@@ -779,24 +808,24 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (armTriple: string) : int
         let sAbort = String.concat2 dPre "void @abort()"
         let sStdout32 = String.concat2 dPre "i32 @__phg_write_stdout(ptr, ptr, i32, i32, i32, i64)"
         let sStderr32 = String.concat2 dPre "i32 @__phg_write_stderr(ptr, ptr, i32, i32, i32, i64)"
-        let sWCreateProc = String.concat2 dPre "i32 @CreateProcessA(i64, i64, i64, i64, i32, i32, i64, i64, i64, i64)"
-        let sWWaitObj = String.concat2 dPre "i32 @WaitForSingleObject(i64, i32)"
-        let sWGetExit = String.concat2 dPre "i32 @GetExitCodeProcess(i64, i64)"
-        let sWCloseH = String.concat2 dPre "i32 @CloseHandle(i64)"
-        let sWCreateFile = String.concat2 dPre "i64 @CreateFileA(i64, i32, i32, i64, i32, i32, i64)"
-        let sWGetStdH = String.concat2 dPre "i64 @GetStdHandle(i32)"
-        let sWGetModFn = String.concat2 dPre "i32 @GetModuleFileNameA(i64, i64, i32)"
-        let sWGetEnv = String.concat2 dPre "i32 @GetEnvironmentVariableA(i64, i64, i32)"
-        let sWGetTmp = String.concat2 dPre "i32 @GetTempPathA(i32, i64)"
-        let sWGetPid = String.concat2 dPre "i32 @GetCurrentProcessId()"
-        let sWGetAttr = String.concat2 dPre "i32 @GetFileAttributesA(i64)"
-        let sWFindFirst = String.concat2 dPre "i64 @FindFirstFileA(i64, i64)"
-        let sWFindNext = String.concat2 dPre "i32 @FindNextFileA(i64, i64)"
-        let sWFindClose = String.concat2 dPre "i32 @FindClose(i64)"
-        let sWPeekPipe = String.concat2 dPre "i32 @PeekNamedPipe(i64, i64, i32, i64, i64, i64)"
-        let sWCreateDir = String.concat2 dPre "i32 @CreateDirectoryA(i64, i64)"
-        let sWGetTick = String.concat2 dPre "i64 @GetTickCount64()"
-        let sWSleep = String.concat2 dPre "void @Sleep(i32)"
+        let sWCreateProc = String.concat2 dPre "i32 @__composer_win_CreateProcessA(i64, i64, i64, i64, i32, i32, i64, i64, i64, i64)"
+        let sWWaitObj = String.concat2 dPre "i32 @__composer_win_WaitForSingleObject(i64, i32)"
+        let sWGetExit = String.concat2 dPre "i32 @__composer_win_GetExitCodeProcess(i64, i64)"
+        let sWCloseH = String.concat2 dPre "i32 @__composer_win_CloseHandle(i64)"
+        let sWCreateFile = String.concat2 dPre "i64 @__composer_win_CreateFileA(i64, i32, i32, i64, i32, i32, i64)"
+        let sWGetStdH = String.concat2 dPre "i64 @__composer_win_GetStdHandle(i32)"
+        let sWGetModFn = String.concat2 dPre "i32 @__composer_win_GetModuleFileNameA(i64, i64, i32)"
+        let sWGetEnv = String.concat2 dPre "i32 @__composer_win_GetEnvironmentVariableA(i64, i64, i32)"
+        let sWGetTmp = String.concat2 dPre "i32 @__composer_win_GetTempPathA(i32, i64)"
+        let sWGetPid = String.concat2 dPre "i32 @__composer_win_GetCurrentProcessId()"
+        let sWGetAttr = String.concat2 dPre "i32 @__composer_win_GetFileAttributesA(i64)"
+        let sWFindFirst = String.concat2 dPre "i64 @__composer_win_FindFirstFileA(i64, i64)"
+        let sWFindNext = String.concat2 dPre "i32 @__composer_win_FindNextFileA(i64, i64)"
+        let sWFindClose = String.concat2 dPre "i32 @__composer_win_FindClose(i64)"
+        let sWPeekPipe = String.concat2 dPre "i32 @__composer_win_PeekNamedPipe(i64, i64, i32, i64, i64, i64)"
+        let sWCreateDir = String.concat2 dPre "i32 @__composer_win_CreateDirectoryA(i64, i64)"
+        let sWGetTick = String.concat2 dPre "i64 @__composer_win_GetTickCount64()"
+        let sWSleep = String.concat2 dPre "void @__composer_win_Sleep(i32)"
         let mutable i = 0
         while i < n do
             let ls = i
@@ -832,42 +861,46 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (armTriple: string) : int
                     ()
                 elif not is32 && tryEmitVmPassthroughDecl patched ppos vmSeen raw ls lineLen then
                     ()
+                elif not is32 && bytesEqLit raw ls lineLen "declare i32 @__composer_win_CopyFileA(i64, i64, i32)" then
+                    bufEmitStr patched ppos "define i32 @__composer_win_CopyFileA(i64 %a, i64 %b, i32 %c) { ret i32 0 }\n"
+                elif not is32 && bytesEqLit raw ls lineLen "declare i32 @__composer_win_MoveFileExA(i64, i64, i32)" then
+                    bufEmitStr patched ppos "define i32 @__composer_win_MoveFileExA(i64 %a, i64 %b, i32 %c) { ret i32 0 }\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWCreateProc then
-                    bufEmitStr patched ppos "define i32 @CreateProcessA(i64 %a, i64 %b, i64 %c, i64 %d, i32 %e, i32 %f, i64 %g, i64 %h, i64 %i, i64 %j) {\n  ret i32 0\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_win_CreateProcessA(i64 %a, i64 %b, i64 %c, i64 %d, i32 %e, i32 %f, i64 %g, i64 %h, i64 %i, i64 %j) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWWaitObj then
-                    bufEmitStr patched ppos "define i32 @WaitForSingleObject(i64 %a, i32 %b) {\n  ret i32 -1\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_win_WaitForSingleObject(i64 %a, i32 %b) {\n  ret i32 -1\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWGetExit then
-                    bufEmitStr patched ppos "define i32 @GetExitCodeProcess(i64 %a, i64 %b) {\n  ret i32 0\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_win_GetExitCodeProcess(i64 %a, i64 %b) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWCloseH then
-                    bufEmitStr patched ppos "define i32 @CloseHandle(i64 %a) {\n  ret i32 0\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_win_CloseHandle(i64 %a) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWCreateFile then
-                    bufEmitStr patched ppos "define i64 @CreateFileA(i64 %a, i32 %b, i32 %c, i64 %d, i32 %e, i32 %f, i64 %g) {\n  ret i64 -1\n}\n"
+                    bufEmitStr patched ppos "define i64 @__composer_win_CreateFileA(i64 %a, i32 %b, i32 %c, i64 %d, i32 %e, i32 %f, i64 %g) {\n  ret i64 -1\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWGetStdH then
-                    bufEmitStr patched ppos "define i64 @GetStdHandle(i32 %a) {\n  ret i64 -1\n}\n"
+                    bufEmitStr patched ppos "define i64 @__composer_win_GetStdHandle(i32 %a) {\n  ret i64 -1\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWGetModFn then
-                    bufEmitStr patched ppos "define i32 @GetModuleFileNameA(i64 %a, i64 %b, i32 %c) {\n  ret i32 0\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_win_GetModuleFileNameA(i64 %a, i64 %b, i32 %c) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWGetEnv then
-                    bufEmitStr patched ppos "define i32 @GetEnvironmentVariableA(i64 %a, i64 %b, i32 %c) {\n  ret i32 0\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_win_GetEnvironmentVariableA(i64 %a, i64 %b, i32 %c) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWGetTmp then
-                    bufEmitStr patched ppos "define i32 @GetTempPathA(i32 %a, i64 %b) {\n  ret i32 0\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_win_GetTempPathA(i32 %a, i64 %b) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWGetPid then
-                    bufEmitStr patched ppos "declare i32 @getpid()\ndefine i32 @GetCurrentProcessId() {\n  %pid = call i32 @getpid()\n  ret i32 %pid\n}\n"
+                    bufEmitStr patched ppos "declare i32 @getpid()\ndefine i32 @__composer_win_GetCurrentProcessId() {\n  %pid = call i32 @getpid()\n  ret i32 %pid\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWGetAttr then
-                    bufEmitStr patched ppos "define i32 @GetFileAttributesA(i64 %a) {\n  ret i32 -1\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_win_GetFileAttributesA(i64 %a) {\n  ret i32 -1\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWFindFirst then
-                    bufEmitStr patched ppos "define i64 @FindFirstFileA(i64 %a, i64 %b) {\n  ret i64 -1\n}\n"
+                    bufEmitStr patched ppos "define i64 @__composer_win_FindFirstFileA(i64 %a, i64 %b) {\n  ret i64 -1\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWFindNext then
-                    bufEmitStr patched ppos "define i32 @FindNextFileA(i64 %a, i64 %b) {\n  ret i32 0\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_win_FindNextFileA(i64 %a, i64 %b) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWFindClose then
-                    bufEmitStr patched ppos "define i32 @FindClose(i64 %a) {\n  ret i32 0\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_win_FindClose(i64 %a) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWPeekPipe then
-                    bufEmitStr patched ppos "define i32 @PeekNamedPipe(i64 %a, i64 %b, i32 %c, i64 %d, i64 %e, i64 %f) {\n  ret i32 0\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_win_PeekNamedPipe(i64 %a, i64 %b, i32 %c, i64 %d, i64 %e, i64 %f) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWCreateDir then
-                    bufEmitStr patched ppos "define i32 @CreateDirectoryA(i64 %a, i64 %b) {\n  ret i32 0\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_win_CreateDirectoryA(i64 %a, i64 %b) {\n  ret i32 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWGetTick then
-                    bufEmitStr patched ppos "define i64 @GetTickCount64() {\n  ret i64 0\n}\n"
+                    bufEmitStr patched ppos "define i64 @__composer_win_GetTickCount64() {\n  ret i64 0\n}\n"
                 elif not is32 && bytesEqLit raw ls lineLen sWSleep then
-                    bufEmitStr patched ppos "define void @Sleep(i32 %ms) {\n  ret void\n}\n"
+                    bufEmitStr patched ppos "define void @__composer_win_Sleep(i32 %ms) {\n  ret void\n}\n"
                 elif is32 && bytesEqLit raw ls lineLen sBzero32 then
                     emitExplicitBzeroDef32 patched ppos
                 elif is32 && bytesEqLit raw ls lineLen sBzero64 then
@@ -901,9 +934,10 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (armTriple: string) : int
 let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
     let rSt : int array = Array.zeroCreate 64
     let raw = readFileBytes inPath rSt
-    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then -1
+    let size = rSt.[stSlotIdx StateSlot.SrcLen]
+    if rSt.[stSlotIdx StateSlot.ErrCnt] <> 0 || size < 0 || size > raw.Length then -1
     else
-        let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
+        let n = bindHostImports raw size true
         let viewCalls = countFfiViewCalls raw n
         let patched : int array = Array.zeroCreate (max 0 (n + 65536 + viewCalls * 1024))
         let ppos : int array = Array.zeroCreate 1
@@ -927,17 +961,17 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
         let sWrite = String.concat2 dPre "i64 @write(i32, i64, i64)"
         let sUnlink = String.concat2 dPre "i32 @unlink(i64)"
         let sIsatty = String.concat2 dPre "i32 @isatty(i32)"
-        let sSymlink = String.concat2 dPre "i32 @symlink(i64, i64)"
-        let sFork = String.concat2 dPre "i32 @fork()"
-        let sWaitpid = String.concat2 dPre "i32 @waitpid(i32, i64, i32)"
+        let sSymlink = String.concat2 dPre "i32 @__composer_posix_symlink(i64, i64)"
+        let sFork = String.concat2 dPre "i32 @__composer_posix_fork()"
+        let sWaitpid = String.concat2 dPre "i32 @__composer_posix_waitpid(i32, i64, i32)"
         let sDup2 = String.concat2 dPre "i32 @dup2(i32, i32)"
         let sStrdup = String.concat2 dPre "i64 @strdup(i64)"
-        let sExecvp = String.concat2 dPre "i32 @execvp(i64, i64)"
+        let sExecvp = String.concat2 dPre "i32 @__composer_posix_execvp(i64, i64)"
         let sExit = String.concat2 dPre "void @_exit(i32)"
         let sChmod = String.concat2 dPre "i32 @chmod(i64, i32)"
         let sAccess = String.concat2 dPre "i32 @access(i64, i32)"
-        let sPoll = String.concat2 dPre "i32 @poll(i64, i64, i32)"
-        let sClockGettime = String.concat2 dPre "i32 @clock_gettime(i32, i64)"
+        let sPoll = String.concat2 dPre "i32 @__composer_posix_poll(i64, i64, i32)"
+        let sClockGettime = String.concat2 dPre "i32 @__composer_posix_clock_gettime(i32, i64)"
         // Pass 1: inspect whether Win32 console/stdio decls already exist and check @main signature
         let mutable hasGetStdHandle = false
         let mutable hasSetConsoleOutputCP = false
@@ -1060,18 +1094,24 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
                     bufEmitStr patched ppos "declare i32 @_unlink(ptr)\ndefine i32 @unlink(i64 %p) {\n  %ptr = inttoptr i64 %p to ptr\n  %r = call i32 @_unlink(ptr %ptr)\n  ret i32 %r\n}\n"
                 elif bytesEqLit raw ls lineLen sIsatty then
                     bufEmitStr patched ppos "declare i32 @_isatty(i32)\ndefine i32 @isatty(i32 %fd) {\n  %r = call i32 @_isatty(i32 %fd)\n  ret i32 %r\n}\n"
+                elif bytesEqLit raw ls lineLen "declare i64 @__composer_posix_readlink(i64, i64, i64)" then
+                    bufEmitStr patched ppos "define i64 @__composer_posix_readlink(i64 %a, i64 %b, i64 %c) { ret i64 -1 }\n"
+                elif bytesEqLit raw ls lineLen "declare i32 @__composer_posix_mkdir(i64, i32)" then
+                    bufEmitStr patched ppos "define i32 @__composer_posix_mkdir(i64 %a, i32 %b) { ret i32 -1 }\n"
+                elif bytesEqLit raw ls lineLen "declare i32 @__composer_posix_rmdir(i64)" then
+                    bufEmitStr patched ppos "define i32 @__composer_posix_rmdir(i64 %a) { ret i32 -1 }\n"
                 elif bytesEqLit raw ls lineLen sSymlink then
-                    bufEmitStr patched ppos "define i32 @symlink(i64 %t, i64 %l) {\n  ret i32 -1\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_posix_symlink(i64 %t, i64 %l) {\n  ret i32 -1\n}\n"
                 elif bytesEqLit raw ls lineLen sFork then
-                    bufEmitStr patched ppos "define i32 @fork() {\n  ret i32 -1\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_posix_fork() {\n  ret i32 -1\n}\n"
                 elif bytesEqLit raw ls lineLen sWaitpid then
-                    bufEmitStr patched ppos "define i32 @waitpid(i32 %pid, i64 %st, i32 %opt) {\n  ret i32 -1\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_posix_waitpid(i32 %pid, i64 %st, i32 %opt) {\n  ret i32 -1\n}\n"
                 elif bytesEqLit raw ls lineLen sDup2 then
                     bufEmitStr patched ppos "declare i32 @_dup2(i32, i32)\ndefine i32 @dup2(i32 %a, i32 %b) {\n  %r = call i32 @_dup2(i32 %a, i32 %b)\n  ret i32 %r\n}\n"
                 elif bytesEqLit raw ls lineLen sStrdup then
                     bufEmitStr patched ppos "declare ptr @_strdup(ptr)\ndefine i64 @strdup(i64 %p) {\n  %ptr = inttoptr i64 %p to ptr\n  %dup = call ptr @_strdup(ptr %ptr)\n  %r = ptrtoint ptr %dup to i64\n  ret i64 %r\n}\n"
                 elif bytesEqLit raw ls lineLen sExecvp then
-                    bufEmitStr patched ppos "define i32 @execvp(i64 %f, i64 %a) {\n  ret i32 -1\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_posix_execvp(i64 %f, i64 %a) {\n  ret i32 -1\n}\n"
                 elif bytesEqLit raw ls lineLen sExit then
                     bufEmitStr patched ppos "define void @_exit(i32 %c) {\n  call void @ExitProcess(i32 %c)\n  unreachable\n}\n"
                 elif bytesEqLit raw ls lineLen sChmod then
@@ -1079,9 +1119,9 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
                 elif bytesEqLit raw ls lineLen sAccess then
                     bufEmitStr patched ppos "declare i32 @_access(ptr, i32)\ndefine i32 @access(i64 %p, i32 %m) {\n  %ptr = inttoptr i64 %p to ptr\n  %r = call i32 @_access(ptr %ptr, i32 %m)\n  ret i32 %r\n}\n"
                 elif bytesEqLit raw ls lineLen sPoll then
-                    bufEmitStr patched ppos "define i32 @poll(i64 %fds, i64 %nfds, i32 %t) {\n  ret i32 0\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_posix_poll(i64 %fds, i64 %nfds, i32 %t) {\n  ret i32 0\n}\n"
                 elif bytesEqLit raw ls lineLen sClockGettime then
-                    bufEmitStr patched ppos "define i32 @clock_gettime(i32 %clk, i64 %ts) {\n  ret i32 -1\n}\n"
+                    bufEmitStr patched ppos "define i32 @__composer_posix_clock_gettime(i32 %clk, i64 %ts) {\n  ret i32 -1\n}\n"
                 else
                     bufEmitSlice patched ppos raw ls lineLen
                     bufEmitOctet patched ppos 10
@@ -1162,9 +1202,10 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
 let patchLlvmIrCguOnly (inPath: string) (outPath: string) (isWin: bool) : int =
     let rSt : int array = Array.zeroCreate 64
     let raw = readFileBytes inPath rSt
-    if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then -1
+    let size = rSt.[stSlotIdx StateSlot.SrcLen]
+    if rSt.[stSlotIdx StateSlot.ErrCnt] <> 0 || size < 0 || size > raw.Length then -1
     else
-        let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
+        let n = bindHostImports raw size isWin
         if n < 0 || n > raw.Length then -1
         else
             let mutable hasAtomics = false
@@ -1246,7 +1287,7 @@ let findWinSdkLib (subRel: string) : string =
 
 let findLinuxLlvmSo () : string =
     let envSo = hostReadEnvVar "CLEF_LLVM_SO"
-    if envSo.Length > 0 && c_access envSo 4 = 0 then envSo
+    if envSo.Length > 0 then envSo
     elif c_access "/usr/lib/llvm-22/lib/libLLVM.so" 4 = 0 then "/usr/lib/llvm-22/lib/libLLVM.so"
     elif c_access "/usr/lib/x86_64-linux-gnu/libLLVM.so.22.1" 4 = 0 then "/usr/lib/x86_64-linux-gnu/libLLVM.so.22.1"
     elif c_access "/usr/lib/x86_64-linux-gnu/libLLVM.so.20.1" 4 = 0 then "/usr/lib/x86_64-linux-gnu/libLLVM.so.20.1"
@@ -1267,8 +1308,8 @@ let compileMlirFileToObjHostCpuWithPic (mlirPath: string) (outObjPath: string) (
     let optPath = String.concat2 tmpPrefix ".opt.bc.mlir"
     let rawLlPath = String.concat2 tmpPrefix ".raw.ll"
     let llPath = String.concat2 tmpPrefix ".ll"
-    let mlirOpt = if isWin then findWinTool "mlir-opt.exe" "mlir-" else "mlir-opt"
-    let mlirTr = if isWin then findWinTool "mlir-translate.exe" "mlir-" else "mlir-translate"
+    let mlirOpt = if isWin then findWinTool "mlir-opt.exe" "mlir-" else findPosixTool "mlir-opt"
+    let mlirTr = if isWin then findWinTool "mlir-translate.exe" "mlir-" else findPosixTool "mlir-translate"
     let optArgs : string array = Array.zeroCreate 6
     optArgs.[0] <- mlirOpt
     optArgs.[1] <- "--mlir-disable-threading"
@@ -1375,8 +1416,8 @@ let lowerIndex32Mlir (mlirBuf: int array) (mlirLen: int) (rawLlPath: string) (tm
     else
         let optArgs : string array = Array.zeroCreate 6
         let isWin = isWindowsHost ()
-        let mlirOpt = if isWin then findWinTool "mlir-opt.exe" "mlir-" else "mlir-opt"
-        let mlirTr = if isWin then findWinTool "mlir-translate.exe" "mlir-" else "mlir-translate"
+        let mlirOpt = if isWin then findWinTool "mlir-opt.exe" "mlir-" else findPosixTool "mlir-opt"
+        let mlirTr = if isWin then findWinTool "mlir-translate.exe" "mlir-" else findPosixTool "mlir-translate"
         optArgs.[0] <- mlirOpt
         optArgs.[1] <- "--mlir-disable-threading"
         optArgs.[2] <- "--verify-each=false"

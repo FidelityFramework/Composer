@@ -1515,61 +1515,69 @@ let probeDirectTool (tool: string) : bool =
     let rc = runExec tool args "" devNull true
     rc = 0
 
-let printProbeStatus (label: string) (ok: bool) : unit =
-    if ok then
-        Console.writeln (String.concat2 "  [OK]      " label)
-    else
-        Console.writeln (String.concat2 "  [MISSING] " label)
+let printProbeStatus (label: string) (path: string) (ok: bool) : int =
+    let status = if ok then "  [OK]      " else "  [MISSING] "
+    Console.writeln (String.concat2 status (String.concat2 label (String.concat2 ": " path)))
+    if ok then 0 else 1
+
+let probeTool (label: string) (path: string) : int =
+    printProbeStatus label path (path.Length > 0 && probeDirectTool path)
 
 let cmdDoctor () : int =
     Console.writeln "clef doctor (pure-Clef native toolchain, zero .NET, zero shell):"
-    if isWindowsHost () then
-        let mlirOpt = findWinTool "mlir-opt.exe" "mlir-"
-        let mlirTr = findWinTool "mlir-translate.exe" "mlir-"
-        let llvmCDll = findWinTool "LLVM-C.dll" "llvm-"
-        let lldLink = findWinTool "lld-link.exe" "llvm-"
-        let cvc5 = findWinTool "cvc5.exe" "cvc5-"
-        let node = findWinTool "node.exe" ""
-        printProbeStatus "mlir-opt" (probeDirectTool mlirOpt)
-        printProbeStatus "mlir-translate" (probeDirectTool mlirTr)
-        printProbeStatus "LLVM-C.dll" (llvmCDll.Length > 0 && w_get_file_attrs llvmCDll <> -1)
-        printProbeStatus "lld-link" (probeDirectTool lldLink)
-        printProbeStatus "cvc5" (probeDirectTool cvc5)
-        printProbeStatus "node" (probeDirectTool node)
-        printProbeStatus "kernel32.Lib" ((findWinSdkLib "\\um\\x64\\kernel32.Lib").Length > 0)
-        printProbeStatus "ucrt.lib" ((findWinSdkLib "\\ucrt\\x64\\ucrt.lib").Length > 0)
-        0
-    else
-        printProbeStatus "mlir-opt" (probeDirectTool "mlir-opt")
-        printProbeStatus "mlir-translate" (probeDirectTool "mlir-translate")
-        printProbeStatus "libLLVM.so" ((findLinuxLlvmSo ()).Length > 0)
-        printProbeStatus "ld.lld" (probeDirectTool "ld.lld")
-        let home = readEnvHome ()
-        let cvc5Local = String.concat2 home "/.local/toolchains/cvc5-1.3.0/bin/cvc5"
-        let cvc5Ok = probeDirectTool "cvc5" || (home.Length > 0 && c_access cvc5Local 1 = 0)
-        printProbeStatus "cvc5" cvc5Ok
-        let nodeOk = probeDirectTool "node" || probeDirectTool "node.exe"
-        printProbeStatus "node" nodeOk
-        0
+    let win = isWindowsHost ()
+    let opt = if win then findWinTool "mlir-opt.exe" "mlir-" else findPosixTool "mlir-opt"
+    let tr = if win then findWinTool "mlir-translate.exe" "mlir-" else findPosixTool "mlir-translate"
+    let llvm = if win then findWinTool "LLVM-C.dll" "llvm-" else findLinuxLlvmSo ()
+    let linker = if win then findWinTool "lld-link.exe" "llvm-" else findPosixTool "ld.lld"
+    let node = findNodeTool ()
+    let mutable errors = probeTool "mlir-opt" opt
+    errors <- errors + probeTool "mlir-translate" tr
+    // Probe mode loads the selected library and resolves its object emitter without compiling IR.
+    let loadOk = llvm.Length > 0 && clef_llvm_emit_obj llvm "" "" "" "" 4 = 0
+    errors <- errors + printProbeStatus (if win then "LLVM-C.dll" else "libLLVM.so") llvm loadOk
+    errors <- errors + probeTool (if win then "lld-link" else "ld.lld") linker
+    errors <- errors + probeTool "cvc5" (findSolverTool ())
+    errors <- errors + probeTool "node" node
+    if win then
+        let kernel = findWinSdkLib "\\um\\x64\\kernel32.Lib"
+        let crt = findWinSdkLib "\\ucrt\\x64\\ucrt.lib"
+        errors <- errors + printProbeStatus "kernel32.Lib" kernel (kernel.Length > 0)
+        errors <- errors + printProbeStatus "ucrt.lib" crt (crt.Length > 0)
+    if errors = 0 then 0 else 1
 
 let cmdInstallShims (argv: string array) (startIdx: int) : int =
     require (startIdx >= 0)
-    if startIdx >= argv.Length then
+    if startIdx >= argv.Length || argv.[startIdx].Length = 0 then
         Console.ewriteln "usage: clef install-shims <dir>"
         2
     else
-        let dir = argv.[startIdx]
-        let selfPath = readArgv0 ()
-        let sep = if strEndsWith dir "/" then "" else "/"
-        let linkPath = String.concat2 (String.concat2 dir sep) "clefx"
-        let _ = c_unlink linkPath
-        let rc = c_symlink selfPath linkPath
-        if rc <> 0 then
-            Console.ewriteln (String.concat2 "clef install-shims: symlink failed for " linkPath)
-            1
-        else
-            Console.writeln (String.concat2 "installed shim: " (String.concat2 linkPath (String.concat2 " -> " selfPath)))
+        let win = isWindowsHost ()
+        let selfPath =
+            if win then getSelfExePath ()
+            else
+                let path : int array = Array.zeroCreate 4096
+                let n = c_readlink "/proc/self/exe" path path.Length
+                if n > 0 && n < path.Length then sliceStr path 0 n else ""
+        let dest = hostJoinPathPreserve argv.[startIdx] (if win then "clefx.exe" else "clefx")
+        let staging = String.concat2 (String.concat2 dest ".new.") (Format.int (w_get_current_process_id ()))
+        let created =
+            if selfPath.Length = 0 then false
+            elif win then w_copy_file selfPath staging 1 <> 0
+            else c_symlink selfPath staging = 0
+        let installed =
+            if not created then false
+            elif win then w_replace_file staging dest 1 <> 0
+            else c_rename staging dest = 0
+        if installed then
+            Console.writeln (String.concat2 "installed shim: " (String.concat2 dest (String.concat2 " -> " selfPath)))
             0
+        else
+            if created then
+                let _ = c_unlink staging
+                ()
+            Console.ewriteln (String.concat2 "clef install-shims: cannot install " dest)
+            1
 
 let buildSingleProject (projPath: string) (requested: string) (overrideTarget: bool) (mcpu: string) (noCache: bool) (cacheDir: string) (outPathOut: string array) : int =
     require (outPathOut.Length >= 1)
@@ -2424,8 +2432,7 @@ let cmdCguWorker (argv: string array) (startIdx: int) : int =
         let isPic = modeStr = "2" || modeStr = "3"
         compileMlirFileToObjHostCpuWithPic argv.[startIdx] argv.[startIdx + 1] argv.[startIdx + 2] isRt isPic targetCpu
 
-[<EntryPoint>]
-let main (argv: string array) : int =
+let dispatchCli (argv: string array) : int =
     let invoked = basenameOfPath (readArgv0 ())
     if strEndsWith invoked "clefx" || strEndsWith invoked "clefx.exe" then
         cmdRepl argv 0
@@ -2491,3 +2498,9 @@ let main (argv: string array) : int =
         else
             Console.ewriteln (String.concat2 "clef: unknown command: " sub)
             2
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let result = dispatchCli argv
+    releaseProcessTemp ()
+    result

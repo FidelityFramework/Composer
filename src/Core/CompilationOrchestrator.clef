@@ -146,12 +146,7 @@ let runCvc5SmtGate (phgHdr: int array) (phgObs: PhgObsSoA) (st: int array) : uni
         let pos : int array = Array.zeroCreate 1
         let smtPath = getTempPrefix "clef_smt_q.smt2"
         let outPath = getTempPrefix "clef_smt_out.txt"
-        let solver =
-            if isWindowsHost () then findWinTool "cvc5.exe" "cvc5-"
-            else
-                let home = readEnvHome ()
-                let localTool = String.concat2 home "/.local/toolchains/cvc5-1.3.0/bin/cvc5"
-                if home.Length > 0 && c_access localTool 1 = 0 then localTool else "cvc5"
+        let solver = findSolverTool ()
         let args : string array = Array.zeroCreate 5
         args.[0] <- solver
         args.[1] <- "--incremental"

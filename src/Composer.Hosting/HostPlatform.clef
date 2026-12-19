@@ -38,13 +38,13 @@ val c_unlink ([<NullTerminated>] path: string) : int
 [<FidelityExtern("c", "isatty", Ret = Sint32)>]
 val c_isatty ([<Abi(Sint32)>] fd: int) : int
 
-[<FidelityExtern("c", "symlink", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_posix_symlink", Ret = Sint32)>]
 val c_symlink ([<NullTerminated>] target: string) ([<NullTerminated>] linkpath: string) : int
 
-[<FidelityExtern("c", "fork", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_posix_fork", Ret = Sint32)>]
 val c_fork () : int
 
-[<FidelityExtern("c", "waitpid", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_posix_waitpid", Ret = Sint32)>]
 val c_waitpid ([<Abi(Sint32)>] pid: int) ([<Abi(Uint8)>] status: outref<int array>) ([<Abi(Sint32)>] options: int) : int
 
 [<FidelityExtern("c", "dup2", Ret = Sint32)>]
@@ -53,7 +53,7 @@ val c_dup2 ([<Abi(Sint32)>] oldfd: int) ([<Abi(Sint32)>] newfd: int) : int
 [<FidelityExtern("c", "strdup", Ret = Sint64)>]
 val c_strdup ([<NullTerminated>] s: string) : int
 
-[<FidelityExtern("c", "execvp", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_posix_execvp", Ret = Sint32)>]
 val c_execvp ([<NullTerminated>] file: string) ([<Abi(Uint64)>] argv: inref<int array>) : int
 
 [<FidelityExtern("c", "_exit", Ret = Void)>]
@@ -68,11 +68,29 @@ val c_access ([<NullTerminated>] path: string) ([<Abi(Sint32)>] mode: int) : int
 [<FidelityExtern("c", "clock", Ret = Sint64)>]
 val c_clock () : int
 
-[<FidelityExtern("c", "poll", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_posix_poll", Ret = Sint32)>]
 val c_poll ([<Abi(Uint8)>] fds: byref<int array>) ([<Abi(Uint64)>] nfds: int) ([<Abi(Sint32)>] timeoutMs: int) : int
 
-[<FidelityExtern("c", "clock_gettime", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_posix_clock_gettime", Ret = Sint32)>]
 val c_clock_gettime ([<Abi(Sint32)>] clkId: int) ([<Abi(Uint8)>] tp: outref<int array>) : int
+
+[<FidelityExtern("composer_host", "__composer_posix_readlink", Ret = Sint64)>]
+val c_readlink ([<NullTerminated>] path: string) ([<Abi(Uint8)>] buf: outref<int array>) ([<Abi(Uint64)>] count: int) : int
+
+[<FidelityExtern("composer_host", "__composer_posix_mkdir", Ret = Sint32)>]
+val c_mkdir ([<NullTerminated>] path: string) ([<Abi(Uint32)>] mode: int) : int
+
+[<FidelityExtern("composer_host", "__composer_posix_rmdir", Ret = Sint32)>]
+val c_rmdir ([<NullTerminated>] path: string) : int
+
+[<FidelityExtern("c", "rename", Ret = Sint32)>]
+val c_rename ([<NullTerminated>] oldName: string) ([<NullTerminated>] newName: string) : int
+
+[<FidelityExtern("composer_host", "__composer_win_CopyFileA", Ret = Sint32)>]
+val w_copy_file ([<NullTerminated>] source: string) ([<NullTerminated>] dest: string) ([<Abi(Sint32)>] exclusive: int) : int
+
+[<FidelityExtern("composer_host", "__composer_win_MoveFileExA", Ret = Sint32)>]
+val w_replace_file ([<NullTerminated>] source: string) ([<NullTerminated>] dest: string) ([<Abi(Uint32)>] flags: int) : int
 
 type PosixOpenFlag =
     | RdOnly = 0
@@ -86,58 +104,58 @@ type PosixSeekWhence =
 // 1b. Native Windows kernel32 Farscape Externs (direct CreateProcessA, zero shell)
 // =========================================================================
 
-[<FidelityExtern("kernel32", "CreateProcessA", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_win_CreateProcessA", Ret = Sint32)>]
 val w_create_process ([<Abi(Uint64)>] appName: int) ([<Abi(Uint8)>] cmdLine: byref<int array>) ([<Abi(Uint64)>] procAttrs: int) ([<Abi(Uint64)>] threadAttrs: int) ([<Abi(Sint32)>] inheritHandles: int) ([<Abi(Uint32)>] creationFlags: int) ([<Abi(Uint64)>] env: int) ([<Abi(Uint64)>] curDir: int) ([<Abi(Uint8)>] startupInfo: inref<int array>) ([<Abi(Uint8)>] procInfo: outref<int array>) : int
 
-[<FidelityExtern("kernel32", "WaitForSingleObject", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_win_WaitForSingleObject", Ret = Sint32)>]
 val w_wait_for_single_object ([<Abi(Uint64)>] handle: int) ([<Abi(Uint32)>] ms: int) : int
 
-[<FidelityExtern("kernel32", "GetExitCodeProcess", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_win_GetExitCodeProcess", Ret = Sint32)>]
 val w_get_exit_code_process ([<Abi(Uint64)>] handle: int) ([<Abi(Uint8)>] exitCode: outref<int array>) : int
 
-[<FidelityExtern("kernel32", "CloseHandle", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_win_CloseHandle", Ret = Sint32)>]
 val w_close_handle ([<Abi(Uint64)>] handle: int) : int
 
-[<FidelityExtern("kernel32", "CreateFileA", Ret = Sint64)>]
+[<FidelityExtern("composer_host", "__composer_win_CreateFileA", Ret = Sint64)>]
 val w_create_file ([<NullTerminated>] path: string) ([<Abi(Uint32)>] access: int) ([<Abi(Uint32)>] shareMode: int) ([<Abi(Uint8)>] secAttrs: inref<int array>) ([<Abi(Uint32)>] creationDisp: int) ([<Abi(Uint32)>] flagsAndAttrs: int) ([<Abi(Uint64)>] templateFile: int) : int
 
-[<FidelityExtern("kernel32", "GetStdHandle", Ret = Sint64)>]
+[<FidelityExtern("composer_host", "__composer_win_GetStdHandle", Ret = Sint64)>]
 val w_get_std_handle ([<Abi(Sint32)>] nStdHandle: int) : int
 
-[<FidelityExtern("kernel32", "GetModuleFileNameA", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_win_GetModuleFileNameA", Ret = Sint32)>]
 val w_get_module_filename ([<Abi(Uint64)>] hModule: int) ([<Abi(Uint8)>] buf: outref<int array>) ([<Abi(Uint32)>] size: int) : int
 
-[<FidelityExtern("kernel32", "GetEnvironmentVariableA", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_win_GetEnvironmentVariableA", Ret = Sint32)>]
 val w_get_env_var ([<NullTerminated>] name: string) ([<Abi(Uint8)>] buf: outref<int array>) ([<Abi(Uint32)>] size: int) : int
 
-[<FidelityExtern("kernel32", "GetTempPathA", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_win_GetTempPathA", Ret = Sint32)>]
 val w_get_temp_path ([<Abi(Uint32)>] bufLen: int) ([<Abi(Uint8)>] buf: outref<int array>) : int
 
-[<FidelityExtern("kernel32", "GetCurrentProcessId", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_win_GetCurrentProcessId", Ret = Sint32)>]
 val w_get_current_process_id () : int
 
-[<FidelityExtern("kernel32", "GetFileAttributesA", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_win_GetFileAttributesA", Ret = Sint32)>]
 val w_get_file_attrs ([<NullTerminated>] path: string) : int
 
-[<FidelityExtern("kernel32", "CreateDirectoryA", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_win_CreateDirectoryA", Ret = Sint32)>]
 val w_create_directory ([<NullTerminated>] path: string) ([<Abi(Uint64)>] secAttrs: int) : int
 
-[<FidelityExtern("kernel32", "FindFirstFileA", Ret = Sint64)>]
+[<FidelityExtern("composer_host", "__composer_win_FindFirstFileA", Ret = Sint64)>]
 val w_find_first_file ([<NullTerminated>] pattern: string) ([<Abi(Uint8)>] findData: outref<int array>) : int
 
-[<FidelityExtern("kernel32", "FindNextFileA", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_win_FindNextFileA", Ret = Sint32)>]
 val w_find_next_file ([<Abi(Uint64)>] handle: int) ([<Abi(Uint8)>] findData: outref<int array>) : int
 
-[<FidelityExtern("kernel32", "FindClose", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_win_FindClose", Ret = Sint32)>]
 val w_find_close ([<Abi(Uint64)>] handle: int) : int
 
-[<FidelityExtern("kernel32", "PeekNamedPipe", Ret = Sint32)>]
+[<FidelityExtern("composer_host", "__composer_win_PeekNamedPipe", Ret = Sint32)>]
 val w_peek_named_pipe ([<Abi(Uint64)>] hNamedPipe: int) ([<Abi(Uint64)>] lpBuffer: int) ([<Abi(Uint32)>] nBufferSize: int) ([<Abi(Uint64)>] lpBytesRead: int) ([<Abi(Uint8)>] lpTotalBytesAvail: outref<int array>) ([<Abi(Uint64)>] lpBytesLeftThisMessage: int) : int
 
-[<FidelityExtern("kernel32", "GetTickCount64", Ret = Sint64)>]
+[<FidelityExtern("composer_host", "__composer_win_GetTickCount64", Ret = Sint64)>]
 val w_get_tick_count64 () : int
 
-[<FidelityExtern("kernel32", "Sleep", Ret = Void)>]
+[<FidelityExtern("composer_host", "__composer_win_Sleep", Ret = Void)>]
 val w_sleep ([<Abi(Uint32)>] ms: int) : unit
 
 let winCloseHandle (handle: int) : int =
@@ -405,20 +423,6 @@ let isWindowsHost () : bool =
     let n = w_get_module_filename 0 buf 512
     n > 0
 
-let getTempPrefix (tag: string) : string =
-    if isWindowsHost () then
-        let buf : int array = Array.zeroCreate 512
-        let n = w_get_temp_path 512 buf
-        let pid = w_get_current_process_id ()
-        let tagged = String.concat2 tag (String.concat2 "_" (Format.int pid))
-        if n > 0 && n < 512 then
-            String.concat2 (sliceStr buf 0 n) tagged
-        else
-            String.concat2 ".\\" tagged
-    else
-        // The POSIX host adapter lowers this process query to getpid.
-        let prefix = String.concat2 "/tmp/clef_" (Format.int (w_get_current_process_id ()))
-        String.concat2 (String.concat2 prefix "_") tag
 
 let readArgv0 () : string =
     let wbuf : int array = Array.zeroCreate 1024
@@ -519,38 +523,66 @@ let hostDirExists (path: string) : bool =
     else
         c_access path 0 = 0
 
+/// @spec-rule: rule.platform-bindings.bounded-surfaces@0201
 let hostReadEnvVar (name: string) : string =
-    if isWindowsHost () then
-        winGetEnv name
+    if isWindowsHost () then winGetEnv name
     else
         let fd = c_open "/proc/self/environ" (int PosixOpenFlag.RdOnly) 0
         if fd < 0 then ""
         else
-            let buf : int array = Array.zeroCreate 32768
             let chunk : int array = Array.zeroCreate 4096
-            let mutable total = 0
-            let mutable keep = true
-            while keep && total < 28672 do
-                let n = c_read fd chunk 4096
-                if n <= 0 then keep <- false
-                else
-                    Array.blit chunk 0 buf total n
-                    total <- total + n
-            let _ = c_close fd
-            let keyEq = String.concat2 name "="
-            let kl = keyEq.Length
-            let mutable i = 0
-            let mutable res = ""
+            let key = String.toBytes (String.concat2 name "=")
+            let mutable matched = 0
             let mutable found = false
-            while i < total && not found do
-                let es = i
-                while i >= 0 && i < buf.Length && i < total && buf.[i] <> 0 do i <- i + 1
-                let el = i - es
-                if el > kl && bytesEqLit buf es kl keyEq then
-                    res <- sliceStr buf (es + kl) (el - kl)
-                    found <- true
-                if i < total then i <- i + 1
-            res
+            let mutable value = ""
+            let mutable n = c_read fd chunk chunk.Length
+            while not found && n > 0 && n <= chunk.Length do
+                let mutable i = 0
+                let mutable start = 0
+                while i < n && not found do
+                    invariant (0 <= i && i <= n)
+                    decreases (n - i)
+                    if chunk.[i] = 0 then
+                        if matched = key.Length && start >= 0 && start <= i then
+                            value <- String.concat2 value (sliceStr chunk start (i - start))
+                            found <- true
+                        matched <- 0
+                    elif matched >= 0 && matched < key.Length then
+                        if chunk.[i] = key.[matched] then
+                            matched <- matched + 1
+                            if matched = key.Length then start <- i + 1
+                        else matched <- -1
+                    i <- i + 1
+                if not found then
+                    if matched = key.Length && start >= 0 && start <= n then
+                        value <- String.concat2 value (sliceStr chunk start (n - start))
+                    n <- c_read fd chunk chunk.Length
+            let _ = c_close fd
+            if found then value else ""
+
+let mutable processTempDir = ""
+
+let releaseProcessTemp () : unit =
+    if processTempDir.Length > 0 then
+        let _ = c_rmdir processTempDir
+        processTempDir <- ""
+
+let getTempPrefix (tag: string) : string =
+    if isWindowsHost () then
+        let buf : int array = Array.zeroCreate 512
+        let n = w_get_temp_path 512 buf
+        let prefix = String.concat2 (Format.int (w_get_current_process_id ())) "_"
+        let root = if n > 0 && n < 512 then sliceStr buf 0 n else ".\\"
+        String.concat2 root (String.concat2 prefix tag)
+    else
+        if processTempDir.Length = 0 then
+            let configured = hostReadEnvVar "TMPDIR"
+            let root = if configured.Length > 0 then configured else "/tmp"
+            let baseName = String.concat2 (String.concat2 root "/clef_") (Format.int (w_get_current_process_id ()))
+            let dir = String.concat2 (String.concat2 baseName "_") (Format.int (nowMs ()))
+            if c_mkdir dir 448 = 0 then processTempDir <- dir
+        if processTempDir.Length = 0 then "/dev/null/clef-temp-unavailable"
+        else String.concat2 (String.concat2 processTempDir "/") tag
 
 let readEnvHome () : string =
     hostReadEnvVar "HOME"
@@ -635,6 +667,36 @@ let findWinTool (toolName: string) (subPrefix: string) : string =
                     let c4 = findWinToolInPath toolName
                     if c4.Length > 0 then c4
                     else toolName
+
+let findPosixTool (name: string) : string =
+    let search = String.toBytes (String.concat2 (hostReadEnvVar "PATH") ":")
+    let mutable i = 0
+    let mutable start = 0
+    let mutable found = ""
+    while i < search.Length && found.Length = 0 do
+        invariant (0 <= i && i <= search.Length)
+        decreases (search.Length - i)
+        if search.[i] = 58 then
+            if start >= 0 && start <= i then
+                let dir = if start < i then sliceStr search start (i - start) else "."
+                let path = String.concat2 (String.concat2 dir "/") name
+                if c_access path 1 = 0 then found <- path
+            start <- i + 1
+        i <- i + 1
+    if found.Length > 0 then found else name
+
+let findNodeTool () : string =
+    if isWindowsHost () then findWinTool "node.exe" ""
+    else
+        let node = findPosixTool "node"
+        if node = "node" then findPosixTool "node.exe" else node
+
+let findSolverTool () : string =
+    if isWindowsHost () then findWinTool "cvc5.exe" "cvc5-"
+    else
+        let home = readEnvHome ()
+        let localTool = String.concat2 home "/.local/toolchains/cvc5-1.3.0/bin/cvc5"
+        if home.Length > 0 && c_access localTool 1 = 0 then localTool else findPosixTool "cvc5"
 
 let appendWinArg (buf: int array) (pos: int array) (arg: string) (forceQuote: bool) : unit =
     let n = arg.Length

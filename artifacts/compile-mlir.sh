@@ -223,6 +223,7 @@ patch_llvm_ir_posix() {
         for (k = 0; k < 6; k++) vm_decl_kind[vm_decl_line[k]] = k
     }
     # The parallel proof worklist uses strided<[1], offset: ?> atomic cells.
+    /^(declare | +[^"@;]*call )/ { sub(/@__composer_posix_/, "@") }
     $0 == "declare i64 @__clef_atomic_xchg_acqrel_at_i64(ptr, ptr, i64, i64, i64, i64, i64)" {
         print "define internal i64 @__clef_atomic_xchg_acqrel_at_i64(ptr %a, ptr %p, i64 %off, i64 %sz, i64 %st, i64 %idx, i64 %v) alwaysinline {"
         print "  %eff = add i64 %off, %idx"
@@ -506,7 +507,16 @@ patch_llvm_ir_posix() {
         print "haveH:"
         print "  %h = phi ptr [ %h0, %entry ], [ %hNew, %doLoad ]"
         print "  %hNull = icmp eq ptr %h, null"
-        print "  br i1 %hNull, label %failLoad, label %initChk"
+        print "  br i1 %hNull, label %failLoad, label %probeChk"
+        print "probeChk:"
+        print "  %probe = icmp eq i32 %isArm, 4"
+        print "  br i1 %probe, label %probeLibrary, label %initChk"
+        print "probeLibrary:"
+        print "  %emit = call ptr @__lc_sym(ptr %h, ptr @__lc_emt)"
+        print "  %missing = icmp eq ptr %emit, null"
+        print "  br i1 %missing, label %failLoad, label %probeOk"
+        print "probeOk:"
+        print "  ret i32 0"
         print "failLoad:"
         print "  ret i32 10"
         print "initChk:"
@@ -603,24 +613,26 @@ patch_llvm_ir_posix() {
         print "}"
         next
     }
-    $0 == "declare i32 @CreateProcessA(i64, i64, i64, i64, i32, i32, i64, i64, i64, i64)" { print "define i32 @CreateProcessA(i64 %a, i64 %b, i64 %c, i64 %d, i32 %e, i32 %f, i64 %g, i64 %h, i64 %i, i64 %j) { ret i32 0 }"; next }
-    $0 == "declare i32 @WaitForSingleObject(i64, i32)" { print "define i32 @WaitForSingleObject(i64 %a, i32 %b) { ret i32 -1 }"; next }
-    $0 == "declare i32 @GetExitCodeProcess(i64, i64)" { print "define i32 @GetExitCodeProcess(i64 %a, i64 %b) { ret i32 0 }"; next }
-    $0 == "declare i32 @CloseHandle(i64)" { print "define i32 @CloseHandle(i64 %a) { ret i32 0 }"; next }
-    $0 == "declare i64 @CreateFileA(i64, i32, i32, i64, i32, i32, i64)" { print "define i64 @CreateFileA(i64 %a, i32 %b, i32 %c, i64 %d, i32 %e, i32 %f, i64 %g) { ret i64 -1 }"; next }
-    $0 == "declare i64 @GetStdHandle(i32)" { print "define i64 @GetStdHandle(i32 %a) { ret i64 -1 }"; next }
-    $0 == "declare i32 @GetModuleFileNameA(i64, i64, i32)" { print "define i32 @GetModuleFileNameA(i64 %a, i64 %b, i32 %c) { ret i32 0 }"; next }
-    $0 == "declare i32 @GetEnvironmentVariableA(i64, i64, i32)" { print "define i32 @GetEnvironmentVariableA(i64 %a, i64 %b, i32 %c) { ret i32 0 }"; next }
-    $0 == "declare i32 @GetTempPathA(i32, i64)" { print "define i32 @GetTempPathA(i32 %a, i64 %b) { ret i32 0 }"; next }
-    $0 == "declare i32 @GetCurrentProcessId()" { print "define i32 @GetCurrentProcessId() { ret i32 0 }"; next }
-    $0 == "declare i32 @GetFileAttributesA(i64)" { print "define i32 @GetFileAttributesA(i64 %a) { ret i32 -1 }"; next }
-    $0 == "declare i64 @FindFirstFileA(i64, i64)" { print "define i64 @FindFirstFileA(i64 %a, i64 %b) { ret i64 -1 }"; next }
-    $0 == "declare i32 @FindNextFileA(i64, i64)" { print "define i32 @FindNextFileA(i64 %a, i64 %b) { ret i32 0 }"; next }
-    $0 == "declare i32 @FindClose(i64)" { print "define i32 @FindClose(i64 %a) { ret i32 0 }"; next }
-    $0 == "declare i32 @PeekNamedPipe(i64, i64, i32, i64, i64, i64)" { print "define i32 @PeekNamedPipe(i64 %a, i64 %b, i32 %c, i64 %d, i64 %e, i64 %f) { ret i32 0 }"; next }
-    $0 == "declare i32 @CreateDirectoryA(i64, i64)" { print "define i32 @CreateDirectoryA(i64 %a, i64 %b) { ret i32 0 }"; next }
-    $0 == "declare i64 @GetTickCount64()" { print "define i64 @GetTickCount64() { ret i64 0 }"; next }
-    $0 == "declare void @Sleep(i32)" { print "define void @Sleep(i32 %a) { ret void }"; next }
+    $0 == "declare i32 @__composer_win_CreateProcessA(i64, i64, i64, i64, i32, i32, i64, i64, i64, i64)" { print "define i32 @__composer_win_CreateProcessA(i64 %a, i64 %b, i64 %c, i64 %d, i32 %e, i32 %f, i64 %g, i64 %h, i64 %i, i64 %j) { ret i32 0 }"; next }
+    $0 == "declare i32 @__composer_win_WaitForSingleObject(i64, i32)" { print "define i32 @__composer_win_WaitForSingleObject(i64 %a, i32 %b) { ret i32 -1 }"; next }
+    $0 == "declare i32 @__composer_win_GetExitCodeProcess(i64, i64)" { print "define i32 @__composer_win_GetExitCodeProcess(i64 %a, i64 %b) { ret i32 0 }"; next }
+    $0 == "declare i32 @__composer_win_CloseHandle(i64)" { print "define i32 @__composer_win_CloseHandle(i64 %a) { ret i32 0 }"; next }
+    $0 == "declare i64 @__composer_win_CreateFileA(i64, i32, i32, i64, i32, i32, i64)" { print "define i64 @__composer_win_CreateFileA(i64 %a, i32 %b, i32 %c, i64 %d, i32 %e, i32 %f, i64 %g) { ret i64 -1 }"; next }
+    $0 == "declare i64 @__composer_win_GetStdHandle(i32)" { print "define i64 @__composer_win_GetStdHandle(i32 %a) { ret i64 -1 }"; next }
+    $0 == "declare i32 @__composer_win_GetModuleFileNameA(i64, i64, i32)" { print "define i32 @__composer_win_GetModuleFileNameA(i64 %a, i64 %b, i32 %c) { ret i32 0 }"; next }
+    $0 == "declare i32 @__composer_win_GetEnvironmentVariableA(i64, i64, i32)" { print "define i32 @__composer_win_GetEnvironmentVariableA(i64 %a, i64 %b, i32 %c) { ret i32 0 }"; next }
+    $0 == "declare i32 @__composer_win_GetTempPathA(i32, i64)" { print "define i32 @__composer_win_GetTempPathA(i32 %a, i64 %b) { ret i32 0 }"; next }
+    $0 == "declare i32 @__composer_win_GetCurrentProcessId()" { print "declare i32 @getpid()\ndefine i32 @__composer_win_GetCurrentProcessId() {\n  %pid = call i32 @getpid()\n  ret i32 %pid\n}"; next }
+    $0 == "declare i32 @__composer_win_CopyFileA(i64, i64, i32)" { print "define i32 @__composer_win_CopyFileA(i64 %a, i64 %b, i32 %c) { ret i32 0 }"; next }
+    $0 == "declare i32 @__composer_win_MoveFileExA(i64, i64, i32)" { print "define i32 @__composer_win_MoveFileExA(i64 %a, i64 %b, i32 %c) { ret i32 0 }"; next }
+    $0 == "declare i32 @__composer_win_GetFileAttributesA(i64)" { print "define i32 @__composer_win_GetFileAttributesA(i64 %a) { ret i32 -1 }"; next }
+    $0 == "declare i64 @__composer_win_FindFirstFileA(i64, i64)" { print "define i64 @__composer_win_FindFirstFileA(i64 %a, i64 %b) { ret i64 -1 }"; next }
+    $0 == "declare i32 @__composer_win_FindNextFileA(i64, i64)" { print "define i32 @__composer_win_FindNextFileA(i64 %a, i64 %b) { ret i32 0 }"; next }
+    $0 == "declare i32 @__composer_win_FindClose(i64)" { print "define i32 @__composer_win_FindClose(i64 %a) { ret i32 0 }"; next }
+    $0 == "declare i32 @__composer_win_PeekNamedPipe(i64, i64, i32, i64, i64, i64)" { print "define i32 @__composer_win_PeekNamedPipe(i64 %a, i64 %b, i32 %c, i64 %d, i64 %e, i64 %f) { ret i32 0 }"; next }
+    $0 == "declare i32 @__composer_win_CreateDirectoryA(i64, i64)" { print "define i32 @__composer_win_CreateDirectoryA(i64 %a, i64 %b) { ret i32 0 }"; next }
+    $0 == "declare i64 @__composer_win_GetTickCount64()" { print "define i64 @__composer_win_GetTickCount64() { ret i64 0 }"; next }
+    $0 == "declare void @__composer_win_Sleep(i32)" { print "define void @__composer_win_Sleep(i32 %a) { ret void }"; next }
     { print }
     ' "$in_ll" > "$out_ll"
 }
