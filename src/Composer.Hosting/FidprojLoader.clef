@@ -390,68 +390,95 @@ module FidprojHost =
                 || name = "fixtures" || name = "test-data")
         baseSkip || bSkip || lSkip || sSkip
 
-    let hostListDirFidprojsShallowCore (dir: string) (outProjs: string array) (cntRef: int array) (dedupNormKey: bool) (preserveDriveCase: bool) (sortNew: bool) : int =
-        require (cntRef.Length >= 1)
+    // GNU ls emits one NUL-terminated name per entry. Only directories carry a
+    // trailing slash, so links never send the recursive walk outside the root.
+    let hostListLinuxDirectory (dir: string) : int array =
+        let tmpOut = getTempPrefix "clef_ls_fp.txt"
+        let args : string array = [ "ls"; "--zero"; "-1Ap"; "--"; dir ]
+        let rc = runExec "ls" args "" tmpOut true
+        let st : int array = Array.zeroCreate 64
+        let data : int array = if rc = 0 then readFileBytes tmpOut st else Array.zeroCreate 0
+        let _ = c_unlink tmpOut
+        data
+
+    let hostScanDirForFidprojsCore
+        (rootDir: string) (maxDepth: int) (onlyTests: bool) (lspExcludes: bool) (skipSamples: bool) (skipBuild: bool)
+        (dedupNormKey: bool) (preserveCase: bool) (sortNew: bool)
+        (outProjs: string array) (cntRef: int array) : int =
+        require (cntRef.Length >= 1 && maxDepth >= 0)
         if cntRef.[0] < 0 then cntRef.[0] <- 0
         let before = cntRef.[0]
-        if dir.Length > 0 && isWindowsHost () then
+        let win = isWindowsHost ()
+        if rootDir.Length > 0 then
+            let initial = if maxDepth = 0 then 1 else 64
+            let mutable dirStack : string array = Array.zeroCreate initial
+            let mutable depthStack : int array = Array.zeroCreate initial
             let fd : int array = Array.zeroCreate 320
-            let wdir = if preserveDriveCase then hostToWinPath dir else hostToWinSep dir
-            let pat = if strEndsWith wdir "\\" then String.concat2 wdir "*.fidproj" else String.concat2 wdir "\\*.fidproj"
-            let h = w_find_first_file pat fd
-            if h >= 0 then
-                let mutable more = true
-                while more do
-                    let attrs = winReadU32LE fd 0
-                    let name = winReadCStr fd 44 260
-                    if (attrs &&& 16) = 0 && strEndsWith name ".fidproj" && cntRef.[0] < outProjs.Length then
-                        let full = if preserveDriveCase then hostJoinPathPreserve dir name else joinNormPath dir name
-                        let dup =
-                            if dedupNormKey then hostFindNormKeyIdx outProjs cntRef.[0] (hostNormKey full) >= 0
-                            else false
-                        let index = cntRef.[0]
-                        if not dup && index >= 0 && index < outProjs.Length then
-                            outProjs.[index] <- full
-                            cntRef.[0] <- index + 1
-                    more <- w_find_next_file h fd <> 0
-                let _ = w_find_close h
-                ()
-        elif dir.Length > 0 then
-            let tmpOut = getTempPrefix "clef_ls_fp.txt"
-            let args : string array = Array.zeroCreate 3
-            args.[0] <- "ls"
-            args.[1] <- "-1"
-            args.[2] <- dir
-            let rc = runExec "ls" args "" tmpOut true
-            if rc = 0 then
-                let rSt : int array = Array.zeroCreate 64
-                let buf = readFileBytes tmpOut rSt
-                let _ = c_unlink tmpOut
-                if rSt.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-                    let n = rSt.[(stSlotIdx StateSlot.SrcLen)]
-                    let mutable p = 0
-                    while p < n && cntRef.[0] < outProjs.Length do
-                        let ls = p
-                        while p < n && buf.[p] <> 10 do p <- p + 1
-                        let le = if p > ls && buf.[p - 1] = 13 then p - 1 else p
-                        if p < n then p <- p + 1
-                        let nm = sliceStr buf ls (le - ls)
-                        if strEndsWith nm ".fidproj" then
-                            let full = if preserveDriveCase then hostJoinPathPreserve dir nm else joinNormPath dir nm
-                            let dup =
-                                if dedupNormKey then hostFindNormKeyIdx outProjs cntRef.[0] (hostNormKey full) >= 0
-                                else false
-                            let index = cntRef.[0]
-                            if not dup && index >= 0 && index < outProjs.Length then
-                                outProjs.[index] <- full
-                                cntRef.[0] <- index + 1
-            else
-                let _ = c_unlink tmpOut
-                ()
+            dirStack.[0] <- if preserveCase then hostNormalizePathPreserve rootDir else rootDir
+            let mutable sp = 1
+            while sp > 0 && sp <= dirStack.Length && sp <= depthStack.Length && cntRef.[0] < outProjs.Length do
+                let curDir = dirStack.[sp - 1]
+                let curDepth = depthStack.[sp - 1]
+                sp <- sp - 1
+                let visit (name: string) (isDir: bool) : unit =
+                    if name.Length > 0 && name <> "." && name <> ".." then
+                        if isDir then
+                            if curDepth < maxDepth && not (hostShouldSkipScanDir name lspExcludes skipSamples skipBuild) then
+                                if sp = dirStack.Length && sp <= depthStack.Length && sp > 0 then
+                                    let dirs : string array = Array.zeroCreate (sp * 2)
+                                    let depths : int array = Array.zeroCreate (sp * 2)
+                                    Array.blit dirStack 0 dirs 0 sp
+                                    Array.blit depthStack 0 depths 0 sp
+                                    dirStack <- dirs
+                                    depthStack <- depths
+                                if sp >= 0 && sp < dirStack.Length && sp < depthStack.Length then
+                                    dirStack.[sp] <- if preserveCase then hostJoinPathPreserve curDir name else joinNormPath curDir name
+                                    depthStack.[sp] <- curDepth + 1
+                                    sp <- sp + 1
+                        elif strEndsWith name ".fidproj" && (not onlyTests || hostStrContainsInsensitive name "test") then
+                            let full = if preserveCase then hostJoinPathPreserve curDir name else joinNormPath curDir name
+                            let dst = cntRef.[0]
+                            if dst >= 0 && dst < outProjs.Length then
+                                let dup =
+                                    if dedupNormKey && win then hostFindNormKeyIdx outProjs dst (hostNormKey full) >= 0
+                                    else findPathIdx outProjs dst full >= 0
+                                if not dup then
+                                    outProjs.[dst] <- full
+                                    cntRef.[0] <- dst + 1
+                if win then
+                    let winDir = if preserveCase then hostToWinPath curDir else hostToWinSep curDir
+                    let pat = if strEndsWith winDir "\\" then String.concat2 winDir "*" else String.concat2 winDir "\\*"
+                    let h = w_find_first_file pat fd
+                    if h >= 0 then
+                        let mutable more = true
+                        while more && cntRef.[0] < outProjs.Length do
+                            let attrs = winReadU32LE fd 0
+                            if (attrs &&& 1040) <> 1040 then visit (winReadCStr fd 44 260) ((attrs &&& 16) <> 0)
+                            more <- w_find_next_file h fd <> 0
+                        let _ = w_find_close h
+                        ()
+                else
+                    let names = hostListLinuxDirectory curDir
+                    let mutable start = 0
+                    let mutable i = 0
+                    while i < names.Length && cntRef.[0] < outProjs.Length do
+                        invariant (0 <= i && i <= names.Length)
+                        decreases (names.Length - i)
+                        if names.[i] = 0 then
+                            if start >= 0 && start < i then
+                                let directory = names.[i - 1] = 47
+                                let len = if directory then i - start - 1 else i - start
+                                if len > 0 then visit (sliceStr names start len) directory
+                            start <- i + 1
+                        i <- i + 1
         let added = cntRef.[0] - before
         if sortNew && added > 1 && before >= 0 && before + added <= outProjs.Length then
             hostSortStringRange outProjs before added
         added
+
+    let hostListDirFidprojsShallowCore (dir: string) (outProjs: string array) (cntRef: int array) (dedupNormKey: bool) (preserveDriveCase: bool) (sortNew: bool) : int =
+        require (cntRef.Length >= 1)
+        hostScanDirForFidprojsCore dir 0 false false false false dedupNormKey preserveDriveCase sortNew outProjs cntRef
 
     let hostListDirFidprojsShallow (dir: string) (outProjs: string array) : int =
         let cntRef : int array = Array.zeroCreate 1
@@ -489,73 +516,6 @@ module FidprojHost =
             let cnt = hostListDirFidprojsShallow effDir found
             if cnt > 0 then found.[0] else ""
 
-    let hostScanDirForFidprojsCore
-        (rootDir: string) (maxDepth: int) (onlyTests: bool) (lspExcludes: bool) (skipSamples: bool) (skipBuild: bool)
-        (dedupNormKey: bool) (preserveCase: bool) (sortNew: bool)
-        (outProjs: string array) (cntRef: int array) : int =
-        require (cntRef.Length >= 1)
-        if cntRef.[0] < 0 then cntRef.[0] <- 0
-        let before = cntRef.[0]
-        if isWindowsHost () && rootDir.Length > 0 then
-            let stackCap = 2048
-            let mutable dirStack : string array = Array.zeroCreate stackCap
-            let mutable depthStack : int array = Array.zeroCreate stackCap
-            let fd : int array = Array.zeroCreate 320
-            dirStack.[0] <- if preserveCase then hostNormalizePathPreserve rootDir else rootDir
-            depthStack.[0] <- 0
-            let mutable sp = 1
-            while sp > 0 && sp <= dirStack.Length && sp <= depthStack.Length && cntRef.[0] < outProjs.Length do
-                let curDir = dirStack.[sp - 1]
-                let curDepth = depthStack.[sp - 1]
-                sp <- sp - 1
-                let winDir = if preserveCase then hostToWinPath curDir else hostToWinSep curDir
-                let pat = if strEndsWith winDir "\\" then String.concat2 winDir "*" else String.concat2 winDir "\\*"
-                let h = w_find_first_file pat fd
-                if h >= 0 then
-                    let mutable more = true
-                    while more do
-                        let attrs = winReadU32LE fd 0
-                        let name = winReadCStr fd 44 260
-                        if name.Length > 0 && name <> "." && name <> ".." then
-                            let full = if preserveCase then hostJoinPathPreserve curDir name else joinNormPath curDir name
-                            if (attrs &&& 16) <> 0 then
-                                if curDepth < maxDepth && not (hostShouldSkipScanDir name lspExcludes skipSamples skipBuild) then
-                                    if sp = dirStack.Length then
-                                        let dirs : string array = Array.zeroCreate (sp * 2)
-                                        let depths : int array = Array.zeroCreate (sp * 2)
-                                        Array.blit dirStack 0 dirs 0 sp
-                                        Array.blit depthStack 0 depths 0 sp
-                                        dirStack <- dirs
-                                        depthStack <- depths
-                                    if sp >= 0 && sp < dirStack.Length && sp < depthStack.Length then
-                                        dirStack.[sp] <- full
-                                        depthStack.[sp] <- curDepth + 1
-                                        sp <- sp + 1
-                            elif strEndsWith name ".fidproj" && (not onlyTests || hostStrContainsInsensitive name "test") && cntRef.[0] < outProjs.Length then
-                                let dup =
-                                    if dedupNormKey then hostFindNormKeyIdx outProjs cntRef.[0] (hostNormKey full) >= 0
-                                    else findPathIdx outProjs cntRef.[0] full >= 0
-                                let dst = cntRef.[0]
-                                if not dup && dst >= 0 && dst < outProjs.Length then
-                                    outProjs.[dst] <- full
-                                    cntRef.[0] <- cntRef.[0] + 1
-                        more <- w_find_next_file h fd <> 0
-                    let _ = w_find_close h
-                    ()
-        elif onlyTests then
-            let shallow : string array = Array.zeroCreate 64
-            let sc = hostListDirFidprojsShallow rootDir shallow
-            let mutable i = 0
-            while i >= 0 && i < shallow.Length && i < sc && cntRef.[0] < outProjs.Length do
-                let dst = cntRef.[0]
-                if dst >= 0 && dst < outProjs.Length && hostStrContainsInsensitive (basenameOfPath shallow.[i]) "test" then
-                    outProjs.[dst] <- shallow.[i]
-                    cntRef.[0] <- cntRef.[0] + 1
-                i <- i + 1
-        let added = cntRef.[0] - before
-        if sortNew && added > 1 && before >= 0 && before + added <= outProjs.Length then
-            hostSortStringRange outProjs before added
-        added
 
     let hostScanDirForFidprojs (rootDir: string) (skipSamples: bool) (outProjs: string array) (cntRef: int array) : unit =
         require (cntRef.Length >= 1)
@@ -593,17 +553,10 @@ module FidprojHost =
     let hostResolveDirDep (projDir: string) (relPath: string) (preserveCase: bool) (onlyFidproj: bool) : string =
         let full = if preserveCase then hostJoinPathPreserve projDir relPath else joinNormPath projDir relPath
         if strEndsWith full ".fidproj" then full
-        elif preserveCase then
-            if isWindowsHost () then
-                let tmp : string array = Array.zeroCreate 8
-                let c : int array = Array.zeroCreate 1
-                let _ = hostFindDirFidprojsShallow full tmp c
-                if c.[0] > 0 then tmp.[0] else ""
-            else ""
         else
             let resolved = hostFindFidprojInDir full
             if resolved.Length > 0 then resolved
-            elif onlyFidproj then ""
+            elif onlyFidproj && not preserveCase then ""
             else full
 
     /// Parse already-read `.fidproj` bytes into metadata, `[platform].word_size`, `[dependencies]`, and `[build].sources`.
@@ -918,7 +871,7 @@ module FidprojHost =
                         let dk = dag.DepKinds.[di]
                         if dk = HOST_DEP_PATH then
                             let depFull = dag.DepVal1.[di]
-                            if depFull.Length > 0 then
+                            if depFull.Length > 0 && (not onlyFidprojDeps || strEndsWith depFull ".fidproj") then
                                 hostDagPush depFull visPaths visState meta st strictMode preserveCase onlyFidprojDeps onlyClefFs dag
                         elif allowExtended then
                             dag.Counts.[5] <- di
@@ -995,7 +948,7 @@ module FidprojHost =
 
     /// Compiler-internal runtime extern trust level per source path:
     ///   1 = `Clef.Arena/VmSoaArena.clef` (VM SoA reservation hooks only)
-    ///   2 = `Composer.Hosting/HostPlatform.clef` (LLVM-C emit hook only)
+    ///   2 = `Composer.Hosting/HostPlatform.clef` (LLVM-C emission and private host imports)
     ///   0 = untrusted (all user/library/benchmark code)
     /// @spec-rule: rule.runtime.internal-carrier-confinement@0231
     let hostRuntimeTrustLevel (rawPath: string) : int =
