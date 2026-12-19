@@ -331,8 +331,8 @@ module R2G12
 
 prove nonNegZero<'T when 'T : (int | bool)> (x: 'T) =
     match 'T with
-    | int -> (x * x) >= 0
-    | bool -> true
+    | int -> ensure ((x * x) >= 0)
+    | bool -> ensure true
 
 let checkedNorm<'T when 'T : (int | string)> (x: 'T) : int =
     ensure (fun r -> r >= 0)

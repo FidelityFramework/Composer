@@ -259,7 +259,7 @@ let bad (b: Box<bool>) : int = 0
     # RT12: Positive carried `with law-list` discharges cleanly in Tier 2!
     RT-PosNative "RT12_PositiveCarriedLawDischarged" @'
 module RT12
-prove reflId<'T> (x: 'T) = x = x
+prove reflId<'T> (x: 'T) = ensure (x = x)
 let ok<'T when 'T : (int | bool) with reflId> (x: 'T) : int =
     match 'T with
     | int -> x + 1
@@ -1055,7 +1055,7 @@ let main (_: string array) : int =
     0
 '@ "8"
 
-    # RT54a (Audit R4 P0-1 Exploit A): Branch-local shadowed `let mutable x = 1; while ...` inside `if` MUST fail closed (CCS8483)!
+    # RT54a (Audit R4 P0-1 Exploit A): Branch-local shadowed `let mutable x = 1; while ...` inside `if` refutes the postcondition (CCS8482)!
     RT-NegDiag "RT54a_IfBranchShadowedMutableRejected" @'
 module RT54a
 
@@ -1070,9 +1070,9 @@ let bad (c: bool) : int =
         let mutable x = 1
         x <- 1
     x
-'@ "CCS8483"
+'@ "CCS8482"
 
-    # RT54b (Audit R4 P0-1 Exploit B): Branch-local shadowed relational partner `let n = 0; x <- n` inside `if` MUST fail closed (CCS8483)!
+    # RT54b (Audit R4 P0-1 Exploit B): Branch-local shadowed relational partner `let n = 0; x <- n` inside `if` refutes the postcondition (CCS8482)!
     RT-NegDiag "RT54b_IfBranchShadowedPartnerRejected" @'
 module RT54b
 
@@ -1087,7 +1087,7 @@ let badRel (c: bool) (n: int) : int =
         let n = 0
         x <- n
     x
-'@ "CCS8483"
+'@ "CCS8482"
 
     # RT55 (Audit R4 P0-2 & P1-1): Guarded `match 'T with` with 4-typar generic record across altWs + 4-arg type mismatch formatting!
     RT-PosNative "RT55_AltWsFourTyparRecordNoSlotReuse" @'
@@ -1352,7 +1352,51 @@ let main (_: string array) : int =
     0
 '@ "43"
 
-    # RT66a (Audit R6 P0-4): Constructed pattern `Option<'A>` inside CE resolves `'A` via `SYM_TSUB` (`useTsub = true`)!
+    # Tuple arity, measure identity, unit lemmas and inferred comparisons.
+    RT-NegDiag "RT_TuplePayloadArity" @'
+module TuplePayloadArity
+type D = | Pair of (int * int) | Empty
+let test (d: D) : int =
+    match d with
+    | Pair (a, b, c) -> 1
+    | Empty -> 0
+'@ "CCS0001"
+
+    RT-NegDiag "RT_IncomparableDistinctMeasures" @'
+module DistinctMeasures
+measure m
+measure s
+let f<'A, 'B when 'A : (int | string) and 'B : (int | bool)> (a: 'A) (b: 'B) : int =
+    match 'A, 'B with
+    | int, _ ->
+        let v = 1<m>
+        11
+    | _, int ->
+        let v = 1<s>
+        11
+    | string, bool -> 22
+'@ "CCS8509"
+
+    RT-NegDiag "RT_BoolLemmaBody" @'
+module BoolLemmaBody
+prove reflId<'T> (x: 'T) = x = x
+'@ "CCS0001"
+
+    RT-PosNative "RT_GenericComparisonsAndRecordEquality" @'
+module GenericComparisons
+type Point = { X: int; Y: int }
+let same<'U> (x: 'U) (y: 'U) : bool = x = y
+let before<'U> (x: 'U) (y: 'U) : bool = x < y
+let equal (a: Point) (b: Point) : bool = a = b
+[<EntryPoint>]
+let main (_: string array) : int =
+    let a = { X = 1; Y = 2 }
+    let b = { X = 1; Y = 3 }
+    let c = { X = 1; Y = 2 }
+    if before 1 2 && same 4 4 && equal a c && not (equal a b) then Console.writeln "ok"
+    0
+'@ "ok"
+
     RT-PosNative "RT66a_CeConstructedPatUsesTsub" @'
 module RT66a
 
@@ -1864,7 +1908,7 @@ module RT84
 
 prove intLaw<'T> (x: int) =
     ensure (x = x)
-    true
+    ()
 
 type IntOnly<'T when 'T : (int) with intLaw> = 'T
 
@@ -2227,7 +2271,7 @@ module RT95d
 
 prove goodLaw<'T> (x: int) =
     ensure (x + 0 = x)
-    true
+    ()
 
 type GoodAb<'T when 'T : (int | string) with goodLaw> = 'T
 
@@ -2332,12 +2376,13 @@ let bad<'T, 'U when 'T : (Option<'U> | int)> (x: 'T) (u: 'U) : int =
     | int -> x
 '@ "CCS0001"
 
-    # RT99b (Audit R10 P1-2): Ordering `u < v` on unconstrained opaque witness `'U` rejected -> CCS0001!
-    RT-NegDiag "RT99b_OpaqueWitnessOrderingRejected" @'
+    # Ordering is inferred and checked at instantiation (set 0113).
+    RT-NegDiag "RT99b_FunctionWitnessOrderingRejected" @'
 module RT99b
 
 let bad<'U> (u: 'U) (v: 'U) : bool = u < v
-'@ "CCS0001"
+let test (f: int -> int) : bool = bad f f
+'@ "CLEF4008"
 
     # RT100a (Audit R10 P1-3): CE overload scoring with nested swapped-name parameterized abbrev + owner closed-set constraint picks exact overload!
     RT-PosNative "RT100a_CeNestedAbbrevWithOwnerClosedSetConstraintOk" @'
@@ -2865,20 +2910,19 @@ module RT117a
 let bad (x: float) (y: float) : float = x % y
 '@ "CCS0001"
 
-    # RT117b (Audit R12 P0-4b): Runtime equality `=` on opaque unconstrained typar `'U` rejected with `CCS0001`!
-    RT-NegDiag "RT117b_RuntimeOpaqueTyparEqRejected" @'
+    RT-NegDiag "RT117b_FunctionWitnessEqRejected" @'
 module RT117b
 
 let bad<'U> (x: 'U) (y: 'U) : bool = x = y
-'@ "CCS0001"
+let test (f: int -> int) : bool = bad f f
+'@ "CLEF4008"
 
-    # RT117c (Audit R12 P0-4c): Runtime equality `=` on record type rejected with `CCS0001`!
-    RT-NegDiag "RT117c_RuntimeRecordEqRejected" @'
+    RT-NegDiag "RT117c_RecordWithFunctionEqRejected" @'
 module RT117c
 
-type Point = { X: int; Y: int }
+type Point = { X: int -> int; Y: int }
 let bad (a: Point) (b: Point) : bool = a = b
-'@ "CCS0001"
+'@ "CLEF4008"
 
     # RT118a (Audit R12 P0-5a): Signature constrained abbreviation hijacking (`OnlyInt` widened/narrowed by module) rejected -> `CCS8460`!
     RT-NegDiag "RT118a_SigAbbrevConstraintMismatchRejected" @'
@@ -5786,7 +5830,7 @@ let bad () : int =
     M.reveal b.s
 '@ "CCS8461"
 
-    RT-PosNative "RT205d_RecursiveDuNoOpaqueStillAllowedWithArrayZeroCreate" @'
+    RT-NegDiag "RT205d_RecursiveDuZeroCreationRejected" @'
 module RT205d
 type Tree =
     | Leaf of int
@@ -5794,6 +5838,18 @@ type Tree =
 [<EntryPoint>]
 let main (_: string array) : int =
     let arr : Tree array = Array.zeroCreate 2
+    Console.writeln (Format.int arr.Length)
+    0
+'@ "CCS8530"
+
+    RT-PosNative "RT205e_RecursiveDuExplicitInit" @'
+module RT205e
+type Tree =
+    | Leaf of int
+    | Branch of Tree * Tree
+[<EntryPoint>]
+let main (_: string array) : int =
+    let arr : Tree array = Array.create 2 (Leaf 0)
     Console.writeln (Format.int arr.Length)
     0
 '@ "2"

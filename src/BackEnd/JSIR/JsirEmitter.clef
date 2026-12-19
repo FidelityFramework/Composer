@@ -476,6 +476,25 @@ let emitJsirVarDeclInit (kind: string) (name: string) (valId: int) (st: int arra
     emitStr out st ") : (!jsir.any) -> ()\n"
     emitStr out st "  }) : () -> ()\n"
 
+/// Distinguish overloads in one builder's export namespace. Dispatch has
+/// already selected a function slot, which both declarations and calls use.
+/// @spec-rule: rule.ce.type-directed-dispatch@0164, rule.saturation.projection@0239
+let jsirOverloadedOp (fi: int) (owner: int) (src: int array) (sym: SymStore) : bool =
+    let ops = sym.Ext.CeOp
+    let fns = sym.Core.Fn
+    let count = sym.Raw.[symSlot SymRegion.CeOpCnt]
+    let mutable i = 0
+    let mutable clash = false
+    while i < count && i < ops.FnId.Length && not clash do
+        invariant (i >= 0)
+        decreases (count - i)
+        let other = ops.FnId.[i]
+        if ops.OwnerModId.[i] = owner && other <> fi && other >= 0 && other < fns.Flags.Length &&
+           not (hasFnFlag fns.Flags.[other] FnFlag.GenericTmpl) then
+            clash <- bytesEq src fns.NameOff.[fi] fns.NameLen.[fi] src fns.NameOff.[other] fns.NameLen.[other]
+        i <- i + 1
+    clash
+
 /// @spec-rule: rule.entry-point.jsir-module-export@0206
 let emitJsirFnNameRaw (fi: int) (src: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let _sFn = sym.Core.Fn
@@ -491,6 +510,9 @@ let emitJsirFnNameRaw (fi: int) (src: int array) (sym: SymStore) (st: int array)
         emitSlice out st src _sMod.NameOff.[mo] _sMod.NameLen.[mo]
         emitStr out st "__"
         emitJsirSafeIdentBytes src _sFn.NameOff.[fo] _sFn.NameLen.[fo] st out
+        if jsirOverloadedOp fi mo src sym then
+            emitStr out st "$op$"
+            emitInt out st fi
     else
         emitJsirSafeIdentBytes src _sFn.NameOff.[fo] _sFn.NameLen.[fo] st out
     if _sFn.Aux.[fo] >= 0 && (_sFn.Aux.[fo] &&& (int FnAuxFlag.MonoTag)) <> 0 then
