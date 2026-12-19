@@ -2583,6 +2583,12 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
                 let a1 = emitJsirExpr ex.[argStart + 1] src tok ast ex sym strBuf st out
                 emitJsirBin ">" a0 a1 st out
+            // @spec-rule: rule.bits.select.value@0140
+            | CallKind.BitsSelect ->
+                let cond = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                let yes = emitJsirExpr ex.[argStart + 1] src tok ast ex sym strBuf st out
+                let no = emitJsirExpr ex.[argStart + 2] src tok ast ex sym strBuf st out
+                emitJsirCall3 "__clef_bits_select" cond yes no st out
             | CallKind.BitsCtz ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
                 emitJsirCall1 "__clef_bits_ctz" a0 st out
@@ -4573,44 +4579,53 @@ let emitJsirStdlibShims (st: int array) (out: int array) : unit =
     emitJsirReturn all32 st out
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
-    // export function __clef_bits_ctz(x) { const v = x >>> 0; if (v === 0) return 64; return 31 - Math.clz32(v & -v); }
-    emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
-    emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_bits_ctz\">}> ({\n"
-    let ctzp0 = emitJsirIdentRef "x" st out
-    emitStr out st "  \"jsir.exprs_region_end\"("
-    emitSsa out st ctzp0
-    emitStr out st ") : (!jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
-    let ctzU = emitJsirBin ">>>" (emitJsirIdent "x" st out) (emitJsirNumLit 0 st out) st out
-    let ctzIsZ = emitJsirBin "===" ctzU (emitJsirNumLit 0 st out) st out
-    emitStr out st "  \"jshir.if_statement\"("
-    emitSsa out st ctzIsZ
-    emitStr out st ") ({\n"
-    emitJsirReturn (emitJsirNumLit 64 st out) st out
-    emitStr out st "  }, {\n  }) : (!jsir.any) -> ()\n"
-    let ctzU2 = emitJsirBin ">>>" (emitJsirIdent "x" st out) (emitJsirNumLit 0 st out) st out
-    let ctzNeg = emitJsirUnary "-" ctzU2 st out
-    let ctzIso = emitJsirBin "&" ctzU2 ctzNeg st out
-    let ctzClz = emitJsirMember (emitJsirIdent "Math" st out) "clz32" st out
-    let ctzArgs : int array = Array.zeroCreate 1
-    ctzArgs.[0] <- ctzIso
-    let ctzLead = emitJsirCallIds ctzClz ctzArgs 1 st out
-    let ctzRes = emitJsirBin "-" (emitJsirNumLit 31 st out) ctzLead st out
-    emitJsirReturn ctzRes st out
+    // Evaluate each operand once at the call. BigInt keeps the mask full-width.
+    emitStr out st "  \"jsir.export_named_declaration\"() ({\n  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_bits_select\">}> ({\n"
+    let sp : int array = Array.zeroCreate 3
+    sp.[0] <- emitJsirIdentRef "c" st out
+    sp.[1] <- emitJsirIdentRef "a" st out
+    sp.[2] <- emitJsirIdentRef "b" st out
+    emitJsirExprsEnd sp 3 st out
+    emitStr out st "  }, {\n  \"jshir.block_statement\"() ({\n"
+    let mask = emitJsirUnary "-" (emitJsirCall1 "BigInt" (emitJsirIdent "c" st out) st out) st out
+    emitJsirVarDeclInit "const" "mask" mask st out
+    let yes = emitJsirBin "&" (emitJsirCall1 "BigInt" (emitJsirIdent "a" st out) st out) (emitJsirIdent "mask" st out) st out
+    let no = emitJsirBin "&" (emitJsirCall1 "BigInt" (emitJsirIdent "b" st out) st out) (emitJsirUnary "~" (emitJsirIdent "mask" st out) st out) st out
+    emitJsirReturn (emitJsirCall1 "__clef_i64_norm" (emitJsirBin "|" yes no st out) st out) st out
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
-    // export function __clef_bits_popcount(x) { let v = x >>> 0; v = v - ((v >>> 1) & 1431655765); v = (v & 858993459) + ((v >>> 2) & 858993459); return (((v + (v >>> 4)) & 252645135) * 16843009) >>> 24; }
-    emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
-    emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_bits_popcount\">}> ({\n"
-    let popp0 = emitJsirIdentRef "x" st out
-    emitStr out st "  \"jsir.exprs_region_end\"("
-    emitSsa out st popp0
-    emitStr out st ") : (!jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
-    let pv0 = emitJsirBin ">>>" (emitJsirIdent "x" st out) (emitJsirNumLit 0 st out) st out
-    let pv1 = emitJsirBin "-" pv0 (emitJsirBin "&" (emitJsirBin ">>>" pv0 (emitJsirNumLit 1 st out) st out) (emitJsirNumLit 1431655765 st out) st out) st out
-    let pv2 = emitJsirBin "+" (emitJsirBin "&" pv1 (emitJsirNumLit 858993459 st out) st out) (emitJsirBin "&" (emitJsirBin ">>>" pv1 (emitJsirNumLit 2 st out) st out) (emitJsirNumLit 858993459 st out) st out) st out
-    let pv3 = emitJsirBin "&" (emitJsirBin "+" pv2 (emitJsirBin ">>>" pv2 (emitJsirNumLit 4 st out) st out) st out) (emitJsirNumLit 252645135 st out) st out
-    let pvRes = emitJsirBin ">>>" (emitJsirBin "*" pv3 (emitJsirNumLit 16843009 st out) st out) (emitJsirNumLit 24 st out) st out
-    emitJsirReturn pvRes st out
+    // Count the bits below the first set bit using full-width arithmetic.
+    // @spec-rule: rule.bits.ctz.value@0140
+    emitStr out st "  \"jsir.export_named_declaration\"() ({\n  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_bits_ctz\">}> ({\n"
+    let bitParams : int array = Array.zeroCreate 1
+    bitParams.[0] <- emitJsirIdentRef "x" st out
+    emitJsirExprsEnd bitParams 1 st out
+    emitStr out st "  }, {\n  \"jshir.block_statement\"() ({\n"
+    emitJsirVarDeclInit "const" "v" (emitJsirCall1 "BigInt" (emitJsirIdent "x" st out) st out) st out
+    let lowBit = emitJsirBin "&" (emitJsirIdent "v" st out) (emitJsirUnary "-" (emitJsirIdent "v" st out) st out) st out
+    let below = emitJsirBin "-" lowBit (emitJsirBigIntLit 1 st out) st out
+    emitJsirReturn (emitJsirCall1 "__clef_bits_popcount" below st out) st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
+
+    // Sum bit pairs, nibbles and bytes, then extract the low word's top byte.
+    // @spec-rule: rule.bits.popcount.value@0140
+    emitStr out st "  \"jsir.export_named_declaration\"() ({\n  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_bits_popcount\">}> ({\n"
+    bitParams.[0] <- emitJsirIdentRef "x" st out
+    emitJsirExprsEnd bitParams 1 st out
+    emitStr out st "  }, {\n  \"jshir.block_statement\"() ({\n"
+    emitJsirVarDeclInit "const" "v" (emitJsirCall1 "BigInt" (emitJsirIdent "x" st out) st out) st out
+    let odd = emitJsirBin ">>" (emitJsirIdent "v" st out) (emitJsirBigIntLit 1 st out) st out
+    let pairs = emitJsirBin "-" (emitJsirIdent "v" st out) (emitJsirBin "&" odd (emitJsirBigIntLit 0x5555555555555555 st out) st out) st out
+    emitJsirVarDeclInit "const" "pairs" pairs st out
+    let lowPairs = emitJsirBin "&" (emitJsirIdent "pairs" st out) (emitJsirBigIntLit 0x3333333333333333 st out) st out
+    let upper = emitJsirBin ">>" (emitJsirIdent "pairs" st out) (emitJsirBigIntLit 2 st out) st out
+    let highPairs = emitJsirBin "&" upper (emitJsirBigIntLit 0x3333333333333333 st out) st out
+    emitJsirVarDeclInit "const" "n" (emitJsirBin "+" lowPairs highPairs st out) st out
+    let top = emitJsirBin ">>" (emitJsirIdent "n" st out) (emitJsirBigIntLit 4 st out) st out
+    let octets = emitJsirBin "&" (emitJsirBin "+" (emitJsirIdent "n" st out) top st out) (emitJsirBigIntLit 0x0F0F0F0F0F0F0F0F st out) st out
+    let summed = emitJsirBin "*" octets (emitJsirBigIntLit 0x0101010101010101 st out) st out
+    let high = emitJsirBin ">>" summed (emitJsirBigIntLit 56 st out) st out
+    emitJsirReturn (emitJsirCall1 "Number" (emitJsirBin "&" high (emitJsirBigIntLit 255 st out) st out) st out) st out
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
     // export function __clef_str_to_bytes(s) { return Array.from(new TextEncoder().encode(s)); }

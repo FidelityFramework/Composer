@@ -1,12 +1,12 @@
-﻿# Phase 2B-2 (M4) Red-to-Green Acceptance Test Suite
+# Phase 2B-2 (M4) Red-to-Green Acceptance Test Suite
 # Covers:
 #   Group 1: Higher-Order Refined Function Types (P2B2_01 .. P2B2_05)
 #   Group 2: Collection Quantifier Propagation — Array.init/filter/map, List.filter/map (P2B2_06 .. P2B2_10)
 #   Group 3: PhgTheoremStore Caching, E-Graph Record/Select-Store/AC, Mutual `prove rec ... and ...` (P2B2_11 .. P2B2_19)
 #   Group 4: Broader T4 Trace.* (closures, nested alignLoops) & Distribution.* (n-way compose, vector, Gaussian/Renyi) (P2B2_20 .. P2B2_26)
+param([string]$ClefExe = (Join-Path $env:LOCALAPPDATA 'Clef\bin\clef.exe'))
 $ErrorActionPreference = 'Stop'
 
-$clefExe = Join-Path $env:LOCALAPPDATA 'Clef\bin\clef.exe'
 if (-not (Test-Path $clefExe)) { throw "clef.exe not found at $clefExe" }
 
 $tmpDir = Join-Path $env:TEMP ("clef_p2b2_r2g_" + [guid]::NewGuid().ToString('N'))
@@ -282,10 +282,19 @@ let selectStoreCong (a: int array) (i: int) (j: int) (k: int) (v: int) : int =
     a.[j]
 '@
 
-    Test-Pass "P2B2_14_egraph_ac_matching" @'
+    Test-Reject "P2B2_14_unconstrained_callback_is_not_pure" @'
 module P2b214
 
 let acCong (f: int -> int) (a: int) (b: int) (c: int) : int =
+    prove (f ((a + b) + c) = f (c + (b + a)))
+    0
+'@ "CCS8480"
+
+    Test-Pass "P2B2_14_egraph_ac_matching" @'
+module P2b214Pure
+
+let f (x: int) = x ^^^ 19
+let acCong (a: int) (b: int) (c: int) : int =
     prove (f ((a + b) + c) = f (c + (b + a)))
     prove (f ((a &&& b) &&& c) = f (c &&& (a &&& b)))
     0
@@ -500,6 +509,48 @@ prove bad_renyi (x: int) (y: int) =
     // alpha = 4, sigma = 2, eps = 1 -> 4*100 = 400 > 2*1*4 = 8 -> MUST refute CCS8482!
     Distribution.ensureRenyiDivergenceAtMost 4 1 (Distribution.of (gaussMech x 2), Distribution.of (gaussMech y 2))
 '@ "CCS8482"
+
+    # Exercise each operand once in source order and preserve the high bits.
+    $source = Join-Path $tmpDir 'bits.clef'
+    [System.IO.File]::WriteAllText($source, @'
+module BitChecks
+let mark (n: int) : int =
+    Console.write (Format.int n)
+    n
+let arg (c: bool) : bool =
+    Console.write "C"
+    c
+let choose (c: bool) : int =
+    Bits.select (arg c) (mark 2) (mark 3)
+[<EntryPoint>]
+let main (_args: string array) : int =
+    Console.write (Format.int (choose true))
+    Console.write (Format.int (choose false))
+    Console.write ","
+    Console.write (Format.int (Bits.select false 0 4294967296))
+    Console.write ","
+    Console.write (Format.int (Bits.ctz 4294967296))
+    Console.write ","
+    Console.write (Format.int (Bits.popcount 4294967297))
+    Console.write ","
+    Console.write (Format.int (Bits.ctz (-8)))
+    Console.write ","
+    Console.write (Format.int (Bits.popcount 9223372036854775807))
+    Console.write ","
+    Console.write (Format.int (Bits.ctz (-4611686018427387904)))
+    0
+'@)
+    foreach ($target in 'cpu', 'jsir') {
+        $output = Join-Path $tmpDir $(if ($target -eq 'cpu') { 'bits.exe' } else { 'bits.mjs' })
+        $compile = & $ClefExe compile $source --target $target --no-cache -o $output 2>&1 | Out-String
+        if ($LASTEXITCODE -ne 0) { throw "Bits $target compile failed $compile" }
+        $actual = if ($target -eq 'cpu') { & $output } else { node $output }
+        if ($LASTEXITCODE -ne 0 -or ($actual -join "`n") -cne 'C232C233,4294967296,32,2,3,63,62') {
+            throw "Bits $target unexpected result $actual"
+        }
+        $pass++
+        Write-Host "[PASS] P2B2_bits_$target"
+    }
 
     Write-Host "`nPhase 2B-2 R2G Summary: $pass/$($pass + $fail) passed, $fail failed." -ForegroundColor $(if ($fail -eq 0) { 'Green' } else { 'Red' })
     if ($fail -gt 0) {

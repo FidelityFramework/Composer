@@ -89,7 +89,7 @@ function Test-Reject([string]$Name, [string]$Code, [string]$DiagRegex, [int]$Exp
         return
     }
     $sat = Parse-Sat $combined
-    if ($RequireZeroSat -and (-not $sat.Found -or $sat.Count -ne 0)) {
+    if ($RequireZeroSat -and (-not $sat.Found -or $sat.Count -ne 0 -or $sat.Mask -ne 0)) {
         $script:fail++
         $failures.Add("$Name :: expected sat=0, got found=$($sat.Found) cnt=$($sat.Count) mask=$($sat.Mask)")
         Write-Host "[FAIL] $Name (unexpected sat)" -ForegroundColor Red
@@ -127,7 +127,8 @@ for ($i = 0; $i -lt 128; $i++) { [void]$sb1b.AppendLine("    let b$i = { n = $i 
 [void]$sb1b.AppendLine("    b127.n")
 Test-Reject "RT3B_01b_exact_128_flds_last_field_dropped" $sb1b.ToString() "CCS8483" 0 $true
 
-# 2. 129 fields (1 past FE_FLD_MAX): overflow drops scalar k + SAT_AUX (256)
+# @spec-test: rule.saturation.unbounded@0239, rule.saturation.incomplete@0239
+# Field growth keeps independent facts and drops invalidated fields.
 $sb2 = [System.Text.StringBuilder]::new()
 [void]$sb2.AppendLine("module RT3B02")
 [void]$sb2.AppendLine("type Box = { mutable n: int }")
@@ -137,7 +138,8 @@ for ($i = 0; $i -lt 129; $i++) { [void]$sb2.AppendLine("    let b$i = { n = $i }
 [void]$sb2.AppendLine("    cb ()")
 [void]$sb2.AppendLine("    prove (k = 7)")
 [void]$sb2.AppendLine("    k")
-Test-Reject "RT3B_02_129_flds_overflow_drops_all" $sb2.ToString() "CCS8483" 256
+Test-Pass "RT3B_02_fields_growth" $sb2.ToString() 0 $true
+Test-Reject "RT3B_02_fields_negative" $sb2.ToString().Replace('k = 7)', 'k = 8)') "CCS848[23]" 0 $true
 
 # 3. Exact 192 muts: scalar k survives with sat=0, m191 dropped
 $sb3a = [System.Text.StringBuilder]::new()
@@ -159,7 +161,7 @@ for ($i = 0; $i -lt 192; $i++) { [void]$sb3b.AppendLine("    let mutable m$i = $
 [void]$sb3b.AppendLine("    m191")
 Test-Reject "RT3B_03b_exact_192_muts_last_mut_dropped" $sb3b.ToString() "CCS8483" 0 $true
 
-# 4. 193 muts (1 past FE_MUT_MAX): overflow drops scalar k + SAT_AUX (256)
+# Mutable storage growth preserves the independent scalar.
 $sb4 = [System.Text.StringBuilder]::new()
 [void]$sb4.AppendLine("module RT3B04")
 [void]$sb4.AppendLine("let f (cb: unit -> unit) : int =")
@@ -168,7 +170,8 @@ for ($i = 0; $i -lt 193; $i++) { [void]$sb4.AppendLine("    let mutable m$i = $i
 [void]$sb4.AppendLine("    cb ()")
 [void]$sb4.AppendLine("    prove (k = 42)")
 [void]$sb4.AppendLine("    k")
-Test-Reject "RT3B_04_193_muts_overflow_drops_all" $sb4.ToString() "CCS8483" 256
+Test-Pass "RT3B_04_mutables_growth" $sb4.ToString() 0 $true
+Test-Reject "RT3B_04_mutables_negative" $sb4.ToString().Replace('k = 42)', 'k = 43)') "CCS848[23]" 0 $true
 
 # 5. SIMD tail-lane check (127 fields = 31*4 + 3 tail lanes): direct write b126.n <- 99 drops b126.n while k survives
 $sb5 = [System.Text.StringBuilder]::new()
@@ -182,16 +185,7 @@ for ($i = 0; $i -lt 127; $i++) { [void]$sb5.AppendLine("    let b$i = { n = $i }
 [void]$sb5.AppendLine("    k")
 Test-Reject "RT3B_05_simd_tail_lane_127_flds_havoc" $sb5.ToString() "CCS8483" 0 $true
 
-# 6. Branch saturation survives ccPoolRestore (monotonic telemetry banking)
-$sb6 = [System.Text.StringBuilder]::new()
-[void]$sb6.AppendLine("module RT3B06")
-[void]$sb6.AppendLine("let f (c: bool) (x: int) : int =")
-[void]$sb6.AppendLine("    if c then")
-for ($i = 1; $i -le 198; $i++) {
-    [void]$sb6.AppendLine("        let _ = if x <> $i then 0 else 1")
-}
-# Better: nested `if` chain or single branch with 198 `&&`? Use a helper with 198 `require (x <> i)`? No, branch sat inside `if`:
-# In `if c then` -> 130 `let b$i = { n = $i }` overflows FE_FLD_MAX inside then-branch, then restores!
+# The branch grows the field store before ccPoolRestore.
 $sb6 = [System.Text.StringBuilder]::new()
 [void]$sb6.AppendLine("module RT3B06")
 [void]$sb6.AppendLine("type Box = { mutable n: int }")
@@ -204,9 +198,10 @@ for ($i = 0; $i -lt 132; $i++) { [void]$sb6.AppendLine("            let b$i = { 
 [void]$sb6.AppendLine("        else 0")
 [void]$sb6.AppendLine("    prove (k = 11)")
 [void]$sb6.AppendLine("    k + r")
-Test-Pass "RT3B_06_branch_sat_survives_ccPoolRestore" $sb6.ToString() 256
+Test-Pass "RT3B_06_branch_restore_growth" $sb6.ToString() 0 $true
+Test-Reject "RT3B_06_branch_restore_negative" $sb6.ToString().Replace('k = 11)', 'k = 12)') "CCS848[23]" 0 $true
 
-# 7. E-graph hard ceiling (> 1024 nodes) fails closed (CCS8483) + SAT_EG (32)
+# The e-graph can exceed 1024 nodes.
 $sb7 = [System.Text.StringBuilder]::new()
 [void]$sb7.AppendLine("module RT3B07")
 [void]$sb7.AppendLine("let f (x: int) : int = x * x + 1")
@@ -215,9 +210,10 @@ for ($i = 1; $i -le 260; $i++) { [void]$sb7.AppendLine("    require (f (c + $i) 
 [void]$sb7.AppendLine("    require (a = b)")
 [void]$sb7.AppendLine("    prove (f a = f b)")
 [void]$sb7.AppendLine("    f a")
-Test-Reject "RT3B_07_egraph_hard_ceiling_fail_closed" $sb7.ToString() "CCS8483" 32
+Test-Pass "RT3B_07_egraph_growth" $sb7.ToString() 0 $true
+Test-Reject "RT3B_07_egraph_negative" $sb7.ToString().Replace('f a = f b', 'f a <> f b') "CCS848[23]" 0 $true
 
-# 8. QF_MAX hard ceiling (> 48 qFacts -> 52) fails closed (CCS8483) + SAT_QF (8)
+# The last quantified fact must survive growth.
 $sb8 = [System.Text.StringBuilder]::new()
 [void]$sb8.AppendLine("module RT3B08")
 [void]$sb8.AppendLine("let f (a0: int array) (a1: int array) (a2: int array) (a3: int array) : int =")
@@ -229,9 +225,10 @@ for ($i = 0; $i -lt 52; $i++) {
 }
 [void]$sb8.AppendLine("    prove (a3.[2] >= 52)")
 [void]$sb8.AppendLine("    a3.[2]")
-Test-Reject "RT3B_08_qf_hard_ceiling_fail_closed" $sb8.ToString() "CCS8483" 8
+Test-Pass "RT3B_08_quantifiers_growth" $sb8.ToString() 0 $true
+Test-Reject "RT3B_08_quantifiers_negative" $sb8.ToString().Replace('a3.[2] >= 52', 'a3.[2] >= 53') "CCS848[23]" 0 $true
 
-# 9. REL_MAX hard ceiling (> 384 rels -> 400) fails closed (CCS8483) + SAT_REL (2)
+# The 400th relation is available.
 $sb9 = [System.Text.StringBuilder]::new()
 [void]$sb9.AppendLine("module RT3B09")
 [void]$sb9.AppendLine("let f (a: int array) (y: int) : int =")
@@ -239,9 +236,10 @@ $sb9 = [System.Text.StringBuilder]::new()
 for ($i = 0; $i -lt 400; $i++) { [void]$sb9.AppendLine("    require (a.[$i] <= y + $i)") }
 [void]$sb9.AppendLine("    prove (a.[399] <= y + 399)")
 [void]$sb9.AppendLine("    a.[399]")
-Test-Reject "RT3B_09_rel_hard_ceiling_fail_closed" $sb9.ToString() "CCS8483" 2
+Test-Pass "RT3B_09_relations_growth" $sb9.ToString() 0 $true
+Test-Reject "RT3B_09_relations_negative" $sb9.ToString().Replace('prove (a.[399] <= y + 399)', 'prove (a.[399] <= y + 398)') "CCS848[23]" 0 $true
 
-# 10. FE_IDX_MAX hard ceiling (> 256 tracked indices -> 262) invalidates disjoint a.[0] + SAT_AUX (256)
+# A disjoint index write preserves the first entry after growth.
 $sb10 = [System.Text.StringBuilder]::new()
 [void]$sb10.AppendLine("module RT3B10")
 [void]$sb10.AppendLine("let f () : int =")
@@ -250,7 +248,8 @@ for ($i = 0; $i -lt 262; $i++) { [void]$sb10.AppendLine("    a.[$i] <- $($i + 1)
 [void]$sb10.AppendLine("    a.[261] <- 999")
 [void]$sb10.AppendLine("    prove (a.[0] = 1)")
 [void]$sb10.AppendLine("    a.[0]")
-Test-Reject "RT3B_10_idx_hard_ceiling_fail_closed" $sb10.ToString() "CCS8483" 256
+Test-Pass "RT3B_10_indices_growth" $sb10.ToString() 0 $true
+Test-Reject "RT3B_10_indices_negative" $sb10.ToString().Replace('a.[0] = 1)', 'a.[0] = 2)') "CCS848[23]" 0 $true
 
 # 11. Stale FE_ARR_EG after mutable reset attack: must NOT survive ccResetEg!
 Test-Reject "RT3B_11_stale_arr_eg_after_mut_reset_attack" @"
@@ -280,7 +279,7 @@ for ($i = 1; $i -le 520; $i++) {
 [void]$sb12.AppendLine("    ensure (x > 0)")
 Test-Reject "RT3B_12_thm_cache_no_poisoning_above_512" $sb12.ToString() "CCS8483" 0 $true
 
-# 13. Theorem cache hard ceiling (> 4096 theorems -> 4110): compiles cleanly AND reports SAT_THM (128)!
+# Theorem page growth past 4096 theorems.
 $sb13 = [System.Text.StringBuilder]::new()
 [void]$sb13.AppendLine("module RT3B13")
 for ($i = 0; $i -lt 4110; $i++) {
@@ -288,9 +287,10 @@ for ($i = 0; $i -lt 4110; $i++) {
     [void]$sb13.AppendLine("    require (x >= $i)")
     [void]$sb13.AppendLine("    ensure (x + 1 >= $($i + 1))")
 }
-Test-Pass "RT3B_13_thm_cache_hard_ceiling_sat_thm" $sb13.ToString() 128
+Test-Pass "RT3B_13_theorem_pages_growth" $sb13.ToString() 0 $true
+Test-Reject "RT3B_13_theorem_pages_negative" $sb13.ToString().Replace('ensure (x + 1 >= 4110)', 'ensure (x + 1 >= 4111)') "CCS848[23]" 0 $true
 
-# 14. FE_DEF_MAX hard ceiling (> 256 nonlinear defs -> 262): e-graph still soundly proves d261 = x*x+261 AND reports SAT_AUX (256), while false d261 = x*x+262 is rejected!
+# Nonlinear definitions beyond 256 entries still distinguish adjacent values.
 $sb14 = [System.Text.StringBuilder]::new()
 [void]$sb14.AppendLine("module RT3B14")
 [void]$sb14.AppendLine("let f (x: int) : int =")
@@ -298,7 +298,7 @@ $sb14 = [System.Text.StringBuilder]::new()
 for ($i = 0; $i -lt 262; $i++) { [void]$sb14.AppendLine("    let d$i = x * x + $i") }
 [void]$sb14.AppendLine("    prove (d261 = x * x + 261)")
 [void]$sb14.AppendLine("    d261")
-Test-Pass "RT3B_14a_fe_def_hard_ceiling_reports_sat_aux" $sb14.ToString() 256
+Test-Pass "RT3B_14a_def_growth" $sb14.ToString() 0 $true
 
 $sb14b = [System.Text.StringBuilder]::new()
 [void]$sb14b.AppendLine("module RT3B14b")
@@ -307,9 +307,9 @@ $sb14b = [System.Text.StringBuilder]::new()
 for ($i = 0; $i -lt 262; $i++) { [void]$sb14b.AppendLine("    let d$i = x * x + $i") }
 [void]$sb14b.AppendLine("    prove (d261 = x * x + 262)")
 [void]$sb14b.AppendLine("    d261")
-Test-Reject "RT3B_14b_fe_def_hard_ceiling_rejects_false" $sb14b.ToString() "CCS848[23]" 256
+Test-Reject "RT3B_14b_def_growth_rejects_false" $sb14b.ToString() "CCS848[23]" 0 $true
 
-# 15. JSON diagnostics include nonzero satCount & satMask=16 on failure
+# JSON reports the discharged disequality and zero saturation.
 $sb15 = [System.Text.StringBuilder]::new()
 [void]$sb15.AppendLine("module RT3B15")
 [void]$sb15.AppendLine("let f (x: int) : int =")
@@ -319,22 +319,30 @@ for ($i = 1; $i -le 200; $i++) { [void]$sb15.AppendLine("    require (x <> $i)")
 $src15 = Join-Path $tmpDir "RT3B_15.clef"
 Set-Content -Path $src15 -NoNewline -Value $sb15.ToString()
 $r15 = Run-Proc $ClefExe @("compile", $src15, "--check-only", "--diag-format", "json")
-if ($r15.ExitCode -ne 0 -and $r15.Stdout -match '"ok":false' -and $r15.Stdout -match '"code":"CCS8483"' -and $r15.Stdout -match '"satCount":([1-9]\d*)' -and $r15.Stdout -match '"satMask":16') {
+$json = $r15.Stdout | ConvertFrom-Json
+Set-Content -Path $src15 -NoNewline -Value $sb15.ToString().Replace('prove (x <> 200)', 'prove (x <> 201)')
+$negative = Run-Proc $ClefExe @("compile", $src15, "--check-only", "--no-cache", "--diag-format", "json")
+$bad = $negative.Stdout | ConvertFrom-Json
+if ($r15.ExitCode -eq 0 -and $json.ok -and $json.summary.contracts.proved -eq 201 -and
+    $json.summary.proofTables.satCount -eq 0 -and $json.summary.proofTables.satMask -eq 0 -and
+    $negative.ExitCode -ne 0 -and !$bad.ok -and $bad.diagnostics.code -contains 'CCS8483' -and
+    $bad.summary.proofTables.satCount -eq 0 -and $bad.summary.proofTables.satMask -eq 0) {
     $pass++
-    Write-Host "[PASS] RT3B_15_json_nonzero_sat_on_error" -ForegroundColor Green
+    Write-Host "[PASS] RT3B_15_json_growth_and_error" -ForegroundColor Green
 } else {
     $fail++
-    $failures.Add("RT3B_15_json_nonzero_sat_on_error :: rc=$($r15.ExitCode) out=$($r15.Stdout.Trim())")
-    Write-Host "[FAIL] RT3B_15_json_nonzero_sat_on_error" -ForegroundColor Red
+    $failures.Add("RT3B_15_json_growth_and_error :: rc=$($r15.ExitCode) out=$($r15.Stdout.Trim())")
+    Write-Host "[FAIL] RT3B_15_json_growth_and_error" -ForegroundColor Red
 }
 
-# 16. LSP clef/hypergraph reports nonzero satCount & satMask=16 on saturated doc
+# The language service must report the same zero saturation after growth.
 if (Test-Path $LspExe) {
     $uri = "file:///rt3b_sat_lsp.clef"
     $lines = [System.Collections.Generic.List[string]]::new()
     $lines.Add("module RT3BLsp")
     $lines.Add("let f (x: int) : int =")
     for ($i = 1; $i -le 200; $i++) { $lines.Add("    require (x <> $i)") }
+    $lines.Add("    prove (x <> 200)")
     $lines.Add("    x")
     $docText = ($lines -join "\n") + "\n"
     $m1 = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{}}}'
@@ -359,13 +367,13 @@ if (Test-Path $LspExe) {
     $outLsp = $p.StandardOutput.ReadToEndAsync()
     if (-not $p.WaitForExit(15000)) { try { $p.Kill() } catch {} }
     $lspText = $outLsp.Result
-    if ($lspText -match '"satCount":([1-9]\d*)' -and $lspText -match '"satMask":16') {
+    if ($lspText -match '"satCount":0\b' -and $lspText -match '"satMask":0\b') {
         $pass++
-        Write-Host "[PASS] RT3B_16_lsp_nonzero_sat_telemetry" -ForegroundColor Green
+        Write-Host "[PASS] RT3B_16_lsp_growth_telemetry" -ForegroundColor Green
     } else {
         $fail++
-        $failures.Add("RT3B_16_lsp_nonzero_sat_telemetry :: missing nonzero sat in LSP response")
-        Write-Host "[FAIL] RT3B_16_lsp_nonzero_sat_telemetry" -ForegroundColor Red
+        $failures.Add("RT3B_16_lsp_growth_telemetry :: missing zero saturation in LSP response")
+        Write-Host "[FAIL] RT3B_16_lsp_growth_telemetry" -ForegroundColor Red
     }
 }
 
@@ -410,7 +418,7 @@ if ($r18.ExitCode -eq 0 -and $c18 -match 'obligations:\s*0/1\s+discharged\s*\(0\
     Write-Host "[FAIL] RT3B_18_requireLinTouch_negative_oob_not_discharged" -ForegroundColor Red
 }
 
-# 19. FE_FRESH_MAX hard ceiling (> 128 fresh arrays -> 130): 129th/130th not fresh -> fail-closed aliasing + SAT_AUX (256)
+# Independent fresh arrays above the original capacity remain distinct.
 $sb19 = [System.Text.StringBuilder]::new()
 [void]$sb19.AppendLine("module RT3B19")
 [void]$sb19.AppendLine("let f () : int =")
@@ -419,16 +427,17 @@ for ($i = 0; $i -lt 130; $i++) { [void]$sb19.AppendLine("    let a$i : int array
 [void]$sb19.AppendLine("    a129.[0] <- 99")
 [void]$sb19.AppendLine("    prove (a128.[0] = 5)")
 [void]$sb19.AppendLine("    a128.[0]")
-Test-Reject "RT3B_19_fresh_arr_hard_ceiling_fail_closed" $sb19.ToString() "CCS8483" 256
+Test-Pass "RT3B_19_fresh_arrays_growth" $sb19.ToString() 0 $true
+Test-Reject "RT3B_19_fresh_arrays_negative" $sb19.ToString().Replace('a128.[0] = 5', 'a128.[0] = 99') "CCS848[23]" 0 $true
 
-# 20. Saturation NEVER promotes false statement (1 = 2) to CC_PROVED (still CCS8482!)
+# A false statement must still fail after growth.
 $sb20 = [System.Text.StringBuilder]::new()
 [void]$sb20.AppendLine("module RT3B20")
 [void]$sb20.AppendLine("let f (x: int) : int =")
 for ($i = 1; $i -le 200; $i++) { [void]$sb20.AppendLine("    require (x <> $i)") }
 [void]$sb20.AppendLine("    prove (1 = 2)")
 [void]$sb20.AppendLine("    x")
-Test-Reject "RT3B_20_sat_never_promotes_false" $sb20.ToString() "CCS8482" 16
+Test-Reject "RT3B_20_growth_never_promotes_false" $sb20.ToString() "CCS8482" 0 $true
 
 try { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
 

@@ -67,27 +67,27 @@ function Test-PassZeroSat([string]$Name, [string]$Code, [int]$MinCacheHits = -1)
     Write-Host "[PASS] $Name" -ForegroundColor Green
 }
 
-function Test-FailClosedWithSat([string]$Name, [string]$Code, [string]$DiagRegex, [int]$ExpectedMaskBit) {
+function Test-RejectAfterGrowth([string]$Name, [string]$Code) {
     $src = Join-Path $tmpDir "$Name.clef"
     Set-Content -Path $src -NoNewline -Value $Code
     $r = Run-Proc $ClefExe @("compile", $src, "--check-only", "--analysis")
     $combined = $r.Stdout + "`n" + $r.Stderr
     if ($r.ExitCode -eq 0) {
         $script:fail++
-        $failures.Add("$Name :: SOUNDNESS FAILURE: expected fail-closed rejection ($DiagRegex), got exit 0")
+        $failures.Add("$Name :: false claim accepted after growing the proof store")
         Write-Host "[FAIL] $Name (unsound pass)" -ForegroundColor Red
         return
     }
-    if ($combined -notmatch $DiagRegex) {
+    if ($combined -notmatch 'CCS848[23]') {
         $script:fail++
-        $failures.Add("$Name :: expected diagnostic /$DiagRegex/, got: $($combined.Trim())")
+        $failures.Add("$Name :: missing proof rejection: $($combined.Trim())")
         Write-Host "[FAIL] $Name (wrong diag)" -ForegroundColor Red
         return
     }
     $sat = Parse-Sat $combined
-    if (-not $sat.Found -or $sat.Count -le 0 -or (($sat.Mask -band $ExpectedMaskBit) -eq 0)) {
+    if (!$sat.Found -or $sat.Count -ne 0 -or $sat.Mask -ne 0) {
         $script:fail++
-        $failures.Add("$Name :: expected sat>0 with mask bit $ExpectedMaskBit, got found=$($sat.Found) cnt=$($sat.Count) mask=$($sat.Mask)")
+        $failures.Add("$Name :: rejected with unexpected saturation: $combined")
         Write-Host "[FAIL] $Name (missing sat telemetry)" -ForegroundColor Red
         return
     }
@@ -274,7 +274,8 @@ if ($r14.ExitCode -eq 0 -and $r14.Stdout -match '"proofTables"\s*:\s*\{[^}]*"sat
     Write-Host "[FAIL] P3B_14_json_telemetry_sat_zero" -ForegroundColor Red
 }
 
-# 15. P3B_15: Hard ceiling fEnv (> 512 vars -> 525 vars) fails closed (CCS8483) + SAT_FENV (bit 1)
+# @spec-test: rule.saturation.unbounded@0239, rule.saturation.incomplete@0239
+# Grow beyond each historical capacity and challenge the last fact.
 $sb = [System.Text.StringBuilder]::new()
 [void]$sb.AppendLine("module P3B15")
 [void]$sb.AppendLine("let f (x: int) : int =")
@@ -283,9 +284,10 @@ for ($i = 0; $i -lt 525; $i++) {
 }
 [void]$sb.AppendLine("    prove (v524 = 525)")
 [void]$sb.AppendLine("    v524")
-Test-FailClosedWithSat "P3B_15_hard_ceiling_fenv_fail_closed" $sb.ToString() "CCS8483" 1
+Test-PassZeroSat "P3B_15_fenv_growth" $sb.ToString()
+Test-RejectAfterGrowth "P3B_15_fenv_growth_negative" $sb.ToString().Replace('v524 = 525', 'v524 = 526')
 
-# 16. P3B_16: Hard ceiling FE_FLD (> 128 fields -> 135 fields) + indirect call fails closed (CCS8483) + SAT_AUX (bit 256)
+# Field storage grows across an indirect call.
 $sb = [System.Text.StringBuilder]::new()
 [void]$sb.AppendLine("module P3B16")
 [void]$sb.AppendLine("type Box = { mutable n: int }")
@@ -297,9 +299,10 @@ for ($i = 0; $i -lt 135; $i++) {
 [void]$sb.AppendLine("    cb ()")
 [void]$sb.AppendLine("    prove (k = 7)")
 [void]$sb.AppendLine("    k")
-Test-FailClosedWithSat "P3B_16_hard_ceiling_fld_fail_closed" $sb.ToString() "CCS8483" 256
+Test-PassZeroSat "P3B_16_field_growth" $sb.ToString()
+Test-RejectAfterGrowth "P3B_16_field_growth_negative" $sb.ToString().Replace('k = 7)', 'k = 8)')
 
-# 17. P3B_17: Hard ceiling LIN_MAX (> 96 linear constraints -> 102 in preamble) fails closed (CCS8483) + SAT_LIN (bit 4)
+# Linear constraints beyond 96 entries.
 $sb = [System.Text.StringBuilder]::new()
 [void]$sb.AppendLine("module P3B17")
 [void]$sb.AppendLine("let f (a: int array) (y: int) : int =")
@@ -309,9 +312,10 @@ for ($i = 0; $i -lt 102; $i++) {
 }
 [void]$sb.AppendLine("    prove (2 * a.[101] + y >= 111)")
 [void]$sb.AppendLine("    a.[101]")
-Test-FailClosedWithSat "P3B_17_hard_ceiling_lin_fail_closed" $sb.ToString() "CCS8483" 4
+Test-PassZeroSat "P3B_17_linear_growth" $sb.ToString()
+Test-RejectAfterGrowth "P3B_17_linear_growth_negative" $sb.ToString().Replace('prove (2 * a.[101] + y >= 111)', 'prove (2 * a.[101] + y >= 112)')
 
-# 18. P3B_18: Hard ceiling NEQ_MAX (> 192 disequalities -> 200) fails closed (CCS8483) + SAT_NEQ (bit 16)
+# Disequality lookup beyond 192 entries.
 $sb = [System.Text.StringBuilder]::new()
 [void]$sb.AppendLine("module P3B18")
 [void]$sb.AppendLine("let f (x: int) : int =")
@@ -320,7 +324,8 @@ for ($i = 1; $i -le 200; $i++) {
 }
 [void]$sb.AppendLine("    prove (x <> 200)")
 [void]$sb.AppendLine("    x")
-Test-FailClosedWithSat "P3B_18_hard_ceiling_neq_fail_closed" $sb.ToString() "CCS8483" 16
+Test-PassZeroSat "P3B_18_disequality_growth" $sb.ToString()
+Test-RejectAfterGrowth "P3B_18_disequality_growth_negative" $sb.ToString().Replace('prove (x <> 200)', 'prove (x <> 201)')
 
 # 19. P3B_19: clef-lsp clef/hypergraph exposes satCount, satMask, thmCacheHits, thmCount
 if (Test-Path $LspExe) {

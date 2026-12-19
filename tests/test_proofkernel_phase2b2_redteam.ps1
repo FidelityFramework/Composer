@@ -1,9 +1,9 @@
 # Phase 2B-2 (M4) Adversarial Red-Team Suite (26 cases)
 # Probes soundness, aliasing, cache poisoning, signature collisions, Sin #9 symmetry,
 # mutual recursion cycles, opaque T4 closures, nested loop mismatches, and Renyi/DP boundaries.
+param([string]$ClefExe = (Join-Path $env:LOCALAPPDATA 'Clef\bin\clef.exe'))
 $ErrorActionPreference = 'Stop'
 
-$clefExe = Join-Path $env:LOCALAPPDATA 'Clef\bin\clef.exe'
 if (-not (Test-Path $clefExe)) { throw "clef.exe not found at $clefExe" }
 
 $tmpDir = Join-Path $env:TEMP ("clef_p2b2_rt_" + [guid]::NewGuid().ToString('N'))
@@ -352,7 +352,8 @@ let aliasedArrs (a: int array) (b: int array) : int =
     Test-Reject "RT2B2_19_neg_egraph_ac_non_commutative_minus_reject" @'
 module Rt2b219
 
-let badSubComm (f: int -> int) (a: int) (b: int) : int =
+let f (x: int) = x ^^^ 19
+let badSubComm (a: int) (b: int) : int =
     prove (f (a - b) = f (b - a))
     0
 '@ "CCS8483"
@@ -361,7 +362,8 @@ let badSubComm (f: int -> int) (a: int) (b: int) : int =
     Test-Pass "RT2B2_20_egraph_ac_mul_and_bor_symmetry" @'
 module Rt2b220
 
-let acMulBor (f: int -> int) (a: int) (b: int) (c: int) : int =
+let f (x: int) = x ^^^ 19
+let acMulBor (a: int) (b: int) (c: int) : int =
     prove (f ((a * b) * c) = f (c * (b * a)))
     prove (f ((a ||| b) ||| c) = f (c ||| (a ||| b)))
     0
@@ -526,6 +528,45 @@ prove bad_renyi_sigma0 (x: int) (y: int) =
     require (x - y <= 1 && y - x <= 1)
     Distribution.ensureRenyiDivergenceAtMost 2 10 (Distribution.of (gaussZero x), Distribution.of (gaussZero y))
 '@ "CCS8482"
+
+    function Test-BitDomain([string]$name, [string]$body, [string]$reason, [string]$caller = '') {
+        $path = Join-Path $tmpDir "$name.clef"
+        $ir = Join-Path $tmpDir "$name.mlir"
+        $src = "module BitDomain`nlet f (x: int) : int =`n    " + $body.Replace(';', "`n    ") + "`n" + $caller
+        [System.IO.File]::WriteAllText($path, $src)
+        $log = & $ClefExe compile $path --emit-ir --analysis --no-cache -o $ir 2>&1 | Out-String
+        $accepted = $LASTEXITCODE -eq 0 -and (Test-Path $ir)
+        $rejected = $LASTEXITCODE -ne 0 -and !(Test-Path $ir) -and $log.Contains("error[$($reason.Replace('/', '] ['))]")
+        if (($reason -and $rejected) -or (!$reason -and $accepted)) {
+            $script:pass++
+            Write-Host "[PASS] $name"
+        } else {
+            $script:fail++
+            $script:failures += "$name expected '$reason' $log"
+        }
+    }
+    $ctz = 'CCS8483/CtzArgumentUnsettled'
+    $pop = 'CCS8483/PopcountArgumentUnsettled'
+    Test-BitDomain ctzZero 'Bits.ctz 0' $ctz
+    Test-BitDomain popNegative 'Bits.popcount (-1)' $pop
+    Test-BitDomain ctzOpen 'Bits.ctz x' $ctz
+    Test-BitDomain popOpen 'Bits.popcount x' $pop
+    Test-BitDomain ctzGuard 'if x <> 0 then Bits.ctz x else 0' ''
+    Test-BitDomain popGuard 'if x >= 0 then Bits.popcount x else 0' ''
+    Test-BitDomain ctzStale 'let mutable v = 8;v <- 0;Bits.ctz v' $ctz
+    Test-BitDomain popStale 'let mutable v = 8;v <- -1;Bits.popcount v' $pop
+    Test-BitDomain ctzPredicate 'prove (Bits.ctz x >= 0);x' 'CCS8481/ContractUndefinedOperation'
+    Test-BitDomain ctzRequired 'require (x <> 0);prove (Bits.ctz x >= 0);x' ''
+    Test-BitDomain popZero 'Bits.popcount 0' ''
+    Test-BitDomain selectEager 'Bits.select true x (Bits.ctz 0)' $ctz
+    Test-BitDomain selectCondition 'Bits.select 1 x 0' 'CCS0001/TypeMismatch'
+    Test-BitDomain selectArm 'Bits.select true false 4' 'CCS0001/TypeMismatch'
+    Test-BitDomain selectArity 'Bits.select true x' 'CCS0001/ArityMismatch'
+    Test-BitDomain ctzArity 'Bits.ctz x x' 'CCS0001/ArityMismatch'
+    $entry = "[<EntryPoint>]`nlet main (_args: string array) : int = f 24"
+    Test-BitDomain closed 'Bits.ctz x + Bits.popcount x' '' $entry
+    Test-BitDomain mixedCtz 'Bits.ctz x' $ctz "$entry + f 0"
+    Test-BitDomain mixedPop 'Bits.popcount x' $pop "$entry + f (-1)"
 
     Write-Host "`nPhase 2B-2 Red-Team Summary: $pass/$($pass + $fail) passed, $fail failed." -ForegroundColor $(if ($fail -eq 0) { 'Green' } else { 'Red' })
     if ($fail -gt 0) {

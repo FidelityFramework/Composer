@@ -81,6 +81,31 @@ function Test-MustNotDischarge([string]$Name, [string]$Code, [int]$MaxDischarged
     Write-Host "[PASS] $Name (safely pending: $($ob.Discharged)/$($ob.Total))" -ForegroundColor Green
 }
 
+# Allocation checks and the index have separate standings. Require the specific
+# access to stay pending and fail compilation, then prove the valid control.
+# @spec-test: rule.mutable-storage.reads-same-value@0040, rule.saturation.evidence@0239
+function Test-RebindBounds([string]$Name, [string]$Code, [int]$Line, [int]$Column, [switch]$Guard) {
+    $src = Join-Path $tmpDir "$Name.clef"
+    $ir = Join-Path $tmpDir "$Name.mlir"
+    Set-Content -Path $src -NoNewline -Value $Code
+    $r = Run-Proc $ClefExe @("compile", $src, "--emit-ir", "--analysis", "--no-cache", "-o", $ir)
+    $combined = $r.Stdout + "`n" + $r.Stderr
+    $ob = Parse-Obligations $combined
+    $anchor = [regex]::Escape("$Name.clef:${Line}:$Column")
+    if ($r.ExitCode -eq 0 -or (Test-Path $ir) -or !$ob.Found -or $ob.Discharged -ne ($ob.Total - 1) -or
+        $combined -notmatch "error\[CCS8483\] \[ArrayBoundsUnsettled\][^\n]*\s+--> [^\n]*$anchor\b") {
+        $script:fail++
+        $failures.Add("$Name expected rejection of the indexed access at ${Line}:$Column. $combined")
+        Write-Host "[FAIL] $Name" -ForegroundColor Red
+    } else {
+        $script:pass++
+        Write-Host "[PASS] $Name (index pending, emission rejected)" -ForegroundColor Green
+    }
+    $good = if ($Guard) { $Code.Replace('    a.[7]', '    if a.Length > 7 then a.[7] else 0') }
+            else { $Code.Replace('Array.zeroCreate 2', 'Array.zeroCreate 8') }
+    Test-AllDischarged "${Name}_control" $good 5
+}
+
 function Test-Reject([string]$Name, [string]$Code, [string]$ExpectedRegex) {
     $src = Join-Path $tmpDir "$Name.clef"
     Set-Content -Path $src -NoNewline -Value $Code
@@ -220,7 +245,7 @@ $mutIncs
 "@ 0
 
     # 9. Reassigning array variable `a <- Array.zeroCreate 2` inside `while` MUST havoc `a.Length = 8`!
-    Test-MustNotDischarge "RT3A_09_neg_while_reassigned_array_var_attack" @'
+    Test-RebindBounds "RT3A_09_neg_while_reassigned_array_var_attack" @'
 module Rt3a09
 
 let badRebindArr () : int =
@@ -232,7 +257,7 @@ let badRebindArr () : int =
         a <- Array.zeroCreate 2
         i <- i + 1
     s
-'@ 0
+'@ 8 18
 
     # 10. Strided SoA off-by-one `ast.[o + 8]` with `nid * 8 + 7 < ast.Length` MUST NOT discharge!
     Test-MustNotDischarge "RT3A_10_neg_stride_off_by_one_ast_index_attack" @'
@@ -411,14 +436,14 @@ let dynStep (arr: int array) (step: int) : int =
 '@ 0
 
     # 25. Round 2: Sequential mutable array reassignment shrinks length (`8 -> 2`) -> MUST NOT discharge `a.[7]`!
-    Test-MustNotDischarge "RT3A_25_neg_seq_reassigned_array_var_oob" @'
+    Test-RebindBounds "RT3A_25_neg_seq_reassigned_array_var_oob" @'
 module Rt3a25
 
 let badSeqRebind () : int =
     let mutable a : int array = Array.zeroCreate 8
     a <- Array.zeroCreate 2
     a.[7]
-'@ 0
+'@ 6 5
 
     # 26. Round 2: Shadowed `let a` shrinks length (`8 -> 2`) -> `a.[7]` MUST reject CCS8350!
     Test-Reject "RT3A_26_neg_shadowed_array_let_oob" @'
@@ -431,7 +456,7 @@ let badShadowArr () : int =
 '@ "CCS8350"
 
     # 27. Round 2: Closure mutating captured array variable MUST havoc `a.Length = 8`!
-    Test-MustNotDischarge "RT3A_27_neg_closure_mutated_array_len_havoc" @'
+    Test-RebindBounds "RT3A_27_neg_closure_mutated_array_len_havoc" @'
 module Rt3a27
 
 let badClosRebind () : int =
@@ -439,10 +464,10 @@ let badClosRebind () : int =
     let shrink = fun () -> a <- Array.zeroCreate 2
     shrink ()
     a.[7]
-'@ 0
+'@ 7 5 -Guard
 
     # 28. Round 2: Cached `let n = a.Length` before loop where `a` is reassigned MUST NOT discharge `a.[i]`!
-    Test-MustNotDischarge "RT3A_28_neg_while_reassigned_array_cached_len" @'
+    Test-RebindBounds "RT3A_28_neg_while_reassigned_array_cached_len" @'
 module Rt3a28
 
 let badCachedLen () : int =
@@ -455,7 +480,7 @@ let badCachedLen () : int =
         a <- Array.zeroCreate 2
         i <- i + 1
     s
-'@ 0
+'@ 9 18
 
     Write-Host "`nPhase 3A Red-Team Summary: $pass/$($pass + $fail) passed, $fail failed." -ForegroundColor $(if ($fail -eq 0) { 'Green' } else { 'Red' })
     if ($fail -gt 0) {
