@@ -14,6 +14,14 @@ description: >-
 
 Every feature in the pure-Clef compiler (`Fidelity.PHG`, `clef`, `Alex`, `Composer`) is **ProofKernel-first, vectorized SoA, zero-runtime-cost erased, spec-traced, and fail-closed**.
 
+## Compiler correctness and test scope
+
+Clef is an independently developed programming language with a self-hosting compiler. The ProofKernel uses abstract interpretation and mathematical reasoning to check program properties. In this skill, Red-Team testing means constructing synthetic Clef counterexamples and valid controls to check the local compiler against `clef-lang-spec`.
+
+For each counterexample, identify the governing rule, the expected proof judgment or diagnostic, and the compiler phase that should enforce it. Check invalid fixtures through static analysis and compilation diagnostics. If the compiler unexpectedly accepts one, record the discrepancy without executing the invalid program. Use well-defined fixtures for native execution and compare observable results with the proved claims and expected language semantics.
+
+Keep the full delivery loop below, including every negative test, positive control, backend check and verification gate.
+
 ## 1. The Nine Cardinal Sins (Hard Invariants)
 
 1. **Zero ProofKernel gaps:** Every new language construct (closures, generics, containers, loops, signatures, externs, arithmetic, borrows) integrates fully into `Frontend/TypeChecker`, `Baker`, `Verification/Contracts`, `Verification/ProofKernel` (T2/T3/T4), and `Alex`/`Composer` lowering. Leaving a feature unverified or unhandled in the ProofKernel is a blocking defect.
