@@ -10,7 +10,7 @@ license = "MIT"
 
 [compilation]
 # ARM Cortex-M33 with hardware FPU
-target = "thumbv8m.main-none-eabihf"
+target = "mcu"
 
 # Stack size (8KB should be plenty for this demo)
 max_stack_size = 8192

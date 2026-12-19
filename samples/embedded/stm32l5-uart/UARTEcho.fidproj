@@ -9,7 +9,7 @@ authors = ["SpeakEZ Technologies, Inc."]
 license = "MIT"
 
 [compilation]
-target = "thumbv8m.main-none-eabihf"
+target = "mcu"
 max_stack_size = 8192
 heap_size = 0
 

@@ -598,6 +598,8 @@ let maybePrependWave4CPrelude (buf: int array) (filePaths: string array) (fileSp
 
 let needsWave4DPrelude (buf: int array) (curLen: int) : bool =
     if bufContainsAsciiLit buf curLen "module Clef.Core.Wave4DPrelude"
+       || bufDeclaresModule buf curLen "Clef.Core.Actors"
+       || bufDeclaresModule buf curLen "Clef.Core.Reactors"
        || bufContainsAsciiLit buf curLen "module Fidelity.PHG."
        || bufContainsAsciiLit buf curLen "module Clef.Arena."
        || bufContainsAsciiLit buf curLen "module Clef.Compiler.Service."

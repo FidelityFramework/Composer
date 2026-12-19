@@ -84,11 +84,11 @@ let main (_: string array) : int =
     Compile-And-Run-Parity "rt077" $src "1"
 }
 
-# RT-2 (BUG-078): Mixed Flags, non-Flags, and wide enums coexist without bit-29/30 collision
-Assert-Test "RT078_MixedFlagsAndPlainEnums_Parity" {
+# RT-2 (BUG-078) Integer enumerations support bitwise combinations under set 0076.
+Assert-Test "RT078_CombinedAndNamedEnums_Parity" {
     $src = @'
 module Rt078
-type Perms : flags =
+type Perms =
     | None = 0
     | Read = 1
     | Write = 2
@@ -102,7 +102,7 @@ type Mode =
 let checkPerms (p: Perms) (m: Mode) : int =
     let rw = Perms.Read ||| Perms.Write
     let okP = if (p &&& rw) = rw then 10 else 0
-    let okM = match m with | Mode.Fast -> 1 | Mode.Safe -> 2 | Mode.Exact -> 3
+    let okM = match m with | Mode.Fast -> 1 | Mode.Safe -> 2 | Mode.Exact -> 3 | _ -> 0
     okP + okM
 
 [<EntryPoint>]
@@ -127,7 +127,7 @@ let compute (n: int) : int =
         let v = match it with | A x -> x | B (x, y) -> x + y
         acc <- acc + v
         i <- i + 1
-    let f = floor (sqrt 16.0) + ceiling 1.2 + round 2.6 + exp 0.0
+    let f = float (floor (sqrt 16.0) + ceiling 1.2 + round 2.6) + exp 0.0
     acc + (if f > 9.5 && f < 10.5 then 100 else 0)
 
 [<EntryPoint>]

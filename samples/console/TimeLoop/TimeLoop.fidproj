@@ -9,8 +9,8 @@ authors = ["SpeakEZ Technologies, Inc."]
 license = "MIT"
 
 [compilation]
-# Target triple (native = host platform)
-target = "native"
+# General-purpose host processor
+target = "cpu"
 
 # Moderate stack for this application
 max_stack_size = 4096

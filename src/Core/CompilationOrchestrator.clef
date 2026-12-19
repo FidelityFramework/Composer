@@ -283,7 +283,8 @@ let writeShardResultFile
     (path: string) (shardIdx: int) (shardCnt: int) (fnCnt: int) (obCntBefore: int) (obStatusBefore: int array)
     (sym: SymStore) (st: int array) (phgHdr: int array) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (ccPool: CcPoolStore) (fnHasCheck: int array) : bool =
     require (st.Length >= 64 && phgHdr.Length >= 32 && ccPool.Raw.Length >= CC_POOL_LEN)
-    if path.Length = 0 then false
+    if path.Length = 0 || not (phgFrontierClosed sym.Journal && phgDependenciesClosed sym.Journal) ||
+       sym.Journal.State.[5] <> 0 || phgHdr.[phgHdrSlot PhgHdrSlot.SatCnt] <> 0 then false
     else
         let obTot = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
         let obLim = if obTot < 0 then 0 elif obTot > phgObs.Status.Length then phgObs.Status.Length else obTot
@@ -1107,6 +1108,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let mutable tNtu = tCheck
     let runPhgNow = opts.ContractMode <> 0 && st.[stSlotIdx StateSlot.ErrCnt] = 0
     if runPhgNow then
+        let userAstCnt = preparePhgAst src tok ast ex sym st
         let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
         let obsMin = 4096
         let ctsMin = 2048
@@ -1116,13 +1118,13 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         phgEdges <- phgEdgesSoaCreate (phgN * 2 + 32)
         phgObs <- phgObsSoaCreate obsCap
         phgCts <- phgCtsWithJournal ctsCap sym.Journal
-        buildPhgFromAst src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+        buildPhgFromAst userAstCnt src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
         let canProve = st.[stSlotIdx StateSlot.ErrCnt] = 0
         tPhg <- if opts.ShowTimings then nowMs () else 0
-        let fEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+        let fEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
         let relEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
         let fMeta : int array = Array.zeroCreate FMETA_LEN
-        let modFEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+        let modFEnv = fEnvStoreCreate ast.Values CC_POOL_FENV_LEN
         let modRelEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
         let modFMeta : int array = Array.zeroCreate FMETA_LEN
         if opts.ContractMode = 1 || opts.EmergencySkipProofs then
@@ -1148,7 +1150,9 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                 checkContractsIncrementalSharded src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr opts.ShardIdx opts.ShardCnt fnHasCheckSh
                 if opts.ShardIdx > 0 then
                     let okW = writeShardResultFile opts.ShardOutPath opts.ShardIdx opts.ShardCnt fnCntSh obPreCap obStatusBeforeSh sym st phgHdr phgObs phgCts ccPool fnHasCheckSh
-                    if not okW then st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+                    if not okW then
+                        sym.Journal.State.[7] <- 1
+                        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 else
                     let mutable si = 1
                     while si < opts.ShardCnt do
@@ -1159,6 +1163,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                         let okM = rcW = 0 && sPath.Length > 0 && mergeShardResultFile sPath ast sym st phgHdr phgObs phgCts ccPool fnHasCheckSh
                         deleteFilePath sPath
                         if not okM then
+                            sym.Journal.State.[7] <- 1
                             Console.ewriteln "clef compile: parallel verification shard failed (fail-closed)"
                             st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                         si <- si + 1
@@ -1178,7 +1183,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         tContracts <-if opts.ShowTimings then nowMs () else 0
         if opts.ShardCnt <= 1 || opts.ShardIdx = 0 then
             runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
-        if not (phgFrontierClosed sym.Journal) then
+        if not (phgFrontierClosed sym.Journal && phgDependenciesClosed sym.Journal) then
             Console.ewriteln "clef compile: PHG dependency frontier incomplete"
             st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
         tNtu <- if opts.ShowTimings then nowMs () else 0
