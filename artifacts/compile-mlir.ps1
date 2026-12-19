@@ -673,9 +673,9 @@ doRelease:
             if (-not $hasSetConsoleMode) { $sw.WriteLine('declare i32 @SetConsoleMode(ptr, i32)') }
             $sw.WriteLine("define private void @__clef_win_enable_vt(i32 %stdId) {`n  %hi = call i64 @GetStdHandle(i32 %stdId)`n  %h = inttoptr i64 %hi to ptr`n  %m = alloca i32, align 4`n  store i32 0, ptr %m, align 4`n  %ok = call i32 @GetConsoleMode(ptr %h, ptr %m)`n  %isOk = icmp ne i32 %ok, 0`n  br i1 %isOk, label %set_vt, label %done_vt`nset_vt:`n  %cur = load i32, ptr %m, align 4`n  %nxt = or i32 %cur, 4`n  %sres = call i32 @SetConsoleMode(ptr %h, i32 %nxt)`n  br label %done_vt`ndone_vt:`n  ret void`n}")
             if ($mainTakesArgv) {
-                $sw.WriteLine("declare i32 @_configure_narrow_argv(i32)`ndeclare ptr @__p___argc()`ndeclare ptr @__p___argv()`ndefine void @_clef_win_entry() {`n  %sm0 = call i32 @_setmode(i32 0, i32 32768)`n  %sm1 = call i32 @_setmode(i32 1, i32 32768)`n  %cpOut = call i32 @SetConsoleOutputCP(i32 65001)`n  %cpIn = call i32 @SetConsoleCP(i32 65001)`n  call void @__clef_win_enable_vt(i32 -11)`n  call void @__clef_win_enable_vt(i32 -12)`n  %cfg = call i32 @_configure_narrow_argv(i32 1)`n  %pargc = call ptr @__p___argc()`n  %argc = load i32, ptr %pargc, align 4`n  %pargv = call ptr @__p___argv()`n  %argv = load ptr, ptr %pargv, align 8`n  %argv64 = ptrtoint ptr %argv to i64`n  %rc = call i32 @main(i32 %argc, i64 %argv64)`n  call void @ExitProcess(i32 %rc)`n  unreachable`n}")
+                $sw.WriteLine("declare i32 @_configure_narrow_argv(i32)`ndeclare ptr @__p___argc()`ndeclare ptr @__p___argv()`ndefine void @composer_entry() {`n  %sm0 = call i32 @_setmode(i32 0, i32 32768)`n  %sm1 = call i32 @_setmode(i32 1, i32 32768)`n  %cpOut = call i32 @SetConsoleOutputCP(i32 65001)`n  %cpIn = call i32 @SetConsoleCP(i32 65001)`n  call void @__clef_win_enable_vt(i32 -11)`n  call void @__clef_win_enable_vt(i32 -12)`n  %cfg = call i32 @_configure_narrow_argv(i32 1)`n  %pargc = call ptr @__p___argc()`n  %argc = load i32, ptr %pargc, align 4`n  %pargv = call ptr @__p___argv()`n  %argv = load ptr, ptr %pargv, align 8`n  %argv64 = ptrtoint ptr %argv to i64`n  %rc = call i32 @main(i32 %argc, i64 %argv64)`n  call void @ExitProcess(i32 %rc)`n  unreachable`n}")
             } else {
-                $sw.WriteLine("define void @_clef_win_entry() {`n  %sm0 = call i32 @_setmode(i32 0, i32 32768)`n  %sm1 = call i32 @_setmode(i32 1, i32 32768)`n  %cpOut = call i32 @SetConsoleOutputCP(i32 65001)`n  %cpIn = call i32 @SetConsoleCP(i32 65001)`n  call void @__clef_win_enable_vt(i32 -11)`n  call void @__clef_win_enable_vt(i32 -12)`n  %rc = call i32 @main()`n  call void @ExitProcess(i32 %rc)`n  unreachable`n}")
+                $sw.WriteLine("define void @composer_entry() {`n  %sm0 = call i32 @_setmode(i32 0, i32 32768)`n  %sm1 = call i32 @_setmode(i32 1, i32 32768)`n  %cpOut = call i32 @SetConsoleOutputCP(i32 65001)`n  %cpIn = call i32 @SetConsoleCP(i32 65001)`n  call void @__clef_win_enable_vt(i32 -11)`n  call void @__clef_win_enable_vt(i32 -12)`n  %rc = call i32 @main()`n  call void @ExitProcess(i32 %rc)`n  unreachable`n}")
             }
         }
     } finally {
@@ -834,7 +834,7 @@ try {
     }
 
     Write-Host '[5/5] Direct linking with lld-link (zero Clang driver)...'
-    & $lldLink /Brepro /machine:x64 /entry:_clef_win_entry /subsystem:console /nodefaultlib /stack:8388608,8388608 "/out:$OutExe" $objPath $k32 $ucrt
+    & $lldLink /Brepro /machine:x64 /entry:composer_entry /subsystem:console /nodefaultlib /stack:8388608,8388608 "/out:$OutExe" $objPath $k32 $ucrt
     if ($LASTEXITCODE -ne 0) { throw "lld-link failed (exit $LASTEXITCODE)" }
 
     $swTotal.Stop()

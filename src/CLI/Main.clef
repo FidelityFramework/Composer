@@ -349,7 +349,7 @@ let projectTargetName (path: string) : string =
     let empty : string array = Array.zeroCreate 0
     let settings : string array = Array.zeroCreate 2
     let counts : int array = Array.zeroCreate 2
-    hostReadFidprojCompSettings path empty empty counts settings
+    let _ = hostReadFidprojCompSettings path empty empty counts settings
     settings.[0]
 
 let invalidProjectTarget (declared: string) : bool =
@@ -486,6 +486,100 @@ let dumpRpcWait (src: int array) (tok: TokenSoA) (sym: SymStore) (filePaths: str
         bufEmitInt buf pos (rpcWaitTotal sym - rows)
         bufEmitStr buf pos " more call(s) not listed"
         emit ()
+
+// TOML values come from the parsed manifest. Recover their source line only on error.
+let settingLocation (path: string) (section: string) (key: string) : string =
+    if not (strEndsWith path ".fidproj") then path
+    else
+        let state : int array = Array.zeroCreate 64
+        let buf = readFileBytes path state
+        let n = min buf.Length (max 0 state.[stSlotIdx StateSlot.SrcLen])
+        let header = String.concat2 "[" (String.concat2 section "]")
+        let full = String.concat2 section (String.concat2 "." key)
+        let mutable active = false
+        let mutable start = 0
+        let mutable line = 1
+        let mutable at = 0
+        let mutable i = 0
+        let mutable inValue = false
+        while i < buf.Length && i < n && at = 0 do
+            invariant (0 <= i && i <= buf.Length)
+            decreases (buf.Length - i)
+            let b = buf.[i]
+            if not inValue && (b = 10 || b = 35 || b = 61) && start >= 0 && start <= i then
+                let name = hostTrimStr (sliceStr buf start (i - start))
+                if strStartsWith name "[" then active <- name = header
+                elif b = 61 && ((active && name = key) || name = full) then at <- line
+                inValue <- true
+            if b = 10 then
+                start <- i + 1
+                line <- line + 1
+                inValue <- false
+            i <- i + 1
+        if at = 0 then path
+        else String.concat2 path (String.concat2 "(" (String.concat2 (Format.int at) ",1)"))
+
+let platformError (path: string) (key: string) (value: string) (detail: string) : bool =
+    let section = if key = "target" then "compilation" else "platform"
+    let site = if key = "--mcpu" then "command line" else settingLocation path section key
+    let code = if key = "word_size" then "error[CLEF1003] [WordSizeMismatch] (CCS8205)" else "error[CCS0001] [TargetUnsupported]"
+    Console.ewriteln (String.concat2 site (String.concat2 ": " (String.concat2 code (String.concat2 ": " (String.concat2 key (String.concat2 " = " (String.concat2 value (String.concat2 ". " detail))))))))
+    false
+
+let platformBits (target: CompileTarget) (declared: int) : int =
+    if target = CompileTarget.Wasm then wasmWidth ()
+    elif target = CompileTarget.Mcu then 32
+    elif target = CompileTarget.Cpu || target = CompileTarget.Jsir then 64
+    else declared
+
+let profileCore (description: string) : string =
+    if description = "Fidelity.Platform.Profiles.EK_RA6M5_HelloBlinky.Description.descriptor" then "cortex-m33"
+    elif description = "Fidelity.Platform.MCU.ST.STM32F7.MeadowF7.Platform.descriptor" ||
+         description = "Fidelity.Platform.Profiles.STM32H747I_DISCO_HelloDISCO.Description.descriptor" ||
+         description = "Fidelity.Platform.Profiles.STM32H747I_DISCO_HelloDISCO_Interactive.Description.descriptor" ||
+         description = "Fidelity.Platform.Profiles.STM32H747I_DISCO_HelloDISCO_Display.Description.descriptor" ||
+         description = "Fidelity.Platform.Profiles.STM32H747I_DISCO_HelloH7.Description.descriptor" then "cortex-m7"
+    else ""
+
+let supportedHostProfile (description: string) : bool =
+    if isWindowsHost () then description = "Fidelity.Platform.Profiles.Windows_x86_64_Console.Description.description"
+    else description = "Fidelity.Platform.Linux_x86_64.Description.description" ||
+         description = "Fidelity.Platform.Profiles.Linux_x86_64_WrenHello.Description.description"
+
+/// @spec-rule: rule.setting.word-size.agrees-with-platform@0006, rule.setting.command-line.disagreement-diagnosed@0006, rule.setting.command-line.override-is-reported@0006
+/// @spec-diag: CLEF1003@0006
+let validatePlatform (path: string) (target: CompileTarget) (p: ProjectPlatform) (cliCpu: string) (useOverride: bool) (needsObject: bool) (cpu: string) : bool =
+    let bits = platformBits target p.WordBits
+    let mcu = target = CompileTarget.Mcu
+    let hosted = target = CompileTarget.Cpu
+    let cpuKey = if cliCpu.Length > 0 then "--mcpu" else "cpu"
+    let core = profileCore p.Description
+    let os = if mcu then "none" elif isWindowsHost () then "windows" else "linux"
+    let runtime = if mcu then "bare" elif isWindowsHost () then "win32" else "libc"
+    let conflict = cliCpu.Length > 0 && p.Cpu.Length > 0 && cliCpu <> p.Cpu
+    if p.WordBits <> 0 && (p.WordBits < 0 || p.WordBits <> bits) then
+        platformError path "word_size" (Format.int p.WordBits) (String.concat2 "Target requires " (Format.int bits))
+    elif conflict && not useOverride then
+        platformError path "cpu" p.Cpu (String.concat2 "Disagrees with --mcpu " (String.concat2 cliCpu " (pass --override to select it)"))
+    elif hosted && cpu <> "x86-64" && cpu <> "x86-64-v2" && cpu <> "x86-64-v3" && cpu <> "x86-64-v4" then
+        platformError path cpuKey cpu "Supported x86-64 CPUs are x86-64, x86-64-v2, x86-64-v3 and x86-64-v4"
+    elif mcu && (cpu.Length > 0 || needsObject) && cpu <> "cortex-m33" && cpu <> "cortex-m7" then
+        platformError path cpuKey cpu "MCU object emission requires cortex-m7 or cortex-m33"
+    elif not hosted && not mcu && cpu.Length > 0 then
+        platformError path cpuKey cpu "CPU selection is unavailable on this target"
+    elif (hosted || mcu) && p.Description.Length > 0 && not (if hosted then supportedHostProfile p.Description else core.Length > 0 && core = cpu) then
+        platformError path "description" p.Description "Unsupported or incompatible platform description for this target"
+    elif hosted && p.Arch.Length > 0 && p.Arch <> "x86_64" && p.Arch <> "x86-64" then
+        platformError path "arch" p.Arch "This backend emits only x86_64 hosted programs"
+    elif mcu && p.Arch.Length > 0 && not ((p.Arch = "arm_cortex_m7" && (cpu = "" || cpu = "cortex-m7")) || (p.Arch = "arm_cortex_m33" && (cpu = "" || cpu = "cortex-m33"))) then
+        platformError path "arch" p.Arch (String.concat2 "Unsupported or inconsistent MCU architecture for " cpu)
+    elif (hosted || mcu) && p.Os.Length > 0 && p.Os <> os then
+        platformError path "os" p.Os (String.concat2 "This target supports " os)
+    elif (hosted || mcu) && p.RuntimeModel.Length > 0 && p.RuntimeModel <> runtime then
+        platformError path "runtime_model" p.RuntimeModel (String.concat2 "This target supports " runtime)
+    else
+        if conflict then Console.ewriteln (String.concat2 "note: --override set aside [platform] cpu = " (String.concat2 p.Cpu (String.concat2 ", using --mcpu " cliCpu)))
+        true
 
 /// @spec-rule: rule.setting.command-line.only-where-permitted@0006, rule.setting.command-line.fills-in@0006, rule.setting.command-line.disagreement-diagnosed@0006, rule.setting.command-line.override-uses-option@0006, rule.setting.command-line.override-is-reported@0006, rule.setting.word-size.agrees-with-platform@0006
 /// @spec-rule: rule.setting.target.on-command-line@0006, rule.severity.error-is-not-accepted@0004, rule.memory.no-dynamic-on-heap-free@0222
@@ -783,7 +877,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     // Reconcile `.fidproj` `[compilation]` settings (`target`, `warnings_as_errors`, `defines`, `known_defines`) with CLI options (Sets 0006 & 0221)
     let projDefs : string array = Array.create 64 ""
     let projKnown : string array = Array.create 64 ""
-    let projCompCnts : int array = Array.zeroCreate 3
+    let projCompCnts : int array = Array.zeroCreate 2
     let projTW : string array = Array.create 2 ""
     let mutable settingErr = false
     let mutable effWarnAsErr = cliWarnAsErr
@@ -791,8 +885,8 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable effDefCnt = 0
     let effKnown : string array = Array.create 128 ""
     let mutable effKnownCnt = 0
+    let platform = hostReadFidprojCompSettings inPath projDefs projKnown projCompCnts projTW
     if target <> CompileTarget.Invalid && inPath.Length > 0 then
-        hostReadFidprojCompSettings inPath projDefs projKnown projCompCnts projTW
         let projTargetStr = projTW.[0]
         let projWarnStr = projTW.[1]
         if projTargetStr.Length > 0 then
@@ -808,7 +902,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         Console.ewriteln (String.concat2 "error[CCS0001] [SettingDisagreement]: command-line --target \"" (String.concat2 cliTStr (String.concat2 "\" disagrees with .fidproj [compilation] target = \"" (String.concat2 projTargetStr "\" (pass --override to use the command-line value)"))))
                         settingErr <- true
             else
-                Console.ewriteln (String.concat2 "clef compile: unknown [compilation] target: " projTargetStr)
+                let _ = platformError inPath "target" projTargetStr "Unknown [compilation] target. Select a machine class such as cpu or mcu"
                 settingErr <- true
         if projWarnStr.Length > 0 then
             let projW = projWarnStr = "on"
@@ -881,15 +975,17 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let linkLibs : string array = Array.zeroCreate 64
     let linkArchs : string array = Array.zeroCreate 64
     let linkCounts : int array = Array.zeroCreate 2
-    let fidprojCpu : string array = Array.zeroCreate 1
-    hostReadFidprojLinkAndCpu inPath linkLibs linkArchs linkCounts fidprojCpu
+    hostReadFidprojLink inPath linkLibs linkArchs linkCounts
+    let effCpu =
+        if cliCpu.Length > 0 then cliCpu
+        elif platform.Cpu.Length > 0 then platform.Cpu
+        elif target = CompileTarget.Mcu then profileCore platform.Description
+        elif target = CompileTarget.Cpu then "x86-64-v3"
+        else ""
+    let needsObject = not checkOnly && not emitIr && outPath.Length > 0 && not (strEndsWith outPath ".mlir")
+    if target <> CompileTarget.Invalid && not settingErr && inPath.Length > 0 then
+        if not (validatePlatform inPath target platform cliCpu cliOverride needsObject effCpu) then settingErr <- true
     if target = CompileTarget.Wasm then
-        if projCompCnts.[2] <> 0 && projCompCnts.[2] <> wasmWidth () then
-            Console.ewriteln (String.concat2 "error[CCS8205] [WordSizeMismatch]: [platform] word_size must be " (String.concat2 (Format.int (wasmWidth ())) " for target wasm"))
-            settingErr <- true
-        if cliCpu.Length > 0 || fidprojCpu.[0].Length > 0 then
-            Console.ewriteln "error[CCS8030] [TargetUnsupported]: --mcpu and [platform] cpu are unsupported for target wasm"
-            settingErr <- true
         if linkMode <> 0 || soname.Length > 0 || versionScript.Length > 0 || defFile.Length > 0 || exportBarePath.Length > 0 || exportModName.Length > 0 || linkCounts.[0] > 0 || linkCounts.[1] > 0 then
             Console.ewriteln "error[CCS8030] [TargetUnsupported]: native link options, libraries and archives are unsupported for target wasm"
             settingErr <- true
@@ -936,7 +1032,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 let sp = String.concat2 (String.concat2 pfx "_") (String.concat2 siStr ".shard")
                 shardPaths.[ws - 1] <- sp
                 let extraExpW = (if exportBarePath.Length > 0 then 2 else 0) + (if exportModName.Length > 0 then 2 else 0)
-                let extraTarget = (if cliHasTarget then 2 else 0) + (if cliOverride then 1 else 0)
+                let extraTarget = (if cliHasTarget then 2 else 0) + (if cliOverride then 1 else 0) + (if cliCpu.Length > 0 then 2 else 0)
                 let argcW = (if auditProofs then 13 else 12) + extraExpW + extraTarget
                 let wArgs : string array = Array.zeroCreate (max 0 argcW)
                 wArgs.[0] <- selfExe
@@ -955,6 +1051,10 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 if cliHasTarget then
                     wArgs.[wi] <- "--target"
                     wArgs.[wi + 1] <- targetDisplayName target
+                    wi <- wi + 2
+                if cliCpu.Length > 0 then
+                    wArgs.[wi] <- "--mcpu"
+                    wArgs.[wi + 1] <- cliCpu
                     wi <- wi + 2
                 if cliOverride then
                     wArgs.[wi] <- "--override"
@@ -979,7 +1079,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         let filePaths : string array = Array.zeroCreate 2048
         let fileSpans = fileSpanSoaCreate 2048
         let src = loadSingleOrFidprojWithMap inPath filePaths fileSpans st
-        if target = CompileTarget.Wasm then st.[(stSlotIdx StateSlot.WordSize)] <- wasmWidth ()
+        st.[stSlotIdx StateSlot.WordSize] <- platformBits target platform.WordBits
         let tLoad = if showTimings then nowMs () else 0
         if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
             if spawnedEarly then
@@ -1002,11 +1102,6 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
             let linkLibCnt = if linkCounts.[0] >= 0 && linkCounts.[0] <= linkLibs.Length then linkCounts.[0] else 0
             let linkArchCnt = if linkCounts.[1] >= 0 && linkCounts.[1] <= linkArchs.Length then linkCounts.[1] else 0
-            let effCpu =
-                if target = CompileTarget.Wasm then ""
-                elif cliCpu.Length > 0 then cliCpu
-                elif fidprojCpu.[0].Length > 0 then fidprojCpu.[0]
-                else "x86-64-v3"
             let effEmitIr = emitIr || (not checkOnly && (outPath.Length = 0 || strEndsWith outPath ".mlir"))
             let entryMode =
                 if target = CompileTarget.Jsir then EntryMode.ModuleExport
@@ -1016,11 +1111,11 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 else EntryMode.Unspecified
             let tKey = targetKeyCode target useSmt effEmitIr ||| ((int entryMode) <<< 10)
             let useSmtFlag = if useSmt then 1 else 0
-            // Tier 2 proof files lack a target header. Scope both project and
-            // dependency lookups to the same wasm-specific cache directory.
+            // Tier 2 proof files lack a target header. Keep 32-bit worlds apart.
             let cacheRoot = resolveCacheDir inPath cacheDirOverride
-            let cacheDir = if target = CompileTarget.Wasm then joinNormPath cacheRoot "wasm" else cacheRoot
-            let proofDir = if target = CompileTarget.Wasm then cacheDir else cacheDirOverride
+            let splitProofs = target = CompileTarget.Wasm || target = CompileTarget.Mcu
+            let cacheDir = if splitProofs then joinNormPath cacheRoot (targetDisplayName target) else cacheRoot
+            let proofDir = if splitProofs then cacheDir else cacheDirOverride
             let projKey = computeProjectCacheKey inPath (proofDir.Length = 0)
             let cacheBase = joinNormPath cacheDir projKey
             let compilerHash = if noCache then 0 else computeCompilerSelfHash ()
@@ -1366,7 +1461,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                 elif target = CompileTarget.Wasm then
                                     lowerToWasm out len outPath (getTempPrefix "clef_wasm") src sym st
                                 else
-                                    lowerToArmMcuObj out len outPath (getTempPrefix "clef_mcu")
+                                    lowerToArmMcuObj out len outPath (getTempPrefix "clef_mcu") effCpu
                         | CompileTarget.Cpu ->
                             if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                                 emitFile src tok ast ex stk sym strBuf st phgNodes out
@@ -2099,7 +2194,8 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
             let filePaths : string array = Array.zeroCreate 2048
             let fileSpans = fileSpanSoaCreate 2048
             let src = loadSingleOrFidprojWithMap target filePaths fileSpans st
-            if declared = "wasm" then st.[(stSlotIdx StateSlot.WordSize)] <- wasmWidth ()
+            let projTarget = if declared.Length > 0 then parseTargetName declared else CompileTarget.Cpu
+            st.[stSlotIdx StateSlot.WordSize] <- platformBits projTarget st.[stSlotIdx StateSlot.WordSize]
             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                 Console.ewriteln (String.concat2 "clef doc: failed to read " target)
                 1

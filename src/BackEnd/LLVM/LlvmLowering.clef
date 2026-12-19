@@ -742,7 +742,8 @@ let tryInlineFfiViewCall (raw: int array) (ls: int) (lineLen: int) (out: int arr
                         bufEmitStr out pos ", i64 1, 4, 0\n"
                         true
 
-let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
+let patchLlvmIrFile (inPath: string) (outPath: string) (armTriple: string) : int =
+    let is32 = armTriple.Length > 0
     let rSt : int array = Array.zeroCreate 64
     let raw = readFileBytes inPath rSt
     if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then -1
@@ -752,7 +753,9 @@ let patchLlvmIrFile (inPath: string) (outPath: string) (is32: bool) : int =
         let patched : int array = Array.zeroCreate (max 0 (n + 65536 + viewCalls * 1024))
         let ppos : int array = Array.zeroCreate 1
         if is32 then
-            bufEmitStr patched ppos "target triple = \"thumbv8m.main-none-eabihf\"\n"
+            bufEmitStr patched ppos "target triple = \""
+            bufEmitStr patched ppos armTriple
+            bufEmitStr patched ppos "\"\n"
             bufEmitStr patched ppos "target datalayout = \"e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64\"\n"
         else
             bufEmitStr patched ppos "target triple = \"x86_64-unknown-linux-gnu\"\n"
@@ -1125,7 +1128,7 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
                 bufEmitStr patched ppos "declare i32 @_configure_narrow_argv(i32)\n"
                 bufEmitStr patched ppos "declare ptr @__p___argc()\n"
                 bufEmitStr patched ppos "declare ptr @__p___argv()\n"
-                bufEmitStr patched ppos "define void @_clef_win_entry() {\n"
+                bufEmitStr patched ppos "define void @composer_entry() {\n"
                 bufEmitStr patched ppos "  %sm0 = call i32 @_setmode(i32 0, i32 32768)\n"
                 bufEmitStr patched ppos "  %sm1 = call i32 @_setmode(i32 1, i32 32768)\n"
                 bufEmitStr patched ppos "  %cpOut = call i32 @SetConsoleOutputCP(i32 65001)\n"
@@ -1143,7 +1146,7 @@ let patchLlvmIrFileWin (inPath: string) (outPath: string) : int =
                 bufEmitStr patched ppos "  unreachable\n"
                 bufEmitStr patched ppos "}\n"
             else
-                bufEmitStr patched ppos "define void @_clef_win_entry() {\n"
+                bufEmitStr patched ppos "define void @composer_entry() {\n"
                 bufEmitStr patched ppos "  %sm0 = call i32 @_setmode(i32 0, i32 32768)\n"
                 bufEmitStr patched ppos "  %sm1 = call i32 @_setmode(i32 1, i32 32768)\n"
                 bufEmitStr patched ppos "  %cpOut = call i32 @SetConsoleOutputCP(i32 65001)\n"
@@ -1295,7 +1298,7 @@ let compileMlirFileToObjHostCpuWithPic (mlirPath: string) (outObjPath: string) (
             let rcPatch =
                 if isRuntimeCgu then
                     if isWin then patchLlvmIrFileWin rawLlPath llPath
-                    else patchLlvmIrFile rawLlPath llPath false
+                    else patchLlvmIrFile rawLlPath llPath ""
                 else
                     patchLlvmIrCguOnly rawLlPath llPath isWin
             if rcPatch <> 0 then
@@ -1371,7 +1374,10 @@ let lowerIndex32Mlir (mlirBuf: int array) (mlirLen: int) (rawLlPath: string) (tm
         1
     else
         let optArgs : string array = Array.zeroCreate 6
-        optArgs.[0] <- "mlir-opt"
+        let isWin = isWindowsHost ()
+        let mlirOpt = if isWin then findWinTool "mlir-opt.exe" "mlir-" else "mlir-opt"
+        let mlirTr = if isWin then findWinTool "mlir-translate.exe" "mlir-" else "mlir-translate"
+        optArgs.[0] <- mlirOpt
         optArgs.[1] <- "--mlir-disable-threading"
         optArgs.[2] <- "--verify-each=false"
         // MLIR 23's default converter ignores DLTI. WebAssembly requires the
@@ -1380,7 +1386,7 @@ let lowerIndex32Mlir (mlirBuf: int array) (mlirLen: int) (rawLlPath: string) (tm
         optArgs.[3] <- String.concat2 "--pass-pipeline=builtin.module(symbol-dce,expand-strided-metadata,lower-affine,convert-scf-to-cf," (String.concat2 conversion ",reconcile-unrealized-casts)")
         optArgs.[4] <- "--emit-bytecode"
         optArgs.[5] <- mlirPath
-        let rcOpt = runExec "mlir-opt" optArgs "" optPath false
+        let rcOpt = if isWin then runExecWin mlirOpt optArgs "" optPath false else runExec mlirOpt optArgs "" optPath false
         if rcOpt <> 0 then
             let _ = c_unlink mlirPath
             let _ = c_unlink optPath
@@ -1388,10 +1394,10 @@ let lowerIndex32Mlir (mlirBuf: int array) (mlirLen: int) (rawLlPath: string) (tm
             1
         else
             let trArgs : string array = Array.zeroCreate 3
-            trArgs.[0] <- "mlir-translate"
+            trArgs.[0] <- mlirTr
             trArgs.[1] <- "--mlir-to-llvmir"
             trArgs.[2] <- optPath
-            let rcTr = runExec "mlir-translate" trArgs "" rawLlPath false
+            let rcTr = if isWin then runExecWin mlirTr trArgs "" rawLlPath false else runExec mlirTr trArgs "" rawLlPath false
             let _ = c_unlink mlirPath
             let _ = c_unlink optPath
             if rcTr <> 0 then
@@ -1401,20 +1407,21 @@ let lowerIndex32Mlir (mlirBuf: int array) (mlirLen: int) (rawLlPath: string) (tm
             else 0
 
 /// @spec-rule: rule.entry.mcu.reset-vector@0007, rule.section.per-target-context@0233
-let lowerToArmMcuObj (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (tmpPrefix: string) : int =
+let lowerToArmMcuObj (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (tmpPrefix: string) (cpu: string) : int =
     require (mlirLen >= 0 && mlirLen <= mlirBuf.Length)
+    let triple = if cpu = "cortex-m7" then "thumbv7em-none-eabihf" elif cpu = "cortex-m33" then "thumbv8m.main-none-eabi" else ""
     let rawLlPath = String.concat2 tmpPrefix ".raw.ll"
     let llPath = String.concat2 tmpPrefix ".ll"
-    if lowerIndex32Mlir mlirBuf mlirLen rawLlPath tmpPrefix false <> 0 then 1
+    if triple.Length = 0 || lowerIndex32Mlir mlirBuf mlirLen rawLlPath tmpPrefix false <> 0 then 1
     else
-        let rcPatch = patchLlvmIrFile rawLlPath llPath true
+        let rcPatch = patchLlvmIrFile rawLlPath llPath triple
         let _ = c_unlink rawLlPath
         if rcPatch <> 0 then
             Console.ewriteln "clef: MCU LLVM IR stub patching failed"
             1
         else
             let llvmLib = if isWindowsHost () then findWinTool "LLVM-C.dll" "llvm-" else findLinuxLlvmSo ()
-            let rcObj = clef_llvm_emit_obj llvmLib llPath "thumbv8m.main-none-eabihf" "cortex-m33" outObjPath 1
+            let rcObj = clef_llvm_emit_obj llvmLib llPath triple cpu outObjPath 1
             let _ = c_unlink llPath
             if rcObj <> 0 then
                 Console.ewriteln (String.concat2 "clef: MCU LLVM-C object emission failed: " (Format.int rcObj))

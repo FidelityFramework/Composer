@@ -182,7 +182,7 @@ let lowerAndLinkLinuxElf (mlirBuf: int array) (mlirLen: int) (outElfPath: string
                 Console.ewriteln "clef: mlir-translate failed"
                 1
             else
-                let rcPatch = patchLlvmIrFile rawLlPath llPath false
+                let rcPatch = patchLlvmIrFile rawLlPath llPath ""
                 if rcPatch <> 0 then
                     let _ = c_unlink mlirPath
                     let _ = c_unlink optPath
@@ -316,7 +316,7 @@ let lowerAndLinkWindowsPe (mlirBuf: int array) (mlirLen: int) (outExePath: strin
                             lldArgs.[0] <- lldLink
                             lldArgs.[1] <- "/Brepro"
                             lldArgs.[2] <- "/machine:x64"
-                            lldArgs.[3] <- "/entry:_clef_win_entry"
+                            lldArgs.[3] <- "/entry:composer_entry"
                             lldArgs.[4] <- "/subsystem:console"
                             lldArgs.[5] <- "/nodefaultlib"
                             lldArgs.[6] <- "/stack:8388608,8388608"
@@ -371,7 +371,7 @@ let linkHostCpuObjs (objPaths: string array) (objCnt: int) (outPath: string) (li
             lldArgs.[0] <- lldLink
             lldArgs.[1] <- "/Brepro"
             lldArgs.[2] <- "/machine:x64"
-            lldArgs.[3] <- "/entry:_clef_win_entry"
+            lldArgs.[3] <- "/entry:composer_entry"
             lldArgs.[4] <- "/subsystem:console"
             lldArgs.[5] <- "/nodefaultlib"
             lldArgs.[6] <- "/stack:8388608,8388608"

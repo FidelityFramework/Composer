@@ -75,6 +75,7 @@ function Test-PositiveNative([string]$Name, [string]$Code, [string]$ExpectedOut,
     }
     if ($CheckJsir) {
         $mjsFile = Join-Path $tmp "$Name.mjs"
+        [System.IO.File]::WriteAllText($srcFile, $Code.Replace('[<EntryPoint>]', ''), [System.Text.UTF8Encoding]::new($false))
         $rJs = Run-Proc $ClefExe @("compile", $srcFile, "--target", "jsir", "-o", $mjsFile)
         if ($rJs.ExitCode -ne 0) {
             Assert-Check $Name $false "jsir compile failed (rc=$($rJs.ExitCode)): $($rJs.Stderr)"

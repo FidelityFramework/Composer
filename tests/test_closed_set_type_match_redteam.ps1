@@ -71,12 +71,13 @@ function RT-PosNative([string]$Name, [string]$Code, [string]$ExpectedOut) {
         Assert-RT $Name $false "native run rc=$($rRun.ExitCode) out='$out' expected='$ExpectedOut'"
         return
     }
+    [System.IO.File]::WriteAllText($srcFile, $Code.Replace('[<EntryPoint>]', ''), [System.Text.UTF8Encoding]::new($false))
     $rJs = Run-Proc $ClefExe @("compile", $srcFile, "--target", "jsir", "-o", $mjsFile)
     if ($rJs.ExitCode -ne 0) {
         Assert-RT $Name $false "jsir failed: $($rJs.Stderr)"
         return
     }
-    $rNode = Run-Proc "node" @($mjsFile)
+    $rNode = Run-Proc "node" @("--input-type=module", "-e", 'import {pathToFileURL} from "node:url"; const m = await import(pathToFileURL(process.argv[1])); process.exitCode = m.main([]);', $mjsFile)
     $jsOut = $rNode.Stdout.Trim()
     if ($rNode.ExitCode -ne 0 -or $jsOut -ne $ExpectedOut) {
         Assert-RT $Name $false "jsir node run rc=$($rNode.ExitCode) out='$jsOut' expected='$ExpectedOut' err=$($rNode.Stderr)"

@@ -25,6 +25,14 @@ let literal HOST_DAG_MAX_DEPS = 2048
 let literal HOST_DAG_MAX_SRCS = 4096
 
 
+type ProjectPlatform =
+    { Arch: string
+      Cpu: string
+      Os: string
+      RuntimeModel: string
+      Description: string
+      WordBits: int }
+
 type HostDagState =
     { FrameProj   : string array
       FrameBase   : string array
@@ -96,9 +104,9 @@ signature
     val hostRuntimeTrustLevel (rawPath: string) : int
     val hostFillRuntimeTrust (filePaths: string array) (fileCnt: int) (outTrust: int array) : unit
         require (fileCnt >= 0 && fileCnt <= filePaths.Length && fileCnt <= outTrust.Length)
-    val hostReadFidprojLinkAndCpu (fidprojPath: string) (outLibs: string array) (outArchs: string array) (outCounts: int array) (outCpu: string array) : unit
-        require (outCounts.Length >= 2 && outCpu.Length >= 1)
-    val hostReadFidprojCompSettings (fidprojPath: string) (outDefines: string array) (outKnown: string array) (outCounts: int array) (outTargetAndWarn: string array) : unit
+    val hostReadFidprojLink (fidprojPath: string) (outLibs: string array) (outArchs: string array) (outCounts: int array) : unit
+        require (outCounts.Length >= 2)
+    val hostReadFidprojCompSettings (fidprojPath: string) (outDefines: string array) (outKnown: string array) (outCounts: int array) (outTargetAndWarn: string array) : ProjectPlatform
         require (outCounts.Length >= 2 && outTargetAndWarn.Length >= 2)
 end
 module FidprojHost =
@@ -862,7 +870,7 @@ module FidprojHost =
                         st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                     visState.[vIdx] <- 2
                 else
-                    if strictMode && wsOut.[0] > 0 && st.[(stSlotIdx StateSlot.WordSize)] = 0 then
+                    if strictMode && vIdx = 0 && wsOut.[0] > 0 && st.[(stSlotIdx StateSlot.WordSize)] = 0 then
                         st.[(stSlotIdx StateSlot.WordSize)] <- wsOut.[0]
                     dag.Counts.[3] <- depOff + depCntOut.[0]
                     dag.Counts.[4] <- srcOff + srcCntOut.[0]
@@ -1016,14 +1024,11 @@ module FidprojHost =
             outTrust.[i] <- hostRuntimeTrustLevel filePaths.[i]
             i <- i + 1
 
-    /// Collect `[link].libraries`, `[link].archives` (joined relative to each manifest dir), and `[platform].cpu`
-    /// across a `.fidproj` and its transitive path dependencies.
-    /// `outCounts.[0]` = library count, `outCounts.[1]` = archive count; `outCpu.[0]` = cpu (empty if unset).
-    let hostReadFidprojLinkAndCpu (fidprojPath: string) (outLibs: string array) (outArchs: string array) (outCounts: int array) (outCpu: string array) : unit =
-        require (outCounts.Length >= 2 && outCpu.Length >= 1)
+    /// Link inputs are transitive. Machine selection belongs to the root project.
+    let hostReadFidprojLink (fidprojPath: string) (outLibs: string array) (outArchs: string array) (outCounts: int array) : unit =
+        require (outCounts.Length >= 2)
         outCounts.[0] <- 0
         outCounts.[1] <- 0
-        outCpu.[0] <- ""
         if strEndsWith fidprojPath ".fidproj" then
             let visPaths : string array = Array.zeroCreate HOST_DAG_MAX_PROJS
             let visState : int array = Array.zeroCreate HOST_DAG_MAX_PROJS
@@ -1046,11 +1051,6 @@ module FidprojHost =
                 if hostTryParseTomlFile mp tNodes tPool tMeta true = HOST_PARSE_OK then
                     let rootId = tMeta.[4]
                     let baseDir = dirOfPath mp
-                    if outCpu.[0].Length = 0 then
-                        let cpuNode = tomlTryGetPath tNodes tPool rootId "platform.cpu"
-                        if cpuNode >= 0 && tomlKind tNodes cpuNode = TOML_STRING then
-                            let cpuVal = hostTrimStr (tomlAsString tNodes tPool cpuNode)
-                            if cpuVal.Length > 0 then outCpu.[0] <- cpuVal
                     let libsNode = tomlTryGetPath tNodes tPool rootId "link.libraries"
                     if libsNode >= 0 && tomlKind tNodes libsNode = TOML_ARRAY then
                         let mutable lc = tomlFirstChild tNodes libsNode
@@ -1077,14 +1077,14 @@ module FidprojHost =
 
     /// Read root `.fidproj` `[compilation]` settings: `target` (machine class only), `warnings_as_errors`, `defines`, and `known_defines` (Sets 0006 & 0221).
     /// `outCounts.[0]` = defines count, `outCounts.[1]` = known_defines count;
-    /// Optional `outCounts.[2]` = declared platform word size (0 absent, -1 malformed).
     /// `outTargetAndWarn.[0]` = raw machine target for validation by the compiler, `outTargetAndWarn.[1]` = "on"|"off"|"".
     /// @spec-rule: rule.setting.command-line.fills-in@0006, rule.setting.defines.on-command-line@0221
-    let hostReadFidprojCompSettings (fidprojPath: string) (outDefines: string array) (outKnown: string array) (outCounts: int array) (outTargetAndWarn: string array) : unit =
+    let hostReadFidprojCompSettings (fidprojPath: string) (outDefines: string array) (outKnown: string array) (outCounts: int array) (outTargetAndWarn: string array) : ProjectPlatform =
         require (outCounts.Length >= 2 && outTargetAndWarn.Length >= 2)
         outCounts.[0] <- 0
         outCounts.[1] <- 0
-        if outCounts.Length > 2 then outCounts.[2] <- 0
+        let mutable platform : ProjectPlatform =
+            { Arch = ""; Cpu = ""; Os = ""; RuntimeModel = ""; Description = ""; WordBits = 0 }
         outTargetAndWarn.[0] <- ""
         outTargetAndWarn.[1] <- ""
         if strEndsWith fidprojPath ".fidproj" then
@@ -1099,11 +1099,25 @@ module FidprojHost =
                     // Legacy output kinds belong to package metadata, never to machine selection.
                     if tv <> "library" && tv <> "executable" then
                         outTargetAndWarn.[0] <- if tv.Length = 0 then "invalid" else tv
-                if outCounts.Length > 2 then
-                    let wsNode = tomlTryGetPath tNodes tPool rootId "platform.word_size"
-                    if wsNode >= 0 then
-                        let ws = tomlAsInt tNodes wsNode
-                        outCounts.[2] <- if ws > 0 then ws else -1
+                let platformString (key: string) : string =
+                    let node = tomlTryGetPath tNodes tPool rootId key
+                    if node < 0 then ""
+                    elif tomlKind tNodes node <> TOML_STRING then "<invalid>"
+                    else
+                        let value = hostTrimStr (tomlAsString tNodes tPool node)
+                        if value.Length = 0 then "<empty>" else value
+                let wsNode = tomlTryGetPath tNodes tPool rootId "platform.word_size"
+                let bits =
+                    if wsNode < 0 then 0
+                    elif tomlKind tNodes wsNode = TOML_INT && tomlAsInt tNodes wsNode > 0 then tomlAsInt tNodes wsNode
+                    else -1
+                platform <-
+                    { Arch = platformString "platform.arch"
+                      Cpu = platformString "platform.cpu"
+                      Os = platformString "platform.os"
+                      RuntimeModel = platformString "platform.runtime_model"
+                      Description = platformString "platform.description"
+                      WordBits = bits }
                 let wNode = tomlTryGetPath tNodes tPool rootId "compilation.warnings_as_errors"
                 if wNode >= 0 then
                     if tomlKind tNodes wNode = TOML_BOOL then
@@ -1136,3 +1150,4 @@ module FidprojHost =
                             outCounts.[1] <- appendUniquePath outKnown outCounts.[1] symName
                         kc <- tomlNextSibling tNodes kc
                         kGuard <- kGuard + 1
+        platform
