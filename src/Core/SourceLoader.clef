@@ -460,23 +460,24 @@ let maybePrependWave4APrelude (buf: int array) (filePaths: string array) (fileSp
 let bufIsIdentWordChar (b: int) : bool =
     (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b = 95
 
+/// True iff `pat` occurs in code (outside comments and string literals) at the start of a word.
 let bufContainsWordPrefixLit (buf: int array) (bufLen: int) (pat: string) : bool =
     let plen = pat.Length
     if plen = 0 || plen > bufLen || bufLen > buf.Length then false
     else
         let first = int pat.[0]
-        let lim = bufLen - plen
         let mutable i = 0
         let mutable hit = false
-        while i <= lim && not hit do
-            if buf.[i] = first && (i = 0 || not (bufIsIdentWordChar buf.[i - 1])) then
-                let mutable j = 1
-                let mutable ok = true
-                while j < plen && ok do
-                    if buf.[i + j] <> int pat.[j] then ok <- false
-                    j <- j + 1
-                if ok then hit <- true
-            i <- i + 1
+        while i < bufLen && not hit do
+            invariant (0 <= i && i <= bufLen)
+            decreases (bufLen - i)
+            let next = srcSkipNonCode buf bufLen i
+            if next > i then
+                i <- next
+            else
+                if buf.[i] = first && i + plen <= bufLen && (i = 0 || not (bufIsIdentWordChar buf.[i - 1])) && bytesEqLit buf i plen pat then
+                    hit <- true
+                i <- i + 1
         hit
 
 let needsWave4BPrelude (buf: int array) (curLen: int) : bool =
