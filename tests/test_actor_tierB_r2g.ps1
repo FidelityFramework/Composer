@@ -562,10 +562,11 @@ let spawnHelper (log: int array) : Result<ActorRef<int>, RpcFault> =
     rc
 '@) '16'
 
-    # TB21 (T1-03): Arena.alloc boxed multi-field struct, tuple, and negative dynamic length with 0 unrealized_conversion_cast.
-    RunPositive 'TB21_ArenaAllocBoxedStructAndTupleNative' ($header + @'
+    # TB21 (T1-03). Nonnegative counts are a proof obligation even across calls.
+    # @spec-test: rule.arena.alloc-capacity-required@0223
+    $arenaFixture = $header + @'
 type Cell : struct = { A: int; B: int; C: int; D: int }
-let makeNeg (n: int) : int =
+let makeView (n: int) : int =
     let ar = Arena.create 4096
     let v : View<Cell> = Arena.alloc ar n
     v.Length
@@ -579,7 +580,7 @@ let makeNeg (n: int) : int =
     let (t0a, t0b) = vt.[0]
     vt.[0] <- (77, 88)
     let (t1a, t1b) = vt.[1]
-    let negLen = makeNeg (-3)
+    let emptyLen = makeView 0
     if v.[0].B = 22 && v.[0].C = 33 && v.[0].D = 44 && t0a = 0 && t0b = 0 && t1a = 0 && t1b = 0 then
         Console.write (Format.int initA)
         Console.write ","
@@ -591,10 +592,16 @@ let makeNeg (n: int) : int =
         Console.write ","
         Console.write (Format.int t1b)
         Console.write ";"
-        Console.write (Format.int negLen)
+        Console.write (Format.int emptyLen)
         0
     else 1
-'@) '0,11,0;0,0;0' -Mlir
+'@
+    RunPositive 'TB21_ArenaAllocBoxedStructAndTupleNative' $arenaFixture '0,11,0;0,0;0' -Mlir
+    $badArena = Source 'TB21_NegativeCount' ($arenaFixture.Replace('makeView 0', 'makeView (-3)'))
+    $badIr = Join-Path $work 'TB21_NegativeCount.mlir'
+    $badOutput = & $ClefExe compile $badArena --no-cache --emit-mlir --diag-format json -o $badIr 2>&1
+    $negative = ReadDiagnostics $badOutput $LASTEXITCODE $badArena
+    Record 'TB21_NegativeCount' ((Rejected $negative '^CCS8483$' 'length') -and !(Test-Path -LiteralPath $badIr)) $negative.detail
 
     # TB22 (T1-04, T1-05): BudgetFault supervision restart resets state, and nested inner turnStrictFuel leaves actor alive.
     $tb22a = CompileAndRun 'TB22_sup' ($header + @'
@@ -895,11 +902,12 @@ let dynCall (target: ActorRef<int * ReplyToken<int>>) (x: int) =
     $tb27Ordered = $tb27Dump.Contains('RpcWait: OrderedCyclic(3)')
     Record 'TB27_RpcWaitOneBasedLineColReceiveWarnAndOrderedCyclic' ($tb27Res.ok -and $tb27Res.rc -eq 0 -and $tb27Rc -eq 0 -and $tb27LocMatch -and $tb27Ordered) "rc=$tb27Rc warns=$($tb27Warns.Count) locMatch=$tb27LocMatch ordered=$tb27Ordered"
 
-    # TB28 (T2-03, T2-04): float & Tensor Incremental NaN recovery, and recycled 2-word tuple slot -> 1-word int cutoff preserved.
-    RunPositive 'TB28_IncrementalNaNRecoveryAndRecycledTailCutoffNative' ($header + @'
+    # TB28. Real division by zero has no value (0047, 0107). Keep that
+    # case in the checker and exercise both finite transitions natively.
+    $incrementalFixture = $header + @'
 axis Batch
 '@ + $entry + @'
-    let nan = 0.0 / 0.0
+    let intermediate = -2.5
     let fVar = Incremental.var 1.0
     let fOut = Incremental.map1 (fun a b -> a = b) fVar (fun v -> v)
     let tVar = Incremental.var (Tensor.fill 2 1.0 : Tensor<float<1>, [Batch]>)
@@ -908,12 +916,12 @@ axis Batch
     Incremental.observe tOut
     let _ = Incremental.read fOut
     let _ = Incremental.read tOut
-    Incremental.set fVar nan
-    let _ = Incremental.read fOut
+    Incremental.set fVar intermediate
+    let fm = Incremental.read fOut
     Incremental.set fVar 42.0
     let fv = Incremental.read fOut
-    Incremental.set tVar (Tensor.fill 2 nan : Tensor<float<1>, [Batch]>)
-    let _ = Incremental.read tOut
+    Incremental.set tVar (Tensor.fill 2 intermediate : Tensor<float<1>, [Batch]>)
+    let tm = Incremental.read tOut
     Incremental.set tVar (Tensor.fill 2 42.0 : Tensor<float<1>, [Batch]>)
     let tv = Incremental.read tOut
 
@@ -941,12 +949,16 @@ axis Batch
     let v1 = Incremental.read down
     Incremental.set x 20
     let v2 = Incremental.read down
-    if fv = 42.0 && tv = 42.0 && v1 = 20 && v2 = 20 then
+    if fm = -2.5 && tm = -2.5 && fv = 42.0 && tv = 42.0 && v1 = 20 && v2 = 20 then
         Console.write "42,42;runs="
         Console.write (Format.int downRuns)
         0
     else 1
-'@) '42,42;runs=1'
+'@
+    $zeroDiv = Source 'TB28_UndefinedReal' ($incrementalFixture.Replace('let intermediate = -2.5', 'let intermediate = 0.0 / 0.0'))
+    $undefined = CheckJson $zeroDiv
+    Record 'TB28_UndefinedReal' (Rejected $undefined '^CLEF4036$' 'division by zero') $undefined.detail
+    RunPositive 'TB28_IncrementalRecoveryAndRecycledTailCutoffNative' $incrementalFixture '42,42;runs=1'
 
     # TB29 (T2-08, T2-09, T2-10): Dead observe helper keeps static demand, : equality anchors to user file, 4-input applicative CE + .a cutoff.
     $tb29Dead = CompileAndRun 'TB29_deadobs' ($header + @'
@@ -1021,7 +1033,7 @@ type Rec : struct = { a: Incremental<int>; k: int }
 '@)
     Record 'TB29_IncrementalDeadObserveStaticRootDiagLocAnd4LetBang' ($tb29Dead.pass -and $tb29Dead.stdout -ceq '1,20,50' -and $tb29EqOk -and $tb29App.pass -and $tb29App.stdout -ceq '220,220,232;runs=3,down=2') "dead=$($tb29Dead.detail) | eq=$($tb29Eq.detail) | app4=$($tb29App.detail)"
 
-    $expectedCases = 29
+    $expectedCases = 31
     $green = @($results.Values | Where-Object { $_ }).Count
     if ($results.Count -ne $expectedCases) { throw "Expected $expectedCases cases, ran $($results.Count)" }
     Write-Host "Summary: $green/$expectedCases GREEN"

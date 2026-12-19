@@ -507,7 +507,7 @@ let mergeShardResultFile
             let fIdx = words.[pos + 0]
             let count = words.[pos + 1]
             if fIdx >= 0 && fIdx < cMeta.PremCnt.Length && count >= 0 && count <= (wCnt - pos - 3) / COND_PREM_STRIDE then
-                let cPrem = ccCondNewRow (if count > 0 then count else 1)
+                let cPrem = if count > 0 then ccCondNewRow count else ccCondNewRow 1
                 ccPool.Conditions.[0].Rows.[fIdx] <- cPrem
                 cMeta.PremCnt.[fIdx] <- words.[pos + 1]
                 cMeta.CovLeafCnt.[fIdx] <- words.[pos + 2]

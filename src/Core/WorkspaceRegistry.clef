@@ -155,7 +155,7 @@ let wsSha256PackageTree (projPath: string) : string =
             cpakSha256UpdateStr ctx kTbl w "\n"
             let mutable ok = true
             let mutable i = 0
-            while i < relCnt && ok do
+            while i < relCnt && i < rels.Length && ok do
                 let fullSrc = joinNormPath baseDir rels.[i]
                 let fSt : int array = Array.zeroCreate 64
                 let fBytes = readFileBytes fullSrc fSt
@@ -172,7 +172,7 @@ let wsSha256PackageTree (projPath: string) : string =
                         cpakSha256Update ctx kTbl w fBytes 0 flen
                     cpakSha256UpdateStr ctx kTbl w "\n"
                 i <- i + 1
-            if ok then cpakSha256FinalHex ctx kTbl w else ""
+            if ok && i = relCnt then cpakSha256FinalHex ctx kTbl w else ""
 
 // =========================================================================
 // 4. `[workspace]` Manifest Discovery, Member Loading & Topo-Sort
@@ -761,7 +761,7 @@ let wsLoadWorkspaceMembers (wsManifestPath: string) (outMembers: string array) (
                 guard <- guard + 1
         else
             let mutable mi = 0
-            while mi < ordRef.[0] do
+            while mi < ordRef.[0] && mi < outMembers.Length do
                 let mp = outMembers.[mi]
                 let bn = basenameOfPath mp
                 if (hostStrContainsInsensitive bn "test" || hostStrContainsInsensitive bn "integration") && tCnt < WS_MAX_MEMBERS then

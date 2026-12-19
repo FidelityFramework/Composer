@@ -97,10 +97,10 @@ let wsResolveRootPackages (targetPath: string) (lockPathOut: string array) (pkgP
         if not (wsLoadWorkspaceMembers targetPath members testMembers mCounts st) then false
         else
             let mutable i = 0
-            while i < mCounts.[0] && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
+            while i < mCounts.[0] && i < WS_MAX_MEMBERS && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
                 wsCollectPkgClosure members.[i] lockDir pkgPaths pkgNames pkgVers pkgSources pkgRevs pkgShas cntRef "" "" st
                 i <- i + 1
-            st.[(stSlotIdx StateSlot.ErrCnt)] = 0
+            i = mCounts.[0] && st.[(stSlotIdx StateSlot.ErrCnt)] = 0
     else
         let encWs = wsFindEnclosingWorkspace targetPath
         let lockDir = if encWs.Length > 0 then hostDirOfFile encWs else hostDirOfFile targetPath
@@ -121,7 +121,7 @@ let wsSortPackageIndices (pkgNames: string array) (pkgPaths: string array) (cnt:
         while k < cnt do
             invariant (1 <= k && k <= cnt)
             decreases (cnt - k)
-            let cur = order.[k]
+            let cur = k
             let curName = pkgNames.[cur]
             let curPath = pkgPaths.[cur]
             let mutable j = k - 1
@@ -129,7 +129,8 @@ let wsSortPackageIndices (pkgNames: string array) (pkgPaths: string array) (cnt:
             while j >= 0 && keep do
                 let prev = order.[j]
                 let gt =
-                    if pkgNames.[prev] = curName then strGt pkgPaths.[prev] curPath
+                    if prev < 0 || prev >= k then false
+                    elif pkgNames.[prev] = curName then strGt pkgPaths.[prev] curPath
                     else strGt pkgNames.[prev] curName
                 if gt then
                     order.[j + 1] <- prev
@@ -160,22 +161,26 @@ let wsWriteLock (targetPath: string) (st: int array) : int =
             let pos : int array = Array.zeroCreate 1
             bufEmitStr out pos "# Deterministic Clef lockfile (Pure-Clef, FIPS 180-4 SHA-256)\nversion = 1\n"
             let mutable i = 0
-            while i < cnt do
+            let mutable valid = true
+            while i < cnt && valid do
                 let idx = order.[i]
-                bufEmitStr out pos "\n[[package]]\nname = "
-                wsEmitTomlEscStr out pos pkgNames.[idx]
-                bufEmitStr out pos "\nversion = "
-                wsEmitTomlEscStr out pos pkgVers.[idx]
-                bufEmitStr out pos "\nsource = "
-                wsEmitTomlEscStr out pos pkgSources.[idx]
-                if pkgRevs.[idx].Length > 0 then
-                    bufEmitStr out pos "\nrev = "
-                    wsEmitTomlEscStr out pos pkgRevs.[idx]
-                bufEmitStr out pos "\nsha256 = "
-                wsEmitTomlEscStr out pos pkgShas.[idx]
-                bufEmitStr out pos "\n"
+                if idx < 0 || idx >= WS_MAX_PACKAGES then valid <- false
+                else
+                    bufEmitStr out pos "\n[[package]]\nname = "
+                    wsEmitTomlEscStr out pos pkgNames.[idx]
+                    bufEmitStr out pos "\nversion = "
+                    wsEmitTomlEscStr out pos pkgVers.[idx]
+                    bufEmitStr out pos "\nsource = "
+                    wsEmitTomlEscStr out pos pkgSources.[idx]
+                    if pkgRevs.[idx].Length > 0 then
+                        bufEmitStr out pos "\nrev = "
+                        wsEmitTomlEscStr out pos pkgRevs.[idx]
+                    bufEmitStr out pos "\nsha256 = "
+                    wsEmitTomlEscStr out pos pkgShas.[idx]
+                    bufEmitStr out pos "\n"
                 i <- i + 1
-            if writeFileBytes lockOut.[0] out pos.[0] <> 0 then
+            if not valid then 1
+            elif writeFileBytes lockOut.[0] out pos.[0] <> 0 then
                 Console.ewriteln (String.concat2 "clef restore: failed to write lockfile: " lockOut.[0])
                 1
             else
@@ -223,8 +228,7 @@ let wsVerifyLock (targetPath: string) (st: int array) : int =
                     let lShas : string array = Array.zeroCreate WS_MAX_PACKAGES
                     let mutable lCnt = 0
                     let mutable elem = tomlFirstChild tNodes arrNode
-                    let mutable guard = 0
-                    while elem >= 0 && guard < WS_MAX_PACKAGES do
+                    while elem >= 0 && lCnt < WS_MAX_PACKAGES do
                         let nn = tomlTryGetPath tNodes tPool elem "name"
                         let sn = tomlTryGetPath tNodes tPool elem "source"
                         let rn = tomlTryGetPath tNodes tPool elem "rev"
@@ -235,14 +239,13 @@ let wsVerifyLock (targetPath: string) (st: int array) : int =
                         lShas.[lCnt] <- if hn >= 0 then tomlAsString tNodes tPool hn else ""
                         lCnt <- lCnt + 1
                         elem <- tomlNextSibling tNodes elem
-                        guard <- guard + 1
                     let actualCnt = cntRef.[0]
                     let mutable mismatches = 0
                     let mutable i = 0
-                    while i < actualCnt do
+                    while i < actualCnt && i < WS_MAX_PACKAGES do
                         let nm = pkgNames.[i]
                         let li = findPathIdx lNames lCnt nm
-                        if li < 0 then
+                        if li < 0 || li >= WS_MAX_PACKAGES then
                             Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: package missing from clef.lock: " nm)
                             mismatches <- mismatches + 1
                         else
@@ -256,7 +259,7 @@ let wsVerifyLock (targetPath: string) (st: int array) : int =
                                 Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: source mismatch for package '" (String.concat2 nm (String.concat2 "' (locked=" (String.concat2 lSources.[li] (String.concat2 ", actual=" (String.concat2 pkgSources.[i] ")"))))))
                                 mismatches <- mismatches + 1
                         i <- i + 1
-                    if lCnt <> actualCnt && mismatches = 0 then
+                    if (elem >= 0 || lCnt <> actualCnt) && mismatches = 0 then
                         Console.ewriteln (String.concat2 "CCS8602 [LockfileMismatch]: locked package count mismatch (locked=" (String.concat2 (Format.int lCnt) (String.concat2 ", actual=" (String.concat2 (Format.int actualCnt) ")"))))
                         mismatches <- mismatches + 1
                     if mismatches > 0 then 1 else 0

@@ -527,8 +527,9 @@ module FidprojHost =
                                 let dup =
                                     if dedupNormKey then hostFindNormKeyIdx outProjs cntRef.[0] (hostNormKey full) >= 0
                                     else findPathIdx outProjs cntRef.[0] full >= 0
-                                if not dup then
-                                    outProjs.[cntRef.[0]] <- full
+                                let dst = cntRef.[0]
+                                if not dup && dst >= 0 && dst < outProjs.Length then
+                                    outProjs.[dst] <- full
                                     cntRef.[0] <- cntRef.[0] + 1
                         more <- w_find_next_file h fd <> 0
                     let _ = w_find_close h
@@ -538,8 +539,9 @@ module FidprojHost =
             let sc = hostListDirFidprojsShallow rootDir shallow
             let mutable i = 0
             while i >= 0 && i < shallow.Length && i < sc && cntRef.[0] < outProjs.Length do
-                if hostStrContainsInsensitive (basenameOfPath shallow.[i]) "test" then
-                    outProjs.[cntRef.[0]] <- shallow.[i]
+                let dst = cntRef.[0]
+                if dst >= 0 && dst < outProjs.Length && hostStrContainsInsensitive (basenameOfPath shallow.[i]) "test" then
+                    outProjs.[dst] <- shallow.[i]
                     cntRef.[0] <- cntRef.[0] + 1
                 i <- i + 1
         let added = cntRef.[0] - before
@@ -658,7 +660,7 @@ module FidprojHost =
                         let ab = if a < b then a else b
                         let cd = if c < d then c else d
                         if ab < cd then ab else cd
-                    while depChild >= 0 && depGuard < 1024 && dc < maxDeps do
+                    while depChild >= 0 && depGuard < 1024 && dc < maxDeps && depStart + dc < depKeys.Length && depStart + dc < depKinds.Length && depStart + dc < depVal1.Length && depStart + dc < depVal2.Length do
                         let dk = tomlKind tNodes depChild
                         let key = tomlEntryKey tNodes tPool depChild
                         if dk = TOML_TABLE || dk = TOML_INLINE_TABLE then
@@ -735,10 +737,10 @@ module FidprojHost =
                                 let mutable isDup = false
                                 if dedupSrcs then
                                     let mutable k = 0
-                                    while k < sc && not isDup do
+                                    while k < sc && srcStart + k < srcPathsOut.Length && not isDup do
                                         if srcPathsOut.[srcStart + k] = sVal then isDup <- true
                                         k <- k + 1
-                                if not isDup && sVal.Length > 0 then
+                                if not isDup && sVal.Length > 0 && srcStart + sc < srcPathsOut.Length then
                                     srcPathsOut.[srcStart + sc] <- sVal
                                     sc <- sc + 1
                         sChild <- tomlNextSibling tNodes sChild
@@ -821,12 +823,12 @@ module FidprojHost =
         let existIdx =
             if preserveCase then hostFindNormKeyIdx visPaths meta.[0] (hostNormKey normProj)
             else findPathIdx visPaths meta.[0] normProj
+        let vIdx = meta.[0]
         if existIdx >= 0 then
             if strictMode && existIdx < visState.Length && visState.[existIdx] = 1 then
                 Console.ewriteln (String.concat2 "CCS8600 [ProjectDependencyCycle]: cyclic .fidproj dependency detected: " normProj)
                 st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
-        elif meta.[0] < visPaths.Length && meta.[0] < visState.Length then
-            let vIdx = meta.[0]
+        elif vIdx >= 0 && vIdx < visPaths.Length && vIdx < visState.Length then
             visPaths.[vIdx] <- normProj
             visState.[vIdx] <- 1
             meta.[0] <- vIdx + 1
@@ -865,7 +867,7 @@ module FidprojHost =
                     dag.Counts.[3] <- depOff + depCntOut.[0]
                     dag.Counts.[4] <- srcOff + srcCntOut.[0]
                     let sp = dag.Counts.[2]
-                    if sp < dag.FrameProj.Length then
+                    if sp >= 0 && sp < HOST_DAG_MAX_PROJS && sp < dag.FrameProj.Length then
                         dag.FrameProj.[sp] <- normProj
                         dag.FrameBase.[sp] <- dirOfPath normProj
                         dag.FrameVisIdx.[sp] <- vIdx
@@ -892,38 +894,48 @@ module FidprojHost =
         let mutable keep = true
         while keep && dag.Counts.[2] > 0 && (not strictMode || st.[(stSlotIdx StateSlot.ErrCnt)] = 0) do
             let f = dag.Counts.[2] - 1
-            let cur = dag.FrameDepCur.[f]
-            let depCnt = dag.FrameDepEnd.[f]
-            if cur < depCnt then
-                let di = dag.FrameDepOff.[f] + cur
-                dag.FrameDepCur.[f] <- cur + 1
-                let dk = dag.DepKinds.[di]
-                if dk = HOST_DEP_PATH then
-                    let depFull = dag.DepVal1.[di]
-                    if depFull.Length > 0 then
-                        hostDagPush depFull visPaths visState meta st strictMode preserveCase onlyFidprojDeps onlyClefFs dag
-                elif allowExtended then
-                    dag.Counts.[5] <- di
-                    dag.Counts.[6] <- f
-                    retDep <- di
-                    keep <- false
+            if f < 0 || f >= HOST_DAG_MAX_PROJS then
+                st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+                keep <- false
             else
-                let sOff = dag.FrameSrcOff.[f]
-                let sCnt = dag.FrameSrcCnt.[f]
-                let mutable si = 0
-                while si < sCnt do
-                    let fullSrc = dag.FilePool.[sOff + si]
-                    let dup =
-                        if preserveCase then hostFindNormKeyIdx srcPaths meta.[1] (hostNormKey fullSrc) >= 0
-                        else findPathIdx srcPaths meta.[1] fullSrc >= 0
-                    if not dup && meta.[1] < srcPaths.Length then
-                        srcPaths.[meta.[1]] <- fullSrc
-                        meta.[1] <- meta.[1] + 1
-                    si <- si + 1
-                let vIdx = dag.FrameVisIdx.[f]
-                if vIdx >= 0 && vIdx < visState.Length then
-                    visState.[vIdx] <- 2
-                dag.Counts.[2] <- f
+                let cur = dag.FrameDepCur.[f]
+                let depCnt = dag.FrameDepEnd.[f]
+                if cur < depCnt then
+                    let di = dag.FrameDepOff.[f] + cur
+                    if di < 0 || di >= HOST_DAG_MAX_DEPS then
+                        st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+                        keep <- false
+                    else
+                        dag.FrameDepCur.[f] <- cur + 1
+                        let dk = dag.DepKinds.[di]
+                        if dk = HOST_DEP_PATH then
+                            let depFull = dag.DepVal1.[di]
+                            if depFull.Length > 0 then
+                                hostDagPush depFull visPaths visState meta st strictMode preserveCase onlyFidprojDeps onlyClefFs dag
+                        elif allowExtended then
+                            dag.Counts.[5] <- di
+                            dag.Counts.[6] <- f
+                            retDep <- di
+                            keep <- false
+                else
+                    let sOff = dag.FrameSrcOff.[f]
+                    let sCnt = dag.FrameSrcCnt.[f]
+                    let mutable si = 0
+                    while si < sCnt && sOff + si >= 0 && sOff + si < dag.FilePool.Length do
+                        let fullSrc = dag.FilePool.[sOff + si]
+                        let dup =
+                            if preserveCase then hostFindNormKeyIdx srcPaths meta.[1] (hostNormKey fullSrc) >= 0
+                            else findPathIdx srcPaths meta.[1] fullSrc >= 0
+                        let dst = meta.[1]
+                        if not dup && dst >= 0 && dst < srcPaths.Length then
+                            srcPaths.[dst] <- fullSrc
+                            meta.[1] <- meta.[1] + 1
+                        si <- si + 1
+                    if si <> sCnt then st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+                    let vIdx = dag.FrameVisIdx.[f]
+                    if vIdx >= 0 && vIdx < visState.Length then
+                        visState.[vIdx] <- 2
+                    dag.Counts.[2] <- f
         retDep
 
     let collectFidprojDag

@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$ClefExe = "$env:LOCALAPPDATA\Clef\bin\clef.exe",
     [switch]$Strict
 )
@@ -471,6 +471,61 @@ let bad1 (cnt: int) : unit =
 [<EntryPoint>]
 let main (argv: string array) : int = 0
 '@
+
+# @spec-test: rule.saturation.unbounded@0239, rule.saturation.equivalence@0239
+# Two premise keys per contract. The last pair lands past the first page.
+$prefix = "module CachePressure`n" + ((1..2500 | ForEach-Object {
+    "let f$_ (x: int) : int =`n    require (x >= $_)`n    ensure fun r -> r + 0 >= $_`n    x`n"
+}) -join "`n")
+foreach ($bound in 2500, 2501) {
+    $file = Join-Path $tmpDir "RT_ThmCache_Pages_$bound.clef"
+    $last = "let replay (x: int) : int =`n    require (x >= 2500)`n    ensure fun r -> r + 0 >= $bound`n    x`n"
+    [IO.File]::WriteAllText($file, $prefix + $last)
+    $output = & $ClefExe compile $file --check-only --analysis --no-cache --diag-format json
+    $rc = $LASTEXITCODE
+    $result = ($output -join "`n") | ConvertFrom-Json
+    $tables = $result.summary.proofTables
+    $ok = $tables.theorems -ge 5000 -and $tables.satCount -eq 0 -and $tables.satMask -eq 0
+    if ($bound -eq 2500) {
+        $ok = $ok -and $rc -eq 0 -and $result.ok -and $tables.cacheHits -ge 1 -and $result.summary.contracts.proved -eq 5002
+    } else {
+        $errors = @($result.diagnostics | Where-Object severity -eq error)
+        $ok = $ok -and $rc -ne 0 -and !$result.ok -and $errors.Count -eq 1 -and
+            $errors[0].category -eq 'ContractFalsifiable' -and $result.summary.contracts.refuted -eq 1
+    }
+    if ($ok) {
+        Write-Host "  [PASS] RT_ThmCache_Pages_$bound"
+        $script:pass++
+    } else {
+        Write-Host "  [FAIL] RT_ThmCache_Pages_$bound rc=$rc tables=$tables"
+        $script:fail++
+    }
+}
+
+# @spec-test: rule.standing.exactly-one@0009
+$inputPath = Join-Path $tmpDir 'RT_DynamicCount.clef'
+$dossierPath = Join-Path $tmpDir 'RT_DynamicCount.json'
+[IO.File]::WriteAllText($inputPath, @'
+module DynamicCount
+let bounded (x: int) : int =
+    check (x >= 0) then
+        x
+    else
+        0
+'@)
+& $ClefExe compile $inputPath --check-only --no-cache --emit-dossier $dossierPath
+$rc = $LASTEXITCODE
+$dossier = Get-Content -LiteralPath $dossierPath -Raw | ConvertFrom-Json
+$checks = @($dossier.checks | Where-Object status -eq dynamic)
+if ($rc -eq 0 -and $checks.Count -eq 1 -and $checks[0].function -eq 'bounded' -and
+    $dossier.summary.contractsDynamic -eq $checks.Count -and
+    $dossier.summary.contractsTotal -eq ($dossier.summary.contractsProved + $checks.Count)) {
+    Write-Host '  [PASS] RT_DynamicCount'
+    $script:pass++
+} else {
+    Write-Host '  [FAIL] RT_DynamicCount'
+    $script:fail++
+}
 
 Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
 Write-Host ""

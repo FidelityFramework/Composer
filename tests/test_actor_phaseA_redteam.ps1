@@ -458,7 +458,7 @@ let bad (v: View<int>) =
 '@
 
     # RT_A10b: VC-MULTI cloning frame capturing ReplyToken<int> -> CCS8366
-    RunNegativeCode 'RT_A10b_VcMultiReplyTokenCapture_CCS8366' 'CCS8366' @'
+    RunNegativeCodes 'RT_A10b_VcMultiReplyTokenCapture_CCS8366' @('CCS8366', 'CLEF4049') @'
 module RtA10b
 open Clef.Core.Actors
 
@@ -770,7 +770,7 @@ let bad (v: View<int>) =
 '@
 
     # RT_A26: ReplyToken dropped via local binding without ReplyToken.reply -> must still fire CCS8368
-    RunNegativeCode 'RT_A26_ReplyTokenSilentDropViaLet_CCS8368' 'CCS8368' @'
+    RunNegativeCodes 'RT_A26_ReplyTokenSilentDropViaLet_CCS8368' @('CCS8368', 'CLEF4049') @'
 module RtA26
 open Clef.Core.Actors
 
@@ -873,7 +873,7 @@ let bad (tok: ReplyToken<int>) =
 '@
 
     # RT_A32b: ReplyToken dropped through a local alias passed to `ignore` -> must fire CCS8368
-    RunNegativeCode 'RT_A32b_ReplyTokenAliasIgnoreDrop_CCS8368' 'CCS8368' @'
+    RunNegativeCodes 'RT_A32b_ReplyTokenAliasIgnoreDrop_CCS8368' @('CCS8368', 'CLEF4049') @'
 module RtA32b
 open Clef.Core.Actors
 
@@ -883,7 +883,7 @@ let bad (tok: ReplyToken<int>) =
 '@
 
     # RT_A32c: ReplyToken dropped through an unconstrained generic helper `dropAny<'T>` -> must fire CCS8368
-    RunNegativeCode 'RT_A32c_ReplyTokenGenericDropAny_CCS8368' 'CCS8368' @'
+    RunNegativeCodes 'RT_A32c_ReplyTokenGenericDropAny_CCS8368' @('CCS8368', 'CLEF4049') @'
 module RtA32c
 open Clef.Core.Actors
 
@@ -894,7 +894,8 @@ let bad (tok: ReplyToken<int>) =
 '@
 
     # RT_A32d: Positive control - alias handed to a callee whose parameter is a checked ReplyToken -> clean
-    RunPositiveCheck 'RT_A32d_ReplyTokenAliasHandoffToLinearCallee_Clean' @'
+    # Keep implicit-copy rejections paired with explicit handoffs under rule.no-copy.no-implicit-copy@0142.
+    RunNegativeCode 'RT_A32d_ReplyTokenAliasHandoffToLinearCallee_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module RtA32d
 open Clef.Core.Actors
 
@@ -904,6 +905,18 @@ let finish (tok: ReplyToken<int>) (v: int) =
 let good (tok: ReplyToken<int>) =
     let a = tok
     finish a 3
+'@
+
+    RunPositiveCheck 'RT_A32d_ReplyTokenAliasHandoffToLinearCallee_Clean' @'
+module RtA32d
+open Clef.Core.Actors
+
+let finish (tok: ReplyToken<int>) (v: int) =
+    ReplyToken.reply tok v
+
+let good (tok: ReplyToken<int>) =
+    let a = { tok }
+    finish ({ a }) 3
 '@
 
     # RT_A33: Nested `let f = 99` shadow before `let f = DCont.frame ...; cloneFrame f` -> clean (no CCS8366 FP)
@@ -989,13 +1002,13 @@ open Clef.Core.Actors
 type TokBox = TokBox of ReplyToken<int>
 
 let bad (tok: ReplyToken<int>) (tok2: ReplyToken<int>) =
-    let b = TokBox tok2
+    let b = TokBox ({ tok2 })
     match b with
     | TokBox tok -> ReplyToken.reply tok 1
 '@
 
     # RT_A37a: R3-BUG-02 - ReplyToken consumed only inside a never-invoked closure -> CCS8368
-    RunNegativeCode 'RT_A37a_ReplyTokenUncalledClosure_CCS8368' 'CCS8368' @'
+    RunNegativeCodes 'RT_A37a_ReplyTokenUncalledClosure_CCS8368' @('CCS8368', 'CLEF4049') @'
 module RtA37a
 open Clef.Core.Actors
 
@@ -1005,7 +1018,7 @@ let bad (tok: ReplyToken<int>) =
 '@
 
     # RT_A37b: R3-BUG-02 - ReplyToken consumed inside a closure invoked twice -> CCS8369
-    RunNegativeCode 'RT_A37b_ReplyTokenClosureCalledTwice_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'RT_A37b_ReplyTokenClosureCalledTwice_CCS8369' @('CCS8369', 'CLEF4049') @'
 module RtA37b
 open Clef.Core.Actors
 
@@ -1064,7 +1077,7 @@ let bad (target: ActorRef<CHandle array>) (h: CHandle) : Result<unit, RpcFault> 
 '@
 
     # RT_A39a: R3-BUG-04 - ReplyToken aliased through a `LetTup` destructure, replied through both -> CCS8369
-    RunNegativeCode 'RT_A39a_LetTupReplyTokenAlias_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'RT_A39a_LetTupReplyTokenAlias_CCS8369' @('CCS8369', 'CLEF4049') @'
 module RtA39a
 open Clef.Core.Actors
 
@@ -1112,7 +1125,7 @@ let bad (tok: IncarnationToken) =
     # =====================================================================
 
     # P1_6: R4-BUG-01 - frame body replies, but the frame is bound and never resumed -> CCS8368
-    RunNegativeCode 'P1_6_UnresumedFrameReplyDrop_CCS8368' 'CCS8368' @'
+    RunNegativeCodes 'P1_6_UnresumedFrameReplyDrop_CCS8368' @('CCS8368', 'CLEF4049') @'
 module P16
 open Clef.Core.Actors
 
@@ -1132,7 +1145,7 @@ let bad () =
 '@
 
     # P1_8b: R4-BUG-01 - frame capturing a reply token invoked directly twice -> CCS8365 + CCS8369
-    RunNegativeCodes 'P1_8b_FrameDirectCallTwiceReply_CCS8365_CCS8369' @('CCS8365', 'CCS8369') @'
+    RunNegativeCodes 'P1_8b_FrameDirectCallTwiceReply_CCS8365_CCS8369' @('CCS8365', 'CCS8369', 'CLEF4049') @'
 module P18b
 open Clef.Core.Actors
 
@@ -1143,7 +1156,7 @@ let bad (tok: ReplyToken<int>) =
 '@
 
     # P1_9: R4-BUG-06 - reply token aliased through a tuple bound to a name, then destructured -> CCS8369
-    RunNegativeCode 'P1_9_AliasedTupleLetTupReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'P1_9_AliasedTupleLetTupReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module P19
 open Clef.Core.Actors
 
@@ -1155,7 +1168,7 @@ let bad (tok: ReplyToken<int>) =
 '@
 
     # P1_10: R4-BUG-06 - reply token reached through a 2-step nested `LetTup` -> CCS8369
-    RunNegativeCode 'P1_10_NestedLetTupReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'P1_10_NestedLetTupReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module P110
 open Clef.Core.Actors
 
@@ -1167,7 +1180,7 @@ let bad (tok: ReplyToken<int>) =
 '@
 
     # P2_9: R4-BUG-02 - local `let rec` replies on every iteration -> CCS8369
-    RunNegativeCode 'P2_9_LetRecDoubleReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'P2_9_LetRecDoubleReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module P29
 open Clef.Core.Actors
 
@@ -1208,7 +1221,7 @@ let bad () =
 '@
 
     # P2_12: R4-BUG-03 - `let mutable a = tok; a <- other`: `tok` may be overwritten (CCS8368), `other` replied twice (CCS8369)
-    RunNegativeCodes 'P2_12_MutableTokenReassign_CCS8368_CCS8369' @('CCS8368', 'CCS8369') @'
+    RunNegativeCodes 'P2_12_MutableTokenReassign_CCS8368_CCS8369' @('CCS8368', 'CCS8369', 'CLEF4049') @'
 module P212
 open Clef.Core.Actors
 
@@ -1220,7 +1233,7 @@ let bad (tok: ReplyToken<int>) (other: ReplyToken<int>) =
 '@
 
     # P2_14: R4-BUG-03 - a `let mutable` closure capturing the token is not a static closure -> CCS8369
-    RunNegativeCode 'P2_14_MutableClosureReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'P2_14_MutableClosureReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module P214
 open Clef.Core.Actors
 
@@ -1241,7 +1254,7 @@ let bad (other: ActorRef<int>) : Result<int, RpcFault> =
 '@
 
     # P2_16: R4-BUG-04 - a failing `when` guard consumes the token, then the fallthrough arm consumes it again -> CCS8369
-    RunNegativeCode 'P2_16_GuardFallthroughDoubleReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'P2_16_GuardFallthroughDoubleReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module P216
 open Clef.Core.Actors
 
@@ -1256,7 +1269,7 @@ let bad (tok: ReplyToken<int>) (x: int) =
 '@
 
     # P2_17: R4-BUG-05 - token consumed only on the right of a short-circuiting `&&` -> CCS8368
-    RunNegativeCode 'P2_17_ShortCircuitAndReply_CCS8368' 'CCS8368' @'
+    RunNegativeCodes 'P2_17_ShortCircuitAndReply_CCS8368' @('CCS8368', 'CLEF4049') @'
 module P217
 open Clef.Core.Actors
 
@@ -1269,7 +1282,7 @@ let bad (tok: ReplyToken<int>) (flag: bool) : bool =
 '@
 
     # P2_18: R4-BUG-05 - token consumed only on the right of a short-circuiting `||` -> CCS8368
-    RunNegativeCode 'P2_18_ShortCircuitOrReply_CCS8368' 'CCS8368' @'
+    RunNegativeCodes 'P2_18_ShortCircuitOrReply_CCS8368' @('CCS8368', 'CLEF4049') @'
 module P218
 open Clef.Core.Actors
 
@@ -1317,7 +1330,7 @@ let good () =
 '@
 
     # P4_1b: R4-BUG-06 - token stored in a record field, replied through the field and the original -> CCS8369
-    RunNegativeCode 'P4_1b_RecordFieldReplyAlias_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'P4_1b_RecordFieldReplyAlias_CCS8369' @('CCS8369', 'CLEF4049') @'
 module P41b
 open Clef.Core.Actors
 
@@ -1330,7 +1343,7 @@ let bad (tok: ReplyToken<int>) =
 '@
 
     # P4_1c: R4-BUG-06 positive - token replied exactly once through a record field -> clean
-    RunPositiveCheck 'P4_1c_RecordFieldReplyOnce_Clean' @'
+    RunNegativeCode 'P4_1c_RecordFieldReplyOnce_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module P41c
 open Clef.Core.Actors
 
@@ -1338,6 +1351,17 @@ type TokBox = { Tok : ReplyToken<int> }
 
 let good (tok: ReplyToken<int>) =
     let box = { Tok = tok }
+    ReplyToken.reply box.Tok 1
+'@
+
+    RunPositiveCheck 'P4_1c_RecordFieldReplyOnce_Clean' @'
+module P41c
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int> }
+
+let good (tok: ReplyToken<int>) =
+    let box = { Tok = { tok } }
     ReplyToken.reply box.Tok 1
 '@
 
@@ -1354,7 +1378,7 @@ let bad () : Result<int, RpcFault> =
 '@
 
     # P4_3: R4-BUG-06 positive - token projected out of a matched tuple and replied once -> clean
-    RunPositiveCheck 'P4_3_MatchTupleReplyOnce_Clean' @'
+    RunNegativeCode 'P4_3_MatchTupleReplyOnce_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module P43
 open Clef.Core.Actors
 
@@ -1363,8 +1387,17 @@ let good (tok: ReplyToken<int>) =
     | (t, _) -> ReplyToken.reply t 1
 '@
 
+    RunPositiveCheck 'P4_3_MatchTupleReplyOnce_Clean' @'
+module P43
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) =
+    match ({ tok }, 1) with
+    | (t, _) -> ReplyToken.reply t 1
+'@
+
     # P4_5: R4-BUG-06 - token projected out of a matched tuple, replied through both names -> CCS8369
-    RunNegativeCode 'P4_5_MatchTupleReplyAlias_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'P4_5_MatchTupleReplyAlias_CCS8369' @('CCS8369', 'CLEF4049') @'
 module P45
 open Clef.Core.Actors
 
@@ -1376,7 +1409,7 @@ let bad (tok: ReplyToken<int>) =
 '@
 
     # P4_7: R4-BUG-06 - token projected through `Some t` on `Some tok`, replied through both names -> CCS8369
-    RunNegativeCode 'P4_7_MatchSomeReplyAlias_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'P4_7_MatchSomeReplyAlias_CCS8369' @('CCS8369', 'CLEF4049') @'
 module P47
 open Clef.Core.Actors
 
@@ -1402,7 +1435,7 @@ let bad (optTok: ReplyToken<int> option) =
 '@
 
     # R_P4_9: R4-BUG-06/07 - `Some` arm binder aliased again by `let`, replied through both -> CCS8369
-    RunNegativeCode 'R_P4_9_OptionArmLetAliasReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R_P4_9_OptionArmLetAliasReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module RP49
 open Clef.Core.Actors
 
@@ -1452,7 +1485,7 @@ let classify<'T when 'T : (int | string)> (x: 'T) : int =
 '@
 
     # R4X: event-counted frames, guards, short-circuits, record / LetTup / match projections (soundness pins)
-    RunPositiveCheck 'R4X_01_InlineResumedFrameReplyOnce_Clean' @'
+    RunNegativeCode 'R4X_01_InlineResumedFrameReplyOnce_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R4X01
 open Clef.Core.Actors
 
@@ -1460,7 +1493,17 @@ let good (tok: ReplyToken<int>) =
     DCont.resume (DCont.frame 1 (fun () -> ReplyToken.reply tok 1)) ()
 '@
 
-    RunPositiveCheck 'R4X_02_ReturnedFrameHandoff_Clean' @'
+    RunPositiveCheck 'R4X_01_InlineResumedFrameReplyOnce_Clean' @'
+module R4X01
+open Clef.Core.Actors
+type Captured = { Token: ReplyToken<int> }
+
+let good (tok: ReplyToken<int>) =
+    let captured = { Token = { tok } }
+    DCont.resume (DCont.frame 1 (fun () -> ReplyToken.reply captured.Token 1)) ()
+'@
+
+    RunNegativeCode 'R4X_02_ReturnedFrameHandoff_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R4X02
 open Clef.Core.Actors
 
@@ -1469,8 +1512,19 @@ let good (tok: ReplyToken<int>) =
     f
 '@
 
+    RunPositiveCheck 'R4X_02_ReturnedFrameHandoff_Clean' @'
+module R4X02
+open Clef.Core.Actors
+type Captured = { Token: ReplyToken<int> }
+
+let good (tok: ReplyToken<int>) =
+    let captured = { Token = { tok } }
+    let f = DCont.frame 1 (fun () -> ReplyToken.reply captured.Token 1)
+    f
+'@
+
     # A spent frame that escapes is a second resumable claim (VC-ONE) as well as a second reply (linearity).
-    RunNegativeCodes 'R4X_03_FrameResumedAndEscaped_CCS8365_CCS8369' @('CCS8365', 'CCS8369') @'
+    RunNegativeCodes 'R4X_03_FrameResumedAndEscaped_CCS8365_CCS8369' @('CCS8365', 'CCS8369', 'CLEF4049') @'
 module R4X03
 open Clef.Core.Actors
 
@@ -1482,7 +1536,7 @@ let bad (tok: ReplyToken<int>) =
     sink f
 '@
 
-    RunNegativeCode 'R4X_04_DiscardedFrameStatement_CCS8368' 'CCS8368' @'
+    RunNegativeCodes 'R4X_04_DiscardedFrameStatement_CCS8368' @('CCS8368', 'CLEF4049') @'
 module R4X04
 open Clef.Core.Actors
 
@@ -1501,7 +1555,7 @@ let good (tok: ReplyToken<int>) (x: int) (c: bool) =
     | _ -> ReplyToken.reply tok 2
 '@
 
-    RunPositiveCheck 'R4X_06_ShortCircuitLhsReply_Clean' @'
+    RunNegativeCode 'R4X_06_ShortCircuitLhsReply_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R4X06
 open Clef.Core.Actors
 
@@ -1511,6 +1565,18 @@ let replyTrue (t: ReplyToken<int>) : bool =
 
 let good (tok: ReplyToken<int>) (flag: bool) : bool =
     replyTrue tok && flag
+'@
+
+    RunPositiveCheck 'R4X_06_ShortCircuitLhsReply_Clean' @'
+module R4X06
+open Clef.Core.Actors
+
+let replyTrue (t: ReplyToken<int>) : bool =
+    ReplyToken.reply t 1
+    true
+
+let good (tok: ReplyToken<int>) (flag: bool) : bool =
+    replyTrue ({ tok }) && flag
 '@
 
     RunNegativeCode 'R4X_07_TupleOfCHandleClosureTell_CCS8371' 'CCS8371' @'
@@ -1553,7 +1619,7 @@ let bad () : Result<int, RpcFault> =
 
     # R5: Round-5 red-team pins (lambda / closure token params, frame escapes and field invocations, record
     # copy-and-update, LetTup / record-bound frames, closure captures, path-aware retirement, composite token params)
-    RunNegativeCode 'R5_01c_RecordUpdateReplyAlias_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R5_01c_RecordUpdateReplyAlias_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R501c
 open Clef.Core.Actors
 
@@ -1604,7 +1670,7 @@ let bad () : Result<int, RpcFault> =
     Actor.postAndReply b3.R 42
 '@
 
-    RunNegativeCodes 'R5_02a_SpentFrameReturned_CCS8365_CCS8369' @('CCS8365', 'CCS8369') @'
+    RunNegativeCodes 'R5_02a_SpentFrameReturned_CCS8365_CCS8369' @('CCS8365', 'CCS8369', 'CLEF4049') @'
 module R502a
 open Clef.Core.Actors
 
@@ -1614,7 +1680,7 @@ let bad (tok: ReplyToken<int>) =
     f
 '@
 
-    RunNegativeCode 'R5_02b_FrameIgnoredDrop_CCS8368' 'CCS8368' @'
+    RunNegativeCodes 'R5_02b_FrameIgnoredDrop_CCS8368' @('CCS8368', 'CLEF4049') @'
 module R502b
 open Clef.Core.Actors
 
@@ -1623,7 +1689,7 @@ let bad (tok: ReplyToken<int>) =
     ignore f
 '@
 
-    RunNegativeCode 'R5_02c_FrameTupleDiscardDrop_CCS8368' 'CCS8368' @'
+    RunNegativeCodes 'R5_02c_FrameTupleDiscardDrop_CCS8368' @('CCS8368', 'CLEF4049') @'
 module R502c
 open Clef.Core.Actors
 
@@ -1633,7 +1699,7 @@ let bad (tok: ReplyToken<int>) =
     ()
 '@
 
-    RunNegativeCode 'R5_02d_FrameRecordDiscardDrop_CCS8368' 'CCS8368' @'
+    RunNegativeCodes 'R5_02d_FrameRecordDiscardDrop_CCS8368' @('CCS8368', 'CLEF4049') @'
 module R502d
 open Clef.Core.Actors
 
@@ -1645,7 +1711,7 @@ let bad (tok: ReplyToken<int>) =
     ()
 '@
 
-    RunNegativeCode 'R5_02e_InlineFrameIgnoredDrop_CCS8368' 'CCS8368' @'
+    RunNegativeCodes 'R5_02e_InlineFrameIgnoredDrop_CCS8368' @('CCS8368', 'CLEF4049') @'
 module R502e
 open Clef.Core.Actors
 
@@ -1653,7 +1719,7 @@ let bad (tok: ReplyToken<int>) =
     ignore (DCont.frame 1 (fun () -> ReplyToken.reply tok 1))
 '@
 
-    RunPositiveCheck 'R5_02f_RecordFieldFrameInvokedOnce_Clean' @'
+    RunNegativeCode 'R5_02f_RecordFieldFrameInvokedOnce_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R502f
 open Clef.Core.Actors
 
@@ -1661,6 +1727,20 @@ type FBox = { F : unit -> unit }
 
 let good (tok: ReplyToken<int>) =
     let f = DCont.frame 1 (fun () -> ReplyToken.reply tok 1)
+    let b = { F = f }
+    b.F ()
+'@
+
+    RunPositiveCheck 'R5_02f_RecordFieldFrameInvokedOnce_Clean' @'
+module R502f
+open Clef.Core.Actors
+type Captured = { Token: ReplyToken<int> }
+
+type FBox = { F : unit -> unit }
+
+let good (tok: ReplyToken<int>) =
+    let captured = { Token = { tok } }
+    let f = DCont.frame 1 (fun () -> ReplyToken.reply captured.Token 1)
     let b = { F = f }
     b.F ()
 '@
@@ -1769,7 +1849,7 @@ let bad () =
     ()
 '@
 
-    RunNegativeCode 'R5_08c_LocalClosureTokenHandoffThenReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R5_08c_LocalClosureTokenHandoffThenReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R508c
 open Clef.Core.Actors
 
@@ -1781,13 +1861,22 @@ let bad (tok: ReplyToken<int>) =
     ReplyToken.reply tok 3
 '@
 
-    RunPositiveCheck 'R5_08d_LocalClosureTokenHandoffOnce_Clean' @'
+    RunNegativeCode 'R5_08d_LocalClosureTokenHandoffOnce_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R508d
 open Clef.Core.Actors
 
 let good (tok: ReplyToken<int>) =
     let f (t: ReplyToken<int>) = ReplyToken.reply t 1
     f tok
+'@
+
+    RunPositiveCheck 'R5_08d_LocalClosureTokenHandoffOnce_Clean' @'
+module R508d
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) =
+    let f (t: ReplyToken<int>) = ReplyToken.reply t 1
+    f ({ tok })
 '@
 
     RunNegativeCode 'R5_11a_RecordParamTokenFieldTwice_CCS8369' 'CCS8369' @'
@@ -1819,7 +1908,7 @@ let bad (p: ReplyToken<int> * int) =
     ()
 '@
 
-    RunNegativeCode 'R5_13a_RecordBoundInlineFrameDropped_CCS8368' 'CCS8368' @'
+    RunNegativeCodes 'R5_13a_RecordBoundInlineFrameDropped_CCS8368' @('CCS8368', 'CLEF4049') @'
 module R513a
 open Clef.Core.Actors
 
@@ -1843,7 +1932,7 @@ let bad () =
     f ()
 '@
 
-    RunNegativeCodes 'R5_13c_RecordBoundFrameFieldCalledTwice_CCS8365_CCS8369' @('CCS8365', 'CCS8369') @'
+    RunNegativeCodes 'R5_13c_RecordBoundFrameFieldCalledTwice_CCS8365_CCS8369' @('CCS8365', 'CCS8369', 'CLEF4049') @'
 module R513c
 open Clef.Core.Actors
 
@@ -1855,7 +1944,7 @@ let bad (tok: ReplyToken<int>) =
     b.F ()
 '@
 
-    RunNegativeCodes 'R5_13d_RecordBoundFrameFieldResumedTwice_CCS8365_CCS8369' @('CCS8365', 'CCS8369') @'
+    RunNegativeCodes 'R5_13d_RecordBoundFrameFieldResumedTwice_CCS8365_CCS8369' @('CCS8365', 'CCS8369', 'CLEF4049') @'
 module R513d
 open Clef.Core.Actors
 
@@ -1957,7 +2046,7 @@ let good (m: Msg) =
     # R6: Round-6 structural fixes (frame escapes, composite / wildcard token drops, structural argument counting,
     # branch-aware foreign closures, stale incarnations on guards / fields / loop back-edges, resolved local closures,
     # transitive actor-plane helpers in cloned frames)
-    RunPositiveCheck 'R6_P04_LocalClosureTupleLitTokenHandoff_Clean' @'
+    RunNegativeCode 'R6_P04_LocalClosureTupleLitTokenHandoff_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R6P04
 open Clef.Core.Actors
 
@@ -1968,7 +2057,18 @@ let good (tok: ReplyToken<int>) =
     f (1, tok)
 '@
 
-    RunPositiveCheck 'R6_P04d_RecordLitTokenHandoff_Clean' @'
+    RunPositiveCheck 'R6_P04_LocalClosureTupleLitTokenHandoff_Clean' @'
+module R6P04
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) =
+    let f (p: int * ReplyToken<int>) =
+        let (_, t) = p
+        ReplyToken.reply t 1
+    f (1, { tok })
+'@
+
+    RunNegativeCode 'R6_P04d_RecordLitTokenHandoff_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R6P04d
 open Clef.Core.Actors
 
@@ -1980,7 +2080,19 @@ let good (tok: ReplyToken<int>) =
     consume { Tok = tok; X = 1 }
 '@
 
-    RunPositiveCheck 'R6_P04e_TupleLitTokenHandoff_Clean' @'
+    RunPositiveCheck 'R6_P04d_RecordLitTokenHandoff_Clean' @'
+module R6P04d
+open Clef.Core.Actors
+
+type TB = { Tok : ReplyToken<int>; X : int }
+
+let consume (b: TB) = ReplyToken.reply b.Tok b.X
+
+let good (tok: ReplyToken<int>) =
+    consume { Tok = { tok }; X = 1 }
+'@
+
+    RunNegativeCode 'R6_P04e_TupleLitTokenHandoff_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R6P04e
 open Clef.Core.Actors
 
@@ -1992,7 +2104,19 @@ let good (tok: ReplyToken<int>) =
     consume (1, tok)
 '@
 
-    RunPositiveCheck 'R6_P04f_SomeTokenHandoff_Clean' @'
+    RunPositiveCheck 'R6_P04e_TupleLitTokenHandoff_Clean' @'
+module R6P04e
+open Clef.Core.Actors
+
+let consume (p: int * ReplyToken<int>) =
+    let (x, t) = p
+    ReplyToken.reply t x
+
+let good (tok: ReplyToken<int>) =
+    consume (1, { tok })
+'@
+
+    RunNegativeCode 'R6_P04f_SomeTokenHandoff_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R6P04f
 open Clef.Core.Actors
 
@@ -2005,7 +2129,20 @@ let good (tok: ReplyToken<int>) =
     consume (Some tok)
 '@
 
-    RunNegativeCode 'R6_P04g_TupleLitSameTokenTwice_CCS8369' 'CCS8369' @'
+    RunPositiveCheck 'R6_P04f_SomeTokenHandoff_Clean' @'
+module R6P04f
+open Clef.Core.Actors
+
+let consume (o: ReplyToken<int> option) =
+    match o with
+    | Some t -> ReplyToken.reply t 1
+    | None -> ()
+
+let good (tok: ReplyToken<int>) =
+    consume (Some ({ tok }))
+'@
+
+    RunNegativeCodes 'R6_P04g_TupleLitSameTokenTwice_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R6P04g
 open Clef.Core.Actors
 
@@ -2018,7 +2155,7 @@ let bad (tok: ReplyToken<int>) =
     consumePair (tok, tok)
 '@
 
-    RunPositiveCheck 'R6_P05c_AliasedLocalClosureTokenHandoff_Clean' @'
+    RunNegativeCode 'R6_P05c_AliasedLocalClosureTokenHandoff_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R6P05c
 open Clef.Core.Actors
 
@@ -2026,6 +2163,16 @@ let good (tok: ReplyToken<int>) =
     let f (t: ReplyToken<int>) = ReplyToken.reply t 1
     let g = f
     g tok
+'@
+
+    RunPositiveCheck 'R6_P05c_AliasedLocalClosureTokenHandoff_Clean' @'
+module R6P05c
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) =
+    let f (t: ReplyToken<int>) = ReplyToken.reply t 1
+    let g = f
+    g ({ tok })
 '@
 
     RunNegativeCode 'R6_P10_ResumedThenPassedFrame_CCS8365' 'CCS8365' @'
@@ -2040,7 +2187,7 @@ let bad () =
     sink f
 '@
 
-    RunNegativeCodes 'R6_P10b_TokenFramePassedTwice_CCS8365_CCS8369' @('CCS8365', 'CCS8369') @'
+    RunNegativeCodes 'R6_P10b_TokenFramePassedTwice_CCS8365_CCS8369' @('CCS8365', 'CCS8369', 'CLEF4049') @'
 module R6P10b
 open Clef.Core.Actors
 
@@ -2317,7 +2464,7 @@ let bad (m: Msg) =
     | Ping _ -> ()
 '@
 
-    RunNegativeCode 'R6_P54_CopyUpdateDuplicatesTokenField_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R6_P54_CopyUpdateDuplicatesTokenField_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R6P54
 open Clef.Core.Actors
 
@@ -2355,7 +2502,7 @@ let bad () : Result<int, RpcFault> =
     b.F (Actor.self ())
 '@
 
-    RunPositiveCheck 'R6_P60_CrossFeatureAliasClosureFrameRecordHandoff_Clean' @'
+    RunNegativeCode 'R6_P60_CrossFeatureAliasClosureFrameRecordHandoff_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R6P60
 open Clef.Core.Actors
 
@@ -2367,6 +2514,23 @@ let good (tok: ReplyToken<int>) (c: bool) =
     let f (t: ReplyToken<int>) = consume { Tok = t; X = 2 }
     let g = f
     let fr = DCont.frame 1 (fun () -> if c then g tok else consume { Tok = tok; X = 1 })
+    fr
+'@
+
+    RunPositiveCheck 'R6_P60_CrossFeatureAliasClosureFrameRecordHandoff_Clean' @'
+module R6P60
+open Clef.Core.Actors
+type Captured = { Token: ReplyToken<int> }
+
+type TB = { Tok : ReplyToken<int>; X : int }
+
+let consume (b: TB) = ReplyToken.reply b.Tok b.X
+
+let good (tok: ReplyToken<int>) (c: bool) =
+    let captured = { Token = { tok } }
+    let f (t: ReplyToken<int>) = consume { Tok = { t }; X = 2 }
+    let g = f
+    let fr = DCont.frame 1 (fun () -> if c then g ({ captured.Token }) else consume { Tok = { captured.Token }; X = 1 })
     fr
 '@
 
@@ -2395,12 +2559,21 @@ let good (o: Outer) =
     ReplyToken.reply o.Inner.Tok o.Tag
 '@
 
-    RunPositiveCheck 'R6_G52_LetTupWildcardOverTupleLit_Clean' @'
+    RunNegativeCode 'R6_G52_LetTupWildcardOverTupleLit_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R6G52
 open Clef.Core.Actors
 
 let good (tok: ReplyToken<int>) =
     let (_, b) = (tok, 1)
+    ReplyToken.reply tok b
+'@
+
+    RunPositiveCheck 'R6_G52_LetTupWildcardOverTupleLit_Clean' @'
+module R6G52
+open Clef.Core.Actors
+
+let good (tok: ReplyToken<int>) =
+    let (_, b) = ({ tok }, 1)
     ReplyToken.reply tok b
 '@
 
@@ -2570,7 +2743,7 @@ let bad (r: Result<ReplyToken<int>, ReplyToken<int>>) =
 '@
 
     # R7-BUG-03: acArgClassCountAt for If/Match/Block
-    RunNegativeCode 'R7_A07_ArgCountIfDuplicateToken_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R7_A07_ArgCountIfDuplicateToken_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R7A07
 open Clef.Core.Actors
 
@@ -2583,7 +2756,7 @@ let bad (tok: ReplyToken<int>) (c: bool) =
     consume2 (if c then (tok, tok) else (tok, tok))
 '@
 
-    RunPositiveCheck 'R7_A07b_ArgCountIfBalanced_Clean' @'
+    RunNegativeCode 'R7_A07b_ArgCountIfBalanced_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R7A07b
 open Clef.Core.Actors
 
@@ -2595,7 +2768,19 @@ let good (tok: ReplyToken<int>) (c: bool) =
     consume (if c then (tok, 1) else (tok, 2))
 '@
 
-    RunNegativeCode 'R7_A07c_ArgCountMatchDuplicateToken_CCS8369' 'CCS8369' @'
+    RunPositiveCheck 'R7_A07b_ArgCountIfBalanced_Clean' @'
+module R7A07b
+open Clef.Core.Actors
+
+let consume (p: ReplyToken<int> * int) =
+    let (t, n) = p
+    ReplyToken.reply t n
+
+let good (tok: ReplyToken<int>) (c: bool) =
+    consume (if c then ({ tok }, 1) else ({ tok }, 2))
+'@
+
+    RunNegativeCodes 'R7_A07c_ArgCountMatchDuplicateToken_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R7A07c
 open Clef.Core.Actors
 
@@ -2608,7 +2793,7 @@ let bad (tok: ReplyToken<int>) (x: int) =
     consume2 (match x with | 0 -> (tok, tok) | _ -> (tok, tok))
 '@
 
-    RunPositiveCheck 'R7_A07d_ArgCountMatchBalanced_Clean' @'
+    RunNegativeCode 'R7_A07d_ArgCountMatchBalanced_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R7A07d
 open Clef.Core.Actors
 
@@ -2620,7 +2805,19 @@ let good (tok: ReplyToken<int>) (x: int) =
     consume (match x with | 0 -> (tok, 1) | _ -> (tok, 2))
 '@
 
-    RunNegativeCode 'R7_A07e_ArgCountBlockDuplicateToken_CCS8369' 'CCS8369' @'
+    RunPositiveCheck 'R7_A07d_ArgCountMatchBalanced_Clean' @'
+module R7A07d
+open Clef.Core.Actors
+
+let consume (p: ReplyToken<int> * int) =
+    let (t, n) = p
+    ReplyToken.reply t n
+
+let good (tok: ReplyToken<int>) (x: int) =
+    consume (match x with | 0 -> ({ tok }, 1) | _ -> ({ tok }, 2))
+'@
+
+    RunNegativeCodes 'R7_A07e_ArgCountBlockDuplicateToken_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R7A07e
 open Clef.Core.Actors
 
@@ -2633,7 +2830,7 @@ let bad (tok: ReplyToken<int>) =
     consume2 (let _k = 1 in (tok, tok))
 '@
 
-    RunNegativeCode 'R7_A07f_ArgCountIfPlusSeqDoubleReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R7_A07f_ArgCountIfPlusSeqDoubleReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R7A07f
 open Clef.Core.Actors
 
@@ -2736,7 +2933,7 @@ let bad () : Result<int, RpcFault> =
     b.F (Actor.self ())
 '@
 
-    RunNegativeCode 'R7_A10b_AliasedModuleFnDoubleConsume_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R7_A10b_AliasedModuleFnDoubleConsume_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R7A10b
 open Clef.Core.Actors
 
@@ -2749,7 +2946,7 @@ let bad (tok: ReplyToken<int>) =
     h tok
 '@
 
-    RunPositiveCheck 'R7_A10c_AliasedModuleFnSingleConsume_Clean' @'
+    RunNegativeCode 'R7_A10c_AliasedModuleFnSingleConsume_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R7A10c
 open Clef.Core.Actors
 
@@ -2759,6 +2956,18 @@ let consume (t: ReplyToken<int>) =
 let good (tok: ReplyToken<int>) =
     let h = consume
     h tok
+'@
+
+    RunPositiveCheck 'R7_A10c_AliasedModuleFnSingleConsume_Clean' @'
+module R7A10c
+open Clef.Core.Actors
+
+let consume (t: ReplyToken<int>) =
+    ReplyToken.reply t 1
+
+let good (tok: ReplyToken<int>) =
+    let h = consume
+    h ({ tok })
 '@
 
     RunNegativeCode 'R7_A10d_AliasedActorHelperInClonedFrame_CCS8366' 'CCS8366' @'
@@ -2886,7 +3095,7 @@ let good (o: Outer) =
     ReplyToken.reply x.Tok 1
 '@
 
-    RunPositiveCheck 'R7_A15c_NestedRecordLeafAliasReply_Clean' @'
+    RunNegativeCode 'R7_A15c_NestedRecordLeafAliasReply_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R7A15c
 open Clef.Core.Actors
 
@@ -2895,6 +3104,18 @@ type Outer = { Tag : int; Inner : TokBox }
 
 let good (o: Outer) =
     let t = o.Inner.Tok
+    ReplyToken.reply t 1
+'@
+
+    RunPositiveCheck 'R7_A15c_NestedRecordLeafAliasReply_Clean' @'
+module R7A15c
+open Clef.Core.Actors
+
+type TokBox = { Tok : ReplyToken<int> }
+type Outer = { Tag : int; Inner : TokBox }
+
+let good (o: Outer) =
+    let t = { o.Inner.Tok }
     ReplyToken.reply t 1
 '@
 
@@ -2913,7 +3134,7 @@ let good (o: Outer) =
     consumeBox x
 '@
 
-    RunNegativeCode 'R7_A15e_NestedRecordAliasDoubleReplyOnlyCCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R7_A15e_NestedRecordAliasDoubleReplyOnlyCCS8369' @('CCS8369', 'CLEF4049') @'
 module R7A15e
 open Clef.Core.Actors
 
@@ -3191,7 +3412,7 @@ let bad (c: bool) : Result<int, RpcFault> =
     dispatch c (Actor.self ())
 '@
 
-    RunNegativeCode 'R8_B04_BranchCalleeDoubleReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R8_B04_BranchCalleeDoubleReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R8B04
 open Clef.Core.Actors
 
@@ -3204,7 +3425,7 @@ let bad (tok: ReplyToken<int>) (cb: ReplyToken<int> -> unit) (c: bool) =
     ReplyToken.reply tok 2
 '@
 
-    RunNegativeCode 'R8_B04b_MutableCalleeDoubleReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R8_B04b_MutableCalleeDoubleReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R8B04b
 open Clef.Core.Actors
 
@@ -3216,6 +3437,21 @@ let bad (tok: ReplyToken<int>) (cb: ReplyToken<int> -> unit) (c: bool) =
     if c then h <- consume
     h tok
     ReplyToken.reply tok 2
+'@
+
+    RunNegativeCode 'R8_B05_BranchBothConsumeReply_ImplicitCopy_CLEF4049' 'CLEF4049' @'
+module R8B05
+open Clef.Core.Actors
+
+let consumeA (t: ReplyToken<int>) =
+    ReplyToken.reply t 1
+
+let consumeB (t: ReplyToken<int>) =
+    ReplyToken.reply t 2
+
+let good (tok: ReplyToken<int>) (c: bool) =
+    let h = if c then consumeA else consumeB
+    h tok
 '@
 
     RunPositiveCheck 'R8_B05_BranchBothConsumeReply_Clean' @'
@@ -3230,7 +3466,7 @@ let consumeB (t: ReplyToken<int>) =
 
 let good (tok: ReplyToken<int>) (c: bool) =
     let h = if c then consumeA else consumeB
-    h tok
+    h ({ tok })
 '@
 
     RunNegativeCode 'R8_B07_BranchCalleeOpaqueFfiFuel_CCS8372' 'CCS8372' @'
@@ -3438,7 +3674,7 @@ let bad (c: bool) =
     a + DCont.resume f1 2
 '@
 
-    RunNegativeCode 'R8_G06b_IfRecordFieldTokenDoubleReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R8_G06b_IfRecordFieldTokenDoubleReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R8G06b
 open Clef.Core.Actors
 
@@ -3451,7 +3687,7 @@ let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
     ReplyToken.reply tok2 3
 '@
 
-    RunNegativeCode 'R8_G07_IfLetTupTokenDoubleReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R8_G07_IfLetTupTokenDoubleReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R8G07
 open Clef.Core.Actors
 
@@ -3462,7 +3698,7 @@ let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
     ReplyToken.reply tok2 3
 '@
 
-    RunNegativeCode 'R8_G08_IfMatchArmTokenDoubleReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R8_G08_IfMatchArmTokenDoubleReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R8G08
 open Clef.Core.Actors
 
@@ -3911,7 +4147,7 @@ let bad (xs: array<ReplyToken<int>>) =
     | other -> drain other
 '@
 
-    RunNegativeCode 'R9_B4_02d_PatArrLiteralAliasDoubleReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R9_B4_02d_PatArrLiteralAliasDoubleReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R9B402d
 open Clef.Core.Actors
 
@@ -3923,7 +4159,7 @@ let bad (tok: ReplyToken<int>) =
     | _ -> ReplyToken.reply tok 3
 '@
 
-    RunNegativeCode 'R9_B4_02e_PatArrIfLitAliasDoubleReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R9_B4_02e_PatArrIfLitAliasDoubleReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R9B402e
 open Clef.Core.Actors
 
@@ -4053,7 +4289,7 @@ let good (m: Msg) =
 '@
 
     # R9-BUG-04: acArgClassCountAt override masking for branch-valued Record with-bases
-    RunNegativeCodes 'R9_B2_08a_IfRecordWithBaseDoubleToken_CCS8368_CCS8369' @('CCS8368', 'CCS8369') @'
+    RunNegativeCodes 'R9_B2_08a_IfRecordWithBaseDoubleToken_CCS8368_CCS8369' @('CCS8368', 'CCS8369', 'CLEF4049') @'
 module R9B208a
 open Clef.Core.Actors
 
@@ -4068,7 +4304,7 @@ let bad (t1: ReplyToken<int>) (t2: ReplyToken<int>) (c: bool) =
     consumePair { baseRec with A = t1 }
 '@
 
-    RunNegativeCodes 'R9_B4_04_MatchRecordWithBaseDoubleToken_CCS8368_CCS8369' @('CCS8368', 'CCS8369') @'
+    RunNegativeCodes 'R9_B4_04_MatchRecordWithBaseDoubleToken_CCS8368_CCS8369' @('CCS8368', 'CCS8369', 'CLEF4049') @'
 module R9B404
 open Clef.Core.Actors
 
@@ -4084,7 +4320,7 @@ let bad (t1: ReplyToken<int>) (t2: ReplyToken<int>) (k: int) =
     consumePair r
 '@
 
-    RunPositiveCheck 'R9_B4_04_Pos_IfRecordWithBaseOverridesDup_Clean' @'
+    RunNegativeCode 'R9_B4_04_Pos_IfRecordWithBaseOverridesDup_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R9B404Pos
 open Clef.Core.Actors
 
@@ -4097,6 +4333,21 @@ let consumePair (p: Pair) =
 let good (t1: ReplyToken<int>) (t2: ReplyToken<int>) (c: bool) =
     let baseRec = if c then { A = t1; B = t2 } else { A = t1; B = t2 }
     consumePair { baseRec with A = t1 }
+'@
+
+    RunPositiveCheck 'R9_B4_04_Pos_IfRecordWithBaseOverridesDup_Clean' @'
+module R9B404Pos
+open Clef.Core.Actors
+
+type Pair = { A : ReplyToken<int>; B : ReplyToken<int> }
+
+let consumePair (p: Pair) =
+    ReplyToken.reply p.A 1
+    ReplyToken.reply p.B 2
+
+let good (t1: ReplyToken<int>) (t2: ReplyToken<int>) (c: bool) =
+    let baseRec = if c then { A = { t1 }; B = { t2 } } else { A = { t1 }; B = { t2 } }
+    consumePair { baseRec with A = { t1 } }
 '@
 
     # R9-BUG-05: acUseCntAt AC_EV_BIND propagation + AC_EV_ESCAPE override masking + branch-valued DCont.resume frame bodies
@@ -4163,7 +4414,7 @@ let good (c: bool) =
     DCont.resume f1 10
 '@
 
-    RunPositiveCheck 'R9_B4_05_IfBoundFramesBothReplyToken_Clean' @'
+    RunNegativeCode 'R9_B4_05_IfBoundFramesBothReplyToken_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R9B405
 open Clef.Core.Actors
 
@@ -4178,7 +4429,24 @@ let good (tok: ReplyToken<int>) (c: bool) =
     DCont.resume f 10
 '@
 
-    RunNegativeCode 'R9_B4_05_NegMissingReply_CCS8368' 'CCS8368' @'
+    RunPositiveCheck 'R9_B4_05_IfBoundFramesBothReplyToken_Clean' @'
+module R9B405
+open Clef.Core.Actors
+type Captured = { Token: ReplyToken<int> }
+
+let good (tok: ReplyToken<int>) (c: bool) =
+    let captured = { Token = { tok } }
+    let f1 = DCont.frame 1 (fun i ->
+        ReplyToken.reply captured.Token i
+        DCont.suspend 1 i)
+    let f2 = DCont.frame 1 (fun i ->
+        ReplyToken.reply captured.Token (i + 1)
+        DCont.suspend 1 (i + 1))
+    let f = if c then f1 else f2
+    DCont.resume f 10
+'@
+
+    RunNegativeCodes 'R9_B4_05_NegMissingReply_CCS8368' @('CCS8368', 'CLEF4049') @'
 module R9B405Neg1
 open Clef.Core.Actors
 
@@ -4192,7 +4460,7 @@ let bad (tok: ReplyToken<int>) (c: bool) =
     DCont.resume f 10
 '@
 
-    RunNegativeCodes 'R9_B4_05_NegDoubleResume_CCS8365_CCS8369' @('CCS8365', 'CCS8369') @'
+    RunNegativeCodes 'R9_B4_05_NegDoubleResume_CCS8365_CCS8369' @('CCS8365', 'CCS8369', 'CLEF4049') @'
 module R9B405Neg2
 open Clef.Core.Actors
 
@@ -4221,7 +4489,7 @@ let bad (c: bool) =
 '@
 
     # R10-BUG-01: acArgClassCountAt projection stack + acCheckLocalCompositeBinding alias/literal projection check
-    RunNegativeCodes 'R10_ADV_A1_LetTupIfRecordWithBaseDoubleToken_CCS8368_CCS8369' @('CCS8368', 'CCS8369') @'
+    RunNegativeCodes 'R10_ADV_A1_LetTupIfRecordWithBaseDoubleToken_CCS8368_CCS8369' @('CCS8368', 'CCS8369', 'CLEF4049') @'
 module R10AdvA1
 open Clef.Core.Actors
 
@@ -4236,7 +4504,7 @@ let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
     consumePair { r with A = tok1 }
 '@
 
-    RunNegativeCodes 'R10_ADV_A2_FieldIfRecordWithBaseDoubleToken_CCS8368_CCS8369' @('CCS8368', 'CCS8369') @'
+    RunNegativeCodes 'R10_ADV_A2_FieldIfRecordWithBaseDoubleToken_CCS8368_CCS8369' @('CCS8368', 'CCS8369', 'CLEF4049') @'
 module R10AdvA2
 open Clef.Core.Actors
 
@@ -4252,7 +4520,7 @@ let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
     consumePair { b.Inner with A = tok1 }
 '@
 
-    RunNegativeCodes 'R10_ADV_A3_MatchIfRecordWithBaseDoubleToken_CCS8368_CCS8369' @('CCS8368', 'CCS8369') @'
+    RunNegativeCodes 'R10_ADV_A3_MatchIfRecordWithBaseDoubleToken_CCS8368_CCS8369' @('CCS8368', 'CCS8369', 'CLEF4049') @'
 module R10AdvA3
 open Clef.Core.Actors
 
@@ -4271,7 +4539,7 @@ let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
         ReplyToken.reply tok2 2
 '@
 
-    RunNegativeCode 'R10_ADV_A4_LetTupIfRecordDoubleReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R10_ADV_A4_LetTupIfRecordDoubleReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R10AdvA4
 open Clef.Core.Actors
 
@@ -4287,7 +4555,7 @@ let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
     ReplyToken.reply tok1 9
 '@
 
-    RunPositiveCheck 'R10_ADV_A5_LetTupIfRecordConsumedOnce_Clean' @'
+    RunNegativeCode 'R10_ADV_A5_LetTupIfRecordConsumedOnce_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R10AdvA5
 open Clef.Core.Actors
 
@@ -4302,7 +4570,22 @@ let good (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
     consumePair r
 '@
 
-    RunPositiveCheck 'R10_ADV_A6_FieldIfRecordOverrideUnique_Clean' @'
+    RunPositiveCheck 'R10_ADV_A5_LetTupIfRecordConsumedOnce_Clean' @'
+module R10AdvA5
+open Clef.Core.Actors
+
+type Pair = { A : ReplyToken<int>; B : ReplyToken<int> }
+
+let consumePair (p: Pair) =
+    ReplyToken.reply p.A 1
+    ReplyToken.reply p.B 2
+
+let good (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
+    let (r, _) = if c then ({ A = { tok1 }; B = { tok2 } }, 0) else ({ A = { tok2 }; B = { tok1 } }, 0)
+    consumePair r
+'@
+
+    RunNegativeCode 'R10_ADV_A6_FieldIfRecordOverrideUnique_ImplicitCopy_CLEF4049' 'CLEF4049' @'
 module R10AdvA6
 open Clef.Core.Actors
 
@@ -4316,6 +4599,22 @@ let consumePair (p: Pair) =
 let good (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
     let b = if c then { Inner = { A = tok1; B = tok2 } } else { Inner = { A = tok1; B = tok2 } }
     consumePair { b.Inner with A = tok1 }
+'@
+
+    RunPositiveCheck 'R10_ADV_A6_FieldIfRecordOverrideUnique_Clean' @'
+module R10AdvA6
+open Clef.Core.Actors
+
+type Pair = { A : ReplyToken<int>; B : ReplyToken<int> }
+type Outer = { Inner : Pair }
+
+let consumePair (p: Pair) =
+    ReplyToken.reply p.A 1
+    ReplyToken.reply p.B 2
+
+let good (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
+    let b = if c then { Inner = { A = { tok1 }; B = { tok2 } } } else { Inner = { A = { tok1 }; B = { tok2 } } }
+    consumePair { b.Inner with A = { tok1 } }
 '@
 
     # R10-BUG-02: Projection-stack-aware AC_EV_ESCAPE walker
@@ -4370,7 +4669,7 @@ let bad (c: bool) =
     DCont.resume f1 10
 '@
 
-    RunNegativeCodes 'R10_ADV_C4_LetTupIfRecordUpdateTokenFrameEscape_CCS8365_CCS8369' @('CCS8365', 'CCS8369') @'
+    RunNegativeCodes 'R10_ADV_C4_LetTupIfRecordUpdateTokenFrameEscape_CCS8365_CCS8369' @('CCS8365', 'CCS8369', 'CLEF4049') @'
 module R10AdvC4
 open Clef.Core.Actors
 
@@ -4522,7 +4821,7 @@ let good (g: int -> int) (tok: ReplyToken<int>) =
     ReplyToken.reply tok 99
 '@
 
-    RunNegativeCode 'R10_ADV_F2_Depth17FrameResumeAndReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'R10_ADV_F2_Depth17FrameResumeAndReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module R10AdvF2
 open Clef.Core.Actors
 
@@ -4692,7 +4991,7 @@ let bad (target: ActorRef<CHandle option>) (h: CHandle) =
     Actor.tell target c.H
 '@
 
-    RunNegativeCode 'MA1_02c_AssignFieldFreshTokenDrop_CCS8368' 'CCS8368' @'
+    RunNegativeCodes 'MA1_02c_AssignFieldFreshTokenDrop_CCS8368' @('CCS8368', 'CLEF4049') @'
 module Ma102c
 open Clef.Core.Actors
 
@@ -4706,7 +5005,7 @@ let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) =
     ReplyToken.reply tok1 1
 '@
 
-    RunNegativeCode 'MA1_02d_AssignFieldDoubleReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'MA1_02d_AssignFieldDoubleReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module Ma102d
 open Clef.Core.Actors
 
@@ -4974,7 +5273,7 @@ let bad () : Result<int, RpcFault> =
     go 2
 '@
 
-    RunNegativeCode 'MA1_06b_LocalLetRecDoubleReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'MA1_06b_LocalLetRecDoubleReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module Ma106b
 open Clef.Core.Actors
 
@@ -4997,7 +5296,7 @@ let good (tok: ReplyToken<int>) =
 '@
 
     # MA1-07: Opaque callables across CCS8369, CCS8371, CLEF7009, CCS8366, CCS8365
-    RunNegativeCode 'MA1_07a_HofParamDoubleReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'MA1_07a_HofParamDoubleReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module Ma107a
 open Clef.Core.Actors
 
@@ -5072,7 +5371,7 @@ let bad (tok: byref<ReplyToken<int>>) =
 '@
 
     # MA1-09 & MA1-15: ArrComp loops + shadow positive; check ... then ... else ...
-    RunNegativeCode 'MA1_09a_ArrCompDoubleReply_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'MA1_09a_ArrCompDoubleReply_CCS8369' @('CCS8369', 'CLEF4049') @'
 module Ma109a
 open Clef.Core.Actors
 
@@ -5173,7 +5472,7 @@ do
 '@
 
     # MA1-11: Shadowed local ReplyToken / QuiescedNow / Actor
-    RunNegativeCode 'MA1_11a_ShadowedReplyTokenDrop_CCS8368' 'CCS8368' @'
+    RunNegativeCodes 'MA1_11a_ShadowedReplyTokenDrop_CCS8368' @('CCS8368', 'CLEF4049') @'
 module Ma111a
 open Clef.Core.Actors
 
@@ -5226,7 +5525,7 @@ let bad (tok: IncarnationToken) =
 '@
 
     # MA1-13: AssignVar fresh token overwrite leak -> CCS8368
-    RunNegativeCode 'MA1_13_AssignVarFreshTokenOverwrite_CCS8368' 'CCS8368' @'
+    RunNegativeCodes 'MA1_13_AssignVarFreshTokenOverwrite_CCS8368' @('CCS8368', 'CLEF4049') @'
 module Ma113
 open Clef.Core.Actors
 
@@ -5239,7 +5538,7 @@ let bad (t1: ReplyToken<int>) (t2: ReplyToken<int>) =
 '@
 
     # MA1-14: Cross-arm when guard consuming pattern-bound ReplyToken -> CCS8369
-    RunNegativeCode 'MA1_14_WhenGuardConsumesPatternToken_CCS8369' 'CCS8369' @'
+    RunNegativeCodes 'MA1_14_WhenGuardConsumesPatternToken_CCS8369' @('CCS8369', 'CLEF4049') @'
 module Ma114
 open Clef.Core.Actors
 
@@ -5488,6 +5787,29 @@ let main (_args: array<string>) : int =
     0
 '@ '5,BudgetFault'
 
+    # @spec-test: rule.borrow.no-escape@0168, rule.mutable-storage.reads-same-value@0040
+    # The same borrow as MA2_04 with a direct or transitive write invalidates the invariant.
+    foreach ($write in @('r <- 12', 'write r')) {
+        $kind = if ($write -eq 'write r') { 'Transitive' } else { 'Direct' }
+        RunNegativeCode "MA2_04_${kind}CounterWrite" 'CCS8483' @"
+module CounterWrite
+open Clef.Core.Actors
+
+let write (r: byref<int>) = r <- 12
+let bump (r: byref<int>) = $write
+
+let runWith (budget: int) : Result<int, RpcFault> =
+    Actor.turnStrictFuel budget (fun () ->
+        let mutable i = 0
+        while i < 5 do
+            invariant (0 <= i && i <= 5)
+            decreases (5 - i)
+            bump (&i)
+            i <- i + 1
+        i)
+"@
+    }
+
     RunFuelNotElided 'MA2_05_ZeroArgFnLoop' @'
 module Ma205
 open Clef.Core.Actors
@@ -5581,7 +5903,7 @@ type W8 = { A : W7 }
 let bad () : array<W8> = Array.zeroCreate 1
 '@
 
-    RunNegativeCode 'MA2_14b_Pos1StructInvariantZeroCreate_CCS8530' 'CCS8530' @'
+    RunNegativeCodes 'MA2_14b_Pos1StructInvariantZeroCreate_CCS8530' @('CCS8530', 'CCS8482') @'
 module Ma214b
 
 type Pos1 : struct = { V : int } invariant (V > 0)

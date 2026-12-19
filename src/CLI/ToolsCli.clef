@@ -709,7 +709,7 @@ let cmdCache (argv: string array) (startIdx: int) : int =
             let st : int array = Array.zeroCreate 64
             if wsLoadWorkspaceMembers target members testMembers mCounts st then
                 let mutable mi = 0
-                while mi < mCounts.[0] do
+                while mi < mCounts.[0] && mi < members.Length do
                     let md = hostDirOfFile members.[mi]
                     let mc = if md = "." then ".clef/cache/v1" else joinNormPath md ".clef/cache/v1"
                     totalRemoved <- totalRemoved + wsCleanSingleCacheDir mc

@@ -132,6 +132,7 @@ let writeSaturationJson (json: int array) (len: int) (journal: PhgJournal) (phgH
                 elif kind = int PhgInference.RangeDischarge then "range-discharge"
                 elif kind = int PhgInference.FromEndDischarge then "from-end-discharge"
                 elif kind = int PhgInference.DivisorDischarge then "divisor-discharge"
+                elif kind = int PhgInference.FloatDivisor then "float-divisor-enclosure"
                 elif kind = int PhgInference.ShiftDischarge then "shift-discharge"
                 elif kind = int PhgInference.LengthDischarge then "length-discharge"
                 elif kind = int PhgInference.Induction then "induction"
@@ -150,7 +151,7 @@ let writeSaturationJson (json: int array) (len: int) (journal: PhgJournal) (phgH
                 elif kind = int PhgInference.Coverage then "match-coverage"
                 else "contract"
             let extentProof = kind = int PhgInference.ExtentDischarge || kind = int PhgInference.BoundsConflict || kind = int PhgInference.ExtentUnsettled || kind = int PhgInference.MaskDischarge || kind = int PhgInference.RangeDischarge || kind = int PhgInference.FromEndDischarge
-            let proof = contract || kind = int PhgInference.Invalidate || kind = int PhgInference.Induction || kind = int PhgInference.WriteEffect || kind = int PhgInference.Bounds || kind = int PhgInference.DivisorDischarge || kind = int PhgInference.ShiftDischarge || kind = int PhgInference.LengthDischarge || kind = int PhgInference.CallerIndex || extentProof
+            let proof = contract || kind = int PhgInference.Invalidate || kind = int PhgInference.Induction || kind = int PhgInference.WriteEffect || kind = int PhgInference.Bounds || kind = int PhgInference.DivisorDischarge || kind = int PhgInference.FloatDivisor || kind = int PhgInference.ShiftDischarge || kind = int PhgInference.LengthDischarge || kind = int PhgInference.CallerIndex || extentProof
             let name = String.concat2 rule (String.concat2 "/" (Format.int site))
             let context =
                 if contract then String.concat2 (Format.int (input &&& 0xFFFFFFFF)) (String.concat2 "/path/" (Format.int (input >>> 32)))
@@ -1622,7 +1623,7 @@ let cmdBuild (argv: string array) (startIdx: int) : int =
                 let mutable okCnt = 0
                 let mutable failCnt = 0
                 let mutable mi = 0
-                while mi < mCounts.[0] do
+                while mi < mCounts.[0] && mi < members.Length do
                     let rc = buildSingleProject members.[mi] targetName overrideTarget mcpu noCache effCache outHolder
                     if rc = 0 then okCnt <- okCnt + 1
                     else failCnt <- failCnt + 1
@@ -1706,7 +1707,7 @@ let cmdCheck (argv: string array) (startIdx: int) : int =
             let mutable okCnt = 0
             let mutable failCnt = 0
             let mutable mi = 0
-            while mi < mCounts.[0] do
+            while mi < mCounts.[0] && mi < members.Length do
                 let rc = checkSingleProject members.[mi] targetName overrideTarget showAnalysis noCache effCache diagFmt
                 if rc = 0 then okCnt <- okCnt + 1
                 else failCnt <- failCnt + 1
@@ -1795,7 +1796,7 @@ let cmdRun (argv: string array) (startIdx: int) : int =
                     effCache <- if wsDir = "." then ".clef/cache/v1" else joinNormPath wsDir ".clef/cache/v1"
                 let meta : string array = Array.zeroCreate 3
                 let mutable mi = 0
-                while mi < mCounts.[0] && projToRun.Length = 0 do
+                while mi < mCounts.[0] && mi < members.Length && projToRun.Length = 0 do
                     if hostReadPackageMeta members.[mi] meta && meta.[2] = "executable" then
                         projToRun <- members.[mi]
                     mi <- mi + 1
@@ -2254,7 +2255,7 @@ let cmdTest (argv: string array) (startIdx: int) : int =
                 let mutable passed = 0
                 let mutable failed = 0
                 let mutable ti = 0
-                while ti < testCnt do
+                while ti < testCnt && ti < testProjs.Length do
                     let tp = testProjs.[ti]
                     let _ = hostReadPackageMeta tp meta
                     let tName = meta.[0]

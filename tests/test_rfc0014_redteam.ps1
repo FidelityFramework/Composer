@@ -68,6 +68,16 @@ function RunNativeStdout([string]$name, [string]$src, [string]$expectedStdout) {
     Record $name $ok "rc=$runRc stdout='$($runOut.Trim())'"
 }
 
+function RejectEmission([string]$name, [string]$src, [string[]]$required) {
+    $file = Join-Path $work "$name.clef"
+    $mlir = Join-Path $work "$name.mlir"
+    [IO.File]::WriteAllText($file, $src, [Text.UTF8Encoding]::new($false))
+    $output = (& $ClefExe compile $file --emit-ir --no-cache -o $mlir 2>&1) -join "`n"
+    $rc = $LASTEXITCODE
+    $missing = @($required | Where-Object { !$output.Contains($_) })
+    Record $name ($rc -ne 0 -and !(Test-Path -LiteralPath $mlir) -and !$missing.Count) "exit=$rc missing=$missing"
+}
+
 function RunMlirClean([string]$name, [string]$src) {
     $file = Join-Path $work "$name.clef"
     $mlir = Join-Path $work "$name.mlir"
@@ -295,7 +305,7 @@ let main (_args: array<string>) : int =
 '@ 'RT14_TAIL_OK'
 
     # RT14_17: Clean MLIR (no unrealized_conversion_cast or __do_-1) across Signal + Tensor
-    RunMlirClean 'RT14_17_CleanMlirSignalAndTensor' @'
+    $operators = @'
 module Rt1417
 dimension Length
 dimension Time
@@ -311,6 +321,20 @@ let vel (pos: Signal<t, s, m>) : Signal<t, s, m/s> = Signal.diff pos
 let proj (x: Tensor<float<1>, [Batch; Channel]>) (w: Tensor<float<1>, [Channel; Hidden]>) : Tensor<float<1>, [Batch; Hidden]> =
     Tensor.contract<Channel> x w
 '@
+    RejectEmission 'RT14_17a_UnprovedInputs' $operators @('CCS8483', 'ArrayLengthUnsettled', 'DivisorNonZeroUnsettled')
+    $caller = @'
+
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    let pos : Signal<t, s, m> = Signal.of4 0.5<s> 0.0<m> 1.0<m> 2.0<m> 3.0<m>
+    let x : Tensor<float<1>, [Batch; Channel]> = Tensor.fill 1 2 1.0
+    let w : Tensor<float<1>, [Channel; Hidden]> = Tensor.fill 2 3 2.0
+    let v = vel pos
+    let y = proj x w
+    if Signal.get v 0 = 2.0<m/s> && Tensor.get2 y 0 2 = 4.0 then 0 else 1
+'@
+    RunMlirClean 'RT14_17_CleanMlirSignalAndTensor' ($operators + "`n" + $caller)
+    RejectEmission 'RT14_17b_ZeroStep' ($operators + "`n" + $caller.Replace('0.5<s>', '0.0<s>')) @('CCS8483', 'DivisorNonZeroUnsettled')
 
     # RT14_18: Zero extent in Tensor.fill rejected -> CCS8563
     RunNegativeCode 'RT14_18_ZeroExtentRejected' 'CCS8563' @'
@@ -430,6 +454,32 @@ let main (_args: array<string>) : int =
     let b2 = Signal.get back 2
     if b1 > (-1.01<V>) && b1 < (-0.99<V>) && b2 > 0.49<V> && b2 < 0.51<V> then Console.writeln "RT14_R2_MS_OK"; 0 else Console.writeln "BAD"; 1
 '@ 'RT14_R2_MS_OK'
+
+    # @spec-test: rule.index.required@0062
+    $nested = @'
+module Nested
+[<EntryPoint>]
+let main (_args: array<string>) : int =
+    let a = Array.create 6 0
+    let mutable i = 0
+    let mutable j = 0
+    while i < 2 do
+        j <- 0
+        while j < 3 do
+            a.[i * 3 + j] <- 1
+            j <- j + 1
+        i <- i + 1
+    Console.write (Format.int a.[5])
+    0
+'@
+    RunNativeStdout 'RT14_25_NestedStride' $nested '1'
+    $bounds = @('CCS8483', 'ArrayBoundsUnsettled')
+    RejectEmission 'RT14_26_BadStride' ($nested.Replace('i * 3', 'i * 4')) $bounds
+    RejectEmission 'RT14_27_NegativeReset' ($nested.Replace('j <- 0', 'j <- -1')) $bounds
+    $overlap = $nested.Replace('a.[i *', "while j < 4 do`n                j <- j + 1`n            a.[i *")
+    RejectEmission 'RT14_28_OverlappingUpdates' $overlap $bounds
+    $reset = $nested.Replace('let mutable j = 0', 'let mutable j = 6').Replace('j <- 0', "a.[j] <- 1`n        j <- 0")
+    RejectEmission 'RT14_29_UseBeforeReset' $reset $bounds
 
     $pass = @($results.Values | Where-Object { $_ }).Count
     $total = $results.Count

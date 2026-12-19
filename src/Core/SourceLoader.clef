@@ -32,7 +32,7 @@ let collectCliFidprojDag (projPathRaw: string) (visPaths: string array) (visStat
     while pending >= 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
         let f = dag.Counts.[6]
         let depFull =
-            if f >= 0 && f < dag.FrameProj.Length && pending < dag.DepKeys.Length then
+            if f >= 0 && f < dag.FrameProj.Length && f < dag.FrameBase.Length && pending < dag.DepKeys.Length && pending < dag.DepKinds.Length && pending < dag.DepVal1.Length && pending < dag.DepVal2.Length then
                 wsResolveExtendedSpec dag.FrameProj.[f] dag.FrameBase.[f] dag.DepKeys.[pending] dag.DepKinds.[pending] dag.DepVal1.[pending] dag.DepVal2.[pending] st
             else ""
         if depFull.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then

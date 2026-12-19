@@ -55,6 +55,20 @@ function RunNegativeCode([string]$name, [string]$expectedCode, [string]$src) {
     Record $name ((!$res.ok) -and $hasExpected -and (!$hasWrong)) "expected $expectedCode, got $(Codes $res)"
 }
 
+# Like `RunNegativeCode`, but requires every code in `$expectedCodes` among the errors and no error with any other code.
+function RunNegativeCodes([string]$name, [string[]]$expectedCodes, [string]$src) {
+    $file = Join-Path $work "$name.clef"
+    [IO.File]::WriteAllText($file, $src, [Text.UTF8Encoding]::new($false))
+    $res = CheckJson $file
+    $errs = @($res.diagnostics | Where-Object { $_.severity -eq 'error' })
+    $errCodes = @($errs | ForEach-Object { $_.code })
+    $missing = @($expectedCodes | Where-Object { $errCodes -cnotcontains $_ })
+    $hasWrong = @($errs | Where-Object { $expectedCodes -cnotcontains $_.code }).Count -gt 0
+    $ok = ((!$res.ok) -and $missing.Count -eq 0 -and (!$hasWrong))
+    $msg = if ($ok) { "expected $($expectedCodes -join '+'), got $(Codes $res)" } else { "expected $($expectedCodes -join '+'), got $(Codes $res) missing [$($missing -join ',')] :: $(DiagSummary $res)" }
+    Record $name $ok $msg
+}
+
 function RunNativeStdout([string]$name, [string]$src, [string]$expectedStdout) {
     $file = Join-Path $work "$name.clef"
     $exe  = Join-Path $work "$name.exe"
@@ -253,7 +267,7 @@ let invalid () =
     first + DCont.resume frame 2
 '@
 
-    RunNegativeCode 'N07_CCS8366_NonCopyableCapture' 'CCS8366' @'
+    RunNegativeCodes 'N07_CCS8366_NonCopyableCapture' @('CCS8366', 'CLEF4049') @'
 module N07
 open Clef.Core.Actors
 
