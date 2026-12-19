@@ -113,6 +113,7 @@ let main () : int =
     Console.writeln $"a={a} b={Format.float b} c={c} d={d} z={z} nz={nz}"
     Console.writeln $"big={big} tiny={tiny}"
     Console.writeln $"spec={nanV},{posInf},{negInf}"
+    Console.writeln $"neq={nanV <> nanV},{nanV <> a},{a <> nanV},{a <> a},{a <> b},{z <> nz}"
     let least = parseSpecial "4.9406564584124654e-324"
     let greatest = parseSpecial "1.7976931348623157e308"
     let next = parseSpecial "1.0000000000000002"
@@ -143,6 +144,7 @@ sources = ["bug059.clef"]
     Assert-Ok "BUG-059 decimal point and signed zero" ($LASTEXITCODE -eq 0 -and $natOut59 -cmatch '(?m)^a=3\.85 b=-0\.25 c=0\.001 d=42\.0 z=0\.0 nz=0\.0\r?$') $natOut59
     Assert-Ok "BUG-059 scientific and plain decimal" ($natOut59 -cmatch '(?m)^big=6\.022e\+23 tiny=0\.0000015\r?$') $natOut59
     Assert-Ok "BUG-059 smallest subnormal, largest finite and successor of one" ($natOut59 -cmatch '(?m)^extremes=5e-324,1\.7976931348623157e\+308,1\.0000000000000002\r?$') $natOut59
+    Assert-Ok "BUG-127 unordered inequality and finite controls" ($natOut59 -cmatch '(?m)^neq=true,true,true,false,true,false\r?$') $natOut59
     Assert-Ok "BUG-059 special (NaN,Infinity,-Infinity)" ($natOut59 -match "spec=NaN,Infinity,-Infinity") $natOut59
 
     Write-Host "=== BUG-060: FidelityExtern sub-64-bit Ret = Uint8/Sint8/Uint16/Sint16/Uint32 ==="

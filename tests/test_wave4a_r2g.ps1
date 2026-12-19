@@ -372,8 +372,10 @@ let main () : int =
     let p2 = { Cnt = 0 }
     let _ = Seq.toArray (Seq.take 2 (tracked p2))
     let pullsAtMost2 = p2.Cnt
-    Console.writeln $"{emptyH},{c0},{cNeg},{pullsAfterZero},{shortArr.Length},{exOk},{faOk},{Option.defaultValue 0 picked},{pipeArr.[0]}-{pipeArr.[3]},{List.length pipeList},{iterSum},{pullsAtMost2}"
-    0
+    if pipeArr.Length = 4 then
+        Console.writeln $"{emptyH},{c0},{cNeg},{pullsAfterZero},{shortArr.Length},{exOk},{faOk},{Option.defaultValue 0 picked},{pipeArr.[0]}-{pipeArr.[3]},{List.length pipeList},{iterSum},{pullsAtMost2}"
+        0
+    else 1
 '@ "true,0,0,0,2,true,true,4,99-30,4,150,2"
 
 Write-Host "=== Wave 4A.4: Persistent AVL Map & Set (Sets 0205, 0237) ==="
@@ -403,8 +405,10 @@ let main () : int =
     let minV = if Set.count s1 > 0 then Set.minElement s1 else -1
     let maxV = if Set.count s1 > 0 then Set.maxElement s1 else -1
     let sArr = Set.toArray sDiff
-    Console.writeln $"{e0},{Map.count m1},{Map.count m5},{persistOk},{foundVal},{tryMissing},{mKeys.[0]}-{mVals.[1]},{mFold},{Set.isEmpty s0},{Set.count s1},{subOk},{minV},{maxV},{sArr.Length}-{sArr.[0]}"
-    0
+    if mKeys.Length = 2 && mVals.Length = 2 && sArr.Length = 2 then
+        Console.writeln $"{e0},{Map.count m1},{Map.count m5},{persistOk},{foundVal},{tryMissing},{mKeys.[0]}-{mVals.[1]},{mFold},{Set.isEmpty s0},{Set.count s1},{subOk},{minV},{maxV},{sArr.Length}-{sArr.[0]}"
+        0
+    else 1
 '@ "true,4,2,true,250,true,1-20,33,true,3,true,1,3,2-1"
 
 Run-CheckNeg "4a4_map_find_unproved_neg" @'
@@ -457,6 +461,19 @@ let main () : int =
     0
 '@ "true,3,4,5,14,1,5,3,3,4,321,1-2-3,66,140,6,true,true"
 
+Run-E2EBoth "4a5_concat_empty_rows" @'
+let main () : int =
+    let empty : int array = []
+    let rows = Array.concat [ empty; [ 7; 8 ]; empty; [ 9 ] ]
+    let none = Array.concat [ empty; empty ]
+    let noRows : (int array) array = []
+    let zero = Array.concat noRows
+    if rows.Length = 3 then
+        Console.writeln $"{rows.[0]},{rows.[1]},{rows.[2]},{none.Length},{zero.Length}"
+        0
+    else 1
+'@ "7,8,9,0,0"
+
 Run-E2EBoth "4a5_array_and_view_ops_e2e" @'
 let main () : int =
     let a = [ 3; 1; 4 ]
@@ -482,8 +499,10 @@ let main () : int =
     let vSum = View.fold (fun acc x -> acc + x) 0 (View.asReadOnly dstV)
     let vAll = View.forall (fun x -> x >= 7) (View.asReadOnly dstV)
     let vEx = View.exists (fun x -> x = 8) (View.asReadOnly dstV)
-    Console.writeln $"{ah},{al},{ared},{amn},{amx},{mi.[2]},{fb},{rv.[0]},{ap.Length},{cc.Length},{z.[1]},{mutA.[0]}-{mutA.[3]},{vSum},{vAll},{vEx}"
-    0
+    if z.Length = 3 then
+        Console.writeln $"{ah},{al},{ared},{amn},{amx},{mi.[2]},{fb},{rv.[0]},{ap.Length},{cc.Length},{z.[1]},{mutA.[0]}-{mutA.[3]},{vSum},{vAll},{vEx}"
+        0
+    else 1
 '@ "3,4,8,1,4,24,321,4,3,4,21,1-8,24,true,true"
 
 Run-CheckNeg "4a5_list_head_empty_neg" @'
@@ -574,8 +593,10 @@ let main () : int =
     let infSum = Array.fold (fun a b -> a + b) 0 firstSix
     let viewSrc = View.asReadOnly [ 7; 8 ]
     let fromView = Seq.toArray (seq { yield! viewSrc })
-    Console.writeln $"{arrFromSeq.Length},{sSum},{firstSix.Length},{infSum},{fromView.[0]}-{fromView.[1]}"
-    0
+    if fromView.Length = 2 then
+        Console.writeln $"{arrFromSeq.Length},{sSum},{firstSix.Length},{infSum},{fromView.[0]}-{fromView.[1]}"
+        0
+    else 1
 '@ "5,202,6,66,7-8"
 
 Run-E2EBoth "4a6_rt_while_bang_result_and_nested_e2e" @'
@@ -902,8 +923,10 @@ let main () : int =
     let m = Map.ofArray [ (2, 20); (1, 10); (2, 200) ]
     let ks = Seq.toArray (Map.keys m)
     let vs = Seq.toArray (Map.values m)
-    Console.writeln $"{Set.count s1},{sub1},{sub2},{sup1},{notSup},{ks.[0]}-{ks.[1]},{vs.[0]}-{vs.[1]}"
-    0
+    if ks.Length = 2 && vs.Length = 2 then
+        Console.writeln $"{Set.count s1},{sub1},{sub2},{sup1},{notSup},{ks.[0]}-{ks.[1]},{vs.[0]}-{vs.[1]}"
+        0
+    else 1
 '@ "3,true,true,true,false,1-2,10-200"
 
 Run-CheckNeg "4a8_rt3_list_last_empty_neg" @'

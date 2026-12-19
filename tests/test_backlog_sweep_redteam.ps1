@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$ClefExe = "C:\wk\ClefWorkspace\_stage_backlog\clef_s1.exe",
     [switch]$Strict
 )
@@ -354,15 +354,23 @@ let badScan (at: int) (len: int) (flag: bool) : int =
     nextAt
 '@ "CCS848[23]"
 
-# RT06: Exhaustive JSIR vs Native 64-bit integer edge-case parity (wraparound, min/max, shifts, div/mod, BigInt->Number indexing, floats)
+# @spec-test: rule.width-inference.no-silent-overflow@0234
+Test-NegDiag "RT06_RejectImplicitSignedWrap" @'
+module Overflow
+let wrap () : int =
+    let maxI64 = 9223372036854775807
+    maxI64 + 1
+'@ "CCS8012|CLEF3064"
+
+# RT06: Native and JSIR parity at the representable boundaries.
 Test-DualRun "RT06_Jsir64BitEdgeParity" @'
 module Rt06
 
 let bigOps (seed: int) : int =
     let maxI64 = 9223372036854775807
-    let wrap = maxI64 + 1
-    let back = wrap - 1
-    let negMin = -wrap
+    let minI64 = (-maxI64) - 1
+    let back = (maxI64 - 1) + 1
+    let nearMin = minI64 + 1
     let shl62 = 1 <<< 62
     let shr62 = shl62 >>> 62
     let negShr = (-1) >>> 5
@@ -372,7 +380,7 @@ let bigOps (seed: int) : int =
     let normIdx = huge - 7008389123564042225
     let arr = [ 10; 20; 30; 40 ]
     let v = arr.[normIdx]
-    let cmpOk = if 42 < huge && huge > 42 && back = maxI64 && negMin = wrap && shr62 = 1 && negShr = -1 then 1 else 0
+    let cmpOk = if 42 < huge && huge > 42 && back = maxI64 && nearMin = -maxI64 && shr62 = 1 && negShr = -1 then 1 else 0
     (negDiv &&& 255) + (negMod ||| 0) + v + cmpOk + (~~~0) + seed
 
 [<EntryPoint>]

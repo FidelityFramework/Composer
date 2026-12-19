@@ -353,6 +353,148 @@ let main (argv: string array) : int =
     return ""
 }
 
+# @spec-test: rule.ce.builder-resolved@0164, rule.ce.type-directed-dispatch@0164
+Assert-Test "BUG153_ComputationStatements" {
+    $statements = @("return x", "return! x", "let! y = x`n    y", "use! v = x`n    v", "do! x", "match! x with`n    | _ -> 1")
+    foreach ($statement in $statements) {
+        $r = Run-Clef "outside" "module Outside`nlet f (x: int) =`n    $statement" @("--check-only","--no-cache")
+        if ($r.Exit -eq 0 -or $r.Text -notmatch "StatementOutsideComputationExpression" -or $r.Text -notmatch "outside\.clef:3:5") {
+            return "outside $statement $($r.Text)"
+        }
+    }
+    foreach ($statement in @("yield x", "yield! x")) {
+        $r = Run-Clef "outside" "module Outside`nlet f (x: int) =`n    $statement" @("--check-only","--no-cache")
+        if ($r.Exit -eq 0 -or $r.Text -notmatch "CLEF4051") { return "outside $statement $($r.Text)" }
+    }
+    $src = @'
+module Inside
+module IdCe : ceBuilder =
+    let inline Bind (x: 'A) (f: inline 'A -> 'B) : 'B = f x
+    let inline Return (x: 'A) : 'A = x
+    let inline ReturnFrom (x: 'A) : 'A = x
+let f (x: int) : int =
+    IdCe {
+        let! y = x
+        return y
+    }
+let g (x: int) : int =
+    IdCe { return! x }
+let h (x: int) = seq { yield x }
+'@
+    $r = Run-Clef "inside" $src @("--check-only","--no-cache")
+    if ($r.Exit -ne 0) { return $r.Text }
+    return ""
+}
+
+# @spec-test: rule.match.other-arms-not-evaluated@0030
+Assert-Test "BUG131_DemandOnlySelectedArm" {
+    $src = @'
+module Demand
+let bump (i: int) : int =
+    Console.writeln "bump"
+    i
+let side = bump 3
+let left (x: int) : int =
+    match x with
+    | 0 -> side
+    | _ -> 7
+let right (x: int) : int =
+    match x with
+    | 0 -> 9
+    | _ -> side + 1
+[<EntryPoint>]
+let main () : int =
+    Console.writeln $"{left 1}"
+    Console.writeln $"{right 0}"
+    Console.writeln $"{left 0}"
+    0
+'@
+    $exe = Join-Path $tmpDir "demand.exe"
+    $r = Run-Clef "demand" $src @("--no-cache","-o",$exe)
+    if ($r.Exit -ne 0) { return $r.Text }
+    $result = (& $exe 2>&1) -join ","
+    if ($LASTEXITCODE -ne 0 -or $result -cne "7,9,bump,3") { return "arm evaluation order $result" }
+    return ""
+}
+
+Assert-Test "BUG125_DistinctBinders" {
+    $src = @'
+module Bug125
+
+let later (dst: int array) (n: int) : int =
+    require (0 <= n && n <= 1000)
+    dst.[0] <- n
+    let n = 5
+    dst.[0] + n
+
+let laterM (dst: int array) (n: int) : int =
+    require (0 <= n && n <= 1000)
+    dst.[0] <- n
+    let m = 5
+    dst.[0] + m
+
+let comp (xs: int array) : int =
+    let dst : int array = Array.zeroCreate 1
+    let x = 5
+    let ys = [ for x in xs -> (dst.[0] <- x; x) ]
+    dst.[0]
+
+let compQ (xs: int array) : int =
+    let dst : int array = Array.zeroCreate 1
+    let x = 5
+    let ys = [ for q in xs -> (dst.[0] <- q; q) ]
+    dst.[0]
+
+[<EntryPoint>]
+let main () : int =
+    let a : int array = Array.zeroCreate 1
+    let b : int array = Array.zeroCreate 1
+    let xs : int array = Array.create 2 300
+    Console.writeln $"{later a 300} {laterM b 300} {comp xs} {compQ xs}"
+    0
+'@
+    $exe = Join-Path $tmpDir "binders.exe"
+    $r = Run-Clef "binders" $src @("--no-cache","-o",$exe)
+    if ($r.Exit -ne 0) { return $r.Text }
+    $result = (& $exe 2>&1) -join ","
+    if ($LASTEXITCODE -ne 0 -or $result -ne "305 305 300 300") { return "shadowed names $result" }
+    return ""
+}
+
+# @spec-test: rule.width-inference.no-silent-overflow@0234
+Assert-Test "BUG132_EnumOperandWidth" {
+    $src = @'
+module Width
+type E = | A = 0 | B = 1
+let inlineRead (a: int array) : E = enum<E>(a.[0] &&& 1)
+let namedRead (a: int array) : E =
+    let v = a.[0] &&& 1
+    enum<E>(v)
+let wide (a: int array) (n: int) : E =
+    enum<E>((a.[0] <- n; a.[0] &&& 1))
+[<EntryPoint>]
+let main () : int =
+    let a : int array = Array.create 4 3
+    let b : int array = Array.zeroCreate 1
+    let v = wide b 300
+    Console.writeln $"{int (inlineRead a)} {int (namedRead a)} {int v} {b.[0]}"
+    0
+'@
+    # @spec-test: rule.bitwise.and-value@0050
+    foreach ($value in @("a.[0]", "a.[0] &&& 1023", "a.[0] &&& n")) {
+        $bad = $src.Replace("n; a.[0] &&& 1", "n; $value")
+        $ir = Join-Path $tmpDir "unproved.mlir"
+        $r = Run-Clef "badwidth" $bad @("--no-cache","--emit-ir","-o",$ir)
+        if ($r.Exit -eq 0 -or (Test-Path $ir) -or $r.Text -notmatch "CCS8482|CCS8483") { return "unproved conversion $value $($r.Text)" }
+    }
+    $exe = Join-Path $tmpDir "width.exe"
+    $r = Run-Clef "width" $src @("--no-cache","-o",$exe)
+    if ($r.Exit -ne 0) { return $r.Text }
+    $result = (& $exe 2>&1) -join ","
+    if ($LASTEXITCODE -ne 0 -or $result -ne "1 1 0 300") { return "read and write widths $result" }
+    return ""
+}
+
 # @spec-test: rule.width-inference.boundary-coverage@0170, rule.width-inference.unbounded-refused@0170
 # BUG-112/113. Synthetic external declarations are never linked or run.
 $carriers = [ordered]@{ Uint8=@(0,255); Sint8=@(-128,127); Uint16=@(0,65535); Sint16=@(-32768,32767); Uint32=@(0,4294967295); Sint32=@(-2147483648,2147483647) }
