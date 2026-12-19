@@ -83,7 +83,7 @@ let writeSaturationJson (json: int array) (len: int) (journal: PhgJournal) (phgH
         let buf : int array = Array.zeroCreate 16384
         let rev = phgHdr.[phgHdrSlot PhgHdrSlot.Fp]
         let exhausted = phgHdr.[phgHdrSlot PhgHdrSlot.SatCnt] <> 0 || journal.State.[5] <> 0
-        let complete = journal.State.[1] > 0 && rev = journal.State.[2] && rev = journal.State.[3] && phgFrontierClosed journal && not exhausted
+        let complete = journal.State.[1] > 0 && rev = journal.State.[2] && rev = journal.State.[3] && phgFrontierClosed journal && phgDependenciesClosed journal && not exhausted
         bufEmitStr buf pos ",\"saturation\":{\"revision\":\""
         bufEmitInt buf pos rev
         bufEmitStr buf pos "\",\"analysis\":\""
@@ -96,6 +96,8 @@ let writeSaturationJson (json: int array) (len: int) (journal: PhgJournal) (phgH
         bufEmitStr buf pos (if complete then "closure" elif exhausted then "exhaustion" else "incomplete")
         bufEmitStr buf pos "\","
         writeFrontierJson buf pos journal.State.[4] journal.State.[6]
+        bufEmitStr buf pos ",\"pendingDependencies\":"
+        bufEmitInt buf pos journal.State.[11]
         bufEmitStr buf pos ",\"rounds\":["
         let data = journal.Block.[0].Words
         let mutable off = 0
@@ -137,6 +139,12 @@ let writeSaturationJson (json: int array) (len: int) (journal: PhgJournal) (phgH
                 elif kind = int PhgInference.ReturnBranch then "return-branch"
                 elif kind = int PhgInference.CarrierOverflow then "carrier-overflow"
                 elif kind = int PhgInference.Invalidate then "invalidate"
+                elif kind = int PhgInference.GuardFlow then "guard-flow"
+                elif kind = int PhgInference.GuardTransfer then "guard-transfer"
+                elif kind = int PhgInference.GuardSkipped then "guard-skipped"
+                elif kind = int PhgInference.GuardVersion then "guard-version"
+                elif kind = int PhgInference.GuardWrite then "guard-write"
+                elif kind = int PhgInference.GuardPath then "guard-path"
                 else "contract"
             let extentProof = kind = int PhgInference.ExtentDischarge || kind = int PhgInference.BoundsConflict || kind = int PhgInference.ExtentUnsettled || kind = int PhgInference.MaskDischarge || kind = int PhgInference.RangeDischarge || kind = int PhgInference.FromEndDischarge
             let proof = contract || kind = int PhgInference.Invalidate || kind = int PhgInference.Induction || kind = int PhgInference.WriteEffect || kind = int PhgInference.Bounds || kind = int PhgInference.DivisorDischarge || kind = int PhgInference.ShiftDischarge || kind = int PhgInference.LengthDischarge || kind = int PhgInference.CallerIndex || extentProof
@@ -155,6 +163,9 @@ let writeSaturationJson (json: int array) (len: int) (journal: PhgJournal) (phgH
                 bufEmitStr buf pos "\","
             bufEmitStr buf pos "\"changes\":[\""
             bufEmitStr buf pos key
+            if kind = int PhgInference.GuardFlow || kind = int PhgInference.GuardVersion || kind = int PhgInference.GuardTransfer then
+                bufEmitStr buf pos "\",\""
+                bufEmitStr buf pos name
             if kind = int PhgInference.CallerExtent then
                 bufEmitStr buf pos "\",\"caller-extent/"
                 bufEmitInt buf pos site
@@ -164,11 +175,19 @@ let writeSaturationJson (json: int array) (len: int) (journal: PhgJournal) (phgH
                 bufEmitStr buf pos "\",\""
                 bufEmitStr buf pos name
             bufEmitStr buf pos "\"],\"inferences\":[{\"consumer\":\""
-            bufEmitStr buf pos (if proof then "proofKernel" else "analysis")
+            bufEmitStr buf pos (if proof || kind = int PhgInference.GuardTransfer || kind = int PhgInference.GuardSkipped || kind = int PhgInference.GuardPath then "proofKernel" else "analysis")
             bufEmitStr buf pos "\",\"inference\":\""
             bufEmitStr buf pos name
             bufEmitStr buf pos "\",\"inputs\":[\""
             bufEmitStr buf pos key
+            if kind = int PhgInference.GuardTransfer || kind = int PhgInference.GuardSkipped then
+                bufEmitStr buf pos "\",\"guard-flow/"
+                bufEmitInt buf pos site
+                bufEmitStr buf pos "\",\"guard-version/"
+                bufEmitInt buf pos site
+            if kind = int PhgInference.GuardPath then
+                bufEmitStr buf pos "\",\"guard-transfer/"
+                bufEmitInt buf pos site
             if extentProof then
                 bufEmitStr buf pos "\",\"extent/"
                 bufEmitInt buf pos site
@@ -1063,7 +1082,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                           KnownCnt = effKnownCnt }
                 if shardCnt > 1 && shardIdx > 0 then
                     ccPoolStoreRelease ccPool
-                    0
+                    if phgFrontierClosed fe.Sym.Journal && phgDependenciesClosed fe.Sym.Journal && fe.Sym.Journal.State.[5] = 0 then 0 else 1
                 else
                 let tok = fe.Tok
                 let ast = fe.Ast

@@ -20,7 +20,7 @@ let wasmPublicExport (flags: int) : bool =
     && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.GenericTmpl)
 
 /// @spec-rule: rule.entry.stated-by-platform-description@0007
-let linkWasmModule (bc: string) (path: string) (src: int array) (sym: SymStore) (count: int) : int =
+let linkWasmModule (objPath: string) (path: string) (src: int array) (sym: SymStore) (count: int) : int =
     require (count >= 0 && count <= sym.Core.Fn.Flags.Length)
     ensure (fun rc -> rc = 0 || rc = 1)
     let fns = sym.Core.Fn
@@ -31,7 +31,7 @@ let linkWasmModule (bc: string) (path: string) (src: int array) (sym: SymStore) 
         decreases (count - i)
         if wasmPublicExport fns.Flags.[i] then extra <- extra + 1
         i <- i + 1
-    let link : string array = Array.zeroCreate (17 + extra)
+    let link : string array = Array.zeroCreate (14 + extra)
     link.[0] <- "wasm-ld"
     link.[1] <- "--no-entry"
     link.[2] <- "--export=main"
@@ -39,22 +39,19 @@ let linkWasmModule (bc: string) (path: string) (src: int array) (sym: SymStore) 
     link.[4] <- "--export=__heap_base"
     link.[5] <- "--import-undefined"
     link.[6] <- "--fatal-warnings"
-    link.[7] <- "--lto-O0"
-    link.[8] <- "--lto-CGO0"
-    link.[9] <- String.concat2 "--thinlto-cache-dir=" (String.concat2 path ".lto")
-    link.[10] <- "-z"
-    link.[11] <- "stack-size=1048576"
-    link.[12] <- bc
-    link.[13] <- "-o"
-    link.[14] <- path
+    link.[7] <- "-z"
+    link.[8] <- "stack-size=1048576"
+    link.[9] <- objPath
+    link.[10] <- "-o"
+    link.[11] <- path
     // Expose the bounds of module data without making any internal symbols public.
-    link.[15] <- "--export=__global_base"
-    link.[16] <- "--export=__data_end"
+    link.[12] <- "--export=__global_base"
+    link.[13] <- "--export=__data_end"
     let mutable j = 0
-    let mutable k = 17
+    let mutable k = 14
     let mutable valid = true
     while j < count && valid do
-        invariant (0 <= j && j <= count && 17 <= k && k <= link.Length)
+        invariant (0 <= j && j <= count && 14 <= k && k <= link.Length)
         decreases (count - j)
         if wasmPublicExport fns.Flags.[j] then
             let off = fns.NameOff.[j]
@@ -88,20 +85,33 @@ let lowerToWasm (buf: int array) (len: int) (path: string) (prefix: string) (src
     else
         // Keep explicit i64 data. Only addresses and MLIR index values are i32.
         // No desktop runtime substitutions are valid for a freestanding module.
-        let verify : string array = Array.zeroCreate 8
+        let verify : string array = Array.zeroCreate 7
         verify.[0] <- "opt"
         verify.[1] <- String.concat2 "--mtriple=" (wasmTriple ())
         verify.[2] <- String.concat2 "--data-layout=" (wasmLayout ())
         verify.[3] <- "--passes=verify"
-        verify.[4] <- "--module-summary"
-        verify.[5] <- ll
-        verify.[6] <- "-o"
-        verify.[7] <- bc
+        verify.[4] <- ll
+        verify.[5] <- "-o"
+        verify.[6] <- bc
         let rc = runExec "opt" verify "" "" false
         let _ = c_unlink ll
         let mutable result = 1
         if rc <> 0 then Console.ewriteln "clef: WebAssembly LLVM verification failed"
-        else result <- linkWasmModule bc path src sym count
+        else
+            // Giving bitcode to wasm-ld implicitly runs LTO, even at level zero.
+            let objPath = String.concat2 prefix ".o"
+            let emit : string array = Array.zeroCreate 6
+            emit.[0] <- "llc"
+            emit.[1] <- "-O0"
+            emit.[2] <- "-filetype=obj"
+            emit.[3] <- bc
+            emit.[4] <- "-o"
+            emit.[5] <- objPath
+            if runExec "llc" emit "" "" false <> 0 then
+                Console.ewriteln "clef: WebAssembly object emission failed"
+            else result <- linkWasmModule objPath path src sym count
+            let _ = c_unlink objPath
+            ()
         let _ = c_unlink bc
         result
 
