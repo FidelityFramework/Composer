@@ -63,14 +63,14 @@ function Run-Native([string]$Name, [string]$Source, [string[]]$ExtraArgs = @()) 
 function Run-Jsir([string]$Name, [string]$Source, [string]$ExpectOut = "JSIR_OK") {
     $file = Join-Path $tmpRoot ($Name + ".clef")
     $mjs  = Join-Path $tmpRoot ($Name + ".mjs")
-    [IO.File]::WriteAllText($file, $Source, [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($file, $Source.Replace('[<EntryPoint>]', ''), [Text.UTF8Encoding]::new($false))
     $buildOut = & $ClefExe compile $file --target jsir --no-cache -o $mjs 2>&1 | Out-String
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[FAIL] $Name (jsir compile failed, exit=$LASTEXITCODE):`n$buildOut"
         $script:failed++
         return
     }
-    $nodeOut = (& node $mjs 2>&1 | Out-String).Trim()
+    $nodeOut = (& node --input-type=module -e 'import {pathToFileURL} from "node:url"; const m = await import(pathToFileURL(process.argv[1])); process.exitCode = m.main([]);' $mjs 2>&1 | Out-String).Trim()
     if ($LASTEXITCODE -eq 0 -and $nodeOut.Contains($ExpectOut)) {
         Write-Host "[PASS] $Name (Node.js: $nodeOut)"
         $script:passed++
@@ -86,7 +86,7 @@ try {
     Run-Native "T1a_E2E_StringByteVsCharLengthNative" @"
 module T1a
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let s = "Hello, 世界!"
     let bLen = String.byteLength s
     let cLen = String.charLength s
@@ -98,7 +98,7 @@ let main () : int =
     Run-Jsir "T1b_E2E_StringByteVsCharLengthJsir" @"
 module T1b
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let s = "Hello, 世界!"
     let e = "😀"
     let ok =
@@ -115,7 +115,7 @@ let main () : int =
     Run-Native "T1c_E2E_StringTryFromBytesValidAndInvalid" @"
 module T1c
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let b1 : int array = Array.zeroCreate 2
     b1.[0] <- 72
     b1.[1] <- 105
@@ -139,7 +139,7 @@ let main () : int =
     Run-Jsir "T1d_E2E_StringTryFromBytesJsir" @"
 module T1d
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let b1 : int array = Array.zeroCreate 2
     b1.[0] <- 72
     b1.[1] <- 105
@@ -159,7 +159,7 @@ let main () : int =
     Run-Native "T1e_E2E_StringTryItemIndexOfOfChars" @"
 module T1e
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let s = "Hello, 世界!"
     let okItem =
         (match String.tryItem 7 s with | Some c -> c = '世' | None -> false) &&
@@ -179,7 +179,7 @@ let main () : int =
     Run-Native "T2a_E2E_StringOfIntAndOfFloatNative" @"
 module T2a
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let a = String.ofInt (-42)
     let b = String.ofInt 0
     let c = String.ofFloat 0.000001
@@ -190,7 +190,7 @@ let main () : int =
     Run-Jsir "T2b_E2E_StringOfIntAndOfFloatJsir" @"
 module T2b
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let ok =
         String.ofInt (-42) = "-42" &&
         String.ofInt 0 = "0" &&
@@ -207,7 +207,7 @@ let exact (v: float) (expected: string) : bool =
     String.ofFloat v = expected && $"{v}" = expected
 
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let ok =
         exact 0.0 "0.0" &&
         exact (-0.0) "0.0" &&
@@ -236,7 +236,7 @@ let checkRes (r: Result<int, ParseError>) (expectTag: int) (expectVal: int) : bo
     | Error Overflow -> expectTag = 3
 
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let ok =
         checkRes (Int.parse "42") 0 42 &&
         checkRes (Int.parse "-42") 0 (-42) &&
@@ -262,7 +262,7 @@ let checkF (r: Result<float, ParseError>) (expectTag: int) (expectVal: float) : 
     | Error Overflow -> expectTag = 3
 
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let ok =
         checkF (Float.parse "3.5") 0 3.5 &&
         checkF (Float.parse "-1.25e2") 0 (-125.0) &&
@@ -291,7 +291,7 @@ let checkF (r: Result<float, ParseError>) (tag: int) (v0: float) : bool =
     | Error Overflow -> tag = 3
 
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let ok =
         checkI (Int.parse "42") 0 42 &&
         checkI (Int.parse "") 1 0 &&
@@ -311,7 +311,7 @@ let f (e: ParseError) : int =
     match e with
     | Empty -> 0
 [<EntryPoint>]
-let main () : int = f ParseError.Empty
+let main (_: string array) : int = f ParseError.Empty
 "@ $false "CCS8483"
 
     # --- 2C.3: String as immutable array<char> (Set 0068) ---
@@ -319,7 +319,7 @@ let main () : int = f ParseError.Empty
     Run-Native "T3a_E2E_StringIndexAndSliceNative" @"
 module T3a
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let s = "世界!"
     let c0 = s.[0]
     let c1 = s.[1]
@@ -339,7 +339,7 @@ let rec countChars (s: string) : int =
     | _ -> 0
 
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let s = "世界!"
     let okCons =
         match s with
@@ -356,7 +356,7 @@ let main () : int =
     Run-Native "T3c_E2E_StringForLoopCharsNative" @"
 module T3c
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let s = "世界!"
     let mutable sum = 0
     let mutable cnt = 0
@@ -369,7 +369,7 @@ let main () : int =
     Run-Jsir "T3d_E2E_StringIndexSliceConsForJsir" @"
 module T3d
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let s = "世界!"
     let okIdx = s.[0] = '世' && s.[1] = '界' && s.[2] = '!'
     let okSlice = s.[1..] = "界!" && s.[0..1] = "世界" && s.[2..1] = ""
@@ -385,7 +385,7 @@ let main () : int =
     Run-Check "T3e_Neg_StringElementAssignForbidden" @"
 module T3e
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let s = "abc"
     s.[0] <- 'x'
     0
@@ -457,7 +457,7 @@ let main () : int =
     Run-Native "T4_TryAllocLargeCount" @"
 module HugeCount
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable a = Arena.create 2
     let mutable calls = 0
     let huge = Arena.tryAllocInit &a 2305843009213693952 (fun i -> calls <- calls + 1; i)
@@ -494,7 +494,7 @@ let main () : int =
     Run-Native "T4a_E2E_ArenaAllocAlignedAndByRefNative" @"
 module T4a
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.create 1024
     let v : View<int> = Arena.allocAligned &arena 64 16
     v.[0] <- 77
@@ -508,7 +508,7 @@ let main () : int =
     Run-Check "T4b_Neg_ArenaAllocAlignedBadAlign" @"
 module T4b
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.create 128
     let v : View<int> = Arena.allocAligned &arena 16 3
     v.[0]
@@ -517,7 +517,7 @@ let main () : int =
     Run-Check "T4c_Neg_ArenaAllocAlignedFromArrayUnderAligned" @"
 module T4c
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let backing = Array.zeroCreate<int> 128
     let mutable arena = Arena.fromArray backing
     let v : View<int> = Arena.allocAligned &arena 16 64
@@ -528,7 +528,7 @@ let main () : int =
 module T4d
 type NonZero : struct = { Val: int } invariant (Val > 0)
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.create 128
     let v : View<NonZero> = Arena.allocAligned &arena 4 16
     v.[0].Val
@@ -537,7 +537,7 @@ let main () : int =
     Run-Native "T4e_E2E_ArenaTryAllocAllFourNative" @"
 module T4e
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.create 16
     let ok1 =
         match Arena.tryAlloc &arena 8 with
@@ -566,7 +566,7 @@ let main () : int =
     Run-Jsir "T4f_E2E_ArenaTryAllocJsir" @"
 module T4f
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.create 16
     let ok1 = match Arena.tryAlloc &arena 8 with | Some v -> v.Length = 8 | None -> false
     let remMid = Arena.remaining &arena
@@ -582,7 +582,7 @@ let main () : int =
     Run-Native "T4g_E2E_ArenaFloorSentinelPreservedOnReset" @"
 module T4g
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.createWithFloor 32 4
     let remInit = Arena.remaining &arena
     let fl = Arena.floor &arena
@@ -597,7 +597,7 @@ let main () : int =
     Run-Check "T4h_Neg_ArenaUseAfterResetRefused" @"
 module T4h
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.create 64
     let v : View<int> = Arena.alloc &arena 4
     Arena.reset &arena
@@ -607,7 +607,7 @@ let main () : int =
     Run-Check "T4i_Neg_ArenaDerivedAliasUseAfterResetRefused" @"
 module T4i
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.create 64
     let v : View<int> = Arena.alloc &arena 4
     let ro = View.asReadOnly v
@@ -620,7 +620,7 @@ let main () : int =
     Run-Native "RT1a_E2E_AstralEmojiUtf8Native" @"
 module RT1a
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let s = "a😀b"
     let okLen = String.byteLength s = 6 && String.charLength s = 3
     let okIdx = s.[0] = 'a' && s.[1] = '😀' && s.[1] = '\U0001F600' && s.[2] = 'b'
@@ -649,7 +649,7 @@ let main () : int =
     Run-Jsir "RT1b_E2E_AstralEmojiUtf8Jsir" @"
 module RT1b
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let s = "a😀b"
     let okLen = String.byteLength s = 6 && String.charLength s = 3
     let okIdx = s.[0] = 'a' && s.[1] = '😀' && s.[1] = '\U0001F600' && s.[2] = 'b'
@@ -688,7 +688,7 @@ let isErrFlt (r: Result<float, ParseError>) (e0: ParseError) : bool =
     match r with | Ok _ -> false | Error e -> e = e0
 
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let minI = -9223372036854775807 - 1
     let okI =
         isOkInt (Int.parse "-9223372036854775808") minI &&
@@ -727,7 +727,7 @@ let isErrFlt (r: Result<float, ParseError>) (e0: ParseError) : bool =
     match r with | Ok _ -> false | Error e -> e = e0
 
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let okI =
         isOkInt (Int.parse "000000000000000000000042") 42 &&
         isOkInt (Int.parse "-0") 0 &&
@@ -761,7 +761,7 @@ let bad (a: inref<Arena>) : int =
     let v : View<int> = Arena.alloc a 4
     v.[0]
 [<EntryPoint>]
-let main () : int = 0
+let main (_: string array) : int = 0
 "@ $false "CCS8020"
 
     Run-Check "RT3b_Neg_ArenaResetOnInRefForbidden" @"
@@ -769,7 +769,7 @@ module RT3b
 let bad (a: inref<Arena>) : unit =
     Arena.reset a
 [<EntryPoint>]
-let main () : int = 0
+let main (_: string array) : int = 0
 "@ $false "CCS8020"
 
     Run-Native "RT3c_E2E_ArenaReadOnlyOpsOnInRefAllowed" @"
@@ -777,7 +777,7 @@ module RT3c
 let inspect (a: inref<Arena>) : int =
     Arena.remaining a + Arena.floor a
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.createWithFloor 32 4
     if inspect &arena = 32 then 0 else 1
 "@
@@ -785,7 +785,7 @@ let main () : int =
     Run-Jsir "RT3d_E2E_ArenaNegLenAndFloorJsir" @"
 module RT3d
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.createWithFloor 32 4
     let r0 = Arena.remaining &arena
     let f0 = Arena.floor &arena
@@ -801,7 +801,7 @@ let main () : int =
     Run-Check "RT3e_Neg_ArenaTryAllocAlignedBadAlign" @"
 module RT3e
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.create 128
     match Arena.tryAllocAligned &arena 16 3 with
     | Some v -> v.[0]
@@ -811,7 +811,7 @@ let main () : int =
     Run-Check "RT3f_Neg_ArenaTryAllocMatchUseAfterReset" @"
 module RT3f
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.create 64
     match Arena.tryAlloc &arena 4 with
     | Some v ->
@@ -828,13 +828,13 @@ let f (cond: bool) : int =
     if cond then Arena.reset &arena
     v.[0]
 [<EntryPoint>]
-let main () : int = f true
+let main (_: string array) : int = f true
 "@ $false "CLEF7027"
 
     Run-Check "RT3h_Neg_ArenaPreLoopViewInvalidatedByLoopReset" @"
 module RT3h
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.create 64
     let v : View<int> = Arena.alloc &arena 4
     for i = 0 to 2 do
@@ -845,7 +845,7 @@ let main () : int =
     Run-Check "RT3i_Neg_ArenaElemBorrowUseAfterReset" @"
 module RT3i
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.create 64
     let v : View<int> = Arena.alloc &arena 4
     let r = View.itemRef v 0
@@ -856,7 +856,7 @@ let main () : int =
     Run-Native "RT3j_E2E_ArenaLoopLocalResetAndReallocAllowed" @"
 module RT3j
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.create 64
     let mutable acc = 0
     for i = 1 to 5 do
@@ -873,7 +873,7 @@ let main () : int =
     Run-Check "RT3k_Neg_ArenaAllocOnImmutableBindingByAmp" @"
 module RT3k
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let arena = Arena.create 64
     let v : View<int> = Arena.alloc &arena 4
     v.[0]
@@ -885,7 +885,7 @@ let bad (a: inref<Arena>) : int =
     let v = Arena.allocInit a 4 (fun i -> i)
     v.[0]
 [<EntryPoint>]
-let main () : int = 0
+let main (_: string array) : int = 0
 "@ $false "CCS8020"
 
     # --- Red-Team Round 2: Nested StrCons, multi-byte mix, independent arenas, callback-on-None ---
@@ -893,7 +893,7 @@ let main () : int = 0
     Run-Native "RT4a_E2E_NestedStrConsAndMultiByteMixNative" @"
 module RT4a
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let s = "é世é😀é"
     let okLen = String.byteLength s = 13 && String.charLength s = 5
     let okIdx =
@@ -912,7 +912,7 @@ let main () : int =
     Run-Jsir "RT4b_E2E_NestedStrConsAndMultiByteMixJsir" @"
 module RT4b
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let s = "é世é😀é"
     let okLen = String.byteLength s = 13 && String.charLength s = 5
     let okIdx =
@@ -932,7 +932,7 @@ let main () : int =
     Run-Check "RT4c_Neg_ArenaSliceAliasUseAfterReset" @"
 module RT4c
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.create 64
     let v : View<int> = Arena.alloc &arena 8
     let sl = v.[1..4]
@@ -943,7 +943,7 @@ let main () : int =
     Run-Check "RT4d_Neg_TwoArenasResetOneInvalidatesItsView" @"
 module RT4d
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable a1 = Arena.create 64
     let mutable a2 = Arena.create 64
     let v1 : View<int> = Arena.alloc &a1 4
@@ -955,7 +955,7 @@ let main () : int =
     Run-Native "RT4e_E2E_TwoArenasResetOtherPreservesFirstView" @"
 module RT4e
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable a1 = Arena.create 64
     let mutable a2 = Arena.create 64
     let v1 : View<int> = Arena.alloc &a1 4
@@ -970,7 +970,7 @@ let main () : int =
     Run-Native "RT4f_E2E_TryAllocInitDoesNotInvokeCallbackOnExhaustion" @"
 module RT4f
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.create 4
     let mutable calls = 0
     let r = Arena.tryAllocInit &arena 8 (fun i -> calls <- calls + 1; i)
@@ -986,7 +986,7 @@ let main () : int =
 module RT4g
 type Pos : struct = { N: int } invariant (N > 0)
 [<EntryPoint>]
-let main () : int =
+let main (_: string array) : int =
     let mutable arena = Arena.create 64
     let r : Option<View<Pos>> = Arena.tryAlloc &arena 4
     if Option.isSome r then 1 else 0
