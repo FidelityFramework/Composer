@@ -172,6 +172,25 @@ let emitJsirIdentRefSlice (src: int array) (off: int) (slen: int) (st: int array
     emitStr out st "\"}> : () -> !jsir.any\n"
     id
 
+/// Project a local binding to the same JS identifier at its definition,
+/// reads, captures and writes. JS forbids redeclaring a let in one block.
+/// The suffix uses a character escaped in source-derived identifiers.
+/// @spec-rule: rule.scope.innermost@0046, rule.scope.fixed-where-written@0046, rule.saturation.projection@0239
+let emitJsirBinding (site: int) (ti: int) (isRef: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (st: int array) (out: int array) : int =
+    let decl = if ast.Kind.[site] = NodeKind.Let then site else ast.Definition.[site].Idx - 1
+    if decl >= 0 && decl < ast.Kind.Length && ast.Kind.[decl] = NodeKind.Let && ast.F1.[decl].Idx >= 0 then
+        let id = emitJsirSsaDef st out
+        if isRef then emitStr out st "\"jsir.identifier_ref\"() <{name = \""
+        else emitStr out st "\"jsir.identifier\"() <{name = \""
+        let name = ast.F1.[decl].Idx
+        emitJsirSafeIdentBytes src (tokStart tok name) (tokLen tok name) st out
+        emitStr out st "$"
+        emitInt out st decl
+        emitStr out st "\"}> : () -> !jsir.any\n"
+        id
+    elif isRef then emitJsirIdentRefSlice src (tokStart tok ti) (tokLen tok ti) st out
+    else emitJsirIdentSlice src (tokStart tok ti) (tokLen tok ti) st out
+
 let emitJsirAnfIdent (synthId: int) (st: int array) (out: int array) : int =
     let id = emitJsirSsaDef st out
     emitStr out st "\"jsir.identifier\"() <{name = \"_anf_"
@@ -1089,7 +1108,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     emitJsirCallIds fId emptyA 0 st out
             else
                 if ti <= -2 then emitJsirAnfIdent (-2 - ti) st out
-                else emitJsirIdentSlice src (tokStart tok ti) (tokLen tok ti) st out
+                else emitJsirBinding o ti false src tok ast st out
         | NodeKind.Unary ->
             let op = ast.F1.[o].Idx
             let subId = emitJsirExpr ast.F2.[o].Idx src tok ast ex sym strBuf st out
@@ -1592,7 +1611,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             let ti = ast.F1.[o].Idx
             let vRef =
                 if ti <= -2 then emitJsirAnfIdentRef (-2 - ti) st out
-                else emitJsirIdentRefSlice src (tokStart tok ti) (tokLen tok ti) st out
+                else emitJsirBinding o ti true src tok ast st out
             let vId = emitJsirExpr ast.F2.[o].Idx src tok ast ex sym strBuf st out
             emitJsirAssign vRef vId st out
         | NodeKind.AssignIdx ->
@@ -2013,7 +2032,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                         emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"let\"}> ({\n"
                         let rId =
                             if nt <= -2 then emitJsirAnfIdentRef (-2 - nt) st out
-                            else emitJsirIdentRefSlice src (tokStart tok nt) (tokLen tok nt) st out
+                            else emitJsirBinding sn nt true src tok ast st out
                         let dId = emitJsirSsaDef st out
                         emitStr out st "\"jsir.variable_declarator\"("
                         emitSsa out st rId
@@ -2241,7 +2260,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     emitJsirAssign mRef vId st out
                 elif tgtN >= 0 && (int ast.Kind.[tgtN]) = (int NodeKind.Var) && ast.F1.[tgtN].Idx >= 0 then
                     let ti = ast.F1.[tgtN].Idx
-                    let vRef = emitJsirIdentRefSlice src (tokStart tok ti) (tokLen tok ti) st out
+                    let vRef = emitJsirBinding tgtN ti true src tok ast st out
                     emitJsirAssign vRef vId st out
                 else emitJsirNumLit 0 st out
             | CallKind.AtomicFence ->
@@ -2945,7 +2964,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                                         ci <- ci + 1
                                     if not clashesPat then
                                         emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"let\"}> ({\n"
-                                        let lrId = emitJsirIdentRefSlice src (tokStart tok lnt) (tokLen tok lnt) st out
+                                        let lrId = emitJsirBinding s0 lnt true src tok ast st out
                                         let lvId = emitJsirExpr ast.F4.[s0].Idx src tok ast ex sym strBuf st out
                                         let ldId = emitJsirSsaDef st out
                                         emitStr out st "\"jsir.variable_declarator\"("
@@ -3357,7 +3376,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                             emitStr out st "  \"jsir.variable_declaration\"() <{kind = \""
                             if isMut <> 0 then emitStr out st "let" else emitStr out st "const"
                             emitStr out st "\"}> ({\n"
-                            let vr = emitJsirIdentRefSlice src (tokStart tok lnt) (tokLen tok lnt) st out
+                            let vr = emitJsirBinding stmtN lnt true src tok ast st out
                             let vd = emitJsirSsaDef st out
                             emitStr out st "\"jsir.variable_declarator\"("
                             emitSsa out st vr
@@ -6671,7 +6690,7 @@ let emitJsirBodyExpr (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                     emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"let\"}> ({\n"
                     let rId =
                         if nt <= -2 then emitJsirAnfIdentRef (-2 - nt) st out
-                        else emitJsirIdentRefSlice src (tokStart tok nt) (tokLen tok nt) st out
+                        else emitJsirBinding sn nt true src tok ast st out
                     let dId = emitJsirSsaDef st out
                     emitStr out st "\"jsir.variable_declarator\"("
                     emitSsa out st rId
@@ -6831,7 +6850,7 @@ let emitJsirMemoBodyAssign (fi: int) (bodyN: int) (src: int array) (tok: TokenSo
                     emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"let\"}> ({\n"
                     let rId =
                         if nt <= -2 then emitJsirAnfIdentRef (-2 - nt) st out
-                        else emitJsirIdentRefSlice src (tokStart tok nt) (tokLen tok nt) st out
+                        else emitJsirBinding sn nt true src tok ast st out
                     let dId = emitJsirSsaDef st out
                     emitStr out st "\"jsir.variable_declarator\"("
                     emitSsa out st rId
