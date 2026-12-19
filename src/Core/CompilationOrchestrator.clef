@@ -219,6 +219,13 @@ let runCvc5SmtGate (phgHdr: int array) (phgObs: PhgObsSoA) (st: int array) : uni
         deleteFilePath smtPath
         deleteFilePath outPath
 
+/// @spec-rule: rule.entry-point.library-conflict@0206
+let projectIsLibrary (inPath: string) : bool =
+    if strEndsWith inPath ".fidproj" then
+        let meta : string array = Array.zeroCreate 3
+        hostReadPackageMeta inPath meta && meta.[2] = "library"
+    else false
+
 let extractPackageNameVersion (inPath: string) (outMeta: string array) : unit =
     require (outMeta.Length >= 2)
     outMeta.[0] <- hostStemNoExt (basenameOfPath inPath)
@@ -288,6 +295,7 @@ type FrontendPipelineOptions : struct =
       NoCache: bool
       TargetIsFpga: bool
       TargetPlat: int
+      Entry: EntryMode
       EmergencySkipProofs: bool
       UseProofCache: bool
       RunSmtGate: bool
@@ -1121,6 +1129,8 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     sym.Raw.[tcFlagIdx TcFlagSlot.AuditFailed] <- 0
     sym.Raw.[tcFlagIdx TcFlagSlot.FoldMask] <- opts.FoldMask
     checkFile src tok ast ex sym strBuf st
+    if opts.Entry <> EntryMode.Unspecified && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
+        tcCheckEntryMode opts.Entry opts.CorePreludeLimit tok ast ex sym st
     if opts.ExportBarePath.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
         let expRc = applyCExportBareManifest opts.ExportBarePath opts.ExportModName src ast ex sym st
         if expRc <> 0 then st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1

@@ -74,7 +74,6 @@ let gradeZero unwrapOrZero (o: option<int>) : int =
 let makeSome (x: int) : option<int> = Some x
 let makeNone () : option<int> = None
 
-[<EntryPoint>]
 let main (args: string array) : int =
     addScaled 5 7 + unwrapOrZero (makeSome 100) + unwrapOrZero (makeNone ())
 '@
@@ -203,7 +202,6 @@ val riskySync (x: int) : int
 let invokeHost (x: int) : int =
     riskySync x
 
-[<EntryPoint>]
 let main (args: string array) : int =
     let _ = invokeHost 1
     0
@@ -264,7 +262,6 @@ let hop1 (x: int) : int = hostMutate x
 
 let gradeZero forbiddenPure (x: int) : int = hop1 x
 
-[<EntryPoint>]
 let main (args: string array) : int = forbiddenPure 1
 '@
     $clef5 = Join-Path $tmpDir 'grade_zero_neg.clef'

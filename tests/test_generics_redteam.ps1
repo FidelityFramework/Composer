@@ -54,7 +54,9 @@ function Test-Accept([string]$Name, [string]$Code, [string]$ExpectedOut) {
     $actual = $rRun.Stdout.Trim()
     if ($rRun.ExitCode -ne 0 -or $actual -ne $ExpectedOut) { Assert-Check $Name $false "expected='$ExpectedOut' got='$actual'"; return }
 
-    $rJs = Run-Proc $ClefExe @("compile", $srcFile, "--target", "jsir", "--emit-ir", "-o", $jsirFile)
+    $moduleFile = Join-Path $tmp "$Name.module.clef"
+    Set-Content -LiteralPath $moduleFile -NoNewline -Value $Code.Replace('[<EntryPoint>]', '')
+    $rJs = Run-Proc $ClefExe @("compile", $moduleFile, "--target", "jsir", "--emit-ir", "-o", $jsirFile)
     if ($rJs.ExitCode -ne 0) { Assert-Check $Name $false "jsir failed: $($rJs.Stderr)"; return }
     Assert-Check $Name $true ""
 }

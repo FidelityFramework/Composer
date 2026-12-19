@@ -30,7 +30,7 @@ try {
 module TestSimdFindEq4
 
 [<EntryPoint>]
-let main () : int =
+let main (_argv: string array) : int =
     let a : int array = Array.zeroCreate 11
     a.[0] <- 10
     a.[1] <- 20
@@ -79,7 +79,7 @@ let sumLocal (seed: int) : int =
     scratch.[0] + scratch.[1] + scratch.[7]
 
 [<EntryPoint>]
-let main () : int =
+let main (_argv: string array) : int =
     let s = sumLocal 10
     let src : int array = Array.zeroCreate 19
     let dst : int array = Array.zeroCreate 22

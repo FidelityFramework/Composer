@@ -1008,7 +1008,13 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 elif fidprojCpu.[0].Length > 0 then fidprojCpu.[0]
                 else "x86-64-v3"
             let effEmitIr = emitIr || (not checkOnly && (outPath.Length = 0 || strEndsWith outPath ".mlir"))
-            let tKey = targetKeyCode target useSmt effEmitIr
+            let entryMode =
+                if target = CompileTarget.Jsir then EntryMode.ModuleExport
+                elif linkMode <> 0 || projectIsLibrary inPath then EntryMode.Library
+                elif target = CompileTarget.Mcu then EntryMode.ResetVector
+                elif target = CompileTarget.Cpu then EntryMode.Hosted
+                else EntryMode.Unspecified
+            let tKey = targetKeyCode target useSmt effEmitIr ||| ((int entryMode) <<< 10)
             let useSmtFlag = if useSmt then 1 else 0
             // Tier 2 proof files lack a target header. Scope both project and
             // dependency lookups to the same wasm-specific cache directory.
@@ -1130,6 +1136,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                           UseFileLexCache = (fileCnt > 1 && not noCache && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length)
                           NoCache = noCache
                           TargetIsFpga = (target = CompileTarget.Fpga)
+                          Entry = entryMode
                           TargetPlat =
                               match target with
                               | CompileTarget.Gpu -> 1
@@ -2118,6 +2125,7 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                           UseFileLexCache = false
                           NoCache = true
                           TargetIsFpga = false
+                          Entry = EntryMode.Unspecified
                           TargetPlat = 0
                           EmergencySkipProofs = false
                           UseProofCache = false

@@ -323,7 +323,7 @@ let formB (c: bool) (x: int) : int =
     [IO.File]::WriteAllText($rt11Src, @"
 module RT11_ByteLen
 [<EntryPoint>]
-let main () : int =
+let main (_argv: string array) : int =
     let s : string = "a\tb"
     if String.byteLength s = 3 then 0 else 1
 "@, [Text.UTF8Encoding]::new($false))

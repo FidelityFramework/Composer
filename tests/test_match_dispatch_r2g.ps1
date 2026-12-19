@@ -169,12 +169,14 @@ function Test-CpuVsJsir([string]$Name, [string]$Code, [string]$ExpectedOut) {
         return
     }
 
-    $rJs = Run-Proc $ClefExe @("compile", $srcFile, "--target", "jsir", "-o", $mjsFile)
+    $moduleFile = Join-Path $tmp "$Name.module.clef"
+    Set-Content -LiteralPath $moduleFile -NoNewline -Value $Code.Replace('[<EntryPoint>]', '')
+    $rJs = Run-Proc $ClefExe @("compile", $moduleFile, "--target", "jsir", "-o", $mjsFile)
     if ($rJs.ExitCode -ne 0 -or -not (Test-Path $mjsFile)) {
         Assert-Check $Name $false "jsir compile failed (rc=$($rJs.ExitCode)): $($rJs.Stderr)"
         return
     }
-    $rNode = Run-Proc "node" @($mjsFile)
+    $rNode = Run-Proc "node" @("--input-type=module", "-e", 'import {pathToFileURL} from "node:url"; const m = await import(pathToFileURL(process.argv[1])); process.exitCode = m.main([]);', $mjsFile)
     $jsOut = $rNode.Stdout.Trim()
     if ($rNode.ExitCode -ne 0 -or $jsOut -ne $ExpectedOut) {
         Assert-Check $Name $false "jsir run rc=$($rNode.ExitCode) expected='$ExpectedOut' got='$jsOut' err=$($rNode.Stderr)"

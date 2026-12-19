@@ -476,13 +476,17 @@ let emitJsirVarDeclInit (kind: string) (name: string) (valId: int) (st: int arra
     emitStr out st ") : (!jsir.any) -> ()\n"
     emitStr out st "  }) : () -> ()\n"
 
+/// @spec-rule: rule.entry-point.jsir-module-export@0206
 let emitJsirFnNameRaw (fi: int) (src: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     let _sMod = sym.Core.Mod
     let fo = fi
     let flags = _sFn.Flags.[fo]
     let ownerTag = (flags >>> 16) &&& 4095
-    if ownerTag > 0 then
+    if _sFn.NameLen.[fo] = 0 && hasFnFlag flags FnFlag.Eager then
+        emitStr out st "__clef$startup$"
+        emitInt out st fi
+    elif ownerTag > 0 then
         let mo = ownerTag - 1
         emitSlice out st src _sMod.NameOff.[mo] _sMod.NameLen.[mo]
         emitStr out st "__"
@@ -7238,7 +7242,8 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 emitJsirMemoLetZero fi false st out
                 emitJsirMemoLetZero fi true st out
             sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <- if isAsyncFn then 1 else 0
-            emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
+            let isAction = dn >= 0 && dn < ast.Kind.Length && ast.Kind.[dn] = NodeKind.DeclDo
+            if not isAction then emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
             if isAsyncFn then
                 emitStr out st "  \"jsir.function_declaration\"() <{async = true, generator = false, id = #jsir.identifier<name = \""
             else
@@ -7269,7 +7274,8 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 emitJsirReturn vCur st out
             else
                 emitJsirBodyExpr ast.F5.[dn] src tok ast ex sym strBuf st out
-            emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
+            emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n"
+            if not isAction then emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n"
             sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <- 0
         fi <- fi + 1
     // Phase 4: Emit `[<JsHostClass("...")>]` ES2022 class declarations

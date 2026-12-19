@@ -74,7 +74,9 @@ function Test-NativeAndIr([string]$Name, [string]$Code, [string]$ExpectedOut, [s
 
     # Also check JSIR emission cleanly succeeds (parity with JSIR target)
     $jsirFile = Join-Path $tmp "$Name.jsir.mlir"
-    $rJs = Run-Proc $ClefExe @("compile", $srcFile, "--target", "jsir", "--emit-ir", "-o", $jsirFile)
+    $moduleFile = Join-Path $tmp "$Name.module.clef"
+    Set-Content -LiteralPath $moduleFile -NoNewline -Value $Code.Replace('[<EntryPoint>]', '')
+    $rJs = Run-Proc $ClefExe @("compile", $moduleFile, "--target", "jsir", "--emit-ir", "-o", $jsirFile)
     if ($rJs.ExitCode -ne 0) {
         Assert-Check $Name $false "jsir emit failed (rc=$($rJs.ExitCode)): $($rJs.Stderr)"
         return

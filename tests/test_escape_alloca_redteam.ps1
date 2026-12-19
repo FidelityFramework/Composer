@@ -119,7 +119,7 @@ let clobberStack (seed: int) : int =
     s.[0] + s.[15]
 
 [<EntryPoint>]
-let main () : int =
+let main (_argv: string array) : int =
     let sink = { Saved = Array.zeroCreate 1 }
     let _ = rtCheckPredEscape sink 1
     let _ = clobberStack 999999
@@ -211,7 +211,7 @@ let badPred (x: int) : int =
     check (takeDu d > 0) then x else -1
 
 [<EntryPoint>]
-let main () : int = badPred 1
+let main (_argv: string array) : int = badPred 1
 '@
     $fDu = Join-Path $tmpDir "du_pred_escape.clef"
     [System.IO.File]::WriteAllText($fDu, $srcDuPred)

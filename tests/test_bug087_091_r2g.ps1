@@ -403,7 +403,7 @@ let right (x: int) : int =
     | 0 -> 9
     | _ -> side + 1
 [<EntryPoint>]
-let main () : int =
+let main (_argv: string array) : int =
     Console.writeln $"{left 1}"
     Console.writeln $"{right 0}"
     Console.writeln $"{left 0}"
@@ -446,7 +446,7 @@ let compQ (xs: int array) : int =
     dst.[0]
 
 [<EntryPoint>]
-let main () : int =
+let main (_argv: string array) : int =
     let a : int array = Array.zeroCreate 1
     let b : int array = Array.zeroCreate 1
     let xs : int array = Array.create 2 300
@@ -473,7 +473,7 @@ let namedRead (a: int array) : E =
 let wide (a: int array) (n: int) : E =
     enum<E>((a.[0] <- n; a.[0] &&& 1))
 [<EntryPoint>]
-let main () : int =
+let main (_argv: string array) : int =
     let a : int array = Array.create 4 3
     let b : int array = Array.zeroCreate 1
     let v = wide b 300

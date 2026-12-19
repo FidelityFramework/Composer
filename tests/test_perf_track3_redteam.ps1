@@ -123,7 +123,7 @@ let downAndZero (init: int) : int =
     a + z
 
 [<EntryPoint>]
-let main () : int =
+let main (_argv: string array) : int =
     let r1 = mixedTypes 6
     let r2 = cap18 4
     let r3 = nest3 [| 1; 3; 5 |]

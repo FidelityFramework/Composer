@@ -14,6 +14,7 @@ if (-not (Test-Path $ClefExe)) { throw "Missing compiler binary: $ClefExe" }
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("clef_diff_" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
 
+$hostMain = 'import {pathToFileURL} from "node:url"; const m = await import(pathToFileURL(process.argv[1])); process.exitCode = m.main([]);'
 $passed = 0
 $failed = 0
 
@@ -70,7 +71,9 @@ let gradeZero testOptions (x: int) : int =
     let v2 = match o2 with | Some k -> k | None -> 9
     v1 + v2
 
+#if FIDELITY
 [<EntryPoint>]
+#endif
 let main (args: string array) : int =
     let arr = [| 5; 25; 8 |]
     let r1 = testShortCircuit arr 1 4
@@ -102,7 +105,7 @@ let main (args: string array) : int =
     } else {
         $cpuOut = ((& $cpuExe 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
         $cpuExit = $LASTEXITCODE
-        $nodeOut = ((& node $jsirMjs 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
+        $nodeOut = ((& node --input-type=module -e $hostMain $jsirMjs 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
         $nodeExit = $LASTEXITCODE
         if ($cpuExit -eq 0 -and $nodeExit -eq 0 -and $cpuOut -eq $nodeOut -and $cpuOut.Length -gt 0) {
             Pass "DIFF_01_CpuVsJsirEquivalence ($($cpuOut -replace "`n", ', '))"
@@ -186,7 +189,9 @@ let bump (hits: int array) (x: int) : int =
     hits.[0] <- hits.[0] + 1
     x + 1
 
+#if FIDELITY
 [<EntryPoint>]
+#endif
 let main (args: string array) : int =
     let r1 = evalTok (Num 9) + evalTok (Pair (4, 6)) + evalTok Eof
     let r2 = evalOpt (Some 11) + evalOpt None
@@ -224,7 +229,7 @@ let main (args: string array) : int =
         $hasAlloca = $evalTokBlock.Contains('memref.alloca') -or $evalOptBlock.Contains('memref.alloca') -or $evalResBlock.Contains('memref.alloca')
         $cOut = ((& $mCpu 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
         $cExit = $LASTEXITCODE
-        $nOut = ((& node $mJs 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
+        $nOut = ((& node --input-type=module -e $hostMain $mJs 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
         $nExit = $LASTEXITCODE
         if (-not $hasAlloca -and $cExit -eq 0 -and $nExit -eq 0 -and $cOut -eq $nOut -and $cOut.EndsWith("101")) {
             Pass "DIFF_03_MatchAllocaFreeAndNotCmpInvert (0 match allocas, CPU=JSIR=$($cOut -replace "`n", ', '))"
@@ -263,7 +268,9 @@ let main (args: string array) : int =
         [void]$sb.AppendLine("    | 2 -> baseV * 2 + 1")
         [void]$sb.AppendLine("    | _ -> baseV + ($a + $b)")
     }
+    [void]$sb.AppendLine("#if FIDELITY")
     [void]$sb.AppendLine("[<EntryPoint>]")
+    [void]$sb.AppendLine("#endif")
     [void]$sb.AppendLine("let main (args: string array) : int =")
     for ($i = 0; $i -lt 20; $i++) {
         $x = (NextRand 25) - 12
@@ -284,7 +291,7 @@ let main (args: string array) : int =
     } else {
         $fcOut = ((& $fCpu 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
         $fcExit = $LASTEXITCODE
-        $fnOut = ((& node $fJs 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
+        $fnOut = ((& node --input-type=module -e $hostMain $fJs 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
         $fnExit = $LASTEXITCODE
         $lineCnt = ($fcOut -split "`n").Count
         if ($fcExit -eq 0 -and $fnExit -eq 0 -and $fcOut -eq $fnOut -and $lineCnt -eq 20) {
@@ -313,7 +320,9 @@ let gradeZero evalLicm (n: int) : int =
         acc <- acc + buf.[0] + buf.[2] + buf.[5] + buf.[7] + (i * 16) + (i * 32) + 6 + 7 + 8
     acc
 
+#if FIDELITY
 [<EntryPoint>]
+#endif
 let main (args: string array) : int =
     let r1 = evalSelf 13 + evalSelf (-7)
     let r2 = evalLicm 5
@@ -342,7 +351,7 @@ let main (args: string array) : int =
         $inLoopConsts = ([regex]::Matches($loopBody, 'arith\.constant')).Count
         $lcOut = ((& $lCpu 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
         $lcExit = $LASTEXITCODE
-        $lnOut = ((& node $lJs 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
+        $lnOut = ((& node --input-type=module -e $hostMain $lJs 2>&1) | Out-String).Trim().Replace("`r`n", "`n")
         $lnExit = $LASTEXITCODE
         if ($inLoopConsts -eq 0 -and $lcExit -eq 0 -and $lnExit -eq 0 -and $lcOut -eq $lnOut -and $lcOut.Length -gt 0) {
             Pass "DIFF_05_SelfBinopAndLicmHoisting (0 in-loop arith.constant, CPU=JSIR=$($lcOut -replace "`n", ', '))"

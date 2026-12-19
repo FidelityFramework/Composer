@@ -66,7 +66,7 @@ let clobberStack (k: int) : int =
     s.[0] + s.[7]
 
 [<EntryPoint>]
-let main () : int =
+let main (_argv: string array) : int =
     let a1 = makeDirect 11
     let a2 = makeViaHelper 13
     let h  = makeHolder 17

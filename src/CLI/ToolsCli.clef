@@ -246,6 +246,7 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
                       UseFileLexCache = false
                       NoCache = true
                       TargetIsFpga = false
+                      Entry = if projectIsLibrary inPath then EntryMode.Library else EntryMode.Hosted
                       TargetPlat = 0
                       EmergencySkipProofs = false
                       UseProofCache = false

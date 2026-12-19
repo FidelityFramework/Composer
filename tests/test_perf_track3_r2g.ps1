@@ -93,7 +93,7 @@ let fallbackCases (n: int) : int =
     sAcc
 
 [<EntryPoint>]
-let main () : int =
+let main (_argv: string array) : int =
     let arr = [| 3; 7; 11; 19; 23 |]
     let r1 = sumWhile arr
     let r2 = findIfInWhile arr 19
