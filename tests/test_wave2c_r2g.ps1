@@ -403,6 +403,22 @@ let main () : int =
     Test-ArenaCapacity scaleOver 'let a = Arena.create 1;let v : View<int> = Arena.alloc a 2305843009213693952;v.Length' $false
     Test-ArenaCapacity octets 'let a = Arena.create 1;let v : View<bool> = Arena.allocFill a 8 false;v.Length' $true
     Test-ArenaCapacity mixed 'let a = Arena.create 1;let v : View<bool> = Arena.allocFill a 1 false;let u : View<int> = Arena.allocInit a 1 (fun i -> i);v.Length + u.Length' $false
+    # @spec-test: rule.match.other-arms-not-evaluated@0030, rule.arena.alloc-capacity-required@0223
+    Test-ArenaCapacity branch 'let a = Arena.create 1;let y = if x = 0 then Arena.alloc a 1 else Arena.alloc a 1;y.Length' $true
+    Test-ArenaCapacity branchOver 'let a = Arena.create 1;let y = if x = 0 then Arena.alloc a 1 else Arena.alloc a 2;y.Length' $false
+    Test-ArenaCapacity branchTail 'let a = Arena.create 3;let y = if x = 0 then Arena.alloc a 1 else Arena.alloc a 2;let u : View<int> = Arena.alloc a 1;u.Length' $true
+    Test-ArenaCapacity branchTailOver 'let a = Arena.create 2;let y = if x = 0 then Arena.alloc a 1 else Arena.alloc a 2;let u : View<int> = Arena.alloc a 1;u.Length' $false
+    Test-ArenaCapacity branchNested 'let a = Arena.create 3;let y = if x = 0 then Arena.alloc a 2 elif x = 1 then Arena.alloc a 1 else Arena.alloc a 2;let u : View<int> = Arena.alloc a 1;u.Length' $true
+    Test-ArenaCapacity branchNestedOver 'let a = Arena.create 3;let y = if x = 0 then Arena.alloc a 2 elif x = 1 then Arena.alloc a 3 else Arena.alloc a 1;let u : View<int> = Arena.alloc a 1;u.Length' $false
+    Test-ArenaCapacity matchFit 'let a = Arena.create 3;let y = match x with | 0 -> Arena.alloc a 2 | 1 -> Arena.alloc a 1 | _ -> Arena.alloc a 2;let u : View<int> = Arena.alloc a 1;u.Length' $true
+    Test-ArenaCapacity matchOver 'let a = Arena.create 3;let y = match x with | 0 -> Arena.alloc a 2 | 1 -> Arena.alloc a 3 | _ -> Arena.alloc a 2;let u : View<int> = Arena.alloc a 1;u.Length' $false
+    Test-ArenaCapacity branchBoth 'let a = Arena.create 2;let y = if x = 0 then (Arena.alloc a 1, Arena.alloc a 1) else (Arena.alloc a 1, Arena.alloc a 1);0' $true
+    Test-ArenaCapacity branchBothOver 'let a = Arena.create 1;let y = if x = 0 then (Arena.alloc a 1, Arena.alloc a 1) else (Arena.alloc a 1, Arena.alloc a 1);0' $false
+    Test-ArenaCapacity guard 'let a = Arena.create 1;let y = if (Arena.alloc a 1).Length > x then Arena.alloc a 1 else Arena.alloc a 1;y.Length' $false
+    Test-ArenaCapacity guardFit 'let a = Arena.create 2;let y = if (Arena.alloc a 1).Length > x then Arena.alloc a 1 else Arena.alloc a 1;y.Length' $true
+    Test-ArenaCapacity matchGuard 'let a = Arena.create 1;let y = match x with | 0 when (Arena.alloc a 1).Length > x -> Arena.alloc a 1 | _ -> Arena.alloc a 1;y.Length' $false
+    Test-ArenaCapacity matchGuardFit 'let a = Arena.create 2;let y = match x with | 0 when (Arena.alloc a 1).Length > x -> Arena.alloc a 1 | _ -> Arena.alloc a 1;y.Length' $true
+    Test-ArenaCapacity separateChoices 'let a = Arena.create 1;let y = if x = 0 then Arena.alloc a 1 else Arena.alloc a 1;let z = if x <> 0 then Arena.alloc a 1 else Arena.alloc a 1;y.Length' $false
     Test-ArenaCapacity condReset 'let a = Arena.create 1;let v : View<int> = Arena.alloc a 1;if x > 0 then Arena.reset a;let u : View<int> = Arena.alloc a 1;u.Length' $false
     Test-ArenaCapacity try 'let mutable a = Arena.create 1;let _ = Arena.tryAlloc &a 1;let v : View<int> = Arena.alloc &a 1;v.Length' $false
     Test-ArenaCapacity byref 'let mutable a = Arena.create 1;let v : View<int> = Arena.alloc &a 1;v.Length' $true

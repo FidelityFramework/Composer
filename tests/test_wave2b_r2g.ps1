@@ -1,12 +1,12 @@
-﻿# Wave 2B Locked Red-to-Green Acceptance Battery
+# Wave 2B Locked Red-to-Green Acceptance Battery
 # Covers:
 #   2B.1 — #if / #else / #endif conditional compilation + built-ins (FIDELITY, COMPILED) + CLEF2001/2010/2011 (Sets 0021, 0221)
 #   2B.2 — #line directive + __LINE__ / __SOURCE_FILE__ / __SOURCE_DIRECTORY__ literals (Sets 0021, 0236)
 #   2B.3 — #nowarn (4 spellings, warnings-only, CLEF2012 on error/unknown/retired) (Set 0236)
 #   2B.4 — CLI --warnaserror, --define, --override & .fidproj [compilation] settings/disagreement (Sets 0006, 0221)
 
+param([string]$ClefExe = "$env:LOCALAPPDATA\Clef\bin\clef.exe")
 $ErrorActionPreference = 'Continue'
-$ClefExe = "C:\Users\shaya\AppData\Local\Clef\bin\clef.exe"
 $tmpRoot = Join-Path ([IO.Path]::GetTempPath()) ("clef-wave2b-r2g-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
 
@@ -309,6 +309,17 @@ module T3c
 let x = 1
 "@ $false "CLEF2012"
 
+    # @spec-test: rule.entry-point.placement-and-type@0206
+    Run-Check EntryValid "module App`n[<EntryPoint>]`nlet start (_: string array) : int = 0" $true
+    Run-Check EntryWildcard "module App`n[<EntryPoint>]`nlet main _ = 0" $true
+    Run-Check EntryContext "module App`n[<EntryPoint>]`nlet main args = args.Length" $true
+    Run-Check EntryTwice "module App`n[<EntryPoint>]`nlet first (_: string array) : int = 0`n[<EntryPoint>]`nlet second (_: string array) : int = 1" $false "CLEF6010"
+    Run-Check EntryArgument "module App`n[<EntryPoint>]`nlet start (x: int) : int = x" $false "CLEF6010"
+    Run-Check EntryResult "module App`n[<EntryPoint>]`nlet start (_: string array) : string = `"bad`"" $false "CLEF6010"
+    Run-Check EntryInferred "module App`n[<EntryPoint>]`nlet start (_: string array) = false" $false "CLEF6010"
+    Run-Check EntryExtra "module App`n[<EntryPoint>]`nlet start (_: string array) (x: int) : int = x" $false "CLEF6010"
+    Run-Check EntryDo "module App`n[<EntryPoint>]`ndo Console.writeln `"bad`"" $false "CLEF6010"
+
     # --- 2B.4: --warnaserror, .fidproj disagreement & --override (Set 0006) ---
     $t4aFile = Join-Path $tmpRoot "T4a_WarnAsError.clef"
     $t4aExe  = Join-Path $tmpRoot "T4a_WarnAsError.exe"
@@ -319,6 +330,21 @@ let oldFn () : int = 7
 [<EntryPoint>]
 let main () : int = oldFn ()
 "@, [Text.UTF8Encoding]::new($false))
+    # @spec-test: rule.setting.command-line.only-where-permitted@0006
+    foreach ($bad in '--chek-only', '--no-such-flag', '--warnaserror=maybe', '-Z') {
+        foreach ($before in $true, $false) {
+            $ir = Join-Path $tmpRoot "wrong$bad$before.mlir"
+            $inputs = if ($before) { @($bad, $t4aFile) } else { @($t4aFile, $bad) }
+            $err = & $ClefExe compile @inputs --emit-ir --no-cache -o $ir 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 2 -and $err.Contains($bad) -and !(Test-Path $ir)) {
+                $passed++
+                Write-Host "[PASS] unknown option $bad before=$before"
+            } else {
+                $failed++
+                Write-Host "[FAIL] unknown option $bad before=$before $err"
+            }
+        }
+    }
     $t4aOut = & $ClefExe compile $t4aFile --warnaserror --no-cache -o $t4aExe 2>&1 | Out-String
     $t4aRc = $LASTEXITCODE
     $t4aNoArt = -not (Test-Path $t4aExe)

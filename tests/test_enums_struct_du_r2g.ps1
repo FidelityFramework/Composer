@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$ClefExe = "$env:LOCALAPPDATA\Clef\bin\clef.exe",
     [string]$LspExe  = "$env:LOCALAPPDATA\Clef\bin\clef-lsp.exe"
 )
@@ -131,6 +131,23 @@ function Test-Reject([string]$Name, [string]$Code, [string]$Pattern) {
 }
 
 try {
+    # @spec-test: rule.enumeration.earlier-constant-is-integer@0077, rule.enumeration.constants-may-share-integer@0077, rule.constant-expression.names-literal-definition@0088
+    Test-NativeAndIr "EnumValues" @'
+module EnumValues
+let literal seed = 5
+type Size =
+    | First = seed
+    | Second = First + 2
+    | Same = 7
+    | Pick = if Second > 3 then 9 else 1 / 0
+    | Last = match Pick with | 9 -> 2 * First | _ -> 0
+type Letter = | Upper = 'A' | Lower = 'a'
+[<EntryPoint>]
+let main (_: string array) : int =
+    Console.writeln $"{int Size.First} {int Size.Second} {int Size.Same} {int Size.Pick} {int Size.Last} {int Letter.Upper} {int Letter.Lower}"
+    0
+'@ "5 7 7 9 10 65 97"
+
     # ES_01: Unsigned enum [0, 2] -> u2 -> i8, 0 memref.alloc
     Test-NativeAndIr "ES_01_UnsignedEnum_Unboxed" @'
 module Es01
@@ -550,10 +567,14 @@ type Dir =
 type Box =
     | Val of int
 
+type Pair =
+    | Both of int * int
+
 let demo (c: Color) (d: Dir) : int =
     let b = Val 7
     let x = match b with | Val v -> v
-    x + int c
+    let pair = Both (x, int c)
+    match pair with | Both (left, right) -> left + right
 
 [<EntryPoint>]
 let main (_: string array) : int = demo Color.Red North

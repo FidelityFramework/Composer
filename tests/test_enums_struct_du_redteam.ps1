@@ -130,6 +130,52 @@ function Test-Reject([string]$Name, [string]$Code, [string]$Pattern) {
 }
 
 try {
+    # @spec-test: rule.enumeration.constant-names-differ@0057, rule.enumeration.constant-value@0057, rule.enumeration.constant-computable@0077
+    Test-Reject "Enum_Float" "module E`ntype Kind = | A = 1.5 | B = 2" "CLEF4020"
+    Test-Reject "Enum_Mixed" "module E`ntype Kind = | A = 1 | B = 'x'" "CLEF4020"
+    Test-Reject "Enum_Reverse" "module E`ntype Kind = | A = 'x' | B = 1" "CLEF4020"
+    Test-Reject "Enum_Bool" "module E`ntype Kind = | A = true" "CLEF4020"
+    Test-Reject "Enum_Forward" "module E`ntype Kind = | A = B + 1 | B = 0" "CLEF4020"
+    Test-Reject "Enum_Self" "module E`ntype Kind = | A = A + 1" "CLEF4020"
+    Test-Reject "Enum_Nested" "module E`ntype Kind = | A = 1 + 2.25" "CLEF4020"
+    Test-Reject "Enum_String" "module E`ntype Kind = | A = `"text`"" "CLEF4020"
+    Test-Reject "Enum_Duplicate" "module E`ntype Kind = | A = 0 | A = 1" "CLEF4019"
+    Test-Reject "Enum_Divide" "module E`ntype Kind = | A = 1 / 0" "CLEF4021"
+    Test-Reject "Enum_Shift" "module E`ntype Kind = | A = 1 <<< 64" "CLEF4021"
+    Test-Reject "Enum_Overflow" "module E`ntype Kind = | A = 9223372036854775807 + 1" "CLEF4021"
+    Test-Reject "Enum_WrongKind" "module E`ntype Kind = | A = if 1 then 1 else 2" "CLEF4020"
+    Test-Reject "Enum_NoValue" "module E`ntype Kind = | A = if true then 1 / 0 else 2" "CLEF4021"
+
+    # @spec-test: rule.enumeration.constant-computable@0077, rule.saturation.delta@0239, rule.division.required@0044
+    # Reuse one source path so a changed literal must invalidate the case.
+    $revFile = Join-Path $tmp "EnumRevision.clef"
+    $step = 0
+    foreach ($case in @(
+        @('false', 'x / 2', ''),
+        @('true', 'x / 2', 'CLEF4021'),
+        @('false', 'x / 2', ''),
+        @('false', '1 / x', 'DivisorNonZeroUnsettled'),
+        @('false', '1 <<< x', 'ShiftCountUnsettled'),
+        @('false', 'x / 2', '')
+    )) {
+        $step++
+        $source = "module Revision`nlet literal useBad = $($case[0])`ntype E = | A = if useBad then 1 / 0 else 3`nlet f (x: int) : int = $($case[1])"
+        [IO.File]::WriteAllText($revFile, $source, [Text.UTF8Encoding]::new($false))
+        foreach ($cold in $false, $true) {
+            $ir = Join-Path $tmp "EnumRevision$step-$cold.mlir"
+            $options = @("compile", $revFile, "--emit-ir", "--analysis", "-o", $ir)
+            if ($cold) { $options += "--no-cache" }
+            $result = Run-Proc $ClefExe $options
+            $text = "$($result.Stdout)`n$($result.Stderr)"
+            $ok = if ($case[2]) {
+                $result.ExitCode -ne 0 -and !(Test-Path $ir) -and $text.Contains($case[2])
+            } else {
+                $result.ExitCode -eq 0 -and (Test-Path $ir) -and $text.Contains("2/2 discharged")
+            }
+            Assert-Check "EnumRevision$step-cold=$cold" $ok $text
+        }
+    }
+
     # RT_M2_01: Exact signed/unsigned boundary exactBits & widthBits via clef-lsp nodeDetail
     $bCode = @'
 module Rt01
@@ -400,12 +446,10 @@ let main (_: string array) : int = int Huge.Lo
 module Rt19
 type Color = | Red = 0 | Green = 1 | Blue = 2
 let idColor (c: Color) : Color = c
-[<EntryPoint>]
-let main (_: string array) : int = 0
 '@, [System.Text.UTF8Encoding]::new($false))
     $rFpga = Run-Proc $ClefExe @("compile", $fpgaSrc, "--target", "fpga", "-o", $fpgaOut)
     $fpgaText = if (Test-Path $fpgaOut) { [System.IO.File]::ReadAllText($fpgaOut) } else { "" }
-    Assert-Check "RT_M2_19_Fpga_ExactEnumBitWidth" ($rFpga.ExitCode -eq 0 -and ($fpgaText -match "in %c : i2") -and ($fpgaText -match "out result : i2")) "rc=$($rFpga.ExitCode) fpga=$fpgaText"
+    Assert-Check "RT_M2_19_Fpga_ExactEnumBitWidth" ($rFpga.ExitCode -eq 0 -and ($fpgaText -match 'hw\.module @idColor\(in %c : i2, out result : i2\)') -and ($fpgaText -match 'hw\.output %\w+ : i2')) "rc=$($rFpga.ExitCode) fpga=$fpgaText"
 
     # RT_M2_20: Enum match with guarded wildcard tail MUST fail closed -> CCS8483
     Test-Reject "RT_M2_20_Neg_EnumMatch_GuardedWildcardNotExhaustive" @'

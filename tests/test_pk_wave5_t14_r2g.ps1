@@ -44,6 +44,38 @@ let fnB (a: int) (b: int) (c: int) : int =
         $failed++
     }
 
+    # @spec-test: rule.saturation.identity@0239, rule.saturation.dependencies@0239
+    # None of these changes may inherit the proved order from the first function.
+    foreach ($test in @(
+        @("missing", "a <= b", "a + 1 <= c + 1"),
+        @("reversed", "a <= b && c <= b", "a + 1 <= c + 1"),
+        @("weaker", "a <= b && b <= c + 1", "a + 1 <= c + 1"),
+        @("offset", "a <= b && b <= c", "a + 2 <= c + 1"),
+        @("strict", "a <= b && b <= c", "a + 1 < c + 1")
+    )) {
+        $name = "t14_order_" + $test[0]
+        $result = Invoke-ClefCheck $name @"
+module T14Order
+let fnA (x: int) (y: int) (z: int) : int =
+    require (x <= y && y <= z && x >= -100000 && z <= 100000)
+    prove (x + 1 <= z + 1)
+    0
+let fnB (a: int) (b: int) (c: int) : int =
+    require ($($test[1]) && a >= 0 && c <= 100)
+    prove ($($test[2]))
+    0
+"@
+        $expected = if ($test[0] -in "missing", "reversed") { "ContractUnsettled" } else { "ContractFalsifiable" }
+        if ($result.ExitCode -ne 0 -and $result.Output.Contains("error[CCS8483] [$expected]") -and
+            $result.Output.Contains("3/4 proved") -and $result.Output.Contains("sat: 0")) {
+            Write-Host "[PASS] $name"
+            $passed++
+        } else {
+            Write-Host "[FAIL] $name $($result.Output)"
+            $failed++
+        }
+    }
+
     # 2. Interval-only unsat-core reuse when fnB adds relational edges on the same variable
     $r2 = Invoke-ClefCheck "t14_interval_core_cache_reuse" @"
 module T14IvCoreCache

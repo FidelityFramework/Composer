@@ -487,7 +487,7 @@ let dumpRpcWait (src: int array) (tok: TokenSoA) (sym: SymStore) (filePaths: str
         bufEmitStr buf pos " more call(s) not listed"
         emit ()
 
-/// @spec-rule: rule.setting.command-line.fills-in@0006, rule.setting.command-line.disagreement-diagnosed@0006, rule.setting.command-line.override-uses-option@0006, rule.setting.command-line.override-is-reported@0006, rule.setting.word-size.agrees-with-platform@0006
+/// @spec-rule: rule.setting.command-line.only-where-permitted@0006, rule.setting.command-line.fills-in@0006, rule.setting.command-line.disagreement-diagnosed@0006, rule.setting.command-line.override-uses-option@0006, rule.setting.command-line.override-is-reported@0006, rule.setting.word-size.agrees-with-platform@0006
 /// @spec-rule: rule.setting.target.on-command-line@0006, rule.severity.error-is-not-accepted@0004, rule.memory.no-dynamic-on-heap-free@0222
 /// @spec-diag: CLEF7020@0201, CLEF7028@0167
 let cmdCompile (argv: string array) (startIdx: int) : int =
@@ -597,7 +597,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         elif a = "--timings" then
             showTimings <- true
             i <- i + 1
-        elif a = "--emit-ir" then
+        elif a = "--emit-ir" || a = "--emit-mlir" then
             emitIr <- true
             i <- i + 1
         elif a = "--check-only" then
@@ -759,11 +759,17 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 Console.ewriteln "clef compile: missing value for --export-module"
                 target <- CompileTarget.Invalid
                 i <- argv.Length
+        elif strStartsWith a "-" then
+            Console.ewriteln (String.concat2 "clef compile: unknown or incomplete option: " a)
+            target <- CompileTarget.Invalid
+            i <- argv.Length
         elif inPath.Length = 0 then
             inPath <- a
             i <- i + 1
         else
-            i <- i + 1
+            Console.ewriteln (String.concat2 "clef compile: unexpected input: " a)
+            target <- CompileTarget.Invalid
+            i <- argv.Length
     if target <> CompileTarget.Invalid && inPath.Length = 0 then
         let found : string array = Array.zeroCreate 8
         let fcnt : int array = Array.zeroCreate 1
