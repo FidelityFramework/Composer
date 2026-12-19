@@ -372,7 +372,7 @@ let f (a: DuA) : int =
     $r6c = Run-Clef "rt06c" $s6c @("--check-only", "--no-cache", "--diag-format", "json")
     if ($r6c.Exit -eq 0 -or ($r6c.Text -notmatch 'CCS0001|BadPattern|CCS80')) { return "6c cross-DU pattern accepted or wrong diag: $($r6c.Text)" }
 
-    # 6d: Guarded arm without unguarded fallback fires CCS8521
+    # 6d: Guarded arm without unguarded fallback fires CCS8483
     $s6d = @'
 module Rt06d
 type Color = | Red | Green | Blue
@@ -383,7 +383,7 @@ let f (c: Color) (k: int) : int =
     | Color.Blue -> 3
 '@
     $r6d = Run-Clef "rt06d" $s6d @("--check-only", "--no-cache", "--diag-format", "json")
-    if ($r6d.Exit -eq 0 -or ($r6d.Text -notmatch 'CCS8521')) { return "6d guarded non-exhaustive match did not fire CCS8521: $($r6d.Text)" }
+    if ($r6d.Exit -eq 0 -or ($r6d.Text -notmatch 'CCS8483.*Color\.Red')) { return "6d guarded non-exhaustive match did not fire CCS8483: $($r6d.Text)" }
 
     # 6e: Non-existent case via module-qualified `M.WrongDu.Case`
     $s6e = @'
@@ -509,6 +509,91 @@ let main (_: string array) : int =
     0
 '@
     Compile-And-Run-Parity "rt09" $src "106"
+}
+
+# @spec-test: rule.pattern.and.matches@0042, rule.pattern.or.matches@0042, rule.match.required@0043
+Assert-Test "RT_10_ConstructorPayloadCoverage" {
+    $andbad = Run-Clef "rt10_andbad" @'
+module Rt10
+type Color = | Red | Green | Blue
+let f (c: Color) : int = match c with | Red & Green -> 1 | Blue -> 3
+'@ @("--check-only", "--no-cache", "--diag-format", "json")
+    if ($andbad.Exit -eq 0 -or $andbad.Text -notmatch 'CCS8483.*MatchCoverageUnsettled') { return "unexpected andbad result $($andbad.Text)" }
+    $andgood = Run-Clef "rt10_andgood" @'
+module Rt10
+type Color = | Red | Green | Blue
+let f (c: Color) : int = match c with | Red & _ -> 1 | Green | Blue -> 3
+'@ @("--check-only", "--no-cache", "--diag-format", "json")
+    if ($andgood.Exit -ne 0) { return "unexpected andgood result $($andgood.Text)" }
+    $constbad = Run-Clef "rt10_constbad" @'
+module Rt10
+type Shape = | Circle of int | Square of int | Dot
+let f (s: Shape) : int = match s with | Circle 3 -> 1 | Square _ -> 2 | Dot -> 4
+'@ @("--check-only", "--no-cache", "--diag-format", "json")
+    if ($constbad.Exit -eq 0 -or $constbad.Text -notmatch 'CCS8483.*MatchCoverageUnsettled') { return "unexpected constbad result $($constbad.Text)" }
+    $constgood = Run-Clef "rt10_constgood" @'
+module Rt10
+type Shape = | Circle of int | Square of int | Dot
+let f (s: Shape) : int = match s with | Circle 3 -> 1 | Circle _ -> 7 | Square _ -> 2 | Dot -> 4
+'@ @("--check-only", "--no-cache", "--diag-format", "json")
+    if ($constgood.Exit -ne 0) { return "unexpected constgood result $($constgood.Text)" }
+    $diagonal = Run-Clef "rt10_diagonal" @'
+module Rt10
+type Shape = | Pair of bool * bool | Dot
+let f (s: Shape) : int = match s with | Pair (true,true) -> 1 | Pair (false,false) -> 2 | Dot -> 4
+'@ @("--check-only", "--no-cache", "--diag-format", "json")
+    if ($diagonal.Exit -eq 0 -or $diagonal.Text -notmatch 'CCS8483.*MatchCoverageUnsettled') { return "unexpected diagonal result $($diagonal.Text)" }
+    $rows = Run-Clef "rt10_rows" @'
+module Rt10
+type Shape = | Pair of bool * bool | Dot
+let f (s: Shape) : int = match s with | Pair (true,_) -> 1 | Pair (false,_) -> 2 | Dot -> 4
+'@ @("--check-only", "--no-cache", "--diag-format", "json")
+    if ($rows.Exit -ne 0) { return "unexpected rows result $($rows.Text)" }
+    $partialInner = Run-Clef "rt10_partialInner" @'
+module Rt10
+type Inner = | A | B | C
+type Outer = | Wrap of Inner | Blank
+let f (s: Outer) : int = match s with | Wrap (A | B) -> 1 | Blank -> 4
+'@ @("--check-only", "--no-cache", "--diag-format", "json")
+    if ($partialInner.Exit -eq 0 -or $partialInner.Text -notmatch 'CCS8483.*MatchCoverageUnsettled') { return "unexpected partialInner result $($partialInner.Text)" }
+    $fullInner = Run-Clef "rt10_fullInner" @'
+module Rt10
+type Inner = | A | B | C
+type Outer = | Wrap of Inner | Blank
+let f (s: Outer) : int = match s with | Wrap (A | B) -> 1 | Wrap C -> 2 | Blank -> 4
+'@ @("--check-only", "--no-cache", "--diag-format", "json")
+    if ($fullInner.Exit -ne 0) { return "unexpected fullInner result $($fullInner.Text)" }
+    $earlier = Run-Clef "rt10_earlier" @'
+module Rt10
+type Color = | Red | Green | Blue
+let f (c: Color) : int = match c with | Red -> 4 | Green & Blue -> 1 | Green -> 2 | Blue -> 3
+'@ @("--check-only", "--no-cache", "--diag-format", "json")
+    if ($earlier.Exit -ne 0) { return "unexpected earlier result $($earlier.Text)" }
+    $orGood = Run-Clef "rt10_orGood" @'
+module Rt10
+type Inner = | A | B | C
+type Outer = | Wrap of Inner | Blank
+let f (s: Outer) : int = match s with | Wrap A | Wrap B | Wrap C -> 2 | Blank -> 4
+'@ @("--check-only", "--no-cache", "--diag-format", "json")
+    if ($orGood.Exit -ne 0) { return "unexpected orGood result $($orGood.Text)" }
+    $orBad = Run-Clef "rt10_orBad" @'
+module Rt10
+type Inner = | A | B | C
+type Outer = | Wrap of Inner | Blank
+let f (s: Outer) : int = match s with | Wrap A | Wrap B -> 2 | Blank -> 4
+'@ @("--check-only", "--no-cache", "--diag-format", "json")
+    if ($orBad.Exit -eq 0 -or $orBad.Text -notmatch 'CCS8483.*MatchCoverageUnsettled') { return "unexpected orBad result $($orBad.Text)" }
+    $pairs = @'
+module Rt10Pairs
+type Shape = | Pair of bool * bool | Dot
+let f (s: Shape) : int = match s with | Pair (true,true) -> 1 | Pair (false,false) -> 2 | Pair (false,true) -> 5 | Pair (true,false) -> 6 | Dot -> 4
+
+[<EntryPoint>]
+let main (_: string array) : int =
+    Console.writeln (Format.int (f (Pair (true,true)) * 1000 + f (Pair (false,false)) * 100 + f (Pair (false,true)) * 10 + f (Pair (true,false))))
+    0
+'@
+    return (Compile-And-Run-Parity "rt10_pairs" $pairs "1256")
 }
 
 Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue

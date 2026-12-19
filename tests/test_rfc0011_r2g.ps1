@@ -318,7 +318,7 @@ dimension Length
 let bad : float<Length> = 1.0
 '@
 
-    RunNegativeCode 'NEG_07_ScaleRhsDimMismatch' 'CCS8051' @'
+    RunNegativeCode 'NEG_07_ScaleRhsDimMismatch' 'CLEF3054' @'
 module Neg07
 dimension Length
 dimension Time
@@ -326,7 +326,7 @@ measure m   : Length
 measure bad : Time = 1000 * m
 '@
 
-    RunNegativeCode 'NEG_08_InconsistentScaleCycle' 'CCS8052' @'
+    RunNegativeCode 'NEG_08_InconsistentScaleCycle' 'CLEF3059' @'
 module Neg08
 dimension Length
 measure a : Length = 10 * b

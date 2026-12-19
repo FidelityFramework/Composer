@@ -430,7 +430,7 @@ let bad (a: int) (b: int) : int =
     match compare a b with
     | Comparison.Less -> -1
     | Comparison.More -> 1
-'@ "CCS8521"
+'@ "CCS8483"
 
 Run-CheckNeg "T5d_Neg_ComparisonBarePatternRefused" @'
 module Test
@@ -862,7 +862,7 @@ let bad (a: int) (b: int) (flag: bool) : int =
     | Comparison.Less when flag -> -1
     | Comparison.Equal -> 0
     | Comparison.More -> 1
-'@ "CCS8521"
+'@ "CCS8483"
 
 Run-CheckPos "RT41_Pos_ComparisonWildcardAndOrPatExhaustive" @'
 module Test

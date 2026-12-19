@@ -1,6 +1,6 @@
 # Locked Red-to-Green Test Suite for Qualified Discriminated Union Access (DuType.Case & Mod.DuType.Case)
 # Covers nullary TagOnly DUs, payload DUs, colliding constructor names, module-qualified access,
-# or-patterns, nested patterns, exhaustiveness (CCS8521), sealed module opacity (CCS8460/CCS8461),
+# or-patterns, nested patterns, exhaustiveness (CCS8483), sealed module opacity (CCS8460/CCS8461),
 # negative diagnostics, contracts, FPGA exact bit-width, and CPU == JSIR parity.
 param(
     [string]$ClefExe = "$env:LOCALAPPDATA\Clef\bin\clef.exe",
@@ -184,7 +184,7 @@ let main (_: string array) : int =
     Compile-And-Run-Parity "qdu03" $src "375"
 }
 
-# 4. Or-patterns, nested qualified patterns, AND non-exhaustive qualified DU match fires CCS8521
+# 4. Or-patterns, nested qualified patterns, AND non-exhaustive qualified DU match fires CCS8483
 Assert-Test "QDU_04_OrPattern_Nested_And_Exhaustiveness" {
     $okSrc = @'
 module Qdu04Ok
@@ -225,7 +225,7 @@ let incomplete (c: Color) : int =
 '@
     $rBad = Run-Clef "qdu04_bad" $badNonExh @("--check-only", "--no-cache", "--diag-format", "json")
     if ($rBad.Exit -eq 0) { return "non-exhaustive qualified DU match silently passed!" }
-    if ($rBad.Text -notmatch 'CCS8521') { return "expected CCS8521 for non-exhaustive qualified DU match, got: $($rBad.Text)" }
+    if ($rBad.Text -notmatch 'CCS8483.*Color\.Blue') { return "expected CCS8483 for non-exhaustive qualified DU match, got: $($rBad.Text)" }
     return ""
 }
 

@@ -166,8 +166,8 @@ let main (_args: array<string>) : int =
         1
 '@ 'RT2_05_OK'
 
-    # RT2_07: Scale-1 abbreviation with wrong dimension annotation -> CCS8051
-    ExpectCode 'RT2_07_Scale1AbbrevDimMismatch' 'CCS8051' @'
+    # RT2_07: Scale-1 abbreviation with wrong dimension annotation -> CLEF3054
+    ExpectCode 'RT2_07_Scale1AbbrevDimMismatch' 'CLEF3054' @'
 module RT207
 dimension Mass
 dimension Length

@@ -131,6 +131,10 @@ function Test-Reject([string]$Name, [string]$Code, [string]$Pattern) {
 
 try {
     # @spec-test: rule.enumeration.constant-names-differ@0057, rule.enumeration.constant-value@0057, rule.enumeration.constant-computable@0077
+    # @spec-test: rule.match.required@0043, rule.enumeration.open@0057
+    Test-Reject "Enum_MissingCase" "module E`ntype Color = | Red = 1 | Green = 2`nlet f (c: Color) : int = match c with | Color.Red -> 1" "CCS8483.*Color\.Green"
+    Test-Reject "DU_MissingCase" "module E`ntype Shape = | Circle of int | Square of int | Dot`nlet f (s: Shape) : int = match s with | Circle r -> r | Square w -> w" "CCS8483.*Shape\.Dot"
+    Test-Reject "Array_MissingLengths" "module E`nlet f (xs: int array) : int = match xs with | [] -> 0" "CCS8521.*NonExhaustiveContiguousMatch"
     Test-Reject "Enum_Float" "module E`ntype Kind = | A = 1.5 | B = 2" "CLEF4020"
     Test-Reject "Enum_Mixed" "module E`ntype Kind = | A = 1 | B = 'x'" "CLEF4020"
     Test-Reject "Enum_Reverse" "module E`ntype Kind = | A = 'x' | B = 1" "CLEF4020"

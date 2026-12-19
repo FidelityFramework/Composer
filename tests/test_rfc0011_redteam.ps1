@@ -211,7 +211,7 @@ let roundTrip3 (d: float<km>) : float<km> =
     Measure.convert<km> (Measure.convert<mm> (Measure.convert<m> d))
 '@
 
-    # RT_10: Coherent 3-node cycle (product = 10 * (1/10) * 1 = 1) must be ACCEPTED; inconsistent 3-node cycle -> CCS8052
+    # RT_10: Coherent 3-node cycle (product = 10 * (1/10) * 1 = 1) must be ACCEPTED; inconsistent 3-node cycle -> CLEF3059
     ExpectClean 'RT_10a_CoherentCycleAccepted' @'
 module RT10a
 dimension Length
@@ -222,12 +222,96 @@ measure b2 : Length = c / 10
 let x : float<a> = Measure.convert<a> 1.0<b2>
 '@
 
-    ExpectCode 'RT_10b_InconsistentThreeCycleRejected' 'CCS8052' @'
+    ExpectCode 'RT_10b_InconsistentThreeCycleRejected' 'CLEF3059' @'
 module RT10b
 dimension Length
 measure a : Length = 2 * b
 measure b : Length = 3 * c
 measure c : Length = a
+'@
+
+    # @spec-test: rule.measure-definition.not-cyclic@0127, rule.measure.name-defined@0127, rule.measure-definition.circle-writes-dimension@0194
+    # @spec-test: rule.measure-definition.circle-agrees@0131, rule.measure-definition.circle-inherits-dimension@0194
+    ExpectCode 'RT_10_badProduct' 'CLEF3059' @'
+module MeasureTest
+measure aa = 10 * bb
+measure bb = 10 * aa
+'@
+
+    ExpectCode 'RT_10_direct' 'CLEF3052' @'
+module MeasureTest
+measure cc = cc^2
+'@
+
+    ExpectCode 'RT_10_indirect' 'CLEF3052' @'
+module MeasureTest
+measure aa = bb
+measure bb = aa
+'@
+
+    ExpectClean 'RT_10_aliasOK' @'
+module MeasureTest
+measure aa = bb
+measure bb = cc
+measure cc
+let x : float<aa> = 4.0<cc>
+'@
+
+    ExpectCode 'RT_10_noGround' 'CLEF3061' @'
+module MeasureTest
+measure aa = 10 * bb
+measure bb = aa / 10
+'@
+
+    ExpectClean 'RT_10_first' @'
+module MeasureTest
+dimension Length
+measure aa : Length = 10 * bb
+measure bb = aa / 10
+let x : float<bb> = Measure.convert<bb> 1.0<aa>
+'@
+
+    ExpectClean 'RT_10_last' @'
+module MeasureTest
+dimension Length
+measure aa = 10 * bb
+measure bb : Length = aa / 10
+let x : float<bb> = Measure.convert<bb> 1.0<aa>
+'@
+
+    ExpectClean 'RT_10_forward' @'
+module MeasureTest
+measure aa = 10 * bb
+measure bb = 10 * cc
+measure cc
+let x : float<cc> = Measure.convert<cc> 1.0<aa>
+'@
+
+    ExpectCode 'RT_10_unknown' 'CLEF3053' @'
+module MeasureTest
+measure aa = bb
+'@
+
+    ExpectCode 'RT_10_badDim' 'CLEF3054' @'
+module MeasureTest
+dimension Length
+dimension Time
+measure aa : Length = 10 * bb
+measure bb : Time = aa / 10
+'@
+
+    ExpectClean 'RT_10_longer' @'
+module MeasureTest
+dimension Length
+measure aa = 10 * bb
+measure bb = 2 * cc
+measure cc : Length = aa / 20
+let x : float<cc> = Measure.convert<cc> 1.0<aa>
+'@
+
+    ExpectCode 'RT_10_selfScale' 'CLEF3059' @'
+module MeasureTest
+measure aa = 2 * aa
 '@
 
     # RT_11: Reciprocal shorthand `/ s` and derived `Hz` conversion
