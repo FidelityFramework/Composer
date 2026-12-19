@@ -24,7 +24,7 @@ $rejectTotal = 0
 $rejectPass = 0
 $failures = New-Object System.Collections.Generic.List[string]
 
-$semanticCodePattern = 'CCS(8706|8710|8020|8021|8022|8482|8483|8486|0001)'
+$semanticCodePattern = 'CCS(8706|8710|8020|8021|8022|8040|8482|8483|8486|0001)'
 
 foreach ($fp in $fidprojs) {
     $rel = $fp.FullName.Substring($resolvedRoot.Length + 1)

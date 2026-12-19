@@ -301,11 +301,11 @@ let main (_args: array<string>) : int =
 '@ '45'
 
     # =====================================================================
-    # 2. RT_A05 - RT_A07: Interprocedural CCS8361 & CCS8362/CCS8363 RPC Attacks
+    # 2. RT_A05 - RT_A07: Interprocedural CLEF7009 & CLEF7009/CLEF7045 RPC Attacks
     # =====================================================================
 
-    # RT_A05: 3-hop Actor.self () forwarded through helper chain into Actor.postAndReply -> CCS8361
-    RunNegativeCode 'RT_A05_Interprocedural3HopSelfWait_CCS8361' 'CCS8361' @'
+    # RT_A05: 3-hop Actor.self () forwarded through helper chain into Actor.postAndReply -> CLEF7009
+    RunNegativeCode 'RT_A05_Interprocedural3HopSelfWait_CLEF7009' 'CLEF7009' @'
 module RtA05
 open Clef.Core.Actors
 
@@ -323,8 +323,8 @@ let handle (req: int) : Result<int, RpcFault> =
     hop1 me req
 '@
 
-    # RT_A06a: Computed zero timeout ((5 - 5) * 1<ms>) on postAndReplySupervised -> CCS8363
-    RunNegativeCode 'RT_A06a_ComputedZeroTimeoutSupervised_CCS8363' 'CCS8363' @'
+    # RT_A06a: Computed zero timeout ((5 - 5) * 1<ms>) on postAndReplySupervised -> CLEF7045
+    RunNegativeCode 'RT_A06a_ComputedZeroTimeoutSupervised_CLEF7045' 'CLEF7045' @'
 module RtA06a
 open Clef.Core.Actors
 open Clef.Core.SI
@@ -333,8 +333,8 @@ let call (target: ActorRef<int>) : Result<int, RpcFault> =
     Actor.postAndReplySupervised ((5 - 5) * 1<ms>) target 1
 '@
 
-    # RT_A06b: Negative timeout on tryPostAndReplyOwned -> CCS8363
-    RunNegativeCode 'RT_A06b_NegativeTimeoutOwned_CCS8363' 'CCS8363' @'
+    # RT_A06b: Negative timeout on tryPostAndReplyOwned -> CLEF7045
+    RunNegativeCode 'RT_A06b_NegativeTimeoutOwned_CLEF7045' 'CLEF7045' @'
 module RtA06b
 open Clef.Core.Actors
 open Clef.Core.SI
@@ -343,8 +343,8 @@ let call (target: ActorRef<int>) : Result<int, RpcOwnedFault<int>> =
     Actor.tryPostAndReplyOwned (-5<ms>) target 7
 '@
 
-    # RT_A07a: Unbounded parameter priority without require -> CCS8362
-    RunNegativeCode 'RT_A07a_UnboundedPriority_CCS8362' 'CCS8362' @'
+    # RT_A07a: Unbounded parameter priority without require -> CLEF7009
+    RunNegativeCode 'RT_A07a_UnboundedPriority_CLEF7009' 'CLEF7009' @'
 module RtA07a
 open Clef.Core.Actors
 
@@ -732,8 +732,8 @@ let good () : int =
     # 7. RT_A23 - RT_A31: Deep Adversarial Bypass Probes
     # =====================================================================
 
-    # RT_A23: Local alias of Actor.self () passed to Actor.postAndReply -> must still fire CCS8361
-    RunNegativeCode 'RT_A23_SelfWaitLocalAliasBypass_CCS8361' 'CCS8361' @'
+    # RT_A23: Local alias of Actor.self () passed to Actor.postAndReply -> must still fire CLEF7009
+    RunNegativeCode 'RT_A23_SelfWaitLocalAliasBypass_CLEF7009' 'CLEF7009' @'
 module RtA23
 open Clef.Core.Actors
 
@@ -848,8 +848,8 @@ let main (_args: array<string>) : int =
     0
 '@ 'BudgetFault'
 
-    # RT_A31: AssignVar RHS blindness - self-wait RPC on RHS of `r <- Actor.postAndReply (Actor.self ()) 1` -> must fire CCS8361
-    RunNegativeCode 'RT_A31_AssignRhsSelfWaitBypass_CCS8361' 'CCS8361' @'
+    # RT_A31: AssignVar RHS blindness - self-wait RPC on RHS of `r <- Actor.postAndReply (Actor.self ()) 1` -> must fire CLEF7009
+    RunNegativeCode 'RT_A31_AssignRhsSelfWaitBypass_CLEF7009' 'CLEF7009' @'
 module RtA31
 open Clef.Core.Actors
 
@@ -921,8 +921,8 @@ let good (flag: bool) =
     DCont.cloneFrame f
 '@
 
-    # RT_A34: Sibling `let s = other` shadow before `let s = Actor.self (); Actor.postAndReply s _` -> must fire CCS8361
-    RunNegativeCode 'RT_A34_SiblingShadowSelfWaitBypass_CCS8361' 'CCS8361' @'
+    # RT_A34: Sibling `let s = other` shadow before `let s = Actor.self (); Actor.postAndReply s _` -> must fire CLEF7009
+    RunNegativeCode 'RT_A34_SiblingShadowSelfWaitBypass_CLEF7009' 'CLEF7009' @'
 module RtA34
 open Clef.Core.Actors
 
@@ -1085,8 +1085,8 @@ let bad () =
     DCont.resume f 1 + DCont.resume g 2
 '@
 
-    # RT_A39c: R3-BUG-04 - Actor.self () aliased through `LetTup` then postAndReply -> CCS8361
-    RunNegativeCode 'RT_A39c_LetTupSelfWaitAlias_CCS8361' 'CCS8361' @'
+    # RT_A39c: R3-BUG-04 - Actor.self () aliased through `LetTup` then postAndReply -> CLEF7009
+    RunNegativeCode 'RT_A39c_LetTupSelfWaitAlias_CLEF7009' 'CLEF7009' @'
 module RtA39c
 open Clef.Core.Actors
 
@@ -1229,8 +1229,8 @@ let bad (tok: ReplyToken<int>) =
     g ()
 '@
 
-    # P2_15: R4-BUG-03 - `let mutable r = other; r <- Actor.self ()` then a blocking wait on `r` -> CCS8361
-    RunNegativeCode 'P2_15_MutableSelfReassignWait_CCS8361' 'CCS8361' @'
+    # P2_15: R4-BUG-03 - `let mutable r = other; r <- Actor.self ()` then a blocking wait on `r` -> CLEF7009
+    RunNegativeCode 'P2_15_MutableSelfReassignWait_CLEF7009' 'CLEF7009' @'
 module P215
 open Clef.Core.Actors
 
@@ -1341,8 +1341,8 @@ let good (tok: ReplyToken<int>) =
     ReplyToken.reply box.Tok 1
 '@
 
-    # P4_2: R4-BUG-06 - `Actor.self ()` stored in a record field, blocking wait through the field -> CCS8361
-    RunNegativeCode 'P4_2_RecordFieldSelfWait_CCS8361' 'CCS8361' @'
+    # P4_2: R4-BUG-06 - `Actor.self ()` stored in a record field, blocking wait through the field -> CLEF7009
+    RunNegativeCode 'P4_2_RecordFieldSelfWait_CLEF7009' 'CLEF7009' @'
 module P42
 open Clef.Core.Actors
 
@@ -1542,7 +1542,7 @@ let good (p: ReplyToken<int> * int) =
     ReplyToken.reply t 1
 '@
 
-    RunNegativeCode 'R4X_10_SelfViaMatchProjectionWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R4X_10_SelfViaMatchProjectionWait_CLEF7009' 'CLEF7009' @'
 module R4X10
 open Clef.Core.Actors
 
@@ -1566,7 +1566,7 @@ let bad (tok: ReplyToken<int>) =
     ReplyToken.reply tok 2
 '@
 
-    RunNegativeCode 'R5_01d_RecordUpdateSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R5_01d_RecordUpdateSelfWait_CLEF7009' 'CLEF7009' @'
 module R501d
 open Clef.Core.Actors
 
@@ -1591,7 +1591,7 @@ let bad () =
     DCont.resume b2.F 1 + DCont.resume f 2
 '@
 
-    RunNegativeCode 'R5_01f_RecordUpdateChainSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R5_01f_RecordUpdateChainSelfWait_CLEF7009' 'CLEF7009' @'
 module R501f
 open Clef.Core.Actors
 
@@ -1913,7 +1913,7 @@ let bad (tok: IncarnationToken) =
     Actor.sendWithToken t 1
 '@
 
-    RunNegativeCode 'R5_16a_LocalClosureSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R5_16a_LocalClosureSelfWait_CLEF7009' 'CLEF7009' @'
 module R516a
 open Clef.Core.Actors
 
@@ -2333,7 +2333,7 @@ let bad (b: B2) =
     consume2 b2
 '@
 
-    RunNegativeCode 'R6_P58_AliasedLocalClosureSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R6_P58_AliasedLocalClosureSelfWait_CLEF7009' 'CLEF7009' @'
 module R6P58
 open Clef.Core.Actors
 
@@ -2343,7 +2343,7 @@ let bad () : Result<int, RpcFault> =
     h (Actor.self ())
 '@
 
-    RunNegativeCode 'R6_P59_RecordFieldClosureSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R6_P59_RecordFieldClosureSelfWait_CLEF7009' 'CLEF7009' @'
 module R6P59
 open Clef.Core.Actors
 
@@ -2710,7 +2710,7 @@ let bad (o: OuterRec) =
 '@
 
     # R7-BUG-04: unified resolved module-level callee (acCallTargetFnIn & Fn-var actor-plane check)
-    RunNegativeCode 'R7_A10_AliasedModuleFnSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R7_A10_AliasedModuleFnSelfWait_CLEF7009' 'CLEF7009' @'
 module R7A10
 open Clef.Core.Actors
 
@@ -2722,7 +2722,7 @@ let bad () : Result<int, RpcFault> =
     h (Actor.self ())
 '@
 
-    RunNegativeCode 'R7_A20_RecordHeldModuleFnSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R7_A20_RecordHeldModuleFnSelfWait_CLEF7009' 'CLEF7009' @'
 module R7A20
 open Clef.Core.Actors
 
@@ -2845,7 +2845,7 @@ let bad (tok1: ReplyToken<int>) (tok2: ReplyToken<int>) (c: bool) =
     ReplyToken.reply tok2 3
 '@
 
-    RunNegativeCode 'R7_A21_IfSelectedSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R7_A21_IfSelectedSelfWait_CLEF7009' 'CLEF7009' @'
 module R7A21
 open Clef.Core.Actors
 
@@ -2854,7 +2854,7 @@ let bad (other: ActorRef<int>) (c: bool) : Result<int, RpcFault> =
     Actor.postAndReply t 1
 '@
 
-    RunNegativeCode 'R7_A22_MatchSelectedSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R7_A22_MatchSelectedSelfWait_CLEF7009' 'CLEF7009' @'
 module R7A22
 open Clef.Core.Actors
 
@@ -3102,7 +3102,7 @@ let good (o: ReplyToken<int> option) =
 '@
 
     # R8-BUG-02: Branch-valued (If/Match/Block) and let mutable callees
-    RunNegativeCode 'R8_P17_IfClosureCalleeSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R8_P17_IfClosureCalleeSelfWait_CLEF7009' 'CLEF7009' @'
 module R8P17
 open Clef.Core.Actors
 
@@ -3111,7 +3111,7 @@ let bad (c: bool) : Result<int, RpcFault> =
     h (Actor.self ())
 '@
 
-    RunNegativeCode 'R8_P17b_BlockBoundCalleeSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R8_P17b_BlockBoundCalleeSelfWait_CLEF7009' 'CLEF7009' @'
 module R8P17b
 open Clef.Core.Actors
 
@@ -3123,7 +3123,7 @@ let bad () : Result<int, RpcFault> =
     h (Actor.self ())
 '@
 
-    RunNegativeCode 'R8_B01_IfBoundCalleeSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R8_B01_IfBoundCalleeSelfWait_CLEF7009' 'CLEF7009' @'
 module R8B01
 open Clef.Core.Actors
 
@@ -3139,7 +3139,7 @@ let bad (c: bool) : Result<int, RpcFault> =
     h (Actor.self ())
 '@
 
-    RunNegativeCode 'R8_B02_MatchBoundCalleeSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R8_B02_MatchBoundCalleeSelfWait_CLEF7009' 'CLEF7009' @'
 module R8B02
 open Clef.Core.Actors
 
@@ -3155,7 +3155,7 @@ let bad (x: int) : Result<int, RpcFault> =
     h (Actor.self ())
 '@
 
-    RunNegativeCode 'R8_B06_MutableCalleeSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R8_B06_MutableCalleeSelfWait_CLEF7009' 'CLEF7009' @'
 module R8B06
 open Clef.Core.Actors
 
@@ -3172,7 +3172,7 @@ let bad (c: bool) : Result<int, RpcFault> =
     h (Actor.self ())
 '@
 
-    RunNegativeCode 'R8_B10_TransitiveBranchDispatchSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R8_B10_TransitiveBranchDispatchSelfWait_CLEF7009' 'CLEF7009' @'
 module R8B10
 open Clef.Core.Actors
 
@@ -3509,7 +3509,7 @@ let bad (tok1: IncarnationToken) (tok2: IncarnationToken) (c: bool) =
     | None -> Ok ()
 '@
 
-    RunNegativeCode 'R8_G12_IfRecordFieldSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R8_G12_IfRecordFieldSelfWait_CLEF7009' 'CLEF7009' @'
 module R8G12
 open Clef.Core.Actors
 
@@ -3520,7 +3520,7 @@ let bad (other: ActorRef<int>) (c: bool) : Result<int, RpcFault> =
     Actor.postAndReply b.Target 1
 '@
 
-    RunNegativeCode 'R8_G13_IfLetTupSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R8_G13_IfLetTupSelfWait_CLEF7009' 'CLEF7009' @'
 module R8G13
 open Clef.Core.Actors
 
@@ -3689,7 +3689,7 @@ let good (c: bool) =
     DCont.cloneFrame f
 '@
 
-    RunNegativeCode 'R9_B2_04_Depth17SelfWaitCallee_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R9_B2_04_Depth17SelfWaitCallee_CLEF7009' 'CLEF7009' @'
 module R9B204
 open Clef.Core.Actors
 
@@ -3724,7 +3724,7 @@ let bad (c: bool) : Result<int, RpcFault> =
     r.F17.F16.F15.F14.F13.F12.F11.F10.F9.F8.F7.F6.F5.F4.F3.F2.F1 me
 '@
 
-    RunNegativeCode 'R9_B2_04b_Depth17SelfWaitParam_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'R9_B2_04b_Depth17SelfWaitParam_CLEF7009' 'CLEF7009' @'
 module R9B204b
 open Clef.Core.Actors
 
@@ -4622,7 +4622,7 @@ let good (b: Box) =
     # 13. Mega-Audit 1 (MA1-01..20) & Phase-A Mega-Audit 2 (MA2-01..22)
     # =====================================================================
 
-    # MA1-01: Generic specialization bypasses (CCS8371, CCS8366, CCS8361)
+    # MA1-01: Generic specialization bypasses (CCS8371, CCS8366, CLEF7009)
     RunNegativeCode 'MA1_01a_GenericSendAnyCHandle_CCS8371' 'CCS8371' @'
 module Ma101a
 open Clef.Core.Actors
@@ -4654,7 +4654,7 @@ let bad (h: CHandle) =
     cloneAny h
 '@
 
-    RunNegativeCode 'MA1_01c_GenericWaitSelf_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'MA1_01c_GenericWaitSelf_CLEF7009' 'CLEF7009' @'
 module Ma101c
 open Clef.Core.Actors
 
@@ -4667,7 +4667,7 @@ let bad () : Result<int, RpcFault> =
 '@
 
     # MA1-02: Mutable record field AssignField across all 7 invariants
-    RunNegativeCode 'MA1_02a_AssignFieldSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'MA1_02a_AssignFieldSelfWait_CLEF7009' 'CLEF7009' @'
 module Ma102a
 open Clef.Core.Actors
 
@@ -4766,7 +4766,7 @@ let bad () =
 '@
 
     # MA1-03 & MA1-17: Array Index/AssignIdx & for-in over [ Actor.self () ]
-    RunNegativeCode 'MA1_03a_ForInSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'MA1_03a_ForInSelfWait_CLEF7009' 'CLEF7009' @'
 module Ma103a
 open Clef.Core.Actors
 
@@ -4912,7 +4912,7 @@ let bad (target: ActorRef<list<CHandle>>) (h: CHandle) =
     Actor.tell target xs
 '@
 
-    RunNegativeCode 'MA1_05b_PatConsSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'MA1_05b_PatConsSelfWait_CLEF7009' 'CLEF7009' @'
 module Ma105b
 open Clef.Core.Actors
 
@@ -4962,7 +4962,7 @@ let good (tok: ReplyToken<int>) =
 '@
 
     # MA1-06: Local let rec closure
-    RunNegativeCode 'MA1_06a_LocalLetRecSelfWait_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'MA1_06a_LocalLetRecSelfWait_CLEF7009' 'CLEF7009' @'
 module Ma106a
 open Clef.Core.Actors
 
@@ -4996,7 +4996,7 @@ let good (tok: ReplyToken<int>) =
     ReplyToken.reply tok (sumDown 3)
 '@
 
-    # MA1-07: Opaque callables across CCS8369, CCS8371, CCS8361, CCS8366, CCS8365
+    # MA1-07: Opaque callables across CCS8369, CCS8371, CLEF7009, CCS8366, CCS8365
     RunNegativeCode 'MA1_07a_HofParamDoubleReply_CCS8369' 'CCS8369' @'
 module Ma107a
 open Clef.Core.Actors
@@ -5018,7 +5018,7 @@ let bad (target: ActorRef<unit -> int>) (h: CHandle) =
     Actor.tell target f
 '@
 
-    RunNegativeCode 'MA1_07c_FactoryMakeWaiter_CCS8361' 'CCS8361' @'
+    RunNegativeCode 'MA1_07c_FactoryMakeWaiter_CLEF7009' 'CLEF7009' @'
 module Ma107c
 open Clef.Core.Actors
 
@@ -5161,8 +5161,8 @@ let good (x: int) (tok: ReplyToken<int>) =
         2
 '@
 
-    # MA1-10: DeclDo top-level do block -> CCS8361
-    RunNegativeCode 'MA1_10_TopLevelDeclDoSelfWait_CCS8361' 'CCS8361' @'
+    # MA1-10: DeclDo top-level do block -> CLEF7009
+    RunNegativeCode 'MA1_10_TopLevelDeclDoSelfWait_CLEF7009' 'CLEF7009' @'
 module Ma110
 open Clef.Core.Actors
 
@@ -5254,8 +5254,8 @@ let bad (opt: ReplyToken<int> option) =
     | None -> ()
 '@
 
-    # MA1-16: Shadowed require param CCS8363/CCS8362, negative priority CCS8362, valid alias positives
-    RunNegativeCode 'MA1_16a_ShadowedRequireTimeout_CCS8363' 'CCS8363' @'
+    # MA1-16: Shadowed require param CLEF7045/CLEF7009, negative priority CLEF7009, valid alias positives
+    RunNegativeCode 'MA1_16a_ShadowedRequireTimeout_CLEF7045' 'CLEF7045' @'
 module Ma116a
 open Clef.Core.Actors
 
@@ -5265,7 +5265,7 @@ let bad (ms: int<ms>) (target: ActorRef<int>) =
     Actor.postAndReplySupervised ms target 1
 '@
 
-    RunNegativeCode 'MA1_16b_ShadowedRequirePriority_CCS8362' 'CCS8362' @'
+    RunNegativeCode 'MA1_16b_ShadowedRequirePriority_CLEF7009' 'CLEF7009' @'
 module Ma116b
 open Clef.Core.Actors
 
@@ -5275,7 +5275,7 @@ let bad (prio: int) (unproved: int) (target: ActorRef<int>) =
     Actor.postAndReplyWithPriority prio target 1
 '@
 
-    RunNegativeCode 'MA1_16c_NegativePriority_CCS8362' 'CCS8362' @'
+    RunNegativeCode 'MA1_16c_NegativePriority_CLEF7009' 'CLEF7009' @'
 module Ma116c
 open Clef.Core.Actors
 

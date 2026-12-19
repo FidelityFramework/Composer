@@ -214,12 +214,27 @@ module M
 let main () : int =
     let mutable arena = Arena.create 64
     let a : View<int> = Arena.alloc &arena 10
+    let used = a.Length
+    let r1 = Arena.remaining arena
+    Arena.reset &arena
+    let r2 = Arena.remaining arena
+    Console.writeln (Format.int (used + r1 + r2))
+    0
+"@ "128"
+
+# @spec-test: rule.region.lifetime-containment@0167, rule.arena.reset-invalidates-views@0223
+Expect-Fail "P2_12_Neg_LengthAfterReset" @"
+module M
+[<EntryPoint>]
+let main () : int =
+    let mutable arena = Arena.create 64
+    let a : View<int> = Arena.alloc &arena 10
     let r1 = Arena.remaining arena
     Arena.reset &arena
     let r2 = Arena.remaining arena
     Console.writeln (Format.int (a.Length + r1 + r2))
     0
-"@ "128"
+"@ "CLEF7027"
 
 Remove-Item -LiteralPath $tmpRoot -Recurse -Force -ErrorAction SilentlyContinue
 Write-Host "Phase 2 Summary: $passed passed, $failed failed"

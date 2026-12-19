@@ -1,8 +1,8 @@
 module Vet
-[<Measure>] type m
-[<Measure>] type s
-[<Measure>] type kg
-[<Measure>] type N = kg m / s^2
+measure m
+measure s
+measure kg
+measure N = kg m / s^2
 
 let readSlot (b: int array) (idx: int) : int =
     require (0 <= idx && idx < 4)

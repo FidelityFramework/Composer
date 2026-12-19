@@ -148,7 +148,7 @@ let ok (a: int) (b: int) (c: int) (d: int) : int =
     }
 
     # 10. Deep chain + branch rollback + Octagon + LIA + CDCL(T) under `--audit-proofs`
-    $r10 = Invoke-ClefCheck "rt5_audit_deep_mixed_rollback" @"
+    $mixed = @"
 module Rt5AuditDeepMixed
 let f (x: int) : int = if x > 0 then x * x + 3 else 3 - x
 let g (x: int) : int = if x > 0 then x + 5 else 5 - x
@@ -168,7 +168,23 @@ let okLia (a: int) (b: int) (c: int) : int =
     require (2 * a + 2 * b = 5)
     prove (a = 777)
     0
-"@ -AuditProofs
+"@
+    $vacuous = Invoke-ClefCheck "rt5_vacuous_rollback" $mixed -AuditProofs
+    if ($vacuous.ExitCode -ne 1 -or ([regex]::Matches($vacuous.Output, 'error\[CLEF1002\]')).Count -ne 2 -or
+        $vacuous.Output -notmatch 'audited:\s*([3-9]|\d{2,}),\s*failed:\s*0\b' -or $vacuous.Output -notmatch 'sat:\s*0\b') {
+        throw "Expected two vacuity refusals and successful witness checks. $($vacuous.Output)"
+    }
+    $live = $mixed.Replace(" && w <= x - 1", "").Replace("x = 99999", "x < w").Replace("2 * a + 2 * b = 5", "2 * a + 2 * b <= 5").Replace("a = 777", "a + b <= 2")
+    $live += @"
+
+let okTransitive (a: int) (b: int) (c: int) (d: int) : int =
+    require (a = b && b = c && c = d)
+    prove (f a = f c)
+    prove (g b = g d)
+    prove (g (f d) = g (f a))
+    d
+"@
+    $r10 = Invoke-ClefCheck "rt5_audit_deep_mixed_rollback" $live -AuditProofs
     $aud10 = -1; $fail10 = -1
     if ($r10.Output -match 'audited:\s*(\d+),\s*failed:\s*(\d+)') { $aud10 = [int]$Matches[1]; $fail10 = [int]$Matches[2] }
     if ($r10.ExitCode -eq 0 -and ($r10.Output -match 'sat:\s*0\b') -and $aud10 -ge 3 -and $fail10 -eq 0) {
@@ -241,11 +257,11 @@ let main (_argv: string array) : int =
     rEdge.Tag.[4] <- 1; rEdge.Lhs.[4] <- 103; rEdge.Rhs.[4] <- 101; rEdge.Delta.[4] <- 2  // sum = 0 non-strict!
     let cyc : int array = Array.zeroCreate PK_AUDIT_MAX_EDGES
     cyc.[0] <- 0; cyc.[1] <- 1; cyc.[2] <- 2
-    if not (pkAuditNegCycleWitness relEnv cyc 3) then fails <- fails + 16
+    if not (pkAuditNegCycleWitness relEnv 5 cyc 3) then fails <- fails + 16
     cyc.[2] <- 3 // open path 101->102->103->104
-    if pkAuditNegCycleWitness relEnv cyc 3 then fails <- fails + 32
+    if pkAuditNegCycleWitness relEnv 5 cyc 3 then fails <- fails + 32
     cyc.[2] <- 4 // closed zero-weight non-strict cycle
-    if pkAuditNegCycleWitness relEnv cyc 3 then fails <- fails + 64
+    if pkAuditNegCycleWitness relEnv 5 cyc 3 then fails <- fails + 64
 
     // C. Congruence witness: forged congruence f(a) = f(b) when a <> b MUST be rejected!
     egReset relEnv
@@ -282,16 +298,16 @@ let main (_argv: string array) : int =
     if pkAuditResolutionWitness lits offs lens 3 steps 2 then fails <- fails + 2048
 
     // E. CDCL RUP checker: forged non-RUP learned clause MUST be rejected!
-    let cdcl : int array = Array.zeroCreate PK_CDCL_ALLOC_LEN
-    let isOrig : int array = Array.zeroCreate PK_CDCL_MAX_CLAUSES
-    pkCdclInit cdcl 2
-    let _ = pkCdclAddClause3 cdcl 1 2 0     // C0: (x1 \/ x2) (orig)
-    let _ = pkCdclAddClause3 cdcl (-1) 2 0  // C1: (-x1 \/ x2) (orig)
+    let cdcl = pkCdclStoreCreate ()
+    let isOrig : int array = Array.zeroCreate 3
+    if not (pkCdclInit cdcl 2) then fails <- fails + 8192
+    if not (pkCdclAddTernary cdcl 1 2 0) then fails <- fails + 16384 // C0: (x1 \/ x2) (orig)
+    if not (pkCdclAddTernary cdcl (-1) 2 0) then fails <- fails + 16384 // C1: (-x1 \/ x2) (orig)
     isOrig.[0] <- 1; isOrig.[1] <- 1
-    let _ = pkCdclAddClause3 cdcl (-2) 0 0  // C2: forged learned (-x2) (NOT RUP!)
+    if not (pkCdclAddTernary cdcl (-2) 0 0) then fails <- fails + 16384 // C2: forged learned (-x2) (NOT RUP!)
     isOrig.[2] <- 0
     if pkAuditCdclRup cdcl isOrig then fails <- fails + 4096
-
+    pkCdclStoreRelease cdcl
     fails
 "@
     $fidprojPath = Join-Path $tamperProjDir "TamperTest.fidproj"

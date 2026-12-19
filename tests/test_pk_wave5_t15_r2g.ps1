@@ -19,7 +19,7 @@ function Invoke-ClefAudit([string]$name, [string]$code) {
 
 try {
     # 1. Mixed E-graph congruence + Octagon negative-cycle contradiction + LIA/CutSAT + CDCL(T) under `--audit-proofs`
-    $r1 = Invoke-ClefAudit "t15_audit_all_theories" @"
+    $mixed = @"
 module T15AuditAllTheories
 
 let f (x: int) : int = if x > 0 then x * x + 1 else 1 - x
@@ -45,6 +45,13 @@ let testCdclT (a: int) (b: int) (c: int) (d: int) (e: int) (k: int) (m: int) : i
     prove (not (a > m) && (a <= b || b > c) && (b <= c || c > d) && (c <= d || d > e) && (d <= e || e > k) && (e <= k || k > m) && (a <= m || a > m))
     0
 "@
+    $vacuous = Invoke-ClefAudit "t15_vacuous_audit" $mixed
+    if ($vacuous.ExitCode -ne 1 -or ([regex]::Matches($vacuous.Output, 'error\[CLEF1002\]')).Count -ne 2 -or
+        $vacuous.Output -notmatch 'audited:\s*([3-9]|\d{2,}),\s*failed:\s*0\b' -or $vacuous.Output -notmatch 'sat:\s*0\b') {
+        throw "Expected two vacuity refusals and successful witness checks. $($vacuous.Output)"
+    }
+    $live = $mixed.Replace(" && z <= x - 1", "").Replace("x = x + 1", "x < z").Replace(" && a + b + c <= 14", "").Replace("a = 999", "a + b + c >= 15")
+    $r1 = Invoke-ClefAudit "t15_audit_all_theories" $live
     $satZero1 = ($r1.Output -match 'sat:\s*0\b')
     $audited1 = -1
     $auditFail1 = -1

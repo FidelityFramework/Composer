@@ -1,9 +1,9 @@
 module Vet
 
-[<Measure>] type m
-[<Measure>] type s
-[<Measure>] type kg
-[<Measure>] type N = kg m / s^2
+measure m
+measure s
+measure kg
+measure N = kg m / s^2
 
 // Intended narrowing is arithmetic: counter &&& 255 and bounded clamp both prove [0, 255].
 let writeReg8 (reg8: outref<int array>) (v: int) =

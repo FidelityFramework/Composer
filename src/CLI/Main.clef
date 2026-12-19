@@ -58,162 +58,203 @@ open Clef.LSP.Protocol
 open Clef.LSP.Handlers
 open Clef.LSP.Server
 open Clef.Interactive.ReplSession
+open Fidelity.Platform.Environments.Browser.Wasm32
 open Fidelity.Data.SpanScanner
 open Fidelity.Data.Toml
 
 // =========================================================================
+/// @spec-rule: rule.saturation.evidence@0239
+let writeFrontierJson (buf: int array) (pos: int array) (scheduled: int) (taken: int) : unit =
+    bufEmitStr buf pos "\"scheduled\":"
+    bufEmitInt buf pos scheduled
+    bufEmitStr buf pos ",\"taken\":"
+    bufEmitInt buf pos taken
+    bufEmitStr buf pos ",\"remaining\":"
+    bufEmitInt buf pos (scheduled - taken)
+
+/// @spec-rule: rule.saturation.evidence@0239, rule.saturation.incomplete@0239
+let writeSaturationJson (json: int array) (len: int) (journal: PhgJournal) (phgHdr: int array) : unit =
+    if journal.State.[0] = 0 || len < 2 then writeStdoutBytes json len
+    else
+        // Stream the event journal after the diagnostics array. Each worklist
+        // transfer consumes one seed or one newly published dependency value.
+        writeStdoutBytes json (len - 2)
+        let pos : int array = Array.zeroCreate 1
+        let buf : int array = Array.zeroCreate 16384
+        let rev = phgHdr.[phgHdrSlot PhgHdrSlot.Fp]
+        let exhausted = phgHdr.[phgHdrSlot PhgHdrSlot.SatCnt] <> 0 || journal.State.[5] <> 0
+        let complete = journal.State.[1] > 0 && rev = journal.State.[2] && rev = journal.State.[3] && phgFrontierClosed journal && not exhausted
+        bufEmitStr buf pos ",\"saturation\":{\"revision\":\""
+        bufEmitInt buf pos rev
+        bufEmitStr buf pos "\",\"analysis\":\""
+        bufEmitInt buf pos journal.State.[2]
+        bufEmitStr buf pos "\",\"proofKernel\":\""
+        bufEmitInt buf pos journal.State.[3]
+        bufEmitStr buf pos "\",\"projection\":\""
+        bufEmitInt buf pos rev
+        bufEmitStr buf pos "\",\"limits\":{},\"stop\":\""
+        bufEmitStr buf pos (if complete then "closure" elif exhausted then "exhaustion" else "incomplete")
+        bufEmitStr buf pos "\","
+        writeFrontierJson buf pos journal.State.[4] journal.State.[6]
+        bufEmitStr buf pos ",\"rounds\":["
+        let data = journal.Block.[0].Words
+        let mutable off = 0
+        while off < journal.State.[1] do
+            if pos.[0] > buf.Length - 1024 then
+                writeStdoutBytes buf pos.[0]
+                pos.[0] <- 0
+            if off > 0 then bufEmitStr buf pos ","
+            let kind = data.[off]
+            let site = data.[off + 1]
+            let dep = data.[off + 2]
+            let input = data.[off + 3]
+            let result = data.[off + 4]
+            let contract = kind = int PhgInference.Contract || kind = int PhgInference.ContractReplay || kind = int PhgInference.ContractMerge
+            let rule =
+                if kind = int PhgInference.Reach then "reach"
+                elif kind = int PhgInference.WriteEffect then "write-effect"
+                elif kind = int PhgInference.ReturnAccess then "return-access"
+                elif kind = int PhgInference.ParamWrite then "parameter-write"
+                elif kind = int PhgInference.Bounds then "bounds"
+                elif kind = int PhgInference.Purity then "purity"
+                elif kind = int PhgInference.Storage then "storage"
+                elif kind = int PhgInference.ArgumentValue then "argument-value"
+                elif kind = int PhgInference.WideCarrier then "wide-carrier"
+                elif kind = int PhgInference.CallerExtent then "caller-extent"
+                elif kind = int PhgInference.CallerIndex then "caller-index"
+                elif kind = int PhgInference.Extent || kind = int PhgInference.MinimumExtent || kind = int PhgInference.ExternalExtent then "extent"
+                elif kind = int PhgInference.BoundsConflict then "bounds-conflict"
+                elif kind = int PhgInference.ExtentDischarge then "extent-discharge"
+                elif kind = int PhgInference.ExtentUnsettled then "extent-unsettled"
+                elif kind = int PhgInference.MaskDischarge then "mask-discharge"
+                elif kind = int PhgInference.RangeDischarge then "range-discharge"
+                elif kind = int PhgInference.FromEndDischarge then "from-end-discharge"
+                elif kind = int PhgInference.DivisorDischarge then "divisor-discharge"
+                elif kind = int PhgInference.ShiftDischarge then "shift-discharge"
+                elif kind = int PhgInference.LengthDischarge then "length-discharge"
+                elif kind = int PhgInference.Induction then "induction"
+                elif kind = int PhgInference.BoundaryGrade then "boundary-grade"
+                elif kind = int PhgInference.ReturnBranch then "return-branch"
+                elif kind = int PhgInference.CarrierOverflow then "carrier-overflow"
+                elif kind = int PhgInference.Invalidate then "invalidate"
+                else "contract"
+            let extentProof = kind = int PhgInference.ExtentDischarge || kind = int PhgInference.BoundsConflict || kind = int PhgInference.ExtentUnsettled || kind = int PhgInference.MaskDischarge || kind = int PhgInference.RangeDischarge || kind = int PhgInference.FromEndDischarge
+            let proof = contract || kind = int PhgInference.Invalidate || kind = int PhgInference.Induction || kind = int PhgInference.WriteEffect || kind = int PhgInference.Bounds || kind = int PhgInference.DivisorDischarge || kind = int PhgInference.ShiftDischarge || kind = int PhgInference.LengthDischarge || kind = int PhgInference.CallerIndex || extentProof
+            let name = String.concat2 rule (String.concat2 "/" (Format.int site))
+            let context =
+                if contract then String.concat2 (Format.int (input &&& 0xFFFFFFFF)) (String.concat2 "/path/" (Format.int (input >>> 32)))
+                else Format.int input
+            let key = String.concat2 name (String.concat2 "/" (String.concat2 (Format.int dep) (String.concat2 "@" context)))
+            bufEmitStr buf pos "{"
+            writeFrontierJson buf pos data.[off + 5] data.[off + 6]
+            bufEmitStr buf pos ","
+            if contract then
+                let origin = if kind = int PhgInference.ContractReplay then "cache" elif kind = int PhgInference.ContractMerge then "shard" else "kernel"
+                bufEmitStr buf pos "\"origin\":\""
+                bufEmitStr buf pos origin
+                bufEmitStr buf pos "\","
+            bufEmitStr buf pos "\"changes\":[\""
+            bufEmitStr buf pos key
+            if kind = int PhgInference.CallerExtent then
+                bufEmitStr buf pos "\",\"caller-extent/"
+                bufEmitInt buf pos site
+                bufEmitStr buf pos "/"
+                bufEmitInt buf pos dep
+            if kind = int PhgInference.Invalidate || kind = int PhgInference.ParamWrite || kind = int PhgInference.WideCarrier || kind = int PhgInference.Purity || kind = int PhgInference.Extent || kind = int PhgInference.MinimumExtent || kind = int PhgInference.ExternalExtent || kind = int PhgInference.Reach then
+                bufEmitStr buf pos "\",\""
+                bufEmitStr buf pos name
+            bufEmitStr buf pos "\"],\"inferences\":[{\"consumer\":\""
+            bufEmitStr buf pos (if proof then "proofKernel" else "analysis")
+            bufEmitStr buf pos "\",\"inference\":\""
+            bufEmitStr buf pos name
+            bufEmitStr buf pos "\",\"inputs\":[\""
+            bufEmitStr buf pos key
+            if extentProof then
+                bufEmitStr buf pos "\",\"extent/"
+                bufEmitInt buf pos site
+            if kind = int PhgInference.CallerIndex then
+                bufEmitStr buf pos "\",\"caller-extent/"
+                bufEmitInt buf pos site
+                bufEmitStr buf pos "/"
+                bufEmitInt buf pos dep
+            if kind = int PhgInference.Invalidate && input >= 0 then
+                bufEmitStr buf pos "\",\"invalidate/"
+                bufEmitInt buf pos input
+            if kind = int PhgInference.ParamWrite && input > 0 then
+                bufEmitStr buf pos "\",\"parameter-write/"
+                bufEmitInt buf pos input
+            if kind = int PhgInference.Reach && dep >= 0 then
+                bufEmitStr buf pos "\",\"reach/"
+                bufEmitInt buf pos dep
+            if kind = int PhgInference.WideCarrier && dep <> site then
+                bufEmitStr buf pos "\",\"wide-carrier/"
+                bufEmitInt buf pos dep
+            if kind = int PhgInference.Purity && dep <> site then
+                bufEmitStr buf pos "\",\"purity/"
+                bufEmitInt buf pos dep
+            bufEmitStr buf pos "\"],\"result\":"
+            bufEmitInt buf pos result
+            if kind = int PhgInference.MinimumExtent then bufEmitStr buf pos ",\"minimum\":true"
+            bufEmitStr buf pos "}]}"
+            off <- off + PHG_EVENT_WORDS
+        bufEmitStr buf pos "],\"distanceSteps\":["
+        let steps = journal.Block.[1].Words
+        let mutable i = 0
+        while i < journal.State.[8] do
+            if pos.[0] > buf.Length - 1024 then
+                writeStdoutBytes buf pos.[0]
+                pos.[0] <- 0
+            if i > 0 then bufEmitStr buf pos ","
+            let action = steps.[i]
+            let name =
+                if action = int PhgDistanceStep.Seed then "seed"
+                elif action = int PhgDistanceStep.Take then "take"
+                elif action = int PhgDistanceStep.Improve then "improve"
+                elif action = int PhgDistanceStep.Closed then "closed"
+                elif action = int PhgDistanceStep.Reuse then "reuse"
+                else "partial"
+            bufEmitStr buf pos "{\"action\":\""
+            bufEmitStr buf pos name
+            bufEmitStr buf pos "\",\"graph\":"
+            bufEmitInt buf pos steps.[i + 1]
+            bufEmitStr buf pos ",\"source\":\""
+            bufEmitInt buf pos steps.[i + 2]
+            bufEmitStr buf pos "\",\"via\":\""
+            bufEmitInt buf pos steps.[i + 3]
+            bufEmitStr buf pos "\",\"vertex\":\""
+            bufEmitInt buf pos steps.[i + 4]
+            bufEmitStr buf pos "\",\"weight\":"
+            bufEmitInt buf pos steps.[i + 5]
+            bufEmitStr buf pos ",\"tag\":"
+            bufEmitInt buf pos steps.[i + 6]
+            bufEmitStr buf pos ",\"distance\":"
+            bufEmitInt buf pos steps.[i + 7]
+            bufEmitStr buf pos ",\"strict\":"
+            bufEmitInt buf pos steps.[i + 8]
+            bufEmitStr buf pos ",\"afterRound\":"
+            bufEmitInt buf pos steps.[i + 11]
+            bufEmitStr buf pos ","
+            writeFrontierJson buf pos steps.[i + 9] steps.[i + 10]
+            bufEmitStr buf pos "}"
+            i <- i + PHG_DISTANCE_WORDS
+        bufEmitStr buf pos "]}}\n"
+        writeStdoutBytes buf pos.[0]
+
 // 14b. Freestanding No-Heap Target (`--target mcu`) Lifetime Obligation Gate
 //      `spec/memory-regions.md` §3.4 — `CCS8030` (`TargetRegionUnavailable`)
 // =========================================================================
 
-let rec mcuFindHeapAllocInExpr (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgNodes: PhgNodesSoA) (depth: int) : int =
-    require (0 <= depth && depth <= 96)
-    decreases (96 - depth)
-    if nid < 0 || depth >= 96 then -1
-    else
-        let pnid = nid + 1
-        let k = (int ast.Kind.[nid])
-        let isAllocNode =
-            phgIsOwnedHeapProducer nid ast sym ||
-            k = (int NodeKind.Record) || k = (int NodeKind.Tuple) ||
-            (k = (int NodeKind.Call) &&
-             (ast.F4.[nid].Idx = (int CallKind.CtorDu) || ast.F4.[nid].Idx = (int CallKind.CtorSome) ||
-              ast.F4.[nid].Idx = (int CallKind.CtorOk) || ast.F4.[nid].Idx = (int CallKind.CtorErr)))
-        if isAllocNode && pnid >= 0 && pnid < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[pnid] = PlacementKind.Heap then
-            nid
-        else
-            match toNodeKind k with
-            | NodeKind.Block ->
-                let bStart = ast.F1.[nid].Idx
-                let bCnt = ast.F2.[nid].Idx
-                let mutable hit = -1
-                let mutable i = 0
-                while i < bCnt && hit < 0 do
-                    hit <- mcuFindHeapAllocInExpr ex.[bStart + i] ast ex sym phgNodes (depth + 1)
-                    i <- i + 1
-                hit
-            | NodeKind.Let ->
-                mcuFindHeapAllocInExpr ast.F4.[nid].Idx ast ex sym phgNodes (depth + 1)
-            | NodeKind.LetTup | NodeKind.EnumCast ->
-                mcuFindHeapAllocInExpr ast.F3.[nid].Idx ast ex sym phgNodes (depth + 1)
-            | NodeKind.If ->
-                let h1 = mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
-                if h1 >= 0 then h1
-                else
-                    let h2 = mcuFindHeapAllocInExpr ast.F2.[nid].Idx ast ex sym phgNodes (depth + 1)
-                    if h2 >= 0 then h2
-                    else mcuFindHeapAllocInExpr ast.F3.[nid].Idx ast ex sym phgNodes (depth + 1)
-            | NodeKind.While | NodeKind.Index ->
-                let h1 = mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
-                if h1 >= 0 then h1 else mcuFindHeapAllocInExpr ast.F2.[nid].Idx ast ex sym phgNodes (depth + 1)
-            | NodeKind.For ->
-                let h1 = mcuFindHeapAllocInExpr ast.F2.[nid].Idx ast ex sym phgNodes (depth + 1)
-                if h1 >= 0 then h1
-                else
-                    let h2 = mcuFindHeapAllocInExpr ast.F3.[nid].Idx ast ex sym phgNodes (depth + 1)
-                    if h2 >= 0 then h2 else mcuFindHeapAllocInExpr ast.F5.[nid] ast ex sym phgNodes (depth + 1)
-            | NodeKind.Match ->
-                let h0 = mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
-                if h0 >= 0 then h0
-                else
-                    let aStart = ast.F2.[nid].Idx
-                    let aCnt = ast.F3.[nid].Idx
-                    let mutable hit = -1
-                    let mutable i = 0
-                    while i < aCnt && hit < 0 do
-                        let armN = ex.[aStart + i]
-                        let hg = mcuFindHeapAllocInExpr ast.F2.[armN].Idx ast ex sym phgNodes (depth + 1)
-                        if hg >= 0 then hit <- hg
-                        else hit <- mcuFindHeapAllocInExpr ast.F3.[armN].Idx ast ex sym phgNodes (depth + 1)
-                        i <- i + 1
-                    hit
-            | NodeKind.Call ->
-                let h0 = mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
-                if h0 >= 0 then h0
-                else
-                    let aStart = ast.F2.[nid].Idx
-                    let aCnt = ast.F3.[nid].Idx
-                    let mutable hit = -1
-                    let mutable i = 0
-                    while i < aCnt && hit < 0 do
-                        hit <- mcuFindHeapAllocInExpr ex.[aStart + i] ast ex sym phgNodes (depth + 1)
-                        i <- i + 1
-                    hit
-            | NodeKind.Binop ->
-                let h1 = mcuFindHeapAllocInExpr ast.F2.[nid].Idx ast ex sym phgNodes (depth + 1)
-                if h1 >= 0 then h1 else mcuFindHeapAllocInExpr ast.F3.[nid].Idx ast ex sym phgNodes (depth + 1)
-            | NodeKind.Unary | NodeKind.AssignVar ->
-                mcuFindHeapAllocInExpr ast.F2.[nid].Idx ast ex sym phgNodes (depth + 1)
-            | NodeKind.AssignField ->
-                let h1 = mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
-                if h1 >= 0 then h1 else mcuFindHeapAllocInExpr ast.F3.[nid].Idx ast ex sym phgNodes (depth + 1)
-            | NodeKind.AssignIdx | NodeKind.Slice ->
-                let h1 = mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
-                if h1 >= 0 then h1
-                else
-                    let h2 = mcuFindHeapAllocInExpr ast.F2.[nid].Idx ast ex sym phgNodes (depth + 1)
-                    if h2 >= 0 then h2 else mcuFindHeapAllocInExpr ast.F3.[nid].Idx ast ex sym phgNodes (depth + 1)
-            | NodeKind.Field | NodeKind.ArrLength | NodeKind.CeYield ->
-                mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
-            | NodeKind.Record ->
-                let h0 = mcuFindHeapAllocInExpr ast.F1.[nid].Idx ast ex sym phgNodes (depth + 1)
-                if h0 >= 0 then h0
-                else
-                    let fStart = ast.F2.[nid].Idx
-                    let fCnt = ast.F3.[nid].Idx
-                    let mutable hit = -1
-                    let mutable i = 0
-                    while i < fCnt && hit < 0 do
-                        hit <- mcuFindHeapAllocInExpr ex.[fStart + i * 2 + 1] ast ex sym phgNodes (depth + 1)
-                        i <- i + 1
-                    hit
-            | NodeKind.ArrLit | NodeKind.Tuple ->
-                let eStart = ast.F1.[nid].Idx
-                let eCnt = ast.F2.[nid].Idx
-                let mutable hit = -1
-                let mutable i = 0
-                while i < eCnt && hit < 0 do
-                    hit <- mcuFindHeapAllocInExpr ex.[eStart + i] ast ex sym phgNodes (depth + 1)
-                    i <- i + 1
-                hit
-            | NodeKind.ArrComp ->
-                let h0 = mcuFindHeapAllocInExpr ast.F5.[nid] ast ex sym phgNodes (depth + 1)
-                if h0 >= 0 then h0
-                else
-                    let eStart = ast.F1.[nid].Idx
-                    let eCnt = arrCompExCount (toArrCompKind ast.F2.[nid].Idx) ast.F4.[nid].Idx
-                    let mutable hit = -1
-                    let mutable i = 0
-                    while i < eCnt && hit < 0 do
-                        hit <- mcuFindHeapAllocInExpr ex.[eStart + i] ast ex sym phgNodes (depth + 1)
-                        i <- i + 1
-                    hit
-            | NodeKind.Check ->
-                let h1 = mcuFindHeapAllocInExpr ast.F2.[nid].Idx ast ex sym phgNodes (depth + 1)
-                if h1 >= 0 then h1
-                else
-                    let h2 = mcuFindHeapAllocInExpr ast.F3.[nid].Idx ast ex sym phgNodes (depth + 1)
-                    if h2 >= 0 then h2 else mcuFindHeapAllocInExpr ast.F4.[nid].Idx ast ex sym phgNodes (depth + 1)
-            | _ -> -1
-
-let checkMcuNoHeap (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) : int =
-    let _sFn = sym.Core.Fn
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
-    let mutable badN = -1
-    let mutable fi = 0
-    while fi < fnCnt && badN < 0 do
-        let dn = _sFn.DeclNode.[fi]
-        let fl = _sFn.Flags.[fi]
-        if dn >= 0 && not (hasFnFlag fl FnFlag.Extern) && not (hasFnFlag fl FnFlag.Erased) && not (hasFnFlag fl FnFlag.GenericTmpl) &&
-           dn + 1 < phgNodes.Ana.Reach.Length && phgNodes.Ana.Reach.[dn + 1] then
-            badN <- mcuFindHeapAllocInExpr ast.F5.[dn] ast ex sym phgNodes 0
-        fi <- fi + 1
-    badN
+/// @spec-rule: rule.memory.no-dynamic-on-heap-free@0222, rule.region.target-reachability@0167
+/// @spec-diag: CLEF7028@0167
+/// @spec-rule: rule.saturation.projection@0239
+let checkMcuNoHeap (phgHdr: int array) : int =
+    phgHdr.[phgHdrSlot PhgHdrSlot.HeapSite] - 1
 
 // =========================================================================
 // 15. Thin Composer Backend Bridge for `Clef.Interactive.ReplSession`
 // =========================================================================
 
+/// @spec-rule: rule.interactive.one-native-pipeline@0209
 let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen: int) (exprStr: string) (target: CompileTarget) (emitIr: bool) (checkOnly: bool) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (out: int array) : int =
     let stProbe : int array = Array.zeroCreate 64
     let metaOut : int array = Array.zeroCreate 2
@@ -248,6 +289,7 @@ let replEvalExpr (defsBuf: int array) (defsLen: int) (valBuf: int array) (valLen
         else
             statusOut.[0]
 
+/// @spec-rule: rule.interactive.one-native-pipeline@0209
 let runClefxScript (scriptPath: string) (target: CompileTarget) (emitIr: bool) (checkOnly: bool) : int =
     let st : int array = Array.zeroCreate 64
     let filePaths : string array = Array.zeroCreate 512
@@ -277,7 +319,21 @@ let runClefxScript (scriptPath: string) (target: CompileTarget) (emitIr: bool) (
         else
             rc
 
+let projectTargetName (path: string) : string =
+    let empty : string array = Array.zeroCreate 0
+    let settings : string array = Array.zeroCreate 2
+    let counts : int array = Array.zeroCreate 2
+    hostReadFidprojCompSettings path empty empty counts settings
+    settings.[0]
+
+let invalidProjectTarget (declared: string) : bool =
+    if declared.Length > 0 && parseTargetName declared = CompileTarget.Invalid then
+        Console.ewriteln (String.concat2 "clef: unknown [compilation] target: " declared)
+        true
+    else false
+
 let cmdRepl (argv: string array) (startIdx: int) : int =
+    require (startIdx >= 0)
     let strArgs : string array = Array.zeroCreate 2
     let intArgs : int array = Array.zeroCreate 4
     replParseCliArgs argv startIdx strArgs intArgs
@@ -287,7 +343,15 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
     let target = targetFromCode intArgs.[1]
     let emitIr = intArgs.[2] <> 0
     let checkOnly = intArgs.[3] <> 0
-    if hasEval then
+    let declared = projectTargetName scriptPath
+    if invalidProjectTarget declared then 2
+    elif target = CompileTarget.Invalid then
+        Console.ewriteln "clef repl: unknown or missing target"
+        2
+    elif target = CompileTarget.Wasm || declared = "wasm" then
+        Console.ewriteln "clef repl: wasm requires a browser host. Use clef build --target wasm."
+        2
+    elif hasEval then
         let defsBuf : int array = Array.zeroCreate 65536
         let valBuf : int array = Array.zeroCreate 65536
         let tok = tokenSoaCreate 131072
@@ -316,7 +380,7 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
         let lineBuf : int array = Array.zeroCreate 16384
         let lineOut : string array = Array.zeroCreate 1
         let flags : int array = Array.zeroCreate 4
-        flags.[0] <- int target
+        flags.[0] <- targetToCode target
         flags.[1] <- if emitIr then 1 else 0
         flags.[2] <- if checkOnly then 1 else 0
         flags.[3] <- if c_isatty 1 <> 0 then 1 else 0
@@ -397,7 +461,11 @@ let dumpRpcWait (src: int array) (tok: TokenSoA) (sym: SymStore) (filePaths: str
         bufEmitStr buf pos " more call(s) not listed"
         emit ()
 
+/// @spec-rule: rule.setting.command-line.fills-in@0006, rule.setting.command-line.disagreement-diagnosed@0006, rule.setting.command-line.override-uses-option@0006, rule.setting.command-line.override-is-reported@0006, rule.setting.word-size.agrees-with-platform@0006
+/// @spec-rule: rule.setting.target.on-command-line@0006, rule.severity.error-is-not-accepted@0004, rule.memory.no-dynamic-on-heap-free@0222
+/// @spec-diag: CLEF7020@0201, CLEF7028@0167
 let cmdCompile (argv: string array) (startIdx: int) : int =
+    require (startIdx >= 0)
     let mutable inPath = ""
     let mutable outPath = ""
     let mutable cliCpu = ""
@@ -420,22 +488,37 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable showAnalysis = false
     let mutable showTimings = false
     let mutable showRpcWait = false
+    let mutable linkMode = 0
+    let mutable soname = ""
+    let mutable versionScript = ""
+    let mutable defFile = ""
+    let mutable exportBarePath = ""
+    let mutable exportModName = ""
     let mutable colorMode = ColorMode.Auto
+    let mutable cliHasTarget = false
+    let mutable cliHasWarnAsErr = false
+    let mutable cliWarnAsErr = false
+    let mutable cliOverride = false
+    let cliDefs : string array = Array.create argv.Length ""
+    let mutable cliDefCnt = 0
+    let mutable cliHasDefines = false
     let mutable i = startIdx
-    while i < argv.Length do
+    while i >= 0 && i < argv.Length do
         let a = argv.[i]
         if a = "-o" && i + 1 < argv.Length then
             outPath <- argv.[i + 1]
             i <- i + 2
-        elif a = "--target" && i + 1 < argv.Length then
-            let t = parseTargetName argv.[i + 1]
+        elif a = "--target" || strStartsWith a "--target=" then
+            let targetArg = cliTargetValue argv i
+            let t = parseTargetName targetArg
             if t = CompileTarget.Invalid then
-                Console.ewriteln (String.concat2 "clef compile: unknown target: " argv.[i + 1])
+                Console.ewriteln (String.concat2 "clef compile: unknown target: " targetArg)
                 i <- argv.Length
                 target <- CompileTarget.Invalid
             else
                 target <- t
-                i <- i + 2
+                cliHasTarget <- true
+                i <- i + (if a = "--target" then 2 else 1)
         elif a = "--diag-format" && i + 1 < argv.Length then
             if argv.[i + 1] = "json" then jsonDiag <- true
             elif argv.[i + 1] = "text" then jsonDiag <- false
@@ -568,6 +651,88 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         elif a = "--unsafe-emergency-bootstrap-skip-proofs" then
             emergencySkipProofs <- true
             i <- i + 1
+        elif a = "--shared" then
+            linkMode <- 1
+            i <- i + 1
+        elif a = "--static" then
+            linkMode <- 2
+            i <- i + 1
+        elif a = "--soname" then
+            if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
+                soname <- argv.[i + 1]
+                i <- i + 2
+            else
+                Console.ewriteln "clef compile: missing value for --soname"
+                target <- CompileTarget.Invalid
+                i <- argv.Length
+        elif a = "--version-script" then
+            if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
+                versionScript <- argv.[i + 1]
+                i <- i + 2
+            else
+                Console.ewriteln "clef compile: missing value for --version-script"
+                target <- CompileTarget.Invalid
+                i <- argv.Length
+        elif a = "--def-file" then
+            if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
+                defFile <- argv.[i + 1]
+                i <- i + 2
+            else
+                Console.ewriteln "clef compile: missing value for --def-file"
+                target <- CompileTarget.Invalid
+                i <- argv.Length
+        elif a = "--export-bare" then
+            if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
+                exportBarePath <- argv.[i + 1]
+                i <- i + 2
+            else
+                Console.ewriteln "clef compile: missing value for --export-bare"
+                target <- CompileTarget.Invalid
+                i <- argv.Length
+        elif a = "--warnaserror" || a = "--deny-warnings" || a = "--warnaserror=on" || a = "--warnaserror=true" then
+            cliHasWarnAsErr <- true
+            cliWarnAsErr <- true
+            i <- i + 1
+        elif a = "--warnaserror=off" || a = "--warnaserror=false" then
+            cliHasWarnAsErr <- true
+            cliWarnAsErr <- false
+            i <- i + 1
+        elif a = "--override" then
+            cliOverride <- true
+            i <- i + 1
+        elif (a = "--define" || a = "-D") && i + 1 < argv.Length then
+            let dv = hostTrimStr argv.[i + 1]
+            if dv.Length > 0 then
+                cliHasDefines <- true
+                if findPathIdx cliDefs cliDefCnt dv < 0 && cliDefCnt < cliDefs.Length then
+                    cliDefs.[cliDefCnt] <- dv
+                    cliDefCnt <- cliDefCnt + 1
+                i <- i + 2
+            else
+                Console.ewriteln "clef compile: --define requires a compilation symbol name"
+                target <- CompileTarget.Invalid
+                i <- argv.Length
+        elif strStartsWith a "--define=" then
+            let ab = String.toBytes a
+            let dv = if ab.Length > 9 then hostTrimStr (sliceStr ab 9 (ab.Length - 9)) else ""
+            if dv.Length > 0 then
+                cliHasDefines <- true
+                if findPathIdx cliDefs cliDefCnt dv < 0 && cliDefCnt < cliDefs.Length then
+                    cliDefs.[cliDefCnt] <- dv
+                    cliDefCnt <- cliDefCnt + 1
+                i <- i + 1
+            else
+                Console.ewriteln "clef compile: --define= requires a compilation symbol name"
+                target <- CompileTarget.Invalid
+                i <- argv.Length
+        elif a = "--export-module" then
+            if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
+                exportModName <- argv.[i + 1]
+                i <- i + 2
+            else
+                Console.ewriteln "clef compile: missing value for --export-module"
+                target <- CompileTarget.Invalid
+                i <- argv.Length
         elif inPath.Length = 0 then
             inPath <- a
             i <- i + 1
@@ -583,9 +748,123 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         if fcnt.[0] > 0 then inPath <- found.[0]
     let emergEnvOk = if emergencySkipProofs && winGetEnv "CLEF_HUMAN_AUTHORIZED_BOOTSTRAP" = "1" then 1 else 0
     let emergGate = emergencyBootstrapGate (if emergencySkipProofs then 1 else 0) emergEnvOk (if checkOnly then 1 else 0) (if useSmt then 1 else 0) (if lockedMode then 1 else 0)
-    if target = CompileTarget.Invalid then 2
+    // Reconcile `.fidproj` `[compilation]` settings (`target`, `warnings_as_errors`, `defines`, `known_defines`) with CLI options (Sets 0006 & 0221)
+    let projDefs : string array = Array.create 64 ""
+    let projKnown : string array = Array.create 64 ""
+    let projCompCnts : int array = Array.zeroCreate 3
+    let projTW : string array = Array.create 2 ""
+    let mutable settingErr = false
+    let mutable effWarnAsErr = cliWarnAsErr
+    let effDefs : string array = Array.create (cliDefs.Length + projDefs.Length + 2) ""
+    let mutable effDefCnt = 0
+    let effKnown : string array = Array.create 128 ""
+    let mutable effKnownCnt = 0
+    if target <> CompileTarget.Invalid && inPath.Length > 0 then
+        hostReadFidprojCompSettings inPath projDefs projKnown projCompCnts projTW
+        let projTargetStr = projTW.[0]
+        let projWarnStr = projTW.[1]
+        if projTargetStr.Length > 0 then
+            let projT = parseTargetName projTargetStr
+            if projT <> CompileTarget.Invalid then
+                if not cliHasTarget then
+                    target <- projT
+                elif target <> projT then
+                    let cliTStr = targetDisplayName target
+                    if cliOverride then
+                        Console.ewriteln (String.concat2 "note: --override set aside [compilation] target = \"" (String.concat2 projTargetStr (String.concat2 "\", using command-line --target \"" (String.concat2 cliTStr "\""))))
+                    else
+                        Console.ewriteln (String.concat2 "error[CCS0001] [SettingDisagreement]: command-line --target \"" (String.concat2 cliTStr (String.concat2 "\" disagrees with .fidproj [compilation] target = \"" (String.concat2 projTargetStr "\" (pass --override to use the command-line value)"))))
+                        settingErr <- true
+            else
+                Console.ewriteln (String.concat2 "clef compile: unknown [compilation] target: " projTargetStr)
+                settingErr <- true
+        if projWarnStr.Length > 0 then
+            let projW = projWarnStr = "on"
+            if not cliHasWarnAsErr then
+                effWarnAsErr <- projW
+            elif cliWarnAsErr <> projW then
+                let cliWStr = if cliWarnAsErr then "on" else "off"
+                if cliOverride then
+                    Console.ewriteln (String.concat2 "note: --override set aside [compilation] warnings_as_errors = \"" (String.concat2 projWarnStr (String.concat2 "\", using command-line --warnaserror \"" (String.concat2 cliWStr "\""))))
+                    effWarnAsErr <- cliWarnAsErr
+                else
+                    Console.ewriteln (String.concat2 "error[CCS0001] [SettingDisagreement]: command-line --warnaserror \"" (String.concat2 cliWStr (String.concat2 "\" disagrees with .fidproj [compilation] warnings_as_errors = \"" (String.concat2 projWarnStr "\" (pass --override to use the command-line value)"))))
+                    settingErr <- true
+        let projDefCnt = if projCompCnts.[0] >= 0 && projCompCnts.[0] <= projDefs.Length then projCompCnts.[0] else 0
+        let projKnownCnt = if projCompCnts.[1] >= 0 && projCompCnts.[1] <= projKnown.Length then projCompCnts.[1] else 0
+        let mutable defsDisagree = false
+        if projDefCnt > 0 && cliHasDefines then
+            if projDefCnt <> cliDefCnt then defsDisagree <- true
+            else
+                let mutable di0 = 0
+                while di0 < projDefCnt && not defsDisagree do
+                    if findPathIdx cliDefs cliDefCnt projDefs.[di0] < 0 then defsDisagree <- true
+                    di0 <- di0 + 1
+        if defsDisagree then
+            let joinList (arr: string array) (cnt: int) : string =
+                let mutable acc = "["
+                let mutable ji = 0
+                while ji < cnt && ji < arr.Length do
+                    if ji > 0 then acc <- String.concat2 acc ", "
+                    acc <- String.concat2 acc arr.[ji]
+                    ji <- ji + 1
+                String.concat2 acc "]"
+            let projDStr = joinList projDefs projDefCnt
+            let cliDStr = joinList cliDefs cliDefCnt
+            if cliOverride then
+                Console.ewriteln (String.concat2 "note: --override set aside [compilation] defines = " (String.concat2 projDStr (String.concat2 ", using command-line --define = " cliDStr)))
+            else
+                Console.ewriteln (String.concat2 "error[CCS0001] [SettingDisagreement]: command-line --define = " (String.concat2 cliDStr (String.concat2 " disagrees with .fidproj [compilation] defines = " (String.concat2 projDStr " (pass --override to use the command-line value)"))))
+                settingErr <- true
+        // Build active defines + declared known_defines vocabulary (including built-ins FIDELITY, COMPILED)
+        let useCliDefs = cliHasDefines
+        let srcDefArr = if useCliDefs then cliDefs else projDefs
+        let srcDefCnt = if useCliDefs then cliDefCnt else projDefCnt
+        Array.blit srcDefArr 0 effDefs 0 srcDefCnt
+        effDefCnt <- srcDefCnt
+        if target <> CompileTarget.Jsir && findPathIdx effDefs effDefCnt "FIDELITY" < 0 && effDefCnt < effDefs.Length then
+            effDefs.[effDefCnt] <- "FIDELITY"
+            effDefCnt <- effDefCnt + 1
+        if not (strEndsWith inPath ".clefx") && findPathIdx effDefs effDefCnt "COMPILED" < 0 && effDefCnt >= 0 && effDefCnt < effDefs.Length then
+            effDefs.[effDefCnt] <- "COMPILED"
+            effDefCnt <- effDefCnt + 1
+        let mutable kci = 0
+        while kci < projKnownCnt && effKnownCnt < effKnown.Length do
+            effKnown.[effKnownCnt] <- projKnown.[kci]
+            effKnownCnt <- effKnownCnt + 1
+            kci <- kci + 1
+        // Symbols declared in `.fidproj` `defines` remain in the declared vocabulary even when overridden on CLI.
+        let mutable pdi = 0
+        while pdi < projDefCnt && effKnownCnt < effKnown.Length do
+            if findPathIdx effKnown effKnownCnt projDefs.[pdi] < 0 then
+                effKnown.[effKnownCnt] <- projDefs.[pdi]
+                effKnownCnt <- effKnownCnt + 1
+            pdi <- pdi + 1
+        if findPathIdx effKnown effKnownCnt "FIDELITY" < 0 && effKnownCnt < effKnown.Length then
+            effKnown.[effKnownCnt] <- "FIDELITY"
+            effKnownCnt <- effKnownCnt + 1
+        if findPathIdx effKnown effKnownCnt "COMPILED" < 0 && effKnownCnt < effKnown.Length then
+            effKnown.[effKnownCnt] <- "COMPILED"
+            effKnownCnt <- effKnownCnt + 1
+    let linkLibs : string array = Array.zeroCreate 64
+    let linkArchs : string array = Array.zeroCreate 64
+    let linkCounts : int array = Array.zeroCreate 2
+    let fidprojCpu : string array = Array.zeroCreate 1
+    hostReadFidprojLinkAndCpu inPath linkLibs linkArchs linkCounts fidprojCpu
+    if target = CompileTarget.Wasm then
+        if projCompCnts.[2] <> 0 && projCompCnts.[2] <> wasmWidth () then
+            Console.ewriteln (String.concat2 "error[CCS8205] [WordSizeMismatch]: [platform] word_size must be " (String.concat2 (Format.int (wasmWidth ())) " for target wasm"))
+            settingErr <- true
+        if cliCpu.Length > 0 || fidprojCpu.[0].Length > 0 then
+            Console.ewriteln "error[CCS8030] [TargetUnsupported]: --mcpu and [platform] cpu are unsupported for target wasm"
+            settingErr <- true
+        if linkMode <> 0 || soname.Length > 0 || versionScript.Length > 0 || defFile.Length > 0 || exportBarePath.Length > 0 || exportModName.Length > 0 || linkCounts.[0] > 0 || linkCounts.[1] > 0 then
+            Console.ewriteln "error[CCS8030] [TargetUnsupported]: native link options, libraries and archives are unsupported for target wasm"
+            settingErr <- true
+    if settingErr then 1
+    elif target = CompileTarget.Invalid then 2
     elif inPath.Length = 0 then
-        Console.ewriteln "usage: clef compile <input.clef|input.clefx|project.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--diag-format text|json] [--analysis] [--dump-rpc-wait]"
+        Console.ewriteln "usage: clef compile <input.clef|input.clefx|project.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu|wasm] [--override] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--diag-format text|json] [--analysis] [--dump-rpc-wait]"
         2
     elif emergGate = -1 then
         Console.ewriteln "clef compile: REFUSED --unsafe-emergency-bootstrap-skip-proofs requires explicit human authorization via CLEF_HUMAN_AUTHORIZED_BOOTSTRAP=1 (preliminary Stage-1 ProofKernel recovery only)"
@@ -600,10 +879,10 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             noCache <- true
             Console.ewriteln "WARNING: [--unsafe-emergency-bootstrap-skip-proofs] HUMAN-AUTHORIZED PRELIMINARY BOOTSTRAP MODE — ProofKernel/contract discharge SKIPPED. Output binary is UNVERIFIED and strictly for testing ProofKernel fixes!"
         let tStart = if showTimings then nowMs () else 0
-        let wantParallel = jobs > 1 && (foldMask &&& 128) <> 0 && not emergencySkipProofs && shardCnt <= 1
+        let wantParallel = jobs > 1 && (foldMask &&& 128) <> 0 && not emergencySkipProofs && shardCnt <= 1 && not cliHasDefines
         let effShardCnt = if shardCnt > 1 then shardCnt elif wantParallel then jobs else 1
-        let shardHandles : int array = Array.zeroCreate (if wantParallel then jobs - 1 else 0)
-        let shardPaths : string array = Array.zeroCreate (if wantParallel then jobs - 1 else 0)
+        let shardHandles : int array = Array.zeroCreate (if wantParallel && jobs > 0 then jobs - 1 else 0)
+        let shardPaths : string array = Array.zeroCreate (if wantParallel && jobs > 0 then jobs - 1 else 0)
         let mutable spawnedEarly = false
         let spawnWorkersNow () : unit =
             let selfExe = getSelfExePath ()
@@ -617,15 +896,17 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             bufEmitInt jcBuf jcPos jobs
             let jcStr = sliceStr jcBuf 0 jcPos.[0]
             let mutable ws = 1
-            while ws < jobs do
+            while ws > 0 && ws < jobs && ws - 1 < shardPaths.Length && ws - 1 < shardHandles.Length do
                 let siBuf : int array = Array.zeroCreate 32
                 let siPos : int array = Array.zeroCreate 1
                 bufEmitInt siBuf siPos ws
                 let siStr = sliceStr siBuf 0 siPos.[0]
                 let sp = String.concat2 (String.concat2 pfx "_") (String.concat2 siStr ".shard")
                 shardPaths.[ws - 1] <- sp
-                let argcW = if auditProofs then 13 else 12
-                let wArgs : string array = Array.zeroCreate argcW
+                let extraExpW = (if exportBarePath.Length > 0 then 2 else 0) + (if exportModName.Length > 0 then 2 else 0)
+                let extraTarget = (if cliHasTarget then 2 else 0) + (if cliOverride then 1 else 0)
+                let argcW = (if auditProofs then 13 else 12) + extraExpW + extraTarget
+                let wArgs : string array = Array.zeroCreate (max 0 argcW)
                 wArgs.[0] <- selfExe
                 wArgs.[1] <- "compile"
                 wArgs.[2] <- inPath
@@ -638,11 +919,27 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 wArgs.[9] <- siStr
                 wArgs.[10] <- jcStr
                 wArgs.[11] <- sp
+                let mutable wi = 12
+                if cliHasTarget then
+                    wArgs.[wi] <- "--target"
+                    wArgs.[wi + 1] <- targetDisplayName target
+                    wi <- wi + 2
+                if cliOverride then
+                    wArgs.[wi] <- "--override"
+                    wi <- wi + 1
                 if auditProofs then
-                    wArgs.[12] <- "--audit-proofs"
+                    wArgs.[wi] <- "--audit-proofs"
+                    wi <- wi + 1
+                if exportBarePath.Length > 0 then
+                    wArgs.[wi] <- "--export-bare"
+                    wArgs.[wi + 1] <- exportBarePath
+                    wi <- wi + 2
+                if exportModName.Length > 0 then
+                    wArgs.[wi] <- "--export-module"
+                    wArgs.[wi + 1] <- exportModName
                 shardHandles.[ws - 1] <- if selfExe.Length > 0 then spawnExecAsync selfExe wArgs else -1
                 ws <- ws + 1
-        let bypassTier1 = noCache || auditProofs || foldMask <> 255 || dossierPath.Length > 0 || shardCnt > 1 || showRpcWait
+        let bypassTier1 = (jsonDiag && showAnalysis) || noCache || auditProofs || foldMask <> 255 || dossierPath.Length > 0 || shardCnt > 1 || linkMode <> 0 || exportBarePath.Length > 0 || effWarnAsErr || cliHasDefines || showRpcWait
         if wantParallel && bypassTier1 then
             spawnWorkersNow ()
             spawnedEarly <- true
@@ -650,6 +947,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         let filePaths : string array = Array.zeroCreate 2048
         let fileSpans = fileSpanSoaCreate 2048
         let src = loadSingleOrFidprojWithMap inPath filePaths fileSpans st
+        if target = CompileTarget.Wasm then st.[(stSlotIdx StateSlot.WordSize)] <- wasmWidth ()
         let tLoad = if showTimings then nowMs () else 0
         if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
             if spawnedEarly then
@@ -670,22 +968,22 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         else
             let fileCnt = st.[(stSlotIdx StateSlot.FileCnt)]
             let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
-            let linkLibs : string array = Array.zeroCreate 64
-            let linkArchs : string array = Array.zeroCreate 64
-            let linkCounts : int array = Array.zeroCreate 2
-            let fidprojCpu : string array = Array.zeroCreate 1
-            hostReadFidprojLinkAndCpu inPath linkLibs linkArchs linkCounts fidprojCpu
             let linkLibCnt = if linkCounts.[0] >= 0 && linkCounts.[0] <= linkLibs.Length then linkCounts.[0] else 0
             let linkArchCnt = if linkCounts.[1] >= 0 && linkCounts.[1] <= linkArchs.Length then linkCounts.[1] else 0
             let effCpu =
-                if cliCpu.Length > 0 then cliCpu
+                if target = CompileTarget.Wasm then ""
+                elif cliCpu.Length > 0 then cliCpu
                 elif fidprojCpu.[0].Length > 0 then fidprojCpu.[0]
                 else "x86-64-v3"
             let effEmitIr = emitIr || (not checkOnly && (outPath.Length = 0 || strEndsWith outPath ".mlir"))
             let tKey = targetKeyCode target useSmt effEmitIr
             let useSmtFlag = if useSmt then 1 else 0
-            let cacheDir = resolveCacheDir inPath cacheDirOverride
-            let projKey = computeProjectCacheKey inPath (cacheDirOverride.Length = 0)
+            // Tier 2 proof files lack a target header. Scope both project and
+            // dependency lookups to the same wasm-specific cache directory.
+            let cacheRoot = resolveCacheDir inPath cacheDirOverride
+            let cacheDir = if target = CompileTarget.Wasm then joinNormPath cacheRoot "wasm" else cacheRoot
+            let proofDir = if target = CompileTarget.Wasm then cacheDir else cacheDirOverride
+            let projKey = computeProjectCacheKey inPath (proofDir.Length = 0)
             let cacheBase = joinNormPath cacheDir projKey
             let compilerHash = if noCache then 0 else computeCompilerSelfHash ()
             let mutable linkCpuSalt = 0
@@ -720,11 +1018,56 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         let safeALen = if aLen < 0 then 0 elif aLen <= aBytes.Length then aLen else aBytes.Length
                         linkCpuSalt <- ((linkCpuSalt ^^^ safeALen) ^^^ phg4Fnv1a64 aBytes 0 safeALen) * 1099511628211
                     aiH <- aiH + 1
+                linkCpuSalt <- (linkCpuSalt ^^^ linkMode ^^^ 1280134980) * 1099511628211
+                linkCpuSalt <- (linkCpuSalt ^^^ (if effWarnAsErr then 7717 else 3313)) * 1099511628211
+                let dsLim = if effDefCnt <= 0 then 0 elif effDefCnt <= effDefs.Length then effDefCnt else effDefs.Length
+                let mutable dsH = 0
+                while dsH < dsLim do
+                    invariant (0 <= dsH && dsH <= dsLim)
+                    decreases (dsLim - dsH)
+                    let db0 = String.toBytes effDefs.[dsH]
+                    linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 db0 0 db0.Length) * 1099511628211
+                    dsH <- dsH + 1
+                linkCpuSalt <- (linkCpuSalt ^^^ 919393) * 1099511628211
+                let ksLim = if effKnownCnt <= 0 then 0 elif effKnownCnt <= effKnown.Length then effKnownCnt else effKnown.Length
+                let mutable ksH = 0
+                while ksH < ksLim do
+                    invariant (0 <= ksH && ksH <= ksLim)
+                    decreases (ksLim - ksH)
+                    let kb0 = String.toBytes effKnown.[ksH]
+                    linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 kb0 0 kb0.Length) * 1099511628211
+                    ksH <- ksH + 1
+                if soname.Length > 0 then
+                    let sb = String.toBytes soname
+                    linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 sb 0 sb.Length) * 1099511628211
+                if versionScript.Length > 0 then
+                    let vb = String.toBytes versionScript
+                    linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 vb 0 vb.Length) * 1099511628211
+                if defFile.Length > 0 then
+                    let db = String.toBytes defFile
+                    linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 db 0 db.Length) * 1099511628211
+                if exportBarePath.Length > 0 then
+                    let eb = String.toBytes exportBarePath
+                    linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 eb 0 eb.Length) * 1099511628211
+                    let em = String.toBytes exportModName
+                    linkCpuSalt <- (linkCpuSalt ^^^ phg4Fnv1a64 em 0 em.Length) * 1099511628211
+                    aSt.[(stSlotIdx StateSlot.ErrCnt)] <- 0
+                    aSt.[(stSlotIdx StateSlot.SrcLen)] <- 0
+                    let eBytes = readFileBytes exportBarePath aSt
+                    if aSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
+                        linkArchMissing <- true
+                    else
+                        let eLen = aSt.[(stSlotIdx StateSlot.SrcLen)]
+                        let safeELen = if eLen < 0 then 0 elif eLen <= eBytes.Length then eLen else eBytes.Length
+                        linkCpuSalt <- ((linkCpuSalt ^^^ safeELen) ^^^ phg4Fnv1a64 eBytes 0 safeELen) * 1099511628211
             let rawSourceHash = if noCache then 0 else computeSourceBundleHash src srcLen filePaths fileSpans fileCnt st.[(stSlotIdx StateSlot.WordSize)] tKey
             let sourceHash = if noCache then 0 else (rawSourceHash ^^^ linkCpuSalt) * 1099511628211
+            let input =
+                if bypassTier1 || linkArchMissing || linkArchCnt > 0 || emergencySkipProofs then Array.zeroCreate 0
+                else cacheInput src srcLen filePaths fileSpans fileCnt st.[stSlotIdx StateSlot.WordSize] effCpu effDefs effDefCnt effKnown effKnownCnt linkLibs linkLibCnt
             let tier1Rc =
-                if not bypassTier1 && not linkArchMissing then
-                    tryServeTier1Cache cacheBase compilerHash sourceHash tKey checkOnly effEmitIr jsonDiag showAnalysis outPath src st filePaths fileSpans fileCnt
+                if input.Length >= CLEF_CAC_BYTES then
+                    tryServeTier1Cache input cacheBase compilerHash sourceHash tKey checkOnly effEmitIr jsonDiag showAnalysis outPath src st filePaths fileSpans fileCnt
                 else -1
             if tier1Rc = 0 then 0
             else
@@ -747,7 +1090,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                           CorePreludeLimit = corePreludeSliceLimit filePaths fileSpans
                           CacheDir = cacheDir
                           CacheBase = cacheBase
-                          CacheDirOverride = cacheDirOverride
+                          CacheDirOverride = proofDir
                           CompilerHash = compilerHash
                           UseSmtFlag = useSmtFlag
                           CapMode = 0
@@ -767,13 +1110,21 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                           AuditProofs = auditProofs
                           FoldMask = foldMask
                           ShowTimings = showTimings
+                          TraceSaturation = jsonDiag && showAnalysis
                           ComputeStats = (shardCnt <= 1 || shardIdx = 0)
                           ShardIdx = shardIdx
                           ShardCnt = effShardCnt
                           ShardOutPath = shardOutPath
                           ShardHandles = shardHandles
                           ShardPaths = shardPaths
-                          TrustedRt = rtTrust }
+                          TrustedRt = rtTrust
+                          ExportBarePath = exportBarePath
+                          ExportModName = exportModName
+                          FilePaths = filePaths
+                          Defines = effDefs
+                          DefCnt = effDefCnt
+                          KnownDefines = effKnown
+                          KnownCnt = effKnownCnt }
                 if shardCnt > 1 && shardIdx > 0 then
                     ccPoolStoreRelease ccPool
                     0
@@ -807,10 +1158,13 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 let eLex = timings.ELex
                 let eParse = timings.EParse
                 let eCheck = timings.ECheck
+                if not checkOnly && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
+                    ccRejectExtentConflicts tok ast sym st phgHdr phgObs
+                    ccRejectFailedBounds tok ast sym st ccPool
                 if target = CompileTarget.Mcu && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-                    let badMcuN = checkMcuNoHeap ast ex sym st phgNodes
+                    let badMcuN = checkMcuNoHeap phgHdr
                     if badMcuN >= 0 then
-                        Console.ewriteln "error[CCS8030] [TargetRegionUnavailable]: dynamic heap allocation is unavailable on freestanding no-heap target 'mcu'; use a stack-promoted fixed-size buffer or an explicit Arena."
+                        Console.ewriteln "error[CLEF7027] [RegionEscapesLifetime]: dynamic heap allocation is unavailable on freestanding no-heap target 'mcu' (CCS8030); use a stack-promoted fixed-size buffer or an explicit Arena."
                         st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 if dossierPath.Length > 0 then
                     writeCompileDossier dossierPath inPath src tok ast ex sym st phgHdr phgObs phgCts ccPool stats fnCacheHdr.[6]
@@ -820,7 +1174,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     if jsonDiag then
                         let jBuf : int array = Array.zeroCreate 65536
                         let jLen = diagRenderJson false src sym st filePaths fileSpans fileCnt diags dCnt st.[(stSlotIdx StateSlot.ErrCnt)] stats jBuf
-                        writeStdoutBytes jBuf jLen
+                        writeSaturationJson jBuf jLen sym.Journal phgHdr
                     else
                         diagRenderCli src sym st filePaths fileSpans fileCnt diags dCnt stats showAnalysis useColor
                         Console.ewriteln
@@ -839,9 +1193,11 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     let dCnt =
                         if st.[(stSlotIdx StateSlot.DiagCnt)] > 0 then diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
                         else 0
-                    if not noCache && dCnt = 0 then
-                        saveCompileCache cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats "" false
-                    elif not emergencySkipProofs && dossierPath.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] = 0 && stats.[6] = 0 && stats.[7] = 0 then
+                    let warnCnt = if dCnt > 0 then diagCountWarnings diags dCnt else 0
+                    let warnFail = effWarnAsErr && warnCnt > 0
+                    if not warnFail && not noCache && not emergencySkipProofs && linkMode = 0 && exportBarePath.Length = 0 && dCnt = 0 then
+                        saveCompileCache input cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats "" false
+                    elif not warnFail && not emergencySkipProofs && dossierPath.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] = 0 && stats.[6] = 0 && stats.[7] = 0 then
                         // Freshly-verified `--emit-dossier` (e.g. `clef pack`) emits a zero-axiom `.fnproof` certificate for downstream consumers!
                         let freshCompH = computeCompilerSelfHash ()
                         ensureDirRecursive cacheDir
@@ -868,24 +1224,42 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         Console.ewriteln (bufToString tb tp.[0])
                     if jsonDiag then
                         let jBuf : int array = Array.zeroCreate 65536
-                        let jLen = diagRenderJson true src sym st filePaths fileSpans fileCnt diags dCnt 0 stats jBuf
-                        writeStdoutBytes jBuf jLen
+                        let jLen = diagRenderJson (not warnFail) src sym st filePaths fileSpans fileCnt diags dCnt 0 stats jBuf
+                        writeSaturationJson jBuf jLen sym.Journal phgHdr
                     else
                         if dCnt > 0 then
                             diagRenderCli src sym st filePaths fileSpans fileCnt diags dCnt stats false useColor
-                        Console.writeln "check: OK"
-                        if showAnalysis then
-                            let abuf : int array = Array.zeroCreate 512
-                            let apos : int array = Array.zeroCreate 1
-                            diagFormatAnalysisSummary stats abuf apos
-                            Console.writeln (bufToString abuf apos.[0])
-                    0
+                        if warnFail then
+                            Console.ewriteln (String.concat2 "clef compile: failed under --warnaserror (" (String.concat2 (Format.int warnCnt) " warning(s))"))
+                        else
+                            Console.writeln "check: OK"
+                            if showAnalysis then
+                                let abuf : int array = Array.zeroCreate 512
+                                let apos : int array = Array.zeroCreate 1
+                                diagFormatAnalysisSummary stats abuf apos
+                                Console.writeln (bufToString abuf apos.[0])
+                    if warnFail then 1 else 0
                 else
-                    if st.[(stSlotIdx StateSlot.DiagCnt)] > 0 && not jsonDiag then
+                    let mutable warnFailBuild = false
+                    if st.[(stSlotIdx StateSlot.DiagCnt)] > 0 then
                         let diags = diagTableSoaCreate 256
                         let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
-                        if dCnt > 0 then
+                        let warnCnt = if dCnt > 0 then diagCountWarnings diags dCnt else 0
+                        if effWarnAsErr && warnCnt > 0 then
+                            warnFailBuild <- true
+                            if jsonDiag then
+                                let jBuf : int array = Array.zeroCreate 65536
+                                let jLen = diagRenderJson false src sym st filePaths fileSpans fileCnt diags dCnt 0 stats jBuf
+                                writeStdoutBytes jBuf jLen
+                            else
+                                diagRenderCli src sym st filePaths fileSpans fileCnt diags dCnt stats false useColor
+                                Console.ewriteln (String.concat2 "clef compile: failed under --warnaserror (" (String.concat2 (Format.int warnCnt) " warning(s))"))
+                        elif dCnt > 0 && not jsonDiag then
                             diagRenderCli src sym st filePaths fileSpans fileCnt diags dCnt stats false useColor
+                    if warnFailBuild then
+                        ccPoolStoreRelease ccPool
+                        1
+                    else
                     if showAnalysis && not jsonDiag then
                         let abuf : int array = Array.zeroCreate 512
                         let apos : int array = Array.zeroCreate 1
@@ -895,7 +1269,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         if target = CompileTarget.Jsir then (if srcLen * 32 > 2097152 then srcLen * 32 else 2097152)
                         elif srcLen * 12 > 1048576 then srcLen * 12
                         else 1048576
-                    let out : int array = Array.zeroCreate outCap
+                    let out : int array = Array.zeroCreate (max 0 outCap)
                     let rc =
                         match target with
                         | CompileTarget.Jsir ->
@@ -933,10 +1307,11 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                             else
                                 writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                 0
-                        | CompileTarget.Mcu ->
+                        | CompileTarget.Invalid -> 2
+                        | CompileTarget.Mcu | CompileTarget.Wasm ->
                             emitFile src tok ast ex stk sym strBuf st phgNodes out
                             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
-                                Console.ewriteln "error[CCS8030] [TargetUnsupported]: Alex lowering encountered an unsupported expression or call kind for --target mcu"
+                                Console.ewriteln (String.concat2 "error[CCS8030] [TargetUnsupported]: Alex lowering encountered an unsupported expression or call kind for --target " (targetDisplayName target))
                                 1
                             elif emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                                 if outPath.Length > 0 then
@@ -945,8 +1320,15 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                     writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                     0
                             else
-                                lowerToArmMcuObj out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_mcu")
-                        | _ ->
+                                let len = st.[(stSlotIdx StateSlot.OutLen)]
+                                if len < 0 || len > out.Length then
+                                    Console.ewriteln "clef compile: invalid Alex output length"
+                                    1
+                                elif target = CompileTarget.Wasm then
+                                    lowerToWasm out len outPath (getTempPrefix "clef_wasm") src sym st
+                                else
+                                    lowerToArmMcuObj out len outPath (getTempPrefix "clef_mcu")
+                        | CompileTarget.Cpu ->
                             if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                                 emitFile src tok ast ex stk sym strBuf st phgNodes out
                                 if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
@@ -963,17 +1345,31 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                     Console.ewriteln "error[CCS8030] [TargetUnsupported]: Alex lowering encountered an unsupported expression or call kind"
                                     1
                                 else
-                                    lowerAndLinkHostCpu out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_build") effCpu linkLibs linkLibCnt linkArchs linkArchCnt
+                                    let linkCfg1 : HostLinkConfig =
+                                        { TargetCpu = effCpu
+                                          Libs = linkLibs
+                                          LibCnt = linkLibCnt
+                                          Archs = linkArchs
+                                          ArchCnt = linkArchCnt
+                                          LinkMode = linkMode
+                                          Soname = soname
+                                          VersionScript = versionScript
+                                          DefFile = defFile }
+                                    lowerAndLinkHostCpuWithConfig out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_build") linkCfg1
                             else
                                 let linkCfg : HostLinkConfig =
                                     { TargetCpu = effCpu
                                       Libs = linkLibs
                                       LibCnt = linkLibCnt
                                       Archs = linkArchs
-                                      ArchCnt = linkArchCnt }
+                                      ArchCnt = linkArchCnt
+                                      LinkMode = linkMode
+                                      Soname = soname
+                                      VersionScript = versionScript
+                                      DefFile = defFile }
                                 compileAndLinkMultiFileCgus fileCnt fileSpans src tok ast ex stk sym strBuf st phgNodes out noCache cacheDir compilerHash tKey outPath linkCfg showTimings tStart tLoad tPreLex tLex tParse tCheck tPhg tCacheLoad tContracts tNtu
-                    if rc = 0 && not noCache && st.[(stSlotIdx StateSlot.DiagCnt)] = 0 then
-                        saveCompileCache cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats outPath (outPath.Length > 0)
+                    if rc = 0 && not noCache && not emergencySkipProofs && linkMode = 0 && exportBarePath.Length = 0 && st.[(stSlotIdx StateSlot.DiagCnt)] = 0 then
+                        saveCompileCache input cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats outPath (outPath.Length > 0)
                     ccPoolStoreRelease ccPool
                     rc
 
@@ -1023,6 +1419,7 @@ let cmdDoctor () : int =
         0
 
 let cmdInstallShims (argv: string array) (startIdx: int) : int =
+    require (startIdx >= 0)
     if startIdx >= argv.Length then
         Console.ewriteln "usage: clef install-shims <dir>"
         2
@@ -1040,69 +1437,70 @@ let cmdInstallShims (argv: string array) (startIdx: int) : int =
             Console.writeln (String.concat2 "installed shim: " (String.concat2 linkPath (String.concat2 " -> " selfPath)))
             0
 
-let buildSingleProject (projPath: string) (targetName: string) (mcpu: string) (noCache: bool) (cacheDir: string) (outPathOut: string array) : int =
+let buildSingleProject (projPath: string) (requested: string) (overrideTarget: bool) (mcpu: string) (noCache: bool) (cacheDir: string) (outPathOut: string array) : int =
     require (outPathOut.Length >= 1)
     let meta : string array = Array.zeroCreate 3
     let _ = hostReadPackageMeta projPath meta
     let pkgName = meta.[0]
     let outKind = meta.[2]
+    let declared = projectTargetName projPath
+    let targetName = if requested.Length > 0 then requested elif declared.Length > 0 then declared else "cpu"
     let projDir = hostDirOfFile projPath
     let buildDir = if projDir = "." then "build" else joinNormPath projDir "build"
-    if outKind = "library" && targetName = "cpu" then
-        outPathOut.[0] <- ""
-        let extra = (if noCache then 1 else 0) + (if cacheDir.Length > 0 then 2 else 0)
-        let cArgs : string array = Array.zeroCreate (2 + extra)
-        let mutable k = 0
-        cArgs.[k] <- projPath; k <- k + 1
+    let library = outKind = "library" && targetName = "cpu"
+    let ext =
+        if targetName = "jsir" then ".mjs"
+        elif targetName = "gpu" || targetName = "fpga" || targetName = "npu" then ".mlir"
+        elif targetName = "mcu" then ".o"
+        elif targetName = "wasm" then ".wasm"
+        elif isWindowsHost () then ".exe"
+        else ""
+    let outFile = if library then "" else joinNormPath buildDir (String.concat2 pkgName ext)
+    outPathOut.[0] <- outFile
+    let extra = (if mcpu.Length > 0 then 2 else 0) + (if noCache then 1 else 0) + (if cacheDir.Length > 0 then 2 else 0)
+    let opts = (if requested.Length > 0 then 2 else 0) + (if overrideTarget then 1 else 0)
+    let cArgs : string array = Array.zeroCreate (max 0 ((if library then 2 else 3) + extra + opts))
+    let mutable k = 0
+    cArgs.[k] <- projPath; k <- k + 1
+    if library then
         cArgs.[k] <- "--check-only"; k <- k + 1
-        if noCache then cArgs.[k] <- "--no-cache"; k <- k + 1
-        if cacheDir.Length > 0 then
-            cArgs.[k] <- "--cache-dir"; k <- k + 1
-            cArgs.[k] <- cacheDir; k <- k + 1
-        let rc = cmdCompile cArgs 0
-        if rc = 0 then
-            Console.writeln (String.concat2 "built library: " pkgName)
-        rc
     else
         ensureDirRecursive buildDir
-        let ext =
-            if targetName = "jsir" then ".mjs"
-            elif targetName = "gpu" || targetName = "fpga" || targetName = "npu" then ".mlir"
-            elif targetName = "mcu" then ".o"
-            elif isWindowsHost () then ".exe"
-            else ""
-        let outFile = joinNormPath buildDir (String.concat2 pkgName ext)
-        outPathOut.[0] <- outFile
-        let extra = (if mcpu.Length > 0 then 2 else 0) + (if noCache then 1 else 0) + (if cacheDir.Length > 0 then 2 else 0)
-        let cArgs : string array = Array.zeroCreate (5 + extra)
-        let mutable k = 0
-        cArgs.[k] <- projPath; k <- k + 1
         cArgs.[k] <- "-o"; k <- k + 1
         cArgs.[k] <- outFile; k <- k + 1
+    if requested.Length > 0 then
         cArgs.[k] <- "--target"; k <- k + 1
-        cArgs.[k] <- targetName; k <- k + 1
-        if mcpu.Length > 0 then
-            cArgs.[k] <- "--mcpu"; k <- k + 1
-            cArgs.[k] <- mcpu; k <- k + 1
-        if noCache then cArgs.[k] <- "--no-cache"; k <- k + 1
-        if cacheDir.Length > 0 then
-            cArgs.[k] <- "--cache-dir"; k <- k + 1
-            cArgs.[k] <- cacheDir; k <- k + 1
-        let rc = cmdCompile cArgs 0
-        if rc = 0 then
-            Console.writeln (String.concat2 "built: " outFile)
-        rc
+        cArgs.[k] <- requested; k <- k + 1
+    if overrideTarget then cArgs.[k] <- "--override"; k <- k + 1
+    if mcpu.Length > 0 then
+        cArgs.[k] <- "--mcpu"; k <- k + 1
+        cArgs.[k] <- mcpu; k <- k + 1
+    if noCache then cArgs.[k] <- "--no-cache"; k <- k + 1
+    if cacheDir.Length > 0 then
+        cArgs.[k] <- "--cache-dir"; k <- k + 1
+        cArgs.[k] <- cacheDir; k <- k + 1
+    let rc = cmdCompile cArgs 0
+    if rc = 0 then
+        if library then Console.writeln (String.concat2 "built library: " pkgName)
+        else Console.writeln (String.concat2 "built: " outFile)
+    rc
 
-let checkSingleProject (projPath: string) (showAnalysis: bool) (noCache: bool) (cacheDir: string) (diagFmt: string) : int =
+let checkSingleProject (projPath: string) (requested: string) (overrideTarget: bool) (showAnalysis: bool) (noCache: bool) (cacheDir: string) (diagFmt: string) : int =
     let extra =
+        (if requested.Length > 0 then 2 else 0) +
+        (if overrideTarget then 1 else 0) +
         (if showAnalysis then 1 else 0) +
         (if noCache then 1 else 0) +
         (if cacheDir.Length > 0 then 2 else 0) +
         (if diagFmt.Length > 0 then 2 else 0)
-    let cArgs : string array = Array.zeroCreate (2 + extra)
+    let cArgs : string array = Array.zeroCreate (max 0 (2 + extra))
     let mutable k = 0
     cArgs.[k] <- projPath; k <- k + 1
     cArgs.[k] <- "--check-only"; k <- k + 1
+    if requested.Length > 0 then
+        cArgs.[k] <- "--target"; k <- k + 1
+        cArgs.[k] <- requested; k <- k + 1
+    if overrideTarget then cArgs.[k] <- "--override"; k <- k + 1
     if showAnalysis then cArgs.[k] <- "--analysis"; k <- k + 1
     if noCache then cArgs.[k] <- "--no-cache"; k <- k + 1
     if cacheDir.Length > 0 then
@@ -1114,8 +1512,10 @@ let checkSingleProject (projPath: string) (showAnalysis: bool) (noCache: bool) (
     cmdCompile cArgs 0
 
 let cmdBuild (argv: string array) (startIdx: int) : int =
+    require (startIdx >= 0)
     let mutable rawPath = ""
-    let mutable targetName = "cpu"
+    let mutable targetName = ""
+    let mutable overrideTarget = false
     let mutable mcpu = ""
     let mutable badArg = false
     let mutable noCache = false
@@ -1123,10 +1523,24 @@ let cmdBuild (argv: string array) (startIdx: int) : int =
     let mutable lockedMode = false
     let mutable i = startIdx
     while i < argv.Length do
+        invariant (i >= 0)
         let a = argv.[i]
-        if a = "--target" && i + 1 < argv.Length then
-            targetName <- argv.[i + 1]
-            i <- i + 2
+        if a = "--target" || strStartsWith a "--target=" then
+            targetName <- cliTargetValue argv i
+            if parseTargetName targetName = CompileTarget.Invalid then
+                Console.ewriteln (String.concat2 "clef: unknown target: " targetName)
+                badArg <- true
+                i <- argv.Length
+            else
+                if a = "--target" && i + 1 < argv.Length then i <- i + 2
+                else i <- i + 1
+        elif a = "--override" then
+            overrideTarget <- true
+            i <- i + 1
+        elif a = "--shared" || a = "--static" || a = "--soname" || a = "--version-script" || a = "--def-file" || a = "--export-bare" || a = "--export-module" then
+            Console.ewriteln (String.concat2 "clef: native link option requires clef compile: " a)
+            badArg <- true
+            i <- argv.Length
         elif a = "--mcpu" then
             if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
                 mcpu <- argv.[i + 1]
@@ -1160,9 +1574,6 @@ let cmdBuild (argv: string array) (startIdx: int) : int =
         else
             i <- i + 1
     if badArg then 2
-    elif parseTargetName targetName = CompileTarget.Invalid then
-        Console.ewriteln (String.concat2 "clef build: unknown target: " targetName)
-        2
     else
         let target = wsResolveCliTarget rawPath
         if target.Length = 0 then
@@ -1187,7 +1598,7 @@ let cmdBuild (argv: string array) (startIdx: int) : int =
                 let mutable failCnt = 0
                 let mutable mi = 0
                 while mi < mCounts.[0] do
-                    let rc = buildSingleProject members.[mi] targetName mcpu noCache effCache outHolder
+                    let rc = buildSingleProject members.[mi] targetName overrideTarget mcpu noCache effCache outHolder
                     if rc = 0 then okCnt <- okCnt + 1
                     else failCnt <- failCnt + 1
                     mi <- mi + 1
@@ -1195,10 +1606,14 @@ let cmdBuild (argv: string array) (startIdx: int) : int =
                 if failCnt = 0 then 0 else 1
         else
             let outHolder : string array = Array.zeroCreate 1
-            buildSingleProject target targetName mcpu noCache cacheDirOverride outHolder
+            buildSingleProject target targetName overrideTarget mcpu noCache cacheDirOverride outHolder
 
 let cmdCheck (argv: string array) (startIdx: int) : int =
+    require (startIdx >= 0)
     let mutable rawPath = ""
+    let mutable targetName = ""
+    let mutable overrideTarget = false
+    let mutable badArg = false
     let mutable showAnalysis = false
     let mutable noCache = false
     let mutable cacheDirOverride = ""
@@ -1206,8 +1621,25 @@ let cmdCheck (argv: string array) (startIdx: int) : int =
     let mutable diagFmt = ""
     let mutable i = startIdx
     while i < argv.Length do
+        invariant (i >= 0)
         let a = argv.[i]
-        if a = "--analysis" then
+        if a = "--target" || strStartsWith a "--target=" then
+            targetName <- cliTargetValue argv i
+            if parseTargetName targetName = CompileTarget.Invalid then
+                Console.ewriteln (String.concat2 "clef: unknown target: " targetName)
+                badArg <- true
+                i <- argv.Length
+            else
+                if a = "--target" && i + 1 < argv.Length then i <- i + 2
+                else i <- i + 1
+        elif a = "--override" then
+            overrideTarget <- true
+            i <- i + 1
+        elif a = "--mcpu" || strStartsWith a "--mcpu=" || a = "--shared" || a = "--static" || a = "--soname" || a = "--version-script" || a = "--def-file" || a = "--export-bare" || a = "--export-module" then
+            Console.ewriteln (String.concat2 "clef: native link option requires clef compile: " a)
+            badArg <- true
+            i <- argv.Length
+        elif a = "--analysis" then
             showAnalysis <- true
             i <- i + 1
         elif a = "--no-cache" then
@@ -1228,7 +1660,8 @@ let cmdCheck (argv: string array) (startIdx: int) : int =
         else
             i <- i + 1
     let target = wsResolveCliTarget rawPath
-    if target.Length = 0 then
+    if badArg then 2
+    elif target.Length = 0 then
         Console.ewriteln "clef check: no .fidproj or clef.workspace.toml found"
         1
     elif lockedMode && wsVerifyLock target (Array.zeroCreate 64) <> 0 then
@@ -1249,16 +1682,17 @@ let cmdCheck (argv: string array) (startIdx: int) : int =
             let mutable failCnt = 0
             let mutable mi = 0
             while mi < mCounts.[0] do
-                let rc = checkSingleProject members.[mi] showAnalysis noCache effCache diagFmt
+                let rc = checkSingleProject members.[mi] targetName overrideTarget showAnalysis noCache effCache diagFmt
                 if rc = 0 then okCnt <- okCnt + 1
                 else failCnt <- failCnt + 1
                 mi <- mi + 1
             Console.writeln (String.concat2 "workspace check: " (String.concat2 (Format.int okCnt) (String.concat2 "/" (String.concat2 (Format.int mCounts.[0]) " passed"))))
             if failCnt = 0 then 0 else 1
     else
-        checkSingleProject target showAnalysis noCache cacheDirOverride diagFmt
+        checkSingleProject target targetName overrideTarget showAnalysis noCache cacheDirOverride diagFmt
 
 let cmdRun (argv: string array) (startIdx: int) : int =
+    require (startIdx >= 0)
     let mutable rawPath = ""
     let mutable mcpu = ""
     let mutable badArg = false
@@ -1268,10 +1702,19 @@ let cmdRun (argv: string array) (startIdx: int) : int =
     let mutable passThroughIdx = argv.Length
     let mutable i = startIdx
     while i < argv.Length do
+        invariant (i >= 0)
         let a = argv.[i]
         if a = "--" then
             passThroughIdx <- i + 1
             i <- argv.Length
+        elif a = "--target" || strStartsWith a "--target=" then
+            if parseTargetName (cliTargetValue argv i) <> CompileTarget.Cpu then
+                Console.ewriteln "clef: local execution requires target cpu. Use clef build --target wasm for a browser module."
+                badArg <- true
+                i <- argv.Length
+            else
+                if a = "--target" && i + 1 < argv.Length then i <- i + 2
+                else i <- i + 1
         elif a = "--mcpu" then
             if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
                 mcpu <- argv.[i + 1]
@@ -1336,7 +1779,7 @@ let cmdRun (argv: string array) (startIdx: int) : int =
             1
         else
             let outHolder : string array = Array.zeroCreate 1
-            let brc = buildSingleProject projToRun "cpu" mcpu noCache effCache outHolder
+            let brc = buildSingleProject projToRun "cpu" false mcpu noCache effCache outHolder
             if brc <> 0 then brc
             elif outHolder.[0].Length = 0 then
                 Console.ewriteln "clef run: target package is a library (cannot execute)"
@@ -1344,12 +1787,10 @@ let cmdRun (argv: string array) (startIdx: int) : int =
             else
                 let extraCnt = if passThroughIdx < argv.Length then argv.Length - passThroughIdx else 0
                 let exeOs = hostToOsExecPath outHolder.[0]
-                let eArgs : string array = Array.zeroCreate (1 + extraCnt)
+                let argCount = max 1 (1 + extraCnt)
+                let eArgs : string array = Array.zeroCreate argCount
                 eArgs.[0] <- exeOs
-                let mutable k = 0
-                while k < extraCnt do
-                    eArgs.[1 + k] <- argv.[passThroughIdx + k]
-                    k <- k + 1
+                if extraCnt > 0 then Array.blit argv passThroughIdx eArgs 1 extraCnt
                 runExec exeOs eArgs "" "" false
 
 let docStripEntryPoint (src: int array) (srcLen: int) (dst: int array) (pos: int array) : unit =
@@ -1368,19 +1809,20 @@ let docStripEntryPoint (src: int array) (srcLen: int) (dst: int array) (pos: int
         j <- j + 1
 
 let docSnippetIsTopLevel (codeBuf: int array) (off: int) (len: int) : bool =
+    require (off >= 0 && len >= 0 && off <= codeBuf.Length - len)
     let lim = off + len
     let mutable p = off
     let mutable isTop = false
     while p < lim && not isTop do
         let ls = p
         let mutable le = p
-        while le < lim && codeBuf.[le] <> 10 do le <- le + 1
+        while le >= 0 && le < codeBuf.Length && le < lim && codeBuf.[le] <> 10 do le <- le + 1
         let lineLen = le - ls
         if lineLen >= 6 && bytesEqLit codeBuf ls 6 "prove " then
             // Top-level `prove name (...) =` vs inline `prove (...)`
             let mutable q = ls + 6
-            while q < le && (codeBuf.[q] = 32 || codeBuf.[q] = 9) do q <- q + 1
-            if q < le && codeBuf.[q] <> 40 then isTop <- true
+            while q >= 0 && q < codeBuf.Length && q < le && (codeBuf.[q] = 32 || codeBuf.[q] = 9) do q <- q + 1
+            if q >= 0 && q < codeBuf.Length && q < le && codeBuf.[q] <> 40 then isTop <- true
         elif lineLen >= 5 && bytesEqLit codeBuf ls 5 "type " then isTop <- true
         elif lineLen >= 7 && bytesEqLit codeBuf ls 7 "module " then isTop <- true
         elif lineLen >= 14 && bytesEqLit codeBuf ls 14 "[<EntryPoint>]" then isTop <- true
@@ -1388,11 +1830,12 @@ let docSnippetIsTopLevel (codeBuf: int array) (off: int) (len: int) : bool =
     isTop
 
 let docSnippetHasEntryPoint (codeBuf: int array) (off: int) (len: int) : bool =
+    require (off >= 0 && len >= 0 && off <= codeBuf.Length - len)
     let lim = off + len
     let mutable p = off
     let mutable hit = false
-    while p + 14 <= lim && not hit do
-        if codeBuf.[p] = 91 && codeBuf.[p + 1] = 60 && bytesEqLit codeBuf p 14 "[<EntryPoint>]" then
+    while p >= 0 && p <= lim - 14 && not hit do
+        if bytesEqLit codeBuf p 14 "[<EntryPoint>]" then
             hit <- true
         p <- p + 1
     hit
@@ -1402,9 +1845,14 @@ let cmdTestDoc (rawPath: string) : int =
     let target =
         if strEndsWith effInput ".clef" && hostFileExists effInput then effInput
         else wsResolveCliTarget effInput
-    if target.Length = 0 then
+    let declared = projectTargetName target
+    if invalidProjectTarget declared then 2
+    elif target.Length = 0 then
         Console.ewriteln "clef test --doc: no .clef or .fidproj target found"
         1
+    elif declared = "wasm" then
+        Console.ewriteln "clef test --doc: wasm requires a browser host"
+        2
     else
         let st : int array = Array.zeroCreate 64
         let filePaths : string array = Array.zeroCreate 2048
@@ -1439,105 +1887,108 @@ let cmdTestDoc (rawPath: string) : int =
                     let cLen = dtRows.CodeLen.[di].Pos
                     let expOff = dtRows.ExpOff.[di].Pos
                     let expLen = dtRows.ExpLen.[di].Pos
-                    let harness : int array = Array.zeroCreate (srcLen + cLen + 4096)
-                    let hpos : int array = Array.zeroCreate 1
-                    docStripEntryPoint src srcLen harness hpos
-                    bufEmitStr harness hpos "\n\n"
-                    if docSnippetHasEntryPoint codeBuf cOff cLen then
-                        let mutable k = 0
-                        while k < cLen do
-                            bufEmitOctet harness hpos codeBuf.[cOff + k]
-                            k <- k + 1
-                    elif docSnippetIsTopLevel codeBuf cOff cLen then
-                        let mutable k = 0
-                        while k < cLen do
-                            bufEmitOctet harness hpos codeBuf.[cOff + k]
-                            k <- k + 1
-                        bufEmitStr harness hpos "\n[<EntryPoint>]\nlet main (_argv: string array) : int = 0\n"
+                    if cOff < 0 || cLen < 0 || cOff > codeBuf.Length - cLen || expOff < 0 && expLen > 0 || expLen > 0 && expOff > codeBuf.Length - expLen then
+                        Console.ewriteln (String.concat2 "[FAIL] invalid doctest span #" (Format.int di))
+                        failed <- failed + 1
                     else
-                        bufEmitStr harness hpos "[<EntryPoint>]\nlet main (_argv: string array) : int =\n"
-                        let lim = cOff + cLen
-                        let mutable p = cOff
-                        while p < lim do
-                            let ls = p
-                            let mutable le = p
-                            while le < lim && codeBuf.[le] <> 10 do le <- le + 1
-                            if le > ls then
-                                bufEmitStr harness hpos "    "
-                                let mutable k = ls
-                                while k < le do
-                                    bufEmitOctet harness hpos codeBuf.[k]
-                                    k <- k + 1
-                            bufEmitOctet harness hpos 10
-                            p <- if le < lim then le + 1 else lim
-                        bufEmitStr harness hpos "    0\n"
-                    let idStr = Format.int di
-                    let tmpClef = String.concat2 tmpPre (String.concat2 "_" (String.concat2 idStr ".clef"))
-                    let tmpOut = String.concat2 tmpPre (String.concat2 "_" (String.concat2 idStr ".out"))
-                    let tmpExe = String.concat2 tmpPre (String.concat2 "_" (String.concat2 idStr (if isWindowsHost () then ".exe" else ".bin")))
-                    let _ = writeFileBytes tmpClef harness hpos.[0]
-                    let mutable ok = false
-                    if mode = (int DocTestMode.Run) then
-                        let cArgs : string array = Array.zeroCreate 6
-                        cArgs.[0] <- selfExe; cArgs.[1] <- "compile"; cArgs.[2] <- tmpClef; cArgs.[3] <- "-o"; cArgs.[4] <- tmpExe; cArgs.[5] <- "--no-cache"
-                        let crc = runExec selfExe cArgs "" tmpOut true
-                        if crc = 0 then
-                            let rArgs : string array = Array.zeroCreate 1
-                            rArgs.[0] <- tmpExe
-                            let rrc = runExec tmpExe rArgs "" tmpOut true
-                            ok <- (rrc = 0)
-                    elif mode = (int DocTestMode.Check) then
-                        let cArgs : string array = Array.zeroCreate 5
-                        cArgs.[0] <- selfExe; cArgs.[1] <- "compile"; cArgs.[2] <- tmpClef; cArgs.[3] <- "--check-only"; cArgs.[4] <- "--no-cache"
-                        let crc = runExec selfExe cArgs "" tmpOut true
-                        ok <- (crc = 0)
-                    elif mode = (int DocTestMode.Prove) then
-                        let cArgs : string array = Array.zeroCreate 7
-                        cArgs.[0] <- selfExe; cArgs.[1] <- "compile"; cArgs.[2] <- tmpClef; cArgs.[3] <- "--check-only"; cArgs.[4] <- "--diag-format"; cArgs.[5] <- "json"; cArgs.[6] <- "--no-cache"
-                        let crc = runExec selfExe cArgs "" tmpOut true
-                        if crc = 0 then
-                            let ost : int array = Array.zeroCreate 64
-                            let oBytes = readFileBytes tmpOut ost
-                            let oStr = bufToString oBytes ost.[(stSlotIdx StateSlot.SrcLen)]
-                            // Non-vacuous proof check: ok:true, violated:0, refuted:0, unsettled:0, and proved > 0
-                            ok <- strContains oStr "\"ok\":true" &&
-                                  strContains oStr "\"violated\":0" &&
-                                  strContains oStr "\"refuted\":0" &&
-                                  strContains oStr "\"unsettled\":0" &&
-                                  not (strContains oStr "\"proved\":0,")
-                    elif mode = (int DocTestMode.CompileFail) then
-                        let cArgs : string array = Array.zeroCreate 7
-                        cArgs.[0] <- selfExe; cArgs.[1] <- "compile"; cArgs.[2] <- tmpClef; cArgs.[3] <- "--check-only"; cArgs.[4] <- "--diag-format"; cArgs.[5] <- "json"; cArgs.[6] <- "--no-cache"
-                        let crc = runExec selfExe cArgs "" tmpOut true
-                        if crc <> 0 then
-                            if expLen <= 0 then
-                                ok <- true
-                            else
-                                let expCode = sliceStr codeBuf expOff expLen
+                        let harness : int array = Array.zeroCreate (max 0 (srcLen + cLen + 4096))
+                        let hpos : int array = Array.zeroCreate 1
+                        docStripEntryPoint src srcLen harness hpos
+                        bufEmitStr harness hpos "\n\n"
+                        let hasEntry = docSnippetHasEntryPoint codeBuf cOff cLen
+                        if hasEntry || docSnippetIsTopLevel codeBuf cOff cLen then
+                            let mutable k = cOff
+                            while k >= 0 && k < codeBuf.Length && k < cOff + cLen do
+                                bufEmitOctet harness hpos codeBuf.[k]
+                                k <- k + 1
+                            if not hasEntry then
+                                bufEmitStr harness hpos "\n[<EntryPoint>]\nlet main (_argv: string array) : int = 0\n"
+                        else
+                            bufEmitStr harness hpos "[<EntryPoint>]\nlet main (_argv: string array) : int =\n"
+                            let lim = cOff + cLen
+                            let mutable p = cOff
+                            while p < lim do
+                                let ls = p
+                                let mutable le = p
+                                while le >= 0 && le < codeBuf.Length && le < lim && codeBuf.[le] <> 10 do le <- le + 1
+                                if le > ls then
+                                    bufEmitStr harness hpos "    "
+                                    let mutable k = ls
+                                    while k >= 0 && k < codeBuf.Length && k < le do
+                                        bufEmitOctet harness hpos codeBuf.[k]
+                                        k <- k + 1
+                                bufEmitOctet harness hpos 10
+                                p <- if le < lim then le + 1 else lim
+                            bufEmitStr harness hpos "    0\n"
+                        let idStr = Format.int di
+                        let tmpClef = String.concat2 tmpPre (String.concat2 "_" (String.concat2 idStr ".clef"))
+                        let tmpOut = String.concat2 tmpPre (String.concat2 "_" (String.concat2 idStr ".out"))
+                        let tmpExe = String.concat2 tmpPre (String.concat2 "_" (String.concat2 idStr (if isWindowsHost () then ".exe" else ".bin")))
+                        let _ = writeFileBytes tmpClef harness hpos.[0]
+                        let mutable ok = false
+                        if mode = (int DocTestMode.Run) then
+                            let cArgs : string array = Array.zeroCreate 6
+                            cArgs.[0] <- selfExe; cArgs.[1] <- "compile"; cArgs.[2] <- tmpClef; cArgs.[3] <- "-o"; cArgs.[4] <- tmpExe; cArgs.[5] <- "--no-cache"
+                            let crc = runExec selfExe cArgs "" tmpOut true
+                            if crc = 0 then
+                                let rArgs : string array = Array.zeroCreate 1
+                                rArgs.[0] <- tmpExe
+                                let rrc = runExec tmpExe rArgs "" tmpOut true
+                                ok <- (rrc = 0)
+                        elif mode = (int DocTestMode.Check) then
+                            let cArgs : string array = Array.zeroCreate 5
+                            cArgs.[0] <- selfExe; cArgs.[1] <- "compile"; cArgs.[2] <- tmpClef; cArgs.[3] <- "--check-only"; cArgs.[4] <- "--no-cache"
+                            let crc = runExec selfExe cArgs "" tmpOut true
+                            ok <- (crc = 0)
+                        elif mode = (int DocTestMode.Prove) then
+                            let cArgs : string array = Array.zeroCreate 7
+                            cArgs.[0] <- selfExe; cArgs.[1] <- "compile"; cArgs.[2] <- tmpClef; cArgs.[3] <- "--check-only"; cArgs.[4] <- "--diag-format"; cArgs.[5] <- "json"; cArgs.[6] <- "--no-cache"
+                            let crc = runExec selfExe cArgs "" tmpOut true
+                            if crc = 0 then
                                 let ost : int array = Array.zeroCreate 64
                                 let oBytes = readFileBytes tmpOut ost
                                 let oStr = bufToString oBytes ost.[(stSlotIdx StateSlot.SrcLen)]
-                                ok <- strContains oStr expCode
-                    let _ = c_unlink tmpClef
-                    let _ = c_unlink tmpOut
-                    let _ = c_unlink tmpExe
-                    if ok then
-                        Console.writeln (String.concat2 "[PASS] doctest #" idStr)
-                        passed <- passed + 1
-                    else
-                        Console.ewriteln (String.concat2 "[FAIL] doctest #" idStr)
-                        failed <- failed + 1
+                                // Non-vacuous proof check: ok:true, violated:0, refuted:0, unsettled:0, and proved > 0
+                                ok <- strContains oStr "\"ok\":true" &&
+                                      strContains oStr "\"violated\":0" &&
+                                      strContains oStr "\"refuted\":0" &&
+                                      strContains oStr "\"unsettled\":0" &&
+                                      not (strContains oStr "\"proved\":0,")
+                        elif mode = (int DocTestMode.CompileFail) then
+                            let cArgs : string array = Array.zeroCreate 7
+                            cArgs.[0] <- selfExe; cArgs.[1] <- "compile"; cArgs.[2] <- tmpClef; cArgs.[3] <- "--check-only"; cArgs.[4] <- "--diag-format"; cArgs.[5] <- "json"; cArgs.[6] <- "--no-cache"
+                            let crc = runExec selfExe cArgs "" tmpOut true
+                            if crc <> 0 then
+                                if expLen <= 0 then
+                                    ok <- true
+                                else
+                                    let expCode = sliceStr codeBuf expOff expLen
+                                    let ost : int array = Array.zeroCreate 64
+                                    let oBytes = readFileBytes tmpOut ost
+                                    let oStr = bufToString oBytes ost.[(stSlotIdx StateSlot.SrcLen)]
+                                    ok <- strContains oStr expCode
+                        let _ = c_unlink tmpClef
+                        let _ = c_unlink tmpOut
+                        let _ = c_unlink tmpExe
+                        if ok then
+                            Console.writeln (String.concat2 "[PASS] doctest #" idStr)
+                            passed <- passed + 1
+                        else
+                            Console.ewriteln (String.concat2 "[FAIL] doctest #" idStr)
+                            failed <- failed + 1
                     di <- di + 1
                 Console.writeln (String.concat2 "doctests: " (String.concat2 (Format.int passed) (String.concat2 "/" (String.concat2 (Format.int dtCnt) (String.concat2 " passed, " (String.concat2 (Format.int failed) " failed"))))))
                 if failed = 0 then 0 else 1
 
 let cmdDoc (argv: string array) (startIdx: int) : int =
+    require (startIdx >= 0)
     let mutable rawPath = ""
     let mutable jsonOut = ""
     let mutable llmsOut = ""
     let mutable htmlOut = ""
     let mutable diffOld = ""
     let mutable diffNew = ""
+    let mutable unsupportedTarget = false
     let mutable showPending = false
     let mutable denyWarnings = false
     let mutable i = startIdx
@@ -1556,6 +2007,9 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
             diffOld <- argv.[i + 1]
             diffNew <- argv.[i + 2]
             i <- i + 3
+        elif a = "--target" || strStartsWith a "--target=" then
+            unsupportedTarget <- true
+            i <- argv.Length
         elif a = "--show-pending" then
             showPending <- true
             i <- i + 1
@@ -1567,7 +2021,10 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
             i <- i + 1
         else
             i <- i + 1
-    if diffOld.Length > 0 && diffNew.Length > 0 then
+    if unsupportedTarget then
+        Console.ewriteln "clef doc: --target is unsupported. Use clef check for target-specific validation."
+        2
+    elif diffOld.Length > 0 && diffNew.Length > 0 then
         let st1 : int array = Array.zeroCreate 64
         let st2 : int array = Array.zeroCreate 64
         let b1 = readFileBytes diffOld st1
@@ -1586,7 +2043,9 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
         let target =
             if strEndsWith effInput ".clef" && hostFileExists effInput then effInput
             else wsResolveCliTarget effInput
-        if target.Length = 0 then
+        let declared = projectTargetName target
+        if invalidProjectTarget declared then 2
+        elif target.Length = 0 then
             Console.ewriteln "clef doc: no .clef or .fidproj target found"
             1
         else
@@ -1601,6 +2060,7 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
             let filePaths : string array = Array.zeroCreate 2048
             let fileSpans = fileSpanSoaCreate 2048
             let src = loadSingleOrFidprojWithMap target filePaths fileSpans st
+            if declared = "wasm" then st.[(stSlotIdx StateSlot.WordSize)] <- wasmWidth ()
             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                 Console.ewriteln (String.concat2 "clef doc: failed to read " target)
                 1
@@ -1633,13 +2093,21 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                           AuditProofs = false
                           FoldMask = 255
                           ShowTimings = false
+                          TraceSaturation = false
                           ComputeStats = false
                           ShardIdx = 0
                           ShardCnt = 1
                           ShardOutPath = ""
                           ShardHandles = Array.zeroCreate 0
                           ShardPaths = Array.zeroCreate 0
-                          TrustedRt = docRtTrust }
+                          TrustedRt = docRtTrust
+                          ExportBarePath = ""
+                          ExportModName = ""
+                          FilePaths = filePaths
+                          Defines = [ "FIDELITY"; "COMPILED" ]
+                          DefCnt = 2
+                          KnownDefines = [ "FIDELITY"; "COMPILED" ]
+                          KnownCnt = 2 }
                 ccPoolStoreRelease ccPoolDoc
                 let tok = fe.Tok
                 let ast = fe.Ast
@@ -1668,6 +2136,7 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                 else rc
 
 let cmdTest (argv: string array) (startIdx: int) : int =
+    require (startIdx >= 0)
     let mutable rawPath = ""
     let mutable mcpu = ""
     let mutable badArg = false
@@ -1677,6 +2146,7 @@ let cmdTest (argv: string array) (startIdx: int) : int =
     let mutable docMode = false
     let mutable i = startIdx
     while i < argv.Length do
+        invariant (i >= 0)
         let a = argv.[i]
         if a = "--no-cache" then
             noCache <- true
@@ -1684,6 +2154,14 @@ let cmdTest (argv: string array) (startIdx: int) : int =
         elif a = "--doc" then
             docMode <- true
             i <- i + 1
+        elif a = "--target" || strStartsWith a "--target=" then
+            if parseTargetName (cliTargetValue argv i) <> CompileTarget.Cpu then
+                Console.ewriteln "clef: local execution requires target cpu. Use clef build --target wasm for a browser module."
+                badArg <- true
+                i <- argv.Length
+            else
+                if a = "--target" && i + 1 < argv.Length then i <- i + 2
+                else i <- i + 1
         elif a = "--mcpu" then
             if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
                 mcpu <- argv.[i + 1]
@@ -1755,7 +2233,7 @@ let cmdTest (argv: string array) (startIdx: int) : int =
                     let tp = testProjs.[ti]
                     let _ = hostReadPackageMeta tp meta
                     let tName = meta.[0]
-                    let brc = buildSingleProject tp "cpu" mcpu noCache effCache outHolder
+                    let brc = buildSingleProject tp "cpu" false mcpu noCache effCache outHolder
                     if brc <> 0 || outHolder.[0].Length = 0 then
                         Console.ewriteln (String.concat2 "[FAIL] " (String.concat2 tName " (build failed)"))
                         failed <- failed + 1
@@ -1780,8 +2258,8 @@ let printHelp () : unit =
     Console.writeln "  clef --version | --help"
     Console.writeln "  clef new [--lib|--bin] <name>"
     Console.writeln "  clef init [--lib|--bin] [--name <name>]"
-    Console.writeln "  clef build [path] [--target cpu|jsir|gpu|fpga|npu|mcu] [--no-cache] [--cache-dir <dir>] [--locked]"
-    Console.writeln "  clef check [path] [--analysis] [--no-cache] [--cache-dir <dir>] [--locked] [--diag-format text|json]"
+    Console.writeln "  clef build [path] [--target cpu|jsir|gpu|fpga|npu|mcu|wasm] [--override] [--no-cache] [--cache-dir <dir>] [--locked]"
+    Console.writeln "  clef check [path] [--target <t>] [--override] [--analysis] [--no-cache] [--cache-dir <dir>] [--locked] [--diag-format text|json]"
     Console.writeln "  clef run [path] [--no-cache] [--cache-dir <dir>] [--locked] [-- <args...>]"
     Console.writeln "  clef test [path] [--doc] [--no-cache] [--cache-dir <dir>] [--locked]"
     Console.writeln "  clef doc [path] [--emit-json <out.json>] [--llms <out.md>] [--html <out.html>] [--diff <v1.json> <v2.json>] [--show-pending] [--deny-warnings]"
@@ -1791,7 +2269,7 @@ let printHelp () : unit =
     Console.writeln "  clef add <pkg>[@<verReq>] [--registry <url>] [--project <path.fidproj>]"
     Console.writeln "  clef restore [path] [--frozen]"
     Console.writeln "  clef cache clean [path]"
-    Console.writeln "  clef compile <input.clef|.clefx|.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--diag-format text|json] [--analysis] [--dump-rpc-wait] [--color auto|always|never]"
+    Console.writeln "  clef compile <input.clef|.clefx|.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu|wasm] [--override] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--diag-format text|json] [--analysis] [--dump-rpc-wait] [--color auto|always|never]"
     Console.writeln "  clef repl | x | clefx [--eval \"<expr>\"] [<script.clefx>] [--target <t>] [--emit-ir] [--check-only]"
     Console.writeln "  clef farscape <overlay.farscape.toml> [-o <out.clef>]"
     Console.writeln "  clef phg <input.clef> -o <out.fphg>"
@@ -1801,10 +2279,14 @@ let printHelp () : unit =
     Console.writeln "  clef install-shims <dir>"
 
 let cmdCguWorker (argv: string array) (startIdx: int) : int =
+    require (startIdx >= 0)
     if startIdx + 3 >= argv.Length then 2
     else
         let targetCpu = if startIdx + 4 < argv.Length then argv.[startIdx + 4] else "x86-64-v3"
-        compileMlirFileToObjHostCpu argv.[startIdx] argv.[startIdx + 1] argv.[startIdx + 2] (argv.[startIdx + 3] = "1") targetCpu
+        let modeStr = argv.[startIdx + 3]
+        let isRt = modeStr = "1" || modeStr = "3"
+        let isPic = modeStr = "2" || modeStr = "3"
+        compileMlirFileToObjHostCpuWithPic argv.[startIdx] argv.[startIdx + 1] argv.[startIdx + 2] isRt isPic targetCpu
 
 [<EntryPoint>]
 let main (argv: string array) : int =
@@ -1869,7 +2351,7 @@ let main (argv: string array) : int =
         elif sub = "install-shims" then
             cmdInstallShims argv 1
         elif strEndsWith sub ".clefx" then
-            runClefxScript sub CompileTarget.Cpu false false
+            cmdRepl argv 0
         else
             Console.ewriteln (String.concat2 "clef: unknown command: " sub)
             2

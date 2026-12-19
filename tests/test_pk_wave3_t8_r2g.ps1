@@ -62,7 +62,7 @@ let f (x0: int) (x1: int) (x2: int) (x3: int) (x4: int) (x5: int) (x6: int)
 "@
 
     # 2. 6-variable system with 16 inequalities causing FM blowup (> 64 intermediate rows)
-    Test-PassZeroSat "t8_cutsat_fm_row_blowup_6_vars" @"
+    $blowup = @"
 module T8CutSatFmBlowup
 
 let f (a: int) (b: int) (c: int) (d: int) (e: int) (g: int) : int =
@@ -82,6 +82,9 @@ let f (a: int) (b: int) (c: int) (d: int) (e: int) (g: int) : int =
     prove (2 * a + b + c <= 20)
     0
 "@
+    # The original integer system has no solution. The adjacent system admits (3,4,4,0,0,0).
+    Test-FailClosed "t8_cutsat_vacuous_6_vars" $blowup "CLEF1002"
+    Test-PassZeroSat "t8_cutsat_fm_row_blowup_6_vars" ($blowup.Replace("a + b + c >= 12 &&", "a + b + c >= 11 &&"))
 
     # 3. Divisibility & modular arithmetic parity (`2*x + 4*y = 7` is UNSAT; `x % 4 = 0 && y % 4 = 0 => (x + y) % 4 = 0`)
     Test-PassZeroSat "t8_cutsat_divisibility_and_mod" @"

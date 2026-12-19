@@ -11,20 +11,121 @@ open FidprojHost
 open Composer.Core.WorkspaceRegistry
 open Composer.Core.IncrementalCache
 open Composer.BackEnd.LLVM.LlvmLowering
+open Fidelity.Platform.Environments.Browser.Wasm32
+
+// The host calls main and C exports explicitly. Internal Clef functions, lifted
+// closures and compiler runtime symbols must not become browser API by accident.
+let wasmPublicExport (flags: int) : bool =
+    hasFnFlag flags FnFlag.CExport && not (hasFnFlag flags FnFlag.Unreachable)
+    && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.GenericTmpl)
+
+/// @spec-rule: rule.entry.stated-by-platform-description@0007
+let linkWasmModule (bc: string) (path: string) (src: int array) (sym: SymStore) (count: int) : int =
+    require (count >= 0 && count <= sym.Core.Fn.Flags.Length)
+    ensure (fun rc -> rc = 0 || rc = 1)
+    let fns = sym.Core.Fn
+    let mutable extra = 0
+    let mutable i = 0
+    while i < count do
+        invariant (0 <= extra && extra <= i && i <= count)
+        decreases (count - i)
+        if wasmPublicExport fns.Flags.[i] then extra <- extra + 1
+        i <- i + 1
+    let link : string array = Array.zeroCreate (17 + extra)
+    link.[0] <- "wasm-ld"
+    link.[1] <- "--no-entry"
+    link.[2] <- "--export=main"
+    link.[3] <- String.concat2 "--export-memory=" (wasmMemory ())
+    link.[4] <- "--export=__heap_base"
+    link.[5] <- "--import-undefined"
+    link.[6] <- "--fatal-warnings"
+    link.[7] <- "--lto-O0"
+    link.[8] <- "--lto-CGO0"
+    link.[9] <- String.concat2 "--thinlto-cache-dir=" (String.concat2 path ".lto")
+    link.[10] <- "-z"
+    link.[11] <- "stack-size=1048576"
+    link.[12] <- bc
+    link.[13] <- "-o"
+    link.[14] <- path
+    // Expose the bounds of module data without making any internal symbols public.
+    link.[15] <- "--export=__global_base"
+    link.[16] <- "--export=__data_end"
+    let mutable j = 0
+    let mutable k = 17
+    let mutable valid = true
+    while j < count && valid do
+        invariant (0 <= j && j <= count && 17 <= k && k <= link.Length)
+        decreases (count - j)
+        if wasmPublicExport fns.Flags.[j] then
+            let off = fns.NameOff.[j]
+            let len = fns.NameLen.[j]
+            if off < 0 || len <= 0 || off > src.Length - len || k >= link.Length then valid <- false
+            else
+                let bytes : int array = Array.zeroCreate len
+                Array.blit src off bytes 0 len
+                link.[k] <- String.concat2 "--export=" (String.fromBytes bytes)
+                k <- k + 1
+        j <- j + 1
+    if not valid || k <> link.Length then
+        Console.ewriteln "clef: invalid WebAssembly export name span"
+        1
+    elif runExec "wasm-ld" link "" "" false <> 0 then
+        Console.ewriteln "clef: wasm-ld failed"
+        1
+    else 0
+
+/// @spec-rule: rule.setting.word-size.agrees-with-platform@0006
+let lowerToWasm (buf: int array) (len: int) (path: string) (prefix: string) (src: int array) (sym: SymStore) (st: int array) : int =
+    require (len >= 0 && len <= buf.Length)
+    ensure (fun rc -> rc = 0 || rc = 1)
+    let ll = String.concat2 prefix ".ll"
+    let bc = String.concat2 prefix ".bc"
+    let count = st.[stSlotIdx StateSlot.FnCnt]
+    if count < 0 || count > sym.Core.Fn.Flags.Length || not (wasmReady ()) then
+        Console.ewriteln "clef: inconsistent wasm32 platform or function table"
+        1
+    elif lowerIndex32Mlir buf len ll prefix true <> 0 then 1
+    else
+        // Keep explicit i64 data. Only addresses and MLIR index values are i32.
+        // No desktop runtime substitutions are valid for a freestanding module.
+        let verify : string array = Array.zeroCreate 8
+        verify.[0] <- "opt"
+        verify.[1] <- String.concat2 "--mtriple=" (wasmTriple ())
+        verify.[2] <- String.concat2 "--data-layout=" (wasmLayout ())
+        verify.[3] <- "--passes=verify"
+        verify.[4] <- "--module-summary"
+        verify.[5] <- ll
+        verify.[6] <- "-o"
+        verify.[7] <- bc
+        let rc = runExec "opt" verify "" "" false
+        let _ = c_unlink ll
+        let mutable result = 1
+        if rc <> 0 then Console.ewriteln "clef: WebAssembly LLVM verification failed"
+        else result <- linkWasmModule bc path src sym count
+        let _ = c_unlink bc
+        result
 
 type HostLinkConfig : struct =
     { TargetCpu: string
       Libs: string array
       LibCnt: int
       Archs: string array
-      ArchCnt: int }
+      ArchCnt: int
+      LinkMode: int
+      Soname: string
+      VersionScript: string
+      DefFile: string }
 
 let emptyHostLinkConfig (targetCpu: string) : HostLinkConfig =
     { TargetCpu = targetCpu
       Libs = Array.zeroCreate 0
       LibCnt = 0
       Archs = Array.zeroCreate 0
-      ArchCnt = 0 }
+      ArchCnt = 0
+      LinkMode = 0
+      Soname = ""
+      VersionScript = ""
+      DefFile = "" }
 
 let findLinuxCrtDir () : string =
     if c_access "/usr/lib/x86_64-linux-gnu/crt1.o" 4 = 0 then "/usr/lib/x86_64-linux-gnu"
@@ -32,6 +133,7 @@ let findLinuxCrtDir () : string =
     elif c_access "/usr/lib/crt1.o" 4 = 0 then "/usr/lib"
     else "/usr/lib/x86_64-linux-gnu"
 
+/// @spec-rule: rule.entry.stated-by-platform-description@0007, rule.section.per-target-context@0233
 let lowerAndLinkLinuxElf (mlirBuf: int array) (mlirLen: int) (outElfPath: string) (tmpPrefix: string) (targetCpu: string) (linkLibs: string array) (linkLibCnt: int) (linkArchs: string array) (linkArchCnt: int) : int =
     require (linkLibCnt >= 0 && linkLibCnt <= linkLibs.Length && linkArchCnt >= 0 && linkArchCnt <= linkArchs.Length)
     let effCpu = if targetCpu.Length > 0 then targetCpu else "x86-64-v3"
@@ -132,6 +234,7 @@ let lowerAndLinkLinuxElf (mlirBuf: int array) (mlirLen: int) (outElfPath: string
                             let _ = c_chmod outElfPath 493
                             0
 
+/// @spec-rule: rule.entry.stated-by-platform-description@0007, rule.section.per-target-context@0233
 let lowerAndLinkWindowsPe (mlirBuf: int array) (mlirLen: int) (outExePath: string) (tmpPrefix: string) (targetCpu: string) (linkLibs: string array) (linkLibCnt: int) (linkArchs: string array) (linkArchCnt: int) : int =
     require (linkLibCnt >= 0 && linkLibCnt <= linkLibs.Length && linkArchCnt >= 0 && linkArchCnt <= linkArchs.Length)
     let effCpu = if targetCpu.Length > 0 then targetCpu else "x86-64-v3"
@@ -333,12 +436,169 @@ let linkHostCpuObjs (objPaths: string array) (objCnt: int) (outPath: string) (li
             let _ = c_chmod outPath 493
             0
 
-let compileDirtyCgusParallel (jobMlirPaths: string array) (jobObjPaths: string array) (jobTmpPrefixes: string array) (jobIsRt: int array) (jobSizes: int array) (dirtyCnt: int) (targetCpu: string) : int =
+/// @spec-rule: rule.entry-point.library-conflict@0206, rule.entry.stated-by-platform-description@0007
+let linkHostCpuObjsWithConfig (objPaths: string array) (objCnt: int) (outPath: string) (linkCfg: HostLinkConfig) : int =
+    require (objCnt > 0 && objCnt <= objPaths.Length && linkCfg.LibCnt >= 0 && linkCfg.LibCnt <= linkCfg.Libs.Length && linkCfg.ArchCnt >= 0 && linkCfg.ArchCnt <= linkCfg.Archs.Length)
+    if linkCfg.LinkMode = 2 then
+        // Deterministic static library archive (`llvm-ar rcsD` zeros timestamps/UIDs for reproducible builds)
+        let _ = c_unlink outPath
+        let arTool = if isWindowsHost () then findWinTool "llvm-ar.exe" "llvm-" else "llvm-ar"
+        let arArgs : string array = Array.zeroCreate (3 + objCnt)
+        arArgs.[0] <- arTool
+        arArgs.[1] <- "rcsD"
+        arArgs.[2] <- outPath
+        let mutable k = 0
+        while k < objCnt do
+            invariant (0 <= k && k <= objCnt)
+            decreases (objCnt - k)
+            arArgs.[3 + k] <- objPaths.[k]
+            k <- k + 1
+        let rcAr = if isWindowsHost () then runExecWin arTool arArgs "" "" false else runExec arTool arArgs "" "" false
+        if rcAr <> 0 then
+            Console.ewriteln "clef: llvm-ar failed"
+            1
+        else 0
+    elif linkCfg.LinkMode = 1 then
+        // Shared library (`.so` ELF on Linux, `.dll` PE/COFF on Windows)
+        if isWindowsHost () then
+            let lldLink = findWinTool "lld-link.exe" "llvm-"
+            let k32 = findWinSdkLib "\\um\\x64\\kernel32.Lib"
+            let ucrt = findWinSdkLib "\\ucrt\\x64\\ucrt.lib"
+            if k32.Length = 0 || ucrt.Length = 0 then
+                Console.ewriteln "clef: Windows SDK kernel32.Lib or ucrt.lib not found"
+                1
+            else
+                let hasDef = linkCfg.DefFile.Length > 0
+                let extraDef = if hasDef then 1 else 0
+                let lldArgs : string array = Array.zeroCreate (9 + extraDef + objCnt + linkCfg.ArchCnt + linkCfg.LibCnt)
+                lldArgs.[0] <- lldLink
+                lldArgs.[1] <- "/Brepro"
+                lldArgs.[2] <- "/machine:x64"
+                lldArgs.[3] <- "/dll"
+                lldArgs.[4] <- "/noentry"
+                lldArgs.[5] <- "/nodefaultlib"
+                lldArgs.[6] <- String.concat2 "/out:" outPath
+                let mutable idx = 7
+                if hasDef then
+                    lldArgs.[idx] <- String.concat2 "/def:" linkCfg.DefFile
+                    idx <- idx + 1
+                let mutable k = 0
+                while k < objCnt do
+                    invariant (0 <= k && k <= objCnt)
+                    decreases (objCnt - k)
+                    lldArgs.[idx + k] <- objPaths.[k]
+                    k <- k + 1
+                idx <- idx + objCnt
+                let mutable ai = 0
+                while ai < linkCfg.ArchCnt do
+                    invariant (0 <= ai && ai <= linkCfg.ArchCnt)
+                    decreases (linkCfg.ArchCnt - ai)
+                    lldArgs.[idx + ai] <- linkCfg.Archs.[ai]
+                    ai <- ai + 1
+                idx <- idx + linkCfg.ArchCnt
+                let mutable li = 0
+                while li < linkCfg.LibCnt do
+                    invariant (0 <= li && li <= linkCfg.LibCnt)
+                    decreases (linkCfg.LibCnt - li)
+                    let ln = linkCfg.Libs.[li]
+                    lldArgs.[idx + li] <- if strEndsWith ln ".lib" || strEndsWith ln ".Lib" then ln else String.concat2 ln ".lib"
+                    li <- li + 1
+                idx <- idx + linkCfg.LibCnt
+                lldArgs.[idx] <- k32
+                lldArgs.[idx + 1] <- ucrt
+                let rcLld = runExecWin lldLink lldArgs "" "" false
+                if rcLld <> 0 then
+                    Console.ewriteln "clef: lld-link.exe /dll failed"
+                    1
+                else 0
+        else
+            let crtDir = findLinuxCrtDir ()
+            let hasSoname = linkCfg.Soname.Length > 0
+            let hasVer = linkCfg.VersionScript.Length > 0
+            let extraFlags = (if hasSoname then 1 else 0) + (if hasVer then 1 else 0)
+            let lldArgs : string array = Array.zeroCreate (max 0 (12 + extraFlags + objCnt + linkCfg.ArchCnt + linkCfg.LibCnt))
+            lldArgs.[0] <- "ld.lld"
+            lldArgs.[1] <- "--build-id=none"
+            lldArgs.[2] <- "-shared"
+            lldArgs.[3] <- "-z"
+            lldArgs.[4] <- "now"
+            lldArgs.[5] <- "-z"
+            lldArgs.[6] <- "defs"
+            lldArgs.[7] <- "-L/lib/x86_64-linux-gnu"
+            lldArgs.[8] <- String.concat2 "-L" crtDir
+            let mutable idx = 9
+            if hasSoname then
+                lldArgs.[idx] <- String.concat2 "-soname=" linkCfg.Soname
+                idx <- idx + 1
+            if hasVer then
+                lldArgs.[idx] <- String.concat2 "--version-script=" linkCfg.VersionScript
+                idx <- idx + 1
+            let mutable k = 0
+            while k < objCnt do
+                invariant (0 <= k && k <= objCnt)
+                decreases (objCnt - k)
+                lldArgs.[idx + k] <- objPaths.[k]
+                k <- k + 1
+            idx <- idx + objCnt
+            let mutable ai = 0
+            while ai < linkCfg.ArchCnt do
+                invariant (0 <= ai && ai <= linkCfg.ArchCnt)
+                decreases (linkCfg.ArchCnt - ai)
+                lldArgs.[idx + ai] <- linkCfg.Archs.[ai]
+                ai <- ai + 1
+            idx <- idx + linkCfg.ArchCnt
+            let mutable li = 0
+            while li < linkCfg.LibCnt do
+                invariant (0 <= li && li <= linkCfg.LibCnt)
+                decreases (linkCfg.LibCnt - li)
+                let ln = linkCfg.Libs.[li]
+                lldArgs.[idx + li] <- if strStartsWith ln "-l" then ln else String.concat2 "-l" ln
+                li <- li + 1
+            idx <- idx + linkCfg.LibCnt
+            lldArgs.[idx] <- "-lc"
+            lldArgs.[idx + 1] <- "-o"
+            lldArgs.[idx + 2] <- outPath
+            let rcLld = runExec "ld.lld" lldArgs "" "" false
+            if rcLld <> 0 then
+                Console.ewriteln "clef: ld.lld -shared failed"
+                1
+            else
+                let _ = c_chmod outPath 493
+                0
+    else
+        linkHostCpuObjs objPaths objCnt outPath linkCfg.Libs linkCfg.LibCnt linkCfg.Archs linkCfg.ArchCnt
+
+let lowerAndLinkHostCpuWithConfig (mlirBuf: int array) (mlirLen: int) (outPath: string) (tmpPrefix: string) (linkCfg: HostLinkConfig) : int =
+    require (linkCfg.LibCnt >= 0 && linkCfg.LibCnt <= linkCfg.Libs.Length && linkCfg.ArchCnt >= 0 && linkCfg.ArchCnt <= linkCfg.Archs.Length)
+    if linkCfg.LinkMode = 0 then
+        lowerAndLinkHostCpu mlirBuf mlirLen outPath tmpPrefix linkCfg.TargetCpu linkCfg.Libs linkCfg.LibCnt linkCfg.Archs linkCfg.ArchCnt
+    else
+        let effCpu = if linkCfg.TargetCpu.Length > 0 then linkCfg.TargetCpu else "x86-64-v3"
+        let mlirPath = String.concat2 tmpPrefix ".mlir"
+        let objExt = if isWindowsHost () then ".obj" else ".o"
+        let objPath = String.concat2 tmpPrefix objExt
+        if writeFileBytes mlirPath mlirBuf mlirLen <> 0 then
+            Console.ewriteln "clef: failed to write intermediate MLIR"
+            1
+        else
+            let rcObj = compileMlirFileToObjHostCpuWithPic mlirPath objPath tmpPrefix true true effCpu
+            if rcObj <> 0 then 1
+            else
+                let objs : string array = Array.zeroCreate 1
+                objs.[0] <- objPath
+                let rcLink =
+                    if objs.Length >= 1 && linkCfg.LibCnt >= 0 && linkCfg.LibCnt <= linkCfg.Libs.Length && linkCfg.ArchCnt >= 0 && linkCfg.ArchCnt <= linkCfg.Archs.Length then
+                        linkHostCpuObjsWithConfig objs 1 outPath linkCfg
+                    else 1
+                let _ = c_unlink objPath
+                rcLink
+
+let compileDirtyCgusParallelWithPic (jobMlirPaths: string array) (jobObjPaths: string array) (jobTmpPrefixes: string array) (jobIsRt: int array) (jobSizes: int array) (dirtyCnt: int) (isPic: bool) (targetCpu: string) : int =
     require (dirtyCnt >= 0 && dirtyCnt <= jobMlirPaths.Length && dirtyCnt <= jobObjPaths.Length && dirtyCnt <= jobTmpPrefixes.Length && dirtyCnt <= jobIsRt.Length && dirtyCnt <= jobSizes.Length)
     let effCpu = if targetCpu.Length > 0 then targetCpu else "x86-64-v3"
     if dirtyCnt = 0 then 0
     elif dirtyCnt = 1 then
-        compileMlirFileToObjHostCpu jobMlirPaths.[0] jobObjPaths.[0] jobTmpPrefixes.[0] (jobIsRt.[0] <> 0) effCpu
+        compileMlirFileToObjHostCpuWithPic jobMlirPaths.[0] jobObjPaths.[0] jobTmpPrefixes.[0] (jobIsRt.[0] <> 0) isPic effCpu
     else
         // LPT scheduling: sort dirty CGU jobs by MLIR byte length descending so largest CGUs start at t=0!
         let order : int array = Array.zeroCreate dirtyCnt
@@ -358,7 +618,7 @@ let compileDirtyCgusParallel (jobMlirPaths: string array) (jobObjPaths: string a
                 oj <- oj - 1
             order.[oj + 1] <- keyIdx
             oi <- oi + 1
-        let maxWorkers = 10
+        let maxWorkers = if dirtyCnt < 10 then dirtyCnt else 10
         let selfExe = readArgv0 ()
         let isWinHost = isWindowsHost ()
         let activeHandles : int array = Array.zeroCreate maxWorkers
@@ -377,14 +637,16 @@ let compileDirtyCgusParallel (jobMlirPaths: string array) (jobObjPaths: string a
                 wArgs.[2] <- jobMlirPaths.[ji]
                 wArgs.[3] <- jobObjPaths.[ji]
                 wArgs.[4] <- jobTmpPrefixes.[ji]
-                wArgs.[5] <- if jobIsRt.[ji] <> 0 then "1" else "0"
+                wArgs.[5] <-
+                    if isPic then (if jobIsRt.[ji] <> 0 then "3" else "2")
+                    else (if jobIsRt.[ji] <> 0 then "1" else "0")
                 wArgs.[6] <- effCpu
                 let h = spawnExecAsync selfExe wArgs
                 if h >= 0 then
                     activeHandles.[activeCnt] <- h
                     activeCnt <- activeCnt + 1
                 else
-                    let frc = compileMlirFileToObjHostCpu jobMlirPaths.[ji] jobObjPaths.[ji] jobTmpPrefixes.[ji] (jobIsRt.[ji] <> 0) effCpu
+                    let frc = compileMlirFileToObjHostCpuWithPic jobMlirPaths.[ji] jobObjPaths.[ji] jobTmpPrefixes.[ji] (jobIsRt.[ji] <> 0) isPic effCpu
                     if frc <> 0 then cguRc <- frc
             if activeCnt > 0 then
                 if isWinHost then
@@ -427,6 +689,10 @@ let compileDirtyCgusParallel (jobMlirPaths: string array) (jobObjPaths: string a
             let _ = c_unlink jobMlirPaths.[order.[nextJob]]
             nextJob <- nextJob + 1
         cguRc
+
+let compileDirtyCgusParallel (jobMlirPaths: string array) (jobObjPaths: string array) (jobTmpPrefixes: string array) (jobIsRt: int array) (jobSizes: int array) (dirtyCnt: int) (targetCpu: string) : int =
+    require (dirtyCnt >= 0 && dirtyCnt <= jobMlirPaths.Length && dirtyCnt <= jobObjPaths.Length && dirtyCnt <= jobTmpPrefixes.Length && dirtyCnt <= jobIsRt.Length && dirtyCnt <= jobSizes.Length)
+    compileDirtyCgusParallelWithPic jobMlirPaths jobObjPaths jobTmpPrefixes jobIsRt jobSizes dirtyCnt false targetCpu
 
 let compileAndLinkMultiFileCgus
     (fileCnt: int) (fileSpans: FileSpanSoA) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array)
@@ -492,10 +758,11 @@ let compileAndLinkMultiFileCgus
                 else out.Length
             let isRtCgu = cguIdx = rtCgu
             let tmpPrefix = getTempPrefix (String.concat2 "clef_cgu_" (Format.int cguIdx))
+            let isPic = linkCfg.LinkMode <> 0
             let objPath =
                 if not noCache then
                     let mlirHash = phg4Fnv1a64 out 0 mlirLen
-                    let rtSalt = if isRtCgu then 918273645 else 135792468
+                    let rtSalt = (if isRtCgu then 918273645 else 135792468) + (if isPic then 271828183 else 0)
                     let cguKey = (((mlirHash ^^^ (compilerHash * 1099511628211)) ^^^ ((tKey * 37 + mlirLen * 131 + rtSalt) * 1099511628211)) ^^^ cpuHash) * 1099511628211
                     joinNormPath cacheDir (String.concat2 "cgu_" (String.concat2 (phgHex64 cguKey) objExt))
                 else
@@ -519,8 +786,9 @@ let compileAndLinkMultiFileCgus
                 objCnt <- objCnt + 1
         cguIdx <- cguIdx + 1
     let tOb0 = if showTimings then nowMs () else 0
+    let isPicAll = linkCfg.LinkMode <> 0
     if cguRc = 0 && dirtyCnt > 0 && dirtyCnt <= jobMlirPaths.Length && dirtyCnt <= jobObjPaths.Length && dirtyCnt <= jobTmpPrefixes.Length && dirtyCnt <= jobIsRt.Length && dirtyCnt <= jobSizes.Length then
-        cguRc <- compileDirtyCgusParallel jobMlirPaths jobObjPaths jobTmpPrefixes jobIsRt jobSizes dirtyCnt effCpu
+        cguRc <- compileDirtyCgusParallelWithPic jobMlirPaths jobObjPaths jobTmpPrefixes jobIsRt jobSizes dirtyCnt isPicAll effCpu
     elif cguRc <> 0 then
         let mutable ui = 0
         while ui < dirtyCnt do
@@ -532,7 +800,7 @@ let compileAndLinkMultiFileCgus
     let tLk0 = if showTimings then nowMs () else 0
     let linkRc =
         if cguRc = 0 && objCnt > 0 && objCnt <= objPaths.Length && linkCfg.LibCnt >= 0 && linkCfg.LibCnt <= linkCfg.Libs.Length && linkCfg.ArchCnt >= 0 && linkCfg.ArchCnt <= linkCfg.Archs.Length then
-            linkHostCpuObjs objPaths objCnt outPath linkCfg.Libs linkCfg.LibCnt linkCfg.Archs linkCfg.ArchCnt
+            linkHostCpuObjsWithConfig objPaths objCnt outPath linkCfg
         else 1
     if showTimings then
         let tLk1 = nowMs ()

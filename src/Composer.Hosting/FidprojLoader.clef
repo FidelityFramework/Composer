@@ -98,6 +98,8 @@ signature
         require (fileCnt >= 0 && fileCnt <= filePaths.Length && fileCnt <= outTrust.Length)
     val hostReadFidprojLinkAndCpu (fidprojPath: string) (outLibs: string array) (outArchs: string array) (outCounts: int array) (outCpu: string array) : unit
         require (outCounts.Length >= 2 && outCpu.Length >= 1)
+    val hostReadFidprojCompSettings (fidprojPath: string) (outDefines: string array) (outKnown: string array) (outCounts: int array) (outTargetAndWarn: string array) : unit
+        require (outCounts.Length >= 2 && outTargetAndWarn.Length >= 2)
 end
 module FidprojHost =
     let isAbsPath (p: string) : bool =
@@ -344,6 +346,13 @@ module FidprojHost =
             i <- i + 1
         found
 
+    /// @spec-rule: rule.index.required@0062
+    let appendUniquePath (paths: string array) (count: int) (path: string) : int =
+        if path.Length > 0 && count >= 0 && count < paths.Length && findPathIdx paths count path < 0 then
+            paths.[count] <- path
+            count + 1
+        else count
+
     let hostFindNormKeyIdx (arr: string array) (cnt: int) (key: string) : int =
         let mutable i = 0
         let mutable found = -1
@@ -392,9 +401,10 @@ module FidprojHost =
                         let dup =
                             if dedupNormKey then hostFindNormKeyIdx outProjs cntRef.[0] (hostNormKey full) >= 0
                             else false
-                        if not dup then
-                            outProjs.[cntRef.[0]] <- full
-                            cntRef.[0] <- cntRef.[0] + 1
+                        let index = cntRef.[0]
+                        if not dup && index >= 0 && index < outProjs.Length then
+                            outProjs.[index] <- full
+                            cntRef.[0] <- index + 1
                     more <- w_find_next_file h fd <> 0
                 let _ = w_find_close h
                 ()
@@ -423,9 +433,10 @@ module FidprojHost =
                             let dup =
                                 if dedupNormKey then hostFindNormKeyIdx outProjs cntRef.[0] (hostNormKey full) >= 0
                                 else false
-                            if not dup then
-                                outProjs.[cntRef.[0]] <- full
-                                cntRef.[0] <- cntRef.[0] + 1
+                            let index = cntRef.[0]
+                            if not dup && index >= 0 && index < outProjs.Length then
+                                outProjs.[index] <- full
+                                cntRef.[0] <- index + 1
             else
                 let _ = c_unlink tmpOut
                 ()
@@ -458,9 +469,10 @@ module FidprojHost =
                     let mutable pick = found.[0]
                     let mutable i = 0
                     let mutable gotNonTest = false
-                    while i < cnt && not gotNonTest do
-                        if not (hostStrContainsInsensitive (basenameOfPath found.[i]) "test") then
-                            pick <- found.[i]
+                    while i >= 0 && i < found.Length && i < cnt && not gotNonTest do
+                        let nameAt = found.[i]
+                        if not (hostStrContainsInsensitive (basenameOfPath nameAt) "test") then
+                            pick <- nameAt
                             gotNonTest <- true
                         i <- i + 1
                     pick
@@ -478,16 +490,16 @@ module FidprojHost =
         let before = cntRef.[0]
         if isWindowsHost () && rootDir.Length > 0 then
             let stackCap = 2048
-            let dirStack : string array = Array.zeroCreate stackCap
-            let depthStack : int array = Array.zeroCreate stackCap
+            let mutable dirStack : string array = Array.zeroCreate stackCap
+            let mutable depthStack : int array = Array.zeroCreate stackCap
             let fd : int array = Array.zeroCreate 320
             dirStack.[0] <- if preserveCase then hostNormalizePathPreserve rootDir else rootDir
             depthStack.[0] <- 0
             let mutable sp = 1
-            while sp > 0 && cntRef.[0] < outProjs.Length do
+            while sp > 0 && sp <= dirStack.Length && sp <= depthStack.Length && cntRef.[0] < outProjs.Length do
+                let curDir = dirStack.[sp - 1]
+                let curDepth = depthStack.[sp - 1]
                 sp <- sp - 1
-                let curDir = dirStack.[sp]
-                let curDepth = depthStack.[sp]
                 let winDir = if preserveCase then hostToWinPath curDir else hostToWinSep curDir
                 let pat = if strEndsWith winDir "\\" then String.concat2 winDir "*" else String.concat2 winDir "\\*"
                 let h = w_find_first_file pat fd
@@ -499,10 +511,18 @@ module FidprojHost =
                         if name.Length > 0 && name <> "." && name <> ".." then
                             let full = if preserveCase then hostJoinPathPreserve curDir name else joinNormPath curDir name
                             if (attrs &&& 16) <> 0 then
-                                if curDepth < maxDepth && sp < stackCap && not (hostShouldSkipScanDir name lspExcludes skipSamples skipBuild) then
-                                    dirStack.[sp] <- full
-                                    depthStack.[sp] <- curDepth + 1
-                                    sp <- sp + 1
+                                if curDepth < maxDepth && not (hostShouldSkipScanDir name lspExcludes skipSamples skipBuild) then
+                                    if sp = dirStack.Length then
+                                        let dirs : string array = Array.zeroCreate (sp * 2)
+                                        let depths : int array = Array.zeroCreate (sp * 2)
+                                        Array.blit dirStack 0 dirs 0 sp
+                                        Array.blit depthStack 0 depths 0 sp
+                                        dirStack <- dirs
+                                        depthStack <- depths
+                                    if sp >= 0 && sp < dirStack.Length && sp < depthStack.Length then
+                                        dirStack.[sp] <- full
+                                        depthStack.[sp] <- curDepth + 1
+                                        sp <- sp + 1
                             elif strEndsWith name ".fidproj" && (not onlyTests || hostStrContainsInsensitive name "test") && cntRef.[0] < outProjs.Length then
                                 let dup =
                                     if dedupNormKey then hostFindNormKeyIdx outProjs cntRef.[0] (hostNormKey full) >= 0
@@ -517,7 +537,7 @@ module FidprojHost =
             let shallow : string array = Array.zeroCreate 64
             let sc = hostListDirFidprojsShallow rootDir shallow
             let mutable i = 0
-            while i < sc && cntRef.[0] < outProjs.Length do
+            while i >= 0 && i < shallow.Length && i < sc && cntRef.[0] < outProjs.Length do
                 if hostStrContainsInsensitive (basenameOfPath shallow.[i]) "test" then
                     outProjs.[cntRef.[0]] <- shallow.[i]
                     cntRef.[0] <- cntRef.[0] + 1
@@ -728,6 +748,7 @@ module FidprojHost =
 
     /// Read and parse a `.fidproj` manifest file once via `Fidelity.Data.Toml`.
     /// Returns `HOST_PARSE_OK` (0), `HOST_PARSE_IO_ERR` (1), or `HOST_PARSE_TOML_ERR` (2).
+    /// @spec-rule: rule.setting.word-size.agrees-with-platform@0006, rule.module.strict-file-order@0160
     let hostParseFidprojManifest
         (fidprojPath: string) (outMeta: string array) (defaultVer: string) (wordSizeOut: int array)
         (depKeys: string array) (depKinds: int array) (depVal1: string array) (depVal2: string array) (depStart: int) (depCntOut: int array)
@@ -956,6 +977,7 @@ module FidprojHost =
     ///   1 = `Clef.Arena/VmSoaArena.clef` (VM SoA reservation hooks only)
     ///   2 = `Composer.Hosting/HostPlatform.clef` (LLVM-C emit hook only)
     ///   0 = untrusted (all user/library/benchmark code)
+    /// @spec-rule: rule.runtime.internal-carrier-confinement@0231
     let hostRuntimeTrustLevel (rawPath: string) : int =
         if rawPath.Length = 0 then 0
         else
@@ -1024,9 +1046,7 @@ module FidprojHost =
                         while lc >= 0 && lGuard < 256 do
                             if tomlKind tNodes lc = TOML_STRING then
                                 let libName = hostTrimStr (tomlAsString tNodes tPool lc)
-                                if libName.Length > 0 && findPathIdx outLibs outCounts.[0] libName < 0 && outCounts.[0] < outLibs.Length then
-                                    outLibs.[outCounts.[0]] <- libName
-                                    outCounts.[0] <- outCounts.[0] + 1
+                                outCounts.[0] <- appendUniquePath outLibs outCounts.[0] libName
                             lc <- tomlNextSibling tNodes lc
                             lGuard <- lGuard + 1
                     let archNode = tomlTryGetPath tNodes tPool rootId "link.archives"
@@ -1038,9 +1058,69 @@ module FidprojHost =
                                 let relA = hostTrimStr (tomlAsString tNodes tPool ac)
                                 if relA.Length > 0 then
                                     let fullA = joinNormPath baseDir relA
-                                    if fullA.Length > 0 && findPathIdx outArchs outCounts.[1] fullA < 0 && outCounts.[1] < outArchs.Length then
-                                        outArchs.[outCounts.[1]] <- fullA
-                                        outCounts.[1] <- outCounts.[1] + 1
+                                    outCounts.[1] <- appendUniquePath outArchs outCounts.[1] fullA
                             ac <- tomlNextSibling tNodes ac
                             aGuard <- aGuard + 1
                 vi <- vi + 1
+
+    /// Read root `.fidproj` `[compilation]` settings: `target` (machine class only), `warnings_as_errors`, `defines`, and `known_defines` (Sets 0006 & 0221).
+    /// `outCounts.[0]` = defines count, `outCounts.[1]` = known_defines count;
+    /// Optional `outCounts.[2]` = declared platform word size (0 absent, -1 malformed).
+    /// `outTargetAndWarn.[0]` = raw machine target for validation by the compiler, `outTargetAndWarn.[1]` = "on"|"off"|"".
+    /// @spec-rule: rule.setting.command-line.fills-in@0006, rule.setting.defines.on-command-line@0221
+    let hostReadFidprojCompSettings (fidprojPath: string) (outDefines: string array) (outKnown: string array) (outCounts: int array) (outTargetAndWarn: string array) : unit =
+        require (outCounts.Length >= 2 && outTargetAndWarn.Length >= 2)
+        outCounts.[0] <- 0
+        outCounts.[1] <- 0
+        if outCounts.Length > 2 then outCounts.[2] <- 0
+        outTargetAndWarn.[0] <- ""
+        outTargetAndWarn.[1] <- ""
+        if strEndsWith fidprojPath ".fidproj" then
+            let tNodes = tomlNodeSoaCreate 2048
+            let tPool : int array = Array.zeroCreate 65536
+            let tMeta : int array = Array.zeroCreate 8
+            if hostTryParseTomlFile fidprojPath tNodes tPool tMeta true = HOST_PARSE_OK then
+                let rootId = tMeta.[4]
+                let tNode = tomlTryGetPath tNodes tPool rootId "compilation.target"
+                if tNode >= 0 then
+                    let tv = if tomlKind tNodes tNode = TOML_STRING then hostTrimStr (tomlAsString tNodes tPool tNode) else ""
+                    // Legacy output kinds belong to package metadata, never to machine selection.
+                    if tv <> "library" && tv <> "executable" then
+                        outTargetAndWarn.[0] <- if tv.Length = 0 then "invalid" else tv
+                if outCounts.Length > 2 then
+                    let wsNode = tomlTryGetPath tNodes tPool rootId "platform.word_size"
+                    if wsNode >= 0 then
+                        let ws = tomlAsInt tNodes wsNode
+                        outCounts.[2] <- if ws > 0 then ws else -1
+                let wNode = tomlTryGetPath tNodes tPool rootId "compilation.warnings_as_errors"
+                if wNode >= 0 then
+                    if tomlKind tNodes wNode = TOML_BOOL then
+                        outTargetAndWarn.[1] <- if tomlAsBool tNodes wNode = 1 then "on" else "off"
+                    elif tomlKind tNodes wNode = TOML_STRING then
+                        let wv = hostTrimStr (tomlAsString tNodes tPool wNode)
+                        if wv = "on" || wv = "true" then outTargetAndWarn.[1] <- "on"
+                        elif wv = "off" || wv = "false" then outTargetAndWarn.[1] <- "off"
+                let dNode = tomlTryGetPath tNodes tPool rootId "compilation.defines"
+                if dNode >= 0 && tomlKind tNodes dNode = TOML_ARRAY then
+                    let mutable dc = tomlFirstChild tNodes dNode
+                    let mutable dGuard = 0
+                    while dc >= 0 && dGuard < 256 do
+                        invariant (0 <= dGuard && dGuard <= 256)
+                        decreases (256 - dGuard)
+                        if tomlKind tNodes dc = TOML_STRING then
+                            let symName = hostTrimStr (tomlAsString tNodes tPool dc)
+                            outCounts.[0] <- appendUniquePath outDefines outCounts.[0] symName
+                        dc <- tomlNextSibling tNodes dc
+                        dGuard <- dGuard + 1
+                let kNode = tomlTryGetPath tNodes tPool rootId "compilation.known_defines"
+                if kNode >= 0 && tomlKind tNodes kNode = TOML_ARRAY then
+                    let mutable kc = tomlFirstChild tNodes kNode
+                    let mutable kGuard = 0
+                    while kc >= 0 && kGuard < 256 do
+                        invariant (0 <= kGuard && kGuard <= 256)
+                        decreases (256 - kGuard)
+                        if tomlKind tNodes kc = TOML_STRING then
+                            let symName = hostTrimStr (tomlAsString tNodes tPool kc)
+                            outCounts.[1] <- appendUniquePath outKnown outCounts.[1] symName
+                        kc <- tomlNextSibling tNodes kc
+                        kGuard <- kGuard + 1

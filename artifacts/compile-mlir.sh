@@ -222,6 +222,25 @@ patch_llvm_ir_posix() {
         vm_decl_line[5] = "declare i32 @munmap(ptr, i64)"
         for (k = 0; k < 6; k++) vm_decl_kind[vm_decl_line[k]] = k
     }
+    # The parallel proof worklist uses strided<[1], offset: ?> atomic cells.
+    $0 == "declare i64 @__clef_atomic_xchg_acqrel_at_i64(ptr, ptr, i64, i64, i64, i64, i64)" {
+        print "define internal i64 @__clef_atomic_xchg_acqrel_at_i64(ptr %a, ptr %p, i64 %off, i64 %sz, i64 %st, i64 %idx, i64 %v) alwaysinline {"
+        print "  %eff = add i64 %off, %idx"
+        print "  %ep = getelementptr i64, ptr %p, i64 %eff"
+        print "  %old = atomicrmw xchg ptr %ep, i64 %v acq_rel, align 8"
+        print "  ret i64 %old"
+        print "}"
+        next
+    }
+    $0 == "declare void @__clef_atomic_store_release_at_i64(ptr, ptr, i64, i64, i64, i64, i64)" {
+        print "define internal void @__clef_atomic_store_release_at_i64(ptr %a, ptr %p, i64 %off, i64 %sz, i64 %st, i64 %idx, i64 %v) alwaysinline {"
+        print "  %eff = add i64 %off, %idx"
+        print "  %ep = getelementptr i64, ptr %p, i64 %eff"
+        print "  store atomic i64 %v, ptr %ep release, align 8"
+        print "  ret void"
+        print "}"
+        next
+    }
     $0 == "declare { ptr, ptr, i64, [1 x i64], [1 x i64] } @__clef_vm_reserve_i64(i64)" {
         vm_empty_once()
         vm_decl_once(2)
@@ -360,30 +379,76 @@ patch_llvm_ir_posix() {
     $0 == "declare i64 @__phg_cstr_try_zero_copy(ptr, ptr, i64, i64, i64)" {
         print "define i64 @__phg_cstr_try_zero_copy(ptr %alloc, ptr %aligned, i64 %off, i64 %len, i64 %stride) {"
         print "entry:"
-        print "  %base = getelementptr i8, ptr %aligned, i64 %off"
-        print "  br label %scan"
-        print "scan:"
-        print "  %i = phi i64 [ 0, %entry ], [ %inext, %cont ]"
-        print "  %atEnd = icmp sge i64 %i, %len"
-        print "  br i1 %atEnd, label %checkTerm, label %checkByte"
-        print "checkByte:"
-        print "  %bp = getelementptr i8, ptr %base, i64 %i"
-        print "  %bv = load i8, ptr %bp, align 1"
-        print "  %hasInnerNul = icmp eq i8 %bv, 0"
-        print "  br i1 %hasInnerNul, label %reject, label %cont"
-        print "cont:"
-        print "  %inext = add i64 %i, 1"
-        print "  br label %scan"
-        print "checkTerm:"
-        print "  %endp = getelementptr i8, ptr %base, i64 %len"
-        print "  %term = load i8, ptr %endp, align 1"
-        print "  %isNul = icmp eq i8 %term, 0"
-        print "  %addr = ptrtoint ptr %base to i64"
-        print "  %res = select i1 %isNul, i64 %addr, i64 0"
-        print "  ret i64 %res"
-        print "reject:"
         print "  ret i64 0"
         print "}"
+        next
+    }
+    $0 == "declare void @__phg_explicit_bzero_bytes(ptr, ptr, i64, i64, i64, i64)" {
+        print "define internal void @__phg_explicit_bzero_bytes(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride, i64 %len) noinline nounwind {"
+        print "entry:"
+        print "  %empty = icmp sle i64 %len, 0"
+        print "  br i1 %empty, label %done, label %prep"
+        print "prep:"
+        print "  %base = getelementptr i8, ptr %aligned, i64 %off"
+        print "  %has8 = icmp sge i64 %len, 8"
+        print "  br i1 %has8, label %wloop, label %bchk"
+        print "wloop:"
+        print "  %wi = phi i64 [ 0, %prep ], [ %wi_n, %wloop ]"
+        print "  %wp = getelementptr i8, ptr %base, i64 %wi"
+        print "  store volatile i64 0, ptr %wp, align 1"
+        print "  %wi_n = add i64 %wi, 8"
+        print "  %wrem = sub i64 %len, %wi_n"
+        print "  %wmore = icmp sge i64 %wrem, 8"
+        print "  br i1 %wmore, label %wloop, label %bchk"
+        print "bchk:"
+        print "  %bi0 = phi i64 [ 0, %prep ], [ %wi_n, %wloop ]"
+        print "  %bmore0 = icmp slt i64 %bi0, %len"
+        print "  br i1 %bmore0, label %bloop, label %done"
+        print "bloop:"
+        print "  %bi = phi i64 [ %bi0, %bchk ], [ %bi_n, %bloop ]"
+        print "  %bp = getelementptr i8, ptr %base, i64 %bi"
+        print "  store volatile i8 0, ptr %bp, align 1"
+        print "  %bi_n = add i64 %bi, 1"
+        print "  %bmore = icmp slt i64 %bi_n, %len"
+        print "  br i1 %bmore, label %bloop, label %done"
+        print "done:"
+        print "  ret void"
+        print "}"
+        next
+    }
+    $0 == "declare void @__phg_c_free(i64)" {
+        if (!seen_free) { print "declare void @free(ptr)"; seen_free = 1 }
+        print "define internal void @__phg_c_free(i64 %p) nounwind {"
+        print "  %ptr = inttoptr i64 %p to ptr"
+        print "  call void @free(ptr %ptr)"
+        print "  ret void"
+        print "}"
+        next
+    }
+    $0 == "declare i64 @__phg_c_free_u(i64)" {
+        if (!seen_free) { print "declare void @free(ptr)"; seen_free = 1 }
+        print "define internal i64 @__phg_c_free_u(i64 %p) nounwind {"
+        print "  %ptr = inttoptr i64 %p to ptr"
+        print "  call void @free(ptr %ptr)"
+        print "  ret i64 0"
+        print "}"
+        next
+    }
+    $0 == "declare i64 @__phg_c_malloc(i64)" {
+        if (!seen_malloc) { print "declare ptr @malloc(i64)"; seen_malloc = 1 }
+        print "define internal i64 @__phg_c_malloc(i64 %n) nounwind {"
+        print "  %ptr = call ptr @malloc(i64 %n)"
+        print "  %r = ptrtoint ptr %ptr to i64"
+        print "  ret i64 %r"
+        print "}"
+        next
+    }
+    $0 == "declare void @free(ptr)" {
+        if (!seen_free) { print "declare void @free(ptr)"; seen_free = 1 }
+        next
+    }
+    $0 == "declare ptr @malloc(i64)" {
+        if (!seen_malloc) { print "declare ptr @malloc(i64)"; seen_malloc = 1 }
         next
     }
     $0 == "declare i32 @__clef_llvm_emit_obj(i64, i64, i64, i64, i64, i32)" {

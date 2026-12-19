@@ -1,7 +1,7 @@
 /// Program-level flat closures over dimensional quantities (zero-allocation capture record).
 module ProgramClosures
 
-[<Measure>] type m
+measure m
 
 type OffsetClosure = {
     Offset: float<m>

@@ -872,7 +872,7 @@ let test () =
 '@))
     Record 'TB26_LiveInlineAndSuspendingReplyContractAndPredTypeCheck' ($tb26Pos.pass -and $tb26Pos.stdout -ceq '15,15' -and $tb26Pos.sat -eq 0 -and (Rejected $tb26Neg '^CCS0001$')) "pos=$($tb26Pos.detail) sat=$($tb26Pos.sat) | neg=$($tb26Neg.detail)"
 
-    # TB27 (T2-07, T3-01, T3-02, T2-11): --dump-rpc-wait 1-based line:col matches CCS8360, parked receive dumped, OrderedCyclic(3).
+    # TB27 (T2-07, T3-01, T3-02, T2-11): --dump-rpc-wait 1-based line:col matches CLEF7010, parked receive dumped, OrderedCyclic(3).
     $tb27File = Source 'TB27_rpcwait' ($header + @'
 let parked (s: int) (m1: int) =
     let m2 : int = Actor.receive ()
@@ -886,7 +886,7 @@ let dynCall (target: ActorRef<int * ReplyToken<int>>) (x: int) =
     $tb27Res = CheckJson $tb27File
     $tb27Dump = (& $ClefExe compile $tb27File --check-only --no-cache --dump-rpc-wait 2>&1) -join "`n"
     $tb27Rc = $LASTEXITCODE
-    $tb27Warns = @($tb27Res.warnings | Where-Object code -eq 'CCS8360')
+    $tb27Warns = @($tb27Res.warnings | Where-Object code -eq 'CLEF7010')
     $tb27RecvWarn = @($tb27Warns | Where-Object { $_.snippet -match 'Actor\.receive' })
     $tb27DynWarn = @($tb27Warns | Where-Object { $_.snippet -match 'Actor\.postAndReply\b' })
     $tb27LocMatch = $tb27RecvWarn.Count -gt 0 -and $tb27DynWarn.Count -gt 0 -and

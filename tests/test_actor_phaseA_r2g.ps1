@@ -128,7 +128,7 @@ open Clef.Core.SI
 
 let call (target: ActorRef<int>) : Result<int, RpcFault> =
     Actor.postAndReplySupervised 5000<ms> target 1
-'@ 'CCS8360'
+'@ 'CLEF7010'
 
     RunPositiveCheck 'P06_OwnedRpc' @'
 module P06
@@ -137,7 +137,7 @@ open Clef.Core.SI
 
 let call (target: ActorRef<int>) : Result<int, RpcOwnedFault<int>> =
     Actor.tryPostAndReplyOwned 10<ms> target 7
-'@ 'CCS8360'
+'@ 'CLEF7010'
 
     RunPositiveCheck 'P07_LinearReply' @'
 module P07
@@ -210,7 +210,7 @@ let send (target: ActorRef<int>) =
     with | _ -> Error RpcCalleeCrashed
 '@
 
-    RunNegativeCode 'N02_CCS8361_FeasibleSelfWait' 'CCS8361' @'
+    RunNegativeCode 'N02_CLEF7009_FeasibleSelfWait' 'CLEF7009' @'
 module N02
 open Clef.Core.Actors
 
@@ -219,7 +219,7 @@ let handle (req: int) : Result<int, RpcFault> =
     Actor.postAndReply self req
 '@
 
-    RunNegativeCode 'N03_CCS8362_UnprovedPriority' 'CCS8362' @'
+    RunNegativeCode 'N03_CLEF7009_UnprovedPriority' 'CLEF7009' @'
 module N03
 open Clef.Core.Actors
 
@@ -227,7 +227,7 @@ let call (priority: int) (target: ActorRef<int>) : Result<int, RpcFault> =
     Actor.postAndReplyWithPriority priority target 7
 '@
 
-    RunNegativeCode 'N04_CCS8363_InvalidTimeout' 'CCS8363' @'
+    RunNegativeCode 'N04_CLEF7045_InvalidTimeout' 'CLEF7045' @'
 module N04
 open Clef.Core.Actors
 open Clef.Core.SI

@@ -58,7 +58,7 @@ let rec wsCollectPkgClosure (projPathRaw: string) (lockDir: string) (pkgPaths: s
                 let baseDir = dirOfPath normProj
                 let depInfo : string array = Array.zeroCreate 2
                 let mutable di = 0
-                while di < depCnt.[0] && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
+                while di >= 0 && di < depKeys.Length && di < depKinds.Length && di < depVal1.Length && di < depVal2.Length && di < depCnt.[0] && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
                     depInfo.[0] <- ""
                     depInfo.[1] <- ""
                     let depFull = wsResolveDepSpec normProj baseDir depKeys.[di] depKinds.[di] depVal1.[di] depVal2.[di] depInfo st true
@@ -152,33 +152,35 @@ let wsWriteLock (targetPath: string) (st: int array) : int =
     if not (wsResolveRootPackages targetPath lockOut pkgPaths pkgNames pkgVers pkgSources pkgRevs pkgShas cntRef st) then 1
     else
         let cnt = cntRef.[0]
-        let order : int array = Array.zeroCreate WS_MAX_PACKAGES
-        wsSortPackageIndices pkgNames pkgPaths cnt order
-        let out : int array = Array.zeroCreate (cnt * 512 + 4096)
-        let pos : int array = Array.zeroCreate 1
-        bufEmitStr out pos "# Deterministic Clef lockfile (Pure-Clef, FIPS 180-4 SHA-256)\nversion = 1\n"
-        let mutable i = 0
-        while i < cnt do
-            let idx = order.[i]
-            bufEmitStr out pos "\n[[package]]\nname = "
-            wsEmitTomlEscStr out pos pkgNames.[idx]
-            bufEmitStr out pos "\nversion = "
-            wsEmitTomlEscStr out pos pkgVers.[idx]
-            bufEmitStr out pos "\nsource = "
-            wsEmitTomlEscStr out pos pkgSources.[idx]
-            if pkgRevs.[idx].Length > 0 then
-                bufEmitStr out pos "\nrev = "
-                wsEmitTomlEscStr out pos pkgRevs.[idx]
-            bufEmitStr out pos "\nsha256 = "
-            wsEmitTomlEscStr out pos pkgShas.[idx]
-            bufEmitStr out pos "\n"
-            i <- i + 1
-        if writeFileBytes lockOut.[0] out pos.[0] <> 0 then
-            Console.ewriteln (String.concat2 "clef restore: failed to write lockfile: " lockOut.[0])
-            1
+        if cnt < 0 || cnt > WS_MAX_PACKAGES then 1
         else
-            Console.writeln (String.concat2 "restore: wrote " (String.concat2 lockOut.[0] (String.concat2 " (" (String.concat2 (Format.int cnt) " packages)"))))
-            0
+            let order : int array = Array.zeroCreate WS_MAX_PACKAGES
+            wsSortPackageIndices pkgNames pkgPaths cnt order
+            let out : int array = Array.zeroCreate (cnt * 512 + 4096)
+            let pos : int array = Array.zeroCreate 1
+            bufEmitStr out pos "# Deterministic Clef lockfile (Pure-Clef, FIPS 180-4 SHA-256)\nversion = 1\n"
+            let mutable i = 0
+            while i < cnt do
+                let idx = order.[i]
+                bufEmitStr out pos "\n[[package]]\nname = "
+                wsEmitTomlEscStr out pos pkgNames.[idx]
+                bufEmitStr out pos "\nversion = "
+                wsEmitTomlEscStr out pos pkgVers.[idx]
+                bufEmitStr out pos "\nsource = "
+                wsEmitTomlEscStr out pos pkgSources.[idx]
+                if pkgRevs.[idx].Length > 0 then
+                    bufEmitStr out pos "\nrev = "
+                    wsEmitTomlEscStr out pos pkgRevs.[idx]
+                bufEmitStr out pos "\nsha256 = "
+                wsEmitTomlEscStr out pos pkgShas.[idx]
+                bufEmitStr out pos "\n"
+                i <- i + 1
+            if writeFileBytes lockOut.[0] out pos.[0] <> 0 then
+                Console.ewriteln (String.concat2 "clef restore: failed to write lockfile: " lockOut.[0])
+                1
+            else
+                Console.writeln (String.concat2 "restore: wrote " (String.concat2 lockOut.[0] (String.concat2 " (" (String.concat2 (Format.int cnt) " packages)"))))
+                0
 
 /// Fail-closed verification of `clef.lock` (`CCS8602 [LockfileMismatch]`) on `--locked` / `clef restore --frozen`.
 let wsVerifyLock (targetPath: string) (st: int array) : int =

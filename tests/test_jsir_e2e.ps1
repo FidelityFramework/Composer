@@ -332,15 +332,16 @@ let main (args: string array) : int =
     let dts = "export declare function pureAdd(a: number, b: number): number;\nexport declare function deceptiveThrow(x: number): number;\nexport declare function dynamicEval(s: string): number;\n"
     let dm = parseDtsDeclarations dts
     let res = crossCheckAndEmit "Host.Real" "real_host_lib" dm jm sat
-    if res.WitnessCount >= 3 && res.WitnessTiers.[0] = TIER_0_ELIDED && res.WitnessTiers.[1] = TIER_2_CONTRADICTION_TRAP && res.WitnessTiers.[2] = TIER_3_HOST_OPAQUE && res.DiagCount >= 1 then
+    if sat.Converged && res.WitnessCount >= 3 && res.WitnessTiers.Length >= 3 && res.WitnessTiers.[0] = TIER_0_ELIDED && res.WitnessTiers.[1] = TIER_2_CONTRADICTION_TRAP && res.WitnessTiers.[2] = TIER_3_HOST_OPAQUE && res.DiagCount >= 1 then
         Console.writeln "REAL_JSIR_SATURATION_OK"
         0
     else
         Console.ewriteln (String.concat2 "probe mismatch witnesses=" (Format.int res.WitnessCount))
         Console.ewriteln (String.concat2 "jm.FnCount=" (Format.int jm.FnCount))
-        Console.ewriteln (Format.int res.WitnessTiers.[0])
-        Console.ewriteln (Format.int res.WitnessTiers.[1])
-        Console.ewriteln (Format.int res.WitnessTiers.[2])
+        let mutable i = 0
+        while i < 3 && i < res.WitnessTiers.Length do
+            Console.ewriteln (Format.int res.WitnessTiers.[i])
+            i <- i + 1
         Console.ewriteln (Format.int res.DiagCount)
         1
 "@

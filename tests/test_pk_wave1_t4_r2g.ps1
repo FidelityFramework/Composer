@@ -111,11 +111,18 @@ let f2 (x: int) (y: int) (z: int) (u0: int) (u1: int) (u2: int) (u3: int) (u4: i
 '@ 1
 
 # 2. Ex falso disconnected unsat (Review Focus #3a completeness)
-Test-PassZeroSat "t4_ex_falso_disconnected_unsat" @'
+Test-FailClosed "t4_ex_falso_disconnected_unsat" @'
 let exFalsoRel (a: int) (b: int) (x: int) : int =
     require (a < b && b < a)
     prove (x + 1 > 0 && x + 2 > 0)
     x
+'@ 'CLEF1002'
+Test-PassZeroSat "t4_disconnected_unreachable_branch" @'
+let exFalsoRel (a: int) (b: int) (x: int) : int =
+    if a < b && b < a then
+        prove (x + 1 > 0 && x + 2 > 0)
+        x
+    else x
 '@
 
 # 3. Negative (Review Focus #3a soundness): disconnected ex falso MUST NOT poison theorem cache for satisfiable caller!

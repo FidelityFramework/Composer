@@ -1,8 +1,8 @@
 /// Sample 15b: Dimensional scalar sequence elements (distance and duration).
 module SequenceElements
 
-[<Measure>] type distance
-[<Measure>] type duration
+measure distance
+measure duration
 
 let sumDistances (xs: inref<float<distance> array>) : float<distance> =
     let mutable total : float<distance> = 0.0<distance>

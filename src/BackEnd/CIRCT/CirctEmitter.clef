@@ -10,6 +10,7 @@ open Fidelity.PHG.PhgPhysicalStores
 // Spec: `spec/backend-lowering-architecture.md` (§2, §7.11)
 // =========================================================================
 
+/// @spec-rule: rule.width-inference.from-range@0170, rule.ntu.coeffects-preserved@0232
 let fpgaTypeBits (sym: SymStore) (ty: int) : int =
     ensure fun r -> r >= 1
     let _sDu = sym.Core.Du
@@ -33,16 +34,20 @@ let fpgaTypeBits (sym: SymStore) (ty: int) : int =
         else 32
     else 32
 
+/// @spec-rule: rule.severity.error-is-not-accepted@0004
+/// @spec-diag: CLEF7020@0201
 let fpgaFailUnsupported (msg: string) (st: int array) : unit =
     let ec = st.[(stSlotIdx StateSlot.ErrCnt)]
     if ec < 8 then Console.ewriteln msg
     st.[(stSlotIdx StateSlot.ErrCnt)] <- ec + 1
 
+/// @spec-rule: rule.contracts.erased-clauses-proof-only@0038
 let fpgaIsErasedNodeKind (k: NodeKind) : bool =
     k = NodeKind.Require || k = NodeKind.Ensure || k = NodeKind.Prove || k = NodeKind.Invariant || k = NodeKind.Decreases ||
     k = NodeKind.ProveLet || k = NodeKind.RequireLet || k = NodeKind.RequireLetTup || k = NodeKind.ProveLetTup ||
     k = NodeKind.DeclRequireLet || k = NodeKind.DeclProveLet
 
+/// @spec-rule: rule.check.elided-gives-then-branch@0034, rule.enforcement.hybrid.proved.guard-elided@0013
 let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : int =
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
@@ -350,6 +355,7 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitStr out st " = hw.constant 0 : i32\n"
             w
 
+/// @spec-rule: rule.struct-of-arrays.columnar-record@0154, rule.ntu.coeffects-preserved@0232, rule.contracts.erased-clauses-proof-only@0038, rule.section.per-target-context@0233
 let emitFpgaFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec

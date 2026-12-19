@@ -1,7 +1,7 @@
 /// Same-format IEEE comparisons preserve dimensions and produce Boolean results.
 module RealComparisons
 
-[<Measure>] type m
+measure m
 
 let equal (left: float<m>) (right: float<m>) : bool = left = right
 let different (left: float<m>) (right: float<m>) : bool = left <> right

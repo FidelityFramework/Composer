@@ -267,6 +267,7 @@ let main () : int =
 '@ "24"
 
 # RT07: Arena.reset invalidates prior disjointness provenance!
+# @spec-test: rule.arena.reset-invalidates-views@0223
 Assert-NegDiag "RT07_Neg_ArenaResetInvalidatesDisjoint" @'
 module M
 type TwoV : struct = {
@@ -279,6 +280,21 @@ let unsoundReset () : TwoV =
     let a : View<int> = Arena.alloc ar 8
     Arena.reset ar
     let b : View<int> = Arena.alloc ar 8
+    { A = a; B = b }
+'@ "CLEF7027"
+
+# With both views live the proof kernel still has to reject overlapping storage.
+Assert-NegDiag "RT07b_Neg_LiveArenaAliasDisjoint" @'
+module M
+type TwoV : struct = {
+    A : View<int>
+    B : View<int>
+} invariant (B.Length = A.Length && View.disjoint A B)
+
+let alias () : TwoV =
+    let ar = Arena.create 256
+    let a : View<int> = Arena.alloc ar 8
+    let b = a
     { A = a; B = b }
 '@ "CCS848[23]"
 

@@ -1,0 +1,13 @@
+[package]
+name = "Counter"
+version = "0.1.0"
+
+[build]
+output_kind = "executable"
+sources = ["Counter.clef"]
+
+[compilation]
+target = "wasm"
+
+[platform]
+word_size = 32

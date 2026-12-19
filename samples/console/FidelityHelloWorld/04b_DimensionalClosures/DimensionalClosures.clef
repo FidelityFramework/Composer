@@ -1,8 +1,8 @@
 /// Dimensional flat closures preserving Units-of-Measure and pure-NTU range invariants.
 module DimensionalClosures
 
-[<Measure>] type m
-[<Measure>] type s
+measure m
+measure s
 
 type Scaler = {
     Factor: float

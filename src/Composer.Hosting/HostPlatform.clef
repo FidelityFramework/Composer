@@ -435,19 +435,23 @@ let readArgv0 () : string =
                 sliceStr buf 0 len
 
 let winWriteU32LE (buf: int array) (off: int) (v: int) : unit =
+    require (off >= 0 && off <= buf.Length - 4)
     buf.[off] <- v &&& 255
     buf.[off + 1] <- (Bits.shrUnsigned v 8) &&& 255
     buf.[off + 2] <- (Bits.shrUnsigned v 16) &&& 255
     buf.[off + 3] <- (Bits.shrUnsigned v 24) &&& 255
 
 let winWriteU64LE (buf: int array) (off: int) (v: int) : unit =
+    require (off >= 0 && off <= buf.Length - 8)
     winWriteU32LE buf off (v &&& 0xFFFFFFFF)
     winWriteU32LE buf (off + 4) (Bits.shrUnsigned v 32)
 
 let winReadU32LE (buf: int array) (off: int) : int =
+    require (off >= 0 && off <= buf.Length - 4)
     (buf.[off] &&& 255) ||| ((buf.[off + 1] &&& 255) <<< 8) ||| ((buf.[off + 2] &&& 255) <<< 16) ||| ((buf.[off + 3] &&& 255) <<< 24)
 
 let winReadU64LE (buf: int array) (off: int) : int =
+    require (off >= 0 && off <= buf.Length - 8)
     let lo = winReadU32LE buf off
     let hi = winReadU32LE buf (off + 4)
     lo ||| (hi <<< 32)
@@ -535,7 +539,7 @@ let hostReadEnvVar (name: string) : string =
             let mutable found = false
             while i < total && not found do
                 let es = i
-                while i < total && buf.[i] <> 0 do i <- i + 1
+                while i >= 0 && i < buf.Length && i < total && buf.[i] <> 0 do i <- i + 1
                 let el = i - es
                 if el > kl && bytesEqLit buf es kl keyEq then
                     res <- sliceStr buf (es + kl) (el - kl)
@@ -676,7 +680,7 @@ let runExecWin (file: string) (args: string array) (stdinFile: string) (stdoutFi
         appendWinArg cmdBuf cmdPos args.[ai] false
         ai <- ai + 1
     let exactLen = cmdPos.[0] + 1
-    let exactCmd : int array = Array.zeroCreate exactLen
+    let exactCmd : int array = Array.zeroCreate (max 0 exactLen)
     Array.blit cmdBuf 0 exactCmd 0 cmdPos.[0]
     exactCmd.[cmdPos.[0]] <- 0
     let si : int array = Array.zeroCreate 104
@@ -763,7 +767,7 @@ let spawnExecWin (file: string) (args: string array) : int =
         appendWinArg cmdBuf cmdPos args.[ai] false
         ai <- ai + 1
     let exactLen = cmdPos.[0] + 1
-    let exactCmd : int array = Array.zeroCreate exactLen
+    let exactCmd : int array = Array.zeroCreate (max 0 exactLen)
     Array.blit cmdBuf 0 exactCmd 0 cmdPos.[0]
     exactCmd.[cmdPos.[0]] <- 0
     let si : int array = Array.zeroCreate 104

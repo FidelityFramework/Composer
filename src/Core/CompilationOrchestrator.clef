@@ -1,5 +1,6 @@
 module Composer.Core.CompilationOrchestrator
 open Clef.Arena.SyntaxKinds
+open Clef.Arena.Directives
 open Clef.Arena.Utf8Lexer
 open Clef.Arena.ClefParser
 open Clef.Compiler.Service.Frontend.TypeChecker.SymbolsAndLookup
@@ -66,6 +67,7 @@ let winToWslPath (p: string) : string =
 
 /// Mechanically unparse genuine Google `jsir`/`jshir` MLIR to ES2022 JS via native `jsir_gen --passes=jsir2ast,ast2source`.
 /// Spec: `spec/javascript-boundary.md §7.2`, `spec/backend-lowering-architecture.md §2.0, §7.2` (ZERO opaque optimizers!).
+/// @spec-rule: rule.entry.jsir.module-export@0007, rule.severity.error-is-not-accepted@0004
 let lowerJsirToJs (jsirBuf: int array) (jsirLen: int) (outPath: string) (tmpPrefix: string) : int =
     let mlirPath = String.concat2 tmpPrefix ".jsir.mlir"
     let tmpJsPath = String.concat2 tmpPrefix ".out.mjs"
@@ -119,6 +121,7 @@ let lowerJsirToJs (jsirBuf: int array) (jsirLen: int) (outPath: string) (tmpPref
 ///   unsat   -> OB_ST_SOLVER (guard elided)
 ///   sat     -> OB_ST_VIOLATED + CCS8350 hard front-end trap
 ///   unknown -> retains OB_ST_PENDING (runtime guard kept)
+/// @spec-rule: rule.standing.exactly-one@0009, rule.enforcement.hybrid.proved.accepted@0013, rule.enforcement.hybrid.proved.guard-elided@0013, rule.enforcement.hybrid.backstopped.unknown.accepted@0013, rule.enforcement.hybrid.backstopped.unknown.guard-retained@0013, rule.enforcement.hybrid.refuted.rejected@0013, rule.enforcement.static.falsifiable.rejected@0013, rule.disposition.rejected-is-diagnosed@0010
 let runCvc5SmtGate (phgHdr: int array) (phgObs: PhgObsSoA) (st: int array) : unit =
     let rawObCnt = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
     let obCnt = if rawObCnt <= 0 then 0 elif rawObCnt <= phgObs.Site.Length then rawObCnt else phgObs.Site.Length
@@ -198,7 +201,8 @@ let writeCompileDossier (dossierPath: string) (inPath: string) (src: int array) 
     if dossierPath.Length > 0 then
         let pkgMeta : string array = Array.zeroCreate 2
         extractPackageNameVersion inPath pkgMeta
-        let dBuf : int array = Array.zeroCreate 262144
+        let dBufCap = dossierRecommendedBufSize phgHdr st src.Length
+        let dBuf : int array = Array.zeroCreate dBufCap
         let dLen = dossierEmitJson pkgMeta.[0] pkgMeta.[1] src tok ast ex sym st phgHdr phgObs phgCts ccPool stats ifaceDigest dBuf
         let dDir = dirOfPath (normalizePath dossierPath)
         if dDir.Length > 0 && dDir <> "." then ensureDirRecursive dDir
@@ -257,15 +261,23 @@ type FrontendPipelineOptions : struct =
       AuditProofs: bool
       FoldMask: int
       ShowTimings: bool
+      TraceSaturation: bool
       ComputeStats: bool
       ShardIdx: int
       ShardCnt: int
       ShardOutPath: string
       ShardHandles: int array
       ShardPaths: string array
-      TrustedRt: int array }
+      TrustedRt: int array
+      ExportBarePath: string
+      ExportModName: string
+      FilePaths: string array
+      Defines: string array
+      DefCnt: int
+      KnownDefines: string array
+      KnownCnt: int }
 
-let literal SHARD_RESULT_MAGIC = 5995629394452836401
+let literal SHARD_RESULT_MAGIC = 5995629394452836403
 
 let writeShardResultFile
     (path: string) (shardIdx: int) (shardCnt: int) (fnCnt: int) (obCntBefore: int) (obStatusBefore: int array)
@@ -283,25 +295,27 @@ let writeShardResultFile
         while oi < obPreLim do
             invariant (0 <= oi && oi <= obPreLim && 0 <= obUpdCnt && obUpdCnt <= oi)
             decreases (obPreLim - oi)
-            let stV = int phgObs.Status.[oi]
-            let lkV = if oi < COND_OB_CAP then ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + oi] else 0
+            let stV = int phgObs.Status.[oi] ||| (phgObs.IndexSign.[oi] <<< 5)
+            let lkV = if oi < ccPool.Conditions.[0].Links.Length then ccPool.Conditions.[0].Links.[oi] else 0
             if stV <> obStatusBefore.[oi] || lkV <> 0 then obUpdCnt <- obUpdCnt + 1
             oi <- oi + 1
         let ctRaw = phgHdr.[(phgHdrSlot PhgHdrSlot.CtCnt)]
-        let ctLim = if ctRaw < 0 then 0 elif ctRaw > phgCts.Owner.Length then phgCts.Owner.Length else ctRaw
-        let cMeta = ccPool.CondFnMeta
-        let cPrem = ccPool.CondPrem
-        let cEdge = ccPool.CondEdge
-        let condFnLim = if fnCnt <= 0 then 0 elif fnCnt > COND_FN_CAP then COND_FN_CAP else fnCnt
+        let ctLim = if ctRaw < 0 then 0 elif ctRaw > phgCts.Rows.Owner.Length then phgCts.Rows.Owner.Length else ctRaw
+        let cMeta = ccPool.Conditions.[0].Meta
+        let cEdge = ccPool.Conditions.[0].Edges
+        let condFnLim = if fnCnt <= 0 then 0 elif fnCnt > ccPool.Conditions.[0].Meta.PremCnt.Length then ccPool.Conditions.[0].Meta.PremCnt.Length else fnCnt
         let mutable condFnCnt = 0
+        let mutable premiseWords = 0
         let mutable fi = 0
         while fi < condFnLim do
             invariant (0 <= fi && fi <= condFnLim && 0 <= condFnCnt && condFnCnt <= fi)
             decreases (condFnLim - fi)
-            if cMeta.PremCnt.[fi] > 0 || cMeta.CovLeafCnt.[fi] > 0 then condFnCnt <- condFnCnt + 1
+            if cMeta.PremCnt.[fi] > 0 || cMeta.CovLeafCnt.[fi] > 0 then
+                condFnCnt <- condFnCnt + 1
+                premiseWords <- premiseWords + cMeta.PremCnt.[fi] * COND_PREM_STRIDE
             fi <- fi + 1
         let ceRaw = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCnt)]
-        let ceLim = if ceRaw < 0 then 0 elif ceRaw > COND_EDGE_CAP then COND_EDGE_CAP else ceRaw
+        let ceLim = if ceRaw < 0 then 0 elif ceRaw > ccPool.Conditions.[0].Edges.CallerFi.Length then ccPool.Conditions.[0].Edges.CallerFi.Length else ceRaw
         let diagRaw = st.[(stSlotIdx StateSlot.DiagCnt)]
         let diagLim = if diagRaw < 0 then 0 elif diagRaw > SYM_DIAG_CAP then SYM_DIAG_CAP else diagRaw
         let hcLim = if fnCnt <= 0 then 0 elif fnCnt > fnHasCheck.Length then fnHasCheck.Length else fnCnt
@@ -312,8 +326,8 @@ let writeShardResultFile
             decreases (hcLim - hi)
             if fnHasCheck.[hi] <> 0 then hcCnt <- hcCnt + 1
             hi <- hi + 1
-        let totalWords = 18 + obUpdCnt * 3 + obNewCnt * 7 + ctLim * 8 + condFnCnt * 23 + ceLim * 4 + diagLim * 4 + hcCnt
-        let words : int array = Array.zeroCreate totalWords
+        let totalWords = 18 + obUpdCnt * 4 + obNewCnt * 9 + ctLim * 8 + condFnCnt * 3 + premiseWords + ceLim * 4 + diagLim * 4 + hcCnt
+        let words : int array = Array.zeroCreate (max 0 totalWords)
         words.[0] <- SHARD_RESULT_MAGIC
         words.[1] <- shardIdx
         words.[2] <- shardCnt
@@ -335,19 +349,20 @@ let writeShardResultFile
         let mutable pos = 18
         oi <- 0
         while oi < obPreLim do
-            let stV = int phgObs.Status.[oi]
-            let lkV = if oi < COND_OB_CAP then ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + oi] else 0
+            let stV = int phgObs.Status.[oi] ||| (phgObs.IndexSign.[oi] <<< 5)
+            let lkV = if oi < ccPool.Conditions.[0].Links.Length then ccPool.Conditions.[0].Links.[oi] else 0
             let stChg = stV <> obStatusBefore.[oi]
-            if (stChg || lkV <> 0) && pos + 3 <= totalWords then
+            if (stChg || lkV <> 0) && pos + 4 <= totalWords then
                 words.[pos] <- oi
                 words.[pos + 1] <- if stChg then stV else -1
                 words.[pos + 2] <- lkV
-                pos <- pos + 3
+                words.[pos + 3] <- phgObs.IndexUpper.[oi]
+                pos <- pos + 4
             oi <- oi + 1
         let mutable ni = obPreLim
         while ni < obLim do
-            if pos + 7 <= totalWords && ni < phgObs.Site.Length then
-                let lkN = if ni < COND_OB_CAP then ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + ni] else 0
+            if pos + 9 <= totalWords && ni < phgObs.Site.Length then
+                let lkN = if ni < ccPool.Conditions.[0].Links.Length then ccPool.Conditions.[0].Links.[ni] else 0
                 words.[pos + 0] <- phgObs.Site.[ni].Idx
                 words.[pos + 1] <- int phgObs.Kind.[ni]
                 words.[pos + 2] <- int phgObs.Status.[ni]
@@ -355,31 +370,35 @@ let writeShardResultFile
                 words.[pos + 4] <- phgObs.Hi.[ni]
                 words.[pos + 5] <- phgObs.Aux.[ni].Idx
                 words.[pos + 6] <- lkN
-                pos <- pos + 7
+                words.[pos + 7] <- phgObs.IndexSign.[ni]
+                words.[pos + 8] <- phgObs.IndexUpper.[ni]
+                pos <- pos + 9
             ni <- ni + 1
         let mutable ci = 0
         while ci < ctLim do
             if pos + 8 <= totalWords then
-                let pk = phgCts.Packed.[ci]
-                words.[pos + 0] <- phgCts.Owner.[ci].Idx
-                words.[pos + 1] <- phgCts.Clause.[ci].Idx
-                words.[pos + 2] <- phgCts.Pred.[ci].Idx
-                words.[pos + 3] <- phgCts.Else.[ci].Idx
+                let pk = phgCts.Rows.Packed.[ci]
+                words.[pos + 0] <- phgCts.Rows.Owner.[ci].Idx
+                words.[pos + 1] <- phgCts.Rows.Clause.[ci].Idx
+                words.[pos + 2] <- phgCts.Rows.Pred.[ci].Idx
+                words.[pos + 3] <- phgCts.Rows.Else.[ci].Idx
                 words.[pos + 4] <- pk.Kind
                 words.[pos + 5] <- pk.Discharge
                 words.[pos + 6] <- pk.Flags
-                words.[pos + 7] <- phgCts.Aux.[ci].Idx
+                words.[pos + 7] <- phgCts.Rows.Aux.[ci].Idx
                 pos <- pos + 8
             ci <- ci + 1
         fi <- 0
         while fi < condFnLim do
-            if (cMeta.PremCnt.[fi] > 0 || cMeta.CovLeafCnt.[fi] > 0) && pos + 23 <= totalWords then
+            let width = 3 + cMeta.PremCnt.[fi] * COND_PREM_STRIDE
+            if (cMeta.PremCnt.[fi] > 0 || cMeta.CovLeafCnt.[fi] > 0) && pos + width <= totalWords then
+                let cPrem = ccPool.Conditions.[0].Rows.[fi]
                 words.[pos + 0] <- fi
                 words.[pos + 1] <- cMeta.PremCnt.[fi]
                 words.[pos + 2] <- cMeta.CovLeafCnt.[fi]
                 let mutable pki = 0
-                while pki < COND_PREM_PER_FN do
-                    let pIdx = fi * COND_PREM_PER_FN + pki
+                while pki < cMeta.PremCnt.[fi] do
+                    let pIdx = pki
                     let bo = pos + 3 + pki * COND_PREM_STRIDE
                     words.[bo + 0] <- cPrem.Kind.[pIdx]
                     words.[bo + 1] <- cPrem.ArrParam.[pIdx]
@@ -387,7 +406,7 @@ let writeShardResultFile
                     words.[bo + 3] <- cPrem.ParamB.[pIdx]
                     words.[bo + 4] <- cPrem.ConstOff.[pIdx]
                     pki <- pki + 1
-                pos <- pos + 23
+                pos <- pos + width
             fi <- fi + 1
         let mutable ei = 0
         while ei < ceLim do
@@ -442,23 +461,25 @@ let mergeShardResultFile
         let hcCnt = words.[17]
         let mutable pos = 18
         let mutable oi = 0
-        while oi < obUpdCnt && pos + 3 <= wCnt do
+        while oi < obUpdCnt && pos + 4 <= wCnt do
             let obIdx = words.[pos]
             let stV = words.[pos + 1]
             let lkV = words.[pos + 2]
             if obIdx >= 0 && obIdx < phgObs.Status.Length && stV >= 0 then
-                phgObs.Status.[obIdx] <- toObligationStatus stV
-            if obIdx >= 0 && obIdx < COND_OB_CAP && lkV <> 0 then
-                ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + obIdx] <- lkV
-            pos <- pos + 3
+                phgObs.Status.[obIdx] <- toObligationStatus (stV &&& 15)
+                phgJoinIndexRange phgObs obIdx ((stV >>> 5) &&& 3) words.[pos + 3]
+            if obIdx >= 0 && obIdx < ccPool.Conditions.[0].Links.Length && lkV <> 0 then
+                ccPool.Conditions.[0].Links.[obIdx] <- lkV
+            pos <- pos + 4
             oi <- oi + 1
         let mutable ni = 0
-        while ni < obNewCnt && pos + 7 <= wCnt do
+        while ni < obNewCnt && pos + 9 <= wCnt do
             let newObIdx = phgAddObligation phgHdr phgObs words.[pos + 0] words.[pos + 1] words.[pos + 2] words.[pos + 3] words.[pos + 4] words.[pos + 5]
+            phgJoinIndexRange phgObs newObIdx words.[pos + 7] words.[pos + 8]
             let lkN = words.[pos + 6]
-            if newObIdx >= 0 && newObIdx < COND_OB_CAP && lkN <> 0 then
-                ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondObLink) + newObIdx] <- lkN
-            pos <- pos + 7
+            if newObIdx >= 0 && newObIdx < ccPool.Conditions.[0].Links.Length && lkN <> 0 then
+                ccPool.Conditions.[0].Links.[newObIdx] <- lkN
+            pos <- pos + 9
             ni <- ni + 1
         let astCnt = st.[(stSlotIdx StateSlot.AstCnt)]
         let mutable ci = 0
@@ -471,24 +492,27 @@ let mergeShardResultFile
             let cDisch = words.[pos + 5]
             let cFlags = words.[pos + 6]
             let cAux = words.[pos + 7]
-            let _ = phgAddContract phgHdr phgCts ownerId clId prId elId cKind cDisch cFlags cAux
+            let _ = phgPublishContract PhgInference.ContractMerge phgHdr phgCts ownerId clId prId elId cKind cDisch cFlags cAux
             if cKind = (int ContractKind.Check) && cDisch = (int ContractDischarge.Proved) && clId > 0 then
                 let clNid = clId - 1
                 if clNid >= 0 && clNid < astCnt && clNid < ast.Kind.Length && (int ast.Kind.[clNid]) = (int NodeKind.Check) then
                     ast.Aux.[clNid] <- 1
             pos <- pos + 8
             ci <- ci + 1
-        let cMeta = ccPool.CondFnMeta
-        let cPrem = ccPool.CondPrem
+        let cMeta = ccPool.Conditions.[0].Meta
         let mutable fi = 0
-        while fi < condFnCnt && pos + 23 <= wCnt do
+        let mutable validRows = true
+        while fi < condFnCnt && pos + 3 <= wCnt && validRows do
             let fIdx = words.[pos + 0]
-            if fIdx >= 0 && fIdx < COND_FN_CAP then
+            let count = words.[pos + 1]
+            if fIdx >= 0 && fIdx < cMeta.PremCnt.Length && count >= 0 && count <= (wCnt - pos - 3) / COND_PREM_STRIDE then
+                let cPrem = ccCondNewRow (if count > 0 then count else 1)
+                ccPool.Conditions.[0].Rows.[fIdx] <- cPrem
                 cMeta.PremCnt.[fIdx] <- words.[pos + 1]
                 cMeta.CovLeafCnt.[fIdx] <- words.[pos + 2]
                 let mutable pki = 0
-                while pki < COND_PREM_PER_FN do
-                    let pIdx = fIdx * COND_PREM_PER_FN + pki
+                while pki < count do
+                    let pIdx = pki
                     let bo = pos + 3 + pki * COND_PREM_STRIDE
                     cPrem.Kind.[pIdx] <- words.[bo + 0]
                     cPrem.ArrParam.[pIdx] <- words.[bo + 1]
@@ -496,7 +520,10 @@ let mergeShardResultFile
                     cPrem.ParamB.[pIdx] <- words.[bo + 3]
                     cPrem.ConstOff.[pIdx] <- words.[bo + 4]
                     pki <- pki + 1
-            pos <- pos + 23
+                pos <- pos + 3 + count * COND_PREM_STRIDE
+            else
+                validRows <- false
+                pos <- wCnt
             fi <- fi + 1
         let mutable ei = 0
         while ei < ceLim && pos + 4 <= wCnt do
@@ -521,7 +548,7 @@ let mergeShardResultFile
             if hFi >= 0 && hFi < fnHasCheck.Length then fnHasCheck.[hFi] <- 1
             pos <- pos + 1
             hi <- hi + 1
-        true
+        validRows && fi = condFnCnt && ei = ceLim && di = diagLim && hi = hcCnt && pos = wCnt
 
 type FrontendPipelineResult : struct =
     { Tok: TokenSoA
@@ -543,9 +570,422 @@ type FrontendPipelineResult : struct =
       Stats: int array
       Timings: FrontendTimings }
 
+// =========================================================================
+// Farscape BAREWire C-ABI Export Manifest Binding (`ClefSpec.Boundary.FarscapeBoundary`)
+// Decodes `.fbare` (magic `0x47485046`, format version 2 or 3), validates exact
+// arity/type/ABI conformance against the settled PHG, and marks matched Clef
+// functions with `FnFlag.CExport` + parameter/return ABI widths (fail-closed).
+// =========================================================================
+
+let bareReadU8 (data: int array) (dataLen: int) (off: int) : int * int =
+    if off >= 0 && off + 1 <= dataLen && off < data.Length then (data.[off] &&& 255, off + 1)
+    else (0, -1)
+
+let bareReadU32 (data: int array) (dataLen: int) (off: int) : int * int =
+    if off >= 0 && off + 4 <= dataLen && off + 3 < data.Length then
+        let b0 = data.[off] &&& 255
+        let b1 = data.[off + 1] &&& 255
+        let b2 = data.[off + 2] &&& 255
+        let b3 = data.[off + 3] &&& 255
+        (b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24), off + 4)
+    else (0, -1)
+
+let bareReadUInt (data: int array) (dataLen: int) (off: int) : int * int =
+    let mutable res = 0
+    let mutable sh = 0
+    let mutable pos = off
+    let mutable fin = off < 0
+    while not fin do
+        if pos < 0 || pos >= dataLen || pos >= data.Length then
+            pos <- -1
+            fin <- true
+        else
+            let b = data.[pos] &&& 255
+            let more = (b &&& 128) <> 0
+            let ov = sh >= 63 && (more || (b &&& 126) <> 0)
+            if sh < 0 || sh >= 64 || ov then
+                pos <- -1
+                fin <- true
+            else
+                res <- res ||| ((b &&& 127) <<< sh)
+                sh <- sh + 7
+                pos <- pos + 1
+                if not more then fin <- true
+    if pos >= 0 then (res, pos) else (0, -1)
+
+let bareReadInt (data: int array) (dataLen: int) (off: int) : int * int =
+    let (u, nxt) = bareReadUInt data dataLen off
+    if nxt < 0 then (0, -1)
+    else
+        let half = (u >>> 1) &&& 9223372036854775807
+        let signMask = -(u &&& 1)
+        (half ^^^ signMask, nxt)
+
+let bareReadString (data: int array) (dataLen: int) (off: int) : string * int =
+    let (slen, nxt) = bareReadUInt data dataLen off
+    if nxt < 0 || slen < 0 || slen > dataLen - nxt || nxt + slen > data.Length then ("", -1)
+    else (sliceStr data nxt slen, nxt + slen)
+
+let bareParamAbiTag (carrier: int) (width: int) (role: int) : int =
+    // Validate carrier & width domain strictly BEFORE applying byref/pointer role (fail-closed)
+    let carrierOk =
+        if carrier = 0 || carrier = 1 then width >= 0 && width <= 3
+        elif carrier = 3 || carrier = 4 || carrier = 5 then true
+        else false
+    if not carrierOk then -1
+    elif role = 1 then 4
+    elif role <> 0 then -1
+    elif carrier = 3 || carrier = 4 then 4
+    elif carrier = 5 then 5
+    elif carrier = 0 then
+        if width = 0 then 6
+        elif width = 1 then 7
+        elif width = 2 then 1
+        else 3
+    else
+        if width = 0 then 5
+        elif width = 1 then 8
+        elif width = 2 then 2
+        else 4
+
+let bareRetAbiKind (carrier: int) (width: int) (extentTag: int) : int =
+    if extentTag < 0 || extentTag > 3 then -1
+    elif extentTag <> 0 then
+        if carrier = 0 || carrier = 1 || carrier = 3 || carrier = 4 then (int AbiRetKind.I64)
+        else -1
+    elif carrier = 6 then (int AbiRetKind.Void)
+    elif carrier = 3 || carrier = 4 then (int AbiRetKind.I64)
+    elif carrier = 5 then (int AbiRetKind.U8)
+    elif carrier = 0 then
+        if width = 0 then (int AbiRetKind.I8)
+        elif width = 1 then (int AbiRetKind.I16)
+        elif width = 2 then (int AbiRetKind.I32)
+        elif width = 3 then (int AbiRetKind.I64)
+        else -1
+    elif carrier = 1 then
+        if width = 0 then (int AbiRetKind.U8)
+        elif width = 1 then (int AbiRetKind.U16)
+        elif width = 2 then (int AbiRetKind.U32)
+        elif width = 3 then (int AbiRetKind.I64)
+        else -1
+    else -1
+
+/// @spec-rule: rule.barewire.untagged-and-sticky@0172, rule.ffi.buffer-extent@0172, rule.ffi.buffer-access@0172
+/// @spec-diag: CLEF7004@0172
+let applyCExportBareManifest
+    (barePath: string) (exportModName: string) (src: int array) (ast: AstSoA) (ex: int array)
+    (sym: SymStore) (st: int array) : int =
+    let rdSt : int array = Array.zeroCreate 64
+    let data = readFileBytes barePath rdSt
+    let dataLen = rdSt.[(stSlotIdx StateSlot.SrcLen)]
+    if rdSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || dataLen < 8 then
+        Console.ewriteln (String.concat2 "clef compile: failed to read --export-bare descriptor: " barePath)
+        1
+    else
+        let mutable off = 0
+        let mutable errMsg = ""
+        let (magic, o1) = bareReadU32 data dataLen off
+        off <- o1
+        if off < 0 || magic <> 0x47485046 then
+            errMsg <- "invalid .fbare magic (expected FPHG 0x47485046)"
+        let (ver, o2) = if errMsg.Length = 0 then bareReadU32 data dataLen off else (0, -1)
+        off <- o2
+        if errMsg.Length = 0 && (off < 0 || (ver <> 2 && ver <> 3)) then
+            errMsg <- "unsupported .fbare format version (expected 2 or 3)"
+        // Skip hypotheses section
+        let (hc, o3) = if errMsg.Length = 0 then bareReadUInt data dataLen off else (0, -1)
+        off <- o3
+        let mutable hi = 0
+        while errMsg.Length = 0 && off >= 0 && hi < hc do
+            let (_, oa) = bareReadString data dataLen off
+            let (_, ob) = bareReadString data dataLen oa
+            let (_, oc) = bareReadString data dataLen ob
+            off <- oc
+            hi <- hi + 1
+        // Skip structs section
+        let (sc, o4) = if errMsg.Length = 0 && off >= 0 then bareReadUInt data dataLen off else (0, -1)
+        off <- o4
+        let mutable si = 0
+        while errMsg.Length = 0 && off >= 0 && si < sc do
+            let (_, oa) = bareReadString data dataLen off
+            let (_, ob) = bareReadUInt data dataLen oa
+            let (_, oc) = bareReadUInt data dataLen ob
+            let (_, od) = bareReadU8 data dataLen oc
+            let (_, oe) = bareReadU8 data dataLen od
+            let (fc, of1) = bareReadUInt data dataLen oe
+            off <- of1
+            let mutable fiS = 0
+            while off >= 0 && fiS < fc do
+                let (_, f1) = bareReadString data dataLen off
+                let (_, f2) = bareReadUInt data dataLen f1
+                let (_, f3) = bareReadUInt data dataLen f2
+                let (_, f4) = bareReadUInt data dataLen f3
+                let (_, f5) = bareReadU8 data dataLen f4
+                let (_, f6) = bareReadInt data dataLen f5
+                let (_, f7) = bareReadU8 data dataLen f6
+                off <- f7
+                fiS <- fiS + 1
+            si <- si + 1
+        // Skip callbacks section
+        let (cbc, o5) = if errMsg.Length = 0 && off >= 0 then bareReadUInt data dataLen off else (0, -1)
+        off <- o5
+        let mutable ci = 0
+        while errMsg.Length = 0 && off >= 0 && ci < cbc do
+            let (pc, c1) = bareReadUInt data dataLen off
+            off <- c1
+            let mutable piC = 0
+            while off >= 0 && piC < pc do
+                let (_, p1) = bareReadU8 data dataLen off
+                let (_, p2) = bareReadInt data dataLen p1
+                off <- p2
+                piC <- piC + 1
+            let (_, r1) = bareReadU8 data dataLen off
+            let (_, r2) = bareReadInt data dataLen r1
+            off <- r2
+            ci <- ci + 1
+        // Read exported functions section (`Externs` table in BoundaryStore)
+        let (ec, o6) = if errMsg.Length = 0 && off >= 0 then bareReadUInt data dataLen off else (0, -1)
+        off <- o6
+        if errMsg.Length = 0 && off < 0 then
+            errMsg <- "truncated .fbare descriptor before exports table"
+        elif errMsg.Length = 0 && (ec <= 0 || ec > 65536) then
+            errMsg <- ".fbare export descriptor contains invalid or excessive function count"
+        let _sFn = sym.Core.Fn
+        let _sMod = sym.Core.Mod
+        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let skipBits = (int FnFlag.Extern) ||| (int FnFlag.Lambda) ||| (int FnFlag.Erased) ||| (int FnFlag.GenericTmpl) ||| (int FnFlag.JsExtern) ||| (int FnFlag.JsBridge)
+        let extRelCap = if ec > 0 && ec <= 65536 then ec else 1
+        let extRelRefsIdx : int array = Array.zeroCreate extRelCap
+        let extRelRefsOrd : int array = Array.zeroCreate extRelCap
+        let mutable extRelRefCnt = 0
+        let mutable ei = 0
+        while errMsg.Length = 0 && off >= 0 && ei < ec do
+            let (_, e1) = bareReadInt data dataLen off
+            let (_, e2) = bareReadString data dataLen e1
+            let (cName, e3) = bareReadString data dataLen e2
+            let (_, e4) = bareReadUInt data dataLen e3
+            let (pCnt, e5) = bareReadUInt data dataLen e4
+            off <- e5
+            if off < 0 || pCnt < 0 || pCnt > 32 then
+                errMsg <- String.concat2 "invalid or excessive parameter count in .fbare for " cName
+            let pArrCap = if pCnt > 0 && pCnt <= 32 then pCnt else 1
+            let pTags : int array = Array.zeroCreate pArrCap
+            let pCarriers : int array = Array.zeroCreate pArrCap
+            let pExtTags : int array = Array.zeroCreate pArrCap
+            let pExtAuxs : int array = Array.zeroCreate pArrCap
+            let mutable pi = 0
+            while errMsg.Length = 0 && off >= 0 && pi < pCnt do
+                let (ct, p1) = bareReadU8 data dataLen off
+                let (aux, p2) = bareReadInt data dataLen p1
+                let (rt, p3) = bareReadU8 data dataLen p2
+                let (at, p4) = bareReadU8 data dataLen p3
+                let (et, p5) = bareReadU8 data dataLen p4
+                let (ea, p6) = bareReadInt data dataLen p5
+                let (nt, p7) = bareReadU8 data dataLen p6
+                let (_, p8) = bareReadInt data dataLen p7
+                let (_, p9) = bareReadInt data dataLen p8
+                let (_, p10) = bareReadInt data dataLen p9
+                off <- p10
+                if off < 0 then
+                    errMsg <- String.concat2 "truncated parameter entry for export " cName
+                elif at < 0 || at > 2 then
+                    errMsg <- String.concat2 "invalid boundary access tag in .fbare for export " cName
+                elif et < 0 || et > 3 then
+                    errMsg <- String.concat2 "invalid boundary extent tag in .fbare for export " cName
+                elif nt < 0 || nt > 1 then
+                    errMsg <- String.concat2 "invalid boundary nullability tag in .fbare for export " cName
+                else
+                    let tag = bareParamAbiTag ct aux rt
+                    if tag < 0 then
+                        errMsg <- String.concat2 "unsupported C-ABI parameter carrier/width for export " cName
+                    else
+                        pTags.[pi] <- tag
+                        pCarriers.[pi] <- ct
+                        pExtTags.[pi] <- et
+                        pExtAuxs.[pi] <- ea
+                pi <- pi + 1
+            let mutable vi = 0
+            while errMsg.Length = 0 && vi < pCnt do
+                if pExtTags.[vi] = 2 then
+                    let ea = pExtAuxs.[vi]
+                    if ea < 0 || ea >= pCnt || ea = vi then
+                        errMsg <- String.concat2 "invalid CountedBy target ordinal in .fbare for export " cName
+                    elif pCarriers.[ea] <> 0 && pCarriers.[ea] <> 1 then
+                        errMsg <- String.concat2 "CountedBy target parameter is not an integer carrier in .fbare for export " cName
+                vi <- vi + 1
+            let (rc, r1) = if errMsg.Length = 0 && off >= 0 then bareReadU8 data dataLen off else (0, -1)
+            let (ra, r2) = bareReadInt data dataLen r1
+            let (retExt, r3) = bareReadU8 data dataLen r2
+            let (_, r4) = bareReadInt data dataLen r3
+            let (cac, r5) = bareReadUInt data dataLen r4
+            off <- r5
+            let mutable aiC = 0
+            while off >= 0 && aiC < cac do
+                let (_, caNext) = bareReadUInt data dataLen off
+                off <- caNext
+                aiC <- aiC + 1
+            let (rlt, l1) = bareReadU8 data dataLen off
+            let (row, l2) = bareReadInt data dataLen l1
+            let (rro, l3) = bareReadInt data dataLen l2
+            let (_, l4) = bareReadU8 data dataLen l3
+            let (_, l5) = bareReadInt data dataLen l4
+            let (invc, l6) = bareReadUInt data dataLen l5
+            off <- l6
+            if errMsg.Length = 0 && off >= 0 then
+                if rlt < 0 || rlt > 6 then
+                    errMsg <- String.concat2 "invalid boundary lifetime tag in .fbare for export " cName
+                elif rlt = 2 && (row < 0 || row >= ec || rro < 0) then
+                    errMsg <- String.concat2 "CCS8425: .fbare OwnedReturn release target out of bounds for export " cName
+                elif rlt = 6 && ver < 3 then
+                    errMsg <- String.concat2 "cross-library owned_return requires .fbare format version 3 for export " cName
+                elif rlt = 6 then
+                    if extRelRefCnt >= extRelCap then
+                        errMsg <- "CCS8425: .fbare OwnedReturnExt reference table capacity exceeded"
+                    else
+                        extRelRefsIdx.[extRelRefCnt] <- row
+                        extRelRefsOrd.[extRelRefCnt] <- rro
+                        extRelRefCnt <- extRelRefCnt + 1
+            let mutable ii = 0
+            while off >= 0 && ii < invc do
+                let (_, i1) = bareReadUInt data dataLen off
+                let (_, i2) = bareReadUInt data dataLen i1
+                off <- i2
+                ii <- ii + 1
+            if errMsg.Length = 0 && off < 0 then
+                errMsg <- String.concat2 "truncated .fbare record for export " cName
+            elif errMsg.Length = 0 then
+                let retAbi = bareRetAbiKind rc ra retExt
+                if retAbi < 0 then
+                    errMsg <- String.concat2 "unsupported C-ABI return carrier/width for export " cName
+                else
+                    let mutable matchFi = -1
+                    let mutable matchCnt = 0
+                    let mutable fi = 0
+                    while fi < fnCnt do
+                        let fl = _sFn.Flags.[fi]
+                        if (fl &&& skipBits) = 0 && bytesEqLit src _sFn.NameOff.[fi] _sFn.NameLen.[fi] cName then
+                            let mutable modOk = true
+                            if exportModName.Length > 0 then
+                                let ownerTag = (fl >>> 16) &&& 4095
+                                if ownerTag <= 0 then modOk <- false
+                                else
+                                    let mIdx = ownerTag - 1
+                                    modOk <- mIdx < _sMod.NameOff.Length && bytesEqLit src _sMod.NameOff.[mIdx] _sMod.NameLen.[mIdx] exportModName
+                            if modOk then
+                                matchFi <- fi
+                                matchCnt <- matchCnt + 1
+                        fi <- fi + 1
+                    if matchCnt = 0 then
+                        errMsg <- String.concat2 "export symbol not found in Clef module: " cName
+                    elif matchCnt > 1 then
+                        errMsg <- String.concat2 "ambiguous export symbol across multiple modules (specify --export-module): " cName
+                    else
+                        let fl0 = _sFn.Flags.[matchFi]
+                        if hasFnFlag fl0 FnFlag.CExport then
+                            errMsg <- String.concat2 "duplicate export symbol in .fbare manifest: " cName
+                        else
+                            let fnPCnt = _sFn.ParamCnt.[matchFi]
+                            let fnPStart = _sFn.ParamStart.[matchFi]
+                            let fnRetTy = _sFn.RetTy.[matchFi]
+                            let isUnitZero = pCnt = 0 && fnPCnt = 1 && ast.Ty.[ex.[fnPStart]].Idx = (int PrimType.Unit)
+                            if not isUnitZero && fnPCnt <> pCnt then
+                                errMsg <- String.concat2 "C-ABI export arity mismatch for " cName
+                            elif retAbi = (int AbiRetKind.Void) && fnRetTy <> (int PrimType.Unit) then
+                                errMsg <- String.concat2 "C-ABI void export must return unit: " cName
+                            elif retAbi <> (int AbiRetKind.Void) && fnRetTy <> (int PrimType.Int) then
+                                errMsg <- String.concat2 "C-ABI non-void export must return int: " cName
+                            else
+                                if not isUnitZero then
+                                    let mutable pj = 0
+                                    while errMsg.Length = 0 && pj < pCnt do
+                                        let pn = ex.[fnPStart + pj]
+                                        if ast.Ty.[pn].Idx <> (int PrimType.Int) then
+                                            errMsg <- String.concat2 "C-ABI export parameter must have Clef type int: " cName
+                                        else
+                                            let curF3 = ast.F3.[pn].Idx
+                                            let curTag = (curF3 >>> 4) &&& 15
+                                            if curTag <> 0 && curTag <> pTags.[pj] then
+                                                errMsg <- String.concat2 "C-ABI export [<Abi(...)>] mismatch against .fbare for " cName
+                                            else
+                                                ast.F3.[pn] <- nodeIndex ((curF3 &&& (~~~(15 <<< 4))) ||| ((pTags.[pj] &&& 15) <<< 4))
+                                        pj <- pj + 1
+                                if errMsg.Length = 0 then
+                                    let cleared = fl0 &&& (~~~((int FnFlag.Unreachable) ||| (15 <<< 8)))
+                                    _sFn.Flags.[matchFi] <- cleared ||| (int FnFlag.CExport) ||| ((retAbi &&& 15) <<< 8)
+            ei <- ei + 1
+        if errMsg.Length = 0 && ver = 3 then
+            let (erc, o7) = bareReadUInt data dataLen off
+            off <- o7
+            if off < 0 || erc < 0 || erc > 65536 then
+                errMsg <- "invalid or truncated .fbare external release table"
+            else
+                let erLibs : string array = Array.create (if erc > 0 then erc else 1) ""
+                let erSyms : string array = Array.create (if erc > 0 then erc else 1) ""
+                let erParamCnts : int array = Array.zeroCreate (if erc > 0 then erc else 1)
+                let mutable eri = 0
+                while errMsg.Length = 0 && off >= 0 && eri < erc do
+                    let (erLib, r1) = bareReadString data dataLen off
+                    let (erSym, r2) = bareReadString data dataLen r1
+                    let (erPc, r3) = bareReadUInt data dataLen r2
+                    off <- r3
+                    if off < 0 then
+                        errMsg <- "truncated .fbare external release entry"
+                    elif erLib.Length = 0 || erLib.Length > 128 || erSym.Length = 0 || erSym.Length > 256 || erPc <= 0 then
+                        errMsg <- "invalid .fbare external release target (empty/oversized library/symbol or non-positive arity)"
+                    else
+                        let lb = String.toBytes erLib
+                        let sb = String.toBytes erSym
+                        let mutable nmOk =
+                            let c0 = lb.[0] &&& 255
+                            let s0 = sb.[0] &&& 255
+                            ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || (c0 >= 48 && c0 <= 57) || c0 = 95) &&
+                            ((s0 >= 65 && s0 <= 90) || (s0 >= 97 && s0 <= 122) || s0 = 95)
+                        let mutable li = 1
+                        while li < lb.Length && nmOk do
+                            let c = lb.[li] &&& 255
+                            if not ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c = 95 || c = 45 || c = 46 || c = 43) then nmOk <- false
+                            li <- li + 1
+                        let mutable si2 = 1
+                        while si2 < sb.Length && nmOk do
+                            let c = sb.[si2] &&& 255
+                            if not ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c = 95) then nmOk <- false
+                            si2 <- si2 + 1
+                        if not nmOk then
+                            errMsg <- "CCS8425: invalid .fbare external release library or symbol identifier"
+                        else
+                            let mutable dup = false
+                            let mutable dj = 0
+                            while dj < eri && not dup do
+                                if erLibs.[dj] = erLib && erSyms.[dj] = erSym then dup <- true
+                                dj <- dj + 1
+                            if dup then
+                                errMsg <- "CCS8425: duplicate .fbare external release target"
+                            else
+                                erLibs.[eri] <- erLib
+                                erSyms.[eri] <- erSym
+                                erParamCnts.[eri] <- erPc
+                    eri <- eri + 1
+                let mutable rfi = 0
+                while errMsg.Length = 0 && rfi < extRelRefCnt do
+                    let rIdx = extRelRefsIdx.[rfi]
+                    let rOrd = extRelRefsOrd.[rfi]
+                    if rIdx < 0 || rIdx >= erc then
+                        errMsg <- "CCS8425: .fbare OwnedReturnExt external release index out of bounds"
+                    elif rOrd < 0 || rOrd >= erParamCnts.[rIdx] then
+                        errMsg <- "CCS8425: .fbare OwnedReturnExt release parameter ordinal out of bounds"
+                    rfi <- rfi + 1
+        if errMsg.Length = 0 && off <> dataLen then
+            errMsg <- ".fbare export descriptor has trailing bytes"
+        if errMsg.Length > 0 then
+            Console.ewriteln (String.concat2 "error[CCS8424] [CExportManifestError]: " errMsg)
+            1
+        else
+            0
+
+/// @spec-rule: rule.phase.diagnosed-at-compile-time@0008, rule.module.strict-file-order@0160
 let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (ccPool: CcPoolStore) (opts: FrontendPipelineOptions) : FrontendPipelineResult =
     require (st.Length >= 64 && ccPool.Raw.Length >= CC_POOL_LEN)
-    ensure fun r -> r.PhgHdr.Length >= 32 && r.Stats.Length >= 30 && r.FnCacheKeys.Length >= CC_INC_FN_CAP && r.FnCacheObs.Length >= CC_INC_OBS_CAP && r.FnCacheHdr.Length >= 8
+    ensure fun r -> r.PhgHdr.Length >= 32 && r.Stats.Length >= 30 && r.FnCacheKeys.Length >= CC_INC_FN_CAP && r.FnCacheObs.Length >= 2 * CC_INC_OBS_CAP && r.FnCacheHdr.Length >= 8
     let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
     let tBase = if opts.CapMode = 2 then 131072 else 32768
     let tSrc = if opts.CapMode = 0 then srcLen / 3 else srcLen
@@ -562,11 +1002,71 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let strCap = if srcLen > rBase then srcLen else rBase
     let tok = tokenSoaCreate tokCap
     let ast = astSoaCreate astCap
-    let ex : int array = Array.zeroCreate exCap
-    let stk : int array = Array.zeroCreate stkCap
+    let ex : int array = Array.zeroCreate (max 0 exCap)
+    let stk : int array = Array.zeroCreate (max 0 stkCap)
     let sym = symStoreCreate symCap
+    if opts.TraceSaturation then sym.Journal.State.[0] <- 1
     let strBuf : int array = Array.zeroCreate strCap
     let tPreLex = if opts.ShowTimings then nowMs () else 0
+    // Populate DirState file table and run byte-preserving lexical directive pass (#if/#else/#endif/#line/#nowarn)
+    let dirFileCnt = if fileCnt <= 0 then 0 elif fileCnt <= DIR_FILE_CAP && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length then fileCnt else 0
+    sym.Dir.FileCnt.[0] <- dirFileCnt
+    let dirErrOff : int array = Array.zeroCreate DIR_ERR_CAP
+    let dirErrLen : int array = Array.zeroCreate DIR_ERR_CAP
+    let dirErrCode : int array = Array.zeroCreate DIR_ERR_CAP
+    let dirErrCnt : int array = Array.zeroCreate 1
+    let effDefCnt = if opts.DefCnt >= 0 && opts.DefCnt <= opts.Defines.Length then opts.DefCnt else 0
+    let effKnownCnt = if opts.KnownCnt >= 0 && opts.KnownCnt <= opts.KnownDefines.Length then opts.KnownCnt else 0
+    // Map each source file to its owning `.fidproj` project ID (`1..projCnt`) for `internal` accessibility (`Set 0161`).
+    let projDirs : string array = Array.create 256 ""
+    let mutable projCnt = 0
+    if strEndsWith opts.InPath ".fidproj" then
+        let visPaths : string array = Array.create 256 ""
+        let visState : int array = Array.zeroCreate 256
+        let srcPathsTmp : string array = Array.create 2048 ""
+        let metaTmp : int array = Array.zeroCreate 4
+        let dagSt : int array = Array.zeroCreate 64
+        collectCliFidprojDag opts.InPath visPaths visState srcPathsTmp metaTmp dagSt
+        let rawPc = metaTmp.[0]
+        projCnt <- if rawPc <= 0 then 0 elif rawPc <= 256 then rawPc else 256
+        let mutable pi = 0
+        while pi < projCnt do
+            invariant (0 <= pi && pi <= projCnt)
+            decreases (projCnt - pi)
+            projDirs.[pi] <- dirPathDirectory visPaths.[pi]
+            pi <- pi + 1
+    let mutable dfi = 0
+    while dfi < dirFileCnt do
+        invariant (0 <= dfi && dfi <= dirFileCnt)
+        decreases (dirFileCnt - dfi)
+        let fStart = fileSpans.Start.[dfi].Pos
+        let fEnd = fileSpans.End.[dfi].Pos
+        let fPathCur = if dfi < opts.FilePaths.Length then opts.FilePaths.[dfi] else opts.InPath
+        sym.Dir.FileStart.[dfi] <- fStart
+        sym.Dir.FileEnd.[dfi] <- fEnd
+        sym.Dir.FilePaths.[dfi] <- fPathCur
+        let mutable bestProj = 0
+        let mutable bestLen = 0
+        let mutable pi2 = 0
+        while pi2 < projCnt do
+            invariant (0 <= pi2 && pi2 <= projCnt)
+            decreases (projCnt - pi2)
+            let pDir = projDirs.[pi2]
+            if pDir.Length > bestLen && dirPathHasDirPrefix fPathCur pDir then
+                bestLen <- pDir.Length
+                bestProj <- pi2 + 1
+            pi2 <- pi2 + 1
+        sym.Dir.FileProjId.[dfi] <- bestProj
+        if fStart >= 0 && fEnd >= fStart && fEnd <= src.Length && effDefCnt >= 0 && effDefCnt <= opts.Defines.Length && effKnownCnt >= 0 && effKnownCnt <= opts.KnownDefines.Length then
+            preprocessFileDirectives src dfi fStart fEnd sym.Dir opts.Defines effDefCnt opts.KnownDefines effKnownCnt dirErrOff dirErrLen dirErrCode dirErrCnt
+        dfi <- dfi + 1
+    let dErrLim = if dirErrCnt.[0] <= 0 then 0 elif dirErrCnt.[0] <= DIR_ERR_CAP then dirErrCnt.[0] else DIR_ERR_CAP
+    let mutable dei = 0
+    while dei < dErrLim do
+        invariant (0 <= dei && dei <= dErrLim)
+        decreases (dErrLim - dei)
+        recordTypeDiag dirErrOff.[dei] dirErrLen.[dei] dirErrCode.[dei] sym st
+        dei <- dei + 1
     if opts.UseFileLexCache && fileCnt > 1 && not opts.NoCache && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length then
         lexWithFileCache src fileSpans fileCnt opts.CacheDir opts.CompilerHash opts.NoCache tok st
     else
@@ -587,6 +1087,9 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     sym.Raw.[tcFlagIdx TcFlagSlot.AuditFailed] <- 0
     sym.Raw.[tcFlagIdx TcFlagSlot.FoldMask] <- opts.FoldMask
     checkFile src tok ast ex sym strBuf st
+    if opts.ExportBarePath.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+        let expRc = applyCExportBareManifest opts.ExportBarePath opts.ExportModName src ast ex sym st
+        if expRc <> 0 then st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
     let tCheck = if opts.ShowTimings then nowMs () else 0
     let phgHdr : int array = Array.zeroCreate 32
     let mutable phgNodes = phgNodesSoaCreate 1
@@ -595,90 +1098,92 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let mutable phgCts = phgCtsSoaCreate 1
     let fnCacheKeys : int array = Array.zeroCreate CC_INC_FN_CAP
     let fnCacheMeta = incCacheMetaSoaCreate ()
-    let fnCacheObs : int array = Array.zeroCreate CC_INC_OBS_CAP
+    let fnCacheObs : int array = Array.zeroCreate (2 * CC_INC_OBS_CAP)
     let fnCacheCts = incCacheCtsSoaCreate ()
     let fnCacheHdr : int array = Array.zeroCreate 8
     let mutable tPhg = tCheck
     let mutable tCacheLoad = tCheck
     let mutable tContracts = tCheck
     let mutable tNtu = tCheck
-    let runPhgNow = opts.ContractMode = 3 || (opts.ContractMode <> 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0)
+    let runPhgNow = opts.ContractMode <> 0 && st.[stSlotIdx StateSlot.ErrCnt] = 0
     if runPhgNow then
         let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
-        let obsMin = if opts.ContractMode = 3 then 16384 else 4096
-        let ctsMin = if opts.ContractMode = 3 then 8192 else 2048
+        let obsMin = 4096
+        let ctsMin = 2048
         let obsCap = if phgN > obsMin then phgN else obsMin
         let ctsCap = if phgN / 2 > ctsMin then phgN / 2 else ctsMin
         phgNodes <- phgNodesSoaCreate (phgN + 2)
         phgEdges <- phgEdgesSoaCreate (phgN * 2 + 32)
         phgObs <- phgObsSoaCreate obsCap
-        phgCts <- phgCtsSoaCreate ctsCap
+        phgCts <- phgCtsWithJournal ctsCap sym.Journal
         buildPhgFromAst src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+        let canProve = st.[stSlotIdx StateSlot.ErrCnt] = 0
         tPhg <- if opts.ShowTimings then nowMs () else 0
-        if opts.ContractMode = 3 then
-            checkContracts src tok ast ex sym st phgHdr phgObs phgCts
+        let fEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+        let relEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
+        let fMeta : int array = Array.zeroCreate FMETA_LEN
+        let modFEnv = fEnvStoreCreate CC_POOL_FENV_LEN
+        let modRelEnv = relEnvStoreWithJournal sym.Journal REL_LIA_ALLOC_LEN
+        let modFMeta : int array = Array.zeroCreate FMETA_LEN
+        if opts.ContractMode = 1 || opts.EmergencySkipProofs then
             tCacheLoad <- tPhg
-            tContracts <- if opts.ShowTimings then nowMs () else 0
-            runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
-            tNtu <- if opts.ShowTimings then nowMs () else 0
+            ccSettleStructuralWithoutProofs src tok ast ex sym st phgHdr phgObs ccPool fEnv relEnv fMeta
         else
-            let fEnv = fEnvStoreCreate CC_POOL_FENV_LEN
-            let relEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
-            let fMeta : int array = Array.zeroCreate FMETA_LEN
-            let modFEnv = fEnvStoreCreate CC_POOL_FENV_LEN
-            let modRelEnv = relEnvStoreCreate REL_LIA_ALLOC_LEN
-            let modFMeta : int array = Array.zeroCreate FMETA_LEN
-            if opts.ContractMode = 1 || opts.EmergencySkipProofs then
-                tCacheLoad <- tPhg
-                ccSettleStructuralWithoutProofs src tok ast ex sym st phgHdr phgObs ccPool fEnv relEnv fMeta
-            else
-                if opts.UseProofCache && not opts.NoCache then
-                    let loadedOwn = loadFnProofCache (String.concat2 opts.CacheBase ".fnproof") opts.CompilerHash opts.UseSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
-                    if not loadedOwn then
-                        let _ = warmDepFnProofCaches opts.InPath opts.CacheDirOverride opts.CompilerHash opts.UseSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
-                        ()
-                tCacheLoad <- if opts.ShowTimings then nowMs () else 0
-                if opts.ShardCnt > 1 then
-                    let fnCntSh = st.[(stSlotIdx StateSlot.FnCnt)]
-                    let fnHasCheckSh : int array = Array.zeroCreate (if fnCntSh > 0 then fnCntSh else 1)
-                    let obCntBeforeSh = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
-                    let obPreCap = if opts.ShardIdx > 0 && obCntBeforeSh > 0 then (if obCntBeforeSh <= phgObs.Status.Length then obCntBeforeSh else phgObs.Status.Length) else 0
-                    let obStatusBeforeSh : int array = Array.zeroCreate obPreCap
-                    let mutable osbi = 0
-                    while osbi < obPreCap do
-                        obStatusBeforeSh.[osbi] <- int phgObs.Status.[osbi]
-                        osbi <- osbi + 1
-                    checkContractsIncrementalSharded src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr opts.ShardIdx opts.ShardCnt fnHasCheckSh
-                    if opts.ShardIdx > 0 then
-                        let okW = writeShardResultFile opts.ShardOutPath opts.ShardIdx opts.ShardCnt fnCntSh obPreCap obStatusBeforeSh sym st phgHdr phgObs phgCts ccPool fnHasCheckSh
-                        if not okW then st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
-                    else
-                        let mutable si = 1
-                        while si < opts.ShardCnt do
-                            let hIdx = si - 1
-                            let hProc = if hIdx < opts.ShardHandles.Length then opts.ShardHandles.[hIdx] else -1
-                            let sPath = if hIdx < opts.ShardPaths.Length then opts.ShardPaths.[hIdx] else ""
-                            let rcW = if hProc >= 0 then waitExecAsync hProc else -1
-                            let okM = rcW = 0 && sPath.Length > 0 && mergeShardResultFile sPath ast sym st phgHdr phgObs phgCts ccPool fnHasCheckSh
-                            deleteFilePath sPath
-                            if not okM then
-                                Console.ewriteln "clef compile: parallel verification shard failed (fail-closed)"
-                                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
-                            si <- si + 1
-                        ccFinalizeShardedContracts src tok ast ex sym st phgHdr phgObs ccPool fEnv fMeta fnHasCheckSh
+            if opts.UseProofCache && not opts.NoCache then
+                let loadedOwn = loadFnProofCache (String.concat2 opts.CacheBase ".fnproof") opts.CompilerHash opts.UseSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
+                if not loadedOwn then
+                    let _ = warmDepFnProofCaches opts.InPath opts.CacheDirOverride opts.CompilerHash opts.UseSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
+                    ()
+            tCacheLoad <- if opts.ShowTimings then nowMs () else 0
+            if opts.ShardCnt > 1 then
+                let fnCntSh = st.[(stSlotIdx StateSlot.FnCnt)]
+                let fnHasCheckSh : int array = Array.zeroCreate (if fnCntSh > 0 then fnCntSh else 1)
+                let obCntBeforeSh = phgHdr.[(phgHdrSlot PhgHdrSlot.ObCnt)]
+                let obPreCap = if opts.ShardIdx > 0 && obCntBeforeSh > 0 then (if obCntBeforeSh <= phgObs.Status.Length then obCntBeforeSh else phgObs.Status.Length) else 0
+                let obStatusBeforeSh : int array = Array.zeroCreate obPreCap
+                let mutable osbi = 0
+                while osbi < obPreCap do
+                    obStatusBeforeSh.[osbi] <- int phgObs.Status.[osbi]
+                    osbi <- osbi + 1
+                checkContractsIncrementalSharded src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr opts.ShardIdx opts.ShardCnt fnHasCheckSh
+                if opts.ShardIdx > 0 then
+                    let okW = writeShardResultFile opts.ShardOutPath opts.ShardIdx opts.ShardCnt fnCntSh obPreCap obStatusBeforeSh sym st phgHdr phgObs phgCts ccPool fnHasCheckSh
+                    if not okW then st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 else
-                    checkContractsIncremental src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
-            // Per-compile FactEnv/RelEnv reservations are dead once contracts settle: retire them exactly once.
-            relEnvStoreRelease modRelEnv
-            fEnvStoreRelease modFEnv
-            relEnvStoreRelease relEnv
-            fEnvStoreRelease fEnv
-            tContracts <-if opts.ShowTimings then nowMs () else 0
-            if opts.ShardCnt <= 1 || opts.ShardIdx = 0 then
-                runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
-            tNtu <- if opts.ShowTimings then nowMs () else 0
-            if opts.RunSmtGate && (opts.ShardCnt <= 1 || opts.ShardIdx = 0) && not opts.EmergencySkipProofs && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
-                runCvc5SmtGate phgHdr phgObs st
+                    let mutable si = 1
+                    while si < opts.ShardCnt do
+                        let hIdx = si - 1
+                        let hProc = if hIdx < opts.ShardHandles.Length then opts.ShardHandles.[hIdx] else -1
+                        let sPath = if hIdx < opts.ShardPaths.Length then opts.ShardPaths.[hIdx] else ""
+                        let rcW = if hProc >= 0 then waitExecAsync hProc else -1
+                        let okM = rcW = 0 && sPath.Length > 0 && mergeShardResultFile sPath ast sym st phgHdr phgObs phgCts ccPool fnHasCheckSh
+                        deleteFilePath sPath
+                        if not okM then
+                            Console.ewriteln "clef compile: parallel verification shard failed (fail-closed)"
+                            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+                        si <- si + 1
+                    ccFinalizeShardedContracts src tok ast ex sym st phgHdr phgObs ccPool fEnv fMeta fnHasCheckSh
+            else
+                checkContractsIncremental src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
+        if canProve && opts.TraceSaturation && not opts.EmergencySkipProofs && opts.ContractMode <> 1 then
+            sym.Journal.State.[3] <- phgHdr.[phgHdrSlot PhgHdrSlot.Fp]
+        if sym.Journal.State.[5] <> 0 then
+            Console.ewriteln "clef compile: PHG contract storage exhausted"
+            st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+        // Per-compile FactEnv/RelEnv reservations are dead once contracts settle: retire them exactly once.
+        relEnvStoreRelease modRelEnv
+        fEnvStoreRelease modFEnv
+        relEnvStoreRelease relEnv
+        fEnvStoreRelease fEnv
+        tContracts <-if opts.ShowTimings then nowMs () else 0
+        if opts.ShardCnt <= 1 || opts.ShardIdx = 0 then
+            runNtuAnalysis src tok ast ex sym st phgHdr phgNodes
+        if not (phgFrontierClosed sym.Journal) then
+            Console.ewriteln "clef compile: PHG dependency frontier incomplete"
+            st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+        tNtu <- if opts.ShowTimings then nowMs () else 0
+        if opts.RunSmtGate && (opts.ShardCnt <= 1 || opts.ShardIdx = 0) && not opts.EmergencySkipProofs && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
+            runCvc5SmtGate phgHdr phgObs st
     elif opts.ShardCnt > 1 && opts.ShardIdx = 0 then
         let mutable ciW = 0
         while ciW < opts.ShardHandles.Length do

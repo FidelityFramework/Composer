@@ -1,8 +1,8 @@
 module Vet
-[<Measure>] type m
-[<Measure>] type s
-[<Measure>] type kg
-[<Measure>] type N = kg m / s^2
+measure m
+measure s
+measure kg
+measure N = kg m / s^2
 
 // Bare dimensionless float cannot be combined additively with dimensional float<N> (CCS8710).
 let y (bareInput: float) (oneNewton: float<N>) : float<N> = bareInput + oneNewton

@@ -1,8 +1,8 @@
 /// Sample 16a: Dimensional sequence transformation and reduction.
 module SequenceOperations
 
-[<Measure>] type m
-[<Measure>] type s
+measure m
+measure s
 
 let scaleAll (k: float) (xs: inref<float<m> array>) : float<m> =
     let mutable acc : float<m> = 0.0<m>

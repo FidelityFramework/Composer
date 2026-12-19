@@ -1,8 +1,8 @@
 module Vet
-[<Measure>] type m
-[<Measure>] type s
-[<Measure>] type kg
-[<Measure>] type N = kg m / s^2
+measure m
+measure s
+measure kg
+measure N = kg m / s^2
 
 // Binding claim (Tier 2, library): speed of light lies in [299000000, 300000000] m/s.
 let validateSpeedOfLight (c: int) : int =

@@ -1,8 +1,8 @@
 module Vet
-[<Measure>] type m
-[<Measure>] type s
-[<Measure>] type kg
-[<Measure>] type N = kg m / s^2
+measure m
+measure s
+measure kg
+measure N = kg m / s^2
 
 // Range contract: distance exponent must lie inside the declared astronomical envelope [1, 72].
 let checkAstronomicalExponent (exp: int) : int =

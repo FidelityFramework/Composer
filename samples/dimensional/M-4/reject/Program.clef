@@ -1,8 +1,8 @@
 module Vet
-[<Measure>] type m
-[<Measure>] type s
-[<Measure>] type kg
-[<Measure>] type N = kg m / s^2
+measure m
+measure s
+measure kg
+measure N = kg m / s^2
 
 // Passing a ReadOnly peripheral view to a ReadWrite mutator widens access (CCS8021).
 let writePeripheral (reg: byref<int array>) (v: int) = reg.[0] <- v

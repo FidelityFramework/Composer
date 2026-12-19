@@ -1,5 +1,6 @@
 param(
     [string]$ClefExe = "C:\wk\ClefWorkspace\Composer\.artifacts\clef.exe",
+    [string]$WslClefExe = "",
     [switch]$SkipWsl
 )
 
@@ -235,7 +236,10 @@ Write-Host "[PASS] RSS hygiene verified ($($rx.PeakWsMb)MB <= 128MB across 100x 
 $pass++
 
 if (-not $SkipWsl) {
-    $wslCheck = Run-Proc "wsl" @("-e", "bash", "-lc", "test -x ~/.local/bin/clef && echo OK") 15000
+    $wslArgs = @("-e")
+    if ($WslClefExe) { $wslArgs += @("env", "CLEF_WSL_EXE=$WslClefExe") }
+    $wslCheck = Run-Proc "wsl" ($wslArgs + @("bash", "-lc", 'test -x "${CLEF_WSL_EXE:-$HOME/.local/bin/clef}" && echo OK')) 15000
+    if ($WslClefExe -and $wslCheck.ExitCode -ne 0) { throw "Missing WSL compiler at $WslClefExe" }
     if ($wslCheck.ExitCode -eq 0 -and $wslCheck.Stdout.Trim() -eq "OK") {
         Write-Host "=== 3. Compile & execute native Linux (WSL2) VmSoaTest ==="
         $wslCmd = @'
@@ -264,7 +268,7 @@ sources = [
 ]
 EOF
 cp "__MAIN_WSL__" "$TMPD/Main.clef"
-~/.local/bin/clef compile "$TMPD/VmSoaTest.fidproj" --no-cache -o "$TMPD/VmSoaTest"
+"${CLEF_WSL_EXE:-$HOME/.local/bin/clef}" compile "$TMPD/VmSoaTest.fidproj" --no-cache -o "$TMPD/VmSoaTest"
 if command -v /usr/bin/time >/dev/null 2>&1; then
     /usr/bin/time -f "LINUX_MAX_RSS_KB=%M" "$TMPD/VmSoaTest"
 else
@@ -274,7 +278,7 @@ fi
 '@
         $mainWsl = "/mnt/" + $srcFile.Substring(0, 1).ToLowerInvariant() + $srcFile.Substring(2).Replace('\', '/')
         $wslCmd = $wslCmd.Replace("__MAIN_WSL__", $mainWsl).Replace("`r`n", "`n")
-        $rl = Run-Proc "wsl" @("-e", "bash", "-lc", $wslCmd) 120000
+        $rl = Run-Proc "wsl" ($wslArgs + @("bash", "-lc", $wslCmd)) 120000
         if ($rl.ExitCode -ne 0) {
             Write-Host "[FAIL] native Linux VmSoaTest failed (exit=$($rl.ExitCode))" -ForegroundColor Red
             Write-Host $rl.Stdout

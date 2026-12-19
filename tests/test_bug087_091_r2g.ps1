@@ -338,8 +338,11 @@ let main (argv: string array) : int =
     if ($txt -notmatch 'memref\.cast %v\d+ : memref<\?xi8> to memref<\?xi8, strided<\[1\], offset: \?>>') {
         return "Expected record field h.Data and View.ofArray h.Data to promote to memref<?xi8> -> memref<?xi8, strided<[1], offset: ?>>!"
     }
-    if ($txt -match 'memref<\?xi64, strided') {
-        return "Octet view was demoted to memref<?xi64, strided<...>>!"
+    # Scope the demotion check to user `@clef_*` function bodies (excluding internal `@__phg_box_ref` spinlock helper).
+    $userFns = [regex]::Matches($txt, '(?ms)func\.func @clef_[^\r\n]+\{.*?\n  \}') | ForEach-Object { $_.Value }
+    $userMlir = ($userFns -join "`n")
+    if ($userMlir -match 'memref<\?xi64, strided') {
+        return "Octet view in user function was demoted to memref<?xi64, strided<...>>!"
     }
     # Also run native executable to verify runtime output = 65 + 66 = 131
     $exe = Join-Path $tmpDir "bug091.exe"
