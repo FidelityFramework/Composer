@@ -138,7 +138,9 @@ let main () : int =
     $fn5 = Extract-FnMlir $mlir "nestedWhile"
     $whileCnt5 = ([regex]::Matches($fn5, "scf\.while\s*\(")).Count
     Assert-True ($whileCnt5 -eq 2) "T3-04a: nestedWhile promotes BOTH outer and inner scf.while to iter_args (count=$whileCnt5)"
-    $innerMatch = [regex]::Match($fn5, "(?s)      %v[^\n]+ = scf\.while\s*\([^)]+\)\s*:\s*\([^)]+\)\s*->\s*\([^)]+\)\s*\{.*?\r?\n      \} do \{.*?\r?\n      \}")
+    $innerStart = $fn5.LastIndexOf(" = scf.while (", [StringComparison]::Ordinal)
+    $innerLine = $fn5.LastIndexOf("`n", $innerStart) + 1
+    $innerMatch = [regex]::Match($fn5.Substring($innerLine), '(?ms)\A(?<pad> +)%v[^\n]+ = scf\.while\s*\([^)]+\)\s*:\s*\([^)]+\)\s*->\s*\([^)]+\)\s*\{.*?^\k<pad>\} do \{.*?^\k<pad>\}')
     Assert-True ($innerMatch.Success -and -not $innerMatch.Value.Contains("memref<i64>")) "T3-04b: nestedWhile inner scf.while loop has ZERO scalar memref<i64> load/store"
 
 } finally {

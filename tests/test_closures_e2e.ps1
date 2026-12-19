@@ -264,7 +264,7 @@ module Cls09
 let applyStr (f: string -> int) (s: string) : int = f s
 
 let makeScaler (arr: int array) (offset: int) : int -> int =
-    fun (idx: int) -> arr.[idx] + offset
+    fun (idx: int) -> if 0 <= idx && idx < arr.Length then arr.[idx] + offset else -1
 
 [<EntryPoint>]
 let main (_: string array) : int =
@@ -275,7 +275,7 @@ let main (_: string array) : int =
     data.[1] <- 30
     let sc = makeScaler data 5
     Console.writeln (Format.int (lenSum + sc 1))
-    0
+    if sc 0 = 15 && sc 2 = -1 then 0 else 1
 "@ "46"
 }
 finally {

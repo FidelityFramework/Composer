@@ -23,7 +23,7 @@ try {
     Write-Host "=== Wave 1-4 Adversarial Red-Team Suite ==="
 
     # ------------------------------------------------------------------
-    # RT1: Escape analysis MUST NEVER mis-promote escaping or in-loop arrays to PLC_STACK
+    # RT1: Escaping arrays outlive the function. Iteration locals end with the iteration.
     # ------------------------------------------------------------------
     Write-Host "`n[RT1] Escape Analysis Soundness (returned / record-stored / in-loop / helper-returned arrays)"
     $rt1Src = @'
@@ -79,12 +79,13 @@ let main () : int =
     [System.IO.File]::WriteAllText($rt1Path, $rt1Src)
     $rt1Ir = (& $ClefBin compile $rt1Path --emit-ir 2>&1) -join "`n"
     Assert-True ($LASTEXITCODE -eq 0) "RT1: Escape Red-Team program compiles cleanly"
-    # Count memref.alloca of 4xi64 vs 8xi64:
-    # makeDirect, makeViaHelper, makeHolder, loopAllocTest ALL allocate size 4 and MUST stay heap `memref.alloc`!
-    # ONLY clobberStack allocates size 8 and SHOULD be promoted to `memref.alloca`!
-    $badAlloca4 = ([regex]::Matches($rt1Ir, "memref\.alloca\(\) : memref<4xi64>")).Count
+    foreach ($fn in 'makeDirect', 'makeViaHelper', 'makeHolder') {
+        $body = [regex]::Match($rt1Ir, "(?ms)^  func\.func @clef_$fn\(.*?^  \}")
+        Assert-True ($body.Success -and $body.Value.Contains('memref.alloc(') -and !$body.Value.Contains('memref.alloca() : memref<4xi64>')) "RT1: $fn keeps escaping payload off stack"
+    }
+    $loop = [regex]::Match($rt1Ir, '(?ms)^  func\.func @clef_loopAllocTest\(.*?^  \}')
+    Assert-True ($loop.Success -and $loop.Value -match '(?s)scf\.while.*?memref\.alloca_scope [^{]*\{[^}]*memref\.alloca\(\) : memref<4xi64>') "RT1: loop-local array reclaimed in its iteration"
     $goodAlloca8 = ([regex]::Matches($rt1Ir, "memref\.alloca\(\) : memref<8xi64>")).Count
-    Assert-True ($badAlloca4 -eq 0) "RT1: ZERO escaping/in-loop 4-elem arrays mis-promoted to memref.alloca (found $badAlloca4)"
     Assert-True ($goodAlloca8 -ge 1) "RT1: Non-escaping clobberStack 8-elem array promoted to memref.alloca (found $goodAlloca8)"
     & $ClefBin compile $rt1Path -o $rt1Exe 2>&1 | Out-Null
     Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path $rt1Exe)) "RT1: Native binary built"

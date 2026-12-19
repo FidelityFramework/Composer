@@ -123,7 +123,9 @@ let main () : int =
     let sink = { Saved = Array.zeroCreate 1 }
     let _ = rtCheckPredEscape sink 1
     let _ = clobberStack 999999
-    if sink.Saved.[0] <> 777 || sink.Saved.[1] <> 888 then 11
+    let saved = sink.Saved
+    if saved.Length <> 8 then 10
+    elif saved.[0] <> 777 || saved.[1] <> 888 then 11
     else
         let b1 = rtNestedCheckMatchEscape 1 0
         let _ = clobberStack 888888
