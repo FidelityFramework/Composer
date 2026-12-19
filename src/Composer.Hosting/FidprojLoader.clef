@@ -964,16 +964,14 @@ module FidprojHost =
     let hostIsClefCorePath (rawPath: string) : bool =
         if rawPath.Length = 0 then false
         else
-            let key = hostNormKey rawPath
-            if strEndsWith key "/clef.core.fidproj" || key = "clef.core.fidproj" then true
-            elif strEndsWith key ".clef" && strContains key "/clef.core/" then true
-            elif strEndsWith key ".clef" then
-                let coreDir = hostResolveClefCoreDir ()
-                if coreDir.Length = 0 then false
-                else
-                    let corePrefix = String.concat2 (hostNormKey coreDir) "/"
-                    strStartsWith key corePrefix
-            else false
+            let coreDir = hostResolveClefCoreDir ()
+            if coreDir.Length = 0 then false
+            else
+                let key = hostNormKey rawPath
+                let coreKey = hostNormKey coreDir
+                let corePrefix = String.concat2 coreKey "/"
+                let coreProj = String.concat2 corePrefix "clef.core.fidproj"
+                key = coreProj || (strEndsWith key ".clef" && strStartsWith key corePrefix)
 
     /// Compiler-internal runtime extern trust level per source path:
     ///   1 = `Clef.Arena/VmSoaArena.clef` (VM SoA reservation hooks only)

@@ -235,6 +235,7 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
             let fe =
                 runFrontendPipeline src st fileSpans fileCnt ccPoolPhg
                     { InPath = inPath
+                      CorePreludeLimit = corePreludeSliceLimit filePaths fileSpans
                       CacheDir = ""
                       CacheBase = ""
                       CacheDirOverride = ""
