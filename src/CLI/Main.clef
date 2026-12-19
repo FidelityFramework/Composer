@@ -447,7 +447,7 @@ let dumpRpcWait (src: int array) (tok: TokenSoA) (sym: SymStore) (filePaths: str
             let fIdx = if fileCnt > 0 then diagFindFileIdx off fileSpans fileCnt else 0
             let (ln, col) = diagLineCol src (if fileCnt > 0 then fileSpans.Start.[fIdx].Pos else 0) off
             bufEmitStr buf pos " at "
-            let path = if fileCnt > 0 then filePaths.[fIdx] else ""
+            let path = if fileCnt > 0 && fIdx >= 0 && fIdx < filePaths.Length then filePaths.[fIdx] else ""
             bufEmitStr buf pos (if path.Length = 0 || path.Length > 1024 then "<input>" else path)
             bufEmitStr buf pos ":"
             bufEmitInt buf pos (ln + 1)

@@ -157,38 +157,40 @@ let prependSourceSlice (buf: int array) (diskBytes: int array) (useDisk: bool) (
     let curLen = st.[(stSlotIdx StateSlot.SrcLen)]
     let curFiles = st.[(stSlotIdx StateSlot.FileCnt)]
     let effPreLen = if useDisk && preLen > 0 then preLen else pre.Length
-    let outBuf : int array = Array.zeroCreate (effPreLen + curLen + 4)
-    if useDisk && effPreLen <= diskBytes.Length then
-        Array.blit diskBytes 0 outBuf 0 effPreLen
+    if curLen < 0 || curLen > buf.Length then buf
     else
-        let copyLim = if effPreLen < pre.Length then effPreLen else pre.Length
-        if copyLim > 0 then
-            let mutable pi = 0
-            while pi < copyLim do
-                invariant (0 <= pi && pi <= copyLim)
-                decreases (copyLim - pi)
-                outBuf.[pi] <- int pre.[pi]
-                pi <- pi + 1
-    outBuf.[effPreLen] <- 10
-    let shift = effPreLen + 1
-    Array.blit buf 0 outBuf shift curLen
-    let fc = if curFiles > 0 && curFiles < filePaths.Length then curFiles else 0
-    let mutable fi = fc - 1
-    while fi >= 0 do
-        invariant (-1 <= fi && fi < fc)
-        decreases (fi + 1)
-        if fi + 1 < filePaths.Length && fi + 1 < fileSpans.Start.Length then
-            filePaths.[fi + 1] <- filePaths.[fi]
-            fileSpans.Start.[fi + 1] <- sourceOffset (fileSpans.Start.[fi].Pos + shift)
-            fileSpans.End.[fi + 1] <- sourceOffset (fileSpans.End.[fi].Pos + shift)
-        fi <- fi - 1
-    if filePaths.Length > 0 && fileSpans.Start.Length > 0 then
-        filePaths.[0] <- srcLabel
-        fileSpans.Start.[0] <- { Pos = 0 }
-        fileSpans.End.[0] <- sourceOffset effPreLen
-    st.[(stSlotIdx StateSlot.SrcLen)] <- shift + curLen
-    st.[(stSlotIdx StateSlot.FileCnt)] <- if fc > 0 then fc + 1 else 1
-    outBuf
+        let outBuf : int array = Array.zeroCreate (effPreLen + curLen + 4)
+        if useDisk && effPreLen <= diskBytes.Length then
+            Array.blit diskBytes 0 outBuf 0 effPreLen
+        else
+            let copyLim = if effPreLen < pre.Length then effPreLen else pre.Length
+            if copyLim > 0 then
+                let mutable pi = 0
+                while pi < copyLim do
+                    invariant (0 <= pi && pi <= copyLim)
+                    decreases (copyLim - pi)
+                    outBuf.[pi] <- int pre.[pi]
+                    pi <- pi + 1
+        outBuf.[effPreLen] <- 10
+        let shift = effPreLen + 1
+        Array.blit buf 0 outBuf shift curLen
+        let fc = if curFiles > 0 && curFiles < filePaths.Length then curFiles else 0
+        let mutable fi = fc - 1
+        while fi >= 0 do
+            invariant (-1 <= fi && fi < fc)
+            decreases (fi + 1)
+            if fi + 1 < filePaths.Length && fi + 1 < fileSpans.Start.Length then
+                filePaths.[fi + 1] <- filePaths.[fi]
+                fileSpans.Start.[fi + 1] <- sourceOffset (fileSpans.Start.[fi].Pos + shift)
+                fileSpans.End.[fi + 1] <- sourceOffset (fileSpans.End.[fi].Pos + shift)
+            fi <- fi - 1
+        if filePaths.Length > 0 && fileSpans.Start.Length > 0 then
+            filePaths.[0] <- srcLabel
+            fileSpans.Start.[0] <- { Pos = 0 }
+            fileSpans.End.[0] <- sourceOffset effPreLen
+        st.[(stSlotIdx StateSlot.SrcLen)] <- shift + curLen
+        st.[(stSlotIdx StateSlot.FileCnt)] <- if fc > 0 then fc + 1 else 1
+        outBuf
 
 /// Reads `<Clef.Core>/fileName` (BOM/shebang stripped); returns an empty array when the core directory or file is absent.
 let readClefCoreFile (fileName: string) (lenOut: int array) : int array =
@@ -681,11 +683,17 @@ let reactorsPreludeFile () : string = "Reactors.clef"
 /// Prepends `Clef.Core/<fileName>` when the source names prelude module `Clef.Core.<modLeaf>` in code (ignoring
 /// comments and string literals) and does not itself define it. The module-name probes are assembled at runtime so
 /// this loader's own source never matches them.
-let maybePrependCoreModule (modLeaf: string) (fileName: string) (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
+/// True iff the source names prelude module `Clef.Core.<modLeaf>` in code (ignoring comments and string literals) and
+/// does not itself define it.
+let namesCoreModule (modLeaf: string) (buf: int array) (st: int array) : bool =
     let curLen = st.[(stSlotIdx StateSlot.SrcLen)]
     let modName = String.concat2 "Clef.Core." modLeaf
+    curLen > 0 && curLen <= buf.Length && bufContainsCodeAsciiLit buf curLen modName true && not (bufDeclaresModule buf curLen modName)
+
+let maybePrependCoreModule (modLeaf: string) (fileName: string) (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
+    let curLen = st.[(stSlotIdx StateSlot.SrcLen)]
     if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || curLen <= 0 || curLen > buf.Length then buf
-    elif bufContainsCodeAsciiLit buf curLen modName true && not (bufDeclaresModule buf curLen modName) then
+    elif namesCoreModule modLeaf buf st then
         let lenOut : int array = Array.zeroCreate 1
         let diskBytes = readClefCoreFile fileName lenOut
         if lenOut.[0] <= 0 then buf
@@ -704,13 +712,17 @@ let maybePrependReactorsStdlib (buf: int array) (filePaths: string array) (fileS
 
 /// Applies every standard-prelude auto-prepend in slice order: SoA, then the Wave 4A-4D preludes, then reactors,
 /// then actors. Each prepend lands at offset 0, so the reserved-attribute preludes (actors, reactors) form one
-/// contiguous prefix at slots 0-1 (see `corePreludeSliceLimit`).
+/// contiguous prefix at slots 0-1 (see `corePreludeSliceLimit`). `Wave4DPrelude.clef` declares the same modules
+/// (`Actor`, `DCont`, `ReplyToken`, `Prospero`, `PlatformAsync`, `Pat`, `Reactor`, `Incremental`) as
+/// `Clef.Core.Actors` and `Clef.Core.Reactors`, so it is not prepended to a source that names either of those
+/// modules; prepending both declares each of those names twice (CCS0037).
 let maybePrependCoreStdlib (buf: int array) (filePaths: string array) (fileSpans: FileSpanSoA) (st: int array) : int array =
     let withSoa = maybePrependSoaStdlib buf filePaths fileSpans st
     let withW4a = maybePrependWave4APrelude withSoa filePaths fileSpans st
     let withW4b = maybePrependWave4BPrelude withW4a filePaths fileSpans st
     let withW4c = maybePrependWave4CPrelude withW4b filePaths fileSpans st
-    let withW4d = maybePrependWave4DPrelude withW4c filePaths fileSpans st
+    let usesActorPreludes = namesCoreModule "Actors" withW4c st || namesCoreModule "Reactors" withW4c st
+    let withW4d = if usesActorPreludes then withW4c else maybePrependWave4DPrelude withW4c filePaths fileSpans st
     let withReactors = maybePrependReactorsStdlib withW4d filePaths fileSpans st
     maybePrependActorsStdlib withReactors filePaths fileSpans st
 
