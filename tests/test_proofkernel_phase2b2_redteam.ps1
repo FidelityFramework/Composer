@@ -557,6 +557,8 @@ prove bad_renyi_sigma0 (x: int) (y: int) =
     Test-BitDomain popStale 'let mutable v = 8;v <- -1;Bits.popcount v' $pop
     Test-BitDomain ctzPredicate 'prove (Bits.ctz x >= 0);x' 'CCS8481/ContractUndefinedOperation'
     Test-BitDomain ctzRequired 'require (x <> 0);prove (Bits.ctz x >= 0);x' ''
+    Test-BitDomain ctzHigh 'require (x <> 0);prove (Bits.ctz x <= 63);x' ''
+    Test-BitDomain popHigh 'require (x >= 0);prove (Bits.popcount x <= 63);x' ''
     Test-BitDomain popZero 'Bits.popcount 0' ''
     Test-BitDomain selectEager 'Bits.select true x (Bits.ctz 0)' $ctz
     Test-BitDomain selectCondition 'Bits.select 1 x 0' 'CCS0001/TypeMismatch'

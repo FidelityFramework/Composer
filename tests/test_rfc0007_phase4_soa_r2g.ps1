@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$ClefExe = "$env:LOCALAPPDATA\Clef\bin\clef.exe"
 )
 $ErrorActionPreference = 'Stop'
@@ -377,6 +377,56 @@ let main () : int =
     Console.writeln $"{readAll p 3}"
     0
 "@ "60"
+
+# @spec-test: rule.view.disjoint.supplied@0154, rule.invariant.type.premise-eliminate@0159
+$readPair = @'
+module ReadPair
+type Pair : struct = {
+    A : ReadOnlyView<int>
+    B : ReadOnlyView<int>
+} invariant (A.Length = B.Length)
+
+let inspect (p: Pair) : int =
+    prove (View.disjoint p.A p.B)
+    p.A.Length + p.B.Length
+
+[<EntryPoint>]
+let main () : int =
+    let a : int array = Array.create 1 7
+    let v = View.asReadOnly (View.ofArray a)
+    let b : int array = Array.create 1 9
+    let w = View.asReadOnly (View.ofArray b)
+    let pair : Pair = { A = v; B = v }
+    Console.writeln (Format.int (inspect pair))
+    0
+'@
+Expect-Fail "P4_ReadOnlyAlias" $readPair "CCS8483"
+$disjointPair = $readPair.Replace('A.Length = B.Length)', 'A.Length = B.Length && View.disjoint A B)')
+Expect-Fail "P4_ReadOnlyAliasAtConstruction" $disjointPair "CCS8482"
+Expect-PassAndRun "P4_ReadOnlyDisjoint" $disjointPair.Replace('B = v }', 'B = w }') "2"
+Expect-PassAndRun "P4_ReadOnlySharing" $readPair.Replace('prove (View.disjoint p.A p.B)', 'prove (p.A.Length = p.B.Length)') "2"
+
+# Two cursors may start at byte zero of the same backing array.
+# @spec-test: rule.view.disjoint.supplied@0154, rule.arena.alloc-capacity-required@0223
+$backing = @'
+module Cursor
+[<EntryPoint>]
+let main () : int =
+    let b : int array = Array.zeroCreate 4
+    let d : int array = Array.zeroCreate 4
+    let first = Arena.fromArray b
+    let second = Arena.fromArray b
+    let x : View<int> = Arena.alloc first 1
+    let y : View<int> = Arena.alloc second 1
+    prove (View.disjoint x y)
+    Console.writeln (Format.int (x.Length + y.Length))
+    0
+'@
+Expect-Fail "P4_OverlappingCursors" $backing "CCS8483"
+Expect-Fail "P4_OverlappingWidths" $backing.Replace('y : View<int>', 'y : View<bool>') "CCS8483"
+Expect-Fail "P4_OverlappingAfterReset" $backing.Replace('    let x :', "    Arena.reset second`n    let x :") "CCS8483"
+Expect-PassAndRun "P4_SeparateBackings" $backing.Replace('second = Arena.fromArray b', 'second = Arena.fromArray d') "2"
+Expect-PassAndRun "P4_SharedCursor" $backing.Replace('second = Arena.fromArray b', 'second = first') "2"
 
 # P4-10: FPGA CIRCT independent seq.firmem BRAM banks at Tier 2
 $fpgaFile = Join-Path $tmpRoot "P4_10_FpgaTier2Bram.clef"

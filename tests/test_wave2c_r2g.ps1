@@ -1,4 +1,4 @@
-﻿# Wave 2C Locked Red-to-Green Acceptance Battery
+# Wave 2C Locked Red-to-Green Acceptance Battery
 # Covers:
 #   2C.1 — String.byteLength / String.charLength / String.isEmpty / String.tryItem / String.indexOf /
 #          String.ofChars / String.toChars / String.tryFromBytes (UTF-8 validation + snapshot isolation) (Set 0219)
@@ -6,8 +6,8 @@
 #   2C.3 — String as immutable array<char>: s.[i], s.[lo..hi], c :: rest, [ a; b; c ], for c in s, s.[0] <- 'x' CCS8020 (Set 0068)
 #   2C.4 — Arena.allocAligned, Arena.tryAlloc*, arena.floor sentinel, &arena, post-reset invalidation CLEF7027 (Set 0223)
 
+param([string]$ClefExe = (Join-Path $env:LOCALAPPDATA 'Clef\bin\clef.exe'))
 $ErrorActionPreference = 'Continue'
-$ClefExe = "C:\Users\shaya\AppData\Local\Clef\bin\clef.exe"
 $tmpRoot = Join-Path ([IO.Path]::GetTempPath()) ("clef-wave2c-r2g-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
 
@@ -366,6 +366,88 @@ let main () : int =
 "@ $false "CCS8020"
 
     # --- 2C.4: Arena.allocAligned, Arena.tryAlloc*, floor sentinel, &arena, CLEF7027 (Set 0223) ---
+
+    # @spec-test: rule.arena.alloc-capacity-required@0223, rule.arena.floor-sentinel@0223
+    function Test-ArenaCapacity([string]$Name, [string]$Body, [bool]$Fits) {
+        $file = Join-Path $tmpRoot "capacity_$Name.clef"
+        $ir = Join-Path $tmpRoot "capacity_$Name.mlir"
+        $source = "module Capacity`nlet f (x: int) : int =`n    " + $Body.Replace(';', "`n    ")
+        [IO.File]::WriteAllText($file, $source, [Text.UTF8Encoding]::new($false))
+        $out = & $ClefExe compile $file --emit-ir --analysis --no-cache -o $ir 2>&1 | Out-String
+        $accepted = $LASTEXITCODE -eq 0 -and (Test-Path $ir)
+        $rejected = $LASTEXITCODE -ne 0 -and !(Test-Path $ir) -and $out.Contains('error[CCS8483] [ArenaCapacityUnsettled]')
+        if (($Fits -and $accepted) -or (!$Fits -and $rejected)) {
+            $script:passed++
+            Write-Host "[PASS] capacity_$Name"
+        } else {
+            $script:failed++
+            Write-Host "[FAIL] capacity_$Name (expected fit=$Fits) $out"
+        }
+    }
+
+    Test-ArenaCapacity single 'let a = Arena.create 1;let v : View<int> = Arena.alloc a 1;v.Length' $true
+    Test-ArenaCapacity oversize 'let a = Arena.create 1;let v : View<int> = Arena.alloc a 2;v.Length' $false
+    Test-ArenaCapacity cumulative 'let a = Arena.create 1;let v : View<int> = Arena.alloc a 1;let u : View<int> = Arena.alloc a 1;v.Length + u.Length' $false
+    Test-ArenaCapacity exactPair 'let a = Arena.create 2;let v : View<int> = Arena.alloc a 1;let u : View<int> = Arena.alloc a 1;v.Length + u.Length' $true
+    Test-ArenaCapacity floor 'let a = Arena.createWithFloor 1 1;let v : View<int> = Arena.alloc a 1;v.Length' $false
+    Test-ArenaCapacity floorFit 'let a = Arena.createWithFloor 2 1;let v : View<int> = Arena.alloc a 1;v.Length' $true
+    Test-ArenaCapacity reset 'let a = Arena.create 10;let v : View<int> = Arena.alloc a 10;Arena.reset a;let u : View<int> = Arena.alloc a 10;u.Length' $true
+    Test-ArenaCapacity floorReset 'let a = Arena.createWithFloor 10 1;let v : View<int> = Arena.alloc a 9;Arena.reset a;let u : View<int> = Arena.alloc a 10;u.Length' $false
+    Test-ArenaCapacity alias 'let a = Arena.create 1;let b = a;let u : View<int> = Arena.alloc b 1;let v : View<int> = Arena.alloc a 1;u.Length + v.Length' $false
+    Test-ArenaCapacity aliasFit 'let a = Arena.create 2;let b = a;let u : View<int> = Arena.alloc b 1;let v : View<int> = Arena.alloc a 1;u.Length + v.Length' $true
+    Test-ArenaCapacity variable 'require (x >= 0);let a = Arena.create 16;let v : View<int> = Arena.alloc a x;v.Length' $false
+    Test-ArenaCapacity affine 'require (x >= 0);let a = Arena.create (2 * x + 8);let v : View<int> = Arena.alloc a x;let u : View<int> = Arena.alloc a x;v.Length + u.Length' $true
+    Test-ArenaCapacity affineBad 'require (x >= 0);let a = Arena.create x;let v : View<int> = Arena.alloc a x;let u : View<int> = Arena.alloc a x;v.Length + u.Length' $false
+    Test-ArenaCapacity align 'let mutable a = Arena.create 2;let v : View<int> = Arena.alloc &a 1;let u : View<int> = Arena.allocAligned &a 1 16;v.Length + u.Length' $false
+    Test-ArenaCapacity alignFit 'let mutable a = Arena.create 16;let v : View<int> = Arena.alloc &a 1;let u : View<int> = Arena.allocAligned &a 1 16;v.Length + u.Length' $true
+    Test-ArenaCapacity scaleOver 'let a = Arena.create 1;let v : View<int> = Arena.alloc a 2305843009213693952;v.Length' $false
+    Test-ArenaCapacity octets 'let a = Arena.create 1;let v : View<bool> = Arena.allocFill a 8 false;v.Length' $true
+    Test-ArenaCapacity mixed 'let a = Arena.create 1;let v : View<bool> = Arena.allocFill a 1 false;let u : View<int> = Arena.allocInit a 1 (fun i -> i);v.Length + u.Length' $false
+    Test-ArenaCapacity condReset 'let a = Arena.create 1;let v : View<int> = Arena.alloc a 1;if x > 0 then Arena.reset a;let u : View<int> = Arena.alloc a 1;u.Length' $false
+    Test-ArenaCapacity try 'let mutable a = Arena.create 1;let _ = Arena.tryAlloc &a 1;let v : View<int> = Arena.alloc &a 1;v.Length' $false
+    Test-ArenaCapacity byref 'let mutable a = Arena.create 1;let v : View<int> = Arena.alloc &a 1;v.Length' $true
+    Test-ArenaCapacity from 'let b : int array = Array.zeroCreate 2;let mutable a = Arena.fromArray b;let v : View<int> = Arena.alloc &a 2;v.Length' $true
+    Test-ArenaCapacity fromBad 'let b : int array = Array.zeroCreate 2;let mutable a = Arena.fromArray b;let v : View<int> = Arena.alloc &a 3;v.Length' $false
+    Test-ArenaCapacity separate 'let a = Arena.create 1;let b = Arena.create 1;let u : View<int> = Arena.alloc b 1;let v : View<int> = Arena.alloc a 1;u.Length + v.Length' $true
+    Test-ArenaCapacity init 'let a = Arena.create 1;let v : View<int> = Arena.allocInit a 2 (fun i -> i);v.Length' $false
+
+    # @spec-test: rule.arena.try-alloc-supplied@0223
+    Run-Native "T4_TryAllocLargeCount" @"
+module HugeCount
+[<EntryPoint>]
+let main () : int =
+    let mutable a = Arena.create 2
+    let mutable calls = 0
+    let huge = Arena.tryAllocInit &a 2305843009213693952 (fun i -> calls <- calls + 1; i)
+    let negative = Arena.tryAlloc &a (-1)
+    if Option.isNone huge && Option.isNone negative && calls = 0 && Arena.remaining &a = 2 then 0 else 1
+"@
+
+    # @spec-test: rule.arena.reset-invalidates-views@0223, rule.scope.innermost@0046
+    function Test-Reset([string]$Name, [string]$Body, [bool]$Valid = $false, [string]$Code = "CLEF7027") {
+        $source = "module ResetCase`nlet f (x: int) : int =`n    " + $Body.Replace(';', "`n    ")
+        Run-Check "reset_$Name" $source $Valid $Code
+    }
+
+    Test-Reset AliasReset 'let a = Arena.create 2;let v : View<int> = Arena.alloc a 2;let b = a;Arena.reset b;v.[0]'
+    Test-Reset AliasSource 'let a = Arena.create 2;let b = a;let v : View<int> = Arena.alloc b 2;Arena.reset a;v.[0]'
+    Test-Reset TwoAliases 'let a = Arena.create 2;let b = a;let c = b;let v : View<int> = Arena.alloc c 2;Arena.reset b;v.[0]'
+    Test-Reset AliasFresh 'let a = Arena.create 2;let b = a;let v : View<int> = Arena.alloc b 2;Arena.reset a;let u : View<int> = Arena.alloc b 2;u.[0]' $true
+    Test-Reset OtherAlias 'let a = Arena.create 2;let other = Arena.create 2;let b = other;let v : View<int> = Arena.alloc a 2;Arena.reset b;v.[0]' $true
+    Test-Reset Shadowed 'let a = Arena.create 2;let v : View<int> = Arena.alloc a 2;let a = Arena.create 2;Arena.reset a;v.[0]' $true
+    Test-Reset ConditionalAlias 'let a = Arena.create 2;let b = a;let v : View<int> = Arena.alloc a 2;if x > 0 then Arena.reset b;v.[0]'
+    $columns = (0..71 | ForEach-Object { "let v$_ : View<int> = Arena.alloc a 1;" }) -join ''
+    Test-Reset ManyViews "let a = Arena.create 128;${columns}Arena.reset a;v71.[0]"
+    Test-Reset ManyViewsBeforeReset "let a = Arena.create 128;${columns}let saved = v71.[0];Arena.reset a;saved" $true
+    $guards = (0..65 | ForEach-Object { ('    ' * $_) + "if x > $_ then;" }) -join ''
+    $nested = $guards + ('    ' * 66) + 'Arena.reset a;'
+    Test-Reset DeepReset "let a = Arena.create 2;let v : View<int> = Arena.alloc a 2;${nested}v.[0]"
+    Test-Reset DeepOther "let a = Arena.create 2;let b = Arena.create 2;let v : View<int> = Arena.alloc b 2;${nested}v.[0]" $true
+
+    Test-Reset NegativeFloor 'let a = Arena.createWithFloor 1 (-1);Arena.floor a' $false "CCS8350"
+    Test-Reset CapacityOverflow 'let a = Arena.create 2305843009213693952;Arena.remaining a' $false "CCS8350"
+    Test-ArenaCapacity badFloor 'let a = Arena.createWithFloor 1 2;Arena.floor a' $false
+    Test-ArenaCapacity fullFloor 'let a = Arena.createWithFloor 2 2;Arena.floor a' $true
 
     Run-Native "T4a_E2E_ArenaAllocAlignedAndByRefNative" @"
 module T4a

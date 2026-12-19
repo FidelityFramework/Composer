@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$ClefExe = "$env:LOCALAPPDATA\Clef\bin\clef.exe"
 )
 $ErrorActionPreference = 'Stop'
@@ -313,7 +313,7 @@ let main () : int =
     0
 "@ "131" @(
     'func\.func @clef_firstCode\(%v0: memref<\?xi32, strided<\[1\], offset: \?>>',
-    'memref\.alloc\([^)]*\) : memref<\?xi32>'
+    'memref\.alloca\(\) : memref<2xi32>'
 ) @(
     'func\.func @clef_firstCode\(%v0: memref<\?xi64'
 )

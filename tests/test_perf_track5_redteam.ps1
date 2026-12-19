@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$ClefExe = "$env:LOCALAPPDATA\Clef\bin\clef.exe"
 )
 $ErrorActionPreference = 'Stop'
@@ -390,8 +390,8 @@ let main () : int =
     Console.writeln $"{int es.[0]},{int es.[1]},{int es.[2]}|{ss.[0].X},{ss.[1].X},{ss.[2].X}"
     0
 "@ "-128,-1,127|-32768,-1,32767" @(
-    'memref\.alloc\(.*\) : memref<\?xi8>',
-    'memref\.alloc\(.*\) : memref<\?xi16>',
+    'memref\.alloca\(\) : memref<3xi8>',
+    'memref\.alloca\(\) : memref<3xi16>',
     'arith\.extsi .* : i8 to i64',
     'arith\.extsi .* : i16 to i64'
 )
