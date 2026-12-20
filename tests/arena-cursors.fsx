@@ -117,6 +117,17 @@ try
     checkCase "branchRead" "require (x <= 1000);let a = Arena.create 1;let v : View<int> = Arena.alloc a 1;let b = Arena.create 1;let w : View<int> = Arena.alloc b 1;let t = if x > 0 then v else w;reset b;t.[0]" stale
     checkCase "matchKnown" "require (x <= 1000);let a = Arena.create x;let v : View<int> = match x with | 0 -> Arena.alloc a x | _ -> Arena.alloc a x;v.Length" ""
 
+    // @spec-test: rule.conditional.is-match@0030, rule.saturation.identity@0239, rule.arena.alloc-capacity-required@0223
+    let nested = "require (x <= 1000);let a = Arena.create x;let v : View<int> = if x = 1 then (if x > 0 then Arena.alloc a x else Arena.alloc a x) else Arena.alloc a x;v.Length"
+    checkCase "nestedImpossible" nested ""
+    checkCase "nestedImpossibleAffine" (nested.Replace("create x", "create (2 * x + 1)")) ""
+    checkCase "nestedLiveOver" (nested.Replace("x > 0 then Arena.alloc a x", "x > 0 then Arena.alloc a (x + 1)")) capacity
+    checkCase "unusedTerm" "require (x <= 1000);let a = Arena.create (x + 1);let v : View<int> = Arena.alloc a 1;v.Length" ""
+    checkCase "unusedTermOver" "require (x <= 1000);let a = Arena.create (x + 1);let v : View<int> = Arena.alloc a 2;v.Length" capacity
+    checkCase "twoTerms" "require (x <= 1000);let y = x + 1;let a = Arena.create (x + y);let v : View<int> = Arena.alloc a y;v.Length" ""
+    checkCase "differentBinding" "require (x <= 1000);let a = Arena.create x;let y = x + 1;let v : View<int> = Arena.alloc a y;v.Length" capacity
+    checkCase "mutableCount" "require (x <= 1000);let mutable y = x;let a = Arena.create y;y <- x + 1;let v : View<int> = Arena.alloc a y;v.Length" capacity
+
 finally
     Directory.Delete(work, true)
 if failures <> 0 then failwithf "%d cursor cases failed" failures
