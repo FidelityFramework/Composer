@@ -542,7 +542,7 @@ let mergeShardResultFile
         while fi < condFnCnt && pos + 3 <= wCnt && validRows do
             let fIdx = words.[pos + 0]
             let count = words.[pos + 1]
-            if fIdx >= 0 && fIdx < cMeta.PremCnt.Length && count >= 0 && count <= (wCnt - pos - 3) / COND_PREM_STRIDE then
+            if fIdx >= 0 && fIdx < cMeta.PremCnt.Length && count >= 0 && count <= COND_PREM_MAX_ROWS && count <= (wCnt - pos - 3) / COND_PREM_STRIDE then
                 let cPrem = if count > 0 then ccCondNewRow count else ccCondNewRow 1
                 ccPool.Conditions.[0].Rows.[fIdx] <- cPrem
                 cMeta.PremCnt.[fIdx] <- words.[pos + 1]

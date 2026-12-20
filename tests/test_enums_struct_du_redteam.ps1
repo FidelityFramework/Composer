@@ -437,8 +437,7 @@ let main (_: string array) : int =
     [System.IO.File]::WriteAllText($bigJsSrc, @'
 module Rt18
 type Huge = | Lo = 0 | Hi = 18014398509481984
-[<EntryPoint>]
-let main (_: string array) : int = int Huge.Lo
+let read () : int = int Huge.Lo
 '@, [System.Text.UTF8Encoding]::new($false))
     $rBig = Run-Proc $ClefExe @("compile", $bigJsSrc, "--target", "jsir", "--emit-ir", "-o", $bigJsOut)
     Assert-Check "RT_M2_18_Neg_Jsir_EnumGt53BitsRejected" (($rBig.ExitCode -ne 0) -and ("$($rBig.Stdout)`n$($rBig.Stderr)" -match "CCS8012")) "rc=$($rBig.ExitCode) out=$($rBig.Stdout) err=$($rBig.Stderr)"

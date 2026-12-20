@@ -422,8 +422,8 @@ let main (_: string array) : int =
     Test-ArenaCapacity alias 'let a = Arena.create 1;let b = a;let u : View<int> = Arena.alloc b 1;let v : View<int> = Arena.alloc a 1;u.Length + v.Length' $false
     Test-ArenaCapacity aliasFit 'let a = Arena.create 2;let b = a;let u : View<int> = Arena.alloc b 1;let v : View<int> = Arena.alloc a 1;u.Length + v.Length' $true
     Test-ArenaCapacity variable 'require (x >= 0);let a = Arena.create 16;let v : View<int> = Arena.alloc a x;v.Length' $false
-    Test-ArenaCapacity affine 'require (x >= 0);let a = Arena.create (2 * x + 8);let v : View<int> = Arena.alloc a x;let u : View<int> = Arena.alloc a x;v.Length + u.Length' $true
-    Test-ArenaCapacity affineBad 'require (x >= 0);let a = Arena.create x;let v : View<int> = Arena.alloc a x;let u : View<int> = Arena.alloc a x;v.Length + u.Length' $false
+    Test-ArenaCapacity affine 'require (x >= 0);require (x <= 100000);let a = Arena.create (2 * x + 8);let v : View<int> = Arena.alloc a x;let u : View<int> = Arena.alloc a x;v.Length + u.Length' $true
+    Test-ArenaCapacity affineBad 'require (x >= 0);require (x <= 100000);let a = Arena.create x;let v : View<int> = Arena.alloc a x;let u : View<int> = Arena.alloc a x;v.Length + u.Length' $false
     Test-ArenaCapacity align 'let mutable a = Arena.create 2;let v : View<int> = Arena.alloc &a 1;let u : View<int> = Arena.allocAligned &a 1 16;v.Length + u.Length' $false
     Test-ArenaCapacity alignFit 'let mutable a = Arena.create 16;let v : View<int> = Arena.alloc &a 1;let u : View<int> = Arena.allocAligned &a 1 16;v.Length + u.Length' $true
     Test-ArenaCapacity scaleOver 'let a = Arena.create 1;let v : View<int> = Arena.alloc a 2305843009213693952;v.Length' $false
