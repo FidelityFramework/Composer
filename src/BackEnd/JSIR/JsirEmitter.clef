@@ -1244,7 +1244,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitStr out st "  }) : (!jsir.any) -> !jsir.any\n"
             cId
         | NodeKind.Check ->
-            if ast.Aux.[o] <> 0 then
+            if phgElidesCheck ast o then
                 // RFC 0006: Proved `check` elides predicate & else branch in JSIR too!
                 emitJsirExpr ast.F3.[o].Idx src tok ast ex sym strBuf st out
             else

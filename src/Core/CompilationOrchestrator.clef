@@ -529,11 +529,8 @@ let mergeShardResultFile
             let cDisch = words.[pos + 5]
             let cFlags = words.[pos + 6]
             let cAux = words.[pos + 7]
-            let _ = phgPublishContract PhgInference.ContractMerge phgHdr phgCts ownerId clId prId elId cKind cDisch cFlags cAux
-            if cKind = (int ContractKind.Check) && cDisch = (int ContractDischarge.Proved) && clId > 0 then
-                let clNid = clId - 1
-                if clNid >= 0 && clNid < astCnt && clNid < ast.Kind.Length && (int ast.Kind.[clNid]) = (int NodeKind.Check) then
-                    ast.Aux.[clNid] <- 1
+            let row = phgPublishContract PhgInference.ContractMerge phgHdr phgCts ownerId clId prId elId cKind cDisch cFlags cAux
+            if cKind = int ContractKind.Check then phgProjectCheck ast phgCts row
             pos <- pos + 8
             ci <- ci + 1
         let cMeta = ccPool.Conditions.[0].Meta

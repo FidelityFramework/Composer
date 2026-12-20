@@ -542,9 +542,17 @@ let main (_args: string array) : int =
 '@)
     foreach ($target in 'cpu', 'jsir') {
         $output = Join-Path $tmpDir $(if ($target -eq 'cpu') { 'bits.exe' } else { 'bits.mjs' })
+        # @spec-test: rule.entry-point.jsir-module-export@0206
+        if ($target -eq 'jsir') {
+            $module = [IO.File]::ReadAllText($source).Replace('[<EntryPoint>]', '').Replace('_args: string array', '_args: int')
+            $source = Join-Path $tmpDir 'module.clef'
+            [IO.File]::WriteAllText($source, $module)
+            $hostPath = Join-Path $tmpDir 'host.mjs'
+            [IO.File]::WriteAllText($hostPath, "import {main} from './bits.mjs'; process.exitCode = main(0);")
+        }
         $compile = & $ClefExe compile $source --target $target --no-cache -o $output 2>&1 | Out-String
         if ($LASTEXITCODE -ne 0) { throw "Bits $target compile failed $compile" }
-        $actual = if ($target -eq 'cpu') { & $output } else { node $output }
+        $actual = if ($target -eq 'cpu') { & $output } else { node $hostPath }
         if ($LASTEXITCODE -ne 0 -or ($actual -join "`n") -cne 'C232C233,4294967296,32,2,3,63,62') {
             throw "Bits $target unexpected result $actual"
         }

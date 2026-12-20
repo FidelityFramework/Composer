@@ -267,6 +267,7 @@ prove neg_and_quot =
 let main (_: string array) : int = 0
 '@
 
+    # @spec-test: diag.literal-definition.not-constant@0087
     Test-Reject "RT2A_15_neg_lit_div_zero_no_bogus_proof" @'
 module Rt2a15
 let literal BAD_DIV = 10 / 0
@@ -274,7 +275,7 @@ prove bogus =
     ensure (BAD_DIV = 10)
 [<EntryPoint>]
 let main (_: string array) : int = 0
-'@ "CCS848[23]"
+'@ "CLEF4015"
 
     Test-Pass "RT2A_16_nested_elif_in_while_cond_mut" @'
 module Rt2a16

@@ -307,7 +307,7 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitStr out st " : i32\n"
             w
         | NodeKind.Check ->
-            if ast.Aux.[o] <> 0 then
+            if phgElidesCheck ast o then
                 emitFpgaExpr ast.F3.[o].Idx src tok ast ex sym st out
             else
                 let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx

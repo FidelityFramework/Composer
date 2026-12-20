@@ -94,7 +94,7 @@ let rec emitGpuExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
             if lastExec >= 0 then emitGpuExpr lastExec src tok ast ex st out
             else emitGpuExpr (-1) src tok ast ex st out
         | NodeKind.Check ->
-            if ast.Aux.[o] <> 0 then
+            if phgElidesCheck ast o then
                 emitGpuExpr ast.F3.[o].Idx src tok ast ex st out
             else
                 let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx

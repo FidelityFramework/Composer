@@ -137,8 +137,9 @@ let badStrictJoin (x: float) : float =
     if x > 0.0 then x else 0.0
 '@ "CCS8482|CCS8483"
 
-    # 9. Float strict ensure propagated across user function call into division guard
-    Test-Pass "RT2B1_09_float_ensure_across_call" @'
+    # @spec-test: rule.arithmetic.real-rounded@0107
+    # Half of the smallest positive binary64 value rounds to zero.
+    Test-Reject "RT2B1_09_neg_half_underflow" @'
 module Rt2b109
 let halfPos (x: float) : float =
     require (x > 0.0)
@@ -147,6 +148,21 @@ let halfPos (x: float) : float =
 
 let invHalf (x: float) : float =
     require (x > 0.0)
+    let d = halfPos x
+    prove (d > 0.0)
+    1.0 / d
+'@ "CCS8483"
+
+    # 9. Float strict ensure propagated across user function call into division guard
+    Test-Pass "RT2B1_09_float_ensure_across_call" @'
+module Rt2b109
+let halfPos (x: float) : float =
+    require (x >= 0.000001)
+    ensure fun r -> r > 0.0
+    x * 0.5
+
+let invHalf (x: float) : float =
+    require (x >= 0.000001)
     let d = halfPos x
     prove (d > 0.0)
     1.0 / d

@@ -23,17 +23,23 @@ let reject codes result =
 let build flags output =
     invoke work (["compile"; "Probe.clef"; "--no-cache"; "-o"; output] @ flags)
 
+/// @spec-test: rule.entry-point.jsir-module-export@0206
 let native main expected body =
     let res, _ = compile work (source body main)
     require res.Accepted $"unexpected rejection {res}"
     for flags, file in [ ["--emit-ir"], "probe.mlir"; ["--target"; "jsir"; "--emit-ir"], "probe.jsir"
                          ["--target"; "jsir"], "probe.mjs"; [], "probe.exe" ] do
+        let js = List.contains "jsir" flags
+        let program = if js then $"module Probe\n{body}\nlet main (_arg: int) : int =\n    {main}\n" else source body main
+        File.WriteAllText(Path.Combine(work, "Probe.clef"), program)
         let rc, _, err = build flags file
         require (rc = 0) err
         let path = Path.Combine(work, file)
         if flags.IsEmpty || file = "probe.mjs" then
-            let start = ProcessStartInfo((if flags.IsEmpty then path else "node"), UseShellExecute = false)
-            if not flags.IsEmpty then start.ArgumentList.Add path
+            let start = ProcessStartInfo((if js then "node" else path), WorkingDirectory = work, UseShellExecute = false)
+            if js then
+                File.WriteAllText(Path.Combine(work, "host.mjs"), "import {main} from './probe.mjs'; process.exitCode = main(0);")
+                start.ArgumentList.Add "host.mjs"
             use child = Process.Start start
             child.WaitForExit()
             require (child.ExitCode = expected) $"{file} expected {expected}, got {child.ExitCode}"
@@ -139,6 +145,14 @@ let revisions () =
     test "write revision" (fun () -> replay "write" (mutation "true") (mutation "i <- 1; true"))
     test "step revision" (fun () -> replay "step" (progression "1") (progression "2"))
     test "coverage revision" (fun () -> replay "arms" (coverage "_") (coverage "1"))
+    let loop step = source $"let f () : int =\n    let mutable n = 0\n    for i in 0 .. {step} .. 4 do\n        invariant (n = i)\n        n <- i + 1\n    n" "0"
+    let endpoint last = source $"let f () : int =\n    let mutable n = 1\n    for i in 0 .. n do\n        prove (i <= n)\n        n <- {last}\n    n" "0"
+    let guard value = source $"let f () : int =\n    let mutable i = 0\n    let mutable j = 0\n    while (i <- {value}; j = 0) do\n        invariant (i = 0)\n        prove (i = 0)\n        i <- 0\n        j <- 1\n    i" "0"
+    let rounded x y = source $"let f (x: float) : float =\n    require (x = {x})\n    ensure fun r -> r = {y}\n    x + 0.2" "0"
+    test "loop stride revision" (fun () -> replay "stride" (loop "1") (loop "2"))
+    test "endpoint write revision" (fun () -> replay "bound" (endpoint "1") (endpoint "0"))
+    test "loop guard revision" (fun () -> replay "guard" (guard "0") (guard "1"))
+    test "rounded value revision" (fun () -> replay "round" (rounded "0.2" "0.4") (rounded "0.1" "0.3"))
     test "shortcut dependencies" (fun () ->
         let result, json = compile work (source "let f () : int =\n    require (true)\n    let mutable i = 0\n    if i = 0 && (i <- 1; true) then (check i = 0 then 3 else 9) else 5" "f ()")
         require result.Accepted $"invalid check {result}"
@@ -205,7 +219,115 @@ let bindingParity () =
     test "shadowed mutable capture" (fun () ->
         native "f 0" 2 "let f (n: int) : int =\n    let mutable s = 0\n    let add (k: int) : unit = s <- s + k\n    add 1\n    if n >= 0 then\n        let mutable s = 100\n        add 1\n        s <- s + 1\n    s")
 
+/// @spec-test: rule.invariant.while.premise@0041, rule.decreases.loop.smaller@0041, rule.for.range.demand@0041, rule.invariant.for.range.obligation-step@0041, rule.arithmetic.real-rounded@0107, rule.saturation.identity@0239
+let transitions () =
+    let cases =
+        [
+          "binary-eq", [], "let f (x: float) : float =\n    require (x = 0.25)\n    ensure fun r -> r = 0.75\n    x + (0.5)"
+          "binary-neq", ["CCS8482"], "let f (x: float) : float =\n    require (x = 0.25)\n    ensure fun r -> r <> 0.75\n    x + (0.5)"
+          "product-eq", ["CCS8482"], "let f (x: float) : float =\n    require (x = 0.1)\n    ensure fun r -> r = 0.3\n    let y = x * 3.0\n    y"
+          "product-neq", [], "let f (x: float) : float =\n    require (x = 0.1)\n    ensure fun r -> r <> 0.3\n    let y = x * 3.0\n    y"
+          "quotient-eq", ["CCS8482"], "let f (x: float) : float =\n    require (x = 0.3)\n    ensure fun r -> r = 0.1\n    let y = x / 3.0\n    y"
+          "quotient-neq", [], "let f (x: float) : float =\n    require (x = 0.3)\n    ensure fun r -> r <> 0.1\n    let y = x / 3.0\n    y"
+          "difference-eq", ["CCS8482"], "let f (x: float) : float =\n    require (x = 0.3)\n    ensure fun r -> r = 0.1\n    let y = x - 0.2\n    y"
+          "difference-neq", [], "let f (x: float) : float =\n    require (x = 0.3)\n    ensure fun r -> r <> 0.1\n    let y = x - 0.2\n    y"
+          "product-closed", ["CCS8483"], "let f (x: float) : float =\n    require (0.0 <= x && x <= 0.1)\n    ensure fun r -> r <= 0.3\n    x * 3.0"
+          "product-enclosed", [], "let f (x: float) : float =\n    require (0.0 <= x && x <= 0.1)\n    ensure fun r -> r < 0.31\n    x * 3.0"
+          "quotient-closed", ["CCS8483"], "let f (x: float) : float =\n    require (x >= 0.3)\n    ensure fun r -> r >= 0.1\n    x / 3.0"
+          "quotient-enclosed", [], "let f (x: float) : float =\n    require (x >= 0.3)\n    ensure fun r -> r > 0.09\n    x / 3.0"
+          "strict-absorbed", ["CCS8483"], "let f (x: float) : float =\n    require (x > 0.0)\n    ensure fun r -> r > 1.0\n    x + 1.0"
+          "strict-sum", [], "let f (x: float) (y: float) : float =\n    require (x > 0.0 && y > 0.0 && x < 1.0 && y < 1.0)\n    ensure fun r -> r > 0.0 && r < 2.0\n    x + y"
+          "quotient-underflow", ["CCS8483"], "let f (x: float) : float =\n    require (x > 0.0)\n    ensure fun r -> r > 0.0\n    x / 2.0"
+          "quotient-positive", [], "let f (x: float) : float =\n    require (x >= 0.000001)\n    ensure fun r -> r > 0.0\n    x / 2.0"
+          "captured-step", [], "let f () : int =\n    let mutable n = 0\n    let mutable s = 2\n    for i in 0 .. s .. 4 do\n        invariant (n = i)\n        n <- i + 2\n        s <- 1\n    n"
+          "changed-step", ["CCS8482"], "let f () : int =\n    let mutable n = 0\n    let mutable s = 2\n    for i in 0 .. s .. 4 do\n        invariant (n = i)\n        n <- i + 1\n        s <- 1\n    n"
+          "bound-lower-frozen", [], "let f () : int =\n    let mutable n = 1\n    for i in n .. 3 do\n        prove (i >= 1)\n        n <- 4\n    n"
+          "bound-lower-live", ["CCS8482"; "CCS8483"], "let f () : int =\n    let mutable n = 1\n    for i in n .. 3 do\n        prove (i >= n)\n        n <- 4\n    n"
+          "bound-order-right", [], "let f () : int =\n    let mutable n = 1\n    for i in n .. (n <- 2; 3) do\n        prove (i >= 1)\n        n <- 4\n    n"
+          "bound-order-wrong", ["CCS8482"; "CCS8483"], "let f () : int =\n    let mutable n = 1\n    for i in n .. (n <- 2; 3) do\n        prove (i >= 2)\n        n <- 4\n    n"
+          "bound-upper-frozen", [], "let f () : int =\n    let mutable n = 1\n    for i in 0 .. n do\n        prove (i <= 1)\n        n <- 0\n    n"
+          "bound-upper-live", ["CCS8482"; "CCS8483"], "let f () : int =\n    let mutable n = 1\n    for i in 0 .. n do\n        prove (i <= n)\n        n <- 0\n    n"
+          "call-late", ["CCS8482"], "let g (x: int) (y: int) : int =\n    require (x = 1)\n    x\nlet f () : int =\n    let mutable i = 0\n    g i (i <- 1; 2)"
+          "call-snapshot", [], "let g (x: int) (y: int) : int =\n    require (x = 0)\n    x\nlet f () : int =\n    let mutable i = 0\n    g i (i <- 1; 2)"
+          "decimal-eq", ["CCS8482"], "let f (x: float) : float =\n    require (x = 0.1)\n    ensure fun r -> r = 0.3\n    x + (0.2)"
+          "decimal-neq", [], "let f (x: float) : float =\n    require (x = 0.1)\n    ensure fun r -> r <> 0.3\n    x + (0.2)"
+          "guard-contradiction", ["CCS8482"], "let f () : int =\n    let mutable i = 0\n    let mutable j = 0\n    while (i <- 1; j = 0) do\n        invariant (i = 0)\n        prove (i = 0 && i = 1)\n        i <- 0\n        j <- 1\n    i"
+          "guard-control-wrong", ["CCS8482"], "let f () : int =\n    let mutable i = 0\n    let mutable j = 0\n    while (j = 0) do\n        invariant (i = 0)\n        prove (i = 0 && i = 1)\n        i <- 0\n        j <- 1\n    i"
+          "guard-control", [], "let f () : int =\n    let mutable i = 0\n    let mutable j = 0\n    while (j = 0) do\n        invariant (i = 0)\n        prove (i = 0)\n        i <- 0\n        j <- 1\n    i"
+          "guard-one", [], "let f () : int =\n    let mutable i = 0\n    let mutable j = 0\n    while (i <- 1; j = 0) do\n        invariant (i = 0)\n        prove (i = 1)\n        i <- 0\n        j <- 1\n    i"
+          "guard-unrelated", ["CCS8482"], "let f () : int =\n    let mutable i = 0\n    let mutable j = 0\n    while (i <- 1; j = 0) do\n        invariant (j >= 0)\n        prove (i = 0)\n        i <- 0\n        j <- 1\n    i"
+          "guard-zero", ["CCS8482"], "let f () : int =\n    let mutable i = 0\n    let mutable j = 0\n    while (i <- 1; j = 0) do\n        invariant (i = 0)\n        prove (i = 0)\n        i <- 0\n        j <- 1\n    i"
+          "measure-constant", ["CCS8487"], "let f () : int =\n    let mutable j = 0\n    let mutable n = 2\n    while (n <- 2; j < 2) do\n        decreases (2)\n        n <- 1\n        j <- j + 1\n    j"
+          "measure-drop", [], "let f () : int =\n    let mutable j = 0\n    let mutable n = 2\n    while (n <- 2 - j; j < 2) do\n        decreases (n)\n        n <- 0\n        j <- j + 1\n    j"
+          "measure-flat", ["CCS8487"], "let f () : int =\n    let mutable j = 0\n    let mutable n = 2\n    while j < 2 do\n        invariant (0 <= j && j <= 2)\n        decreases (2)\n        n <- 1\n        j <- j + 1\n    j"
+          "measure-reset", ["CCS8487"], "let f () : int =\n    let mutable j = 0\n    let mutable n = 2\n    while (n <- 2; j < 2) do\n        decreases (n)\n        n <- 1\n        j <- j + 1\n    j"
+          "measure-valid", [], "let f () : int =\n    let mutable j = 0\n    let mutable n = 2\n    while j < 2 do\n        invariant (0 <= j && j <= 2)\n        decreases (2 - j)\n        n <- 1\n        j <- j + 1\n    j"
+          "stride-down-right", [], "let f () : int =\n    let mutable n = 4\n    for i in 4 .. -2 .. 0 do\n        invariant (n = i)\n        prove (n = i)\n        n <- i - 2\n    n"
+          "stride-down-wrong", ["CCS8482"], "let f () : int =\n    let mutable n = 4\n    for i in 4 .. -2 .. 0 do\n        invariant (n = i)\n        prove (n = i)\n        n <- i + 1\n    n"
+          "stride-up-right", [], "let f () : int =\n    let mutable n = 0\n    for i in 0 .. 2 .. 4 do\n        invariant (n = i)\n        prove (n = i)\n        n <- i + 2\n    n"
+          "stride-up-wrong", ["CCS8482"], "let f () : int =\n    let mutable n = 0\n    for i in 0 .. 2 .. 4 do\n        invariant (n = i)\n        prove (n = i)\n        n <- i + 1\n    n"
+          "unit-right", [], "let f () : int =\n    let mutable n = 0\n    for i in 0 .. 4 do\n        invariant (n = i)\n        prove (n = i)\n        n <- i + 1\n    n"
+          "unit-wrong", ["CCS8482"], "let f () : int =\n    let mutable n = 0\n    for i in 0 .. 4 do\n        invariant (n = i)\n        prove (n = i)\n        n <- i + 2\n    n" ]
+    for name, codes, body in cases do
+        for flags in [ ["--no-cache"]; ["--no-cache"; "--audit-proofs"] ] do
+            test $"{name} {flags}" (fun () ->
+                let result, _ = compileWith work flags (source body "0")
+                if codes.IsEmpty then accepted 1 0 result
+                else reject codes result)
+    for name, rule, range in [ "stride-up-right", "loop-step", true
+                               "stride-down-right", "loop-step", true
+                               "guard-one", "loop-step", false
+                               "measure-drop", "loop-descent", false ] do
+        test $"{name} supporting facts" (fun () ->
+            let _, _, body = cases |> List.find (fun (k, _, _) -> k = name)
+            let result, json = compile work (source body "0")
+            require result.Accepted $"unexpected rejection {name}"
+            let trace = field "saturation" json
+            validateEvidence trace
+            let steps =
+                (field "rounds" trace).EnumerateArray()
+                |> Seq.collect (fun round -> (field "inferences" round).EnumerateArray())
+                |> Seq.toList
+            let judgment = steps |> List.find (fun step -> (label "inference" step).StartsWith(rule + "/"))
+            let site = (label "inference" judgment).Split('/').[1]
+            require (number "result" judgment = 1) $"unproved {name}"
+            let writes = steps |> List.filter (fun s -> label "inference" s = $"loop-write/{site}")
+            require (writes |> List.exists (fun w -> number "result" w > 0)) $"missing write binder in {name}"
+            if rule = "loop-step" then
+                let inputs = (field "inputs" judgment).EnumerateArray() |> Seq.map _.GetString()
+                require (inputs |> Seq.exists (fun key -> key.StartsWith($"loop-entry/{site}/"))) $"missing entry in {name}"
+            for step in [judgment; steps |> List.find (fun s -> label "inference" s = $"loop-exit/{site}")] do
+                let inputs = (field "inputs" step).EnumerateArray() |> Seq.map _.GetString() |> Set.ofSeq
+                for dep in [ "loop-head"; "loop-body"; if range then "loop-stride" ] do
+                    require (inputs.Contains $"{dep}/{site}") $"missing {dep} in {name}")
+
+/// @spec-test: rule.check.is-conditional@0034, rule.check.backstopped@0034, rule.saturation.projection@0239
+let guardParity () =
+    let cases =
+        [
+          "f ()", "let f () : int =\n    let mutable n = 1\n    let mutable seen = 0\n    for i in 0 .. n do\n        seen <- (check i <= n then 3 else 9)\n        n <- 0\n    seen"
+          "f 0.1 false", "let f (x: float) (b: bool) : int =\n    require (x = 0.1)\n    check x + (0.2) = 0.3 || b then 3 else 9"
+          "f 1", "let f (k: int) : int =\n    let mutable i = 0\n    let mutable j = 0\n    let mutable seen = 0\n    while (i <- k; j = 0) do\n        invariant (i = 0)\n        seen <- (check i = 0 then 3 else 9)\n        i <- 0\n        j <- 1\n    seen" ]
+    for main, body in cases do
+        for keyword in ["check"; "if"] do
+            test $"{keyword} {main}" (fun () -> native main 9 (body.Replace("check ", keyword + " ")))
+    test "guard revision across cached and partitioned emission" (fun () ->
+        let cache = Path.Combine(work, "projection")
+        let main, body = cases.Head
+        let output = Path.Combine(work, "revision.exe")
+        for value, expected in [ "1", 3; "1", 3; "0", 9; "0", 9; "1", 3 ] do
+            let program = source (body.Replace("n <- 0", "n <- " + value)) main
+            File.WriteAllText(Path.Combine(work, "Probe.clef"), program)
+            for flags in [ ["--cache-dir"; cache]; ["--no-cache"; "--jobs"; "2"] ] do
+                let rc, _, err = invoke work (["compile"; "Probe.clef"; "-o"; output] @ flags)
+                require (rc = 0) err
+                use child = Process.Start(ProcessStartInfo(output, WorkingDirectory = work, UseShellExecute = false))
+                child.WaitForExit()
+                require (child.ExitCode = expected) $"stale check {flags}, expected {expected}, got {child.ExitCode}")
+
 try
+    transitions ()
+    guardParity ()
     shortcuts ()
     matches ()
     ranges ()
