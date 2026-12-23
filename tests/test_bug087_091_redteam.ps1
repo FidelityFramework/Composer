@@ -472,7 +472,7 @@ let bad1 (cnt: int) : unit =
 let main (argv: string array) : int = 0
 '@
 
-# @spec-test: rule.saturation.unbounded@0239, rule.saturation.equivalence@0239
+# @spec-test: rule.saturation.unbounded@0239, rule.saturation.equivalence@0239, rule.standing.exactly-one@0009
 # Two premise keys per contract. The last pair lands past the first page.
 $prefix = "module CachePressure`n" + ((1..2500 | ForEach-Object {
     "let f$_ (x: int) : int =`n    require (x >= $_)`n    ensure fun r -> r + 0 >= $_`n    x`n"
@@ -491,7 +491,9 @@ foreach ($bound in 2500, 2501) {
     } else {
         $errors = @($result.diagnostics | Where-Object severity -eq error)
         $ok = $ok -and $rc -ne 0 -and !$result.ok -and $errors.Count -eq 1 -and
-            $errors[0].category -eq 'ContractFalsifiable' -and $result.summary.contracts.refuted -eq 1
+            $errors[0].category -eq 'ContractFalsifiable' -and $result.summary.contracts.falsifiable -eq 1 -and
+            $result.summary.contracts.refuted -eq 0 -and $result.summary.contracts.unknown -eq 0 -and
+            $result.summary.contracts.vacuous -eq 0 -and $result.summary.contracts.unsettled -eq 1
     }
     if ($ok) {
         Write-Host "  [PASS] RT_ThmCache_Pages_$bound"

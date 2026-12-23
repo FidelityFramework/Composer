@@ -220,16 +220,17 @@ let setIntSignal (s: IntSignal) (next: int) : unit =
     if s.Value <> next then
         s.Value <- next
         let mutable i = 0
-        while i < s.SubCount do
+        while i < s.SubCount && i < s.Subs.Length do
             let cb = s.Subs.[i]
             cb ()
             i <- i + 1
 
 let effectInt (s: IntSignal) (fn: int -> unit) : unit =
     let idx = s.SubCount
-    s.Subs.[idx] <- (fun () -> fn s.Value)
-    s.SubCount <- idx + 1
-    fn s.Value
+    if idx >= 0 && idx < s.Subs.Length then
+        s.Subs.[idx] <- (fun () -> fn s.Value)
+        s.SubCount <- idx + 1
+        fn s.Value
 
 let createBoolSignal (init: bool) : BoolSignal =
     let subs : (unit -> unit) array = Array.zeroCreate 16
@@ -239,16 +240,17 @@ let setBoolSignal (s: BoolSignal) (next: bool) : unit =
     if s.Value <> next then
         s.Value <- next
         let mutable i = 0
-        while i < s.SubCount do
+        while i < s.SubCount && i < s.Subs.Length do
             let cb = s.Subs.[i]
             cb ()
             i <- i + 1
 
 let effectBool (s: BoolSignal) (fn: bool -> unit) : unit =
     let idx = s.SubCount
-    s.Subs.[idx] <- (fun () -> fn s.Value)
-    s.SubCount <- idx + 1
-    fn s.Value
+    if idx >= 0 && idx < s.Subs.Length then
+        s.Subs.[idx] <- (fun () -> fn s.Value)
+        s.SubCount <- idx + 1
+        fn s.Value
 '@
                 $viewClef = @'
 module View

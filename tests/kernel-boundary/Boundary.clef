@@ -1,0 +1,2685 @@
+module Boundary
+open Clef.Arena.SyntaxKinds
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgCsrGraph
+open Fidelity.PHG.PhgScopeDelta
+open Clef.Compiler.Service.Verification.ProofKernel.CutSat
+open Clef.Compiler.Service.Verification.ProofKernel.RelationalProductPhg
+open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
+open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
+open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
+open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
+open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
+open Clef.Compiler.Service.Verification.Contracts.DefinednessAndEnsures
+open Clef.Compiler.Service.Verification.Contracts.PolyRingAndGroebner
+
+/// @spec-test: rule.saturation.evidence@0239, rule.arithmetic.integer-exact@0044
+let checkCut () : bool =
+    let cs = pkCutSatStoreCreate ()
+    let vars = mutable [0; 1]
+    let x = mutable [1; 1]
+    let y = mutable [-1; 1]
+    let mutable ok = false
+    if cs.Hdr.Length = PK_CS_HDR_LEN && cs.Tmp.Length >= 2 && pkCutSatInit cs 2 &&
+       pkCutSatAddLe cs vars x 2 (-1) 1 && pkCutSatAddLe cs vars y 2 0 2 then
+        // x + y <= -1 and -x + y <= 0 imply y <= floor(-1/2).
+        cs.Tmp.[0] <- 0
+        cs.Tmp.[1] <- 1
+        let valid = pkVerifyCut cs 2 0 1 1 1 2 (-1) 1
+        let rounded = pkVerifyCut cs 2 0 1 1 1 2 0 1
+        let wrongParent = pkVerifyCut cs 2 0 0 1 1 2 (-1) 1
+        let negative = pkVerifyCut cs 2 0 1 1 (-1) 2 (-1) 1
+        cs.Tmp.[0] <- 1
+        let wrongPivot = pkVerifyCut cs 2 0 1 1 1 2 (-1) 1
+        cs.Tmp.[0] <- 0
+        cs.Tmp.[1] <- 0
+        let contradiction = pkVerifyCut cs 2 0 1 1 1 1 (-1) (-1)
+        ok <- valid && not (rounded || wrongParent || negative || wrongPivot || contradiction)
+    pkCutSatStoreRelease cs
+    ok
+
+/// @spec-test: rule.saturation.revision@0239, rule.saturation.dependencies@0239, rule.check.backstopped@0034
+let checkLinks () : bool =
+    let ast = astSoaCreate 8
+    let cts = phgCtsSoaCreate 1
+    let obs = phgObsSoaCreate 8
+    let hdr : int array = Array.zeroCreate 32
+    let sym = symStoreCreate 1
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 9
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 9
+    ast.Owner.[1] <- -1
+    ast.Kind.[1] <- NodeKind.Check
+    ast.F2.[1] <- nodeIndex 2
+    ast.F4.[1] <- nodeIndex 3
+    ast.Kind.[2] <- NodeKind.Bool
+    ast.F1.[2] <- nodeIndex 1
+    ast.Ty.[2] <- nodeIndex (int PrimType.Bool)
+    ast.Control.[1] <- 0
+    ast.Definition.[2] <- nodeIndex 5
+    let initial = phgCommitCheck ast sym hdr obs cts 1 1 ContractDischarge.Proved
+    let original = phgElidesCheck ast 1
+    let repeatRow = phgCommitCheck ast sym hdr obs cts 1 1 ContractDischarge.Proved
+    let afterGrowth = phgElidesCheck ast 1
+    cts.Rows.Owner.[0] <- nodeIndex 7
+    let wrongOwner = phgElidesCheck ast 1
+    cts.Rows.Owner.[0] <- nodeIndex 1
+    ast.F1.[2] <- nodeIndex 0
+    let inverted = phgElidesCheck ast 1
+    ast.F1.[2] <- nodeIndex 1
+    ast.F2.[2] <- nodeIndex 6
+    let wrongOperand = phgElidesCheck ast 1
+    ast.F2.[2] <- nodeIndex 0
+    obs.CheckRow.[0] <- nodeIndex 2
+    let duplicate = phgElidesCheck ast 1
+    obs.CheckRow.[0] <- nodeIndex 1
+    ast.F4.[1] <- nodeIndex 6
+    let wrongAlternate = phgElidesCheck ast 1
+    ast.F4.[1] <- nodeIndex 3
+    ast.Control.[1] <- 6
+    let wrongPath = phgElidesCheck ast 1
+    ast.Control.[1] <- 0
+    ast.Definition.[2] <- nodeIndex 6
+    let wrongBinder = phgElidesCheck ast 1
+    ast.Definition.[2] <- nodeIndex 5
+    ast.StorageEffects.[2] <- STORAGE_CELL
+    let wrongStorage = phgElidesCheck ast 1
+    ast.StorageEffects.[2] <- 0
+    let restored = phgElidesCheck ast 1
+    let dynamicRow = phgCommitCheck ast sym hdr obs cts 1 1 ContractDischarge.Dynamic
+    let mixed = phgElidesCheck ast 1
+    ast.Kind.[4] <- NodeKind.Bool
+    ast.Ty.[4] <- nodeIndex (int PrimType.Bool)
+    ast.F1.[4] <- nodeIndex 1
+    let expanded = phgRuntimeGuard ast 1 4 && phgJudgmentsCurrent ast hdr cts && not (phgElidesCheck ast 1)
+    let repeated = phgRuntimeGuard ast 1 4
+    ast.F5.[1] <- 3
+    let redirected = phgJudgmentsCurrent ast hdr cts
+    ast.F5.[1] <- 5
+    let at = 2 * PHG_SUPPORT_WORDS + PHG_GUARD_TARGET
+    if at < cts.Support.Length then cts.Support.[at] <- 0
+    let orphan = phgJudgmentsCurrent ast hdr cts
+    if at < cts.Support.Length then cts.Support.[at] <- 5
+    let linked = phgJudgmentsCurrent ast hdr cts
+    let _ = phgBeginJudgments cts 9
+    let stale = phgCurrentJudgment ast hdr cts 0
+    initial = 0 && repeatRow = 1 && dynamicRow = 2 &&
+    expanded && linked && not (repeated || redirected || orphan) &&
+    original && afterGrowth && restored && not (wrongOwner || inverted || wrongOperand || duplicate) &&
+    not (wrongAlternate || wrongPath || wrongBinder || wrongStorage || mixed || stale)
+
+/// @spec-test: rule.saturation.identity@0239, rule.standing.exactly-one@0009
+let checkEncoding () : bool =
+    let data : int array = Array.zeroCreate 24
+    phg4WriteI32LE data 0 1
+    phg4WriteI32LE data 4 2
+    phg4WriteI32LE data 8 3
+    phg4WriteI32LE data 12 (-1)
+    phg4WriteI32LE data 16 (int ContractKind.Prove)
+    phg4WriteI32LE data 20 (-1)
+    let good = phg4RowsValid data 0 4 0 1
+    phg4WriteI32LE data 16 (1 <<< 24)
+    let truncation = phg4RowsValid data 0 4 0 1
+    phg4WriteI32LE data 16 (int ContractDischarge.Product <<< 8)
+    let wrongTier = phg4RowsValid data 0 4 0 1
+    phg4WriteI32LE data 16 (int ContractKind.Prove)
+    phg4WriteI32LE data 8 4
+    let missing = phg4RowsValid data 0 4 0 1
+    good && not (truncation || wrongTier || missing)
+
+/// @spec-test: rule.saturation.dependencies@0239, rule.saturation.projection@0239
+let checkAlignment () : bool =
+    let ast = astSoaCreate 8
+    let cts = phgCtsSoaCreate 1
+    let hdr : int array = Array.zeroCreate 32
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 9
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 9
+    let args = mutable [2; 3; 4]
+    phgStartOperands cts cts.Operands 0 args
+    phgLinkOperand cts.Operands 1 2 0
+    phgLinkOperand cts.Operands 1 3 1
+    phgLinkOperand cts.Operands 1 4 2
+    ast.Kind.[1] <- NodeKind.Call
+    ast.F2.[1] <- nodeIndex 0
+    ast.F3.[1] <- nodeIndex 3
+    ast.F4.[1] <- nodeIndex (int CallKind.TraceAlignLoops)
+    ast.Aux.[1] <- 1
+    let flagOnly = pkAlignedPremise hdr cts 1 1 ast args
+    ast.Aux.[1] <- 0
+    let row = phgAddContract ast hdr cts 1 2 4 (-1) (int ContractKind.TraceProp) (int ContractDischarge.Product) 0 5
+    let supported = pkAlignedPremise hdr cts 1 1 ast args
+    let wrongOwner = pkAlignedPremise hdr cts 7 1 ast args
+    args.[2] <- 6
+    let wrongPair = pkAlignedPremise hdr cts 1 1 ast args
+    args.[2] <- 4
+    args.[1] <- 5
+    let wrongInvariant = pkAlignedPremise hdr cts 1 1 ast args
+    row = 0 && hdr.[phgHdrSlot PhgHdrSlot.T4ProvedCnt] = 1 && supported &&
+    not (flagOnly || wrongOwner || wrongPair || wrongInvariant)
+
+/// @spec-test: rule.saturation.evidence@0239, rule.saturation.dependencies@0239, rule.premise.only-what-holds@0033
+let checkDistance () : bool =
+    let env = relEnvStoreCreate 16
+    let meta : int array = Array.zeroCreate FMETA_LEN
+    feAddRelLe env meta 11 12 7
+    feAddRelLe env meta 12 13 (-3)
+    let valid = feCheckRelLe env meta 11 13 4
+    let src = rgLookupVertex env 11
+    let dst = rgLookupVertex env 13
+    let mutable ok = false
+    if valid && src >= 0 && src < env.Paths.Rows.Length && dst >= 0 then
+        let row = env.Paths.Rows.[src].Words
+        let p = phgDistanceIndex row dst
+        if p >= 0 && p + PHG_PATH_STRIDE <= row.Length then
+            let saved = row.[p + 3]
+            row.[p + 3] <- 0
+            let missing = feCheckRelLe env meta 11 13 4
+            row.[p + 3] <- 1
+            let wrongEdge = feCheckRelLe env meta 11 13 4
+            row.[p + 3] <- saved
+            row.[0] <- row.[0] + 1
+            let wrongRevision = feCheckRelLe env meta 11 13 4
+            row.[0] <- env.Paths.Graph
+            row.[2] <- 12
+            let wrongSource = feCheckRelLe env meta 11 13 4
+            row.[2] <- 11
+            row.[p + 1] <- 3
+            let invented = feCheckRelLe env meta 11 13 3
+            let pair : int array = Array.zeroCreate 2
+            ccMinRelDelta env meta 11 13 pair
+            row.[p + 1] <- 4
+            row.[p + 2] <- 1
+            let strict = feCheckFloatRelLt env meta 11 13 4
+            row.[p + 2] <- 0
+            env.Edge.Tag.[0] <- 0
+            let stale = feCheckRelLe env meta 11 13 4
+            let direct = feCheckRelLe env meta 11 12 7
+            env.Edge.Tag.[0] <- int RelEdgeKind.Le
+            let restored = feCheckRelLe env meta 11 13 4
+            let looser = feCheckRelLe env meta 11 13 5
+            let tighter = feCheckRelLe env meta 11 13 3
+            feAddRelLeTag env meta 11 12 7 RelEdgeKind.StrictLt
+            let realStrict = feCheckFloatRelLt env meta 11 13 4
+            ok <- restored && looser && realStrict && pair.[0] = 0 &&
+                  not (missing || wrongEdge || wrongRevision || wrongSource || invented || strict || stale || direct || tighter)
+    relEnvStoreRelease env
+    ok
+
+/// @spec-test: rule.saturation.identity@0239, rule.saturation.evidence@0239
+let checkOctagon () : bool =
+    let ast = astSoaCreate 4
+    let f = fEnvStoreCreate ast.Values 16
+    let env = relEnvStoreCreate 16
+    let meta : int array = Array.zeroCreate FMETA_LEN
+    let keys = mutable [11; 12]
+    let coeffs = mutable [1; 1]
+    // x + y <= 8, z <= x + 1 and y >= 3 imply z <= 6.
+    feAddLinearRow env meta keys coeffs 2 8 1
+    feAddRelLe env meta 13 11 1
+    feAddLo f meta 12 3
+    let dual = feCheckOctLe f env meta 12 1 11 (-1) 8
+    let wrong = feCheckOctLe f env meta 13 1 13 (-1) 11
+    let valid = feCheckOctLe f env meta 13 1 13 (-1) 12
+    let src = rgLookupVertex env 13
+    let dst = rgLookupVertex env (feOctLitHash 13 (-1))
+    let mutable ok = false
+    if dual && valid && not wrong && src >= 0 && src < env.Paths.Rows.Length && dst >= 0 && 12 < env.Lin.Length then
+        let row = env.Paths.Rows.[src].Words
+        env.Lin.[12] <- -1
+        let changed = ccCheckOctagonPath f env meta row src dst 13 1 13 (-1) 12
+        env.Lin.[12] <- 1
+        let old = meta.[fmSlot FMetaSlot.VarCnt]
+        meta.[fmSlot FMetaSlot.VarCnt] <- 0
+        let deleted = ccCheckOctagonPath f env meta row src dst 13 1 13 (-1) 12
+        meta.[fmSlot FMetaSlot.VarCnt] <- old
+        let restored = ccCheckOctagonPath f env meta row src dst 13 1 13 (-1) 12
+        // Equal projected keys cannot justify a zero-length path across signs.
+        let collision = feCheckOctLe f env meta 13 1 (13 ^^^ OCT_NEG_HASH_MASK) (-1) 0
+        ok <- restored && not (deleted || changed || collision)
+    relEnvStoreRelease env
+    fEnvStoreRelease f
+    ok
+
+/// @spec-test: rule.arithmetic.integer-exact@0044, rule.standing.exactly-one@0009
+let checkOrders () : bool =
+    let ops = mutable [int TokenKind.Lt; int TokenKind.Le; int TokenKind.Eq; int TokenKind.Neq; int TokenKind.Gt; int TokenKind.Ge]
+    let l = mutable [1; 0; 1; 0; 0; 0; 0; 0]
+    let r = mutable [1; 0; 1; 0; 0; 0; 0; 0]
+    let mutable ok = true
+    let mutable checkedCount = 0
+    for a in -2 .. 2 do
+        for b in a .. 2 do
+            for c in -2 .. 2 do
+                for d in c .. 2 do
+                    l.[1] <- a
+                    l.[3] <- b
+                    r.[1] <- c
+                    r.[3] <- d
+                    let mask = pkIntegerOrders l r
+                    for i in 0 .. 5 do
+                        let mutable yes = false
+                        let mutable no = false
+                        for x in a .. b do
+                            for y in c .. d do
+                                let holds =
+                                    if i = 0 then x < y
+                                    elif i = 1 then x <= y
+                                    elif i = 2 then x = y
+                                    elif i = 3 then x <> y
+                                    elif i = 4 then x > y
+                                    else x >= y
+                                if holds then yes <- true else no <- true
+                        let want = if yes && no then int ProofOutcome.Unsettled elif yes then int ProofOutcome.Proved else int ProofOutcome.Refuted
+                        if pkOrderConclusion ops.[i] mask <> want then ok <- false
+                        checkedCount <- checkedCount + 1
+    l.[1] <- 3
+    l.[3] <- 2
+    let inconsistent = pkOrderConclusion (int TokenKind.Lt) (pkIntegerOrders l r)
+    l.[0] <- 0
+    l.[2] <- 0
+    l.[5] <- 123
+    l.[6] <- 1
+    r.[0] <- 0
+    r.[2] <- 0
+    r.[5] <- 123
+    r.[6] <- 2
+    let affine = pkOrderConclusion (int TokenKind.Lt) (pkIntegerOrders l r)
+    r.[5] <- 234
+    let unrelated = pkOrderConclusion (int TokenKind.Lt) (pkIntegerOrders l r)
+    ok && checkedCount = 1350 && inconsistent = int ProofOutcome.Unsettled &&
+    affine = int ProofOutcome.Proved && unrelated = int ProofOutcome.Unsettled &&
+    pkOrderConclusion (int TokenKind.Plus) 1 = int ProofOutcome.Unsettled
+
+/// @spec-test: rule.premise.only-what-holds@0033, rule.saturation.revision@0239
+let checkConflictRestore () : bool =
+    let ast = astSoaCreate 8
+    let env = relEnvStoreCreate 16
+    let f = fEnvStoreCreate ast.Values 16
+    let meta : int array = Array.zeroCreate FMETA_LEN
+    let pool = ccPoolStoreCreate ()
+    let frame = ccPoolPush pool f env meta
+    env.Raw.[egHdrIdx EgHeaderSlot.Contradiction] <- 1
+    let src : int array = Array.zeroCreate 8
+    let tok = tokenSoaCreate 8
+    let ex : int array = Array.zeroCreate 8
+    let bare = ccStateIsContradictory f env meta src tok ast ex
+    ccPoolPop pool frame f env meta
+    let leaked = env.Raw.[egHdrIdx EgHeaderSlot.Contradiction] <> 0
+    let mark : int array = Array.zeroCreate 4
+    ast.Kind.[2] <- NodeKind.Bool
+    ast.F1.[2] <- nodeIndex 0
+    egMark env mark
+    egPostConflict env EgConflictKind.Literal 2 1 0 0 0
+    let valid = ccConflictHolds f env meta src tok ast ex
+    ast.F1.[2] <- nodeIndex 1
+    let stale = ccConflictHolds f env meta src tok ast ex
+    egRollback env mark
+    let rolled = env.Raw.[egHdrIdx EgHeaderSlot.Contradiction] = 0
+    let one = egInternRaw env (int EgNodeKind.Int) 1 0 (-1) (-1) (-1) (-1) (-1)
+    let two = egInternRaw env (int EgNodeKind.Int) 2 0 (-1) (-1) (-1) (-1) (-1)
+    egMark env mark
+    egUnion env one two
+    let clash = ccConflictHolds f env meta src tok ast ex
+    env.EgCore.Sym.[two] <- 1
+    let altered = ccConflictHolds f env meta src tok ast ex
+    env.EgCore.Sym.[two] <- 2
+    egRollback env mark
+    let restored = env.Raw.[egHdrIdx EgHeaderSlot.Contradiction] = 0 && egFind env one <> egFind env two
+    ast.Kind.[3] <- NodeKind.Binop
+    ast.F1.[3] <- nodeIndex (int TokenKind.Neq)
+    ast.F2.[3] <- nodeIndex 4
+    ast.F3.[3] <- nodeIndex 5
+    ast.Kind.[4] <- NodeKind.Var
+    ast.Kind.[5] <- NodeKind.Var
+    ast.F1.[4] <- nodeIndex 1
+    ast.F1.[5] <- nodeIndex 2
+    ast.Ty.[4] <- nodeIndex (int PrimType.Int)
+    ast.Ty.[5] <- nodeIndex (int PrimType.Int)
+    tok.Binder.[1] <- 125
+    tok.Binder.[2] <- 126
+    let x = egInternVar env 125 4
+    let y = egInternVar env 126 5
+    let sym = symStoreCreate 1
+    let st : int array = Array.zeroCreate 128
+    ast.F4.[4] <- nodeIndex (int VarKind.Local)
+    ast.F4.[5] <- nodeIndex (int VarKind.Local)
+    let mutable polarities = true
+    let mutable mode = 0
+    while mode < 4 do
+        egMark env mark
+        egUnion env x y
+        let equality = mode < 2
+        let truth = (mode &&& 1) <> 0
+        ast.F1.[3] <- nodeIndex (if equality then int TokenKind.Eq else int TokenKind.Neq)
+        egAssumeBoolExpr 3 truth env src tok ast ex sym st meta meta 0 3 0
+        let conflict = ccConflictHolds f env meta src tok ast ex
+        ast.F1.[3] <- nodeIndex (if equality then int TokenKind.Neq else int TokenKind.Eq)
+        let flipped = ccConflictHolds f env meta src tok ast ex
+        polarities <- polarities && (conflict = (truth <> equality)) && not flipped
+        egRollback env mark
+        mode <- mode + 1
+    ast.F1.[3] <- nodeIndex (int TokenKind.Neq)
+    egMark env mark
+    egPostConflict env EgConflictKind.AssertedDisequality 3 x x 4 5
+    let unrelated = ccConflictHolds f env meta src tok ast ex
+    egRollback env mark
+    egMark env mark
+    egUnion env x y
+    egPostConflict env EgConflictKind.AssertedDisequality 3 x y 4 5
+    let paired = ccConflictHolds f env meta src tok ast ex
+    ast.Kind.[6] <- NodeKind.Call
+    ast.F2.[6] <- nodeIndex 0
+    ast.F3.[6] <- nodeIndex 1
+    ast.F4.[6] <- nodeIndex (int CallKind.User)
+    ast.F5.[6] <- 3
+    ast.Pure.[6] <- true
+    ast.Ty.[6] <- nodeIndex (int PrimType.Int)
+    ex.[0] <- 5
+    let app = egInternRaw env (int EgNodeKind.App) 3 1 x (-1) (-1) (-1) (-1)
+    let congruent = ccConflictOperand env src tok ast ex 6 app 0
+    ast.F5.[6] <- 4
+    let wrongCallee = ccConflictOperand env src tok ast ex 6 app 0
+    ast.F5.[6] <- 3
+    ast.Pure.[6] <- false
+    let effectful = ccConflictOperand env src tok ast ex 6 app 0
+    ast.Pure.[6] <- true
+    let bumped = egBumpVarGen env 126
+    let wrongVersion = ccConflictHolds f env meta src tok ast ex
+    let staleArgument = ccConflictOperand env src tok ast ex 6 app 0
+    egRollback env mark
+    feAddLo f meta 125 9223372036854775807
+    feAddHi f meta 125 9223372036854775807
+    feAddBmEq f (-2) 1 1 125
+    let _ = ccNelsonOppenRound f env meta
+    let exhausted = ccConflictHolds f env meta src tok ast ex
+    f.BmEq.WKey.[0] <- 2
+    let feasible = ccConflictHolds f env meta src tok ast ex
+    ccPoolStoreRelease pool
+    fEnvStoreRelease f
+    relEnvStoreRelease env
+    frame >= 0 && not bare && not leaked && valid && not stale && rolled && clash && not altered && restored &&
+    not unrelated && paired && bumped && not wrongVersion && exhausted && not feasible &&
+    polarities && congruent && not (wrongCallee || effectful || staleArgument)
+
+/// @spec-test: rule.saturation.dependencies@0239, rule.check.elided-gives-then-branch@0034
+let checkSharedInputs () : bool =
+    let ast = astSoaCreate 10
+    let cts = phgCtsSoaCreate 1
+    let obs = phgObsSoaCreate 4
+    let hdr : int array = Array.zeroCreate 64
+    let sym = symStoreCreate 1
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 11
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 11
+    ast.Owner.[1] <- -1
+    ast.Kind.[1] <- NodeKind.Check
+    ast.F2.[1] <- nodeIndex 2
+    ast.F4.[1] <- nodeIndex 3
+    ast.Kind.[2] <- NodeKind.Binop
+    ast.Ty.[2] <- nodeIndex (int PrimType.Bool)
+    ast.F1.[2] <- nodeIndex (int TokenKind.And)
+    ast.F2.[2] <- nodeIndex 4
+    ast.F3.[2] <- nodeIndex 4
+    ast.Kind.[4] <- NodeKind.Unary
+    ast.Ty.[4] <- nodeIndex (int PrimType.Bool)
+    ast.F1.[4] <- nodeIndex (int TokenKind.Not)
+    ast.F2.[4] <- nodeIndex 5
+    ast.Kind.[5] <- NodeKind.Bool
+    ast.Ty.[5] <- nodeIndex (int PrimType.Bool)
+    ast.F1.[5] <- nodeIndex 0
+    phgLinkOperand cts.Operands 2 4 (-1)
+    phgLinkOperand cts.Operands 2 4 (-1)
+    phgLinkOperand cts.Operands 4 5 (-1)
+    let _ = phgCommitCheck ast sym hdr obs cts 1 1 ContractDischarge.Proved
+    let live = phgElidesCheck ast 1
+    ast.F1.[5] <- nodeIndex 1
+    let stale = phgElidesCheck ast 1
+    ast.F1.[5] <- nodeIndex 0
+    ast.StorageEffects.[4] <- STORAGE_CELL
+    let storage = phgElidesCheck ast 1
+    ast.StorageEffects.[4] <- 0
+    let consumer = cts.Operands.FirstConsumer.[5]
+    cts.Operands.FirstConsumer.[5] <- 0
+    let missingConsumer = phgElidesCheck ast 1
+    cts.Operands.FirstConsumer.[5] <- consumer
+    let support = cts.Support
+    let mutable truncated = true
+    if support.Length > PHG_INPUT_STOP then
+        let stop = support.[PHG_INPUT_STOP]
+        support.[PHG_INPUT_STOP] <- consumer
+        truncated <- phgElidesCheck ast 1
+        support.[PHG_INPUT_STOP] <- stop
+    let edge = cts.Operands.FirstOperand.[2]
+    cts.Operands.FirstOperand.[2] <- cts.Operands.OperandRoles.[0].ProofWords.[edge]
+    let lostRole = phgElidesCheck ast 1
+    cts.Operands.FirstOperand.[2] <- edge
+    let restored = phgElidesCheck ast 1
+    let length = phgInputLength cts.Operands.TypedFacts.[0]
+    let another = phgCommitCheck ast sym hdr obs cts 1 1 ContractDischarge.Proved
+    let shared = another = 1 && length = 1 + 3 * PHG_TYPED_FIELDS &&
+                 phgInputLength cts.Operands.TypedFacts.[0] = length && phgElidesCheck ast 1
+    let records = cts.Operands.TypedFacts.[0].ProofWords
+    let mutable broken = false
+    if length > 2 && length <= records.Length then
+        let from = records.[2]
+        records.[2] <- 0
+        broken <- not (phgCurrentJudgment ast hdr cts 0 || phgCurrentJudgment ast hdr cts another || phgElidesCheck ast 1)
+        records.[2] <- from
+    ast.F1.[5] <- nodeIndex 1
+    let different = phgCommitCheck ast sym hdr obs cts 1 1 ContractDischarge.Refuted
+    let isolated = different = 2 && phgInputLength cts.Operands.TypedFacts.[0] = length + PHG_TYPED_FIELDS &&
+                   not (phgCurrentJudgment ast hdr cts 0 || phgCurrentJudgment ast hdr cts another) &&
+                   phgCurrentJudgment ast hdr cts different
+    ast.F1.[5] <- nodeIndex 0
+    let original = phgCurrentJudgment ast hdr cts 0 && phgCurrentJudgment ast hdr cts another &&
+                   not (phgCurrentJudgment ast hdr cts different)
+    let old = cts.Operands
+    let args = mutable [5; 6]
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 11
+    hdr.[phgHdrSlot PhgHdrSlot.CtCnt] <- 0
+    phgStartOperands cts old 6 args
+    let rebuilt = cts.Operands.FirstConsumer.[5] = 0 && cts.Operands.FirstOperand.[2] = edge &&
+                  phgInputLength cts.Operands.TypedFacts.[0] = 0
+    ast.Kind.[7] <- NodeKind.Call
+    ast.F1.[7] <- nodeIndex (-1)
+    ast.F2.[7] <- nodeIndex 0
+    ast.F3.[7] <- nodeIndex 2
+    phgLinkOperand cts.Operands 7 5 0
+    phgLinkOperand cts.Operands 7 6 1
+    let row = phgAddContract ast hdr cts 1 2 8 (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
+    let valid = phgCurrentJudgment ast hdr cts row
+    args.[0] <- 6
+    args.[1] <- 5
+    let swapped = phgCurrentJudgment ast hdr cts row
+    live && restored && shared && broken && isolated && original && rebuilt && valid &&
+    not (stale || storage || missingConsumer || truncated || lostRole || swapped)
+
+/// @spec-test: rule.arithmetic.real-rounded@0107, rule.arithmetic.integer-exact@0044
+let checkRounded () : bool =
+    let env = relEnvStoreCreate 16
+    let x = egInternVar env 125 4
+    let y = egInternVar env 126 5
+    let rounded = int EgNodeKind.RoundedBinOp
+    let add = egBinarySymbol (int PrimType.Float) (int TokenKind.Plus)
+    let sub = egBinarySymbol (int PrimType.Float) (int TokenKind.Minus)
+    let sum = egInternRaw env rounded add 2 x y (-1) (-1) (-1)
+    let rev = egInternRaw env rounded add 2 y x (-1) (-1) (-1)
+    let diff = egInternRaw env rounded sub 2 sum y (-1) (-1) (-1)
+    let exact = egInternRaw env (int EgNodeKind.BinOp) (int TokenKind.Plus) 2 x y (-1) (-1) (-1)
+    let cancel = egInternRaw env (int EgNodeKind.BinOp) (int TokenKind.Minus) 2 exact y (-1) (-1) (-1)
+    let ok = toEgNodeKind rounded = EgNodeKind.RoundedBinOp && add <> int TokenKind.Plus &&
+             sum >= 0 && rev >= 0 && sum <> rev && sum <> exact && diff >= 0 &&
+             not (egCheckLinearEq env diff x) && egCheckLinearEq env cancel x
+    relEnvStoreRelease env
+    ok
+
+/// @spec-test: rule.saturation.dependencies@0239, rule.read.evaluated-where-passed@0063, rule.effect.evaluated-where-passed@0064
+let checkApplication () : bool =
+    let ast = astSoaCreate 10
+    let cts = phgCtsSoaCreate 1
+    let hdr : int array = Array.zeroCreate 64
+    let args = mutable [3; 4; 3; 8]
+    let old = cts.Operands
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 9
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 9
+    phgStartOperands cts old 0 args
+    ast.Kind.[1] <- NodeKind.Call
+    ast.F1.[1] <- nodeIndex (-1)
+    ast.F2.[1] <- nodeIndex 0
+    ast.F3.[1] <- nodeIndex 2
+    ast.F4.[1] <- nodeIndex (int CallKind.ProofEquals)
+    ast.Kind.[3] <- NodeKind.Int
+    ast.Kind.[4] <- NodeKind.Var
+    ast.Kind.[8] <- NodeKind.Var
+    ast.Ty.[3] <- nodeIndex (int PrimType.Int)
+    ast.Ty.[4] <- nodeIndex (int PrimType.Int)
+    ast.Ty.[8] <- nodeIndex (int PrimType.Int)
+    ast.ValueArgs.[1] <- 3
+    phgLinkOperand cts.Operands 1 3 0
+    phgLinkOperand cts.Operands 1 4 1
+    let incomplete = phgAddContract ast hdr cts 1 2 4 (-1) (int ContractKind.TheoremApp) (int ContractDischarge.Unsettled) 0 (-1)
+    let missing = phgCurrentJudgment ast hdr cts incomplete
+    let proposed = pkRecordKernelCert ast 1 2 4 (int ContractKind.TheoremApp) (int ProofOutcome.Proved) hdr cts
+    let rejected = proposed = int ProofOutcome.Unsettled && hdr.[phgHdrSlot PhgHdrSlot.T3KernelCnt] = 0 &&
+                   cts.Journal.State.[7] <> 0 && phgContractDischarge cts (incomplete + 1) = int ContractDischarge.Unsettled
+    let prev = cts.Operands
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 9
+    hdr.[phgHdrSlot PhgHdrSlot.CtCnt] <- 0
+    phgStartOperands cts prev 8 args
+    phgIndexArgumentValues ast cts 0 8 9
+    let row = phgAddContract ast hdr cts 1 2 4 (-1) (int ContractKind.TheoremApp) (int ContractDischarge.Kernel) 0 (-1)
+    let original = phgCurrentJudgment ast hdr cts row
+    ast.StorageEffects.[4] <- STORAGE_CELL
+    let stale = phgCurrentJudgment ast hdr cts row
+    ast.StorageEffects.[4] <- 0
+    ast.F4.[1] <- nodeIndex (int CallKind.ProofAtmost)
+    let wrongRule = phgCurrentJudgment ast hdr cts row
+    ast.F4.[1] <- nodeIndex (int CallKind.ProofEquals)
+    args.[3] <- 4
+    let wrongValue = phgCurrentJudgment ast hdr cts row
+    args.[3] <- 8
+    ast.Ty.[8] <- nodeIndex (int PrimType.Float)
+    let wrongType = phgCurrentJudgment ast hdr cts row
+    ast.Ty.[8] <- nodeIndex (int PrimType.Int)
+    rejected && original && not (missing || stale || wrongRule || wrongValue || wrongType) && phgCurrentJudgment ast hdr cts row
+
+/// @spec-test: rule.require.obligation@0038, rule.saturation.dependencies@0239, rule.saturation.revision@0239
+let checkLemma (origin: PhgInference) : bool =
+    let ast = astSoaCreate 18
+    let cts = phgCtsSoaCreate 1
+    let hdr : int array = Array.zeroCreate 64
+    let sym = symStoreCreate 2
+    let args = mutable [5; 6; 9; 10; 12; 14]
+    let old = cts.Operands
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 19
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 19
+    phgStartOperands cts old 0 args
+    sym.Core.Fn.DeclNode.[0] <- 1
+    cts.ProofFns <- sym.Raw
+    sym.Core.Fn.Flags.[0] <- int FnFlag.Erased
+    sym.Core.Fn.ParamCnt.[0] <- 2
+    sym.Core.Fn.ParamStart.[0] <- 4
+    ast.Kind.[12] <- NodeKind.Param
+    ast.Kind.[14] <- NodeKind.Param
+    ast.Control.[12] <- 1
+    ast.Control.[14] <- 1
+    ast.Kind.[1] <- NodeKind.DeclProve
+    ast.F2.[1] <- nodeIndex 4
+    ast.F3.[1] <- nodeIndex 2
+    ast.Control.[2] <- 1
+    phgLinkOperand cts.Operands 1 2 (-1)
+    phgLinkOperand cts.Operands 1 12 (-1)
+    phgLinkOperand cts.Operands 1 14 (-1)
+    phgLinkOperand cts.Operands 2 5 0
+    phgLinkOperand cts.Operands 2 6 1
+    phgLinkOperand cts.Operands 5 7 (-1)
+    phgLinkOperand cts.Operands 6 8 (-1)
+    ast.F5.[1] <- 2
+    ast.Kind.[2] <- NodeKind.Block
+    ast.F1.[2] <- nodeIndex 0
+    ast.F2.[2] <- nodeIndex 2
+    ast.Kind.[3] <- NodeKind.Prove
+    ast.F2.[3] <- nodeIndex 4
+    ast.Kind.[4] <- NodeKind.Call
+    ast.F1.[4] <- nodeIndex (-1)
+    ast.F2.[4] <- nodeIndex 2
+    ast.F3.[4] <- nodeIndex 2
+    ast.F4.[4] <- nodeIndex (int CallKind.User)
+    ast.Target.[4] <- 0
+    ast.F5.[4] <- 0
+    ast.Kind.[5] <- NodeKind.Require
+    ast.Kind.[6] <- NodeKind.Require
+    ast.F2.[5] <- nodeIndex 7
+    ast.F2.[6] <- nodeIndex 8
+    ast.Kind.[7] <- NodeKind.Bool
+    ast.Kind.[8] <- NodeKind.Bool
+    ast.F1.[7] <- nodeIndex 1
+    ast.F1.[8] <- nodeIndex 1
+    ast.Ty.[7] <- nodeIndex (int PrimType.Bool)
+    ast.Ty.[8] <- nodeIndex (int PrimType.Bool)
+    phgLinkOperand cts.Operands 3 4 (-1)
+    phgLinkOperand cts.Operands 4 9 2
+    phgLinkOperand cts.Operands 4 10 3
+    ast.Control.[5] <- 2
+    ast.Control.[6] <- 2
+    ast.Control.[7] <- 5
+    ast.Control.[8] <- 6
+    let missing = phgPublishContract ast origin hdr cts 12 4 5 (-1) (int ContractKind.TheoremApp) (int ContractDischarge.Kernel) 0 (-1)
+    let first = phgPublishContract ast origin hdr cts 12 5 8 (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 2
+    let last = phgPublishContract ast origin hdr cts 12 5 9 (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 2
+    let app = phgPublishContract ast origin hdr cts 12 4 5 (-1) (int ContractKind.TheoremApp) (int ContractDischarge.Kernel) 0 (-1)
+    let valid = phgCurrentJudgment ast hdr cts app
+    if not valid || first < 0 || last < 0 then false
+    else
+        let user = first * PHG_SUPPORT_WORDS + PHG_PREMISE_USER
+        let range = app * PHG_SUPPORT_WORDS + PHG_PREMISE_FIRST
+        let support = cts.Support
+        let mutable reverse = false
+        if 0 <= user && user < support.Length && 0 <= range && range < support.Length then
+            let ownerLink = support.[user]
+            let startLink = support.[range]
+            support.[user] <- 0
+            let missingUser = phgCurrentJudgment ast hdr cts app
+            support.[user] <- ownerLink
+            support.[range] <- last + 1
+            let partial = phgCurrentJudgment ast hdr cts app
+            support.[range] <- startLink
+            reverse <- ownerLink = app + 1 && startLink = first + 1 && not (missingUser || partial)
+        ast.F1.[7] <- nodeIndex 0
+        let stale = phgCurrentJudgment ast hdr cts app
+        ast.F1.[7] <- nodeIndex 1
+        args.[0] <- 6
+        args.[1] <- 5
+        let reordered = phgCurrentJudgment ast hdr cts app || phgCurrentJudgment ast hdr cts first
+        args.[0] <- 5
+        args.[1] <- 6
+        sym.Core.Fn.DeclNode.[0] <- 13
+        let rebound = phgCurrentJudgment ast hdr cts app || phgCurrentJudgment ast hdr cts last
+        sym.Core.Fn.DeclNode.[0] <- 1
+        args.[4] <- 14
+        args.[5] <- 12
+        let permuted = phgCurrentJudgment ast hdr cts first || phgCurrentJudgment ast hdr cts app
+        args.[4] <- 12
+        args.[5] <- 14
+        ast.F2.[5] <- nodeIndex 8
+        let unrelated = phgCurrentJudgment ast hdr cts first
+        ast.F2.[5] <- nodeIndex 7
+        let evidence = cts.Rows.Packed.[last]
+        cts.Rows.Packed.[last] <- { evidence with Discharge = int ContractDischarge.Refuted }
+        let flipped = phgCurrentJudgment ast hdr cts app
+        cts.Rows.Packed.[last] <- evidence
+        reverse && missing < 0 && valid && not (permuted || unrelated || stale || reordered || rebound || flipped) &&
+        hdr.[phgHdrSlot PhgHdrSlot.T3KernelCnt] = 1 && phgCurrentJudgment ast hdr cts app
+
+/// @spec-test: rule.decreases.smaller@0038, rule.saturation.dependencies@0239
+let checkRecursivePremise () : bool =
+    let ast = astSoaCreate 12
+    let cts = phgCtsSoaCreate 1
+    let hdr : int array = Array.zeroCreate 64
+    let sym = symStoreCreate 1
+    let args = mutable [5; 8; 9]
+    let old = cts.Operands
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 13
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 13
+    phgStartOperands cts old 0 args
+    cts.ProofFns <- sym.Raw
+    sym.Core.Fn.DeclNode.[0] <- 1
+    sym.Core.Fn.Flags.[0] <- int FnFlag.Erased ||| int FnFlag.Rec
+    sym.Core.Fn.ParamCnt.[0] <- 1
+    ast.Kind.[1] <- NodeKind.DeclProve
+    sym.Core.Fn.ParamStart.[0] <- 2
+    ast.F2.[1] <- nodeIndex 2
+    ast.F3.[1] <- nodeIndex 1
+    ast.Kind.[9] <- NodeKind.Param
+    ast.Control.[9] <- 1
+    ast.Ty.[9] <- nodeIndex (int PrimType.Int)
+    phgLinkOperand cts.Operands 1 2 (-1)
+    phgLinkOperand cts.Operands 1 9 (-1)
+    phgLinkOperand cts.Operands 2 5 0
+    ast.F5.[1] <- 2
+    ast.Kind.[2] <- NodeKind.Block
+    ast.F1.[2] <- nodeIndex 0
+    ast.F2.[2] <- nodeIndex 1
+    ast.Kind.[3] <- NodeKind.Prove
+    ast.F2.[3] <- nodeIndex 4
+    ast.Kind.[4] <- NodeKind.Call
+    ast.F1.[4] <- nodeIndex (-1)
+    ast.F2.[4] <- nodeIndex 1
+    ast.F3.[4] <- nodeIndex 1
+    ast.F4.[4] <- nodeIndex (int CallKind.User)
+    ast.Target.[4] <- 0
+    ast.F5.[4] <- 0
+    ast.Kind.[5] <- NodeKind.Decreases
+    ast.F2.[5] <- nodeIndex 6
+    ast.Kind.[6] <- NodeKind.Var
+    ast.Ty.[6] <- nodeIndex (int PrimType.Int)
+    ast.Kind.[8] <- NodeKind.Int
+    ast.Ty.[8] <- nodeIndex (int PrimType.Int)
+    phgLinkOperand cts.Operands 3 4 (-1)
+    phgLinkOperand cts.Operands 4 8 1
+    ast.Control.[6] <- 5
+    ast.Control.[5] <- 2
+    ast.Control.[2] <- 1
+    ast.LoopOwner.[5] <- -1
+    phgLinkOperand cts.Operands 5 6 (-1)
+    let entry = phgAddContract ast hdr cts 2 6 7 (-1) (int ContractKind.Decreases) (int ContractDischarge.Proved) 0 (-1)
+    let missing = phgAddContract ast hdr cts 2 4 5 (-1) (int ContractKind.TheoremApp) (int ContractDischarge.Kernel) 0 (-1)
+    let wrong = phgAddContract ast hdr cts 2 5 9 (-1) (int ContractKind.Decreases) (int ContractDischarge.Kernel) 0 (-1)
+    let dec = phgAddContract ast hdr cts 2 5 7 (-1) (int ContractKind.Decreases) (int ContractDischarge.Kernel) 0 (-1)
+    let app = phgAddContract ast hdr cts 2 4 5 (-1) (int ContractKind.TheoremApp) (int ContractDischarge.Kernel) 0 (-1)
+    let valid = phgCurrentJudgment ast hdr cts app && phgCurrentJudgment ast hdr cts dec
+    ast.F2.[5] <- nodeIndex 8
+    let changed = phgCurrentJudgment ast hdr cts app || phgCurrentJudgment ast hdr cts dec
+    ast.F2.[5] <- nodeIndex 6
+    sym.Core.Fn.Flags.[0] <- int FnFlag.Erased
+    let lostRec = phgCurrentJudgment ast hdr cts app
+    entry = 0 && missing < 0 && wrong < 0 && valid && not (changed || lostRec) && hdr.[phgHdrSlot PhgHdrSlot.T3KernelCnt] = 2
+
+/// @spec-test: rule.arithmetic.integer-exact@0044, rule.check.backstopped@0034, rule.saturation.evidence@0239
+let checkArithmetic (origin: PhgInference) : bool =
+    let ast = astSoaCreate 12
+    let cts = phgCtsSoaCreate 1
+    let obs = phgObsSoaCreate 2
+    let sym = symStoreCreate 1
+    let hdr : int array = Array.zeroCreate 64
+    let args = mutable [4; 3]
+    let old = cts.Operands
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 13
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 13
+    phgStartOperands cts old 0 args
+    ast.Kind.[1] <- NodeKind.Call
+    ast.F1.[1] <- nodeIndex (-1)
+    ast.F2.[1] <- nodeIndex 0
+    ast.F3.[1] <- nodeIndex 2
+    ast.F4.[1] <- nodeIndex (int CallKind.ProofEquals)
+    ast.Kind.[3] <- NodeKind.Int
+    ast.Kind.[4] <- NodeKind.Int
+    ast.Ty.[3] <- nodeIndex (int PrimType.Int)
+    ast.Ty.[4] <- nodeIndex (int PrimType.Int)
+    ast.F1.[3] <- nodeIndex (-3)
+    ast.F1.[4] <- nodeIndex (-4)
+    phgLinkOperand cts.Operands 1 4 0
+    phgLinkOperand cts.Operands 1 3 1
+    let falseEq = phgPublishContract ast origin hdr cts 1 2 5 (-1) (int ContractKind.TheoremApp) (int ContractDischarge.Kernel) 0 (-1)
+    ast.F4.[1] <- nodeIndex (int CallKind.ProofAtmost)
+    let ordered = phgPublishContract ast origin hdr cts 1 2 5 (-1) (int ContractKind.TheoremApp) (int ContractDischarge.Kernel) 0 (-1)
+    let control = phgCurrentJudgment ast hdr cts ordered
+    ast.Kind.[5] <- NodeKind.Check
+    ast.Owner.[5] <- -1
+    ast.F2.[5] <- nodeIndex 6
+    ast.F4.[5] <- nodeIndex 7
+    ast.Kind.[6] <- NodeKind.Binop
+    ast.Ty.[6] <- nodeIndex (int PrimType.Bool)
+    ast.F1.[6] <- nodeIndex (int TokenKind.Eq)
+    ast.F2.[6] <- nodeIndex 3
+    ast.F3.[6] <- nodeIndex 4
+    phgLinkOperand cts.Operands 6 3 (-1)
+    let partial = phgPublishContract ast origin hdr cts 1 6 7 8 (int ContractKind.Check) (int ContractDischarge.Refuted) 0 (-1)
+    phgLinkOperand cts.Operands 6 4 (-1)
+    let failed = phgCommitCheck ast sym hdr obs cts 1 5 ContractDischarge.Proved
+    let elided = phgElidesCheck ast 5
+    falseEq < 0 && partial < 0 && control && failed < 0 && not elided && hdr.[phgHdrSlot PhgHdrSlot.T3KernelCnt] = 1
+
+/// @spec-test: rule.arithmetic.integer-exact@0044, rule.saturation.revision@0239, rule.saturation.evidence@0239
+let checkDirections () : bool =
+    let ast = astSoaCreate 16
+    let cts = phgCtsSoaCreate 1
+    let hdr : int array = Array.zeroCreate 64
+    let args = mutable [6; 5]
+    let old = cts.Operands
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 17
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 17
+    phgStartOperands cts old 0 args
+    let tok = tokenSoaCreate 8
+    let src = mutable [120; 50; 120; 51; 48; 120; 70; 95; 48]
+    cts.ProofTokens <- tok
+    cts.ProofSource <- src
+    tok.Binder.[0] <- 1
+    tok.Binder.[2] <- 1
+    tok.Start.[4] <- sourceOffset 4
+    tok.Len.[4] <- sourceOffset 5
+    let hex = phgNatural cts 4 = 240
+    let mutable n = 1
+    while n <= 6 do
+        decreases (7 - n)
+        ast.Ty.[n] <- nodeIndex (int PrimType.Int)
+        if n < 5 then
+            tok.Start.[n - 1] <- sourceOffset (n - 1)
+            tok.Len.[n - 1] <- sourceOffset 1
+            ast.F1.[n] <- nodeIndex (n - 1)
+            ast.F4.[n] <- nodeIndex (int VarKind.Local)
+            ast.Kind.[n] <- if n = 1 || n = 3 then NodeKind.Var else NodeKind.Int
+        else
+            let x = if n = 5 then 1 else 3
+            ast.Kind.[n] <- NodeKind.Binop
+            ast.F1.[n] <- nodeIndex (int TokenKind.Plus)
+            ast.F2.[n] <- nodeIndex x
+            ast.F3.[n] <- nodeIndex (x + 1)
+            phgLinkOperand cts.Operands n x (-1)
+            if n = 5 then phgLinkOperand cts.Operands n (x + 1) (-1)
+        n <- n + 1
+    ast.Kind.[7] <- NodeKind.Call
+    ast.F1.[7] <- nodeIndex (-1)
+    ast.F2.[7] <- nodeIndex 0
+    ast.F3.[7] <- nodeIndex 2
+    ast.F4.[7] <- nodeIndex (int CallKind.ProofAtmost)
+    phgLinkOperand cts.Operands 7 6 0
+    phgLinkOperand cts.Operands 7 5 1
+    let missing = phgAddContract ast hdr cts 1 8 7 (-1) (int ContractKind.TheoremApp) (int ContractDischarge.Kernel) 0 (-1)
+    phgLinkOperand cts.Operands 6 4 (-1)
+    let row = phgAddContract ast hdr cts 1 8 7 (-1) (int ContractKind.TheoremApp) (int ContractDischarge.Kernel) 0 (-1)
+    let e = phgConstantDifference ast cts 5 6 (-1) (-1) (int TokenKind.Le)
+    let live = phgCurrentJudgment ast hdr cts row
+    let mutable altered = false
+    let slots = mutable [PHG_ORDER_RULE; PHG_ORDER_GAP; PHG_ORDER_AXES]
+    let mutable i = 0
+    while i < slots.Length do
+        decreases (slots.Length - i)
+        let at = row * PHG_SUPPORT_WORDS + slots.[i]
+        if at < 0 || at >= cts.Support.Length then altered <- true
+        else
+            let was = cts.Support.[at]
+            cts.Support.[at] <- was + 1
+            if phgCurrentJudgment ast hdr cts row then altered <- true
+            cts.Support.[at] <- was
+        i <- i + 1
+    src.[1] <- 53
+    let stale = phgCurrentJudgment ast hdr cts row
+    let reversed = phgAddContract ast hdr cts 1 8 7 (-1) (int ContractKind.TheoremApp) (int ContractDischarge.Kernel) 0 (-1)
+    src.[1] <- 50
+    tok.Binder.[2] <- 3
+    let distinct = phgConstantDifference ast cts 5 6 (-1) (-1) (int TokenKind.Le)
+    let shadowed = phgCurrentJudgment ast hdr cts row
+    tok.Binder.[2] <- 1
+    hex && missing < 0 && live && not (altered || stale || shadowed) && reversed < 0 &&
+    e.Rule = int TokenKind.Le && e.Gap = -1 && e.Axes = 1 && distinct.Rule = 0 &&
+    phgCurrentJudgment ast hdr cts row
+
+/// @spec-test: rule.decreases.not-negative@0038, rule.decreases.smaller@0038, rule.read.evaluated-where-passed@0063, rule.saturation.dependencies@0239
+let checkLexAt (origin: PhgInference) (nested: bool) : bool =
+    let ast = astSoaCreate 16
+    let cts = phgCtsSoaCreate 1
+    let sym = symStoreCreate 1
+    let hdr : int array = Array.zeroCreate 64
+    let args = mutable [2; 3; 4; 5; 4; 7; 9; 12]
+    let old = cts.Operands
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 17
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 17
+    phgStartOperands cts old 0 args
+    let tok = tokenSoaCreate 4
+    cts.ProofTokens <- tok
+    tok.Start.[0] <- sourceOffset 0
+    tok.Start.[1] <- sourceOffset 1
+    tok.Binder.[2] <- 1
+    tok.Binder.[3] <- 2
+    ast.Definition.[4] <- nodeIndex 3
+    ast.Definition.[5] <- nodeIndex 4
+    cts.ProofFns <- sym.Raw
+    sym.Core.Fn.DeclNode.[0] <- 1
+    sym.Core.Fn.ParamCnt.[0] <- 2
+    sym.Core.Fn.ParamStart.[0] <- 0
+    sym.Core.Fn.Flags.[0] <- int FnFlag.Rec
+    ast.F5.[1] <- 9
+    let mutable n = 2
+    while n <= 7 do
+        decreases (8 - n)
+        ast.Ty.[n] <- nodeIndex (int PrimType.Int)
+        ast.F1.[n] <- nodeIndex (n - 2)
+        ast.Kind.[n] <- if n < 4 then NodeKind.Param else NodeKind.Var
+        ast.F4.[n] <- nodeIndex (int VarKind.Local)
+        n <- n + 1
+    ast.Kind.[6] <- NodeKind.Int
+    ast.F1.[6] <- nodeIndex (-2)
+    ast.Kind.[7] <- NodeKind.Binop
+    ast.F1.[7] <- nodeIndex (int TokenKind.Minus)
+    ast.F2.[7] <- nodeIndex 5
+    ast.F3.[7] <- nodeIndex 6
+    ast.Kind.[8] <- NodeKind.Tuple
+    ast.F1.[8] <- nodeIndex 2
+    ast.F2.[8] <- nodeIndex 2
+    ast.Kind.[9] <- NodeKind.Decreases
+    ast.F2.[9] <- nodeIndex 8
+    ast.Kind.[10] <- NodeKind.Call
+    ast.F1.[10] <- nodeIndex (-1)
+    ast.F2.[10] <- nodeIndex 4
+    ast.F3.[10] <- nodeIndex 2
+    ast.F4.[10] <- nodeIndex (int CallKind.User)
+    ast.Target.[10] <- 0
+    ast.F5.[10] <- 0
+    phgLinkOperand cts.Operands 7 5 (-1)
+    phgLinkOperand cts.Operands 7 6 (-1)
+    phgLinkOperand cts.Operands 8 4 2
+    phgLinkOperand cts.Operands 8 5 3
+    phgLinkOperand cts.Operands 10 4 4
+    phgLinkOperand cts.Operands 10 7 5
+    ast.Kind.[1] <- NodeKind.DeclFn
+    ast.Control.[8] <- 9
+    ast.Control.[9] <- 1
+    ast.LoopOwner.[9] <- -1
+    phgLinkOperand cts.Operands 9 8 (-1)
+    let body = if nested then 14 else 9
+    let parent = if nested then 16 else 2
+    let caller = if nested then 13 else 2
+    if nested then
+        sym.Core.Fn.DeclNode.[0] <- 15
+        sym.Core.Fn.DeclNode.[1] <- 12
+        sym.Core.Fn.Flags.[1] <- int FnFlag.Lambda
+        ast.Kind.[15] <- NodeKind.DeclFn
+        ast.F5.[15] <- 14
+        ast.Kind.[14] <- NodeKind.Block
+        ast.F1.[14] <- nodeIndex 6
+        ast.F2.[14] <- nodeIndex 2
+        ast.Control.[14] <- 15
+        ast.Control.[9] <- 14
+        ast.Control.[12] <- 14
+        ast.Kind.[12] <- NodeKind.Lambda
+        ast.F3.[12] <- nodeIndex 10
+        ast.Control.[10] <- 12
+        ast.Owner.[10] <- 1
+        phgLinkOperand cts.Operands 14 9 6
+        phgLinkOperand cts.Operands 14 12 7
+        phgLinkOperand cts.Operands 12 10 (-1)
+    let decl = parent - 1
+    ast.F2.[decl] <- nodeIndex 0
+    ast.F3.[decl] <- nodeIndex 2
+    ast.Control.[2] <- decl
+    ast.Control.[3] <- decl
+    phgLinkOperand cts.Operands decl body (-1)
+    phgLinkOperand cts.Operands decl 2 (-1)
+    phgLinkOperand cts.Operands decl 3 (-1)
+    let orphan = phgPublishContract ast origin hdr cts caller 11 5 (-1) (int ContractKind.Decreases) (int ContractDischarge.Kernel) 0 (-1)
+    let entry = phgPublishContract ast origin hdr cts parent 10 9 (-1) (int ContractKind.Decreases) (int ContractDischarge.Kernel) 0 (-1)
+    let e = phgDescentOrder ast cts 10 4 caller
+    let row = phgPublishContract ast origin hdr cts caller 11 5 (-1) (int ContractKind.Decreases) (int ContractDischarge.Kernel) 0 (-1)
+    let live = phgCurrentJudgment ast hdr cts row
+    let at = row * PHG_SUPPORT_WORDS + PHG_DESCENT_ENTRY
+    let mutable linked = false
+    if cts.Dependents.Length > 10 && at >= 0 && at < cts.Support.Length && entry >= 0 && cts.Support.[at] = entry + 1 then
+        cts.Support.[at] <- 0
+        let detached = phgCurrentJudgment ast hdr cts row
+        cts.Support.[at] <- entry + 1
+        let prior = cts.Dependents.[10]
+        cts.Dependents.[10] <- 0
+        let disconnected = phgCurrentJudgment ast hdr cts row
+        cts.Dependents.[10] <- prior
+        linked <- not (detached || disconnected) && phgCurrentJudgment ast hdr cts row
+    // With unchanged syntax, withdrawing the closed body summary or
+    // changing the stored support invalidates a live descent.
+    ast.ResolvedWrites.[body] <- STORAGE_RESOLVED ||| STORAGE_INDEX
+    let rewritten = phgCurrentJudgment ast hdr cts row
+    ast.ResolvedWrites.[body] <- 0
+    let effects = row * PHG_SUPPORT_WORDS + PHG_DESCENT_EFFECTS
+    let mutable saved = false
+    if row >= 0 && effects >= 0 && effects < cts.Support.Length then
+        let oldEffects = cts.Support.[effects]
+        cts.Support.[effects] <- oldEffects ^^^ 1
+        saved <- not (phgCurrentJudgment ast hdr cts row)
+        cts.Support.[effects] <- oldEffects
+    // Only the second coordinate depends on the field.
+    ast.StorageEffects.[5] <- STORAGE_FIELD
+    ast.StorageEffects.[8] <- STORAGE_FIELD
+    ast.StorageEffects.[body] <- STORAGE_FIELD <<< STORAGE_WRITE_SHIFT
+    let changed = phgDescentDecl ast cts 10 4
+    ast.StorageEffects.[body] <- STORAGE_INDEX <<< STORAGE_WRITE_SHIFT
+    let preserved = phgDescentDecl ast cts 10 4
+    ast.StorageEffects.[body] <- 0
+    ast.StorageEffects.[8] <- 0
+    ast.StorageEffects.[5] <- 0
+    if nested then
+        ast.Control.[12] <- -1
+        let detached = phgCurrentJudgment ast hdr cts row
+        ast.Control.[12] <- 14
+        ast.F3.[12] <- nodeIndex 7
+        let wrongBody = phgCurrentJudgment ast hdr cts row
+        ast.F3.[12] <- nodeIndex 10
+        sym.Core.Fn.DeclNode.[1] <- 1
+        let wrongCaller = phgCurrentJudgment ast hdr cts row
+        sym.Core.Fn.DeclNode.[1] <- 12
+        let forged = phgPublishContract ast origin hdr cts parent 11 5 (-1) (int ContractKind.Decreases) (int ContractDischarge.Kernel) 0 (-1)
+        linked <- linked && not (detached || wrongBody || wrongCaller) && forged < 0
+    let restored = phgCurrentJudgment ast hdr cts row
+    ast.F1.[7] <- nodeIndex (int TokenKind.Plus)
+    let stale = phgCurrentJudgment ast hdr cts row
+    let up = phgPublishContract ast origin hdr cts caller 11 5 (-1) (int ContractKind.Decreases) (int ContractDischarge.Kernel) 0 (-1)
+    ast.F2.[9] <- nodeIndex 4
+    let same = phgPublishContract ast origin hdr cts caller 11 5 (-1) (int ContractKind.Decreases) (int ContractDischarge.Kernel) 0 (-1)
+    orphan < 0 && linked && not rewritten && saved && changed < 0 && preserved + 1 = parent && restored &&
+    live && e.Rule = 0 - int TokenKind.Lt && e.Gap = -1 && e.Axes = 2 &&
+    not stale && up < 0 && same < 0
+
+/// @spec-test: rule.decreases.smaller@0038, rule.decreases.not-negative@0038, rule.saturation.dependencies@0239, rule.scope.fixed-where-written@0046
+let checkLocalRank (origin: PhgInference) : bool =
+    // Local visit(n) requires n >= 0 and decreases n. Its helper calls visit(n-1).
+    let ast = astSoaCreate 20
+    let cts = phgCtsSoaCreate 1
+    let sym = symStoreCreate 1
+    let hdr : int array = Array.zeroCreate 64
+    let args = mutable [2; 6; 8; 13; 11]
+    let old = cts.Operands
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 21
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 21
+    phgStartOperands cts old 0 args
+    let tok = tokenSoaCreate 5
+    cts.ProofTokens <- tok
+    cts.ProofFns <- sym.Raw
+    let meta = symLamMetaSoaOfSym sym.Raw
+    let flags = int LamFlag.Named ||| int LamFlag.Rec
+    meta.Flags.[0] <- flags
+    sym.Core.Fn.Aux.[0] <- 0
+    sym.Core.Fn.Flags.[0] <- int FnFlag.Lambda
+    sym.Core.Fn.Flags.[1] <- int FnFlag.Lambda
+    sym.Core.Fn.DeclNode.[0] <- 15
+    sym.Core.Fn.DeclNode.[1] <- 13
+    sym.Core.Fn.ParamStart.[0] <- 0
+    sym.Core.Fn.ParamCnt.[0] <- 1
+    tok.Start.[0] <- sourceOffset 0
+    tok.Binder.[0] <- 1
+    ast.Kind.[2] <- NodeKind.Param
+    ast.Ty.[2] <- nodeIndex (int PrimType.Int)
+    ast.Control.[2] <- 15
+    let mutable i = 1
+    while i <= 3 do
+        decreases (4 - i)
+        let n = if i = 1 then 3 elif i = 2 then 7 else 9
+        tok.Binder.[i] <- 1
+        ast.Kind.[n] <- NodeKind.Var
+        ast.F1.[n] <- nodeIndex i
+        ast.F4.[n] <- nodeIndex (int VarKind.Local)
+        ast.Definition.[n] <- nodeIndex 3
+        ast.Ty.[n] <- nodeIndex (int PrimType.Int)
+        i <- i + 1
+    ast.Control.[3] <- 5
+    ast.Kind.[4] <- NodeKind.Int
+    ast.Ty.[4] <- nodeIndex (int PrimType.Int)
+    ast.F1.[4] <- nodeIndex (-1)
+    ast.Control.[4] <- 5
+    ast.Kind.[5] <- NodeKind.Binop
+    ast.Ty.[5] <- nodeIndex (int PrimType.Bool)
+    ast.F1.[5] <- nodeIndex (int TokenKind.Ge)
+    ast.F2.[5] <- nodeIndex 3
+    ast.F3.[5] <- nodeIndex 4
+    ast.Control.[5] <- 6
+    ast.Kind.[6] <- NodeKind.Require
+    ast.F2.[6] <- nodeIndex 5
+    ast.Control.[6] <- 14
+    ast.Control.[7] <- 8
+    ast.Kind.[8] <- NodeKind.Decreases
+    ast.F2.[8] <- nodeIndex 7
+    ast.Control.[8] <- 14
+    ast.LoopOwner.[8] <- -1
+    ast.Owner.[9] <- 1
+    ast.Control.[9] <- 11
+    ast.Kind.[10] <- NodeKind.Int
+    ast.Ty.[10] <- nodeIndex (int PrimType.Int)
+    ast.F1.[10] <- nodeIndex (-2)
+    ast.Control.[10] <- 11
+    ast.Kind.[11] <- NodeKind.Binop
+    ast.Ty.[11] <- nodeIndex (int PrimType.Int)
+    ast.F1.[11] <- nodeIndex (int TokenKind.Minus)
+    ast.F2.[11] <- nodeIndex 9
+    ast.F3.[11] <- nodeIndex 10
+    ast.Control.[11] <- 12
+    ast.Kind.[12] <- NodeKind.Call
+    ast.F1.[12] <- nodeIndex (-1)
+    ast.F2.[12] <- nodeIndex 4
+    ast.F3.[12] <- nodeIndex 1
+    ast.F4.[12] <- nodeIndex (int CallKind.FnLambda)
+    ast.Target.[12] <- 0
+    ast.F5.[12] <- 0
+    ast.Owner.[12] <- 1
+    ast.Control.[12] <- 13
+    ast.Kind.[13] <- NodeKind.Lambda
+    ast.F3.[13] <- nodeIndex 12
+    ast.F5.[13] <- 1
+    ast.Control.[13] <- 14
+    ast.Kind.[14] <- NodeKind.Block
+    ast.F1.[14] <- nodeIndex 1
+    ast.F2.[14] <- nodeIndex 3
+    ast.Control.[14] <- 15
+    ast.Kind.[15] <- NodeKind.Lambda
+    ast.F1.[15] <- nodeIndex 0
+    ast.F2.[15] <- nodeIndex 1
+    ast.F3.[15] <- nodeIndex 14
+    ast.F5.[15] <- 0
+    phgLinkOperand cts.Operands 15 14 (-1)
+    phgLinkOperand cts.Operands 15 2 (-1)
+    phgLinkOperand cts.Operands 5 3 (-1)
+    phgLinkOperand cts.Operands 5 4 (-1)
+    phgLinkOperand cts.Operands 6 5 (-1)
+    phgLinkOperand cts.Operands 8 7 (-1)
+    phgLinkOperand cts.Operands 11 9 (-1)
+    phgLinkOperand cts.Operands 11 10 (-1)
+    phgLinkOperand cts.Operands 12 11 4
+    phgLinkOperand cts.Operands 13 12 (-1)
+    phgLinkOperand cts.Operands 14 6 1
+    phgLinkOperand cts.Operands 14 8 2
+    phgLinkOperand cts.Operands 14 13 3
+    let req = phgPublishContract ast origin hdr cts 16 7 6 (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 (-1)
+    let entry = phgPublishContract ast origin hdr cts 16 9 8 (-1) (int ContractKind.Decreases) (int ContractDischarge.Proved) 0 (-1)
+    let row = phgPublishContract ast origin hdr cts 14 13 8 (-1) (int ContractKind.Decreases) (int ContractDischarge.Kernel) 0 (-1)
+    let live = phgCurrentJudgment ast hdr cts row
+    // One rank entry has two consumers at the same call. The step and
+    // the unsettled precondition must remain distinct reverse uses.
+    let useRow = phgPublishContract ast origin hdr cts 14 13 6 (-1) (int ContractKind.Require) (int ContractDischarge.Unsettled) 0 16
+    let mutable reverse = false
+    let idx = entry * PHG_SUPPORT_WORDS + PHG_RANK_FIRST
+    let next = row * PHG_SUPPORT_WORDS + PHG_RANK_NEWER
+    let prev = useRow * PHG_SUPPORT_WORDS + PHG_RANK_OLDER
+    let words = cts.Support
+    if entry = 1 && row = 2 && useRow = 3 && idx >= 0 && idx < words.Length && next >= 0 && next < words.Length && prev >= 0 && prev < words.Length then
+        let initial = words.[idx] = useRow + 1 && words.[next] = useRow + 1 && words.[prev] = row + 1 &&
+                      phgCurrentJudgment ast hdr cts useRow && phgCurrentJudgment ast hdr cts row
+        words.[idx] <- 0
+        let noHead = not (phgCurrentJudgment ast hdr cts row || phgCurrentJudgment ast hdr cts useRow)
+        words.[idx] <- useRow + 1
+        words.[next] <- 0
+        let noNext = not (phgCurrentJudgment ast hdr cts row || phgCurrentJudgment ast hdr cts useRow)
+        words.[next] <- useRow + 1
+        words.[prev] <- 0
+        let noPrev = not (phgCurrentJudgment ast hdr cts row || phgCurrentJudgment ast hdr cts useRow)
+        words.[prev] <- row + 1
+        reverse <- initial && noHead && noNext && noPrev && phgCurrentJudgment ast hdr cts useRow
+
+    meta.Flags.[0] <- int LamFlag.Named
+    let lostRec = phgCurrentJudgment ast hdr cts row
+    meta.Flags.[0] <- flags
+    ast.F5.[13] <- 0
+    let wrongOwner = phgCurrentJudgment ast hdr cts row
+    ast.F5.[13] <- 1
+    ast.F3.[15] <- nodeIndex 13
+    let detached = phgCurrentJudgment ast hdr cts row
+    ast.F3.[15] <- nodeIndex 14
+    ast.Definition.[9] <- nodeIndex 0
+    let unbound = phgCurrentJudgment ast hdr cts row
+    ast.Definition.[9] <- nodeIndex 3
+    ast.F1.[5] <- nodeIndex (int TokenKind.Lt)
+    let withdrawn = phgCurrentJudgment ast hdr cts row
+    ast.F1.[5] <- nodeIndex (int TokenKind.Ge)
+    req = 0 && entry = 1 && row = 2 && live && reverse && not (lostRec || wrongOwner || detached || unbound || withdrawn) &&
+    phgCurrentJudgment ast hdr cts row
+
+/// @spec-test: rule.require.premise@0038, rule.premise.only-what-holds@0033, rule.mutable-storage.reads-same-value@0040
+let checkBoundRelay () : bool =
+    // Ask the replay rule directly, including when the proposer would
+    // already refuse the program. Nodes 2 and 3 are distinct parameters.
+    let ast = astSoaCreate 16
+    let cts = phgCtsSoaCreate 1
+    let tok = tokenSoaCreate 6
+    cts.ProofTokens <- tok
+    tok.Start.[0] <- sourceOffset 0
+    tok.Start.[1] <- sourceOffset 1
+    tok.Binder.[2] <- 1
+    tok.Binder.[3] <- 1
+    tok.Binder.[4] <- 2
+    let mutable i = 2
+    while i <= 6 do
+        decreases (7 - i)
+        ast.Kind.[i] <- if i < 4 then NodeKind.Param else NodeKind.Var
+        ast.F1.[i] <- nodeIndex (i - 2)
+        ast.F4.[i] <- nodeIndex (int VarKind.Local)
+        ast.Ty.[i] <- nodeIndex (int PrimType.Int)
+        i <- i + 1
+    ast.Definition.[4] <- nodeIndex 3
+    ast.Definition.[5] <- nodeIndex 3
+    ast.Definition.[6] <- nodeIndex 4
+    ast.Kind.[7] <- NodeKind.Int
+    ast.F1.[7] <- nodeIndex (-1)
+    ast.Ty.[7] <- nodeIndex (int PrimType.Int)
+    ast.Kind.[8] <- NodeKind.Binop
+    ast.Kind.[9] <- NodeKind.Binop
+    ast.Kind.[10] <- NodeKind.Binop
+    ast.Ty.[8] <- nodeIndex (int PrimType.Bool)
+    ast.Ty.[9] <- nodeIndex (int PrimType.Bool)
+    ast.Ty.[10] <- nodeIndex (int PrimType.Bool)
+    ast.F1.[8] <- nodeIndex (int TokenKind.Ge)
+    ast.F2.[8] <- nodeIndex 4
+    ast.F3.[8] <- nodeIndex 7
+    ast.F1.[9] <- nodeIndex (int TokenKind.Lt)
+    ast.F2.[9] <- nodeIndex 5
+    ast.F3.[9] <- nodeIndex 6
+    ast.F1.[10] <- nodeIndex (int TokenKind.And)
+    ast.F2.[10] <- nodeIndex 8
+    ast.F3.[10] <- nodeIndex 9
+    let empty = phgPoint PHG_NO_COMPONENT
+    let strict = phgBoundPremise ast cts 3 10 true 2 empty
+    ast.F1.[9] <- nodeIndex (int TokenKind.Le)
+    let weak = phgBoundPremise ast cts 3 10 true 2 empty
+    ast.StorageEffects.[5] <- STORAGE_FIELD
+    let unstable = phgBoundPremise ast cts 3 10 true 2 empty
+    ast.StorageEffects.[5] <- 0
+    ast.Definition.[5] <- nodeIndex 4
+    let changed = phgBoundPremise ast cts 3 10 true 2 empty
+    ast.Definition.[5] <- nodeIndex 3
+    tok.Binder.[3] <- 2
+    let rebound = phgBoundPremise ast cts 3 10 true 2 empty
+    tok.Binder.[3] <- 1
+    ast.F1.[10] <- nodeIndex (int TokenKind.Or)
+    let disj = phgBoundPremise ast cts 3 10 true 2 empty
+    ast.F1.[8] <- nodeIndex (int TokenKind.Lt)
+    ast.F1.[9] <- nodeIndex (int TokenKind.Gt)
+    let opposite = phgBoundPremise ast cts 3 10 false 3 empty
+    strict.Least = 1 && strict.Basis = 2 && weak.Least = 0 && weak.Basis = 2 &&
+    unstable.Basis = 0 && changed.Basis = 0 && rebound.Basis = 0 && disj.Basis = 0 &&
+    opposite.Least = 0 && opposite.Basis = 3
+
+let checkLex (origin: PhgInference) : bool =
+    checkLexAt origin false && checkLexAt origin true && checkLocalRank origin
+
+
+/// @spec-test: rule.arithmetic.integer-exact@0044, rule.standing.exactly-one@0009
+let checkOrdersAtPublication () : bool =
+    let ops = mutable [int TokenKind.Eq; int TokenKind.Neq; int TokenKind.Lt; int TokenKind.Le; int TokenKind.Gt; int TokenKind.Ge]
+    let mutable ok = true
+    let mutable x = -2
+    while x <= 2 do
+        decreases (3 - x)
+        let mutable y = -2
+        while y <= 2 do
+            decreases (3 - y)
+            let expected = mutable [x = y; x <> y; x < y; x <= y; x > y; x >= y]
+            let mutable i = 0
+            while i < ops.Length && i < expected.Length do
+                decreases (ops.Length - i)
+                let order = { Rule = ops.[i]; Gap = x - y; Axes = 1 }
+                let pos = phgOrderConsistent order (int ContractDischarge.Proved)
+                let neg = phgOrderConsistent order (int ContractDischarge.Refuted)
+                if pos <> expected.[i] || neg = pos then ok <- false
+                i <- i + 1
+            y <- y + 1
+        x <- x + 1
+    let limit = 9223372036854775807
+    let bad = { Rule = int TokenKind.Ge; Gap = PHG_NO_COMPONENT; Axes = 0 }
+    let bogus = { Rule = 99999; Gap = 1; Axes = 0 }
+    ok && not (phgOrderConsistent bad (int ContractDischarge.Refuted)) &&
+    not (phgOrderConsistent bogus (int ContractDischarge.Kernel)) &&
+    phgExactTimes (0 - limit) (-1) = limit && phgExactTimes limit 2 = PHG_NO_COMPONENT &&
+    phgExactPlus limit 1 = PHG_NO_COMPONENT && phgExactPlus (0 - limit) (-1) = PHG_NO_COMPONENT
+
+
+/// @spec-test: rule.invariant.while.obligation-step@0041, rule.invariant.for.range.obligation-step@0041, rule.saturation.revision@0239
+let checkInduction (mutation: int) : bool =
+    let ast = astSoaCreate 8
+    let hdr : int array = Array.zeroCreate 32
+    let cts = phgCtsSoaCreate 1
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 9
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 9
+    let sites = mutable [1; 2]
+    let rows = mutable [0; 0]
+    let mutable i = 0
+    while i < 2 do
+        decreases (2 - i)
+        let site = i + 1
+        let pred = i + 3
+        ast.Kind.[site] <- NodeKind.Invariant
+        ast.F2.[site] <- nodeIndex pred
+        ast.Kind.[pred] <- if mutation = 5 && i = 0 then NodeKind.Bool else NodeKind.Var
+        ast.F1.[pred] <- nodeIndex 1
+        ast.Ty.[pred] <- nodeIndex (int PrimType.Bool)
+        phgLinkOperand cts.Operands site pred (-1)
+        rows.[i] <- phgAddContract ast hdr cts 1 (site + 1) (pred + 1) (-1) (int ContractKind.Invariant) (int ContractDischarge.Proved) 0 (-1)
+        i <- i + 1
+    if mutation = 1 || mutation = 5 then phgRejectInduction hdr cts rows.[1] 1 5 true
+    elif mutation = 2 then ast.F1.[4] <- nodeIndex 0
+    elif mutation = 3 then rows.[1] <- rows.[0]
+    let result = phgCloseInduction ast hdr cts 1 sites rows 2 (mutation <> 4)
+    let closed = result.Closed
+    if mutation = 0 then closed && result.Withdrawn = 0 && phgCurrentJudgment ast hdr cts rows.[0] && phgCurrentJudgment ast hdr cts rows.[1]
+    elif mutation = 1 then
+        not closed && result.Withdrawn = 1 && phgContractDischarge cts 0 = int ContractDischarge.Unsettled &&
+        phgContractDischarge cts 1 = int ContractDischarge.Refuted
+    elif mutation = 5 then
+        not closed && result.Withdrawn = 0 && phgContractDischarge cts 0 = int ContractDischarge.Proved &&
+        phgContractDischarge cts 1 = int ContractDischarge.Refuted
+    elif mutation = 4 then
+        not closed && result.Withdrawn = 2 && phgContractDischarge cts 0 = int ContractDischarge.Unsettled &&
+        phgContractDischarge cts 1 = int ContractDischarge.Unsettled
+    else not closed && cts.Journal.State.[7] <> 0
+
+
+/// @spec-test: rule.require.premise@0038, rule.premise.only-what-holds@0033, rule.saturation.dependencies@0239
+let checkEntryScope (origin: PhgInference) (mutation: int) : bool =
+    let ast = astSoaCreate 24
+    let cts = phgCtsSoaCreate 1
+    let obs = phgObsSoaCreate 4
+    let sym = symStoreCreate 1
+    let hdr : int array = Array.zeroCreate 64
+    let args = mutable [2; 6; 10; 14]
+    let old = cts.Operands
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 25
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 25
+    phgStartOperands cts old 0 args
+    let tok = tokenSoaCreate 8
+    cts.ProofTokens <- tok
+    cts.ProofFns <- sym.Raw
+    sym.Core.Fn.DeclNode.[0] <- 1
+    sym.Core.Fn.ParamStart.[0] <- 0
+    sym.Core.Fn.ParamCnt.[0] <- 1
+    ast.Kind.[1] <- NodeKind.DeclFn
+    ast.F5.[1] <- 15
+    ast.Kind.[2] <- NodeKind.Param
+    ast.F1.[2] <- nodeIndex 0
+    ast.Ty.[2] <- nodeIndex (int PrimType.Int)
+    tok.Start.[0] <- sourceOffset 0
+    tok.Binder.[0] <- 1
+    ast.Kind.[15] <- NodeKind.Block
+    ast.F1.[15] <- nodeIndex 1
+    ast.F2.[15] <- nodeIndex 3
+    ast.Control.[15] <- 1
+    ast.Control.[2] <- 1
+    phgLinkOperand cts.Operands 1 15 (-1)
+    phgLinkOperand cts.Operands 1 2 (-1)
+    let mutable i = 0
+    while i < 3 do
+        decreases (3 - i)
+        let v = 3 + 4 * i
+        let k = v + 1
+        let pred = v + 2
+        let site = v + 3
+        tok.Binder.[i + 1] <- 1
+        ast.Kind.[v] <- NodeKind.Var
+        ast.Ty.[v] <- nodeIndex (int PrimType.Int)
+        ast.F1.[v] <- nodeIndex (i + 1)
+        ast.F4.[v] <- nodeIndex (int VarKind.Local)
+        ast.Control.[v] <- pred
+        ast.Definition.[v] <- nodeIndex 3
+        ast.Kind.[k] <- NodeKind.Int
+        ast.F1.[k] <- nodeIndex (if i = 0 then -3 elif i = 1 then -9 else -1)
+        ast.Ty.[k] <- nodeIndex (int PrimType.Int)
+        ast.Control.[k] <- pred
+        ast.Kind.[pred] <- NodeKind.Binop
+        ast.Ty.[pred] <- nodeIndex (int PrimType.Bool)
+        ast.F1.[pred] <- nodeIndex (if i = 1 then int TokenKind.Le else int TokenKind.Ge)
+        ast.F2.[pred] <- nodeIndex v
+        ast.F3.[pred] <- nodeIndex k
+        ast.Control.[pred] <- site
+        ast.Kind.[site] <- if i < 2 then NodeKind.Require else NodeKind.Check
+        ast.F2.[site] <- nodeIndex pred
+        ast.F4.[site] <- nodeIndex (-1)
+        ast.Control.[site] <- 15
+        phgLinkOperand cts.Operands pred v (-1)
+        phgLinkOperand cts.Operands pred k (-1)
+        phgLinkOperand cts.Operands site pred (-1)
+        if mutation < 16 || i < 2 then phgLinkOperand cts.Operands 15 site (i + 1)
+        i <- i + 1
+    if mutation >= 16 then
+        let flip = mutation >= 21
+        args.[3] <- 19
+        ast.Control.[14] <- 19
+        ast.Kind.[19] <- NodeKind.If
+        ast.Control.[19] <- 15
+        ast.F1.[19] <- nodeIndex 18
+        ast.F2.[19] <- nodeIndex (if flip then 20 else 14)
+        ast.F3.[19] <- nodeIndex (if flip then 14 else 20)
+        ast.Kind.[20] <- NodeKind.Int
+        ast.Control.[20] <- 19
+        ast.Kind.[18] <- NodeKind.Binop
+        ast.Control.[18] <- 19
+        ast.Ty.[18] <- nodeIndex (int PrimType.Bool)
+        ast.F1.[18] <- nodeIndex (int TokenKind.Ge)
+        ast.F2.[18] <- nodeIndex 16
+        ast.F3.[18] <- nodeIndex 17
+        ast.Kind.[16] <- NodeKind.Var
+        ast.Control.[16] <- 18
+        ast.Ty.[16] <- nodeIndex (int PrimType.Int)
+        ast.F1.[16] <- nodeIndex 4
+        tok.Binder.[4] <- 1
+        ast.F4.[16] <- nodeIndex (int VarKind.Local)
+        ast.Definition.[16] <- nodeIndex 3
+        ast.Kind.[17] <- NodeKind.Int
+        ast.Control.[17] <- 18
+        ast.Ty.[17] <- nodeIndex (int PrimType.Int)
+        ast.F1.[17] <- nodeIndex (-6)
+        ast.F1.[12] <- nodeIndex (-6)
+        if flip <> (mutation = 20 || mutation = 25) then ast.F1.[13] <- nodeIndex (int TokenKind.Lt)
+        phgLinkOperand cts.Operands 18 16 (-1)
+        phgLinkOperand cts.Operands 18 17 (-1)
+        phgLinkOperand cts.Operands 19 18 (-1)
+        phgLinkOperand cts.Operands 19 ast.F2.[19].Idx (-1)
+        phgLinkOperand cts.Operands 19 ast.F3.[19].Idx (-1)
+        phgLinkOperand cts.Operands 15 19 3
+    let first = if mutation = 14 then -1 else phgPublishContract ast origin hdr cts 2 7 6 (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 (-1)
+    let second = if mutation = 15 then -1 else phgPublishContract ast origin hdr cts 2 11 10 (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 (-1)
+    if mutation = 1 then ast.F1.[13] <- nodeIndex (int TokenKind.Lt)
+    let row = phgPublishContract ast origin hdr cts 2 15 14 (-1) (int ContractKind.Check) (int ContractDischarge.Proved) 0 (-1)
+    if mutation = 1 || mutation = 20 || mutation = 25 then first >= 0 && second >= 0 && row < 0
+    elif mutation = 14 then first < 0 && second < 0 && row < 0
+    elif mutation = 15 then first >= 0 && second < 0 && row < 0
+    elif row <> 2 || first <> 0 || second <> 1 || cts.Support.Length < 3 * PHG_SUPPORT_WORDS then false
+    else
+        let ob = phgAddObligation hdr obs 15 (int ObligationKind.ContractCheck) (int ObligationStatus.Static) 0 0 0
+        phgProjectCheck ast sym hdr obs cts row
+        let pos = 2 * PHG_SUPPORT_WORDS
+        let expectedMask = if mutation < 16 then 4 elif mutation < 21 then 6 else 1
+        let live = ob >= 0 && phgElidesCheck ast 14 && cts.Support.[pos + PHG_SCOPE_MASK] = expectedMask &&
+                   cts.Support.[pos + PHG_SCOPE_RULE] = (if mutation < 21 then 6 else 1) && cts.Support.[pos + PHG_SCOPE_PARENT] = second + 1
+        if mutation = 0 then ast.F1.[4] <- nodeIndex (-1)
+        elif mutation = 2 then tok.Binder.[1] <- 4
+        elif mutation = 3 then args.[1] <- 10
+        elif mutation = 4 then cts.Rows.Packed.[0] <- phgCtPacked (int ContractKind.Require) (int ContractDischarge.Unsettled) 0
+        elif mutation = 5 then ast.F2.[6] <- nodeIndex 9
+        elif mutation = 6 then ast.F5.[1] <- 10
+        elif mutation = 7 then ast.Control.[15] <- -1
+        elif mutation = 8 then cts.Support.[pos + PHG_SCOPE_PARENT] <- first + 1
+        elif mutation = 9 then cts.Support.[PHG_SCOPE_FIRST] <- 0
+        elif mutation = 10 then cts.Support.[PHG_SUPPORT_WORDS + PHG_SCOPE_PARENT] <- 0
+        elif mutation = 11 then cts.Support.[pos + PHG_SCOPE_MASK] <- 6
+        elif mutation = 12 then cts.Support.[pos + PHG_SCOPE_RULE] <- 4
+        elif mutation = 13 then cts.Support.[pos + PHG_SCOPE_TERMS] <- 0
+        elif mutation = 16 || mutation = 21 then ast.F1.[17] <- nodeIndex (-4)
+        elif mutation = 17 || mutation = 22 then tok.Binder.[4] <- 3
+        elif mutation = 18 || mutation = 23 then
+            let yes = ast.F2.[19]
+            ast.F2.[19] <- ast.F3.[19]
+            ast.F3.[19] <- yes
+        elif mutation = 19 || mutation = 24 then ast.F1.[18] <- nodeIndex (int TokenKind.Lt)
+        live && not (phgElidesCheck ast 14) && not (phgCurrentJudgment ast hdr cts row)
+
+let checkEntryScopes (origin: PhgInference) : bool =
+    let mutable valid = true
+    let mutable i = 0
+    while i <= 25 do
+        decreases (26 - i)
+        if not (checkEntryScope origin i) then valid <- false
+        i <- i + 1
+    valid
+
+
+/// @spec-test: rule.enumeration.open@0057, rule.enumeration.to-integer@0072, rule.saturation.revision@0239
+let checkEnumBounds (origin: PhgInference) : bool =
+    let ast = astSoaCreate 16
+    let cts = phgCtsSoaCreate 1
+    let sym = symStoreCreate 1
+    let hdr : int array = Array.zeroCreate 64
+    let args = mutable [2]
+    let old = cts.Operands
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 17
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 17
+    phgStartOperands cts old 0 args
+    let tok = tokenSoaCreate 2
+    let src = mutable [65; 65]
+    tok.Start.[0] <- sourceOffset 0
+    tok.Len.[0] <- sourceOffset 1
+    cts.ProofSource <- src
+    cts.ProofTokens <- tok
+    cts.ProofFns <- sym.Raw
+    let enums = sym.Ext.Enum
+    let cases = sym.Ext.EnumCase
+    enums.CaseStart.[0] <- 0
+    enums.CaseCnt.[0] <- 1
+    cases.EnumId.[0] <- 0
+    cases.NameOff.[0] <- 1
+    cases.NameLen.[0] <- 1
+    cases.ConstVal.[0] <- 5
+    ast.Kind.[2] <- NodeKind.Field
+    ast.F1.[2] <- nodeIndex 1
+    ast.F2.[2] <- nodeIndex 0
+    ast.F4.[2] <- nodeIndex (int FieldKind.EnumMember)
+    ast.F5.[2] <- 5
+    ast.Aux.[2] <- 0
+    ast.Ty.[2] <- nodeIndex (int TypeRange.EnumBase)
+    ast.Kind.[3] <- NodeKind.Call
+    ast.F1.[3] <- nodeIndex (-1)
+    ast.F2.[3] <- nodeIndex 0
+    ast.F3.[3] <- nodeIndex 1
+    ast.F4.[3] <- nodeIndex (int CallKind.CastInt)
+    ast.F5.[3] <- 2
+    ast.Ty.[3] <- nodeIndex (int PrimType.Int)
+    phgLinkOperand cts.Operands 3 2 0
+    let mutable i = 0
+    while i < 2 do
+        decreases (2 - i)
+        let literalNode = 4 + i
+        ast.Kind.[literalNode] <- NodeKind.Int
+        ast.F1.[literalNode] <- nodeIndex (if i = 0 then -1 else -5)
+        ast.Ty.[literalNode] <- nodeIndex (int PrimType.Int)
+        let cmp = 6 + i
+        ast.Kind.[cmp] <- NodeKind.Binop
+        ast.F1.[cmp] <- nodeIndex (if i = 0 then int TokenKind.Ge else int TokenKind.Le)
+        ast.F2.[cmp] <- nodeIndex 3
+        ast.F3.[cmp] <- nodeIndex literalNode
+        ast.Ty.[cmp] <- nodeIndex (int PrimType.Bool)
+        phgLinkOperand cts.Operands cmp 3 (-1)
+        phgLinkOperand cts.Operands cmp literalNode (-1)
+        i <- i + 1
+    ast.Kind.[8] <- NodeKind.Binop
+    ast.F1.[8] <- nodeIndex (int TokenKind.And)
+    ast.F2.[8] <- nodeIndex 6
+    ast.F3.[8] <- nodeIndex 7
+    ast.Ty.[8] <- nodeIndex (int PrimType.Bool)
+    phgLinkOperand cts.Operands 8 6 (-1)
+    phgLinkOperand cts.Operands 8 7 (-1)
+    ast.Kind.[9] <- NodeKind.Prove
+    ast.F2.[9] <- nodeIndex 8
+    let no = phgPublishContract ast origin hdr cts 1 10 9 (-1) (int ContractKind.Prove) (int ContractDischarge.Refuted) 0 (-1)
+    let wrong = phgPublishContract ast origin hdr cts 1 10 9 (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
+    let valid = phgCurrentJudgment ast hdr cts no
+    cases.ConstVal.[0] <- 4
+    let changed = phgCurrentJudgment ast hdr cts no
+    let inconsistent = phgPublishContract ast origin hdr cts 1 10 9 (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
+    cases.ConstVal.[0] <- 5
+    src.[0] <- 66
+    let renamed = phgCurrentJudgment ast hdr cts no
+    src.[0] <- 65
+    cases.EnumId.[0] <- 1
+    let moved = phgCurrentJudgment ast hdr cts no
+    cases.EnumId.[0] <- 0
+    ast.F5.[3] <- 1
+    let misbound = phgPublishContract ast origin hdr cts 1 10 9 (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
+    ast.F5.[3] <- 2
+    valid && wrong < 0 && inconsistent < 0 && misbound < 0 && not (changed || renamed || moved) && phgCurrentJudgment ast hdr cts no
+
+/// @spec-test: rule.saturation.revision@0239, rule.ntu.coeffects-preserved@0232, rule.saturation.dependencies@0239
+let checkWidthLinks (origin: PhgInference) (mode: int) : bool =
+    let ast = astSoaCreate 10
+    let cts = phgCtsSoaCreate 2
+    let hdr : int array = Array.zeroCreate 64
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 11
+    cts.Revision <- -104
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 11
+    let sym = symStoreCreate 1
+    cts.ProofFns <- sym.Raw
+    sym.Raw.[symSlot SymRegion.ViewBase] <- int PrimType.Int
+    sym.Raw.[symSlot SymRegion.RoViewBase] <- int PrimType.Int
+    let wide = if mode = 1 then int TypeRange.ViewBase elif mode = 2 then int TypeRange.RoViewBase else int PrimType.IntArr
+    let narrow = if mode = 1 then int PrimType.OctetView elif mode = 2 then int PrimType.OctetRoView else int PrimType.OctetArr
+    let opposite = if mode = 2 then int PrimType.OctetView else int PrimType.OctetRoView
+    ast.Kind.[2] <- NodeKind.Var
+    ast.F4.[2] <- nodeIndex (int VarKind.Local)
+    ast.Definition.[2] <- nodeIndex 8
+    ast.Kind.[7] <- NodeKind.Param
+    ast.Ty.[7] <- nodeIndex wide
+    ast.Ty.[2] <- nodeIndex wide
+    ast.Kind.[3] <- NodeKind.ArrLength
+    ast.F1.[3] <- nodeIndex 2
+    ast.Ty.[3] <- nodeIndex (int PrimType.Int)
+    ast.Kind.[4] <- NodeKind.Int
+    ast.F1.[4] <- nodeIndex (-1)
+    ast.Ty.[4] <- nodeIndex (int PrimType.Int)
+    ast.Kind.[5] <- NodeKind.Binop
+    ast.F1.[5] <- nodeIndex (int TokenKind.Ge)
+    ast.F2.[5] <- nodeIndex 3
+    ast.F3.[5] <- nodeIndex 4
+    ast.Ty.[5] <- nodeIndex (int PrimType.Bool)
+    phgLinkOperand cts.Operands 3 2 (-1)
+    phgLinkOperand cts.Operands 5 3 (-1)
+    phgLinkOperand cts.Operands 5 4 (-1)
+    ast.Kind.[6] <- NodeKind.Prove
+    ast.F2.[6] <- nodeIndex 5
+    let a = phgPublishContract ast origin hdr cts 1 7 6 (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
+    let b = phgPublishContract ast origin hdr cts 1 7 6 (-1) (int ContractKind.Prove) (int ContractDischarge.Proved) 0 (-1)
+    let roles = octRwSoaCreate 2
+    roles.Node.[0] <- nodeIndex 2
+    roles.Id.[0] <- nodeIndex 1
+    roles.Slot.[0] <- smallCount 6
+    roles.Node.[1] <- nodeIndex 7
+    roles.Id.[1] <- nodeIndex 1
+    roles.Slot.[1] <- smallCount 6
+    let eligible = mutable [0; 1; 1]
+    phgBeginCarriers cts roles 2 eligible
+    ast.Ty.[2] <- nodeIndex narrow
+    let bare = phgJudgmentsCurrent ast hdr cts
+    let late = phgSelectCarrier ast cts 0 wide narrow
+    ast.Ty.[2] <- nodeIndex wide
+    let bad = phgSelectCarrier ast cts 0 wide opposite
+    let selected = phgSelectCarrier ast cts 0 wide narrow
+    let premature = phgJudgmentsCurrent ast hdr cts
+    ast.Ty.[2] <- nodeIndex narrow
+    let valid = phgJudgmentsCurrent ast hdr cts && phgArraySourceType ast cts 2 = wide
+    ast.Ty.[7] <- nodeIndex narrow
+    let changedBinder = phgJudgmentsCurrent ast hdr cts
+    ast.Ty.[7] <- nodeIndex wide
+    let binder = phgSelectCarrier ast cts 1 wide narrow
+    ast.Ty.[7] <- nodeIndex narrow
+    let paired = phgJudgmentsCurrent ast hdr cts && phgArraySourceType ast cts 7 = wide
+    ast.Ty.[7] <- nodeIndex opposite
+    let changedAccess = phgJudgmentsCurrent ast hdr cts
+    ast.Ty.[7] <- nodeIndex narrow
+    let prior = cts.Operands.FirstConsumer.[7]
+    cts.Operands.FirstConsumer.[7] <- 0
+    let detached = phgJudgmentsCurrent ast hdr cts
+    cts.Operands.FirstConsumer.[7] <- prior
+    eligible.[1] <- 0
+    let poisoned = phgCurrentJudgment ast hdr cts a || phgCurrentJudgment ast hdr cts b
+    eligible.[1] <- 1
+    roles.Id.[0] <- nodeIndex 2
+    let rebound = phgJudgmentsCurrent ast hdr cts
+    roles.Id.[0] <- nodeIndex 1
+    roles.Node.[0] <- nodeIndex 3
+    let wrong = phgJudgmentsCurrent ast hdr cts
+    roles.Node.[0] <- nodeIndex 2
+    roles.Slot.[0] <- smallCount 5
+    let swapped = phgJudgmentsCurrent ast hdr cts
+    roles.Slot.[0] <- smallCount 6
+    let restored = phgJudgmentsCurrent ast hdr cts
+    let _ = phgBeginJudgments cts 11
+    binder && paired && not changedAccess &&
+    a = 0 && b = 1 && selected && valid && restored && cts.Carriers.Selected.Length = 0 &&
+    not (bare || late || bad || premature || poisoned || rebound || wrong || swapped || changedBinder || detached)
+
+/// @spec-test: rule.definition.function-form@0037, rule.saturation.dependencies@0239, rule.check.elided-gives-then-branch@0034
+let checkPredicateBinding (origin: PhgInference) : bool =
+    let ast = astSoaCreate 14
+    let hdr : int array = Array.zeroCreate 64
+    let cts = phgCtsSoaCreate 2
+    let obs = phgObsSoaCreate 2
+    let args = mutable [1; 6; 2]
+    let old = cts.Operands
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 15
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 15
+    phgStartOperands cts old 0 args
+    let sym = symStoreCreate 1
+    cts.ProofFns <- sym.Raw
+    let tok = tokenSoaCreate 3
+    tok.Start.[1] <- sourceOffset 12
+    tok.Binder.[1] <- 13
+    tok.Binder.[2] <- 13
+    cts.ProofTokens <- tok
+    let fns = sym.Core.Fn
+    fns.DeclNode.[0] <- 5
+    fns.Flags.[0] <- int FnFlag.Erased
+    fns.ParamStart.[0] <- 0
+    fns.ParamCnt.[0] <- 1
+    fns.RetTy.[0] <- int PrimType.Bool
+    ast.Kind.[1] <- NodeKind.Param
+    ast.F1.[1] <- nodeIndex 1
+    ast.Control.[1] <- 5
+    ast.Ty.[1] <- nodeIndex (int PrimType.Int)
+    ast.Kind.[2] <- NodeKind.Var
+    ast.F1.[2] <- nodeIndex 2
+    ast.F4.[2] <- nodeIndex (int VarKind.Local)
+    ast.Definition.[2] <- nodeIndex 2
+    ast.Control.[2] <- 4
+    ast.Ty.[2] <- nodeIndex (int PrimType.Int)
+    ast.Kind.[3] <- NodeKind.Int
+    ast.F1.[3] <- nodeIndex (-5)
+    ast.Ty.[3] <- nodeIndex (int PrimType.Int)
+    ast.Kind.[4] <- NodeKind.Binop
+    ast.F1.[4] <- nodeIndex (int TokenKind.Lt)
+    ast.F2.[4] <- nodeIndex 2
+    ast.F3.[4] <- nodeIndex 3
+    ast.Ty.[4] <- nodeIndex (int PrimType.Bool)
+    ast.Control.[4] <- 5
+    ast.Kind.[5] <- NodeKind.DeclRequireLet
+    ast.F3.[5] <- nodeIndex 1
+    ast.F5.[5] <- 4
+    ast.Aux.[5] <- int FnFlag.Erased
+    ast.Kind.[6] <- NodeKind.Int
+    ast.F1.[6] <- nodeIndex (-4)
+    ast.Ty.[6] <- nodeIndex (int PrimType.Int)
+    ast.Kind.[7] <- NodeKind.Call
+    ast.F1.[7] <- nodeIndex (-1)
+    ast.F2.[7] <- nodeIndex 1
+    ast.F3.[7] <- nodeIndex 1
+    ast.F4.[7] <- nodeIndex (int CallKind.User)
+    ast.F5.[7] <- 0
+    ast.Target.[7] <- 0
+    ast.Ty.[7] <- nodeIndex (int PrimType.Bool)
+    ast.Kind.[8] <- NodeKind.Check
+    ast.Owner.[8] <- -1
+    ast.F2.[8] <- nodeIndex 7
+    ast.F4.[8] <- nodeIndex 9
+    phgLinkOperand cts.Operands 4 2 (-1)
+    phgLinkOperand cts.Operands 4 3 (-1)
+    phgLinkOperand cts.Operands 5 4 (-1)
+    phgLinkOperand cts.Operands 5 1 (-1)
+    phgLinkOperand cts.Operands 7 6 1
+    let row = phgPublishContract ast origin hdr cts 1 9 8 10 (int ContractKind.Check) (int ContractDischarge.Proved) 0 (-1)
+    let _ = phgAddObligation hdr obs 9 (int ObligationKind.ContractCheck) (int ObligationStatus.Static) 0 0 0
+    phgProjectCheck ast sym hdr obs cts row
+    let live = phgElidesCheck ast 8
+    ast.F1.[3] <- nodeIndex (-3)
+    let changed = phgElidesCheck ast 8
+    ast.F1.[3] <- nodeIndex (-5)
+    args.[0] <- 2
+    let permuted = phgElidesCheck ast 8
+    args.[0] <- 1
+    tok.Binder.[2] <- 22
+    let rebound = phgElidesCheck ast 8
+    tok.Binder.[2] <- 13
+    let saved = cts.Operands.FirstConsumer.[4]
+    cts.Operands.FirstConsumer.[4] <- 0
+    let lost = phgElidesCheck ast 8
+    cts.Operands.FirstConsumer.[4] <- saved
+    let restored = phgElidesCheck ast 8
+    ast.F1.[3] <- nodeIndex (-3)
+    let contrary = phgPublishContract ast origin hdr cts 1 9 8 10 (int ContractKind.Check) (int ContractDischarge.Proved) 0 (-1)
+    ast.F1.[3] <- nodeIndex (-5)
+    let edge = cts.Operands.FirstOperand.[5]
+    cts.Operands.FirstOperand.[5] <- 0
+    let absent = phgPublishContract ast origin hdr cts 1 9 8 10 (int ContractKind.Check) (int ContractDischarge.Proved) 0 (-1)
+    cts.Operands.FirstOperand.[5] <- edge
+    live && restored && saved > 0 && not (changed || permuted || rebound || lost) &&
+    contrary < 0 && absent < 0 && not (phgElidesCheck ast 8)
+
+/// Check every point of each small box against the graph rule. The
+/// reference computes the quotient's magnitude before restoring its sign.
+/// @spec-test: rule.arithmetic.integer-exact@0044, rule.division.integer-value@0044
+let checkBounds () : bool =
+    let ops = mutable [int TokenKind.Plus; int TokenKind.Minus; int TokenKind.Star; int TokenKind.Slash]
+    let mutable ok = true
+    let mutable op = 0
+    while op < 4 do
+        decreases (4 - op)
+        let mutable a = -4
+        while a <= 4 do
+            decreases (5 - a)
+            let mutable b = a
+            while b <= 4 do
+                decreases (5 - b)
+                let mutable c = -4
+                while c <= 4 do
+                    decreases (5 - c)
+                    let mutable d = c
+                    while d <= 4 do
+                        decreases (5 - d)
+                        let left = { Least = a; Greatest = b; Basis = 2 }
+                        let right = { Least = c; Greatest = d; Basis = 3 }
+                        let range = phgApplyBounds ops.[op] left right
+                        if op = 3 && (c <= 0 || c <> d) then
+                            ok <- ok && range.Basis = 0
+                        else
+                            let mutable lo = 100
+                            let mutable hi = -100
+                            let mutable x = a
+                            while x <= 4 && x <= b do
+                                decreases (5 - x)
+                                let mutable y = c
+                                while y <= 4 && y <= d do
+                                    decreases (5 - y)
+                                    let value =
+                                        if op = 0 then x + y
+                                        elif op = 1 then x - y
+                                        elif op = 2 then x * y
+                                        elif y <= 0 then 100
+                                        elif x < 0 then 0 - ((0 - x) / y)
+                                        else x / y
+                                    lo <- min lo value
+                                    hi <- max hi value
+                                    y <- y + 1
+                                x <- x + 1
+                            ok <- ok && range.Basis = 3 && range.Least = lo && range.Greatest = hi
+                        d <- d + 1
+                    c <- c + 1
+                b <- b + 1
+            a <- a + 1
+        op <- op + 1
+    let big = phgPoint 9223372036854775807
+    let unbounded = phgPoint PHG_NO_COMPONENT
+    let two = phgPoint 2
+    ok && (phgApplyBounds (int TokenKind.Plus) big two).Basis = 0 &&
+    (phgApplyBounds (int TokenKind.Star) big two).Basis = 0 &&
+    (phgApplyBounds (int TokenKind.Slash) unbounded two).Basis = 0
+
+/// @spec-test: rule.saturation.dependencies@0239, rule.array.zero-create.zero-inhabited@0216, rule.check.elided-gives-then-branch@0034
+let checkAllocation (origin: PhgInference) : bool =
+    let ast = astSoaCreate 12
+    let cts = phgCtsSoaCreate 1
+    let hdr : int array = Array.zeroCreate 64
+    let obs = phgObsSoaCreate 1
+    let sym = symStoreCreate 1
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 13
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 13
+    let args = mutable [1; 1; 8]
+    let old = cts.Operands
+    phgStartOperands cts old 0 args
+    let tok = tokenSoaCreate 6
+    cts.ProofTokens <- tok
+    ast.Kind.[1] <- NodeKind.Int
+    ast.Ty.[1] <- nodeIndex (int PrimType.Int)
+    ast.F1.[1] <- nodeIndex (-4)
+    ast.Kind.[2] <- NodeKind.Call
+    ast.F1.[2] <- nodeIndex (-1)
+    ast.F2.[2] <- nodeIndex 0
+    ast.F3.[2] <- nodeIndex 1
+    ast.F4.[2] <- nodeIndex (int CallKind.ArrZero)
+    ast.Ty.[2] <- nodeIndex (int PrimType.IntArr)
+    ast.ValueArgs.[2] <- 2
+    phgLinkOperand cts.Operands 2 1 0
+    phgLinkOperand cts.Operands 2 1 1
+    let mutable i = 3
+    while i < 6 do
+        decreases (6 - i)
+        ast.Kind.[i] <- NodeKind.Let
+        ast.F1.[i] <- nodeIndex (i - 2)
+        ast.F4.[i] <- nodeIndex (i - 1)
+        ast.F5.[i] <- int PrimType.IntArr
+        tok.Start.[i - 2] <- sourceOffset (10 * i)
+        tok.Binder.[i - 1] <- 10 * i + 1
+        ast.Kind.[i + 1] <- NodeKind.Var
+        ast.F1.[i + 1] <- nodeIndex (i - 1)
+        ast.F4.[i + 1] <- nodeIndex (int VarKind.Local)
+        ast.Definition.[i + 1] <- nodeIndex (i + 1)
+        ast.Ty.[i + 1] <- nodeIndex (int PrimType.IntArr)
+        phgLinkOperand cts.Operands i (i - 1) (-1)
+        i <- i + 2
+    ast.Kind.[7] <- NodeKind.ArrLength
+    ast.F1.[7] <- nodeIndex 6
+    ast.Ty.[7] <- nodeIndex (int PrimType.Int)
+    ast.Kind.[8] <- NodeKind.Int
+    ast.F1.[8] <- nodeIndex (-3)
+    ast.Ty.[8] <- nodeIndex (int PrimType.Int)
+    ast.Kind.[9] <- NodeKind.Binop
+    ast.F1.[9] <- nodeIndex (int TokenKind.Gt)
+    ast.F2.[9] <- nodeIndex 7
+    ast.F3.[9] <- nodeIndex 8
+    ast.Ty.[9] <- nodeIndex (int PrimType.Bool)
+    ast.Kind.[10] <- NodeKind.Check
+    ast.Owner.[10] <- -1
+    ast.F2.[10] <- nodeIndex 9
+    ast.F4.[10] <- nodeIndex 11
+    phgLinkOperand cts.Operands 7 6 (-1)
+    phgLinkOperand cts.Operands 9 7 (-1)
+    phgLinkOperand cts.Operands 9 8 (-1)
+    let row = phgPublishContract ast origin hdr cts 1 11 10 12 (int ContractKind.Check) (int ContractDischarge.Proved) 0 (-1)
+    let _ = phgAddObligation hdr obs 11 (int ObligationKind.ContractCheck) (int ObligationStatus.Static) 0 0 0
+    phgProjectCheck ast sym hdr obs cts row
+    let live = phgElidesCheck ast 10
+    ast.F2.[3] <- nodeIndex 1
+    let rebound = phgElidesCheck ast 10
+    ast.F2.[3] <- nodeIndex 0
+    args.[1] <- 8
+    let permuted = phgElidesCheck ast 10
+    args.[1] <- 1
+    let prior = cts.Operands.FirstConsumer.[2]
+    cts.Operands.FirstConsumer.[2] <- 0
+    let detached = phgElidesCheck ast 10
+    cts.Operands.FirstConsumer.[2] <- prior
+    let restored = phgElidesCheck ast 10
+    ast.F1.[1] <- nodeIndex (-2)
+    let changed = phgElidesCheck ast 10
+    let contrary = phgPublishContract ast origin hdr cts 1 11 10 12 (int ContractKind.Check) (int ContractDischarge.Proved) 0 (-1)
+    live && prior > 0 && restored && not (rebound || permuted || detached || changed) && contrary < 0
+
+/// @spec-test: rule.invariant.type.obligation-construct@0159, rule.array.zero-create.zero-inhabited@0216, rule.saturation.dependencies@0239
+let checkZeroSubject (origin: PhgInference) (allocation: int) : bool =
+    let ast = astSoaCreate 12
+    let cts = phgCtsSoaCreate 2
+    let hdr : int array = Array.zeroCreate 64
+    let args = mutable [2]
+    let old = cts.Operands
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 13
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 13
+    phgStartOperands cts old 0 args
+    let sym = symStoreCreate 1
+    cts.ProofFns <- sym.Raw
+    let inner = int TypeRange.RecBase
+    let outer = inner + 1
+    let arraySlot = symSlot SymRegion.ArrBase
+    let viewSlot = symSlot SymRegion.ViewBase
+    sym.Raw.[arraySlot] <- outer
+    sym.Raw.[viewSlot] <- outer
+    sym.Raw.[symSlot SymRegion.RecInvBase] <- 7
+    sym.Core.Rec.FldCnt.[1] <- 1
+    sym.Core.Rec.FldStart.[1] <- 0
+    sym.Core.RecFld.Ty.[0] <- inner
+    ast.Kind.[1] <- NodeKind.Bool
+    ast.Ty.[1] <- nodeIndex (int PrimType.Bool)
+    ast.F1.[1] <- nodeIndex 1
+    ast.Kind.[2] <- NodeKind.Int
+    ast.Ty.[2] <- nodeIndex (int PrimType.Int)
+    ast.F1.[2] <- nodeIndex (-2)
+    ast.Kind.[5] <- NodeKind.Call
+    ast.F1.[5] <- nodeIndex (-1)
+    ast.F2.[5] <- nodeIndex 0
+    ast.F3.[5] <- nodeIndex 1
+    ast.F4.[5] <- nodeIndex allocation
+    ast.Ty.[5] <- nodeIndex (if allocation = int CallKind.ArrZero then int TypeRange.ArrBase elif allocation = int CallKind.ArenaAlloc then int TypeRange.ViewBase else outer)
+    phgLinkOperand cts.Operands 5 2 0
+    ast.Kind.[6] <- NodeKind.Invariant
+    ast.F2.[6] <- nodeIndex 1
+    ast.F3.[6] <- nodeIndex 7
+    ast.Kind.[7] <- NodeKind.PatVar
+    ast.Ty.[7] <- nodeIndex inner
+    ast.F1.[7] <- nodeIndex 0
+    ast.Control.[1] <- 6
+    ast.Owner.[6] <- -2
+    phgLinkOperand cts.Operands 6 1 (-1)
+    phgLinkOperand cts.Operands 6 7 (-1)
+    let row = phgPublishContract ast origin hdr cts 1 6 2 (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
+    let current = phgCurrentJudgment ast hdr cts row
+    sym.Core.RecFld.Ty.[0] <- outer
+    let circular = phgCurrentJudgment ast hdr cts row
+    sym.Core.RecFld.Ty.[0] <- inner
+    sym.Raw.[symSlot SymRegion.RecInvBase] <- 0
+    let removed = phgCurrentJudgment ast hdr cts row
+    sym.Raw.[symSlot SymRegion.RecInvBase] <- 7
+    sym.Raw.[arraySlot] <- inner + 2
+    sym.Raw.[viewSlot] <- inner + 2
+    let detached = phgCurrentJudgment ast hdr cts row
+    sym.Core.RecFld.Ty.[0] <- int PrimType.Int
+    let absent = phgPublishContract ast origin hdr cts 1 6 2 (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
+    current && not circular && not removed && detached = (allocation = int CallKind.NativeZeroed) && absent < 0
+
+/// @spec-test: rule.invariant.type.obligation-construct@0159, rule.saturation.dependencies@0239, rule.record-expression.complete@0051
+let checkConstruction (origin: PhgInference) (copy: bool) : bool =
+    let ast = astSoaCreate 12
+    let cts = phgCtsSoaCreate 2
+    let hdr : int array = Array.zeroCreate 64
+    let args = mutable [4; 2; 5; 3]
+    let old = cts.Operands
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 13
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 13
+    phgStartOperands cts old 0 args
+    ast.Kind.[1] <- NodeKind.Bool
+    ast.Ty.[1] <- nodeIndex (int PrimType.Bool)
+    ast.F1.[1] <- nodeIndex 1
+    ast.Kind.[2] <- NodeKind.Int
+    ast.Ty.[2] <- nodeIndex (int PrimType.Int)
+    ast.F1.[2] <- nodeIndex (-2)
+    ast.Kind.[3] <- NodeKind.Int
+    ast.Ty.[3] <- nodeIndex (int PrimType.Int)
+    ast.F1.[3] <- nodeIndex (-3)
+    ast.Kind.[4] <- NodeKind.Var
+    ast.Ty.[4] <- nodeIndex (int TypeRange.RecBase)
+    ast.Kind.[5] <- NodeKind.Record
+    ast.F1.[5] <- nodeIndex (if copy then 4 else -1)
+    ast.F2.[5] <- nodeIndex 0
+    ast.F3.[5] <- nodeIndex 2
+    ast.Ty.[5] <- nodeIndex (int TypeRange.RecBase)
+    if copy then phgLinkOperand cts.Operands 5 4 (-1)
+    phgLinkOperand cts.Operands 5 2 1
+    phgLinkOperand cts.Operands 5 3 3
+    let sym = symStoreCreate 1
+    cts.ProofFns <- sym.Raw
+    sym.Raw.[symSlot SymRegion.RecInvBase] <- 7
+    ast.Kind.[6] <- NodeKind.Invariant
+    ast.F2.[6] <- nodeIndex 1
+    ast.F3.[6] <- nodeIndex 7
+    ast.Kind.[7] <- NodeKind.PatVar
+    ast.F1.[7] <- nodeIndex 0
+    ast.Control.[1] <- 6
+    ast.Owner.[6] <- -2
+    phgLinkOperand cts.Operands 6 1 (-1)
+    phgLinkOperand cts.Operands 6 7 (-1)
+    let row = phgPublishContract ast origin hdr cts 1 6 2 (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
+    let current = phgCurrentJudgment ast hdr cts row
+    ast.F1.[2] <- nodeIndex (-4)
+    let stale = phgCurrentJudgment ast hdr cts row
+    ast.F1.[2] <- nodeIndex (-2)
+    args.[0] <- 5
+    args.[2] <- 4
+    let renamed = phgCurrentJudgment ast hdr cts row
+    args.[0] <- 4
+    args.[2] <- 5
+    args.[1] <- 3
+    let substituted = phgCurrentJudgment ast hdr cts row
+    args.[1] <- 2
+    ast.Ty.[4] <- nodeIndex (int TypeRange.RecBase + 1)
+    let baseChanged = phgCurrentJudgment ast hdr cts row
+    ast.Ty.[4] <- nodeIndex (int TypeRange.RecBase)
+    sym.Raw.[symSlot SymRegion.RecInvBase] <- 0
+    let removed = phgCurrentJudgment ast hdr cts row
+    sym.Raw.[symSlot SymRegion.RecInvBase] <- 7
+    ast.F1.[7] <- nodeIndex 8
+    let rebound = phgCurrentJudgment ast hdr cts row
+    ast.F1.[7] <- nodeIndex 0
+    let head = cts.Operands.FirstOperand.[5]
+    cts.Operands.FirstOperand.[5] <- 0
+    let detached = phgCurrentJudgment ast hdr cts row
+    let missing = phgPublishContract ast origin hdr cts 1 6 2 (-1) (int ContractKind.TypeInvariant) (int ContractDischarge.Proved) 0 (-1)
+    cts.Operands.FirstOperand.[5] <- head
+    row = 0 && current && not (removed || rebound || stale || renamed || substituted || detached) && baseChanged <> copy &&
+    missing < 0 && phgCurrentJudgment ast hdr cts row
+
+/// @spec-test: rule.ensure.obligation@0038, rule.saturation.dependencies@0239, rule.saturation.revision@0239
+let checkReturnPath (origin: PhgInference) : bool =
+    let ast = astSoaCreate 10
+    let cts = phgCtsSoaCreate 2
+    let hdr : int array = Array.zeroCreate 64
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 11
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 11
+    ast.Kind.[1] <- NodeKind.Bool
+    ast.F1.[1] <- nodeIndex 1
+    ast.Ty.[1] <- nodeIndex (int PrimType.Bool)
+    ast.Kind.[2] <- NodeKind.Ensure
+    ast.F2.[2] <- nodeIndex 1
+    ast.Kind.[3] <- NodeKind.Bool
+    ast.F1.[3] <- nodeIndex 1
+    ast.Ty.[3] <- nodeIndex (int PrimType.Bool)
+    ast.Kind.[4] <- NodeKind.Int
+    ast.F1.[4] <- nodeIndex (-2)
+    ast.Ty.[4] <- nodeIndex (int PrimType.Int)
+    ast.Kind.[5] <- NodeKind.Int
+    ast.F1.[5] <- nodeIndex (-3)
+    ast.Ty.[5] <- nodeIndex (int PrimType.Int)
+    ast.Kind.[6] <- NodeKind.If
+    ast.F1.[6] <- nodeIndex 3
+    ast.F2.[6] <- nodeIndex 4
+    ast.F3.[6] <- nodeIndex 5
+    ast.Control.[4] <- 6
+    ast.Control.[5] <- 6
+    ast.Control.[6] <- 0
+    ast.Control.[2] <- 0
+    let row = phgPublishContract ast origin hdr cts 1 3 2 (-1) (int ContractKind.Ensure) (int ContractDischarge.Proved) 0 5
+    let live = row = 0 && phgJudgmentsCurrent ast hdr cts
+    ast.F1.[5] <- nodeIndex (-4)
+    let independent = phgJudgmentsCurrent ast hdr cts
+    ast.F1.[4] <- nodeIndex (-5)
+    let resultChanged = phgJudgmentsCurrent ast hdr cts
+    ast.F1.[4] <- nodeIndex (-2)
+    ast.F1.[3] <- nodeIndex 0
+    let guardChanged = phgJudgmentsCurrent ast hdr cts
+    ast.F1.[3] <- nodeIndex 1
+    ast.F2.[6] <- nodeIndex 5
+    ast.F3.[6] <- nodeIndex 4
+    let armChanged = phgJudgmentsCurrent ast hdr cts
+    ast.F2.[6] <- nodeIndex 4
+    ast.F3.[6] <- nodeIndex 5
+    let restored = phgJudgmentsCurrent ast hdr cts
+    let missing = phgPublishContract ast origin hdr cts 1 3 2 (-1) (int ContractKind.Ensure) (int ContractDischarge.Proved) 0 (-1)
+    live && independent && restored && not (resultChanged || guardChanged || armChanged) && missing < 0
+
+/// @spec-test: rule.ensure.obligation@0038, rule.scope.innermost@0046, rule.saturation.evidence@0239
+let checkResultBinding (origin: PhgInference) : bool =
+    let ast = astSoaCreate 10
+    let tok = tokenSoaCreate 3
+    let cts = phgCtsSoaCreate 2
+    let hdr : int array = Array.zeroCreate 64
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 11
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 11
+    cts.ProofTokens <- tok
+    tok.Start.[0] <- sourceOffset 7
+    tok.Binder.[0] <- 8
+    tok.Binder.[1] <- 8
+    ast.Kind.[1] <- NodeKind.Var
+    ast.F1.[1] <- nodeIndex 1
+    ast.F4.[1] <- nodeIndex (int VarKind.Local)
+    ast.Ty.[1] <- nodeIndex (int PrimType.Int)
+    ast.Kind.[2] <- NodeKind.Int
+    ast.F1.[2] <- nodeIndex (-3)
+    ast.Ty.[2] <- nodeIndex (int PrimType.Int)
+    ast.Kind.[3] <- NodeKind.Binop
+    ast.F1.[3] <- nodeIndex (int TokenKind.Eq)
+    ast.F2.[3] <- nodeIndex 1
+    ast.F3.[3] <- nodeIndex 2
+    ast.Ty.[3] <- nodeIndex (int PrimType.Bool)
+    phgLinkOperand cts.Operands 3 1 (-1)
+    phgLinkOperand cts.Operands 3 2 (-1)
+    ast.Kind.[4] <- NodeKind.Ensure
+    ast.F2.[4] <- nodeIndex 3
+    ast.F3.[4] <- nodeIndex 0
+    ast.Kind.[5] <- NodeKind.Int
+    ast.F1.[5] <- nodeIndex (-3)
+    ast.Ty.[5] <- nodeIndex (int PrimType.Int)
+    let ok = phgPublishContract ast origin hdr cts 1 5 4 (-1) (int ContractKind.Ensure) (int ContractDischarge.Proved) 0 6
+    let replay = phgReturnUnrefuted ast hdr cts 1 4 (-1) && not (phgReturnUnrefuted ast hdr cts 2 4 (-1)) && ok = 0 && cts.Support.Length > PHG_FORMULA && cts.Support.[PHG_FORMULA] = 1 && phgJudgmentsCurrent ast hdr cts
+    tok.Binder.[0] <- 9
+    let renamed = phgJudgmentsCurrent ast hdr cts || phgReturnUnrefuted ast hdr cts 1 4 (-1)
+    tok.Binder.[0] <- 8
+    tok.Binder.[1] <- 9
+    let other = phgJudgmentsCurrent ast hdr cts
+    tok.Binder.[1] <- 8
+    let restored = phgJudgmentsCurrent ast hdr cts
+    ast.Kind.[6] <- NodeKind.Int
+    ast.Ty.[6] <- nodeIndex (int PrimType.Int)
+    ast.F1.[6] <- nodeIndex (-4)
+    let failed = phgPublishContract ast origin hdr cts 1 5 4 (-1) (int ContractKind.Ensure) (int ContractDischarge.Refuted) 0 7
+    let later = phgPublishContract ast origin hdr cts 1 5 4 (-1) (int ContractKind.Ensure) (int ContractDischarge.Proved) 0 6
+    let blocked = not (phgReturnUnrefuted ast hdr cts 1 4 (-1))
+    ast.Owner.[5] <- 2
+    let foreign = phgPublishContract ast origin hdr cts 1 5 4 (-1) (int ContractKind.Ensure) (int ContractDischarge.Proved) 0 6
+    ast.Owner.[5] <- ast.Owner.[4]
+    let contrary = phgPublishContract ast origin hdr cts 1 5 4 (-1) (int ContractKind.Ensure) (int ContractDischarge.Proved) 0 7
+    replay && restored && not (renamed || other) && foreign < 0 && contrary < 0 && failed = 1 && later = 2 && blocked
+
+/// @spec-test: rule.decreases.loop.not-negative@0041, rule.decreases.loop.smaller@0041, rule.saturation.revision@0239, rule.invariant.while.obligation-entry@0041, rule.invariant.while.obligation-step@0041
+let checkLoopRank (origin: PhgInference) (inductive: bool) : bool =
+    let ast = astSoaCreate 17
+    let cts = phgCtsSoaCreate 2
+    let hdr : int array = Array.zeroCreate 64
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 18
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 18
+    let args = mutable [15; 12; 2; 14]
+    let old = cts.Operands
+    phgStartOperands cts old 0 args
+    let tok = tokenSoaCreate 7
+    cts.ProofTokens <- tok
+    // let mutable i = 0
+    // while i < 4 do ... i <- i + 1
+    // Check the same loop with decreases (4 - i) and invariant (i <= 4).
+    ast.Kind.[1] <- NodeKind.Int
+    ast.Ty.[1] <- nodeIndex (int PrimType.Int)
+    ast.F1.[1] <- nodeIndex (-1)
+    ast.Kind.[2] <- NodeKind.Let
+    tok.Start.[1] <- sourceOffset 10
+    ast.F1.[2] <- nodeIndex 1
+    ast.F2.[2] <- nodeIndex 1
+    ast.F4.[2] <- nodeIndex 1
+    ast.F5.[2] <- int PrimType.Int
+    phgLinkOperand cts.Operands 2 1 (-1)
+    let mutable k = 3
+    while k < 12 do
+        decreases (12 - k)
+        let read = k
+        let lit = k + 1
+        let parent = k + 2
+        let token = k / 3 + 1
+        ast.Kind.[read] <- NodeKind.Var
+        ast.Ty.[read] <- nodeIndex (int PrimType.Int)
+        ast.F1.[read] <- nodeIndex token
+        tok.Binder.[token] <- 11
+        ast.F4.[read] <- nodeIndex (int VarKind.Local)
+        ast.Definition.[read] <- nodeIndex 3
+        ast.StorageEffects.[read] <- STORAGE_CELL
+        ast.Control.[read] <- parent
+        ast.NextUse.[read] <- if k = 9 then -1 else k + 3
+        ast.Kind.[lit] <- NodeKind.Int
+        ast.Ty.[lit] <- nodeIndex (int PrimType.Int)
+        ast.F1.[lit] <- nodeIndex (if k = 9 then -2 else -5)
+        ast.Control.[lit] <- parent
+        ast.Kind.[parent] <- NodeKind.Binop
+        ast.Ty.[parent] <- nodeIndex (if k = 3 || (k = 6 && inductive) then int PrimType.Bool else int PrimType.Int)
+        ast.F1.[parent] <- nodeIndex (if k = 3 then int TokenKind.Lt elif k = 6 && inductive then int TokenKind.Le elif k = 6 then int TokenKind.Minus else int TokenKind.Plus)
+        ast.F2.[parent] <- nodeIndex (if k = 6 && not inductive then lit else read)
+        ast.F3.[parent] <- nodeIndex (if k = 6 && not inductive then read else lit)
+        ast.StorageEffects.[parent] <- STORAGE_CELL
+        phgLinkOperand cts.Operands parent ast.F2.[parent].Idx (-1)
+        phgLinkOperand cts.Operands parent ast.F3.[parent].Idx (-1)
+        k <- k + 3
+    ast.Kind.[15] <- if inductive then NodeKind.Invariant else NodeKind.Decreases
+    ast.F2.[15] <- nodeIndex 8
+    ast.Control.[8] <- 15
+    ast.Control.[15] <- 13
+    ast.LoopOwner.[15] <- 14
+    ast.Kind.[12] <- NodeKind.AssignVar
+    ast.F1.[12] <- nodeIndex 5
+    tok.Binder.[5] <- 11
+    ast.F2.[12] <- nodeIndex 11
+    ast.Control.[11] <- 12
+    ast.Control.[12] <- 13
+    ast.LoopOwner.[12] <- 14
+    ast.Definition.[12] <- nodeIndex 3
+    ast.FirstUse.[2] <- 3
+    ast.FirstWrite.[2] <- 12
+    ast.NextWrite.[12] <- -1
+    ast.WriteCount.[13] <- 1
+    ast.WriteCount.[14] <- 1
+    ast.WriteSites.[0] <- 12
+    phgLinkOperand cts.Operands 15 8 (-1)
+    phgLinkOperand cts.Operands 12 11 (-1)
+    ast.Kind.[13] <- NodeKind.Block
+    ast.F2.[13] <- nodeIndex 2
+    ast.Control.[13] <- 14
+    ast.Kind.[14] <- NodeKind.While
+    ast.F1.[14] <- nodeIndex 5
+    ast.F2.[14] <- nodeIndex 13
+    ast.Control.[5] <- 14
+    ast.Control.[1] <- 2
+    ast.Control.[2] <- 16
+    ast.Control.[14] <- 16
+    ast.Kind.[16] <- NodeKind.Block
+    ast.F1.[16] <- nodeIndex 2
+    ast.F2.[16] <- nodeIndex 2
+    let kind = if inductive then int ContractKind.Invariant else int ContractKind.Decreases
+    let row = phgPublishContract ast origin hdr cts 1 16 9 (-1) kind (int ContractDischarge.Proved) 0 (-1)
+    let live = row = 0 && PHG_FORMULA >= 0 && PHG_FORMULA < cts.Support.Length && cts.Support.[PHG_FORMULA] = 3 && phgJudgmentsCurrent ast hdr cts
+    ast.F1.[10] <- nodeIndex (-1)
+    let stutter = phgJudgmentsCurrent ast hdr cts
+    ast.F1.[10] <- nodeIndex (-2)
+    ast.F1.[4] <- nodeIndex (-6)
+    let beyond = phgJudgmentsCurrent ast hdr cts
+    ast.F1.[4] <- nodeIndex (-5)
+    ast.NextUse.[3] <- 9
+    let lost = phgJudgmentsCurrent ast hdr cts
+    ast.NextUse.[3] <- 6
+    ast.Escapes.[2] <- true
+    let escaped = phgJudgmentsCurrent ast hdr cts
+    ast.Escapes.[2] <- false
+    ast.NextWrite.[12] <- 15
+    let extra = phgJudgmentsCurrent ast hdr cts
+    ast.NextWrite.[12] <- -1
+    tok.Binder.[5] <- 12
+    let renamed = phgJudgmentsCurrent ast hdr cts
+    tok.Binder.[5] <- 11
+    args.[1] <- 15
+    let moved = phgJudgmentsCurrent ast hdr cts
+    args.[1] <- 12
+    ast.F1.[1] <- nodeIndex (-6)
+    let initial = phgJudgmentsCurrent ast hdr cts
+    let baseFailed = not inductive || (row = 0 && phgLoopEvidence ast cts row = 0)
+    ast.F1.[1] <- nodeIndex (-1)
+    let prior = cts.Operands.FirstConsumer.[12]
+    cts.Operands.FirstConsumer.[12] <- 0
+    let detached = phgJudgmentsCurrent ast hdr cts
+    cts.Operands.FirstConsumer.[12] <- prior
+    let restored = phgJudgmentsCurrent ast hdr cts
+    let contrary = phgPublishContract ast origin hdr cts 1 16 9 (-1) kind (int ContractDischarge.Refuted) 0 (-1)
+    live && not initial && baseFailed && prior > 0 && restored && contrary < 0 &&
+    not (stutter || beyond || lost || escaped || extra || renamed || moved || detached)
+
+/// @spec-test: rule.check.backstopped@0034, rule.enforcement.hybrid.backstopped.unknown.guard-retained@0013, rule.saturation.dependencies@0239
+let checkMissingEvidence (origin: PhgInference) (cycle: bool) : bool =
+    let ast = astSoaCreate 8
+    let cts = phgCtsSoaCreate 1
+    let obs = phgObsSoaCreate 8
+    let hdr : int array = Array.zeroCreate 32
+    let sym = symStoreCreate 1
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 9
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 9
+    ast.Owner.[1] <- -1
+    ast.Kind.[1] <- NodeKind.Check
+    ast.F2.[1] <- nodeIndex 2
+    ast.F4.[1] <- nodeIndex 3
+    ast.Ty.[2] <- nodeIndex (int PrimType.Bool)
+    ast.Control.[1] <- 0
+    if cycle then
+        ast.Kind.[2] <- NodeKind.Unary
+        ast.F1.[2] <- nodeIndex (int TokenKind.Not)
+        ast.F2.[2] <- nodeIndex 2
+        phgLinkOperand cts.Operands 2 2 (-1)
+    else
+        ast.Kind.[2] <- NodeKind.Var
+        ast.F4.[2] <- nodeIndex (int VarKind.Local)
+        ast.Kind.[4] <- NodeKind.Param
+        ast.Ty.[4] <- nodeIndex (int PrimType.Bool)
+        ast.Definition.[2] <- nodeIndex 5
+    if origin = PhgInference.Contract then
+        let row = phgCommitCheck ast sym hdr obs cts 1 1 ContractDischarge.Proved
+        let kept = row = 0 && phgCurrentJudgment ast hdr cts row &&
+                   phgContractDischarge cts row = int ContractDischarge.Dynamic &&
+                   obs.Status.[0] = ObligationStatus.Pending && not (phgElidesCheck ast 1)
+        if not kept || cts.Support.Length < 16 || cts.Rows.Packed.Length < 1 then false
+        else
+            // Mutate the tag and its saved copy together. A proof still has to exist.
+            cts.Rows.Packed.[0] <- phgCtPacked (int ContractKind.Check) (int ContractDischarge.Proved) 0
+            cts.Support.[15] <- phgCtPackI32 cts.Rows.Packed.[0]
+            not (phgCurrentJudgment ast hdr cts 0)
+    else
+        let row = phgPublishContract ast origin hdr cts 1 2 3 4 (int ContractKind.Check) (int ContractDischarge.Proved) 0 (-1)
+        row < 0 && not (phgElidesCheck ast 1)
+
+/// @spec-test: rule.require.predicate-is-function@0039, rule.saturation.dependencies@0239, rule.saturation.revision@0239
+let checkErasedBody (origin: PhgInference) : bool =
+    let ast = astSoaCreate 12
+    let cts = phgCtsSoaCreate 1
+    let hdr : int array = Array.zeroCreate 64
+    let sym = symStoreCreate 1
+    let args = mutable [5; 6; 7; 8]
+    let old = cts.Operands
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 13
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 13
+    phgStartOperands cts old 0 args
+    cts.ProofFns <- sym.Raw
+    sym.Core.Fn.DeclNode.[0] <- 1
+    sym.Core.Fn.Flags.[0] <- int FnFlag.Erased
+    sym.Core.Fn.ParamCnt.[0] <- 2
+    sym.Core.Fn.ParamStart.[0] <- 0
+    ast.Kind.[1] <- NodeKind.DeclRequireLet
+    ast.F2.[1] <- nodeIndex 0
+    ast.F3.[1] <- nodeIndex 2
+    ast.F5.[1] <- 2
+    ast.Kind.[2] <- NodeKind.Int
+    ast.Ty.[2] <- nodeIndex (int PrimType.Int)
+    ast.F1.[2] <- nodeIndex (-4)
+    ast.Control.[2] <- 1
+    ast.Owner.[2] <- 0
+    ast.Kind.[4] <- NodeKind.Call
+    ast.F1.[4] <- nodeIndex (-1)
+    ast.F2.[4] <- nodeIndex 2
+    ast.F3.[4] <- nodeIndex 2
+    ast.F4.[4] <- nodeIndex (int CallKind.User)
+    ast.Target.[4] <- 0
+    ast.F5.[4] <- 0
+    ast.Ty.[4] <- nodeIndex (int PrimType.Int)
+    phgLinkOperand cts.Operands 1 2 (-1)
+    let mutable i = 5
+    while i < 9 do
+        ast.Ty.[i] <- nodeIndex (int PrimType.Int)
+        if i < 7 then
+            ast.Kind.[i] <- NodeKind.Param
+            ast.Owner.[i] <- 0
+            ast.Control.[i] <- 1
+            phgLinkOperand cts.Operands 1 i (-1)
+        else
+            ast.Kind.[i] <- NodeKind.Int
+            ast.F1.[i] <- nodeIndex (0 - i)
+            phgLinkOperand cts.Operands 4 i (i - 5)
+        i <- i + 1
+    let row = phgPublishContract ast origin hdr cts 12 5 5 (-1) (int ContractKind.TheoremApp) (int ContractDischarge.Kernel) 0 (-1)
+    if row <> 0 || not (phgCurrentJudgment ast hdr cts row) then false
+    else
+        ast.F1.[2] <- nodeIndex (-5)
+        let changed = phgCurrentJudgment ast hdr cts row
+        ast.F1.[2] <- nodeIndex (-4)
+        args.[0] <- 6
+        args.[1] <- 5
+        let reversed = phgCurrentJudgment ast hdr cts row
+        args.[0] <- 5
+        args.[1] <- 6
+        let start = cts.Operands.FirstOperand.[1]
+        cts.Operands.FirstOperand.[1] <- 0
+        let missing = phgCurrentJudgment ast hdr cts row
+        cts.Operands.FirstOperand.[1] <- start
+        ast.Ty.[5] <- nodeIndex (int PrimType.Bool)
+        let retyped = phgCurrentJudgment ast hdr cts row
+        ast.Ty.[5] <- nodeIndex (int PrimType.Int)
+        let body = cts.Operands.FirstConsumer.[2]
+        cts.Operands.FirstConsumer.[2] <- 0
+        let detached = phgCurrentJudgment ast hdr cts row
+        cts.Operands.FirstConsumer.[2] <- body
+        not (changed || reversed || missing || retyped || detached) && phgCurrentJudgment ast hdr cts row
+
+/// An entry premise also needs the three ordered inputs of an integer
+/// conditional. Test malformed publication and edits to a live premise.
+/// @spec-test: rule.premise.only-what-holds@0033, rule.saturation.dependencies@0239, rule.saturation.revision@0239
+let checkJoinInputs (origin: PhgInference) (swap: bool) : bool =
+    let ast = astSoaCreate 10
+    let cts = phgCtsSoaCreate 1
+    let hdr : int array = Array.zeroCreate 32
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 11
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 11
+    ast.Kind.[0] <- NodeKind.DeclFn
+    ast.Kind.[1] <- NodeKind.Bool
+    ast.Ty.[1] <- nodeIndex (int PrimType.Bool)
+    ast.F1.[1] <- nodeIndex 1
+    ast.Control.[1] <- 4
+    ast.Kind.[2] <- NodeKind.Int
+    ast.Ty.[2] <- nodeIndex (int PrimType.Int)
+    ast.F1.[2] <- nodeIndex (-3)
+    ast.Control.[2] <- 4
+    ast.Kind.[3] <- NodeKind.Int
+    ast.Ty.[3] <- nodeIndex (int PrimType.Int)
+    ast.F1.[3] <- nodeIndex (-9)
+    ast.Control.[3] <- 4
+    ast.Kind.[4] <- NodeKind.If
+    ast.Ty.[4] <- nodeIndex (int PrimType.Int)
+    ast.F1.[4] <- nodeIndex 1
+    ast.F2.[4] <- nodeIndex 2
+    ast.F3.[4] <- nodeIndex 3
+    ast.Control.[4] <- 6
+    ast.Kind.[5] <- NodeKind.Int
+    ast.Ty.[5] <- nodeIndex (int PrimType.Int)
+    ast.F1.[5] <- nodeIndex (-1)
+    ast.Control.[5] <- 6
+    ast.Kind.[6] <- NodeKind.Binop
+    ast.Ty.[6] <- nodeIndex (int PrimType.Bool)
+    ast.F1.[6] <- nodeIndex (int TokenKind.Ge)
+    ast.F2.[6] <- nodeIndex 4
+    ast.F3.[6] <- nodeIndex 5
+    ast.Control.[6] <- 7
+    ast.Kind.[7] <- NodeKind.Require
+    ast.F2.[7] <- nodeIndex 6
+    ast.Control.[7] <- 0
+    phgLinkOperand cts.Operands 4 1 (-1)
+    phgLinkOperand cts.Operands 4 (if swap then 3 else 2) (-1)
+    phgLinkOperand cts.Operands 4 (if swap then 2 else 3) (-1)
+    phgLinkOperand cts.Operands 6 4 (-1)
+    phgLinkOperand cts.Operands 6 5 (-1)
+    phgLinkOperand cts.Operands 7 6 (-1)
+    let row = phgPublishContract ast origin hdr cts 1 8 7 (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 (-1)
+    if swap then row < 0
+    elif row < 0 || not (phgCurrentJudgment ast hdr cts row) then false
+    else
+        let range = phgValueBounds ast cts row 4 (-1)
+        ast.Control.[3] <- 6
+        let moved = phgCurrentJudgment ast hdr cts row
+        ast.Control.[3] <- 4
+        ast.StorageEffects.[4] <- STORAGE_CELL
+        let stale = phgCurrentJudgment ast hdr cts row
+        let effects = phgValueBounds ast cts row 4 (-1)
+        ast.StorageEffects.[4] <- 0
+        range.Least = 2 && range.Greatest = 8 && not (moved || stale) &&
+        effects.Basis = 0 && phgCurrentJudgment ast hdr cts row
+
+/// Compare both selection rules and the join against enumerated results,
+/// including unbounded inputs on either side and inconsistent endpoints.
+/// @spec-test: rule.min.value@0082, rule.max.value@0082, rule.clamp.value@0082, rule.premise.only-what-holds@0033
+let checkChoiceBounds () : bool =
+    let unknown = phgPoint PHG_NO_COMPONENT
+    let bad = { Least = 1; Greatest = 0; Basis = 2 }
+    let mutable valid = true
+    let mutable a = -3
+    while a <= 3 do
+        decreases (4 - a)
+        let mutable b = a
+        while b <= 3 do
+            decreases (4 - b)
+            let left = { Least = a; Greatest = b; Basis = 2 }
+            let lo = phgSelectBounds true left unknown
+            let hi = phgSelectBounds false unknown left
+            let clamped = phgSelectBounds false (phgPoint b) (phgSelectBounds true (phgPoint a) unknown)
+            valid <- valid && lo.Least = a && lo.Greatest = PHG_NO_COMPONENT &&
+                     hi.Least = PHG_NO_COMPONENT && hi.Greatest = b &&
+                     clamped.Least = a && clamped.Greatest = b &&
+                     (phgSelectBounds true left bad).Basis = 0 &&
+                     (phgSelectBounds false bad left).Basis = 0 &&
+                     (phgJoinBounds left bad).Basis = 0 &&
+                     (phgJoinBounds unknown left).Basis = 0
+            let mutable c = -3
+            while c <= 3 do
+                decreases (4 - c)
+                let mutable d = c
+                while d <= 3 do
+                    decreases (4 - d)
+                    let right = { Least = c; Greatest = d; Basis = 3 }
+                    let small = phgSelectBounds false left right
+                    let large = phgSelectBounds true left right
+                    let both = phgJoinBounds left right
+                    let mutable minLo = 4
+                    let mutable minHi = -4
+                    let mutable maxLo = 4
+                    let mutable maxHi = -4
+                    let mutable x = a
+                    while x <= 3 && x <= b do
+                        decreases (4 - x)
+                        let mutable y = c
+                        while y <= 3 && y <= d do
+                            decreases (4 - y)
+                            let lesser = if x <= y then x else y
+                            let greater = if x >= y then x else y
+                            if lesser < minLo then minLo <- lesser
+                            if lesser > minHi then minHi <- lesser
+                            if greater < maxLo then maxLo <- greater
+                            if greater > maxHi then maxHi <- greater
+                            y <- y + 1
+                        x <- x + 1
+                    valid <- valid && small.Least = minLo && small.Greatest = minHi &&
+                             large.Least = maxLo && large.Greatest = maxHi &&
+                             both.Least = minLo && both.Greatest = maxHi &&
+                             small.Basis = 3 && large.Basis = 3 && both.Basis = 3
+                    d <- d + 1
+                c <- c + 1
+            b <- b + 1
+        a <- a + 1
+    valid
+
+/// @spec-test: rule.index.required@0062, rule.saturation.revision@0239
+let checkShortHeader (origin: PhgInference) (slots: int) : bool =
+    require (slots >= 0 && slots < 32)
+    let ast = astSoaCreate 2
+    let cts = phgCtsSoaCreate 1
+    let hdr : int array = Array.zeroCreate slots
+    let row = phgPublishContract ast origin hdr cts 1 2 2 (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 (-1)
+    row = -1 && cts.Journal.State.[7] <> 0 && cts.Rows.Owner.[0].Idx = 0
+
+/// A strict path must work with either endpoint first and fail closed when
+/// its witness changes. No conclusion follows at the non-strict threshold.
+/// @spec-test: rule.saturation.equivalence@0239, rule.saturation.revision@0239, rule.premise.only-what-holds@0033
+let checkStrictOrder () : bool =
+    let env = relEnvStoreCreate 16
+    let meta : int array = Array.zeroCreate FMETA_LEN
+    let x = mutable [0;0;0;0;0;11;1]
+    let y = mutable [0;0;0;0;0;13;6]
+    let no = int ProofOutcome.Unsettled
+    let yes = int ProofOutcome.Proved
+    let refuted = int ProofOutcome.Refuted
+    let eq = int TokenKind.Eq
+    let neq = int TokenKind.Neq
+    feAddRelLe env meta 11 12 7
+    feAddRelLe env meta 12 13 (-3)
+    let separated = ccCheckedOrder eq x y env meta = refuted && ccCheckedOrder eq y x env meta = refuted &&
+                    ccCheckedOrder neq x y env meta = yes && ccCheckedOrder neq y x env meta = yes
+    y.[6] <- 5
+    let touch = ccCheckedOrder eq x y env meta = no && ccCheckedOrder neq y x env meta = no
+    y.[6] <- 6
+    if not (separated && touch) || env.Edge.Tag.Length < 2 then false
+    else
+        let save = env.Edge.Tag.[1]
+        env.Edge.Tag.[1] <- 0
+        let stale = ccCheckedOrder neq x y env meta = no && ccCheckedOrder eq y x env meta = no
+        env.Edge.Tag.[1] <- save
+        let restored = ccCheckedOrder neq y x env meta = yes && ccCheckedOrder eq x y env meta = refuted
+        y.[6] <- PK_SAFE_SUM + 1
+        let large = ccCheckedOrder eq x y env meta = no && ccCheckedOrder neq y x env meta = no
+        y.[6] <- 6
+        y.[5] <- 14
+        stale && restored && large && ccCheckedOrder neq x y env meta = no && ccCheckedOrder eq y x env meta = no
+
+
+/// All origins carry the same declaration obligation. Change one source
+/// independently, before publication and after it, with equal-typed formals.
+/// @spec-test: rule.require.obligation@0038, rule.saturation.dependencies@0239, rule.saturation.revision@0239
+let checkCallShape (origin: PhgInference) (form: int) : bool =
+    let ast = astSoaCreate 12
+    let cts = phgCtsSoaCreate 1
+    let hdr : int array = Array.zeroCreate 64
+    let sym = symStoreCreate 1
+    let args = mutable [1; 2; 6; 7; 4]
+    let old = cts.Operands
+    hdr.[phgHdrSlot PhgHdrSlot.NodeCnt] <- 13
+    hdr.[phgHdrSlot PhgHdrSlot.RevId] <- phgBeginJudgments cts 13
+    phgStartOperands cts old 0 args
+    cts.ProofFns <- sym.Raw
+    let local = form = 1
+    let external = form = 2
+    let fns = sym.Core.Fn
+    fns.DeclNode.[0] <- 9
+    fns.ParamStart.[0] <- 0
+    fns.ParamCnt.[0] <- 2
+    fns.Flags.[0] <- if local then int FnFlag.Lambda elif external then int FnFlag.Extern elif form = 3 then int FnFlag.Erased else 0
+    ast.Kind.[9] <- if local then NodeKind.Lambda elif form = 3 then NodeKind.DeclProve else NodeKind.DeclFn
+    ast.F1.[9] <- nodeIndex 0
+    ast.F2.[9] <- nodeIndex (if local then 2 else 0)
+    ast.F3.[9] <- nodeIndex (if local then 5 else 2)
+    ast.F5.[9] <- if local then 0 elif external then 10 else 5
+    ast.Kind.[5] <- NodeKind.Block
+    ast.F1.[5] <- nodeIndex 4
+    ast.F2.[5] <- nodeIndex 1
+    ast.Control.[5] <- if external then -1 else 9
+    if external then
+        let at = symSlot SymRegion.ExternCtBase
+        if at >= 0 && at < sym.Raw.Length then sym.Raw.[at] <- 6
+    else phgLinkOperand cts.Operands 9 5 (-1)
+    ast.Kind.[4] <- NodeKind.Require
+    ast.F2.[4] <- nodeIndex 3
+    ast.Control.[4] <- 5
+    ast.Kind.[3] <- NodeKind.Bool
+    ast.Ty.[3] <- nodeIndex (int PrimType.Bool)
+    ast.F1.[3] <- nodeIndex 1
+    ast.Control.[3] <- 4
+    phgLinkOperand cts.Operands 5 4 4
+    phgLinkOperand cts.Operands 4 3 (-1)
+    ast.Kind.[8] <- NodeKind.Call
+    ast.F1.[8] <- nodeIndex (-1)
+    ast.F2.[8] <- nodeIndex 2
+    ast.F3.[8] <- nodeIndex 2
+    ast.F4.[8] <- nodeIndex (if local then int CallKind.FnLambda else int CallKind.User)
+    ast.F5.[8] <- 0
+    ast.Target.[8] <- 0
+    for i = 1 to 2 do
+        ast.Kind.[i] <- NodeKind.Param
+        ast.Ty.[i] <- nodeIndex (int PrimType.Int)
+        ast.Control.[i] <- 9
+        ast.Kind.[i + 5] <- NodeKind.Int
+        ast.Ty.[i + 5] <- nodeIndex (int PrimType.Int)
+        ast.F1.[i + 5] <- nodeIndex (-1 - i)
+        phgLinkOperand cts.Operands 9 i (-1)
+        phgLinkOperand cts.Operands 8 (i + 5) (i + 1)
+    let heads = cts.Operands.FirstOperand
+    if heads.Length <= 9 || args.Length < 2 then false
+    else
+        let head = heads.[9]
+        let row = phgPublishContract ast origin hdr cts 12 9 4 (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 10
+        let live = row >= 0 && phgCurrentJudgment ast hdr cts row
+        heads.[9] <- 0
+        let detached = phgCurrentJudgment ast hdr cts row
+        heads.[9] <- head
+        ast.Owner.[2] <- 1
+        let other = phgCurrentJudgment ast hdr cts row
+        ast.Owner.[2] <- 0
+        ast.Control.[4] <- 9
+        let unrelated = phgCurrentJudgment ast hdr cts row
+        ast.Control.[4] <- 5
+        let saved = ast.F4.[8]
+        ast.F4.[8] <- nodeIndex (int CallKind.FnIndirect)
+        let bypass = (phgCallPremise ast cts row).Count >= 0
+        ast.F4.[8] <- saved
+        ast.Kind.[8] <- NodeKind.Var
+        ast.F4.[8] <- nodeIndex (int VarKind.FnRef)
+        ast.Escapes.[8] <- true
+        let promoted = (phgCallPremise ast cts row).Count >= 0
+        ast.Escapes.[8] <- false
+        ast.Kind.[8] <- NodeKind.Call
+        ast.F4.[8] <- saved
+        let restored = phgCurrentJudgment ast hdr cts row
+        args.[0] <- 2
+        args.[1] <- 1
+        let reordered = phgCurrentJudgment ast hdr cts row
+        let fresh = phgPublishContract ast origin hdr cts 12 9 4 (-1) (int ContractKind.Require) (int ContractDischarge.Proved) 0 10
+        live && restored && not (detached || other || unrelated || bypass || promoted || reordered) && fresh < 0
+
+let checkCallShapes (origin: PhgInference) : bool =
+    checkCallShape origin 0 && checkCallShape origin 1 && checkCallShape origin 2 && checkCallShape origin 3
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    if not (checkEncoding ()) then 1
+    elif not (checkCut ()) then 2
+    elif not (checkLinks ()) then 3
+    elif not (checkAlignment ()) then 4
+    elif not (checkDistance ()) then 5
+    elif not (checkOctagon ()) then 6
+    elif not (checkOrders ()) then 7
+    elif not (checkConflictRestore ()) then 8
+    elif not (checkSharedInputs ()) then 9
+    elif not (checkRounded ()) then 10
+    elif not (checkApplication ()) then 11
+    elif not (checkCallShapes PhgInference.Contract) then 71
+    elif not (checkCallShapes PhgInference.ContractReplay) then 72
+    elif not (checkCallShapes PhgInference.ContractMerge) then 73
+    elif not (checkLemma PhgInference.Contract) then 12
+    elif not (checkLemma PhgInference.ContractReplay) then 13
+    elif not (checkLemma PhgInference.ContractMerge) then 14
+    elif not (checkRecursivePremise ()) then 15
+    elif not (checkArithmetic PhgInference.Contract) then 16
+    elif not (checkArithmetic PhgInference.ContractReplay) then 17
+    elif not (checkArithmetic PhgInference.ContractMerge) then 18
+    elif not (checkDirections ()) then 19
+    elif not (checkLex PhgInference.Contract && checkBoundRelay ()) then 20
+    elif not (checkOrdersAtPublication ()) then 21
+    elif not (checkInduction 0) then 22
+    elif not (checkInduction 1) then 23
+    elif not (checkInduction 2) then 24
+    elif not (checkInduction 3) then 25
+    elif not (checkInduction 4) then 26
+    elif not (checkInduction 5) then 27
+    elif not (checkEntryScope PhgInference.Contract 0) then 28
+    elif not (checkEntryScope PhgInference.Contract 1) then 29
+    elif not (checkEntryScope PhgInference.Contract 16) then 33
+    elif not (checkEntryScopes PhgInference.Contract) then 30
+    elif not (checkEntryScopes PhgInference.ContractReplay) then 31
+    elif not (checkEntryScopes PhgInference.ContractMerge) then 32
+    elif not (checkEnumBounds PhgInference.Contract) then 34
+    elif not (checkEnumBounds PhgInference.ContractReplay) then 35
+    elif not (checkEnumBounds PhgInference.ContractMerge) then 36
+    elif not (checkWidthLinks PhgInference.Contract 0) then 37
+    elif not (checkWidthLinks PhgInference.ContractReplay 0) then 38
+    elif not (checkWidthLinks PhgInference.ContractMerge 0) then 39
+    elif not (checkPredicateBinding PhgInference.Contract) then 40
+    elif not (checkPredicateBinding PhgInference.ContractReplay) then 41
+    elif not (checkPredicateBinding PhgInference.ContractMerge) then 42
+    elif not (checkBounds ()) then 43
+    elif not (checkAllocation PhgInference.Contract) then 44
+    elif not (checkAllocation PhgInference.ContractReplay) then 45
+    elif not (checkAllocation PhgInference.ContractMerge) then 46
+    elif not (checkReturnPath PhgInference.Contract) then 47
+    elif not (checkReturnPath PhgInference.ContractReplay) then 48
+    elif not (checkReturnPath PhgInference.ContractMerge) then 49
+    elif not (checkResultBinding PhgInference.Contract) then 50
+    elif not (checkResultBinding PhgInference.ContractReplay) then 51
+    elif not (checkResultBinding PhgInference.ContractMerge) then 52
+    elif not (checkLoopRank PhgInference.Contract false) then 53
+    elif not (checkLoopRank PhgInference.ContractReplay false) then 54
+    elif not (checkLoopRank PhgInference.ContractMerge false) then 55
+    elif not (checkLoopRank PhgInference.Contract true) then 56
+    elif not (checkLoopRank PhgInference.ContractReplay true) then 57
+    elif not (checkLoopRank PhgInference.ContractMerge true) then 58
+    elif not (checkWidthLinks PhgInference.Contract 1) then 59
+    elif not (checkWidthLinks PhgInference.ContractReplay 1) then 60
+    elif not (checkWidthLinks PhgInference.ContractMerge 1) then 61
+    elif not (checkWidthLinks PhgInference.Contract 2) then 62
+    elif not (checkWidthLinks PhgInference.ContractReplay 2) then 63
+    elif not (checkWidthLinks PhgInference.ContractMerge 2) then 64
+    elif not (checkLex PhgInference.ContractReplay) then 65
+    elif not (checkLex PhgInference.ContractMerge) then 66
+    elif not (checkConstruction PhgInference.Contract false) then 67
+    elif not (checkConstruction PhgInference.ContractReplay false) then 68
+    elif not (checkConstruction PhgInference.ContractMerge false) then 69
+    elif not (checkConstruction PhgInference.Contract true) then 70
+    elif not (checkConstruction PhgInference.ContractReplay true) then 71
+    elif not (checkConstruction PhgInference.ContractMerge true) then 72
+    elif not (checkZeroSubject PhgInference.Contract (int CallKind.ArrZero)) then 73
+    elif not (checkZeroSubject PhgInference.ContractReplay (int CallKind.ArenaAlloc)) then 74
+    elif not (checkZeroSubject PhgInference.ContractMerge (int CallKind.NativeZeroed)) then 75
+    elif not (checkMissingEvidence PhgInference.Contract false) then 76
+    elif not (checkMissingEvidence PhgInference.ContractReplay false) then 77
+    elif not (checkMissingEvidence PhgInference.ContractMerge false) then 78
+    elif not (checkMissingEvidence PhgInference.Contract true) then 79
+    elif not (checkMissingEvidence PhgInference.ContractReplay true) then 80
+    elif not (checkMissingEvidence PhgInference.ContractMerge true) then 81
+    elif not (checkErasedBody PhgInference.Contract) then 82
+    elif not (checkErasedBody PhgInference.ContractReplay) then 83
+    elif not (checkErasedBody PhgInference.ContractMerge) then 84
+    elif not (checkJoinInputs PhgInference.Contract false) then 85
+    elif not (checkJoinInputs PhgInference.ContractReplay false) then 86
+    elif not (checkJoinInputs PhgInference.ContractMerge false) then 87
+    elif not (checkJoinInputs PhgInference.Contract true) then 88
+    elif not (checkJoinInputs PhgInference.ContractReplay true) then 89
+    elif not (checkJoinInputs PhgInference.ContractMerge true) then 90
+    elif not (checkChoiceBounds ()) then 91
+    elif not (checkShortHeader PhgInference.Contract 0) then 92
+    elif not (checkShortHeader PhgInference.ContractReplay 1) then 93
+    elif not (checkShortHeader PhgInference.ContractMerge 31) then 94
+    elif not (checkStrictOrder ()) then 95
+    else 0

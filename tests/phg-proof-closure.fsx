@@ -140,6 +140,87 @@ let replay () =
         analyze "let change (a: int array) : int =\n    require (a.Length = 8)\n    require (for i in 1 .. 8 -> a.[i - 1] >= 0)\n    a.[0] <- -1\n    prove (for x in a -> x >= 0)\n    0"
         |> rejected 6)
 
+/// @spec-test: rule.saturation.revision@0239, rule.saturation.closure@0239, rule.saturation.evidence@0239
+/// @spec-test: rule.saturation.dependencies@0239, rule.index.required@0062
+let solePremise () =
+    // Only one operation needs a bound. The index is the literal zero, so
+    // its sole nontrivial premise is a nonempty receiver. No caller supplies
+    // a length. The unrelated theorem exercises a separate proof consumer.
+    let program receiver =
+        source $"""let read (a: int array) (b: int array) : int =
+    if {receiver}.Length > 0 then a.[0] else 0
+prove unrelated (x: int) =
+    require (x > 0)
+    ensure (x >= 0)
+    ()""" "0"
+    let original, withdrawn = program "a", program "b"
+    test "sole bounds premise withdrawn and restored" (fun () ->
+        let validate supported (result, json) =
+            let expected =
+                { Accepted = true; Contracts = 2; Proved = 2; Refuted = 0; Unsettled = 0
+                  Obligations = 1; Discharged = if supported then 1 else 0
+                  Pending = if supported then 0 else 1
+                  Violated = 0; Errors = [] }
+            require (result = expected) $"incorrect standings {result}"
+            let summary = field "summary" json
+            let contracts = field "contracts" summary
+            let tables = field "proofTables" summary
+            require (number "t2Proved" contracts = 2 &&
+                     ["t3Kernel"; "t4Product"; "falsifiable"; "unknown"; "vacuous"]
+                     |> List.forall (fun k -> number k contracts = 0)) "unrelated theorem changed"
+            let judgments =
+                [ for row in (field "judgments" tables).EnumerateArray() do
+                      yield ["group"; "discharge"; "total"; "orderReplay"; "closedFormula"; "entryFormula"; "guardFormula"]
+                            |> List.map (fun key -> number key row) ] |> List.sort
+            require (judgments = [[1; 0; 1; 1; 0; 0; 0]; [13; 0; 1; 0; 0; 0; 0]] &&
+                     number "requirementOrderT2" tables = 1) $"changed control evidence {judgments}"
+            let trace = field "saturation" json
+            let revision = label "revision" trace
+            require (label "stop" trace = "closure" && number "remaining" trace = 0 &&
+                     number "pendingDependencies" trace = 0 && number "scheduled" trace = number "taken" trace)
+                    "incomplete closure"
+            for consumer in ["analysis"; "proofKernel"; "projection"] do
+                require (label consumer trace = revision) $"stale {consumer} revision"
+            result, judgments, revision
+        let originalRun = compile work original
+        let changedRun = compile work withdrawn
+        let clean = validate true originalRun
+        let missing = validate false changedRun
+        let _, _, a = clean
+        let _, _, b = missing
+        require (a <> b) "changed receiver retained the old revision"
+        // Isolate staleness in either component. Matching a revision alone
+        // must not authorize the verdict from the preceding program.
+        let mustReject (reason: string) supported report =
+            let refused =
+                try
+                    validate supported report |> ignore
+                    false
+                with Failure message -> message.StartsWith(reason, StringComparison.Ordinal)
+            require refused $"expected rejection for {reason}"
+        for supported, old, (now, json), prior in
+            [false, fst originalRun, changedRun, a; true, fst changedRun, originalRun, b] do
+            mustReject "incorrect standings" supported (old, json)
+            for consumer in ["analysis"; "proofKernel"; "projection"] do
+                let altered = Text.Json.Nodes.JsonNode.Parse(json.GetRawText())
+                altered.["saturation"].[consumer] <- Text.Json.Nodes.JsonValue.Create(prior)
+                use stale = Text.Json.JsonDocument.Parse(altered.ToJsonString())
+                mustReject $"stale {consumer} revision" supported (now, stale.RootElement)
+        let cache = ["--cache-dir"; Path.Combine(work, "sole-premise")]
+        for supported, input, reference in [true, original, clean; false, withdrawn, missing; true, original, clean] do
+            for flags in [cache; cache; ["--no-cache"; "--jobs"; "2"; "--audit-proofs"]] do
+                let observed = compileWith work flags input |> validate supported
+                require (observed = reference) $"stale verdict or revision {flags}")
+    test "sole bounds premise required at the proof site" (fun () ->
+        // Separate static rejection control. Never execute the unsupported access.
+        let demand (text: string) =
+            text.Replace("then a.[0] else 0", "then\n        prove (a.Length > 0)\n        a.[0]\n    else 0")
+        compile work (demand original) |> fst |> accepted 3 1
+        let result, _ = compile work (demand withdrawn)
+        require (result.Errors = [("CCS8483", 4)] && result.Unsettled = 1 &&
+                 result.Proved = 2 && result.Pending = 1 && not result.Accepted)
+                $"expected only the missing bound to fail at line 4, got {result}")
+
 /// @spec-test: rule.for.enumerable.is-match@0065, rule.saturation.closure@0239
 let traversal () =
     let loop initial step =
@@ -166,6 +247,7 @@ try
     indices ()
     formulae ()
     replay ()
+    solePremise ()
     traversal ()
 finally
     Directory.Delete(work, true)

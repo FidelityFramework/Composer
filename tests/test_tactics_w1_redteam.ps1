@@ -85,8 +85,7 @@ $null = Run-ClefTimed @("compile", $wSrc, "--check-only")
 # 1. Adversarial 20-var SAT bomb (> 16 atoms cap): MUST fail-closed (CCS8483) fast (< 50 ms solver time; total process < 250 ms)
 Test-Rejected "RTW1_01_bomb_20var_sat_cap_fast" @"
 module RTW1_01
-prove bomb20 (p0: bool) (p1: bool) (p2: bool) (p3: bool) (p4: bool) (p5: bool) (p6: bool) (p7: bool) (p8: bool) (p9: bool)
-             (q0: bool) (q1: bool) (q2: bool) (q3: bool) (q4: bool) (q5: bool) (q6: bool) (q7: bool) (q8: bool) (q9: bool) =
+prove bomb20 (p0: bool) (p1: bool) (p2: bool) (p3: bool) (p4: bool) (p5: bool) (p6: bool) (p7: bool) (p8: bool) (p9: bool) (q0: bool) (q1: bool) (q2: bool) (q3: bool) (q4: bool) (q5: bool) (q6: bool) (q7: bool) (q8: bool) (q9: bool) =
     ensure ((p0 || p1 || p2 || p3 || p4 || p5 || p6 || p7 || p8 || p9) ||
             (q0 || q1 || q2 || q3 || q4 || q5 || q6 || q7 || q8 || q9))
 "@ "CCS8483" 250.0
@@ -94,8 +93,7 @@ prove bomb20 (p0: bool) (p1: bool) (p2: bool) (p3: bool) (p4: bool) (p5: bool) (
 # 2. Adversarial 16-var pigeonhole / XOR parity DPLL bomb: MUST hit 64-decision cap and fail closed fast!
 Test-Rejected "RTW1_02_bomb_16var_dpll_decision_cap_fast" @"
 module RTW1_02
-prove bomb16 (p0: bool) (p1: bool) (p2: bool) (p3: bool) (p4: bool) (p5: bool) (p6: bool) (p7: bool)
-             (q0: bool) (q1: bool) (q2: bool) (q3: bool) (q4: bool) (q5: bool) (q6: bool) (q7: bool) =
+prove bomb16 (p0: bool) (p1: bool) (p2: bool) (p3: bool) (p4: bool) (p5: bool) (p6: bool) (p7: bool) (q0: bool) (q1: bool) (q2: bool) (q3: bool) (q4: bool) (q5: bool) (q6: bool) (q7: bool) =
     ensure (((p0 <> q0) = (p1 <> q1)) && ((p2 <> q2) = (p3 <> q3)) &&
             ((p4 <> q4) = (p5 <> q5)) && ((p6 <> q6) = (p7 <> q7)) &&
             ((p0 || p2 || p4 || p6) <> (q1 || q3 || q5 || q7)))
@@ -234,8 +232,7 @@ let f (a: int) (b: int) : int =
 # 18. DPLL 14-var tautology with `if/then/else` boolean muxes
 Test-Proved "RTW1_18_dpll_14var_ite_tautology" @"
 module RTW1_18
-prove ite14 (c: bool) (a0: bool) (a1: bool) (a2: bool) (a3: bool) (a4: bool) (a5: bool) (a6: bool)
-            (b0: bool) (b1: bool) (b2: bool) (b3: bool) (b4: bool) (b5: bool) =
+prove ite14 (c: bool) (a0: bool) (a1: bool) (a2: bool) (a3: bool) (a4: bool) (a5: bool) (a6: bool) (b0: bool) (b1: bool) (b2: bool) (b3: bool) (b4: bool) (b5: bool) =
     ensure ((if c then (a0 || not a0) && (a1 || not a1) && (a2 || not a2) && (a3 || not a3) && (a4 || not a4) && (a5 || not a5) && (a6 || not a6)
              else (b0 || not b0) && (b1 || not b1) && (b2 || not b2) && (b3 || not b3) && (b4 || not b4) && (b5 || not b5)))
 "@

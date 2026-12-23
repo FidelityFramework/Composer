@@ -32,8 +32,8 @@ function Test-PassZeroSat([string]$name, [string]$code) {
 
 function Test-FailClosed([string]$name, [string]$code, [string]$expectedCode = "CCS8483") {
     $r = Invoke-ClefCheck $name $code
-    $hasCode = ($r.Output -match $expectedCode)
-    if ($r.ExitCode -ne 0 -and $hasCode) {
+    $hasCode = ($r.Output -match "(?m)^error\[$expectedCode\]")
+    if ($r.ExitCode -eq 1 -and $hasCode -and $r.Output -match 'sat:\s*0\b') {
         Write-Host "[PASS] $name"
         $script:passed++
     } else {
@@ -56,10 +56,20 @@ let testNl (x: int) (y: int) (z: int) (a: int) (b: int) (c: int) : int =
 "@
 
     # 2. Inhomogeneous bivariate float quadratic Schur complement (`4*a*P = (2*a*x + b*y + d)^2 + A2*y^2 + B2*y + C2`)
+    # Opposite finite inputs of magnitude 1e200 produce infinity plus negative infinity.
+    # Both comparison orientations need a bounded binary64 error proof.
+    Test-FailClosed "t13_float_quad_unbounded_schur" @"
+module T13UnboundedSchur
+let testSchur (x: float) (y: float) : int =
+    prove (x * x + y * y + x * y - 2.0 * x - 2.0 * y + 2.0 >= 0.0)
+    prove (0.0 <= x * x + y * y + x * y - 2.0 * x - 2.0 * y + 2.0)
+    0
+"@ "CCS8483"
     Test-PassZeroSat "t13_float_quad_inhomogeneous_schur" @"
 module T13FloatSchur
 
 let testSchur (x: float) (y: float) : int =
+    require (0.0 <= x && x <= 1.0 && 0.0 <= y && y <= 1.0)
     prove (x * x + y * y + x * y - 2.0 * x - 2.0 * y + 2.0 >= 0.0)
     prove (0.0 <= x * x + y * y + x * y - 2.0 * x - 2.0 * y + 2.0)
     0

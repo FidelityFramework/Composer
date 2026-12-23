@@ -16,16 +16,17 @@ open Composer.Core.WorkspaceRegistry
 // 7. Deterministic `clef.lock` (`version = 1`) Generation & Fail-Closed Verification
 // =========================================================================
 
+/// @spec-rule: rule.index.required@0062
 let rec wsCollectPkgClosure (projPathRaw: string) (lockDir: string) (pkgPaths: string array) (pkgNames: string array) (pkgVers: string array) (pkgSources: string array) (pkgRevs: string array) (pkgShas: string array) (cntRef: int array) (sourceOverride: string) (revOverride: string) (st: int array) : unit =
     require (cntRef.Length >= 1 && pkgPaths.Length >= WS_MAX_PACKAGES && pkgNames.Length >= WS_MAX_PACKAGES && pkgVers.Length >= WS_MAX_PACKAGES && pkgSources.Length >= WS_MAX_PACKAGES && pkgRevs.Length >= WS_MAX_PACKAGES && pkgShas.Length >= WS_MAX_PACKAGES)
     let normProj = normalizePath projPathRaw
     let existIdx = findPathIdx pkgPaths cntRef.[0] normProj
-    if existIdx >= 0 then
+    if existIdx >= 0 && existIdx < WS_MAX_PACKAGES then
         // Preserve git source/rev provenance if discovered later via a git edge
         if revOverride.Length > 0 && pkgRevs.[existIdx].Length = 0 then
             pkgRevs.[existIdx] <- revOverride
             pkgSources.[existIdx] <- sourceOverride
-    elif cntRef.[0] < WS_MAX_PACKAGES then
+    elif cntRef.[0] >= 0 && cntRef.[0] < WS_MAX_PACKAGES then
         let idx = cntRef.[0]
         let meta : string array = Array.zeroCreate 3
         let emptyI : int array = Array.zeroCreate 0

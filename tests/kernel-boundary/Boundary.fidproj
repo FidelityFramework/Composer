@@ -1,0 +1,21 @@
+[package]
+name = "Boundary"
+version = "0.1.0"
+
+[compilation]
+target = "executable"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.PHG = { path = "../../../Fidelity.PHG/src/Fidelity.PHG/Fidelity.PHG.fidproj" }
+Clef.Arena = { path = "../../../clef/src/Clef.Arena/Clef.Arena.fidproj" }
+Fidelity.Data = { path = "../../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
+Clef.Compiler.Service = { path = "../../../clef/src/Clef.Compiler.Service/Clef.Compiler.Service.fidproj" }
+
+[build]
+output_kind = "executable"
+sources = [
+    "Boundary.clef"
+]

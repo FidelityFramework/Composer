@@ -443,6 +443,7 @@ let main (_: string array) : int =
     }
 
     # ES_14: JSIR + Node.js parity for enums and tag-only DUs
+    # @spec-test: rule.entry-point.jsir-module-export@0206
     $jsCode = @'
 module Es14
 type Color =
@@ -474,11 +475,17 @@ let main (_: string array) : int =
     $jsSrc = Join-Path $tmp "ES_14.clef"
     $jsMjs = Join-Path $tmp "ES_14.mjs"
     [System.IO.File]::WriteAllText($jsSrc, $jsCode, [System.Text.UTF8Encoding]::new($false))
+    $badEntry = Run-Proc $ClefExe @("compile", $jsSrc, "--target", "jsir", "--no-cache", "-o", $jsMjs)
+    Assert-Check "ES_14_Neg_JsirProcessEntry" ($badEntry.ExitCode -ne 0 -and $badEntry.Stderr -match "CLEF6011" -and -not (Test-Path $jsMjs)) $badEntry.Stderr
+    $moduleCode = $jsCode.Replace('[<EntryPoint>]', '').Replace('main (_: string array)', 'main (_arg: int)')
+    [System.IO.File]::WriteAllText($jsSrc, $moduleCode, [System.Text.UTF8Encoding]::new($false))
     $rJs = Run-Proc $ClefExe @("compile", $jsSrc, "--target", "jsir", "-o", $jsMjs)
     if ($rJs.ExitCode -ne 0 -or -not (Test-Path $jsMjs)) {
         Assert-Check "ES_14_Jsir_EnumAndTagDu_Parity" $false "jsir compile failed: $($rJs.Stderr)"
     } else {
-        $rNode = Run-Proc "node" @($jsMjs)
+        $jsHost = Join-Path $tmp "ES_14_host.mjs"
+        [System.IO.File]::WriteAllText($jsHost, "import {main} from './ES_14.mjs'; process.exitCode = main(0);")
+        $rNode = Run-Proc "node" @($jsHost)
         Assert-Check "ES_14_Jsir_EnumAndTagDu_Parity" ($rNode.ExitCode -eq 0 -and $rNode.Stdout.Trim() -eq "1122") "node rc=$($rNode.ExitCode) out='$($rNode.Stdout.Trim())'"
     }
 

@@ -96,13 +96,13 @@ prove sk_shadow (a: int array) (i: int) =
 "@
 
 # 3. Symbolic empty range `lo > hi` + `not (for i in lo..hi -> ...)` derives contradiction!
-Test-Proved "RTW2_03_skolem_symbolic_empty_range_contradiction" @"
+Test-Rejected "RTW2_03_skolem_symbolic_empty_range_contradiction" @"
 module Rtw203
 prove sk_sym_empty (a: int array) (lo: int) (hi: int) =
     require (lo > hi && a.Length >= 0)
     require (not (for i in lo .. hi -> a.[i] >= 0))
     ensure (false)
-"@
+"@ "(?m)^error\[CLEF1002\]"
 
 # 4. Existential goal on negative concrete witness range
 Test-Proved "RTW2_04_exists_negative_concrete_witness" @"
@@ -111,20 +111,25 @@ prove ex_neg =
     ensure (not (for i in -5 .. 5 -> i <> -3))
 "@
 
-# 5. Existential goal over huge range > 64 fails closed fast (no hang!)
-Test-Rejected "RTW2_05_exists_huge_range_fail_closed_fast" @"
+# 5. The last two witnesses straddle the inclusive upper bound.
+Test-Proved "RTW2_05_exists_huge_range" @"
 module Rtw205
 prove ex_huge =
     ensure (not (for i in 0 .. 100000 -> i <> 99999))
-"@ "CCS8483" 250
+"@ 250
+Test-Rejected "RTW2_05_exists_huge_range_fail_closed_fast" @"
+module Rtw205Outside
+prove ex_huge =
+    ensure (not (for i in 0 .. 100000 -> i <> 100001))
+"@ "(?m)^error\[CCS8482\]" 250
 
 # 6. Array.exists on length-0 array derives contradiction!
-Test-Proved "RTW2_06_array_exists_empty_contradiction" @"
+Test-Rejected "RTW2_06_array_exists_empty_contradiction" @"
 module Rtw206
 prove arr_ex_empty (xs: int array) =
     require (xs.Length = 0 && Array.exists (fun x -> x > 0) xs)
     ensure (false)
-"@
+"@ "(?m)^error\[CLEF1002\]"
 
 # 7. Funext alpha-swapped parameter names (`fun x y -> x - y` == `fun y x -> y - x`)!
 Test-Proved "RTW2_07_funext_alpha_swapped_params_ok" @"
@@ -149,7 +154,7 @@ let badMutCapture () : int =
     let mutable m = 0
     prove ((fun (x: int) -> x + m) = (fun (y: int) -> y + m))
     m
-"@ "CCS848[0238]"
+"@ "(?m)^error\[CLEF4008\]"
 
 # 10. SOUNDNESS TRAP: Outer `x = 0` MUST NOT leak into universal `Proof.equalsPointwise` lambda parameter `fun x -> ...`!
 Test-Rejected "RTW2_10_funext_pointwise_outer_var_no_leak" @"
@@ -252,23 +257,24 @@ prove bad_impure_fe =
 "@ "CCS8488"
 
 # 20. Skolem unsatisfiable witness predicate in `Array.exists` derives contradiction!
-Test-Proved "RTW2_20_array_exists_unsat_pred_contradiction" @"
+Test-Rejected "RTW2_20_array_exists_unsat_pred_contradiction" @"
 module Rtw220
 prove bad_ex_pred (xs: int array) =
     require (Array.exists (fun x -> x < 0 && x > 0) xs)
     ensure (false)
-"@
+"@ "(?m)^error\[CLEF1002\]"
 
 # 21. Skolem witness out-of-range contradiction (`0 <= sk <= 5` and `sk = 10` => `false`)!
-Test-Proved "RTW2_21_skolem_witness_out_of_range_contradiction" @"
+Test-Rejected "RTW2_21_skolem_witness_out_of_range_contradiction" @"
 module Rtw221
-prove sk_oor =
-    require (not (for i in 0 .. 5 -> i <> 10))
+prove sk_oor (n: int) =
+    require (n = 10)
+    require (not (for i in 0 .. 5 -> i <> n))
     ensure (false)
-"@
+"@ "(?m)^error\[CLEF1002\]"
 
 # 22. `Proof.equalsPointwise` on 2-argument functions + downstream congruence!
-Test-Proved "RTW2_22_funext_pointwise_2arg" @"
+$pointwise = @"
 module Rtw222
 let f (x: int) (y: int) : int = (x + y) * (x + y)
 let g (a: int) (b: int) : int = a * a + 2 * a * b + b * b
@@ -278,9 +284,10 @@ prove fe_2arg_pw =
     let _ = f |> Proof.equalsPointwise g (fun u v ->
         prove (expandSumSq u v)
         f u v |> Proof.equals (g u v))
-    prove (f = g)
     ensure (true)
 "@
+Test-Proved "RTW2_22_funext_pointwise_2arg" $pointwise
+Test-Rejected "RTW2_22_direct_comparison" ($pointwise.Replace("    ensure (true)", "    prove (f = g)`n    ensure (true)")) "(?m)^error\[CLEF4008\]"
 
 try { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
 

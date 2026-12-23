@@ -61,7 +61,7 @@ function Test-Rejected([string]$Name, [string]$Code, [string]$DiagRegex, [int]$M
         Write-Host "[FAIL] $Name (unsound pass)" -ForegroundColor Red
         return
     }
-    if ($combined -notmatch $DiagRegex) {
+    if ($r.ExitCode -ne 1 -or $combined -cnotmatch "(?m)^error\[(?:$DiagRegex)\]") {
         $script:fail++
         $failures.Add("$Name :: expected /$DiagRegex/, got: $($combined.Trim())")
         Write-Host "[FAIL] $Name (wrong diag)" -ForegroundColor Red
@@ -190,11 +190,19 @@ prove symNia (k: int) =
     ensure (25 >= (10 - k) * k)
 "@
 
-# 12. NEGATIVE SOUNDNESS TRAP: False nonlinear bound `x * (1.0 - x) <= 0.20` REFUTED (`CCS8482`) via midpoint sub-box!
-Test-Rejected "W4_12_bisect_neg_false_float_bound_refuted_ccs8482" @"
+# @spec-test: rule.standing.exactly-one@0009, rule.arithmetic.real-rounded@0107
+# The midpoint fails and both endpoints pass. Only the singleton is refuted.
+Test-Rejected "W4_12_mixed_float_bound" @"
 module W4_12
 prove badNra (x: float) =
     require (0.0 <= x && x <= 1.0)
+    ensure (x * (1.0 - x) <= 0.20)
+"@ "CCS8483"
+
+Test-Rejected "W4_12_midpoint_float_bound" @"
+module W4_12_midpoint
+prove badNra (x: float) =
+    require (x = 0.5)
     ensure (x * (1.0 - x) <= 0.20)
 "@ "CCS8482"
 
@@ -286,7 +294,8 @@ $semiSrc = Join-Path $tmpDir "W4_19_parser_inline_assign_semicolon.clef"
 $semiExe = Join-Path $tmpDir "W4_19_parser_inline_assign_semicolon.exe"
 Set-Content -Path $semiSrc -NoNewline -Value @"
 module W4_19
-let main () : int =
+[<EntryPoint>]
+let main (_argv: string array) : int =
     let mutable a = 0
     let mutable b = 0
     if 1 = 1 then (a <- 10; b <- 20)

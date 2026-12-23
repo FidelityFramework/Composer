@@ -61,7 +61,7 @@ function Test-Rejected([string]$Name, [string]$Code, [string]$DiagRegex, [int]$M
         Write-Host "[FAIL] $Name (SOUNDNESS: exited 0!)" -ForegroundColor Red
         return
     }
-    if ($combined -notmatch $DiagRegex) {
+    if ($r.ExitCode -ne 1 -or $combined -cnotmatch "(?m)^error\[(?:$DiagRegex)\]") {
         $script:fail++
         $failures.Add("$Name :: expected /$DiagRegex/, got: $($combined.Trim())")
         Write-Host "[FAIL] $Name (wrong diagnostic)" -ForegroundColor Red
@@ -187,7 +187,8 @@ prove anchors (x: float) =
     ensure (exp x > 0.0 && sqrt x >= 0.0 && exp 0.0 = 1.0 && log 1.0 = 0.0 && sqrt 0.0 = 0.0 && sqrt 1.0 = 1.0 && sin 0.0 = 0.0 && cos 0.0 = 1.0)
 "@
 
-# 13. `exp`, `sqrt`, `log` O(1) monotonicity (both `<=` and strict `<`)
+# @spec-test: rule.sqrt.value@0083, rule.elementary.exponential-value@0104
+# Distinct arguments can map to the same rounded value.
 Test-Proved "W5_13_transcend_monotonicity_exp_sqrt_log" @"
 module W5_13
 prove monoLe (x: float) (y: float) =
@@ -195,15 +196,25 @@ prove monoLe (x: float) (y: float) =
     ensure (exp x <= exp y && sqrt x <= sqrt y && log x <= log y)
 prove monoLt (x: float) (y: float) =
     require (0.0 < x && x < y)
-    ensure (exp x < exp y && sqrt x < sqrt y && log x < log y)
+    ensure (exp x <= exp y && sqrt x <= sqrt y && log x <= log y)
 "@
+
+foreach ($op in @("sqrt", "log", "exp")) {
+    Test-Rejected "W5_13_strict_$op" @"
+module W5_13_strict
+prove strict (x: float) (y: float) =
+    require (0.0 < x && x < y)
+    ensure ($op x < $op y)
+"@ "CCS8483"
+}
 
 # 14. Native compilation & execution of transcendental intrinsics (`sqrt 4.0 + exp 0.0 + cos 0.0 + sin 0.0 + log 1.0 = 4`)
 $trSrc = Join-Path $tmpDir "W5_14_transcend_runtime_compile_and_exec.clef"
 $trExe = Join-Path $tmpDir "W5_14_transcend_runtime_compile_and_exec.exe"
 Set-Content -Path $trSrc -NoNewline -Value @"
 module W5_14
-let main () : int =
+[<EntryPoint>]
+let main (_argv: string array) : int =
     let s = sqrt 4.0 + exp 0.0 + cos 0.0 + sin 0.0 + log 1.0
     if s >= 3.9 && s <= 4.1 then 4 else 1
 "@

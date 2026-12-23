@@ -186,6 +186,7 @@ let gradeZero evalNotCmp (a: int) (b: int) : int =
     c1 + c2 + c3 + c4 + c5 + c6 + c7
 
 let bump (hits: int array) (x: int) : int =
+    require (0 < hits.Length)
     hits.[0] <- hits.[0] + 1
     x + 1
 

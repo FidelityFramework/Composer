@@ -91,13 +91,13 @@ prove sk_nonempty (a: int array) (n: int) =
 "@
 
 # 2. Skolem: `not (for i in 0 .. n - 1 -> ...)` with `n = 0` derives contradiction!
-Test-Proved "W2_02_skolem_not_forall_empty_contradiction" @"
+Test-Rejected "W2_02_skolem_not_forall_empty_contradiction" @"
 module W2_02
 prove sk_empty_contra (a: int array) (n: int) =
     require (n = 0 && a.Length >= 0)
     require (not (for i in 0 .. n - 1 -> a.[i] >= 0))
     ensure (false)
-"@
+"@ "(?m)^error\[CLEF1002\]"
 
 # 3. Skolem witness bound propagates through negated inequality `not (x <> sk)` => `x = sk` => `0 <= x <= 10`
 Test-Proved "W2_03_skolem_witness_bound_propagates" @"
@@ -140,7 +140,8 @@ let checkExists (xs: int array) : int =
     require (Array.exists (fun x -> x < 0) xs)
     ensure fun r -> r > 0
     xs.Length
-let main () : int =
+[<EntryPoint>]
+let main (_argv: string array) : int =
     let a = [| 3; -2; 5 |]
     let b = [| 1; 2; 3 |]
     let xs = Cons (4, Cons (9, Cons (2, Nil)))
@@ -167,16 +168,24 @@ prove fe_lam =
     ensure (true)
 "@
 
-# 10. Functional extensionality: implicit `Proof.equals` + `prove (f = g)` on named pure functions
+# 10. Named functions admit a proof step. Direct comparison violates set 0048.
 Test-Proved "W2_10_funext_implicit_named_fns" @"
 module W2_10
 let f (x: int) : int = x + 1 + 1
 let g (y: int) : int = y + 2
 prove fe_named =
     let _ = f |> Proof.equals g
-    prove (f = g)
     ensure (true)
 "@
+Test-Rejected "W2_10_funext_direct_comparison" @"
+module W2_10_direct
+let f (x: int) : int = x + 1 + 1
+let g (y: int) : int = y + 2
+prove fe_named =
+    let _ = f |> Proof.equals g
+    prove (f = g)
+    ensure (true)
+"@ "(?m)^error\[CLEF4008\]"
 
 # 11. Functional extensionality: 2-arg pure closures
 Test-Proved "W2_11_funext_implicit_2arg_comm" @"

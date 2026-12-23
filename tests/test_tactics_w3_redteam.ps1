@@ -113,14 +113,15 @@ prove badCyclic (a: Nat) (b: Nat) =
     ensure (f1 a = b)
 "@ "CCS8483" 250
 
-# 2. ADVERSARIAL CEILING: > 32 unconditional rules (34 rules) must fail closed cleanly with zero overflow!
+# 2. More than 32 rules must preserve both the proof and a failing control.
 $manyRules = "module Rtw302`ntype Nat =`n    | Zero`n    | Succ of Nat`n"
 for ($k = 1; $k -le 34; $k++) {
     $manyRules += "let rec fn$k (n: Nat) : Nat =`n    decreases n`n    match n with`n    | Zero -> Zero`n    | Succ p -> Succ (fn$k p)`n"
     $manyRules += "prove rec rw$k (n: Nat) =`n    decreases n`n    ensure (fn$k n = n)`n    match n with`n    | Zero -> prove (fn$k Zero = Zero)`n    | Succ p ->`n        prove (rw$k p)`n        prove (fn$k (Succ p) = Succ p)`n"
 }
 $manyRules += "prove overflowRule (m: Nat) =`n    ensure (fn34 (fn34 m) = m)`n"
-Test-Rejected "RTW3_02_bomb_34_rules_cap_fail_closed" $manyRules "CCS8483" 500
+Test-Proved "RTW3_02_bomb_34_rules" $manyRules 500
+Test-Rejected "RTW3_02_bomb_34_rules_cap_fail_closed" ($manyRules.Replace("fn34 (fn34 m) = m", "fn34 (fn34 m) = Zero")) "(?m)^error\[CCS8483\]" 500
 
 # 3. SOUNDNESS TRAP: Non-linear pattern `diffSelf x x = 0` MUST NOT match `diffSelf a b` for distinct `a, b`!
 Test-Rejected "RTW3_03_simp_nonlinear_pattern_distinct_rejected" @"

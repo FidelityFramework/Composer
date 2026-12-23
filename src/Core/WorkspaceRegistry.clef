@@ -651,6 +651,7 @@ let wsResolveExtendedSpec (projPath: string) (baseDir: string) (depName: string)
 // 6. Workspace Member Loading & Topological Sorting
 // =========================================================================
 
+/// @spec-rule: rule.index.required@0062
 let rec wsTopoVisitMember (idx: int) (members: string array) (mCnt: int) (state: int array) (order: string array) (ordRef: int array) (st: int array) : unit =
     require (idx >= 0 && idx < mCnt && mCnt <= members.Length && mCnt <= state.Length && mCnt <= order.Length && ordRef.Length >= 1)
     if state.[idx] = 2 then ()
@@ -681,7 +682,7 @@ let rec wsTopoVisitMember (idx: int) (members: string array) (mCnt: int) (state:
                         wsTopoVisitMember mIdx members mCnt state order ordRef st
                 di <- di + 1
         state.[idx] <- 2
-        if ordRef.[0] < mCnt then
+        if ordRef.[0] >= 0 && ordRef.[0] < order.Length && ordRef.[0] < mCnt then
             order.[ordRef.[0]] <- projPath
             ordRef.[0] <- ordRef.[0] + 1
 

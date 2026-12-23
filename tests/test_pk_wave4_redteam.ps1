@@ -70,8 +70,8 @@ let bad (a0: int) (b: int) : int =
     0
 "@ "CCS8483"
 
-    # 3. CallTrig bound mutation invalidation: mutating `n` drops `for i in 0 .. n - 1 -> p i > 0`
-    Test-FailClosed "rt4_neg_calltrig_bound_mutation" @"
+    # Preserve the original misplaced clauses. Each must stop at placement.
+    Test-FailClosed "rt4_neg_calltrig_bound_misplaced" @"
 module Rt4CallTrigBoundMut
 
 let p (x: int) : int = if x > 100 then x - 200 else x - 50
@@ -82,10 +82,9 @@ let bad (m: int) : int =
     n <- n + 5
     prove (p (n - 1) > 0)
     0
-"@ "CCS8483"
+"@ "CCS8484"
 
-    # 4. CallTrig free-variable mutation invalidation: mutating `c` drops `for i in 0 .. n - 1 -> p i > c`
-    Test-FailClosed "rt4_neg_calltrig_freevar_mutation" @"
+    Test-FailClosed "rt4_neg_calltrig_freevar_misplaced" @"
 module Rt4CallTrigFreeMut
 
 let p (x: int) : int = if x > 100 then x - 200 else x - 50
@@ -96,7 +95,60 @@ let bad (n: int) (k: int) : int =
     c <- 20
     prove (p k > c)
     0
+"@ "CCS8484"
+
+    # 3-4. Apply the quantifier to a mutable alias with and without an intervening write.
+    # m = 4 satisfies the premise and falsifies the claim after assignment.
+    Test-FailClosed "rt4_neg_calltrig_bound_mutation" @"
+module Rt4CallTrigBoundMut
+
+let p (x: int) : int = if x < 7 then 15 else 0
+
+let verify (m: int) : int =
+    require (m > 0 && m < 1000 && (for i in 0 .. m - 1 -> p i > 0))
+    let mutable n = m
+    n <- n + 5
+    prove (p (n - 1) > 0)
+    0
 "@ "CCS8483"
+
+    Test-PassZeroSat "rt4_calltrig_bound_preserved" @"
+module Rt4CallTrigBoundMut
+
+let p (x: int) : int = if x < 7 then 15 else 0
+
+let verify (m: int) : int =
+    require (m > 0 && m < 1000 && (for i in 0 .. m - 1 -> p i > 0))
+    let mutable n = m
+    prove (p (n - 1) > 0)
+    0
+"@
+
+    # n = 1, k = 0, threshold = 10 satisfies the premise and falsifies the claim after assignment.
+    Test-FailClosed "rt4_neg_calltrig_freevar_mutation" @"
+module Rt4CallTrigFreeMut
+
+let p (x: int) : int = if x < 7 then 15 else 0
+
+let verify (n: int) (k: int) (threshold: int) : int =
+    require (n > 0 && 0 <= k && k < n && (for i in 0 .. n - 1 -> p i > threshold))
+    let mutable c = threshold
+    c <- 20
+    prove (p k > c)
+    0
+"@ "CCS8483"
+
+    Test-PassZeroSat "rt4_calltrig_freevar_preserved" @"
+module Rt4CallTrigFreeMut
+
+let p (x: int) : int = if x < 7 then 15 else 0
+
+let verify (n: int) (k: int) (threshold: int) : int =
+    require (n > 0 && 0 <= k && k < n && (for i in 0 .. n - 1 -> p i > threshold))
+    let mutable c = threshold
+    prove (p k > c)
+    0
+"@
 
     # 5. CallTrig out-of-range index `k = n` MUST NOT instantiate `0 .. n - 1`
     Test-FailClosed "rt4_neg_calltrig_oob" @"

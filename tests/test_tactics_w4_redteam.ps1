@@ -138,13 +138,19 @@ prove badSep (x: int) (y: int) =
     ensure (x * x * (4 - x) + y * (4 - y) <= 12)
 "@ "CCS8482" 250
 
-# 7. Tiny-violation float quadratic `x * (1.0 - x) <= 0.24` (gap 0.01 at x=0.5) REFUTED (`CCS8482`)!
-Test-Rejected "RTW4_07_polybox_tiny_violation_float_quad_refuted" @"
+# The interval includes true and false cases. Only the singleton is refuted.
+Test-Rejected "RTW4_07_polybox_tiny_violation_mixed" @"
 module RTW4_07
 prove badTiny (x: float) =
     require (0.0 <= x && x <= 1.0)
     ensure (x * (1.0 - x) <= 0.24)
-"@ "CCS8482" 250
+"@ "(?m)^error\[CCS8483\]" 250
+Test-Rejected "RTW4_07_polybox_tiny_violation_float_quad_refuted" @"
+module RTW4_07_singleton
+prove badTiny (x: float) =
+    require (x = 0.5)
+    ensure (x * (1.0 - x) <= 0.24)
+"@ "(?m)^error\[CCS8482\]" 250
 
 # 8. Strict tangent float quadratic `x * (1.0 - x) < 0.25` (attains 0.25 at x=0.5!) REFUTED (`CCS8482`)!
 Test-Rejected "RTW4_08_polybox_strict_tangent_refuted_ccs8482" @"
