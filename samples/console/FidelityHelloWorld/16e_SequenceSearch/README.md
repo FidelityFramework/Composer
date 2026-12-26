@@ -16,6 +16,8 @@ The fixture uses the CompilerSurface platform dependency and supplements
 `16_SeqOperations`; it does not establish the nonempty contracts of `head`,
 `min` or `max`.
 
+From the Composer root, run the sample with the self-hosted compiler.
+
 ```sh
-dotnet run --project tests/NativeSequences/NativeSequences.Tests.fsproj -- src/bin/Debug/net10.0/Composer --sample 16e_SequenceSearch
+clef run samples/console/FidelityHelloWorld/16e_SequenceSearch/SequenceSearch.fidproj
 ```

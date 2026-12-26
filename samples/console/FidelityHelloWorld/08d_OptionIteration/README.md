@@ -6,12 +6,13 @@ checks stored action identity, shared mutable captures, measured payloads with
 inverse dimensions, and unit results that are bound, consumed or discarded.
 The project depends on Platform's CompilerSurface.
 
+From the Composer root, run the sample with the self-hosted compiler.
+
 ```sh
-dotnet fsi tests/regression/Runner.fsx -- --sample 08d_OptionIteration
+clef run samples/console/FidelityHelloWorld/08d_OptionIteration/OptionIteration.fidproj
 ```
 
-Run from Composer; this variant is registered in the regression manifest.
-The six fixed output lines accompany a zero exit status. The companion
-`tests/NativeCallbacks/OptionIteration.clef` covers additional branch, generic
+The six fixed output lines accompany a zero exit status. The historical companion
+`tests/NativeCallbacks/OptionIteration.clef` covered additional branch, generic
 record and function-payload cases. Native verification is pending the compiler
 implementation; adding this oracle does not assert that verification has passed.

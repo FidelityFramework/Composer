@@ -12,7 +12,12 @@ the same formed pipeline again restarts progress while retaining the original
 shared counter cells. Bounded counter arithmetic keeps the observation code's
 integer requirements explicit; it does not weaken the expected counts.
 
-Run the native sequence harness with `--sample 16c_SequenceComposition`.
+From the Composer root, run the sample with the self-hosted compiler.
+
+```sh
+clef run samples/console/FidelityHelloWorld/16c_SequenceComposition/SequenceComposition.fidproj
+```
+
 Acceptance requires fresh compilation, stock MLIR verification, native exit zero
 and exact `ExpectedOutput.txt`. No completed result is implied by registration.
 This fixture does not cover `collect`, opaque callback pairs or escaping callback

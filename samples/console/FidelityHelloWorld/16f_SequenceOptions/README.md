@@ -12,6 +12,8 @@ every value and ordering check succeeds. Native validation is pending the
 coordinated compiler build and retained runner evidence. This supplements
 `16e_SequenceSearch`, whose source remains unchanged.
 
+From the Composer root, run the sample with the self-hosted compiler.
+
 ```sh
-dotnet run --project tests/NativeSequences/NativeSequences.Tests.fsproj -- src/bin/Debug/net10.0/Composer --sample 16f_SequenceOptions
+clef run samples/console/FidelityHelloWorld/16f_SequenceOptions/SequenceOptions.fidproj
 ```

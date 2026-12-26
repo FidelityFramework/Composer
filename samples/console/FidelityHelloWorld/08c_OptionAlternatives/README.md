@@ -6,11 +6,11 @@ shared mutable captures, nested optional results, record/function payloads and
 measured values with inverse dimensions. Capturing function values use ordinary
 anonymous functions. The project depends on Platform's CompilerSurface.
 
+From the Composer root, run the sample with the self-hosted compiler.
+
 ```sh
-dotnet fsi tests/regression/Runner.fsx -- --sample 08c_OptionAlternatives
+clef run samples/console/FidelityHelloWorld/08c_OptionAlternatives/OptionAlternatives.fidproj
 ```
 
-Run from Composer. The regression manifest checks exit status and all seven output
-lines. The companion `tests/NativeCallbacks/OptionAlternatives.clef` covers the
-larger branch/effect matrix. The [waypoint record](../../../../docs/Language_Coverage_Waypoints.md)
-pins the compiler revision, native results and companion tooling checks.
+Check the exit status and all seven output lines. The historical companion `tests/NativeCallbacks/OptionAlternatives.clef` covered the
+larger branch/effect matrix. See the [coverage record](https://forge.brdpt.dev/FidelityFramework/Composer/wiki/Language_Coverage_Waypoints) for the original compiler revision and results.

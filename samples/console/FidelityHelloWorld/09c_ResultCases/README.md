@@ -9,7 +9,7 @@ construction remains eager; callable payloads remain uninvoked. Every Result
 value fixes both payload types, including independent dimensions and unit.
 
 The CompilerSurface project prints fixed Console text. Five groups have failure
-codes 1–5. The companion `tests/NativeCallbacks/ResultCases.clef` adds record
+codes 1–5. The historical companion `tests/NativeCallbacks/ResultCases.clef` added record
 payloads, both directions for each predicate, and lexical `Result` shadowing
 across eight groups (141–148). Its runner requires `arith.cmpi`,
 `func.call_indirect`, stock MLIR verification and native exit zero. The oracles

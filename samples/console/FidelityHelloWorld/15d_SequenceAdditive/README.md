@@ -8,7 +8,7 @@ descending strides of two. No accumulator inside these generators is clamped
 or reduced modulo a bound. The observer's count and decimal trace use explicit
 moduli so instrumentation has its own independent finite range.
 
-The runner requires successful compilation, stock `mlir-opt --verify-each`,
+Acceptance requires successful compilation, stock `mlir-opt --verify-each`,
 native exit zero, and exact `ExpectedOutput.txt`. It records the compiler hashes
 and retained artifacts. Registration alone is not a passing result.
 

@@ -1,9 +1,6 @@
 # Dimensional vet programs
 
-The program set of `clef/docs/fidelity/phg/Dimensional_Vetting_Plan.md` §3 and
-`clef/docs/fidelity/phg/Dimensional_Step1_2_Design.md` §(g): one minimal program per rule that must
-be rejected and one that must be accepted. The table `vet.sh` prints is the gate for every
-hardening step of the plan (§5); a rule is green when both of its programs report as expected.
+These examples pair programs that satisfy a dimensional rule with programs the compiler should reject. Some rules have only an acceptance case. Each `expect.toml` records the intended result for its project.
 
 ## Layout
 
@@ -13,8 +10,7 @@ hardening step of the plan (§5); a rule is green when both of its programs repo
                      ending in an [<EntryPoint>] main that returns 0
     <rule>.fidproj   cloned from BAREWire/samples/RoundTrip/RoundTrip.fidproj (name and source list
                      adjusted; the barewire dependency dropped)
-    expect.toml      verdict, code, count, flags, pending, rule (see vet.sh header)
-    targets/         vet.sh transcripts (vet.<name>.stdout, vet.<name>.stderr); ignored by git
+    expect.toml      verdict, code, count, flags, pending, rule
 ```
 
 Rules with no reject program (UoM-8, UoM-10, W-3, W-6, W-7, NS-4) have only `accept/`. W-7 (`+` on
@@ -29,17 +25,18 @@ descriptor), one table row each.
 
 ## Running
 
-```bash
-dotnet build /home/hhh/repos/Composer/src/Composer.fsproj   # vet.sh never builds
-./vet.sh                 # every row reported; all pending: the baseline measurement
-./vet.sh --through 2     # rows gated at steps 1-2 are judged; exit 0 only if they all match
-./vet.sh --intermediates # keep -k intermediates under <leaf>/targets for inspection (60 s per leaf instead of 7 s)
+From the Composer root, check both sides of a rule with the self-hosted compiler.
+
+```sh
+clef check samples/dimensional/W-1/accept/W-1.fidproj
+clef check samples/dimensional/W-1/reject/W-1.fidproj
 ```
 
-`vet.sh` never calls `tests/regression/Runner.fsx`. The RoundTrip native gate
-(`BAREWire/samples/RoundTrip`, diffed against `expected.txt`) runs alongside it, by hand.
+Compare the rejection diagnostic with the [expected result](W-1/reject/expect.toml). A failed command alone cannot establish the reason for rejection. See the [sample suite](../README.md#check-the-suite) for the broader checks.
 
 ## Baseline readings
+
+These historical results used the earlier `vet.sh` harness and apply only to the revisions recorded below.
 
 - 2026-09-04, before any changeset: 4 of 45 rows match.
 - 2026-09-04, after CS-4 (the numeric type carries its dimension; the unifier solves measures): 16 of 45.

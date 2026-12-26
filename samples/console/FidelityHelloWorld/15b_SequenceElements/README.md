@@ -10,7 +10,7 @@ exponents; fractional numeric values do not imply fractional measure admission.
 The five groups validate actual values and exit 71–75 on failure before printing
 fixed Console lines. CompilerSurface avoids the unrelated `Format.int` migration.
 Native acceptance requires compilation, stock MLIR verification, exit zero and
-exact `ExpectedOutput.txt` through `tests/NativeSequences`. That gate passed for
+exact `ExpectedOutput.txt`. That gate passed for
 all five groups with CCS SHA-256
 `5DAD941BBEB27341242D826D1D4D0CC935B039A7CF60FA31EA3A81494D240F44`.
 The companion waypoint records subsequent final regression evidence.

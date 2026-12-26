@@ -23,14 +23,15 @@ establish their origin, callback, frame-range or lifetime premises, and the
 passing focused fixtures do not replace this coverage. No factory, recurrence
 or top-level expression has been rewritten into an easier accepted form.
 
+From the Composer root, run the sample with the self-hosted compiler.
+
 ```sh
-dotnet run --project tests/NativeSequences/NativeSequences.Tests.fsproj -- src/bin/Debug/net10.0/Composer --sample 16_SeqOperations
+clef run samples/console/FidelityHelloWorld/16_SeqOperations/SeqOperations.fidproj
 ```
 
-The harness requires fresh compilation, stock MLIR verification, native exit
+Acceptance requires fresh compilation, stock MLIR verification, native exit
 zero and exact `ExpectedOutput.txt` (only CRLF is normalized). The expected file
 retains the final space printed by each original multi-element print loop.
-The regression manifest denotes those spaces with `\u0020`; its parsed text is
-identical. Expected values remain those in the original verification summary,
+Expected values remain those in the original verification summary,
 including even-square sum 220 and deep-pipeline sum 400. This migration itself
 has not run the native fixture.

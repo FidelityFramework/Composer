@@ -1,7 +1,6 @@
 # Result callbacks
 
-Status: registered in the regression manifest; compilation, native zero exit and
-exact six-line output pass at the Result callback waypoint.
+The Result callback checkpoint recorded compilation, native zero exit and exact six-line output.
 
 This variant exercises `Result.map`, `Result.mapError` and `Result.bind` under the
 [Result operation contracts](../../../../../clef-lang-spec/spec/error-handling.md).
@@ -26,8 +25,8 @@ Independent measured cases: pass
 Explicit failure propagation: pass
 ```
 
-The companion `tests/NativeCallbacks/ResultCallbacks.clef` has 12 groups (failure
+The historical companion `tests/NativeCallbacks/ResultCallbacks.clef` had 12 groups (failure
 codes 191–202), including all three bare aliases and partials, explicit generic
 argument order, record/function/unit payloads, and success/failure pipelines.
-Both fixtures pass native execution; the callback runner additionally verifies
+Both fixtures passed native execution. The original callback runner also verified
 the retained MLIR module with stock `mlir-opt --verify-each`.

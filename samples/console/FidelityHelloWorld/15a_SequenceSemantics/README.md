@@ -15,15 +15,19 @@ Baker establishes layout and residence before Alex observes those relationships.
 The native result complements the graph and proof tests; execution alone does
 not establish every frame layout, lifetime or resumption obligation.
 
-The project uses CompilerSurface and fixed Console output. Its companion runner
-is [NativeSequences](../../../../tests/NativeSequences/README.md), which requires
+The project uses CompilerSurface and fixed Console output. Acceptance requires
 fresh compilation, stock MLIR verification, native exit zero and exact output
-from `ExpectedOutput.txt`. Current validation is recorded in the
-[language coverage waypoints](../../../../docs/Language_Coverage_Waypoints.md).
+from `ExpectedOutput.txt`.
 
-The original `15_SimpleSeq` remains a separate acceptance oracle. The current
-full-profile run rejects its accumulating generators because their frame values
+From the Composer root, run the sample with the self-hosted compiler.
+
+```sh
+clef run samples/console/FidelityHelloWorld/15a_SequenceSemantics/SequenceSemantics.fidproj
+```
+
+The original `15_SimpleSeq` remains a separate acceptance oracle. The original
+full-profile run rejected its accumulating generators because their frame values
 lack settled observable ranges (including triangular, Fibonacci and power
 recurrences). Its formatter/profile dependencies remain separate from this
 CompilerSurface oracle. A pass here must not be reported as a pass of the
-original sample. See `/tmp/composer-c06-final-regression.log` for that run.
+original sample.

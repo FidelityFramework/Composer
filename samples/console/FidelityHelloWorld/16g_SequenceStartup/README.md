@@ -18,6 +18,8 @@ storage authority. Native validation is pending implementation and retained
 runner evidence. This fixture does not admit cyclic initializer dependencies,
 unknown escaping sequence destinations or aggregate callback captures.
 
+From the Composer root, run the sample with the self-hosted compiler.
+
 ```sh
-dotnet run --project tests/NativeSequences/NativeSequences.Tests.fsproj -- src/bin/Debug/net10.0/Composer --sample 16g_SequenceStartup
+clef run samples/console/FidelityHelloWorld/16g_SequenceStartup/SequenceStartup.fidproj
 ```

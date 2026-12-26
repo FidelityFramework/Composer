@@ -1,7 +1,6 @@
 # Optional folds
 
-Status: registered in the regression manifest; compilation, native execution
-and exact output pass at the C-04 optional-fold waypoint.
+The C-04 optional-fold checkpoint recorded compilation, native execution and exact output.
 
 This variant exercises `Option.fold` and `Option.foldBack`: callback argument
 order, one invocation for `Some`, unchanged state for `None`, eager operand and
@@ -27,8 +26,8 @@ Independent measured state: pass
 Function-valued state: pass
 ```
 
-The companion `tests/NativeCallbacks/OptionFolds.clef` has 15 semantic groups
+The historical companion `tests/NativeCallbacks/OptionFolds.clef` had 15 semantic groups
 (failure codes 161–175), including both partial frontiers, both pipe directions,
 record/function/unit payloads and ordered extra application of function-valued
-state. Both native gates pass; the waypoint record retains their compiler and
+state. Both native gates passed at that checkpoint. The record retains their compiler and
 artifact evidence.

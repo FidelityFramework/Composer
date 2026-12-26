@@ -12,13 +12,13 @@ integer elements, and the distinct stopping polarities of `exists` and `forall`.
 Both callback counts and upstream effects are observed, including the absence
 of a pull after a deciding predicate or exhausted demand.
 
-Run from Composer after a coordinated compiler build:
+From the Composer root, run the sample with the self-hosted compiler.
 
 ```sh
-dotnet run --project tests/NativeSequences/NativeSequences.Tests.fsproj -- src/bin/Debug/net10.0/Composer --sample 16a_SequenceOperations
+clef run samples/console/FidelityHelloWorld/16a_SequenceOperations/SequenceOperations.fidproj
 ```
 
-The runner requires fresh compilation, stock MLIR verification, native exit zero
+Acceptance requires fresh compilation, stock MLIR verification, native exit zero
 and exact `ExpectedOutput.txt`. Its evidence records the compiler artifacts.
 This oracle supplements `16_SeqOperations`; callback-producing transformations
 and the broader C-07 exit gates remain tracked in the PRD and language waypoints.
