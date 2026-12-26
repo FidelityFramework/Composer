@@ -1118,7 +1118,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     ensure fun r -> r.PhgHdr.Length >= 32 && r.Stats.Length >= 30 && r.FnCacheKeys.Length >= CC_INC_FN_CAP && r.FnCacheObs.Length >= 2 * CC_INC_OBS_CAP && r.FnCacheHdr.Length >= 8
     let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
     let tBase = if opts.CapMode = 2 then 131072 else 32768
-    let tSrc = if opts.CapMode = 0 then srcLen / 3 else srcLen
+    let tSrc = srcLen + 32
     let tokCap = if tSrc > tBase then tSrc else tBase
     let aBase = if opts.CapMode = 2 then 65536 else 32768
     let aSrc = if opts.CapMode = 0 then srcLen / 4 else srcLen

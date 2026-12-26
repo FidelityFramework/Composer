@@ -693,7 +693,7 @@ let rec emitJsirPatCond (patN: int) (valId: int) (src: int array) (tok: TokenSoA
         match toNodeKind ((int ast.Kind.[po])) with
         | NodeKind.PatInt ->
             let pv = parseIntVal src tok ast.F1.[po].Idx
-            let nVal = if ast.F2.[po].Idx <> 0 then -pv else pv
+            let nVal = if ast.F2.[po].Idx <> 0 then phgNegatedLiteral pv else pv
             let litId = emitJsirNumLit nVal st out
             emitJsirBin "===" valId litId st out
         | NodeKind.PatBool ->
