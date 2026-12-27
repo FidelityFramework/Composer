@@ -2,3 +2,7 @@
 *.sh text eol=lf
 *.mlir.gz binary
 
+# Exclude bootstrap scripts, test shell/PowerShell harnesses, and generated artifacts from language stats
+*.ps1 linguist-detectable=false
+*.sh linguist-detectable=false
+artifacts/** linguist-generated=true linguist-detectable=false
