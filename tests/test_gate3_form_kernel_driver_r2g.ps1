@@ -239,7 +239,10 @@ let main (_argv: string array) : int =
     //  - Stage 2 real EmittedSoA created with real children & realized f64 bits for r4 (4607182418800017408)
     //  - Stage 5-7 computed Form needs (DivNonZero @ r3, Prove @ r6) & discharged them with independent Form premises!
     let okRealBits =
+        res.Emitted.Counts.Length = EC_LEN &&
         res.Emitted.Counts.[EC_REAL_CNT] >= 1 &&
+        res.Emitted.ConstRealFmt.Length >= 1 &&
+        res.Emitted.ConstRealBits.Length >= 1 &&
         res.Emitted.ConstRealFmt.[0].Val = CREAL_FMT_IEEE64 &&
         res.Emitted.ConstRealBits.[0] = 4607182418800017408
     let okRun =

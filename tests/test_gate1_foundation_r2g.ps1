@@ -419,7 +419,7 @@ let main (_argv: string array) : int =
     lits.[0] <- 4
     let c6 = pkCdclAddClauseCodes cdcl lits 1 true 0
     if c6 >= 0 && c6 < isOrig.Length then isOrig.[c6] <- 0
-    let okAudit = pkAuditCdclRup cdcl isOrig
+    let okAudit = pkAuditCdclRup (pkAuditScratchCreate ()) cdcl isOrig
     let cb = certBufCreate 4 1024 16 32
     let ci = pkBridgeCdclRupToCertBuf cb 0 0 cdcl isOrig
     if not okAudit || ci < 0 || certCheckOne cb ci <> CERT_VERDICT_ACCEPTED then

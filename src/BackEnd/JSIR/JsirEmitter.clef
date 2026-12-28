@@ -533,7 +533,7 @@ let emitJsirMaybeCloneStruct (vId0: int) (ty: int) (rhsNode: int) (ast: AstSoA) 
        && (rhsNode < 0 || (int ast.Kind.[rhsNode]) <> (int NodeKind.Record))
        && not (isPassingRefTy ty) then
         let riJ = ty - (int TypeRange.RecBase)
-        let rFlJ = if riJ >= 0 && riJ < SYM_REC_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.RecFlagsBase) + riJ] else 0
+        let rFlJ = if riJ >= 0 && riJ < sym.Core.Rec.Flags.Length then sym.Core.Rec.Flags.[riJ] else 0
         if (rFlJ &&& (int RecFlag.Struct)) <> 0 && (rFlJ &&& (int RecFlag.HasMutFld)) <> 0 && (rFlJ &&& (int RecFlag.NoCopy)) = 0
            && not (isBoundedSingleIntStructRec sym riJ) && not (isBitPackedRec sym riJ) then
             let cpObj = emitJsirSsaDef st out
@@ -597,7 +597,7 @@ let isJsirOptTy (ty: int) : bool =
 /// @spec-rule: rule.option.jsir-erasure-sound@0187, rule.js-boundary.absence-mapping@0180
 let isJsirNestedOptTy (ty: int) (sym: SymStore) : bool =
     if ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-        let inner = sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))]
+        let inner = sym.Aux.Opt.[ty - (int TypeRange.OptBase)]
         inner >= (int TypeRange.OptBase) && inner < (int TypeRange.ResBase)
     else false
 
@@ -1696,7 +1696,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     let fIdx = ast.F5.[o]
                     let gFld = _sRec.FldStart.[ro] + fIdx
                     let totalW = recLayoutTotalBits sym ri
-                    let bfo = if gFld >= 0 && gFld < SYM_REC_BITFLD_CAP then gFld else 0
+                    let bfo = if gFld >= 0 && gFld < sym.Ext.RecBitFld.BitOff.Length then gFld else 0
                     let bitOff = _sRecBitFld.BitOff.[bfo]
                     let bitW = _sRecBitFld.BitWidth.[bfo]
                     let bias = _sRecBitFld.Bias.[bfo]
@@ -1786,7 +1786,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                             let ftK = ex.[fStart + ki * 2]
                             let fIdxK = findRecField src sym recId (tokStart tok ftK) (tokLen tok ftK)
                             let gFldK = rfStart + fIdxK
-                            if gFldK >= 0 && gFldK < SYM_REC_BITFLD_CAP then
+                            if gFldK >= 0 && gFldK < sym.Ext.RecBitFld.BitOff.Length then
                                 let bfoK = gFldK
                                 let boK = _sRecBitFld.BitOff.[bfoK]
                                 let bwK = _sRecBitFld.BitWidth.[bfoK]
@@ -1815,7 +1815,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     let fTy = mlirRepTy sym (symEffRecFldTy sym (rfStart + fIdx))
                     let fvId = emitJsirExpr vExpr src tok ast ex sym strBuf st out
                     let gFld = rfStart + fIdx
-                    if gFld >= 0 && gFld < SYM_REC_BITFLD_CAP then
+                    if gFld >= 0 && gFld < sym.Ext.RecBitFld.BitOff.Length then
                         let bfo = gFld
                         let bitOff = _sRecBitFld.BitOff.[bfo]
                         let bitW = _sRecBitFld.BitWidth.[bfo]
@@ -2392,7 +2392,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 let vId =
                     if ck = (int CallKind.ArenaTryAllocFill) && argCnt >= 3 then emitJsirExpr ex.[argStart + 2] src tok ast ex sym strBuf st out
                     else
-                        let innerTy = if (astEffTy ast (o)) >= (int TypeRange.OptBase) && (astEffTy ast (o)) < (int TypeRange.ResBase) then sym.Raw.[(symSlot SymRegion.OptBase) + ((astEffTy ast (o)) - (int TypeRange.OptBase))] else (int PrimType.Int)
+                        let innerTy = if (astEffTy ast (o)) >= (int TypeRange.OptBase) && (astEffTy ast (o)) < (int TypeRange.ResBase) then sym.Aux.Opt.[(astEffTy ast (o)) - (int TypeRange.OptBase)] else (int PrimType.Int)
                         let eTy = mlirRepTy sym (contiguousElemTy sym innerTy)
                         if eTy = (int PrimType.Bool) then emitJsirBoolLit false st out
                         elif isBitPackedTy sym eTy && recLayoutTotalBits sym (eTy - (int TypeRange.RecBase)) > 32 then emitJsirCall1 "BigInt" (emitJsirNumLit 0 st out) st out
@@ -7129,7 +7129,7 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     let _sEnum = sym.Ext.Enum
     let enumCnt = sym.Raw.[(symSlot SymRegion.EnumCnt)]
     let mutable eChk = 0
-    while eChk < enumCnt && eChk < SYM_ENUM_CAP do
+    while eChk < enumCnt && eChk < sym.Ext.Enum.CaseCnt.Length do
         let eMeta = _sEnum.MetaWord.[eChk]
         if enumMetaExactBits eMeta > 53 then
             st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1

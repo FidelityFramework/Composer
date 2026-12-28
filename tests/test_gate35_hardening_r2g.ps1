@@ -1,0 +1,417 @@
+param(
+    [string]$ClefExe = "C:\Users\shaya\AppData\Local\Clef\bin\clef.exe"
+)
+$ErrorActionPreference = "Continue"
+
+$ws = "C:\wk\ClefWorkspace"
+$tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("clef_gate35_r2g_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
+New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+
+$passed = 0
+$failed = 0
+
+function Pass([string]$name) {
+    $script:passed++
+    Write-Host "[PASS] $name"
+}
+
+function Fail([string]$name, [string]$detail) {
+    $script:failed++
+    Write-Host "[FAIL] $name : $detail"
+}
+
+function Invoke-ClefMeasured([string[]]$ArgList, [int]$TimeoutMs = 120000) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $ClefExe
+    foreach ($a in $ArgList) { [void]$psi.ArgumentList.Add($a) }
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $outTask = $proc.StandardOutput.ReadToEndAsync()
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    [long]$peakBytes = 0
+    while (-not $proc.HasExited) {
+        try {
+            $proc.Refresh()
+            if ($proc.PeakWorkingSet64 -gt $peakBytes) { $peakBytes = $proc.PeakWorkingSet64 }
+        } catch {}
+        if ($sw.ElapsedMilliseconds -gt $TimeoutMs) {
+            try { $proc.Kill($true) } catch {}
+            $sw.Stop()
+            return [pscustomobject]@{
+                ExitCode = -999
+                WallMs = $sw.ElapsedMilliseconds
+                PeakMB = [math]::Round($peakBytes / 1MB, 1)
+                Output = "TIMEOUT after $TimeoutMs ms"
+            }
+        }
+        Start-Sleep -Milliseconds 15
+    }
+    try {
+        $proc.Refresh()
+        if ($proc.PeakWorkingSet64 -gt $peakBytes) { $peakBytes = $proc.PeakWorkingSet64 }
+    } catch {}
+    $sw.Stop()
+    $stdout = $outTask.GetAwaiter().GetResult()
+    $stderr = $errTask.GetAwaiter().GetResult()
+    return [pscustomobject]@{
+        ExitCode = $proc.ExitCode
+        WallMs = $sw.ElapsedMilliseconds
+        PeakMB = [math]::Round($peakBytes / 1MB, 1)
+        Output = ($stdout + "`n" + $stderr)
+    }
+}
+
+try {
+    Write-Host "=== Gate 3.5 (P0 Hardening, Zero-Cap All Tables, Exponential Budgets, Dual-Mode RSS, TheoremApp Cut, 0.6.0) R2G Battery ==="
+    Write-Host "Compiler: $ClefExe"
+
+    # -----------------------------------------------------------------------
+    # G35-1: Static Hot-Path Allocation Lint
+    #   - Zero certBufCreate / liveCertLedgerCreate / Array.zeroCreate (PK_AUDIT_CP_CAP
+    #     inside ProofWitnessChecker.clef hot audit functions
+    #   - Zero certBufCreate inside certBufGrow (PhgCertEmitted.clef)
+    #   - Zero pkCutSatStoreCreate inside pkCutSatSolveDepthPooled (CutSat.clef)
+    # -----------------------------------------------------------------------
+    $pwcPath = Join-Path $ws "clef\src\Clef.Compiler.Service\Verification\ProofKernel\ProofWitnessChecker.clef"
+    $pwcText = [System.IO.File]::ReadAllText($pwcPath)
+    $shadowIdx = $pwcText.IndexOf("let pkShadowVerifyProject")
+    $pwcHotRaw = if ($shadowIdx -gt 0) { $pwcText.Substring(0, $shadowIdx) } else { $pwcText }
+    $pwcHot = [regex]::Replace($pwcHotRaw, "//[^\r\n]*", "")
+    $pwcBad = [regex]::Matches($pwcHot, "\b(certBufCreate|liveCertLedgerCreate|workingScratchCreate)\b|Array\.zeroCreate\s*\(\s*PK_AUDIT_CP_CAP")
+
+    $pcePath = Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG\PhgCertEmitted.clef"
+    $pceText = [System.IO.File]::ReadAllText($pcePath)
+    $growIdx = $pceText.IndexOf("let certBufGrow ")
+    $growRaw = if ($growIdx -ge 0) { $pceText.Substring($growIdx, [Math]::Min(1800, $pceText.Length - $growIdx)) } else { "" }
+    $growSlice = [regex]::Replace($growRaw, "//[^\r\n]*", "")
+    $growBad = $growSlice -match "\bcertBufCreate\b"
+
+    $csPath = Join-Path $ws "clef\src\Clef.Compiler.Service\Verification\ProofKernel\CutSat.clef"
+    $csText = [System.IO.File]::ReadAllText($csPath)
+    $pooledIdx = $csText.IndexOf("let rec pkCutSatSolveDepthPooled ")
+    $unpooledIdx = $csText.IndexOf("let pkCutSatSolveUnsatPooled ")
+    $pooledRaw = if ($pooledIdx -ge 0 -and $unpooledIdx -gt $pooledIdx) { $csText.Substring($pooledIdx, $unpooledIdx - $pooledIdx) } else { "" }
+    $pooledSlice = [regex]::Replace($pooledRaw, "//[^\r\n]*", "")
+    $pooledBad = $pooledSlice -match "\bpkCutSatStoreCreate\b"
+
+    if ($pwcBad.Count -eq 0 -and (-not $growBad) -and (-not $pooledBad)) {
+        Pass "G35-1 Static hot-path allocation lint (0 per-call CertBuf/LiveCertLedger/WorkingScratch/CutSat/CP leaks)"
+    } else {
+        Fail "G35-1 Static hot-path allocation lint" "pwcBad=$($pwcBad.Count) growBad=$growBad pooledBad=$pooledBad"
+    }
+
+    # -----------------------------------------------------------------------
+    # G35-2 + G35-ZERO-CAPS: PHG Purity (PHG001-PHG003), Absolute Zero Legacy Caps,
+    #                        & 0.6.0 Semver Coherence
+    # -----------------------------------------------------------------------
+    $phgSrcDir = Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG"
+    $purityHits = Get-ChildItem -Path $phgSrcDir -Filter "*.clef" | Select-String -Pattern "\bVmSoaTable\b|\bextern\s+let\b"
+    $srcRoots = @(
+        (Join-Path $ws "Fidelity.PHG\src"),
+        (Join-Path $ws "clef\src"),
+        (Join-Path $ws "Alex\src"),
+        (Join-Path $ws "Composer\src")
+    )
+    $allClefSrc = $srcRoots | ForEach-Object { Get-ChildItem -Path $_ -Recurse -Filter "*.clef" }
+    $capPattern = "SYM_[A-Z0-9_]+_CAP|\bSYM_CAP\b|SymRegion\.[A-Za-z0-9_]+Base|FORM_MAX_GROW_|WS_MAX_SLAB_CAP|DIR_[A-Z0-9_]+_CAP|OPEN_[A-Z0-9_]+_CAP|SYM_ZI_WORDS|SYM_HASH_.*_MASK|Array\.zeroCreate.*TypeRangeMax"
+    $capHits = $allClefSrc | Select-String -Pattern $capPattern
+
+    $allVerFiles = $srcRoots | ForEach-Object { Get-ChildItem -Path $_ -Recurse -Include "*.fidproj","*.clef" }
+    $staleVerHits = $allVerFiles | Select-String -Pattern "0\.5\.1"
+    $verOut = (& $ClefExe --version 2>&1 | Out-String).Trim()
+
+    if ((-not $purityHits -or $purityHits.Count -eq 0) -and
+        (-not $capHits -or $capHits.Count -eq 0) -and
+        (-not $staleVerHits -or $staleVerHits.Count -eq 0) -and
+        $verOut -eq "clef 0.6.0 (pure-Clef native toolchain, zero-.NET)") {
+        Pass "G35-2/ZERO-CAPS PHG purity (0 hits), ZERO legacy caps across all 4 repos (0 hits), & 0.6.0 version coherence"
+    } else {
+        Fail "G35-2/ZERO-CAPS" "purity=$(if ($purityHits) {$purityHits.Count} else {0}) caps=$(if ($capHits) {$capHits.Count} else {0}) stale051=$(if ($staleVerHits) {$staleVerHits.Count} else {0}) ver='$verOut'"
+    }
+
+    # -----------------------------------------------------------------------
+    # G35-3: Unbounded EnumCase (>2,200), Const (>2,200), & Record (>1,200) R2G
+    # -----------------------------------------------------------------------
+    $unbSrc = Join-Path $tmpDir "unbounded_tables.clef"
+    $unbExe = Join-Path $tmpDir "unbounded_tables.exe"
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine("module UnboundedTablesTest")
+    [void]$sb.AppendLine("type BigEnum =")
+    for ($i = 0; $i -lt 2300; $i++) {
+        [void]$sb.AppendLine("    | EC_$i = $i")
+    }
+    for ($i = 0; $i -lt 2300; $i++) {
+        [void]$sb.AppendLine("let literal K_$i = $i")
+    }
+    for ($i = 0; $i -lt 1250; $i++) {
+        [void]$sb.AppendLine("type Rec_${i} = { F_${i}: int }")
+    }
+    [void]$sb.AppendLine("[<EntryPoint>]")
+    [void]$sb.AppendLine("let main (_argv: string array) : int =")
+    [void]$sb.AppendLine("    let e = BigEnum.EC_2299")
+    [void]$sb.AppendLine("    let r : Rec_1249 = { F_1249 = K_2299 }")
+    [void]$sb.AppendLine("    if int e = 2299 && r.F_1249 = 2299 then 0 else 1")
+    [System.IO.File]::WriteAllText($unbSrc, $sb.ToString())
+
+    $resUnb = Invoke-ClefMeasured -ArgList @("compile", $unbSrc, "--no-cache", "-o", $unbExe) -TimeoutMs 180000
+    $unbRunRc = -1
+    if ($resUnb.ExitCode -eq 0 -and (Test-Path $unbExe)) {
+        & $unbExe | Out-Null
+        $unbRunRc = $LASTEXITCODE
+    }
+    if ($resUnb.ExitCode -eq 0 -and $resUnb.Output -notmatch "CCS8514" -and $unbRunRc -eq 0) {
+        Pass "G35-3 Unbounded 2,300 EnumCase + 2,300 Const + 1,250 Record compiled (0 CCS8514) & ran clean ($($resUnb.WallMs) ms, $($resUnb.PeakMB) MB)"
+    } else {
+        Fail "G35-3 Unbounded tables R2G" "compileRc=$($resUnb.ExitCode) runRc=$unbRunRc wall=$($resUnb.WallMs)ms rss=$($resUnb.PeakMB)MB out=$($resUnb.Output.Substring(0, [Math]::Min(350, $resUnb.Output.Length)))"
+    }
+
+    # -----------------------------------------------------------------------
+    # G35-4: 5 Exponential Blowup Stress Fixtures (each Wall < 5000ms & Peak RSS < 500 MB)
+    # -----------------------------------------------------------------------
+    $stressFixtures = @(
+        @{
+            Name = "Or26BoolEq"
+            Code = @"
+module StressOr26
+let isLegal (a: int) (b: int) : bool =
+    (a = 0 && b = 1) || (a = 1 && b = 2) || (a = 2 && b = 3) || (a = 3 && b = 4) ||
+    (a = 4 && b = 5) || (a = 5 && b = 6) || (a = 6 && b = 7) || (a = 7 && b = 8) ||
+    (a = 8 && b = 9) || (a = 9 && b = 10) || (a = 10 && b = 11) || (a = 11 && b = 12) ||
+    (a = 12 && b = 13) || (a = 13 && b = 14) || (a = 14 && b = 15) || (a = 15 && b = 16) ||
+    (a = 16 && b = 17) || (a = 17 && b = 18) || (a = 18 && b = 19) || (a = 19 && b = 20) ||
+    (a = 20 && b = 21) || (a = 21 && b = 22) || (a = 22 && b = 23) || (a = 23 && b = 24) ||
+    (a = 24 && b = 25) || (a = 25 && b = 26)
+let checkTransition (a: int) (b: int) : bool =
+    require (a >= 0 && b >= 0)
+    let ok = isLegal a b
+    if ok = true then true else false
+[<EntryPoint>]
+let main (_argv: string array) : int = if checkTransition 0 1 then 0 else 1
+"@
+        },
+        @{
+            Name = "CutSat20Neq"
+            Code = @"
+module StressCutSat20
+let checkNeq (a: int) : int =
+    require (a >= 0 && a <= 30 &&
+             a <> 1 && a <> 2 && a <> 3 && a <> 4 && a <> 5 &&
+             a <> 6 && a <> 7 && a <> 8 && a <> 9 && a <> 10 &&
+             a <> 11 && a <> 12 && a <> 13 && a <> 14 && a <> 15 &&
+             a <> 16 && a <> 17 && a <> 18 && a <> 19 && a <> 20)
+    ensure fun r -> r >= 0
+    a
+[<EntryPoint>]
+let main (_argv: string array) : int = checkNeq 0
+"@
+        },
+        @{
+            Name = "While20If"
+            Code = @"
+module StressWhile20If
+let runLoop (n: int) (m: int) : int =
+    require (0 <= n && n <= 10)
+    ensure fun r -> r >= 0
+    let mutable i = 0
+    let mutable s = 0
+    while i < n do
+        invariant (0 <= i && i <= n && s >= 0)
+        decreases (n - i)
+        if (m &&& 1) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 2) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 4) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 8) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 16) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 32) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 64) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 128) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 256) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 512) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 1024) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 2048) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 4096) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 8192) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 16384) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 32768) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 65536) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 131072) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 262144) <> 0 then s <- s + 1 else s <- s + 0
+        if (m &&& 524288) <> 0 then s <- s + 1 else s <- s + 0
+        i <- i + 1
+    s
+[<EntryPoint>]
+let main (_argv: string array) : int = if runLoop 3 5 >= 0 then 0 else 1
+"@
+        },
+        @{
+            Name = "LinearDag25"
+            Code = @"
+module StressLinearDag25
+let dag25 (x0: int) : int =
+    require (x0 >= 0 && x0 <= 1)
+    let x1 = x0 + x0
+    let x2 = x1 + x1
+    let x3 = x2 + x2
+    let x4 = x3 + x3
+    let x5 = x4 + x4
+    let x6 = x5 + x5
+    let x7 = x6 + x6
+    let x8 = x7 + x7
+    let x9 = x8 + x8
+    let x10 = x9 + x9
+    let x11 = x10 + x10
+    let x12 = x11 + x11
+    let x13 = x12 + x12
+    let x14 = x13 + x13
+    let x15 = x14 + x14
+    let x16 = x15 + x15
+    let x17 = x16 + x16
+    let x18 = x17 + x17
+    let x19 = x18 + x18
+    let x20 = x19 + x19
+    let x21 = x20 + x20
+    let x22 = x21 + x21
+    let x23 = x22 + x22
+    let x24 = x23 + x23
+    let x25 = x24 + x24
+    x25
+[<EntryPoint>]
+let main (_argv: string array) : int = if dag25 0 = 0 then 0 else 1
+"@
+        },
+        @{
+            Name = "Forall1e9"
+            Code = @"
+module StressForall1e9
+let checkHugeForall () : int =
+    let ok = forall i in 0 .. 1000000000 -> i >= 0
+    if ok then 0 else 1
+[<EntryPoint>]
+let main (_argv: string array) : int = checkHugeForall ()
+"@
+        }
+    )
+
+    $stressAllOk = $true
+    $stressSummary = @()
+    foreach ($fx in $stressFixtures) {
+        $fxPath = Join-Path $tmpDir ("stress_" + $fx.Name + ".clef")
+        [System.IO.File]::WriteAllText($fxPath, $fx.Code)
+        $res = Invoke-ClefMeasured -ArgList @("compile", $fxPath, "--check-only", "--analysis", "--no-cache") -TimeoutMs 15000
+        $ok = ($res.WallMs -lt 5000) -and ($res.PeakMB -lt 500) -and ($res.ExitCode -ne -999)
+        if (-not $ok) { $stressAllOk = $false }
+        $stressSummary += "$($fx.Name):rc=$($res.ExitCode),$($res.WallMs)ms,$($res.PeakMB)MB"
+    }
+    if ($stressAllOk) {
+        Pass "G35-4 All 5 exponential blowup stress fixtures bounded (<5s & <500MB each): $($stressSummary -join '; ')"
+    } else {
+        Fail "G35-4 Exponential blowup stress fixtures" ($stressSummary -join "; ")
+    }
+
+    # -----------------------------------------------------------------------
+    # G35-5: Dual-Mode (--shadow-kernel OFF & ON) Peak-RSS & Dossier Gate on Composer.fidproj
+    # -----------------------------------------------------------------------
+    $compProj = Join-Path $ws "Composer\src\Composer.fidproj"
+    $dossierPath = Join-Path $tmpDir "composer_g35_dossier.json"
+
+    $resOff = Invoke-ClefMeasured -ArgList @("compile", $compProj, "--check-only", "--analysis", "--no-cache") -TimeoutMs 300000
+    $offContractsOk = $false
+    if ($resOff.Output -match "contracts:\s*(\d+)/(\d+)\s+proved") {
+        $offContractsOk = ($Matches[1] -eq $Matches[2]) -and ([int]$Matches[2] -gt 40000)
+    }
+    $offPendingSumOk = $false
+    if ($resOff.Output -match "analysis:\s+pendingByKind=\[(.*?)\]\s+totalPending=(\d+)") {
+        $sum = 0
+        foreach ($m in [regex]::Matches($Matches[1], ":(\d+)")) { $sum += [int]$m.Groups[1].Value }
+        $offPendingSumOk = ($sum -eq [int]$Matches[2])
+    }
+    $offOk = ($resOff.ExitCode -eq 0) -and ($resOff.PeakMB -lt 7800) -and $offContractsOk -and $offPendingSumOk -and ($resOff.Output -match "0 violated") -and ($resOff.Output -match "sat:\s*0\b")
+    Write-Host "  [OFF metrics] wall=$($resOff.WallMs)ms peakRSS=$($resOff.PeakMB)MB"
+    ($resOff.Output -split "`r?`n") | Where-Object { $_ -match "^(analysis:|check:)" } | ForEach-Object { Write-Host "    $_" }
+    if ($offOk) {
+        Pass "G35-5a Composer.fidproj (--shadow-kernel OFF): $($resOff.WallMs)ms, PeakRSS=$($resOff.PeakMB)MB (<7800MB), 100% proved, 0 violated, sat:0"
+    } else {
+        Fail "G35-5a Composer.fidproj (--shadow-kernel OFF)" "rc=$($resOff.ExitCode) wall=$($resOff.WallMs)ms rss=$($resOff.PeakMB)MB ctOk=$offContractsOk pbOk=$offPendingSumOk"
+    }
+
+    $resOn = Invoke-ClefMeasured -ArgList @("compile", $compProj, "--check-only", "--analysis", "--no-cache", "--verify-freeze", "--verify-form", "--shadow-kernel", "--emit-dossier", $dossierPath) -TimeoutMs 360000
+    $onContractsOk = $false
+    if ($resOn.Output -match "contracts:\s*(\d+)/(\d+)\s+proved") {
+        $onContractsOk = ($Matches[1] -eq $Matches[2]) -and ([int]$Matches[2] -gt 40000)
+    }
+    $onPendingSumOk = $false
+    if ($resOn.Output -match "shadow-kernel:\s+pendingByKind=\[(.*?)\]\s+totalPending=(\d+)") {
+        $sum = 0
+        foreach ($m in [regex]::Matches($Matches[1], ":(\d+)")) { $sum += [int]$m.Groups[1].Value }
+        $onPendingSumOk = ($sum -eq [int]$Matches[2])
+    }
+    $formMemOk = $false
+    $formMemMB = -1.0
+    if ($resOn.Output -match "formMemMB=([0-9.]+)") {
+        $formMemMB = [double]$Matches[1]
+        $formMemOk = ($formMemMB -le 220.0)
+    }
+    $dossierOk = (Test-Path $dossierPath) -and ((Get-Item $dossierPath).Length -gt 1024)
+    $shadowZeroFail = ($resOn.Output -match "shadow-kernel:\s+OK\b.*diffs=0\b") -and
+                      ($resOn.Output -match "uncoveredObs=0\b") -and
+                      ($resOn.Output -match "uncoveredCts=0\b") -and
+                      ($resOn.Output -match "uncoveredDecls=0\b") -and
+                      ($resOn.Output -match "rejectedCerts=0\b") -and
+                      ($resOn.Output -match "emittedDiffs=0\b")
+    $formKernelClean = ($resOn.Output -match "form-kernel:.*impure=0\b.*cycles=0\b.*vac=0\b.*diffs=0\b")
+    $onOk = ($resOn.ExitCode -eq 0) -and ($resOn.PeakMB -lt 9000) -and $onContractsOk -and $onPendingSumOk -and $formMemOk -and $dossierOk -and $shadowZeroFail -and $formKernelClean -and ($resOn.Output -match "0 violated") -and ($resOn.Output -match "sat:\s*0\b")
+    Write-Host "  [ON metrics] wall=$($resOn.WallMs)ms peakRSS=$($resOn.PeakMB)MB"
+    ($resOn.Output -split "`r?`n") | Where-Object { $_ -match "^(analysis:|shadow-kernel:|form-kernel:|form-verify:|freeze-verify:|check:|dossier:)" } | ForEach-Object { Write-Host "    $_" }
+    if ($onOk) {
+        Pass "G35-5b Composer.fidproj (--shadow-kernel ON + dossier): $($resOn.WallMs)ms, PeakRSS=$($resOn.PeakMB)MB (<9000MB), formMemMB=$formMemMB (<=220), shadow-kernel OK (0 diffs/0 rejected), form-kernel clean (0 diffs/0 impure/0 cycles/0 vac)"
+    } else {
+        Fail "G35-5b Composer.fidproj (--shadow-kernel ON + dossier)" "rc=$($resOn.ExitCode) wall=$($resOn.WallMs)ms rss=$($resOn.PeakMB)MB ctOk=$onContractsOk pbOk=$onPendingSumOk formMem=$formMemMB dossier=$dossierOk shadow0=$shadowZeroFail fkClean=$formKernelClean"
+    }
+
+    # -----------------------------------------------------------------------
+    # G35-6: TheoremApp Real CDAG_STEP_BY_CUT Verification
+    # -----------------------------------------------------------------------
+    $thmSrc = Join-Path $tmpDir "theorem_app_cut.clef"
+    [System.IO.File]::WriteAllText($thmSrc, @"
+module TheoremAppCutTest
+
+prove lemmaIncPos (x: int) : unit =
+    require (x >= 0 && x < 1000000)
+    ensure (x + 1 > 0)
+    ()
+
+let useLemma (n: int) : int =
+    require (n >= 0 && n < 1000000)
+    ensure fun r -> r > 0
+    prove (lemmaIncPos n)
+    n + 1
+
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    if useLemma 5 = 6 then 0 else 1
+"@)
+    $resThm = Invoke-ClefMeasured -ArgList @("compile", $thmSrc, "--check-only", "--analysis", "--no-cache", "--verify-freeze", "--verify-form", "--shadow-kernel") -TimeoutMs 60000
+    $epcPath = Join-Path $ws "clef\src\Clef.Compiler.Service\Verification\Contracts\ExprAndPredChecker.clef"
+    $epcCutHits = (Select-String -Path $epcPath -Pattern "pkEmitBoundSequentCut").Count
+    if ($resThm.ExitCode -eq 0 -and
+        $resThm.Output -match "shadow-kernel:\s+OK\b.*diffs=0\b" -and
+        $resThm.Output -match "live-families=\[[^\]]*18:[1-9]" -and
+        $resThm.Output -match "rejectedCerts=0\b" -and
+        $resThm.Output -match "emittedDiffs=0\b" -and
+        $resThm.Output -match "contracts:\s*7/7\s+proved" -and
+        $resThm.Output -match "form-kernel:.*impure=0\b.*cycles=0\b.*vac=0\b.*diffs=0\b" -and
+        $epcCutHits -ge 4) {
+        Pass "G35-6 TheoremApp emits genuine CDAG_STEP_BY_CUT (family 18 verified by certVerifyBoundOne; pkEmitBoundSequentCut wired at $epcCutHits sites; shadow-kernel OK 0 diffs)"
+    } else {
+        Fail "G35-6 TheoremApp CDAG_STEP_BY_CUT" "rc=$($resThm.ExitCode) epcCutHits=$epcCutHits out=$($resThm.Output.Substring(0, [Math]::Min(500, $resThm.Output.Length)))"
+    }
+
+    Write-Host "=== Gate 3.5 Summary: $passed passed, $failed failed ==="
+    if ($failed -gt 0) { exit 1 } else { exit 0 }
+} finally {
+    Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+}

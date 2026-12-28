@@ -393,7 +393,7 @@ let writeShardResultFile
         let ceRaw = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCnt)]
         let ceLim = if ceRaw < 0 then 0 elif ceRaw > ccPool.Conditions.[0].Edges.CallerFi.Length then ccPool.Conditions.[0].Edges.CallerFi.Length else ceRaw
         let diagRaw = st.[(stSlotIdx StateSlot.DiagCnt)]
-        let diagLim = if diagRaw < 0 then 0 elif diagRaw > SYM_DIAG_CAP then SYM_DIAG_CAP else diagRaw
+        let diagLim = if diagRaw < 0 then 0 elif diagRaw > sym.Ext.Diag.Off.Length then sym.Ext.Diag.Off.Length else diagRaw
         let hcLim = if fnCnt <= 0 then 0 elif fnCnt > fnHasCheck.Length then fnHasCheck.Length else fnCnt
         let mutable hcCnt = 0
         let mutable hi = 0
@@ -671,11 +671,12 @@ let mergeShardResultFile
                 ccCondRecordEdge ccPool words.[pos + 0] words.[pos + 1] words.[pos + 2] words.[pos + 3]
                 pos <- pos + 4
                 ei <- ei + 1
-            let _sDiag = sym.Ext.Diag
             let mutable di = 0
             while di < diagLim && pos + 4 <= wCnt do
                 let curD = st.[(stSlotIdx StateSlot.DiagCnt)]
-                if curD >= 0 && curD < SYM_DIAG_CAP then
+                if curD >= 0 then
+                    symEnsureDiagCap sym (curD + 1)
+                    let _sDiag = sym.Ext.Diag
                     _sDiag.Off.[curD] <- words.[pos + 0]
                     _sDiag.Len.[curD] <- words.[pos + 1]
                     _sDiag.CodeId.[curD] <- words.[pos + 2]
@@ -1467,7 +1468,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let exCap = if srcLen * 2 > eBase then srcLen * 2 else eBase
     let kBase = if opts.CapMode = 2 then 131072 else 32768
     let stkCap = if srcLen / 4 > kBase then srcLen / 4 else kBase
-    let symCap = if opts.CapMode <> 0 && srcLen > SYM_CAP then srcLen else SYM_CAP
+    let symCap = 0
     let rBase = if opts.CapMode = 2 then 524288 else 131072
     let strCap = if srcLen > rBase then srcLen else rBase
     let tok = tokenSoaCreate tokCap
@@ -1479,12 +1480,10 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let strBuf : int array = Array.zeroCreate strCap
     let tPreLex = if opts.ShowTimings then nowMs () else 0
     // Populate DirState file table and run byte-preserving lexical directive pass (#if/#else/#endif/#line/#nowarn)
-    let dirFileCnt = if fileCnt <= 0 then 0 elif fileCnt <= DIR_FILE_CAP && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length then fileCnt else 0
+    let dirFileCnt = if fileCnt <= 0 then 0 elif fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length then fileCnt else 0
+    dirEnsureFileCap sym.Dir dirFileCnt
     sym.Dir.FileCnt.[0] <- dirFileCnt
-    let dirErrOff : int array = Array.zeroCreate DIR_ERR_CAP
-    let dirErrLen : int array = Array.zeroCreate DIR_ERR_CAP
-    let dirErrCode : int array = Array.zeroCreate DIR_ERR_CAP
-    let dirErrCnt : int array = Array.zeroCreate 1
+    let dirErrs = dirErrBufCreate ()
     let effDefCnt = if opts.DefCnt >= 0 && opts.DefCnt <= opts.Defines.Length then opts.DefCnt else 0
     let effKnownCnt = if opts.KnownCnt >= 0 && opts.KnownCnt <= opts.KnownDefines.Length then opts.KnownCnt else 0
     // Map each source file to its owning `.fidproj` project ID (`1..projCnt`) for `internal` accessibility (`Set 0161`).
@@ -1532,14 +1531,14 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
             pi2 <- pi2 + 1
         sym.Dir.FileProjId.[dfi] <- bestProj
         if fStart >= 0 && fEnd >= fStart && fEnd <= src.Length && effDefCnt >= 0 && effDefCnt <= opts.Defines.Length && effKnownCnt >= 0 && effKnownCnt <= opts.KnownDefines.Length then
-            preprocessFileDirectives src dfi fStart fEnd sym.Dir opts.Defines effDefCnt opts.KnownDefines effKnownCnt dirErrOff dirErrLen dirErrCode dirErrCnt
+            preprocessFileDirectives src dfi fStart fEnd sym.Dir opts.Defines effDefCnt opts.KnownDefines effKnownCnt dirErrs
         dfi <- dfi + 1
-    let dErrLim = if dirErrCnt.[0] <= 0 then 0 elif dirErrCnt.[0] <= DIR_ERR_CAP then dirErrCnt.[0] else DIR_ERR_CAP
+    let dErrLim = if dirErrs.Cnt <= 0 then 0 elif dirErrs.Cnt <= dirErrs.Off.Length && dirErrs.Cnt <= dirErrs.Len.Length && dirErrs.Cnt <= dirErrs.Code.Length then dirErrs.Cnt else 0
     let mutable dei = 0
     while dei < dErrLim do
         invariant (0 <= dei && dei <= dErrLim)
         decreases (dErrLim - dei)
-        recordTypeDiag dirErrOff.[dei] dirErrLen.[dei] dirErrCode.[dei] sym st
+        recordTypeDiag dirErrs.Off.[dei] dirErrs.Len.[dei] dirErrs.Code.[dei] sym st
         dei <- dei + 1
     if opts.UseFileLexCache && fileCnt > 1 && not opts.NoCache && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length then
         lexWithFileCache src fileSpans fileCnt opts.CacheDir opts.CompilerHash opts.NoCache tok st
@@ -1872,7 +1871,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
             if dossierFormatPendingByKindLine phgHdr phgObs "shadow-kernel: " pbBuf pbPos then
                 Console.ewriteln (sliceStr pbBuf 0 pbPos.[0])
             let mutable fkOk = true
-            if hasForm && form.TargetInfo.Length = FT_TARGET_LEN && form.FrontChecksMask.Length = 1 && form.FreezeDigest.Length = FREEZE_DIGEST_WORDS then
+            if hasForm && form.Counts.Length = FC_COUNTS_LEN && form.TargetInfo.Length = FT_TARGET_LEN && form.FrontChecksMask.Length = 1 && form.FreezeDigest.Length = FREEZE_DIGEST_WORDS then
                 let fkStats : int array = Array.zeroCreate 16
                 let fkRes = fkRunWholeKernel form phgHdr phgObs phgCts ccPool.LiveCerts fkStats
                 let fb : int array = Array.zeroCreate 1024

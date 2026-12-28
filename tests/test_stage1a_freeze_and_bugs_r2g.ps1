@@ -128,10 +128,10 @@ let main (_argv: string array) : int =
     [System.IO.File]::WriteAllText($a8Path, $sbA8.ToString())
 
     $outA8 = & $ClefExe compile $a8Path --check-only --diag-format json --no-cache 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0 -and ($outA8 -match '"code":"CCS8514"')) {
-        Pass "A8 array type interner overflow (>512) fails closed with CCS8514"
+    if ($LASTEXITCODE -eq 0 -and ($outA8 -notmatch '"code":"CCS8514"')) {
+        Pass "A8 array type interner grows unboundedly (>512) with 0 CCS8514 and zero aliasing"
     } else {
-        Fail "A8 array type interner overflow (>512)" "expected nonzero exit + CCS8514, got exit=$LASTEXITCODE"
+        Fail "A8 array type interner unbounded (>512)" "expected exit=0 and 0 CCS8514, got exit=$LASTEXITCODE"
     }
 
     # -----------------------------------------------------------------------
@@ -378,7 +378,7 @@ let main _ = 0
     }
 
     # -----------------------------------------------------------------------
-    # 10. A8-DimVec: internDimVec overflow (>255 dims) must fail closed with CCS8514 (no silent dimensionless collapse!)
+    # 10. A8-DimVec: internDimVec grows unboundedly past old 255 cap AND preserves distinct unit identity (no dimensionless collapse!)
     # -----------------------------------------------------------------------
     $sbDim = [System.Text.StringBuilder]::new()
     [void]$sbDim.AppendLine("module A8DimOverflow")
@@ -391,20 +391,20 @@ let main _ = 0
             $dk++
         }
     }
-    [void]$sbDim.AppendLine("let unsound (x: int<m0^18 * m1^16>) : int = x")
+    [void]$sbDim.AppendLine("let badAdd (x: int<m0^18 * m1^16>) (y: int<m0>) : int<m0> = x + y")
     [void]$sbDim.AppendLine("[<EntryPoint>]")
-    [void]$sbDim.AppendLine("let main (_argv: string array) : int = unsound 42")
+    [void]$sbDim.AppendLine("let main (_argv: string array) : int = 0")
     $dimPath = Join-Path $tmpDir "a8_dim_overflow.clef"
     [System.IO.File]::WriteAllText($dimPath, $sbDim.ToString())
     $outDim = & $ClefExe compile $dimPath --check-only --diag-format json --no-cache 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0 -and ($outDim -match '"code":"CCS8514"')) {
-        Pass "A8-DimVec measure dimension interner overflow (>255) fails closed with CCS8514"
+    if ($LASTEXITCODE -ne 0 -and ($outDim -match '"code":"CCS8040"') -and ($outDim -notmatch '"code":"CCS8514"')) {
+        Pass "A8-DimVec measure dimension interner grows unboundedly (>255) and preserves distinct unit identity (CCS8040, 0 CCS8514)"
     } else {
-        Fail "A8-DimVec overflow" "expected nonzero exit + CCS8514, got exit=$LASTEXITCODE"
+        Fail "A8-DimVec unbounded + unit identity" "expected nonzero exit + CCS8040 (0 CCS8514), got exit=$LASTEXITCODE"
     }
 
     # -----------------------------------------------------------------------
-    # 11. A8-AnonRec: internAnonRecType overflow (>1000 records) fails closed with CCS8514
+    # 11. A8-AnonRec: internAnonRecType grows unboundedly (>1000 records, 0 CCS8514)
     # -----------------------------------------------------------------------
     $sbAnon = [System.Text.StringBuilder]::new()
     [void]$sbAnon.AppendLine("module A8AnonRecOverflow")
@@ -416,14 +416,14 @@ let main _ = 0
     $anonPath = Join-Path $tmpDir "a8_anon_overflow.clef"
     [System.IO.File]::WriteAllText($anonPath, $sbAnon.ToString())
     $outAnon = & $ClefExe compile $anonPath --check-only --diag-format json --no-cache 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0 -and ($outAnon -match '"code":"CCS8514"')) {
-        Pass "A8-AnonRec anonymous record interner overflow (>1000) fails closed with CCS8514"
+    if ($LASTEXITCODE -eq 0 -and ($outAnon -notmatch '"code":"CCS8514"')) {
+        Pass "A8-AnonRec anonymous record interner grows unboundedly (>1000) with 0 CCS8514"
     } else {
-        Fail "A8-AnonRec overflow" "expected nonzero exit + CCS8514, got exit=$LASTEXITCODE"
+        Fail "A8-AnonRec unbounded (>1000)" "expected exit=0 and 0 CCS8514, got exit=$LASTEXITCODE"
     }
 
     # -----------------------------------------------------------------------
-    # 12. A8-DeclEnum: DeclEnum overflow (>256 enums) fails closed with CCS8514
+    # 12. A8-DeclEnum: DeclEnum grows unboundedly (>256 enums, 0 CCS8514)
     # -----------------------------------------------------------------------
     $sbEnum = [System.Text.StringBuilder]::new()
     [void]$sbEnum.AppendLine("module A8EnumOverflow")
@@ -435,14 +435,14 @@ let main _ = 0
     $enumPath = Join-Path $tmpDir "a8_enum_overflow.clef"
     [System.IO.File]::WriteAllText($enumPath, $sbEnum.ToString())
     $outEnum = & $ClefExe compile $enumPath --check-only --diag-format json --no-cache 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0 -and ($outEnum -match '"code":"CCS8514"')) {
-        Pass "A8-DeclEnum enum table overflow (>256) fails closed with CCS8514"
+    if ($LASTEXITCODE -eq 0 -and ($outEnum -notmatch '"code":"CCS8514"')) {
+        Pass "A8-DeclEnum enum table grows unboundedly (>256) with 0 CCS8514"
     } else {
-        Fail "A8-DeclEnum overflow" "expected nonzero exit + CCS8514, got exit=$LASTEXITCODE"
+        Fail "A8-DeclEnum unbounded (>256)" "expected exit=0 and 0 CCS8514, got exit=$LASTEXITCODE"
     }
 
     # -----------------------------------------------------------------------
-    # 13. A8-DuCase: DeclDu DuCaseCnt overflow (>2560 cases) fails closed with CCS8514
+    # 13. A8-DuCase: DeclDu DuCaseCnt grows unboundedly (>2560 cases, 0 CCS8514)
     # -----------------------------------------------------------------------
     $sbDuC = [System.Text.StringBuilder]::new()
     [void]$sbDuC.AppendLine("module A8DuCaseOverflow")
@@ -458,14 +458,14 @@ let main _ = 0
     $duCPath = Join-Path $tmpDir "a8_ducase_overflow.clef"
     [System.IO.File]::WriteAllText($duCPath, $sbDuC.ToString())
     $outDuC = & $ClefExe compile $duCPath --check-only --diag-format json --no-cache 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0 -and ($outDuC -match '"code":"CCS8514"')) {
-        Pass "A8-DuCase DU case table overflow (>2560) fails closed with CCS8514"
+    if ($LASTEXITCODE -eq 0 -and ($outDuC -notmatch '"code":"CCS8514"')) {
+        Pass "A8-DuCase DU case table grows unboundedly (>2560) with 0 CCS8514"
     } else {
-        Fail "A8-DuCase overflow" "expected nonzero exit + CCS8514, got exit=$LASTEXITCODE"
+        Fail "A8-DuCase unbounded (>2560)" "expected exit=0 and 0 CCS8514, got exit=$LASTEXITCODE"
     }
 
     # -----------------------------------------------------------------------
-    # 14. A9-Du681Rqa: DeclDu #681 with requireQualifiedAccess fails closed cleanly without OOB corruption
+    # 14. A9-Du681Rqa: DeclDu #681 with requireQualifiedAccess grows unboundedly AND preserves RequireQualifiedAccess flag!
     # -----------------------------------------------------------------------
     $sbDu681 = [System.Text.StringBuilder]::new()
     [void]$sbDu681.AppendLine("module A9Du681Rqa")
@@ -473,14 +473,16 @@ let main _ = 0
         [void]$sbDu681.AppendLine("type U$di : requireQualifiedAccess = | A$di | B$di")
     }
     [void]$sbDu681.AppendLine("[<EntryPoint>]")
-    [void]$sbDu681.AppendLine("let main (_argv: string array) : int = 0")
+    [void]$sbDu681.AppendLine("let main (_argv: string array) : int =")
+    [void]$sbDu681.AppendLine("    let x = A681")
+    [void]$sbDu681.AppendLine("    match x with | U681.A681 -> 0 | U681.B681 -> 1")
     $du681Path = Join-Path $tmpDir "a9_du681_rqa.clef"
     [System.IO.File]::WriteAllText($du681Path, $sbDu681.ToString())
     $outDu681 = & $ClefExe compile $du681Path --check-only --diag-format json --no-cache 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0 -and ($outDu681 -match '"code":"CCS8514"')) {
-        Pass "A9-Du681Rqa DU #681 with requireQualifiedAccess fails closed cleanly with CCS8514"
+    if ($LASTEXITCODE -ne 0 -and ($outDu681 -match '"category":"RequireQualifiedAccess"|"code":"CLEF|"code":"CCS0039"') -and ($outDu681 -notmatch '"code":"CCS8514"')) {
+        Pass "A9-Du681Rqa DU #681 grows unboundedly (0 CCS8514) and preserves RequireQualifiedAccess flag"
     } else {
-        Fail "A9-Du681Rqa" "expected nonzero exit + CCS8514, got exit=$LASTEXITCODE"
+        Fail "A9-Du681Rqa unbounded + RQA" "expected nonzero exit + RequireQualifiedAccess (0 CCS8514), got exit=$LASTEXITCODE"
     }
 
     # -----------------------------------------------------------------------

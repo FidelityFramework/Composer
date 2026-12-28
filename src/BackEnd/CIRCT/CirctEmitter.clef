@@ -18,7 +18,7 @@ let fpgaTypeBits (sym: SymStore) (ty: int) : int =
     if ty = (int PrimType.Bool) then 1
     elif isEnumTy ty then
         let rei = ty - (int TypeRange.EnumBase)
-        if rei >= 0 && rei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && rei < SYM_ENUM_CAP then
+        if rei >= 0 && rei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && rei < _sEnum.MetaWord.Length then
             let eb = enumMetaExactBits _sEnum.MetaWord.[rei]
             if eb > 0 then eb else 32
         else 32
@@ -28,7 +28,7 @@ let fpgaTypeBits (sym: SymStore) (ty: int) : int =
         if rc > 0 then phgExactBitsRange 0 (rc - 1) else 1
     elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) then
         let ri = ty - (int TypeRange.RecBase)
-        if ri >= 0 && ri < SYM_REC_FLAGS_CAP && recLayoutKindOf sym ri = LayoutKind.BitPacked then
+        if ri >= 0 && ri < sym.Core.Rec.Flags.Length && recLayoutKindOf sym ri = LayoutKind.BitPacked then
             let tw = recLayoutTotalBits sym ri
             if tw > 0 then tw else 1
         else 32
@@ -106,13 +106,13 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             let fk = toFieldKind ast.F4.[o].Idx
             if fk = FieldKind.RecordField && recvN >= 0 && (astEffTy ast (recvN)) >= (int TypeRange.RecBase) && (astEffTy ast (recvN)) < (int TypeRange.DuBase) then
                 let ri = (astEffTy ast (recvN)) - (int TypeRange.RecBase)
-                if ri >= 0 && ri < SYM_REC_FLAGS_CAP && recLayoutKindOf sym ri = LayoutKind.BitPacked then
+                if ri >= 0 && ri < sym.Core.Rec.Flags.Length && recLayoutKindOf sym ri = LayoutKind.BitPacked then
                     let rw = emitFpgaExpr recvN src tok ast ex sym st out
                     let totalW = recLayoutTotalBits sym ri
                     let effTotalW = if totalW > 0 then totalW else 1
                     let ro = ri
                     let gFld = _sRec.FldStart.[ro] + ast.F5.[o]
-                    if gFld >= 0 && gFld < SYM_REC_BITFLD_CAP then
+                    if gFld >= 0 && gFld < sym.Ext.RecBitFld.BitOff.Length then
                         let bfo = gFld
                         let bitOff = _sRecBitFld.BitOff.[bfo]
                         let bitW = _sRecBitFld.BitWidth.[bfo]
@@ -177,7 +177,7 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         | NodeKind.Record ->
             let rTy = (astEffTy ast (o))
             let ri = rTy - (int TypeRange.RecBase)
-            if rTy >= (int TypeRange.RecBase) && rTy < (int TypeRange.DuBase) && ri >= 0 && ri < SYM_REC_FLAGS_CAP && recLayoutKindOf sym ri = LayoutKind.BitPacked then
+            if rTy >= (int TypeRange.RecBase) && rTy < (int TypeRange.DuBase) && ri >= 0 && ri < sym.Core.Rec.Flags.Length && recLayoutKindOf sym ri = LayoutKind.BitPacked then
                 let ro = ri
                 let fStart = _sRec.FldStart.[ro]
                 let fCnt = _sRec.FldCnt.[ro]
@@ -189,7 +189,7 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 let mutable fi = 0
                 while fi < fCnt do
                     let gFld = fStart + fi
-                    if gFld >= 0 && gFld < SYM_REC_BITFLD_CAP then
+                    if gFld >= 0 && gFld < sym.Ext.RecBitFld.BitOff.Length then
                         let bfo = gFld
                         let bw = _sRecBitFld.BitWidth.[bfo]
                         if bw > 0 then
@@ -363,7 +363,7 @@ let emitFpgaFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) 
     emitStr out st "module {\n"
     // RFC 0007 §5.2: Emit independent `seq.firmem` BRAM banks per column for settled Tier-2 (`DisjointColumns`) SoA structs!
     let recCntF = st.[(stSlotIdx StateSlot.RecCnt)]
-    let recLimF = if recCntF <= 0 then 0 elif recCntF > SYM_REC_FLAGS_CAP then SYM_REC_FLAGS_CAP else recCntF
+    let recLimF = if recCntF <= 0 then 0 elif recCntF > sym.Core.Rec.Flags.Length then sym.Core.Rec.Flags.Length else recCntF
     let mutable rfi = 0
     while rfi < recLimF do
         if recLayoutSoaTier sym rfi = SoaTier.DisjointColumns then

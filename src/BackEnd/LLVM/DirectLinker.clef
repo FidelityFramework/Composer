@@ -109,7 +109,8 @@ let lowerToWasm (buf: int array) (len: int) (path: string) (prefix: string) (src
             emit.[5] <- objPath
             if runExec "llc" emit "" "" false <> 0 then
                 Console.ewriteln "clef: WebAssembly object emission failed"
-            else result <- linkWasmModule objPath path src sym count
+            elif count >= 0 && count <= sym.Core.Fn.Flags.Length then
+                result <- linkWasmModule objPath path src sym count
             let _ = c_unlink objPath
             ()
         let _ = c_unlink bc
@@ -727,7 +728,7 @@ let compileAndLinkMultiFileCgus
     let rtCgu = if externCntOut.[1] >= 0 && externCntOut.[1] < maxCgus then externCntOut.[1] else fileCnt
     let strCntNow = st.[(stSlotIdx StateSlot.StrCnt)]
     let mpCntRaw = sym.Work.State.[SYM_WORK_MATCH_PLAN_CNT]
-    let mpCapNow = if mpCntRaw > 0 && mpCntRaw <= SYM_MATCH_PLAN_CAP then mpCntRaw elif mpCntRaw > SYM_MATCH_PLAN_CAP then SYM_MATCH_PLAN_CAP else 1
+    let mpCapNow = if mpCntRaw > 0 then mpCntRaw else 1
     let sigCntNow = st.[(stSlotIdx StateSlot.FnSigCnt)]
     let usedStr : int array = Array.zeroCreate (if strCntNow > 0 then strCntNow else 1)
     let usedLut : int array = Array.zeroCreate mpCapNow

@@ -626,7 +626,7 @@ let tryServeTier1Cache (input: int array) (cacheBase: string) (compilerHash: int
         if not fphgOk then -1
         elif checkOnly then
             if jsonDiag then
-                let emptySym = symStoreCreate SYM_CAP
+                let emptySym = symStoreCreate 0
                 let dEmpty = diagTableSoaCreate 1
                 let jBuf : int array = Array.zeroCreate 4096
                 let jLen = diagRenderJson true src emptySym st filePaths fileSpans fileCnt dEmpty 0 0 cachedStats jBuf

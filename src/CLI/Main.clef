@@ -429,7 +429,7 @@ let runClefxScript (scriptPath: string) (target: CompileTarget) (emitIr: bool) (
         let ast = astSoaCreate 65536
         let ex : int array = Array.zeroCreate 262144
         let stk : int array = Array.zeroCreate 65536
-        let sym = symStoreCreate SYM_CAP
+        let sym = symStoreCreate 0
         let strBuf : int array = Array.zeroCreate 262144
         let out : int array = Array.zeroCreate 4194304
         let rc = replCheckScriptSrc src filePaths fileSpans target emitIr checkOnly tok ast ex stk sym strBuf st out
@@ -484,7 +484,7 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
         let ast = astSoaCreate 65536
         let ex : int array = Array.zeroCreate 262144
         let stk : int array = Array.zeroCreate 65536
-        let sym = symStoreCreate SYM_CAP
+        let sym = symStoreCreate 0
         let strBuf : int array = Array.zeroCreate 262144
         let out : int array = Array.zeroCreate 4194304
         replEvalExpr defsBuf 0 valBuf 0 evalExpr target emitIr checkOnly tok ast ex stk sym strBuf out
@@ -499,7 +499,7 @@ let cmdRepl (argv: string array) (startIdx: int) : int =
         let ast = astSoaCreate 65536
         let ex : int array = Array.zeroCreate 262144
         let stk : int array = Array.zeroCreate 65536
-        let sym = symStoreCreate SYM_CAP
+        let sym = symStoreCreate 0
         let strBuf : int array = Array.zeroCreate 262144
         let out : int array = Array.zeroCreate 4194304
         let one : int array = Array.zeroCreate 1
@@ -2570,7 +2570,7 @@ let cmdTest (argv: string array) (startIdx: int) : int =
                 if failed = 0 then 0 else 1
 
 let printHelp () : unit =
-    Console.writeln "clef 0.5.1 - Pure-Clef Native Toolchain (zero .NET)"
+    Console.writeln "clef 0.6.0 - Pure-Clef Native Toolchain (zero .NET)"
     Console.writeln "Usage:"
     Console.writeln "  clef --version | --help"
     Console.writeln "  clef new [--lib|--bin] <name>"
@@ -2619,7 +2619,7 @@ let dispatchCli (argv: string array) : int =
         if sub = "__cgu-worker" then
             cmdCguWorker argv 1
         elif sub = "--version" || sub = "-V" then
-            Console.writeln "clef 0.5.1 (pure-Clef native toolchain, zero-.NET)"
+            Console.writeln "clef 0.6.0 (pure-Clef native toolchain, zero-.NET)"
             0
         elif sub = "--help" || sub = "-h" then
             printHelp ()
