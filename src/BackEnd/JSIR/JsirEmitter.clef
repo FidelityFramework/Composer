@@ -60,7 +60,7 @@ let isAutoAwaitedJsirCall (nid: int) (ast: AstSoA) (sym: SymStore) : bool =
     else
         let o = nid
         if (int ast.Kind.[o]) = (int NodeKind.Call) && ast.F4.[o].Idx = (int CallKind.User) && ast.F5.[o] >= 0 then
-            (_sFn.Flags.[ast.F5.[o]] &&& (int FnFlag.JsAsync)) <> 0
+            ((symEffFnFlags sym (ast.F5.[o])) &&& (int FnFlag.JsAsync)) <> 0
         else false
 
 let emitJsirUnquotedStrSlice (src: int array) (tok: TokenSoA) (ti: int) (st: int array) (out: int array) : unit =
@@ -500,7 +500,7 @@ let emitJsirFnNameRaw (fi: int) (src: int array) (sym: SymStore) (st: int array)
     let _sFn = sym.Core.Fn
     let _sMod = sym.Core.Mod
     let fo = fi
-    let flags = _sFn.Flags.[fo]
+    let flags = (symEffFnFlags sym (fo))
     let ownerTag = (flags >>> 16) &&& 4095
     if _sFn.NameLen.[fo] = 0 && hasFnFlag flags FnFlag.Eager then
         emitStr out st "__clef$startup$"
@@ -646,13 +646,13 @@ let wrapJsirInboundRet (valId: int) (retTy: int) (isTier0: bool) (sym: SymStore)
 let emitJsirHostGet (fi: int) (src: int array) (tok: TokenSoA) (sym: SymStore) (st: int array) (out: int array) : int =
     let _sFn = sym.Core.Fn
     let fo = fi
-    let flags = _sFn.Flags.[fo]
+    let flags = (symEffFnFlags sym (fo))
     let isTier0 = (flags &&& (int FnFlag.JsTier0)) <> 0
     let nameId = emitJsirExternNameLit fi src tok sym st out
     let rawId =
         if isTier0 then emitJsirCall1 "__clef_get_host_t0" nameId st out
         else emitJsirCall1 "__clef_get_host" nameId st out
-    wrapJsirInboundRet rawId _sFn.RetTy.[fo] isTier0 sym st out
+    wrapJsirInboundRet rawId (symEffFnRetTy sym (fo)) isTier0 sym st out
 
 let emitJsirCtorField (valId: int) (cKind: int) (tag: int) (si: int) (st: int array) (out: int array) : int =
     let ck = toPatCtorKind cKind
@@ -707,12 +707,12 @@ let rec emitJsirPatCond (patN: int) (valId: int) (src: int array) (tok: TokenSoA
             if ck = PatVarKind.ConstLit then
                 let v = ast.F5.[po]
                 let litId =
-                    if ast.Ty.[po].Idx = (int PrimType.Bool) then emitJsirBoolLit (v <> 0) st out
+                    if (astEffTy ast (po)) = (int PrimType.Bool) then emitJsirBoolLit (v <> 0) st out
                     else emitJsirNumLit v st out
                 emitJsirBin "===" valId litId st out
             elif ck = PatVarKind.OptionNone || ck = PatVarKind.NullaryDuOrEmpty then
                 let tLit = emitJsirNumLit ast.F5.[po] st out
-                if ck = PatVarKind.NullaryDuOrEmpty && isTagOnlyDuTy sym ast.Ty.[po].Idx then
+                if ck = PatVarKind.NullaryDuOrEmpty && isTagOnlyDuTy sym (astEffTy ast (po)) then
                     emitJsirBin "===" valId tLit st out
                 else
                     let stg = emitJsirMember valId "tag" st out
@@ -799,7 +799,7 @@ let rec emitJsirPatCond (patN: int) (valId: int) (src: int array) (tok: TokenSoA
         | NodeKind.PatArr ->
             let ps = ast.F1.[po].Idx
             let pc = ast.F2.[po].Idx
-            let isStrPat = ast.Ty.[po].Idx = (int PrimType.Str)
+            let isStrPat = (astEffTy ast (po)) = (int PrimType.Str)
             let lenId = if isStrPat then emitJsirCall1 "__clef_str_char_len" valId st out else emitJsirCall1 "__clef_view_len" valId st out
             let pcLit = emitJsirNumLit pc st out
             let mutable accId = emitJsirBin "===" lenId pcLit st out
@@ -983,7 +983,7 @@ let rec emitJsirPatAndBinds (pid: int) (valId: int) (src: int array) (tok: Token
         elif pk = (int NodeKind.PatArr) then
             let ps = ast.F1.[po].Idx
             let pc = ast.F2.[po].Idx
-            let isStrPat = ast.Ty.[po].Idx = (int PrimType.Str)
+            let isStrPat = (astEffTy ast (po)) = (int PrimType.Str)
             let mutable ei = 0
             while ei < pc do
                 let sp = ex.[ps + ei]
@@ -1078,7 +1078,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             elif vk = VarKind.BuiltinPi then
                 emitJsirMember (emitJsirIdent "Math" st out) "PI" st out
             elif vk = VarKind.ConstLit then
-                let cty = ast.Ty.[o].Idx
+                let cty = (astEffTy ast (o))
                 let cval = ast.Aux.[o]
                 if cty = (int PrimType.Bool) then emitJsirBoolLit (cval <> 0) st out
                 elif cty = (int PrimType.Str) then emitJsirStrLitSid cval sym strBuf st out
@@ -1105,7 +1105,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             elif vk = VarKind.NullaryDu then
                 let dci = ast.F5.[o]
                 let tag = _sDuCase.Tag.[dci]
-                if isTagOnlyDuTy sym ast.Ty.[o].Idx then
+                if isTagOnlyDuTy sym (astEffTy ast (o)) then
                     emitJsirNumLit tag st out
                 else
                     let objId = emitJsirSsaDef st out
@@ -1126,7 +1126,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitJsirCall0 "__clef_list_empty" st out
             elif vk = VarKind.ZeroArgFn then
                 let fi = ast.F5.[o]
-                if (_sFn.Flags.[fi] &&& (int FnFlag.JsExtern)) <> 0 then
+                if ((symEffFnFlags sym (fi)) &&& (int FnFlag.JsExtern)) <> 0 then
                     emitJsirHostGet fi src tok sym st out
                 else
                     let fId = emitJsirFnIdent fi src sym st out
@@ -1138,7 +1138,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         | NodeKind.Unary ->
             let op = ast.F1.[o].Idx
             let subId = emitJsirExpr ast.F2.[o].Idx src tok ast ex sym strBuf st out
-            let isIntUn = ast.Ty.[o].Idx = (int PrimType.Int) || ast.Ty.[o].Idx = (int PrimType.Char) || isEnumTy ast.Ty.[o].Idx
+            let isIntUn = (astEffTy ast (o)) = (int PrimType.Int) || (astEffTy ast (o)) = (int PrimType.Char) || isEnumTy (astEffTy ast (o))
             if op = (int TokenKind.Minus) then
                 if isIntUn then emitJsirCall1 "__clef_i64_neg" subId st out
                 else emitJsirUnary "-" subId st out
@@ -1171,16 +1171,16 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             elif op = (int TokenKind.Pow) then
                 let lhsId = emitJsirExpr lhsN src tok ast ex sym strBuf st out
                 let rhsId = emitJsirExpr rhsN src tok ast ex sym strBuf st out
-                if isFloatTy ast.Ty.[o].Idx then emitJsirMathCall2 "pow" lhsId rhsId st out
+                if isFloatTy (astEffTy ast (o)) then emitJsirMathCall2 "pow" lhsId rhsId st out
                 else emitJsirCall2 "__clef_ipow" lhsId rhsId st out
-            elif op = (int TokenKind.Slash) && not (isFloatTy ast.Ty.[o].Idx) then
+            elif op = (int TokenKind.Slash) && not (isFloatTy (astEffTy ast (o))) then
                 let lhsId = emitJsirExpr lhsN src tok ast ex sym strBuf st out
                 let rhsId = emitJsirExpr rhsN src tok ast ex sym strBuf st out
                 emitJsirCall2 "__clef_i64_div" lhsId rhsId st out
             else
                 let lhsId = emitJsirExpr lhsN src tok ast ex sym strBuf st out
                 let rhsId = emitJsirExpr rhsN src tok ast ex sym strBuf st out
-                let isIntBin = ast.Ty.[o].Idx = (int PrimType.Int) || ast.Ty.[o].Idx = (int PrimType.Char) || isEnumTy ast.Ty.[o].Idx
+                let isIntBin = (astEffTy ast (o)) = (int PrimType.Int) || (astEffTy ast (o)) = (int PrimType.Char) || isEnumTy (astEffTy ast (o))
                 if op = (int TokenKind.Plus) then
                     if isIntBin then emitJsirCall2 "__clef_i64_add" lhsId rhsId st out
                     else emitJsirBin "+" lhsId rhsId st out
@@ -1195,7 +1195,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     if isIntBin then emitJsirCall2 "__clef_i64_mod" lhsId rhsId st out
                     else emitJsirBin "%" lhsId rhsId st out
                 elif op = (int TokenKind.Eq) || op = (int TokenKind.Neq) || op = (int TokenKind.Lt) || op = (int TokenKind.Le) || op = (int TokenKind.Gt) || op = (int TokenKind.Ge) then
-                    let ltE = mlirRepTy sym ast.Ty.[lhsN].Idx
+                    let ltE = mlirRepTy sym (astEffTy ast (lhsN))
                     let needsStructCmp =
                         isAnyArrTyPhg ltE
                         || isAnyViewTy ltE
@@ -1248,7 +1248,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 // RFC 0006: Proved `check` elides predicate & else branch in JSIR too!
                 emitJsirExpr ast.F3.[o].Idx src tok ast ex sym strBuf st out
             else
-                let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
+                let effPred = astEffCheckPred ast o
                 let condId = emitJsirExpr effPred src tok ast ex sym strBuf st out
                 let cId = emitJsirSsaDef st out
                 emitStr out st "\"jshir.conditional_expression\"("
@@ -1268,7 +1268,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitStr out st "  }) : (!jsir.any) -> !jsir.any\n"
                 cId
         | NodeKind.While ->
-            let inAsync = sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <> 0
+            let inAsync = sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <> 0
             let fnId = emitJsirSsaDef st out
             if inAsync then
                 emitStr out st "\"jsir.arrow_function_expression\"() <{async = true, generator = false}> ({\n"
@@ -1302,7 +1302,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitStr out st ") : (!jsir.any) -> !jsir.any\n"
             if inAsync then emitJsirAwait callId st out else callId
         | NodeKind.For ->
-            let inAsync = sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <> 0
+            let inAsync = sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <> 0
             let varTok = ast.F1.[o].Idx
             let rawForMode = ast.F4.[o].Idx
             let fMode = forLoopMode rawForMode
@@ -1320,7 +1320,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"const\"}> ({\n"
                 let domRef = emitJsirIdentRef "__dom" st out
                 let domRaw = emitJsirExpr ast.F2.[o].Idx src tok ast ex sym strBuf st out
-                let domVal = if ast.Ty.[ast.F2.[o].Idx].Idx = (int PrimType.Str) then emitJsirCall1 "__clef_str_to_chars" domRaw st out else domRaw
+                let domVal = if (astEffTy ast (ast.F2.[o].Idx)) = (int PrimType.Str) then emitJsirCall1 "__clef_str_to_chars" domRaw st out else domRaw
                 let domDecl = emitJsirSsaDef st out
                 emitStr out st "\"jsir.variable_declarator\"("
                 emitSsa out st domRef
@@ -1642,7 +1642,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitJsirAssign vRef vId st out
         | NodeKind.AssignIdx ->
             let arrN = ast.F1.[o].Idx
-            let at = ast.Ty.[arrN].Idx
+            let at = (astEffTy ast (arrN))
             let arrId = emitJsirExpr arrN src tok ast ex sym strBuf st out
             let idxId = emitJsirExpr ast.F2.[o].Idx src tok ast ex sym strBuf st out
             let vId = emitJsirExpr ast.F3.[o].Idx src tok ast ex sym strBuf st out
@@ -1653,7 +1653,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitJsirAssign mRef vId st out
         | NodeKind.Index ->
             let arrN = ast.F1.[o].Idx
-            let at = ast.Ty.[arrN].Idx
+            let at = (astEffTy ast (arrN))
             let arrId = emitJsirExpr arrN src tok ast ex sym strBuf st out
             let idxId = emitJsirExpr ast.F2.[o].Idx src tok ast ex sym strBuf st out
             if at = (int PrimType.Str) then
@@ -1665,7 +1665,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         | NodeKind.ArrLength ->
             let arrN = ast.F1.[o].Idx
             let arrId = emitJsirExpr arrN src tok ast ex sym strBuf st out
-            if isAnyViewTy ast.Ty.[arrN].Idx then
+            if isAnyViewTy (astEffTy ast (arrN)) then
                 emitJsirCall1 "__clef_view_len" arrId st out
             else
                 emitJsirMember arrId "length" st out
@@ -1675,7 +1675,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitJsirFnIdent ast.F5.[o] src sym st out
             elif fk = FieldKind.ModZeroArgFn then
                 let fi = ast.F5.[o]
-                if hasFnFlag _sFn.Flags.[fi] FnFlag.JsExtern then
+                if hasFnFlag (symEffFnFlags sym (fi)) FnFlag.JsExtern then
                     emitJsirHostGet fi src tok sym st out
                 else
                     let fId = emitJsirFnIdent fi src sym st out
@@ -1685,7 +1685,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitJsirNumLit ast.F5.[o] st out
             else
                 let recvN = ast.F1.[o].Idx
-                let recvTy = mlirRepTy sym ast.Ty.[recvN].Idx
+                let recvTy = mlirRepTy sym (astEffTy ast (recvN))
                 let objId = emitJsirExpr recvN src tok ast ex sym strBuf st out
                 let fTok = ast.F2.[o].Idx
                 if isBoundedSingleIntStructTy sym recvTy then
@@ -1700,7 +1700,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     let bitOff = _sRecBitFld.BitOff.[bfo]
                     let bitW = _sRecBitFld.BitWidth.[bfo]
                     let bias = _sRecBitFld.Bias.[bfo]
-                    let fTy = mlirRepTy sym ast.Ty.[o].Idx
+                    let fTy = mlirRepTy sym (astEffTy ast (o))
                     let rawNum =
                         if bitW <= 0 then
                             emitJsirNumLit bias st out
@@ -1812,7 +1812,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     let fTok = ex.[fStart + i * 2]
                     let vExpr = ex.[fStart + i * 2 + 1]
                     let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
-                    let fTy = mlirRepTy sym _sRecFld.Ty.[rfStart + fIdx]
+                    let fTy = mlirRepTy sym (symEffRecFldTy sym (rfStart + fIdx))
                     let fvId = emitJsirExpr vExpr src tok ast ex sym strBuf st out
                     let gFld = rfStart + fIdx
                     if gFld >= 0 && gFld < SYM_REC_BITFLD_CAP then
@@ -1877,7 +1877,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                         if ovIdx >= 0 then
                             emitJsirExpr ex.[fStart + ovIdx * 2 + 1] src tok ast ex sym strBuf st out
                         else
-                            let bTyA = ast.Ty.[baseN].Idx
+                            let bTyA = (astEffTy ast (baseN))
                             if bTyA >= (int TypeRange.RecBase) && bTyA < (int TypeRange.DuBase) && isBoundedSingleIntStructRec sym (bTyA - (int TypeRange.RecBase)) then
                                 emitJsirIdent "__ab" st out
                             else
@@ -1965,8 +1965,8 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitStr out st "  }) : () -> !jsir.any\n"
                 objId
         | NodeKind.Lambda ->
-            let prevAsync = sym.Raw.[tcFlagIdx TcFlagSlot.InAsync]
-            sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <- 0
+            let prevAsync = sym.Work.State.[SYM_WORK_JS_IN_ASYNC]
+            sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <- 0
             let pStart = ast.F1.[o].Idx
             let pCnt = ast.F2.[o].Idx
             let fnId = emitJsirSsaDef st out
@@ -1984,14 +1984,14 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitJsirExprsEnd pIds pCnt st out
             emitStr out st "  }, {\n  }, {\n"
             let bId = emitJsirExpr ast.F3.[o].Idx src tok ast ex sym strBuf st out
-            sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <- prevAsync
+            sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <- prevAsync
             emitStr out st "  \"jsir.expr_region_end\"("
             emitSsa out st bId
             emitStr out st ") : (!jsir.any) -> ()\n"
             emitStr out st "  }) : () -> !jsir.any\n"
             fnId
         | NodeKind.Block ->
-            let inAsync = sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <> 0
+            let inAsync = sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <> 0
             let bStart = ast.F1.[o].Idx
             let bCnt = ast.F2.[o].Idx
             let fnId = emitJsirSsaDef st out
@@ -2051,7 +2051,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 elif sk = (int NodeKind.Let) then
                     let nt = ast.F1.[sn].Idx
                     let rhsL = ast.F4.[sn].Idx
-                    let varTyL = ast.F5.[sn]
+                    let varTyL = astEffF5 ast sn
                     if nt <> -1 then
                         let vId0 = emitJsirExpr rhsL src tok ast ex sym strBuf st out
                         let vId = emitJsirMaybeCloneStruct vId0 varTyL rhsL ast sym st out
@@ -2132,30 +2132,30 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitStr out st ") : (!jsir.any) -> !jsir.any\n"
             if inAsync then emitJsirAwait callId st out else callId
         | NodeKind.Call ->
-            let inAsync = sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <> 0
+            let inAsync = sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <> 0
             let ck = ast.F4.[o].Idx
             let argStart = ast.F2.[o].Idx
             let argCnt = ast.F3.[o].Idx
             match toCallKind (ck) with
             | CallKind.User ->
-                if ast.F5.[o] >= 0 && (_sFn.Flags.[ast.F5.[o]] &&& (int FnFlag.JsExtern)) <> 0 then
+                if ast.F5.[o] >= 0 && ((symEffFnFlags sym (ast.F5.[o])) &&& (int FnFlag.JsExtern)) <> 0 then
                     // `[<JsExtern(...)>]` lowers through `__clef_call_host_async` (Async=true), `__clef_call_host` (Tier 1-3), or `__clef_call_host_t0` (Tier 0)!
                     let cfi = ast.F5.[o]
                     let cfo = cfi
-                    let cFlags = _sFn.Flags.[cfo]
+                    let cFlags = (symEffFnFlags sym (cfo))
                     let isTier0 = (cFlags &&& (int FnFlag.JsTier0)) <> 0
                     let isAsyncExt = (cFlags &&& (int FnFlag.JsAsync)) <> 0
                     let pStart = _sFn.ParamStart.[cfo]
                     let pCnt = _sFn.ParamCnt.[cfo]
                     let nameId = emitJsirExternNameLit cfi src tok sym st out
-                    let dropUnit = argCnt = 1 && pCnt = 1 && ast.Ty.[ex.[pStart]].Idx = (int PrimType.Unit)
+                    let dropUnit = argCnt = 1 && pCnt = 1 && (astEffTy ast (ex.[pStart])) = (int PrimType.Unit)
                     let realArgCnt = if dropUnit then 0 else argCnt
                     let callArgs : int array = Array.zeroCreate (max 0 (1 + realArgCnt))
                     callArgs.[0] <- nameId
                     let mutable ai = 0
                     while ai < realArgCnt do
                         let rawArg = emitJsirExpr ex.[argStart + ai] src tok ast ex sym strBuf st out
-                        let pTy = if ai < pCnt then ast.Ty.[ex.[pStart + ai]].Idx else (int PrimType.Unknown)
+                        let pTy = if ai < pCnt then (astEffTy ast (ex.[pStart + ai])) else (int PrimType.Unknown)
                         callArgs.[1 + ai] <- wrapJsirOutboundArg rawArg pTy sym st out
                         ai <- ai + 1
                     let hostFn =
@@ -2165,11 +2165,11 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     let rawRes = emitJsirCallIds hostFn callArgs (1 + realArgCnt) st out
                     if isAsyncExt && inAsync then
                         let awRes = emitJsirAwait rawRes st out
-                        wrapJsirInboundRet awRes _sFn.RetTy.[cfo] false sym st out
+                        wrapJsirInboundRet awRes (symEffFnRetTy sym (cfo)) false sym st out
                     elif isAsyncExt then
                         rawRes
                     else
-                        wrapJsirInboundRet rawRes _sFn.RetTy.[cfo] isTier0 sym st out
+                        wrapJsirInboundRet rawRes (symEffFnRetTy sym (cfo)) isTier0 sym st out
                 elif ast.F5.[o] >= 0 then
                     let cfi = ast.F5.[o]
                     let calleeId = emitJsirFnIdent cfi src sym st out
@@ -2179,7 +2179,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                         aIds.[i] <- emitJsirExpr ex.[argStart + i] src tok ast ex sym strBuf st out
                         i <- i + 1
                     let callId = emitJsirCallIds calleeId aIds argCnt st out
-                    if inAsync && (_sFn.Flags.[cfi] &&& (int FnFlag.JsAsync)) <> 0 then
+                    if inAsync && ((symEffFnFlags sym (cfi)) &&& (int FnFlag.JsAsync)) <> 0 then
                         emitJsirAwait callId st out
                     else callId
                 else
@@ -2267,7 +2267,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             | CallKind.ArrLen | CallKind.ViewLength ->
                 let a0N = ex.[argStart]
                 let a0 = emitJsirExpr a0N src tok ast ex sym strBuf st out
-                if ck = (int CallKind.ViewLength) || isAnyViewTy ast.Ty.[a0N].Idx then
+                if ck = (int CallKind.ViewLength) || isAnyViewTy (astEffTy ast (a0N)) then
                     emitJsirCall1 "__clef_view_len" a0 st out
                 else
                     emitJsirMember a0 "length" st out
@@ -2379,7 +2379,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 let vId =
                     if ck = (int CallKind.ArenaAllocFill) && argCnt >= 3 then emitJsirExpr ex.[argStart + 2] src tok ast ex sym strBuf st out
                     else
-                        let eTy = mlirRepTy sym (contiguousElemTy sym ast.Ty.[o].Idx)
+                        let eTy = mlirRepTy sym (contiguousElemTy sym (astEffTy ast (o)))
                         if eTy = (int PrimType.Bool) then emitJsirBoolLit false st out
                         elif isBitPackedTy sym eTy && recLayoutTotalBits sym (eTy - (int TypeRange.RecBase)) > 32 then emitJsirCall1 "BigInt" (emitJsirNumLit 0 st out) st out
                         else emitJsirNumLit 0 st out
@@ -2392,7 +2392,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 let vId =
                     if ck = (int CallKind.ArenaTryAllocFill) && argCnt >= 3 then emitJsirExpr ex.[argStart + 2] src tok ast ex sym strBuf st out
                     else
-                        let innerTy = if ast.Ty.[o].Idx >= (int TypeRange.OptBase) && ast.Ty.[o].Idx < (int TypeRange.ResBase) then sym.Raw.[(symSlot SymRegion.OptBase) + (ast.Ty.[o].Idx - (int TypeRange.OptBase))] else (int PrimType.Int)
+                        let innerTy = if (astEffTy ast (o)) >= (int TypeRange.OptBase) && (astEffTy ast (o)) < (int TypeRange.ResBase) then sym.Raw.[(symSlot SymRegion.OptBase) + ((astEffTy ast (o)) - (int TypeRange.OptBase))] else (int PrimType.Int)
                         let eTy = mlirRepTy sym (contiguousElemTy sym innerTy)
                         if eTy = (int PrimType.Bool) then emitJsirBoolLit false st out
                         elif isBitPackedTy sym eTy && recLayoutTotalBits sym (eTy - (int TypeRange.RecBase)) > 32 then emitJsirCall1 "BigInt" (emitJsirNumLit 0 st out) st out
@@ -2425,7 +2425,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 let vId =
                     if ck = (int CallKind.ArrCreate) && argCnt >= 2 then emitJsirExpr ex.[argStart + 1] src tok ast ex sym strBuf st out
                     else
-                        let eTy = mlirRepTy sym (contiguousElemTy sym ast.Ty.[o].Idx)
+                        let eTy = mlirRepTy sym (contiguousElemTy sym (astEffTy ast (o)))
                         if eTy = (int PrimType.Bool) then emitJsirBoolLit false st out
                         elif isBitPackedTy sym eTy && recLayoutTotalBits sym (eTy - (int TypeRange.RecBase)) > 32 then emitJsirCall1 "BigInt" (emitJsirNumLit 0 st out) st out
                         else emitJsirNumLit 0 st out
@@ -2460,7 +2460,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             | CallKind.CastInt ->
                 if argCnt >= 1 then
                     let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
-                    if ast.Ty.[ex.[argStart]].Idx = (int PrimType.Int) then a0
+                    if (astEffTy ast (ex.[argStart])) = (int PrimType.Int) then a0
                     else
                         let n0 = emitJsirCall1 "Number" a0 st out
                         emitJsirMathCall1 "trunc" n0 st out
@@ -2655,7 +2655,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 let co = dci
                 let tag = _sDuCase.Tag.[co]
                 let payCnt = _sDuCase.PayCnt.[co]
-                let unpackTup = payCnt > 1 && argCnt = 1 && ast.Ty.[ex.[argStart]].Idx >= (int TypeRange.TupBase) && ast.Ty.[ex.[argStart]].Idx < (int TypeRange.OptBase)
+                let unpackTup = payCnt > 1 && argCnt = 1 && (astEffTy ast (ex.[argStart])) >= (int TypeRange.TupBase) && (astEffTy ast (ex.[argStart])) < (int TypeRange.OptBase)
                 let fldCnt = if unpackTup then payCnt else argCnt
                 let objId = emitJsirSsaDef st out
                 emitStr out st "\"jsir.object_expression\"() ({\n"
@@ -2751,7 +2751,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     i <- i + 1
                 emitJsirCallIds calleeId aIds argCnt st out
         | NodeKind.Match ->
-            let inAsync = sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <> 0
+            let inAsync = sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <> 0
             let scrutN = ast.F1.[o].Idx
             let armStart = ast.F2.[o].Idx
             let armCnt = ast.F3.[o].Idx
@@ -3035,17 +3035,17 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             let mCall = emitJsirCallIds pId args 1 st out
             if inAsync then emitJsirAwait mCall st out else mCall
         | NodeKind.CeAsyncAll ->
-            let inAsync = sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <> 0
+            let inAsync = sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <> 0
             let eStart = ast.F1.[o].Idx
             let armCnt = ast.F2.[o].Idx
             // Launch sibling `and!` arms concurrently without premature await, then `await Promise.all([...])`!
-            sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <- 0
+            sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <- 0
             let aIds : int array = Array.zeroCreate (if armCnt > 0 then armCnt else 1)
             let mutable i = 0
             while i < armCnt do
                 aIds.[i] <- emitJsirExpr ex.[eStart + i] src tok ast ex sym strBuf st out
                 i <- i + 1
-            sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <- if inAsync then 1 else 0
+            sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <- if inAsync then 1 else 0
             let arrId = emitJsirSsaDef st out
             emitStr out st "\"jsir.array_expression\"("
             let mutable j = 0
@@ -3170,10 +3170,10 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             args.[0] <- arrId; args.[1] <- loId; args.[2] <- hiId
             args.[3] <- emitJsirNumLit (if loN >= 0 then 1 else 0) st out
             args.[4] <- emitJsirNumLit (if hiN >= 0 then 1 else 0) st out
-            let fnName = if ast.Ty.[srcN].Idx = (int PrimType.Str) then "__clef_str_slice" else "__clef_view_slice"
+            let fnName = if (astEffTy ast (srcN)) = (int PrimType.Str) then "__clef_str_slice" else "__clef_view_slice"
             emitJsirCallIds (emitJsirIdent fnName st out) args 5 st out
         | NodeKind.ArrComp ->
-            let inAsync = sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <> 0
+            let inAsync = sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <> 0
             let exS = ast.F1.[o].Idx
             let compKind = toArrCompKind ast.F2.[o].Idx
             let varTokOrCnt = ast.F4.[o].Idx
@@ -6758,7 +6758,7 @@ let emitJsirBodyExpr (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
             elif sk = (int NodeKind.Let) then
                 let nt = ast.F1.[sn].Idx
                 let rhsL = ast.F4.[sn].Idx
-                let varTyL = ast.F5.[sn]
+                let varTyL = astEffF5 ast sn
                 if nt <> -1 then
                     let vId0 = emitJsirExpr rhsL src tok ast ex sym strBuf st out
                     let vId = emitJsirMaybeCloneStruct vId0 varTyL rhsL ast sym st out
@@ -6918,7 +6918,7 @@ let emitJsirMemoBodyAssign (fi: int) (bodyN: int) (src: int array) (tok: TokenSo
             elif sk = (int NodeKind.Let) then
                 let nt = ast.F1.[sn].Idx
                 let rhsL = ast.F4.[sn].Idx
-                let varTyL = ast.F5.[sn]
+                let varTyL = astEffF5 ast sn
                 if nt <> -1 then
                     let vId0 = emitJsirExpr rhsL src tok ast ex sym strBuf st out
                     let vId = emitJsirMaybeCloneStruct vId0 varTyL rhsL ast sym st out
@@ -6995,7 +6995,7 @@ let emitJsirHostClass (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
     let _sFn = sym.Core.Fn
     let fo = fi
     let dn = _sFn.DeclNode.[fo]
-    let metaTok = ast.Ty.[dn].Idx - 1
+    let metaTok = (astEffTy ast (dn)) - 1
     let mutable recN = ast.F5.[dn]
     if recN >= 0 && (int ast.Kind.[recN]) = (int NodeKind.Block) && ast.F2.[recN].Idx = 1 then
         recN <- ex.[ast.F1.[recN].Idx]
@@ -7064,7 +7064,7 @@ let emitJsirHostClass (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 else -1
             if handlerFi >= 0 then
                 let hfo = handlerFi
-                let hAsync = (_sFn.Flags.[hfo] &&& (int FnFlag.JsAsync)) <> 0
+                let hAsync = ((symEffFnFlags sym (hfo)) &&& (int FnFlag.JsAsync)) <> 0
                 let hPCnt = _sFn.ParamCnt.[hfo]
                 let extraCnt = if hPCnt >= 2 then hPCnt - 2 else 0
                 emitStr out st "  \"jsir.class_method\"() <{async = "
@@ -7137,7 +7137,7 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
         eChk <- eChk + 1
     st.[(stSlotIdx StateSlot.OutLen)] <- 0
     st.[(stSlotIdx StateSlot.Ssa)] <- 0
-    sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <- 0
+    sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <- 0
     emitStr out st "\"jsir.file\"() <{comments = []}> ({\n"
     emitStr out st "\"jsir.program\"() <{source_type = \"module\"}> ({\n"
     // Phase 4: Emit top-level ES module imports (`cloudflare:workers` DurableObject + `[<JsBridge(...)>]` installers)
@@ -7146,10 +7146,10 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     let mutable scanFi = 0
     while scanFi < fnCnt do
         let sfo = scanFi
-        let sFlags = _sFn.Flags.[sfo]
+        let sFlags = (symEffFnFlags sym (sfo))
         if (sFlags &&& (int FnFlag.JsHostClass)) <> 0 && (sFlags &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable))) = 0 then
             let sdn = _sFn.DeclNode.[sfo]
-            let mTok = ast.Ty.[sdn].Idx - 1
+            let mTok = (astEffTy ast (sdn)) - 1
             if tokStrEqLit src tok mTok "DurableObject" then
                 needDurableObjectImport <- true
         scanFi <- scanFi + 1
@@ -7159,7 +7159,7 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     scanFi <- 0
     while scanFi < fnCnt do
         let sfo = scanFi
-        let sFlags = _sFn.Flags.[sfo]
+        let sFlags = (symEffFnFlags sym (sfo))
         if (sFlags &&& (int FnFlag.JsBridge)) <> 0 then
             let pTok = _sFn.Aux.[sfo]
             if pTok >= 0 then
@@ -7189,7 +7189,7 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     let mutable hasExportDefault = false
     let mutable edi = 0
     while edi < fnCnt && not hasExportDefault do
-        if (_sFn.Flags.[edi] &&& (int FnFlag.JsExportDefault)) <> 0 then
+        if ((symEffFnFlags sym (edi)) &&& (int FnFlag.JsExportDefault)) <> 0 then
             hasExportDefault <- true
         edi <- edi + 1
     let cCnt = st.[(stSlotIdx StateSlot.ConstCnt)]
@@ -7251,7 +7251,7 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     let mutable fi = 0
     while fi < fnCnt do
         let fo = fi
-        let flags = _sFn.Flags.[fo]
+        let flags = (symEffFnFlags sym (fo))
         let skipBits = (int FnFlag.Extern) ||| (int FnFlag.Lambda) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable) ||| (int FnFlag.GenericTmpl) ||| (int FnFlag.JsHostClass) ||| (int FnFlag.JsBridge)
         let isDefValOnly = (flags &&& (int FnFlag.JsExportDefault)) <> 0 && _sFn.ParamCnt.[fo] = 0
         if (flags &&& skipBits) = 0 && not isDefValOnly then
@@ -7263,7 +7263,7 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
             if isMemoGlobal then
                 emitJsirMemoLetZero fi false st out
                 emitJsirMemoLetZero fi true st out
-            sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <- if isAsyncFn then 1 else 0
+            sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <- if isAsyncFn then 1 else 0
             let isAction = dn >= 0 && dn < ast.Kind.Length && ast.Kind.[dn] = NodeKind.DeclDo
             if not isAction then emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
             if isAsyncFn then
@@ -7298,13 +7298,13 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 emitJsirBodyExpr ast.F5.[dn] src tok ast ex sym strBuf st out
             emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n"
             if not isAction then emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n"
-            sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <- 0
+            sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <- 0
         fi <- fi + 1
     // Phase 4: Emit `[<JsHostClass("...")>]` ES2022 class declarations
     fi <- 0
     while fi < fnCnt do
         let fo = fi
-        let flags = _sFn.Flags.[fo]
+        let flags = (symEffFnFlags sym (fo))
         if (flags &&& (int FnFlag.JsHostClass)) <> 0 && (flags &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable))) = 0 then
             emitJsirHostClass fi src tok ast ex sym st out
         fi <- fi + 1
@@ -7312,7 +7312,7 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     fi <- 0
     while fi < fnCnt do
         let fo = fi
-        let flags = _sFn.Flags.[fo]
+        let flags = (symEffFnFlags sym (fo))
         if (flags &&& (int FnFlag.JsExportDefault)) <> 0 && (flags &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable))) = 0 then
             let dn = _sFn.DeclNode.[fo]
             let pCnt = _sFn.ParamCnt.[fo]
@@ -7333,7 +7333,7 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     let mutable je = 0
     while je < jsEagerCnt do
         let efi = jsEagerFns.[je]
-        let efl = _sFn.Flags.[efi]
+        let efl = (symEffFnFlags sym (efi))
         let isDefVal = (efl &&& (int FnFlag.JsExportDefault)) <> 0 && _sFn.ParamCnt.[efi] = 0
         if (efl &&& jsSkipBits) = 0 && not isDefVal then
             let efId = emitJsirFnIdent efi src sym st out
@@ -7345,6 +7345,6 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
         let eId = emitJsirIdentSlice src _sFn.NameOff.[efo] _sFn.NameLen.[efo] st out
         let callId = emitJsirCall1 "__clef_run_entry" eId st out
         emitJsirExprStmt callId st out
-    sym.Raw.[tcFlagIdx TcFlagSlot.InAsync] <- 0
+    sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <- 0
     emitStr out st "}, {\n^bb0:\n}) : () -> ()\n"
     emitStr out st "}) : () -> ()\n"

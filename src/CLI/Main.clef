@@ -17,6 +17,7 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Fidelity.PHG.PhgScopeDelta
+open Fidelity.PHG.PhgForm
 open Clef.Compiler.Service.Baker.PhgBuilder
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
 open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
@@ -651,6 +652,10 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable lockedMode = false
     let mutable emergencySkipProofs = false
     let mutable auditProofs = false
+    let mutable auditAstMutations = false
+    let mutable verifyFreeze = false
+    let mutable verifyForm = false
+    let mutable dumpForm = false
     let mutable foldMask = 255
     let mutable jobs = 1
     let mutable shardIdx = 0
@@ -754,6 +759,18 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             i <- i + 1
         elif a = "--audit-proofs" then
             auditProofs <- true
+            i <- i + 1
+        elif a = "--audit-ast-mutations" then
+            auditAstMutations <- true
+            i <- i + 1
+        elif a = "--verify-freeze" then
+            verifyFreeze <- true
+            i <- i + 1
+        elif a = "--verify-form" then
+            verifyForm <- true
+            i <- i + 1
+        elif a = "--dump-form" then
+            dumpForm <- true
             i <- i + 1
         elif a = "--fold-mask" && i + 1 < argv.Length then
             let ms = argv.[i + 1]
@@ -1123,7 +1140,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     wArgs.[wi + 1] <- exportModName
                 shardHandles.[ws - 1] <- if selfExe.Length > 0 then spawnExecAsync selfExe wArgs else -1
                 ws <- ws + 1
-        let bypassTier1 = (jsonDiag && showAnalysis) || noCache || useSmt || auditProofs || foldMask <> 255 || dossierPath.Length > 0 || shardCnt > 1 || linkMode <> 0 || exportBarePath.Length > 0 || effWarnAsErr || cliHasDefines || showRpcWait
+        let bypassTier1 = (jsonDiag && showAnalysis) || noCache || useSmt || auditProofs || auditAstMutations || verifyFreeze || verifyForm || dumpForm || foldMask <> 255 || dossierPath.Length > 0 || shardCnt > 1 || linkMode <> 0 || exportBarePath.Length > 0 || effWarnAsErr || cliHasDefines || showRpcWait
         if wantParallel && bypassTier1 then
             spawnWorkersNow ()
             spawnedEarly <- true
@@ -1291,9 +1308,13 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                               | CompileTarget.Fpga -> 3
                               | _ -> 0
                           EmergencySkipProofs = emergencySkipProofs
-                          UseProofCache = (not noCache && not auditProofs && effShardCnt <= 1)
+                          UseProofCache = (not noCache && not auditProofs && not auditAstMutations && not verifyFreeze && not verifyForm && not dumpForm && effShardCnt <= 1)
                           RunSmtGate = (not emergencySkipProofs && useSmt)
                           AuditProofs = auditProofs
+                          AuditAstMutations = auditAstMutations
+                          VerifyFreeze = verifyFreeze
+                          VerifyForm = verifyForm
+                          DumpForm = dumpForm
                           FoldMask = foldMask
                           ShowTimings = showTimings
                           TraceSaturation = jsonDiag && showAnalysis
@@ -1374,7 +1395,27 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     1
                 else
                 if showRpcWait then dumpRpcWait src tok sym filePaths fileSpans fileCnt jsonDiag
-                if checkOnly then
+                let mutable dumpWriteErr = false
+                if dumpForm && fe.HasForm then
+                    let f = fe.Form
+                    if f.Counts.Length = FC_COUNTS_LEN && f.TargetInfo.Length = FT_TARGET_LEN && f.FrontChecksMask.Length = 1 && f.FreezeDigest.Length = FREEZE_DIGEST_WORDS then
+                        let rawEst = f.Counts.[FC_FORM] * 192 + f.Counts.[FC_PLACE] * 96 + f.Counts.[FC_HOST_META] * 96 + 65536
+                        let estCap = if rawEst < 65536 then 65536 elif rawEst > 67108864 then 67108864 else rawEst
+                        let dumpBuf : int array = Array.zeroCreate estCap
+                        let dLen = formDumpToBuffer f src dumpBuf
+                        if dLen < 0 then
+                            Console.ewriteln (String.concat2 "clef compile: --dump-form output exceeded buffer capacity (bytes=" (String.concat2 (Format.int estCap) "); failing closed instead of truncating"))
+                            dumpWriteErr <- true
+                        elif checkOnly && outPath.Length > 0 then
+                            if writeFileBytes outPath dumpBuf dLen <> 0 then
+                                Console.ewriteln (String.concat2 "clef compile: failed to write --dump-form output: " outPath)
+                                dumpWriteErr <- true
+                        else
+                            writeStdoutBytes dumpBuf dLen
+                if dumpWriteErr then
+                    ccPoolStoreRelease ccPool
+                    1
+                elif checkOnly then
                     let diags = diagTableSoaCreate 256
                     let dCnt =
                         if st.[(stSlotIdx StateSlot.DiagCnt)] > 0 then diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
@@ -1456,6 +1497,9 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         elif srcLen * 12 > 1048576 then srcLen * 12
                         else 1048576
                     let out : int array = Array.zeroCreate (max 0 outCap)
+                    let preEmitSnap =
+                        if auditAstMutations then astMutSnapshotCapture ast sym st
+                        else astMutSnapshotEmpty ()
                     let rc =
                         match target with
                         | CompileTarget.Jsir ->
@@ -1554,10 +1598,17 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                       VersionScript = versionScript
                                       DefFile = defFile }
                                 compileAndLinkMultiFileCgus fileCnt fileSpans src tok ast ex stk sym strBuf st phgNodes out noCache cacheDir compilerHash tKey outPath linkCfg showTimings tStart tLoad tPreLex tLex tParse tCheck tPhg tCacheLoad tContracts tNtu
-                    if rc = 0 && not noCache && not emergencySkipProofs && linkMode = 0 && exportBarePath.Length = 0 && st.[(stSlotIdx StateSlot.DiagCnt)] = 0 then
+                    if auditAstMutations then
+                        let _ = astMutSnapshotDiff "backend-emit" preEmitSnap ast sym st
+                        ()
+                    let mutable finalRc = rc
+                    if (verifyFreeze || auditAstMutations) && finalRc = 0 then
+                        if not (verifyFreezeBarrier "backend-emit" ast ex sym fe.Form fe.HasForm st) then
+                            finalRc <- 1
+                    if finalRc = 0 && not noCache && not emergencySkipProofs && linkMode = 0 && exportBarePath.Length = 0 && st.[(stSlotIdx StateSlot.DiagCnt)] = 0 then
                         saveCompileCache input cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats outPath (outPath.Length > 0)
                     ccPoolStoreRelease ccPool
-                    rc
+                    finalRc
 
 let probeDirectTool (tool: string) : bool =
     let args : string array = Array.zeroCreate 2
@@ -2287,6 +2338,10 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                           UseProofCache = false
                           RunSmtGate = false
                           AuditProofs = false
+                          AuditAstMutations = false
+                          VerifyFreeze = false
+                          VerifyForm = false
+                          DumpForm = false
                           FoldMask = 255
                           ShowTimings = false
                           TraceSaturation = false

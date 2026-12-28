@@ -77,7 +77,7 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             w
         | NodeKind.Var ->
             let ti = ast.F1.[o].Idx
-            let vb = fpgaTypeBits sym ast.Ty.[o].Idx
+            let vb = fpgaTypeBits sym (astEffTy ast (o))
             let z = freshSsa st
             emitStr out st "    %w"
             emitInt out st z
@@ -104,8 +104,8 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         | NodeKind.Field ->
             let recvN = ast.F1.[o].Idx
             let fk = toFieldKind ast.F4.[o].Idx
-            if fk = FieldKind.RecordField && recvN >= 0 && ast.Ty.[recvN].Idx >= (int TypeRange.RecBase) && ast.Ty.[recvN].Idx < (int TypeRange.DuBase) then
-                let ri = ast.Ty.[recvN].Idx - (int TypeRange.RecBase)
+            if fk = FieldKind.RecordField && recvN >= 0 && (astEffTy ast (recvN)) >= (int TypeRange.RecBase) && (astEffTy ast (recvN)) < (int TypeRange.DuBase) then
+                let ri = (astEffTy ast (recvN)) - (int TypeRange.RecBase)
                 if ri >= 0 && ri < SYM_REC_FLAGS_CAP && recLayoutKindOf sym ri = LayoutKind.BitPacked then
                     let rw = emitFpgaExpr recvN src tok ast ex sym st out
                     let totalW = recLayoutTotalBits sym ri
@@ -175,7 +175,7 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitStr out st " = hw.constant 0 : i32\n"
                 w
         | NodeKind.Record ->
-            let rTy = ast.Ty.[o].Idx
+            let rTy = (astEffTy ast (o))
             let ri = rTy - (int TypeRange.RecBase)
             if rTy >= (int TypeRange.RecBase) && rTy < (int TypeRange.DuBase) && ri >= 0 && ri < SYM_REC_FLAGS_CAP && recLayoutKindOf sym ri = LayoutKind.BitPacked then
                 let ro = ri
@@ -211,7 +211,7 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                                     emitInt out st bw
                                     emitStr out st "\n"
                                     z
-                            let exprBits = if exprN >= 0 then fpgaTypeBits sym ast.Ty.[exprN].Idx else bw
+                            let exprBits = if exprN >= 0 then fpgaTypeBits sym (astEffTy ast (exprN)) else bw
                             let narrowW =
                                 if exprBits > bw then
                                     let nw = freshSsa st
@@ -310,7 +310,7 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             if phgElidesCheck ast o then
                 emitFpgaExpr ast.F3.[o].Idx src tok ast ex sym st out
             else
-                let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
+                let effPred = astEffCheckPred ast o
                 let cv = emitFpgaExpr effPred src tok ast ex sym st out
                 let tv = emitFpgaExpr ast.F3.[o].Idx src tok ast ex sym st out
                 let ev = emitFpgaExpr ast.F4.[o].Idx src tok ast ex sym st out
@@ -376,7 +376,7 @@ let emitFpgaFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) 
             let mutable cfi = 0
             while cfi < fCnt do
                 let fo = fStart + cfi
-                let et = contiguousElemTy sym _sRecFld.Ty.[fo]
+                let et = contiguousElemTy sym (symEffRecFldTy sym (fo))
                 let eb = fpgaTypeBits sym et
                 emitStr out st "    %bank_"
                 emitSlice out st src _sRecFld.NameOff.[fo] _sRecFld.NameLen.[fo]
@@ -391,12 +391,12 @@ let emitFpgaFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) 
     let mutable fi = 0
     while fi < fnCnt do
         let fo = fi
-        let flags = _sFn.Flags.[fo]
+        let flags = (symEffFnFlags sym (fo))
         if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) then
             let dn = _sFn.DeclNode.[fo]
             let pStart = _sFn.ParamStart.[fo]
             let pCnt = _sFn.ParamCnt.[fo]
-            let retTy = _sFn.RetTy.[fo]
+            let retTy = (symEffFnRetTy sym (fo))
             let retBits = fpgaTypeBits sym retTy
             st.[(stSlotIdx StateSlot.Ssa)] <- 0
             emitStr out st "  hw.module @"
@@ -409,7 +409,7 @@ let emitFpgaFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) 
                 if pnt >= 0 && tokEqLit src tok pnt "clk" then
                     emitStr out st "in %clk : !seq.clock, "
                 else
-                    let pTy = ast.Ty.[pn].Idx
+                    let pTy = (astEffTy ast (pn))
                     let eb = phgGetExactBits phgNodes (pn + 1)
                     let pBits =
                         if pTy >= (int TypeRange.RecBase) && pTy < (int TypeRange.DuBase) && recLayoutKindOf sym (pTy - (int TypeRange.RecBase)) = LayoutKind.BitPacked then

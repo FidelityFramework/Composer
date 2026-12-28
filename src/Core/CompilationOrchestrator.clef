@@ -18,6 +18,8 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Fidelity.PHG.PhgScopeDelta
+open Fidelity.PHG.PhgForm
+open Clef.Compiler.Service.Baker.FormBuilder
 open Clef.Compiler.Service.Baker.PhgBuilder
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
 open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
@@ -295,6 +297,10 @@ type FrontendPipelineOptions : struct =
       UseProofCache: bool
       RunSmtGate: bool
       AuditProofs: bool
+      AuditAstMutations: bool
+      VerifyFreeze: bool
+      VerifyForm: bool
+      DumpForm: bool
       FoldMask: int
       ShowTimings: bool
       TraceSaturation: bool
@@ -692,6 +698,8 @@ type FrontendPipelineResult : struct =
       PhgEdges: PhgEdgesSoA
       PhgObs: PhgObsSoA
       PhgCts: PhgCtsSoA
+      Form: FormSoA
+      HasForm: bool
       FnCacheKeys: int array
       FnCacheMeta: IncCacheMetaSoA
       FnCacheObs: int array
@@ -1010,7 +1018,7 @@ let applyCExportBareManifest
                     elif matchCnt > 1 then
                         errMsg <- String.concat2 "ambiguous export symbol across multiple modules (specify --export-module): " cName
                     else
-                        let fl0 = _sFn.Flags.[matchFi]
+                        let fl0 = symEffFnFlags sym matchFi
                         if hasFnFlag fl0 FnFlag.CExport then
                             errMsg <- String.concat2 "duplicate export symbol in .fbare manifest: " cName
                         else
@@ -1026,22 +1034,23 @@ let applyCExportBareManifest
                                 errMsg <- String.concat2 "C-ABI non-void export must return int: " cName
                             else
                                 if not isUnitZero then
+                                    let wkExp = ast.Work.[0]
                                     let mutable pj = 0
                                     while errMsg.Length = 0 && pj < pCnt do
                                         let pn = ex.[fnPStart + pj]
                                         if ast.Ty.[pn].Idx <> (int PrimType.Int) then
                                             errMsg <- String.concat2 "C-ABI export parameter must have Clef type int: " cName
                                         else
-                                            let curF3 = ast.F3.[pn].Idx
+                                            let curF3 = astEffParamAttr ast pn
                                             let curTag = paramAbiTag curF3
                                             if curTag <> 0 && curTag <> pTags.[pj] then
                                                 errMsg <- String.concat2 "C-ABI export [<Abi(...)>] mismatch against .fbare for " cName
-                                            else
-                                                ast.F3.[pn] <- nodeIndex (setParamAbiTag curF3 pTags.[pj])
+                                            elif pn >= 0 && pn < wkExp.ParamAbiTag.Length then
+                                                wkExp.ParamAbiTag.[pn] <- nodeIndex pTags.[pj]
                                         pj <- pj + 1
-                                if errMsg.Length = 0 then
-                                    let cleared = fl0 &&& (~~~((int FnFlag.Unreachable) ||| (15 <<< 8)))
-                                    _sFn.Flags.[matchFi] <- cleared ||| (int FnFlag.CExport) ||| ((retAbi &&& 15) <<< 8)
+                                if errMsg.Length = 0 && matchFi >= 0 && matchFi < sym.Work.FnFlags.Length then
+                                    let curW = sym.Work.FnFlags.[matchFi] &&& (~~~((int FnFlag.Unreachable) ||| (15 <<< 8)))
+                                    sym.Work.FnFlags.[matchFi] <- curW ||| (int FnFlag.CExport) ||| ((retAbi &&& 15) <<< 8)
             ei <- ei + 1
         if errMsg.Length = 0 && ver = 3 then
             let (erc, o7) = bareReadUInt data dataLen off
@@ -1111,6 +1120,325 @@ let applyCExportBareManifest
             1
         else
             0
+
+/// Read-only snapshot of AstSoA wire/analysis columns and mutable SymStore type/flag columns
+/// used by `--audit-ast-mutations` to measure post-check mutations across pipeline stages.
+type AstMutationSnapshot : struct =
+    { AstCnt: int
+      ExCnt: int
+      Kind: int array
+      F1: int array
+      F2: int array
+      F3: int array
+      F4: int array
+      F5: int array
+      Ty: int array
+      Aux: int array
+      Extent: int array
+      BoundsConflict: int array
+      FnCnt: int
+      FnRetTy: int array
+      FnFlags: int array
+      FnSigCnt: int
+      FnSigFlags: int array
+      RecFldCnt: int
+      RecFldTy: int array
+      CapCnt: int
+      CapTy: int array }
+
+let astMutSnapshotEmpty () : AstMutationSnapshot =
+    { AstCnt = 0; ExCnt = 0
+      Kind = Array.zeroCreate 0; F1 = Array.zeroCreate 0; F2 = Array.zeroCreate 0
+      F3 = Array.zeroCreate 0; F4 = Array.zeroCreate 0; F5 = Array.zeroCreate 0
+      Ty = Array.zeroCreate 0; Aux = Array.zeroCreate 0
+      Extent = Array.zeroCreate 0; BoundsConflict = Array.zeroCreate 0
+      FnCnt = 0; FnRetTy = Array.zeroCreate 0; FnFlags = Array.zeroCreate 0
+      FnSigCnt = 0; FnSigFlags = Array.zeroCreate 0
+      RecFldCnt = 0; RecFldTy = Array.zeroCreate 0
+      CapCnt = 0; CapTy = Array.zeroCreate 0 }
+
+let astMutClamp (n: int) (cap: int) : int =
+    ensure fun r -> 0 <= r && (cap < 0 || r <= cap)
+    if n <= 0 || cap <= 0 then 0
+    elif n <= cap then n
+    else cap
+
+/// Capture a read-only snapshot of all 8 AST wire columns, analysis extent/conflict columns,
+/// extra-node count (`ExCnt`), and mutable SymStore type/flag columns. Performs zero writes to compiler state.
+let astMutSnapshotCapture (ast: AstSoA) (sym: SymStore) (st: int array) : AstMutationSnapshot =
+    require (st.Length >= 64)
+    let rawAst = st.[stSlotIdx StateSlot.AstCnt]
+    let rawEx = st.[stSlotIdx StateSlot.ExCnt]
+    let n0 = astMutClamp rawAst ast.Kind.Length
+    let n1 = astMutClamp n0 ast.F1.Length
+    let n2 = astMutClamp n1 ast.F2.Length
+    let n3 = astMutClamp n2 ast.F3.Length
+    let n4 = astMutClamp n3 ast.F4.Length
+    let n5 = astMutClamp n4 ast.F5.Length
+    let n6 = astMutClamp n5 ast.Ty.Length
+    let n7 = astMutClamp n6 ast.Aux.Length
+    let n8 = astMutClamp n7 ast.Extent.Length
+    let n = astMutClamp n8 ast.BoundsConflict.Length
+    let kArr : int array = Array.zeroCreate n
+    let f1Arr : int array = Array.zeroCreate n
+    let f2Arr : int array = Array.zeroCreate n
+    let f3Arr : int array = Array.zeroCreate n
+    let f4Arr : int array = Array.zeroCreate n
+    let f5Arr : int array = Array.zeroCreate n
+    let tyArr : int array = Array.zeroCreate n
+    let auxArr : int array = Array.zeroCreate n
+    let extArr : int array = Array.zeroCreate n
+    let bcArr : int array = Array.zeroCreate n
+    let mutable i = 0
+    while i < n do
+        invariant (0 <= i && i <= n)
+        decreases (n - i)
+        kArr.[i] <- int ast.Kind.[i]
+        f1Arr.[i] <- ast.F1.[i].Idx
+        f2Arr.[i] <- ast.F2.[i].Idx
+        f3Arr.[i] <- ast.F3.[i].Idx
+        f4Arr.[i] <- ast.F4.[i].Idx
+        f5Arr.[i] <- ast.F5.[i]
+        tyArr.[i] <- ast.Ty.[i].Idx
+        auxArr.[i] <- ast.Aux.[i]
+        extArr.[i] <- ast.Extent.[i]
+        bcArr.[i] <- if ast.BoundsConflict.[i] then 1 else 0
+        i <- i + 1
+    let fnN = astMutClamp (astMutClamp st.[stSlotIdx StateSlot.FnCnt] sym.Core.Fn.RetTy.Length) sym.Core.Fn.Flags.Length
+    let fnRet : int array = Array.zeroCreate fnN
+    let fnFlg : int array = Array.zeroCreate fnN
+    i <- 0
+    while i < fnN do
+        invariant (0 <= i && i <= fnN)
+        decreases (fnN - i)
+        fnRet.[i] <- sym.Core.Fn.RetTy.[i]
+        fnFlg.[i] <- sym.Core.Fn.Flags.[i]
+        i <- i + 1
+    let fsN = astMutClamp st.[stSlotIdx StateSlot.FnSigCnt] sym.Core.FnSig.Flags.Length
+    let fsFlg : int array = Array.zeroCreate fsN
+    i <- 0
+    while i < fsN do
+        invariant (0 <= i && i <= fsN)
+        decreases (fsN - i)
+        fsFlg.[i] <- sym.Core.FnSig.Flags.[i]
+        i <- i + 1
+    let rfN = astMutClamp st.[stSlotIdx StateSlot.RecFldCnt] sym.Core.RecFld.Ty.Length
+    let rfTy : int array = Array.zeroCreate rfN
+    i <- 0
+    while i < rfN do
+        invariant (0 <= i && i <= rfN)
+        decreases (rfN - i)
+        rfTy.[i] <- sym.Core.RecFld.Ty.[i]
+        i <- i + 1
+    let capSlot = symSlot SymRegion.CapCnt
+    let rawCap = if capSlot >= 0 && capSlot < sym.Raw.Length then sym.Raw.[capSlot] else 0
+    let capN = astMutClamp rawCap sym.Ext.Cap.Ty.Length
+    let capTy : int array = Array.zeroCreate capN
+    i <- 0
+    while i < capN do
+        invariant (0 <= i && i <= capN)
+        decreases (capN - i)
+        capTy.[i] <- sym.Ext.Cap.Ty.[i]
+        i <- i + 1
+    { AstCnt = n; ExCnt = rawEx
+      Kind = kArr; F1 = f1Arr; F2 = f2Arr; F3 = f3Arr; F4 = f4Arr; F5 = f5Arr
+      Ty = tyArr; Aux = auxArr; Extent = extArr; BoundsConflict = bcArr
+      FnCnt = fnN; FnRetTy = fnRet; FnFlags = fnFlg
+      FnSigCnt = fsN; FnSigFlags = fsFlg
+      RecFldCnt = rfN; RecFldTy = rfTy
+      CapCnt = capN; CapTy = capTy }
+
+/// Compare current compiler state against `prev` snapshot, emit one diagnostic audit line to stderr,
+/// and return the refreshed read-only snapshot for the next pipeline boundary.
+let astMutSnapshotDiff (stage: string) (prev: AstMutationSnapshot) (ast: AstSoA) (sym: SymStore) (st: int array) : AstMutationSnapshot =
+    require (st.Length >= 64)
+    let cur = astMutSnapshotCapture ast sym st
+    let lim = if prev.AstCnt < cur.AstCnt then prev.AstCnt else cur.AstCnt
+    let limSafe =
+        astMutClamp
+            (astMutClamp (astMutClamp (astMutClamp lim prev.Kind.Length) cur.Kind.Length)
+                (astMutClamp prev.F1.Length cur.F1.Length))
+            (astMutClamp (astMutClamp prev.F2.Length cur.F2.Length)
+                (astMutClamp (astMutClamp prev.F3.Length cur.F3.Length)
+                    (astMutClamp (astMutClamp prev.F4.Length cur.F4.Length)
+                        (astMutClamp (astMutClamp prev.F5.Length cur.F5.Length)
+                            (astMutClamp (astMutClamp prev.Ty.Length cur.Ty.Length)
+                                (astMutClamp (astMutClamp prev.Aux.Length cur.Aux.Length)
+                                    (astMutClamp (astMutClamp prev.Extent.Length cur.Extent.Length)
+                                        (astMutClamp prev.BoundsConflict.Length cur.BoundsConflict.Length))))))))
+    let mutable dKind = 0
+    let mutable dF1 = 0
+    let mutable dF2 = 0
+    let mutable dF3 = 0
+    let mutable dF4 = 0
+    let mutable dF5 = 0
+    let mutable dTy = 0
+    let mutable dAux = 0
+    let mutable dExt = 0
+    let mutable dBc = 0
+    let mutable i = 0
+    while i < limSafe do
+        invariant (0 <= i && i <= limSafe)
+        decreases (limSafe - i)
+        if prev.Kind.[i] <> cur.Kind.[i] then dKind <- dKind + 1
+        if prev.F1.[i] <> cur.F1.[i] then dF1 <- dF1 + 1
+        if prev.F2.[i] <> cur.F2.[i] then dF2 <- dF2 + 1
+        if prev.F3.[i] <> cur.F3.[i] then dF3 <- dF3 + 1
+        if prev.F4.[i] <> cur.F4.[i] then dF4 <- dF4 + 1
+        if prev.F5.[i] <> cur.F5.[i] then dF5 <- dF5 + 1
+        if prev.Ty.[i] <> cur.Ty.[i] then dTy <- dTy + 1
+        if prev.Aux.[i] <> cur.Aux.[i] then dAux <- dAux + 1
+        if prev.Extent.[i] <> cur.Extent.[i] then dExt <- dExt + 1
+        if prev.BoundsConflict.[i] <> cur.BoundsConflict.[i] then dBc <- dBc + 1
+        i <- i + 1
+    let fnLim = astMutClamp (astMutClamp (if prev.FnCnt < cur.FnCnt then prev.FnCnt else cur.FnCnt) (astMutClamp prev.FnRetTy.Length cur.FnRetTy.Length)) (astMutClamp prev.FnFlags.Length cur.FnFlags.Length)
+    let mutable dFnRet = 0
+    let mutable dFnFlg = 0
+    i <- 0
+    while i < fnLim do
+        invariant (0 <= i && i <= fnLim)
+        decreases (fnLim - i)
+        if prev.FnRetTy.[i] <> cur.FnRetTy.[i] then dFnRet <- dFnRet + 1
+        if prev.FnFlags.[i] <> cur.FnFlags.[i] then dFnFlg <- dFnFlg + 1
+        i <- i + 1
+    let fsLim = astMutClamp (if prev.FnSigCnt < cur.FnSigCnt then prev.FnSigCnt else cur.FnSigCnt) (astMutClamp prev.FnSigFlags.Length cur.FnSigFlags.Length)
+    let mutable dFsFlg = 0
+    i <- 0
+    while i < fsLim do
+        invariant (0 <= i && i <= fsLim)
+        decreases (fsLim - i)
+        if prev.FnSigFlags.[i] <> cur.FnSigFlags.[i] then dFsFlg <- dFsFlg + 1
+        i <- i + 1
+    let rfLim = astMutClamp (if prev.RecFldCnt < cur.RecFldCnt then prev.RecFldCnt else cur.RecFldCnt) (astMutClamp prev.RecFldTy.Length cur.RecFldTy.Length)
+    let mutable dRf = 0
+    i <- 0
+    while i < rfLim do
+        invariant (0 <= i && i <= rfLim)
+        decreases (rfLim - i)
+        if prev.RecFldTy.[i] <> cur.RecFldTy.[i] then dRf <- dRf + 1
+        i <- i + 1
+    let capLim = astMutClamp (if prev.CapCnt < cur.CapCnt then prev.CapCnt else cur.CapCnt) (astMutClamp prev.CapTy.Length cur.CapTy.Length)
+    let mutable dCap = 0
+    i <- 0
+    while i < capLim do
+        invariant (0 <= i && i <= capLim)
+        decreases (capLim - i)
+        if prev.CapTy.[i] <> cur.CapTy.[i] then dCap <- dCap + 1
+        i <- i + 1
+    let ob : int array = Array.zeroCreate 512
+    let op : int array = Array.zeroCreate 1
+    bufEmitStr ob op "ast-mut-audit: stage="; bufEmitStr ob op stage
+    bufEmitStr ob op " astCnt="; bufEmitInt ob op prev.AstCnt
+    bufEmitStr ob op "->"; bufEmitInt ob op cur.AstCnt
+    bufEmitStr ob op " (+"; bufEmitInt ob op (cur.AstCnt - prev.AstCnt); bufEmitStr ob op ")"
+    bufEmitStr ob op " exCnt="; bufEmitInt ob op prev.ExCnt
+    bufEmitStr ob op "->"; bufEmitInt ob op cur.ExCnt
+    bufEmitStr ob op " (+"; bufEmitInt ob op (cur.ExCnt - prev.ExCnt); bufEmitStr ob op ")"
+    bufEmitStr ob op " wire[kind="; bufEmitInt ob op dKind
+    bufEmitStr ob op " f1="; bufEmitInt ob op dF1
+    bufEmitStr ob op " f2="; bufEmitInt ob op dF2
+    bufEmitStr ob op " f3="; bufEmitInt ob op dF3
+    bufEmitStr ob op " f4="; bufEmitInt ob op dF4
+    bufEmitStr ob op " f5="; bufEmitInt ob op dF5
+    bufEmitStr ob op " ty="; bufEmitInt ob op dTy
+    bufEmitStr ob op " aux="; bufEmitInt ob op dAux
+    bufEmitStr ob op "] ana[extent="; bufEmitInt ob op dExt
+    bufEmitStr ob op " bconf="; bufEmitInt ob op dBc
+    bufEmitStr ob op "] sym[fnRet="; bufEmitInt ob op dFnRet
+    bufEmitStr ob op " fnFlg="; bufEmitInt ob op dFnFlg
+    bufEmitStr ob op " fnSigFlg="; bufEmitInt ob op dFsFlg
+    bufEmitStr ob op " recFld="; bufEmitInt ob op dRf
+    bufEmitStr ob op " cap="; bufEmitInt ob op dCap
+    bufEmitStr ob op "]"
+    Console.ewriteln (bufToString ob op.[0])
+    cur
+
+/// Validate the frozen author-fidelity `FormSoA` structure and emit a deterministic diagnostic line.
+/// Fails closed by incrementing `StateSlot.ErrCnt` whenever any `PHG-Contents.md` invariant fails.
+/// @spec-rule: rule.saturation.identity@0239, rule.phase.design-time-fact-not-recomputed@0008
+let verifyFormStructureGate (form: FormSoA) (st: int array) : bool =
+    require (st.Length >= 64 && form.Counts.Length = FC_COUNTS_LEN && form.TargetInfo.Length = FT_TARGET_LEN && form.FrontChecksMask.Length = 1 && form.FreezeDigest.Length = FREEZE_DIGEST_WORDS)
+    let errRow : int array = Array.create 1 (-1)
+    let rc = formVerifyStructure form errRow
+    if rc = FVER_OK then
+        let u0End = if form.Counts.[FC_UNIT] >= 1 && form.UnitEndRow.Length >= 1 then form.UnitEndRow.[0] else 0
+        let u0Dig : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
+        if form.Counts.[FC_UNIT] >= 1 && form.UnitDigest3.Length >= 1 then
+            u0Dig.[0] <- form.UnitDigest0.[0]
+            u0Dig.[1] <- form.UnitDigest1.[0]
+            u0Dig.[2] <- form.UnitDigest2.[0]
+            u0Dig.[3] <- form.UnitDigest3.[0]
+        let u0Hex = phgFreezeDigestHex u0Dig
+        let fDig : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
+        fDig.[0] <- form.FreezeDigest.[0]
+        fDig.[1] <- form.FreezeDigest.[1]
+        fDig.[2] <- form.FreezeDigest.[2]
+        fDig.[3] <- form.FreezeDigest.[3]
+        let fHex = phgFreezeDigestHex fDig
+        let ob : int array = Array.zeroCreate 512
+        let op : int array = Array.zeroCreate 1
+        bufEmitStr ob op "form-verify: OK rows="; bufEmitInt ob op form.Counts.[FC_FORM]
+        bufEmitStr ob op " units="; bufEmitInt ob op form.Counts.[FC_UNIT]
+        bufEmitStr ob op " unit0=[0.."; bufEmitInt ob op u0End
+        bufEmitStr ob op ") unit0Sha="; bufEmitStr ob op u0Hex
+        bufEmitStr ob op " sha="; bufEmitStr ob op fHex
+        Console.ewriteln (bufToString ob op.[0])
+        true
+    else
+        let ob : int array = Array.zeroCreate 256
+        let op : int array = Array.zeroCreate 1
+        bufEmitStr ob op "form-verify: BROKEN "
+        bufEmitStr ob op (formVerifyCodeName rc)
+        bufEmitStr ob op " row="; bufEmitInt ob op errRow.[0]
+        Console.ewriteln (bufToString ob op.[0])
+        st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+        false
+
+/// Verify the fail-closed 256-bit freeze checksum barrier after `stage` over both stated `Ast/Ex/SymStore`
+/// and (when present) frozen `FormSoA` + all 14 stated side tables.
+/// Emits `freeze-barrier: stage=<stage> OK` on match, or records a fail-closed error on drift.
+let verifyFreezeBarrier (stage: string) (ast: AstSoA) (ex: int array) (sym: SymStore) (form: FormSoA) (hasForm: bool) (st: int array) : bool =
+    require (st.Length >= 64)
+    let actual : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
+    let okAst = phgVerifyFreezeDigest ast ex sym st actual
+    let fActual : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
+    let okForm =
+        if not hasForm then true
+        elif form.Counts.Length = FC_COUNTS_LEN && form.TargetInfo.Length = FT_TARGET_LEN && form.FrontChecksMask.Length = 1 && form.FreezeDigest.Length = FREEZE_DIGEST_WORDS then
+            formVerifyFreezeDigest form fActual
+        else false
+    if okAst && okForm then
+        let hex = phgFreezeDigestHex actual
+        if hasForm then
+            let fHex = phgFreezeDigestHex fActual
+            Console.ewriteln (String.concat2 "freeze-barrier: stage=" (String.concat2 stage (String.concat2 " OK sha=" (String.concat2 hex (String.concat2 " formSha=" fHex)))))
+        else
+            Console.ewriteln (String.concat2 "freeze-barrier: stage=" (String.concat2 stage (String.concat2 " OK sha=" hex)))
+        true
+    elif not okAst then
+        let wk = ast.Work.[0]
+        let expArr : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
+        expArr.[0] <- wk.FreezeDigest.[0]
+        expArr.[1] <- wk.FreezeDigest.[1]
+        expArr.[2] <- wk.FreezeDigest.[2]
+        expArr.[3] <- wk.FreezeDigest.[3]
+        let expHex = phgFreezeDigestHex expArr
+        let actHex = phgFreezeDigestHex actual
+        Console.ewriteln (String.concat2 "error[CCS8540] [FreezeBarrierViolation]: post-freeze stated AST/Ex/SymStore mutation after " (String.concat2 stage (String.concat2 " (expected=" (String.concat2 expHex (String.concat2 ", actual=" (String.concat2 actHex ")"))))))
+        st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+        false
+    else
+        let expF : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
+        if form.FreezeDigest.Length >= FREEZE_DIGEST_WORDS then
+            expF.[0] <- form.FreezeDigest.[0]
+            expF.[1] <- form.FreezeDigest.[1]
+            expF.[2] <- form.FreezeDigest.[2]
+            expF.[3] <- form.FreezeDigest.[3]
+        let expHex = phgFreezeDigestHex expF
+        let actHex = phgFreezeDigestHex fActual
+        Console.ewriteln (String.concat2 "error[CCS8540] [FreezeBarrierViolation]: post-freeze FormSoA mutation after " (String.concat2 stage (String.concat2 " (expected=" (String.concat2 expHex (String.concat2 ", actual=" (String.concat2 actHex ")"))))))
+        st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+        false
 
 /// @spec-rule: rule.phase.diagnosed-at-compile-time@0008, rule.module.strict-file-order@0160
 let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (ccPool: CcPoolStore) (opts: FrontendPipelineOptions) : FrontendPipelineResult =
@@ -1207,6 +1535,8 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         parseFileWithSpans true fileSpans opts.TrustedRt fileCnt src tok ast ex stk st
     else
         parseFileWithSpansCoreSlice opts.CorePreludeLimit fileSpans opts.TrustedRt fileCnt src tok ast ex stk st
+    let astCntAfterParse = st.[stSlotIdx StateSlot.AstCnt]
+    let exCntAfterParse = st.[stSlotIdx StateSlot.ExCnt]
     let tParse = if opts.ShowTimings then nowMs () else 0
     let eParse = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex
     sym.Raw.[tcFlagIdx TcFlagSlot.TargetIsFpga] <- if opts.TargetIsFpga then 1 else 0
@@ -1217,17 +1547,62 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     sym.Raw.[tcFlagIdx TcFlagSlot.AuditFailed] <- 0
     sym.Raw.[tcFlagIdx TcFlagSlot.FoldMask] <- opts.FoldMask
     checkFile src tok ast ex sym strBuf st
+    let mutable mutSnap =
+        if opts.AuditAstMutations then
+            let curAst = st.[stSlotIdx StateSlot.AstCnt]
+            let curEx = st.[stSlotIdx StateSlot.ExCnt]
+            let pb : int array = Array.zeroCreate 256
+            let pp : int array = Array.zeroCreate 1
+            bufEmitStr pb pp "ast-mut-audit: stage=parse->checkFile astCnt="; bufEmitInt pb pp astCntAfterParse
+            bufEmitStr pb pp "->"; bufEmitInt pb pp curAst
+            bufEmitStr pb pp " (+"; bufEmitInt pb pp (curAst - astCntAfterParse); bufEmitStr pb pp ")"
+            bufEmitStr pb pp " exCnt="; bufEmitInt pb pp exCntAfterParse
+            bufEmitStr pb pp "->"; bufEmitInt pb pp curEx
+            bufEmitStr pb pp " (+"; bufEmitInt pb pp (curEx - exCntAfterParse); bufEmitStr pb pp ")"
+            Console.ewriteln (bufToString pb pp.[0])
+            astMutSnapshotCapture ast sym st
+        else astMutSnapshotEmpty ()
     if opts.Entry <> EntryMode.Unspecified && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
         tcCheckEntryMode opts.Entry opts.CorePreludeLimit tok ast ex sym st
     if opts.ExportBarePath.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
         let expRc = applyCExportBareManifest opts.ExportBarePath opts.ExportModName src ast ex sym st
         if expRc <> 0 then st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+    if opts.AuditAstMutations then
+        mutSnap <- astMutSnapshotDiff "entry+export" mutSnap ast sym st
     let tCheck = if opts.ShowTimings then nowMs () else 0
     let phgHdr : int array = Array.zeroCreate 32
     let mutable phgNodes = phgNodesSoaCreate 1
     let mutable phgEdges = phgEdgesSoaCreate 4
     let mutable phgObs = phgObsSoaCreate 1
     let mutable phgCts = phgCtsSoaCreate 1
+    let mutable form = formSoaCreate 1
+    let mutable hasForm = false
+    let verifyFreezeNow = opts.VerifyFreeze || opts.AuditAstMutations
+    let wantForm = opts.VerifyForm || opts.DumpForm || verifyFreezeNow
+    if wantForm && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
+        let ranEntry = opts.Entry <> EntryMode.Unspecified
+        // Unit 0 covers every contiguous leading `Clef.Core` prelude file so downstream edits preserve Unit 0 row indices & digest.
+        let mutable formPreludeLimit = opts.CorePreludeLimit
+        let fPaths = opts.FilePaths
+        let fpLim = if fileCnt <= 0 then 0 elif fileCnt <= fPaths.Length && fileCnt <= fileSpans.End.Length then fileCnt else 0
+        let mutable fpi = 0
+        let mutable inCorePrefix = true
+        while fpi < fpLim && inCorePrefix do
+            invariant (0 <= fpi && fpi <= fpLim)
+            decreases (fpLim - fpi)
+            if fpi < fPaths.Length && hostIsClefCorePath fPaths.[fpi] then
+                let fEnd = fileSpans.End.[fpi].Pos
+                if fEnd > formPreludeLimit then formPreludeLimit <- fEnd
+            else
+                inCorePrefix <- false
+            fpi <- fpi + 1
+        let isNoHeapTarget = opts.TargetIsFpga || opts.TargetPlat <> 0 || opts.Entry = EntryMode.ResetVector
+        let builtForm = buildFormFromAst src tok ast ex sym strBuf st fileSpans fileCnt formPreludeLimit astCntAfterParse isNoHeapTarget ranEntry
+        form <- builtForm
+        hasForm <- true
+        if opts.VerifyForm then
+            let _ = verifyFormStructureGate builtForm st
+            ()
     let fnCacheKeys : int array = Array.zeroCreate CC_INC_FN_CAP
     let fnCacheMeta = incCacheMetaSoaCreate ()
     let fnCacheObs : int array = Array.zeroCreate (2 * CC_INC_OBS_CAP)
@@ -1240,6 +1615,9 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let runPhgNow = opts.ContractMode <> 0 && st.[stSlotIdx StateSlot.ErrCnt] = 0
     if runPhgNow then
         let userAstCnt = preparePhgAst src tok ast ex sym st
+        if opts.AuditAstMutations then
+            mutSnap <- astMutSnapshotDiff "preparePhgAst" mutSnap ast sym st
+        phgFreezeStated verifyFreezeNow ast ex sym st
         let phgN = st.[(stSlotIdx StateSlot.AstCnt)] + 1
         let obsMin = 4096
         let ctsMin = 2048
@@ -1250,6 +1628,11 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         phgObs <- phgObsSoaCreate obsCap
         phgCts <- phgCtsWithJournal ctsCap sym.Journal
         buildPhgFromAst userAstCnt src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+        if opts.AuditAstMutations then
+            mutSnap <- astMutSnapshotDiff "buildPhgFromAst" mutSnap ast sym st
+        if verifyFreezeNow then
+            let _ = verifyFreezeBarrier "buildPhgFromAst" ast ex sym form hasForm st
+            ()
         tPhg <- if opts.ShowTimings then nowMs () else 0
         tCacheLoad <- tPhg
         tContracts <- tPhg
@@ -1318,9 +1701,19 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         fEnvStoreRelease modFEnv
         relEnvStoreRelease relEnv
         fEnvStoreRelease fEnv
+        if opts.AuditAstMutations then
+            mutSnap <- astMutSnapshotDiff "verification" mutSnap ast sym st
+        if verifyFreezeNow then
+            let _ = verifyFreezeBarrier "verification" ast ex sym form hasForm st
+            ()
         tContracts <-if opts.ShowTimings then nowMs () else 0
         if opts.ShardCnt <= 1 || opts.ShardIdx = 0 then
             runNtuAnalysis src tok ast ex sym st phgHdr phgNodes phgCts
+        if opts.AuditAstMutations then
+            mutSnap <- astMutSnapshotDiff "runNtuAnalysis" mutSnap ast sym st
+        if verifyFreezeNow then
+            let _ = verifyFreezeBarrier "runNtuAnalysis" ast ex sym form hasForm st
+            ()
         if not (phgFrontierClosed sym.Journal && phgDependenciesClosed sym.Journal) then
             Console.ewriteln "clef compile: PHG dependency frontier incomplete"
             st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
@@ -1336,6 +1729,8 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                 ()
             if ciW < opts.ShardPaths.Length then deleteFilePath opts.ShardPaths.[ciW]
             ciW <- ciW + 1
+    elif verifyFreezeNow && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
+        phgFreezeStated true ast ex sym st
     let eCheck = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex - eParse
     let stats : int array = Array.zeroCreate DIAG_STATS_COUNT
     if opts.ComputeStats then
@@ -1356,6 +1751,8 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
       PhgEdges = phgEdges
       PhgObs = phgObs
       PhgCts = phgCts
+      Form = form
+      HasForm = hasForm
       FnCacheKeys = fnCacheKeys
       FnCacheMeta = fnCacheMeta
       FnCacheObs = fnCacheObs
