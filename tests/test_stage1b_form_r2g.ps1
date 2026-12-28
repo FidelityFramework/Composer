@@ -438,29 +438,48 @@ let main (_argv: string array) : int =
     }
 
     # -----------------------------------------------------------------------
-    # 8. Golden corpus structural validation under ClefWorkspace-kernel (read-only)
+    # 8. Golden corpus structural validation under ClefWorkspace-kernel (read-only, F7: full 225/225 programs.tsv)
     # -----------------------------------------------------------------------
-    if (Test-Path $goldenDir) {
-        $goldenFiles = Get-ChildItem $goldenDir -Filter "*-ok.clef" | Sort-Object Name
+    $tsvPath = Join-Path $goldenDir "programs.tsv"
+    if ((Test-Path $goldenDir) -and (Test-Path $tsvPath)) {
+        $allClef = @(Get-ChildItem $goldenDir -Filter "*.clef" | Sort-Object Name)
+        $tsvRows = @(Get-Content $tsvPath | Where-Object { $_ -and -not $_.StartsWith("#") -and -not $_.StartsWith("name`t") })
+        $cntAcc = 0; $cntRef = 0; $cntNy = 0; $cntOpen = 0
+        $acceptedFiles = @()
+        foreach ($r in $tsvRows) {
+            $cols = $r -split "`t"
+            if ($cols.Length -ge 2) {
+                switch ($cols[1]) {
+                    "accepted" { $cntAcc++; $acceptedFiles += (Join-Path $goldenDir ($cols[0] + ".clef")) }
+                    "refused"  { $cntRef++ }
+                    "not yet"  { $cntNy++ }
+                    "open"     { $cntOpen++ }
+                }
+            }
+        }
         $gTotal = 0
         $gVerified = 0
         $gBroken = @()
-        foreach ($gf in $goldenFiles) {
-            $gTotal++
-            $gOut = & $ClefExe compile $gf.FullName --check-only --verify-form --verify-freeze --no-cache 2>&1 | Out-String
-            if ($gOut -match "form-verify: BROKEN" -or $gOut -match "FreezeBarrierViolation") {
-                $gBroken += $gf.Name
-            } elseif ($gOut -match "form-verify: OK") {
-                $gVerified++
+        foreach ($gfPath in $acceptedFiles) {
+            if (Test-Path $gfPath) {
+                $gTotal++
+                $gOut = & $ClefExe compile $gfPath --check-only --verify-form --verify-freeze --no-cache 2>&1 | Out-String
+                if ($gOut -match "form-verify: BROKEN" -or $gOut -match "FreezeBarrierViolation") {
+                    $gBroken += [System.IO.Path]::GetFileName($gfPath)
+                } elseif ($gOut -match "form-verify: OK") {
+                    $gVerified++
+                }
             }
         }
-        if ($gTotal -gt 0 -and $gVerified -ge 10 -and $gBroken.Count -eq 0) {
-            Pass "Golden-1 $gVerified/$gTotal *-ok.clef golden programs passed --verify-form with 0 BROKEN/freeze violations"
+        if ($allClef.Count -eq 225 -and $tsvRows.Count -eq 225 -and
+            $cntAcc -eq 114 -and $cntRef -eq 94 -and $cntNy -eq 12 -and $cntOpen -eq 5 -and
+            $gTotal -eq 114 -and $gVerified -ge 10 -and $gBroken.Count -eq 0) {
+            Pass "Golden-1 225/225 programs.tsv ($cntAcc/$cntRef/$cntNy/$cntOpen) verified: $gVerified/$gTotal accepted programs passed --verify-form with 0 BROKEN/freeze violations"
         } else {
-            Fail "Golden-1 golden corpus validation" "verified=$gVerified/$gTotal broken=$($gBroken -join ',')"
+            Fail "Golden-1 golden corpus validation" "files=$($allClef.Count) tsv=$($tsvRows.Count) counts=$cntAcc/$cntRef/$cntNy/$cntOpen verified=$gVerified/$gTotal broken=$($gBroken -join ',')"
         }
     } else {
-        Fail "Golden-1 golden corpus directory" "missing $goldenDir"
+        Fail "Golden-1 golden corpus directory" "missing $goldenDir or $tsvPath"
     }
 
     Write-Host "=== Summary: $passed passed, $failed failed ==="

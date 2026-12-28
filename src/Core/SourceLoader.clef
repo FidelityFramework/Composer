@@ -38,6 +38,47 @@ let collectCliFidprojDag (projPathRaw: string) (visPaths: string array) (visStat
         if depFull.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
             hostDagPush depFull visPaths visState meta st true false false false dag
         pending <- hostDagStep visPaths visState srcPaths meta st true false false false true dag
+    // F3: Stably hoist all `Clef.Core` files to the front (`0 .. coreCnt - 1`) regardless of `.fidproj`
+    // dependency declaration order so `Clef.Core` is unconditionally Unit 0 and passes core-attribute checks.
+    let fCnt = meta.[1]
+    if st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && fCnt > 1 && fCnt <= srcPaths.Length then
+        let mutable hasCoreAfterNonCore = false
+        let mutable sawNonCore = false
+        let mutable ci = 0
+        while ci < fCnt do
+            invariant (0 <= ci && ci <= fCnt)
+            decreases (fCnt - ci)
+            if hostIsClefCorePath srcPaths.[ci] then
+                if sawNonCore then hasCoreAfterNonCore <- true
+            else
+                sawNonCore <- true
+            ci <- ci + 1
+        if hasCoreAfterNonCore then
+            let tmp : string array = Array.create fCnt ""
+            let mutable wi = 0
+            ci <- 0
+            while ci < fCnt do
+                invariant (0 <= ci && ci <= fCnt && 0 <= wi && wi <= ci)
+                decreases (fCnt - ci)
+                if hostIsClefCorePath srcPaths.[ci] then
+                    tmp.[wi] <- srcPaths.[ci]
+                    wi <- wi + 1
+                ci <- ci + 1
+            if wi < 0 then wi <- 0 elif wi > fCnt then wi <- fCnt
+            ci <- 0
+            while ci < fCnt do
+                invariant (0 <= ci && ci <= fCnt && 0 <= wi && wi <= fCnt)
+                decreases (fCnt - ci)
+                if not (hostIsClefCorePath srcPaths.[ci]) && wi < fCnt then
+                    tmp.[wi] <- srcPaths.[ci]
+                    wi <- wi + 1
+                ci <- ci + 1
+            ci <- 0
+            while ci < fCnt do
+                invariant (0 <= ci && ci <= fCnt)
+                decreases (fCnt - ci)
+                srcPaths.[ci] <- tmp.[ci]
+                ci <- ci + 1
 
 let bufContainsAsciiLit (buf: int array) (len: int) (pat: string) : bool =
     let pLen = pat.Length
@@ -729,22 +770,22 @@ let maybePrependCoreStdlib (buf: int array) (filePaths: string array) (fileSpans
     let withReactors = maybePrependReactorsStdlib withW4d filePaths fileSpans st
     maybePrependActorsStdlib withReactors filePaths fileSpans st
 
-/// True iff `path` is an auto-prepended reserved-attribute prelude file of the resolved `Clef.Core` directory.
+/// True iff `path` is a `Clef.Core` prelude source (auto-prepended or hoisted dependency) permitted to declare reserved core attributes.
 let isCorePreludeSlicePath (path: string) : bool =
-    path.Length > 0 && (strEndsWith path (actorsPreludeFile ()) || strEndsWith path (reactorsPreludeFile ())) && hostIsClefCorePath path
+    path.Length > 0 && (hostIsClefCorePath path || path = "<std:StructOfArrays.clef>")
 
-/// Byte length of the contiguous auto-prepended `Clef.Core` prelude prefix at offset 0, inside which reserved core
-/// attributes (`ClefCorePrelude`, `ClefIntrinsic`, `ClefAttribute`) are admitted; `0` when none was prepended.
+/// Byte length of the contiguous leading `Clef.Core` prelude prefix at offset 0, inside which reserved core
+/// attributes (`ClefCorePrelude`, `ClefIntrinsic`, `ClefAttribute`) are admitted; `0` when none is present.
 let corePreludeSliceLimit (filePaths: string array) (fileSpans: FileSpanSoA) : int =
     let n = if filePaths.Length < fileSpans.End.Length then filePaths.Length else fileSpans.End.Length
+    let m = if n < 0 then 0 else n
     let mutable lim = 0
     let mutable i = 0
-    let m = if n < 2 then (if n < 0 then 0 else n) else 2
     let mutable inPrefix = true
-    while i < m do
+    while i < m && inPrefix do
         invariant (0 <= i && i <= m)
         decreases (m - i)
-        if inPrefix && isCorePreludeSlicePath filePaths.[i] then lim <- fileSpans.End.[i].Pos
+        if isCorePreludeSlicePath filePaths.[i] then lim <- fileSpans.End.[i].Pos
         else inPrefix <- false
         i <- i + 1
     lim

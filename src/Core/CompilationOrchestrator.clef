@@ -1364,13 +1364,14 @@ let verifyFormStructureGate (form: FormSoA) (st: int array) : bool =
     let errRow : int array = Array.create 1 (-1)
     let rc = formVerifyStructure form errRow
     if rc = FVER_OK then
-        let u0End = if form.Counts.[FC_UNIT] >= 1 && form.UnitEndRow.Length >= 1 then form.UnitEndRow.[0] else 0
+        let us = form.Units
+        let u0End = if form.Counts.[FC_UNIT] >= 1 && us.EndRow.Length >= 1 then us.EndRow.[0] else 0
         let u0Dig : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
-        if form.Counts.[FC_UNIT] >= 1 && form.UnitDigest3.Length >= 1 then
-            u0Dig.[0] <- form.UnitDigest0.[0]
-            u0Dig.[1] <- form.UnitDigest1.[0]
-            u0Dig.[2] <- form.UnitDigest2.[0]
-            u0Dig.[3] <- form.UnitDigest3.[0]
+        if form.Counts.[FC_UNIT] >= 1 && us.Digest3.Length >= 1 then
+            u0Dig.[0] <- us.Digest0.[0]
+            u0Dig.[1] <- us.Digest1.[0]
+            u0Dig.[2] <- us.Digest2.[0]
+            u0Dig.[3] <- us.Digest3.[0]
         let u0Hex = phgFreezeDigestHex u0Dig
         let fDig : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
         fDig.[0] <- form.FreezeDigest.[0]
@@ -1378,10 +1379,16 @@ let verifyFormStructureGate (form: FormSoA) (st: int array) : bool =
         fDig.[2] <- form.FreezeDigest.[2]
         fDig.[3] <- form.FreezeDigest.[3]
         let fHex = phgFreezeDigestHex fDig
+        let formBytes = formAllocatedBytes form
+        let formMB = formBytes / 1048576
+        let depUnits = form.Counts.[FC_DEP_UNIT_CNT]
         let ob : int array = Array.zeroCreate 512
         let op : int array = Array.zeroCreate 1
         bufEmitStr ob op "form-verify: OK rows="; bufEmitInt ob op form.Counts.[FC_FORM]
         bufEmitStr ob op " units="; bufEmitInt ob op form.Counts.[FC_UNIT]
+        bufEmitStr ob op " depUnits="; bufEmitInt ob op depUnits
+        bufEmitStr ob op " formMemMB="; bufEmitInt ob op formMB
+        bufEmitStr ob op " formBytes="; bufEmitInt ob op formBytes
         bufEmitStr ob op " unit0=[0.."; bufEmitInt ob op u0End
         bufEmitStr ob op ") unit0Sha="; bufEmitStr ob op u0Hex
         bufEmitStr ob op " sha="; bufEmitStr ob op fHex
@@ -1481,6 +1488,8 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     // Map each source file to its owning `.fidproj` project ID (`1..projCnt`) for `internal` accessibility (`Set 0161`).
     let projDirs : string array = Array.create 256 ""
     let mutable projCnt = 0
+    let mutable dagTotalFiles = 0
+    let mutable dagDepFiles = 0
     if strEndsWith opts.InPath ".fidproj" then
         let visPaths : string array = Array.create 256 ""
         let visState : int array = Array.zeroCreate 256
@@ -1488,6 +1497,8 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         let metaTmp : int array = Array.zeroCreate 4
         let dagSt : int array = Array.zeroCreate 64
         collectCliFidprojDag opts.InPath visPaths visState srcPathsTmp metaTmp dagSt
+        dagTotalFiles <- metaTmp.[1]
+        dagDepFiles <- metaTmp.[2]
         let rawPc = metaTmp.[0]
         projCnt <- if rawPc <= 0 then 0 elif rawPc <= 256 then rawPc else 256
         let mutable pi = 0
@@ -1584,23 +1595,43 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let wantForm = opts.VerifyForm || opts.DumpForm || verifyFreezeNow || opts.ShadowKernel
     if wantForm && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
         let ranEntry = opts.Entry <> EntryMode.Unspecified
-        // Unit 0 covers every contiguous leading `Clef.Core` prelude file so downstream edits preserve Unit 0 row indices & digest.
+        // F3: Place `Clef.Core` unconditionally as Unit 0 AND support a frozen multi-unit dependency-package
+        // prefix `0 .. depUnitCnt - 1` regardless of `.fidproj` dependency declaration order.
+        // When a `.fidproj` has dependency packages without `Clef.Core` (e.g. `Composer.fidproj`), Unit 0
+        // covers the full frozen dependency-package prefix so downstream root edits preserve Unit 0 row indices & `unit0Sha`.
         let mutable formPreludeLimit = opts.CorePreludeLimit
         let fPaths = opts.FilePaths
         let fpLim = if fileCnt <= 0 then 0 elif fileCnt <= fPaths.Length && fileCnt <= fileSpans.End.Length then fileCnt else 0
+        let mutable coreFileCnt = 0
         let mutable fpi = 0
         let mutable inCorePrefix = true
         while fpi < fpLim && inCorePrefix do
-            invariant (0 <= fpi && fpi <= fpLim)
+            invariant (0 <= fpi && fpi <= fpLim && 0 <= coreFileCnt && coreFileCnt <= fpi)
             decreases (fpLim - fpi)
-            if fpi < fPaths.Length && hostIsClefCorePath fPaths.[fpi] then
+            if fpi < fPaths.Length && (hostIsClefCorePath fPaths.[fpi] || fPaths.[fpi] = "<std:StructOfArrays.clef>") then
                 let fEnd = fileSpans.End.[fpi].Pos
                 if fEnd > formPreludeLimit then formPreludeLimit <- fEnd
+                coreFileCnt <- coreFileCnt + 1
             else
                 inCorePrefix <- false
             fpi <- fpi + 1
+        let prependedCnt = if dagTotalFiles > 0 && fpLim >= dagTotalFiles then fpLim - dagTotalFiles else 0
+        let depEndIdx =
+            if dagDepFiles > 0 then
+                let rawEnd = prependedCnt + dagDepFiles
+                if rawEnd < fpLim then rawEnd else 0
+            else 0
+        let mutable depUnitCnt = 1
+        if coreFileCnt > 0 then
+            if depEndIdx > coreFileCnt then
+                depUnitCnt <- 1 + (depEndIdx - coreFileCnt)
+        elif depEndIdx > 0 && depEndIdx <= fpLim then
+            let depByteEnd = fileSpans.End.[depEndIdx - 1].Pos
+            if depByteEnd > formPreludeLimit then
+                formPreludeLimit <- depByteEnd
+            depUnitCnt <- 1
         let isNoHeapTarget = opts.TargetIsFpga || opts.TargetPlat <> 0 || opts.Entry = EntryMode.ResetVector
-        let builtForm = buildFormFromAst src tok ast ex sym strBuf st fileSpans fileCnt formPreludeLimit astCntAfterParse isNoHeapTarget ranEntry
+        let builtForm = buildFormFromAstWithDeps src tok ast ex sym strBuf st fileSpans fileCnt formPreludeLimit depUnitCnt astCntAfterParse isNoHeapTarget ranEntry
         form <- builtForm
         hasForm <- true
         if opts.VerifyForm then

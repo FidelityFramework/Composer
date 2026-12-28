@@ -879,6 +879,9 @@ module FidprojHost =
                             retDep <- di
                             keep <- false
                 else
+                    // F3: Record exact dependency-package file count right before root frame `0` appends its own sources.
+                    if f = 0 && meta.Length >= 3 then
+                        meta.[2] <- meta.[1]
                     let sOff = dag.FrameSrcOff.[f]
                     let sCnt = dag.FrameSrcCnt.[f]
                     let mutable si = 0
