@@ -738,7 +738,19 @@ let appendWinArg (buf: int array) (pos: int array) (arg: string) (forceQuote: bo
         bufEmitOctet buf pos 34
 
 let runExecWin (file: string) (args: string array) (stdinFile: string) (stdoutFile: string) (quietStderr: bool) : int =
-    let cmdBuf : int array = Array.zeroCreate 8192
+    let mutable estCap = file.Length * 2 + 16
+    if estCap < 16 then estCap <- 16
+    if args.Length > 1 then
+        let mutable ci = 1
+        while ci < args.Length do
+            invariant (1 <= ci && ci <= args.Length && estCap >= 16)
+            decreases (args.Length - ci)
+            let add = args.[ci].Length * 2 + 8
+            let addPos = if add > 0 then add else 8
+            let nxt = estCap + addPos
+            if nxt >= estCap then estCap <- nxt
+            ci <- ci + 1
+    let cmdBuf : int array = Array.zeroCreate estCap
     let cmdPos : int array = Array.zeroCreate 1
     appendWinArg cmdBuf cmdPos file true
     let mutable ai = 1
