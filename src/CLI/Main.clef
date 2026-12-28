@@ -655,6 +655,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable auditAstMutations = false
     let mutable verifyFreeze = false
     let mutable verifyForm = false
+    let mutable shadowKernel = false
     let mutable dumpForm = false
     let mutable foldMask = 255
     let mutable jobs = 1
@@ -768,6 +769,9 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             i <- i + 1
         elif a = "--verify-form" then
             verifyForm <- true
+            i <- i + 1
+        elif a = "--shadow-kernel" then
+            shadowKernel <- true
             i <- i + 1
         elif a = "--dump-form" then
             dumpForm <- true
@@ -1140,7 +1144,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     wArgs.[wi + 1] <- exportModName
                 shardHandles.[ws - 1] <- if selfExe.Length > 0 then spawnExecAsync selfExe wArgs else -1
                 ws <- ws + 1
-        let bypassTier1 = (jsonDiag && showAnalysis) || noCache || useSmt || auditProofs || auditAstMutations || verifyFreeze || verifyForm || dumpForm || foldMask <> 255 || dossierPath.Length > 0 || shardCnt > 1 || linkMode <> 0 || exportBarePath.Length > 0 || effWarnAsErr || cliHasDefines || showRpcWait
+        let bypassTier1 = (jsonDiag && showAnalysis) || noCache || useSmt || auditProofs || auditAstMutations || verifyFreeze || verifyForm || dumpForm || shadowKernel || foldMask <> 255 || dossierPath.Length > 0 || shardCnt > 1 || linkMode <> 0 || exportBarePath.Length > 0 || effWarnAsErr || cliHasDefines || showRpcWait
         if wantParallel && bypassTier1 then
             spawnWorkersNow ()
             spawnedEarly <- true
@@ -1308,12 +1312,13 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                               | CompileTarget.Fpga -> 3
                               | _ -> 0
                           EmergencySkipProofs = emergencySkipProofs
-                          UseProofCache = (not noCache && not auditProofs && not auditAstMutations && not verifyFreeze && not verifyForm && not dumpForm && effShardCnt <= 1)
+                          UseProofCache = (not noCache && not auditProofs && not auditAstMutations && not verifyFreeze && not verifyForm && not dumpForm && not shadowKernel && effShardCnt <= 1)
                           RunSmtGate = (not emergencySkipProofs && useSmt)
                           AuditProofs = auditProofs
                           AuditAstMutations = auditAstMutations
                           VerifyFreeze = verifyFreeze
                           VerifyForm = verifyForm
+                          ShadowKernel = shadowKernel
                           DumpForm = dumpForm
                           FoldMask = foldMask
                           ShowTimings = showTimings
@@ -2341,6 +2346,7 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                           AuditAstMutations = false
                           VerifyFreeze = false
                           VerifyForm = false
+                          ShadowKernel = false
                           DumpForm = false
                           FoldMask = 255
                           ShowTimings = false

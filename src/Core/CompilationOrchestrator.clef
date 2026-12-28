@@ -19,8 +19,10 @@ open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Fidelity.PHG.PhgScopeDelta
 open Fidelity.PHG.PhgForm
+open Fidelity.PHG.PhgCertEmitted
 open Clef.Compiler.Service.Baker.FormBuilder
 open Clef.Compiler.Service.Baker.PhgBuilder
+open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
 open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
 open Clef.Compiler.Service.Verification.Contracts.AlgebraAndDivisor
@@ -300,6 +302,7 @@ type FrontendPipelineOptions : struct =
       AuditAstMutations: bool
       VerifyFreeze: bool
       VerifyForm: bool
+      ShadowKernel: bool
       DumpForm: bool
       FoldMask: int
       ShowTimings: bool
@@ -1578,7 +1581,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let mutable form = formSoaCreate 1
     let mutable hasForm = false
     let verifyFreezeNow = opts.VerifyFreeze || opts.AuditAstMutations
-    let wantForm = opts.VerifyForm || opts.DumpForm || verifyFreezeNow
+    let wantForm = opts.VerifyForm || opts.DumpForm || verifyFreezeNow || opts.ShadowKernel
     if wantForm && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
         let ranEntry = opts.Entry <> EntryMode.Unspecified
         // Unit 0 covers every contiguous leading `Clef.Core` prelude file so downstream edits preserve Unit 0 row indices & digest.
@@ -1703,6 +1706,28 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         fEnvStoreRelease fEnv
         if opts.AuditAstMutations then
             mutSnap <- astMutSnapshotDiff "verification" mutSnap ast sym st
+        if opts.ShadowKernel && (opts.ShardCnt <= 1 || opts.ShardIdx = 0) && not opts.EmergencySkipProofs && opts.ContractMode <> 1 && st.[stSlotIdx StateSlot.ErrCnt] = 0 && form.Counts.Length = FC_COUNTS_LEN then
+            let shStats : int array = Array.zeroCreate 7
+            let shOk = pkShadowVerifyProject phgHdr phgObs phgCts form hasForm shStats
+            let sb : int array = Array.zeroCreate 512
+            let sp : int array = Array.zeroCreate 1
+            bufEmitStr sb sp (if shOk then "shadow-kernel: OK needs=" else "shadow-kernel: FAIL needs=")
+            bufEmitInt sb sp shStats.[0]
+            bufEmitStr sb sp " certs="
+            bufEmitInt sb sp shStats.[1]
+            bufEmitStr sb sp " checked="
+            bufEmitInt sb sp shStats.[2]
+            bufEmitStr sb sp " families="
+            bufEmitInt sb sp shStats.[3]
+            bufEmitStr sb sp "/16 emitted="
+            bufEmitInt sb sp shStats.[6]
+            bufEmitStr sb sp " diffs="
+            bufEmitInt sb sp shStats.[4]
+            bufEmitStr sb sp " stops="
+            bufEmitInt sb sp shStats.[5]
+            Console.ewriteln (sliceStr sb 0 sp.[0])
+            if not shOk then
+                st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
         if verifyFreezeNow then
             let _ = verifyFreezeBarrier "verification" ast ex sym form hasForm st
             ()

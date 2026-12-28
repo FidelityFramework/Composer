@@ -255,6 +255,7 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
                       AuditAstMutations = false
                       VerifyFreeze = false
                       VerifyForm = false
+                      ShadowKernel = false
                       DumpForm = false
                       FoldMask = 255
                       ShowTimings = false
