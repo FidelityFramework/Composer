@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$ClefBin = "$env:LOCALAPPDATA\Clef\bin\clef.exe",
     [string]$LspBin  = "$env:LOCALAPPDATA\Clef\bin\clef-lsp.exe"
 )
@@ -223,7 +223,7 @@ let main (_argv: string array) : int =
     # 1. Initialize
     Send-Lsp (@{ jsonrpc="2.0"; id=1; method="initialize"; params=@{ rootUri=$null; capabilities=@{} } } | ConvertTo-Json -Depth 6 -Compress)
     $initResp = Read-UntilId 1
-    Assert-True ($initResp.result.serverInfo.name -eq "clef-lsp-selfhost") "T3.1: clef-lsp initialized ($($initResp.result.serverInfo.version))"
+    Assert-True ($initResp.result.serverInfo.name -eq "clef-lsp") "T3.1: clef-lsp initialized ($($initResp.result.serverInfo.version))"
     Send-Lsp (@{ jsonrpc="2.0"; method="initialized"; params=@{} } | ConvertTo-Json -Depth 4 -Compress)
 
     # 2. didOpen (cold check — 14 functions)

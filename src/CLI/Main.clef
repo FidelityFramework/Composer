@@ -2510,7 +2510,7 @@ let cmdTest (argv: string array) (startIdx: int) : int =
                 if failed = 0 then 0 else 1
 
 let printHelp () : unit =
-    Console.writeln "clef 0.5.0-selfhost — Pure-Clef Self-Hosted Toolchain (zero .NET)"
+    Console.writeln "clef 0.5.1 - Pure-Clef Native Toolchain (zero .NET)"
     Console.writeln "Usage:"
     Console.writeln "  clef --version | --help"
     Console.writeln "  clef new [--lib|--bin] <name>"
@@ -2559,7 +2559,7 @@ let dispatchCli (argv: string array) : int =
         if sub = "__cgu-worker" then
             cmdCguWorker argv 1
         elif sub = "--version" || sub = "-V" then
-            Console.writeln "clef 0.5.0-selfhost (pure-Clef native toolchain, zero-.NET)"
+            Console.writeln "clef 0.5.1 (pure-Clef native toolchain, zero-.NET)"
             0
         elif sub = "--help" || sub = "-h" then
             printHelp ()
