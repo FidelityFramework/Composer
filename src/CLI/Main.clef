@@ -1517,6 +1517,11 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                 let apos : int array = Array.zeroCreate 1
                                 diagFormatAnalysisSummary stats abuf apos
                                 Console.writeln (bufToString abuf apos.[0])
+                                if phgHdr.Length >= 32 then
+                                    let pbuf : int array = Array.zeroCreate 512
+                                    let ppos : int array = Array.zeroCreate 1
+                                    if dossierFormatPendingByKindLine phgHdr phgObs "analysis: " pbuf ppos then
+                                        Console.writeln (bufToString pbuf ppos.[0])
                     if warnFail then 1 else 0
                 else
                     let mutable warnFailBuild = false
@@ -1544,6 +1549,11 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         let apos : int array = Array.zeroCreate 1
                         diagFormatAnalysisSummary stats abuf apos
                         Console.ewriteln (bufToString abuf apos.[0])
+                        if phgHdr.Length >= 32 then
+                            let pbuf : int array = Array.zeroCreate 512
+                            let ppos : int array = Array.zeroCreate 1
+                            if dossierFormatPendingByKindLine phgHdr phgObs "analysis: " pbuf ppos then
+                                Console.ewriteln (bufToString pbuf ppos.[0])
                     let outCap =
                         if target = CompileTarget.Jsir then (if srcLen * 32 > 2097152 then srcLen * 32 else 2097152)
                         elif srcLen * 12 > 1048576 then srcLen * 12

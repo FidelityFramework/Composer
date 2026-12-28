@@ -20,6 +20,7 @@ open Fidelity.PHG.PhgCsrGraph
 open Fidelity.PHG.PhgScopeDelta
 open Fidelity.PHG.PhgForm
 open Fidelity.PHG.PhgCertEmitted
+open Fidelity.PHG.PhgFswStores
 open Clef.Compiler.Service.Baker.FormBuilder
 open Clef.Compiler.Service.Baker.PhgBuilder
 open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
@@ -36,6 +37,7 @@ open Clef.Compiler.Service.Verification.Contracts.HoudiniLoops
 open Clef.Compiler.Service.Verification.Contracts.BoundsModeShift
 open Clef.Compiler.Service.Verification.Contracts.ExprAndPredChecker
 open Clef.Compiler.Service.Verification.Contracts.AnfUnfold
+open Clef.Compiler.Service.Verification.Contracts.FormKernelDriver
 open Clef.Compiler.Service.Verification.Contracts.IncrementalCache
 open Clef.Compiler.Service.Diagnostics.Analysis
 open Clef.Compiler.Service.Diagnostics.Diagnostics
@@ -1865,7 +1867,66 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                     diCt <- diCt + 1
                 bufEmitStr sb3 sp3 "]"
                 Console.ewriteln (sliceStr sb3 0 sp3.[0])
-            if not shOk then
+            let pbBuf : int array = Array.zeroCreate 512
+            let pbPos : int array = Array.zeroCreate 1
+            if dossierFormatPendingByKindLine phgHdr phgObs "shadow-kernel: " pbBuf pbPos then
+                Console.ewriteln (sliceStr pbBuf 0 pbPos.[0])
+            let mutable fkOk = true
+            if hasForm && form.TargetInfo.Length = FT_TARGET_LEN && form.FrontChecksMask.Length = 1 && form.FreezeDigest.Length = FREEZE_DIGEST_WORDS then
+                let fkStats : int array = Array.zeroCreate 16
+                let fkRes = fkRunWholeKernel form phgHdr phgObs phgCts ccPool.LiveCerts fkStats
+                let fb : int array = Array.zeroCreate 1024
+                let fp : int array = Array.zeroCreate 1
+                bufEmitStr fb fp "form-kernel: "
+                bufEmitStr fb fp (if fkRes.Answer = FK_ANS_YES then "YES" elif fkRes.Answer = FK_ANS_NO then "NO" else "BROKEN")
+                bufEmitStr fb fp " needs="
+                bufEmitInt fb fp fkRes.FormNeeds
+                bufEmitStr fb fp " discharged="
+                bufEmitInt fb fp fkRes.FormDischarged
+                bufEmitStr fb fp " formPrem="
+                bufEmitInt fb fp fkRes.FormPremVerified
+                bufEmitStr fb fp " emitted="
+                bufEmitInt fb fp fkRes.EmittedRows
+                bufEmitStr fb fp " boundW="
+                bufEmitInt fb fp fkRes.FormBoundWidths
+                bufEmitStr fb fp " boundChk="
+                bufEmitInt fb fp fkRes.FormBoundChecks
+                bufEmitStr fb fp " realF64="
+                bufEmitInt fb fp fkRes.RealConstRealized
+                bufEmitStr fb fp " sccs="
+                bufEmitInt fb fp fkStats.[6]
+                bufEmitStr fb fp " recSccs="
+                bufEmitInt fb fp fkStats.[7]
+                bufEmitStr fb fp " hints="
+                bufEmitInt fb fp fkRes.HintsValid
+                bufEmitStr fb fp "/"
+                bufEmitInt fb fp (fkRes.HintsValid + fkRes.HintsRejected)
+                bufEmitStr fb fp " match="
+                bufEmitInt fb fp fkRes.FormMatchVerified
+                bufEmitStr fb fp " div="
+                bufEmitInt fb fp fkRes.FormDivVerified
+                bufEmitStr fb fp " bits="
+                bufEmitInt fb fp fkRes.FormBitsVerified
+                bufEmitStr fb fp " clause="
+                bufEmitInt fb fp fkRes.FormClauseVerified
+                bufEmitStr fb fp " decl="
+                bufEmitInt fb fp fkRes.FormDeclVerified
+                bufEmitStr fb fp " nbang="
+                bufEmitInt fb fp fkRes.NBangGuards
+                bufEmitStr fb fp " incMatch="
+                bufEmitInt fb fp fkRes.IncompleteMatches
+                bufEmitStr fb fp " impure="
+                bufEmitInt fb fp fkRes.Stage8ImpureClauses
+                bufEmitStr fb fp " cycles="
+                bufEmitInt fb fp fkRes.Stage9ValueCycles
+                bufEmitStr fb fp " vac="
+                bufEmitInt fb fp fkRes.Stage10VacuousRequires
+                bufEmitStr fb fp " diffs="
+                bufEmitInt fb fp fkRes.FormDiffs
+                Console.ewriteln (sliceStr fb 0 fp.[0])
+                if fkRes.Answer = FK_ANS_BROKEN || fkRes.EmittedVerifyCode <> EMIT_VER_OK || fkRes.FormDiffs > 0 then
+                    fkOk <- false
+            if not shOk || not fkOk then
                 st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
         if verifyFreezeNow then
             let _ = verifyFreezeBarrier "verification" ast ex sym form hasForm st

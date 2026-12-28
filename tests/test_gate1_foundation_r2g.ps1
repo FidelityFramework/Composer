@@ -321,11 +321,14 @@ let main (_argv: string array) : int =
     $outN24 = & $ClefExe compile $n24Src --check-only --verify-form --verify-freeze --dump-form --no-cache -o $n24Dump 2>&1 | Out-String
     $rcN24 = $LASTEXITCODE
     $dN24 = if (Test-Path $n24Dump) { [System.IO.File]::ReadAllText($n24Dump) } else { "" }
-    # Exact IEEE-754 f64 bits of 1.0 = 4607182418800017408 (0x3FF0000000000000), interned ONCE for 1.0, 1.00, 1e0!
-    # Plus exact bit-for-bit IEEE-754 match (`ulpDiff = 0`) for pi, 1e-5, 1e-20, 5e-324, MinNormal, MaxValue, and 0.1 == 0.10000000000000000555...
+    # Gate 3 Houston Real-Number Alignment:
+    # - 1.0, 1.00, 1e0 canonicalize to exact decimal (1, 0) interned ONCE (`k=2 v0=1 v1=0 f64=4607182418800017408`).
+    # - 0.1 (`v0=1 v1=-1`) and 0.10000000000000000555111512312578 (`bigdec=32`) stay DISTINCT exact decimals in FormSoA
+    #   (zero premature IEEE rounding!) while BOTH realize bit-for-bit `0 ULP` to `CReal(bits=4591870180066957722)`.
+    # - Plus exact bit-for-bit IEEE-754 match (`ulpDiff = 0`) for pi, 1e-5, 1e-20, 5e-324, MinNormal, MaxValue!
     $realNodeMatches = [regex]::Matches($dN24, "CReal\(bits=4607182418800017408\)")
-    $realTblMatches = [regex]::Matches($dN24, "k=2 v0=4607182418800017408\b")
-    $p1TblMatches = [regex]::Matches($dN24, "k=2 v0=4591870180066957722\b")
+    $realTblMatches = [regex]::Matches($dN24, "k=2 v0=1 v1=0 f64=4607182418800017408\b")
+    $p1TblMatches = [regex]::Matches($dN24, "k=2 .* f64=4591870180066957722\b")
     $p1NodeMatches = [regex]::Matches($dN24, "CReal\(bits=4591870180066957722\)")
     $exactPi = $dN24 -match "CReal\(bits=4614256656552045848\)"
     $exactE5 = $dN24 -match "CReal\(bits=4532020583610935537\)"
@@ -335,7 +338,7 @@ let main (_argv: string array) : int =
     $exactMaxVal = $dN24 -match "CReal\(bits=9218868437227405311\)"
     $enumCastHasBinop = $dN24 -match "TPrimAs.*from=\d+" -and $dN24 -match "TMakeAs\b" -and $dN24 -notmatch "FLATER_QUOTATION"
     if ($rcN24 -eq 0 -and $outN24 -match "form-verify: OK" -and $realNodeMatches.Count -ge 3 -and $realTblMatches.Count -eq 1 -and
-        $p1NodeMatches.Count -ge 2 -and $p1TblMatches.Count -eq 1 -and
+        $p1NodeMatches.Count -ge 2 -and $p1TblMatches.Count -eq 2 -and
         $exactPi -and $exactE5 -and $exactE20 -and $exactSub -and $exactMinNorm -and $exactMaxVal -and $enumCastHasBinop) {
         Pass "G1-N2/N4 EnumCast lowers F3 cast expr & ALL IEEE-754 floats (1.0/1.00/1e0, 0.1, pi, 1e-5, 1e-20, 5e-324, MinNormal, MaxValue) match bit-for-bit (0 ULP diff)"
     } else {
