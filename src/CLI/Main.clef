@@ -329,6 +329,53 @@ let writeSaturationJson (json: int array) (len: int) (journal: PhgJournal) (phgH
 let checkMcuNoHeap (phgHdr: int array) : int =
     phgHdr.[phgHdrSlot PhgHdrSlot.HeapSite] - 1
 
+let mlirLineContainsLit (buf: int array) (lineStart: int) (lineEnd: int) (pat: string) : bool =
+    let pLen = pat.Length
+    if pLen <= 0 || lineStart < 0 || lineEnd < lineStart || lineEnd > buf.Length || lineEnd - lineStart < pLen then false
+    else
+        let span = lineEnd - lineStart - pLen + 1
+        if span <= 0 then false
+        else
+            let mutable found = false
+            let mutable off = 0
+            while off < span && not found do
+                invariant (0 <= off && off <= span)
+                decreases (span - off)
+                if bytesEqLit buf (lineStart + off) pLen pat then found <- true
+                off <- off + 1
+            found
+
+/// Post-Alex fail-closed verifier for freestanding no-heap `--target mcu`:
+/// scans every emitted non-private MLIR function body (`func.func @...`) and returns `true`
+/// if any `memref.alloc(` or `@__phg_box_` heap/boxing operation was emitted.
+/// @spec-rule: rule.memory.no-dynamic-on-heap-free@0222, rule.region.target-reachability@0167
+let mlirHasMcuUserHeapOp (buf: int array) (len: int) : bool =
+    let lim = if len <= 0 then 0 elif len <= buf.Length then len else buf.Length
+    let mutable inUserFn = false
+    let mutable found = false
+    let mutable pos = 0
+    while pos < lim && not found do
+        invariant (0 <= pos && pos <= lim)
+        decreases (lim - pos)
+        let lineStart = pos
+        let mutable lineEnd = lineStart
+        while lineEnd < lim && buf.[lineEnd] <> 10 do
+            invariant (lineStart <= lineEnd && lineEnd <= lim)
+            decreases (lim - lineEnd)
+            lineEnd <- lineEnd + 1
+        if mlirLineContainsLit buf lineStart lineEnd "func.func private " then
+            inUserFn <- false
+        elif mlirLineContainsLit buf lineStart lineEnd "func.func @" then
+            inUserFn <- true
+        elif inUserFn then
+            if mlirLineContainsLit buf lineStart lineEnd "memref.alloc(" ||
+               mlirLineContainsLit buf lineStart lineEnd "@__phg_box_" then
+                found <- true
+            elif lineEnd - lineStart >= 3 && buf.[lineStart] = 32 && buf.[lineStart + 1] = 32 && buf.[lineStart + 2] = 125 then
+                inUserFn <- false
+        pos <- if lineEnd < lim then lineEnd + 1 else lim
+    found
+
 // =========================================================================
 // 15. Thin Composer Backend Bridge for `Clef.Interactive.ReplSession`
 // =========================================================================
@@ -1547,6 +1594,9 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                             emitFile src tok ast ex stk sym strBuf st phgNodes out
                             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                                 Console.ewriteln (String.concat2 "error[CCS8030] [TargetUnsupported]: Alex lowering encountered an unsupported expression or call kind for --target " (targetDisplayName target))
+                                1
+                            elif target = CompileTarget.Mcu && mlirHasMcuUserHeapOp out st.[(stSlotIdx StateSlot.OutLen)] then
+                                Console.ewriteln "error[CLEF7027] [RegionEscapesLifetime]: dynamic heap allocation is unavailable on freestanding no-heap target 'mcu' (CCS8030); use a stack-promoted fixed-size buffer or an explicit Arena."
                                 1
                             elif emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                                 if outPath.Length > 0 then

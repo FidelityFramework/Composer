@@ -541,6 +541,272 @@ sources = ["Main.clef"]
     } else {
         Assert-Check "D2_PhgForm_2600Units_UnboundedGrowth" $false "compile failed: $($rPhgBin.Combined)"
     }
+
+    # -------------------------------------------------------------------------
+    # 5. Round-2 Adversarial Regressions (D1 nested 1-word struct, D2 MCU fail-closed containers/closures, D3 copy-update side effects)
+    # -------------------------------------------------------------------------
+    $srcR2D1 = @'
+module TestR2D1NestedSingleWord
+
+type Err =
+    | Fail = 1
+    | Range = 2
+
+type Inner : struct =
+    { V: int }
+
+type Outer : struct =
+    { I: Inner }
+
+type Wrap1<'T> : struct =
+    { X: 'T }
+
+type Pair : struct =
+    { O: Outer
+      Y: int }
+
+type FrameHdr : struct =
+    { Sync: int
+      Len: int }
+
+type Envelope : struct =
+    { Hdr: FrameHdr }
+
+let mkOuter (v: int) : Result<Outer, Err> =
+    if v < 0 then Error Err.Fail
+    else Ok { I = { V = v } }
+
+let mkGeneric (v: int) : Result<Wrap1<Inner>, Err> =
+    if v < 0 then Error Err.Range
+    else Ok { X = { V = v + 1 } }
+
+let mkPair (v: int) (y: int) : Result<Pair, Err> =
+    if v < 0 then Error Err.Fail
+    else Ok { O = { I = { V = v } }; Y = y }
+
+let mkEnvelope (s: int) (l: int) : Result<Envelope, Err> =
+    if l < 0 then Error Err.Range
+    else Ok { Hdr = { Sync = s; Len = l } }
+
+[<EntryPoint>]
+let main (_: string array) : int =
+    let a =
+        match mkOuter 11 with
+        | Ok { I = { V = v } } -> v
+        | Error _ -> -1
+    let b =
+        match mkGeneric 20 with
+        | Ok w -> w.X.V
+        | Error _ -> -1
+    let c =
+        match mkPair 30 40 with
+        | Ok p -> p.O.I.V + p.Y
+        | Error _ -> -1
+    let d =
+        match mkEnvelope 5 6 with
+        | Ok e -> e.Hdr.Sync + e.Hdr.Len
+        | Error _ -> -1
+    let eqOk = ({ I = { V = 7 } } : Outer) = ({ I = { V = 7 } } : Outer)
+    let eqNe = ({ I = { V = 7 } } : Outer) <> ({ I = { V = 8 } } : Outer)
+    Console.writeln $"{a}:{b}:{c}:{d}:{eqOk}:{eqNe}"
+    0
+'@
+    $fR2D1 = Join-Path $tmp "r2_d1_host.clef"
+    $irR2D1 = Join-Path $tmp "r2_d1_host.mlir"
+    $exeR2D1 = Join-Path $tmp "r2_d1_host.exe"
+    [System.IO.File]::WriteAllText($fR2D1, $srcR2D1, [System.Text.UTF8Encoding]::new($false))
+    $rR2D1Ir = Run-Proc $ClefExe @("compile", $fR2D1, "--emit-ir", "-o", $irR2D1, "--no-cache")
+    if ($rR2D1Ir.ExitCode -eq 0) {
+        $mlirD1 = [System.IO.File]::ReadAllText($irR2D1)
+        $fnO = Extract-FnIr $mlirD1 "mkOuter"
+        $fnG = Extract-FnIr $mlirD1 "mkGeneric"
+        $fnP = Extract-FnIr $mlirD1 "mkPair"
+        $fnE = Extract-FnIr $mlirD1 "mkEnvelope"
+        $hasAllocD1 = ($fnO -match 'memref\.alloc\b|@__phg_box_') -or
+                      ($fnG -match 'memref\.alloc\b|@__phg_box_') -or
+                      ($fnP -match 'memref\.alloc\b|@__phg_box_') -or
+                      ($fnE -match 'memref\.alloc\b|@__phg_box_')
+        $hasVecD1 = ($fnO -match '-> vector<2xi64>') -and
+                    ($fnG -match '-> vector<2xi64>') -and
+                    ($fnP -match '-> vector<3xi64>') -and
+                    ($fnE -match '-> vector<3xi64>')
+        Assert-Check "R2_D1_Host_NestedSingleWord_ZeroAlloc" ((-not $hasAllocD1) -and $hasVecD1) "hasAllocD1=$hasAllocD1 hasVecD1=$hasVecD1`n$fnO`n$fnG`n$fnP`n$fnE"
+    } else {
+        Assert-Check "R2_D1_Host_NestedSingleWord_ZeroAlloc" $false "rc=$($rR2D1Ir.ExitCode) out=$($rR2D1Ir.Combined)"
+    }
+    $rR2D1Bin = Run-Proc $ClefExe @("compile", $fR2D1, "-o", $exeR2D1, "--no-cache")
+    if ($rR2D1Bin.ExitCode -eq 0) {
+        $rR2D1Run = Run-Proc $exeR2D1 @()
+        Assert-Check "R2_D1_Host_NestedSingleWord_Exec" ($rR2D1Run.ExitCode -eq 0 -and $rR2D1Run.Stdout.Trim() -eq "11:21:70:11:true:true") "rc=$($rR2D1Run.ExitCode) out='$($rR2D1Run.Stdout.Trim())'"
+    } else {
+        Assert-Check "R2_D1_Host_NestedSingleWord_Exec" $false "compile failed: $($rR2D1Bin.Combined)"
+    }
+
+    # D1 on --target mcu (Cortex-M33 .o MUST have zero malloc / __phg_box_* symbols)
+    $srcR2D1Mcu = @'
+module TestR2D1Mcu
+type Err =
+    | Fail = 1
+type Inner : struct =
+    { V: int }
+type Outer : struct =
+    { I: Inner }
+type Wrap1<'T> : struct =
+    { X: 'T }
+let mkOuter (v: int) : Result<Outer, Err> =
+    if v < 0 then Error Err.Fail
+    else Ok { I = { V = v } }
+let mkWrap (v: int) : Result<Wrap1<Inner>, Err> =
+    if v < 0 then Error Err.Fail
+    else Ok { X = { V = v + 2 } }
+[<EntryPoint>]
+let main () : int =
+    let arr : Outer array = Array.zeroCreate 4
+    arr.[0] <- { I = { V = 10 } }
+    let a =
+        match mkOuter arr.[0].I.V with
+        | Ok o -> o.I.V
+        | Error _ -> -1
+    let b =
+        match mkWrap a with
+        | Ok w -> w.X.V
+        | Error _ -> -2
+    a + b
+'@
+    $fR2D1Mcu = Join-Path $tmp "r2_d1_mcu.clef"
+    $objR2D1Mcu = Join-Path $tmp "r2_d1_mcu.o"
+    [System.IO.File]::WriteAllText($fR2D1Mcu, $srcR2D1Mcu, [System.Text.UTF8Encoding]::new($false))
+    $rR2D1Mcu = Run-Proc $ClefExe @("compile", $fR2D1Mcu, "--target", "mcu", "--mcpu", "cortex-m33", "-o", $objR2D1Mcu, "--no-cache")
+    if ($rR2D1Mcu.ExitCode -eq 0 -and (Test-Path $objR2D1Mcu)) {
+        $objBytes = [System.IO.File]::ReadAllBytes($objR2D1Mcu)
+        $objAscii = [System.Text.Encoding]::ASCII.GetString($objBytes)
+        $hasBadSym = ($objAscii.Contains("__phg_box_") -or $objAscii.Contains("malloc"))
+        Assert-Check "R2_D1_Mcu_NestedSingleWord_ZeroHeapSymbols" (-not $hasBadSym) "Found malloc/__phg_box_ in Cortex-M33 .o!"
+    } else {
+        Assert-Check "R2_D1_Mcu_NestedSingleWord_ZeroHeapSymbols" $false "rc=$($rR2D1Mcu.ExitCode) out=$($rR2D1Mcu.Combined)"
+    }
+
+    # D2: --target mcu MUST fail closed with CLEF7027/CCS8030 on boxed containers/closures/refs of Result<Struct, Enum>
+    $d2Cases = @(
+        @{ Name = "ArrCreate"; Code = @'
+module TestD2ArrCreate
+type RadioErr = | BadSync = 1
+type FrameHeader : struct = { Sync: int; Len: int }
+[<EntryPoint>]
+let main () : int =
+    let r : Result<FrameHeader, RadioErr> = Ok { Sync = 1; Len = 2 }
+    let xs : Result<FrameHeader, RadioErr> array = Array.create 4 r
+    match xs.[0] with | Ok f -> f.Len | Error _ -> -1
+'@ },
+        @{ Name = "ArrZeroCreateOption"; Code = @'
+module TestD2ArrZeroOption
+type FrameHeader : struct = { Sync: int; Len: int }
+[<EntryPoint>]
+let main () : int =
+    let xs : Option<FrameHeader> array = Array.zeroCreate 4
+    match xs.[0] with | Some f -> f.Len | None -> 0
+'@ },
+        @{ Name = "ArrZeroCreateStruct"; Code = @'
+module TestD2ArrZeroStruct
+type FrameHeader : struct = { Sync: int; Len: int }
+[<EntryPoint>]
+let main () : int =
+    let xs : FrameHeader array = Array.zeroCreate 4
+    xs.[0].Len
+'@ },
+        @{ Name = "ArrLit"; Code = @'
+module TestD2ArrLit
+type RadioErr = | BadSync = 1
+type FrameHeader : struct = { Sync: int; Len: int }
+[<EntryPoint>]
+let main () : int =
+    let xs : Result<FrameHeader, RadioErr> array = [| Ok { Sync = 1; Len = 2 }; Error RadioErr.BadSync |]
+    match xs.[0] with | Ok f -> f.Len | Error _ -> -1
+'@ },
+        @{ Name = "ClosureCap"; Code = @'
+module TestD2ClosureCap
+type RadioErr = | BadSync = 1
+type FrameHeader : struct = { Sync: int; Len: int }
+let apply (f: int -> int) (x: int) : int = f x
+[<EntryPoint>]
+let main () : int =
+    let r : Result<FrameHeader, RadioErr> = Ok { Sync = 1; Len = 2 }
+    apply (fun x -> match r with | Ok f -> f.Len + x | Error _ -> x) 3
+'@ },
+        @{ Name = "LocalRef"; Code = @'
+module TestD2LocalRef
+type RadioErr = | BadSync = 1
+type FrameHeader : struct = { Sync: int; Len: int }
+[<EntryPoint>]
+let main () : int =
+    let r = ref (Ok ({ Sync = 1; Len = 2 } : FrameHeader) : Result<FrameHeader, RadioErr>)
+    match !r with | Ok f -> f.Len | Error _ -> -1
+'@ }
+    )
+    $d2AllOk = $true
+    $d2Msgs = [System.Collections.Generic.List[string]]::new()
+    foreach ($c in $d2Cases) {
+        $fc = Join-Path $tmp ("r2_d2_" + $c.Name + ".clef")
+        $oc = Join-Path $tmp ("r2_d2_" + $c.Name + ".o")
+        [System.IO.File]::WriteAllText($fc, $c.Code, [System.Text.UTF8Encoding]::new($false))
+        $rChk = Run-Proc $ClefExe @("compile", $fc, "--target", "mcu", "--check-only", "--no-cache")
+        $rObj = Run-Proc $ClefExe @("compile", $fc, "--target", "mcu", "--mcpu", "cortex-m33", "-o", $oc, "--no-cache")
+        $okChk = ($rChk.ExitCode -ne 0) -and ($rChk.Combined -match "CLEF7027|CCS8030")
+        $okObj = ($rObj.ExitCode -ne 0) -and ($rObj.Combined -match "CLEF7027|CCS8030")
+        if (-not ($okChk -and $okObj)) {
+            $d2AllOk = $false
+            $d2Msgs.Add("$($c.Name): chk=($($rChk.ExitCode)) obj=($($rObj.ExitCode)) out=$($rObj.Combined)")
+        }
+    }
+    Assert-Check "R2_D2_Mcu_BoxedContainersAndClosures_FailClosed" $d2AllOk ($d2Msgs -join "`n")
+
+    # D3: Single-word : struct copy-update MUST evaluate side-effecting base expression before field update
+    $srcR2D3 = @'
+module TestR2D3CopyUpdateSideEffect
+
+type TokenId : struct =
+    { Id: int }
+
+type NestedId : struct =
+    { Inner: TokenId }
+
+type BoundedId : struct =
+    { B: int }
+    invariant (B >= 0 && B <= 100)
+
+[<EntryPoint>]
+let main (_: string array) : int =
+    let mutable hits1 = 0
+    let getBase () : TokenId =
+        hits1 <- hits1 + 1
+        { Id = 1 }
+    let t1 = { getBase () with Id = 99 }
+
+    let mutable hits2 = 0
+    let getNested () : NestedId =
+        hits2 <- hits2 + 1
+        { Inner = { Id = 2 } }
+    let t2 = { getNested () with Inner = { Id = 77 } }
+
+    let mutable hits3 = 0
+    let getBounded () : BoundedId =
+        hits3 <- hits3 + 1
+        { B = 3 }
+    let t3 = { getBounded () with B = 42 }
+
+    Console.writeln $"{hits1}:{t1.Id}:{hits2}:{t2.Inner.Id}:{hits3}:{t3.B}"
+    0
+'@
+    $fR2D3 = Join-Path $tmp "r2_d3_copy_update.clef"
+    $exeR2D3 = Join-Path $tmp "r2_d3_copy_update.exe"
+    [System.IO.File]::WriteAllText($fR2D3, $srcR2D3, [System.Text.UTF8Encoding]::new($false))
+    $rR2D3Bin = Run-Proc $ClefExe @("compile", $fR2D3, "-o", $exeR2D3, "--no-cache")
+    if ($rR2D3Bin.ExitCode -eq 0) {
+        $rR2D3Run = Run-Proc $exeR2D3 @()
+        Assert-Check "R2_D3_SingleWordCopyUpdate_PreservesBaseSideEffect" ($rR2D3Run.ExitCode -eq 0 -and $rR2D3Run.Stdout.Trim() -eq "1:99:1:77:1:42") "rc=$($rR2D3Run.ExitCode) out='$($rR2D3Run.Stdout.Trim())'"
+    } else {
+        Assert-Check "R2_D3_SingleWordCopyUpdate_PreservesBaseSideEffect" $false "compile failed: $($rR2D3Bin.Combined)"
+    }
 }
 finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
