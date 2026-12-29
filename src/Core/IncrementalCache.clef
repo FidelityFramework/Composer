@@ -17,6 +17,9 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Fidelity.PHG.PhgScopeDelta
+open Fidelity.PHG.PhgForm
+open Fidelity.PHG.PhgCertEmitted
+open Fidelity.PHG.PhgScopeDelta
 open Clef.Compiler.Service.Baker.PhgBuilder
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
 open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
@@ -51,11 +54,33 @@ open Clef.Interactive.ReplSession
 //    - Fail-closed on any magic, compilerHash, sourceHash, bounds, or checksum mismatch
 // =========================================================================
 
-let literal CLEF_CAC_BYTES = 320
+let literal CLEF_CAC_BYTES = 344
 let literal CLEF_FNC_HDR_BYTES = 64
 
 let computeCompilerSelfHash () : int =
     computeCompilerSelfHashShared ()
+
+let cacheDigest256Bytes (buf: int array) (len: int) (outDig: int array) : unit =
+    require (outDig.Length >= FREEZE_DIGEST_WORDS)
+    phgDigest256Init outDig 0
+    let safeLen = if len <= 0 then 0 elif len <= buf.Length then len else buf.Length
+    phgFreezeMix outDig 0x3343414346454C43 // "CLEFCAC3"
+    phgFreezeMix outDig safeLen
+    let fullW = safeLen / 8
+    let mutable wi = 0
+    while wi < fullW do
+        invariant (0 <= wi && wi <= fullW)
+        decreases (fullW - wi)
+        phgFreezeMix outDig (phg4ReadI64LE buf (wi * 8))
+        wi <- wi + 1
+    let remOff = fullW * 8
+    let mutable bi = remOff
+    while bi < safeLen do
+        invariant (remOff <= bi && bi <= safeLen)
+        decreases (safeLen - bi)
+        phgFreezeMix outDig (buf.[bi] &&& 255)
+        bi <- bi + 1
+    phgFreezeFinalize outDig
 
 /// Hashes locate candidates. The envelope tail records the exact invocation before
 /// preprocessing can mutate the source. Each variable-length field has a length.
@@ -154,7 +179,7 @@ let computeProjectCacheKey (inPath: string) (useBasename: bool) : string =
 let writeCacheEnvelope (buf: int array) (fp: int) (digest: int) (path: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (ifaceDigest: int) (fphgLen: int) (outBinLen: int) (outBinHash: int) (stats: int array) : int =
     require (stats.Length >= 28 && buf.Length >= CLEF_CAC_BYTES)
     buf.[0] <- 67; buf.[1] <- 76; buf.[2] <- 69; buf.[3] <- 70 // "CLEF"
-    buf.[4] <- 67; buf.[5] <- 65; buf.[6] <- 67; buf.[7] <- 50 // "CAC2"
+    buf.[4] <- 67; buf.[5] <- 65; buf.[6] <- 67; buf.[7] <- 51 // "CAC3" (256-bit digest)
     phg4WriteI64LE buf 8 compilerHash
     phg4WriteI64LE buf 16 sourceHash
     phg4WriteI64LE buf 24 targetKey
@@ -168,22 +193,28 @@ let writeCacheEnvelope (buf: int array) (fp: int) (digest: int) (path: string) (
         si <- si + 1
     phg4WriteI64LE buf 288 fp
     phg4WriteI64LE buf 296 digest
-    let cksum = phg4Fnv1a64 buf 0 312
-    phg4WriteI64LE buf 312 cksum
+    phg4WriteI64LE buf 304 buf.Length
+    let dig : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
+    cacheDigest256Bytes buf 312 dig
+    phg4WriteI64LE buf 312 dig.[0]
+    phg4WriteI64LE buf 320 dig.[1]
+    phg4WriteI64LE buf 328 dig.[2]
+    phg4WriteI64LE buf 336 dig.[3]
     writeFileBytes path buf buf.Length
 
-/// Verify and read a `CLEFCAC2` envelope. Outputs `[0]=ifaceDigest, [1]=fphgLen, [2]=outBinLen, [3]=outBinHash, [4]=fp, [5]=graphDigest` into `metaOut` and `stats.[0..27]` into `statsOut`.
+/// Verify and read a `CLEFCAC3` 256-bit checksummed envelope. Outputs `[0]=ifaceDigest, [1]=fphgLen, [2]=outBinLen, [3]=outBinHash, [4]=fp, [5]=graphDigest` into `metaOut` and `stats.[0..27]` into `statsOut`.
 let readCacheEnvelope (input: int array) (path: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (metaOut: int array) (statsOut: int array) : bool =
     require (metaOut.Length >= 6 && statsOut.Length >= 28)
     let rSt : int array = Array.zeroCreate 64
     let buf = readFileBytes path rSt
     if rSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 || rSt.[(stSlotIdx StateSlot.SrcLen)] <> input.Length || input.Length < CLEF_CAC_BYTES || buf.Length < input.Length then false
     elif buf.[0] <> 67 || buf.[1] <> 76 || buf.[2] <> 69 || buf.[3] <> 70 ||
-         buf.[4] <> 67 || buf.[5] <> 65 || buf.[6] <> 67 || buf.[7] <> 50 then false
+         buf.[4] <> 67 || buf.[5] <> 65 || buf.[6] <> 67 || buf.[7] <> 51 then false
     else
-        let expectCksum = phg4ReadI64LE buf 312
-        let actualCksum = phg4Fnv1a64 buf 0 312
-        if actualCksum <> expectCksum then false
+        let actualDig : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
+        cacheDigest256Bytes buf 312 actualDig
+        if actualDig.[0] <> phg4ReadI64LE buf 312 || actualDig.[1] <> phg4ReadI64LE buf 320 ||
+           actualDig.[2] <> phg4ReadI64LE buf 328 || actualDig.[3] <> phg4ReadI64LE buf 336 then false
         elif phg4ReadI64LE buf 8 <> compilerHash then false
         elif phg4ReadI64LE buf 16 <> sourceHash then false
         elif phg4ReadI64LE buf 24 <> targetKey then false
@@ -222,261 +253,30 @@ let copyFileVerified (srcPath: string) (dstPath: string) (expectedLen: int) (exp
     elif phg4Fnv1a64 buf 0 expectedLen <> expectedHash then false
     else writeFileBytes dstPath buf expectedLen = 0
 
-let saveFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : int =
-    require (fnCacheObs.Length >= 2 * CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
-    let fcm = fnCacheMeta.R
-    let fnCnt = fnCacheHdr.[0]
-    let obsCnt = fnCacheHdr.[1]
-    let ctsCnt = fnCacheHdr.[2]
-    let ceCntRaw = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)]
-    let ceCnt = if ceCntRaw < 0 then 0 elif ceCntRaw > COND_EDGE_CACHE_CAP then COND_EDGE_CACHE_CAP else ceCntRaw
-    if fnCnt < 0 || fnCnt > fcm.FnKey.Length || obsCnt < 0 || obsCnt > CC_INC_OBS_CAP || ctsCnt < 0 || ctsCnt > CC_INC_CTS_CAP || ctsCnt > fnCacheCts.Packed.Length then -1
-    else
-        // Packed 64-bit word format (`CLEFFNC5`): zero byte-unpacking, 8x less RAM!
-        // Pack 4 int32/int16 meta fields into 2 words + 3 cts fields into 2 words:
-        // meta: FnKey (1) + BodyDigest (1) + ObsStart|ObCnt (1) + CtsStart|CtsCnt (1) + T4Flags|ExpFlags (1) = 5 words/fn (was 8!)
-        let mutable inputWords = 0
-        let mutable entry = 0
-        while entry < fnCnt do
-            inputWords <- inputWords + max 1 (phgInputLength fcm.Inputs.[entry])
-            entry <- entry + 1
-        let payloadWords = inputWords + fnCnt + fnCnt * 5 + 2 * obsCnt + ctsCnt * 2 + fnCnt * COND_CACHE_STRIDE + 1 + ceCnt * COND_EDGE_CACHE_STRIDE
-        let totalWords = CLEF_FNC5_HDR_WORDS + payloadWords + 1
-        if inputWords < fnCnt || totalWords < inputWords || totalWords < CLEF_FNC5_HDR_WORDS + 1 then -1
-        else
-            let words : int array = Array.zeroCreate totalWords
-            words.[0] <- CLEF_FNC5_MAGIC
-            words.[1] <- compilerHash
-            words.[2] <- useSmtFlag
-            words.[3] <- fnCnt
-            words.[4] <- obsCnt
-            words.[5] <- ctsCnt
-            words.[6] <- fnCacheHdr.[6]
-            words.[7] <- payloadWords
-            let mutable w = CLEF_FNC5_HDR_WORDS
-            if fnCnt > 0 then
-                Array.blit fcm.FnKey 0 words w fnCnt
-                w <- w + fnCnt
-            let mutable i = 0
-            while i < fnCnt do
-                words.[w] <- fcm.FnKey.[i]; w <- w + 1
-                words.[w] <- fcm.BodyDigest.[i]; w <- w + 1
-                words.[w] <- (fcm.ObsStart.[i].Idx &&& 0xFFFFFFFF) ||| (fcm.ObCnt.[i].Idx <<< 32); w <- w + 1
-                words.[w] <- (fcm.CtsStart.[i].Idx &&& 0xFFFFFFFF) ||| (fcm.CtsCnt.[i].Idx <<< 32); w <- w + 1
-                words.[w] <- (fcm.T4Flags.[i].N &&& 0xFFFFFFFF) ||| (fcm.ExpFlags.[i].N <<< 32); w <- w + 1
-                i <- i + 1
-            if obsCnt > 0 then
-                Array.blit fnCacheObs 0 words w (2 * obsCnt)
-                w <- w + 2 * obsCnt
-            i <- 0
-            while i < ctsCnt do
-                words.[w] <- ((phgCtPackI32 fnCacheCts.Packed.[i]) &&& 0xFFFFFFFF) ||| (fnCacheCts.RelCl.[i].Idx <<< 32); w <- w + 1
-                words.[w] <- fnCacheCts.PredPath.[i]; w <- w + 1
-                i <- i + 1
-            let condTot = fnCnt * COND_CACHE_STRIDE
-            if condTot > 0 then
-                Array.blit fcm.CondCache 0 words w condTot
-                w <- w + condTot
-            words.[w] <- ceCnt; w <- w + 1
-            let ceTotWords = ceCnt * COND_EDGE_CACHE_STRIDE
-            if ceTotWords > 0 then
-                Array.blit ccPool.Raw (ccPoolSlot CcPoolRegion.CondEdgeCache) words w ceTotWords
-                w <- w + ceTotWords
-            entry <- 0
-            while entry < fnCnt do
-                let row = fcm.Inputs.[entry]
-                let count = phgInputLength row
-                if count > 0 then Array.blit row.ProofWords 0 words w count
-                w <- w + max 1 count
-                entry <- entry + 1
-            words.[w] <- hashI64Words words 0 w
-            writeFileI64Words path words totalWords
+let saveFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: IncCacheObsBuf) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : int =
+    require (fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
+    let lenOut : int array = Array.zeroCreate 1
+    let words = ccIncEncodeFnProofWords compilerHash useSmtFlag fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool lenOut
+    let totalWords = lenOut.[0]
+    if totalWords <= 0 || totalWords > words.Length then -1
+    else writeFileI64Words path words totalWords
 
-/// Load or merge a `CLEFFNC5` binary proof certificate into `(fnCacheMeta, fnCacheObs, fnCacheCts, fnCacheHdr, ccPool)`.
-/// When `appendMode = false`, replaces the live cache in O(N) via `Array.blit`; when `appendMode = true`, merges non-duplicate
-/// verified dependency/packaged functions with strict rebased `ObsStart`/`CtsStart`/`CondEdge` offsets (fail-closed on capacity).
-let loadFnProofCacheMerge (path: string) (compilerHash: int) (useSmtFlag: int) (appendMode: bool) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : int =
-    require (fnCacheObs.Length >= 2 * CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
-    if not appendMode then
-        fnCacheHdr.[0] <- 0
-        fnCacheHdr.[1] <- 0
-        fnCacheHdr.[2] <- 0
-        fnCacheHdr.[6] <- 0
-        fnCacheHdr.[7] <- 0
-        ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)] <- 0
+/// Load or merge an unbounded, 256-bit checksummed `CLEFFNC6` binary proof certificate into `(fnCacheMeta, fnCacheObs, fnCacheCts, fnCacheHdr, ccPool)`.
+/// Verifies full 256-bit digest + embedded bound `CertBufSoA` via `phgCertWireDecodeAndVerify` BEFORE admitting any entry!
+let loadFnProofCacheMerge (path: string) (compilerHash: int) (useSmtFlag: int) (appendMode: bool) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: IncCacheObsBuf) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : int =
+    require (fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
     let wCntOut : int array = Array.zeroCreate 1
     let words = readFileI64Words path wCntOut
     let wLen = wCntOut.[0]
-    if wLen < CLEF_FNC5_HDR_WORDS + 1 || wLen > words.Length then 0
-    elif words.[0] <> CLEF_FNC5_MAGIC || words.[1] <> compilerHash || words.[2] <> useSmtFlag then 0
-    else
-        let fnCnt = words.[3]
-        let obsCnt = words.[4]
-        let ctsCnt = words.[5]
-        let allIfaceDigest = words.[6]
-        let payloadWords = words.[7]
-        if fnCnt <= 0 || fnCnt > 10000000 || obsCnt < 0 || obsCnt > CC_INC_OBS_CAP || ctsCnt < 0 || ctsCnt > CC_INC_CTS_CAP || ctsCnt > fnCacheCts.Packed.Length then 0
-        else
-            let baseWords = fnCnt + fnCnt * 5 + 2 * obsCnt + ctsCnt * 2 + fnCnt * COND_CACHE_STRIDE
-            let ceCntIdx = CLEF_FNC5_HDR_WORDS + baseWords
-            if ceCntIdx + 2 > wLen || CLEF_FNC5_HDR_WORDS + payloadWords + 1 <> wLen then 0
-            else
-                let ceCnt = words.[ceCntIdx]
-                if ceCnt < 0 || ceCnt > COND_EDGE_CACHE_CAP then 0
-                elif payloadWords < baseWords + 1 + ceCnt * COND_EDGE_CACHE_STRIDE + fnCnt then 0
-                else
-                    let cksumIdx = CLEF_FNC5_HDR_WORDS + payloadWords
-                    let firstInput = ceCntIdx + 1 + ceCnt * COND_EDGE_CACHE_STRIDE
-                    let batch = fnCacheMeta.ImportSeq.[0] + 1
-                    let rows = phgDecodeInputs words firstInput cksumIdx fnCnt batch
-                    if rows.Length <> fnCnt || hashI64Words words 0 cksumIdx <> words.[cksumIdx] ||
-                       not (ccIncValidSlices words fnCnt obsCnt ctsCnt ceCnt) then 0
-                    else
-                        fnCacheMeta.ImportSeq.[0] <- batch
-                        let curFn0 = fnCacheHdr.[0]
-                        if not appendMode || curFn0 <= 0 then
-                            if not (incCacheMetaEnsureCap fnCacheMeta 0 fnCnt) then 0
-                            else
-                                let fcmL = fnCacheMeta.R
-                                if fnCnt > fcmL.FnKey.Length then 0
-                                else
-                                    let mutable w = CLEF_FNC5_HDR_WORDS
-                                    w <- w + fnCnt
-                                    let mutable i = 0
-                                    while i < fnCnt do
-                                        fcmL.Inputs.[i] <- rows.[i]
-                                        fcmL.FnKey.[i] <- words.[w]; w <- w + 1
-                                        fcmL.BodyDigest.[i] <- words.[w]; w <- w + 1
-                                        let p0 = words.[w]; w <- w + 1
-                                        let p1 = words.[w]; w <- w + 1
-                                        let p2 = words.[w]; w <- w + 1
-                                        fcmL.ObsStart.[i] <- nodeIndex ((p0 <<< 32) >>> 32)
-                                        fcmL.ObCnt.[i] <- nodeIndex (p0 >>> 32)
-                                        fcmL.CtsStart.[i] <- nodeIndex ((p1 <<< 32) >>> 32)
-                                        fcmL.CtsCnt.[i] <- nodeIndex (p1 >>> 32)
-                                        fcmL.T4Flags.[i] <- smallCount ((p2 <<< 32) >>> 32)
-                                        fcmL.ExpFlags.[i] <- smallCount (p2 >>> 32)
-                                        i <- i + 1
-                                    if obsCnt > 0 then
-                                        Array.blit words w fnCacheObs 0 (2 * obsCnt)
-                                        w <- w + 2 * obsCnt
-                                    i <- 0
-                                    while i < ctsCnt do
-                                        let c0 = words.[w]; w <- w + 1
-                                        let c1 = words.[w]; w <- w + 1
-                                        fnCacheCts.Packed.[i] <- phgCtUnpackI32 ((c0 <<< 32) >>> 32)
-                                        fnCacheCts.RelCl.[i] <- nodeIndex (c0 >>> 32)
-                                        fnCacheCts.PredPath.[i] <- c1
-                                        i <- i + 1
-                                    let condTot = fnCnt * COND_CACHE_STRIDE
-                                    if condTot > 0 then
-                                        Array.blit words w fcmL.CondCache 0 condTot
-                                        w <- w + condTot
-                                    w <- w + 1 // skip ceCnt
-                                    let ceTotWords = ceCnt * COND_EDGE_CACHE_STRIDE
-                                    if ceTotWords > 0 then
-                                        Array.blit words w ccPool.Raw (ccPoolSlot CcPoolRegion.CondEdgeCache) ceTotWords
-                                        w <- w + ceTotWords
-                                    ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)] <- ceCnt
-                                    fnCacheHdr.[0] <- fnCnt
-                                    fnCacheHdr.[1] <- obsCnt
-                                    fnCacheHdr.[2] <- ctsCnt
-                                    fnCacheHdr.[6] <- allIfaceDigest
-                                    fnCnt
-                        else
-                            // Merge mode: index existing `fnCacheMeta.R.FnKey.[0..curFn-1]` in O(1) and append non-duplicate entries
-                            let fcmM0 = fnCacheMeta.R
-                            let curFn = if curFn0 > fcmM0.FnKey.Length then fcmM0.FnKey.Length else curFn0
-                            let mutable existHash : int array = Array.create (ccIncHashSizeFor (curFn + fnCnt)) (-1)
-                            let mutable ei = 0
-                            while ei < curFn do
-                                ccIncKeyHashInsert existHash ei fcmM0.FnKey.[ei]
-                                ei <- ei + 1
-                            let keysBase = CLEF_FNC5_HDR_WORDS
-                            let metaBase = keysBase + fnCnt
-                            let obsBase = metaBase + fnCnt * 5
-                            let ctsBase = obsBase + 2 * obsCnt
-                            let condBase = ctsBase + ctsCnt * 2
-                            let ceBase = ceCntIdx + 1
-                            let mutable dstFn = curFn
-                            let mutable dstObs = fnCacheHdr.[1]
-                            let mutable dstCts = fnCacheHdr.[2]
-                            let mutable dstCe = ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)]
-                            if dstObs < 0 then dstObs <- 0
-                            if dstCts < 0 then dstCts <- 0
-                            if dstCe < 0 then dstCe <- 0
-                            let mutable added = 0
-                            let mutable i = 0
-                            while i < fnCnt do
-                                let fcmCur = fnCacheMeta.R
-                                let fk = words.[keysBase + i]
-                                let dstFnLim = if dstFn < 0 then 0 elif dstFn > fcmCur.FnKey.Length then fcmCur.FnKey.Length else dstFn
-                                if fk <> 0 && ccIncKeyHashFind existHash fcmCur.FnKey dstFnLim fk < 0 then
-                                    let mw = metaBase + i * 5
-                                    let p0 = words.[mw + 2]
-                                    let p1 = words.[mw + 3]
-                                    let p2 = words.[mw + 4]
-                                    let sObsStart = (p0 <<< 32) >>> 32
-                                    let sObCnt = p0 >>> 32
-                                    let sCtsStart = (p1 <<< 32) >>> 32
-                                    let sCtsCnt = p1 >>> 32
-                                    let cSrc = condBase + i * COND_CACHE_STRIDE
-                                    let sCeStart = words.[cSrc + 22]
-                                    let sCeCnt = words.[cSrc + 23]
-                                    let obsOk = sObCnt >= 0 && sObsStart >= 0 && sObsStart + sObCnt <= obsCnt && dstObs + sObCnt <= CC_INC_OBS_CAP
-                                    let ctsOk = sCtsCnt >= 0 && sCtsStart >= 0 && sCtsStart + sCtsCnt <= ctsCnt && dstCts + sCtsCnt <= CC_INC_CTS_CAP && dstCts + sCtsCnt <= fnCacheCts.Packed.Length
-                                    let ceOk = sCeCnt >= 0 && (sCeCnt = 0 || (sCeStart >= 0 && sCeStart + sCeCnt <= ceCnt && dstCe + sCeCnt <= COND_EDGE_CACHE_CAP))
-                                    if obsOk && ctsOk && ceOk && incCacheMetaEnsureCap fnCacheMeta dstFn (dstFn + 1) then
-                                        let fcmW = fnCacheMeta.R
-                                        if dstFn >= 0 && dstFn < fcmW.FnKey.Length then
-                                            fcmW.Inputs.[dstFn] <- rows.[i]
-                                            fcmW.FnKey.[dstFn] <- words.[mw]
-                                            fcmW.BodyDigest.[dstFn] <- words.[mw + 1]
-                                            fcmW.ObsStart.[dstFn] <- nodeIndex dstObs
-                                            fcmW.ObCnt.[dstFn] <- nodeIndex sObCnt
-                                            fcmW.CtsStart.[dstFn] <- nodeIndex dstCts
-                                            fcmW.CtsCnt.[dstFn] <- nodeIndex sCtsCnt
-                                            fcmW.T4Flags.[dstFn] <- smallCount ((p2 <<< 32) >>> 32)
-                                            fcmW.ExpFlags.[dstFn] <- smallCount (p2 >>> 32)
-                                            if sObCnt > 0 then
-                                                Array.blit words (obsBase + 2 * sObsStart) fnCacheObs (2 * dstObs) (2 * sObCnt)
-                                                dstObs <- dstObs + sObCnt
-                                            let mutable ci = 0
-                                            while ci < sCtsCnt do
-                                                let cw = ctsBase + (sCtsStart + ci) * 2
-                                                let c0 = words.[cw]
-                                                let c1 = words.[cw + 1]
-                                                fnCacheCts.Packed.[dstCts] <- phgCtUnpackI32 ((c0 <<< 32) >>> 32)
-                                                fnCacheCts.RelCl.[dstCts] <- nodeIndex (c0 >>> 32)
-                                                fnCacheCts.PredPath.[dstCts] <- c1
-                                                dstCts <- dstCts + 1
-                                                ci <- ci + 1
-                                            let cDst = dstFn * COND_CACHE_STRIDE
-                                            Array.blit words cSrc fcmW.CondCache cDst COND_CACHE_STRIDE
-                                            if sCeCnt > 0 then
-                                                fcmW.CondCache.[cDst + 22] <- dstCe
-                                                Array.blit words (ceBase + sCeStart * COND_EDGE_CACHE_STRIDE) ccPool.Raw ((ccPoolSlot CcPoolRegion.CondEdgeCache) + dstCe * COND_EDGE_CACHE_STRIDE) (sCeCnt * COND_EDGE_CACHE_STRIDE)
-                                                dstCe <- dstCe + sCeCnt
-                                            else
-                                                fcmW.CondCache.[cDst + 22] <- 0
-                                            existHash <- ccIncKeyHashGrow existHash fcmW.FnKey (dstFn + 1) (dstFn + 1)
-                                            ccIncKeyHashInsert existHash dstFn fk
-                                            dstFn <- dstFn + 1
-                                            added <- added + 1
-                                i <- i + 1
-                            fnCacheHdr.[0] <- dstFn
-                            fnCacheHdr.[1] <- dstObs
-                            fnCacheHdr.[2] <- dstCts
-                            ccPool.Raw.[(ccPoolSlot CcPoolRegion.CondEdgeCacheCnt)] <- dstCe
-                            added
+    ccIncLoadFnProofWords words wLen compilerHash useSmtFlag appendMode false fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
 
-let loadFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : bool =
-    require (fnCacheObs.Length >= 2 * CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
+let loadFnProofCache (path: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: IncCacheObsBuf) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : bool =
+    require (fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
     loadFnProofCacheMerge path compilerHash useSmtFlag false fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool > 0
 
 /// Warm `fnCache*` from transitive `[dependencies]` packaged `.fnproof` certificates when the target project itself has no `.fnproof` yet!
-let warmDepFnProofCaches (inPath: string) (cacheDirOverride: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : int =
-    require (fnCacheObs.Length >= 2 * CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
+let warmDepFnProofCaches (inPath: string) (cacheDirOverride: string) (compilerHash: int) (useSmtFlag: int) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: IncCacheObsBuf) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) : int =
+    require (fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
     if not (strEndsWith inPath ".fidproj") then 0
     else
         let visPaths : string array = Array.zeroCreate 256
@@ -664,8 +464,8 @@ let tryServeTier1Cache (input: int array) (cacheBase: string) (compilerHash: int
         else -1
 
 /// @spec-rule: rule.severity.error-is-not-accepted@0004, rule.phase.design-time-fact-not-recomputed@0008
-let saveCompileCache (input: int array) (cacheDir: string) (cacheBase: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (useSmtFlag: int) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (strBuf: int array) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: int array) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) (stats: int array) (outPath: string) (didWriteOut: bool) : unit =
-    require (phgHdr.Length >= 32 && stats.Length >= 28 && fnCacheObs.Length >= 2 * CC_INC_OBS_CAP && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
+let saveCompileCache (input: int array) (cacheDir: string) (cacheBase: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (useSmtFlag: int) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (strBuf: int array) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: IncCacheObsBuf) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) (stats: int array) (outPath: string) (didWriteOut: bool) : unit =
+    require (phgHdr.Length >= 32 && stats.Length >= 28 && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
     // stats.[6] = contractsRefuted, stats.[7] = contractsUnsettled
     if phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] = 0 && stats.[6] = 0 && stats.[7] = 0 then
         ensureDirRecursive cacheDir

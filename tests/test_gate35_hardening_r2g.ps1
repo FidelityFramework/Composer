@@ -66,7 +66,7 @@ function Invoke-ClefMeasured([string[]]$ArgList, [int]$TimeoutMs = 120000) {
 }
 
 try {
-    Write-Host "=== Gate 3.5 (P0 Hardening, Zero-Cap All Tables, Exponential Budgets, Dual-Mode RSS, TheoremApp Cut, 0.6.1) R2G Battery ==="
+    Write-Host "=== Gate 3.5 (P0 Hardening, Zero-Cap All Tables, Exponential Budgets, Dual-Mode RSS, TheoremApp Cut, 0.7.0) R2G Battery ==="
     Write-Host "Compiler: $ClefExe"
 
     # -----------------------------------------------------------------------
@@ -106,7 +106,7 @@ try {
 
     # -----------------------------------------------------------------------
     # G35-2 + G35-ZERO-CAPS: PHG Purity (PHG001-PHG003), Absolute Zero Legacy Caps,
-    #                        & 0.6.1 Semver Coherence
+    #                        & 0.7.0 Semver Coherence
     # -----------------------------------------------------------------------
     $phgSrcDir = Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG"
     $purityHits = Get-ChildItem -Path $phgSrcDir -Filter "*.clef" | Select-String -Pattern "\bVmSoaTable\b|\bextern\s+let\b"
@@ -117,18 +117,18 @@ try {
         (Join-Path $ws "Composer\src")
     )
     $allClefSrc = $srcRoots | ForEach-Object { Get-ChildItem -Path $_ -Recurse -Filter "*.clef" }
-    $capPattern = "SYM_[A-Z0-9_]+_CAP|\bSYM_CAP\b|SymRegion\.[A-Za-z0-9_]+Base|FORM_MAX_GROW_|FORM_LOC_CAP|WS_MAX_SLAB_CAP|DIR_[A-Z0-9_]+_CAP|OPEN_[A-Z0-9_]+_CAP|SYM_ZI_WORDS|SYM_HASH_.*_MASK|Array\.zeroCreate.*TypeRangeMax|\bPK_AUDIT_CP_CAP\b|\bCC_INC_FN_CAP\b|\bCOND_EDGE_CAP\b|\bMG_DIM_CAP\b|\bMG_MEAS_CAP\b|\bMG_TERM_CAP\b|\bDOC_MAX_ENTRIES\b|\bDOC_MAX_DOCTESTS\b|\bHOST_DAG_MAX_PROJS\b|\bHOST_DAG_MAX_DEPS\b|\bHOST_DAG_MAX_SRCS\b|\bWS_MAX_MEMBERS\b|\bWS_MAX_PACKAGES\b|\bWS_MAX_SOURCES\b|\bCORE_IDX_CAP\b|\bLSP_OPEN_CAP\b"
+    $capPattern = "SYM_[A-Z0-9_]+_CAP|\bSYM_CAP\b|SymRegion\.[A-Za-z0-9_]+Base|FORM_MAX_GROW_|FORM_LOC_CAP|WS_MAX_SLAB_CAP|DIR_[A-Z0-9_]+_CAP|OPEN_[A-Z0-9_]+_CAP|SYM_ZI_WORDS|SYM_HASH_.*_MASK|Array\.zeroCreate.*TypeRangeMax|\bPK_AUDIT_CP_CAP\b|\bCC_INC_FN_CAP\b|\bCOND_EDGE_CAP\b|\bCOND_EDGE_CACHE_CAP\b|\bCC_INC_OBS_CAP\b|\bCC_INC_CTS_CAP\b|\bMG_DIM_CAP\b|\bMG_MEAS_CAP\b|\bMG_TERM_CAP\b|\bDOC_MAX_ENTRIES\b|\bDOC_MAX_DOCTESTS\b|\bHOST_DAG_MAX_PROJS\b|\bHOST_DAG_MAX_DEPS\b|\bHOST_DAG_MAX_SRCS\b|\bWS_MAX_MEMBERS\b|\bWS_MAX_PACKAGES\b|\bWS_MAX_SOURCES\b|\bCORE_IDX_CAP\b|\bLSP_OPEN_CAP\b"
     $capHits = $allClefSrc | Select-String -Pattern $capPattern
 
     $allVerFiles = $srcRoots | ForEach-Object { Get-ChildItem -Path $_ -Recurse -Include "*.fidproj","*.clef" }
-    $staleVerHits = $allVerFiles | Select-String -Pattern "0\.5\.1|0\.6\.0"
+    $staleVerHits = $allVerFiles | Select-String -Pattern "0\.5\.1|0\.6\.0|0\.6\.1"
     $verOut = (& $ClefExe --version 2>&1 | Out-String).Trim()
 
     if ((-not $purityHits -or $purityHits.Count -eq 0) -and
         (-not $capHits -or $capHits.Count -eq 0) -and
         (-not $staleVerHits -or $staleVerHits.Count -eq 0) -and
-        $verOut -eq "clef 0.6.1 (pure-Clef native toolchain, zero-.NET)") {
-        Pass "G35-2/ZERO-CAPS PHG purity (0 hits), ZERO legacy caps across all 4 repos (0 hits), & 0.6.1 version coherence"
+        $verOut -eq "clef 0.7.0 (pure-Clef native toolchain, zero-.NET)") {
+        Pass "G35-2/ZERO-CAPS PHG purity (0 hits), ZERO legacy caps across all 4 repos (0 hits), & 0.7.0 version coherence"
     } else {
         Fail "G35-2/ZERO-CAPS" "purity=$(if ($purityHits) {$purityHits.Count} else {0}) caps=$(if ($capHits) {$capHits.Count} else {0}) staleVer=$(if ($staleVerHits) {$staleVerHits.Count} else {0}) ver='$verOut'"
     }

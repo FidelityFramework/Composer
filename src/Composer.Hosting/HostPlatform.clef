@@ -305,7 +305,7 @@ let readFileI64Words (path: string) (outWordCnt: int array) : int array =
     else
         let sz = c_lseek fd 0 (int PosixSeekWhence.End)
         let _ = c_close fd
-        if sz <= 0 || (sz &&& 7) <> 0 || sz > 67108864 then
+        if sz <= 0 || (sz &&& 7) <> 0 then
             let empty : int array = Array.zeroCreate 0
             empty
         else
@@ -316,7 +316,7 @@ let readFileI64Words (path: string) (outWordCnt: int array) : int array =
             else
                 let wCnt = sz / 8
                 let buf : int array = Array.zeroCreate wCnt
-                let got = if wCnt > 0 && wCnt <= 8388608 then c_fread_i64 buf 8 wCnt fp else -1
+                let got = if wCnt > 0 && wCnt <= buf.Length && wCnt <= 9223372036854775807 then c_fread_i64 buf 8 wCnt fp else -1
                 let _ = c_fclose fp
                 if got = wCnt then
                     outWordCnt.[0] <- wCnt

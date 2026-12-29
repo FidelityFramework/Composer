@@ -18,6 +18,7 @@ open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Fidelity.PHG.PhgScopeDelta
 open Fidelity.PHG.PhgForm
+open Fidelity.PHG.PhgCertEmitted
 open Clef.Compiler.Service.Baker.PhgBuilder
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
 open Clef.Compiler.Service.Verification.Contracts.EvalAndAssume
@@ -74,7 +75,9 @@ let writeFrontierJson (buf: int array) (pos: int array) (scheduled: int) (taken:
     bufEmitInt buf pos (scheduled - taken)
 
 /// @spec-rule: rule.saturation.evidence@0239, rule.saturation.incomplete@0239
-let writeSaturationJson (json: int array) (len: int) (journal: PhgJournal) (phgHdr: int array) : unit =
+let writeSaturationJson
+    (json: int array) (len: int) (journal: PhgJournal) (phgHdr: int array) (phgObs: PhgObsSoA)
+    (form: FormSoA) (hasForm: bool) (liveCerts: LiveCertLedger) (timings: FrontendTimings) : unit =
     if journal.State.[0] = 0 || len < 2 then writeStdoutBytes json len
     else
         // Stream the event journal after the diagnostics array. Each worklist
@@ -84,7 +87,15 @@ let writeSaturationJson (json: int array) (len: int) (journal: PhgJournal) (phgH
         let buf : int array = Array.zeroCreate 16384
         let rev = phgHdr.[phgHdrSlot PhgHdrSlot.Fp]
         let exhausted = phgHdr.[phgHdrSlot PhgHdrSlot.SatCnt] <> 0 || journal.State.[5] <> 0
-        let complete = journal.State.[1] > 0 && rev = journal.State.[2] && rev = journal.State.[3] && phgFrontierClosed journal && phgDependenciesClosed journal && not exhausted
+        let incTotal = if journal.State.Length >= PHG_JOURNAL_STATE_LEN then journal.State.[PHG_INC_TOTAL] else 0
+        let incForall = if journal.State.Length >= PHG_JOURNAL_STATE_LEN then journal.State.[PHG_INC_FORALL_UNROLL] else 0
+        let incAuto = if journal.State.Length >= PHG_JOURNAL_STATE_LEN then journal.State.[PHG_INC_AUTO_SEARCH] else 0
+        let incCutSat = if journal.State.Length >= PHG_JOURNAL_STATE_LEN then journal.State.[PHG_INC_CUTSAT] else 0
+        let incWhile = if journal.State.Length >= PHG_JOURNAL_STATE_LEN then journal.State.[PHG_INC_WHILE_PATH] else 0
+        let incEg = if journal.State.Length >= PHG_JOURNAL_STATE_LEN then journal.State.[PHG_INC_EGRAPH_SIMP] else 0
+        let incLin = if journal.State.Length >= PHG_JOURNAL_STATE_LEN then journal.State.[PHG_INC_LINEAR_ACCUM] else 0
+        let incCdcl = if journal.State.Length >= PHG_JOURNAL_STATE_LEN then journal.State.[PHG_INC_CDCL] else 0
+        let complete = journal.State.[1] > 0 && rev = journal.State.[2] && rev = journal.State.[3] && phgFrontierClosed journal && phgDependenciesClosed journal && not exhausted && incTotal = 0
         bufEmitStr buf pos ",\"saturation\":{\"revision\":\""
         bufEmitInt buf pos rev
         bufEmitStr buf pos "\",\"analysis\":\""
@@ -99,6 +110,120 @@ let writeSaturationJson (json: int array) (len: int) (journal: PhgJournal) (phgH
         writeFrontierJson buf pos journal.State.[4] journal.State.[6]
         bufEmitStr buf pos ",\"pendingDependencies\":"
         bufEmitInt buf pos journal.State.[11]
+        bufEmitStr buf pos ",\"incompleteStops\":{\"total\":"
+        bufEmitInt buf pos incTotal
+        bufEmitStr buf pos ",\"forallUnroll\":"
+        bufEmitInt buf pos incForall
+        bufEmitStr buf pos ",\"autoSearch\":"
+        bufEmitInt buf pos incAuto
+        bufEmitStr buf pos ",\"cutSat\":"
+        bufEmitInt buf pos incCutSat
+        bufEmitStr buf pos ",\"whilePath\":"
+        bufEmitInt buf pos incWhile
+        bufEmitStr buf pos ",\"egraphSimp\":"
+        bufEmitInt buf pos incEg
+        bufEmitStr buf pos ",\"linearAccum\":"
+        bufEmitInt buf pos incLin
+        bufEmitStr buf pos ",\"cdcl\":"
+        bufEmitInt buf pos incCdcl
+        bufEmitStr buf pos ",\"reasons\":["
+        let mutable firstR = true
+        if incForall > 0 then
+            if not firstR then bufEmitStr buf pos ","
+            bufEmitStr buf pos "\"forall_unroll_budget\""
+            firstR <- false
+        if incAuto > 0 then
+            if not firstR then bufEmitStr buf pos ","
+            bufEmitStr buf pos "\"auto_search_budget\""
+            firstR <- false
+        if incCutSat > 0 then
+            if not firstR then bufEmitStr buf pos ","
+            bufEmitStr buf pos "\"cutsat_split_budget\""
+            firstR <- false
+        if incWhile > 0 then
+            if not firstR then bufEmitStr buf pos ","
+            bufEmitStr buf pos "\"while_path_split_budget\""
+            firstR <- false
+        if incEg > 0 then
+            if not firstR then bufEmitStr buf pos ","
+            bufEmitStr buf pos "\"egraph_simp_budget\""
+            firstR <- false
+        if incLin > 0 then
+            if not firstR then bufEmitStr buf pos ","
+            bufEmitStr buf pos "\"linear_accum_budget\""
+            firstR <- false
+        if incCdcl > 0 then
+            if not firstR then bufEmitStr buf pos ","
+            bufEmitStr buf pos "\"cdcl_conflict_budget\""
+            firstR <- false
+        bufEmitStr buf pos "]}"
+        bufEmitStr buf pos ",\"kernelTelemetry\":{\"timingsMs\":{\"formFreeze\":"
+        bufEmitInt buf pos timings.TFormFreezeMs
+        bufEmitStr buf pos ",\"preMonoScc\":"
+        bufEmitInt buf pos timings.TPreMonoMs
+        bufEmitStr buf pos ",\"certVerify\":"
+        bufEmitInt buf pos timings.TCertVerifyMs
+        bufEmitStr buf pos ",\"formKernelDriver\":"
+        bufEmitInt buf pos timings.TFormKernelMs
+        bufEmitStr buf pos "},\"certsByFamily\":{"
+        let famCounts : int array = Array.zeroCreate (CFAM_MAX + 2)
+        let mutable hasFam = false
+        let mutable fi0 = 1
+        while fi0 <= CFAM_MAX && fi0 < liveCerts.FamCounts.Length do
+            invariant (1 <= fi0 && fi0 <= CFAM_MAX + 1)
+            decreases (CFAM_MAX + 1 - fi0)
+            famCounts.[fi0] <- liveCerts.FamCounts.[fi0]
+            if famCounts.[fi0] > 0 then hasFam <- true
+            fi0 <- fi0 + 1
+        if not hasFam then
+            let cCnt = formClampLim liveCerts.Buf.Hdr.[CH_CERT_CNT] liveCerts.Buf.CertFamily.Length
+            let mutable ci0 = 0
+            while ci0 < cCnt do
+                invariant (0 <= ci0 && ci0 <= cCnt)
+                decreases (cCnt - ci0)
+                let fm = liveCerts.Buf.CertFamily.[ci0].Val
+                if fm >= 1 && fm <= CFAM_MAX then famCounts.[fm] <- famCounts.[fm] + 1
+                ci0 <- ci0 + 1
+        let mutable fi1 = 1
+        while fi1 <= CFAM_MAX do
+            invariant (1 <= fi1 && fi1 <= CFAM_MAX + 1)
+            decreases (CFAM_MAX + 1 - fi1)
+            if fi1 > 1 then bufEmitStr buf pos ","
+            bufEmitStr buf pos "\""
+            bufEmitInt buf pos fi1
+            bufEmitStr buf pos "\":"
+            bufEmitInt buf pos famCounts.[fi1]
+            fi1 <- fi1 + 1
+        bufEmitStr buf pos "},\"obligationsByKind\":"
+        let obTotK : int array = Array.zeroCreate 16
+        let obPendK : int array = Array.zeroCreate 16
+        if phgHdr.Length >= 32 then
+            dossierCountObligationsByKind phgHdr phgObs obTotK obPendK
+        dossierEmitKindBreakdownJson buf pos obTotK
+        bufEmitStr buf pos ",\"pendingByKind\":"
+        dossierEmitKindBreakdownJson buf pos obPendK
+        let fRows = if hasForm && form.Counts.Length = FC_COUNTS_LEN then form.Counts.[FC_FORM] else 0
+        let fUnits = if hasForm && form.Counts.Length = FC_COUNTS_LEN then form.Counts.[FC_UNIT] else 0
+        let fBytes = if hasForm && form.Counts.Length = FC_COUNTS_LEN then formAllocatedBytes form else 0
+        let fMbWhole = fBytes / 1048576
+        let fMbTenths = ((fBytes % 1048576) * 10) / 1048576
+        let fSha = if hasForm && form.FreezeDigest.Length >= FREEZE_DIGEST_WORDS then phgFreezeDigestHex form.FreezeDigest else ""
+        bufEmitStr buf pos ",\"form\":{\"present\":"
+        bufEmitStr buf pos (if hasForm then "true" else "false")
+        bufEmitStr buf pos ",\"rows\":"
+        bufEmitInt buf pos fRows
+        bufEmitStr buf pos ",\"units\":"
+        bufEmitInt buf pos fUnits
+        bufEmitStr buf pos ",\"formMemMB\":"
+        bufEmitInt buf pos fMbWhole
+        bufEmitStr buf pos "."
+        bufEmitInt buf pos fMbTenths
+        bufEmitStr buf pos ",\"sha256\":\""
+        bufEmitStr buf pos fSha
+        bufEmitStr buf pos "\"}}"
+        if pos.[0] > buf.Length - 2048 then
+            writeStdoutBytes buf pos.[0]
+            pos.[0] <- 0
         bufEmitStr buf pos ",\"rounds\":["
         let data = journal.Block.[0].Words
         let mutable off = 0
@@ -709,6 +834,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable shardIdx = 0
     let mutable shardCnt = 1
     let mutable shardOutPath = ""
+    let mutable verifyShardPath = ""
     let mutable jsonDiag = false
     let mutable showAnalysis = false
     let mutable showTimings = false
@@ -885,6 +1011,33 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 shardIdx <- accIdx
                 shardCnt <- accCnt
                 shardOutPath <- argv.[i + 3]
+                checkOnly <- true
+                noCache <- true
+                i <- i + 4
+        elif a = "--internal-verify-shard" && i + 3 < argv.Length then
+            let sIdxS = argv.[i + 1]
+            let sCntS = argv.[i + 2]
+            let mutable accIdx = 0
+            let mutable accCnt = 0
+            let mutable okS = sIdxS.Length > 0 && sCntS.Length > 0
+            let mutable k1 = 0
+            while k1 < sIdxS.Length && okS do
+                let c = int sIdxS.[k1]
+                if c >= 48 && c <= 57 && accIdx < 100 then accIdx <- accIdx * 10 + (c - 48) else okS <- false
+                k1 <- k1 + 1
+            let mutable k2 = 0
+            while k2 < sCntS.Length && okS do
+                let c = int sCntS.[k2]
+                if c >= 48 && c <= 57 && accCnt < 100 then accCnt <- accCnt * 10 + (c - 48) else okS <- false
+                k2 <- k2 + 1
+            if not okS || accCnt < 2 || accCnt > 16 || accIdx <= 0 || accIdx >= accCnt then
+                Console.ewriteln "clef compile: invalid --internal-verify-shard arguments"
+                target <- CompileTarget.Invalid
+                i <- argv.Length
+            else
+                shardIdx <- accIdx
+                shardCnt <- accCnt
+                verifyShardPath <- argv.[i + 3]
                 checkOnly <- true
                 noCache <- true
                 i <- i + 4
@@ -1367,6 +1520,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                           VerifyForm = verifyForm
                           ShadowKernel = shadowKernel
                           DumpForm = dumpForm
+                          EmitDossier = dossierPath.Length > 0
                           FoldMask = foldMask
                           ShowTimings = showTimings
                           TraceSaturation = jsonDiag && showAnalysis
@@ -1374,6 +1528,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                           ShardIdx = shardIdx
                           ShardCnt = effShardCnt
                           ShardOutPath = shardOutPath
+                          VerifyShardPath = verifyShardPath
                           ShardHandles = shardHandles
                           ShardPaths = shardPaths
                           TrustedRt = rtTrust
@@ -1433,7 +1588,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     if jsonDiag then
                         let jBuf : int array = Array.zeroCreate 65536
                         let jLen = diagRenderJson false src sym st filePaths fileSpans fileCnt diags dCnt st.[(stSlotIdx StateSlot.ErrCnt)] stats jBuf
-                        writeSaturationJson jBuf jLen sym.Journal phgHdr
+                        writeSaturationJson jBuf jLen sym.Journal phgHdr phgObs fe.Form fe.HasForm ccPool.LiveCerts timings
                     else
                         diagRenderCli src sym st filePaths fileSpans fileCnt diags dCnt stats showAnalysis useColor
                         Console.ewriteln
@@ -1504,7 +1659,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     if jsonDiag then
                         let jBuf : int array = Array.zeroCreate 65536
                         let jLen = diagRenderJson (not warnFail) src sym st filePaths fileSpans fileCnt diags dCnt 0 stats jBuf
-                        writeSaturationJson jBuf jLen sym.Journal phgHdr
+                        writeSaturationJson jBuf jLen sym.Journal phgHdr phgObs fe.Form fe.HasForm ccPool.LiveCerts timings
                     else
                         if dCnt > 0 then
                             diagRenderCli src sym st filePaths fileSpans fileCnt diags dCnt stats false useColor
@@ -2406,6 +2561,7 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                           VerifyForm = false
                           ShadowKernel = false
                           DumpForm = false
+                          EmitDossier = false
                           FoldMask = 255
                           ShowTimings = false
                           TraceSaturation = false
@@ -2413,6 +2569,7 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                           ShardIdx = 0
                           ShardCnt = 1
                           ShardOutPath = ""
+                          VerifyShardPath = ""
                           ShardHandles = Array.zeroCreate 0
                           ShardPaths = Array.zeroCreate 0
                           TrustedRt = docRtTrust
@@ -2570,7 +2727,7 @@ let cmdTest (argv: string array) (startIdx: int) : int =
                 if failed = 0 then 0 else 1
 
 let printHelp () : unit =
-    Console.writeln "clef 0.6.1 - Pure-Clef Native Toolchain (zero .NET)"
+    Console.writeln "clef 0.7.0 - Pure-Clef Native Toolchain (zero .NET)"
     Console.writeln "Usage:"
     Console.writeln "  clef --version | --help"
     Console.writeln "  clef new [--lib|--bin] <name>"
@@ -2619,7 +2776,7 @@ let dispatchCli (argv: string array) : int =
         if sub = "__cgu-worker" then
             cmdCguWorker argv 1
         elif sub = "--version" || sub = "-V" then
-            Console.writeln "clef 0.6.1 (pure-Clef native toolchain, zero-.NET)"
+            Console.writeln "clef 0.7.0 (pure-Clef native toolchain, zero-.NET)"
             0
         elif sub = "--help" || sub = "-h" then
             printHelp ()
