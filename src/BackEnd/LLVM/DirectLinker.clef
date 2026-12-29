@@ -4,6 +4,7 @@ open Fidelity.PHG.PhgCompilerSlots
 open Fidelity.PHG.PhgSoaLayout
 open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgFswStores
 open Alex.MlirCguEmitter
 open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader
@@ -115,6 +116,22 @@ let lowerToWasm (buf: int array) (len: int) (path: string) (prefix: string) (src
             ()
         let _ = c_unlink bc
         result
+
+/// Stage 4 read-only WASM linker entrypoint consuming `BackendEmitCtx`.
+let lowerToWasmWithCtx (emitCtx: BackendEmitCtx) (buf: int array) (len: int) (path: string) (prefix: string) (src: int array) (sym: SymStore) (st: int array) : int =
+    require (len >= 0 && len <= buf.Length)
+    ensure (fun rc -> rc = 0 || rc = 1)
+    let _wasmStrict = beRequiresStrictEager emitCtx
+    lowerToWasm buf len path prefix src sym st
+
+/// Stage 4 read-only ARM MCU object emitter consuming `BackendEmitCtx` (enforces `Has_no_heap` strict Eager contract!).
+let lowerToArmMcuObjWithCtx (emitCtx: BackendEmitCtx) (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (tmpPrefix: string) (cpu: string) : int =
+    require (mlirLen >= 0 && mlirLen <= mlirBuf.Length)
+    if not (beRequiresStrictEager emitCtx) then
+        Console.ewriteln "error[CCS8030] [TargetUnsupported]: freestanding MCU target requires strictly Eager Has_no_heap BackendEmitCtx"
+        1
+    else
+        lowerToArmMcuObj mlirBuf mlirLen outObjPath tmpPrefix cpu
 
 type HostLinkConfig : struct =
     { TargetCpu: string
@@ -706,6 +723,7 @@ let compileDirtyCgusParallel (jobMlirPaths: string array) (jobObjPaths: string a
     compileDirtyCgusParallelWithPic jobMlirPaths jobObjPaths jobTmpPrefixes jobIsRt jobSizes dirtyCnt false targetCpu
 
 let compileAndLinkMultiFileCgus
+    (emitCtx: BackendEmitCtx)
     (fileCnt: int) (fileSpans: FileSpanSoA) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array)
     (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array)
     (noCache: bool) (cacheDir: string) (compilerHash: int) (tKey: int) (outPath: string) (linkCfg: HostLinkConfig)
@@ -755,7 +773,7 @@ let compileAndLinkMultiFileCgus
             if cguIdx < rtCgu && cguOwnedCnt.[cguIdx] = 0 then 0
             else
                 let tEm0 = if showTimings then nowMs () else 0
-                let res = emitFileCgu cguIdx rtCgu fnCgu cguOwnedCnt cguHead cguNext externFns externCnt usedStr usedLut usedFn usedSig src tok ast ex stk sym strBuf st phgNodes out
+                let res = emitFileCguWithCtx emitCtx cguIdx rtCgu fnCgu cguOwnedCnt cguHead cguNext externFns externCnt usedStr usedLut usedFn usedSig src tok ast ex stk sym strBuf st phgNodes out
                 if showTimings then emitMs <- emitMs + (nowMs () - tEm0)
                 res
         if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then

@@ -311,25 +311,32 @@ let main (_argv: string array) : int =
     }
 
     # -----------------------------------------------------------------------
-    # 4. >45 type-parameter guard (`over_the_limit`): fail closed instead of
-    #    colliding odd TData(2a+1) with supplied types >= 91
+    # 4. Stage 4 FTY_TVAR split: 46 generic type parameters now succeed cleanly
+    #    with dedicated FTY_TVAR tag (zero odd TData(2a+1) collision!)
     # -----------------------------------------------------------------------
     $tpNames = (0..45 | ForEach-Object { "'t$_" }) -join ", "
     $tpFields = (0..45 | ForEach-Object { "F${_}: 't$_" }) -join "; "
+    $tpArgs = (0..45 | ForEach-Object { "int" }) -join ", "
+    $tpInits = (0..45 | ForEach-Object { "F${_} = $_" }) -join "; "
     $overPath = Join-Path $tmpDir "over_45_tparams.clef"
+    $overDump = Join-Path $tmpDir "over_45_tparams.form"
     [System.IO.File]::WriteAllText($overPath, @"
 module Over45TParams
 
 type Huge<$tpNames> = { $tpFields }
 
+let id46 (h: Huge<$tpNames>) : 't45 = h.F45
+
 [<EntryPoint>]
-let main (_argv: string array) : int = 0
+let main (_argv: string array) : int =
+    let h : Huge<$tpArgs> = { $tpInits }
+    if id46 h = 45 then 0 else 1
 "@)
-    $outOver = & $ClefExe compile $overPath --check-only --verify-form --diag-format json --no-cache 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0 -and ($outOver -match '"code":"CCS8514"|over_the_limit|ParameterSorts')) {
-        Pass "Guard-45 Generic declaration with 46 type parameters fails closed (over_the_limit)"
+    $outOver = & $ClefExe compile $overPath --check-only --verify-form --dump-form --no-cache -o $overDump 2>&1 | Out-String
+    if ($LASTEXITCODE -eq 0 -and ($outOver -match "form-verify:\s+OK\b") -and (Test-Path $overDump) -and ((Get-Item $overDump).Length -gt 100)) {
+        Pass "TVar-46 Dedicated FTY_TVAR tag allows 46 generic type parameters (record + polymorphic fn) with zero TData collision (form-verify OK)"
     } else {
-        Fail "Guard-45 >45 type-parameter guard" "expected nonzero exit + CCS8514/over_the_limit, got rc=$LASTEXITCODE"
+        Fail "TVar-46 Dedicated FTY_TVAR tag" "expected exit 0 + form-verify OK, got rc=$LASTEXITCODE"
     }
 
     # -----------------------------------------------------------------------

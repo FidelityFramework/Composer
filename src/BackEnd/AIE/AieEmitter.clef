@@ -2,18 +2,24 @@ module Composer.BackEnd.AIE
 open Fidelity.PHG.PhgTypes
 open Fidelity.PHG.PhgSoaLayout
 open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgFswStores
 
 // =========================================================================
 // MLIR-AIE/NPU Target-Committing MLIR Backend (`aie.device`, `aie.tile`, `aie.objectfifo`)
 // Spec: `spec/backend-lowering-architecture.md` (§2, §7.11)
 // =========================================================================
 
+/// Stage 4 read-only NPU emitter (`Has_no_heap` strictly `Eager`) consuming `BackendEmitCtx`.
 /// @spec-rule: rule.severity.error-is-not-accepted@0004
 /// @spec-diag: CLEF7020@0201
-let emitNpuFile (src: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitNpuFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     // BUG-085: Fail closed instead of silently emitting a hardcoded 64-element copy stub and exiting 0.
+    let _npuStrictEager = beRequiresStrictEager emitCtx
     let _ = src
     let _ = sym
     let _ = out
     Console.ewriteln "error[CCS8030] [TargetUnsupported]: --target npu (MLIR-AIE) function-body codegen is not yet implemented; use --check-only to validate NPU axis pins"
     st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+
+let emitNpuFile (src: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+    emitNpuFileWithCtx (backendEmitCtxEmpty true) src sym st out

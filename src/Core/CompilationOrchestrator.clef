@@ -313,6 +313,7 @@ type FrontendPipelineOptions : struct =
       ContractMode: int
       UseFileLexCache: bool
       NoCache: bool
+      TargetIsNoHeap: bool
       TargetIsFpga: bool
       TargetPlat: int
       Entry: EntryMode
@@ -1052,11 +1053,11 @@ type FrontendPipelineResult : struct =
       StrBuf: int array
       PhgHdr: int array
       PhgNodes: PhgNodesSoA
-      PhgEdges: PhgEdgesSoA
       PhgObs: PhgObsSoA
       PhgCts: PhgCtsSoA
       Form: FormSoA
       HasForm: bool
+      EmitCtx: BackendEmitCtx
       FnCacheKeys: int array
       FnCacheMeta: IncCacheMetaSoA
       FnCacheObs: IncCacheObsBuf
@@ -1492,7 +1493,6 @@ type AstMutationSnapshot : struct =
       Ty: int array
       Aux: int array
       Extent: int array
-      BoundsConflict: int array
       FnCnt: int
       FnRetTy: int array
       FnFlags: int array
@@ -1508,7 +1508,7 @@ let astMutSnapshotEmpty () : AstMutationSnapshot =
       Kind = Array.zeroCreate 0; F1 = Array.zeroCreate 0; F2 = Array.zeroCreate 0
       F3 = Array.zeroCreate 0; F4 = Array.zeroCreate 0; F5 = Array.zeroCreate 0
       Ty = Array.zeroCreate 0; Aux = Array.zeroCreate 0
-      Extent = Array.zeroCreate 0; BoundsConflict = Array.zeroCreate 0
+      Extent = Array.zeroCreate 0
       FnCnt = 0; FnRetTy = Array.zeroCreate 0; FnFlags = Array.zeroCreate 0
       FnSigCnt = 0; FnSigFlags = Array.zeroCreate 0
       RecFldCnt = 0; RecFldTy = Array.zeroCreate 0
@@ -1534,8 +1534,7 @@ let astMutSnapshotCapture (ast: AstSoA) (sym: SymStore) (st: int array) : AstMut
     let n5 = astMutClamp n4 ast.F5.Length
     let n6 = astMutClamp n5 ast.Ty.Length
     let n7 = astMutClamp n6 ast.Aux.Length
-    let n8 = astMutClamp n7 ast.Extent.Length
-    let n = astMutClamp n8 ast.BoundsConflict.Length
+    let n = astMutClamp n7 ast.Extent.Length
     let kArr : int array = Array.zeroCreate n
     let f1Arr : int array = Array.zeroCreate n
     let f2Arr : int array = Array.zeroCreate n
@@ -1545,7 +1544,6 @@ let astMutSnapshotCapture (ast: AstSoA) (sym: SymStore) (st: int array) : AstMut
     let tyArr : int array = Array.zeroCreate n
     let auxArr : int array = Array.zeroCreate n
     let extArr : int array = Array.zeroCreate n
-    let bcArr : int array = Array.zeroCreate n
     let mutable i = 0
     while i < n do
         invariant (0 <= i && i <= n)
@@ -1559,7 +1557,6 @@ let astMutSnapshotCapture (ast: AstSoA) (sym: SymStore) (st: int array) : AstMut
         tyArr.[i] <- ast.Ty.[i].Idx
         auxArr.[i] <- ast.Aux.[i]
         extArr.[i] <- ast.Extent.[i]
-        bcArr.[i] <- if ast.BoundsConflict.[i] then 1 else 0
         i <- i + 1
     let fnN = astMutClamp (astMutClamp st.[stSlotIdx StateSlot.FnCnt] sym.Core.Fn.RetTy.Length) sym.Core.Fn.Flags.Length
     let fnRet : int array = Array.zeroCreate fnN
@@ -1599,7 +1596,7 @@ let astMutSnapshotCapture (ast: AstSoA) (sym: SymStore) (st: int array) : AstMut
         i <- i + 1
     { AstCnt = n; ExCnt = rawEx
       Kind = kArr; F1 = f1Arr; F2 = f2Arr; F3 = f3Arr; F4 = f4Arr; F5 = f5Arr
-      Ty = tyArr; Aux = auxArr; Extent = extArr; BoundsConflict = bcArr
+      Ty = tyArr; Aux = auxArr; Extent = extArr
       FnCnt = fnN; FnRetTy = fnRet; FnFlags = fnFlg
       FnSigCnt = fsN; FnSigFlags = fsFlg
       RecFldCnt = rfN; RecFldTy = rfTy
@@ -1621,8 +1618,7 @@ let astMutSnapshotDiff (stage: string) (prev: AstMutationSnapshot) (ast: AstSoA)
                         (astMutClamp (astMutClamp prev.F5.Length cur.F5.Length)
                             (astMutClamp (astMutClamp prev.Ty.Length cur.Ty.Length)
                                 (astMutClamp (astMutClamp prev.Aux.Length cur.Aux.Length)
-                                    (astMutClamp (astMutClamp prev.Extent.Length cur.Extent.Length)
-                                        (astMutClamp prev.BoundsConflict.Length cur.BoundsConflict.Length))))))))
+                                    (astMutClamp prev.Extent.Length cur.Extent.Length)))))))
     let mutable dKind = 0
     let mutable dF1 = 0
     let mutable dF2 = 0
@@ -1632,7 +1628,7 @@ let astMutSnapshotDiff (stage: string) (prev: AstMutationSnapshot) (ast: AstSoA)
     let mutable dTy = 0
     let mutable dAux = 0
     let mutable dExt = 0
-    let mutable dBc = 0
+    let dBc = 0
     let mutable i = 0
     while i < limSafe do
         invariant (0 <= i && i <= limSafe)
@@ -1646,7 +1642,6 @@ let astMutSnapshotDiff (stage: string) (prev: AstMutationSnapshot) (ast: AstSoA)
         if prev.Ty.[i] <> cur.Ty.[i] then dTy <- dTy + 1
         if prev.Aux.[i] <> cur.Aux.[i] then dAux <- dAux + 1
         if prev.Extent.[i] <> cur.Extent.[i] then dExt <- dExt + 1
-        if prev.BoundsConflict.[i] <> cur.BoundsConflict.[i] then dBc <- dBc + 1
         i <- i + 1
     let fnLim = astMutClamp (astMutClamp (if prev.FnCnt < cur.FnCnt then prev.FnCnt else cur.FnCnt) (astMutClamp prev.FnRetTy.Length cur.FnRetTy.Length)) (astMutClamp prev.FnFlags.Length cur.FnFlags.Length)
     let mutable dFnRet = 0
@@ -1938,11 +1933,11 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let tCheck = if opts.ShowTimings then nowMs () else 0
     let phgHdr : int array = Array.zeroCreate 32
     let mutable phgNodes = phgNodesSoaCreate 1
-    let mutable phgEdges = phgEdgesSoaCreate 4
     let mutable phgObs = phgObsSoaCreate 1
     let mutable phgCts = phgCtsSoaCreate 1
     let mutable form = formSoaCreate 1
     let mutable hasForm = false
+    let isNoHeapTarget = opts.TargetIsNoHeap || opts.TargetIsFpga || opts.TargetPlat <> 0 || opts.Entry = EntryMode.ResetVector
     let mutable tFormFreezeMs = 0
     let mutable tPreMonoMs = 0
     let mutable tCertVerifyMs = 0
@@ -1987,7 +1982,6 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
             if depByteEnd > formPreludeLimit then
                 formPreludeLimit <- depByteEnd
             depUnitCnt <- 1
-        let isNoHeapTarget = opts.TargetIsFpga || opts.TargetPlat <> 0 || opts.Entry = EntryMode.ResetVector
         let builtForm = buildFormFromAstWithDeps src tok ast ex sym strBuf st fileSpans fileCnt formPreludeLimit depUnitCnt astCntAfterParse isNoHeapTarget ranEntry
         form <- builtForm
         hasForm <- true
@@ -2022,10 +2016,9 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         let obsCap = if phgN > obsMin then phgN else obsMin
         let ctsCap = if phgN / 2 > ctsMin then phgN / 2 else ctsMin
         phgNodes <- phgNodesSoaCreate (phgN + 2)
-        phgEdges <- phgEdgesSoaCreate (phgN * 2 + 32)
         phgObs <- phgObsSoaCreate obsCap
         phgCts <- phgCtsWithJournal ctsCap sym.Journal
-        buildPhgFromAst userAstCnt src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
+        buildPhgFromAst userAstCnt src tok ast ex sym strBuf st phgHdr phgNodes phgObs phgCts
         // Stage 3: Default Eager mode ALWAYS enforces authoritative live bound-certificate verification!
         let wantLiveCerts = not opts.EmergencySkipProofs && opts.ContractMode <> 1
         if wantLiveCerts && ccPool.LiveCerts.Enabled.Length >= 1 then
@@ -2116,11 +2109,13 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         if sym.Journal.State.[5] <> 0 then
             Console.ewriteln "clef compile: PHG contract storage exhausted"
             st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
-        // Per-compile FactEnv/RelEnv reservations are dead once contracts settle: retire them exactly once.
+        // Stage 4 post-freeze / pre-codegen memory release: retire per-compile FactEnv/RelEnv and solver VM tables
+        // immediately once contracts settle (preserving `ccPool.LiveCerts` and `ccPool.WholeFits` for verification & backends).
         relEnvStoreRelease modRelEnv
         fEnvStoreRelease modFEnv
         relEnvStoreRelease relEnv
         fEnvStoreRelease fEnv
+        ccPoolStoreRelease ccPool
         if opts.AuditAstMutations then
             mutSnap <- astMutSnapshotDiff "verification" mutSnap ast sym st
         // Stage 3: Authoritative Eager Bound-Certificate Verification Gate!
@@ -2513,6 +2508,25 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         stats.[30] <- sym.Raw.[tcFlagIdx TcFlagSlot.AuditProofs]
         stats.[31] <- sym.Raw.[tcFlagIdx TcFlagSlot.AuditPassed]
         stats.[32] <- sym.Raw.[tcFlagIdx TcFlagSlot.AuditFailed]
+    let mutable emittedCtxSlab = emittedSoaCreate 1 1
+    let mutable hasEmittedCtx = false
+    if hasForm && st.[stSlotIdx StateSlot.ErrCnt] = 0 && form.Counts.Length = FC_COUNTS_LEN && form.Counts.[FC_FORM] > 1 && form.Counts.[FC_FORM] <= 65536 then
+        let fRows = form.Counts.[FC_FORM]
+        let ctxFacts = fkComputeFormFacts form
+        let ctxWidthCert : NodeIndex array = Array.create (fRows + 1) (nodeIndex (-1))
+        let ctxCheckCert : NodeIndex array = Array.create (fRows + 1) (nodeIndex (-1))
+        let ctxRealOut : int array = Array.zeroCreate 1
+        let ctxBoundOut : int array = Array.zeroCreate 2
+        let ctxErrOut : int array = Array.zeroCreate 1
+        let emC = fkLowerFormRangeToEmitted form ctxFacts ccPool.LiveCerts.Buf ctxWidthCert ctxCheckCert 1 fRows ctxRealOut ctxBoundOut ctxErrOut
+        if ctxErrOut.[0] = EMIT_VER_OK then
+            emittedCtxSlab <- emC
+            hasEmittedCtx <- true
+    let emitCtx =
+        if form.Counts.Length = FC_COUNTS_LEN then
+            backendEmitCtxCreate emittedCtxSlab hasEmittedCtx ccPool.WholeFits form hasForm isNoHeapTarget
+        else
+            backendEmitCtxEmpty isNoHeapTarget
     { Tok = tok
       Ast = ast
       Ex = ex
@@ -2521,11 +2535,11 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
       StrBuf = strBuf
       PhgHdr = phgHdr
       PhgNodes = phgNodes
-      PhgEdges = phgEdges
       PhgObs = phgObs
       PhgCts = phgCts
       Form = form
       HasForm = hasForm
+      EmitCtx = emitCtx
       FnCacheKeys = fnCacheKeys
       FnCacheMeta = fnCacheMeta
       FnCacheObs = fnCacheObs

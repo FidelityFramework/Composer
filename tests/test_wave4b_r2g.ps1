@@ -211,7 +211,12 @@ let checkTier1 (a: int) (b: int) : int =
     let (v, debt) = Frac.alloc a
     match Frac.discharge b debt with
     | Ok () -> v
-    | Error code -> code
+    | Error debt2 ->
+        match Frac.discharge v debt2 with
+        | Ok () -> -1
+        | Error debt3 ->
+            let _ = Frac.discharge v debt3
+            -2
 
 let main () : int =
     let (v0, n0) = Neg.eta<int> ()
@@ -222,7 +227,12 @@ let main () : int =
     Neg.eps (inc v1) n1Mapped
     let (x, debt) = Frac.alloc 42
     let r0 = Frac.discharge 42 debt
-    let ok0 = match r0 with | Ok () -> x | Error e -> e
+    let ok0 =
+        match r0 with
+        | Ok () -> x
+        | Error debtR ->
+            let _ = Frac.discharge x debtR
+            -1
     let rEq = checkTier1 15 15
     let rNeq = checkTier1 15 99
     Console.writeln $"{ok0},{rEq},{rNeq}"

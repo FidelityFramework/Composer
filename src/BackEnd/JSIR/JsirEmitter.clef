@@ -4,6 +4,9 @@ open Fidelity.PHG.PhgCompilerSlots
 open Fidelity.PHG.PhgSoaLayout
 open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgForm
+open Fidelity.PHG.PhgCertEmitted
+open Fidelity.PHG.PhgFswStores
 open Fidelity.PHG.PhgCsrGraph
 open Alex.MlirByteWriter
 open MlirByteWriterImpl
@@ -7120,13 +7123,15 @@ let emitJsirHostClass (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         emitStr out st "  }) : () -> ()\n"
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
+/// Stage 4 read-only JSIR emitter consuming `BackendEmitCtx` (`EmittedSoA` + 1-byte `Widths` + `BackendHostMeta` for all 13 `FnFlag`s & 4 `RecFlag`s).
 /// @spec-rule: rule.entry.jsir.module-export@0007, rule.js-boundary.profile-scoped@0180, rule.startup.lazy-by-default@0206, rule.startup.eager-frontiers-ordered@0206, rule.demand.eager@0029, rule.width-inference.boundary-coverage@0170, rule.contracts.erased-clauses-proof-only@0038
 /// @spec-diag: CLEF3064@0233
-let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) : unit =
+let emitJsirFileWithCtx (emitCtx: BackendEmitCtx) (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) : unit =
     // JSIR exact IEEE-754 integer envelope check: reject enums exceeding 53 exact bits (`CCS8012`)
     let _sConst = sym.Core.Const
     let _sFn = sym.Core.Fn
     let _sEnum = sym.Ext.Enum
+    let _jsAllowLazy = beAllowsCallByNeed emitCtx
     let enumCnt = sym.Raw.[(symSlot SymRegion.EnumCnt)]
     let mutable eChk = 0
     while eChk < enumCnt && eChk < sym.Ext.Enum.CaseCnt.Length do
@@ -7146,7 +7151,7 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     let mutable scanFi = 0
     while scanFi < fnCnt do
         let sfo = scanFi
-        let sFlags = (symEffFnFlags sym (sfo))
+        let sFlags = beLookupFnHostFlags emitCtx _sFn.NameOff.[sfo] _sFn.NameLen.[sfo] (symEffFnFlags sym (sfo))
         if (sFlags &&& (int FnFlag.JsHostClass)) <> 0 && (sFlags &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable))) = 0 then
             let sdn = _sFn.DeclNode.[sfo]
             let mTok = (astEffTy ast (sdn)) - 1
@@ -7159,7 +7164,7 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     scanFi <- 0
     while scanFi < fnCnt do
         let sfo = scanFi
-        let sFlags = (symEffFnFlags sym (sfo))
+        let sFlags = beLookupFnHostFlags emitCtx _sFn.NameOff.[sfo] _sFn.NameLen.[sfo] (symEffFnFlags sym (sfo))
         if (sFlags &&& (int FnFlag.JsBridge)) <> 0 then
             let pTok = _sFn.Aux.[sfo]
             if pTok >= 0 then
@@ -7189,7 +7194,8 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     let mutable hasExportDefault = false
     let mutable edi = 0
     while edi < fnCnt && not hasExportDefault do
-        if ((symEffFnFlags sym (edi)) &&& (int FnFlag.JsExportDefault)) <> 0 then
+        let eFl = beLookupFnHostFlags emitCtx _sFn.NameOff.[edi] _sFn.NameLen.[edi] (symEffFnFlags sym (edi))
+        if (eFl &&& (int FnFlag.JsExportDefault)) <> 0 then
             hasExportDefault <- true
         edi <- edi + 1
     let cCnt = st.[(stSlotIdx StateSlot.ConstCnt)]
@@ -7251,15 +7257,16 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     let mutable fi = 0
     while fi < fnCnt do
         let fo = fi
-        let flags = (symEffFnFlags sym (fo))
+        let flags = beLookupFnHostFlags emitCtx _sFn.NameOff.[fo] _sFn.NameLen.[fo] (symEffFnFlags sym (fo))
         let skipBits = (int FnFlag.Extern) ||| (int FnFlag.Lambda) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable) ||| (int FnFlag.GenericTmpl) ||| (int FnFlag.JsHostClass) ||| (int FnFlag.JsBridge)
         let isDefValOnly = (flags &&& (int FnFlag.JsExportDefault)) <> 0 && _sFn.ParamCnt.[fo] = 0
         if (flags &&& skipBits) = 0 && not isDefValOnly then
             let dn = _sFn.DeclNode.[fo]
+            let _provenWJs = if dn >= 0 then beLookupProvenWidth emitCtx dn else widthByteUnsettled ()
             let pStart = _sFn.ParamStart.[fo]
             let pCnt = _sFn.ParamCnt.[fo]
             let isAsyncFn = (flags &&& (int FnFlag.JsAsync)) <> 0
-            let isMemoGlobal = fnNeedsGlobalMemo fi ast sym st
+            let isMemoGlobal = _jsAllowLazy && fnNeedsGlobalMemo fi ast sym st
             if isMemoGlobal then
                 emitJsirMemoLetZero fi false st out
                 emitJsirMemoLetZero fi true st out
@@ -7304,7 +7311,7 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     fi <- 0
     while fi < fnCnt do
         let fo = fi
-        let flags = (symEffFnFlags sym (fo))
+        let flags = beLookupFnHostFlags emitCtx _sFn.NameOff.[fo] _sFn.NameLen.[fo] (symEffFnFlags sym (fo))
         if (flags &&& (int FnFlag.JsHostClass)) <> 0 && (flags &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable))) = 0 then
             emitJsirHostClass fi src tok ast ex sym st out
         fi <- fi + 1
@@ -7312,7 +7319,7 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     fi <- 0
     while fi < fnCnt do
         let fo = fi
-        let flags = (symEffFnFlags sym (fo))
+        let flags = beLookupFnHostFlags emitCtx _sFn.NameOff.[fo] _sFn.NameLen.[fo] (symEffFnFlags sym (fo))
         if (flags &&& (int FnFlag.JsExportDefault)) <> 0 && (flags &&& ((int FnFlag.Extern) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable))) = 0 then
             let dn = _sFn.DeclNode.[fo]
             let pCnt = _sFn.ParamCnt.[fo]
@@ -7333,7 +7340,7 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     let mutable je = 0
     while je < jsEagerCnt do
         let efi = jsEagerFns.[je]
-        let efl = (symEffFnFlags sym (efi))
+        let efl = beLookupFnHostFlags emitCtx _sFn.NameOff.[efi] _sFn.NameLen.[efi] (symEffFnFlags sym (efi))
         let isDefVal = (efl &&& (int FnFlag.JsExportDefault)) <> 0 && _sFn.ParamCnt.[efi] = 0
         if (efl &&& jsSkipBits) = 0 && not isDefVal then
             let efId = emitJsirFnIdent efi src sym st out
@@ -7348,3 +7355,6 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     sym.Work.State.[SYM_WORK_JS_IN_ASYNC] <- 0
     emitStr out st "}, {\n^bb0:\n}) : () -> ()\n"
     emitStr out st "}) : () -> ()\n"
+
+let emitJsirFile (runEntry: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (strBuf: int array) (st: int array) (out: int array) : unit =
+    emitJsirFileWithCtx (backendEmitCtxEmpty false) runEntry src tok ast ex sym strBuf st out

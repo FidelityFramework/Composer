@@ -245,6 +245,7 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
                       ContractMode = 2
                       UseFileLexCache = false
                       NoCache = true
+                      TargetIsNoHeap = false
                       TargetIsFpga = false
                       Entry = if projectIsLibrary inPath then EntryMode.Library else EntryMode.Hosted
                       TargetPlat = 0
@@ -286,12 +287,11 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
             elif isV4Mode then
                 let phgHdr = fe.PhgHdr
                 let phgNodes = fe.PhgNodes
-                let phgEdges = fe.PhgEdges
                 let phgObs = fe.PhgObs
                 let phgCts = fe.PhgCts
                 let total = fphg4RequiredBytes phgHdr
                 let dest : int array = Array.zeroCreate (max 0 total)
-                let written = encodeFphgIdx4 phgHdr phgNodes phgEdges phgObs phgCts strBuf dest
+                let written = encodeFphgIdx4 phgHdr phgNodes phgObs phgCts strBuf dest
                 let okSelf = verifyFphgIdx4 dest written phgHdr.[(phgHdrSlot PhgHdrSlot.Fp)]
                 if okSelf <> 1 then
                     Console.ewriteln "clef phg: FPHGIDX4 self-verification failed"
@@ -304,7 +304,6 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
                     0
             else
                 let core = fe.PhgNodes.Core
-                let edges = fe.PhgEdges
                 let n = fe.PhgHdr.[phgHdrSlot PhgHdrSlot.NodeCnt]
                 let edgeCnt = fe.PhgHdr.[phgHdrSlot PhgHdrSlot.EdgeCnt]
                 let structCnt = n - 1
@@ -329,14 +328,25 @@ let cmdPhg (argv: string array) (startIdx: int) : int =
                     phgWriteI32LE dest (off + j * 4) core.RefTgt.[j].Idx
                     j <- j + 1
                 off <- off + parentPad
-                j <- 0
-                while j < edgeCnt do
-                    let eo = off + j * 16
-                    phgWriteI32LE dest eo edges.Cro.[j].Idx
-                    phgWriteI32LE dest (eo + 4) edges.Target.[j].Idx
-                    phgWriteI32LE dest (eo + 8) edges.SrcStart.[j].Idx
-                    phgWriteI32LE dest (eo + 12) edges.SrcCount.[j].Idx
-                    j <- j + 1
+                let nCore = if n <= core.Parent.Length then n else core.Parent.Length
+                let mutable eOut = 0
+                let mutable idE = 1
+                while idE < nCore && eOut < edgeCnt do
+                    let eo0 = off + eOut * 16
+                    phgWriteI32LE dest eo0 (((idE - 1) &&& 65535) <<< 16)
+                    phgWriteI32LE dest (eo0 + 4) core.Parent.[idE].Idx
+                    phgWriteI32LE dest (eo0 + 8) idE
+                    phgWriteI32LE dest (eo0 + 12) 1
+                    eOut <- eOut + 1
+                    let refTgt = core.RefTgt.[idE].Idx
+                    if refTgt > 0 && eOut < edgeCnt then
+                        let eo1 = off + eOut * 16
+                        phgWriteI32LE dest eo1 257
+                        phgWriteI32LE dest (eo1 + 4) refTgt
+                        phgWriteI32LE dest (eo1 + 8) idE
+                        phgWriteI32LE dest (eo1 + 12) 1
+                        eOut <- eOut + 1
+                    idE <- idE + 1
                 let srcFp = fe.PhgHdr.[phgHdrSlot PhgHdrSlot.Fp]
                 let checksum = phgFnv1a64 dest 64 (total - 64)
                 phgWriteU64LE dest 0 0x3158444947485046

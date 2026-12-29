@@ -4,6 +4,8 @@ open Fidelity.PHG.PhgCompilerSlots
 open Fidelity.PHG.PhgSoaLayout
 open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCertEmitted
+open Fidelity.PHG.PhgFswStores
 
 // =========================================================================
 // CIRCT/FPGA Target-Committing MLIR Backend (`hw.module`, `comb`, `seq.firmem`)
@@ -355,17 +357,20 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitStr out st " = hw.constant 0 : i32\n"
             w
 
+/// Stage 4 read-only CIRCT/FPGA emitter (`Has_no_heap` strictly `Eager`) consuming `BackendEmitCtx` (`EmittedSoA` + 1-byte `Widths` + `BackendHostMeta`).
 /// @spec-rule: rule.struct-of-arrays.columnar-record@0154, rule.ntu.coeffects-preserved@0232, rule.contracts.erased-clauses-proof-only@0038, rule.section.per-target-context@0233
-let emitFpgaFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
+let emitFpgaFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
+    let _fpgaStrictEager = beRequiresStrictEager emitCtx
     emitStr out st "module {\n"
     // RFC 0007 §5.2: Emit independent `seq.firmem` BRAM banks per column for settled Tier-2 (`DisjointColumns`) SoA structs!
     let recCntF = st.[(stSlotIdx StateSlot.RecCnt)]
     let recLimF = if recCntF <= 0 then 0 elif recCntF > sym.Core.Rec.Flags.Length then sym.Core.Rec.Flags.Length else recCntF
     let mutable rfi = 0
     while rfi < recLimF do
+        let _rHostFlags = beLookupRecHostFlags emitCtx _sRec.NameOff.[rfi] _sRec.NameLen.[rfi] _sRec.Flags.[rfi]
         if recLayoutSoaTier sym rfi = SoaTier.DisjointColumns then
             let ro = rfi
             let fStart = _sRec.FldStart.[ro]
@@ -391,7 +396,7 @@ let emitFpgaFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) 
     let mutable fi = 0
     while fi < fnCnt do
         let fo = fi
-        let flags = (symEffFnFlags sym (fo))
+        let flags = beLookupFnHostFlags emitCtx _sFn.NameOff.[fo] _sFn.NameLen.[fo] (symEffFnFlags sym (fo))
         if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) then
             let dn = _sFn.DeclNode.[fo]
             let pStart = _sFn.ParamStart.[fo]
@@ -411,10 +416,12 @@ let emitFpgaFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) 
                 else
                     let pTy = (astEffTy ast (pn))
                     let eb = phgGetExactBits phgNodes (pn + 1)
+                    let wb = beLookupWidthBits emitCtx pn
                     let pBits =
                         if pTy >= (int TypeRange.RecBase) && pTy < (int TypeRange.DuBase) && recLayoutKindOf sym (pTy - (int TypeRange.RecBase)) = LayoutKind.BitPacked then
                             fpgaTypeBits sym pTy
                         elif eb > 0 && eb <= 64 then eb
+                        elif wb > 0 && wb <= 64 then wb
                         else fpgaTypeBits sym pTy
                     emitStr out st "in %"
                     if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
@@ -437,3 +444,6 @@ let emitFpgaFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) 
             emitStr out st "\n  }\n"
         fi <- fi + 1
     emitStr out st "}\n"
+
+let emitFpgaFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
+    emitFpgaFileWithCtx (backendEmitCtxEmpty true) src tok ast ex sym st phgNodes out

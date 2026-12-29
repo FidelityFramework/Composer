@@ -1517,6 +1517,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                           ContractMode = if emergencySkipProofs then 1 else 2
                           UseFileLexCache = (fileCnt > 1 && not noCache && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length)
                           NoCache = noCache
+                          TargetIsNoHeap = (target = CompileTarget.Mcu || target = CompileTarget.Gpu || target = CompileTarget.Fpga || target = CompileTarget.Npu)
                           TargetIsFpga = (target = CompileTarget.Fpga)
                           Entry = entryMode
                           TargetPlat =
@@ -1567,9 +1568,9 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 let strBuf = fe.StrBuf
                 let phgHdr = fe.PhgHdr
                 let phgNodes = fe.PhgNodes
-                let phgEdges = fe.PhgEdges
                 let phgObs = fe.PhgObs
                 let phgCts = fe.PhgCts
+                let emitCtx = fe.EmitCtx
                 let fnCacheKeys = fe.FnCacheKeys
                 let fnCacheMeta = fe.FnCacheMeta
                 let fnCacheObs = fe.FnCacheObs
@@ -1664,7 +1665,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     let warnCnt = if dCnt > 0 then diagCountWarnings diags dCnt else 0
                     let warnFail = effWarnAsErr && warnCnt > 0
                     if not warnFail && not noCache && not emergencySkipProofs && not reportOpen && linkMode = 0 && exportBarePath.Length = 0 && dCnt = 0 then
-                        saveCompileCache input cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats "" false
+                        saveCompileCache input cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats "" false
                     elif not warnFail && not emergencySkipProofs && not reportOpen && dossierPath.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] = 0 && stats.[6] = 0 && stats.[7] = 0 then
                         // Freshly-verified `--emit-dossier` (e.g. `clef pack`) emits a zero-axiom `.fnproof` certificate for downstream consumers!
                         let freshCompH = computeCompilerSelfHash ()
@@ -1758,7 +1759,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     let rc =
                         match target with
                         | CompileTarget.Jsir ->
-                            emitJsirFile true src tok ast ex sym strBuf st out
+                            emitJsirFileWithCtx emitCtx true src tok ast ex sym strBuf st out
                             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then 1
                             elif emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
                                 if outPath.Length > 0 then
@@ -1769,7 +1770,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                             else
                                 lowerJsirToJs out st.[(stSlotIdx StateSlot.OutLen)] outPath (getTempPrefix "clef_jsir")
                         | CompileTarget.Gpu ->
-                            emitGpuFile src tok ast ex sym st out
+                            emitGpuFileWithCtx emitCtx src tok ast ex sym st out
                             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then 1
                             elif outPath.Length > 0 then
                                 if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
@@ -1777,7 +1778,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                 writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                 0
                         | CompileTarget.Fpga ->
-                            emitFpgaFile src tok ast ex sym st phgNodes out
+                            emitFpgaFileWithCtx emitCtx src tok ast ex sym st phgNodes out
                             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then 1
                             elif outPath.Length > 0 then
                                 if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
@@ -1785,7 +1786,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                 writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                 0
                         | CompileTarget.Npu ->
-                            emitNpuFile src sym st out
+                            emitNpuFileWithCtx emitCtx src sym st out
                             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then 1
                             elif outPath.Length > 0 then
                                 if writeFileBytes outPath out st.[(stSlotIdx StateSlot.OutLen)] <> 0 then 1 else 0
@@ -1794,7 +1795,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                 0
                         | CompileTarget.Invalid -> 2
                         | CompileTarget.Mcu | CompileTarget.Wasm ->
-                            emitFile src tok ast ex stk sym strBuf st phgNodes out
+                            emitFileWithCtx emitCtx src tok ast ex stk sym strBuf st phgNodes out
                             if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                                 Console.ewriteln (String.concat2 "error[CCS8030] [TargetUnsupported]: Alex lowering encountered an unsupported expression or call kind for --target " (targetDisplayName target))
                                 1
@@ -1813,12 +1814,12 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                     Console.ewriteln "clef compile: invalid Alex output length"
                                     1
                                 elif target = CompileTarget.Wasm then
-                                    lowerToWasm out len outPath (getTempPrefix "clef_wasm") src sym st
+                                    lowerToWasmWithCtx emitCtx out len outPath (getTempPrefix "clef_wasm") src sym st
                                 else
-                                    lowerToArmMcuObj out len outPath (getTempPrefix "clef_mcu") effCpu
+                                    lowerToArmMcuObjWithCtx emitCtx out len outPath (getTempPrefix "clef_mcu") effCpu
                         | CompileTarget.Cpu ->
                             if emitIr || outPath.Length = 0 || strEndsWith outPath ".mlir" then
-                                emitFile src tok ast ex stk sym strBuf st phgNodes out
+                                emitFileWithCtx emitCtx src tok ast ex stk sym strBuf st phgNodes out
                                 if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                                     Console.ewriteln "error[CCS8030] [TargetUnsupported]: Alex lowering encountered an unsupported expression or call kind"
                                     1
@@ -1828,7 +1829,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                     writeStdoutBytes out st.[(stSlotIdx StateSlot.OutLen)]
                                     0
                             elif fileCnt <= 1 || fileCnt > 2048 || fileCnt > fileSpans.Start.Length || fileCnt > fileSpans.End.Length then
-                                emitFile src tok ast ex stk sym strBuf st phgNodes out
+                                emitFileWithCtx emitCtx src tok ast ex stk sym strBuf st phgNodes out
                                 if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                                     Console.ewriteln "error[CCS8030] [TargetUnsupported]: Alex lowering encountered an unsupported expression or call kind"
                                     1
@@ -1855,7 +1856,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                                       Soname = soname
                                       VersionScript = versionScript
                                       DefFile = defFile }
-                                compileAndLinkMultiFileCgus fileCnt fileSpans src tok ast ex stk sym strBuf st phgNodes out noCache cacheDir compilerHash tKey outPath linkCfg showTimings tStart tLoad tPreLex tLex tParse tCheck tPhg tCacheLoad tContracts tNtu
+                                compileAndLinkMultiFileCgus emitCtx fileCnt fileSpans src tok ast ex stk sym strBuf st phgNodes out noCache cacheDir compilerHash tKey outPath linkCfg showTimings tStart tLoad tPreLex tLex tParse tCheck tPhg tCacheLoad tContracts tNtu
                     if auditAstMutations then
                         let _ = astMutSnapshotDiff "backend-emit" preEmitSnap ast sym st
                         ()
@@ -1864,7 +1865,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         if not (verifyFreezeBarrier "backend-emit" ast ex sym fe.Form fe.HasForm st) then
                             finalRc <- 1
                     if finalRc = 0 && not noCache && not emergencySkipProofs && linkMode = 0 && exportBarePath.Length = 0 && st.[(stSlotIdx StateSlot.DiagCnt)] = 0 then
-                        saveCompileCache input cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats outPath (outPath.Length > 0)
+                        saveCompileCache input cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats outPath (outPath.Length > 0)
                     ccPoolStoreRelease ccPool
                     finalRc
 
@@ -2587,6 +2588,7 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                           ContractMode = 2
                           UseFileLexCache = false
                           NoCache = true
+                          TargetIsNoHeap = false
                           TargetIsFpga = false
                           Entry = EntryMode.Unspecified
                           TargetPlat = 0
@@ -2767,7 +2769,7 @@ let cmdTest (argv: string array) (startIdx: int) : int =
                 if failed = 0 then 0 else 1
 
 let printHelp () : unit =
-    Console.writeln "clef 0.7.0.1 - Pure-Clef Native Toolchain (zero .NET)"
+    Console.writeln "clef 0.7.0.2 - Pure-Clef Native Toolchain (zero .NET)"
     Console.writeln "Usage:"
     Console.writeln "  clef --version | --help"
     Console.writeln "  clef new [--lib|--bin] <name>"
@@ -2816,7 +2818,7 @@ let dispatchCli (argv: string array) : int =
         if sub = "__cgu-worker" then
             cmdCguWorker argv 1
         elif sub = "--version" || sub = "-V" then
-            Console.writeln "clef 0.7.0.1 (pure-Clef native toolchain, zero-.NET)"
+            Console.writeln "clef 0.7.0.2 (pure-Clef native toolchain, zero-.NET)"
             0
         elif sub = "--help" || sub = "-h" then
             printHelp ()

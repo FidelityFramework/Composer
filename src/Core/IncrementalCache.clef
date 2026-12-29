@@ -464,7 +464,7 @@ let tryServeTier1Cache (input: int array) (cacheBase: string) (compilerHash: int
         else -1
 
 /// @spec-rule: rule.severity.error-is-not-accepted@0004, rule.phase.design-time-fact-not-recomputed@0008
-let saveCompileCache (input: int array) (cacheDir: string) (cacheBase: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (useSmtFlag: int) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgEdges: PhgEdgesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (strBuf: int array) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: IncCacheObsBuf) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) (stats: int array) (outPath: string) (didWriteOut: bool) : unit =
+let saveCompileCache (input: int array) (cacheDir: string) (cacheBase: string) (compilerHash: int) (sourceHash: int) (targetKey: int) (useSmtFlag: int) (phgHdr: int array) (phgNodes: PhgNodesSoA) (phgObs: PhgObsSoA) (phgCts: PhgCtsSoA) (strBuf: int array) (fnCacheKeys: int array) (fnCacheMeta: IncCacheMetaSoA) (fnCacheObs: IncCacheObsBuf) (fnCacheCts: IncCacheCtsSoA) (fnCacheHdr: int array) (ccPool: CcPoolStore) (stats: int array) (outPath: string) (didWriteOut: bool) : unit =
     require (phgHdr.Length >= 32 && stats.Length >= 28 && fnCacheHdr.Length >= 8 && ccPool.Raw.Length >= CC_POOL_LEN)
     // stats.[6] = contractsRefuted, stats.[7] = contractsUnsettled
     if phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] = 0 && stats.[6] = 0 && stats.[7] = 0 then
@@ -479,7 +479,7 @@ let saveCompileCache (input: int array) (cacheDir: string) (cacheBase: string) (
             if didWriteOut && outPath.Length > 0 then
                 let size = fphg4RequiredBytes phgHdr
                 let graph : int array = Array.zeroCreate (max 0 size)
-                let n = encodeFphgIdx4 phgHdr phgNodes phgEdges phgObs phgCts strBuf graph
+                let n = encodeFphgIdx4 phgHdr phgNodes phgObs phgCts strBuf graph
                 if n = size && verifyFphgIdx4 graph n fp = 1 && writeFileBytes (String.concat2 cacheBase ".fphg") graph n = 0 && copyFileAndHash outPath binPath binMeta then
                     let _ = writeCacheEnvelope input fp (phg4Fnv1a64 graph 0 n) cacPath compilerHash sourceHash targetKey fnCacheHdr.[6] n binMeta.[0] binMeta.[1] stats
                     ()
