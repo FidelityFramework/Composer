@@ -1647,6 +1647,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let mutable tCacheLoad = tCheck
     let mutable tContracts = tCheck
     let mutable tNtu = tCheck
+    let mutable fkEmitted = false
     let runPhgNow = opts.ContractMode <> 0 && st.[stSlotIdx StateSlot.ErrCnt] = 0
     if runPhgNow then
         let userAstCnt = preparePhgAst src tok ast ex sym st
@@ -1946,6 +1947,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                 bufEmitStr fb fp " diffs="
                 bufEmitInt fb fp fkRes.FormDiffs
                 Console.ewriteln (sliceStr fb 0 fp.[0])
+                fkEmitted <- true
                 if fkRes.Answer = FK_ANS_BROKEN || fkRes.EmittedVerifyCode <> EMIT_VER_OK || fkRes.FormDiffs > 0 then
                     fkOk <- false
             if not shOk || not fkOk then
@@ -1979,25 +1981,85 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     elif verifyFreezeNow && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
         phgFreezeStated true ast ex sym st
     let eCheck = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex - eParse
-    if opts.ShadowKernel && (opts.ShardCnt <= 1 || opts.ShardIdx = 0) && (st.[stSlotIdx StateSlot.ErrCnt] > 0 || st.[stSlotIdx StateSlot.ContractErr] > 0) then
+    if opts.ShadowKernel && not fkEmitted && (opts.ShardCnt <= 1 || opts.ShardIdx = 0) && (st.[stSlotIdx StateSlot.ErrCnt] > 0 || st.[stSlotIdx StateSlot.ContractErr] > 0) then
         let dCnt = st.[stSlotIdx StateSlot.DiagCnt]
         let firstKind = if dCnt > 0 && sym.Ext.Diag.CodeId.Length > 0 then sym.Ext.Diag.CodeId.[0] else 0
-        let errVerdict =
-            if firstKind = int DiagKind.ProofUnsettled || firstKind = int DiagKind.ProofRefuted ||
-               firstKind = int DiagKind.OblDiv0 || firstKind = int DiagKind.OblBounds || firstKind = int DiagKind.OblShift ||
-               firstKind = int DiagKind.ContractUndef || firstKind = int DiagKind.LemmaTotal || firstKind = int DiagKind.DecreasesWf then
-                FK_VERDICT_UNKNOWN
-            else FK_VERDICT_REFUSED
-        let errReason =
-            if firstKind = int DiagKind.ContractImpure || firstKind = int DiagKind.ContractPure then FK_REASON_CLAUSES_PURE
-            elif firstKind = int DiagKind.ContractRuntime then FK_REASON_CLAUSE_PLACES
-            elif firstKind = int DiagKind.LemmaTotal then FK_REASON_CLAUSES_END
-            elif firstKind = int DiagKind.DecreasesWf then FK_REASON_MEASURES
-            elif firstKind = int DiagKind.OblDiv0 || firstKind = int DiagKind.OblBounds || firstKind = int DiagKind.OblShift || firstKind = int DiagKind.ContractUndef then FK_REASON_DOMAINS
-            elif firstKind = int DiagKind.ProofRefuted || firstKind = int DiagKind.ProofUnsettled then FK_REASON_CLAUSES
-            elif firstKind = int DiagKind.TypeMismatch || firstKind = int DiagKind.UnitMismatch then FK_REASON_TYPE_RULES
-            elif firstKind = int DiagKind.BadPattern then FK_REASON_NAMES
-            else FK_REASON_TYPE_RULES
+        let firstAux = if dCnt > 0 && sym.Ext.Diag.Aux.Length > 0 then sym.Ext.Diag.Aux.[0] else 0
+        // Scan first failed contract & first violated obligation from PHG (ccCheckContracts records many proof failures directly in PHG).
+        let mutable ctFailKind = -1
+        let mutable ctFailDis = -1
+        let ctCntE = phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt]
+        let mutable cei = 0
+        while cei < ctCntE && cei < phgCts.Rows.Packed.Length && ctFailDis < 0 do
+            let dsE = phgContractDischarge phgCts cei
+            if dsE = int ContractDischarge.Vacuous || dsE = int ContractDischarge.Refuted || dsE = int ContractDischarge.Falsifiable || dsE = int ContractDischarge.Unsettled then
+                ctFailDis <- dsE
+                ctFailKind <- phgContractKind phgCts cei
+            cei <- cei + 1
+        let mutable obViolKind = -1
+        let obCntE = phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]
+        let mutable oei = 0
+        while oei < obCntE && oei < phgObs.Status.Length && oei < phgObs.Kind.Length && obViolKind < 0 do
+            if phgObs.Status.[oei] = ObligationStatus.Violated then
+                obViolKind <- int phgObs.Kind.[oei]
+            oei <- oei + 1
+        let mutable errVerdict = FK_VERDICT_REFUSED
+        let mutable errReason = FK_REASON_TYPE_RULES
+        if firstKind = int DiagKind.ContractImpure then
+            errVerdict <- FK_VERDICT_REFUSED
+            errReason <- FK_REASON_CLAUSES_PURE
+        elif firstKind = int DiagKind.ContractPure || firstKind = int DiagKind.ContractRuntime then
+            errVerdict <- FK_VERDICT_REFUSED
+            errReason <- FK_REASON_CLAUSE_PLACES
+        elif firstKind = int DiagKind.LemmaTotal then
+            errVerdict <- FK_VERDICT_UNKNOWN
+            errReason <- FK_REASON_CLAUSES_END
+        elif firstKind = int DiagKind.DecreasesWf then
+            errVerdict <- FK_VERDICT_UNKNOWN
+            errReason <- FK_REASON_MEASURES
+        elif firstKind = int DiagKind.OblDiv0 || firstKind = int DiagKind.OblBounds || firstKind = int DiagKind.OblClamp || firstKind = int DiagKind.OblShift || firstKind = int DiagKind.SmtCounterex || firstKind = int DiagKind.ContractUndef then
+            errVerdict <- FK_VERDICT_UNKNOWN
+            errReason <- FK_REASON_DOMAINS
+        elif firstKind = int DiagKind.ProofVacuous then
+            errVerdict <- FK_VERDICT_REFUSED
+            errReason <- FK_REASON_CONTRACTS
+        elif firstKind = int DiagKind.StructCyclic then
+            errVerdict <- FK_VERDICT_REFUSED
+            errReason <- FK_REASON_STRUCTS_FINITE
+        elif firstKind = int DiagKind.RecFieldTwice then
+            errVerdict <- FK_VERDICT_REFUSED
+            errReason <- FK_REASON_FIELDS_TWICE
+        elif firstKind = int DiagKind.DuplicateDecl then
+            errVerdict <- FK_VERDICT_REFUSED
+            errReason <- FK_REASON_NAMES
+        elif firstKind = int DiagKind.BadPattern then
+            errVerdict <- FK_VERDICT_REFUSED
+            errReason <- if firstAux = 4040 then FK_REASON_MATCHES_FULL else FK_REASON_NAMES
+        elif firstKind = int DiagKind.NonExhaustiveMatch || firstKind = int DiagKind.UncoveredUnionCase || firstKind = int DiagKind.UncoveredEnumCase then
+            errVerdict <- FK_VERDICT_UNKNOWN
+            errReason <- FK_REASON_MATCHES_FULL
+        elif firstKind = int DiagKind.ProofRefuted || firstKind = int DiagKind.ProofUnsettled || firstKind = int DiagKind.ContractFalsifiable || (firstKind = 0 && ctFailDis >= 0) then
+            if ctFailDis = int ContractDischarge.Vacuous then
+                errVerdict <- FK_VERDICT_REFUSED
+                errReason <- FK_REASON_CONTRACTS
+            elif ctFailKind = int ContractKind.Decreases then
+                errVerdict <- FK_VERDICT_UNKNOWN
+                errReason <- FK_REASON_MEASURES
+            elif ctFailKind = int ContractKind.Require then
+                errVerdict <- FK_VERDICT_UNKNOWN
+                errReason <- FK_REASON_CALLS
+            elif ctFailKind = int ContractKind.Check then
+                errVerdict <- FK_VERDICT_REFUSED
+                errReason <- FK_REASON_CLAUSES
+            else
+                errVerdict <- FK_VERDICT_UNKNOWN
+                errReason <- FK_REASON_CLAUSES
+        elif firstKind = 0 && obViolKind >= 0 then
+            errVerdict <- FK_VERDICT_UNKNOWN
+            errReason <- if obViolKind = int ObligationKind.MatchExhaustive then FK_REASON_MATCHES_FULL else FK_REASON_DOMAINS
+        elif firstKind = int DiagKind.TypeMismatch || firstKind = int DiagKind.UnitMismatch then
+            errVerdict <- FK_VERDICT_REFUSED
+            errReason <- FK_REASON_TYPE_RULES
         let efb : int array = Array.zeroCreate 256
         let efp : int array = Array.zeroCreate 1
         bufEmitStr efb efp "form-kernel: NO verdict="

@@ -138,7 +138,7 @@ try {
         }
 
         $accDirect = 0; $accBucket = 0; $accUnexpected = @()
-        $refDirect = 0; $refBucket = 0; $refUnexpected = @()
+        $refDirect = 0; $refBucket = 0; $refUnexpected = @(); $refReasonBad = @()
         $nyDirect  = 0; $nyBucket  = 0; $nyUnexpected  = @()
         $opnDirect = 0; $opnUnexpected = @()
 
@@ -148,11 +148,28 @@ try {
                 elseif ($honestAcceptedBuckets.ContainsKey($res.Name)) { $accBucket++ }
                 else { $accUnexpected += "$($res.Name)(v=$($res.Verdict),r=$($res.Reason),rc=$($res.ExitCode))" }
             } elseif ($res.Expected -eq 'refused') {
-                if ($res.Verdict -eq 'Refused' -or $res.Verdict -eq 'Unknown' -or $res.Verdict -eq 'NotYet') { $refDirect++ }
+                if ($res.Verdict -eq 'Refused' -or $res.Verdict -eq 'Unknown' -or $res.Verdict -eq 'NotYet') {
+                    $refDirect++
+                    # Strict reason parity against Gate 0 `programs.tsv` `Entry` column:
+                    # (`beside the entry` = InvSynth, `accepted` = 4 stale Astra rows repaired in spec,
+                    #  `not yet LoopForms` = Gate 0 lacked loop forms while Clef proves/refutes Domains/Clauses directly).
+                    if ($res.Entry -ne 'beside the entry' -and $res.Entry -ne 'accepted') {
+                        if ($res.Entry -eq 'not yet LoopForms') {
+                            if ($res.Verdict -ne 'Unknown' -or ($res.Reason -ne 'Domains' -and $res.Reason -ne 'Clauses')) {
+                                $refReasonBad += "$($res.Name)(entry=$($res.Entry),got=$($res.Verdict)/$($res.Reason))"
+                            }
+                        } elseif ($res.Entry -notmatch [regex]::Escape($res.Reason)) {
+                            $refReasonBad += "$($res.Name)(entry=$($res.Entry),got=$($res.Verdict)/$($res.Reason))"
+                        }
+                    }
+                }
                 elseif ($honestRefusedBuckets.ContainsKey($res.Name)) { $refBucket++ }
                 else { $refUnexpected += "$($res.Name)(v=$($res.Verdict),r=$($res.Reason),rc=$($res.ExitCode))" }
             } elseif ($res.Expected -eq 'not yet') {
-                if ($res.Verdict -eq 'NotYet' -or ($res.Verdict -eq 'Yes' -and $res.ExitCode -eq 0)) { $nyDirect++ }
+                if ($res.Verdict -eq 'NotYet') {
+                    if ($res.Entry -match [regex]::Escape($res.Reason)) { $nyDirect++ }
+                    else { $nyUnexpected += "$($res.Name)(entry=$($res.Entry),got=$($res.Verdict)/$($res.Reason))" }
+                } elseif ($res.Verdict -eq 'Yes' -and $res.ExitCode -eq 0) { $nyDirect++ }
                 elseif ($honestNotYetRefused.ContainsKey($res.Name)) { $nyBucket++ }
                 else { $nyUnexpected += "$($res.Name)(v=$($res.Verdict),r=$($res.Reason),rc=$($res.ExitCode))" }
             } elseif ($res.Expected -eq 'open') {
@@ -163,9 +180,9 @@ try {
 
         $totalDirect = $accDirect + $refDirect + $nyDirect + $opnDirect
         $totalAccounted = $totalDirect + $accBucket + $refBucket + $nyBucket
-        Write-Host "  Corpus Summary: direct_parity=$totalDirect/225 | honest_classified=$($accBucket+$refBucket+$nyBucket)/225 | total_accounted=$totalAccounted/225"
+        Write-Host "  Corpus Summary: direct_parity=$totalDirect/225 | honest_classified=$($accBucket+$refBucket+$nyBucket)/225 | total_accounted=$totalAccounted/225 | reason_mismatches=$($refReasonBad.Count)"
         Write-Host "    accepted ($nAcc): direct_Yes=$accDirect, documented_stage3_or_i64=$accBucket, unexpected=$($accUnexpected.Count)"
-        Write-Host "    refused  ($nRef): direct_Reject=$refDirect, documented_cbv_or_bms=$refBucket, unexpected=$($refUnexpected.Count)"
+        Write-Host "    refused  ($nRef): direct_Reject=$refDirect, documented_cbv_or_bms=$refBucket, unexpected=$($refUnexpected.Count), reason_mismatches=$($refReasonBad.Count)"
         Write-Host "    not yet  ($nNY):  direct_NotYet_or_Yes=$nyDirect, documented_syntax_refused=$nyBucket, unexpected=$($nyUnexpected.Count)"
         Write-Host "    open     ($nOpn): direct_Yes_or_Unknown=$opnDirect, unexpected=$($opnUnexpected.Count)"
 
@@ -174,15 +191,57 @@ try {
         } else {
             Fail "G4-A3 Accepted parity" "direct=$accDirect unexpected=$($accUnexpected -join ', ')"
         }
-        if ($refUnexpected.Count -eq 0 -and $refDirect -ge 80) {
-            Pass "G4-A4 Refused parity: $refDirect/94 direct Refused/Unknown + $refBucket/94 documented (10 Stage3-CallByNeed, 3 WholeProgram-BMS, 1 Stronger-FieldTracking)"
+        if ($refUnexpected.Count -eq 0 -and $refReasonBad.Count -eq 0 -and $refDirect -ge 80) {
+            Pass "G4-A4 Refused verdict + exact reason parity: $refDirect/94 direct Refused/Unknown (0 reason mismatches) + $refBucket/94 documented"
         } else {
-            Fail "G4-A4 Refused parity" "direct=$refDirect unexpected=$($refUnexpected -join ', ')"
+            Fail "G4-A4 Refused verdict + reason parity" "direct=$refDirect unexpected=$($refUnexpected -join ', ') reasonBad=$($refReasonBad -join ', ')"
         }
         if ($nyUnexpected.Count -eq 0 -and $opnUnexpected.Count -eq 0 -and $nyDirect -ge 10 -and $opnDirect -eq 5) {
             Pass "G4-A5 NotYet ($nyDirect/12 direct + $nyBucket/12 documented syntax) & Open ($opnDirect/5 exact) parity"
         } else {
             Fail "G4-A5 NotYet & Open parity" "ny=$nyDirect opn=$opnDirect nyUnexp=$($nyUnexpected -join ',') opnUnexp=$($opnUnexpected -join ',')"
+        }
+
+        # G4-A6: Dead-Branch Subtree Soundness Regression Gate (must NOT bleed vacuous discharge into live sibling statements!)
+        $dbElse = Join-Path $tmpDir "dead_else_live_div.clef"
+        [System.IO.File]::WriteAllText($dbElse, @"
+module DeadElseLiveDiv
+let f (x: int) : int =
+    require (x >= 0)
+    let _ = if x >= 0 then 1 else 2
+    100 / x
+[<EntryPoint>]
+let main (_a: string array) : int = f 0
+"@)
+        $dbThen = Join-Path $tmpDir "dead_then_live_div.clef"
+        [System.IO.File]::WriteAllText($dbThen, @"
+module DeadThenLiveDiv
+let f (x: int) : int =
+    require (x >= 0)
+    if x < 0 then ()
+    100 / x
+[<EntryPoint>]
+let main (_a: string array) : int = f 0
+"@)
+        $dbInside = Join-Path $tmpDir "dead_branch_inside_div.clef"
+        [System.IO.File]::WriteAllText($dbInside, @"
+module DeadBranchInsideDiv
+let f (x: int) (y: int) : int =
+    require (x > 0)
+    if x < 0 then 100 / y else 100 / x
+[<EntryPoint>]
+let main (_a: string array) : int = f 5 0
+"@)
+        $outDbE = (& $ClefExe compile $dbElse --check-only --analysis --no-cache --verify-freeze --verify-form --shadow-kernel 2>&1) -join "`n"
+        $outDbT = (& $ClefExe compile $dbThen --check-only --analysis --no-cache --verify-freeze --verify-form --shadow-kernel 2>&1) -join "`n"
+        $outDbI = (& $ClefExe compile $dbInside --check-only --analysis --no-cache --verify-freeze --verify-form --shadow-kernel 2>&1) -join "`n"
+        $dbEOk = ($outDbE -match 'form-kernel: NO verdict=Unknown reason=Domains pend=1')
+        $dbTOk = ($outDbT -match 'form-kernel: NO verdict=Unknown reason=Domains pend=1')
+        $dbIOk = ($outDbI -match 'form-kernel: YES verdict=Yes reason=OK pend=0')
+        if ($dbEOk -and $dbTOk -and $dbIOk) {
+            Pass "G4-A6 Dead-branch soundness: live post-if 100/x strictly rejected (else-dead & then-dead pend=1), dead-subtree 100/y discharged (pend=0)"
+        } else {
+            Fail "G4-A6 Dead-branch soundness" "dbE=$dbEOk dbT=$dbTOk dbI=$dbIOk"
         }
     }
 
@@ -232,6 +291,10 @@ open Fidelity.PHG.PhgFswStores
 open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
 open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
 open Clef.Compiler.Service.Verification.Contracts.FormKernelDriver
+open Clef.Compiler.Service.Diagnostics.SourceDocs
+open Clef.Compiler.Service.Frontend.TypeChecker.MeasureScaleGraph
+open Clef.Compiler.Service.Verification.Contracts.EnvAndState
+open Clef.Compiler.Service.Verification.Contracts.BoundsModeShift
 
 let getI64 (cb: CertBufSoA) (i: int) : int =
     if i >= 0 && i < cb.I64Pool.Length then cb.I64Pool.[i] else 0
@@ -687,10 +750,10 @@ let testAll18FamiliesAndBindings () : int =
         failures <- failures + 1
 
     // 17. CFAM_STAR_HUB_BRIDGE:
-    // 17a: Valid Linear -> EGraph + bad opcode tamper + forbidden direct EGraph <-> Seq link!
+    // 17a: Valid Linear -> EGraph + bad opcode tamper + well-formed Linear -> Seq positive & forbidden direct EGraph -> Seq link + cross-family premCert spoof!
     cases <- cases + 1
     let g17a = certComputeGoalHash CGOAL_OBLIGATION 171 171 1 0
-    let _ = liveCertEnsureBuf l 2 16 16 0
+    let _ = liveCertEnsureBuf l 3 24 24 0
     let i32o17a = certTopI32 cb; let i64o17a = certTopI64 cb; let bo17a = certTopByte cb
     let _ = certPushI32 cb CFAM_LINEAR_FARKAS; let _ = certPushI32 cb CFAM_EQUALITY_EGRAPH; let _ = certPushI32 cb c1
     let _ = certPushI64 cb 5; let _ = certPushI64 cb 9; let _ = certPushI64 cb 10; let _ = certPushI64 cb 18
@@ -699,16 +762,26 @@ let testAll18FamiliesAndBindings () : int =
     // Tamper opcode to invalid 99
     setFlags cb (c17a) (99)
     let bad17aOp = checkBound l c17a 171 171 pOut g17a = CERT_VERDICT_REJECTED
-    // Forbidden direct E-Graph -> Seq link without Linear hub!
-    setFlags cb (c17a) (BEV_LIN_TO_SEQ)
-    setI32 cb (i32o17a) (CFAM_EQUALITY_EGRAPH)
-    setI32 cb (i32o17a + 1) (CFAM_SEQ)
-    let bad17aDirect = checkBound l c17a 171 171 pOut g17a = CERT_VERDICT_REJECTED
     setFlags cb (c17a) (BEV_LIN_TO_EG_EQ)
-    setI32 cb (i32o17a) (CFAM_LINEAR_FARKAS)
-    setI32 cb (i32o17a + 1) (CFAM_EQUALITY_EGRAPH)
+    // Tamper premCert to foreign family (c4 = E-Graph instead of Linear) -> REJECTED!
+    setI32 cb (i32o17a + 2) (c4)
+    let bad17aPremFam = checkBound l c17a 171 171 pOut g17a = CERT_VERDICT_REJECTED
+    setI32 cb (i32o17a + 2) (c1)
     let _ = checkBound l c17a 171 171 pOut g17a
-    if not (ok17a && bad17aOp && bad17aDirect) then
+    // Dedicated well-formed BEV_LIN_TO_SEQ (i32Len=4, i64Len=2): Linear -> Seq ACCEPTED, direct E-Graph -> Seq (with valid E-Graph premCert c4) REJECTED!
+    let g17s = certComputeGoalHash CGOAL_OBLIGATION 1710 1710 1 0
+    let i32o17s = certTopI32 cb; let i64o17s = certTopI64 cb; let bo17s = certTopByte cb
+    let _ = certPushI32 cb CFAM_LINEAR_FARKAS; let _ = certPushI32 cb CFAM_SEQ; let _ = certPushI32 cb c1; let _ = certPushI32 cb 1
+    let _ = certPushI64 cb 0; let _ = certPushI64 cb 1
+    let c17s = emitRawBound l CFAM_STAR_HUB_BRIDGE BEV_LIN_TO_SEQ 1710 1710 g17s i32o17s 4 i64o17s 2 bo17s 0 (certMix64 1710 1) pOut
+    let ok17s = c17s >= 0 && checkBound l c17s 1710 1710 pOut g17s = CERT_VERDICT_ACCEPTED
+    setI32 cb (i32o17s) (CFAM_EQUALITY_EGRAPH)
+    setI32 cb (i32o17s + 2) (c4)
+    let bad17aDirect = checkBound l c17s 1710 1710 pOut g17s = CERT_VERDICT_REJECTED
+    setI32 cb (i32o17s) (CFAM_LINEAR_FARKAS)
+    setI32 cb (i32o17s + 2) (c1)
+    let _ = checkBound l c17s 1710 1710 pOut g17s
+    if not (ok17a && bad17aOp && bad17aPremFam && ok17s && bad17aDirect) then
         Console.ewriteln "TAMPER-FAIL F17a-BridgeOpcodeAndTopology"
         failures <- failures + 1
 
@@ -984,6 +1057,70 @@ let testAll18FamiliesAndBindings () : int =
 
     if not (c1Rejected && c2Rejected && c3Rejected) then
         Console.ewriteln "TAMPER-FAIL C1-C3-FabricatedProvedShadowRejection"
+        failures <- failures + 1
+
+    // 22. PART D: Live Demand-Grown Auxiliary Table Reallocation Stress Tests (past initial capacities!)
+    // D1: PkAuditScratch CP (>256 -> 600) & Res (>256 clauses / >1024 lits -> 600 / 2500)
+    cases <- cases + 1
+    let scGrow = pkAuditScratchCreate ()
+    if scGrow.StOp.Length > 0 then scGrow.StOp.[0] <- 77
+    if scGrow.ResArena.Length > 0 then scGrow.ResArena.[0] <- 99
+    let cpGrew = pkAuditScratchEnsureCp scGrow 1 600
+    let resGrew = pkAuditScratchEnsureRes scGrow 1 600 1 2500
+    let d1Ok = cpGrew && resGrew && scGrow.StOp.Length >= 600 && scGrow.DRows.Length >= 4800 && scGrow.StOp.[0] = 77 && scGrow.ClOff.Length >= 600 && scGrow.ResArena.Length >= 2500 && scGrow.ResArena.[0] = 99
+    if not d1Ok then
+        Console.ewriteln "TAMPER-FAIL D1-PkAuditScratchGrow"
+        failures <- failures + 1
+
+    // D2: DocEntrySoA (>128 -> 300) & DocTestSoA (>32 -> 80)
+    cases <- cases + 1
+    let docE = docEntrySoaCreate ()
+    if docE.R.TextOff.Length > 0 then docE.R.TextOff.[0] <- sourceOffset 42
+    let docEGrew = docEntryEnsureCap docE 1 300
+    let docT = docTestSoaCreate ()
+    if docT.R.CodeOff.Length > 0 then docT.R.CodeOff.[0] <- sourceOffset 84
+    let docTGrew = docTestEnsureCap docT 1 80
+    let d2Ok = docEGrew && docTGrew && docE.R.TextOff.Length >= 300 && docE.R.TextOff.[0].Pos = 42 && docT.R.CodeOff.Length >= 80 && docT.R.CodeOff.[0].Pos = 84
+    if not d2Ok then
+        Console.ewriteln "TAMPER-FAIL D2-SourceDocsGrow"
+        failures <- failures + 1
+
+    // D3: MeasureGraphStore (>32 dims -> 70, >64 meas -> 140, >128 terms -> 300)
+    cases <- cases + 1
+    let mgG = mgCreate ()
+    if mgG.Meta.Length >= MG_META_LEN && mgG.DimNameOff.Length > 0 && mgG.MeasNameOff.Length > 0 && mgG.TermDim.Length > 0 then
+        mgG.Meta.[MG_META_DIM_CNT] <- 1
+        mgG.DimNameOff.[0] <- 111
+        mgG.Meta.[MG_META_MEAS_CNT] <- 1
+        mgG.MeasNameOff.[0] <- 222
+        mgG.Meta.[MG_META_TERM_CNT] <- 1
+        mgG.TermDim.[0] <- 333
+    let mgOk1 = mgEnsureDimCap mgG 70
+    let mgOk2 = mgEnsureMeasCap mgG 140
+    let mgOk3 = mgEnsureTermCap mgG 300
+    let d3Ok = mgOk1 && mgOk2 && mgOk3 &&
+               mgG.DimNameOff.Length >= 70 && mgG.DimNameOff.[0] = 111 &&
+               mgG.MeasNameOff.Length >= 140 && mgG.MeasNameOff.[0] = 222 &&
+               mgG.TermDim.Length >= 300 && mgG.TermDim.[0] = 333
+    if not d3Ok then
+        Console.ewriteln "TAMPER-FAIL D3-MeasureScaleGraphGrow"
+        failures <- failures + 1
+
+    // D4: CondEdges (`ccCondRecordEdge` past `COND_EDGE_INIT = 8192` -> 9000 edges!)
+    cases <- cases + 1
+    let ccPoolG = ccPoolStoreCreate ()
+    let mutable eiG = 0
+    while eiG < 9000 do
+        ccCondRecordEdge ccPoolG (eiG + 1) (eiG + 2) (eiG + 10) 0
+        eiG <- eiG + 1
+    let cEdgeG = ccPoolG.Conditions.[0].Edges
+    let d4Ok = ccPoolG.Raw.Length >= CC_POOL_LEN &&
+               ccPoolG.Raw.[ccPoolSlot CcPoolRegion.CondEdgeOvf] = 0 &&
+               ccPoolG.Raw.[ccPoolSlot CcPoolRegion.CondEdgeCnt] = 9000 &&
+               cEdgeG.CallerFi.Length >= 9000 &&
+               cEdgeG.CallerFi.[0] = 1 && cEdgeG.CallerFi.[8191] = 8192 && cEdgeG.CallerFi.[8999] = 9000
+    if not d4Ok then
+        Console.ewriteln "TAMPER-FAIL D4-CondEdgesGrowPast8192"
         failures <- failures + 1
 
     Console.writeln (String.concat2 "G4-TAMPER-SUMMARY cases=" (String.concat2 (Format.int cases) (String.concat2 " failures=" (Format.int failures))))

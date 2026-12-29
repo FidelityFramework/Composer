@@ -470,8 +470,12 @@ proc.stdout.on('data', (chunk) => {
     buf = buf.slice(hdrEnd + 4 + len);
     try {
       const msg = JSON.parse(body);
-      if (msg.method === 'textDocument/publishDiagnostics' && msg.params?.uri === docUri) {
-        diagEvents.push(msg.params.diagnostics || []);
+      if (msg.method === 'textDocument/publishDiagnostics') {
+        if (msg.params?.uri === docUri) {
+          diagEvents.push(msg.params.diagnostics || []);
+        } else {
+          diagEvents.push({ extraUri: msg.params?.uri || '', diags: msg.params?.diagnostics || [] });
+        }
         checkWaiters();
       } else if (msg.id === 1 || msg.id === 99) {
         diagEvents.push({ respId: msg.id });
@@ -518,13 +522,23 @@ try {
   await waitFor(() => countDiags().length >= 3);
   const d3 = countDiags()[2];
 
+  // Force live LspOpenSoA reallocation past initial 32-doc capacity (36 distinct open documents)!
+  const countExtra = () => diagEvents.filter(e => e && typeof e.extraUri === 'string');
+  for (let k = 0; k < 36; k++) {
+    const u = pathToFileURL(docPath + '.extra_' + k + '.clef').href;
+    const src = 'module ExtraDoc' + k + '\nlet v (x: int) : int = x + ' + k + '\n[<EntryPoint>]\nlet main (_a: string array) : int = v 1\n';
+    send({ jsonrpc: '2.0', method: 'textDocument/didOpen', params: { textDocument: { uri: u, languageId: 'clef', version: 1, text: src } } });
+    await waitFor(() => countExtra().length >= k + 1);
+  }
+  const extraOk = countExtra().length === 36 && countExtra().every(e => e.diags.length === 0);
+
   send({ jsonrpc: '2.0', id: 99, method: 'shutdown', params: null });
   await waitFor(() => diagEvents.some(e => e.respId === 99), 5000).catch(() => {});
   send({ jsonrpc: '2.0', method: 'exit', params: null });
   proc.kill();
 
-  const ok = d1.length === 0 && d2.length >= 1 && d3.length === 0;
-  console.log('LSP_MULTI_EDIT_RESULT ok=' + ok + ' d1=' + d1.length + ' d2=' + d2.length + ' d3=' + d3.length);
+  const ok = d1.length === 0 && d2.length >= 1 && d3.length === 0 && extraOk;
+  console.log('LSP_MULTI_EDIT_RESULT ok=' + ok + ' d1=' + d1.length + ' d2=' + d2.length + ' d3=' + d3.length + ' extraDocs=' + countExtra().length);
   process.exit(ok ? 0 : 1);
 } catch (err) {
   proc.kill();
@@ -534,8 +548,8 @@ try {
 "@)
     if (Test-Path $lspBin) {
         $lspOut = & node $lspTestJs $lspBin $lspDocPath 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 0 -and $lspOut -match "LSP_MULTI_EDIT_RESULT ok=true d1=0 d2=[1-9]\d* d3=0") {
-            Pass "G35-7 Clef.LSP multi-edit stateful symStoreReset regression (v1=0 errs -> v2=err -> v3+new type=0 errs)"
+        if ($LASTEXITCODE -eq 0 -and $lspOut -match "LSP_MULTI_EDIT_RESULT ok=true d1=0 d2=[1-9]\d* d3=0 extraDocs=36") {
+            Pass "G35-7 Clef.LSP multi-edit stateful symStoreReset + LspOpenSoA >32-doc live realloc regression (v1=0 -> v2=err -> v3=0, 36/36 extra docs)"
         } else {
             Fail "G35-7 Clef.LSP multi-edit stateful symStoreReset" "rc=$LASTEXITCODE out=$($lspOut.Trim())"
         }
