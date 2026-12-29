@@ -332,7 +332,7 @@ type FrontendPipelineOptions : struct =
 
 let literal SHARD_RESULT_V2_MAGIC = 0x3244525346454C43 // "CLFSHRD2" (versioned + 256-bit digest + bound CertBufSoA)
 let literal SHARD_RESULT_V2_VER = 2
-let literal SHARD_RESULT_HDR_WORDS = 22
+let literal SHARD_RESULT_HDR_WORDS = 29
 let literal SHARD_BIND_STRIDE = 6
 
 /// Capture the shared input before any partition mutates a standing. Source
@@ -464,6 +464,14 @@ let writeShardResultFile
         words.[19] <- obBindCnt
         words.[20] <- ctBindCnt
         words.[21] <- certWireWords
+        if sym.Journal.State.Length >= PHG_JOURNAL_STATE_LEN then
+            words.[22] <- sym.Journal.State.[PHG_INC_FORALL_UNROLL]
+            words.[23] <- sym.Journal.State.[PHG_INC_AUTO_SEARCH]
+            words.[24] <- sym.Journal.State.[PHG_INC_CUTSAT]
+            words.[25] <- sym.Journal.State.[PHG_INC_WHILE_PATH]
+            words.[26] <- sym.Journal.State.[PHG_INC_EGRAPH_SIMP]
+            words.[27] <- sym.Journal.State.[PHG_INC_LINEAR_ACCUM]
+            words.[28] <- sym.Journal.State.[PHG_INC_CDCL]
         if inputLen > 0 && payloadWords >= SHARD_RESULT_HDR_WORDS + inputLen && words.Length >= SHARD_RESULT_HDR_WORDS + inputLen then
             Array.blit input.ProofWords 0 words SHARD_RESULT_HDR_WORDS inputLen
         let mutable pos = SHARD_RESULT_HDR_WORDS + inputLen
@@ -848,6 +856,16 @@ let mergeShardResultFile
                     phgHdr.[(phgHdrSlot PhgHdrSlot.T3CacheHits)] <- phgHdr.[(phgHdrSlot PhgHdrSlot.T3CacheHits)] + words.[9]
                     sym.Raw.[tcFlagIdx TcFlagSlot.AuditPassed] <- sym.Raw.[tcFlagIdx TcFlagSlot.AuditPassed] + words.[10]
                     sym.Raw.[tcFlagIdx TcFlagSlot.AuditFailed] <- sym.Raw.[tcFlagIdx TcFlagSlot.AuditFailed] + words.[11]
+                    if sym.Journal.State.Length >= PHG_JOURNAL_STATE_LEN then
+                        let mutable incK = 0
+                        while incK < 7 do
+                            invariant (0 <= incK && incK <= 7)
+                            decreases (7 - incK)
+                            let cntW = words.[22 + incK]
+                            if cntW > 0 then
+                                sym.Journal.State.[PHG_INC_FORALL_UNROLL + incK] <- sym.Journal.State.[PHG_INC_FORALL_UNROLL + incK] + cntW
+                                sym.Journal.State.[PHG_INC_TOTAL] <- sym.Journal.State.[PHG_INC_TOTAL] + cntW
+                            incK <- incK + 1
                     let condFnCnt = words.[15]
                     let ceLim = words.[16]
                     let diagLim = words.[17]
@@ -858,6 +876,9 @@ let mergeShardResultFile
                     let pCbBox : CertBufSoA array = Array.create 1 pLedger.Buf
                     let certBase = certBufImportSliceRebased pCbBox shardCb 0 shardCertCnt
                     pLedger.Buf <- pCbBox.[0]
+                    let claimedCap = if shardCertCnt > 0 then shardCertCnt else 1
+                    let claimedCert : int array = Array.zeroCreate claimedCap
+                    let mutable rebindOk = certBase >= 0
                     let pSpBase = if pLedger.SitePremTop.Length >= 1 && pLedger.SitePremTop.[0] >= 0 then pLedger.SitePremTop.[0] else 0
                     let mutable spi = 0
                     while spi < shardSpCnt && spi < shardSp.Length do
@@ -876,7 +897,17 @@ let mergeShardResultFile
                             if certBase >= 0 && (obSt = ObligationStatus.Static || obSt = ObligationStatus.Solver) then
                                 let bo = shardFindBind words obBindOff obBindCnt obIdx
                                 if bo >= 0 then
-                                    liveCertRecordObs pLedger obIdx (certBase + words.[bo + 1]) words.[bo + 2] words.[bo + 3] (pSpBase + words.[bo + 4]) words.[bo + 5]
+                                    let rawC = words.[bo + 1]
+                                    let mutable cUse = certBase + rawC
+                                    if rawC >= 0 && rawC < claimedCert.Length then
+                                        if claimedCert.[rawC] <> 0 then
+                                            pCbBox.[0] <- pLedger.Buf
+                                            let cloned = certBufCloneInPlace pCbBox cUse
+                                            pLedger.Buf <- pCbBox.[0]
+                                            if cloned >= 0 then cUse <- cloned else rebindOk <- false
+                                        else
+                                            claimedCert.[rawC] <- 1
+                                    liveCertRecordObs pLedger obIdx cUse words.[bo + 2] words.[bo + 3] (pSpBase + words.[bo + 4]) words.[bo + 5]
                         if obIdx >= 0 && obIdx < ccPool.Conditions.[0].Links.Length && lkV <> 0 then
                             ccPool.Conditions.[0].Links.[obIdx] <- lkV
                         pos <- pos + 4
@@ -892,11 +923,22 @@ let mergeShardResultFile
                         if certBase >= 0 && newObIdx >= 0 && (obStN = ObligationStatus.Static || obStN = ObligationStatus.Solver) then
                             let bo = shardFindBind words obBindOff obBindCnt (obCount + ni)
                             if bo >= 0 then
-                                let cNew = certBase + words.[bo + 1]
+                                let rawC = words.[bo + 1]
+                                let mutable cNew = certBase + rawC
+                                if rawC >= 0 && rawC < claimedCert.Length then
+                                    if claimedCert.[rawC] <> 0 then
+                                        pCbBox.[0] <- pLedger.Buf
+                                        let cloned = certBufCloneInPlace pCbBox cNew
+                                        pLedger.Buf <- pCbBox.[0]
+                                        if cloned >= 0 then cNew <- cloned else rebindOk <- false
+                                    else
+                                        claimedCert.[rawC] <- 1
                                 let goalNew = certComputeGoalHash CGOAL_OBLIGATION newObIdx words.[pos + 0] words.[pos + 1] 0
-                                if newObIdx <> obCount + ni then
+                                if newObIdx <> obCount + ni && cNew >= 0 && cNew < pLedger.Buf.CertFamily.Length then
+                                    certRebindSequentGoal pLedger.Buf cNew words.[bo + 3] goalNew
                                     let _ = certBindRow pLedger.Buf cNew newObIdx words.[pos + 0] 0 CGOAL_OBLIGATION words.[bo + 2] goalNew pLedger.Buf.CertPremiseOff.[cNew].Idx pLedger.Buf.CertPremiseLen.[cNew].Idx
-                                    ()
+                                    if certVerifyBoundOne pLedger.Buf pLedger.Buf.Scratch cNew newObIdx words.[pos + 0] words.[bo + 2] goalNew pLedger.SitePremPool (pSpBase + words.[bo + 4]) words.[bo + 5] <> CERT_VERDICT_ACCEPTED then
+                                        rebindOk <- false
                                 liveCertRecordObs pLedger newObIdx cNew words.[bo + 2] goalNew (pSpBase + words.[bo + 4]) words.[bo + 5]
                         pos <- pos + 9
                         ni <- ni + 1
@@ -908,14 +950,25 @@ let mergeShardResultFile
                         if certBase >= 0 && (cDisP = int ContractDischarge.Proved || cDisP = int ContractDischarge.Kernel || cDisP = int ContractDischarge.Product) then
                             let bo = shardFindBind words ctBindOff ctBindCnt projection
                             if bo >= 0 then
-                                let cNew = certBase + words.[bo + 1]
+                                let rawC = words.[bo + 1]
+                                let mutable cNew = certBase + rawC
+                                if rawC >= 0 && rawC < claimedCert.Length then
+                                    if claimedCert.[rawC] <> 0 then
+                                        pCbBox.[0] <- pLedger.Buf
+                                        let cloned = certBufCloneInPlace pCbBox cNew
+                                        pLedger.Buf <- pCbBox.[0]
+                                        if cloned >= 0 then cNew <- cloned else rebindOk <- false
+                                    else
+                                        claimedCert.[rawC] <- 1
                                 let clSite = phgContractSite phgCts row
                                 let cKindP = phgContractKind phgCts row
                                 let prIdP = phgCts.Rows.Pred.[row].Idx
                                 let goalNew = certComputeGoalHash CGOAL_CONTRACT row clSite cKindP prIdP
                                 if row <> projection && cNew >= 0 && cNew < pLedger.Buf.CertFamily.Length then
+                                    certRebindSequentGoal pLedger.Buf cNew words.[bo + 3] goalNew
                                     let _ = certBindRow pLedger.Buf cNew row clSite (phgContractOwner phgCts row) CGOAL_CONTRACT words.[bo + 2] goalNew pLedger.Buf.CertPremiseOff.[cNew].Idx pLedger.Buf.CertPremiseLen.[cNew].Idx
-                                    ()
+                                    if certVerifyBoundOne pLedger.Buf pLedger.Buf.Scratch cNew row clSite words.[bo + 2] goalNew pLedger.SitePremPool (pSpBase + words.[bo + 4]) words.[bo + 5] <> CERT_VERDICT_ACCEPTED then
+                                        rebindOk <- false
                                 liveCertRecordCt pLedger row cNew words.[bo + 2] goalNew (pSpBase + words.[bo + 4]) words.[bo + 5]
                         if phgContractKind phgCts row = int ContractKind.Check then
                             phgProjectCheck ast sym phgHdr phgObs phgCts row
@@ -971,7 +1024,7 @@ let mergeShardResultFile
                         if hFi >= 0 && hFi < fnHasCheck.Length then fnHasCheck.[hFi] <- 1
                         pos <- pos + 1
                         hi <- hi + 1
-                    validRows && oi = obUpdCnt && ni = obNewCnt && ci = ctLim && fi = condFnCnt && ei = ceLim && di = diagLim && hi = hcCnt && pos = obBindOff
+                    rebindOk && validRows && oi = obUpdCnt && ni = obNewCnt && ci = ctLim && fi = condFnCnt && ei = ceLim && di = diagLim && hi = hcCnt && pos = obBindOff
 
 type FrontendPipelineResult : struct =
     { Tok: TokenSoA
@@ -1956,7 +2009,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         phgObs <- phgObsSoaCreate obsCap
         phgCts <- phgCtsWithJournal ctsCap sym.Journal
         buildPhgFromAst userAstCnt src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-        let wantLiveCerts = opts.ShadowKernel || opts.AuditProofs || opts.ShardCnt > 1 || (not opts.NoCache) || opts.EmitDossier
+        let wantLiveCerts = opts.ShadowKernel || opts.AuditProofs || opts.ShardCnt > 1 || (not opts.NoCache) || opts.EmitDossier || opts.TraceSaturation
         if wantLiveCerts && ccPool.LiveCerts.Enabled.Length >= 1 then
             ccPool.LiveCerts.Enabled.[0] <- 1
             if form.Counts.Length = FC_COUNTS_LEN then

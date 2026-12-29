@@ -413,6 +413,22 @@ let runG5_1 () : bool =
             let k4 : int array = Array.zeroCreate FREEZE_DIGEST_WORDS
             phgSameObligationKey256 unitD2 1 p1 0 2 linA 999 k4
             if phgDigest256Eq k1 0 k4 0 then ok <- false
+            // 1f. `certBufCloneInPlace` + `certRebindSequentGoal` preserves `certVerifyBoundOne` across shard row rebasing!
+            let dstCb = dstCbBox.[0]
+            let dstSp = dstSpBox.[0]
+            let c18NewGoal = certComputeGoalHash CGOAL_CONTRACT 999 180 1 180
+            let cloned18 = certBufCloneInPlace dstCbBox c18
+            let dstCb2 = dstCbBox.[0]
+            if cloned18 < 0 || cloned18 >= dstCb2.CertPremiseHash.Length || cloned18 >= dstCb2.CertPremiseOff.Length || cloned18 >= dstCb2.CertPremiseLen.Length || c18 < 0 || c18 >= dstCb2.CertPremiseHash.Length || c18 >= spOffs.Length || c18 >= spLens.Length then
+                ok <- false
+            else
+                certRebindSequentGoal dstCb2 cloned18 g18 c18NewGoal
+                let _ = certBindRow dstCb2 cloned18 999 180 0 CGOAL_CONTRACT dstCb2.CertPremiseHash.[cloned18] c18NewGoal dstCb2.CertPremiseOff.[cloned18].Idx dstCb2.CertPremiseLen.[cloned18].Idx
+                if certVerifyBoundOne dstCb2 dstCb2.Scratch cloned18 999 180 dstCb2.CertPremiseHash.[cloned18] c18NewGoal dstSp spOffs.[c18] spLens.[c18] <> CERT_VERDICT_ACCEPTED then
+                    ok <- false
+                // Original `c18` MUST remain intact and accepted under its original `g18`!
+                if certVerifyBoundOne dstCb2 dstCb2.Scratch c18 22 180 dstCb2.CertPremiseHash.[c18] g18 dstSp spOffs.[c18] spLens.[c18] <> CERT_VERDICT_ACCEPTED then
+                    ok <- false
     ok
 
 let runG5_5 () : bool =
@@ -593,6 +609,8 @@ let main (_argv: string array) : int =
     $cCode1 = @"
 module G5CacheProg
 
+prove (1 + 1 = 2)
+
 let safeAdd (x: int) (y: int) : int =
     require (x >= 0 && x <= 1000 && y >= 0 && y <= 1000)
     ensure fun r -> r >= 0 && r <= 2000
@@ -607,6 +625,8 @@ let helper (n: int) : int =
     require (n >= 0 && n <= 100)
     ensure fun r -> r >= 0
     safeAdd n 1
+
+prove (2 + 2 = 4)
 
 [<EntryPoint>]
 let main (_argv: string array) : int =
@@ -635,10 +655,88 @@ let main (_argv: string array) : int =
         if ($rTam.Output -match "hits=(\d+)\s+misses=(\d+)") { $tamHits = [int]$Matches[1] }
         $tamperRejOk = ($rTam.ExitCode -eq 0) -and ($rTam.Output -match "check:\s+OK") -and ($tamHits -eq 0)
     }
-    if ($rCold.ExitCode -eq 0 -and $fnproofFiles.Count -ge 1 -and $rWarm.ExitCode -eq 0 -and $warmHits -ge 3 -and $tamperRejOk) {
-        Pass "G5-2 .fnproof disk cache hit replayed via certVerifyBoundOne (warmHits=$warmHits) AND 1-bit on-disk tamper rejected fail-closed (tamHits=0, clean fallback)"
+
+    # Multi-dependency `warmDepFnProofCaches` (`appendMode = true`): DepA (2 fns) + DepB (2 fns) -> App MUST get 4 hits!
+    $depCacheDir = Join-Path $tmpDir "g5_dep_cache"
+    $dADir = Join-Path $tmpDir "DepA"; New-Item -ItemType Directory -Path $dADir -Force | Out-Null
+    $dBDir = Join-Path $tmpDir "DepB"; New-Item -ItemType Directory -Path $dBDir -Force | Out-Null
+    $dAppDir = Join-Path $tmpDir "DepApp"; New-Item -ItemType Directory -Path $dAppDir -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $dADir "DepA.fidproj"), @"
+[package]
+name = "DepA"
+version = "0.7.0"
+[compilation]
+target = "library"
+[build]
+output_kind = "library"
+sources = ["DepA.clef"]
+"@)
+    [System.IO.File]::WriteAllText((Join-Path $dADir "DepA.clef"), @"
+module DepA
+let aFn1 (x: int) : int =
+    require (x >= 0 && x <= 100)
+    ensure fun r -> r >= 1
+    x + 1
+let aFn2 (x: int) : int =
+    require (x >= 1 && x <= 100)
+    ensure fun r -> r >= 0
+    100 / x
+"@)
+    [System.IO.File]::WriteAllText((Join-Path $dBDir "DepB.fidproj"), @"
+[package]
+name = "DepB"
+version = "0.7.0"
+[compilation]
+target = "library"
+[build]
+output_kind = "library"
+sources = ["DepB.clef"]
+"@)
+    [System.IO.File]::WriteAllText((Join-Path $dBDir "DepB.clef"), @"
+module DepB
+let bFn1 (x: int) : int =
+    require (x >= 0 && x <= 100)
+    ensure fun r -> r >= 2
+    x + 2
+let bFn2 (x: int) : int =
+    require (x >= 1 && x <= 100)
+    ensure fun r -> r >= 0
+    200 / x
+"@)
+    $pDepA = (Join-Path $dADir "DepA.fidproj").Replace('\', '/')
+    $pDepB = (Join-Path $dBDir "DepB.fidproj").Replace('\', '/')
+    [System.IO.File]::WriteAllText((Join-Path $dAppDir "DepApp.fidproj"), @"
+[package]
+name = "DepApp"
+version = "0.7.0"
+[compilation]
+target = "executable"
+[dependencies]
+DepA = { path = "$pDepA" }
+DepB = { path = "$pDepB" }
+[build]
+output_kind = "executable"
+sources = ["DepApp.clef"]
+"@)
+    [System.IO.File]::WriteAllText((Join-Path $dAppDir "DepApp.clef"), @"
+module DepApp
+open DepA
+open DepB
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    if aFn1 5 > 0 && aFn2 5 >= 0 && bFn1 5 > 0 && bFn2 5 >= 0 then 0 else 1
+"@)
+    $rDepA = Invoke-Clef -ArgList @("compile", (Join-Path $dADir "DepA.fidproj"), "--check-only", "--analysis", "--timings", "--cache-dir", $depCacheDir)
+    $rDepB = Invoke-Clef -ArgList @("compile", (Join-Path $dBDir "DepB.fidproj"), "--check-only", "--analysis", "--timings", "--cache-dir", $depCacheDir)
+    $rDepApp = Invoke-Clef -ArgList @("compile", (Join-Path $dAppDir "DepApp.fidproj"), "--check-only", "--analysis", "--timings", "--cache-dir", $depCacheDir)
+    $depAppHits = 0
+    if ($rDepApp.Output -match "hits=(\d+)\s+misses=(\d+)") { $depAppHits = [int]$Matches[1] }
+    $depWarmOk = ($rDepA.ExitCode -eq 0) -and ($rDepB.ExitCode -eq 0) -and ($rDepApp.ExitCode -eq 0) -and ($depAppHits -eq 4)
+
+    if ($rCold.ExitCode -eq 0 -and $fnproofFiles.Count -ge 1 -and $rWarm.ExitCode -eq 0 -and $warmHits -ge 3 -and $tamperRejOk -and $depWarmOk) {
+        Pass "G5-2 .fnproof disk cache hit replayed via certVerifyBoundOne (warmHits=$warmHits, interleaved bare prove, multi-dep appendMode hits=$depAppHits/4) AND 1-bit on-disk tamper rejected fail-closed (tamHits=0, clean fallback)"
     } else {
-        Fail "G5-2 .fnproof disk cache & tamper" "coldRc=$($rCold.ExitCode) fpCnt=$($fnproofFiles.Count) warmRc=$($rWarm.ExitCode) warmHits=$warmHits tamOk=$tamperRejOk"
+        Fail "G5-2 .fnproof disk cache & tamper" "coldRc=$($rCold.ExitCode) fpCnt=$($fnproofFiles.Count) warmRc=$($rWarm.ExitCode) warmHits=$warmHits tamOk=$tamperRejOk depWarmOk=$depWarmOk depHits=$depAppHits"
     }
 
     # -----------------------------------------------------------------------
@@ -761,11 +859,14 @@ let main (_argv: string array) : int =
         $jc = $rSatClean.Stdout | ConvertFrom-Json
         $kt = $jc.saturation.kernelTelemetry
         $hasTimings = ($null -ne $kt.timingsMs.formFreeze) -and ($null -ne $kt.timingsMs.preMonoScc) -and ($null -ne $kt.timingsMs.certVerify) -and ($null -ne $kt.timingsMs.formKernelDriver)
-        $has18Fams = (($kt.certsByFamily.PSObject.Properties | Measure-Object).Count -eq 18)
+        $famProps = @($kt.certsByFamily.PSObject.Properties)
+        $famSum = 0
+        foreach ($fp in $famProps) { $famSum += [int]$fp.Value }
+        $has18Fams = ($famProps.Count -eq 18) -and ($famSum -gt 0)
         $has14Obs = (($kt.obligationsByKind.PSObject.Properties | Measure-Object).Count -eq 14) -and (($kt.pendingByKind.PSObject.Properties | Measure-Object).Count -eq 14)
         $hasForm = ($kt.form.present -eq $true) -and ($kt.form.rows -gt 0) -and ($kt.form.units -ge 1) -and ($kt.form.sha256.Length -eq 64)
         $cleanJsonOk = ($rSatClean.ExitCode -eq 0) -and ($jc.saturation.incompleteStops.total -eq 0) -and $hasTimings -and $has18Fams -and $has14Obs -and $hasForm
-        if (-not $cleanJsonOk) { Write-Host "  [G5-4 debug] rc=$($rSatClean.ExitCode) incTot=$($jc.saturation.incompleteStops.total) tim=$hasTimings fams=$has18Fams obs=$has14Obs form=$hasForm" }
+        if (-not $cleanJsonOk) { Write-Host "  [G5-4 debug] rc=$($rSatClean.ExitCode) incTot=$($jc.saturation.incompleteStops.total) tim=$hasTimings fams=$has18Fams famSum=$famSum obs=$has14Obs form=$hasForm" }
     } catch { Write-Host "  [G5-4 debug] parseErr=$($_.Exception.Message)"; $cleanJsonOk = $false }
 
     $f1e9Src = Join-Path $tmpDir "g5_forall1e9.clef"
