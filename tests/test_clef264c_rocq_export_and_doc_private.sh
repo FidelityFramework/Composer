@@ -164,8 +164,8 @@ python3 - "$WORK/doc_pub.json" "$WORK/doc_all.json" << 'PYEOF'
 import json, sys
 pub = json.load(open(sys.argv[1]))
 all_d = json.load(open(sys.argv[2]))
-pub_names = {it["name"] for it in pub.get("items", [])}
-all_names = {it["name"] for it in all_d.get("items", [])}
+pub_names = {it["name"] for m in pub.get("modules", []) for it in m.get("items", [])}
+all_names = {it["name"] for m in all_d.get("modules", []) for it in m.get("items", [])}
 assert "pubFn" in pub_names and "privFn" not in pub_names, f"pub_names={pub_names}"
 assert "pubFn" in all_names and "privFn" in all_names, f"all_names={all_names}"
 print(f"DOC_PRIV_OK pub={sorted(pub_names)} all={sorted(all_names)}")
@@ -199,8 +199,10 @@ doc = json.load(open(sys.argv[2]))
 dos_pend = dos["summary"]["obligationsPending"]
 dos_unattr = dos["summary"]["pendingUnattributed"]
 dos_by_owner = sum(x["pendingTotal"] for x in dos["pendingByOwner"])
-doc_pend = sum(it.get("pendingObligations", 0) for it in doc.get("items", []))
-print(f"SAFRSSL_PKIX_RECONCILE dossier_pend={dos_pend} dossier_owners={dos_by_owner} unattr={dos_unattr} doc_include_private_pend={doc_pend} doc_items={len(doc.get('items', []))}")
+items = [it for m in doc.get("modules", []) for it in m.get("items", [])]
+doc_pend = sum(it.get("projection", {}).get("obligations", {}).get("pending", 0) for it in items)
+priv_pend = sum(it.get("projection", {}).get("obligations", {}).get("pending", 0) for it in items if it.get("visibility") != "public")
+print(f"SAFRSSL_PKIX_RECONCILE dossier_pend={dos_pend} dossier_owners={dos_by_owner} unattr={dos_unattr} doc_include_private_pend={doc_pend} doc_private_pend={priv_pend} doc_items={len(items)}")
 assert dos_unattr == 0 and dos_by_owner == dos_pend, "dossier pendingByOwner mismatch"
 assert doc_pend == dos_pend, f"clef doc --include-private pending {doc_pend} != dossier {dos_pend}"
 PYEOF
