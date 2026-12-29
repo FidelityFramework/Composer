@@ -412,9 +412,12 @@ let main (argv: string array) : int =
     let idx = argv.Length
     safeDiv 10 2 + openArr arr idx
 "@)
-    $outDos = & $ClefExe compile $dosSrc --check-only --analysis --no-cache --verify-freeze --verify-form --shadow-kernel --emit-dossier $dosJson 2>&1 | Out-String
+    # Stage 3 strict --check-only/--emit-ir parity: unsettled openArr on fixed-size array MUST fail default --check-only (CCS8483) and pass --report-open for exploratory dossier inspection!
+    $outDosStrict = & $ClefExe compile $dosSrc --check-only --analysis --no-cache 2>&1 | Out-String
+    $rcDosStrict = $LASTEXITCODE
+    $outDos = & $ClefExe compile $dosSrc --check-only --report-open --analysis --no-cache --verify-freeze --verify-form --shadow-kernel --emit-dossier $dosJson 2>&1 | Out-String
     $rcDos = $LASTEXITCODE
-    if ($rcDos -eq 0 -and (Test-Path $dosJson)) {
+    if ($rcDosStrict -ne 0 -and $outDosStrict -match "CCS8483" -and $rcDos -eq 0 -and (Test-Path $dosJson)) {
         $jObj = [System.IO.File]::ReadAllText($dosJson) | ConvertFrom-Json
         $all14 = @("DivNonZero","ArrBounds","RangeBounds","MatchExhaustive","RegionLifetime","BitwiseBounds","RealRange","ContractCheck","AxisShape","BitsDomain","ArenaCapacity","EnumConstant","AbiArgument","LiteralConstant")
         $hasAll14Pend = $true

@@ -822,6 +822,8 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable useSmt = false
     let mutable noCache = false
     let mutable lockedMode = false
+    let mutable strictCi = false
+    let mutable reportOpen = false
     let mutable emergencySkipProofs = false
     let mutable auditProofs = false
     let mutable auditAstMutations = false
@@ -912,6 +914,12 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             i <- i + 1
         elif a = "--locked" || a = "--frozen" then
             lockedMode <- true
+            i <- i + 1
+        elif a = "--strict-ci" then
+            strictCi <- true
+            i <- i + 1
+        elif a = "--report-open" then
+            reportOpen <- true
             i <- i + 1
         elif a = "--analysis" then
             showAnalysis <- true
@@ -1146,7 +1154,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             ()
         if fcnt.[0] > 0 then inPath <- found.[0]
     let emergEnvOk = if emergencySkipProofs && winGetEnv "CLEF_HUMAN_AUTHORIZED_BOOTSTRAP" = "1" then 1 else 0
-    let emergGate = emergencyBootstrapGate (if emergencySkipProofs then 1 else 0) emergEnvOk (if checkOnly then 1 else 0) (if useSmt then 1 else 0) (if lockedMode then 1 else 0)
+    let emergGate = emergencyBootstrapGate (if emergencySkipProofs then 1 else 0) emergEnvOk (if checkOnly then 1 else 0) (if useSmt then 1 else 0) (if lockedMode then 1 else 0) (if strictCi then 1 else 0)
     // Reconcile `.fidproj` `[compilation]` settings (`target`, `warnings_as_errors`, `defines`, `known_defines`) with CLI options (Sets 0006 & 0221)
     let projDefs : string array = Array.create 64 ""
     let projKnown : string array = Array.create 64 ""
@@ -1271,7 +1279,13 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
         Console.ewriteln "clef compile: REFUSED --unsafe-emergency-bootstrap-skip-proofs requires explicit human authorization via CLEF_HUMAN_AUTHORIZED_BOOTSTRAP=1 (preliminary Stage-1 ProofKernel recovery only)"
         2
     elif emergGate = -2 then
-        Console.ewriteln "clef compile: REFUSED --unsafe-emergency-bootstrap-skip-proofs cannot be combined with --check-only, --smt, or --locked (forbidden combination)"
+        Console.ewriteln "clef compile: REFUSED --unsafe-emergency-bootstrap-skip-proofs cannot be combined with --check-only, --smt, --locked, or --strict-ci (forbidden combination)"
+        2
+    elif reportOpen && not checkOnly then
+        Console.ewriteln "clef compile: REFUSED --report-open requires --check-only (exploratory inspection only; cannot emit code with open contracts)"
+        2
+    elif reportOpen && strictCi then
+        Console.ewriteln "clef compile: REFUSED --report-open cannot be combined with --strict-ci"
         2
     elif lockedMode && wsVerifyLock inPath (Array.zeroCreate 64) <> 0 then
         1
@@ -1344,7 +1358,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     wArgs.[wi + 1] <- exportModName
                 shardHandles.[ws - 1] <- if selfExe.Length > 0 then spawnExecAsync selfExe wArgs else -1
                 ws <- ws + 1
-        let bypassTier1 = (jsonDiag && showAnalysis) || noCache || useSmt || auditProofs || auditAstMutations || verifyFreeze || verifyForm || dumpForm || shadowKernel || foldMask <> 255 || dossierPath.Length > 0 || shardCnt > 1 || linkMode <> 0 || exportBarePath.Length > 0 || effWarnAsErr || cliHasDefines || showRpcWait
+        let bypassTier1 = (jsonDiag && showAnalysis) || noCache || useSmt || auditProofs || auditAstMutations || verifyFreeze || verifyForm || dumpForm || shadowKernel || strictCi || reportOpen || foldMask <> 255 || dossierPath.Length > 0 || shardCnt > 1 || linkMode <> 0 || exportBarePath.Length > 0 || effWarnAsErr || cliHasDefines || showRpcWait
         if wantParallel && bypassTier1 then
             spawnWorkersNow ()
             spawnedEarly <- true
@@ -1512,7 +1526,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                               | CompileTarget.Fpga -> 3
                               | _ -> 0
                           EmergencySkipProofs = emergencySkipProofs
-                          UseProofCache = (not noCache && not auditProofs && not auditAstMutations && not verifyFreeze && not verifyForm && not dumpForm && not shadowKernel && effShardCnt <= 1)
+                          UseProofCache = (not noCache && not auditProofs && not auditAstMutations && not verifyFreeze && not verifyForm && not dumpForm && not reportOpen && effShardCnt <= 1)
                           RunSmtGate = (not emergencySkipProofs && useSmt)
                           AuditProofs = auditProofs
                           AuditAstMutations = auditAstMutations
@@ -1521,6 +1535,8 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                           ShadowKernel = shadowKernel
                           DumpForm = dumpForm
                           EmitDossier = dossierPath.Length > 0
+                          StrictCi = strictCi
+                          ReportOpen = reportOpen
                           FoldMask = foldMask
                           ShowTimings = showTimings
                           TraceSaturation = jsonDiag && showAnalysis
@@ -1572,8 +1588,10 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 let eLex = timings.ELex
                 let eParse = timings.EParse
                 let eCheck = timings.ECheck
-                if not checkOnly && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
-                    ccRejectExtentConflicts tok ast sym st phgHdr phgObs
+                let exploratoryOpen = checkOnly && reportOpen && not strictCi
+                let isSourceLibCheckOnly = checkOnly && entryMode = EntryMode.Library && linkMode = 0
+                if not exploratoryOpen && not emergencySkipProofs && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
+                    ccRejectExtentConflicts tok ast sym st phgHdr phgObs isSourceLibCheckOnly
                     ccRejectFailedBounds tok ast sym st ccPool
                 if target = CompileTarget.Mcu && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
                     let badMcuN = checkMcuNoHeap phgHdr
@@ -1585,21 +1603,37 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                 if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                     let diags = diagTableSoaCreate 256
                     let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
+                    let ctUnknown = if stats.Length >= 35 then stats.[7] - stats.[33] - stats.[34] else stats.[7]
+                    let reportOpenOnly =
+                        checkOnly && reportOpen && not strictCi &&
+                        eLex = 0 && eParse = 0 &&
+                        st.[stSlotIdx StateSlot.ErrCnt] = st.[stSlotIdx StateSlot.ContractErr] &&
+                        st.[stSlotIdx StateSlot.ContractErr] > 0 &&
+                        phgHdr.[phgHdrSlot PhgHdrSlot.ObViolated] = 0 &&
+                        stats.[6] = 0 && (stats.Length < 35 || (stats.[33] = 0 && stats.[34] = 0)) &&
+                        ctUnknown = st.[stSlotIdx StateSlot.ContractErr]
                     if jsonDiag then
                         let jBuf : int array = Array.zeroCreate 65536
-                        let jLen = diagRenderJson false src sym st filePaths fileSpans fileCnt diags dCnt st.[(stSlotIdx StateSlot.ErrCnt)] stats jBuf
+                        let jLen = diagRenderJson reportOpenOnly src sym st filePaths fileSpans fileCnt diags dCnt (if reportOpenOnly then 0 else st.[(stSlotIdx StateSlot.ErrCnt)]) stats jBuf
                         writeSaturationJson jBuf jLen sym.Journal phgHdr phgObs fe.Form fe.HasForm ccPool.LiveCerts timings
                     else
                         diagRenderCli src sym st filePaths fileSpans fileCnt diags dCnt stats showAnalysis useColor
-                        Console.ewriteln
-                            (String.concat2 "clef compile: failed ("
-                                (String.concat2 (Format.int eLex)
-                                    (String.concat2 " lex, "
-                                        (String.concat2 (Format.int eParse)
-                                            (String.concat2 " parse, "
-                                                (String.concat2 (Format.int eCheck) " check/proof error(s))"))))))
+                        if reportOpenOnly then
+                            Console.writeln
+                                (String.concat2 "report-open: openContracts="
+                                    (String.concat2 (Format.int ctUnknown)
+                                        (String.concat2 " pendingObligations="
+                                            (String.concat2 (Format.int phgHdr.[phgHdrSlot PhgHdrSlot.ObPending]) " (exploratory --check-only; no cache written, no code emitted)"))))
+                        else
+                            Console.ewriteln
+                                (String.concat2 "clef compile: failed ("
+                                    (String.concat2 (Format.int eLex)
+                                        (String.concat2 " lex, "
+                                            (String.concat2 (Format.int eParse)
+                                                (String.concat2 " parse, "
+                                                    (String.concat2 (Format.int eCheck) " check/proof error(s))"))))))
                     ccPoolStoreRelease ccPool
-                    1
+                    if reportOpenOnly then 0 else 1
                 else
                 if showRpcWait then dumpRpcWait src tok sym filePaths fileSpans fileCnt jsonDiag
                 let mutable dumpWriteErr = false
@@ -1629,9 +1663,9 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         else 0
                     let warnCnt = if dCnt > 0 then diagCountWarnings diags dCnt else 0
                     let warnFail = effWarnAsErr && warnCnt > 0
-                    if not warnFail && not noCache && not emergencySkipProofs && linkMode = 0 && exportBarePath.Length = 0 && dCnt = 0 then
+                    if not warnFail && not noCache && not emergencySkipProofs && not reportOpen && linkMode = 0 && exportBarePath.Length = 0 && dCnt = 0 then
                         saveCompileCache input cacheDir cacheBase compilerHash sourceHash tKey useSmtFlag phgHdr phgNodes phgEdges phgObs phgCts strBuf fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool stats "" false
-                    elif not warnFail && not emergencySkipProofs && dossierPath.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] = 0 && stats.[6] = 0 && stats.[7] = 0 then
+                    elif not warnFail && not emergencySkipProofs && not reportOpen && dossierPath.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.ObViolated)] = 0 && phgHdr.[(phgHdrSlot PhgHdrSlot.SatCnt)] = 0 && stats.[6] = 0 && stats.[7] = 0 then
                         // Freshly-verified `--emit-dossier` (e.g. `clef pack`) emits a zero-axiom `.fnproof` certificate for downstream consumers!
                         let freshCompH = computeCompilerSelfHash ()
                         ensureDirRecursive cacheDir
@@ -1667,6 +1701,10 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                             Console.ewriteln (String.concat2 "clef compile: failed under --warnaserror (" (String.concat2 (Format.int warnCnt) " warning(s))"))
                         else
                             Console.writeln "check: OK"
+                            if reportOpen then
+                                Console.writeln
+                                    (String.concat2 "report-open: openContracts=0 pendingObligations="
+                                        (String.concat2 (Format.int phgHdr.[phgHdrSlot PhgHdrSlot.ObPending]) " (all contracts proved)"))
                             if showAnalysis then
                                 let abuf : int array = Array.zeroCreate 512
                                 let apos : int array = Array.zeroCreate 1
@@ -2562,6 +2600,8 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                           ShadowKernel = false
                           DumpForm = false
                           EmitDossier = false
+                          StrictCi = false
+                          ReportOpen = false
                           FoldMask = 255
                           ShowTimings = false
                           TraceSaturation = false
@@ -2727,7 +2767,7 @@ let cmdTest (argv: string array) (startIdx: int) : int =
                 if failed = 0 then 0 else 1
 
 let printHelp () : unit =
-    Console.writeln "clef 0.7.0 - Pure-Clef Native Toolchain (zero .NET)"
+    Console.writeln "clef 0.7.0.1 - Pure-Clef Native Toolchain (zero .NET)"
     Console.writeln "Usage:"
     Console.writeln "  clef --version | --help"
     Console.writeln "  clef new [--lib|--bin] <name>"
@@ -2776,7 +2816,7 @@ let dispatchCli (argv: string array) : int =
         if sub = "__cgu-worker" then
             cmdCguWorker argv 1
         elif sub = "--version" || sub = "-V" then
-            Console.writeln "clef 0.7.0 (pure-Clef native toolchain, zero-.NET)"
+            Console.writeln "clef 0.7.0.1 (pure-Clef native toolchain, zero-.NET)"
             0
         elif sub = "--help" || sub = "-h" then
             printHelp ()

@@ -131,22 +131,32 @@ let smtEmitInteger (buf: int array) (pos: int array) (v: int) : unit =
         bufEmitInt buf pos (0 - v)
         bufEmitStr buf pos ")"
 
+/// Stage 3 escape-hatch fence: an external SMT oracle answer (e.g. raw `"unsat"` string from cvc5)
+/// is strictly untrusted and may NEVER admit an obligation or contract without a kernel-verified certificate!
+let cvc5OracleMayAdmit (oracleAnswer: string) (hasVerifiedKernelCert: bool) : bool =
+    ensure fun r -> r = false || hasVerifiedKernelCert
+    let _ = oracleAnswer
+    hasVerifiedKernelCert
+
 /// Cross-check the exact ABI interval rows. Array length operands and divisor
 /// placeholders do not describe ranges. Missing endpoints contribute no assertion.
 /// A model of an overapproximation need not be reachable. No external answer
-/// can change a kernel standing or authorize emission.
+/// can change a kernel standing or authorize emission (strictly untrusted oracle!).
 /// @spec-rule: rule.standing.exactly-one@0009, rule.enforcement.static.unknown.rejected@0013, rule.width-inference.boundary-coverage@0170
 let runCvc5SmtGate (phgHdr: int array) (phgObs: PhgObsSoA) (st: int array) : unit =
     let obCnt = min (max 0 phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt]) phgObs.Site.Length
+    let statBefore = if phgHdr.Length >= 32 then phgHdr.[phgHdrSlot PhgHdrSlot.ObStatic] else 0
+    let solvBefore = if phgHdr.Length >= 32 then phgHdr.[phgHdrSlot PhgHdrSlot.ObSolver] else 0
+    let pendBefore = if phgHdr.Length >= 32 then phgHdr.[phgHdrSlot PhgHdrSlot.ObPending] else 0
     let mutable rows = 0
     let mutable i = 0
     while i < obCnt do
         if phgObs.Kind.[i] = ObligationKind.AbiArgument then rows <- rows + 1
         i <- i + 1
     if rows = 0 then
-        Console.ewriteln "clef --smt: no ABI interval queries. Other obligations require their original proof context."
+        Console.ewriteln "clef --smt: strictly untrusted cross-check (no ABI interval queries; kernel results unchanged)."
     elif rows < 0 || rows > 1000000 then
-        Console.ewriteln "clef --smt: interval batch exceeds the query buffer. Kernel results unchanged."
+        Console.ewriteln "clef --smt: strictly untrusted cross-check (interval batch exceeds buffer; kernel results unchanged)."
     else
         let smtBuf : int array = Array.zeroCreate (rows * 256 + 128)
         let pos : int array = Array.zeroCreate 1
@@ -216,7 +226,12 @@ let runCvc5SmtGate (phgHdr: int array) (phgObs: PhgObsSoA) (st: int array) : uni
                 Console.ewriteln "clef --smt: cvc5 disagrees with a proved ABI range. Compilation refused."
                 st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
             else
-                Console.ewriteln (String.concat2 "clef --smt: cvc5 checked " (String.concat2 (Format.int checked) (String.concat2 " of " (String.concat2 (Format.int rows) " ABI intervals. Kernel results unchanged."))))
+                if cvc5OracleMayAdmit "unsat" false then
+                    st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+                Console.ewriteln (String.concat2 "clef --smt: cvc5 strictly untrusted cross-check inspected " (String.concat2 (Format.int checked) (String.concat2 " of " (String.concat2 (Format.int rows) " ABI intervals. Kernel results unchanged."))))
+        if phgHdr.Length >= 32 && (phgHdr.[phgHdrSlot PhgHdrSlot.ObStatic] <> statBefore || phgHdr.[phgHdrSlot PhgHdrSlot.ObSolver] <> solvBefore || phgHdr.[phgHdrSlot PhgHdrSlot.ObPending] <> pendBefore) then
+            Console.ewriteln "clef --smt: internal fence violation (oracle attempted to alter standing); compilation refused."
+            st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
         deleteFilePath smtPath
         deleteFilePath outPath
 
@@ -251,18 +266,18 @@ let writeCompileDossier (dossierPath: string) (inPath: string) (src: int array) 
         ()
 
 /// Fail-closed authorization gate for `--unsafe-emergency-bootstrap-skip-proofs`:
-/// Returns `0` (inactive), `1` (human-authorized & safe), `-1` (missing/invalid human env), or `-2` (forbidden flag combo).
-let emergencyBootstrapGate (flagSet: int) (envOk: int) (checkOnly: int) (useSmt: int) (lockedMode: int) : int =
-    ensure fun r -> r >= -2 && r <= 1 && (flagSet = 0 || envOk <> 0 || r = -1) && (flagSet = 0 || checkOnly = 0 || r < 0) && (flagSet = 0 || useSmt = 0 || r < 0) && (flagSet = 0 || lockedMode = 0 || r < 0)
+/// Returns `0` (inactive), `1` (human-authorized & safe), `-1` (missing/invalid human env), or `-2` (forbidden flag combo, including `--strict-ci`).
+let emergencyBootstrapGate (flagSet: int) (envOk: int) (checkOnly: int) (useSmt: int) (lockedMode: int) (strictCi: int) : int =
+    ensure fun r -> r >= -2 && r <= 1 && (flagSet = 0 || envOk <> 0 || r = -1) && (flagSet = 0 || checkOnly = 0 || r < 0) && (flagSet = 0 || useSmt = 0 || r < 0) && (flagSet = 0 || lockedMode = 0 || r < 0) && (flagSet = 0 || strictCi = 0 || r < 0)
     if flagSet = 0 then 0
     elif envOk = 0 then -1
-    elif checkOnly <> 0 || useSmt <> 0 || lockedMode <> 0 then -2
+    elif checkOnly <> 0 || useSmt <> 0 || lockedMode <> 0 || strictCi <> 0 then -2
     else 1
 
 prove emergency_bootstrap_gate_fail_closed =
-    ensure (for f in 0 .. 1 -> (for e in 0 .. 1 -> (for c in 0 .. 1 -> (for s in 0 .. 1 -> (for l in 0 .. 1 ->
-        (emergencyBootstrapGate f e c s l <> 1 || (f = 1 && e = 1 && c = 0 && s = 0 && l = 0)) &&
-        (f = 0 || e = 1 || emergencyBootstrapGate f e c s l = -1))))))
+    ensure (for f in 0 .. 1 -> (for e in 0 .. 1 -> (for c in 0 .. 1 -> (for s in 0 .. 1 -> (for l in 0 .. 1 -> (for ci in 0 .. 1 ->
+        (emergencyBootstrapGate f e c s l ci <> 1 || (f = 1 && e = 1 && c = 0 && s = 0 && l = 0 && ci = 0)) &&
+        (f = 0 || e = 1 || emergencyBootstrapGate f e c s l ci = -1)))))))
 
 // =========================================================================
 // Unified Compiler Frontend + Baker + ProofKernel Pipeline Orchestrator
@@ -311,6 +326,8 @@ type FrontendPipelineOptions : struct =
       ShadowKernel: bool
       DumpForm: bool
       EmitDossier: bool
+      StrictCi: bool
+      ReportOpen: bool
       FoldMask: int
       ShowTimings: bool
       TraceSaturation: bool
@@ -1911,7 +1928,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
             Console.ewriteln (bufToString pb pp.[0])
             astMutSnapshotCapture ast sym st
         else astMutSnapshotEmpty ()
-    if opts.Entry <> EntryMode.Unspecified && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
+    if st.[stSlotIdx StateSlot.ErrCnt] = 0 then
         tcCheckEntryMode opts.Entry opts.CorePreludeLimit tok ast ex sym st
     if opts.ExportBarePath.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
         let expRc = applyCExportBareManifest opts.ExportBarePath opts.ExportModName src ast ex sym st
@@ -1934,7 +1951,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     let wantForm = opts.VerifyForm || opts.DumpForm || verifyFreezeNow || opts.ShadowKernel || opts.TraceSaturation
     if wantForm && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
         let tFf0 = nowMs ()
-        let ranEntry = opts.Entry <> EntryMode.Unspecified
+        let ranEntry = true
         // F3: Place `Clef.Core` unconditionally as Unit 0 AND support a frozen multi-unit dependency-package
         // prefix `0 .. depUnitCnt - 1` regardless of `.fidproj` dependency declaration order.
         // When a `.fidproj` has dependency packages without `Clef.Core` (e.g. `Composer.fidproj`), Unit 0
@@ -2009,7 +2026,8 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         phgObs <- phgObsSoaCreate obsCap
         phgCts <- phgCtsWithJournal ctsCap sym.Journal
         buildPhgFromAst userAstCnt src tok ast ex sym strBuf st phgHdr phgNodes phgEdges phgObs phgCts
-        let wantLiveCerts = opts.ShadowKernel || opts.AuditProofs || opts.ShardCnt > 1 || (not opts.NoCache) || opts.EmitDossier || opts.TraceSaturation
+        // Stage 3: Default Eager mode ALWAYS enforces authoritative live bound-certificate verification!
+        let wantLiveCerts = not opts.EmergencySkipProofs && opts.ContractMode <> 1
         if wantLiveCerts && ccPool.LiveCerts.Enabled.Length >= 1 then
             ccPool.LiveCerts.Enabled.[0] <- 1
             if form.Counts.Length = FC_COUNTS_LEN then
@@ -2039,9 +2057,9 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
             tCacheLoad <- tPhg
             ccSettleStructuralWithoutProofs src tok ast ex sym st phgHdr phgObs ccPool fEnv relEnv fMeta
         else
-            // Bypass uncertified `.fnproof` disk cache under `--shadow-kernel` (until Gate 5 wire cert caching)
-            // so `--shadow-kernel` always executes and verifies live solver certificates rather than uncertified replay.
-            if opts.UseProofCache && not opts.NoCache && not opts.ShadowKernel then
+            // Stage 3: `.fnproof` disk hits cryptographically verify AND import bound certificates into `ccPool.LiveCerts`,
+            // so warm `.fnproof` caching works seamlessly with authoritative default bound-cert verification & `--shadow-kernel`!
+            if opts.UseProofCache && not opts.NoCache then
                 let loadedOwn = loadFnProofCache (String.concat2 opts.CacheBase ".fnproof") opts.CompilerHash opts.UseSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
                 if not loadedOwn then
                     let _ = warmDepFnProofCaches opts.InPath opts.CacheDirOverride opts.CompilerHash opts.UseSmtFlag fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr ccPool
@@ -2090,6 +2108,8 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                         si <- si + 1
                     ccFinalizeShardedContracts src tok ast ex sym st phgHdr phgObs ccPool fEnv fMeta fnHasCheckSh
             else
+                if opts.NoCache && not opts.EmitDossier && fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt] = 0 then
+                    fnCacheHdr.[fnCacheHdrSlot FnCacheHdrSlot.FnCnt] <- -1
                 checkContractsIncremental src tok ast ex sym st phgHdr phgObs phgCts ccPool fEnv relEnv fMeta modFEnv modRelEnv modFMeta fnCacheKeys fnCacheMeta fnCacheObs fnCacheCts fnCacheHdr
         if opts.TraceSaturation && not opts.EmergencySkipProofs && opts.ContractMode <> 1 then
             sym.Journal.State.[3] <- phgHdr.[phgHdrSlot PhgHdrSlot.Fp]
@@ -2103,7 +2123,10 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         fEnvStoreRelease fEnv
         if opts.AuditAstMutations then
             mutSnap <- astMutSnapshotDiff "verification" mutSnap ast sym st
-        if opts.ShadowKernel && (opts.ShardCnt <= 1 || opts.ShardIdx = 0) && not opts.EmergencySkipProofs && opts.ContractMode <> 1 && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
+        // Stage 3: Authoritative Eager Bound-Certificate Verification Gate!
+        // Always enforces `pkShadowVerifyProject` (`certVerifyBoundOne`) by default in Eager mode;
+        // refuses compilation fail-closed on any uncertified or tampered discharge even without `--shadow-kernel`.
+        if (opts.ShardCnt <= 1 || opts.ShardIdx = 0) && not opts.EmergencySkipProofs && opts.ContractMode <> 1 && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
             let tCv0 = nowMs ()
             let shStats : int array = Array.zeroCreate 16
             let shOk =
@@ -2112,221 +2135,341 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                 else false
             let tCv1 = nowMs ()
             tCertVerifyMs <- if tCv1 >= tCv0 then tCv1 - tCv0 else 0
-            let sb : int array = Array.zeroCreate 1024
-            let sp : int array = Array.zeroCreate 1
-            bufEmitStr sb sp (if shOk then "shadow-kernel: OK needs=" else "shadow-kernel: FAIL needs=")
-            bufEmitInt sb sp shStats.[0]
-            bufEmitStr sb sp " certs="
-            bufEmitInt sb sp shStats.[1]
-            bufEmitStr sb sp " checked="
-            bufEmitInt sb sp shStats.[2]
-            bufEmitStr sb sp " families="
-            bufEmitInt sb sp shStats.[3]
-            bufEmitStr sb sp "/18 emitted="
-            bufEmitInt sb sp shStats.[6]
-            bufEmitStr sb sp " diffs="
-            bufEmitInt sb sp shStats.[4]
-            bufEmitStr sb sp " stops="
-            bufEmitInt sb sp shStats.[5]
-            bufEmitStr sb sp " bound="
-            bufEmitInt sb sp shStats.[7]
-            Console.ewriteln (sliceStr sb 0 sp.[0])
-            // Print live per-family counts & honest uncovered breakdown whenever diffs > 0
-            let sb2 : int array = Array.zeroCreate 1024
-            let sp2 : int array = Array.zeroCreate 1
-            bufEmitStr sb2 sp2 "shadow-kernel: live-families=["
-            let mutable fi = 1
-            let mutable firstF = true
-            while fi <= CFAM_MAX && fi < ccPool.LiveCerts.FamCounts.Length do
-                let fc = ccPool.LiveCerts.FamCounts.[fi]
-                if fc > 0 then
-                    if not firstF then bufEmitStr sb2 sp2 ","
-                    bufEmitInt sb2 sp2 fi
-                    bufEmitStr sb2 sp2 ":"
-                    bufEmitInt sb2 sp2 fc
-                    firstF <- false
-                fi <- fi + 1
-            bufEmitStr sb2 sp2 "] settledObs="
-            bufEmitInt sb2 sp2 shStats.[13]
-            bufEmitStr sb2 sp2 " settledCts="
-            bufEmitInt sb2 sp2 shStats.[14]
-            bufEmitStr sb2 sp2 " uncoveredObs="
-            bufEmitInt sb2 sp2 shStats.[8]
-            bufEmitStr sb2 sp2 " uncoveredCts="
-            bufEmitInt sb2 sp2 shStats.[9]
-            bufEmitStr sb2 sp2 " uncoveredDecls="
-            bufEmitInt sb2 sp2 shStats.[10]
-            bufEmitStr sb2 sp2 " rejectedCerts="
-            bufEmitInt sb2 sp2 shStats.[11]
-            bufEmitStr sb2 sp2 " emittedDiffs="
-            bufEmitInt sb2 sp2 shStats.[12]
-            Console.ewriteln (sliceStr sb2 0 sp2.[0])
-            if shStats.[8] > 0 || shStats.[9] > 0 then
-                let obHist : int array = Array.zeroCreate 24
-                let ctHist : int array = Array.zeroCreate 24
-                let obCntD = if phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt] < phgObs.Status.Length then phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt] else phgObs.Status.Length
-                let mutable diOb = 0
-                while diOb < obCntD do
-                    let stD = phgObs.Status.[diOb]
-                    if stD = ObligationStatus.Static || stD = ObligationStatus.Solver then
-                        let cI = if diOb < ccPool.LiveCerts.ObsCertIdx.Length then ccPool.LiveCerts.ObsCertIdx.[diOb].Idx else -1
-                        if cI < 0 then
-                            let kD = int phgObs.Kind.[diOb]
-                            if kD >= 0 && kD < obHist.Length then obHist.[kD] <- obHist.[kD] + 1
-                    diOb <- diOb + 1
-                let ctCntD = if phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt] < phgCts.Rows.Owner.Length then phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt] else phgCts.Rows.Owner.Length
-                let mutable diCt = 0
-                while diCt < ctCntD do
-                    let dsD = phgContractDischarge phgCts diCt
-                    if dsD = int ContractDischarge.Proved || dsD = int ContractDischarge.Kernel || dsD = int ContractDischarge.Product then
-                        let cI = if diCt < ccPool.LiveCerts.CtCertIdx.Length then ccPool.LiveCerts.CtCertIdx.[diCt].Idx else -1
-                        if cI < 0 then
-                            let kD = phgContractKind phgCts diCt
-                            if kD >= 0 && kD < ctHist.Length then ctHist.[kD] <- ctHist.[kD] + 1
-                    diCt <- diCt + 1
-                let sb3 : int array = Array.zeroCreate 1024
-                let sp3 : int array = Array.zeroCreate 1
-                bufEmitStr sb3 sp3 "shadow-kernel: uncovered-obKinds=["
-                let mutable hk = 0
-                let mutable f1 = true
-                while hk < obHist.Length do
-                    if obHist.[hk] > 0 then
-                        if not f1 then bufEmitStr sb3 sp3 ","
-                        bufEmitInt sb3 sp3 hk
-                        bufEmitStr sb3 sp3 ":"
-                        bufEmitInt sb3 sp3 obHist.[hk]
-                        f1 <- false
-                    hk <- hk + 1
-                bufEmitStr sb3 sp3 "] uncovered-ctKinds=["
-                hk <- 0
-                f1 <- true
-                while hk < ctHist.Length do
-                    if ctHist.[hk] > 0 then
-                        if not f1 then bufEmitStr sb3 sp3 ","
-                        bufEmitInt sb3 sp3 hk
-                        bufEmitStr sb3 sp3 ":"
-                        bufEmitInt sb3 sp3 ctHist.[hk]
-                        f1 <- false
-                    hk <- hk + 1
-                bufEmitStr sb3 sp3 "] sampleCts=["
-                let mutable sampleN = 0
-                diCt <- 0
-                while diCt < ctCntD && sampleN < 8 do
-                    let dsD = phgContractDischarge phgCts diCt
-                    if dsD = int ContractDischarge.Proved || dsD = int ContractDischarge.Kernel || dsD = int ContractDischarge.Product then
-                        let cI = if diCt < ccPool.LiveCerts.CtCertIdx.Length then ccPool.LiveCerts.CtCertIdx.[diCt].Idx else -1
-                        if cI < 0 then
-                            if sampleN > 0 then bufEmitStr sb3 sp3 ","
-                            let sN = phgContractSite phgCts diCt
-                            let pN = if diCt < phgCts.Rows.Clause.Length then phgCts.Rows.Clause.[diCt].Idx else 0
-                            bufEmitInt sb3 sp3 (phgContractKind phgCts diCt)
-                            bufEmitStr sb3 sp3 "@"
-                            bufEmitInt sb3 sp3 sN
-                            bufEmitStr sb3 sp3 ":k"
-                            let pkD = if pN > 0 && pN <= ast.Kind.Length then int ast.Kind.[pN - 1] else -1
-                            bufEmitInt sb3 sp3 pkD
-                            sampleN <- sampleN + 1
-                    diCt <- diCt + 1
-                bufEmitStr sb3 sp3 "]"
-                Console.ewriteln (sliceStr sb3 0 sp3.[0])
-            let pbBuf : int array = Array.zeroCreate 512
-            let pbPos : int array = Array.zeroCreate 1
-            if dossierFormatPendingByKindLine phgHdr phgObs "shadow-kernel: " pbBuf pbPos then
-                Console.ewriteln (sliceStr pbBuf 0 pbPos.[0])
+            if not shOk then
+                let eb : int array = Array.zeroCreate 256
+                let ep : int array = Array.zeroCreate 1
+                bufEmitStr eb ep "CCS8488 [KernelProofRejected]: authoritative bound-certificate verification rejected discharge (diffs="
+                bufEmitInt eb ep shStats.[4]
+                bufEmitStr eb ep ", uncoveredObs="
+                bufEmitInt eb ep shStats.[8]
+                bufEmitStr eb ep ", uncoveredCts="
+                bufEmitInt eb ep shStats.[9]
+                bufEmitStr eb ep ", rejectedCerts="
+                bufEmitInt eb ep shStats.[11]
+                bufEmitStr eb ep ")"
+                reportOblDiagAt (sliceStr eb 0 ep.[0]) 0 1 (int DiagKind.KernelRejected) sym st
             let mutable fkOk = true
-            if hasForm then
-                let tPm0 = nowMs ()
-                if form.Counts.Length = FC_COUNTS_LEN && form.TargetInfo.Length = FT_TARGET_LEN && form.FrontChecksMask.Length = 1 && form.FreezeDigest.Length = FREEZE_DIGEST_WORDS && phgHdr.Length >= 32 then
-                    let astLimU = if st.[stSlotIdx StateSlot.AstCnt] < ast.Kind.Length then st.[stSlotIdx StateSlot.AstCnt] else ast.Kind.Length
-                    let mutable userMinSite = 0
-                    if opts.CorePreludeLimit > 0 then
-                        let mutable ui = 0
-                        while ui < astLimU && userMinSite = 0 do
-                            let ti = ast.F1.[ui].Idx
-                            if ti >= 0 && ti < tok.Start.Length && tokStart tok ti >= opts.CorePreludeLimit then
-                                userMinSite <- ui
-                            ui <- ui + 1
-                    let skipGenericSite : int array = Array.zeroCreate (if astLimU > 0 then astLimU else 1)
-                    let fnFlagsArr = sym.Core.Fn.Flags
-                    let mutable giS = 0
-                    while giS < astLimU && giS < ast.Owner.Length && giS < skipGenericSite.Length do
-                        let ownFi = ast.Owner.[giS]
-                        if (ownFi < 0 && not ast.Erased.[giS]) || (ownFi >= 0 && ownFi < fnFlagsArr.Length && hasFnFlag fnFlagsArr.[ownFi] FnFlag.GenericTmpl) then
-                            skipGenericSite.[giS] <- 1
-                        giS <- giS + 1
-                    let fkStats : int array = Array.zeroCreate 16
-                    let pm = formPreMonoCompute form
-                    let tPm1 = nowMs ()
-                    tPreMonoMs <- if tPm1 >= tPm0 then tPm1 - tPm0 else 0
+            if opts.ShadowKernel then
+                let sb : int array = Array.zeroCreate 1024
+                let sp : int array = Array.zeroCreate 1
+                bufEmitStr sb sp (if shOk then "shadow-kernel: OK needs=" else "shadow-kernel: FAIL needs=")
+                bufEmitInt sb sp shStats.[0]
+                bufEmitStr sb sp " certs="
+                bufEmitInt sb sp shStats.[1]
+                bufEmitStr sb sp " checked="
+                bufEmitInt sb sp shStats.[2]
+                bufEmitStr sb sp " families="
+                bufEmitInt sb sp shStats.[3]
+                bufEmitStr sb sp "/18 emitted="
+                bufEmitInt sb sp shStats.[6]
+                bufEmitStr sb sp " diffs="
+                bufEmitInt sb sp shStats.[4]
+                bufEmitStr sb sp " stops="
+                bufEmitInt sb sp shStats.[5]
+                bufEmitStr sb sp " bound="
+                bufEmitInt sb sp shStats.[7]
+                Console.ewriteln (sliceStr sb 0 sp.[0])
+                // Print live per-family counts & honest uncovered breakdown whenever diffs > 0
+                let sb2 : int array = Array.zeroCreate 1024
+                let sp2 : int array = Array.zeroCreate 1
+                bufEmitStr sb2 sp2 "shadow-kernel: live-families=["
+                let mutable fi = 1
+                let mutable firstF = true
+                while fi <= CFAM_MAX && fi < ccPool.LiveCerts.FamCounts.Length do
+                    let fc = ccPool.LiveCerts.FamCounts.[fi]
+                    if fc > 0 then
+                        if not firstF then bufEmitStr sb2 sp2 ","
+                        bufEmitInt sb2 sp2 fi
+                        bufEmitStr sb2 sp2 ":"
+                        bufEmitInt sb2 sp2 fc
+                        firstF <- false
+                    fi <- fi + 1
+                bufEmitStr sb2 sp2 "] settledObs="
+                bufEmitInt sb2 sp2 shStats.[13]
+                bufEmitStr sb2 sp2 " settledCts="
+                bufEmitInt sb2 sp2 shStats.[14]
+                bufEmitStr sb2 sp2 " uncoveredObs="
+                bufEmitInt sb2 sp2 shStats.[8]
+                bufEmitStr sb2 sp2 " uncoveredCts="
+                bufEmitInt sb2 sp2 shStats.[9]
+                bufEmitStr sb2 sp2 " uncoveredDecls="
+                bufEmitInt sb2 sp2 shStats.[10]
+                bufEmitStr sb2 sp2 " rejectedCerts="
+                bufEmitInt sb2 sp2 shStats.[11]
+                bufEmitStr sb2 sp2 " emittedDiffs="
+                bufEmitInt sb2 sp2 shStats.[12]
+                Console.ewriteln (sliceStr sb2 0 sp2.[0])
+                if shStats.[8] > 0 || shStats.[9] > 0 then
+                    let obHist : int array = Array.zeroCreate 24
+                    let ctHist : int array = Array.zeroCreate 24
+                    let obCntD = if phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt] < phgObs.Status.Length then phgHdr.[phgHdrSlot PhgHdrSlot.ObCnt] else phgObs.Status.Length
+                    let mutable diOb = 0
+                    while diOb < obCntD do
+                        let stD = phgObs.Status.[diOb]
+                        if stD = ObligationStatus.Static || stD = ObligationStatus.Solver then
+                            let cI = if diOb < ccPool.LiveCerts.ObsCertIdx.Length then ccPool.LiveCerts.ObsCertIdx.[diOb].Idx else -1
+                            if cI < 0 then
+                                let kD = int phgObs.Kind.[diOb]
+                                if kD >= 0 && kD < obHist.Length then obHist.[kD] <- obHist.[kD] + 1
+                        diOb <- diOb + 1
+                    let ctCntD = if phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt] < phgCts.Rows.Owner.Length then phgHdr.[phgHdrSlot PhgHdrSlot.CtCnt] else phgCts.Rows.Owner.Length
+                    let mutable diCt = 0
+                    while diCt < ctCntD do
+                        let dsD = phgContractDischarge phgCts diCt
+                        if dsD = int ContractDischarge.Proved || dsD = int ContractDischarge.Kernel || dsD = int ContractDischarge.Product then
+                            let cI = if diCt < ccPool.LiveCerts.CtCertIdx.Length then ccPool.LiveCerts.CtCertIdx.[diCt].Idx else -1
+                            if cI < 0 then
+                                let kD = phgContractKind phgCts diCt
+                                if kD >= 0 && kD < ctHist.Length then ctHist.[kD] <- ctHist.[kD] + 1
+                        diCt <- diCt + 1
+                    let sb3 : int array = Array.zeroCreate 1024
+                    let sp3 : int array = Array.zeroCreate 1
+                    bufEmitStr sb3 sp3 "shadow-kernel: uncovered-obKinds=["
+                    let mutable hk = 0
+                    let mutable f1 = true
+                    while hk < obHist.Length do
+                        if obHist.[hk] > 0 then
+                            if not f1 then bufEmitStr sb3 sp3 ","
+                            bufEmitInt sb3 sp3 hk
+                            bufEmitStr sb3 sp3 ":"
+                            bufEmitInt sb3 sp3 obHist.[hk]
+                            f1 <- false
+                        hk <- hk + 1
+                    bufEmitStr sb3 sp3 "] uncovered-ctKinds=["
+                    hk <- 0
+                    f1 <- true
+                    while hk < ctHist.Length do
+                        if ctHist.[hk] > 0 then
+                            if not f1 then bufEmitStr sb3 sp3 ","
+                            bufEmitInt sb3 sp3 hk
+                            bufEmitStr sb3 sp3 ":"
+                            bufEmitInt sb3 sp3 ctHist.[hk]
+                            f1 <- false
+                        hk <- hk + 1
+                    bufEmitStr sb3 sp3 "] sampleCts=["
+                    let mutable sampleN = 0
+                    diCt <- 0
+                    while diCt < ctCntD && sampleN < 8 do
+                        let dsD = phgContractDischarge phgCts diCt
+                        if dsD = int ContractDischarge.Proved || dsD = int ContractDischarge.Kernel || dsD = int ContractDischarge.Product then
+                            let cI = if diCt < ccPool.LiveCerts.CtCertIdx.Length then ccPool.LiveCerts.CtCertIdx.[diCt].Idx else -1
+                            if cI < 0 then
+                                if sampleN > 0 then bufEmitStr sb3 sp3 ","
+                                let sN = phgContractSite phgCts diCt
+                                let pN = if diCt < phgCts.Rows.Clause.Length then phgCts.Rows.Clause.[diCt].Idx else 0
+                                bufEmitInt sb3 sp3 (phgContractKind phgCts diCt)
+                                bufEmitStr sb3 sp3 "@"
+                                bufEmitInt sb3 sp3 sN
+                                bufEmitStr sb3 sp3 ":k"
+                                let pkD = if pN > 0 && pN <= ast.Kind.Length then int ast.Kind.[pN - 1] else -1
+                                bufEmitInt sb3 sp3 pkD
+                                sampleN <- sampleN + 1
+                        diCt <- diCt + 1
+                    bufEmitStr sb3 sp3 "]"
+                    Console.ewriteln (sliceStr sb3 0 sp3.[0])
+                let pbBuf : int array = Array.zeroCreate 512
+                let pbPos : int array = Array.zeroCreate 1
+                if dossierFormatPendingByKindLine phgHdr phgObs "shadow-kernel: " pbBuf pbPos then
+                    Console.ewriteln (sliceStr pbBuf 0 pbPos.[0])
+                if hasForm then
+                    let tPm0 = nowMs ()
                     if form.Counts.Length = FC_COUNTS_LEN && form.TargetInfo.Length = FT_TARGET_LEN && form.FrontChecksMask.Length = 1 && form.FreezeDigest.Length = FREEZE_DIGEST_WORDS && phgHdr.Length >= 32 then
-                        let fkRes = fkRunWholeKernelWithSiteFilterPreMono form pm phgHdr phgObs phgCts ccPool.LiveCerts userMinSite skipGenericSite fkStats
-                        let tFk1 = nowMs ()
-                        tFormKernelMs <- if tFk1 >= tPm1 then tFk1 - tPm1 else 0
-                        let fb : int array = Array.zeroCreate 1024
-                        let fp : int array = Array.zeroCreate 1
-                        bufEmitStr fb fp "form-kernel: "
-                        bufEmitStr fb fp (if fkRes.Answer = FK_ANS_YES then "YES" elif fkRes.Answer = FK_ANS_NO then "NO" else "BROKEN")
-                        bufEmitStr fb fp " verdict="
-                        bufEmitStr fb fp (fkVerdictName fkRes.Verdict)
-                        bufEmitStr fb fp " reason="
-                        bufEmitStr fb fp (fkReasonName fkRes.Reason)
-                        bufEmitStr fb fp " pend="
-                        bufEmitInt fb fp fkRes.FormPending
-                        bufEmitStr fb fp " needs="
-                        bufEmitInt fb fp fkRes.FormNeeds
-                        bufEmitStr fb fp " discharged="
-                        bufEmitInt fb fp fkRes.FormDischarged
-                        bufEmitStr fb fp " formPrem="
-                        bufEmitInt fb fp fkRes.FormPremVerified
-                        bufEmitStr fb fp " emitted="
-                        bufEmitInt fb fp fkRes.EmittedRows
-                        bufEmitStr fb fp " boundW="
-                        bufEmitInt fb fp fkRes.FormBoundWidths
-                        bufEmitStr fb fp " boundChk="
-                        bufEmitInt fb fp fkRes.FormBoundChecks
-                        bufEmitStr fb fp " realF64="
-                        bufEmitInt fb fp fkRes.RealConstRealized
-                        bufEmitStr fb fp " sccs="
-                        bufEmitInt fb fp fkStats.[6]
-                        bufEmitStr fb fp " recSccs="
-                        bufEmitInt fb fp fkStats.[7]
-                        bufEmitStr fb fp " hints="
-                        bufEmitInt fb fp fkRes.HintsValid
-                        bufEmitStr fb fp "/"
-                        bufEmitInt fb fp (fkRes.HintsValid + fkRes.HintsRejected)
-                        bufEmitStr fb fp " match="
-                        bufEmitInt fb fp fkRes.FormMatchVerified
-                        bufEmitStr fb fp " div="
-                        bufEmitInt fb fp fkRes.FormDivVerified
-                        bufEmitStr fb fp " bits="
-                        bufEmitInt fb fp fkRes.FormBitsVerified
-                        bufEmitStr fb fp " clause="
-                        bufEmitInt fb fp fkRes.FormClauseVerified
-                        bufEmitStr fb fp " decl="
-                        bufEmitInt fb fp fkRes.FormDeclVerified
-                        bufEmitStr fb fp " nbang="
-                        bufEmitInt fb fp fkRes.NBangGuards
-                        bufEmitStr fb fp " incMatch="
-                        bufEmitInt fb fp fkRes.IncompleteMatches
-                        bufEmitStr fb fp " impure="
-                        bufEmitInt fb fp fkRes.Stage8ImpureClauses
-                        bufEmitStr fb fp " cycles="
-                        bufEmitInt fb fp fkRes.Stage9ValueCycles
-                        bufEmitStr fb fp " vac="
-                        bufEmitInt fb fp fkRes.Stage10VacuousRequires
-                        bufEmitStr fb fp " diffs="
-                        bufEmitInt fb fp fkRes.FormDiffs
-                        Console.ewriteln (sliceStr fb 0 fp.[0])
-                        fkEmitted <- true
-                        if fkRes.Answer = FK_ANS_BROKEN || fkRes.EmittedVerifyCode <> EMIT_VER_OK || fkRes.FormDiffs > 0 then
-                            fkOk <- false
-            if not shOk || not fkOk then
-                st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+                        let astLimU = if st.[stSlotIdx StateSlot.AstCnt] < ast.Kind.Length then st.[stSlotIdx StateSlot.AstCnt] else ast.Kind.Length
+                        let mutable userMinSite = 0
+                        if opts.CorePreludeLimit > 0 then
+                            let mutable ui = 0
+                            while ui < astLimU && userMinSite = 0 do
+                                let ti = ast.F1.[ui].Idx
+                                if ti >= 0 && ti < tok.Start.Length && tokStart tok ti >= opts.CorePreludeLimit then
+                                    userMinSite <- ui
+                                ui <- ui + 1
+                        let skipGenericSite : int array = Array.zeroCreate (if astLimU > 0 then astLimU else 1)
+                        let fnFlagsArr = sym.Core.Fn.Flags
+                        let mutable giS = 0
+                        while giS < astLimU && giS < ast.Owner.Length && giS < skipGenericSite.Length do
+                            let ownFi = ast.Owner.[giS]
+                            if (ownFi < 0 && not ast.Erased.[giS]) || (ownFi >= 0 && ownFi < fnFlagsArr.Length && hasFnFlag fnFlagsArr.[ownFi] FnFlag.GenericTmpl) then
+                                skipGenericSite.[giS] <- 1
+                            giS <- giS + 1
+                        let fkStats : int array = Array.zeroCreate 16
+                        let pm = formPreMonoCompute form
+                        let tPm1 = nowMs ()
+                        tPreMonoMs <- if tPm1 >= tPm0 then tPm1 - tPm0 else 0
+                        if form.Counts.Length = FC_COUNTS_LEN && form.TargetInfo.Length = FT_TARGET_LEN && form.FrontChecksMask.Length = 1 && form.FreezeDigest.Length = FREEZE_DIGEST_WORDS && phgHdr.Length >= 32 then
+                            let fkRes = fkRunWholeKernelWithSiteFilterPreMono form pm phgHdr phgObs phgCts ccPool.LiveCerts userMinSite skipGenericSite fkStats
+                            let tFk1 = nowMs ()
+                            tFormKernelMs <- if tFk1 >= tPm1 then tFk1 - tPm1 else 0
+                            let fb : int array = Array.zeroCreate 1024
+                            let fp : int array = Array.zeroCreate 1
+                            bufEmitStr fb fp "form-kernel: "
+                            bufEmitStr fb fp (if fkRes.Answer = FK_ANS_YES then "YES" elif fkRes.Answer = FK_ANS_NO then "NO" else "BROKEN")
+                            bufEmitStr fb fp " verdict="
+                            bufEmitStr fb fp (fkVerdictName fkRes.Verdict)
+                            bufEmitStr fb fp " reason="
+                            bufEmitStr fb fp (fkReasonName fkRes.Reason)
+                            bufEmitStr fb fp " pend="
+                            bufEmitInt fb fp fkRes.FormPending
+                            bufEmitStr fb fp " needs="
+                            bufEmitInt fb fp fkRes.FormNeeds
+                            bufEmitStr fb fp " discharged="
+                            bufEmitInt fb fp fkRes.FormDischarged
+                            bufEmitStr fb fp " formPrem="
+                            bufEmitInt fb fp fkRes.FormPremVerified
+                            bufEmitStr fb fp " emitted="
+                            bufEmitInt fb fp fkRes.EmittedRows
+                            bufEmitStr fb fp " boundW="
+                            bufEmitInt fb fp fkRes.FormBoundWidths
+                            bufEmitStr fb fp " boundChk="
+                            bufEmitInt fb fp fkRes.FormBoundChecks
+                            bufEmitStr fb fp " realF64="
+                            bufEmitInt fb fp fkRes.RealConstRealized
+                            bufEmitStr fb fp " sccs="
+                            bufEmitInt fb fp fkStats.[6]
+                            bufEmitStr fb fp " recSccs="
+                            bufEmitInt fb fp fkStats.[7]
+                            bufEmitStr fb fp " hints="
+                            bufEmitInt fb fp fkRes.HintsValid
+                            bufEmitStr fb fp "/"
+                            bufEmitInt fb fp (fkRes.HintsValid + fkRes.HintsRejected)
+                            bufEmitStr fb fp " match="
+                            bufEmitInt fb fp fkRes.FormMatchVerified
+                            bufEmitStr fb fp " div="
+                            bufEmitInt fb fp fkRes.FormDivVerified
+                            bufEmitStr fb fp " bits="
+                            bufEmitInt fb fp fkRes.FormBitsVerified
+                            bufEmitStr fb fp " clause="
+                            bufEmitInt fb fp fkRes.FormClauseVerified
+                            bufEmitStr fb fp " decl="
+                            bufEmitInt fb fp fkRes.FormDeclVerified
+                            bufEmitStr fb fp " nbang="
+                            bufEmitInt fb fp fkRes.NBangGuards
+                            bufEmitStr fb fp " incMatch="
+                            bufEmitInt fb fp fkRes.IncompleteMatches
+                            bufEmitStr fb fp " impure="
+                            bufEmitInt fb fp fkRes.Stage8ImpureClauses
+                            bufEmitStr fb fp " cycles="
+                            bufEmitInt fb fp fkRes.Stage9ValueCycles
+                            bufEmitStr fb fp " vac="
+                            bufEmitInt fb fp fkRes.Stage10VacuousRequires
+                            bufEmitStr fb fp " diffs="
+                            bufEmitInt fb fp fkRes.FormDiffs
+                            Console.ewriteln (sliceStr fb 0 fp.[0])
+                            if opts.VerifyForm && (fkRes.NBangGuards > 0 || fkRes.IncompleteMatches > 0) then
+                                let uMinRowD =
+                                    if userMinSite > 0 && FC_UNIT >= 0 && FC_UNIT < form.Counts.Length && form.Counts.[FC_UNIT] >= 2 && form.Units.StartRow.Length >= 2 && form.Units.StartRow.[1] >= 1 then
+                                        form.Units.StartRow.[1]
+                                    else 1
+                                let uMinDeclD =
+                                    if userMinSite > 0 && FC_UNIT >= 0 && FC_UNIT < form.Counts.Length && form.Counts.[FC_UNIT] >= 2 && form.Units.DeclStart.Length >= 2 && form.Units.DeclStart.[1] >= 0 then
+                                        form.Units.DeclStart.[1]
+                                    else 0
+                                let mutable declFlagBits = 0
+                                if uMinDeclD = 0 && pm.GuardFlags.Length > 0 then
+                                    declFlagBits <- pm.GuardFlags.[0].Bits
+                                elif FC_DECL >= 0 && FC_DECL < form.Counts.Length then
+                                    let dLimD = formClampLim form.Counts.[FC_DECL] form.Decl.Shape.Length
+                                    let mutable udiD = if uMinDeclD >= 0 && uMinDeclD <= dLimD then uMinDeclD else dLimD
+                                    while udiD < dLimD do
+                                        declFlagBits <- declFlagBits ||| formPreMonoIsDeclNBang form udiD
+                                        udiD <- udiD + 1
+                                let nbCounts : int array = Array.zeroCreate 16
+                                let incSites : int array = Array.zeroCreate 16
+                                let mutable incSiteCnt = 0
+                                let gLimD = pm.GuardFlags.Length
+                                let mutable giD = if uMinRowD >= 1 && uMinRowD <= gLimD then uMinRowD else gLimD
+                                while giD < gLimD do
+                                    let gfD = pm.GuardFlags.[giD].Bits
+                                    if gfD <> 0 then
+                                        let mutable bk = 0
+                                        while bk < 16 do
+                                            if (gfD &&& (1 <<< bk)) <> 0 then nbCounts.[bk] <- nbCounts.[bk] + 1
+                                            bk <- bk + 1
+                                    if pm.MatchExhaustive.[giD].Val = FMATCH_INCOMPLETE && incSiteCnt < 16 then
+                                        incSites.[incSiteCnt] <- giD
+                                        incSiteCnt <- incSiteCnt + 1
+                                    giD <- giD + 1
+                                let db : int array = Array.zeroCreate 2048
+                                let dp : int array = Array.zeroCreate 1
+                                bufEmitStr db dp "form-kernel-detail: declGuardBits="
+                                bufEmitInt db dp declFlagBits
+                                bufEmitStr db dp " nbangByBit=["
+                                let mutable firstB = true
+                                let mutable bk2 = 0
+                                while bk2 < 16 do
+                                    if nbCounts.[bk2] > 0 then
+                                        if not firstB then bufEmitStr db dp ","
+                                        firstB <- false
+                                        bufEmitStr db dp (
+                                            if bk2 = 0 then "noCopy"
+                                            elif bk2 = 1 then "convert"
+                                            elif bk2 = 2 then "keyed"
+                                            elif bk2 = 3 then "ownEq"
+                                            elif bk2 = 4 then "ownOrd"
+                                            elif bk2 = 5 then "rounding"
+                                            elif bk2 = 6 then "powerMeas"
+                                            elif bk2 = 7 then "yield"
+                                            elif bk2 = 8 then "erasedPred"
+                                            elif bk2 = 9 then "old"
+                                            elif bk2 = 10 then "signature"
+                                            elif bk2 = 11 then "laterForm"
+                                            elif bk2 = 12 then "exported"
+                                            elif bk2 = 13 then "used"
+                                            elif bk2 = 14 then "noHeap"
+                                            else "realArith")
+                                        bufEmitStr db dp ":"
+                                        bufEmitInt db dp nbCounts.[bk2]
+                                    bk2 <- bk2 + 1
+                                bufEmitStr db dp "] incMatchSites=["
+                                let mutable imi = 0
+                                while imi < incSiteCnt && imi < incSites.Length && dp.[0] < 1920 do
+                                    if imi > 0 then bufEmitStr db dp ","
+                                    let mr = incSites.[imi]
+                                    let fAst = if mr >= 0 && mr < form.Core.From.Length then form.Core.From.[mr].Idx else -1
+                                    let tokM = if fAst >= 0 && fAst < ast.Kind.Length then tcAstTok ast fAst 0 else -1
+                                    let offM = if tokM >= 0 && tokM < tok.Start.Length then tokStart tok tokM else -1
+                                    let fiM = if offM >= 0 then dirFindFileIdx sym.Dir offM else -1
+                                    if fiM >= 0 && fiM < opts.FilePaths.Length && fiM < fileSpans.Start.Length then
+                                        let fpStr = opts.FilePaths.[fiM]
+                                        let mutable baseStart = 0
+                                        let mutable siP = 0
+                                        while siP < fpStr.Length do
+                                            let ch = fpStr.[siP]
+                                            if ch = '/' || ch = '\\' then baseStart <- siP + 1
+                                            siP <- siP + 1
+                                        let mutable lineM = 1
+                                        let mutable scanOff = fileSpans.Start.[fiM].Pos
+                                        while scanOff < offM && scanOff < src.Length do
+                                            if src.[scanOff] = 10 then lineM <- lineM + 1
+                                            scanOff <- scanOff + 1
+                                        let mutable piP = baseStart
+                                        while piP < fpStr.Length && dp.[0] < 1900 do
+                                            let pCur = dp.[0]
+                                            if pCur >= 0 && pCur < db.Length then
+                                                db.[pCur] <- int fpStr.[piP]
+                                                dp.[0] <- pCur + 1
+                                            piP <- piP + 1
+                                        bufEmitStr db dp ":"
+                                        bufEmitInt db dp lineM
+                                    else
+                                        bufEmitStr db dp "row#"
+                                        bufEmitInt db dp mr
+                                        bufEmitStr db dp "(ast="
+                                        bufEmitInt db dp fAst
+                                        bufEmitStr db dp ")"
+                                    imi <- imi + 1
+                                bufEmitStr db dp "]"
+                                Console.ewriteln (sliceStr db 0 dp.[0])
+                            fkEmitted <- true
+                            if fkRes.Answer = FK_ANS_BROKEN || fkRes.EmittedVerifyCode <> EMIT_VER_OK || fkRes.FormDiffs > 0 then
+                                fkOk <- false
+            if shOk && not fkOk then
+                reportOblDiagAt "CCS8488 [KernelProofRejected]: FormKernelDriver rejected verification" 0 1 (int DiagKind.KernelRejected) sym st
         if verifyFreezeNow then
             let _ = verifyFreezeBarrier "verification" ast ex sym form hasForm st
             ()
         tContracts <-if opts.ShowTimings then nowMs () else 0
         if opts.ShardCnt <= 1 || opts.ShardIdx = 0 then
+            ccApplyWholeFitsToPhgNodes ccPool.WholeFits phgNodes
             runNtuAnalysis src tok ast ex sym st phgHdr phgNodes phgCts
         if opts.AuditAstMutations then
             mutSnap <- astMutSnapshotDiff "runNtuAnalysis" mutSnap ast sym st
