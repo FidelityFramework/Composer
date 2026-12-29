@@ -1456,7 +1456,7 @@ let verifyFreezeBarrier (stage: string) (ast: AstSoA) (ex: int array) (sym: SymS
 /// @spec-rule: rule.phase.diagnosed-at-compile-time@0008, rule.module.strict-file-order@0160
 let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (ccPool: CcPoolStore) (opts: FrontendPipelineOptions) : FrontendPipelineResult =
     require (st.Length >= 64 && ccPool.Raw.Length >= CC_POOL_LEN)
-    ensure fun r -> r.PhgHdr.Length >= 32 && r.Stats.Length >= 30 && r.FnCacheKeys.Length >= CC_INC_FN_CAP && r.FnCacheObs.Length >= 2 * CC_INC_OBS_CAP && r.FnCacheHdr.Length >= 8
+    ensure fun r -> r.PhgHdr.Length >= 32 && r.Stats.Length >= 30 && r.FnCacheObs.Length >= 2 * CC_INC_OBS_CAP && r.FnCacheHdr.Length >= 8
     let srcLen = st.[(stSlotIdx StateSlot.SrcLen)]
     let tBase = if opts.CapMode = 2 then 131072 else 32768
     let tSrc = srcLen + 32
@@ -1638,7 +1638,7 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         if opts.VerifyForm then
             let _ = verifyFormStructureGate builtForm st
             ()
-    let fnCacheKeys : int array = Array.zeroCreate CC_INC_FN_CAP
+    let fnCacheKeys : int array = Array.zeroCreate 1
     let fnCacheMeta = incCacheMetaSoaCreate ()
     let fnCacheObs : int array = Array.zeroCreate (2 * CC_INC_OBS_CAP)
     let fnCacheCts = incCacheCtsSoaCreate ()
@@ -1872,12 +1872,35 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
                 Console.ewriteln (sliceStr pbBuf 0 pbPos.[0])
             let mutable fkOk = true
             if hasForm && form.Counts.Length = FC_COUNTS_LEN && form.TargetInfo.Length = FT_TARGET_LEN && form.FrontChecksMask.Length = 1 && form.FreezeDigest.Length = FREEZE_DIGEST_WORDS then
+                let astLimU = if st.[stSlotIdx StateSlot.AstCnt] < ast.Kind.Length then st.[stSlotIdx StateSlot.AstCnt] else ast.Kind.Length
+                let mutable userMinSite = 0
+                if opts.CorePreludeLimit > 0 then
+                    let mutable ui = 0
+                    while ui < astLimU && userMinSite = 0 do
+                        let ti = ast.F1.[ui].Idx
+                        if ti >= 0 && ti < tok.Start.Length && tokStart tok ti >= opts.CorePreludeLimit then
+                            userMinSite <- ui
+                        ui <- ui + 1
+                let skipGenericSite : int array = Array.zeroCreate (if astLimU > 0 then astLimU else 1)
+                let fnFlagsArr = sym.Core.Fn.Flags
+                let mutable giS = 0
+                while giS < astLimU && giS < ast.Owner.Length && giS < skipGenericSite.Length do
+                    let ownFi = ast.Owner.[giS]
+                    if (ownFi < 0 && not ast.Erased.[giS]) || (ownFi >= 0 && ownFi < fnFlagsArr.Length && hasFnFlag fnFlagsArr.[ownFi] FnFlag.GenericTmpl) then
+                        skipGenericSite.[giS] <- 1
+                    giS <- giS + 1
                 let fkStats : int array = Array.zeroCreate 16
-                let fkRes = fkRunWholeKernel form phgHdr phgObs phgCts ccPool.LiveCerts fkStats
+                let fkRes = fkRunWholeKernelWithSiteFilter form phgHdr phgObs phgCts ccPool.LiveCerts userMinSite skipGenericSite fkStats
                 let fb : int array = Array.zeroCreate 1024
                 let fp : int array = Array.zeroCreate 1
                 bufEmitStr fb fp "form-kernel: "
                 bufEmitStr fb fp (if fkRes.Answer = FK_ANS_YES then "YES" elif fkRes.Answer = FK_ANS_NO then "NO" else "BROKEN")
+                bufEmitStr fb fp " verdict="
+                bufEmitStr fb fp (fkVerdictName fkRes.Verdict)
+                bufEmitStr fb fp " reason="
+                bufEmitStr fb fp (fkReasonName fkRes.Reason)
+                bufEmitStr fb fp " pend="
+                bufEmitInt fb fp fkRes.FormPending
                 bufEmitStr fb fp " needs="
                 bufEmitInt fb fp fkRes.FormNeeds
                 bufEmitStr fb fp " discharged="
@@ -1956,6 +1979,34 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
     elif verifyFreezeNow && st.[stSlotIdx StateSlot.ErrCnt] = 0 then
         phgFreezeStated true ast ex sym st
     let eCheck = st.[(stSlotIdx StateSlot.ErrCnt)] - eLex - eParse
+    if opts.ShadowKernel && (opts.ShardCnt <= 1 || opts.ShardIdx = 0) && (st.[stSlotIdx StateSlot.ErrCnt] > 0 || st.[stSlotIdx StateSlot.ContractErr] > 0) then
+        let dCnt = st.[stSlotIdx StateSlot.DiagCnt]
+        let firstKind = if dCnt > 0 && sym.Ext.Diag.CodeId.Length > 0 then sym.Ext.Diag.CodeId.[0] else 0
+        let errVerdict =
+            if firstKind = int DiagKind.ProofUnsettled || firstKind = int DiagKind.ProofRefuted ||
+               firstKind = int DiagKind.OblDiv0 || firstKind = int DiagKind.OblBounds || firstKind = int DiagKind.OblShift ||
+               firstKind = int DiagKind.ContractUndef || firstKind = int DiagKind.LemmaTotal || firstKind = int DiagKind.DecreasesWf then
+                FK_VERDICT_UNKNOWN
+            else FK_VERDICT_REFUSED
+        let errReason =
+            if firstKind = int DiagKind.ContractImpure || firstKind = int DiagKind.ContractPure then FK_REASON_CLAUSES_PURE
+            elif firstKind = int DiagKind.ContractRuntime then FK_REASON_CLAUSE_PLACES
+            elif firstKind = int DiagKind.LemmaTotal then FK_REASON_CLAUSES_END
+            elif firstKind = int DiagKind.DecreasesWf then FK_REASON_MEASURES
+            elif firstKind = int DiagKind.OblDiv0 || firstKind = int DiagKind.OblBounds || firstKind = int DiagKind.OblShift || firstKind = int DiagKind.ContractUndef then FK_REASON_DOMAINS
+            elif firstKind = int DiagKind.ProofRefuted || firstKind = int DiagKind.ProofUnsettled then FK_REASON_CLAUSES
+            elif firstKind = int DiagKind.TypeMismatch || firstKind = int DiagKind.UnitMismatch then FK_REASON_TYPE_RULES
+            elif firstKind = int DiagKind.BadPattern then FK_REASON_NAMES
+            else FK_REASON_TYPE_RULES
+        let efb : int array = Array.zeroCreate 256
+        let efp : int array = Array.zeroCreate 1
+        bufEmitStr efb efp "form-kernel: NO verdict="
+        bufEmitStr efb efp (fkVerdictName errVerdict)
+        bufEmitStr efb efp " reason="
+        bufEmitStr efb efp (fkReasonName errReason)
+        bufEmitStr efb efp " pend=0 errs="
+        bufEmitInt efb efp (st.[stSlotIdx StateSlot.ErrCnt] + st.[stSlotIdx StateSlot.ContractErr])
+        Console.ewriteln (sliceStr efb 0 efp.[0])
     let stats : int array = Array.zeroCreate DIAG_STATS_COUNT
     if opts.ComputeStats then
         diagComputeAnalysisStats ast phgHdr phgObs phgCts sym st stats

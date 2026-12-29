@@ -20,9 +20,9 @@ let literal HOST_PARSE_OK = 0
 let literal HOST_PARSE_IO_ERR = 1
 let literal HOST_PARSE_TOML_ERR = 2
 
-let literal HOST_DAG_MAX_PROJS = 256
-let literal HOST_DAG_MAX_DEPS = 2048
-let literal HOST_DAG_MAX_SRCS = 4096
+let literal HOST_DAG_INIT_PROJS = 64
+let literal HOST_DAG_INIT_DEPS = 256
+let literal HOST_DAG_INIT_SRCS = 512
 
 
 type ProjectPlatform =
@@ -33,21 +33,29 @@ type ProjectPlatform =
       Description: string
       WordBits: int }
 
+type HostDagFrames =
+    { Proj   : string array
+      Base   : string array
+      VisIdx : int array
+      DepOff : int array
+      DepCur : int array
+      DepEnd : int array
+      SrcOff : int array
+      SrcCnt : int array }
+    invariant (Base.Length = Proj.Length && VisIdx.Length = Proj.Length && DepOff.Length = Proj.Length && DepCur.Length = Proj.Length && DepEnd.Length = Proj.Length && SrcOff.Length = Proj.Length && SrcCnt.Length = Proj.Length)
+
+type HostDagDeps =
+    { Keys  : string array
+      Kinds : int array
+      Val1  : string array
+      Val2  : string array }
+    invariant (Kinds.Length = Keys.Length && Val1.Length = Keys.Length && Val2.Length = Keys.Length)
+
 type HostDagState =
-    { FrameProj   : string array
-      FrameBase   : string array
-      FrameVisIdx : int array
-      FrameDepOff : int array
-      FrameDepCur : int array
-      FrameDepEnd : int array
-      FrameSrcOff : int array
-      FrameSrcCnt : int array
-      DepKeys     : string array
-      DepKinds    : int array
-      DepVal1     : string array
-      DepVal2     : string array
-      FilePool    : string array
-      Counts      : int array } // [0]=visTop(unused), [1]=srcTop(unused), [2]=sp, [3]=depPoolTop, [4]=filePoolTop, [5]=pendingDepIdx, [6]=pendingFrameIdx
+    { mutable Frames   : HostDagFrames
+      mutable Deps     : HostDagDeps
+      mutable FilePool : string array
+      Counts           : int array } // [0]=visTop(unused), [1]=srcTop(unused), [2]=sp, [3]=depPoolTop, [4]=filePoolTop, [5]=pendingDepIdx, [6]=pendingFrameIdx
 
 signature
     val isAbsPath (p: string) : bool
@@ -759,22 +767,99 @@ module FidprojHost =
     // 4. Iterative Post-Order Topological `.fidproj` DAG Loader
     // =========================================================================
 
+    let hostGrowIntArr (src: int array) (keep: int) (newCap: int) : int array =
+        require (newCap >= 1)
+        ensure fun r -> r.Length = newCap
+        let dst : int array = Array.zeroCreate newCap
+        let k = if keep <= 0 then 0 elif keep <= src.Length && keep <= newCap then keep elif src.Length <= newCap then src.Length else newCap
+        if k > 0 then Array.blit src 0 dst 0 k
+        dst
+
+    let hostGrowStrArr (src: string array) (keep: int) (newCap: int) : string array =
+        require (newCap >= 1)
+        ensure fun r -> r.Length = newCap
+        let dst : string array = Array.zeroCreate newCap
+        let k = if keep <= 0 then 0 elif keep <= src.Length && keep <= newCap then keep elif src.Length <= newCap then src.Length else newCap
+        let mutable i = 0
+        while i < k do
+            invariant (0 <= i && i <= k)
+            decreases (k - i)
+            dst.[i] <- src.[i]
+            i <- i + 1
+        dst
+
+    let hostDagEnsureFrames (dag: HostDagState) (need: int) : bool =
+        require (dag.Counts.Length >= 8)
+        let fr = dag.Frames
+        if need < 1 || need > 10000000 then need = 0
+        elif need <= fr.Proj.Length then true
+        else
+            let cur = fr.Proj.Length
+            let dbl = if cur >= 1 && cur <= 5000000 then cur * 2 else need
+            let nc = if dbl >= need then dbl else need
+            let live = dag.Counts.[2]
+            let nProj = hostGrowStrArr fr.Proj live nc
+            let nBase = hostGrowStrArr fr.Base live nc
+            let nVisIdx = hostGrowIntArr fr.VisIdx live nc
+            let nDepOff = hostGrowIntArr fr.DepOff live nc
+            let nDepCur = hostGrowIntArr fr.DepCur live nc
+            let nDepEnd = hostGrowIntArr fr.DepEnd live nc
+            let nSrcOff = hostGrowIntArr fr.SrcOff live nc
+            let nSrcCnt = hostGrowIntArr fr.SrcCnt live nc
+            dag.Frames <- { Proj = nProj; Base = nBase; VisIdx = nVisIdx; DepOff = nDepOff; DepCur = nDepCur; DepEnd = nDepEnd; SrcOff = nSrcOff; SrcCnt = nSrcCnt }
+            need <= dag.Frames.Proj.Length
+
+    let hostDagEnsureDeps (dag: HostDagState) (need: int) : bool =
+        require (dag.Counts.Length >= 8)
+        let dp = dag.Deps
+        if need < 1 || need > 10000000 then need = 0
+        elif need <= dp.Keys.Length then true
+        else
+            let cur = dp.Keys.Length
+            let dbl = if cur >= 1 && cur <= 5000000 then cur * 2 else need
+            let nc = if dbl >= need then dbl else need
+            let live = dag.Counts.[3]
+            let nKeys = hostGrowStrArr dp.Keys live nc
+            let nKinds = hostGrowIntArr dp.Kinds live nc
+            let nVal1 = hostGrowStrArr dp.Val1 live nc
+            let nVal2 = hostGrowStrArr dp.Val2 live nc
+            dag.Deps <- { Keys = nKeys; Kinds = nKinds; Val1 = nVal1; Val2 = nVal2 }
+            need <= dag.Deps.Keys.Length
+
+    let hostDagEnsureSrcs (dag: HostDagState) (need: int) : bool =
+        require (dag.Counts.Length >= 8)
+        if need < 1 || need > 10000000 then need = 0
+        elif need <= dag.FilePool.Length then true
+        else
+            let cur = dag.FilePool.Length
+            let dbl = if cur >= 1 && cur <= 5000000 then cur * 2 else need
+            let nc = if dbl >= need then dbl else need
+            let live = dag.Counts.[4]
+            dag.FilePool <- hostGrowStrArr dag.FilePool live nc
+            need <= dag.FilePool.Length
+
     let hostDagStateCreate () : HostDagState =
-        ensure fun d -> d.Counts.Length >= 8 && d.FrameProj.Length >= HOST_DAG_MAX_PROJS && d.DepKeys.Length >= HOST_DAG_MAX_DEPS && d.FilePool.Length >= HOST_DAG_MAX_SRCS
-        { FrameProj   = Array.zeroCreate HOST_DAG_MAX_PROJS
-          FrameBase   = Array.zeroCreate HOST_DAG_MAX_PROJS
-          FrameVisIdx = Array.zeroCreate HOST_DAG_MAX_PROJS
-          FrameDepOff = Array.zeroCreate HOST_DAG_MAX_PROJS
-          FrameDepCur = Array.zeroCreate HOST_DAG_MAX_PROJS
-          FrameDepEnd = Array.zeroCreate HOST_DAG_MAX_PROJS
-          FrameSrcOff = Array.zeroCreate HOST_DAG_MAX_PROJS
-          FrameSrcCnt = Array.zeroCreate HOST_DAG_MAX_PROJS
-          DepKeys     = Array.zeroCreate HOST_DAG_MAX_DEPS
-          DepKinds    = Array.zeroCreate HOST_DAG_MAX_DEPS
-          DepVal1     = Array.zeroCreate HOST_DAG_MAX_DEPS
-          DepVal2     = Array.zeroCreate HOST_DAG_MAX_DEPS
-          FilePool    = Array.zeroCreate HOST_DAG_MAX_SRCS
-          Counts      = Array.zeroCreate 8 }
+        ensure fun d -> d.Counts.Length >= 8
+        let emptyS : string array = Array.zeroCreate 0
+        let emptyI : int array = Array.zeroCreate 0
+        let nProj = hostGrowStrArr emptyS 0 HOST_DAG_INIT_PROJS
+        let nBase = hostGrowStrArr emptyS 0 HOST_DAG_INIT_PROJS
+        let nVisIdx = hostGrowIntArr emptyI 0 HOST_DAG_INIT_PROJS
+        let nDepOff = hostGrowIntArr emptyI 0 HOST_DAG_INIT_PROJS
+        let nDepCur = hostGrowIntArr emptyI 0 HOST_DAG_INIT_PROJS
+        let nDepEnd = hostGrowIntArr emptyI 0 HOST_DAG_INIT_PROJS
+        let nSrcOff = hostGrowIntArr emptyI 0 HOST_DAG_INIT_PROJS
+        let nSrcCnt = hostGrowIntArr emptyI 0 HOST_DAG_INIT_PROJS
+        let frames : HostDagFrames = { Proj = nProj; Base = nBase; VisIdx = nVisIdx; DepOff = nDepOff; DepCur = nDepCur; DepEnd = nDepEnd; SrcOff = nSrcOff; SrcCnt = nSrcCnt }
+        let nKeys = hostGrowStrArr emptyS 0 HOST_DAG_INIT_DEPS
+        let nKinds = hostGrowIntArr emptyI 0 HOST_DAG_INIT_DEPS
+        let nVal1 = hostGrowStrArr emptyS 0 HOST_DAG_INIT_DEPS
+        let nVal2 = hostGrowStrArr emptyS 0 HOST_DAG_INIT_DEPS
+        let deps : HostDagDeps = { Keys = nKeys; Kinds = nKinds; Val1 = nVal1; Val2 = nVal2 }
+        { Frames = frames
+          Deps = deps
+          FilePool = Array.zeroCreate HOST_DAG_INIT_SRCS
+          Counts = Array.zeroCreate 8 }
 
     let hostDagPush
         (projPathRaw: string) (visPaths: string array) (visState: int array) (meta: int array) (st: int array)
@@ -801,48 +886,67 @@ module FidprojHost =
             let rawSrcOff = dag.Counts.[4]
             let depOff = if rawDepOff >= 0 then rawDepOff else 0
             let srcOff = if rawSrcOff >= 0 then rawSrcOff else 0
-            if depOff >= dag.DepKeys.Length || srcOff >= dag.FilePool.Length then
+            // Ensure generous headroom before manifest parsing; re-parse after doubling if manifest fills the buffer.
+            let mutable depNeed = depOff + 128
+            let mutable srcNeed = srcOff + 512
+            let mutable parseRc = HOST_PARSE_OK
+            let mutable doneParse = false
+            let mutable tries = 0
+            while not doneParse && tries < 12 do
+                if not (hostDagEnsureDeps dag depNeed) || not (hostDagEnsureSrcs dag srcNeed) then
+                    parseRc <- HOST_PARSE_TOML_ERR
+                    doneParse <- true
+                else
+                    let dp = dag.Deps
+                    let fp = dag.FilePool
+                    depCntOut.[0] <- 0
+                    srcCntOut.[0] <- 0
+                    parseRc <-
+                        hostParseFidprojManifest normProj tmpMeta "0.1.0" wsOut
+                            dp.Keys dp.Kinds dp.Val1 dp.Val2 depOff depCntOut
+                            fp srcOff srcCntOut
+                            preserveCase onlyFidprojDeps true onlyClefFs false
+                    if parseRc = HOST_PARSE_OK && (depOff + depCntOut.[0] >= dp.Keys.Length || srcOff + srcCntOut.[0] >= fp.Length) then
+                        if depOff + depCntOut.[0] >= dp.Keys.Length then depNeed <- dp.Keys.Length * 2
+                        if srcOff + srcCntOut.[0] >= fp.Length then srcNeed <- fp.Length * 2
+                        tries <- tries + 1
+                    else
+                        doneParse <- true
+            if parseRc = HOST_PARSE_IO_ERR then
                 if strictMode then
-                    Console.ewriteln (String.concat2 "clef: .fidproj DAG pool capacity exceeded at: " normProj)
+                    Console.ewriteln (String.concat2 "clef: failed to read .fidproj: " normProj)
+                    st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+                visState.[vIdx] <- 2
+            elif parseRc <> HOST_PARSE_OK then
+                if strictMode then
+                    Console.ewriteln (String.concat2 "CCS8601 [ManifestParseError]: invalid .fidproj TOML manifest: " normProj)
                     st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 visState.[vIdx] <- 2
             else
-                let parseRc =
-                    hostParseFidprojManifest normProj tmpMeta "0.1.0" wsOut
-                        dag.DepKeys dag.DepKinds dag.DepVal1 dag.DepVal2 depOff depCntOut
-                        dag.FilePool srcOff srcCntOut
-                        preserveCase onlyFidprojDeps true onlyClefFs false
-                if parseRc = HOST_PARSE_IO_ERR then
-                    if strictMode then
-                        Console.ewriteln (String.concat2 "clef: failed to read .fidproj: " normProj)
-                        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
-                    visState.[vIdx] <- 2
-                elif parseRc <> HOST_PARSE_OK then
-                    if strictMode then
-                        Console.ewriteln (String.concat2 "CCS8601 [ManifestParseError]: invalid .fidproj TOML manifest: " normProj)
-                        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
-                    visState.[vIdx] <- 2
-                else
-                    if strictMode && vIdx = 0 && wsOut.[0] > 0 && st.[(stSlotIdx StateSlot.WordSize)] = 0 then
-                        st.[(stSlotIdx StateSlot.WordSize)] <- wsOut.[0]
-                    dag.Counts.[3] <- depOff + depCntOut.[0]
-                    dag.Counts.[4] <- srcOff + srcCntOut.[0]
-                    let sp = dag.Counts.[2]
-                    if sp >= 0 && sp < HOST_DAG_MAX_PROJS && sp < dag.FrameProj.Length then
-                        dag.FrameProj.[sp] <- normProj
-                        dag.FrameBase.[sp] <- dirOfPath normProj
-                        dag.FrameVisIdx.[sp] <- vIdx
-                        dag.FrameDepOff.[sp] <- depOff
-                        dag.FrameDepCur.[sp] <- 0
-                        dag.FrameDepEnd.[sp] <- depCntOut.[0]
-                        dag.FrameSrcOff.[sp] <- srcOff
-                        dag.FrameSrcCnt.[sp] <- srcCntOut.[0]
+                if strictMode && vIdx = 0 && wsOut.[0] > 0 && st.[(stSlotIdx StateSlot.WordSize)] = 0 then
+                    st.[(stSlotIdx StateSlot.WordSize)] <- wsOut.[0]
+                dag.Counts.[3] <- depOff + depCntOut.[0]
+                dag.Counts.[4] <- srcOff + srcCntOut.[0]
+                let sp = dag.Counts.[2]
+                if sp >= 0 && hostDagEnsureFrames dag (sp + 1) then
+                    let fr = dag.Frames
+                    if sp < fr.Proj.Length then
+                        fr.Proj.[sp] <- normProj
+                        fr.Base.[sp] <- dirOfPath normProj
+                        fr.VisIdx.[sp] <- vIdx
+                        fr.DepOff.[sp] <- depOff
+                        fr.DepCur.[sp] <- 0
+                        fr.DepEnd.[sp] <- depCntOut.[0]
+                        fr.SrcOff.[sp] <- srcOff
+                        fr.SrcCnt.[sp] <- srcCntOut.[0]
                         dag.Counts.[2] <- sp + 1
                     else
-                        if strictMode then
-                            Console.ewriteln (String.concat2 "clef: .fidproj DAG depth exceeded limit at: " normProj)
-                            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                         visState.[vIdx] <- 2
+                else
+                    if strictMode then
+                        Console.ewriteln (String.concat2 "clef: .fidproj DAG depth exceeded limit at: " normProj)
+                        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+                    visState.[vIdx] <- 2
         elif strictMode then
             Console.ewriteln (String.concat2 "clef: .fidproj DAG project count exceeded limit at: " normProj)
             st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
@@ -855,22 +959,24 @@ module FidprojHost =
         let mutable keep = true
         while keep && dag.Counts.[2] > 0 && (not strictMode || st.[(stSlotIdx StateSlot.ErrCnt)] = 0) do
             let f = dag.Counts.[2] - 1
-            if f < 0 || f >= HOST_DAG_MAX_PROJS then
+            let fr = dag.Frames
+            if f < 0 || f >= fr.Proj.Length then
                 st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
                 keep <- false
             else
-                let cur = dag.FrameDepCur.[f]
-                let depCnt = dag.FrameDepEnd.[f]
+                let cur = fr.DepCur.[f]
+                let depCnt = fr.DepEnd.[f]
                 if cur < depCnt then
-                    let di = dag.FrameDepOff.[f] + cur
-                    if di < 0 || di >= HOST_DAG_MAX_DEPS then
+                    let di = fr.DepOff.[f] + cur
+                    let dp = dag.Deps
+                    if di < 0 || di >= dp.Keys.Length then
                         st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
                         keep <- false
                     else
-                        dag.FrameDepCur.[f] <- cur + 1
-                        let dk = dag.DepKinds.[di]
+                        fr.DepCur.[f] <- cur + 1
+                        let dk = dp.Kinds.[di]
                         if dk = HOST_DEP_PATH then
-                            let depFull = dag.DepVal1.[di]
+                            let depFull = dp.Val1.[di]
                             if depFull.Length > 0 && (not onlyFidprojDeps || strEndsWith depFull ".fidproj") then
                                 hostDagPush depFull visPaths visState meta st strictMode preserveCase onlyFidprojDeps onlyClefFs dag
                         elif allowExtended then
@@ -882,11 +988,12 @@ module FidprojHost =
                     // F3: Record exact dependency-package file count right before root frame `0` appends its own sources.
                     if f = 0 && meta.Length >= 3 then
                         meta.[2] <- meta.[1]
-                    let sOff = dag.FrameSrcOff.[f]
-                    let sCnt = dag.FrameSrcCnt.[f]
+                    let sOff = fr.SrcOff.[f]
+                    let sCnt = fr.SrcCnt.[f]
+                    let fp = dag.FilePool
                     let mutable si = 0
-                    while si < sCnt && sOff + si >= 0 && sOff + si < dag.FilePool.Length do
-                        let fullSrc = dag.FilePool.[sOff + si]
+                    while si < sCnt && sOff + si >= 0 && sOff + si < fp.Length do
+                        let fullSrc = fp.[sOff + si]
                         let dup =
                             if preserveCase then hostFindNormKeyIdx srcPaths meta.[1] (hostNormKey fullSrc) >= 0
                             else findPathIdx srcPaths meta.[1] fullSrc >= 0
@@ -896,7 +1003,7 @@ module FidprojHost =
                             meta.[1] <- meta.[1] + 1
                         si <- si + 1
                     if si <> sCnt then st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
-                    let vIdx = dag.FrameVisIdx.[f]
+                    let vIdx = fr.VisIdx.[f]
                     if vIdx >= 0 && vIdx < visState.Length then
                         visState.[vIdx] <- 2
                     dag.Counts.[2] <- f
@@ -986,9 +1093,9 @@ module FidprojHost =
         outCounts.[0] <- 0
         outCounts.[1] <- 0
         if strEndsWith fidprojPath ".fidproj" then
-            let visPaths : string array = Array.zeroCreate HOST_DAG_MAX_PROJS
-            let visState : int array = Array.zeroCreate HOST_DAG_MAX_PROJS
-            let dummySrcs : string array = Array.zeroCreate HOST_DAG_MAX_SRCS
+            let visPaths : string array = Array.zeroCreate 512
+            let visState : int array = Array.zeroCreate 512
+            let dummySrcs : string array = Array.zeroCreate 4096
             let dagMeta : int array = Array.zeroCreate 2
             let dagSt : int array = Array.zeroCreate 64
             collectFidprojDag fidprojPath visPaths visState dummySrcs dagMeta dagSt false false true true

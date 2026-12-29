@@ -709,14 +709,13 @@ let cmdCache (argv: string array) (startIdx: int) : int =
             let wsDir = hostDirOfFile target
             let wsCache = if wsDir = "." then ".clef/cache/v1" else joinNormPath wsDir ".clef/cache/v1"
             totalRemoved <- totalRemoved + wsCleanSingleCacheDir wsCache
-            let members : string array = Array.zeroCreate WS_MAX_MEMBERS
-            let testMembers : string array = Array.zeroCreate WS_MAX_MEMBERS
-            let mCounts : int array = Array.zeroCreate 2
+            let members = wsStrListCreate 32
+            let testMembers = wsStrListCreate 16
             let st : int array = Array.zeroCreate 64
-            if wsLoadWorkspaceMembers target members testMembers mCounts st then
+            if wsLoadWorkspaceMembers target members testMembers st then
                 let mutable mi = 0
-                while mi < mCounts.[0] && mi < members.Length do
-                    let md = hostDirOfFile members.[mi]
+                while mi < members.Len && mi < members.Items.Length do
+                    let md = hostDirOfFile members.Items.[mi]
                     let mc = if md = "." then ".clef/cache/v1" else joinNormPath md ".clef/cache/v1"
                     totalRemoved <- totalRemoved + wsCleanSingleCacheDir mc
                     mi <- mi + 1

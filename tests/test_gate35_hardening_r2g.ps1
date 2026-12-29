@@ -66,7 +66,7 @@ function Invoke-ClefMeasured([string[]]$ArgList, [int]$TimeoutMs = 120000) {
 }
 
 try {
-    Write-Host "=== Gate 3.5 (P0 Hardening, Zero-Cap All Tables, Exponential Budgets, Dual-Mode RSS, TheoremApp Cut, 0.6.0) R2G Battery ==="
+    Write-Host "=== Gate 3.5 (P0 Hardening, Zero-Cap All Tables, Exponential Budgets, Dual-Mode RSS, TheoremApp Cut, 0.6.1) R2G Battery ==="
     Write-Host "Compiler: $ClefExe"
 
     # -----------------------------------------------------------------------
@@ -106,7 +106,7 @@ try {
 
     # -----------------------------------------------------------------------
     # G35-2 + G35-ZERO-CAPS: PHG Purity (PHG001-PHG003), Absolute Zero Legacy Caps,
-    #                        & 0.6.0 Semver Coherence
+    #                        & 0.6.1 Semver Coherence
     # -----------------------------------------------------------------------
     $phgSrcDir = Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG"
     $purityHits = Get-ChildItem -Path $phgSrcDir -Filter "*.clef" | Select-String -Pattern "\bVmSoaTable\b|\bextern\s+let\b"
@@ -117,20 +117,20 @@ try {
         (Join-Path $ws "Composer\src")
     )
     $allClefSrc = $srcRoots | ForEach-Object { Get-ChildItem -Path $_ -Recurse -Filter "*.clef" }
-    $capPattern = "SYM_[A-Z0-9_]+_CAP|\bSYM_CAP\b|SymRegion\.[A-Za-z0-9_]+Base|FORM_MAX_GROW_|FORM_LOC_CAP|WS_MAX_SLAB_CAP|DIR_[A-Z0-9_]+_CAP|OPEN_[A-Z0-9_]+_CAP|SYM_ZI_WORDS|SYM_HASH_.*_MASK|Array\.zeroCreate.*TypeRangeMax"
+    $capPattern = "SYM_[A-Z0-9_]+_CAP|\bSYM_CAP\b|SymRegion\.[A-Za-z0-9_]+Base|FORM_MAX_GROW_|FORM_LOC_CAP|WS_MAX_SLAB_CAP|DIR_[A-Z0-9_]+_CAP|OPEN_[A-Z0-9_]+_CAP|SYM_ZI_WORDS|SYM_HASH_.*_MASK|Array\.zeroCreate.*TypeRangeMax|\bPK_AUDIT_CP_CAP\b|\bCC_INC_FN_CAP\b|\bCOND_EDGE_CAP\b|\bMG_DIM_CAP\b|\bMG_MEAS_CAP\b|\bMG_TERM_CAP\b|\bDOC_MAX_ENTRIES\b|\bDOC_MAX_DOCTESTS\b|\bHOST_DAG_MAX_PROJS\b|\bHOST_DAG_MAX_DEPS\b|\bHOST_DAG_MAX_SRCS\b|\bWS_MAX_MEMBERS\b|\bWS_MAX_PACKAGES\b|\bWS_MAX_SOURCES\b|\bCORE_IDX_CAP\b|\bLSP_OPEN_CAP\b"
     $capHits = $allClefSrc | Select-String -Pattern $capPattern
 
     $allVerFiles = $srcRoots | ForEach-Object { Get-ChildItem -Path $_ -Recurse -Include "*.fidproj","*.clef" }
-    $staleVerHits = $allVerFiles | Select-String -Pattern "0\.5\.1"
+    $staleVerHits = $allVerFiles | Select-String -Pattern "0\.5\.1|0\.6\.0"
     $verOut = (& $ClefExe --version 2>&1 | Out-String).Trim()
 
     if ((-not $purityHits -or $purityHits.Count -eq 0) -and
         (-not $capHits -or $capHits.Count -eq 0) -and
         (-not $staleVerHits -or $staleVerHits.Count -eq 0) -and
-        $verOut -eq "clef 0.6.0 (pure-Clef native toolchain, zero-.NET)") {
-        Pass "G35-2/ZERO-CAPS PHG purity (0 hits), ZERO legacy caps across all 4 repos (0 hits), & 0.6.0 version coherence"
+        $verOut -eq "clef 0.6.1 (pure-Clef native toolchain, zero-.NET)") {
+        Pass "G35-2/ZERO-CAPS PHG purity (0 hits), ZERO legacy caps across all 4 repos (0 hits), & 0.6.1 version coherence"
     } else {
-        Fail "G35-2/ZERO-CAPS" "purity=$(if ($purityHits) {$purityHits.Count} else {0}) caps=$(if ($capHits) {$capHits.Count} else {0}) stale051=$(if ($staleVerHits) {$staleVerHits.Count} else {0}) ver='$verOut'"
+        Fail "G35-2/ZERO-CAPS" "purity=$(if ($purityHits) {$purityHits.Count} else {0}) caps=$(if ($capHits) {$capHits.Count} else {0}) staleVer=$(if ($staleVerHits) {$staleVerHits.Count} else {0}) ver='$verOut'"
     }
 
     # -----------------------------------------------------------------------
@@ -424,6 +424,123 @@ let main (_argv: string array) : int =
         Pass "G35-6 TheoremApp emits genuine CDAG_STEP_BY_CUT (family 18 verified by certVerifyBoundOne; pkEmitBoundSequentCut wired at $epcCutHits sites; shadow-kernel OK 0 diffs)"
     } else {
         Fail "G35-6 TheoremApp CDAG_STEP_BY_CUT" "rc=$($resThm.ExitCode) epcCutHits=$epcCutHits out=$($resThm.Output.Substring(0, [Math]::Min(500, $resThm.Output.Length)))"
+    }
+
+    # -----------------------------------------------------------------------
+    # G35-7: Clef.LSP Multi-Edit Stateful `symStoreReset` Regression Test
+    # -----------------------------------------------------------------------
+    $lspBin = Join-Path (Split-Path $ClefExe -Parent) "clef-lsp.exe"
+    if (-not (Test-Path $lspBin)) { $lspBin = "$env:LOCALAPPDATA\Clef\bin\clef-lsp.exe" }
+    $lspTestJs = Join-Path $tmpDir "test_lsp_reset.mjs"
+    $lspDocPath = Join-Path $tmpDir "lsp_reset_probe.clef"
+    [System.IO.File]::WriteAllText($lspTestJs, @"
+import { spawn } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+
+const lspBin = process.argv[2];
+const docPath = process.argv[3];
+const docUri = pathToFileURL(docPath).href;
+
+const proc = spawn(lspBin, [], { stdio: ['pipe', 'pipe', 'pipe'] });
+let buf = Buffer.alloc(0);
+const diagEvents = [];
+const waiters = [];
+
+function checkWaiters() {
+  for (let i = waiters.length - 1; i >= 0; i--) {
+    if (waiters[i].pred()) {
+      const w = waiters.splice(i, 1)[0];
+      clearTimeout(w.timer);
+      w.resolve();
+    }
+  }
+}
+
+proc.stdout.on('data', (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  while (true) {
+    const hdrEnd = buf.indexOf('\r\n\r\n');
+    if (hdrEnd < 0) break;
+    const hdr = buf.slice(0, hdrEnd).toString('utf8');
+    const m = /Content-Length:\s*(\d+)/i.exec(hdr);
+    if (!m) break;
+    const len = parseInt(m[1], 10);
+    if (buf.length < hdrEnd + 4 + len) break;
+    const body = buf.slice(hdrEnd + 4, hdrEnd + 4 + len).toString('utf8');
+    buf = buf.slice(hdrEnd + 4 + len);
+    try {
+      const msg = JSON.parse(body);
+      if (msg.method === 'textDocument/publishDiagnostics' && msg.params?.uri === docUri) {
+        diagEvents.push(msg.params.diagnostics || []);
+        checkWaiters();
+      } else if (msg.id === 1 || msg.id === 99) {
+        diagEvents.push({ respId: msg.id });
+        checkWaiters();
+      }
+    } catch {}
+  }
+});
+
+function send(obj) {
+  const s = JSON.stringify(obj);
+  const b = Buffer.from(s, 'utf8');
+  proc.stdin.write('Content-Length: ' + b.length + '\r\n\r\n');
+  proc.stdin.write(b);
+}
+
+function waitFor(pred, ms = 15000) {
+  if (pred()) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('timeout waiting for LSP')), ms);
+    waiters.push({ pred, resolve, timer });
+  });
+}
+
+const v1 = 'module LspResetProbe\nlet f (x: int) : int =\n    require (x > 0 && x < 1000000)\n    ensure fun r -> r > 0\n    x + 1\n[<EntryPoint>]\nlet main (_a: string array) : int = f 2\n';
+const v2 = 'module LspResetProbe\nlet f (x: int) : int =\n    require (x > 0 && x < 1000000)\n    ensure fun r -> r > 100\n    x + 1\n[<EntryPoint>]\nlet main (_a: string array) : int = f 2\n';
+const v3 = 'module LspResetProbe\ntype Pair = { A: int; B: int }\nlet g (p: Pair) : int = p.A + p.B\nlet f (x: int) : int =\n    require (x > 0 && x < 1000000)\n    ensure fun r -> r > 0\n    x + 1\n[<EntryPoint>]\nlet main (_a: string array) : int = g { A = f 2; B = 1 }\n';
+
+try {
+  send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { processId: process.pid, rootUri: null, capabilities: {} } });
+  await waitFor(() => diagEvents.some(e => e.respId === 1));
+  send({ jsonrpc: '2.0', method: 'initialized', params: {} });
+
+  const countDiags = () => diagEvents.filter(e => Array.isArray(e));
+  send({ jsonrpc: '2.0', method: 'textDocument/didOpen', params: { textDocument: { uri: docUri, languageId: 'clef', version: 1, text: v1 } } });
+  await waitFor(() => countDiags().length >= 1);
+  const d1 = countDiags()[0];
+
+  send({ jsonrpc: '2.0', method: 'textDocument/didChange', params: { textDocument: { uri: docUri, version: 2 }, contentChanges: [{ text: v2 }] } });
+  await waitFor(() => countDiags().length >= 2);
+  const d2 = countDiags()[1];
+
+  send({ jsonrpc: '2.0', method: 'textDocument/didChange', params: { textDocument: { uri: docUri, version: 3 }, contentChanges: [{ text: v3 }] } });
+  await waitFor(() => countDiags().length >= 3);
+  const d3 = countDiags()[2];
+
+  send({ jsonrpc: '2.0', id: 99, method: 'shutdown', params: null });
+  await waitFor(() => diagEvents.some(e => e.respId === 99), 5000).catch(() => {});
+  send({ jsonrpc: '2.0', method: 'exit', params: null });
+  proc.kill();
+
+  const ok = d1.length === 0 && d2.length >= 1 && d3.length === 0;
+  console.log('LSP_MULTI_EDIT_RESULT ok=' + ok + ' d1=' + d1.length + ' d2=' + d2.length + ' d3=' + d3.length);
+  process.exit(ok ? 0 : 1);
+} catch (err) {
+  proc.kill();
+  console.error('LSP_MULTI_EDIT_ERR:', err.message);
+  process.exit(2);
+}
+"@)
+    if (Test-Path $lspBin) {
+        $lspOut = & node $lspTestJs $lspBin $lspDocPath 2>&1 | Out-String
+        if ($LASTEXITCODE -eq 0 -and $lspOut -match "LSP_MULTI_EDIT_RESULT ok=true d1=0 d2=[1-9]\d* d3=0") {
+            Pass "G35-7 Clef.LSP multi-edit stateful symStoreReset regression (v1=0 errs -> v2=err -> v3+new type=0 errs)"
+        } else {
+            Fail "G35-7 Clef.LSP multi-edit stateful symStoreReset" "rc=$LASTEXITCODE out=$($lspOut.Trim())"
+        }
+    } else {
+        Fail "G35-7 Clef.LSP multi-edit stateful symStoreReset" "clef-lsp.exe not found at $lspBin"
     }
 
     Write-Host "=== Gate 3.5 Summary: $passed passed, $failed failed ==="

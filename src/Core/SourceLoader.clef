@@ -31,9 +31,11 @@ let collectCliFidprojDag (projPathRaw: string) (visPaths: string array) (visStat
     let mutable pending = hostDagStep visPaths visState srcPaths meta st true false false false true dag
     while pending >= 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
         let f = dag.Counts.[6]
+        let fr = dag.Frames
+        let dp = dag.Deps
         let depFull =
-            if f >= 0 && f < dag.FrameProj.Length && f < dag.FrameBase.Length && pending < dag.DepKeys.Length && pending < dag.DepKinds.Length && pending < dag.DepVal1.Length && pending < dag.DepVal2.Length then
-                wsResolveExtendedSpec dag.FrameProj.[f] dag.FrameBase.[f] dag.DepKeys.[pending] dag.DepKinds.[pending] dag.DepVal1.[pending] dag.DepVal2.[pending] st
+            if f >= 0 && f < fr.Proj.Length && pending < dp.Keys.Length then
+                wsResolveExtendedSpec fr.Proj.[f] fr.Base.[f] dp.Keys.[pending] dp.Kinds.[pending] dp.Val1.[pending] dp.Val2.[pending] st
             else ""
         if depFull.Length > 0 && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 then
             hostDagPush depFull visPaths visState meta st true false false false dag

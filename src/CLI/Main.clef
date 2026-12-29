@@ -1892,11 +1892,10 @@ let cmdBuild (argv: string array) (startIdx: int) : int =
         elif lockedMode && wsVerifyLock target (Array.zeroCreate 64) <> 0 then
             1
         elif wsIsWorkspaceManifest target then
-            let members : string array = Array.zeroCreate WS_MAX_MEMBERS
-            let testMembers : string array = Array.zeroCreate WS_MAX_MEMBERS
-            let mCounts : int array = Array.zeroCreate 2
+            let members = wsStrListCreate 32
+            let testMembers = wsStrListCreate 16
             let st : int array = Array.zeroCreate 64
-            if not (wsLoadWorkspaceMembers target members testMembers mCounts st) then 1
+            if not (wsLoadWorkspaceMembers target members testMembers st) then 1
             else
                 let wsDir = hostDirOfFile target
                 let effCache =
@@ -1907,12 +1906,12 @@ let cmdBuild (argv: string array) (startIdx: int) : int =
                 let mutable okCnt = 0
                 let mutable failCnt = 0
                 let mutable mi = 0
-                while mi < mCounts.[0] && mi < members.Length do
-                    let rc = buildSingleProject members.[mi] targetName overrideTarget mcpu noCache effCache outHolder
+                while mi < members.Len && mi < members.Items.Length do
+                    let rc = buildSingleProject members.Items.[mi] targetName overrideTarget mcpu noCache effCache outHolder
                     if rc = 0 then okCnt <- okCnt + 1
                     else failCnt <- failCnt + 1
                     mi <- mi + 1
-                Console.writeln (String.concat2 "workspace build: " (String.concat2 (Format.int okCnt) (String.concat2 "/" (String.concat2 (Format.int mCounts.[0]) " succeeded"))))
+                Console.writeln (String.concat2 "workspace build: " (String.concat2 (Format.int okCnt) (String.concat2 "/" (String.concat2 (Format.int members.Len) " succeeded"))))
                 if failCnt = 0 then 0 else 1
         else
             let outHolder : string array = Array.zeroCreate 1
@@ -1977,11 +1976,10 @@ let cmdCheck (argv: string array) (startIdx: int) : int =
     elif lockedMode && wsVerifyLock target (Array.zeroCreate 64) <> 0 then
         1
     elif wsIsWorkspaceManifest target then
-        let members : string array = Array.zeroCreate WS_MAX_MEMBERS
-        let testMembers : string array = Array.zeroCreate WS_MAX_MEMBERS
-        let mCounts : int array = Array.zeroCreate 2
+        let members = wsStrListCreate 32
+        let testMembers = wsStrListCreate 16
         let st : int array = Array.zeroCreate 64
-        if not (wsLoadWorkspaceMembers target members testMembers mCounts st) then 1
+        if not (wsLoadWorkspaceMembers target members testMembers st) then 1
         else
             let wsDir = hostDirOfFile target
             let effCache =
@@ -1991,12 +1989,12 @@ let cmdCheck (argv: string array) (startIdx: int) : int =
             let mutable okCnt = 0
             let mutable failCnt = 0
             let mutable mi = 0
-            while mi < mCounts.[0] && mi < members.Length do
-                let rc = checkSingleProject members.[mi] targetName overrideTarget showAnalysis noCache effCache diagFmt
+            while mi < members.Len && mi < members.Items.Length do
+                let rc = checkSingleProject members.Items.[mi] targetName overrideTarget showAnalysis noCache effCache diagFmt
                 if rc = 0 then okCnt <- okCnt + 1
                 else failCnt <- failCnt + 1
                 mi <- mi + 1
-            Console.writeln (String.concat2 "workspace check: " (String.concat2 (Format.int okCnt) (String.concat2 "/" (String.concat2 (Format.int mCounts.[0]) " passed"))))
+            Console.writeln (String.concat2 "workspace check: " (String.concat2 (Format.int okCnt) (String.concat2 "/" (String.concat2 (Format.int members.Len) " passed"))))
             if failCnt = 0 then 0 else 1
     else
         checkSingleProject target targetName overrideTarget showAnalysis noCache cacheDirOverride diagFmt
@@ -2069,20 +2067,19 @@ let cmdRun (argv: string array) (startIdx: int) : int =
         let mutable projToRun = target
         let mutable effCache = cacheDirOverride
         if wsIsWorkspaceManifest target then
-            let members : string array = Array.zeroCreate WS_MAX_MEMBERS
-            let testMembers : string array = Array.zeroCreate WS_MAX_MEMBERS
-            let mCounts : int array = Array.zeroCreate 2
+            let members = wsStrListCreate 32
+            let testMembers = wsStrListCreate 16
             let st : int array = Array.zeroCreate 64
             projToRun <- ""
-            if wsLoadWorkspaceMembers target members testMembers mCounts st then
+            if wsLoadWorkspaceMembers target members testMembers st then
                 let wsDir = hostDirOfFile target
                 if effCache.Length = 0 then
                     effCache <- if wsDir = "." then ".clef/cache/v1" else joinNormPath wsDir ".clef/cache/v1"
                 let meta : string array = Array.zeroCreate 3
                 let mutable mi = 0
-                while mi < mCounts.[0] && mi < members.Length && projToRun.Length = 0 do
-                    if hostReadPackageMeta members.[mi] meta && meta.[2] = "executable" then
-                        projToRun <- members.[mi]
+                while mi < members.Len && mi < members.Items.Length && projToRun.Length = 0 do
+                    if hostReadPackageMeta members.Items.[mi] meta && meta.[2] = "executable" then
+                        projToRun <- members.Items.[mi]
                     mi <- mi + 1
         if projToRun.Length = 0 then
             Console.ewriteln "clef run: no executable .fidproj found"
@@ -2189,14 +2186,15 @@ let cmdTestDoc (rawPath: string) : int =
                 let tmpPre = getTempPrefix "clef_doctest"
                 let mutable passed = 0
                 let mutable failed = 0
-                let dtLim = if dtCnt < dtRows.Mode.Length then dtCnt else dtRows.Mode.Length
+                let dtr = dtRows.R
+                let dtLim = if dtCnt < dtr.Mode.Length then dtCnt else dtr.Mode.Length
                 let mutable di = 0
                 while di < dtLim do
-                    let mode = int dtRows.Mode.[di]
-                    let cOff = dtRows.CodeOff.[di].Pos
-                    let cLen = dtRows.CodeLen.[di].Pos
-                    let expOff = dtRows.ExpOff.[di].Pos
-                    let expLen = dtRows.ExpLen.[di].Pos
+                    let mode = int dtr.Mode.[di]
+                    let cOff = dtr.CodeOff.[di].Pos
+                    let cLen = dtr.CodeLen.[di].Pos
+                    let expOff = dtr.ExpOff.[di].Pos
+                    let expLen = dtr.ExpLen.[di].Pos
                     if cOff < 0 || cLen < 0 || cOff > codeBuf.Length - cLen || expOff < 0 && expLen > 0 || expLen > 0 && expOff > codeBuf.Length - expLen then
                         Console.ewriteln (String.concat2 "[FAIL] invalid doctest span #" (Format.int di))
                         failed <- failed + 1
@@ -2517,26 +2515,28 @@ let cmdTest (argv: string array) (startIdx: int) : int =
         if lockedMode && target.Length > 0 && wsVerifyLock target (Array.zeroCreate 64) <> 0 then
             1
         else
-            let testProjs : string array = Array.zeroCreate WS_MAX_MEMBERS
-            let mutable testCnt = 0
+            let testList = wsStrListCreate 64
             let mutable effCache = cacheDirOverride
             if strEndsWith effInput ".fidproj" && hostFileExists effInput then
-                testProjs.[0] <- normalizePath effInput
-                testCnt <- 1
+                wsStrListPush testList (normalizePath effInput)
             elif target.Length > 0 && wsIsWorkspaceManifest target then
-                let members : string array = Array.zeroCreate WS_MAX_MEMBERS
-                let mCounts : int array = Array.zeroCreate 2
+                let members = wsStrListCreate 32
                 let st : int array = Array.zeroCreate 64
-                if wsLoadWorkspaceMembers target members testProjs mCounts st then
-                    testCnt <- mCounts.[1]
+                if wsLoadWorkspaceMembers target members testList st then
                     let wsDir = hostDirOfFile target
                     if effCache.Length = 0 then
                         effCache <- if wsDir = "." then ".clef/cache/v1" else joinNormPath wsDir ".clef/cache/v1"
             else
-                testCnt <- hostScanDirTestFidprojs effInput testProjs
-                if testCnt = 0 && target.Length > 0 && strEndsWith target ".fidproj" then
-                    testProjs.[0] <- target
-                    testCnt <- 1
+                let scanBuf : string array = Array.zeroCreate 256
+                let sc = hostScanDirTestFidprojs effInput scanBuf
+                let mutable si = 0
+                while si < sc && si < scanBuf.Length do
+                    wsStrListPush testList scanBuf.[si]
+                    si <- si + 1
+                if testList.Len = 0 && target.Length > 0 && strEndsWith target ".fidproj" then
+                    wsStrListPush testList target
+            let testProjs = testList.Items
+            let testCnt = testList.Len
             if testCnt = 0 then
                 Console.ewriteln "clef test: no test .fidproj projects discovered"
                 1
@@ -2570,7 +2570,7 @@ let cmdTest (argv: string array) (startIdx: int) : int =
                 if failed = 0 then 0 else 1
 
 let printHelp () : unit =
-    Console.writeln "clef 0.6.0 - Pure-Clef Native Toolchain (zero .NET)"
+    Console.writeln "clef 0.6.1 - Pure-Clef Native Toolchain (zero .NET)"
     Console.writeln "Usage:"
     Console.writeln "  clef --version | --help"
     Console.writeln "  clef new [--lib|--bin] <name>"
@@ -2619,7 +2619,7 @@ let dispatchCli (argv: string array) : int =
         if sub = "__cgu-worker" then
             cmdCguWorker argv 1
         elif sub = "--version" || sub = "-V" then
-            Console.writeln "clef 0.6.0 (pure-Clef native toolchain, zero-.NET)"
+            Console.writeln "clef 0.6.1 (pure-Clef native toolchain, zero-.NET)"
             0
         elif sub = "--help" || sub = "-h" then
             printHelp ()

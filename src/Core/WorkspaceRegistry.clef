@@ -42,13 +42,100 @@ let ensureDirRecursive (dirPath: string) : unit =
 //   - Fail-closed CCS8602 [LockfileMismatch] verification
 // =========================================================================
 
-let literal WS_MAX_MEMBERS = 256
-let literal WS_MAX_PACKAGES = 256
-let literal WS_MAX_SOURCES = 2048
+/// Demand-grown string vector for workspace members & sources (`rule.saturation.unbounded@0239`).
+type WsStrList =
+    { mutable Items: string array
+      mutable Len: int }
 
-// Compile-time layout invariants (0 runtime cost)
-prove ws_layout_sound =
-    ensure (WS_MAX_MEMBERS = 256 && WS_MAX_PACKAGES = 256 && WS_MAX_SOURCES = 2048)
+let wsStrListCreate (initCap: int) : WsStrList =
+    let cap = if initCap >= 8 then initCap else 8
+    { Items = Array.zeroCreate cap; Len = 0 }
+
+let wsStrListEnsure (v: WsStrList) (need: int) : bool =
+    if need < 0 || need > 10000000 then false
+    elif need <= v.Items.Length then true
+    else
+        let cur = v.Items.Length
+        let dbl = if cur <= 5000000 then cur * 2 else need
+        let nc = if dbl >= need then dbl else need
+        let dst : string array = Array.zeroCreate nc
+        let keep = if v.Len <= 0 then 0 elif v.Len <= cur then v.Len else cur
+        let mutable i = 0
+        while i < keep do
+            invariant (0 <= i && i <= keep)
+            decreases (keep - i)
+            dst.[i] <- v.Items.[i]
+            i <- i + 1
+        v.Items <- dst
+        need <= v.Items.Length
+
+let wsStrListPush (v: WsStrList) (s: string) : unit =
+    let n = v.Len
+    if n >= 0 && wsStrListEnsure v (n + 1) && n < v.Items.Length then
+        v.Items.[n] <- s
+        v.Len <- n + 1
+
+let wsStrListPushUnique (v: WsStrList) (s: string) : unit =
+    if findPathIdx v.Items v.Len s < 0 then
+        wsStrListPush v s
+
+/// Immutable verified-length slab of resolved packages (`rule.saturation.unbounded@0239`).
+type WsPkgRows =
+    { Paths: string array
+      Names: string array
+      Vers: string array
+      Sources: string array
+      Revs: string array
+      Shas: string array }
+    invariant (Names.Length = Paths.Length && Vers.Length = Paths.Length && Sources.Length = Paths.Length && Revs.Length = Paths.Length && Shas.Length = Paths.Length)
+
+/// Demand-grown columnar table of resolved packages (`rule.saturation.unbounded@0239`).
+type WsPkgTable =
+    { mutable R: WsPkgRows
+      mutable Len: int }
+
+let wsGrowStrCol (src: string array) (keep: int) (newCap: int) : string array =
+    require (newCap >= 1)
+    ensure fun r -> r.Length = newCap
+    let dst : string array = Array.zeroCreate newCap
+    let k = if keep <= 0 then 0 elif keep <= src.Length && keep <= newCap then keep elif src.Length <= newCap then src.Length else newCap
+    let mutable i = 0
+    while i < k do
+        invariant (0 <= i && i <= k)
+        decreases (k - i)
+        dst.[i] <- src.[i]
+        i <- i + 1
+    dst
+
+let wsPkgTableCreate (initCap: int) : WsPkgTable =
+    let cap = if initCap >= 16 then initCap else 16
+    let emptyS : string array = Array.zeroCreate 0
+    let nPaths = wsGrowStrCol emptyS 0 cap
+    let nNames = wsGrowStrCol emptyS 0 cap
+    let nVers = wsGrowStrCol emptyS 0 cap
+    let nSources = wsGrowStrCol emptyS 0 cap
+    let nRevs = wsGrowStrCol emptyS 0 cap
+    let nShas = wsGrowStrCol emptyS 0 cap
+    let rows : WsPkgRows = { Paths = nPaths; Names = nNames; Vers = nVers; Sources = nSources; Revs = nRevs; Shas = nShas }
+    { R = rows; Len = 0 }
+
+let wsPkgTableEnsure (t: WsPkgTable) (need: int) : bool =
+    let r = t.R
+    if need < 1 || need > 10000000 then need = 0
+    elif need <= r.Paths.Length then true
+    else
+        let cur = r.Paths.Length
+        let dbl = if cur >= 1 && cur <= 5000000 then cur * 2 else need
+        let nc = if dbl >= need then dbl else need
+        let live = t.Len
+        let nPaths = wsGrowStrCol r.Paths live nc
+        let nNames = wsGrowStrCol r.Names live nc
+        let nVers = wsGrowStrCol r.Vers live nc
+        let nSources = wsGrowStrCol r.Sources live nc
+        let nRevs = wsGrowStrCol r.Revs live nc
+        let nShas = wsGrowStrCol r.Shas live nc
+        t.R <- { Paths = nPaths; Names = nNames; Vers = nVers; Sources = nSources; Revs = nRevs; Shas = nShas }
+        need <= t.R.Paths.Length
 
 // =========================================================================
 // 1. Workspace Identifier Sanitizers & Package Cache Helpers
@@ -136,13 +223,32 @@ let wsSha256PackageTree (projPath: string) : string =
         let emptyS : string array = Array.zeroCreate 0
         let emptyI : int array = Array.zeroCreate 0
         let dc : int array = Array.zeroCreate 1
-        let rels : string array = Array.zeroCreate WS_MAX_SOURCES
         let srcCntOut : int array = Array.zeroCreate 1
-        if hostParseFidprojBytes normProj parseCopy projLen tmpMeta "0.1.0" emptyI emptyS emptyI emptyS emptyS 0 dc rels 0 srcCntOut false false false false true <> FD_OK then ""
+        let mutable relCap = 256
+        let mutable rels : string array = Array.zeroCreate relCap
+        let mutable parseOk = false
+        let mutable doneRel = false
+        let mutable tries = 0
+        while not doneRel && tries < 14 do
+            srcCntOut.[0] <- 0
+            let rc = hostParseFidprojBytes normProj parseCopy projLen tmpMeta "0.1.0" emptyI emptyS emptyI emptyS emptyS 0 dc rels 0 srcCntOut false false false false true
+            if rc <> FD_OK then
+                parseOk <- false
+                doneRel <- true
+            elif srcCntOut.[0] >= rels.Length && relCap >= 1 && relCap <= 4000000 then
+                let nextCap = relCap * 2
+                relCap <- nextCap
+                rels <- Array.zeroCreate nextCap
+                tries <- tries + 1
+            else
+                parseOk <- true
+                doneRel <- true
+        if not parseOk then ""
         else
+            let relsFinal = rels
             let relCnt = srcCntOut.[0]
             let baseDir = dirOfPath normProj
-            if relCnt > 1 && relCnt <= rels.Length then hostSortStrings rels relCnt
+            if relCnt > 1 && relCnt <= relsFinal.Length then hostSortStrings relsFinal relCnt
             let ctx : int array = Array.zeroCreate 80
             let kTbl : int array = Array.zeroCreate 64
             let w : int array = Array.zeroCreate 64
@@ -155,8 +261,8 @@ let wsSha256PackageTree (projPath: string) : string =
             cpakSha256UpdateStr ctx kTbl w "\n"
             let mutable ok = true
             let mutable i = 0
-            while i < relCnt && i < rels.Length && ok do
-                let fullSrc = joinNormPath baseDir rels.[i]
+            while i < relCnt && i < relsFinal.Length && ok do
+                let fullSrc = joinNormPath baseDir relsFinal.[i]
                 let fSt : int array = Array.zeroCreate 64
                 let fBytes = readFileBytes fullSrc fSt
                 if fSt.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
@@ -164,7 +270,7 @@ let wsSha256PackageTree (projPath: string) : string =
                 else
                     let flen = fSt.[(stSlotIdx StateSlot.SrcLen)]
                     cpakSha256UpdateStr ctx kTbl w "src:"
-                    cpakSha256UpdateStr ctx kTbl w rels.[i]
+                    cpakSha256UpdateStr ctx kTbl w relsFinal.[i]
                     cpakSha256UpdateStr ctx kTbl w ":"
                     cpakSha256UpdateStr ctx kTbl w (Format.int flen)
                     cpakSha256UpdateStr ctx kTbl w "\n"
@@ -686,10 +792,9 @@ let rec wsTopoVisitMember (idx: int) (members: string array) (mCnt: int) (state:
             order.[ordRef.[0]] <- projPath
             ordRef.[0] <- ordRef.[0] + 1
 
-let wsLoadWorkspaceMembers (wsManifestPath: string) (outMembers: string array) (outTestMembers: string array) (countsOut: int array) (st: int array) : bool =
-    require (countsOut.Length >= 2 && outMembers.Length >= WS_MAX_MEMBERS && outTestMembers.Length >= WS_MAX_MEMBERS)
-    countsOut.[0] <- 0
-    countsOut.[1] <- 0
+let wsLoadWorkspaceMembers (wsManifestPath: string) (outMembers: WsStrList) (outTestMembers: WsStrList) (st: int array) : bool =
+    outMembers.Len <- 0
+    outTestMembers.Len <- 0
     let normWs = normalizePath wsManifestPath
     let wsDir = dirOfPath normWs
     let tNodes = tomlNodeSoaCreate 4096
@@ -706,69 +811,60 @@ let wsLoadWorkspaceMembers (wsManifestPath: string) (outMembers: string array) (
         false
     else
         let rootId = tMeta.[4]
-        let rawMembers : string array = Array.zeroCreate WS_MAX_MEMBERS
-        let mutable mCnt = 0
+        let rawMembers = wsStrListCreate 32
         let memNode = tomlTryGetPath tNodes tPool rootId "workspace.members"
         if memNode >= 0 && tomlKind tNodes memNode = TOML_ARRAY then
             let mutable mc = tomlFirstChild tNodes memNode
-            let mutable guard = 0
-            while mc >= 0 && guard < WS_MAX_MEMBERS do
+            while mc >= 0 do
                 if tomlKind tNodes mc = TOML_STRING then
                     let rel = tomlAsString tNodes tPool mc
                     if rel.Length > 0 then
                         let cand = joinNormPath wsDir rel
                         if strEndsWith cand ".fidproj" then
-                            if findPathIdx rawMembers mCnt cand < 0 && mCnt < WS_MAX_MEMBERS then
-                                rawMembers.[mCnt] <- cand
-                                mCnt <- mCnt + 1
+                            wsStrListPushUnique rawMembers cand
                         elif hostDirExists cand then
-                            let subProjs : string array = Array.zeroCreate 32
+                            let subProjs : string array = Array.zeroCreate 64
                             let sc = hostListDirFidprojsShallow cand subProjs
                             let mutable si = 0
                             while si >= 0 && si < subProjs.Length && si < sc do
                                 let np = normalizePath subProjs.[si]
-                                if findPathIdx rawMembers mCnt np < 0 && mCnt < WS_MAX_MEMBERS then
-                                    rawMembers.[mCnt] <- np
-                                    mCnt <- mCnt + 1
+                                wsStrListPushUnique rawMembers np
                                 si <- si + 1
                 mc <- tomlNextSibling tNodes mc
-                guard <- guard + 1
         // Topologically sort workspace members (dependencies before dependents)
-        let visitSt : int array = Array.zeroCreate WS_MAX_MEMBERS
-        let ordRef : int array = Array.zeroCreate 1
-        ordRef.[0] <- 0
-        if mCnt > 0 && mCnt <= WS_MAX_MEMBERS then
-            let mutable i = 0
-            while i < mCnt && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
-                if visitSt.[i] = 0 then
-                    wsTopoVisitMember i rawMembers mCnt visitSt outMembers ordRef st
-                i <- i + 1
-        countsOut.[0] <- ordRef.[0]
+        let mCnt = rawMembers.Len
+        if mCnt > 0 && wsStrListEnsure outMembers mCnt then
+            let rawArr = rawMembers.Items
+            let outArr = outMembers.Items
+            if mCnt <= rawArr.Length && mCnt <= outArr.Length then
+                let visitSt : int array = Array.zeroCreate mCnt
+                let ordRef : int array = Array.zeroCreate 1
+                ordRef.[0] <- 0
+                let mutable i = 0
+                while i < mCnt && st.[(stSlotIdx StateSlot.ErrCnt)] = 0 do
+                    invariant (0 <= i && i <= mCnt)
+                    if visitSt.[i] = 0 then
+                        wsTopoVisitMember i rawArr mCnt visitSt outArr ordRef st
+                    i <- i + 1
+                outMembers.Len <- ordRef.[0]
         // Collect test_members (explicit if present, otherwise filter members for *Test* / *Integration*)
-        let mutable tCnt = 0
         let tmNode = tomlTryGetPath tNodes tPool rootId "workspace.test_members"
         if tmNode >= 0 && tomlKind tNodes tmNode = TOML_ARRAY then
             let mutable tc = tomlFirstChild tNodes tmNode
-            let mutable guard = 0
-            while tc >= 0 && guard < WS_MAX_MEMBERS do
+            while tc >= 0 do
                 if tomlKind tNodes tc = TOML_STRING then
                     let rel = tomlAsString tNodes tPool tc
                     if rel.Length > 0 then
                         let cand = joinNormPath wsDir rel
-                        if findPathIdx outTestMembers tCnt cand < 0 && tCnt < WS_MAX_MEMBERS then
-                            outTestMembers.[tCnt] <- cand
-                            tCnt <- tCnt + 1
+                        wsStrListPushUnique outTestMembers cand
                 tc <- tomlNextSibling tNodes tc
-                guard <- guard + 1
         else
             let mutable mi = 0
-            while mi < ordRef.[0] && mi < outMembers.Length do
-                let mp = outMembers.[mi]
+            while mi < outMembers.Len && mi < outMembers.Items.Length do
+                let mp = outMembers.Items.[mi]
                 let bn = basenameOfPath mp
-                if (hostStrContainsInsensitive bn "test" || hostStrContainsInsensitive bn "integration") && tCnt < WS_MAX_MEMBERS then
-                    outTestMembers.[tCnt] <- mp
-                    tCnt <- tCnt + 1
+                if hostStrContainsInsensitive bn "test" || hostStrContainsInsensitive bn "integration" then
+                    wsStrListPush outTestMembers mp
                 mi <- mi + 1
-        countsOut.[1] <- tCnt
         st.[(stSlotIdx StateSlot.ErrCnt)] = 0
 
