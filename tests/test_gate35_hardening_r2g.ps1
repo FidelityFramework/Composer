@@ -117,7 +117,7 @@ try {
         (Join-Path $ws "Composer\src")
     )
     $allClefSrc = $srcRoots | ForEach-Object { Get-ChildItem -Path $_ -Recurse -Filter "*.clef" }
-    $capPattern = "SYM_[A-Z0-9_]+_CAP|\bSYM_CAP\b|SymRegion\.[A-Za-z0-9_]+Base|FORM_MAX_GROW_|WS_MAX_SLAB_CAP|DIR_[A-Z0-9_]+_CAP|OPEN_[A-Z0-9_]+_CAP|SYM_ZI_WORDS|SYM_HASH_.*_MASK|Array\.zeroCreate.*TypeRangeMax"
+    $capPattern = "SYM_[A-Z0-9_]+_CAP|\bSYM_CAP\b|SymRegion\.[A-Za-z0-9_]+Base|FORM_MAX_GROW_|FORM_LOC_CAP|WS_MAX_SLAB_CAP|DIR_[A-Z0-9_]+_CAP|OPEN_[A-Z0-9_]+_CAP|SYM_ZI_WORDS|SYM_HASH_.*_MASK|Array\.zeroCreate.*TypeRangeMax"
     $capHits = $allClefSrc | Select-String -Pattern $capPattern
 
     $allVerFiles = $srcRoots | ForEach-Object { Get-ChildItem -Path $_ -Recurse -Include "*.fidproj","*.clef" }
@@ -150,60 +150,70 @@ try {
     for ($i = 0; $i -lt 1250; $i++) {
         [void]$sb.AppendLine("type Rec_${i} = { F_${i}: int }")
     }
+    [void]$sb.AppendLine("let bigLocals (x: int) : int =")
+    [void]$sb.AppendLine("    let v0 = x")
+    for ($i = 1; $i -le 1100; $i++) {
+        [void]$sb.AppendLine("    let v$i = v$($i-1) + 1")
+    }
+    [void]$sb.AppendLine("    v1100")
     [void]$sb.AppendLine("[<EntryPoint>]")
     [void]$sb.AppendLine("let main (_argv: string array) : int =")
     [void]$sb.AppendLine("    let e = BigEnum.EC_2299")
     [void]$sb.AppendLine("    let r : Rec_1249 = { F_1249 = K_2299 }")
-    [void]$sb.AppendLine("    if int e = 2299 && r.F_1249 = 2299 then 0 else 1")
+    [void]$sb.AppendLine("    if int e = 2299 && r.F_1249 = 2299 && bigLocals 0 = 1100 then 0 else 1")
     [System.IO.File]::WriteAllText($unbSrc, $sb.ToString())
 
-    $resUnb = Invoke-ClefMeasured -ArgList @("compile", $unbSrc, "--no-cache", "-o", $unbExe) -TimeoutMs 180000
+    $resUnb = Invoke-ClefMeasured -ArgList @("compile", $unbSrc, "--no-cache", "--verify-freeze", "--verify-form", "--shadow-kernel", "-o", $unbExe) -TimeoutMs 180000
     $unbRunRc = -1
     if ($resUnb.ExitCode -eq 0 -and (Test-Path $unbExe)) {
         & $unbExe | Out-Null
         $unbRunRc = $LASTEXITCODE
     }
-    if ($resUnb.ExitCode -eq 0 -and $resUnb.Output -notmatch "CCS8514" -and $unbRunRc -eq 0) {
-        Pass "G35-3 Unbounded 2,300 EnumCase + 2,300 Const + 1,250 Record compiled (0 CCS8514) & ran clean ($($resUnb.WallMs) ms, $($resUnb.PeakMB) MB)"
+    if ($resUnb.ExitCode -eq 0 -and $resUnb.Output -notmatch "CCS8514" -and $resUnb.Output -match "form-verify:\s+OK\b" -and $resUnb.Output -match "shadow-kernel:\s+OK\b" -and $unbRunRc -eq 0) {
+        Pass "G35-3 Unbounded 2,300 EnumCase + 2,300 Const + 1,250 Record + 1,100 FormBuilder locals compiled (0 CCS8514, form/shadow OK) & ran clean ($($resUnb.WallMs) ms, $($resUnb.PeakMB) MB)"
     } else {
         Fail "G35-3 Unbounded tables R2G" "compileRc=$($resUnb.ExitCode) runRc=$unbRunRc wall=$($resUnb.WallMs)ms rss=$($resUnb.PeakMB)MB out=$($resUnb.Output.Substring(0, [Math]::Min(350, $resUnb.Output.Length)))"
     }
 
     # -----------------------------------------------------------------------
     # G35-4: 5 Exponential Blowup Stress Fixtures (each Wall < 5000ms & Peak RSS < 500 MB)
+    #        Every fixture MUST parse & typecheck cleanly (0 lex, 0 parse, 0 syntax/type errors)
+    #        and genuinely exercise its target verification loop!
     # -----------------------------------------------------------------------
     $stressFixtures = @(
         @{
             Name = "Or26BoolEq"
+            ExpectProved = $false
             Code = @"
 module StressOr26
-let isLegal (a: int) (b: int) : bool =
-    (a = 0 && b = 1) || (a = 1 && b = 2) || (a = 2 && b = 3) || (a = 3 && b = 4) ||
-    (a = 4 && b = 5) || (a = 5 && b = 6) || (a = 6 && b = 7) || (a = 7 && b = 8) ||
-    (a = 8 && b = 9) || (a = 9 && b = 10) || (a = 10 && b = 11) || (a = 11 && b = 12) ||
-    (a = 12 && b = 13) || (a = 13 && b = 14) || (a = 14 && b = 15) || (a = 15 && b = 16) ||
-    (a = 16 && b = 17) || (a = 17 && b = 18) || (a = 18 && b = 19) || (a = 19 && b = 20) ||
-    (a = 20 && b = 21) || (a = 21 && b = 22) || (a = 22 && b = 23) || (a = 23 && b = 24) ||
-    (a = 24 && b = 25) || (a = 25 && b = 26)
 let checkTransition (a: int) (b: int) : bool =
-    require (a >= 0 && b >= 0)
-    let ok = isLegal a b
-    if ok = true then true else false
+    require (
+        (a = 0 && b = 1) || (a = 1 && b = 2) || (a = 2 && b = 3) || (a = 3 && b = 4) ||
+        (a = 4 && b = 5) || (a = 5 && b = 6) || (a = 6 && b = 7) || (a = 7 && b = 8) ||
+        (a = 8 && b = 9) || (a = 9 && b = 10) || (a = 10 && b = 11) || (a = 11 && b = 12) ||
+        (a = 12 && b = 13) || (a = 13 && b = 14) || (a = 14 && b = 15) || (a = 15 && b = 16) ||
+        (a = 16 && b = 17) || (a = 17 && b = 18) || (a = 18 && b = 19) || (a = 19 && b = 20) ||
+        (a = 20 && b = 21) || (a = 21 && b = 22) || (a = 22 && b = 23) || (a = 23 && b = 24) ||
+        (a = 24 && b = 25) || (a = 25 && b = 26)
+    )
+    ensure fun r -> r = true
+    b = a + 1
 [<EntryPoint>]
 let main (_argv: string array) : int = if checkTransition 0 1 then 0 else 1
 "@
         },
         @{
             Name = "CutSat20Neq"
+            ExpectProved = $false
             Code = @"
 module StressCutSat20
 let checkNeq (a: int) : int =
-    require (a >= 0 && a <= 30 &&
+    require (a >= 0 && a <= 20 &&
              a <> 1 && a <> 2 && a <> 3 && a <> 4 && a <> 5 &&
              a <> 6 && a <> 7 && a <> 8 && a <> 9 && a <> 10 &&
              a <> 11 && a <> 12 && a <> 13 && a <> 14 && a <> 15 &&
              a <> 16 && a <> 17 && a <> 18 && a <> 19 && a <> 20)
-    ensure fun r -> r >= 0
+    ensure fun r -> r = 0
     a
 [<EntryPoint>]
 let main (_argv: string array) : int = checkNeq 0
@@ -211,6 +221,7 @@ let main (_argv: string array) : int = checkNeq 0
         },
         @{
             Name = "While20If"
+            ExpectProved = $false
             Code = @"
 module StressWhile20If
 let runLoop (n: int) (m: int) : int =
@@ -249,10 +260,12 @@ let main (_argv: string array) : int = if runLoop 3 5 >= 0 then 0 else 1
         },
         @{
             Name = "LinearDag25"
+            ExpectProved = $true
             Code = @"
 module StressLinearDag25
 let dag25 (x0: int) : int =
     require (x0 >= 0 && x0 <= 1)
+    ensure fun r -> r >= 0 && r <= 33554432
     let x1 = x0 + x0
     let x2 = x1 + x1
     let x3 = x2 + x2
@@ -285,11 +298,12 @@ let main (_argv: string array) : int = if dag25 0 = 0 then 0 else 1
         },
         @{
             Name = "Forall1e9"
+            ExpectProved = $false
             Code = @"
 module StressForall1e9
 let checkHugeForall () : int =
-    let ok = forall i in 0 .. 1000000000 -> i >= 0
-    if ok then 0 else 1
+    ensure (for i in 0 .. 1000000000 -> (i * i) % 2 = i % 2)
+    0
 [<EntryPoint>]
 let main (_argv: string array) : int = checkHugeForall ()
 "@
@@ -302,9 +316,11 @@ let main (_argv: string array) : int = checkHugeForall ()
         $fxPath = Join-Path $tmpDir ("stress_" + $fx.Name + ".clef")
         [System.IO.File]::WriteAllText($fxPath, $fx.Code)
         $res = Invoke-ClefMeasured -ArgList @("compile", $fxPath, "--check-only", "--analysis", "--no-cache") -TimeoutMs 15000
-        $ok = ($res.WallMs -lt 5000) -and ($res.PeakMB -lt 500) -and ($res.ExitCode -ne -999)
+        $noSyntaxErr = ($res.Output -notmatch "CCS0010|CCS0039|CCS0001") -and ($res.ExitCode -eq 0 -or ($res.Output -match "0 lex, 0 parse" -and $res.Output -match "CCS8483"))
+        $verdictOk = if ($fx.ExpectProved) { $res.ExitCode -eq 0 -and ($res.Output -match "check:\s+OK") } else { $noSyntaxErr }
+        $ok = ($res.WallMs -lt 5000) -and ($res.PeakMB -lt 500) -and ($res.ExitCode -ne -999) -and $verdictOk
         if (-not $ok) { $stressAllOk = $false }
-        $stressSummary += "$($fx.Name):rc=$($res.ExitCode),$($res.WallMs)ms,$($res.PeakMB)MB"
+        $stressSummary += "$($fx.Name):rc=$($res.ExitCode),$($res.WallMs)ms,$($res.PeakMB)MB,synOk=$noSyntaxErr"
     }
     if ($stressAllOk) {
         Pass "G35-4 All 5 exponential blowup stress fixtures bounded (<5s & <500MB each): $($stressSummary -join '; ')"
