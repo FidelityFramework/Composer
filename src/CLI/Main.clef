@@ -816,6 +816,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     let mutable cliCpu = ""
     let mutable cacheDirOverride = ""
     let mutable dossierPath = ""
+    let mutable rocqPath = ""
     let mutable target = CompileTarget.Cpu
     let mutable emitIr = false
     let mutable checkOnly = false
@@ -890,6 +891,9 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
             i <- i + 2
         elif a = "--emit-dossier" && i + 1 < argv.Length then
             dossierPath <- argv.[i + 1]
+            i <- i + 2
+        elif a = "--emit-rocq" && i + 1 < argv.Length then
+            rocqPath <- argv.[i + 1]
             i <- i + 2
         elif a = "--mcpu" then
             if i + 1 < argv.Length && argv.[i + 1].Length > 0 && not (strStartsWith argv.[i + 1] "-") then
@@ -1273,13 +1277,16 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
     if settingErr then 1
     elif target = CompileTarget.Invalid then 2
     elif inPath.Length = 0 then
-        Console.ewriteln "usage: clef compile <input.clef|input.clefx|project.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu|wasm] [--override] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--diag-format text|json] [--analysis] [--dump-rpc-wait]"
+        Console.ewriteln "usage: clef compile <input.clef|input.clefx|project.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu|wasm] [--override] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--emit-rocq <path.v>] [--diag-format text|json] [--analysis] [--dump-rpc-wait]"
         2
     elif emergGate = -1 then
         Console.ewriteln "clef compile: REFUSED --unsafe-emergency-bootstrap-skip-proofs requires explicit human authorization via CLEF_HUMAN_AUTHORIZED_BOOTSTRAP=1 (preliminary Stage-1 ProofKernel recovery only)"
         2
     elif emergGate = -2 then
         Console.ewriteln "clef compile: REFUSED --unsafe-emergency-bootstrap-skip-proofs cannot be combined with --check-only, --smt, --locked, or --strict-ci (forbidden combination)"
+        2
+    elif emergencySkipProofs && rocqPath.Length > 0 then
+        Console.ewriteln "clef compile: REFUSED --unsafe-emergency-bootstrap-skip-proofs cannot be combined with --emit-rocq (forbidden combination)"
         2
     elif reportOpen && not checkOnly then
         Console.ewriteln "clef compile: REFUSED --report-open requires --check-only (exploratory inspection only; cannot emit code with open contracts)"
@@ -1358,7 +1365,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                     wArgs.[wi + 1] <- exportModName
                 shardHandles.[ws - 1] <- if selfExe.Length > 0 then spawnExecAsync selfExe wArgs else -1
                 ws <- ws + 1
-        let bypassTier1 = (jsonDiag && showAnalysis) || noCache || useSmt || auditProofs || auditAstMutations || verifyFreeze || verifyForm || dumpForm || shadowKernel || strictCi || reportOpen || foldMask <> 255 || dossierPath.Length > 0 || shardCnt > 1 || linkMode <> 0 || exportBarePath.Length > 0 || effWarnAsErr || cliHasDefines || showRpcWait
+        let bypassTier1 = (jsonDiag && showAnalysis) || noCache || useSmt || auditProofs || auditAstMutations || verifyFreeze || verifyForm || dumpForm || shadowKernel || strictCi || reportOpen || foldMask <> 255 || dossierPath.Length > 0 || rocqPath.Length > 0 || shardCnt > 1 || linkMode <> 0 || exportBarePath.Length > 0 || effWarnAsErr || cliHasDefines || showRpcWait
         if wantParallel && bypassTier1 then
             spawnWorkersNow ()
             spawnedEarly <- true
@@ -1535,7 +1542,7 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                           VerifyForm = verifyForm
                           ShadowKernel = shadowKernel
                           DumpForm = dumpForm
-                          EmitDossier = dossierPath.Length > 0
+                          EmitDossier = dossierPath.Length > 0 || rocqPath.Length > 0
                           StrictCi = strictCi
                           ReportOpen = reportOpen
                           FoldMask = foldMask
@@ -1601,6 +1608,10 @@ let cmdCompile (argv: string array) (startIdx: int) : int =
                         st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 if dossierPath.Length > 0 then
                     writeCompileDossier dossierPath inPath src tok ast ex sym st phgHdr phgObs phgCts ccPool stats fnCacheHdr.[6]
+                if rocqPath.Length > 0 then
+                    if not (writeCompileRocq rocqPath inPath src tok ast ex sym st phgHdr phgCts stats) then
+                        Console.ewriteln "error[CCS8488] [KernelProofRejected]: --emit-rocq refused (compilation errors, violated obligations, saturation, or non-proved contracts present)"
+                        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 if st.[(stSlotIdx StateSlot.ErrCnt)] <> 0 then
                     let diags = diagTableSoaCreate 256
                     let dCnt = diagCollectAll tok ast sym st phgHdr phgObs phgCts diags 256
@@ -2492,6 +2503,7 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
     let mutable diffNew = ""
     let mutable unsupportedTarget = false
     let mutable showPending = false
+    let mutable includePrivate = false
     let mutable denyWarnings = false
     let mutable i = startIdx
     while i < argv.Length do
@@ -2514,6 +2526,9 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
             i <- argv.Length
         elif a = "--show-pending" then
             showPending <- true
+            i <- i + 1
+        elif a = "--include-private" then
+            includePrivate <- true
             i <- i + 1
         elif a = "--deny-warnings" then
             denyWarnings <- true
@@ -2631,8 +2646,8 @@ let cmdDoc (argv: string array) (startIdx: int) : int =
                 let phgObs = fe.PhgObs
                 let phgCts = fe.PhgCts
                 let lintOut : int array = Array.zeroCreate 1
-                let outBuf : int array = Array.zeroCreate 524288
-                let jLen = docEmitJson pkgName pkgVer src srcLen tok ast ex sym st phgHdr phgObs phgCts showPending lintOut outBuf
+                let outBuf : int array = Array.zeroCreate 2097152
+                let jLen = docEmitJsonEx pkgName pkgVer src srcLen tok ast ex sym st phgHdr phgObs phgCts showPending includePrivate lintOut outBuf
                 let mutable rc = 0
                 if jsonOut.Length > 0 then
                     if writeFileBytes jsonOut outBuf jLen <> 0 then rc <- 1
@@ -2778,14 +2793,14 @@ let printHelp () : unit =
     Console.writeln "  clef check [path] [--target <t>] [--override] [--analysis] [--no-cache] [--cache-dir <dir>] [--locked] [--diag-format text|json]"
     Console.writeln "  clef run [path] [--no-cache] [--cache-dir <dir>] [--locked] [-- <args...>]"
     Console.writeln "  clef test [path] [--doc] [--no-cache] [--cache-dir <dir>] [--locked]"
-    Console.writeln "  clef doc [path] [--emit-json <out.json>] [--llms <out.md>] [--html <out.html>] [--diff <v1.json> <v2.json>] [--show-pending] [--deny-warnings]"
+    Console.writeln "  clef doc [path] [--emit-json <out.json>] [--llms <out.md>] [--html <out.html>] [--diff <v1.json> <v2.json>] [--show-pending] [--include-private] [--deny-warnings]"
     Console.writeln "  clef pack [path] [-o <out.cpak>]"
     Console.writeln "  clef publish [path] [--registry <url>] [--token <tok>]"
     Console.writeln "  clef search <query> [--registry <url>]"
     Console.writeln "  clef add <pkg>[@<verReq>] [--registry <url>] [--project <path.fidproj>]"
     Console.writeln "  clef restore [path] [--frozen]"
     Console.writeln "  clef cache clean [path]"
-    Console.writeln "  clef compile <input.clef|.clefx|.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu|wasm] [--override] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--diag-format text|json] [--analysis] [--dump-rpc-wait] [--color auto|always|never]"
+    Console.writeln "  clef compile <input.clef|.clefx|.fidproj> [-o <out>] [--target cpu|jsir|gpu|fpga|npu|mcu|wasm] [--override] [--mcpu <cpu>] [--emit-ir] [--check-only] [--no-cache] [--cache-dir <dir>] [--locked] [--emit-dossier <path.json>] [--emit-rocq <path.v>] [--diag-format text|json] [--analysis] [--dump-rpc-wait] [--color auto|always|never]"
     Console.writeln "  clef repl | x | clefx [--eval \"<expr>\"] [<script.clefx>] [--target <t>] [--emit-ir] [--check-only]"
     Console.writeln "  clef farscape <overlay.farscape.toml> [-o <out.clef>]"
     Console.writeln "  clef phg <input.clef> -o <out.fphg>"

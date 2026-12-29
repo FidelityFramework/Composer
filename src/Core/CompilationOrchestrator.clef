@@ -43,6 +43,7 @@ open Clef.Compiler.Service.Diagnostics.Analysis
 open Clef.Compiler.Service.Diagnostics.Diagnostics
 open Clef.Compiler.Service.Diagnostics.Dossier
 open Clef.Compiler.Service.Diagnostics.SourceDocs
+open Clef.Compiler.Service.Diagnostics.RocqExport
 open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader
 open FidprojHost
@@ -264,6 +265,25 @@ let writeCompileDossier (dossierPath: string) (inPath: string) (src: int array) 
         if dDir.Length > 0 && dDir <> "." then ensureDirRecursive dDir
         let _ = writeFileBytes dossierPath dBuf dLen
         ()
+
+/// Fail-closed Tier 2 -> Tier 4 zero-axiom Rocq 9.3.0 bridge writer (`--emit-rocq <path.v>`).
+let writeCompileRocq (rocqPath: string) (inPath: string) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgHdr: int array) (phgCts: PhgCtsSoA) (stats: int array) : bool =
+    require (phgHdr.Length >= 32 && st.Length >= 64 && stats.Length >= 28)
+    if rocqPath.Length = 0 then true
+    elif st.[stSlotIdx StateSlot.ErrCnt] <> 0 || phgHdr.[phgHdrSlot PhgHdrSlot.ObViolated] <> 0 ||
+         phgHdr.[phgHdrSlot PhgHdrSlot.SatCnt] <> 0 || stats.[6] <> 0 || stats.[7] <> 0 then
+        false
+    else
+        let pkgMeta : string array = Array.zeroCreate 2
+        extractPackageNameVersion inPath pkgMeta
+        let rBufCap = rocqRecommendedBufSize phgHdr st sym src.Length
+        let rBuf : int array = Array.zeroCreate rBufCap
+        let rLen = rocqEmitTier2Bridge pkgMeta.[0] pkgMeta.[1] src tok ast ex sym st phgHdr phgCts rBuf
+        if rLen < 0 then false
+        else
+            let rDir = dirOfPath (normalizePath rocqPath)
+            if rDir.Length > 0 && rDir <> "." then ensureDirRecursive rDir
+            writeFileBytes rocqPath rBuf rLen = 0
 
 /// Fail-closed authorization gate for `--unsafe-emergency-bootstrap-skip-proofs`:
 /// Returns `0` (inactive), `1` (human-authorized & safe), `-1` (missing/invalid human env), or `-2` (forbidden flag combo, including `--strict-ci`).
