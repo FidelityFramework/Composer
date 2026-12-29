@@ -65,6 +65,11 @@ try {
         (Join-Path $ws "Composer\src")
     )
     $alexCgu = [System.IO.File]::ReadAllText((Join-Path $ws "Alex\src\Alex\MlirCguEmitter.clef"))
+    $alexWit = [System.IO.File]::ReadAllText((Join-Path $ws "Alex\src\Alex\MlirWitnesses.clef"))
+    $alexInl = [System.IO.File]::ReadAllText((Join-Path $ws "Alex\src\Alex\MlirLeafInliner.clef"))
+    $alexPat = [System.IO.File]::ReadAllText((Join-Path $ws "Alex\src\Alex\MlirPatterns.clef"))
+    $alexRt  = [System.IO.File]::ReadAllText((Join-Path $ws "Alex\src\Alex\MlirRuntimeHelpers.clef"))
+    $alexBw  = [System.IO.File]::ReadAllText((Join-Path $ws "Alex\src\Alex\MlirByteWriter.clef"))
     $jsirSrc = [System.IO.File]::ReadAllText((Join-Path $ws "Composer\src\BackEnd\JSIR\JsirEmitter.clef"))
     $circtSrc = [System.IO.File]::ReadAllText((Join-Path $ws "Composer\src\BackEnd\CIRCT\CirctEmitter.clef"))
     $gpuSrc = [System.IO.File]::ReadAllText((Join-Path $ws "Composer\src\BackEnd\GPU\GpuEmitter.clef"))
@@ -74,12 +79,18 @@ try {
 
     $wiringOk =
         ($alexCgu -match "BackendEmitCtx") -and
+        ($alexWit -match "BackendEmitCtx") -and
+        ($alexInl -match "BackendEmitCtx") -and
+        ($alexPat -match "BackendEmitCtx") -and
+        ($alexRt  -match "BackendEmitCtx") -and
+        ($alexBw  -match "BackendEmitCtx") -and
         ($jsirSrc -match "BackendEmitCtx") -and
         ($circtSrc -match "BackendEmitCtx") -and
         ($gpuSrc -match "BackendEmitCtx") -and
         ($aieSrc -match "BackendEmitCtx") -and
         ($linkSrc -match "BackendEmitCtx") -and
-        ($orchSrc -match "EmitCtx:\s*BackendEmitCtx")
+        ($orchSrc -match "EmitCtx:\s*BackendEmitCtx") -and
+        ($orchSrc -match "fkBuildVerifiedEmittedCtx")
 
     # CPU native + freeze/form/shadow verification
     $cpuProg = Join-Path $tmpDir "s41_cpu_widths.clef"
@@ -200,13 +211,15 @@ type Huge52<$tpNames> = { $tpFields }
 let pick51 (h: Huge52<$tpNames>) : 't51 =
     h.F51
 
+let id52<$tpNames> (x: 't51) : 't51 = x
+
 let readLast (h: Huge52<$tpArgs>) : int =
-    h.F0 + h.F45 + pick51 h
+    h.F0 + h.F45 + pick51 h + id52<$tpArgs> 4
 
 [<EntryPoint>]
 let main (_argv: string array) : int =
     let h : Huge52<$tpArgs> = { $tpInits }
-    if readLast h = 96 then 0 else 1
+    if readLast h = 100 then 0 else 1
 "@)
     $rTvar = Invoke-Clef -ArgList @("compile", $tvarProg, "--no-cache", "--verify-freeze", "--verify-form", "--shadow-kernel", "-o", $tvarExe)
     $tvarRunRc = -1
@@ -227,7 +240,7 @@ let main (_argv: string array) : int =
     # -----------------------------------------------------------------------
     $allClefSrc = $srcRoots | ForEach-Object { Get-ChildItem -Path $_ -Recurse -Filter "*.clef" }
     $edgeHits = $allClefSrc | Select-String -Pattern "\bPhgEdgesSoA\b|\bphgEdgesSoaCreate\b|\bphgAddEdge\b|\bPHG_EDGE_MAX_ROWS\b"
-    $deadAstHits = $allClefSrc | Select-String -Pattern "\bast\.BoundsConflict\b"
+    $deadAstHits = $allClefSrc | Select-String -Pattern "\bast\.BoundsConflict\b|\bwkB?\.Extent\b"
     $phgSrcDir = Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG"
     $purityHits = Get-ChildItem -Path $phgSrcDir -Filter "*.clef" | Select-String -Pattern "\bVmSoaTable\b|\bextern\s+let\b"
     $hasReleaseHook = $orchSrc -match "releasePostFreezeTransientScratch|ccPoolStoreRelease\s+ccPool"
@@ -236,7 +249,7 @@ let main (_argv: string array) : int =
     $deadAstCnt = if ($deadAstHits) { $deadAstHits.Count } else { 0 }
     $purityCnt = if ($purityHits) { $purityHits.Count } else { 0 }
     if ($edgeCnt -eq 0 -and $deadAstCnt -eq 0 -and $purityCnt -eq 0 -and $hasReleaseHook) {
-        Pass "S4-3 Static retirement audit: 0 PhgEdgesSoA refs, 0 dead ast.BoundsConflict refs, 0 PHG001-003 violations, & post-freeze scratch release wired"
+        Pass "S4-3 Static retirement audit: 0 PhgEdgesSoA refs, 0 dead ast.BoundsConflict/AstWorkSoA.Extent refs, 0 PHG001-003 violations, & post-freeze scratch release wired"
     } else {
         Fail "S4-3 Static retirement audit" "edgeHits=$edgeCnt deadAstHits=$deadAstCnt purityHits=$purityCnt releaseHook=$hasReleaseHook"
     }
@@ -394,10 +407,124 @@ let main (_argv: string array) : int =
     $r44Mut = Invoke-Clef -ArgList @("compile", $s44Mut, "--check-only", "--analysis", "--diag-format", "json", "--no-cache")
     $ok44e3 = ($r44Mut.ExitCode -ne 0) -and ($r44Mut.Output -match "CLEF7055")
 
-    if ($ok44a -and $ok44b -and $ok44c -and $ok44d -and $ok44e1 -and $ok44e2 -and $ok44e3) {
-        Pass "S4-4 0214 Frac.discharge -> Result<unit, Frac<'A>> (retry OK native+JSIR, Error drop/wildcard -> CCS8475, Never -> CCS8477, noEq/noCopy/mut -> CLEF7055)"
+    # 4f: Adversarial 0214 linearity bypasses & compound-type CLEF7055 checks
+    $s44DiscWild = Join-Path $tmpDir "s44_disc_wild.clef"
+    [System.IO.File]::WriteAllText($s44DiscWild, @'
+module S44DiscWild
+let f (a: int) (g: int) : int =
+    let (v, d) = Frac.alloc a
+    let _ = Frac.discharge g d
+    v
+[<EntryPoint>]
+let main (_argv: string array) : int = f 10 20
+'@)
+    $r44DiscWild = Invoke-Clef -ArgList @("compile", $s44DiscWild, "--check-only", "--analysis", "--diag-format", "json", "--no-cache")
+    $ok44f1 = ($r44DiscWild.ExitCode -ne 0) -and ($r44DiscWild.Output -match "CCS8475")
+
+    $s44BareWild = Join-Path $tmpDir "s44_bare_wild.clef"
+    [System.IO.File]::WriteAllText($s44BareWild, @'
+module S44BareWild
+let f (a: int) (g: int) : int =
+    let (v, d) = Frac.alloc a
+    match Frac.discharge g d with
+    | Ok () -> v
+    | _ -> -1
+[<EntryPoint>]
+let main (_argv: string array) : int = f 10 20
+'@)
+    $r44BareWild = Invoke-Clef -ArgList @("compile", $s44BareWild, "--check-only", "--analysis", "--diag-format", "json", "--no-cache")
+    $ok44f2 = ($r44BareWild.ExitCode -ne 0) -and ($r44BareWild.Output -match "CCS8475")
+
+    $s44BindDrop = Join-Path $tmpDir "s44_bind_drop.clef"
+    [System.IO.File]::WriteAllText($s44BindDrop, @'
+module S44BindDrop
+let f (a: int) (g: int) : int =
+    let (v, d) = Frac.alloc a
+    let r = Frac.discharge g d
+    v
+[<EntryPoint>]
+let main (_argv: string array) : int = f 10 20
+'@)
+    $r44BindDrop = Invoke-Clef -ArgList @("compile", $s44BindDrop, "--check-only", "--analysis", "--diag-format", "json", "--no-cache")
+    $ok44f3 = ($r44BindDrop.ExitCode -ne 0) -and ($r44BindDrop.Output -match "CCS8475")
+
+    $s44NestCtor = Join-Path $tmpDir "s44_nest_ctor.clef"
+    [System.IO.File]::WriteAllText($s44NestCtor, @'
+module S44NestCtor
+let f (a: int) (g: int) : int =
+    let (v, d) = Frac.alloc a
+    match Frac.discharge g d with
+    | Ok () -> v
+    | Error (FracDebt _) -> -1
+[<EntryPoint>]
+let main (_argv: string array) : int = f 10 20
+'@)
+    $r44NestCtor = Invoke-Clef -ArgList @("compile", $s44NestCtor, "--check-only", "--analysis", "--diag-format", "json", "--no-cache")
+    $ok44f4 = ($r44NestCtor.ExitCode -ne 0) -and ($r44NestCtor.Output -match "CCS8475")
+
+    $s44DoubleRes = Join-Path $tmpDir "s44_double_res.clef"
+    [System.IO.File]::WriteAllText($s44DoubleRes, @'
+module S44DoubleRes
+let f (a: int) (g: int) : int =
+    let (v, d) = Frac.alloc a
+    let r = Frac.discharge g d
+    let x = match r with | Ok () -> 0 | Error d1 -> (let _ = Frac.discharge v d1 in 1)
+    let y = match r with | Ok () -> 0 | Error d2 -> (let _ = Frac.discharge v d2 in 2)
+    x + y
+[<EntryPoint>]
+let main (_argv: string array) : int = f 10 20
+'@)
+    $r44DoubleRes = Invoke-Clef -ArgList @("compile", $s44DoubleRes, "--check-only", "--analysis", "--diag-format", "json", "--no-cache")
+    $ok44f5 = ($r44DoubleRes.ExitCode -ne 0) -and ($r44DoubleRes.Output -match "CCS8475")
+
+    $s44PropIf = Join-Path $tmpDir "s44_prop_if.clef"
+    [System.IO.File]::WriteAllText($s44PropIf, @'
+module S44PropIf
+let retry (a: int) (g: int) (flag: bool) : Result<unit, Frac<int>> =
+    let (v, d) = Frac.alloc a
+    match Frac.discharge g d with
+    | Ok () -> Ok ()
+    | Error d2 ->
+        if flag then Error d2
+        else Frac.discharge v d2
+[<EntryPoint>]
+let main (_argv: string array) : int = 0
+'@)
+    $r44PropIf = Invoke-Clef -ArgList @("compile", $s44PropIf, "--check-only", "--analysis", "--diag-format", "json", "--no-cache")
+    $ok44f6 = ($r44PropIf.ExitCode -eq 0)
+
+    $s44OptMut = Join-Path $tmpDir "s44_opt_mut.clef"
+    [System.IO.File]::WriteAllText($s44OptMut, @'
+module S44OptMut
+type MutBox = { mutable X: int }
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let o : Option<MutBox> = Some { X = 1 }
+    let (v, d) = Frac.alloc o
+    let _ = Frac.discharge v d
+    0
+'@)
+    $r44OptMut = Invoke-Clef -ArgList @("compile", $s44OptMut, "--check-only", "--analysis", "--diag-format", "json", "--no-cache")
+    $ok44f7 = ($r44OptMut.ExitCode -ne 0) -and ($r44OptMut.Output -match "CLEF7055")
+
+    $s44TupMut = Join-Path $tmpDir "s44_tup_mut.clef"
+    [System.IO.File]::WriteAllText($s44TupMut, @'
+module S44TupMut
+type MutBox = { mutable X: int }
+[<EntryPoint>]
+let main (_argv: string array) : int =
+    let t = ({ X = 1 }, 5)
+    let (v, d) = Frac.alloc t
+    let _ = Frac.discharge v d
+    0
+'@)
+    $r44TupMut = Invoke-Clef -ArgList @("compile", $s44TupMut, "--check-only", "--analysis", "--diag-format", "json", "--no-cache")
+    $ok44f8 = ($r44TupMut.ExitCode -ne 0) -and ($r44TupMut.Output -match "CLEF7055")
+
+    if ($ok44a -and $ok44b -and $ok44c -and $ok44d -and $ok44e1 -and $ok44e2 -and $ok44e3 -and $ok44f1 -and $ok44f2 -and $ok44f3 -and $ok44f4 -and $ok44f5 -and $ok44f6 -and $ok44f7 -and $ok44f8) {
+        Pass "S4-4 0214 Frac.discharge -> Result<unit, Frac<'A>> (retry/prop-if OK, Error/wild/discard/double-match -> CCS8475, Never -> CCS8477, noEq/noCopy/mut/Option<Mut>/Tuple<Mut> -> CLEF7055)"
     } else {
-        Fail "S4-4 0214 Frac.discharge & CLEF7055" "retry=$ok44a(rc=$($r44Pos.ExitCode),run=$r44RunRc,js=$($r44Js.ExitCode)) drop=$ok44b wild=$ok44c never=$ok44d noEq=$ok44e1 noCopy=$ok44e2 mut=$ok44e3"
+        Fail "S4-4 0214 Frac.discharge & CLEF7055" "retry=$ok44a drop=$ok44b wild=$ok44c never=$ok44d noEq=$ok44e1 noCopy=$ok44e2 mut=$ok44e3 discW=$ok44f1 bareW=$ok44f2 bindD=$ok44f3 nestC=$ok44f4 dblR=$ok44f5 propIf=$ok44f6 optM=$ok44f7 tupM=$ok44f8"
     }
 
     # -----------------------------------------------------------------------

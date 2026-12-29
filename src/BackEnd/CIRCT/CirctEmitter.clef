@@ -363,87 +363,90 @@ let emitFpgaFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSo
     let _sFn = sym.Core.Fn
     let _sRec = sym.Core.Rec
     let _sRecFld = sym.Core.RecFld
-    let _fpgaStrictEager = beRequiresStrictEager emitCtx
-    emitStr out st "module {\n"
-    // RFC 0007 §5.2: Emit independent `seq.firmem` BRAM banks per column for settled Tier-2 (`DisjointColumns`) SoA structs!
-    let recCntF = st.[(stSlotIdx StateSlot.RecCnt)]
-    let recLimF = if recCntF <= 0 then 0 elif recCntF > sym.Core.Rec.Flags.Length then sym.Core.Rec.Flags.Length else recCntF
-    let mutable rfi = 0
-    while rfi < recLimF do
-        let _rHostFlags = beLookupRecHostFlags emitCtx _sRec.NameOff.[rfi] _sRec.NameLen.[rfi] _sRec.Flags.[rfi]
-        if recLayoutSoaTier sym rfi = SoaTier.DisjointColumns then
-            let ro = rfi
-            let fStart = _sRec.FldStart.[ro]
-            let fCnt = _sRec.FldCnt.[ro]
-            emitStr out st "  hw.module @soa_bram_"
-            emitSlice out st src _sRec.NameOff.[ro] _sRec.NameLen.[ro]
-            emitStr out st "(in %clk : !seq.clock, out ready : i1) {\n"
-            let mutable cfi = 0
-            while cfi < fCnt do
-                let fo = fStart + cfi
-                let et = contiguousElemTy sym (symEffRecFldTy sym (fo))
-                let eb = fpgaTypeBits sym et
-                emitStr out st "    %bank_"
-                emitSlice out st src _sRecFld.NameOff.[fo] _sRecFld.NameLen.[fo]
-                emitStr out st " = seq.firmem 0, 1, undefined, undefined : <256 x "
-                emitInt out st eb
-                emitStr out st ">\n"
-                cfi <- cfi + 1
-            emitStr out st "    %c1 = hw.constant 1 : i1\n"
-            emitStr out st "    hw.output %c1 : i1\n  }\n"
-        rfi <- rfi + 1
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
-    let mutable fi = 0
-    while fi < fnCnt do
-        let fo = fi
-        let flags = beLookupFnHostFlags emitCtx _sFn.NameOff.[fo] _sFn.NameLen.[fo] (symEffFnFlags sym (fo))
-        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) then
-            let dn = _sFn.DeclNode.[fo]
-            let pStart = _sFn.ParamStart.[fo]
-            let pCnt = _sFn.ParamCnt.[fo]
-            let retTy = (symEffFnRetTy sym (fo))
-            let retBits = fpgaTypeBits sym retTy
-            st.[(stSlotIdx StateSlot.Ssa)] <- 0
-            emitStr out st "  hw.module @"
-            emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
-            emitStr out st "("
-            let mutable pi = 0
-            while pi < pCnt do
-                let pn = ex.[pStart + pi]
-                let pnt = ast.F1.[pn].Idx
-                if pnt >= 0 && tokEqLit src tok pnt "clk" then
-                    emitStr out st "in %clk : !seq.clock, "
-                else
-                    let pTy = (astEffTy ast (pn))
-                    let eb = phgGetExactBits phgNodes (pn + 1)
-                    let wb = beLookupWidthBits emitCtx pn
-                    let pBits =
-                        if pTy >= (int TypeRange.RecBase) && pTy < (int TypeRange.DuBase) && recLayoutKindOf sym (pTy - (int TypeRange.RecBase)) = LayoutKind.BitPacked then
-                            fpgaTypeBits sym pTy
-                        elif eb > 0 && eb <= 64 then eb
-                        elif wb > 0 && wb <= 64 then wb
-                        else fpgaTypeBits sym pTy
-                    emitStr out st "in %"
-                    if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+    if not (beRequiresStrictEager emitCtx) then
+        Console.ewriteln "error[CCS8030] [TargetUnsupported]: --target fpga requires strictly Eager Has_no_heap BackendEmitCtx"
+        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+    else
+        emitStr out st "module {\n"
+        // RFC 0007 §5.2: Emit independent `seq.firmem` BRAM banks per column for settled Tier-2 (`DisjointColumns`) SoA structs!
+        let recCntF = st.[(stSlotIdx StateSlot.RecCnt)]
+        let recLimF = if recCntF <= 0 then 0 elif recCntF > sym.Core.Rec.Flags.Length then sym.Core.Rec.Flags.Length else recCntF
+        let mutable rfi = 0
+        while rfi < recLimF do
+            let rHostFlags = beLookupRecHostFlags emitCtx _sRec.NameOff.[rfi] _sRec.NameLen.[rfi] _sRec.Flags.[rfi]
+            if (rHostFlags &&& (int RecFlag.RefCell)) = 0 && recLayoutSoaTier sym rfi = SoaTier.DisjointColumns then
+                let ro = rfi
+                let fStart = _sRec.FldStart.[ro]
+                let fCnt = _sRec.FldCnt.[ro]
+                emitStr out st "  hw.module @soa_bram_"
+                emitSlice out st src _sRec.NameOff.[ro] _sRec.NameLen.[ro]
+                emitStr out st "(in %clk : !seq.clock, out ready : i1) {\n"
+                let mutable cfi = 0
+                while cfi < fCnt do
+                    let fo = fStart + cfi
+                    let et = contiguousElemTy sym (symEffRecFldTy sym (fo))
+                    let eb = fpgaTypeBits sym et
+                    emitStr out st "    %bank_"
+                    emitSlice out st src _sRecFld.NameOff.[fo] _sRecFld.NameLen.[fo]
+                    emitStr out st " = seq.firmem 0, 1, undefined, undefined : <256 x "
+                    emitInt out st eb
+                    emitStr out st ">\n"
+                    cfi <- cfi + 1
+                emitStr out st "    %c1 = hw.constant 1 : i1\n"
+                emitStr out st "    hw.output %c1 : i1\n  }\n"
+            rfi <- rfi + 1
+        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let mutable fi = 0
+        while fi < fnCnt do
+            let fo = fi
+            let flags = beLookupFnHostFlags emitCtx _sFn.NameOff.[fo] _sFn.NameLen.[fo] (symEffFnFlags sym (fo))
+            if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) then
+                let dn = _sFn.DeclNode.[fo]
+                let pStart = _sFn.ParamStart.[fo]
+                let pCnt = _sFn.ParamCnt.[fo]
+                let retTy = (symEffFnRetTy sym (fo))
+                let retBits = fpgaTypeBits sym retTy
+                st.[(stSlotIdx StateSlot.Ssa)] <- 0
+                emitStr out st "  hw.module @"
+                emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+                emitStr out st "("
+                let mutable pi = 0
+                while pi < pCnt do
+                    let pn = ex.[pStart + pi]
+                    let pnt = ast.F1.[pn].Idx
+                    if pnt >= 0 && tokEqLit src tok pnt "clk" then
+                        emitStr out st "in %clk : !seq.clock, "
                     else
-                        emitStr out st "p"
-                        emitInt out st pi
-                    emitStr out st " : i"
-                    emitInt out st pBits
-                    emitStr out st ", "
-                pi <- pi + 1
-            emitStr out st "out result : i"
-            emitInt out st retBits
-            emitStr out st ") {\n"
-            emitStr out st "    %w_zero = hw.constant 0 : i32\n"
-            let resW = emitFpgaExpr ast.F5.[dn] src tok ast ex sym st out
-            emitStr out st "    hw.output %w"
-            emitInt out st resW
-            emitStr out st " : i"
-            emitInt out st retBits
-            emitStr out st "\n  }\n"
-        fi <- fi + 1
-    emitStr out st "}\n"
+                        let pTy = (astEffTy ast (pn))
+                        let eb = phgGetExactBits phgNodes (pn + 1)
+                        let wb = beLookupWidthBits emitCtx pn
+                        let pBits =
+                            if pTy >= (int TypeRange.RecBase) && pTy < (int TypeRange.DuBase) && recLayoutKindOf sym (pTy - (int TypeRange.RecBase)) = LayoutKind.BitPacked then
+                                fpgaTypeBits sym pTy
+                            elif eb > 0 && eb <= 64 then eb
+                            elif wb > 0 && wb <= 64 then wb
+                            else fpgaTypeBits sym pTy
+                        emitStr out st "in %"
+                        if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+                        else
+                            emitStr out st "p"
+                            emitInt out st pi
+                        emitStr out st " : i"
+                        emitInt out st pBits
+                        emitStr out st ", "
+                    pi <- pi + 1
+                emitStr out st "out result : i"
+                emitInt out st retBits
+                emitStr out st ") {\n"
+                emitStr out st "    %w_zero = hw.constant 0 : i32\n"
+                let resW = emitFpgaExpr ast.F5.[dn] src tok ast ex sym st out
+                emitStr out st "    hw.output %w"
+                emitInt out st resW
+                emitStr out st " : i"
+                emitInt out st retBits
+                emitStr out st "\n  }\n"
+            fi <- fi + 1
+        emitStr out st "}\n"
 
 let emitFpgaFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
     emitFpgaFileWithCtx (backendEmitCtxEmpty true) src tok ast ex sym st phgNodes out

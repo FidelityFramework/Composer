@@ -2510,15 +2510,9 @@ let runFrontendPipeline (src: int array) (st: int array) (fileSpans: FileSpanSoA
         stats.[32] <- sym.Raw.[tcFlagIdx TcFlagSlot.AuditFailed]
     let mutable emittedCtxSlab = emittedSoaCreate 1 1
     let mutable hasEmittedCtx = false
-    if hasForm && st.[stSlotIdx StateSlot.ErrCnt] = 0 && form.Counts.Length = FC_COUNTS_LEN && form.Counts.[FC_FORM] > 1 && form.Counts.[FC_FORM] <= 65536 then
-        let fRows = form.Counts.[FC_FORM]
-        let ctxFacts = fkComputeFormFacts form
-        let ctxWidthCert : NodeIndex array = Array.create (fRows + 1) (nodeIndex (-1))
-        let ctxCheckCert : NodeIndex array = Array.create (fRows + 1) (nodeIndex (-1))
-        let ctxRealOut : int array = Array.zeroCreate 1
-        let ctxBoundOut : int array = Array.zeroCreate 2
+    if hasForm && st.[stSlotIdx StateSlot.ErrCnt] = 0 && form.Counts.Length = FC_COUNTS_LEN && form.Counts.[FC_FORM] > 1 then
         let ctxErrOut : int array = Array.zeroCreate 1
-        let emC = fkLowerFormRangeToEmitted form ctxFacts ccPool.LiveCerts.Buf ctxWidthCert ctxCheckCert 1 fRows ctxRealOut ctxBoundOut ctxErrOut
+        let emC = fkBuildVerifiedEmittedCtx form ctxErrOut
         if ctxErrOut.[0] = EMIT_VER_OK then
             emittedCtxSlab <- emC
             hasEmittedCtx <- true

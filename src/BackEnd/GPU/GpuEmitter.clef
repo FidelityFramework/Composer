@@ -136,92 +136,101 @@ let rec emitGpuExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (e
 /// @spec-rule: rule.contracts.erased-clauses-proof-only@0038, rule.section.per-target-context@0233
 let emitGpuFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let _sFn = sym.Core.Fn
-    let _gpuStrictEager = beRequiresStrictEager emitCtx
-    emitStr out st "module attributes {gpu.container_module} {\n"
-    emitStr out st "  gpu.module @clef_kernels {\n"
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
-    let mutable fi = 0
-    while fi < fnCnt do
-        let fo = fi
-        let flags = beLookupFnHostFlags emitCtx _sFn.NameOff.[fo] _sFn.NameLen.[fo] (symEffFnFlags sym (fo))
-        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) && fi <> st.[(stSlotIdx StateSlot.EntryFn)] then
-            let dn = _sFn.DeclNode.[fo]
-            let _provenGpuW = if dn >= 0 then beLookupProvenWidth emitCtx dn else widthByteUnsettled ()
-            let pStart = _sFn.ParamStart.[fo]
-            let pCnt = _sFn.ParamCnt.[fo]
-            st.[(stSlotIdx StateSlot.Ssa)] <- 0
-            emitStr out st "    gpu.func @"
-            emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
-            emitStr out st "(%out_buf: memref<?xi64>"
-            let mutable pi = 0
-            while pi < pCnt do
-                let pn = ex.[pStart + pi]
-                let pnt = ast.F1.[pn].Idx
-                emitStr out st ", %"
-                if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
-                else
-                    emitStr out st "p"
-                    emitInt out st pi
-                emitStr out st ": i64"
-                pi <- pi + 1
-            emitStr out st ") kernel {\n"
-            emitStr out st "      %c0_gpu = arith.constant 0 : i64\n"
-            let resS = emitGpuExpr ast.F5.[dn] src tok ast ex st out
-            let tid = freshSsa st
-            emitStr out st "      "
-            emitSsa out st tid
-            emitStr out st " = gpu.thread_id x\n"
-            emitStr out st "      memref.store "
-            emitSsa out st resS
-            emitStr out st ", %out_buf["
-            emitSsa out st tid
-            emitStr out st "] : memref<?xi64>\n"
-            emitStr out st "      gpu.return\n"
-            emitStr out st "    }\n"
-        fi <- fi + 1
-    emitStr out st "  }\n"
-    fi <- 0
-    while fi < fnCnt do
-        let fo = fi
-        let flags = (symEffFnFlags sym (fo))
-        if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) && fi <> st.[(stSlotIdx StateSlot.EntryFn)] then
-            let pStart = _sFn.ParamStart.[fo]
-            let pCnt = _sFn.ParamCnt.[fo]
-            emitStr out st "  func.func @launch_"
-            emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
-            emitStr out st "(%gridX: index, %blockX: index, %out_buf: memref<?xi64>"
-            let mutable pi = 0
-            while pi < pCnt do
-                let pn = ex.[pStart + pi]
-                let pnt = ast.F1.[pn].Idx
-                emitStr out st ", %"
-                if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
-                else
-                    emitStr out st "p"
-                    emitInt out st pi
-                emitStr out st ": i64"
-                pi <- pi + 1
-            emitStr out st ") {\n"
-            emitStr out st "    %c1 = arith.constant 1 : index\n"
-            emitStr out st "    gpu.launch_func @clef_kernels::@"
-            emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
-            emitStr out st " blocks in (%gridX, %c1, %c1) threads in (%blockX, %c1, %c1) args(%out_buf : memref<?xi64>"
-            let mutable pi2 = 0
-            while pi2 < pCnt do
-                let pn = ex.[pStart + pi2]
-                let pnt = ast.F1.[pn].Idx
-                emitStr out st ", %"
-                if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
-                else
-                    emitStr out st "p"
-                    emitInt out st pi2
-                emitStr out st " : i64"
-                pi2 <- pi2 + 1
-            emitStr out st ")\n"
-            emitStr out st "    func.return\n"
-            emitStr out st "  }\n"
-        fi <- fi + 1
-    emitStr out st "}\n"
+    if not (beRequiresStrictEager emitCtx) then
+        Console.ewriteln "error[CCS8030] [TargetUnsupported]: --target gpu requires strictly Eager Has_no_heap BackendEmitCtx"
+        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+    else
+        emitStr out st "module attributes {gpu.container_module} {\n"
+        emitStr out st "  gpu.module @clef_kernels {\n"
+        let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+        let mutable fi = 0
+        while fi < fnCnt do
+            let fo = fi
+            let flags = beLookupFnHostFlags emitCtx _sFn.NameOff.[fo] _sFn.NameLen.[fo] (symEffFnFlags sym (fo))
+            if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) && fi <> st.[(stSlotIdx StateSlot.EntryFn)] then
+                let dn = _sFn.DeclNode.[fo]
+                let pStart = _sFn.ParamStart.[fo]
+                let pCnt = _sFn.ParamCnt.[fo]
+                st.[(stSlotIdx StateSlot.Ssa)] <- 0
+                emitStr out st "    gpu.func @"
+                emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+                emitStr out st "(%out_buf: memref<?xi64>"
+                let mutable pi = 0
+                while pi < pCnt do
+                    let pn = ex.[pStart + pi]
+                    let pnt = ast.F1.[pn].Idx
+                    emitStr out st ", %"
+                    if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+                    else
+                        emitStr out st "p"
+                        emitInt out st pi
+                    emitStr out st ": i64"
+                    pi <- pi + 1
+                let bodyN = if dn >= 0 && dn < ast.F5.Length then ast.F5.[dn] else -1
+                let provenBits = if bodyN >= 0 then beLookupWidthBits emitCtx bodyN else 0
+                emitStr out st ") kernel"
+                if provenBits > 0 && provenBits < 64 then
+                    emitStr out st " attributes {clef.proven_width_bits = "
+                    emitInt out st provenBits
+                    emitStr out st " : i32}"
+                emitStr out st " {\n"
+                emitStr out st "      %c0_gpu = arith.constant 0 : i64\n"
+                let resS = emitGpuExpr ast.F5.[dn] src tok ast ex st out
+                let tid = freshSsa st
+                emitStr out st "      "
+                emitSsa out st tid
+                emitStr out st " = gpu.thread_id x\n"
+                emitStr out st "      memref.store "
+                emitSsa out st resS
+                emitStr out st ", %out_buf["
+                emitSsa out st tid
+                emitStr out st "] : memref<?xi64>\n"
+                emitStr out st "      gpu.return\n"
+                emitStr out st "    }\n"
+            fi <- fi + 1
+        emitStr out st "  }\n"
+        fi <- 0
+        while fi < fnCnt do
+            let fo = fi
+            let flags = beLookupFnHostFlags emitCtx _sFn.NameOff.[fo] _sFn.NameLen.[fo] (symEffFnFlags sym (fo))
+            if not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Lambda) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.LocalErased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) && fi <> st.[(stSlotIdx StateSlot.EntryFn)] then
+                let pStart = _sFn.ParamStart.[fo]
+                let pCnt = _sFn.ParamCnt.[fo]
+                emitStr out st "  func.func @launch_"
+                emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+                emitStr out st "(%gridX: index, %blockX: index, %out_buf: memref<?xi64>"
+                let mutable pi = 0
+                while pi < pCnt do
+                    let pn = ex.[pStart + pi]
+                    let pnt = ast.F1.[pn].Idx
+                    emitStr out st ", %"
+                    if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+                    else
+                        emitStr out st "p"
+                        emitInt out st pi
+                    emitStr out st ": i64"
+                    pi <- pi + 1
+                emitStr out st ") {\n"
+                emitStr out st "    %c1 = arith.constant 1 : index\n"
+                emitStr out st "    gpu.launch_func @clef_kernels::@"
+                emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+                emitStr out st " blocks in (%gridX, %c1, %c1) threads in (%blockX, %c1, %c1) args(%out_buf : memref<?xi64>"
+                let mutable pi2 = 0
+                while pi2 < pCnt do
+                    let pn = ex.[pStart + pi2]
+                    let pnt = ast.F1.[pn].Idx
+                    emitStr out st ", %"
+                    if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+                    else
+                        emitStr out st "p"
+                        emitInt out st pi2
+                    emitStr out st " : i64"
+                    pi2 <- pi2 + 1
+                emitStr out st ")\n"
+                emitStr out st "    func.return\n"
+                emitStr out st "  }\n"
+            fi <- fi + 1
+        emitStr out st "}\n"
 
 let emitGpuFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     emitGpuFileWithCtx (backendEmitCtxEmpty true) src tok ast ex sym st out

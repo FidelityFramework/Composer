@@ -121,8 +121,11 @@ let lowerToWasm (buf: int array) (len: int) (path: string) (prefix: string) (src
 let lowerToWasmWithCtx (emitCtx: BackendEmitCtx) (buf: int array) (len: int) (path: string) (prefix: string) (src: int array) (sym: SymStore) (st: int array) : int =
     require (len >= 0 && len <= buf.Length)
     ensure (fun rc -> rc = 0 || rc = 1)
-    let _wasmStrict = beRequiresStrictEager emitCtx
-    lowerToWasm buf len path prefix src sym st
+    if emitCtx.IsNoHeapTarget then
+        Console.ewriteln "error[CCS8030] [TargetUnsupported]: WASM target cannot link with Has_no_heap BackendEmitCtx"
+        1
+    else
+        lowerToWasm buf len path prefix src sym st
 
 /// Stage 4 read-only ARM MCU object emitter consuming `BackendEmitCtx` (enforces `Has_no_heap` strict Eager contract!).
 let lowerToArmMcuObjWithCtx (emitCtx: BackendEmitCtx) (mlirBuf: int array) (mlirLen: int) (outObjPath: string) (tmpPrefix: string) (cpu: string) : int =

@@ -7131,7 +7131,7 @@ let emitJsirFileWithCtx (emitCtx: BackendEmitCtx) (runEntry: bool) (src: int arr
     let _sConst = sym.Core.Const
     let _sFn = sym.Core.Fn
     let _sEnum = sym.Ext.Enum
-    let _jsAllowLazy = beAllowsCallByNeed emitCtx
+    let jsAllowLazy = beAllowsCallByNeed emitCtx
     let enumCnt = sym.Raw.[(symSlot SymRegion.EnumCnt)]
     let mutable eChk = 0
     while eChk < enumCnt && eChk < sym.Ext.Enum.CaseCnt.Length do
@@ -7262,11 +7262,10 @@ let emitJsirFileWithCtx (emitCtx: BackendEmitCtx) (runEntry: bool) (src: int arr
         let isDefValOnly = (flags &&& (int FnFlag.JsExportDefault)) <> 0 && _sFn.ParamCnt.[fo] = 0
         if (flags &&& skipBits) = 0 && not isDefValOnly then
             let dn = _sFn.DeclNode.[fo]
-            let _provenWJs = if dn >= 0 then beLookupProvenWidth emitCtx dn else widthByteUnsettled ()
             let pStart = _sFn.ParamStart.[fo]
             let pCnt = _sFn.ParamCnt.[fo]
             let isAsyncFn = (flags &&& (int FnFlag.JsAsync)) <> 0
-            let isMemoGlobal = _jsAllowLazy && fnNeedsGlobalMemo fi ast sym st
+            let isMemoGlobal = jsAllowLazy && fnNeedsGlobalMemo fi ast sym st
             if isMemoGlobal then
                 emitJsirMemoLetZero fi false st out
                 emitJsirMemoLetZero fi true st out
