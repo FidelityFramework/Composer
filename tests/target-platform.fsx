@@ -96,14 +96,14 @@ let main (argv: string array) : int =
         let v1 = binary "v1.exe" ["--mcpu"; "x86-64"]
         require (defaultCpu = v3 && v3 <> v1) "dependent CPU changed target or controls did not distinguish CPUs")
     let platformFile relative =
-        File.ReadAllText(Path.Combine(__SOURCE_DIRECTORY__, "../../Fidelity.Platform", relative))
+        File.ReadAllText(Path.Combine(__SOURCE_DIRECTORY__, "../../Platform", relative))
     let llvm = File.ReadAllText(Path.Combine(__SOURCE_DIRECTORY__, "../src/BackEnd/LLVM/LlvmLowering.clef"))
     let fieldValue key text =
         let m = Regex.Match(text, key + "\\s*=\\s*\"([^\"]+)\"")
         require m.Success $"missing platform field {key}"
         m.Groups.[1].Value
     let profile name =
-        let manifest = platformFile (name + "/Fidelity.Platform.fidproj")
+        let manifest = platformFile (name + "/Platform.fidproj")
         let section = manifest.Split("[platform]").[1]
         ["description"; "arch"; "os"; "runtime_model"] |> List.map (fun key -> bad key (fieldValue key section)) |> String.concat "\n"
     for name, model in ["EK_RA6M5_HelloBlinky","M33"; "STM32H747I_DISCO_HelloDISCO","M7"; "STM32H747I_DISCO_HelloDISCO_Display","M7"; "STM32H747I_DISCO_HelloDISCO_Interactive","M7"; "STM32H747I_DISCO_HelloH7","M7"; "MeadowF7","M7"] do

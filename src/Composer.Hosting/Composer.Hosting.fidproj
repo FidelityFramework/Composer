@@ -11,7 +11,7 @@ word_size = 64
 [dependencies]
 PHG = { path = "../../../PHG/src/PHG/PHG.fidproj" }
 Clef.Arena = { path = "../../../clef/src/Clef.Arena/Clef.Arena.fidproj" }
-Fidelity.Data = { path = "../../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
+Data = { path = "../../../Data/clef/Data.fidproj" }
 
 [build]
 output_kind = "library"

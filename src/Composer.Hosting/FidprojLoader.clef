@@ -2,8 +2,8 @@ module Composer.Hosting.FidprojLoader
 open PHG.PhgTypes
 open Clef.Arena.SyntaxKinds
 open Composer.Hosting.HostPlatform
-open Fidelity.Data.SpanScanner
-open Fidelity.Data.Toml
+open Data.SpanScanner
+open Data.Toml
 
 // =========================================================================
 // Canonical Path Normalization, Directory Scanning, TOML Manifest Parsing,
@@ -717,7 +717,7 @@ module FidprojHost =
                     srcCntOut.[0] <- sc
             FD_OK
 
-    /// Read and parse a `.fidproj` manifest file once via `Fidelity.Data.Toml`.
+    /// Read and parse a `.fidproj` manifest file once via `Data.Toml`.
     /// Returns `HOST_PARSE_OK` (0), `HOST_PARSE_IO_ERR` (1), or `HOST_PARSE_TOML_ERR` (2).
     /// @spec-rule: rule.setting.word-size.agrees-with-platform@0006, rule.module.strict-file-order@0160
     let hostParseFidprojManifest

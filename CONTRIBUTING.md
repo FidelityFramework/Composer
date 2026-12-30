@@ -31,8 +31,8 @@ For manual builds use the same property. Build Windows and Linux checkouts in
 separate directories: sharing `obj`/`bin` between hosts is unsupported.
 
 The maintained source entry point is `src/CLI/Program.fs`. Build dependencies
-are `clef`, `Alex`, `PHG`, `BAREWire` and `Fidelity.Data`.
-Sample/source checking additionally needs `Fidelity.Platform` and the
+are `clef`, `Alex`, `PHG`, `BAREWire` and `Data`.
+Sample/source checking additionally needs `Platform` and the
 dependencies declared by each `.fidproj`. Bootstrap follows the current default
 branches; its revision output is the record for reproducing a run, not a lockfile.
 
@@ -67,7 +67,7 @@ a Windows output target. Unsupported hosts and tools fail manifest admission.
 
 ## Downstream tooling checks
 
-Apply the companion clef, PHG and Fidelity.Data portability changes
+Apply the companion clef, PHG and Data portability changes
 before running these checks. clef retains only lowercase `nuget.config`,
 including its vendored incremental-compiler feed; NuGet supplies the package
 root. PSG generated sources use LF checkouts for byte-for-byte drift tests.
@@ -86,7 +86,7 @@ dotnet fsi tools/Dev.fsx -- linux-proof-tests
 `proof-tools` installs the checksum-verified cvc5 1.3.0 host binary under the
 current user's toolchain directory. `downstream` and `ccs-tests` append that
 directory to their own PATH; they do not change the user's environment.
-`source-tools` clones Fidelity.Platform for source/proof checking. New clones
+`source-tools` clones Platform for source/proof checking. New clones
 enable Git long paths locally, since that repository contains long documentation
 paths. For an existing incomplete Windows checkout, set `git config
 core.longpaths true` there and restore the missing tracked files after checking
@@ -141,7 +141,7 @@ suites still require their declared target tools and runtime inputs.
 ## Windows MLIR prerequisite
 
 Install the reviewed [Windows x64 MLIR 22.1.8 zip](https://forge.spkez.dev/attachments/8183e223-503a-4777-839a-a462a3e4c9d2) attached to
-[tracking issue 139](https://forge.spkez.dev/FidelityFramework/Composer/issues/139#issuecomment-7254),
+[tracking issue 139](https://forge.brdpt.dev/FidelityFramework/Composer/issues/139#issuecomment-7254),
 then exercise the real source-proof path:
 
 ```text

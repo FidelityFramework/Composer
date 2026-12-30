@@ -60,9 +60,9 @@ open Clef.LSP.Protocol
 open Clef.LSP.Handlers
 open Clef.LSP.Server
 open Clef.Interactive.ReplSession
-open Fidelity.Platform.Environments.Browser.Wasm32
-open Fidelity.Data.SpanScanner
-open Fidelity.Data.Toml
+open Platform.Environments.Browser.Wasm32
+open Data.SpanScanner
+open Data.Toml
 
 // =========================================================================
 /// @spec-rule: rule.saturation.evidence@0239
@@ -758,18 +758,18 @@ let platformBits (target: CompileTarget) (declared: int) : int =
     else declared
 
 let profileCore (description: string) : string =
-    if description = "Fidelity.Platform.Profiles.EK_RA6M5_HelloBlinky.Description.descriptor" then "cortex-m33"
-    elif description = "Fidelity.Platform.MCU.ST.STM32F7.MeadowF7.Platform.descriptor" ||
-         description = "Fidelity.Platform.Profiles.STM32H747I_DISCO_HelloDISCO.Description.descriptor" ||
-         description = "Fidelity.Platform.Profiles.STM32H747I_DISCO_HelloDISCO_Interactive.Description.descriptor" ||
-         description = "Fidelity.Platform.Profiles.STM32H747I_DISCO_HelloDISCO_Display.Description.descriptor" ||
-         description = "Fidelity.Platform.Profiles.STM32H747I_DISCO_HelloH7.Description.descriptor" then "cortex-m7"
+    if description = "Platform.Profiles.EK_RA6M5_HelloBlinky.Description.descriptor" then "cortex-m33"
+    elif description = "Platform.MCU.ST.STM32F7.MeadowF7.Platform.descriptor" ||
+         description = "Platform.Profiles.STM32H747I_DISCO_HelloDISCO.Description.descriptor" ||
+         description = "Platform.Profiles.STM32H747I_DISCO_HelloDISCO_Interactive.Description.descriptor" ||
+         description = "Platform.Profiles.STM32H747I_DISCO_HelloDISCO_Display.Description.descriptor" ||
+         description = "Platform.Profiles.STM32H747I_DISCO_HelloH7.Description.descriptor" then "cortex-m7"
     else ""
 
 let supportedHostProfile (description: string) : bool =
-    if isWindowsHost () then description = "Fidelity.Platform.Profiles.Windows_x86_64_Console.Description.description"
-    else description = "Fidelity.Platform.Linux_x86_64.Description.description" ||
-         description = "Fidelity.Platform.Profiles.Linux_x86_64_WrenHello.Description.description"
+    if isWindowsHost () then description = "Platform.Profiles.Windows_x86_64_Console.Description.description"
+    else description = "Platform.Linux_x86_64.Description.description" ||
+         description = "Platform.Profiles.Linux_x86_64_WrenHello.Description.description"
 
 /// @spec-rule: rule.setting.word-size.agrees-with-platform@0006, rule.setting.command-line.disagreement-diagnosed@0006, rule.setting.command-line.override-is-reported@0006
 /// @spec-diag: CLEF1003@0006

@@ -334,7 +334,7 @@ let main (argv: string array) : int =
     Run-Project-Harness "bug081_witness_audit" $src @(
         'PHG = { path = "C:/wk/ClefWorkspace/PHG/src/PHG/PHG.fidproj" }'
         'Clef.Arena = { path = "C:/wk/ClefWorkspace/clef/src/Clef.Arena/Clef.Arena.fidproj" }'
-        'Fidelity.Data = { path = "C:/wk/ClefWorkspace/Fidelity.Data/clef/Fidelity.Data.fidproj" }'
+        'Data = { path = "C:/wk/ClefWorkspace/Data/clef/Data.fidproj" }'
         'Clef.Compiler.Service = { path = "C:/wk/ClefWorkspace/clef/src/Clef.Compiler.Service/Clef.Compiler.Service.fidproj" }'
     ) "0"
 }

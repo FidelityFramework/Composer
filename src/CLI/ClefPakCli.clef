@@ -9,9 +9,9 @@ open Composer.Core.Lockfile
 open Composer.Core.SourceLoader
 open Composer.Core.IncrementalCache
 open Composer.Core.CompilationOrchestrator
-open Fidelity.Data.SpanScanner
-open Fidelity.Data.Toml
-open Fidelity.Data.Json
+open Data.SpanScanner
+open Data.Toml
+open Data.Json
 open ClefPak.Core.Sha256
 open Sha256Impl
 open ClefPak.Core.SemVer

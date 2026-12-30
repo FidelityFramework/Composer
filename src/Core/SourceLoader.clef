@@ -9,8 +9,8 @@ open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader
 open FidprojHost
 open Composer.Core.WorkspaceRegistry
-open Fidelity.Data.SpanScanner
-open Fidelity.Data.Toml
+open Data.SpanScanner
+open Data.Toml
 
 // =========================================================================
 // 8. Zone B Host Pipeline: .fidproj DAG, Direct LLVM-C Backend & cvc5 Gate

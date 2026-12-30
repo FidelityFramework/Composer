@@ -12,7 +12,7 @@ open FidprojHost
 open Composer.Core.WorkspaceRegistry
 open Composer.Core.IncrementalCache
 open Composer.BackEnd.LLVM.LlvmLowering
-open Fidelity.Platform.Environments.Browser.Wasm32
+open Platform.Environments.Browser.Wasm32
 
 // The host calls main and C exports explicitly. Internal Clef functions, lifted
 // closures and compiler runtime symbols must not become browser API by accident.

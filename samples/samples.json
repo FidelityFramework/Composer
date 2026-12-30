@@ -67,7 +67,7 @@
       }
     },
     "sbc": {
-      "description": "Single-board computer targets; implementation planned in Fidelity.Platform",
+      "description": "Single-board computer targets; implementation planned in Platform",
       "projects": []
     }
   },

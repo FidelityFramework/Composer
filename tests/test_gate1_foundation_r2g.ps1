@@ -26,7 +26,7 @@ try {
     Write-Host "Compiler: $ClefExe"
 
     # -----------------------------------------------------------------------
-    # 1. G1-F3-1: .fidproj listing Fidelity.Platform.Browser BEFORE Clef.Core
+    # 1. G1-F3-1: .fidproj listing Platform.Browser BEFORE Clef.Core
     #    MUST place full Clef.Core unconditionally in Unit 0, expose multi-unit
     #    frozen dependency prefix (depUnits >= 2), and preserve Unit 0 range
     #    + 256-bit unit0Sha across downstream App.clef edits.
@@ -35,7 +35,7 @@ try {
     New-Item -ItemType Directory -Path $f3Dir -Force | Out-Null
     $f3Proj = Join-Path $f3Dir "ReorderedDeps.fidproj"
     $f3App = Join-Path $f3Dir "App.clef"
-    $platPath = (Join-Path $ws "Fidelity.Platform\Environments\Browser\wasm32\Fidelity.Platform.fidproj").Replace('\', '/')
+    $platPath = (Join-Path $ws "Platform\Environments\Browser\wasm32\Platform.fidproj").Replace('\', '/')
     $corePath = (Join-Path $ws "clef\src\Clef.Core\Clef.Core.fidproj").Replace('\', '/')
     [System.IO.File]::WriteAllText($f3Proj, @"
 [package]
@@ -49,7 +49,7 @@ target = "executable"
 word_size = 64
 
 [dependencies]
-Fidelity.Platform.Browser = { path = "$platPath" }
+Platform.Browser = { path = "$platPath" }
 Clef.Core = { path = "$corePath" }
 
 [build]
@@ -87,7 +87,7 @@ let main (_argv: string array) : int = f1 10 + f2 { A = 1; B = 2 }
         [int]$mF3A.Groups[3].Value -ge 2 -and
         $mF3A.Groups[6].Value -eq $mF3B.Groups[6].Value -and
         $mF3A.Groups[7].Value -eq $mF3B.Groups[7].Value) {
-        Pass "G1-F3-1 Reordered .fidproj (Fidelity.Platform.Browser before Clef.Core) keeps full Clef.Core in Unit 0 [0..$($mF3A.Groups[6].Value)), depUnits=$($mF3A.Groups[3].Value), identical unit0Sha across edits"
+        Pass "G1-F3-1 Reordered .fidproj (Platform.Browser before Clef.Core) keeps full Clef.Core in Unit 0 [0..$($mF3A.Groups[6].Value)), depUnits=$($mF3A.Groups[3].Value), identical unit0Sha across edits"
     } else {
         $u0a = if ($mF3A.Success) { $mF3A.Groups[6].Value } else { "no-match" }
         $u0b = if ($mF3B.Success) { $mF3B.Groups[6].Value } else { "no-match" }
@@ -140,7 +140,7 @@ target = "executable"
 word_size = 64
 
 [dependencies]
-Fidelity.Platform.Browser = { path = "$platPath" }
+Platform.Browser = { path = "$platPath" }
 PHG = { path = "$phgDepPath" }
 
 [build]
