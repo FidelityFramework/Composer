@@ -24,29 +24,29 @@ try {
     Write-Host "=== Stage 2A Red-to-Green Battery (Compiler: $ClefExe) ==="
 
     # -----------------------------------------------------------------------
-    # 1. S2A-1: --shadow-kernel on Fidelity.PHG.fidproj (0 diffs, 0 freeze violations)
+    # 1. S2A-1: --shadow-kernel on PHG.fidproj (0 diffs, 0 freeze violations)
     # -----------------------------------------------------------------------
-    $phgProj = Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG\Fidelity.PHG.fidproj"
+    $phgProj = Join-Path $ws "PHG\src\PHG\PHG.fidproj"
     $outPhg = & $ClefExe compile $phgProj --check-only --analysis --no-cache --verify-freeze --verify-form --shadow-kernel 2>&1 | Out-String
     $rcPhg = $LASTEXITCODE
     if ($rcPhg -eq 0 -and $outPhg -match "shadow-kernel: OK\b.*diffs=0\b" -and
         $outPhg -match "form-verify: OK" -and
         $outPhg -match "freeze-barrier: stage=verification OK") {
-        Pass "S2A-1 --shadow-kernel on Fidelity.PHG.fidproj reports OK with diffs=0 and zero freeze violations"
+        Pass "S2A-1 --shadow-kernel on PHG.fidproj reports OK with diffs=0 and zero freeze violations"
     } else {
-        Fail "S2A-1 --shadow-kernel on Fidelity.PHG.fidproj" "rc=$rcPhg out=$($outPhg.Substring(0, [Math]::Min(400, $outPhg.Length)))"
+        Fail "S2A-1 --shadow-kernel on PHG.fidproj" "rc=$rcPhg out=$($outPhg.Substring(0, [Math]::Min(400, $outPhg.Length)))"
     }
 
     # -----------------------------------------------------------------------
-    # 2. S2A-2: Fidelity.PHG.fidproj 100% contracts proved (0 dynamic, 0 unsettled, sat: 0)
+    # 2. S2A-2: PHG.fidproj 100% contracts proved (0 dynamic, 0 unsettled, sat: 0)
     # -----------------------------------------------------------------------
     $mCt = [regex]::Match($outPhg, "contracts:\s*(\d+)/(\d+)\s+proved")
     if ($rcPhg -eq 0 -and $mCt.Success -and $mCt.Groups[1].Value -eq $mCt.Groups[2].Value -and
         [int]$mCt.Groups[2].Value -ge 2000 -and $outPhg -match "sat:\s*0\b") {
-        Pass "S2A-2 Fidelity.PHG.fidproj reaches 100% contracts proved ($($mCt.Groups[1].Value)/$($mCt.Groups[2].Value), sat: 0)"
+        Pass "S2A-2 PHG.fidproj reaches 100% contracts proved ($($mCt.Groups[1].Value)/$($mCt.Groups[2].Value), sat: 0)"
     } else {
         $got = if ($mCt.Success) { "$($mCt.Groups[1].Value)/$($mCt.Groups[2].Value)" } else { "no-match" }
-        Fail "S2A-2 Fidelity.PHG.fidproj 100% contracts proved" "got=$got rc=$rcPhg"
+        Fail "S2A-2 PHG.fidproj 100% contracts proved" "got=$got rc=$rcPhg"
     }
 
     # -----------------------------------------------------------------------
@@ -189,27 +189,27 @@ let main (_argv: string array) : int =
     }
 
     # -----------------------------------------------------------------------
-    # 7. S2A-7..S2A-12: Native Fidelity.PHG.Tests verifying:
+    # 7. S2A-7..S2A-12: Native PHG.Tests verifying:
     #    - All 16 certificate family tamper rejections in CertBufSoA / Derivation.check
     #    - SearchLimits incomplete vs unbounded Derivation.check
     #    - Post-monomorphization 1-byte Widths keyed by EmittedRow (2 widths for 1 generic Form row)
     #    - EmittedSoA structural audit (rejects bound widening, unverified partial ops, undischarged check elision)
     #    - WorkBitset64 + WorkingScratchSoA watermark & O(touched) dirty-list reset
     # -----------------------------------------------------------------------
-    $phgTestsProj = Join-Path $ws "Fidelity.PHG\tests\Fidelity.PHG.Tests\Fidelity.PHG.Tests.fidproj"
-    $phgTestsExe = Join-Path $tmpDir "Fidelity.PHG.Tests.exe"
+    $phgTestsProj = Join-Path $ws "PHG\tests\PHG.Tests\PHG.Tests.fidproj"
+    $phgTestsExe = Join-Path $tmpDir "PHG.Tests.exe"
     $outBuildTests = & $ClefExe compile $phgTestsProj --no-cache -o $phgTestsExe 2>&1 | Out-String
     $rcBuildTests = $LASTEXITCODE
     if ($rcBuildTests -eq 0 -and (Test-Path $phgTestsExe)) {
         $outRunTests = & $phgTestsExe 2>&1 | Out-String
         $rcRunTests = $LASTEXITCODE
         if ($rcRunTests -eq 0 -and $outRunTests -match "Stage 2A certificates, EmittedSoA, Widths & scratch passed") {
-            Pass "S2A-7 Fidelity.PHG.Tests native run proves all 16-family tamper rejections, 1-byte post-mono Widths, EmittedSoA audit, and watermark scratch"
+            Pass "S2A-7 PHG.Tests native run proves all 16-family tamper rejections, 1-byte post-mono Widths, EmittedSoA audit, and watermark scratch"
         } else {
-            Fail "S2A-7 Fidelity.PHG.Tests Stage 2A native assertions" "rc=$rcRunTests out=$($outRunTests.Substring(0, [Math]::Min(300, $outRunTests.Length)))"
+            Fail "S2A-7 PHG.Tests Stage 2A native assertions" "rc=$rcRunTests out=$($outRunTests.Substring(0, [Math]::Min(300, $outRunTests.Length)))"
         }
     } else {
-        Fail "S2A-7 Fidelity.PHG.Tests build" "rc=$rcBuildTests out=$($outBuildTests.Substring(0, [Math]::Min(300, $outBuildTests.Length)))"
+        Fail "S2A-7 PHG.Tests build" "rc=$rcBuildTests out=$($outBuildTests.Substring(0, [Math]::Min(300, $outBuildTests.Length)))"
     }
 
     # -----------------------------------------------------------------------

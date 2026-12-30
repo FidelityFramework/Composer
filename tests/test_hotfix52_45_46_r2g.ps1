@@ -481,7 +481,7 @@ let main () : int =
     # -------------------------------------------------------------------------
     # 4. Deliverable 2: PHG Zero-Cap Sweep (PhgForm Units > 2048, no FORM_MAX_GROW / WS_MAX_SLAB_CAP, PHG purity)
     # -------------------------------------------------------------------------
-    $phgDir = Join-Path $WorkspaceRoot "Fidelity.PHG\src\Fidelity.PHG"
+    $phgDir = Join-Path $WorkspaceRoot "PHG\src\PHG"
     $phgFiles = Get-ChildItem -Path $phgDir -Filter *.clef
     $purityHits = $phgFiles | Select-String -Pattern 'VmSoaTable|extern\s+let'
     Assert-Check "D2_PhgPurity_ZeroVmSoaOrExtern" ($null -eq $purityHits -or @($purityHits).Count -eq 0) "Found purity violations: $purityHits"
@@ -497,7 +497,7 @@ let main () : int =
     New-Item -ItemType Directory -Path $phgProjDir -Force | Out-Null
     $phgSrc = @'
 module TestPhgFormUnitsUncap
-open Fidelity.PHG.PhgForm
+open PHG.PhgForm
 
 [<EntryPoint>]
 let main (_: string array) : int =
@@ -517,7 +517,7 @@ let main (_: string array) : int =
     $phgClef = Join-Path $phgProjDir "Main.clef"
     $phgFidproj = Join-Path $phgProjDir "TestPhgUncap.fidproj"
     $phgExe = Join-Path $phgProjDir "TestPhgUncap.exe"
-    $phgRef = (Join-Path $WorkspaceRoot "Fidelity.PHG\src\Fidelity.PHG\Fidelity.PHG.fidproj").Replace('\', '/')
+    $phgRef = (Join-Path $WorkspaceRoot "PHG\src\PHG\PHG.fidproj").Replace('\', '/')
     $fidprojTxt = @"
 [package]
 name = "TestPhgUncap"
@@ -527,7 +527,7 @@ version = "0.1.0"
 output_kind = "console"
 
 [dependencies]
-"Fidelity.PHG" = { path = "$phgRef" }
+"PHG" = { path = "$phgRef" }
 
 [build]
 sources = ["Main.clef"]

@@ -59,7 +59,7 @@ try {
     #        zero post-freeze AstSoA/FormSoA mutations)
     # -----------------------------------------------------------------------
     $srcRoots = @(
-        (Join-Path $ws "Fidelity.PHG\src"),
+        (Join-Path $ws "PHG\src"),
         (Join-Path $ws "clef\src"),
         (Join-Path $ws "Alex\src"),
         (Join-Path $ws "Composer\src")
@@ -225,7 +225,7 @@ let main (_argv: string array) : int =
     $tvarRunRc = -1
     if ($rTvar.ExitCode -eq 0 -and (Test-Path $tvarExe)) { & $tvarExe | Out-Null; $tvarRunRc = $LASTEXITCODE }
     $rTvarDump = Invoke-Clef -ArgList @("compile", $tvarProg, "--check-only", "--verify-form", "--dump-form", "--no-cache", "-o", $tvarDump)
-    $phgFormSrc = [System.IO.File]::ReadAllText((Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG\PhgForm.clef"))
+    $phgFormSrc = [System.IO.File]::ReadAllText((Join-Path $ws "PHG\src\PHG\PhgForm.clef"))
     $hasFtyTvar = ($phgFormSrc -match "let\s+literal\s+FTY_TVAR\s*=") -and ($phgFormSrc -notmatch "FORM_MAX_TVAR_LEGACY")
 
     if ($hasFtyTvar -and $rTvar.ExitCode -eq 0 -and $tvarRunRc -eq 0 -and $rTvarDump.ExitCode -eq 0 -and ($rTvar.Output -match "form-verify:\s+OK\b") -and ($rTvar.Output -match "shadow-kernel:\s+OK\b.*diffs=0\b")) {
@@ -241,7 +241,7 @@ let main (_argv: string array) : int =
     $allClefSrc = $srcRoots | ForEach-Object { Get-ChildItem -Path $_ -Recurse -Filter "*.clef" }
     $edgeHits = $allClefSrc | Select-String -Pattern "\bPhgEdgesSoA\b|\bphgEdgesSoaCreate\b|\bphgAddEdge\b|\bPHG_EDGE_MAX_ROWS\b"
     $deadAstHits = $allClefSrc | Select-String -Pattern "\bast\.BoundsConflict\b|\bwkB?\.Extent\b"
-    $phgSrcDir = Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG"
+    $phgSrcDir = Join-Path $ws "PHG\src\PHG"
     $purityHits = Get-ChildItem -Path $phgSrcDir -Filter "*.clef" | Select-String -Pattern "\bVmSoaTable\b|\bextern\s+let\b"
     $hasReleaseHook = $orchSrc -match "releasePostFreezeTransientScratch|ccPoolStoreRelease\s+ccPool"
 

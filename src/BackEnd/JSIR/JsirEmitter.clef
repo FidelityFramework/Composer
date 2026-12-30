@@ -1,13 +1,13 @@
 module Composer.BackEnd.JSIR
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCompilerSlots
-open Fidelity.PHG.PhgSoaLayout
-open Fidelity.PHG.PhgByteHelpers
-open Fidelity.PHG.PhgPhysicalStores
-open Fidelity.PHG.PhgForm
-open Fidelity.PHG.PhgCertEmitted
-open Fidelity.PHG.PhgFswStores
-open Fidelity.PHG.PhgCsrGraph
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgByteHelpers
+open PHG.PhgPhysicalStores
+open PHG.PhgForm
+open PHG.PhgCertEmitted
+open PHG.PhgFswStores
+open PHG.PhgCsrGraph
 open Alex.MlirByteWriter
 open MlirByteWriterImpl
 

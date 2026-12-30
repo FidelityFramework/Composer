@@ -10,7 +10,7 @@ word_size = 64
 
 [dependencies]
 Fidelity.Platform.Browser = { path = "../../Fidelity.Platform/Environments/Browser/wasm32/Fidelity.Platform.fidproj" }
-Fidelity.PHG = { path = "../../Fidelity.PHG/src/Fidelity.PHG/Fidelity.PHG.fidproj" }
+PHG = { path = "../../PHG/src/PHG/PHG.fidproj" }
 Clef.Arena = { path = "../../clef/src/Clef.Arena/Clef.Arena.fidproj" }
 Fidelity.Data = { path = "../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
 ClefPak.Core = { path = "../../ClefPak/packages/ClefPak.Core/ClefPak.Core.fidproj" }

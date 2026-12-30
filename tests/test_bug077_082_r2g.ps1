@@ -117,7 +117,7 @@ let main (argv: string array) : int =
 Assert-Test "BUG078_EnumMetaPacked_IsFlags_RoundTrip" {
     $src = @'
 module TestBug078
-open Fidelity.PHG.PhgTypes
+open PHG.PhgTypes
 
 [<EntryPoint>]
 let main (argv: string array) : int =
@@ -142,7 +142,7 @@ let main (argv: string array) : int =
     Console.writeln (if ok then "OK" else "FAIL")
     0
 '@
-    Run-Project-Harness "bug078_enum_meta" $src @('Fidelity.PHG = { path = "C:/wk/ClefWorkspace/Fidelity.PHG/src/Fidelity.PHG/Fidelity.PHG.fidproj" }') "OK"
+    Run-Project-Harness "bug078_enum_meta" $src @('PHG = { path = "C:/wk/ClefWorkspace/PHG/src/PHG/PHG.fidproj" }') "OK"
 }
 
 # 3. BUG-079: Record table overflow (> 1000 records) fails closed with CCS8514 instead of aliasing DuBase
@@ -223,7 +223,7 @@ let main (argv: string array) : int =
 Assert-Test "BUG081_WitnessAuditor_RejectsForgedBaseEdges" {
     $src = @'
 module TestBug081
-open Fidelity.PHG.PhgTypes
+open PHG.PhgTypes
 open Clef.Arena.SyntaxKinds
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
@@ -332,7 +332,7 @@ let main (argv: string array) : int =
     0
 '@
     Run-Project-Harness "bug081_witness_audit" $src @(
-        'Fidelity.PHG = { path = "C:/wk/ClefWorkspace/Fidelity.PHG/src/Fidelity.PHG/Fidelity.PHG.fidproj" }'
+        'PHG = { path = "C:/wk/ClefWorkspace/PHG/src/PHG/PHG.fidproj" }'
         'Clef.Arena = { path = "C:/wk/ClefWorkspace/clef/src/Clef.Arena/Clef.Arena.fidproj" }'
         'Fidelity.Data = { path = "C:/wk/ClefWorkspace/Fidelity.Data/clef/Fidelity.Data.fidproj" }'
         'Clef.Compiler.Service = { path = "C:/wk/ClefWorkspace/clef/src/Clef.Compiler.Service/Clef.Compiler.Service.fidproj" }'

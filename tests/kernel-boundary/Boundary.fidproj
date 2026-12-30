@@ -9,7 +9,7 @@ target = "executable"
 word_size = 64
 
 [dependencies]
-Fidelity.PHG = { path = "../../../Fidelity.PHG/src/Fidelity.PHG/Fidelity.PHG.fidproj" }
+PHG = { path = "../../../PHG/src/PHG/PHG.fidproj" }
 Clef.Arena = { path = "../../../clef/src/Clef.Arena/Clef.Arena.fidproj" }
 Fidelity.Data = { path = "../../../Fidelity.Data/clef/Fidelity.Data.fidproj" }
 Clef.Compiler.Service = { path = "../../../clef/src/Clef.Compiler.Service/Clef.Compiler.Service.fidproj" }

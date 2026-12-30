@@ -1,10 +1,10 @@
 module Composer.Core.SourceLoader
 open Clef.Arena.SyntaxKinds
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCompilerSlots
-open Fidelity.PHG.PhgSoaLayout
-open Fidelity.PHG.PhgByteHelpers
-open Fidelity.PHG.PhgPhysicalStores
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgByteHelpers
+open PHG.PhgPhysicalStores
 open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader
 open FidprojHost
@@ -369,7 +369,7 @@ let maybePrependSoaStdlib (buf: int array) (filePaths: string array) (fileSpans:
 
 let needsWave4APrelude (buf: int array) (curLen: int) : bool =
     if bufContainsAsciiLit buf curLen "module Clef.Core.Wave4APrelude"
-       || bufContainsAsciiLit buf curLen "module Fidelity.PHG."
+       || bufContainsAsciiLit buf curLen "module PHG."
        || bufContainsAsciiLit buf curLen "module Clef.Arena."
        || bufContainsAsciiLit buf curLen "module Clef.Compiler.Service."
        || bufContainsAsciiLit buf curLen "module Alex."
@@ -525,7 +525,7 @@ let bufContainsWordPrefixLit (buf: int array) (bufLen: int) (pat: string) : bool
 
 let needsWave4BPrelude (buf: int array) (curLen: int) : bool =
     if bufContainsAsciiLit buf curLen "module Clef.Core.Wave4BPrelude"
-       || bufContainsAsciiLit buf curLen "module Fidelity.PHG."
+       || bufContainsAsciiLit buf curLen "module PHG."
        || bufContainsAsciiLit buf curLen "module Clef.Arena."
        || bufContainsAsciiLit buf curLen "module Clef.Compiler.Service."
        || bufContainsAsciiLit buf curLen "module Alex."
@@ -584,7 +584,7 @@ let maybePrependWave4BPrelude (buf: int array) (filePaths: string array) (fileSp
 
 let needsWave4CPrelude (buf: int array) (curLen: int) : bool =
     if bufContainsAsciiLit buf curLen "module Clef.Core.Wave4CPrelude"
-       || bufContainsAsciiLit buf curLen "module Fidelity.PHG."
+       || bufContainsAsciiLit buf curLen "module PHG."
        || bufContainsAsciiLit buf curLen "module Clef.Arena."
        || bufContainsAsciiLit buf curLen "module Clef.Compiler.Service."
        || bufContainsAsciiLit buf curLen "module Alex."
@@ -643,7 +643,7 @@ let needsWave4DPrelude (buf: int array) (curLen: int) : bool =
     if bufContainsAsciiLit buf curLen "module Clef.Core.Wave4DPrelude"
        || bufDeclaresModule buf curLen "Clef.Core.Actors"
        || bufDeclaresModule buf curLen "Clef.Core.Reactors"
-       || bufContainsAsciiLit buf curLen "module Fidelity.PHG."
+       || bufContainsAsciiLit buf curLen "module PHG."
        || bufContainsAsciiLit buf curLen "module Clef.Arena."
        || bufContainsAsciiLit buf curLen "module Clef.Compiler.Service."
        || bufContainsAsciiLit buf curLen "module Alex."

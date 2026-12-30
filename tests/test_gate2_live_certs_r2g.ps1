@@ -26,7 +26,7 @@ try {
 
     # -----------------------------------------------------------------------
     # 1. G2-1: Zero synthetic dummy witnesses in ProofWitnessChecker.clef
-    #          AND zero VmSoaTable / extern let in Fidelity.PHG/src/Fidelity.PHG/
+    #          AND zero VmSoaTable / extern let in PHG/src/PHG/
     # -----------------------------------------------------------------------
     $pwcPath = Join-Path $ws "clef\src\Clef.Compiler.Service\Verification\ProofKernel\ProofWitnessChecker.clef"
     $pwcText = [System.IO.File]::ReadAllText($pwcPath)
@@ -38,34 +38,34 @@ try {
         Fail "G2-1 Synthetic dummy witness deletion" "pkShadowEmitFamilyWitness / pkShadowFamilyFor* still present in ProofWitnessChecker.clef"
     }
 
-    $phgSrcDir = Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG"
+    $phgSrcDir = Join-Path $ws "PHG\src\PHG"
     $purityHits = Get-ChildItem -Path $phgSrcDir -Filter "*.clef" | Select-String -Pattern "\bVmSoaTable\b|\bextern\s+let\b"
     if (-not $purityHits -or $purityHits.Count -eq 0) {
-        Pass "G2-2 Zero VmSoaTable / extern let inside Fidelity.PHG/src/Fidelity.PHG (PHG001-PHG003)"
+        Pass "G2-2 Zero VmSoaTable / extern let inside PHG/src/PHG (PHG001-PHG003)"
     } else {
-        Fail "G2-2 Fidelity.PHG purity" "Found $($purityHits.Count) violations"
+        Fail "G2-2 PHG purity" "Found $($purityHits.Count) violations"
     }
 
     # -----------------------------------------------------------------------
-    # 2. G2-3: Native Fidelity.PHG.Tests Gate 2 battery:
+    # 2. G2-3: Native PHG.Tests Gate 2 battery:
     #    - Premise/goal-bound certVerifyBoundOne + 1-bit tamper rejection (incl. N7 RUP orig clause)
     #    - Exact 3-Bridge Star-Hub opcodes (BEV_*), forbidden E-Graph<->Seq, negative LkInteger,
     #      Clef64 in_range (not_ e) overflow, missing Seq sized proof, Bits RBlast/RLaw/RLinear
     #    - Sequent DAG ByCut/ByCases/ByInduction (header 0 ren & header 2 mren)
     #    - EmittedSoA bound ProvenCertIdx/CheckCertIdx site-matching audit
     # -----------------------------------------------------------------------
-    $phgTestsProj = Join-Path $ws "Fidelity.PHG\tests\Fidelity.PHG.Tests\Fidelity.PHG.Tests.fidproj"
-    $phgTestsExe = Join-Path $tmpDir "Fidelity.PHG.Tests.exe"
+    $phgTestsProj = Join-Path $ws "PHG\tests\PHG.Tests\PHG.Tests.fidproj"
+    $phgTestsExe = Join-Path $tmpDir "PHG.Tests.exe"
     $outBuildPhg = & $ClefExe compile $phgTestsProj --no-cache -o $phgTestsExe 2>&1 | Out-String
     if ($LASTEXITCODE -eq 0 -and (Test-Path $phgTestsExe)) {
         $outRunPhg = & $phgTestsExe 2>&1 | Out-String
         if ($LASTEXITCODE -eq 0 -and $outRunPhg -match "Gate 2 bound certs, 3-bridge star-hub, & sequent DAG passed") {
-            Pass "G2-3 Native Fidelity.PHG.Tests proves bound certs, 3-Bridge Star-Hub, N7 RUP binding, Clef64, Seq sized, & Sequent DAG (0/2)"
+            Pass "G2-3 Native PHG.Tests proves bound certs, 3-Bridge Star-Hub, N7 RUP binding, Clef64, Seq sized, & Sequent DAG (0/2)"
         } else {
-            Fail "G2-3 Native Fidelity.PHG.Tests Gate 2 suite" "rc=$LASTEXITCODE out=$($outRunPhg.Substring(0, [Math]::Min(400, $outRunPhg.Length)))"
+            Fail "G2-3 Native PHG.Tests Gate 2 suite" "rc=$LASTEXITCODE out=$($outRunPhg.Substring(0, [Math]::Min(400, $outRunPhg.Length)))"
         }
     } else {
-        Fail "G2-3 Fidelity.PHG.Tests compile" "rc=$LASTEXITCODE out=$($outBuildPhg.Substring(0, [Math]::Min(350, $outBuildPhg.Length)))"
+        Fail "G2-3 PHG.Tests compile" "rc=$LASTEXITCODE out=$($outBuildPhg.Substring(0, [Math]::Min(350, $outBuildPhg.Length)))"
     }
 
     # -----------------------------------------------------------------------
@@ -81,7 +81,7 @@ try {
     $harnessProj = Join-Path $harnessDir "G2KernelHarness.fidproj"
     $harnessSrc = Join-Path $harnessDir "Program.clef"
     $harnessExe = Join-Path $tmpDir "G2KernelHarness.exe"
-    $phgPath = (Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG\Fidelity.PHG.fidproj").Replace('\', '/')
+    $phgPath = (Join-Path $ws "PHG\src\PHG\PHG.fidproj").Replace('\', '/')
     $ccsPath = (Join-Path $ws "clef\src\Clef.Compiler.Service\Clef.Compiler.Service.fidproj").Replace('\', '/')
     $arenaPath = (Join-Path $ws "clef\src\Clef.Arena\Clef.Arena.fidproj").Replace('\', '/')
     [System.IO.File]::WriteAllText($harnessProj, @"
@@ -96,7 +96,7 @@ target = "cpu"
 word_size = 64
 
 [dependencies]
-Fidelity.PHG = { path = "$phgPath" }
+PHG = { path = "$phgPath" }
 Clef.Arena = { path = "$arenaPath" }
 Clef.Compiler.Service = { path = "$ccsPath" }
 
@@ -107,12 +107,12 @@ sources = ["Program.clef"]
     [System.IO.File]::WriteAllText($harnessSrc, @"
 module G2KernelHarness
 
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCompilerSlots
-open Fidelity.PHG.PhgSoaLayout
-open Fidelity.PHG.PhgCsrGraph
-open Fidelity.PHG.PhgForm
-open Fidelity.PHG.PhgCertEmitted
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgCsrGraph
+open PHG.PhgForm
+open PHG.PhgCertEmitted
 open Clef.Compiler.Service.Verification.ProofKernel.CutSat
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
 open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
@@ -420,9 +420,9 @@ let main (_argv: string array) : int =
     }
 
     # -----------------------------------------------------------------------
-    # 5. G2-6: Fidelity.PHG.fidproj --shadow-kernel (cold --no-cache AND warm cache bypass)
+    # 5. G2-6: PHG.fidproj --shadow-kernel (cold --no-cache AND warm cache bypass)
     # -----------------------------------------------------------------------
-    $phgProj = Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG\Fidelity.PHG.fidproj"
+    $phgProj = Join-Path $ws "PHG\src\PHG\PHG.fidproj"
     $outPhgLive = & $ClefExe compile $phgProj --check-only --analysis --no-cache --verify-freeze --verify-form --shadow-kernel 2>&1 | Out-String
     $rcPhgLive = $LASTEXITCODE
     $mPhgLive = [regex]::Match($outPhgLive, "shadow-kernel: OK needs=(\d+) certs=(\d+) checked=(\d+) families=(\d+)/\d+ emitted=(\d+) diffs=0 stops=\d+ bound=(\d+)\b")
@@ -431,9 +431,9 @@ let main (_argv: string array) : int =
     $mPhgWarm = [regex]::Match($outPhgWarm, "shadow-kernel: OK needs=(\d+) certs=(\d+) checked=(\d+) families=(\d+)/\d+ emitted=(\d+) diffs=0 stops=\d+ bound=(\d+)\b")
     if ($rcPhgLive -eq 0 -and $mPhgLive.Success -and [int]$mPhgLive.Groups[2].Value -ge 5000 -and [int]$mPhgLive.Groups[6].Value -eq [int]$mPhgLive.Groups[2].Value -and
         $rcPhgWarm -eq 0 -and $mPhgWarm.Success -and [int]$mPhgWarm.Groups[2].Value -eq [int]$mPhgLive.Groups[2].Value) {
-        Pass "G2-6 Fidelity.PHG.fidproj passes --shadow-kernel (cold & warm-cache bypass: certs=$($mPhgLive.Groups[2].Value), bound=$($mPhgLive.Groups[6].Value), families=$($mPhgLive.Groups[4].Value), diffs=0)"
+        Pass "G2-6 PHG.fidproj passes --shadow-kernel (cold & warm-cache bypass: certs=$($mPhgLive.Groups[2].Value), bound=$($mPhgLive.Groups[6].Value), families=$($mPhgLive.Groups[4].Value), diffs=0)"
     } else {
-        Fail "G2-6 Fidelity.PHG.fidproj --shadow-kernel" "rcCold=$rcPhgLive rcWarm=$rcPhgWarm out=$($outPhgLive.Substring(0, [Math]::Min(500, $outPhgLive.Length)))"
+        Fail "G2-6 PHG.fidproj --shadow-kernel" "rcCold=$rcPhgLive rcWarm=$rcPhgWarm out=$($outPhgLive.Substring(0, [Math]::Min(500, $outPhgLive.Length)))"
     }
 
     Write-Host "=== Gate 2 R2G Summary: $passed passed, $failed failed ==="

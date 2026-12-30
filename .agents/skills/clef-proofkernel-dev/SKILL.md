@@ -2,7 +2,7 @@
 name: clef-proofkernel-dev
 description: >-
   Use when designing, implementing, hardening, or red-teaming the pure-Clef self-hosted
-  compiler and ProofKernel (`Fidelity.PHG`, `clef/src/Clef.Arena`, `clef/src/Clef.Compiler.Service`,
+  compiler and ProofKernel (`PHG`, `clef/src/Clef.Arena`, `clef/src/Clef.Compiler.Service`,
   `clef/src/Clef.Core`, `Alex`, `Composer`, `Verification/Contracts/*.clef`,
   `Verification/ProofKernel/*.clef`, `Frontend/TypeChecker/*.clef`, `ClefParser.clef`,
   `PhgTypes.clef`) — enforces the 9 Cardinal Sins, proof-first zero-cost contracts on
@@ -12,7 +12,7 @@ description: >-
 
 # Pure-Clef Compiler & ProofKernel Engineering Standard
 
-Every feature in the pure-Clef compiler (`Fidelity.PHG`, `clef`, `Alex`, `Composer`) is **ProofKernel-first, vectorized SoA, zero-runtime-cost erased, spec-traced, and fail-closed**.
+Every feature in the pure-Clef compiler (`PHG`, `clef`, `Alex`, `Composer`) is **ProofKernel-first, vectorized SoA, zero-runtime-cost erased, spec-traced, and fail-closed**.
 
 ## Compiler correctness and test scope
 

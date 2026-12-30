@@ -58,7 +58,7 @@ try {
     Write-Host "=== Stage 3 (clef 0.7.0.1: Eager Verifier Switchover, Escape-Hatch Fencing, DomTrailSoA + PotTry, Single-Pass ProofDagSoA, Fused WholeFits, 7 Targets) R2G Battery ==="
     Write-Host "Compiler: $ClefExe"
 
-    $phgProj = (Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG\Fidelity.PHG.fidproj").Replace('\', '/')
+    $phgProj = (Join-Path $ws "PHG\src\PHG\PHG.fidproj").Replace('\', '/')
     $arenaProj = (Join-Path $ws "clef\src\Clef.Arena\Clef.Arena.fidproj").Replace('\', '/')
     $ccsProj = (Join-Path $ws "clef\src\Clef.Compiler.Service\Clef.Compiler.Service.fidproj").Replace('\', '/')
     $compCoreDir = (Join-Path $ws "Composer\src\Core")
@@ -109,7 +109,7 @@ target = "cpu"
 word_size = 64
 
 [dependencies]
-Fidelity.PHG = { path = "$phgProj" }
+PHG = { path = "$phgProj" }
 Clef.Arena = { path = "$arenaProj" }
 Clef.Compiler.Service = { path = "$ccsProj" }
 
@@ -123,13 +123,13 @@ sources = [
     [System.IO.File]::WriteAllText($hSrc, @'
 module S3Harness
 
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCompilerSlots
-open Fidelity.PHG.PhgSoaLayout
-open Fidelity.PHG.PhgPhysicalStores
-open Fidelity.PHG.PhgForm
-open Fidelity.PHG.PhgCertEmitted
-open Fidelity.PHG.PhgFswStores
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgPhysicalStores
+open PHG.PhgForm
+open PHG.PhgCertEmitted
+open PHG.PhgFswStores
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
 open Clef.Compiler.Service.Verification.ProofKernel.LiaAndTnum
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp

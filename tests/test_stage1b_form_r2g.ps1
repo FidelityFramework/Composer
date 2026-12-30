@@ -428,20 +428,20 @@ let main (_argv: string array) : int =
     }
 
     # -----------------------------------------------------------------------
-    # 7b. Dump-1: --dump-form on Fidelity.PHG.fidproj completes cleanly with
+    # 7b. Dump-1: --dump-form on PHG.fidproj completes cleanly with
     #     full LaterForms footer (zero truncation)
     # -----------------------------------------------------------------------
     $phgDump = Join-Path $tmpDir "fidelity_phg.form"
-    $outPhgDump = & $ClefExe compile "$ws\Fidelity.PHG\src\Fidelity.PHG\Fidelity.PHG.fidproj" --check-only --verify-form --dump-form --no-cache -o $phgDump 2>&1 | Out-String
+    $outPhgDump = & $ClefExe compile "$ws\PHG\src\PHG\PHG.fidproj" --check-only --verify-form --dump-form --no-cache -o $phgDump 2>&1 | Out-String
     if ($LASTEXITCODE -eq 0 -and $outPhgDump -match "form-verify: OK" -and (Test-Path $phgDump)) {
         $phgTail = Get-Content $phgDump -Tail 20 | Out-String
         if ($phgTail -match "  lf\d+:" -and (Get-Item $phgDump).Length -gt 1000000) {
-            Pass "Dump-1 Fidelity.PHG.fidproj --dump-form wrote complete untruncated dump ($((Get-Item $phgDump).Length) bytes)"
+            Pass "Dump-1 PHG.fidproj --dump-form wrote complete untruncated dump ($((Get-Item $phgDump).Length) bytes)"
         } else {
-            Fail "Dump-1 Fidelity.PHG.fidproj --dump-form footer" "unexpected tail or size"
+            Fail "Dump-1 PHG.fidproj --dump-form footer" "unexpected tail or size"
         }
     } else {
-        Fail "Dump-1 Fidelity.PHG.fidproj --dump-form" "rc=$LASTEXITCODE"
+        Fail "Dump-1 PHG.fidproj --dump-form" "rc=$LASTEXITCODE"
     }
 
     # -----------------------------------------------------------------------

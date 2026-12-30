@@ -253,7 +253,7 @@ let main (_a: string array) : int = f 5 0
     $harnessProj = Join-Path $harnessDir "G4TamperHarness.fidproj"
     $harnessSrc = Join-Path $harnessDir "Program.clef"
     $harnessExe = Join-Path $tmpDir "G4TamperHarness.exe"
-    $phgPath = (Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG\Fidelity.PHG.fidproj").Replace('\', '/')
+    $phgPath = (Join-Path $ws "PHG\src\PHG\PHG.fidproj").Replace('\', '/')
     $ccsPath = (Join-Path $ws "clef\src\Clef.Compiler.Service\Clef.Compiler.Service.fidproj").Replace('\', '/')
     $arenaPath = (Join-Path $ws "clef\src\Clef.Arena\Clef.Arena.fidproj").Replace('\', '/')
 
@@ -269,7 +269,7 @@ target = "cpu"
 word_size = 64
 
 [dependencies]
-Fidelity.PHG = { path = "$phgPath" }
+PHG = { path = "$phgPath" }
 Clef.Arena = { path = "$arenaPath" }
 Clef.Compiler.Service = { path = "$ccsPath" }
 
@@ -281,13 +281,13 @@ sources = ["Program.clef"]
     [System.IO.File]::WriteAllText($harnessSrc, @'
 module G4TamperHarness
 
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCompilerSlots
-open Fidelity.PHG.PhgSoaLayout
-open Fidelity.PHG.PhgCsrGraph
-open Fidelity.PHG.PhgForm
-open Fidelity.PHG.PhgCertEmitted
-open Fidelity.PHG.PhgFswStores
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgCsrGraph
+open PHG.PhgForm
+open PHG.PhgCertEmitted
+open PHG.PhgFswStores
 open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
 open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
 open Clef.Compiler.Service.Verification.Contracts.FormKernelDriver

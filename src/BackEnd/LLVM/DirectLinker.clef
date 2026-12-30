@@ -1,10 +1,10 @@
 module Composer.BackEnd.LLVM.DirectLinker
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCompilerSlots
-open Fidelity.PHG.PhgSoaLayout
-open Fidelity.PHG.PhgByteHelpers
-open Fidelity.PHG.PhgPhysicalStores
-open Fidelity.PHG.PhgFswStores
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgByteHelpers
+open PHG.PhgPhysicalStores
+open PHG.PhgFswStores
 open Alex.MlirCguEmitter
 open Composer.Hosting.HostPlatform
 open Composer.Hosting.FidprojLoader

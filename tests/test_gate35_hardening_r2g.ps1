@@ -83,7 +83,7 @@ try {
     $pwcHot = [regex]::Replace($pwcHotRaw, "//[^\r\n]*", "")
     $pwcBad = [regex]::Matches($pwcHot, "\b(certBufCreate|liveCertLedgerCreate|workingScratchCreate)\b|Array\.zeroCreate\s*\(\s*PK_AUDIT_CP_CAP")
 
-    $pcePath = Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG\PhgCertEmitted.clef"
+    $pcePath = Join-Path $ws "PHG\src\PHG\PhgCertEmitted.clef"
     $pceText = [System.IO.File]::ReadAllText($pcePath)
     $growIdx = $pceText.IndexOf("let certBufGrow ")
     $growRaw = if ($growIdx -ge 0) { $pceText.Substring($growIdx, [Math]::Min(1800, $pceText.Length - $growIdx)) } else { "" }
@@ -108,10 +108,10 @@ try {
     # G35-2 + G35-ZERO-CAPS: PHG Purity (PHG001-PHG003), Absolute Zero Legacy Caps,
     #                        & 0.7.0 Semver Coherence
     # -----------------------------------------------------------------------
-    $phgSrcDir = Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG"
+    $phgSrcDir = Join-Path $ws "PHG\src\PHG"
     $purityHits = Get-ChildItem -Path $phgSrcDir -Filter "*.clef" | Select-String -Pattern "\bVmSoaTable\b|\bextern\s+let\b"
     $srcRoots = @(
-        (Join-Path $ws "Fidelity.PHG\src"),
+        (Join-Path $ws "PHG\src"),
         (Join-Path $ws "clef\src"),
         (Join-Path $ws "Alex\src"),
         (Join-Path $ws "Composer\src")

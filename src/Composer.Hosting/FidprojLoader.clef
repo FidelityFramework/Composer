@@ -1,5 +1,5 @@
 module Composer.Hosting.FidprojLoader
-open Fidelity.PHG.PhgTypes
+open PHG.PhgTypes
 open Clef.Arena.SyntaxKinds
 open Composer.Hosting.HostPlatform
 open Fidelity.Data.SpanScanner

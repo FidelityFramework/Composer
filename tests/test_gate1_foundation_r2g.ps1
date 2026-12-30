@@ -127,7 +127,7 @@ let main (_argv: string array) : int = f1 10 + f2 { A = 1; B = 2 }
     New-Item -ItemType Directory -Path $f3NoCoreDir -Force | Out-Null
     $f3NoCoreProj = Join-Path $f3NoCoreDir "DepPrefixNoCore.fidproj"
     $f3NoCoreApp = Join-Path $f3NoCoreDir "App.clef"
-    $phgDepPath = (Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG\Fidelity.PHG.fidproj").Replace('\', '/')
+    $phgDepPath = (Join-Path $ws "PHG\src\PHG\PHG.fidproj").Replace('\', '/')
     [System.IO.File]::WriteAllText($f3NoCoreProj, @"
 [package]
 name = "DepPrefixNoCore"
@@ -141,7 +141,7 @@ word_size = 64
 
 [dependencies]
 Fidelity.Platform.Browser = { path = "$platPath" }
-Fidelity.PHG = { path = "$phgDepPath" }
+PHG = { path = "$phgDepPath" }
 
 [build]
 output_kind = "executable"
@@ -149,7 +149,7 @@ sources = ["App.clef"]
 "@)
     [System.IO.File]::WriteAllText($f3NoCoreApp, @"
 module DepPrefixNoCoreApp
-open Fidelity.PHG.PhgTypes
+open PHG.PhgTypes
 
 [<EntryPoint>]
 let main (_argv: string array) : int =
@@ -161,7 +161,7 @@ let main (_argv: string array) : int =
     $mNcA = [regex]::Match($outNcA, "form-verify: OK rows=(\d+) units=(\d+) depUnits=(\d+) formMemMB=(\d+) formBytes=(\d+) unit0=\[0\.\.(\d+)\) unit0Sha=([0-9a-f]{64})")
     [System.IO.File]::WriteAllText($f3NoCoreApp, @"
 module DepPrefixNoCoreApp
-open Fidelity.PHG.PhgTypes
+open PHG.PhgTypes
 
 type LocalPair = { X: int; Y: int }
 let sumPair (p: LocalPair) : int = p.X + p.Y
@@ -186,10 +186,10 @@ let main (_argv: string array) : int =
     }
 
     # -----------------------------------------------------------------------
-    # 4. G1-F4-1 + G1-F6-2: Fidelity.PHG.fidproj uncapped EmittedSoA (rows - 1,
+    # 4. G1-F4-1 + G1-F6-2: PHG.fidproj uncapped EmittedSoA (rows - 1,
     #    no 4096 cap), no self-trusting `(wb, wb)` stub, and narrow FormSoA <= 30 MB.
     # -----------------------------------------------------------------------
-    $phgProj = Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG\Fidelity.PHG.fidproj"
+    $phgProj = Join-Path $ws "PHG\src\PHG\PHG.fidproj"
     $outPhg = & $ClefExe compile $phgProj --check-only --analysis --no-cache --verify-freeze --verify-form --shadow-kernel 2>&1 | Out-String
     $rcPhg = $LASTEXITCODE
     $mPhgForm = [regex]::Match($outPhg, "form-verify: OK rows=(\d+) units=(\d+) depUnits=(\d+) formMemMB=(\d+)")
@@ -198,18 +198,18 @@ let main (_argv: string array) : int =
         $rowsPhg = [int]$mPhgForm.Groups[1].Value
         $emittedPhg = [int]$mPhgSh.Groups[5].Value
         if ($emittedPhg -eq ($rowsPhg - 1) -and $emittedPhg -gt 100000) {
-            Pass "G1-F4-1 Fidelity.PHG.fidproj --shadow-kernel audits ALL EmittedSoA rows ($emittedPhg = rows-1, 4096 cap removed)"
+            Pass "G1-F4-1 PHG.fidproj --shadow-kernel audits ALL EmittedSoA rows ($emittedPhg = rows-1, 4096 cap removed)"
         } else {
-            Fail "G1-F4-1 Fidelity.PHG.fidproj uncapped EmittedSoA" "emitted=$emittedPhg expected=$($rowsPhg - 1)"
+            Fail "G1-F4-1 PHG.fidproj uncapped EmittedSoA" "emitted=$emittedPhg expected=$($rowsPhg - 1)"
         }
         $memPhg = [int]$mPhgForm.Groups[4].Value
         if ($memPhg -gt 0 -and $memPhg -le 45) {
-            Pass "G1-F6-2 Fidelity.PHG.fidproj narrowed FormSoA footprint ($memPhg MB <= 45 MB)"
+            Pass "G1-F6-2 PHG.fidproj narrowed FormSoA footprint ($memPhg MB <= 45 MB)"
         } else {
-            Fail "G1-F6-2 Fidelity.PHG.fidproj FormSoA memory target" "formMemMB=$memPhg"
+            Fail "G1-F6-2 PHG.fidproj FormSoA memory target" "formMemMB=$memPhg"
         }
     } else {
-        Fail "G1-F4-1/G1-F6-2 Fidelity.PHG.fidproj --verify-form --shadow-kernel" "rc=$rcPhg formMatch=$($mPhgForm.Success) shMatch=$($mPhgSh.Success)"
+        Fail "G1-F4-1/G1-F6-2 PHG.fidproj --verify-form --shadow-kernel" "rc=$rcPhg formMatch=$($mPhgForm.Success) shMatch=$($mPhgSh.Success)"
     }
 
     $pwcPath = Join-Path $ws "clef\src\Clef.Compiler.Service\Verification\ProofKernel\ProofWitnessChecker.clef"
@@ -221,7 +221,7 @@ let main (_argv: string array) : int =
     }
 
     # -----------------------------------------------------------------------
-    # 5. G1-F2 + G1-F4 + G1-F5 + G1-F6: Native Fidelity.PHG.Tests Gate 1 battery
+    # 5. G1-F2 + G1-F4 + G1-F5 + G1-F6: Native PHG.Tests Gate 1 battery
     #    - F2: UnitLaterPartStart cutback preserves Unit 0 LaterParts; side-table-only
     #          edits in u > 0 change UnitDigest0..3 across ALL 19+ side tables.
     #    - F4: EmittedSoA WidthCertIdx / CheckCertIdx fail-closed rejections.
@@ -230,18 +230,18 @@ let main (_argv: string array) : int =
     #          scale tests (500-node congruence + 200-var LRAT) verify cleanly in WorkingScratchSoA.
     #    - F6: Demand-growth of Form/Kid/Place/side slabs beyond initial capacity with 0 overflow.
     # -----------------------------------------------------------------------
-    $phgTestsProj = Join-Path $ws "Fidelity.PHG\tests\Fidelity.PHG.Tests\Fidelity.PHG.Tests.fidproj"
-    $phgTestsExe = Join-Path $tmpDir "Fidelity.PHG.Tests.exe"
+    $phgTestsProj = Join-Path $ws "PHG\tests\PHG.Tests\PHG.Tests.fidproj"
+    $phgTestsExe = Join-Path $tmpDir "PHG.Tests.exe"
     $outBuildTests = & $ClefExe compile $phgTestsProj --no-cache -o $phgTestsExe 2>&1 | Out-String
     if ($LASTEXITCODE -eq 0 -and (Test-Path $phgTestsExe)) {
         $outRunTests = & $phgTestsExe 2>&1 | Out-String
         if ($LASTEXITCODE -eq 0 -and $outRunTests -match "Gate 1 foundation & addendum integrity passed") {
-            Pass "G1-PHG Native Fidelity.PHG.Tests proves F2/F4/F5/F6 + I1/I2/I3/N5/N6/N7/P3/P6/P7"
+            Pass "G1-PHG Native PHG.Tests proves F2/F4/F5/F6 + I1/I2/I3/N5/N6/N7/P3/P6/P7"
         } else {
-            Fail "G1-PHG Native Fidelity.PHG.Tests Gate 1 assertions" "rc=$LASTEXITCODE out=$($outRunTests.Substring(0, [Math]::Min(400, $outRunTests.Length)))"
+            Fail "G1-PHG Native PHG.Tests Gate 1 assertions" "rc=$LASTEXITCODE out=$($outRunTests.Substring(0, [Math]::Min(400, $outRunTests.Length)))"
         }
     } else {
-        Fail "G1-PHG Fidelity.PHG.Tests build" "rc=$LASTEXITCODE out=$($outBuildTests.Substring(0, [Math]::Min(350, $outBuildTests.Length)))"
+        Fail "G1-PHG PHG.Tests build" "rc=$LASTEXITCODE out=$($outBuildTests.Substring(0, [Math]::Min(350, $outBuildTests.Length)))"
     }
 
     # -----------------------------------------------------------------------
@@ -367,7 +367,7 @@ target = "executable"
 word_size = 64
 
 [dependencies]
-Fidelity.PHG = { path = "$phgDepPath" }
+PHG = { path = "$phgDepPath" }
 Clef.Compiler.Service = { path = "$ccsPath" }
 
 [build]
@@ -377,8 +377,8 @@ sources = ["Main.clef"]
     [System.IO.File]::WriteAllText($lratSrc, @"
 module CdclLratBridgeTest
 
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCertEmitted
+open PHG.PhgTypes
+open PHG.PhgCertEmitted
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
 open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
 

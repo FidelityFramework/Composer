@@ -1,8 +1,8 @@
 module Composer.BackEnd.AIE
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgSoaLayout
-open Fidelity.PHG.PhgByteHelpers
-open Fidelity.PHG.PhgFswStores
+open PHG.PhgTypes
+open PHG.PhgSoaLayout
+open PHG.PhgByteHelpers
+open PHG.PhgFswStores
 
 // =========================================================================
 // MLIR-AIE/NPU Target-Committing MLIR Backend (`aie.device`, `aie.tile`, `aie.objectfifo`)

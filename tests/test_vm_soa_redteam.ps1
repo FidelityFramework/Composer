@@ -43,7 +43,7 @@ target = "executable"
 [platform]
 word_size = 64
 [dependencies]
-Fidelity.PHG = { path = "C:/wk/ClefWorkspace/Fidelity.PHG/src/Fidelity.PHG/Fidelity.PHG.fidproj" }
+PHG = { path = "C:/wk/ClefWorkspace/PHG/src/PHG/PHG.fidproj" }
 Clef.Arena = { path = "C:/wk/ClefWorkspace/clef/src/Clef.Arena/Clef.Arena.fidproj" }
 [build]
 output_kind = "executable"

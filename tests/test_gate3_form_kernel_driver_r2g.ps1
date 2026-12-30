@@ -25,14 +25,14 @@ try {
     Write-Host "Compiler: $ClefExe"
 
     # -----------------------------------------------------------------------
-    # 1. G3-1: Module presence + PHG001-PHG003 purity (zero VmSoaTable / extern let in Fidelity.PHG)
+    # 1. G3-1: Module presence + PHG001-PHG003 purity (zero VmSoaTable / extern let in PHG)
     # -----------------------------------------------------------------------
-    $fswPath = Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG\PhgFswStores.clef"
+    $fswPath = Join-Path $ws "PHG\src\PHG\PhgFswStores.clef"
     $drvPath = Join-Path $ws "clef\src\Clef.Compiler.Service\Verification\Contracts\FormKernelDriver.clef"
-    $phgSrcDir = Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG"
+    $phgSrcDir = Join-Path $ws "PHG\src\PHG"
     $purityHits = Get-ChildItem -Path $phgSrcDir -Filter "*.clef" | Select-String -Pattern "\bVmSoaTable\b|\bextern\s+let\b"
     if ((Test-Path $fswPath) -and (Test-Path $drvPath) -and (-not $purityHits -or $purityHits.Count -eq 0)) {
-        Pass "G3-1 PhgFswStores.clef & FormKernelDriver.clef present with zero VmSoaTable/extern let in Fidelity.PHG (PHG001-PHG003)"
+        Pass "G3-1 PhgFswStores.clef & FormKernelDriver.clef present with zero VmSoaTable/extern let in PHG (PHG001-PHG003)"
     } else {
         Fail "G3-1 Module presence & PHG purity" "fsw=$(Test-Path $fswPath) drv=$(Test-Path $drvPath) purityHits=$(if ($purityHits) { $purityHits.Count } else { 0 })"
     }
@@ -87,29 +87,29 @@ let main (_argv: string array) : int =
     }
 
     # -----------------------------------------------------------------------
-    # 3. G3-3: Native Fidelity.PHG.Tests Gate 3 suite:
+    # 3. G3-3: Native PHG.Tests Gate 3 suite:
     #    - Exact decimal canonicalization + UnitDigest equality for 1.0/1.00/1e0
     #    - Format-tagged CREAL_FMT_{IEEE64,IEEE32,FIXED,POSIT,QUIRE} positive & tamper rejection
     #      (incl. Posit rejecting fixed IEEE ULP floor & NaR; Quire 16n/800/f+g+ceil(log2 N) + single round)
     #    - PhgFswStores: FormPreMonoSoA (Maranget, CSR, DomParent, Tarjan SCC, KernelGuard N!),
     #      MonoSummarySoA (EFLAG_IS_CLAUSE, dual-mode KnownReads), DemandHoudiniSoA
     # -----------------------------------------------------------------------
-    $phgTestsProj = Join-Path $ws "Fidelity.PHG\tests\Fidelity.PHG.Tests\Fidelity.PHG.Tests.fidproj"
-    $phgTestsExe = Join-Path $tmpDir "Fidelity.PHG.Tests.exe"
+    $phgTestsProj = Join-Path $ws "PHG\tests\PHG.Tests\PHG.Tests.fidproj"
+    $phgTestsExe = Join-Path $tmpDir "PHG.Tests.exe"
     $outBuildPhg = & $ClefExe compile $phgTestsProj --no-cache -o $phgTestsExe 2>&1 | Out-String
     if ($LASTEXITCODE -eq 0 -and (Test-Path $phgTestsExe)) {
         $outRunPhg = & $phgTestsExe 2>&1 | Out-String
         if ($LASTEXITCODE -eq 0 -and $outRunPhg -match "Gate 3 exact decimals, format-tagged real certs, & PhgFswStores passed") {
-            Pass "G3-3 Native Fidelity.PHG.Tests proves exact decimals, CREAL_FMT_* certs (IEEE/Fixed/Posit/Quire), & PhgFswStores"
+            Pass "G3-3 Native PHG.Tests proves exact decimals, CREAL_FMT_* certs (IEEE/Fixed/Posit/Quire), & PhgFswStores"
         } else {
-            Fail "G3-3 Native Fidelity.PHG.Tests Gate 3 suite" "rc=$LASTEXITCODE out=$($outRunPhg.Substring(0, [Math]::Min(450, $outRunPhg.Length)))"
+            Fail "G3-3 Native PHG.Tests Gate 3 suite" "rc=$LASTEXITCODE out=$($outRunPhg.Substring(0, [Math]::Min(450, $outRunPhg.Length)))"
         }
     } else {
-        Fail "G3-3 Fidelity.PHG.Tests compile" "rc=$LASTEXITCODE out=$($outBuildPhg.Substring(0, [Math]::Min(400, $outBuildPhg.Length)))"
+        Fail "G3-3 PHG.Tests compile" "rc=$LASTEXITCODE out=$($outBuildPhg.Substring(0, [Math]::Min(400, $outBuildPhg.Length)))"
     }
 
     # -----------------------------------------------------------------------
-    # 4. G3-4: Native FormKernelDriver harness linking Fidelity.PHG + Clef.Compiler.Service:
+    # 4. G3-4: Native FormKernelDriver harness linking PHG + Clef.Compiler.Service:
     #    (a) Real Form -> kernel_whole Stages 0-11 (elaborate -> bound EmittedSoA + MonoSummarySoA)
     #    (b) DemandHoudiniSoA emitting VersionCheck.form_ok form_hint (valid accepted, tampered rejected)
     #    (c) Independent FormSoA SitePremPool extraction: genuine Form-grounded cert ACCEPTED,
@@ -121,7 +121,7 @@ let main (_argv: string array) : int =
     $harnessProj = Join-Path $harnessDir "G3DriverHarness.fidproj"
     $harnessSrc = Join-Path $harnessDir "Program.clef"
     $harnessExe = Join-Path $tmpDir "G3DriverHarness.exe"
-    $phgPath = (Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG\Fidelity.PHG.fidproj").Replace('\', '/')
+    $phgPath = (Join-Path $ws "PHG\src\PHG\PHG.fidproj").Replace('\', '/')
     $ccsPath = (Join-Path $ws "clef\src\Clef.Compiler.Service\Clef.Compiler.Service.fidproj").Replace('\', '/')
     $arenaPath = (Join-Path $ws "clef\src\Clef.Arena\Clef.Arena.fidproj").Replace('\', '/')
     [System.IO.File]::WriteAllText($harnessProj, @"
@@ -136,7 +136,7 @@ target = "cpu"
 word_size = 64
 
 [dependencies]
-Fidelity.PHG = { path = "$phgPath" }
+PHG = { path = "$phgPath" }
 Clef.Arena = { path = "$arenaPath" }
 Clef.Compiler.Service = { path = "$ccsPath" }
 
@@ -147,13 +147,13 @@ sources = ["Program.clef"]
     [System.IO.File]::WriteAllText($harnessSrc, @"
 module G3DriverHarness
 
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCompilerSlots
-open Fidelity.PHG.PhgSoaLayout
-open Fidelity.PHG.PhgCsrGraph
-open Fidelity.PHG.PhgForm
-open Fidelity.PHG.PhgCertEmitted
-open Fidelity.PHG.PhgFswStores
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgCsrGraph
+open PHG.PhgForm
+open PHG.PhgCertEmitted
+open PHG.PhgFswStores
 open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
 open Clef.Compiler.Service.Verification.Contracts.FormKernelDriver
 
@@ -440,18 +440,18 @@ let main (argv: string array) : int =
     }
 
     # -----------------------------------------------------------------------
-    # 6. G3-6: Fidelity.PHG.fidproj --check-only --analysis --no-cache --verify-freeze --verify-form --shadow-kernel
+    # 6. G3-6: PHG.fidproj --check-only --analysis --no-cache --verify-freeze --verify-form --shadow-kernel
     #    exercises real FormKernelDriver + prints form-kernel: line & 14-kind pendingByKind
     # -----------------------------------------------------------------------
-    $phgProj = Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG\Fidelity.PHG.fidproj"
+    $phgProj = Join-Path $ws "PHG\src\PHG\PHG.fidproj"
     $phgDos = Join-Path $tmpDir "phg_dossier.json"
     $outPhg = & $ClefExe compile $phgProj --check-only --analysis --no-cache --verify-freeze --verify-form --shadow-kernel --emit-dossier $phgDos 2>&1 | Out-String
     $rcPhg = $LASTEXITCODE
     $mFk = [regex]::Match($outPhg, "form-kernel:.*needs=(\d+).*discharged=(\d+).*formPrem=(\d+).*emitted=(\d+).*boundW=(\d+).*sccs=(\d+)")
     if ($rcPhg -eq 0 -and $outPhg -match "shadow-kernel: OK" -and $mFk.Success -and [int]$mFk.Groups[1].Value -gt 0 -and [int]$mFk.Groups[4].Value -gt 1000 -and [int]$mFk.Groups[5].Value -gt 0) {
-        Pass "G3-6 Fidelity.PHG.fidproj passes real Form -> kernel_whole (needs=$($mFk.Groups[1].Value), discharged=$($mFk.Groups[2].Value), formPrem=$($mFk.Groups[3].Value), emitted=$($mFk.Groups[4].Value), boundW=$($mFk.Groups[5].Value), sccs=$($mFk.Groups[6].Value))"
+        Pass "G3-6 PHG.fidproj passes real Form -> kernel_whole (needs=$($mFk.Groups[1].Value), discharged=$($mFk.Groups[2].Value), formPrem=$($mFk.Groups[3].Value), emitted=$($mFk.Groups[4].Value), boundW=$($mFk.Groups[5].Value), sccs=$($mFk.Groups[6].Value))"
     } else {
-        Fail "G3-6 Fidelity.PHG.fidproj FormKernelDriver" "rc=$rcPhg match=$($mFk.Success) out=$($outPhg.Substring(0, [Math]::Min(500, $outPhg.Length)))"
+        Fail "G3-6 PHG.fidproj FormKernelDriver" "rc=$rcPhg match=$($mFk.Success) out=$($outPhg.Substring(0, [Math]::Min(500, $outPhg.Length)))"
     }
 
     # -----------------------------------------------------------------------

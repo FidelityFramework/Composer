@@ -53,7 +53,7 @@ try {
     Write-Host "=== Gate 5 (Parent-Checked Sharding, 256-Bit Wire Codec, Spine 0239 JSON, Total DiagKind, Unbounded Cache) R2G Battery ==="
     Write-Host "Compiler: $ClefExe"
 
-    $phgProj = (Join-Path $ws "Fidelity.PHG\src\Fidelity.PHG\Fidelity.PHG.fidproj").Replace('\', '/')
+    $phgProj = (Join-Path $ws "PHG\src\PHG\PHG.fidproj").Replace('\', '/')
     $ccsProj = (Join-Path $ws "clef\src\Clef.Compiler.Service\Clef.Compiler.Service.fidproj").Replace('\', '/')
     $arenaProj = (Join-Path $ws "clef\src\Clef.Arena\Clef.Arena.fidproj").Replace('\', '/')
 
@@ -81,7 +81,7 @@ target = "executable"
 word_size = 64
 
 [dependencies]
-Fidelity.PHG = { path = "$phgProj" }
+PHG = { path = "$phgProj" }
 Clef.Arena = { path = "$arenaProj" }
 Clef.Compiler.Service = { path = "$ccsProj" }
 
@@ -95,12 +95,12 @@ sources = [
     [System.IO.File]::WriteAllText($hSrc, @'
 module G5Harness
 
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCompilerSlots
-open Fidelity.PHG.PhgSoaLayout
-open Fidelity.PHG.PhgScopeDelta
-open Fidelity.PHG.PhgForm
-open Fidelity.PHG.PhgCertEmitted
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgSoaLayout
+open PHG.PhgScopeDelta
+open PHG.PhgForm
+open PHG.PhgCertEmitted
 open Clef.Compiler.Service.Verification.ProofKernel.ProofWitnessChecker
 open Clef.Compiler.Service.Verification.ProofKernel.StarHubSaturation
 open Clef.Compiler.Service.Verification.Contracts.EnvAndState
@@ -907,7 +907,7 @@ let main (_argv: string array) : int = checkHuge ()
     # G5-6: Zero Legacy Disk-Cache Caps + Live >8,192 Cache Round-Trip
     # -----------------------------------------------------------------------
     $srcRoots = @(
-        (Join-Path $ws "Fidelity.PHG\src"),
+        (Join-Path $ws "PHG\src"),
         (Join-Path $ws "clef\src"),
         (Join-Path $ws "Alex\src"),
         (Join-Path $ws "Composer\src")

@@ -1,5 +1,5 @@
 module Composer.BackEnd.LLVM.LlvmLowering
-open Fidelity.PHG.PhgByteHelpers
+open PHG.PhgByteHelpers
 open Composer.Hosting.HostPlatform
 
 // =========================================================================

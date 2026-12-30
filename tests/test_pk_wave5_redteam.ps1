@@ -221,9 +221,9 @@ sources = ["Main.clef"]
     $mainClef = @"
 module TamperTest.Main
 
-open Fidelity.PHG.PhgTypes
-open Fidelity.PHG.PhgCompilerSlots
-open Fidelity.PHG.PhgPhysicalStores
+open PHG.PhgTypes
+open PHG.PhgCompilerSlots
+open PHG.PhgPhysicalStores
 open Clef.Compiler.Service.Verification.ProofKernel.KernelCore
 open Clef.Compiler.Service.Verification.ProofKernel.EGraphAndSimp
 open Clef.Compiler.Service.Verification.ProofKernel.SatDpll
