@@ -1,6 +1,6 @@
 ﻿param(
     [string]$ClefExe = (Join-Path $PSScriptRoot '..\.artifacts\clef.exe'),
-    [string]$FarscapeJsirFidproj = 'C:\wk\ClefWorkspace\Farscape\clef\Farscape.Jsir.fidproj'
+    [string]$FarscapeJsirFidproj = 'C:\wk\ClefWorkspace\Farscape\src\Farscape.Jsir.fidproj'
 )
 
 $ErrorActionPreference = 'Stop'

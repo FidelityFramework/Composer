@@ -13,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 $ComposerRoot = Split-Path -Parent $PSScriptRoot
 $WorkspaceRoot = Split-Path -Parent $ComposerRoot
 $ClefExe = Join-Path $ComposerRoot '.artifacts\clef.exe'
-$FarscapeJsirFidproj = Join-Path $WorkspaceRoot 'Farscape\clef\Farscape.Jsir.fidproj'
+$FarscapeJsirFidproj = Join-Path $WorkspaceRoot 'Farscape\src\Farscape.Jsir.fidproj'
 
 if (-not (Test-Path $ClefExe)) {
     throw "Missing compiler binary: $ClefExe"
