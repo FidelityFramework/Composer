@@ -20,7 +20,7 @@ function Fail([string]$name, [string]$detail) {
     Write-Host "[FAIL] $name : $detail"
 }
 
-function Invoke-ClefMeasured([string[]]$ArgList, [int]$TimeoutMs = 120000, [string]$ForallLimit = "") {
+function Invoke-ClefMeasured([string[]]$ArgList, [int]$TimeoutMs = 120000, [string]$ForallLimit = "", [int]$SampleMs = 15) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $ClefExe
     if ($ForallLimit) { $psi.Environment["CLEF_FORALL_UNROLL_LIMIT"] = $ForallLimit }
@@ -49,7 +49,9 @@ function Invoke-ClefMeasured([string[]]$ArgList, [int]$TimeoutMs = 120000, [stri
                 Output = "TIMEOUT after $TimeoutMs ms"
             }
         }
-        Start-Sleep -Milliseconds 15
+        # PeakWorkingSet64 is the OS high-water mark. Wait on process exit
+        # between reads so the sampler does not extend the measured runtime.
+        if ($proc.WaitForExit($SampleMs)) { break }
     }
     try {
         $proc.Refresh()
@@ -60,7 +62,8 @@ function Invoke-ClefMeasured([string[]]$ArgList, [int]$TimeoutMs = 120000, [stri
     $stderr = $errTask.GetAwaiter().GetResult()
     return [pscustomobject]@{
         ExitCode = $proc.ExitCode
-        WallMs = $sw.ElapsedMilliseconds
+        WallMs = [math]::Ceiling($sw.Elapsed.TotalMilliseconds)
+        PeakBytes = $peakBytes
         PeakMB = [math]::Round($peakBytes / 1MB, 1)
         Output = ($stdout + "`n" + $stderr)
     }
@@ -365,7 +368,8 @@ let main (_argv: string array) : int = checkHugeForall ()
     $compProj = Join-Path $ws "Composer\src\Composer.fidproj"
     $dossierPath = Join-Path $tmpDir "composer_g35_dossier.json"
 
-    $resOff = Invoke-ClefMeasured -ArgList @("compile", $compProj, "--check-only", "--analysis", "--no-cache") -TimeoutMs 300000
+    # Use the same interval as the isolated cold runs for both full builds.
+    $resOff = Invoke-ClefMeasured -SampleMs 100 -ArgList @("compile", $compProj, "--check-only", "--analysis", "--no-cache") -TimeoutMs 300000
     $offContractsOk = $false
     if ($resOff.Output -match "contracts:\s*(\d+)/(\d+)\s+proved") {
         $offContractsOk = ($Matches[1] -eq $Matches[2]) -and ([int]$Matches[2] -gt 40000)
@@ -376,16 +380,16 @@ let main (_argv: string array) : int = checkHugeForall ()
         foreach ($m in [regex]::Matches($Matches[1], ":(\d+)")) { $sum += [int]$m.Groups[1].Value }
         $offPendingSumOk = ($sum -eq [int]$Matches[2])
     }
-    $offOk = ($resOff.ExitCode -eq 0) -and ($resOff.PeakMB -lt 7800) -and $offContractsOk -and $offPendingSumOk -and ($resOff.Output -match "0 violated") -and ($resOff.Output -match "sat:\s*0\b")
+    $offOk = ($resOff.ExitCode -eq 0) -and ($resOff.WallMs -le 98000) -and ($resOff.PeakBytes -gt 0) -and ($resOff.PeakBytes -lt 6800MB) -and $offContractsOk -and $offPendingSumOk -and ($resOff.Output -match "0 violated") -and ($resOff.Output -match "sat:\s*0\b")
     Write-Host "  [OFF metrics] wall=$($resOff.WallMs)ms peakRSS=$($resOff.PeakMB)MB"
     ($resOff.Output -split "`r?`n") | Where-Object { $_ -match "^(analysis:|check:)" } | ForEach-Object { Write-Host "    $_" }
     if ($offOk) {
-        Pass "G35-5a Composer.fidproj (--shadow-kernel OFF): $($resOff.WallMs)ms, PeakRSS=$($resOff.PeakMB)MB (<7800MB), 100% proved, 0 violated, sat:0"
+        Pass "G35-5a Composer.fidproj (--shadow-kernel OFF): $($resOff.WallMs)ms, PeakRSS=$($resOff.PeakMB) MiB (<6800 MiB), 100% proved, 0 violated, sat:0"
     } else {
         Fail "G35-5a Composer.fidproj (--shadow-kernel OFF)" "rc=$($resOff.ExitCode) wall=$($resOff.WallMs)ms rss=$($resOff.PeakMB)MB ctOk=$offContractsOk pbOk=$offPendingSumOk"
     }
 
-    $resOn = Invoke-ClefMeasured -ArgList @("compile", $compProj, "--check-only", "--analysis", "--no-cache", "--verify-freeze", "--verify-form", "--shadow-kernel", "--emit-dossier", $dossierPath) -TimeoutMs 360000
+    $resOn = Invoke-ClefMeasured -SampleMs 100 -ArgList @("compile", $compProj, "--check-only", "--analysis", "--no-cache", "--verify-freeze", "--verify-form", "--shadow-kernel", "--emit-dossier", $dossierPath) -TimeoutMs 360000
     $onContractsOk = $false
     if ($resOn.Output -match "contracts:\s*(\d+)/(\d+)\s+proved") {
         $onContractsOk = ($Matches[1] -eq $Matches[2]) -and ([int]$Matches[2] -gt 40000)
@@ -410,11 +414,11 @@ let main (_argv: string array) : int = checkHugeForall ()
                       ($resOn.Output -match "rejectedCerts=0\b") -and
                       ($resOn.Output -match "emittedDiffs=0\b")
     $formKernelClean = ($resOn.Output -match "form-kernel:.*impure=0\b.*cycles=0\b.*vac=0\b.*diffs=0\b")
-    $onOk = ($resOn.ExitCode -eq 0) -and ($resOn.PeakMB -lt 9000) -and $onContractsOk -and $onPendingSumOk -and $formMemOk -and $dossierOk -and $shadowZeroFail -and $formKernelClean -and ($resOn.Output -match "0 violated") -and ($resOn.Output -match "sat:\s*0\b")
+    $onOk = ($resOn.ExitCode -eq 0) -and ($resOn.WallMs -le 98000) -and ($resOn.PeakBytes -gt 0) -and ($resOn.PeakBytes -lt 7700MB) -and $onContractsOk -and $onPendingSumOk -and $formMemOk -and $dossierOk -and $shadowZeroFail -and $formKernelClean -and ($resOn.Output -match "0 violated") -and ($resOn.Output -match "sat:\s*0\b")
     Write-Host "  [ON metrics] wall=$($resOn.WallMs)ms peakRSS=$($resOn.PeakMB)MB"
     ($resOn.Output -split "`r?`n") | Where-Object { $_ -match "^(analysis:|shadow-kernel:|form-kernel:|form-verify:|freeze-verify:|check:|dossier:)" } | ForEach-Object { Write-Host "    $_" }
     if ($onOk) {
-        Pass "G35-5b Composer.fidproj (--shadow-kernel ON + dossier): $($resOn.WallMs)ms, PeakRSS=$($resOn.PeakMB)MB (<9000MB), formMemMB=$formMemMB (<=220), shadow-kernel OK (0 diffs/0 rejected), form-kernel clean (0 diffs/0 impure/0 cycles/0 vac)"
+        Pass "G35-5b Composer.fidproj (--shadow-kernel ON + dossier): $($resOn.WallMs)ms, PeakRSS=$($resOn.PeakMB) MiB (<7700 MiB), formMemMB=$formMemMB (<=220), shadow-kernel OK (0 diffs/0 rejected), form-kernel clean (0 diffs/0 impure/0 cycles/0 vac)"
     } else {
         Fail "G35-5b Composer.fidproj (--shadow-kernel ON + dossier)" "rc=$($resOn.ExitCode) wall=$($resOn.WallMs)ms rss=$($resOn.PeakMB)MB ctOk=$onContractsOk pbOk=$onPendingSumOk formMem=$formMemMB dossier=$dossierOk shadow0=$shadowZeroFail fkClean=$formKernelClean"
     }
